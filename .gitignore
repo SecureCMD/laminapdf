@@ -1,0 +1,29 @@
+# Internal material — never published
+/private/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.iml
+
+# Secrets & signing
+.env
+.env.*
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+local.properties
+
+# Build outputs & caches
+/build/
+/target/
+/out/
+/dist/
+.corpus-cache/

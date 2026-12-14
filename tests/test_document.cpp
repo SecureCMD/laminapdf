@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "fixtures/generated.inc"
+#include "pdf_builder.h"
+#include "syntax/document.h"
+#include "syntax/lexer.h"
+
+using namespace lamina;
+using lamina::test::PdfBuilder;
+using lamina::test::streamObj;
+using lamina::test::zlibCompress;
+
+namespace {
+
+// Keeps its own copy of the bytes, so documents can be opened from temporaries.
+class OwnedBytes final : public ByteSource {
+public:
+    explicit OwnedBytes(std::string s) : s_(std::move(s)) {}
+    const uint8_t* data() const override { return reinterpret_cast<const uint8_t*>(s_.data()); }
+    size_t size() const override { return s_.size(); }
+
+private:
+    std::string s_;
+};
+
+std::unique_ptr<Document> openStr(const std::string& s, std::string& err, const std::string& pw = "") {
+    return Document::open(std::make_unique<OwnedBytes>(s), err, pw);
+}
+
+std::string decodeStr(Document& d, const Obj& o) {
+    Obj r = d.resolve(o);
+    if (r.t != ObjType::Strm) return "<not a stream>";
+    std::vector<uint8_t> out;
+    if (!d.decode(r.s, out)) return "<decode failed>";
+    return std::string(out.begin(), out.end());
+}
+
+std::string text(const Obj& o) {
+    std::string out;
+    if (o.t == ObjType::Str) decodeLiteral(o.str(), out);
+    else if (o.t == ObjType::HexStr) decodeHex(o.str(), out);
+    return out;
+}
+
+PdfBuilder twoPageDoc() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] /Rotate 90 /Resources 6 0 R >>");
+    b.add("<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [10 10 90 90] /Rotate 0 >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress("0 0 m 10 10 l S")));
+    b.add("<< /ProcSet [/PDF] >>");
+    return b;
+}
+
+}  // namespace
+
+TEST_CASE("document: classic xref, page tree inheritance") {
+    std::string err;
+    auto d = openStr(twoPageDoc().build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(!d->repaired());
+    CHECK(!d->encrypted());
+    CHECK_EQ(d->pages().size(), 2u);
+    const Page& p0 = d->pages()[0];
+    CHECK_EQ(p0.box[2], 300.0);
+    CHECK_EQ(p0.rotate, 90);
+    CHECK(p0.resources != nullptr);
+    const Page& p1 = d->pages()[1];
+    CHECK_EQ(p1.box[0], 10.0);
+    CHECK_EQ(p1.box[3], 90.0);
+    CHECK_EQ(p1.rotate, 0);
+    CHECK(decodeStr(*d, *p0.dict->get("Contents")) == "0 0 m 10 10 l S");
+}
+
+TEST_CASE("document: object streams and cross-reference streams") {
+    std::string err;
+    auto d = openStr(twoPageDoc().buildCompressed(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(!d->repaired());
+    CHECK_EQ(d->pages().size(), 2u);
+    CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == "0 0 m 10 10 l S");
+}
+
+TEST_CASE("document: incremental update overrides older objects") {
+    PdfBuilder b = twoPageDoc();
+    std::string base = b.build();
+    size_t prevXref = std::stoul(base.substr(base.rfind("startxref") + 10));
+    size_t off = base.size();
+    std::string upd = "6 0 obj\n<< /Updated true >>\nendobj\n";
+    size_t x = base.size() + upd.size();
+    char line[32];
+    std::snprintf(line, sizeof line, "%010zu 00000 n \n", off);
+    upd += "xref\n6 1\n" + std::string(line) + "trailer\n<< /Size 7 /Root 1 0 R /Prev " + std::to_string(prevXref) +
+           " >>\nstartxref\n" + std::to_string(x) + "\n%%EOF\n";
+    std::string err;
+    auto d = openStr(base + upd, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->pages()[0].resources->get("Updated") != nullptr);
+}
+
+TEST_CASE("document: repair of broken cross-reference data") {
+    std::string pdf = twoPageDoc().build();
+    // Corrupt every offset in the table.
+    size_t x = pdf.find("xref\n");
+    for (size_t p = pdf.find(" 00000 n", x); p != std::string::npos; p = pdf.find(" 00000 n", p + 1))
+        pdf.replace(p - 10, 10, "0000000001");
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->repaired());
+    CHECK_EQ(d->pages().size(), 2u);
+    // No xref and no trailer at all: the catalog is found by scanning.
+    std::string bare = twoPageDoc().build();
+    bare.resize(bare.find("xref\n"));
+    auto d2 = openStr(bare, err);
+    CHECK(d2 != nullptr);
+    if (d2) CHECK_EQ(d2->pages().size(), 2u);
+}
+
+TEST_CASE("document: wrong stream length, filter chains, image filters") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
+    b.add("<< /Length 9999 >>\nstream\nshort data\nendstream");
+    std::string hexOfFlate;
+    for (unsigned char c : zlibCompress("chained")) {
+        static const char* h = "0123456789abcdef";
+        hexOfFlate += h[c >> 4];
+        hexOfFlate += h[c & 15];
+    }
+    b.add(streamObj("/Filter [/ASCIIHexDecode /FlateDecode]", hexOfFlate + ">"));
+    b.add(streamObj("/Filter [/ASCIIHexDecode /DCTDecode]", "FFD8FF>"));
+    std::string err;
+    auto d = openStr(b.build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    Obj r4;
+    r4.t = ObjType::Ref;
+    r4.ref = {4, 0};
+    CHECK(decodeStr(*d, r4) == "short data");
+    Obj r5 = r4;
+    r5.ref.num = 5;
+    CHECK(decodeStr(*d, r5) == "chained");
+    Obj r6 = r4;
+    r6.ref.num = 6;
+    CHECK(decodeStr(*d, r6) == std::string("\xFF\xD8\xFF"));  // left DCT-encoded
+    std::vector<uint8_t> out;
+    CHECK(!d->decode(d->resolve(r6).s, out, false));
+}
+
+TEST_CASE("document: cycles, missing objects, optional content defaults") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 2 0 R 99 0 R] /Count 1 >>");  // a kid pointing back at its parent
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
+    b.add("7 0 R");
+    b.add("<< /Type /OCG /Name (A) >>");
+    b.add("<< /Type /OCG /Name (B) >>");
+    b.add("4 0 R");
+    std::string err;
+    auto d = openStr(b.build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK_EQ(d->pages().size(), 1u);
+    Obj r;
+    r.t = ObjType::Ref;
+    r.ref = {4, 0};
+    CHECK(d->resolve(r).isNull());  // 4 -> 7 -> 4
+    r.ref = {99, 0};
+    CHECK(d->resolve(r).isNull());
+    CHECK(!d->ocgHiddenByDefault(5));
+    CHECK(d->ocgHiddenByDefault(6));
+}
+
+TEST_CASE("document: rejects what is not a PDF") {
+    std::string err;
+    CHECK(openStr("", err) == nullptr);
+    CHECK(openStr("hello world, definitely not a pdf", err) == nullptr);
+    std::string noPages = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+    CHECK(openStr(noPages, err) == nullptr);
+    CHECK(err == "no pages");
+}
+
+TEST_CASE("document: standard security handler, all revisions") {
+    const std::string content(reinterpret_cast<const char*>(kPlainContent), sizeof kPlainContent);
+    struct F {
+        const unsigned char* data;
+        size_t size;
+        const char* name;
+    } files[] = {
+        {kPdfRc4_40, sizeof kPdfRc4_40, "RC4 40"},
+        {kPdfRc4_128, sizeof kPdfRc4_128, "RC4 128"},
+        {kPdfAes128, sizeof kPdfAes128, "AES 128"},
+        {kPdfAes256, sizeof kPdfAes256, "AES 256"},
+    };
+    for (auto& f : files) {
+        std::string err;
+        CHECK(Document::openMemory(f.data, f.size, err) == nullptr);
+        CHECK(err == "password required");
+        CHECK(Document::openMemory(f.data, f.size, err, "wrong") == nullptr);
+        for (const char* pw : {"user", "owner"}) {
+            auto d = Document::openMemory(f.data, f.size, err, pw);
+            CHECK(d != nullptr);
+            if (!d) {
+                std::fprintf(stderr, "  %s with %s: %s\n", f.name, pw, err.c_str());
+                continue;
+            }
+            CHECK(d->encrypted());
+            CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == content);
+            const Dict* info = d->dictOf(*d->trailer().d->get("Info"));
+            CHECK(info && text(*info->get("Title")) == "Synthetic test");
+        }
+    }
+    std::string err;
+    auto d = Document::openMemory(kPdfAes256NoUserPw, sizeof kPdfAes256NoUserPw, err);
+    CHECK(d != nullptr);
+    if (d) CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == content);
+}

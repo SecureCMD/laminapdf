@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "codec/ccitt.h"
+#include "codec/jbig2.h"
+#include "fixtures/generated.inc"
+
+using namespace lamina;
+
+namespace {
+
+const std::vector<uint8_t> kExpected(kBitmapPdfPolarity, kBitmapPdfPolarity + sizeof kBitmapPdfPolarity);
+
+void put32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int k = 3; k >= 0; --k) v.push_back(uint8_t(x >> (8 * k)));
+}
+
+// Segment header for the embedded organisation: no referred-to segments, page 1.
+void segment(std::vector<uint8_t>& v, uint32_t number, uint8_t type, const std::vector<uint8_t>& data) {
+    put32(v, number);
+    v.push_back(type);
+    v.push_back(0);  // referred-to segment count
+    v.push_back(1);  // page association
+    put32(v, uint32_t(data.size()));
+    v.insert(v.end(), data.begin(), data.end());
+}
+
+// A JBIG2 page holding the test bitmap as an MMR-coded immediate generic region.
+std::vector<uint8_t> jbig2Mmr() {
+    std::vector<uint8_t> page, region, out;
+    put32(page, kBitmapWidth);
+    put32(page, kBitmapHeight);
+    put32(page, 0);
+    put32(page, 0);
+    page.push_back(0);  // flags: default pixel 0
+    page.push_back(0);
+    page.push_back(0);  // striping: none
+    segment(out, 0, 48, page);
+    put32(region, kBitmapWidth);
+    put32(region, kBitmapHeight);
+    put32(region, 0);
+    put32(region, 0);
+    region.push_back(0);  // external combination operator OR
+    region.push_back(1);  // generic region flags: MMR
+    region.insert(region.end(), kCcittG4, kCcittG4 + sizeof kCcittG4);
+    segment(out, 1, 38, region);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("ccitt: G4, G3 1D and G3 2D decode to the reference bitmap") {
+    struct C {
+        const unsigned char* data;
+        size_t size;
+        int k;
+    } cases[] = {{kCcittG4, sizeof kCcittG4, -1}, {kCcittG3_1D, sizeof kCcittG3_1D, 0}, {kCcittG3_2D, sizeof kCcittG3_2D, 4}};
+    for (auto& c : cases) {
+        CcittParams p;
+        p.k = c.k;
+        p.columns = kBitmapWidth;
+        p.rows = kBitmapHeight;
+        p.maxRows = kBitmapHeight;
+        std::vector<uint8_t> out;
+        int rows = 0;
+        CHECK(ccittDecode(c.data, c.size, p, out, &rows));
+        CHECK_EQ(rows, kBitmapHeight);
+        CHECK(out == kExpected);
+    }
+}
+
+TEST_CASE("ccitt: polarity and damaged data") {
+    CcittParams p;
+    p.k = -1;
+    p.columns = kBitmapWidth;
+    p.blackIs1 = true;
+    std::vector<uint8_t> out;
+    CHECK(ccittDecode(kCcittG4, sizeof kCcittG4, p, out));
+    CHECK_EQ(out.size(), kExpected.size());
+    bool inverted = out.size() == kExpected.size();
+    for (size_t i = 0; inverted && i < out.size(); ++i) inverted = out[i] == uint8_t(~kExpected[i]);
+    CHECK(inverted);
+    // Truncated data yields the rows decoded before the cut.
+    p.blackIs1 = false;
+    std::vector<uint8_t> part;
+    int rows = 0;
+    ccittDecode(kCcittG4, sizeof kCcittG4 / 2, p, part, &rows);
+    CHECK(rows > 0 && rows < kBitmapHeight);
+    CHECK(std::memcmp(part.data(), kExpected.data(), size_t(rows) * 8) == 0);
+    std::vector<uint8_t> junk(256, 0xAA), none;
+    ccittDecode(junk.data(), junk.size(), p, none);  // must not crash
+}
+
+TEST_CASE("jbig2: MMR generic region") {
+    auto s = jbig2Mmr();
+    std::vector<uint8_t> out;
+    CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, kBitmapWidth, kBitmapHeight, out));
+    CHECK(out == kExpected);
+}
+
+TEST_CASE("jbig2: hostile input is bounded") {
+    // A page claiming 2^31 x 2^31 pixels must not allocate it.
+    std::vector<uint8_t> page, s, out;
+    put32(page, 0x7fffffff);
+    put32(page, 0x7fffffff);
+    put32(page, 0);
+    put32(page, 0);
+    page.push_back(0);
+    page.push_back(0);
+    page.push_back(0);
+    segment(s, 0, 48, page);
+    jbig2Decode(s.data(), s.size(), nullptr, 0, 100, 100, out);
+    CHECK(out.size() <= 100 * 100);
+    std::vector<uint8_t> junk(512);
+    for (size_t i = 0; i < junk.size(); ++i) junk[i] = uint8_t(i * 37 + 11);
+    jbig2Decode(junk.data(), junk.size(), junk.data(), 64, 64, 64, out);  // must not crash
+}

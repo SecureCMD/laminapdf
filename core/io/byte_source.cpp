@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include "io/byte_source.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace lamina {
+
+namespace {
+
+class MemorySource final : public ByteSource {
+public:
+    MemorySource(const uint8_t* d, size_t n) : d_(d), n_(n) {}
+    const uint8_t* data() const override { return d_; }
+    size_t size() const override { return n_; }
+
+private:
+    const uint8_t* d_;
+    size_t n_;
+};
+
+// An empty file cannot be mapped; it is represented by an empty memory source.
+const uint8_t kEmpty[1] = {0};
+
+#ifdef _WIN32
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring w(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+    return w;
+}
+
+class MappedFile final : public ByteSource {
+public:
+    MappedFile(HANDLE file, HANDLE mapping, const uint8_t* d, size_t n) : file_(file), mapping_(mapping), d_(d), n_(n) {}
+    ~MappedFile() override {
+        if (d_ && d_ != kEmpty) UnmapViewOfFile(d_);
+        if (mapping_) CloseHandle(mapping_);
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+    const uint8_t* data() const override { return d_; }
+    size_t size() const override { return n_; }
+
+private:
+    HANDLE file_, mapping_;
+    const uint8_t* d_;
+    size_t n_;
+};
+#else
+class MappedFile final : public ByteSource {
+public:
+    MappedFile(const uint8_t* d, size_t n) : d_(d), n_(n) {}
+    ~MappedFile() override {
+        if (d_ && d_ != kEmpty) munmap(const_cast<uint8_t*>(d_), n_);
+    }
+    const uint8_t* data() const override { return d_; }
+    size_t size() const override { return n_; }
+
+private:
+    const uint8_t* d_;
+    size_t n_;
+};
+#endif
+
+}  // namespace
+
+std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size) {
+    return std::make_unique<MemorySource>(size ? data : kEmpty, size);
+}
+
+#ifdef _WIN32
+std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        err = "cannot open file";
+        return nullptr;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0) {
+        CloseHandle(f);
+        err = "cannot read file size";
+        return nullptr;
+    }
+    if (sz.QuadPart == 0) return std::make_unique<MappedFile>(f, nullptr, kEmpty, 0);
+    HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!m) {
+        CloseHandle(f);
+        err = "cannot map file";
+        return nullptr;
+    }
+    void* v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!v) {
+        CloseHandle(m);
+        CloseHandle(f);
+        err = "cannot map file";
+        return nullptr;
+    }
+    return std::make_unique<MappedFile>(f, m, static_cast<const uint8_t*>(v), size_t(sz.QuadPart));
+}
+#else
+std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "cannot open file";
+        return nullptr;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        err = "cannot read file size";
+        return nullptr;
+    }
+    size_t n = size_t(st.st_size);
+    if (n == 0) {
+        ::close(fd);
+        return std::make_unique<MappedFile>(kEmpty, 0);
+    }
+    void* m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);  // the mapping keeps the file referenced
+    if (m == MAP_FAILED) {
+        err = "cannot map file";
+        return nullptr;
+    }
+    return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n);
+}
+#endif
+
+}  // namespace lamina

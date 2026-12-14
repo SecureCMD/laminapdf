@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Read-only views of document bytes.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace lamina {
+
+// Contiguous, immutable bytes that stay valid for the lifetime of the source.
+class ByteSource {
+public:
+    virtual ~ByteSource() = default;
+    virtual const uint8_t* data() const = 0;
+    virtual size_t size() const = 0;
+};
+
+// Memory-maps a file read-only. Returns null and sets 'err' on failure.
+std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err);
+
+// Wraps caller-owned memory, which must outlive the source.
+std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size);
+
+}  // namespace lamina

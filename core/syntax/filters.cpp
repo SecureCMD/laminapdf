@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include "syntax/filters.h"
+
+#include <libdeflate.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <utility>
+
+#include "syntax/lexer.h"
+
+namespace lamina {
+
+namespace {
+
+// Fast path: whole-buffer decompression. Fails on damaged or truncated data.
+bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    struct Free {
+        void operator()(libdeflate_decompressor* d) const { libdeflate_free_decompressor(d); }
+    };
+    thread_local std::unique_ptr<libdeflate_decompressor, Free> d(libdeflate_alloc_decompressor());
+    if (!d) return false;
+    const size_t base = out.size();
+    size_t cap = std::max<size_t>(n * 6, 4096);
+    for (int tries = 0; tries < 8; ++tries) {
+        out.resize(base + cap);
+        size_t actual = 0;
+        auto r = libdeflate_zlib_decompress(d.get(), in, n, out.data() + base, cap, &actual);
+        if (r == LIBDEFLATE_SUCCESS) {
+            out.resize(base + actual);
+            return true;
+        }
+        if (r != LIBDEFLATE_INSUFFICIENT_SPACE) break;
+        cap *= 4;
+    }
+    out.resize(base);
+    return false;
+}
+
+// Slow path: streaming inflate that keeps everything produced before an error.
+bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return false;
+    const size_t base = out.size();
+    size_t pos = base;
+    out.resize(pos + std::max<size_t>(n * 4, 4096));
+    while (n > 0 || zs.avail_in > 0) {
+        if (zs.avail_in == 0) {
+            uInt chunk = uInt(std::min<size_t>(n, UINT_MAX));
+            zs.next_in = const_cast<Bytef*>(in);
+            zs.avail_in = chunk;
+            in += chunk;
+            n -= chunk;
+        }
+        if (pos == out.size()) out.resize(out.size() * 2);
+        size_t room = std::min<size_t>(out.size() - pos, UINT_MAX);
+        zs.next_out = out.data() + pos;
+        zs.avail_out = uInt(room);
+        int ret = inflate(&zs, Z_NO_FLUSH);
+        pos += room - zs.avail_out;
+        if (ret == Z_STREAM_END) break;
+        if (ret != Z_OK && ret != Z_BUF_ERROR) break;  // damaged: keep what we have
+        if (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0) break;
+    }
+    out.resize(pos);
+    inflateEnd(&zs);
+    return pos > base;
+}
+
+}  // namespace
+
+bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    if (inflateWhole(in, n, out)) return true;
+    return inflateStreaming(in, n, out);
+}
+
+void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early) {
+    std::vector<std::pair<int, uint8_t>> table;  // (prefix code, last byte)
+    std::vector<uint8_t> tmp;
+    auto reset = [&] {
+        table.clear();
+        for (int i = 0; i < 256; ++i) table.push_back({-1, uint8_t(i)});
+        table.push_back({-1, 0});  // 256: clear table
+        table.push_back({-1, 0});  // 257: end of data
+    };
+    reset();
+    int bits = 9, prev = -1;
+    uint32_t buf = 0;
+    int nb = 0;
+    size_t i = 0;
+    auto emit = [&](int code) -> uint8_t {
+        tmp.clear();
+        while (code >= 0) {
+            tmp.push_back(table[size_t(code)].second);
+            code = table[size_t(code)].first;
+        }
+        for (size_t k = tmp.size(); k-- > 0;) out.push_back(tmp[k]);
+        return tmp.back();
+    };
+    for (;;) {
+        while (nb < bits && i < n) {
+            buf = (buf << 8) | in[i++];
+            nb += 8;
+        }
+        if (nb < bits) break;
+        int code = int((buf >> (nb - bits)) & ((1u << bits) - 1));
+        nb -= bits;
+        if (code == 256) {
+            reset();
+            bits = 9;
+            prev = -1;
+            continue;
+        }
+        if (code == 257) break;
+        if (prev < 0) {
+            if (code >= int(table.size())) break;  // damaged: the first code after a reset must be a literal
+            emit(code);
+            prev = code;
+            continue;
+        }
+        if (code > int(table.size())) break;  // damaged: beyond the next free entry
+        uint8_t first;
+        if (code < int(table.size())) {
+            first = emit(code);
+            table.push_back({prev, first});
+        } else {  // KwKwK
+            int c = prev;
+            while (table[size_t(c)].first >= 0) c = table[size_t(c)].first;
+            first = table[size_t(c)].second;
+            table.push_back({prev, first});
+            emit(int(table.size()) - 1);
+        }
+        prev = code;
+        int sz = int(table.size()) + early;
+        if (sz >= 4096) sz = 4095;
+        bits = sz >= 2048 ? 12 : sz >= 1024 ? 11 : sz >= 512 ? 10 : 9;
+    }
+}
+
+void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    int hi = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (in[i] == '>') break;
+        int v = hexValue(char(in[i]));
+        if (v < 0) continue;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            out.push_back(uint8_t(hi * 16 + v));
+            hi = -1;
+        }
+    }
+    if (hi >= 0) out.push_back(uint8_t(hi * 16));
+}
+
+void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    uint32_t tuple = 0;
+    int cnt = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = in[i];
+        if (c == '~') break;
+        if (isWs(c)) continue;
+        if (c == 'z' && cnt == 0) {
+            out.insert(out.end(), 4, 0);
+            continue;
+        }
+        if (c < '!' || c > 'u') continue;
+        tuple = tuple * 85 + uint32_t(c - '!');
+        if (++cnt == 5) {
+            for (int k = 3; k >= 0; --k) out.push_back(uint8_t(tuple >> (k * 8)));
+            tuple = 0;
+            cnt = 0;
+        }
+    }
+    if (cnt > 1) {
+        for (int k = cnt; k < 5; ++k) tuple = tuple * 85 + 84;
+        for (int k = 0; k < cnt - 1; ++k) out.push_back(uint8_t(tuple >> ((3 - k) * 8)));
+    }
+}
+
+void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    size_t i = 0;
+    while (i < n) {
+        int len = in[i++];
+        if (len == 128) break;
+        if (len < 128) {
+            size_t k = std::min<size_t>(size_t(len) + 1, n - i);
+            out.insert(out.end(), in + i, in + i + k);
+            i += k;
+        } else if (i < n) {
+            out.insert(out.end(), size_t(257 - len), in[i++]);
+        }
+    }
+}
+
+void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
+    if (pp.predictor < 2) return;
+    // Out-of-range parameters in hostile files would make row sizes overflow; such data is left as is.
+    if (pp.colors < 1 || pp.colors > 32 || pp.columns < 1 || pp.columns > (1 << 24)) return;
+    const int bpc = pp.bitsPerComponent;
+    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return;
+    const size_t bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(bpc) + 7) / 8);
+    const size_t rowLen = (size_t(pp.colors) * size_t(bpc) * size_t(pp.columns) + 7) / 8;
+    if (pp.predictor == 2) {
+        if (bpc != 8) return;
+        for (size_t r = 0; r + rowLen <= data.size(); r += rowLen)
+            for (size_t i = bpp; i < rowLen; ++i) data[r + i] = uint8_t(data[r + i] + data[r + i - bpp]);
+        return;
+    }
+    std::vector<uint8_t> out;
+    out.reserve(data.size());
+    std::vector<uint8_t> prev(rowLen, 0), cur(rowLen);
+    size_t i = 0;
+    while (i < data.size()) {
+        int type = data[i++];
+        size_t k = std::min(rowLen, data.size() - i);
+        std::fill(cur.begin(), cur.end(), 0);
+        if (k) memcpy(cur.data(), data.data() + i, k);
+        i += k;
+        for (size_t x = 0; x < rowLen; ++x) {
+            int a = x >= bpp ? cur[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+            switch (type) {
+                case 1: cur[x] = uint8_t(cur[x] + a); break;
+                case 2: cur[x] = uint8_t(cur[x] + b); break;
+                case 3: cur[x] = uint8_t(cur[x] + (a + b) / 2); break;
+                case 4: {
+                    int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+                    cur[x] = uint8_t(cur[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
+                    break;
+                }
+                default: break;
+            }
+        }
+        out.insert(out.end(), cur.begin(), cur.end());
+        prev.swap(cur);
+        if (k < rowLen) break;
+    }
+    data.swap(out);
+}
+
+}  // namespace lamina

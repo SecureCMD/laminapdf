@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Cryptographic primitives for the PDF standard security handler. Decryption only needs AES-CBC
+// decryption; AES encryption is used by the revision 6 password hash. Small portable implementations.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace lamina::crypto {
+
+void md5(const uint8_t* data, size_t len, uint8_t out[16]);
+void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
+void sha384(const uint8_t* data, size_t len, uint8_t out[48]);
+void sha512(const uint8_t* data, size_t len, uint8_t out[64]);
+
+// RC4 over 'buf' in place (encryption and decryption are the same).
+void rc4(const uint8_t* key, size_t keyLen, uint8_t* buf, size_t len);
+
+class Aes {
+public:
+    Aes(const uint8_t* key, int keyBytes);  // 16, 24 or 32
+    void encryptBlock(const uint8_t in[16], uint8_t out[16]) const;
+    void decryptBlock(const uint8_t in[16], uint8_t out[16]) const;
+
+private:
+    uint32_t rk_[60];
+    int rounds_;
+};
+
+// AES-CBC; 'len' a multiple of 16 (trailing partial block ignored).
+void aesCbcEncrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out);
+void aesCbcDecrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out);
+
+}  // namespace lamina::crypto

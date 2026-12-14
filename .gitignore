@@ -27,3 +27,7 @@ local.properties
 /out/
 /dist/
 .corpus-cache/
+
+# Local build directories
+/build*/
+CMakeUserPresets.json

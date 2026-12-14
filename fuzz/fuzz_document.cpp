@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Whole-file fuzzing of the syntax layer: cross-reference loading and repair, decryption, every object,
+// every stream's filter chain and the page tree.
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "function/function.h"
+#include "syntax/document.h"
+
+using namespace lamina;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    std::string err;
+    auto doc = Document::openMemory(data, size, err);
+    if (!doc) doc = Document::openMemory(data, size, err, "user");  // exercise password paths too
+    if (!doc) return 0;
+    std::vector<uint8_t> out;
+    const size_t n = std::min<size_t>(doc->objectCount(), 4096);
+    for (uint32_t i = 1; i < n; ++i) {
+        Obj o = doc->resolveRef({i, 0});
+        if (o.t == ObjType::Strm) {
+            doc->decode(o.s, out);
+            if (o.s->dict->get("FunctionType")) PdfFunction::parse(*doc, o);
+        } else if (o.t == ObjType::Dct && o.d->get("FunctionType")) {
+            if (auto f = PdfFunction::parse(*doc, o)) {
+                float in[16] = {0.5f}, res[64];
+                if (f->nIn <= 16 && f->nOut <= 64) f->eval(in, res);
+            }
+        }
+    }
+    return 0;
+}

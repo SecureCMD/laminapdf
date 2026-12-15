@@ -32,7 +32,7 @@ inline uint32_t zig32(int64_t v) { int32_t t = int32_t(v); return uint32_t((t <<
 inline uint8_t lenClass(uint32_t z) { return uint8_t((z != 0) + (z > 0xffu) + (z > 0xffffu)); }
 inline uint32_t pointsOf(Verb v) { return v == Verb::Cubic ? 3 : v == Verb::Close ? 0 : 1; }
 
-void encodeRun(std::vector<uint8_t>& g, const uint8_t* v, uint32_t nv, const float* pt, uint32_t np, float q,
+void encodeRun(DL::Vec<uint8_t>& g, const uint8_t* v, uint32_t nv, const float* pt, uint32_t np, float q,
                int32_t ox, int32_t oy) {
     // encode into an uninitialized scratch buffer (worst case), then append only the bytes produced
     thread_local std::unique_ptr<uint8_t[]> buf;
@@ -151,9 +151,12 @@ struct CompactState {
     int32_t ox = 0, oy = 0;
     float ext = 0;      // largest |coordinate| seen (for gExactF)
     uint32_t done = 0;  // cmds [0, done) are encoded in g
-    std::vector<uint8_t> g;
-    struct Seen { uint64_t h; uint32_t off, len, nv, used; };
-    std::vector<Seen> seen;
+    DL::Vec<uint8_t> g;
+    // Shared-geometry table (open addressing, at most half full; len 0 = free slot). It stops growing at
+    // kSeenMax slots: later paths are still matched against it, but no longer added.
+    struct Seen { uint32_t h, off, len, nv; };
+    static constexpr size_t kSeenMax = size_t(1) << 21;
+    DL::Vec<Seen> seen;
     size_t used = 0;
     size_t dedup = 0, chunked = 0;
     std::vector<uint32_t> subStart, subPt;
@@ -193,13 +196,13 @@ void rangeOf(const DL& d, uint32_t from, uint32_t to, float& mx, float& my, floa
 // Encodes the raw paths of cmds [s.done, end) into s.g.
 void encodeRange(DL& d, CompactState& s) {
     const float q = s.q;
-    if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0, 0});
+    if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0});
     for (uint32_t ci = s.done; ci < d.cmds.size(); ++ci) {
         Cmd& c = d.cmds[ci];
         if (c.op != Op::Path && c.op != Op::ClipPush) continue;
         const uint8_t* v = d.verbs.data() + c.a;
         const float* pt = d.pts.data() + size_t(c.c) * 2;
-        std::vector<uint8_t>& g = s.g;
+        DL::Vec<uint8_t>& g = s.g;
         s.subStart.clear(); s.subPt.clear();
         uint32_t np = 0;
         for (uint32_t k = 0; k < c.b; ++k) {
@@ -246,25 +249,31 @@ void encodeRange(DL& d, CompactState& s) {
             for (; k < e; ++k) h = (h ^ g[k]) * 0x100000001b3ull;
         }
         uint32_t off = uint32_t(start), len = uint32_t(g.size() - start);
-        if (s.used * 2 >= s.seen.size()) {  // keep the table at most half full (open addressing)
-            std::vector<CompactState::Seen> old(s.seen.size() * 2, CompactState::Seen{0, 0, 0, 0, 0});
+        const uint32_t h32 = uint32_t(h ^ (h >> 32));
+        if (s.used * 2 >= s.seen.size() && s.seen.size() < CompactState::kSeenMax) {
+            DL::Vec<CompactState::Seen> old(s.seen.size() * 2, CompactState::Seen{0, 0, 0, 0});
             old.swap(s.seen);
             const size_t m = s.seen.size() - 1;
             for (const auto& e : old)
-                if (e.used)
+                if (e.len)
                     for (size_t slot = e.h & m;; slot = (slot + 1) & m)
-                        if (!s.seen[slot].used) { s.seen[slot] = e; break; }
+                        if (!s.seen[slot].len) { s.seen[slot] = e; break; }
         }
+        const bool full = s.used * 2 >= s.seen.size();
         const size_t mask = s.seen.size() - 1;
-        for (size_t slot = h & mask;; slot = (slot + 1) & mask) {
+        for (size_t slot = h32 & mask; len;) {
             CompactState::Seen& e = s.seen[slot];
-            if (!e.used) { e = CompactState::Seen{h, off, len, c.b, 1}; s.used++; break; }
-            if (e.h == h && e.len == len && e.nv == c.b && memcmp(&g[e.off], &g[start], len) == 0) {
+            if (!e.len) {
+                if (!full) { e = CompactState::Seen{h32, off, len, c.b}; s.used++; }
+                break;
+            }
+            if (e.h == h32 && e.len == len && e.nv == c.b && memcmp(&g[e.off], &g[start], len) == 0) {
                 off = e.off;
                 g.resize(start);
                 s.dedup++;
                 break;
             }
+            slot = (slot + 1) & mask;
         }
         c.a = off;
         c.c = np;
@@ -280,8 +289,8 @@ void undoPartial(DL& d, CompactState& s) {
     t.geom = std::move(s.g);
     t.geom.insert(t.geom.end(), 4, 0);
     t.gq = s.q; t.gox = s.ox; t.goy = s.oy;
-    std::vector<uint8_t> verbs;
-    std::vector<float> pts;
+    DL::Vec<uint8_t> verbs;
+    DL::Vec<float> pts;
     std::vector<uint8_t> vb;
     std::vector<float> pb;
     for (uint32_t i = 0; i < s.done; ++i) {
@@ -377,27 +386,23 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
             s->oy = int32_t(std::floor(my / q));
             s->g.reserve(d.pts.size() * 3 / 2 + d.cmds.size() * 4);
             size_t tcap = 16;
-            while (tcap < d.cmds.size() * 2) tcap <<= 1;
-            s->seen.assign(tcap, CompactState::Seen{0, 0, 0, 0, 0});
+            while (tcap < d.cmds.size() * 2 && tcap < CompactState::kSeenMax) tcap <<= 1;
+            s->seen.assign(tcap, CompactState::Seen{0, 0, 0, 0});
             d.cs = std::move(s);
         }
         CompactState& s = *d.cs;
         encodeRange(d, s);
-        std::vector<uint8_t>& g = s.g;
+        DL::Vec<uint8_t>& g = s.g;
         g.insert(g.end(), 4, 0);  // padding for 4-byte loads
-        g.shrink_to_fit();
+        // no shrink_to_fit: these vectors take system pages, and capacity never written takes no memory
         d.geom.swap(g);
         d.gq = s.q; d.gox = s.ox; d.goy = s.oy;
         d.gExactF = s.ext / s.q < float(1 << 23);
         dedup += s.dedup;
         chunked += s.chunked;
         d.cs.reset();
-        std::vector<uint8_t>().swap(d.verbs);
-        std::vector<float>().swap(d.pts);
-        d.cmds.shrink_to_fit();
-        d.glyphPos.shrink_to_fit();
-        d.glyphs.shrink_to_fit();
-        d.mats.shrink_to_fit();
+        DL::Vec<uint8_t>().swap(d.verbs);
+        DL::Vec<float>().swap(d.pts);
     }
     pd.paints.shrink_to_fit();
     pd.st.dedupPaths = dedup;

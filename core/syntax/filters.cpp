@@ -258,6 +258,39 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
     return rows;
 }
 
+size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece) {
+    if (piece == 0) return 0;
+    std::vector<uint8_t> buf(piece);
+    size_t have = 0, total = 0;
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return 0;
+    for (;;) {
+        if (zs.avail_in == 0 && n > 0) {
+            uInt chunk = uInt(std::min<size_t>(n, 1u << 30));
+            zs.next_in = const_cast<Bytef*>(in);
+            zs.avail_in = chunk;
+            in += chunk;
+            n -= chunk;
+        }
+        zs.next_out = buf.data() + have;
+        zs.avail_out = uInt(piece - have);
+        const int ret = inflate(&zs, Z_NO_FLUSH);
+        have = piece - zs.avail_out;
+        const bool done = ret == Z_STREAM_END || (ret != Z_OK && ret != Z_BUF_ERROR) ||
+                          (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);
+        if (have == piece || (done && have > 0)) {
+            total += have;
+            const bool more = onPiece(buf.data(), have);
+            have = 0;
+            if (!more) break;
+        }
+        if (done) break;
+    }
+    inflateEnd(&zs);
+    return total;
+}
+
 void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
     if (pp.predictor < 2) return;
     // Out-of-range parameters in hostile files would make row sizes overflow; such data is left as is.

@@ -22,43 +22,11 @@
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
 #include "syntax/filters.h"
+#include "io/system_pages.h"
 #include "syntax/lexer.h"
 #include "syntax/security.h"
 
 namespace lamina {
-
-namespace {
-
-// Upstream for the page walk's temporary pools: blocks come straight from the system and go back to it when
-// released. Through the heap they were kept as empty regions after a large walk (hundreds of MB on macOS).
-class SystemPages final : public std::pmr::memory_resource {
-    void* do_allocate(size_t bytes, size_t) override {
-#ifdef _WIN32
-        void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!p) throw std::bad_alloc();
-#else
-        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) throw std::bad_alloc();
-#endif
-        return p;
-    }
-    void do_deallocate(void* p, size_t bytes, size_t) override {
-#ifdef _WIN32
-        (void)bytes;
-        VirtualFree(p, 0, MEM_RELEASE);
-#else
-        munmap(p, bytes);
-#endif
-    }
-    bool do_is_equal(const std::pmr::memory_resource& o) const noexcept override { return this == &o; }
-};
-
-std::pmr::memory_resource* systemPages() {
-    static SystemPages r;
-    return &r;
-}
-
-}  // namespace
 
 namespace {
 
@@ -664,6 +632,28 @@ void Document::decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth) {
 }
 
 // ---------------------------------------------------------------- streams
+
+bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len) {
+    Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
+    Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
+    if (filt.t == ObjType::Arr) {
+        if (filt.a->v.size() != 1) return false;
+        filt = resolve(filt.a->v[0]);
+        parms = parms.t == ObjType::Arr && !parms.a->v.empty() ? resolve(parms.a->v[0]) : Obj();
+    }
+    if (!filt.isName("FlateDecode") && !filt.isName("Fl")) return false;
+    if (parms.t == ObjType::Dct)
+        if (const Obj* o = parms.d->get("Predictor"))
+            if (resolve(*o).num(1) > 1) return false;
+    data = s->data;
+    len = s->len;
+    if (security_ && s->num != 0) {
+        security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, decrypted);
+        data = decrypted.data();
+        len = decrypted.size();
+    }
+    return true;
+}
 
 bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
                           size_t& rows) {

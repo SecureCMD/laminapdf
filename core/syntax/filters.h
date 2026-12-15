@@ -31,5 +31,10 @@ void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& p);
 // Returns the number of rows delivered. TIFF predictor 2 is not handled here (callers decode whole).
 size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& p,
                  const std::function<bool(const uint8_t*)>& onRow);
+// Decoding of a zlib stream in pieces of up to 'piece' bytes (the last one may be shorter), without holding the
+// whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
+// Returns the number of bytes delivered.
+size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
 
 }  // namespace lamina

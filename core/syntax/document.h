@@ -57,6 +57,10 @@ public:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
     bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
                     size_t& rows);
+    // For a stream whose only filter is FlateDecode without a predictor: its compressed bytes, decrypted when
+    // the file is encrypted (into 'decrypted', which then holds them). They can be inflated (flateChunks) on
+    // any thread, without the document. Returns false for any other stream.
+    bool flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len);
 
     // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
     // page dictionary and its resources on demand, so opening a document with many pages stays cheap.

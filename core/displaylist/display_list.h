@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "io/system_pages.h"
 #include "syntax/document.h"
 
 namespace lamina {
@@ -87,17 +88,17 @@ struct Shading {
     int gw = 0, gh = 0;
     std::vector<uint32_t> grid;
     // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
-    std::vector<float> tri;       // x, y per vertex
-    std::vector<uint32_t> triC;   // colour per vertex (useT = 0)
-    std::vector<float> triT;      // t in [0,1] per vertex (useT = 1, colour from lut)
+    SysVec<float> tri;       // x, y per vertex
+    SysVec<uint32_t> triC;   // colour per vertex (useT = 0)
+    SysVec<float> triT;      // t in [0,1] per vertex (useT = 1, colour from lut)
     // type 5 (lattice): the vertex grid instead of triangles. lattice[0] is the full grid; each next level keeps
     // every second row and column (and the last ones), so a raster can pick the level whose cells are about a
     // pixel instead of drawing millions of sub-pixel triangles.
     struct Lattice {
         int w = 0, h = 0;
-        std::vector<float> xy;       // w * h vertices, row by row
-        std::vector<uint32_t> c;     // colour per vertex (useT = 0)
-        std::vector<float> t;        // t per vertex (useT = 1)
+        SysVec<float> xy;       // w * h vertices, row by row
+        SysVec<uint32_t> c;     // colour per vertex (useT = 0)
+        SysVec<float> t;        // t per vertex (useT = 1)
     };
     std::vector<Lattice> lattice;
     float latBox[4] = {0, 0, 0, 0};  // bounds of the lattice vertices, shading space
@@ -170,10 +171,13 @@ struct CompactState;  // compaction in progress (compact.cpp)
 // Cmd.b = verb count, Cmd.c = first point in DL::pts. Compact (after compactDL): Cmd.a = byte offset in
 // DL::geom, Cmd.b = verb count, Cmd.c = point count. Read paths through pathData() only.
 struct DL {
-    std::vector<Cmd> cmds;
-    std::vector<uint8_t> verbs;
-    std::vector<float> pts;  // x,y pairs
-    std::vector<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
+    // Vectors that grow with the page: from the system, so reallocation leaves no retained blocks behind.
+    template <class T>
+    using Vec = SysVec<T>;
+    Vec<Cmd> cmds;
+    Vec<uint8_t> verbs;
+    Vec<float> pts;  // x,y pairs
+    Vec<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
     float gq = 0;               // compact quantum (DL units); 0 = raw encoding
     bool gExactF = false;       // all coordinates < 2^24 quanta: float math is exact
     int32_t gox = 0, goy = 0;   // compact origin of the DL, in quanta
@@ -207,12 +211,13 @@ struct DL {
         c.bb[0] = int16_t(std::max(-32768, c.bb[0] - k)); c.bb[1] = int16_t(std::max(-32768, c.bb[1] - k));
         c.bb[2] = int16_t(std::min(32767, c.bb[2] + k)); c.bb[3] = int16_t(std::min(32767, c.bb[3] + k));
     }
-    std::vector<float> glyphPos;
-    std::vector<uint16_t> glyphs;   // glyph slots in the run's FontProgram (or raw codes without a FontStore)
-    std::vector<Mat> mats;
+    Vec<float> glyphPos;
+    Vec<uint16_t> glyphs;   // glyph slots in the run's FontProgram (or raw codes without a FontStore)
+    Vec<Mat> mats;
+    // Memory in use: the vectors take system pages, where capacity beyond the size is never touched.
     size_t bytes() const {
-        return cmds.capacity() * sizeof(Cmd) + verbs.capacity() + pts.capacity() * 4 + geom.capacity() +
-               glyphPos.capacity() * 4 + glyphs.capacity() * 2 + mats.capacity() * sizeof(Mat);
+        return cmds.size() * sizeof(Cmd) + verbs.size() + pts.size() * 4 + geom.size() + glyphPos.size() * 4 +
+               glyphs.size() * 2 + mats.size() * sizeof(Mat);
     }
 };
 

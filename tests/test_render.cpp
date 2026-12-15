@@ -406,6 +406,44 @@ TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     }
 }
 
+TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh stored plain") {
+    // 12-bit coordinates and 4-bit colours: vertices (and rows) do not fall on byte boundaries, so the window
+    // over the inflated data is moved on in the middle of them. About 5 MB of mesh data, noisy colours so that
+    // it stays large compressed (it is inflated on a helper thread from 1 MB compressed on).
+    const int W = 1201, H = 900;
+    uint32_t seed = 7;
+    std::string d;
+    uint64_t acc = 0;
+    int nb = 0;
+    auto put = [&](unsigned v, int bits) {
+        acc = acc << bits | v;
+        nb += bits;
+        while (nb >= 8) { d += char(uint8_t(acc >> (nb - 8))); nb -= 8; }
+    };
+    for (int j = 0; j < H; ++j)
+        for (int i = 0; i < W; ++i) {
+            put(unsigned(4095.0 * i / (W - 1) + 0.5), 12);
+            put(unsigned(4095.0 * j / (H - 1) + 0.5), 12);
+            for (int k = 0; k < 3; ++k) {
+                seed = seed * 1664525u + 1013904223u;
+                put(seed >> 28, 4);
+            }
+        }
+    if (nb) put(0, 8 - nb);
+    const std::string dict = "/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 12 /BitsPerComponent 4 "
+                             "/VerticesPerRow " + std::to_string(W) + " /Decode [0 100 0 100 0 1 0 1 0 1]";
+    const std::string z = zlibCompress(d);
+    CHECK(z.size() > (1u << 20));
+    RenderSetup rs;
+    rs.width = 300;
+    Rendered plain = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {streamObj(dict, d)}), rs);
+    Rendered flate = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "",
+                                    {streamObj(dict + " /Filter /FlateDecode", z)}), rs);
+    CHECK(plain.ok && flate.ok);
+    CHECK(plain.pd.dropped == 0);
+    CHECK(plain.px == flate.px);
+}
+
 TEST_CASE("render: shadings use the blend mode of the graphics state") {
     // Red under a green shading: Multiply gives black, Normal gives green.
     const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
@@ -534,4 +572,53 @@ TEST_CASE("render: compacting while interpreting gives the same page") {
         for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != c.px[i];
         CHECK(diff < int(a.px.size() / 100));  // compaction quantizes points to 1/512 unit
     }
+}
+
+TEST_CASE("render: large Flate contents read through a window give the same page as plain contents") {
+    // About 30 MB of contents: the compressed stream is inflated on a helper thread and read through a sliding
+    // window. Tokens of every kind are cut by the window edges, and some are longer than the window margin
+    // (a string, an array, a name, a comment), so they must be read again with more data.
+    uint32_t seed = 12345;
+    auto rnd = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 16) % n; };
+    std::string s;
+    s.reserve(31u << 20);
+    const char kImg[] = "BI /W 4 /H 2 /BPC 8 /CS /G ID \x10\x80\xf0\x45\x49\x20\x00\xff EI ";
+    const std::string img(kImg, sizeof kImg - 1);  // binary data, with a NUL and "EI" inside
+    int i = 0;
+    while (s.size() < (30u << 20)) {
+        const int x = int(rnd(90)), y = int(rnd(90));
+        s += "0." + std::to_string(rnd(10)) + " g " + std::to_string(x) + "." + std::to_string(rnd(100)) + " " +
+             std::to_string(y) + " " + std::to_string(rnd(9) + 1) + " " + std::to_string(rnd(9) + 1) + " re f\n";
+        if (++i % 5000 == 0) s += "q " + std::to_string(x) + " 0 0 5 0 " + std::to_string(y) + " cm " + img + "Q\n";
+        if (i % 7001 == 0) s += "(" + std::string(rnd(300), 'a') + ") xx [1 (b) <0a0b> /N] yy << /K [1 2] >> zz\n";
+        if (i % 10 == 0) {  // noise, so that the stream stays large compressed
+            s += "<";
+            for (int k = 0; k < 400; ++k) s += "0123456789abcdef"[rnd(16)];
+            s += "> xx\n";
+        }
+        if (i == 70000) {  // longer than what the window holds ahead of the reader
+            const size_t big = 4500000;
+            s += "(" + std::string(big, 's') + ") xx\n[" + std::string(big, ' ') + "1] xx\n/" +
+                 std::string(big, 'n') + " xx\n%" + std::string(big, 'c') + "\n" + std::string(big, 'o') +
+                 "\nq 50 0 0 50 10 10 cm BI /W 2500000 /H 1 /BPC 8 /CS /G ID " + std::string(2500000, '\x7f') +
+                 " EI Q\n";
+        }
+    }
+    auto page = [](const std::string& contentObj) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>");
+        b.add(contentObj);
+        return b.build();
+    };
+    const std::string z = zlibCompress(s);
+    CHECK(z.size() > (1u << 20));  // large enough to be piped
+    Rendered a = render(page(streamObj("", s))), b = render(page(streamObj("/Filter /FlateDecode", z)));
+    CHECK(a.ok && b.ok);
+    CHECK(a.pd.st.ops == b.pd.st.ops);
+    CHECK(a.pd.st.paths == b.pd.st.paths);
+    CHECK(a.pd.st.inlineImages == b.pd.st.inlineImages);
+    CHECK(a.pd.st.inlineImages > 0);
+    CHECK(a.px == b.px);
 }

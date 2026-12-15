@@ -5,8 +5,12 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "content/interpreter.h"
@@ -16,22 +20,111 @@
 #include "color/color.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "syntax/filters.h"
 #include "syntax/lexer.h"
 
 namespace lamina {
 
 bool g_lexOnly = false;
 
+// A Flate stream inflated on a helper thread, a few pieces ahead of the reader (decoding overlaps its use).
+class InflatePipe {
+public:
+    static constexpr size_t kPiece = size_t(4) << 20;
+    // 'data' must stay valid until the pipe is destroyed; 'own' (decrypted data) is kept here for that.
+    InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}) : own_(std::move(own)) {
+        if (!own_.empty()) data = own_.data(), len = own_.size();
+        th_ = std::thread([this, data, len] {
+            flateChunks(data, len, kPiece, [this](const uint8_t* b, size_t n) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || ready_.size() < 2; });
+                if (stop_) return false;
+                ready_.emplace_back(b, b + n);
+                cv_.notify_all();
+                return true;
+            });
+            std::lock_guard<std::mutex> lk(mu_);
+            done_ = true;
+            cv_.notify_all();
+        });
+    }
+    ~InflatePipe() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            cv_.notify_all();
+        }
+        th_.join();
+    }
+    InflatePipe(const InflatePipe&) = delete;
+    InflatePipe& operator=(const InflatePipe&) = delete;
+    // Up to 'cap' bytes; 0 at the end of the stream.
+    size_t read(uint8_t* out, size_t cap) {
+        size_t got = 0;
+        while (got < cap) {
+            if (off_ == cur_.size()) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return !ready_.empty() || done_; });
+                if (ready_.empty()) break;
+                cur_ = std::move(ready_.front());
+                ready_.pop_front();
+                off_ = 0;
+                cv_.notify_all();
+            }
+            const size_t k = std::min(cap - got, cur_.size() - off_);
+            memcpy(out + got, cur_.data() + off_, k);
+            got += k;
+            off_ += k;
+        }
+        return got;
+    }
+    // Opens a pipe over 's' when it is a plain Flate stream (else null).
+    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s) {
+        std::vector<uint8_t> dec;
+        const uint8_t* data = nullptr;
+        size_t len = 0;
+        if (!doc.flateSource(s, dec, data, len)) return nullptr;
+        return std::make_unique<InflatePipe>(data, len, std::move(dec));
+    }
+
+private:
+    std::vector<uint8_t> own_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::vector<uint8_t>> ready_;
+    std::vector<uint8_t> cur_;
+    size_t off_ = 0;
+    bool done_ = false, stop_ = false;
+    std::thread th_;
+};
+
 // The streams of a page's contents, decoded one at a time. Buffers stay alive while operands read from them
 // are still pending (the next stream may hold their operator); otherwise the last one is reused.
+// A large Flate stream is not decoded whole: a helper thread inflates it in pieces while the interpreter reads
+// it through a window (partial() / refill()), so neither its decoded size nor its decoding time add up.
 class ContentChain {
 public:
+    static constexpr size_t kPiece = InflatePipe::kPiece;  // window step
+    static constexpr size_t kMargin = size_t(1) << 20;    // bytes ahead of the reader before the window moves on
+    // Compressed size from which a stream is piped. Decoding whole (libdeflate) is about twice as fast as
+    // inflating in pieces (zlib); piping pays off when the whole decoded stream would cost more. On Apple systems
+    // that is early: the heap keeps freed large blocks, so each decoded stream of a few MB stays charged to the
+    // process. Elsewhere freed blocks go back to the system, and only very large streams are worth it.
+#ifdef __APPLE__
+    static constexpr size_t kPipeMin = size_t(1) << 20;
+#else
+    static constexpr size_t kPipeMin = size_t(8) << 20;
+#endif
+
     template <class V>
     ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
         if (arr)
             for (const Obj& o : *arr) items_.push_back(&o);
     }
-    bool next(const uint8_t*& p, size_t& n, bool pending) {
+    ~ContentChain() { stopPipe(); }
+
+    [[gnu::noinline]] bool next(const uint8_t*& p, size_t& n, bool pending) {
+        stopPipe();
         if (!pending && !keep_.empty()) {
             spare_.swap(keep_.back());
             keep_.clear();
@@ -51,26 +144,77 @@ public:
             auto t0 = std::chrono::steady_clock::now();
             std::vector<uint8_t> b;
             b.swap(spare_);
-            doc_.decode(s, b);
-            b.push_back('\n');  // streams are separated as if by white space
+            b.clear();
+            if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
+                pipeEnd_ = false;
+                fill(b, kPiece);
+            } else {
+                doc_.decode(s, b);
+                b.push_back('\n');  // streams are separated as if by white space
+                bytes += b.size();
+            }
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            bytes += b.size();
             keep_.push_back(std::move(b));
             p = keep_.back().data();
             n = keep_.back().size();
             return true;
         }
     }
+    // More of the current stream is still to come.
+    bool partial() const { return pipe_ != nullptr && !pipeEnd_; }
+    // Moves the unread part of the window, from 'from' (<= p) on, to a new window holding at least 'want' bytes
+    // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
+    // by value: the lexer's position must not have its address taken, or it is kept in memory.)
+    struct Window { const uint8_t *from, *p, *end; };
+    [[gnu::noinline]] Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
+                                    bool pending) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> b;
+        b.swap(spare_);
+        b.assign(from, end);
+        const size_t at = size_t(p - from);
+        fill(b, at + want);
+        if (!pending) {  // nothing points into the old windows any more
+            spare_.swap(keep_.back());
+            keep_.clear();
+        }
+        keep_.push_back(std::move(b));
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const uint8_t* nf = keep_.back().data();
+        return {nf, nf + at, nf + keep_.back().size()};
+    }
     double ms = 0;
     uint64_t bytes = 0;
 
 private:
+    // Appends pieces to b until it holds 'want' bytes or the stream ends (then with the separating space).
+    void fill(std::vector<uint8_t>& b, size_t want) {
+        while (b.size() < want && partial()) {
+            const size_t at = b.size();
+            b.resize(want);
+            const size_t got = pipe_->read(b.data() + at, want - at);
+            b.resize(at + got);
+            bytes += got;
+            if (got < want - at) {  // end of the stream
+                pipeEnd_ = true;
+                b.push_back('\n');
+                bytes += 1;
+            }
+        }
+    }
+    void stopPipe() {
+        pipe_.reset();
+        pipeEnd_ = false;
+    }
+
     Document& doc_;
     const Stream* single_;
     std::vector<const Obj*> items_;
     size_t i_ = 0;
     std::vector<std::vector<uint8_t>> keep_;
     std::vector<uint8_t> spare_;
+    std::unique_ptr<InflatePipe> pipe_;
+    bool pipeEnd_ = false;
 };
 
 std::string droppedNames(uint32_t dropped) {
@@ -578,10 +722,31 @@ private:
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
 
     struct MeshV { float x, y; float c[8]; };
+    // Bit reader over mesh data: the whole decoded stream, or a window over a Flate stream inflated as read.
     struct MeshBits {
         const uint8_t* p;
         size_t n, bit = 0;
-        bool has(int k) const { return bit + size_t(k) <= n * 8; }
+        InflatePipe* src = nullptr;
+        std::vector<uint8_t> win;
+        bool has(int k) {
+            while (bit + size_t(k) > n * 8 && src && more(size_t(k))) {}
+            return bit + size_t(k) <= n * 8;
+        }
+        // Drops the bytes read and appends more of the stream (at least enough for k bits when there are).
+        bool more(size_t k) {
+            const size_t used = bit >> 3;
+            win.erase(win.begin(), win.begin() + ptrdiff_t(used));
+            bit -= used * 8;
+            const size_t keep = win.size();
+            const size_t want = std::max<size_t>(size_t(1) << 20, (bit + k + 7) / 8 - keep + 4096);
+            win.resize(keep + want);
+            const size_t got = src->read(win.data() + keep, want);
+            win.resize(keep + got);
+            p = win.data();
+            n = win.size();
+            if (got == 0) src = nullptr;
+            return got > 0;
+        }
         double get(int k) {  // k <= 32, normalized to [0, 1]
             uint64_t v = 0;
             for (int i = 0; i < k; ++i, ++bit) v = v << 1 | ((p[bit >> 3] >> (7 - (bit & 7))) & 1);
@@ -711,9 +876,12 @@ private:
         if (S.type != 5 && bpf != 2 && bpf != 4 && bpf != 8) return false;
         double dec[20];
         if (!numArray(d->get("Decode"), dec, 4 + 2 * nc)) return false;
+        // A Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
         std::vector<uint8_t> data;
-        if (!doc_.decode(st, data, false) || data.empty()) return false;
-        MeshBits B{data.data(), data.size()};
+        std::unique_ptr<InflatePipe> reader;
+        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st);
+        if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
+        MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         float t0 = 0, t1 = 1;
         if (fn) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric range of the vertex data
         if (fn) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
@@ -766,7 +934,7 @@ private:
             L.w = vpr;
             const size_t rowBits = size_t(vpr) * size_t(vbits);
             float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
-            {  // the row count is known from the data size: no regrowth of vectors of millions of vertices
+            if (!reader) {  // the row count is known from the data size: no regrowth
                 const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));
                 L.xy.reserve(rows * size_t(vpr) * 2);
                 if (fn) L.t.reserve(rows * size_t(vpr));
@@ -1243,6 +1411,13 @@ private:
         run(buf.data(), buf.size(), res, dl, g, depth, baseDepth, uncolored);
     }
 
+    // An "EI" keyword after p (inline image end), as a whole word.
+    [[gnu::noinline]] static bool hasEI(const uint8_t* p, const uint8_t* end) {
+        for (const uint8_t* q = p; q + 2 <= end; ++q)
+            if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
+        return false;
+    }
+
     void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
         Parser ps{p, end, &tmp_};
         const uint8_t* dictBeg = p;
@@ -1380,6 +1555,216 @@ private:
     }
 
     // ------------------------------------------------------------- main loop
+    // The lexer over one window of contents. kWindow: the window may be followed by more of the same stream
+    // (ContentChain::partial), and a token cut by its end is read again from its start once more is in. Without
+    // it, the loop does no bookkeeping at all (a separate instance keeps the common case as fast as it can be).
+    template <bool kWindow>
+    void lex(Ctx& c, const uint8_t* p, const uint8_t* end, ContentChain* chain) {
+        // start of the token being read and the operands before it
+        const uint8_t* tok = p;
+        int tokN = nops_;
+        size_t tokA = arr_.size();
+        bool win = kWindow;
+        for (;;) {
+            if (p >= end) {
+                if (!kWindow || !win) break;
+                p = tok;
+                nops_ = tokN;
+                arr_.resize(tokA);
+                const auto w = chain->refill(tok, p, end, size_t(end - p) + ContentChain::kPiece,
+                                             nops_ > 0 || !arr_.empty());
+                tok = w.from, p = w.p, end = w.end;
+                win = chain->partial();
+                continue;
+            }
+            uint8_t ch = *p;
+            if (isWs(ch)) {
+                ++p;
+                continue;
+            }
+            if (kWindow && win) {
+                tok = p;
+                tokN = nops_;
+                tokA = arr_.size();
+            }
+            if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
+                bool isInt;
+                int64_t iv;
+                double v = parseNumber(p, end, isInt, iv);
+                if (nops_ < 64) {
+                    ops_[nops_].k = 0;
+                    ops_[nops_].s = {};
+                    ops_[nops_].n = v;
+                    ++nops_;
+                }
+                continue;
+            }
+            switch (ch) {
+                case '/': {
+                    const uint8_t* s = ++p;
+                    while (p < end && isRegular(*p)) ++p;
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 1;
+                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                        ++nops_;
+                    }
+                    continue;
+                }
+                case '(': {
+                    const uint8_t* s = ++p;
+                    int d = 1;
+                    while (p < end) {
+                        if (*p == '\\') {
+                            p += 2;
+                            continue;
+                        }
+                        if (*p == '(') ++d;
+                        else if (*p == ')' && --d == 0) break;
+                        ++p;
+                    }
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 2;
+                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
+                        ++nops_;
+                    }
+                    if (p < end) ++p;
+                    continue;
+                }
+                case '<': {
+                    if (p + 1 < end && p[1] == '<') {
+                        Parser ps{p, end, &tmp_};
+                        Obj o = ps.parse();
+                        p = ps.p;
+                        if (nops_ < 64) {
+                            ops_[nops_].k = 5;
+                            ops_[nops_].s = {};
+                            ops_[nops_].obj = o;
+                            ++nops_;
+                        }
+                        continue;
+                    }
+                    const uint8_t* s = ++p;
+                    while (p < end && *p != '>') ++p;
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 3;
+                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                        ++nops_;
+                    }
+                    if (p < end) ++p;
+                    continue;
+                }
+                case '[': {
+                    ++p;
+                    uint32_t a0 = uint32_t(arr_.size());
+                    while (p < end && *p != ']') {
+                        uint8_t e = *p;
+                        if (isWs(e)) {
+                            ++p;
+                        } else if (unsigned(e - '0') < 10 || e == '-' || e == '+' || e == '.') {
+                            bool isInt;
+                            int64_t iv;
+                            Operand o{};
+                            o.k = 0;
+                            o.n = parseNumber(p, end, isInt, iv);
+                            arr_.push_back(o);
+                        } else if (e == '(') {
+                            const uint8_t* s = ++p;
+                            int d = 1;
+                            while (p < end) {
+                                if (*p == '\\') {
+                                    p += 2;
+                                    continue;
+                                }
+                                if (*p == '(') ++d;
+                                else if (*p == ')' && --d == 0) break;
+                                ++p;
+                            }
+                            Operand o{};
+                            o.k = 2;
+                            o.s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
+                            arr_.push_back(o);
+                            if (p < end) ++p;
+                        } else if (e == '<') {
+                            const uint8_t* s = ++p;
+                            while (p < end && *p != '>') ++p;
+                            Operand o{};
+                            o.k = 3;
+                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                            arr_.push_back(o);
+                            if (p < end) ++p;
+                        } else if (e == '/') {
+                            const uint8_t* s = ++p;
+                            while (p < end && isRegular(*p)) ++p;
+                            Operand o{};
+                            o.k = 1;
+                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                            arr_.push_back(o);
+                        } else {
+                            ++p;  // nested arrays/junk ignored
+                        }
+                    }
+                    if (p < end) ++p;
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 4;
+                        ops_[nops_].s = {};
+                        ops_[nops_].a0 = a0;
+                        ops_[nops_].an = uint32_t(arr_.size()) - a0;
+                        ++nops_;
+                    }
+                    continue;
+                }
+                case '%':
+                    while (p < end && *p != '\n' && *p != '\r') ++p;
+                    continue;
+                case ']':
+                case '>':
+                case '{':
+                case '}':
+                case ')':
+                    ++p;
+                    continue;
+                default:
+                    break;
+            }
+            const uint8_t* s = p;
+            while (p < end && isRegular(*p)) ++p;
+            if (kWindow && win && p >= end) continue;  // the operator may go on: read it again
+            size_t len = size_t(p - s);
+            if (len == 0) {
+                ++p;
+                continue;
+            }
+            if (len <= 3) {
+                uint32_t k = 0;
+                for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
+                if (k == K("BI")) {
+                    // the whole inline image (up to EI) must be in the window
+                    while (kWindow && win && !hasEI(p, end)) {
+                        const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+                        tok = w.from, p = w.p, end = w.end;
+                        win = chain->partial();
+                    }
+                    inlineImage(c, p, end);
+                } else if (!g_lexOnly) {
+                    exec(c, k);
+                }
+            }
+            nops_ = 0;
+            arr_.clear();
+            if (kWindow && win) {
+                tok = p;
+                tokN = 0;
+                tokA = 0;
+                // nothing read from the window is pending now: move it on before reaching its end
+                if (size_t(end - p) < ContentChain::kMargin) {
+                    const auto w = chain->refill(tok, p, end, ContentChain::kPiece, false);
+                    tok = w.from, p = w.p, end = w.end;
+                    win = chain->partial();
+                }
+            }
+        }
+    }
+
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
              bool uncolored = false, ContentChain* chain = nullptr) {
         Ctx c;
@@ -1411,170 +1796,16 @@ private:
         nops_ = 0;
         arr_.clear();
         for (;;) {
-            while (p < end) {
-                uint8_t ch = *p;
-                if (isWs(ch)) {
-                    ++p;
-                    continue;
-                }
-                if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
-                    bool isInt;
-                    int64_t iv;
-                    double v = parseNumber(p, end, isInt, iv);
-                    if (nops_ < 64) {
-                        ops_[nops_].k = 0;
-                        ops_[nops_].s = {};
-                        ops_[nops_].n = v;
-                        ++nops_;
-                    }
-                    continue;
-                }
-                switch (ch) {
-                    case '/': {
-                        const uint8_t* s = ++p;
-                        while (p < end && isRegular(*p)) ++p;
-                        if (nops_ < 64) {
-                            ops_[nops_].k = 1;
-                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                            ++nops_;
-                        }
-                        continue;
-                    }
-                    case '(': {
-                        const uint8_t* s = ++p;
-                        int d = 1;
-                        while (p < end) {
-                            if (*p == '\\') {
-                                p += 2;
-                                continue;
-                            }
-                            if (*p == '(') ++d;
-                            else if (*p == ')' && --d == 0) break;
-                            ++p;
-                        }
-                        if (nops_ < 64) {
-                            ops_[nops_].k = 2;
-                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
-                            ++nops_;
-                        }
-                        if (p < end) ++p;
-                        continue;
-                    }
-                    case '<': {
-                        if (p + 1 < end && p[1] == '<') {
-                            Parser ps{p, end, &tmp_};
-                            Obj o = ps.parse();
-                            p = ps.p;
-                            if (nops_ < 64) {
-                                ops_[nops_].k = 5;
-                                ops_[nops_].s = {};
-                                ops_[nops_].obj = o;
-                                ++nops_;
-                            }
-                            continue;
-                        }
-                        const uint8_t* s = ++p;
-                        while (p < end && *p != '>') ++p;
-                        if (nops_ < 64) {
-                            ops_[nops_].k = 3;
-                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                            ++nops_;
-                        }
-                        if (p < end) ++p;
-                        continue;
-                    }
-                    case '[': {
-                        ++p;
-                        uint32_t a0 = uint32_t(arr_.size());
-                        while (p < end && *p != ']') {
-                            uint8_t e = *p;
-                            if (isWs(e)) {
-                                ++p;
-                            } else if (unsigned(e - '0') < 10 || e == '-' || e == '+' || e == '.') {
-                                bool isInt;
-                                int64_t iv;
-                                Operand o{};
-                                o.k = 0;
-                                o.n = parseNumber(p, end, isInt, iv);
-                                arr_.push_back(o);
-                            } else if (e == '(') {
-                                const uint8_t* s = ++p;
-                                int d = 1;
-                                while (p < end) {
-                                    if (*p == '\\') {
-                                        p += 2;
-                                        continue;
-                                    }
-                                    if (*p == '(') ++d;
-                                    else if (*p == ')' && --d == 0) break;
-                                    ++p;
-                                }
-                                Operand o{};
-                                o.k = 2;
-                                o.s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
-                                arr_.push_back(o);
-                                if (p < end) ++p;
-                            } else if (e == '<') {
-                                const uint8_t* s = ++p;
-                                while (p < end && *p != '>') ++p;
-                                Operand o{};
-                                o.k = 3;
-                                o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                                arr_.push_back(o);
-                                if (p < end) ++p;
-                            } else if (e == '/') {
-                                const uint8_t* s = ++p;
-                                while (p < end && isRegular(*p)) ++p;
-                                Operand o{};
-                                o.k = 1;
-                                o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                                arr_.push_back(o);
-                            } else {
-                                ++p;  // nested arrays/junk ignored
-                            }
-                        }
-                        if (p < end) ++p;
-                        if (nops_ < 64) {
-                            ops_[nops_].k = 4;
-                            ops_[nops_].s = {};
-                            ops_[nops_].a0 = a0;
-                            ops_[nops_].an = uint32_t(arr_.size()) - a0;
-                            ++nops_;
-                        }
-                        continue;
-                    }
-                    case '%':
-                        while (p < end && *p != '\n' && *p != '\r') ++p;
-                        continue;
-                    case ']':
-                    case '>':
-                    case '{':
-                    case '}':
-                    case ')':
-                        ++p;
-                        continue;
-                    default:
-                        break;
-                }
-                const uint8_t* s = p;
-                while (p < end && isRegular(*p)) ++p;
-                size_t len = size_t(p - s);
-                if (len == 0) {
-                    ++p;
-                    continue;
-                }
-                if (len <= 3) {
-                    uint32_t k = 0;
-                    for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
-                    if (k == K("BI")) inlineImage(c, p, end);
-                    else if (!g_lexOnly) exec(c, k);
-                }
-                nops_ = 0;
-                arr_.clear();
-            }
+            if (chain && chain->partial()) lex<true>(c, p, end, chain);
+            else lex<false>(c, p, end, chain);
             // Page contents in several streams: the next one, read when this one ends (operands may carry over).
-            if (!chain || !chain->next(p, n, nops_ > 0 || !arr_.empty())) break;
-            end = p + n;
+            {
+                const uint8_t* np = nullptr;
+                size_t nn = 0;
+                if (!chain || !chain->next(np, nn, nops_ > 0 || !arr_.empty())) break;
+                p = np;
+                end = np + nn;
+            }
         }
         // unwind
         while (!c.stack.empty()) {
@@ -1586,7 +1817,8 @@ private:
         popClips(c, baseClip);
     }
 
-    void exec(Ctx& c, uint32_t k) {
+    // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
+    [[gnu::always_inline]] inline void exec(Ctx& c, uint32_t k) {
         out_.st.ops++;
         GState& g = c.gs;
         if (c.uncolored)

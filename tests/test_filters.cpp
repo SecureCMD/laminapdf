@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include <zlib.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -83,4 +84,42 @@ TEST_CASE("filters: PNG and TIFF predictors") {
     std::vector<uint8_t> keep = {1, 2, 3};
     applyPredictor(keep, {15, 1000, 8, 1 << 30});
     CHECK(keep == (std::vector<uint8_t>{1, 2, 3}));
+}
+
+TEST_CASE("filters: row streaming matches whole decoding") {
+    // 300 RGB rows of 50 pixels with every PNG filter type, decoded whole and row by row.
+    const size_t rowLen = 150;
+    std::vector<uint8_t> enc;
+    uint32_t seed = 7;
+    for (int r = 0; r < 300; ++r) {
+        enc.push_back(uint8_t(r % 5));
+        for (size_t i = 0; i < rowLen; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            enc.push_back(uint8_t(seed >> 24));
+        }
+    }
+    const std::vector<uint8_t> z = deflate(enc);
+    std::vector<uint8_t> whole;
+    CHECK(flateDecode(z.data(), z.size(), whole));
+    const PredictorParams pp{15, 3, 8, 50};
+    applyPredictor(whole, pp);
+    std::vector<uint8_t> rows;
+    size_t n = flateRows(z.data(), z.size(), rowLen, pp, [&](const uint8_t* row) {
+        rows.insert(rows.end(), row, row + rowLen);
+        return true;
+    });
+    CHECK(n == 300);
+    CHECK(rows == whole);
+    // Without a predictor, and stopping early.
+    const std::vector<uint8_t> zr = deflate(whole);
+    size_t seen = 0;
+    n = flateRows(zr.data(), zr.size(), rowLen, PredictorParams{}, [&](const uint8_t* row) {
+        CHECK(std::equal(row, row + rowLen, whole.begin() + std::ptrdiff_t(seen * rowLen)));
+        return ++seen < 10;
+    });
+    CHECK(n == 10);
+    // Damaged data: the rows before the damage.
+    std::vector<uint8_t> bad(zr.begin(), zr.begin() + std::ptrdiff_t(zr.size() / 2));
+    n = flateRows(bad.data(), bad.size(), rowLen, PredictorParams{}, [](const uint8_t*) { return true; });
+    CHECK(n > 0 && n < 300);
 }

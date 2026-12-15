@@ -177,6 +177,8 @@ int main(int argc, char** argv) {
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
+    if (const uint32_t dropped = pd.dropped | st.dropped)
+        fprintf(stderr, "warning: content left out at engine limits: %s\n", droppedNames(dropped).c_str());
     if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }
     return 0;
 }

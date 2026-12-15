@@ -124,7 +124,15 @@ int ImageEntry::denomFor(float need) const {
             if (1.f / d >= need) return d;
         return 1;
     }
-    if (!jpeg_) return 1;
+    if (!jpeg_) {
+        // Large images are box-filtered while decoding to the power-of-two level the view needs, and kept
+        // within kStreamMaxPx: the native samples are never held (a 46k x 46k RGB image is 8.6 GB as RGBA).
+        if (int64_t(w) * h <= kWholeMaxPx) return 1;
+        int f = 1;
+        while (f < (1 << 20) && 1.f / float(f * 2) >= need) f *= 2;
+        while (f < (1 << 20) && int64_t(scaledW(f)) * scaledH(f) > kStreamMaxPx) f *= 2;
+        return f;
+    }
     for (int d : {8, 4, 2})
         if (1.f / d >= need) return d;
     return 1;
@@ -231,7 +239,8 @@ const ImageLevel* ImageEntry::level(float need) {
     if (best) return best;
     int denom = denomFor(need);
     while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
-    if (!levels_.empty() && !jpeg_ && !jpx_) return levels_.front().get();  // already at full resolution
+    if (!levels_.empty() && !jpeg_ && !jpx_ && levels_.front()->scale >= 0.999f)
+        return levels_.front().get();  // already at full resolution
     auto lv = std::make_unique<ImageLevel>();
     if (!decodeAt(denom, *lv)) {
         unsupported = true;
@@ -312,7 +321,8 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     if (!cs || cs->comps <= 0 || cs->comps > 32) return false;
     if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
     std::vector<uint8_t> raw;
-    if (!doc.decode(s_, raw, true)) return false;
+    const bool streamed = !jpeg_ && !jpx_ && denom > 1;  // box-filtered while decoding, never held whole
+    if (!streamed && !doc.decode(s_, raw, true)) return false;
     std::vector<uint32_t>& px = out.px;
     if (jpeg_) {
         jpegCS_ = d->get("ColorSpace") ? cs : nullptr;
@@ -322,9 +332,10 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         if (!decodeJpx(raw, denom, nullptr, out)) return false;
     } else {
         int comps = cs->comps;
-        out.w = w; out.h = h; out.scale = 1;
+        const int f = streamed ? denom : 1;
+        out.w = (w + f - 1) / f; out.h = (h + f - 1) / f; out.scale = 1.f / float(f);
         size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
-        if (w <= 0 || h <= 0 || raw.size() < rowBytes) {
+        if (w <= 0 || h <= 0 || (!streamed && raw.size() < rowBytes)) {
             return false;
         }
         float dmin[32], dmax[32];
@@ -339,70 +350,114 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                     dmax[c] = float(doc.resolve(a.a->v[2 * c + 1]).num());
                 }
         }
-        px.assign(size_t(w) * h, 0);
-        int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
         const bool rgb8 = bpc == 8 && defaultDec && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
         const bool cmyk8 = bpc == 8 && defaultDec && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
-        if (stencil || (comps == 1 && bpc <= 8)) {
+        const bool lutPath = stencil || (comps == 1 && bpc <= 8);
+        uint32_t lut[256];
+        std::vector<uint8_t> codes;
+        std::vector<float> fl;
+        if (lutPath) {
             // One table over the 2^bpc codes (gray, Separation, Indexed, ICC gray, stencil).
             const int ncode = 1 << bpc;
-            uint32_t lut[256];
             for (int k = 0; k < ncode; ++k) {
                 float v = dmin[0] + float(k) / float(ncode - 1) * (dmax[0] - dmin[0]);
                 lut[k] = stencil ? (v < 0.5f ? 0xffffffffu : 0x00ffffffu) : color_->toRGBA(cs, &v);  // stencil: sample 0 paints
             }
-            std::vector<uint8_t> codes(static_cast<size_t>(w));
-            for (int y = 0; y < rows; ++y) {
-                unpackCodes(raw.data() + size_t(y) * rowBytes, w, bpc, codes.data());
-                uint32_t* o = &px[size_t(y) * w];
-                for (int x = 0; x < w; ++x) o[x] = lut[codes[size_t(x)]];
-            }
-        } else if (rgb8) {
-            for (int y = 0; y < rows; ++y) {
-                const uint8_t* r = raw.data() + size_t(y) * rowBytes;
-                uint32_t* o = &px[size_t(y) * w];
-                for (int x = 0; x < w; ++x) o[x] = uint32_t(r[3 * x]) | uint32_t(r[3 * x + 1]) << 8 | uint32_t(r[3 * x + 2]) << 16 | 0xff000000u;
-            }
-        } else if (cmyk8) {
-            const CmykGrid& g = color_->cmykFor(cs);
-            for (int y = 0; y < rows; ++y) {
-                const uint8_t* r = raw.data() + size_t(y) * rowBytes;
-                uint32_t* o = &px[size_t(y) * w];
-                for (int x = 0; x < w; ++x) o[x] = g.toRGBA(r[4 * x], r[4 * x + 1], r[4 * x + 2], r[4 * x + 3]);
-            }
-        } else {
-            std::vector<float> f(size_t(w) * comps);
-            for (int y = 0; y < rows; ++y) {
-                unpackRow(raw.data() + size_t(y) * rowBytes, w, comps, bpc, dmin, dmax, f.data());
-                color_->row(cs, f.data(), w, &px[size_t(y) * w]);
-            }
+            codes.resize(size_t(w));
+        } else if (!rgb8 && !cmyk8) {
+            fl.resize(size_t(w) * comps);
         }
         // Colour-key masking (8.9.6.4): /Mask [min0 max0 ...] in raw sample values.
+        bool keyed = false;
+        int lo[32], hi[32];
         if (const Obj* mk = stencil ? nullptr : d->get("Mask")) {
             Obj ma = doc.resolve(*mk);
             if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * comps)) {
-                int lo[32], hi[32];
+                keyed = true;
                 for (int c = 0; c < comps; ++c) {
                     lo[c] = int(doc.resolve(ma.a->v[size_t(2 * c)]).num());
                     hi[c] = int(doc.resolve(ma.a->v[size_t(2 * c + 1)]).num());
                 }
-                for (int y = 0; y < rows; ++y) {
-                    const uint8_t* r = raw.data() + size_t(y) * rowBytes;
-                    uint32_t* o = &px[size_t(y) * w];
-                    size_t bit = 0;
-                    for (int x = 0; x < w; ++x) {
-                        bool in = true;
-                        for (int c = 0; c < comps; ++c, bit += size_t(bpc)) {
-                            int v;
-                            if (bpc == 8) v = r[bit / 8];
-                            else if (bpc == 16) v = r[bit / 8] << 8 | r[bit / 8 + 1];
-                            else v = (r[bit / 8] >> (8 - bpc - int(bit % 8))) & ((1 << bpc) - 1);
-                            in = in && v >= lo[c] && v <= hi[c];
-                        }
-                        if (in) o[x] &= 0x00ffffffu;
+            }
+        }
+        const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
+        // One row of samples to RGBA.
+        auto convert = [&](const uint8_t* r, uint32_t* o) {
+            if (lutPath) {
+                unpackCodes(r, w, bpc, codes.data());
+                for (int x = 0; x < w; ++x) o[x] = lut[codes[size_t(x)]];
+            } else if (rgb8) {
+                for (int x = 0; x < w; ++x) o[x] = uint32_t(r[3 * x]) | uint32_t(r[3 * x + 1]) << 8 | uint32_t(r[3 * x + 2]) << 16 | 0xff000000u;
+            } else if (cmyk8) {
+                for (int x = 0; x < w; ++x) o[x] = grid->toRGBA(r[4 * x], r[4 * x + 1], r[4 * x + 2], r[4 * x + 3]);
+            } else {
+                unpackRow(r, w, comps, bpc, dmin, dmax, fl.data());
+                color_->row(cs, fl.data(), w, o);
+            }
+            if (keyed) {
+                size_t bit = 0;
+                for (int x = 0; x < w; ++x) {
+                    bool in = true;
+                    for (int c = 0; c < comps; ++c, bit += size_t(bpc)) {
+                        int v;
+                        if (bpc == 8) v = r[bit / 8];
+                        else if (bpc == 16) v = r[bit / 8] << 8 | r[bit / 8 + 1];
+                        else v = (r[bit / 8] >> (8 - bpc - int(bit % 8))) & ((1 << bpc) - 1);
+                        in = in && v >= lo[c] && v <= hi[c];
                     }
+                    if (in) o[x] &= 0x00ffffffu;
                 }
             }
+        };
+        px.assign(size_t(out.w) * out.h, 0);
+        if (!streamed) {
+            int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
+            for (int y = 0; y < rows; ++y) convert(raw.data() + size_t(y) * rowBytes, &px[size_t(y) * w]);
+        } else {
+            // Box filter f x f while the rows arrive: memory is the output plus one row.
+            std::vector<uint32_t> line(static_cast<size_t>(w));
+            std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
+            int y = 0;
+            auto emit = [&](int oy, int ny) {
+                uint32_t* o = &px[size_t(oy) * out.w];
+                for (int ox = 0; ox < out.w; ++ox) {
+                    const uint32_t n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
+                    uint32_t v = 0;
+                    for (int ch = 0; ch < 4; ++ch) v |= ((sum[size_t(ox) * 4 + ch] + n / 2) / n) << (8 * ch);
+                    o[ox] = v;
+                }
+                std::fill(sum.begin(), sum.end(), 0u);
+            };
+            size_t got = 0;
+            bool ok = doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
+                convert(r, line.data());
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t p = line[size_t(x)];
+                    uint32_t* a = &sum[size_t(x / f) * 4];
+                    a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
+                }
+                ++y;
+                if (y % f == 0) emit(y / f - 1, f);
+                return y < h;
+            }, got);
+            if (!ok) {  // a filter chain that cannot stream: decode whole, then the same box filter
+                if (!doc.decode(s_, raw, true) || raw.size() < rowBytes) return false;
+                const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
+                for (int r = 0; r < rows; ++r) {
+                    convert(raw.data() + size_t(r) * rowBytes, line.data());
+                    for (int x = 0; x < w; ++x) {
+                        const uint32_t p = line[size_t(x)];
+                        uint32_t* a = &sum[size_t(x / f) * 4];
+                        a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
+                    }
+                    ++y;
+                    if (y % f == 0) emit(y / f - 1, f);
+                }
+                std::vector<uint8_t>().swap(raw);
+            } else if (got == 0) {
+                return false;
+            }
+            if (y % f != 0 && y / f < out.h) emit(y / f, y % f);  // last partial row of blocks
         }
     }
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
@@ -414,7 +469,10 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
         me.stencil = explicitMask;
         ImageLevel ml;
-        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(1, ml)) return;
+        int mf = 1;  // the mask at about this level's resolution (nearest-sampled below)
+        if (!me.jpeg_)
+            while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
+        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
         for (int y = 0; y < out.h; ++y) {
             int my = std::min(ml.h - 1, int((y + 0.5f) * ml.h / out.h));
             for (int x = 0; x < out.w; ++x) {

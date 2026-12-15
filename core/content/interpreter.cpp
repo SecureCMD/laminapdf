@@ -22,6 +22,18 @@ namespace lamina {
 
 bool g_lexOnly = false;
 
+std::string droppedNames(uint32_t dropped) {
+    static const char* const kNames[] = {"mesh-size",  "shading-count", "dash-count",   "form-depth",
+                                         "mask-depth", "pattern-depth", "group-depth"};
+    std::string out;
+    for (size_t i = 0; i < sizeof kNames / sizeof kNames[0]; ++i)
+        if (dropped & (1u << i)) {
+            if (!out.empty()) out += ',';
+            out += kNames[i];
+        }
+    return out;
+}
+
 uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
     if (depth > 32 || dl >= dls.size()) return 0;
     uint64_t n = 0;
@@ -284,7 +296,10 @@ private:
         for (float v : user) key.push_back(v * scale);
         auto it = dashIdx_.find(key);
         if (it != dashIdx_.end()) return it->second;
-        if (out_.dashes.size() >= 65535) return 0;
+        if (out_.dashes.size() >= 65535) {
+            out_.dropped |= kDropDashCount;
+            return 0;
+        }
         DashPattern dp;
         dp.phase = key[0];
         dp.len.assign(key.begin() + 1, key.end());
@@ -459,7 +474,11 @@ private:
 
     uint16_t tilingRef(Ctx& c, const Obj& ref, bool fill) {
         Obj po = doc_.resolve(ref);
-        if (po.t != ObjType::Strm || out_.shadings.size() >= 65000 || tileDepth_ > 4) return 0;
+        if (po.t != ObjType::Strm) return 0;
+        if (out_.shadings.size() >= 65000 || tileDepth_ > 4) {
+            out_.dropped |= tileDepth_ > 4 ? kDropPatternDepth : kDropShadingCount;
+            return 0;
+        }
         const Dict* d = po.s->dict;
         double m6[6] = {1, 0, 0, 1, 0, 0}, bb[4], xs = 0, ys = 0;
         numArray(d->get("Matrix"), m6, 6);
@@ -546,7 +565,10 @@ private:
     }
 
     uint16_t buildShading(Ctx& c, const Obj& sh, const Dict* d, const Mat& m, bool pattern) {
-        if (out_.shadings.size() >= 65000) return 0;
+        if (out_.shadings.size() >= 65000) {
+            out_.dropped |= kDropShadingCount;
+            return 0;
+        }
         Shading S;
         S.type = small(d->get("ShadingType") ? doc_.resolve(*d->get("ShadingType")).num() : 0, 255);
         if (S.type < 1 || S.type > 7) return 0;
@@ -619,7 +641,7 @@ private:
         } else {
             if (sh.t != ObjType::Strm) return 0;
             if (!decodeMesh(sh.s, d, S, cs, fn.get(), colorOf)) return 0;
-            if (S.tri.empty()) return 0;
+            if (S.tri.empty() && S.lattice.empty()) return 0;
         }
         out_.shadings.push_back(std::move(S));
         return uint16_t(out_.shadings.size());
@@ -656,14 +678,18 @@ private:
             o.y = float(dec[2] + B.get(bpc) * (dec[3] - dec[2]));
             for (int i = 0; i < nc; ++i) o.c[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
         };
-        const size_t maxV = 3u << 21;
+        const size_t maxV = 3u << 21;          // triangle vertices (types 4, 6, 7): 75 MB
+        const size_t maxLattice = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
         auto emit = [&](const V& a) {
             S.tri.push_back(a.x); S.tri.push_back(a.y);
             if (fn) S.triT.push_back(t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
             else S.triC.push_back(colorOf(a.c));
         };
         auto triangle = [&](const V& a, const V& b, const V& cc) {
-            if (S.tri.size() / 2 >= maxV) return;
+            if (S.tri.size() / 2 >= maxV) {
+                out_.dropped |= kDropMeshSize;
+                return;
+            }
             emit(a); emit(b); emit(cc);
         };
         int vbits = 2 * bpc + nc * bpcomp;
@@ -690,18 +716,40 @@ private:
         } else if (S.type == 5) {
             int vpr = inum("VerticesPerRow");
             if (vpr < 2) return false;
-            std::vector<V> prev, row;
-            while (B.has(vbits)) {
-                row.clear();
-                for (int i = 0; i < vpr && B.has(vbits); ++i) { V nv{}; readV(nv); row.push_back(nv); }
-                if (int(row.size()) < vpr) break;
-                if (!prev.empty())
-                    for (int i = 0; i + 1 < vpr; ++i) {
-                        triangle(prev[size_t(i)], prev[size_t(i) + 1], row[size_t(i)]);
-                        triangle(prev[size_t(i) + 1], row[size_t(i) + 1], row[size_t(i)]);
-                    }
-                prev.swap(row);
+            S.lattice.emplace_back();
+            Shading::Lattice& L = S.lattice[0];
+            L.w = vpr;
+            const size_t rowBits = size_t(vpr) * size_t(vbits);
+            float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+            {  // the row count is known from the data size: no regrowth of vectors of millions of vertices
+                const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));
+                L.xy.reserve(rows * size_t(vpr) * 2);
+                if (fn) L.t.reserve(rows * size_t(vpr));
+                else L.c.reserve(rows * size_t(vpr));
             }
+            while (B.has(int(std::min<size_t>(rowBits, size_t(1) << 30)))) {
+                if (size_t(L.h + 1) * size_t(vpr) > maxLattice) {
+                    out_.dropped |= kDropMeshSize;
+                    break;
+                }
+                for (int i = 0; i < vpr; ++i) {
+                    V nv{};
+                    readV(nv);
+                    L.xy.push_back(nv.x);
+                    L.xy.push_back(nv.y);
+                    bx0 = std::min(bx0, nv.x); bx1 = std::max(bx1, nv.x);
+                    by0 = std::min(by0, nv.y); by1 = std::max(by1, nv.y);
+                    if (fn) L.t.push_back(t1 != t0 ? std::clamp((nv.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
+                    else L.c.push_back(colorOf(nv.c));
+                }
+                ++L.h;
+            }
+            if (L.h < 2) {
+                S.lattice.clear();
+                return true;
+            }
+            S.latBox[0] = bx0; S.latBox[1] = by0; S.latBox[2] = bx1; S.latBox[3] = by1;
+            buildLatticeLevels(S);
         } else {  // 6 Coons, 7 tensor
             const bool tensor = S.type == 7;
             struct P { float x, y; };
@@ -763,6 +811,34 @@ private:
             }
         }
         return true;
+    }
+
+    // Coarser lattice levels: every second row and column, always keeping the last ones (the mesh edge).
+    static void buildLatticeLevels(Shading& S) {
+        auto pick = [](int n) {
+            std::vector<int> v;
+            for (int i = 0; i < n; i += 2) v.push_back(i);
+            if (v.back() != n - 1) v.push_back(n - 1);
+            return v;
+        };
+        while (S.lattice.back().w > 2 || S.lattice.back().h > 2) {
+            const Shading::Lattice& a = S.lattice.back();
+            Shading::Lattice b;
+            std::vector<int> cols = pick(a.w), rows = pick(a.h);
+            b.w = int(cols.size());
+            b.h = int(rows.size());
+            if (b.w == a.w && b.h == a.h) break;
+            b.xy.reserve(size_t(b.w) * size_t(b.h) * 2);
+            for (int r : rows)
+                for (int c : cols) {
+                    size_t k = size_t(r) * size_t(a.w) + size_t(c);
+                    b.xy.push_back(a.xy[2 * k]);
+                    b.xy.push_back(a.xy[2 * k + 1]);
+                    if (!a.c.empty()) b.c.push_back(a.c[k]);
+                    if (!a.t.empty()) b.t.push_back(a.t[k]);
+                }
+            S.lattice.push_back(std::move(b));
+        }
     }
 
     template <class P, class E>
@@ -997,7 +1073,11 @@ private:
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
-        if (c.depth > 24 || std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;
+        if (c.depth > 24) {
+            out_.dropped |= kDropFormDepth;
+            return;
+        }
+        if (std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;  // a cycle
         out_.st.forms++;
         Mat fm;
         if (const Obj* m = sd->get("Matrix")) {
@@ -1800,7 +1880,11 @@ private:
         if (!go) return;
         uint64_t key = go->t == ObjType::Ref ? go->ref.num : 0;
         Obj gs = doc_.resolve(*go);
-        if (gs.t != ObjType::Strm || c.depth > 20) return;
+        if (gs.t != ObjType::Strm) return;
+        if (c.depth > 20) {
+            out_.dropped |= kDropMaskDepth;
+            return;
+        }
         if (key && std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;
         endActive();
         const Dict* gd = gs.s->dict;

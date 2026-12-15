@@ -445,8 +445,7 @@ private:
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c)) return;  // clips keep the stack balanced
-        if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image)
-        {
+        if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
             mode_ = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : 0;
             updateSimple();
         }
@@ -475,8 +474,10 @@ private:
                 float sc2 = float(M2.scale());
                 const DL& sub = pd_.dls[c.b];
                 const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
-                if (gi && nest_ < kMaxNest &&
-                    (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)))) {
+                const bool needsLayer =
+                    gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
+                if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
+                if (needsLayer && nest_ < kMaxNest) {
                     if (gi->alpha <= 0) return;
                     groupLayer(sub, c.b, M2, sc2, depth, *gi);
                     break;
@@ -799,6 +800,7 @@ private:
     void emitStroke(const DL& d, const Cmd& c, const Mat& M, float hw, const StrokeStyle& ss = StrokeStyle{},
                     const std::vector<float>* dash = nullptr, float phase = 0) {
         poly_.clear();
+        strokeLen_ = 0;
         bool seg = false;  // the subpath has a segment (a lone moveto, or the point left by closepath, draws nothing)
         auto flush = [&](bool closed) {
             if (seg) {
@@ -814,8 +816,14 @@ private:
             [&](Pt p) {
                 seg = true;
                 // micro-segments (< 1/64 px) carry no direction, only noise for the joins: skip them
-                if (poly_.empty() || std::fabs(p.x - poly_.back().x) + std::fabs(p.y - poly_.back().y) >= 1.f / 64)
+                if (poly_.empty() || std::fabs(p.x - poly_.back().x) + std::fabs(p.y - poly_.back().y) >= 1.f / 64) {
+                    if (!poly_.empty()) {
+                        const Pt q = poly_.back();
+                        if (std::max(p.y, q.y) >= Y0_ - 2 && std::min(p.y, q.y) <= Y1_ + 2)  // segments in this band
+                            strokeLen_ += std::hypot(p.x - q.x, p.y - q.y);
+                    }
                     poly_.push_back(p);
+                }
             },
             [&] {
                 Pt s = poly_.empty() ? Pt{0, 0} : poly_.front();
@@ -858,10 +866,30 @@ private:
                 }
             }
             emitStroke(d, c, M, hw, ss, dash, phase);
+            if (wdev < 1.f && thinFull_ && validBox(d.box(c))) alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             composite(false, p.stroke, alpha);
             shade_ = nullptr;
         }
+    }
+
+    // Strokes thinner than a pixel are drawn one pixel wide and opaque, as other viewers do, so that fine lines
+    // of drawings stay visible. When a path packs its lines closer than about a pixel, that would cover its
+    // whole area with the line colour and hide everything below; there the opacity falls back towards the
+    // true coverage. 'len' is the stroked length in pixels, 'b' the path's device box.
+    static constexpr float kThinSparse = 0.6f, kThinDense = 2.f, kThinMinArea = 4096.f;
+    float thinBoost(float len, const DevBox& b, float wdev) const {
+        // strokeLen_ counts the segments that reach this band: measure the area there too
+        const float x0 = std::max(b.x0 - 2.f, 0.f), x1 = std::min(b.x1 + 2.f, float(W_));
+        const float y0 = std::max(b.y0 - 2.f, float(Y0_)), y1 = std::min(b.y1 + 2.f, float(Y1_));
+        const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f);
+        if (area < kThinMinArea) return 1.f;  // symbols, hatches and stroked text keep their weight
+        const float density = len / area;  // share of the box a 1-px line would cover
+        if (density <= kThinSparse) return 1.f;
+        const float floor = std::max(wdev, 0.15f);
+        if (density >= kThinDense) return floor;
+        const float t = (density - kThinSparse) / (kThinDense - kThinSparse);
+        return 1.f + (floor - 1.f) * t;
     }
 
     // ---- text ---------------------------------------------------------------------------------
@@ -1621,25 +1649,14 @@ private:
         if (meshBuf_.size() < size_t(W_) * maxH_) meshBuf_.assign(size_t(W_) * maxH_, 0);
         else memset(meshBuf_.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
         meshKey_ = ref; meshY0_ = Y0_; meshM_ = dev;
-        size_t nv = S.tri.size() / 2;
-        bool useT = S.useT && S.lut.size() == 512 && S.triT.size() >= nv;
-        if (!useT && S.triC.size() < nv) return nullptr;
-        for (size_t v = 0; v + 2 < nv; v += 3) {
-            float X[3], Y[3], C[3][3];
-            for (int k = 0; k < 3; ++k) {
-                Pt q = xf(dev, S.tri[(v + k) * 2], S.tri[(v + k) * 2 + 1]);
-                X[k] = q.x; Y[k] = q.y;
-                if (useT) { C[k][0] = S.triT[v + k]; C[k][1] = C[k][2] = 0; }
-                else {
-                    uint32_t c = S.triC[v + k];
-                    C[k][0] = float(c & 0xff); C[k][1] = float((c >> 8) & 0xff); C[k][2] = float((c >> 16) & 0xff);
-                }
-            }
+        const bool lut = S.useT && S.lut.size() == 512;
+        // One Gouraud triangle in device space into meshBuf_ (rows of this band).
+        auto drawTri = [&](const float (&X)[3], const float (&Y)[3], const float (&C)[3][3], bool useT) {
             float ymin = std::min({Y[0], Y[1], Y[2]}), ymax = std::max({Y[0], Y[1], Y[2]});
             float xmin = std::min({X[0], X[1], X[2]}), xmax = std::max({X[0], X[1], X[2]});
-            if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) continue;
+            if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) return;
             float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
-            if (std::fabs(area) < 1e-12f) continue;
+            if (std::fabs(area) < 1e-12f) return;
             // colour as a plane: c = A x + B y + K
             float gA[3], gB[3], gK[3];
             int nch = useT ? 1 : 3;
@@ -1672,6 +1689,72 @@ private:
                     }
                 }
             }
+        };
+        auto setC = [&](float* c, uint32_t v) { c[0] = float(v & 0xff); c[1] = float((v >> 8) & 0xff); c[2] = float((v >> 16) & 0xff); };
+        if (!S.lattice.empty()) {
+            // Pick the coarsest level whose average cell is at most about a pixel.
+            DevBox bb = xfBox(dev, S.latBox);
+            double area = std::max(1.0, double(bb.x1 - bb.x0) * double(bb.y1 - bb.y0));
+            size_t lv = 0;
+            while (lv + 1 < S.lattice.size()) {
+                const Shading::Lattice& n = S.lattice[lv + 1];
+                double cells = double(n.w - 1) * double(n.h - 1);
+                if (area / cells > 1.0) break;
+                ++lv;
+            }
+            const Shading::Lattice& L = S.lattice[lv];
+            const bool useT = lut && L.t.size() == size_t(L.w) * size_t(L.h);
+            if (!useT && L.c.size() != size_t(L.w) * size_t(L.h)) return nullptr;
+            // Device-space vertices of the level, once per (shading, transform); bands reuse them.
+            if (latKey_ != ref || latLevel_ != lv || !(latM_.a == dev.a && latM_.b == dev.b && latM_.c == dev.c &&
+                                                       latM_.d == dev.d && latM_.e == dev.e && latM_.f == dev.f)) {
+                latKey_ = ref; latLevel_ = lv; latM_ = dev;
+                latDev_.resize(L.xy.size());
+                for (size_t k = 0; k + 1 < L.xy.size(); k += 2) {
+                    Pt q = xf(dev, L.xy[k], L.xy[k + 1]);
+                    latDev_[k] = q.x; latDev_[k + 1] = q.y;
+                }
+                latRowY_.assign(size_t(L.h > 1 ? L.h - 1 : 0) * 2, 0.f);  // y range of each strip of cells
+                for (int r = 0; r + 1 < L.h; ++r) {
+                    float lo = 1e30f, hi = -1e30f;
+                    for (int rr = r; rr <= r + 1; ++rr)
+                        for (int i = 0; i < L.w; ++i) {
+                            float y = latDev_[(size_t(rr) * size_t(L.w) + size_t(i)) * 2 + 1];
+                            lo = std::min(lo, y); hi = std::max(hi, y);
+                        }
+                    latRowY_[size_t(r) * 2] = lo; latRowY_[size_t(r) * 2 + 1] = hi;
+                }
+            }
+            auto vert = [&](size_t k, float& x, float& y, float* c) {
+                x = latDev_[2 * k]; y = latDev_[2 * k + 1];
+                if (useT) { c[0] = L.t[k]; c[1] = c[2] = 0; }
+                else setC(c, L.c[k]);
+            };
+            for (int r = 0; r + 1 < L.h; ++r) {
+                if (latRowY_[size_t(r) * 2 + 1] <= Y0_ || latRowY_[size_t(r) * 2] >= Y1_) continue;
+                for (int i = 0; i + 1 < L.w; ++i) {
+                    size_t a = size_t(r) * size_t(L.w) + size_t(i), b = a + 1, c = a + size_t(L.w), e = c + 1;
+                    float X[3], Y[3], C[3][3];
+                    vert(a, X[0], Y[0], C[0]); vert(b, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                    drawTri(X, Y, C, useT);
+                    vert(b, X[0], Y[0], C[0]); vert(e, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                    drawTri(X, Y, C, useT);
+                }
+            }
+            return meshBuf_.data();
+        }
+        size_t nv = S.tri.size() / 2;
+        bool useT = lut && S.triT.size() >= nv;
+        if (!useT && S.triC.size() < nv) return nullptr;
+        for (size_t v = 0; v + 2 < nv; v += 3) {
+            float X[3], Y[3], C[3][3];
+            for (int k = 0; k < 3; ++k) {
+                Pt q = xf(dev, S.tri[(v + k) * 2], S.tri[(v + k) * 2 + 1]);
+                X[k] = q.x; Y[k] = q.y;
+                if (useT) { C[k][0] = S.triT[v + k]; C[k][1] = C[k][2] = 0; }
+                else setC(C[k], S.triC[v + k]);
+            }
+            drawTri(X, Y, C, useT);
         }
         return meshBuf_.data();
     }
@@ -1763,7 +1846,7 @@ private:
         std::vector<Clip> clips;
         std::vector<std::vector<uint8_t>> pool;
     };
-    static constexpr int kMaxNest = 8;
+    static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
 
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
         int lv = nest_++;
@@ -1900,7 +1983,11 @@ private:
     // masks), take luminosity or alpha, apply /TR, multiply by the parent's mask.
     void renderSoftMask(Clip& cl, std::vector<uint8_t>& m, const uint8_t* pm, int sr0, int sr1) {
         const SoftMask& sm = pd_.softMasks[size_t(cl.soft)];
-        if (sm.dl >= pd_.dls.size() || nest_ >= kMaxNest) return;
+        if (sm.dl >= pd_.dls.size()) return;
+        if (nest_ >= kMaxNest) {
+            st.dropped |= kDropGroupDepth;
+            return;
+        }
         int sx0 = std::max(0, cl.x0), sx1 = std::min(W_, cl.x1);
         if (sx0 >= sx1) return;
         uint32_t* L = beginLayer(sx0, Y0_ + sr0, sx1, Y0_ + sr1);
@@ -1926,6 +2013,7 @@ private:
     int W_, S_, nw_ = 0;
     float tol_;
     bool thinFull_;
+    float strokeLen_ = 0;  // device length of the last emitStroke
     bool simd_;
     int Y0_ = 0, Y1_ = 0, H_ = 0, rmin_ = 0, rmax_ = -1;
     std::vector<float> acc_;
@@ -2002,6 +2090,11 @@ private:
     std::vector<std::vector<uint32_t>> b0Bufs_;
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
+    // device-space vertices of the lattice level last used by meshBuffer
+    uint16_t latKey_ = 0;
+    size_t latLevel_ = 0;
+    Mat latM_;
+    std::vector<float> latDev_, latRowY_;
     RasterOptions opt_;
     std::map<std::tuple<uint16_t, double, double, double, double>, Tile> tiles_;
     const ShadeSampler* shade_ = nullptr;  // per-pixel colour for composite (shading patterns)
@@ -2282,7 +2375,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     if (st) {
         *st = {};
         for (auto& s : sts) {
-            st->pathsDrawn += s.pathsDrawn; st->edges += s.edges;
+            st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->dropped |= s.dropped;
             st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();

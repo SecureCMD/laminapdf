@@ -665,6 +665,53 @@ void Document::decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth) {
 
 // ---------------------------------------------------------------- streams
 
+bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
+                          size_t& rows) {
+    rows = 0;
+    if (rowBytes == 0) return false;
+    Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
+    Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
+    if (filt.t == ObjType::Arr) {
+        if (filt.a->v.size() > 1) return false;
+        filt = filt.a->v.empty() ? Obj() : resolve(filt.a->v[0]);
+        parms = parms.t == ObjType::Arr && !parms.a->v.empty() ? resolve(parms.a->v[0]) : Obj();
+    }
+    const bool flate = filt.isName("FlateDecode") || filt.isName("Fl");
+    if (filt.t != ObjType::Null && !flate) return false;
+    PredictorParams pp;
+    if (parms.t == ObjType::Dct) {
+        auto num = [&](const char* k, double def) {
+            const Obj* o = parms.d->get(k);
+            return o ? resolve(*o).num(def) : def;
+        };
+        pp.predictor = toInt(num("Predictor", 1));
+        pp.colors = toInt(num("Colors", 1));
+        pp.bitsPerComponent = toInt(num("BitsPerComponent", 8));
+        pp.columns = toInt(num("Columns", 1));
+    }
+    if (pp.predictor == 2) return false;
+    if (pp.predictor >= 10 &&
+        (size_t(pp.colors) * size_t(pp.bitsPerComponent) * size_t(pp.columns) + 7) / 8 != rowBytes)
+        return false;
+    std::vector<uint8_t> dec;  // decrypted (still compressed) data
+    const uint8_t* data = s->data;
+    size_t len = s->len;
+    if (security_ && s->num != 0) {
+        security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, dec);
+        data = dec.data();
+        len = dec.size();
+    }
+    if (!flate) {
+        for (size_t off = 0; off + rowBytes <= len; off += rowBytes) {
+            ++rows;
+            if (!onRow(data + off)) break;
+        }
+        return true;
+    }
+    rows = flateRows(data, len, rowBytes, pp, onRow);
+    return true;
+}
+
 bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters) {
     out.clear();
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();

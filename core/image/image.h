@@ -33,6 +33,7 @@ public:
     // tiles are decoded (crop + DCT scaling) and cached. Tile size is kTile samples of the scaled grid.
     static constexpr int kTile = 1024;
     static constexpr int64_t kWholeMaxPx = 16 << 20;
+    static constexpr int64_t kStreamMaxPx = 64 << 20;  // largest box-filtered level of a non-DCT image
     int denomFor(float need) const;
     bool tiledAt(int denom) const;
     int scaledW(int denom) const { return (w + denom - 1) / denom; }
@@ -43,7 +44,7 @@ public:
 
 private:
     friend class ImageStore;
-    bool decodeAt(int denom, ImageLevel& out);  // denom: 1, 2, 4, 8 (DCT scaling; others decode 1)
+    bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
     bool decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLevel& out);  // tiles: JPEG or JPX

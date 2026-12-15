@@ -5,6 +5,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -51,6 +52,11 @@ public:
     // image codec that is not handled here (DCT, JPX) and returns the data still encoded with it; otherwise
     // such a filter is an error. CCITT and JBIG2 are decoded here.
     bool decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters = true);
+    // Streams the rows of an image stream whose only filter is FlateDecode (with or without a PNG predictor)
+    // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
+    // the caller then uses decode(). 'rows' gets the number of rows delivered.
+    bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
+                    size_t& rows);
 
     // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
     // page dictionary and its resources on demand, so opening a document with many pages stays cheap.

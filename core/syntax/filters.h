@@ -5,6 +5,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace lamina {
@@ -24,5 +25,11 @@ void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 // TIFF predictor 2 and PNG predictors (10-15), in place.
 void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& p);
+
+// Row-by-row decoding of a zlib stream without holding the whole output: each complete row of 'rowBytes'
+// (after the PNG predictor when p.predictor >= 10) is passed to onRow; onRow returns false to stop.
+// Returns the number of rows delivered. TIFF predictor 2 is not handled here (callers decode whole).
+size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& p,
+                 const std::function<bool(const uint8_t*)>& onRow);
 
 }  // namespace lamina

@@ -90,6 +90,17 @@ struct Shading {
     std::vector<float> tri;       // x, y per vertex
     std::vector<uint32_t> triC;   // colour per vertex (useT = 0)
     std::vector<float> triT;      // t in [0,1] per vertex (useT = 1, colour from lut)
+    // type 5 (lattice): the vertex grid instead of triangles. lattice[0] is the full grid; each next level keeps
+    // every second row and column (and the last ones), so a raster can pick the level whose cells are about a
+    // pixel instead of drawing millions of sub-pixel triangles.
+    struct Lattice {
+        int w = 0, h = 0;
+        std::vector<float> xy;       // w * h vertices, row by row
+        std::vector<uint32_t> c;     // colour per vertex (useT = 0)
+        std::vector<float> t;        // t per vertex (useT = 1)
+    };
+    std::vector<Lattice> lattice;
+    float latBox[4] = {0, 0, 0, 0};  // bounds of the lattice vertices, shading space
     // type kTiling: tiling pattern. The cell is a sub-DL in pattern space (m: pattern space -> DL space),
     // clipped to bbox, repeated every xstep / ystep.
     static constexpr uint8_t kTiling = 32;
@@ -199,6 +210,20 @@ struct DL {
     }
 };
 
+// Content left out because an engine limit was reached. Each limit is either far beyond real documents or
+// protects against hostile input; when one is hit the page is still drawn, and these bits say what is missing.
+enum Dropped : uint32_t {
+    kDropMeshSize = 1,       // mesh shading larger than the vertex budget: the rest of the mesh
+    kDropShadingCount = 2,   // more shadings/patterns on a page than the display list can index
+    kDropDashCount = 4,      // more distinct dash patterns than the display list can index (drawn solid)
+    kDropFormDepth = 8,      // form XObjects nested deeper than the limit
+    kDropMaskDepth = 16,     // soft masks nested deeper than the limit
+    kDropPatternDepth = 32,  // tiling patterns nested deeper than the limit
+    kDropGroupDepth = 64,    // transparency groups nested deeper than the raster layer limit (composited flat)
+};
+// Comma-separated names of the bits set in 'dropped'.
+std::string droppedNames(uint32_t dropped);
+
 struct Stats {
     uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
     uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
@@ -222,6 +247,7 @@ struct PageDL {
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
     Stats st;
     double box[4];
+    uint32_t dropped = 0;  // Dropped bits
     size_t bytes() const {
         size_t b = paints.capacity() * sizeof(Paint);
         for (auto& q : dashes) b += sizeof(DashPattern) + q.len.capacity() * sizeof(float);

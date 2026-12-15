@@ -369,3 +369,89 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
         CHECK(a.px == b.px);
     }
 }
+
+TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
+    // A G x G lattice over the page, left half red, right half blue. At 100 px the raster uses a coarse level;
+    // the page must still be covered with no gaps, and the colours stay where they are.
+    auto lattice = [](int G) {
+        std::string d;
+        for (int j = 0; j < G; ++j)
+            for (int i = 0; i < G; ++i) {
+                const unsigned x = unsigned(65535.0 * i / (G - 1) + 0.5), y = unsigned(65535.0 * j / (G - 1) + 0.5);
+                const bool left = i < G / 2;
+                d += char(x >> 8); d += char(x & 255); d += char(y >> 8); d += char(y & 255);
+                d += char(left ? 255 : 0); d += char(0); d += char(left ? 0 : 255);
+            }
+        return streamObj("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 "
+                         "/VerticesPerRow " + std::to_string(G) + " /Decode [0 100 0 100 0 1 0 1 0 1] "
+                         "/Filter /FlateDecode", zlibCompress(d));
+    };
+    for (int G : {2, 7, 600}) {
+        Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {lattice(G)}));
+        CHECK(r.pd.dropped == 0);
+        int white = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) white += r.at(x, y) == 0xffffffffu;
+        CHECK(white == 0);
+        if (G > 2) {
+            CHECK(near(r.at(10, 50), 255, 0, 0, 4));
+            CHECK(near(r.at(90, 50), 0, 0, 255, 4));
+        }
+    }
+}
+
+TEST_CASE("render: shadings use the blend mode of the graphics state") {
+    // Red under a green shading: Multiply gives black, Normal gives green.
+    const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                           "/Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> "
+                           "/Extend [true true] >> >>";
+    Rendered m = render(onePage("1 0 0 rg 0 0 100 100 re f /GS0 gs /Sh0 sh",
+                                sh + " /ExtGState << /GS0 << /BM /Multiply >> >>"));
+    CHECK(near(m.at(50, 50), 0, 0, 0, 4));
+    Rendered n = render(onePage("1 0 0 rg 0 0 100 100 re f /Sh0 sh", sh));
+    CHECK(near(n.at(50, 50), 0, 255, 0, 4));
+}
+
+TEST_CASE("render: content left out at a limit is reported") {
+    // A form that draws itself 30 levels deep (through distinct objects, so not a cycle) passes the form depth.
+    std::vector<std::string> forms;
+    for (int k = 0; k < 30; ++k)
+        forms.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F "
+                                  + std::to_string(6 + k) + " 0 R >> >>", k == 29 ? "0 0 1 1 re f" : "/F Do"));
+    Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms));
+    CHECK((r.pd.dropped & kDropFormDepth) != 0);
+    CHECK(droppedNames(r.pd.dropped) == "form-depth");
+    CHECK(droppedNames(kDropMeshSize | kDropGroupDepth) == "mesh-size,group-depth");
+    Rendered ok = render(onePage("0 0 1 1 re f"));
+    CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
+}
+
+TEST_CASE("render: large Flate image is box-filtered while decoding") {
+    // 4800 x 4000 gray (19 M samples, above the whole-decode budget): top half black, bottom half white, with
+    // a PNG predictor. Drawn at 100 px it is decoded straight to a reduced level.
+    const int W = 4800, H = 4000;
+    std::string raw;
+    raw.reserve(size_t(W + 1) * H);
+    for (int y = 0; y < H; ++y) {
+        raw += char(y == 0 ? 0 : 2);  // None, then Up
+        for (int x = 0; x < W; ++x) raw += char(y == 0 ? 0 : (y == H / 2 ? 255 : 0));
+    }
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4800 /Height 4000 /ColorSpace "
+                                      "/DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms "
+                                      "<< /Predictor 15 /Colors 1 /Columns 4800 >>", zlibCompress(raw));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+    CHECK(near(r.at(50, 20), 0, 0, 0, 4));
+    CHECK(near(r.at(50, 80), 255, 255, 255, 4));
+}
+
+TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
+    // 400 hairlines across a 100 px page are 4 per pixel: drawn as full one-pixel lines they would paint
+    // the page solid black. A single hairline keeps its full weight.
+    std::string dense = "0.01 w ";
+    for (int i = 0; i < 400; ++i) dense += "0 " + std::to_string(i * 0.25) + " m 100 " + std::to_string(i * 0.25) + " l ";
+    dense += "S";
+    Rendered d = render(onePage(dense));
+    CHECK(R(d.at(50, 50)) > 60);
+    Rendered s = render(onePage("0.01 w 0 50.5 m 100 50.5 l S"));
+    CHECK(R(s.at(50, 49)) < 40);
+}

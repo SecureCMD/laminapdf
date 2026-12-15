@@ -198,6 +198,66 @@ void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
     }
 }
 
+size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& pp,
+                 const std::function<bool(const uint8_t*)>& onRow) {
+    if (rowBytes == 0) return 0;
+    const bool png = pp.predictor >= 10;
+    size_t bpp = 1;
+    if (png) {
+        if (pp.colors < 1 || pp.colors > 32) return 0;
+        bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
+    }
+    const size_t unit = rowBytes + (png ? 1 : 0);  // PNG rows start with their filter type
+    std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
+    size_t have = 0, rows = 0;
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return 0;
+    bool stop = false;
+    while (!stop) {
+        if (zs.avail_in == 0 && n > 0) {
+            uInt chunk = uInt(std::min<size_t>(n, 1u << 30));
+            zs.next_in = const_cast<Bytef*>(in);
+            zs.avail_in = chunk;
+            in += chunk;
+            n -= chunk;
+        }
+        zs.next_out = cur.data() + have;
+        zs.avail_out = uInt(unit - have);
+        int ret = inflate(&zs, Z_NO_FLUSH);
+        have = unit - zs.avail_out;
+        if (have == unit) {
+            uint8_t* row = cur.data();
+            if (png) {
+                const int type = row[0];
+                row += 1;
+                for (size_t x = 0; x < rowBytes; ++x) {
+                    int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+                    switch (type) {
+                        case 1: row[x] = uint8_t(row[x] + a); break;
+                        case 2: row[x] = uint8_t(row[x] + b); break;
+                        case 3: row[x] = uint8_t(row[x] + (a + b) / 2); break;
+                        case 4: {
+                            int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+                            row[x] = uint8_t(row[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
+                            break;
+                        }
+                        default: break;
+                    }
+                }
+                memcpy(prev.data(), row, rowBytes);
+            }
+            ++rows;
+            have = 0;
+            if (!onRow(row)) break;
+        }
+        if (ret == Z_STREAM_END) break;
+        if (ret != Z_OK && ret != Z_BUF_ERROR) break;  // damaged: keep the rows delivered so far
+        if (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0) break;
+    }
+    inflateEnd(&zs);
+    return rows;
+}
+
 void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
     if (pp.predictor < 2) return;
     // Out-of-range parameters in hostile files would make row sizes overflow; such data is left as is.

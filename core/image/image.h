@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Image XObjects: decode on demand at the resolution the view needs, cache mip levels.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,7 @@ struct ImageLevel {
     int w = 0, h = 0;
     float scale = 1;            // relative to the native sample grid
     std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
+    mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };
 
 class ImageEntry {
@@ -34,6 +36,7 @@ public:
     static constexpr int kTile = 1024;
     static constexpr int64_t kWholeMaxPx = 16 << 20;
     static constexpr int64_t kStreamMaxPx = 64 << 20;  // largest box-filtered level of a non-DCT image
+    static constexpr int64_t kStreamBytes = 64 << 20;  // decoded size above which a reduced decode streams rows
     int denomFor(float need) const;
     bool tiledAt(int denom) const;
     int scaledW(int denom) const { return (w + denom - 1) / denom; }
@@ -44,6 +47,7 @@ public:
 
 private:
     friend class ImageStore;
+    size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
     bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
@@ -67,6 +71,10 @@ public:
     ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
     ImageEntry* get(Document& doc, const Stream* s);
     size_t bytes() const;
+    // Drops the least recently used levels and tiles until the decoded pixels fit in 'budget' bytes; they are
+    // decoded again when next needed. Call between frames only: it invalidates levels returned earlier.
+    // Returns the bytes kept.
+    size_t trim(size_t budget);
 private:
     mutable std::mutex mu_;
     std::unordered_map<const Stream*, std::unique_ptr<ImageEntry>> images_;

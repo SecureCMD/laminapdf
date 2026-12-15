@@ -8,6 +8,7 @@
 
 #include <turbojpeg.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,14 @@
 #include <string>
 
 namespace lamina {
+
+namespace {
+std::atomic<uint64_t> g_useClock{0};
+const ImageLevel* touch(const ImageLevel* l) {
+    if (l) l->used.store(g_useClock.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    return l;
+}
+}  // namespace
 
 namespace {
 
@@ -125,11 +134,12 @@ int ImageEntry::denomFor(float need) const {
         return 1;
     }
     if (!jpeg_) {
-        // Large images are box-filtered while decoding to the power-of-two level the view needs, and kept
-        // within kStreamMaxPx: the native samples are never held (a 46k x 46k RGB image is 8.6 GB as RGBA).
-        if (int64_t(w) * h <= kWholeMaxPx) return 1;
+        // Box-filtered while decoding to the power-of-two level the view needs, and kept within
+        // kStreamMaxPx: a page drawn at a fraction of the images' resolution does not cache them whole.
         int f = 1;
         while (f < (1 << 20) && 1.f / float(f * 2) >= need) f *= 2;
+        // no coarser than the mip chain goes (it stops once a side reaches 64 px): small images keep their detail
+        while (f > 1 && !(scaledW(f / 2) > 64 && scaledH(f / 2) > 64)) f /= 2;
         while (f < (1 << 20) && int64_t(scaledW(f)) * scaledH(f) > kStreamMaxPx) f *= 2;
         return f;
     }
@@ -147,7 +157,7 @@ const ImageLevel* ImageEntry::tile(int denom, int tx, int ty, bool decodeIfMissi
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = tiles_.find(key);
-        if (it != tiles_.end()) return it->second.get();
+        if (it != tiles_.end()) return touch(it->second.get());
         if (!decodeIfMissing) return nullptr;
         if (raw_.empty() && !doc_->decode(s_, raw_, true)) return nullptr;
     }
@@ -156,7 +166,7 @@ const ImageLevel* ImageEntry::tile(int denom, int tx, int ty, bool decodeIfMissi
     t->scale = 1.f / denom;
     std::lock_guard<std::mutex> lk(mu_);
     auto [it, ins] = tiles_.emplace(key, std::move(t));
-    return it->second.get();
+    return touch(it->second.get());
 }
 
 void ImageEntry::decodeTiles(int denom, int tx0, int ty0, int tx1, int ty1) {
@@ -236,11 +246,11 @@ const ImageLevel* ImageEntry::level(float need) {
     const ImageLevel* best = nullptr;
     for (auto& l : levels_)
         if (l->scale >= need * 0.999f) best = l.get();
-    if (best) return best;
+    if (best) return touch(best);
     int denom = denomFor(need);
     while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
     if (!levels_.empty() && !jpeg_ && !jpx_ && levels_.front()->scale >= 0.999f)
-        return levels_.front().get();  // already at full resolution
+        return touch(levels_.front().get());  // already at full resolution
     auto lv = std::make_unique<ImageLevel>();
     if (!decodeAt(denom, *lv)) {
         unsupported = true;
@@ -255,7 +265,7 @@ const ImageLevel* ImageEntry::level(float need) {
     best = nullptr;
     for (auto& l : levels_)
         if (l->scale >= need * 0.999f) best = l.get();
-    return best ? best : levels_.front().get();
+    return touch(best ? best : levels_.front().get());
 }
 
 
@@ -321,7 +331,9 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     if (!cs || cs->comps <= 0 || cs->comps > 32) return false;
     if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
     std::vector<uint8_t> raw;
-    const bool streamed = !jpeg_ && !jpx_ && denom > 1;  // box-filtered while decoding, never held whole
+    // Other images are box-filtered to 1/denom while decoding; large ones row by row (never held whole).
+    const bool reduce = !jpeg_ && !jpx_ && denom > 1;
+    const bool streamed = reduce && int64_t(w) * h * cs->comps * bpc / 8 > kStreamBytes;
     if (!streamed && !doc.decode(s_, raw, true)) return false;
     std::vector<uint32_t>& px = out.px;
     if (jpeg_) {
@@ -332,7 +344,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         if (!decodeJpx(raw, denom, nullptr, out)) return false;
     } else {
         int comps = cs->comps;
-        const int f = streamed ? denom : 1;
+        const int f = reduce ? denom : 1;
         out.w = (w + f - 1) / f; out.h = (h + f - 1) / f; out.scale = 1.f / float(f);
         size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
         if (w <= 0 || h <= 0 || (!streamed && raw.size() < rowBytes)) {
@@ -410,7 +422,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             }
         };
         px.assign(size_t(out.w) * out.h, 0);
-        if (!streamed) {
+        if (!reduce) {
             int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
             for (int y = 0; y < rows; ++y) convert(raw.data() + size_t(y) * rowBytes, &px[size_t(y) * w]);
         } else {
@@ -429,7 +441,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 std::fill(sum.begin(), sum.end(), 0u);
             };
             size_t got = 0;
-            bool ok = doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
+            bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
                 convert(r, line.data());
                 for (int x = 0; x < w; ++x) {
                     const uint32_t p = line[size_t(x)];
@@ -440,8 +452,9 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 if (y % f == 0) emit(y / f - 1, f);
                 return y < h;
             }, got);
-            if (!ok) {  // a filter chain that cannot stream: decode whole, then the same box filter
-                if (!doc.decode(s_, raw, true) || raw.size() < rowBytes) return false;
+            if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
+                if (raw.empty() && !doc.decode(s_, raw, true)) return false;
+                if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
                 for (int r = 0; r < rows; ++r) {
                     convert(raw.data() + size_t(r) * rowBytes, line.data());
@@ -469,10 +482,40 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
         me.stencil = explicitMask;
         ImageLevel ml;
-        int mf = 1;  // the mask at about this level's resolution (nearest-sampled below)
-        if (!me.jpeg_)
+        // The mask at this level's resolution: on the same grid (box-filtered alike) when it has the image's size,
+        // else the finest power of two that stays at least as fine (nearest-sampled below).
+        int mf = 1;
+        if (me.w == w && me.h == h && !me.jpeg_) mf = std::max(1, int(std::lround(1.f / out.scale)));
+        else if (!me.jpeg_)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
         if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
+        auto maskAt = [&](int mx, int my) {
+            uint32_t m = ml.px[size_t(my) * ml.w + mx];
+            return explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
+        };
+        const int f = std::max(1, int(std::lround(1.f / out.scale)));
+        if (f > 1 && (ml.w != out.w || ml.h != out.h)) {
+            // A reduced level under a mask of another size: average the mask as sampled at each native sample
+            // of the f x f block, as if it had been applied at full resolution and then box-filtered.
+            std::vector<int> col(static_cast<size_t>(w));
+            for (int sx = 0; sx < w; ++sx) col[size_t(sx)] = std::min(ml.w - 1, int((sx + 0.5f) * ml.w / w));
+            for (int y = 0; y < out.h; ++y) {
+                const int sy0 = y * f, sy1 = std::min(h, sy0 + f);
+                for (int x = 0; x < out.w; ++x) {
+                    const int sx0 = x * f, sx1 = std::min(w, sx0 + f);
+                    uint32_t sum = 0;
+                    for (int sy = sy0; sy < sy1; ++sy) {
+                        const int my = std::min(ml.h - 1, int((sy + 0.5f) * ml.h / h));
+                        for (int sx = sx0; sx < sx1; ++sx) sum += maskAt(col[size_t(sx)], my);
+                    }
+                    const uint32_t cnt = uint32_t((sy1 - sy0) * (sx1 - sx0));
+                    const uint32_t a = (sum + cnt / 2) / cnt;
+                    uint32_t& q = px[size_t(y) * out.w + x];
+                    q = (q & 0x00ffffffu) | (((q >> 24) * a / 255) << 24);
+                }
+            }
+            return;
+        }
         for (int y = 0; y < out.h; ++y) {
             int my = std::min(ml.h - 1, int((y + 0.5f) * ml.h / out.h));
             for (int x = 0; x < out.w; ++x) {
@@ -497,7 +540,53 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     return true;
 }
 
+size_t ImageEntry::evict(const ImageLevel* l) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = levels_.begin(); it != levels_.end(); ++it)
+        if (it->get() == l) {
+            size_t b = l->px.size() * 4;
+            levels_.erase(it);
+            return b;
+        }
+    for (auto it = tiles_.begin(); it != tiles_.end(); ++it)
+        if (it->second.get() == l) {
+            size_t b = l->px.size() * 4;
+            tiles_.erase(it);
+            return b;
+        }
+    return 0;
+}
+
 // ---------------------------------------------------------------- ImageStore
+size_t ImageStore::trim(size_t budget) {
+    std::lock_guard<std::mutex> lk(mu_);
+    struct Victim {
+        uint64_t used;
+        ImageEntry* e;
+        const ImageLevel* l;
+    };
+    std::vector<Victim> v;
+    size_t total = 0;
+    for (auto& [k, e] : images_) {
+        std::lock_guard<std::mutex> el(e->mu_);
+        for (auto& l : e->levels_) {
+            v.push_back({l->used.load(std::memory_order_relaxed), e.get(), l.get()});
+            total += l->px.size() * 4;
+        }
+        for (auto& [tk, t] : e->tiles_) {
+            v.push_back({t->used.load(std::memory_order_relaxed), e.get(), t.get()});
+            total += t->px.size() * 4;
+        }
+    }
+    if (total <= budget) return total;
+    std::sort(v.begin(), v.end(), [](const Victim& a, const Victim& b) { return a.used < b.used; });
+    for (const Victim& x : v) {
+        if (total <= budget) break;
+        total -= x.e->evict(x.l);
+    }
+    return total;
+}
+
 ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = images_.find(s);

@@ -66,6 +66,7 @@ struct RenderSetup {
     int threads = 2;
     bool simd = true;
     ColorOptions color;
+    ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -75,7 +76,8 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     if (!doc || doc->pageCount() == 0) return r;
     FontStore fonts(LAMINA_TEST_FONT_DIR);
     ColorStore color(*doc, rs.color);
-    ImageStore images;
+    ImageStore ownImages;
+    ImageStore& images = rs.images ? *rs.images : ownImages;
     images.color = &color;
     InterpOptions io;
     io.fonts = &fonts;
@@ -454,4 +456,40 @@ TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage
     CHECK(R(d.at(50, 50)) > 60);
     Rendered s = render(onePage("0.01 w 0 50.5 m 100 50.5 l S"));
     CHECK(R(s.at(50, 49)) < 40);
+}
+
+TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {
+    // 400 x 400 RGB with a fine checker (2-sample squares), Flate: drawn at 100 px it needs a quarter of it.
+    std::string raw;
+    for (int y = 0; y < 400; ++y)
+        for (int x = 0; x < 400; ++x) {
+            const bool on = ((x / 2) + (y / 2)) & 1;
+            raw += char(on ? 255 : 0); raw += char(x * 255 / 399); raw += char(y * 255 / 399);
+        }
+    const std::string pdf = onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace "
+                                               "/DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", zlibCompress(raw))});
+    ImageStore store;
+    RenderSetup small;
+    small.images = &store;
+    Rendered a = render(pdf, small);
+    CHECK(store.bytes() > 0);
+    CHECK(store.bytes() < size_t(400 * 400 * 4) / 4);  // the 100 x 100 level and its mips, not the native samples
+    // Evicted: nothing kept, and the next frame decodes again to the same pixels.
+    CHECK(store.trim(0) == 0);
+    CHECK(store.bytes() == 0);
+    Rendered b = render(pdf, small);
+    CHECK(a.px == b.px);
+    // A budget keeps the most recently used levels.
+    CHECK(store.trim(store.bytes() / 2) <= store.bytes());
+    // Zoomed in after the small render, the same store gives what a fresh one gives.
+    RenderSetup big;
+    big.width = 800;
+    big.images = &store;
+    Rendered z = render(pdf, big);
+    RenderSetup fresh;
+    fresh.width = 800;
+    Rendered f = render(pdf, fresh);
+    CHECK(z.px == f.px);
+    CHECK(near(z.at(1, 1), 0, 0, 0, 40) || near(z.at(1, 1), 255, 0, 0, 40));  // the checker is resolved again
 }

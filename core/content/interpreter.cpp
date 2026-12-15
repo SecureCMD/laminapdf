@@ -22,6 +22,57 @@ namespace lamina {
 
 bool g_lexOnly = false;
 
+// The streams of a page's contents, decoded one at a time. Buffers stay alive while operands read from them
+// are still pending (the next stream may hold their operator); otherwise the last one is reused.
+class ContentChain {
+public:
+    template <class V>
+    ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
+        if (arr)
+            for (const Obj& o : *arr) items_.push_back(&o);
+    }
+    bool next(const uint8_t*& p, size_t& n, bool pending) {
+        if (!pending && !keep_.empty()) {
+            spare_.swap(keep_.back());
+            keep_.clear();
+        }
+        for (;;) {
+            const Stream* s = nullptr;
+            if (single_) {
+                s = single_;
+                single_ = nullptr;
+            } else if (i_ < items_.size()) {
+                Obj so = doc_.resolve(*items_[i_++]);
+                if (so.t != ObjType::Strm) continue;
+                s = so.s;
+            } else {
+                return false;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> b;
+            b.swap(spare_);
+            doc_.decode(s, b);
+            b.push_back('\n');  // streams are separated as if by white space
+            ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            bytes += b.size();
+            keep_.push_back(std::move(b));
+            p = keep_.back().data();
+            n = keep_.back().size();
+            return true;
+        }
+    }
+    double ms = 0;
+    uint64_t bytes = 0;
+
+private:
+    Document& doc_;
+    const Stream* single_;
+    std::vector<const Obj*> items_;
+    size_t i_ = 0;
+    std::vector<std::vector<uint8_t>> keep_;
+    std::vector<uint8_t> spare_;
+};
+
 std::string droppedNames(uint32_t dropped) {
     static const char* const kNames[] = {"mesh-size",  "shading-count", "dash-count",   "form-depth",
                                          "mask-depth", "pattern-depth", "group-depth"};
@@ -152,29 +203,22 @@ public:
 
 private:
     void runContents(const Page& pg, const Mat& ctm) {
-        std::vector<uint8_t> buf;
         const Obj* c = pg.dict->get("Contents");
         if (!c) return;
         Obj co = doc_.resolve(*c);
-        auto t0 = std::chrono::steady_clock::now();
-        if (co.t == ObjType::Strm) {
-            doc_.decode(co.s, buf);
-        } else if (co.t == ObjType::Arr) {
-            std::vector<uint8_t> part;
-            for (auto& e : co.a->v) {
-                Obj so = doc_.resolve(e);
-                if (so.t != ObjType::Strm) continue;
-                doc_.decode(so.s, part);
-                buf.insert(buf.end(), part.begin(), part.end());
-                buf.push_back('\n');
-            }
+        if (co.t != ObjType::Strm && co.t != ObjType::Arr) return;
+        // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
+        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        const uint8_t* p = nullptr;
+        size_t n = 0;
+        if (chain.next(p, n, false)) {
+            GState g;
+            g.ctm = ctm;
+            g.fillCS = g.strokeCS = &g_gray;
+            run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
-        out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        out_.st.contentBytes += buf.size();
-        GState g;
-        g.ctm = ctm;
-        g.fillCS = g.strokeCS = &g_gray;
-        run(buf.data(), buf.size(), pg.resources, 0, g, 0);
+        out_.st.decodeMs += chain.ms;
+        out_.st.contentBytes += chain.bytes;
     }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
@@ -1336,7 +1380,7 @@ private:
 
     // ------------------------------------------------------------- main loop
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
-             bool uncolored = false) {
+             bool uncolored = false, ContentChain* chain = nullptr) {
         Ctx c;
         c.uncolored = uncolored;
         c.dl = dl;
@@ -1365,166 +1409,171 @@ private:
         } scope(*this);
         nops_ = 0;
         arr_.clear();
-        while (p < end) {
-            uint8_t ch = *p;
-            if (isWs(ch)) {
-                ++p;
-                continue;
-            }
-            if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
-                bool isInt;
-                int64_t iv;
-                double v = parseNumber(p, end, isInt, iv);
-                if (nops_ < 64) {
-                    ops_[nops_].k = 0;
-                    ops_[nops_].s = {};
-                    ops_[nops_].n = v;
-                    ++nops_;
+        for (;;) {
+            while (p < end) {
+                uint8_t ch = *p;
+                if (isWs(ch)) {
+                    ++p;
+                    continue;
                 }
-                continue;
-            }
-            switch (ch) {
-                case '/': {
-                    const uint8_t* s = ++p;
-                    while (p < end && isRegular(*p)) ++p;
+                if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
+                    bool isInt;
+                    int64_t iv;
+                    double v = parseNumber(p, end, isInt, iv);
                     if (nops_ < 64) {
-                        ops_[nops_].k = 1;
-                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                        ops_[nops_].k = 0;
+                        ops_[nops_].s = {};
+                        ops_[nops_].n = v;
                         ++nops_;
                     }
                     continue;
                 }
-                case '(': {
-                    const uint8_t* s = ++p;
-                    int d = 1;
-                    while (p < end) {
-                        if (*p == '\\') {
-                            p += 2;
-                            continue;
-                        }
-                        if (*p == '(') ++d;
-                        else if (*p == ')' && --d == 0) break;
-                        ++p;
-                    }
-                    if (nops_ < 64) {
-                        ops_[nops_].k = 2;
-                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
-                        ++nops_;
-                    }
-                    if (p < end) ++p;
-                    continue;
-                }
-                case '<': {
-                    if (p + 1 < end && p[1] == '<') {
-                        Parser ps{p, end, &tmp_};
-                        Obj o = ps.parse();
-                        p = ps.p;
+                switch (ch) {
+                    case '/': {
+                        const uint8_t* s = ++p;
+                        while (p < end && isRegular(*p)) ++p;
                         if (nops_ < 64) {
-                            ops_[nops_].k = 5;
-                            ops_[nops_].s = {};
-                            ops_[nops_].obj = o;
+                            ops_[nops_].k = 1;
+                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
                             ++nops_;
                         }
                         continue;
                     }
-                    const uint8_t* s = ++p;
-                    while (p < end && *p != '>') ++p;
-                    if (nops_ < 64) {
-                        ops_[nops_].k = 3;
-                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                        ++nops_;
-                    }
-                    if (p < end) ++p;
-                    continue;
-                }
-                case '[': {
-                    ++p;
-                    uint32_t a0 = uint32_t(arr_.size());
-                    while (p < end && *p != ']') {
-                        uint8_t e = *p;
-                        if (isWs(e)) {
-                            ++p;
-                        } else if (unsigned(e - '0') < 10 || e == '-' || e == '+' || e == '.') {
-                            bool isInt;
-                            int64_t iv;
-                            Operand o{};
-                            o.k = 0;
-                            o.n = parseNumber(p, end, isInt, iv);
-                            arr_.push_back(o);
-                        } else if (e == '(') {
-                            const uint8_t* s = ++p;
-                            int d = 1;
-                            while (p < end) {
-                                if (*p == '\\') {
-                                    p += 2;
-                                    continue;
-                                }
-                                if (*p == '(') ++d;
-                                else if (*p == ')' && --d == 0) break;
-                                ++p;
+                    case '(': {
+                        const uint8_t* s = ++p;
+                        int d = 1;
+                        while (p < end) {
+                            if (*p == '\\') {
+                                p += 2;
+                                continue;
                             }
-                            Operand o{};
-                            o.k = 2;
-                            o.s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
-                            arr_.push_back(o);
-                            if (p < end) ++p;
-                        } else if (e == '<') {
-                            const uint8_t* s = ++p;
-                            while (p < end && *p != '>') ++p;
-                            Operand o{};
-                            o.k = 3;
-                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                            arr_.push_back(o);
-                            if (p < end) ++p;
-                        } else if (e == '/') {
-                            const uint8_t* s = ++p;
-                            while (p < end && isRegular(*p)) ++p;
-                            Operand o{};
-                            o.k = 1;
-                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
-                            arr_.push_back(o);
-                        } else {
-                            ++p;  // nested arrays/junk ignored
+                            if (*p == '(') ++d;
+                            else if (*p == ')' && --d == 0) break;
+                            ++p;
                         }
+                        if (nops_ < 64) {
+                            ops_[nops_].k = 2;
+                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
+                            ++nops_;
+                        }
+                        if (p < end) ++p;
+                        continue;
                     }
-                    if (p < end) ++p;
-                    if (nops_ < 64) {
-                        ops_[nops_].k = 4;
-                        ops_[nops_].s = {};
-                        ops_[nops_].a0 = a0;
-                        ops_[nops_].an = uint32_t(arr_.size()) - a0;
-                        ++nops_;
+                    case '<': {
+                        if (p + 1 < end && p[1] == '<') {
+                            Parser ps{p, end, &tmp_};
+                            Obj o = ps.parse();
+                            p = ps.p;
+                            if (nops_ < 64) {
+                                ops_[nops_].k = 5;
+                                ops_[nops_].s = {};
+                                ops_[nops_].obj = o;
+                                ++nops_;
+                            }
+                            continue;
+                        }
+                        const uint8_t* s = ++p;
+                        while (p < end && *p != '>') ++p;
+                        if (nops_ < 64) {
+                            ops_[nops_].k = 3;
+                            ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                            ++nops_;
+                        }
+                        if (p < end) ++p;
+                        continue;
                     }
-                    continue;
+                    case '[': {
+                        ++p;
+                        uint32_t a0 = uint32_t(arr_.size());
+                        while (p < end && *p != ']') {
+                            uint8_t e = *p;
+                            if (isWs(e)) {
+                                ++p;
+                            } else if (unsigned(e - '0') < 10 || e == '-' || e == '+' || e == '.') {
+                                bool isInt;
+                                int64_t iv;
+                                Operand o{};
+                                o.k = 0;
+                                o.n = parseNumber(p, end, isInt, iv);
+                                arr_.push_back(o);
+                            } else if (e == '(') {
+                                const uint8_t* s = ++p;
+                                int d = 1;
+                                while (p < end) {
+                                    if (*p == '\\') {
+                                        p += 2;
+                                        continue;
+                                    }
+                                    if (*p == '(') ++d;
+                                    else if (*p == ')' && --d == 0) break;
+                                    ++p;
+                                }
+                                Operand o{};
+                                o.k = 2;
+                                o.s = {reinterpret_cast<const char*>(s), size_t(std::min(p, end) - s)};
+                                arr_.push_back(o);
+                                if (p < end) ++p;
+                            } else if (e == '<') {
+                                const uint8_t* s = ++p;
+                                while (p < end && *p != '>') ++p;
+                                Operand o{};
+                                o.k = 3;
+                                o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                                arr_.push_back(o);
+                                if (p < end) ++p;
+                            } else if (e == '/') {
+                                const uint8_t* s = ++p;
+                                while (p < end && isRegular(*p)) ++p;
+                                Operand o{};
+                                o.k = 1;
+                                o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                                arr_.push_back(o);
+                            } else {
+                                ++p;  // nested arrays/junk ignored
+                            }
+                        }
+                        if (p < end) ++p;
+                        if (nops_ < 64) {
+                            ops_[nops_].k = 4;
+                            ops_[nops_].s = {};
+                            ops_[nops_].a0 = a0;
+                            ops_[nops_].an = uint32_t(arr_.size()) - a0;
+                            ++nops_;
+                        }
+                        continue;
+                    }
+                    case '%':
+                        while (p < end && *p != '\n' && *p != '\r') ++p;
+                        continue;
+                    case ']':
+                    case '>':
+                    case '{':
+                    case '}':
+                    case ')':
+                        ++p;
+                        continue;
+                    default:
+                        break;
                 }
-                case '%':
-                    while (p < end && *p != '\n' && *p != '\r') ++p;
-                    continue;
-                case ']':
-                case '>':
-                case '{':
-                case '}':
-                case ')':
+                const uint8_t* s = p;
+                while (p < end && isRegular(*p)) ++p;
+                size_t len = size_t(p - s);
+                if (len == 0) {
                     ++p;
                     continue;
-                default:
-                    break;
+                }
+                if (len <= 3) {
+                    uint32_t k = 0;
+                    for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
+                    if (k == K("BI")) inlineImage(c, p, end);
+                    else if (!g_lexOnly) exec(c, k);
+                }
+                nops_ = 0;
+                arr_.clear();
             }
-            const uint8_t* s = p;
-            while (p < end && isRegular(*p)) ++p;
-            size_t len = size_t(p - s);
-            if (len == 0) {
-                ++p;
-                continue;
-            }
-            if (len <= 3) {
-                uint32_t k = 0;
-                for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
-                if (k == K("BI")) inlineImage(c, p, end);
-                else if (!g_lexOnly) exec(c, k);
-            }
-            nops_ = 0;
-            arr_.clear();
+            // Page contents in several streams: the next one, read when this one ends (operands may carry over).
+            if (!chain || !chain->next(p, n, nops_ > 0 || !arr_.empty())) break;
+            end = p + n;
         }
         // unwind
         while (!c.stack.empty()) {

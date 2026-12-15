@@ -48,6 +48,7 @@ enum : uint8_t {
     kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
     kStencil = 64,  // Image: ImageMask painted with the fill paint
     kChunked = 128,  // Path/Clip (compact): geometry split into subpath groups with bboxes
+    kOneBaseline = 128,  // Glyphs: every glyph on one baseline; positions stored as [y, x0, x1, ...]
 };
 
 struct Paint {
@@ -155,7 +156,7 @@ struct Cmd {
     uint32_t paint;   // index into paints
     uint32_t a;       // Path/Clip: first verb    | Glyphs: first glyph | Image/Instance/Shading: matrix index
     uint32_t b;       // Path/Clip: verb count    | Glyphs: count | font<<16 | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
-    uint32_t c;       // Path/Clip: first point   | Glyphs: run matrix index (2x2 text->DL, no translation)
+    uint32_t c;       // Path/Clip: first point   | Glyphs: first float of the run in DL::glyphPos (see there)
     int16_t bb[4];    // bbox x0, y0, x1, y1 in the DL's box frame, rounded outwards (DL::box / DL::setBox)
 };
 
@@ -211,6 +212,8 @@ struct DL {
         c.bb[0] = int16_t(std::max(-32768, c.bb[0] - k)); c.bb[1] = int16_t(std::max(-32768, c.bb[1] - k));
         c.bb[2] = int16_t(std::min(32767, c.bb[2] + k)); c.bb[3] = int16_t(std::min(32767, c.bb[3] + k));
     }
+    // Per glyph run: the index of its matrix in mats (2x2 text->DL, no translation; the float's bits), then the
+    // glyph origins in DL units: x0 y0 x1 y1 ..., or y x0 x1 ... when the run is flagged kOneBaseline.
     Vec<float> glyphPos;
     Vec<uint16_t> glyphs;   // glyph slots in the run's FontProgram (or raw codes without a FontStore)
     Vec<Mat> mats;
@@ -246,7 +249,7 @@ struct Stats {
 
 struct PageDL {
     std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
-    std::vector<Paint> paints;
+    DL::Vec<Paint> paints;  // one per distinct paint: may number millions
     std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
     std::vector<GroupInfo> groups;          // indexed by Instance Cmd::paint - 1
     std::vector<Shading> shadings;          // Shading cmd b / Paint fill|strokeShade - 1

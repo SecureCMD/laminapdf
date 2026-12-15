@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Content stream interpreter producing a display list (see interpreter.h).
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -375,7 +376,12 @@ private:
     std::pmr::monotonic_buffer_resource tmp_;
     std::unordered_map<const Dict*, std::unique_ptr<FontInfo>> fonts_;
     std::map<std::pair<const Dict*, std::string>, std::unique_ptr<CSInfo>> cs_;
-    std::unordered_map<Paint, uint32_t, PaintHash> paintIdx_;
+    // Paints and matrices repeat. Paints: open addressing over out_.paints (index + 1 per slot, at most half
+    // full), a few bytes per paint where a node-based map took ~60. Matrices: a small direct-mapped table per
+    // DL (mat index + 1), which finds repeats without growing with every distinct matrix.
+    std::vector<uint32_t> paintSlots_;
+    static constexpr size_t kMatSlots = 512;
+    std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
@@ -441,11 +447,40 @@ private:
     }
 
     uint32_t paintIndex(const Paint& p) {
-        auto it = paintIdx_.find(p);
-        if (it != paintIdx_.end()) return it->second;
-        uint32_t i = uint32_t(out_.paints.size());
+        if (paintSlots_.size() < (out_.paints.size() + 1) * 2) {  // grow (and rehash) at half full
+            std::vector<uint32_t>(std::max<size_t>(64, paintSlots_.size() * 2), 0).swap(paintSlots_);
+            const size_t mask = paintSlots_.size() - 1;
+            for (uint32_t i = 0; i < out_.paints.size(); ++i) {
+                size_t h = PaintHash{}(out_.paints[i]) & mask;
+                while (paintSlots_[h]) h = (h + 1) & mask;
+                paintSlots_[h] = i + 1;
+            }
+        }
+        const size_t mask = paintSlots_.size() - 1;
+        size_t h = PaintHash{}(p) & mask;
+        for (; paintSlots_[h]; h = (h + 1) & mask)
+            if (out_.paints[paintSlots_[h] - 1] == p) return paintSlots_[h] - 1;
+        const uint32_t i = uint32_t(out_.paints.size());
         out_.paints.push_back(p);
-        paintIdx_.emplace(p, i);
+        paintSlots_[h] = i + 1;
+        return i;
+    }
+    uint32_t matIndex(uint32_t dli, const Mat& m) {
+        static_assert(sizeof(Mat) == 6 * sizeof(double));
+        DL& dl = out_.dls[dli];
+        if (matSlots_.size() <= dli) matSlots_.resize(size_t(dli) + 1, std::array<uint32_t, kMatSlots>{});
+        uint64_t h = 0;
+        const double* v = &m.a;
+        for (int k = 0; k < 6; ++k) {
+            uint64_t bits;
+            memcpy(&bits, v + k, 8);
+            h = (h ^ bits) * 0x9E3779B97F4A7C15ull;
+        }
+        uint32_t& slot = matSlots_[dli][(h >> 32) & (kMatSlots - 1)];
+        if (slot && memcmp(&dl.mats[slot - 1], &m, sizeof(Mat)) == 0) return slot - 1;
+        const uint32_t i = uint32_t(dl.mats.size());
+        dl.mats.push_back(m);
+        slot = i + 1;
         return i;
     }
 
@@ -1107,6 +1142,8 @@ private:
         bool cid = g.font && g.font->cid;
         FontProgram* prog = g.font ? g.font->prog : nullptr;
         uint32_t g0 = uint32_t(dl.glyphs.size());
+        const uint32_t p0 = uint32_t(dl.glyphPos.size());
+        dl.glyphPos.push_back(0.f);  // run header: matrix index, set below
         float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
         size_t step = cid ? 2 : 1;
         Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
@@ -1128,7 +1165,20 @@ private:
             c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
         }
         uint32_t n = uint32_t(dl.glyphs.size()) - g0;
-        if (!n) return;
+        if (!n) {
+            dl.glyphPos.resize(p0);
+            return;
+        }
+        // Text on one baseline (the usual case) keeps its y once: [y, x0, x1, ...] instead of n pairs.
+        bool oneBaseline = true;
+        float* gp = dl.glyphPos.data() + p0 + 1;
+        for (uint32_t k = 1; k < n && oneBaseline; ++k) oneBaseline = memcmp(&gp[2 * k + 1], &gp[1], sizeof(float)) == 0;
+        if (oneBaseline) {
+            const float y = gp[1];
+            for (uint32_t k = 0; k < n; ++k) gp[1 + k] = gp[2 * k];  // never overwrites an x not yet moved
+            gp[0] = y;
+            dl.glyphPos.resize(size_t(p0) + 2 + n);
+        }
         float sz = float(std::max(std::hypot(run.a, run.b), std::hypot(run.c, run.d)));
         Paint p = g.paint;
         int tr = g.tr & 7;
@@ -1140,10 +1190,11 @@ private:
         if (!(fl & kStroke)) p.stroke = 0;
         if (!(fl & kFill) || !g.fillPattern) p.fillShade = 0;
         if (!(fl & kStroke) || !g.strokePattern) p.strokeShade = 0;
-        uint32_t mi = uint32_t(dl.mats.size());
-        dl.mats.push_back(Mat{run.a, run.b, run.c, run.d, 0, 0});
+        const uint32_t mi = matIndex(c.dl, Mat{run.a, run.b, run.c, run.d, 0, 0});
+        memcpy(&dl.glyphPos[p0], &mi, sizeof mi);
+        if (oneBaseline) fl |= kOneBaseline;
         uint32_t fi = g.font ? g.font->pageIdx : 0;
-        Cmd cmd{Op::Glyphs, fl, c.ocg, paintIndex(p), g0, n | fi << 16, mi, {}};
+        Cmd cmd{Op::Glyphs, fl, c.ocg, paintIndex(p), g0, n | fi << 16, p0, {}};
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;
@@ -1191,8 +1242,7 @@ private:
     void emitImage(Ctx& c, const Stream* is, uint32_t key, uint16_t ocg) {
         {
             DL& dl = out_.dls[c.dl];
-            uint32_t mi = uint32_t(dl.mats.size());
-            dl.mats.push_back(c.gs.ctm);
+            uint32_t mi = matIndex(c.dl, c.gs.ctm);
             Cmd cmd{Op::Image, 0, ocg, 0, mi, key, 0, {}};
             if (opt_.images) {
                 ImageEntry* ie = opt_.images->get(doc_, is);
@@ -1291,8 +1341,7 @@ private:
                 formCache_.emplace(ck, sub);
             }
             DL& dl = out_.dls[c.dl];
-            uint32_t mi = uint32_t(dl.mats.size());
-            dl.mats.push_back(c.gs.ctm);
+            uint32_t mi = matIndex(c.dl, c.gs.ctm);
             uint32_t gidx = 0;
             if (group) {
                 out_.groups.push_back(gi);
@@ -2024,8 +2073,7 @@ private:
                 uint16_t si = shadingRef(c, *e, g.ctm, false);
                 if (!si) break;
                 DL& dl = out_.dls[c.dl];
-                uint32_t mi = uint32_t(dl.mats.size());
-                dl.mats.push_back(g.ctm);
+                uint32_t mi = matIndex(c.dl, g.ctm);
                 Paint p{};
                 p.fill = withAlpha(0xffffffu, g.fillAlpha);
                 p.blend = g.paint.blend;

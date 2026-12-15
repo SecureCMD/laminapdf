@@ -258,6 +258,37 @@ TEST_CASE("render: text with a substituted standard font") {
     CHECK_EQ(marks, 0);
 }
 
+TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    auto inkIn = [](const Rendered& r, int x0, int y0, int x1, int y1) {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) n += R(r.at(x, y)) < 128;
+        return n;
+    };
+    // Text turned 90 degrees: the glyph origins differ in y, so the run keeps its pairs. Each H lands
+    // further up the page along one column.
+    Rendered v = render(onePage("BT /F1 20 Tf 0 1 -1 0 60 5 Tm (HHHH) Tj ET", res));
+    CHECK(v.st.glyphsDrawn >= 4);
+    for (int k = 0; k < 4; ++k) {  // device y runs down: the k-th H sits about 10 px above the previous one
+        const int yb = 94 - 10 * k;
+        CHECK(inkIn(v, 44, yb - 8, 62, yb) > 20);
+        CHECK_EQ(inkIn(v, 44, yb - 10, 62, yb - 8), 0);  // the gap between two glyphs
+    }
+    CHECK_EQ(inkIn(v, 0, 0, 42, 100), 0);
+    CHECK_EQ(inkIn(v, 63, 0, 100, 100), 0);
+    CHECK_EQ(inkIn(v, 0, 0, 100, 50), 0);
+    // Two strings at one size and the same rotation share one run matrix: both are drawn where they belong.
+    Rendered h = render(onePage("BT /F1 20 Tf 10 70 Td (HH) Tj 0 -50 Td (HH) Tj ET", res));
+    for (int yb : {16, 66})
+        for (int x0 : {11, 21}) {  // two H, 10 px apart, with a 2 px gap
+            CHECK(inkIn(h, x0, yb, x0 + 8, yb + 14) > 25);
+            CHECK_EQ(inkIn(h, x0 + 8, yb, x0 + 10, yb + 14), 0);
+        }
+    CHECK_EQ(inkIn(h, 31, 0, 100, 100), 0);
+    CHECK_EQ(inkIn(h, 0, 31, 100, 65), 0);
+}
+
 TEST_CASE("render: page rotation and crop box") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");

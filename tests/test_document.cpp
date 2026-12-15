@@ -182,6 +182,38 @@ TEST_CASE("document: cycles, missing objects, optional content defaults") {
     CHECK(d->ocgHiddenByDefault(6));
 }
 
+TEST_CASE("document: very deep page tree with attributes inherited from far ancestors") {
+    // Degenerate tree: node k holds [page k, node k+1]. Deeper than any recursion or depth limit would allow.
+    const int n = 20000;
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");  // 1
+    // objects 2.. : node k = 2 + 2k, page k = 3 + 2k
+    for (int k = 0; k < n; ++k) {
+        const int node = 2 + 2 * k, page = 3 + 2 * k;
+        std::string kids = std::to_string(page) + " 0 R";
+        if (k + 1 < n) kids += " " + std::to_string(node + 2) + " 0 R";
+        std::string extra = k == 0 ? " /MediaBox [0 0 200 300] /Rotate 90 /Resources << /Marker 1 >>" : "";
+        if (k == n / 2) extra = " /MediaBox [0 0 50 60]";
+        b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n - k) + extra + " >>");
+        b.add(k == n - 1 ? "<< /Type /Page /Rotate 180 >>" : "<< /Type /Page >>");
+    }
+    std::string err;
+    auto d = openStr(b.build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK_EQ(d->pages().size(), size_t(n));
+    const Page& first = d->pages()[0];
+    CHECK_EQ(first.box[3], 300.0);
+    CHECK_EQ(first.rotate, 90);
+    CHECK(first.resources && first.resources->get("Marker"));
+    const Page& deep = d->pages()[size_t(n / 2 + 1)];  // below the node that overrides the MediaBox
+    CHECK_EQ(deep.box[3], 60.0);
+    CHECK_EQ(deep.rotate, 90);
+    CHECK(deep.resources && deep.resources->get("Marker"));
+    CHECK_EQ(d->pages()[size_t(n - 1)].rotate, 180);
+    CHECK_EQ(d->pages()[size_t(n - 2)].box[3], 60.0);
+}
+
 TEST_CASE("document: rejects what is not a PDF") {
     std::string err;
     CHECK(openStr("", err) == nullptr);

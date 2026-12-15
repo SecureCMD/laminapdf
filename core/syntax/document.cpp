@@ -723,8 +723,7 @@ void Document::loadPages() {
     loadOptionalContent(root);
     const Obj* pagesObj = root->get("Pages");
     if (!pagesObj) return;
-    const double box[4] = {0, 0, 612, 792};
-    walkPages(*pagesObj, nullptr, box, 0, 0);
+    walkPages(*pagesObj);
 }
 
 void Document::loadOptionalContent(const Dict* root) {
@@ -747,41 +746,58 @@ void Document::loadOptionalContent(const Dict* root) {
     collect("ON", ocOn_);
 }
 
-void Document::walkPages(const Obj& node, const Dict* res, const double* box, int rot, int depth) {
-    if (depth > Parser::kMaxDepth) return;
-    const Dict* d = dictOf(node);
-    if (!d) return;
-    if (const Obj* r = d->get("Resources"))
-        if (const Dict* rd = dictOf(*r)) res = rd;
-    double m[4] = {box[0], box[1], box[2], box[3]};
-    auto readBox = [&](const char* key, double* outBox) {
-        const Obj* b = d->get(key);
-        if (!b) return;
-        Obj a = resolve(*b);
-        if (a.t == ObjType::Arr && a.a->v.size() >= 4)
-            for (int i = 0; i < 4; ++i) outBox[i] = resolve(a.a->v[size_t(i)]).num();
+// Iterative depth-first walk in document order. Trees may be arbitrarily deep (a degenerate tree of a million
+// levels is valid), so there is no depth limit and no recursion. Each intermediate node is expanded at most once,
+// which breaks cycles and ignores subtrees shared between parents; a leaf listed twice stays two pages.
+void Document::walkPages(const Obj& root) {
+    struct Frame {
+        Obj node;
+        const Dict* res;
+        double box[4];
+        int rot;
     };
-    readBox("MediaBox", m);
-    if (const Obj* ro = d->get("Rotate")) rot = toInt(resolve(*ro).num());
-    const Obj* kids = d->get("Kids");
-    Obj k = kids ? resolve(*kids) : Obj();
-    const Obj* type = d->get("Type");
-    const bool typedPage = type && type->isName("Page");
-    if (k.t == ObjType::Arr && !typedPage) {
-        if (!walking_.insert(d).second) return;  // a node that is its own ancestor
-        for (auto& kid : k.a->v) walkPages(kid, res, m, rot, depth + 1);
-        walking_.erase(d);
-        return;
+    std::vector<Frame> stack;
+    stack.push_back({root, nullptr, {0, 0, 612, 792}, 0});
+    std::unordered_set<const Dict*> visited;
+    while (!stack.empty()) {
+        Frame f = std::move(stack.back());
+        stack.pop_back();
+        const Dict* d = dictOf(f.node);
+        if (!d) continue;
+        const Dict* res = f.res;
+        if (const Obj* r = d->get("Resources"))
+            if (const Dict* rd = dictOf(*r)) res = rd;
+        double m[4] = {f.box[0], f.box[1], f.box[2], f.box[3]};
+        auto readBox = [&](const char* key, double* outBox) {
+            const Obj* b = d->get(key);
+            if (!b) return;
+            Obj a = resolve(*b);
+            if (a.t == ObjType::Arr && a.a->v.size() >= 4)
+                for (int i = 0; i < 4; ++i) outBox[i] = resolve(a.a->v[size_t(i)]).num();
+        };
+        readBox("MediaBox", m);
+        int rot = f.rot;
+        if (const Obj* ro = d->get("Rotate")) rot = toInt(resolve(*ro).num());
+        const Obj* kids = d->get("Kids");
+        Obj k = kids ? resolve(*kids) : Obj();
+        const Obj* type = d->get("Type");
+        const bool typedPage = type && type->isName("Page");
+        if (k.t == ObjType::Arr && !typedPage) {
+            if (!visited.insert(d).second) continue;
+            const auto& v = k.a->v;
+            for (size_t i = v.size(); i-- > 0;) stack.push_back({v[i], res, {m[0], m[1], m[2], m[3]}, rot});
+            continue;
+        }
+        const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
+        if (!isPage) continue;
+        Page pg;
+        pg.dict = d;
+        pg.resources = res;
+        memcpy(pg.box, m, sizeof(m));
+        readBox("CropBox", pg.box);
+        pg.rotate = rot;
+        pages_.push_back(pg);
     }
-    const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
-    if (!isPage) return;
-    Page pg;
-    pg.dict = d;
-    pg.resources = res;
-    memcpy(pg.box, m, sizeof(m));
-    readBox("CropBox", pg.box);
-    pg.rotate = rot;
-    pages_.push_back(pg);
 }
 
 }  // namespace lamina

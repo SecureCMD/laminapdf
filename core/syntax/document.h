@@ -89,7 +89,7 @@ private:
     bool repair();
     void loadPages();
     void loadOptionalContent(const Dict* root);
-    void walkPages(const Obj& node, const Dict* res, const double* box, int rot, int depth);
+    void walkPages(const Obj& root);
     Obj loadObject(uint32_t num);
     Obj parseIndirectAt(uint64_t off);
     ObjStm* objStm(uint32_t num);
@@ -111,7 +111,6 @@ private:
     std::unique_ptr<StandardSecurity> security_;
     uint32_t encryptNum_ = 0;  // the encryption dictionary's object, which is never decrypted
     std::vector<Page> pages_;
-    std::unordered_set<const Dict*> walking_;  // page tree nodes on the current path
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
     std::unordered_map<uint64_t, const Stream*> inline_;

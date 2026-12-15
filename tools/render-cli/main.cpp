@@ -135,7 +135,10 @@ int main(int argc, char** argv) {
     if (!doc) { fprintf(stderr, "open failed: %s\n", err.c_str()); return 1; }
     if (doc->pages().empty()) { fprintf(stderr, "document has no pages\n"); return 1; }
     const double openMs = msSince(t0);
-    page = std::clamp(page, 1, int(doc->pages().size()));
+    if (page < 1 || size_t(page) > doc->pages().size()) {
+        fprintf(stderr, "page %d out of range (document has %zu pages)\n", page, doc->pages().size());
+        return 1;
+    }
     const Page& pg = doc->pages()[size_t(page - 1)];
 
     FontStore fonts(fontDir);

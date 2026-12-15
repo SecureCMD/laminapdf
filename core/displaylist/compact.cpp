@@ -50,10 +50,15 @@ void encodeRun(DL::Vec<uint8_t>& g, const uint8_t* v, uint32_t nv, const float* 
     }
     static constexpr uint8_t kLen[4] = {0, 1, 2, 4};
     const double iq = 1.0 / q;
+    // Coordinates beyond what the quantum spans (the range is capped at 1e30 units) are clamped to it.
+    auto quant = [](double v) {
+        constexpr double kLim = double(1 << 29);
+        return int32_t(std::lrint(v >= -kLim ? (v <= kLim ? v : kLim) : (v < 0 ? -kLim : 0)));
+    };
     int32_t px = ox, py = oy;
     uint8_t* ctrl = nullptr;
     for (uint32_t k = 0; k < np; ++k) {
-        int32_t x = int32_t(std::lrint(double(pt[k * 2]) * iq)), y = int32_t(std::lrint(double(pt[k * 2 + 1]) * iq));
+        int32_t x = quant(double(pt[k * 2]) * iq), y = quant(double(pt[k * 2 + 1]) * iq);
         uint32_t zx = zig32(int64_t(x) - px), zy = zig32(int64_t(y) - py);
         uint8_t lx = lenClass(zx), ly = lenClass(zy);
         if (!(k & 1)) { ctrl = o++; *ctrl = uint8_t(lx | ly << 2); }
@@ -382,6 +387,8 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
             while (ext / q > kMaxQuanta) q *= 2;
             s->q = q;
             s->ext = ext;
+            mx = std::clamp(mx, -ext, ext);  // a range capped at 1e30 may not reach the smallest coordinate
+            my = std::clamp(my, -ext, ext);
             s->ox = int32_t(std::floor(mx / q));
             s->oy = int32_t(std::floor(my / q));
             s->g.reserve(d.pts.size() * 3 / 2 + d.cmds.size() * 4);

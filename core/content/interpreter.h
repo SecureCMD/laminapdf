@@ -14,6 +14,10 @@ struct InterpOptions {
     FontStore* fonts = nullptr;  // resolve glyph outlines (one store per document)
     ImageStore* images = nullptr;  // image XObjects (one store per document)
     ColorStore* color = nullptr;   // colour spaces, ICC profiles, CMYK conversion (one per document)
+    // Compact the display list (compactDL) as it is built: the page's raw path buffers stay small instead of
+    // holding every path of the page until the end. The result is compacted either way.
+    bool compact = false;
+    size_t compactBatchPts = size_t(1) << 20;  // raw point coordinates per batch (small in tests)
 };
 
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt);

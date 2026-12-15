@@ -442,6 +442,7 @@ private:
         }
         c.verbs.clear();
         c.pts.clear();
+        if (opt_.compact && c.dl == 0 && dl.pts.size() >= opt_.compactBatchPts) compactPartial(dl);
     }
 
     void popClips(Ctx& c, int toDepth) {
@@ -2049,8 +2050,11 @@ private:
 
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
-    Interp in(doc, out, opt);
-    in.runPage(page);
+    {
+        Interp in(doc, out, opt);
+        in.runPage(page);
+    }
+    if (opt.compact) compactDL(out);
     return true;
 }
 

@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
     iopt.fonts = &fonts;
     iopt.images = &images;
     iopt.color = &color;
+    iopt.compact = compact;  // compacted while interpreting (the compact column is then ~0)
 
     auto t1 = clk::now();
     PageDL pd;

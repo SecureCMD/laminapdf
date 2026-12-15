@@ -82,6 +82,8 @@ void renderPages(Document& doc, size_t maxPages, int width) {
     for (size_t i = 0; i < n; ++i) {
         const Page pg = doc.page(i);
         PageDL pd;
+        io.compact = (i & 1) == 0;  // even pages: compacted while interpreting, in small batches
+        io.compactBatchPts = 64;
         interpretPage(doc, pg, pd, io);
         compactDL(pd);
         Viewport vp = fitViewport(pd, pg.rotate, width, i == 1 ? 8.0 : 0.0);

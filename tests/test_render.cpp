@@ -67,6 +67,8 @@ struct RenderSetup {
     bool simd = true;
     ColorOptions color;
     ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
+    bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
+    size_t compactBatch = 64;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -82,6 +84,8 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     InterpOptions io;
     io.fonts = &fonts;
     io.images = &images;
+    io.compact = rs.compactLive;
+    io.compactBatchPts = rs.compactBatch;
     io.color = &color;
     const Page pg = doc->page(0);
     interpretPage(*doc, pg, r.pd, io);
@@ -492,4 +496,42 @@ TEST_CASE("render: images are cached at the needed level, evicted by budget and 
     Rendered f = render(pdf, fresh);
     CHECK(z.px == f.px);
     CHECK(near(z.at(1, 1), 0, 0, 0, 40) || near(z.at(1, 1), 255, 0, 0, 40));  // the checker is resolved again
+}
+
+TEST_CASE("render: compacting while interpreting gives the same page") {
+    // Many small paths (many batches), repeated geometry (shared encodings across batches), a long path split
+    // into groups, a clip, and a form; then the same with a path far outside the quantum's range, which makes
+    // the early compaction fall back to the raw encoding.
+    auto content = [](bool far) {
+        std::string s = "0.2 w ";
+        for (int i = 0; i < 300; ++i) {
+            const int x = (i * 37) % 97, y = (i * 53) % 89;
+            s += std::to_string(x) + " " + std::to_string(y) + " m " + std::to_string(x + 3) + " " +
+                 std::to_string(y + 1) + " l " + std::to_string(x + 1) + " " + std::to_string(y + 4) + " l h " +
+                 (i % 3 ? "S " : "f ");
+            if (i % 50 == 0) s += "10 10 5 5 re f ";  // the same rectangle again and again
+            if (far && i == 150) s += "4000000 4000000 m 4000010 4000000 l S ";
+        }
+        s += "q 5 5 80 80 re W n ";
+        for (int k = 0; k < 400; ++k) s += std::to_string(k % 2 ? 5 + k / 5 : 85 - k / 5) + " " + std::to_string(5 + k / 5) + (k ? " l " : " m ");
+        s += "S Q /F Do";
+        return s;
+    };
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "20 20 m 80 30 l 50 90 l f");
+    for (bool far : {false, true}) {
+        const std::string pdf = onePage(content(far), "/XObject << /F 5 0 R >>", "", {form});
+        RenderSetup raw;
+        raw.compact = false;
+        RenderSetup after;  // compactDL once interpretation is over
+        RenderSetup live;
+        live.compactLive = true;
+        live.compact = false;
+        Rendered a = render(pdf, raw), b = render(pdf, after), c = render(pdf, live);
+        CHECK(a.ok && b.ok && c.ok);
+        CHECK(b.px == c.px);
+        CHECK(c.pd.dls[0].gq != 0);  // compacted in the end either way
+        int diff = 0;
+        for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != c.px[i];
+        CHECK(diff < int(a.px.size() / 100));  // compaction quantizes points to 1/512 unit
+    }
 }

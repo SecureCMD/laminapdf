@@ -164,6 +164,8 @@ struct Box {
     float operator[](int i) const { return v[i]; }
 };
 
+struct CompactState;  // compaction in progress (compact.cpp)
+
 // Path geometry has two encodings. Raw (as produced by the interpreter): Cmd.a = first verb in DL::verbs,
 // Cmd.b = verb count, Cmd.c = first point in DL::pts. Compact (after compactDL): Cmd.a = byte offset in
 // DL::geom, Cmd.b = verb count, Cmd.c = point count. Read paths through pathData() only.
@@ -178,6 +180,10 @@ struct DL {
     // Box frame: command bboxes are int16 steps of fs around (fcx, fcy). Boxes beyond the frame are clamped
     // to it, so the frame must cover everything that can be viewed (page DL: page box with margin; forms: BBox).
     float fcx = 0, fcy = 0, fs = 32.f;
+    // Compaction started while interpreting (compactPartial): paths of cmds before the state's mark are already
+    // encoded there, the rest are raw. compactDL finishes it; until then gq stays 0 and the DL must not be drawn.
+    std::shared_ptr<CompactState> cs;
+    bool noPartial = false;  // coordinates beyond the early quantum: compacted at the end only
     void setFrame(double x0, double y0, double x1, double y1) {
         double w = std::max(x1 - x0, y1 - y0);
         if (!(w > 0) || !std::isfinite(w)) return;
@@ -285,5 +291,7 @@ inline PathData pathData(const DL& d, const Cmd& c, PathScratch& s) {
 // Re-encodes every DL of the page compactly (quantum 1/512 page unit, adapted to form instance scales);
 // expands command bboxes by one quantum so culling stays conservative. Returns bytes before/after.
 std::pair<size_t, size_t> compactDL(PageDL& pd);
+// Encodes the raw paths added since the last call and reuses the raw buffers (page DL, while interpreting).
+void compactPartial(DL& d);
 
 }  // namespace lamina

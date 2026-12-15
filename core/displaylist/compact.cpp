@@ -144,6 +144,203 @@ PathData decodePathCulled(const DL& d, const Cmd& c, PathScratch& s, const Mat& 
     return {s.verbs.get(), nv, s.pts.get()};
 }
 
+// Compaction state of one DL. compactDL creates and finishes it in one go; compactPartial (page DL, while the
+// interpreter runs) keeps it between batches so the raw verb/point buffers can be reused.
+struct CompactState {
+    float q = 0;
+    int32_t ox = 0, oy = 0;
+    float ext = 0;      // largest |coordinate| seen (for gExactF)
+    uint32_t done = 0;  // cmds [0, done) are encoded in g
+    std::vector<uint8_t> g;
+    struct Seen { uint64_t h; uint32_t off, len, nv, used; };
+    std::vector<Seen> seen;
+    size_t used = 0;
+    size_t dedup = 0, chunked = 0;
+    std::vector<uint32_t> subStart, subPt;
+};
+
+namespace {
+
+constexpr float kMaxQuanta = float(1 << 29);  // deltas must fit int32
+
+// Origin and range of the paths in cmds [from, to) (min corner and largest |coordinate|).
+void rangeOf(const DL& d, uint32_t from, uint32_t to, float& mx, float& my, float& ext) {
+    // from the command bboxes (they bound every point; a pass over the points is a serial min/max chain)
+    for (uint32_t i = from; i < to; ++i) {
+        const Cmd& c = d.cmds[i];
+        if ((c.op != Op::Path && c.op != Op::ClipPush) || c.bb[0] > c.bb[2]) continue;
+        Box b = d.box(c);
+        mx = std::min(mx, b[0]); my = std::min(my, b[1]);
+        ext = std::max({ext, std::fabs(b[0]), std::fabs(b[1]), std::fabs(b[2]), std::fabs(b[3])});
+    }
+    // frame clamping: points may lie outside a clamped box; take the range from the points then
+    for (uint32_t i = from; i < to; ++i) {
+        const Cmd& c = d.cmds[i];
+        if ((c.op == Op::Path || c.op == Op::ClipPush) && c.bb[0] <= c.bb[2] &&
+            (c.bb[0] == -32768 || c.bb[1] == -32768 || c.bb[2] == 32767 || c.bb[3] == 32767)) {
+            const float* pt = d.pts.data() + size_t(c.c) * 2;
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < c.b; ++k) n += pointsOf(Verb(d.verbs[c.a + k]));
+            for (uint32_t k = 0; k < n; ++k) {
+                mx = std::min(mx, pt[k * 2]); my = std::min(my, pt[k * 2 + 1]);
+                ext = std::max({ext, std::fabs(pt[k * 2]), std::fabs(pt[k * 2 + 1])});
+            }
+        }
+    }
+    if (!(ext < 1e30f)) ext = 1e30f;
+}
+
+// Encodes the raw paths of cmds [s.done, end) into s.g.
+void encodeRange(DL& d, CompactState& s) {
+    const float q = s.q;
+    if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0, 0});
+    for (uint32_t ci = s.done; ci < d.cmds.size(); ++ci) {
+        Cmd& c = d.cmds[ci];
+        if (c.op != Op::Path && c.op != Op::ClipPush) continue;
+        const uint8_t* v = d.verbs.data() + c.a;
+        const float* pt = d.pts.data() + size_t(c.c) * 2;
+        std::vector<uint8_t>& g = s.g;
+        s.subStart.clear(); s.subPt.clear();
+        uint32_t np = 0;
+        for (uint32_t k = 0; k < c.b; ++k) {
+            if (Verb(v[k]) == Verb::Move) { s.subStart.push_back(k); s.subPt.push_back(np); }
+            np += pointsOf(Verb(v[k]));
+        }
+        size_t start = g.size();
+        bool chunk = np >= 2 * kGroupPts && s.subStart.size() >= 2 && s.subStart[0] == 0;
+        if (!chunk) {
+            encodeRun(g, v, c.b, pt, np, q, s.ox, s.oy);
+        } else {
+            // groups of whole subpaths, ~kGroupPts points each (drawing order is usually spatially coherent)
+            std::vector<std::pair<uint32_t, uint32_t>> bounds;  // subpath index ranges
+            for (size_t s0 = 0; s0 < s.subStart.size();) {
+                size_t s1 = s0 + 1;
+                while (s1 < s.subStart.size() && s.subPt[s1] - s.subPt[s0] < kGroupPts) ++s1;
+                bounds.push_back({uint32_t(s0), uint32_t(s1)});
+                s0 = s1;
+            }
+            uint32_t ng = uint32_t(bounds.size());
+            g.resize(start + 4 + size_t(ng) * sizeof(GroupDir));
+            memcpy(&g[start], &ng, 4);
+            for (uint32_t gi = 0; gi < ng; ++gi) {
+                uint32_t sa = bounds[gi].first, sb = bounds[gi].second;
+                uint32_t v0 = s.subStart[sa], v1 = sb < s.subStart.size() ? s.subStart[sb] : c.b;
+                uint32_t p0 = s.subPt[sa], p1 = sb < s.subStart.size() ? s.subPt[sb] : np;
+                GroupDir gd{uint32_t(g.size() - start), v1 - v0, p1 - p0, {1e30f, 1e30f, -1e30f, -1e30f}};
+                for (uint32_t k = p0; k < p1; ++k) {
+                    gd.bb[0] = std::min(gd.bb[0], pt[k * 2]); gd.bb[2] = std::max(gd.bb[2], pt[k * 2]);
+                    gd.bb[1] = std::min(gd.bb[1], pt[k * 2 + 1]); gd.bb[3] = std::max(gd.bb[3], pt[k * 2 + 1]);
+                }
+                gd.bb[0] -= q; gd.bb[1] -= q; gd.bb[2] += q; gd.bb[3] += q;
+                memcpy(&g[start + 4 + size_t(gi) * sizeof(GroupDir)], &gd, sizeof gd);
+                encodeRun(g, v + v0, v1 - v0, pt + size_t(p0) * 2, p1 - p0, q, s.ox, s.oy);
+            }
+            c.flags |= kChunked;
+            s.chunked++;
+        }
+        // identical geometry (repeated clips, symbols drawn in place) shares one encoding
+        uint64_t h = 0x9E3779B97F4A7C15ull ^ c.b ^ (uint64_t(chunk) << 40);
+        {
+            size_t k = start, e = g.size();
+            for (; k + 8 <= e; k += 8) { uint64_t w; memcpy(&w, &g[k], 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
+            for (; k < e; ++k) h = (h ^ g[k]) * 0x100000001b3ull;
+        }
+        uint32_t off = uint32_t(start), len = uint32_t(g.size() - start);
+        if (s.used * 2 >= s.seen.size()) {  // keep the table at most half full (open addressing)
+            std::vector<CompactState::Seen> old(s.seen.size() * 2, CompactState::Seen{0, 0, 0, 0, 0});
+            old.swap(s.seen);
+            const size_t m = s.seen.size() - 1;
+            for (const auto& e : old)
+                if (e.used)
+                    for (size_t slot = e.h & m;; slot = (slot + 1) & m)
+                        if (!s.seen[slot].used) { s.seen[slot] = e; break; }
+        }
+        const size_t mask = s.seen.size() - 1;
+        for (size_t slot = h & mask;; slot = (slot + 1) & mask) {
+            CompactState::Seen& e = s.seen[slot];
+            if (!e.used) { e = CompactState::Seen{h, off, len, c.b, 1}; s.used++; break; }
+            if (e.h == h && e.len == len && e.nv == c.b && memcmp(&g[e.off], &g[start], len) == 0) {
+                off = e.off;
+                g.resize(start);
+                s.dedup++;
+                break;
+            }
+        }
+        c.a = off;
+        c.c = np;
+        d.growBox(c, q);
+    }
+    s.done = uint32_t(d.cmds.size());
+}
+
+// Back to the raw encoding (a batch found coordinates the chosen quantum cannot hold): the encoded paths are
+// decoded in front of the raw tail.
+void undoPartial(DL& d, CompactState& s) {
+    DL t;
+    t.geom = std::move(s.g);
+    t.geom.insert(t.geom.end(), 4, 0);
+    t.gq = s.q; t.gox = s.ox; t.goy = s.oy;
+    std::vector<uint8_t> verbs;
+    std::vector<float> pts;
+    std::vector<uint8_t> vb;
+    std::vector<float> pb;
+    for (uint32_t i = 0; i < s.done; ++i) {
+        Cmd& c = d.cmds[i];
+        if (c.op != Op::Path && c.op != Op::ClipPush) continue;
+        vb.resize(c.b);
+        pb.resize(size_t(c.c) * 2);
+        decodePathInto(t, c, vb.data(), pb.data());
+        c.flags = uint8_t(c.flags & ~kChunked);
+        const uint32_t v0 = uint32_t(verbs.size()), p0 = uint32_t(pts.size() / 2);
+        verbs.insert(verbs.end(), vb.begin(), vb.end());
+        pts.insert(pts.end(), pb.begin(), pb.end());
+        c.a = v0;
+        c.c = p0;
+    }
+    const uint32_t vs = uint32_t(verbs.size()), ps = uint32_t(pts.size() / 2);
+    for (uint32_t i = s.done; i < d.cmds.size(); ++i) {
+        Cmd& c = d.cmds[i];
+        if (c.op != Op::Path && c.op != Op::ClipPush) continue;
+        c.a += vs;
+        c.c += ps;
+    }
+    verbs.insert(verbs.end(), d.verbs.begin(), d.verbs.end());
+    pts.insert(pts.end(), d.pts.begin(), d.pts.end());
+    d.verbs.swap(verbs);
+    d.pts.swap(pts);
+    d.cs.reset();
+}
+
+}  // namespace
+
+void compactPartial(DL& d) {
+    if (d.gq != 0 || d.noPartial) return;
+    if (!d.cs) {
+        // page DL: drawn at scale 1, so the quantum is known before the paths are; the origin is the frame
+        auto s = std::make_shared<CompactState>();
+        s->q = float(1.0 / 512);
+        const float fx0 = d.fcx - 32768.f * d.fs, fy0 = d.fcy - 32768.f * d.fs;
+        const float fext = std::max({std::fabs(fx0), std::fabs(fy0), std::fabs(d.fcx + 32768.f * d.fs),
+                                     std::fabs(d.fcy + 32768.f * d.fs)});
+        if (!(fext / s->q < kMaxQuanta)) return;  // a frame this large: compact at the end instead
+        s->ox = int32_t(std::floor(fx0 / s->q));
+        s->oy = int32_t(std::floor(fy0 / s->q));
+        d.cs = std::move(s);
+    }
+    CompactState& s = *d.cs;
+    float mx = 1e30f, my = 1e30f, ext = 0;
+    rangeOf(d, s.done, uint32_t(d.cmds.size()), mx, my, ext);
+    if (!(ext / s.q <= kMaxQuanta)) {  // beyond what this quantum holds: give up on compacting early
+        undoPartial(d, s);
+        d.noPartial = true;
+        return;
+    }
+    s.ext = std::max(s.ext, ext);
+    encodeRange(d, s);
+    d.verbs.clear();  // the paths so far live in s.g now; the buffers are reused for the next ones
+    d.pts.clear();
+}
+
 std::pair<size_t, size_t> compactDL(PageDL& pd) {
     size_t before = pd.bytes();
     size_t dedup = 0, chunked = 0;
@@ -156,114 +353,45 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
             if (c.op == Op::Instance && c.b < pd.dls.size() && c.b > i)
                 scale[c.b] = std::max(scale[c.b], scale[i] * std::max(1e-6, pd.dls[i].mats[c.a].scale()));
     }
-    std::vector<uint32_t> subStart;  // per path: verb index, point index of each subpath start
-    std::vector<uint32_t> subPt;
     for (size_t i = 0; i < pd.dls.size(); ++i) {
         DL& d = pd.dls[i];
         if (d.gq != 0) continue;
-        // quantum: 1/256 page unit, as a power of two in this DL's units
-        constexpr double qbase = 1.0 / 512;  // 1/512 page unit
-        float q = float(std::ldexp(1.0, int(std::floor(std::log2(qbase / scale[i])))));
-        // origin and range from the command bboxes (they bound every point; a pass over the points is
-        // a serial min/max chain over tens of MB)
-        float mx = 1e30f, my = 1e30f, ext = 0;
-        for (const Cmd& c : d.cmds) {
-            if ((c.op != Op::Path && c.op != Op::ClipPush) || c.bb[0] > c.bb[2]) continue;
-            Box b = d.box(c);
-            mx = std::min(mx, b[0]); my = std::min(my, b[1]);
-            ext = std::max({ext, std::fabs(b[0]), std::fabs(b[1]), std::fabs(b[2]), std::fabs(b[3])});
+        if (d.cs) {  // started while interpreting: encode the rest with the same quantum and origin
+            float mx = 1e30f, my = 1e30f, ext = 0;
+            rangeOf(d, d.cs->done, uint32_t(d.cmds.size()), mx, my, ext);
+            if (!(ext / d.cs->q <= kMaxQuanta)) undoPartial(d, *d.cs);
+            else d.cs->ext = std::max(d.cs->ext, ext);
         }
-        // frame clamping: points may lie outside a clamped box; take the range from the points then
-        for (const Cmd& c : d.cmds)
-            if ((c.op == Op::Path || c.op == Op::ClipPush) && c.bb[0] <= c.bb[2] &&
-                (c.bb[0] == -32768 || c.bb[1] == -32768 || c.bb[2] == 32767 || c.bb[3] == 32767)) {
-                const float* pt = d.pts.data() + size_t(c.c) * 2;
-                uint32_t n = 0;
-                for (uint32_t k = 0; k < c.b; ++k) n += pointsOf(Verb(d.verbs[c.a + k]));
-                for (uint32_t k = 0; k < n; ++k) {
-                    mx = std::min(mx, pt[k * 2]); my = std::min(my, pt[k * 2 + 1]);
-                    ext = std::max({ext, std::fabs(pt[k * 2]), std::fabs(pt[k * 2 + 1])});
-                }
-            }
-        if (mx > 1e29f) { mx = 0; my = 0; }
-        if (!(ext < 1e30f)) ext = 1e30f;
-        while (ext / q > float(1 << 29)) q *= 2;  // deltas must fit int32
-        int32_t ox = int32_t(std::floor(mx / q)), oy = int32_t(std::floor(my / q));
-        std::vector<uint8_t> g;
-        g.reserve(d.pts.size() * 3 / 2 + d.cmds.size() * 4);
-        struct Seen { uint64_t h; uint32_t off, len, nv, used; };
-        size_t tcap = 16;
-        while (tcap < d.cmds.size() * 2) tcap <<= 1;
-        std::vector<Seen> seen(tcap, Seen{0, 0, 0, 0, 0});  // open addressing, linear probing
-        for (Cmd& c : d.cmds) {
-            if (c.op != Op::Path && c.op != Op::ClipPush) continue;
-            const uint8_t* v = d.verbs.data() + c.a;
-            const float* pt = d.pts.data() + size_t(c.c) * 2;
-            subStart.clear(); subPt.clear();
-            uint32_t np = 0;
-            for (uint32_t k = 0; k < c.b; ++k) {
-                if (Verb(v[k]) == Verb::Move) { subStart.push_back(k); subPt.push_back(np); }
-                np += pointsOf(Verb(v[k]));
-            }
-            size_t start = g.size();
-            bool chunk = np >= 2 * kGroupPts && subStart.size() >= 2 && subStart[0] == 0;
-            if (!chunk) {
-                encodeRun(g, v, c.b, pt, np, q, ox, oy);
-            } else {
-                // groups of whole subpaths, ~kGroupPts points each (drawing order is usually spatially coherent)
-                std::vector<std::pair<uint32_t, uint32_t>> bounds;  // subpath index ranges
-                for (size_t s0 = 0; s0 < subStart.size();) {
-                    size_t s1 = s0 + 1;
-                    while (s1 < subStart.size() && subPt[s1] - subPt[s0] < kGroupPts) ++s1;
-                    bounds.push_back({uint32_t(s0), uint32_t(s1)});
-                    s0 = s1;
-                }
-                uint32_t ng = uint32_t(bounds.size());
-                g.resize(start + 4 + size_t(ng) * sizeof(GroupDir));
-                memcpy(&g[start], &ng, 4);
-                for (uint32_t gi = 0; gi < ng; ++gi) {
-                    uint32_t sa = bounds[gi].first, sb = bounds[gi].second;
-                    uint32_t v0 = subStart[sa], v1 = sb < subStart.size() ? subStart[sb] : c.b;
-                    uint32_t p0 = subPt[sa], p1 = sb < subStart.size() ? subPt[sb] : np;
-                    GroupDir gd{uint32_t(g.size() - start), v1 - v0, p1 - p0, {1e30f, 1e30f, -1e30f, -1e30f}};
-                    for (uint32_t k = p0; k < p1; ++k) {
-                        gd.bb[0] = std::min(gd.bb[0], pt[k * 2]); gd.bb[2] = std::max(gd.bb[2], pt[k * 2]);
-                        gd.bb[1] = std::min(gd.bb[1], pt[k * 2 + 1]); gd.bb[3] = std::max(gd.bb[3], pt[k * 2 + 1]);
-                    }
-                    gd.bb[0] -= q; gd.bb[1] -= q; gd.bb[2] += q; gd.bb[3] += q;
-                    memcpy(&g[start + 4 + size_t(gi) * sizeof(GroupDir)], &gd, sizeof gd);
-                    encodeRun(g, v + v0, v1 - v0, pt + size_t(p0) * 2, p1 - p0, q, ox, oy);
-                }
-                c.flags |= kChunked;
-                chunked++;
-            }
-            // identical geometry (repeated clips, symbols drawn in place) shares one encoding
-            uint64_t h = 0x9E3779B97F4A7C15ull ^ c.b ^ (uint64_t(chunk) << 40);
-            {
-                size_t k = start, e = g.size();
-                for (; k + 8 <= e; k += 8) { uint64_t w; memcpy(&w, &g[k], 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
-                for (; k < e; ++k) h = (h ^ g[k]) * 0x100000001b3ull;
-            }
-            uint32_t off = uint32_t(start), len = uint32_t(g.size() - start);
-            for (size_t slot = h & (tcap - 1);; slot = (slot + 1) & (tcap - 1)) {
-                Seen& e = seen[slot];
-                if (!e.used) { e = Seen{h, off, len, c.b, 1}; break; }
-                if (e.h == h && e.len == len && e.nv == c.b && memcmp(&g[e.off], &g[start], len) == 0) {
-                    off = e.off;
-                    g.resize(start);
-                    dedup++;
-                    break;
-                }
-            }
-            c.a = off;
-            c.c = np;
-            d.growBox(c, q);
+        if (!d.cs) {
+            // quantum: 1/512 page unit, as a power of two in this DL's units
+            constexpr double qbase = 1.0 / 512;
+            auto s = std::make_shared<CompactState>();
+            float q = float(std::ldexp(1.0, int(std::floor(std::log2(qbase / scale[i])))));
+            float mx = 1e30f, my = 1e30f, ext = 0;
+            rangeOf(d, 0, uint32_t(d.cmds.size()), mx, my, ext);
+            if (mx > 1e29f) { mx = 0; my = 0; }
+            while (ext / q > kMaxQuanta) q *= 2;
+            s->q = q;
+            s->ext = ext;
+            s->ox = int32_t(std::floor(mx / q));
+            s->oy = int32_t(std::floor(my / q));
+            s->g.reserve(d.pts.size() * 3 / 2 + d.cmds.size() * 4);
+            size_t tcap = 16;
+            while (tcap < d.cmds.size() * 2) tcap <<= 1;
+            s->seen.assign(tcap, CompactState::Seen{0, 0, 0, 0, 0});
+            d.cs = std::move(s);
         }
+        CompactState& s = *d.cs;
+        encodeRange(d, s);
+        std::vector<uint8_t>& g = s.g;
         g.insert(g.end(), 4, 0);  // padding for 4-byte loads
         g.shrink_to_fit();
         d.geom.swap(g);
-        d.gq = q; d.gox = ox; d.goy = oy;
-        d.gExactF = ext / q < float(1 << 23);
+        d.gq = s.q; d.gox = s.ox; d.goy = s.oy;
+        d.gExactF = s.ext / s.q < float(1 << 23);
+        dedup += s.dedup;
+        chunked += s.chunked;
+        d.cs.reset();
         std::vector<uint8_t>().swap(d.verbs);
         std::vector<float>().swap(d.pts);
         d.cmds.shrink_to_fit();

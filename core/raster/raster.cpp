@@ -403,6 +403,21 @@ struct BandScratch {
     static constexpr size_t kKeep = 2, kMaxBytes = size_t(16) << 20;
 };
 
+struct LatData {
+    std::vector<float> dev, rowY;
+};
+struct LatShare {
+    static constexpr size_t kMax = 4;  // entries kept (bands holding one keep it alive regardless)
+    struct Entry {
+        const Shading* s;
+        size_t lv;
+        Mat m;
+        std::shared_ptr<const LatData> d;
+    };
+    std::mutex mu;
+    std::vector<Entry> entries;
+};
+
 class Band {
 public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
@@ -904,7 +919,12 @@ private:
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
-        const Mat& R = d.mats[c.c];
+        uint32_t mi;
+        memcpy(&mi, &d.glyphPos[c.c], sizeof mi);
+        if (mi >= d.mats.size()) return;
+        const Mat& R = d.mats[mi];
+        const float* gp = d.glyphPos.data() + c.c + 1;
+        const bool oneBaseline = c.flags & kOneBaseline;
         Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
         if (em < 0.05f) return;
@@ -915,7 +935,7 @@ private:
                 if (wdev >= 1.f) hw = wdev * 0.5f;
             }
             for (uint32_t i = 0; i < n; ++i) {
-                float x = d.glyphPos[(c.a + i) * 2], y = d.glyphPos[(c.a + i) * 2 + 1];
+                float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
                 Pt o = xf(M, x, y);
                 float r = em * 1.5f + hw;
                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
@@ -1706,32 +1726,19 @@ private:
             const bool useT = lut && L.t.size() == size_t(L.w) * size_t(L.h);
             if (!useT && L.c.size() != size_t(L.w) * size_t(L.h)) return nullptr;
             // Device-space vertices of the level, once per (shading, transform); bands reuse them.
-            if (latKey_ != ref || latLevel_ != lv || !(latM_.a == dev.a && latM_.b == dev.b && latM_.c == dev.c &&
-                                                       latM_.d == dev.d && latM_.e == dev.e && latM_.f == dev.f)) {
+            if (!lat_ || latKey_ != ref || latLevel_ != lv || memcmp(&latM_, &dev, sizeof(Mat)) != 0) {
                 latKey_ = ref; latLevel_ = lv; latM_ = dev;
-                latDev_.resize(L.xy.size());
-                for (size_t k = 0; k + 1 < L.xy.size(); k += 2) {
-                    Pt q = xf(dev, L.xy[k], L.xy[k + 1]);
-                    latDev_[k] = q.x; latDev_[k + 1] = q.y;
-                }
-                latRowY_.assign(size_t(L.h > 1 ? L.h - 1 : 0) * 2, 0.f);  // y range of each strip of cells
-                for (int r = 0; r + 1 < L.h; ++r) {
-                    float lo = 1e30f, hi = -1e30f;
-                    for (int rr = r; rr <= r + 1; ++rr)
-                        for (int i = 0; i < L.w; ++i) {
-                            float y = latDev_[(size_t(rr) * size_t(L.w) + size_t(i)) * 2 + 1];
-                            lo = std::min(lo, y); hi = std::max(hi, y);
-                        }
-                    latRowY_[size_t(r) * 2] = lo; latRowY_[size_t(r) * 2 + 1] = hi;
-                }
+                lat_ = latticeDev(S, L, lv, dev);
             }
+            const std::vector<float>& latDev = lat_->dev;
+            const std::vector<float>& latRowY = lat_->rowY;
             auto vert = [&](size_t k, float& x, float& y, float* c) {
-                x = latDev_[2 * k]; y = latDev_[2 * k + 1];
+                x = latDev[2 * k]; y = latDev[2 * k + 1];
                 if (useT) { c[0] = L.t[k]; c[1] = c[2] = 0; }
                 else setC(c, L.c[k]);
             };
             for (int r = 0; r + 1 < L.h; ++r) {
-                if (latRowY_[size_t(r) * 2 + 1] <= Y0_ || latRowY_[size_t(r) * 2] >= Y1_) continue;
+                if (latRowY[size_t(r) * 2 + 1] <= Y0_ || latRowY[size_t(r) * 2] >= Y1_) continue;
                 for (int i = 0; i + 1 < L.w; ++i) {
                     size_t a = size_t(r) * size_t(L.w) + size_t(i), b = a + 1, c = a + size_t(L.w), e = c + 1;
                     float X[3], Y[3], C[3][3];
@@ -2094,7 +2101,44 @@ private:
     uint16_t latKey_ = 0;
     size_t latLevel_ = 0;
     Mat latM_;
-    std::vector<float> latDev_, latRowY_;
+    std::shared_ptr<const LatData> lat_;
+
+    // Device-space vertices of a lattice level and the y range of each strip of cells: computed once per
+    // (shading, level, transform) and shared by the bands of the page (each band used to hold its own copy).
+    std::shared_ptr<const LatData> latticeDev(const Shading& S, const Shading::Lattice& L, size_t lv, const Mat& dev) {
+        auto build = [&] {
+            auto o = std::make_shared<LatData>();
+            o->dev.resize(L.xy.size());
+            for (size_t k = 0; k + 1 < L.xy.size(); k += 2) {
+                Pt q = xf(dev, L.xy[k], L.xy[k + 1]);
+                o->dev[k] = q.x; o->dev[k + 1] = q.y;
+            }
+            o->rowY.assign(size_t(L.h > 1 ? L.h - 1 : 0) * 2, 0.f);
+            for (int r = 0; r + 1 < L.h; ++r) {
+                float lo = 1e30f, hi = -1e30f;
+                for (int rr = r; rr <= r + 1; ++rr)
+                    for (int i = 0; i < L.w; ++i) {
+                        float y = o->dev[(size_t(rr) * size_t(L.w) + size_t(i)) * 2 + 1];
+                        lo = std::min(lo, y); hi = std::max(hi, y);
+                    }
+                o->rowY[size_t(r) * 2] = lo; o->rowY[size_t(r) * 2 + 1] = hi;
+            }
+            return std::shared_ptr<const LatData>(std::move(o));
+        };
+        if (!latShare_) return build();
+        std::lock_guard<std::mutex> lk(latShare_->mu);
+        for (const LatShare::Entry& e : latShare_->entries)
+            if (e.s == &S && e.lv == lv && memcmp(&e.m, &dev, sizeof(Mat)) == 0) return e.d;
+        auto d = build();
+        latShare_->entries.push_back({&S, lv, dev, d});
+        if (latShare_->entries.size() > LatShare::kMax) latShare_->entries.erase(latShare_->entries.begin());
+        return d;
+    }
+
+public:
+    LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+
+private:
     RasterOptions opt_;
     std::map<std::tuple<uint16_t, double, double, double, double>, Tile> tiles_;
     const ShadeSampler* shade_ = nullptr;  // per-pixel colour for composite (shading patterns)
@@ -2360,8 +2404,10 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     auto t1 = clk::now();
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
+    LatShare latShare;
     auto work = [&](int t) {
         Band band(pd, vp.w, vp.w, pixels, opt);
+        band.latShare_ = &latShare;
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;

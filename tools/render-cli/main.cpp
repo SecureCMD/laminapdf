@@ -4,7 +4,7 @@
 //
 //   lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
-//                          [--no-annotations] [--no-compact]
+//                          [--no-annotations] [--no-compact] [--no-simd]
 #include <zlib.h>
 
 #include <algorithm>
@@ -81,7 +81,7 @@ int usage() {
     fprintf(stderr,
             "usage: lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact]\n");
+            "                     [--no-annotations] [--no-compact] [--no-simd]\n");
     return 2;
 }
 
@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
+        if (a == "--no-simd") { ropt.simd = false; continue; }
         if (i + 1 >= argc) return usage();
         const char* v = argv[++i];
         if (a == "--page") page = atoi(v);

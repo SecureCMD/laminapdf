@@ -129,8 +129,15 @@ endif()
 if(MSVC)
   list(APPEND _tj_args -DWITH_CRT_DLL=ON)  # same C runtime as the rest of the build (/MD)
 endif()
-if(CMAKE_OSX_SYSROOT)
-  list(APPEND _tj_args -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT})
+# Cross builds (iOS, Android): forward the target platform.
+foreach(_v CMAKE_TOOLCHAIN_FILE CMAKE_SYSTEM_NAME CMAKE_SYSTEM_PROCESSOR CMAKE_OSX_SYSROOT CMAKE_OSX_DEPLOYMENT_TARGET
+           ANDROID_ABI ANDROID_PLATFORM ANDROID_NDK)
+  if(${_v})
+    list(APPEND _tj_args "-D${_v}=${${_v}}")
+  endif()
+endforeach()
+if(CMAKE_SYSTEM_NAME MATCHES "iOS|tvOS|visionOS" AND NOT CMAKE_SYSTEM_PROCESSOR)
+  list(APPEND _tj_args -DCMAKE_SYSTEM_PROCESSOR=aarch64)  # its SIMD selection needs it
 endif()
 if(CMAKE_OSX_ARCHITECTURES)
   list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")

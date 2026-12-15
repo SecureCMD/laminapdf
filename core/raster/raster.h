@@ -24,6 +24,9 @@ struct RasterOptions {
     // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
     // false = 1 px with width-proportional alpha.
     bool thinFull = true;
+    // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
+    // reference; the output is identical either way).
+    bool simd = true;
 };
 
 struct RasterStats {

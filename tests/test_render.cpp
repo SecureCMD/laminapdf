@@ -64,6 +64,7 @@ struct RenderSetup {
     bool compact = true;
     bool thinFull = true;
     int threads = 2;
+    bool simd = true;
     ColorOptions color;
 };
 
@@ -90,6 +91,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.simd = rs.simd;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, &ix);
@@ -322,4 +324,26 @@ TEST_CASE("render: hostile content streams") {
                                        "/F0 Do 0 g 0 0 1 1 re f");
     Rendered r = render(onePage("/F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));
     CHECK(r.ok);
+}
+
+TEST_CASE("render: SIMD kernels match the scalar reference") {
+    std::string content = "0.2 w ";
+    for (int i = 0; i < 25; ++i) {
+        const double a = i * 3.7;
+        content += std::to_string(0.1 + i * 0.03) + " 0.5 " + std::to_string(1 - i * 0.03) + " rg " +
+                   std::to_string(5 + a) + " " + std::to_string(3 + a / 2) + " m " + std::to_string(95 - a / 3) + " " +
+                   std::to_string(20 + a) + " " + std::to_string(40 + a / 4) + " 97 " + std::to_string(10 + a / 5) +
+                   " 60 c h " + (i % 2 ? "f* " : "f ");
+        content += "0 0 0 RG " + std::to_string(a) + " 0 m " + std::to_string(100 - a) + " 100 l S ";
+    }
+    content += "/GS0 gs 0 0 1 rg 13.3 17.7 60.1 50.9 re f 20 20 40 40 re W n 1 0 0 rg 0 0 100 100 re f";
+    const std::string res = "/ExtGState << /GS0 << /ca 0.37 >> >>";
+    for (int width : {100, 333, 1000}) {
+        RenderSetup vec, ref;
+        vec.width = ref.width = width;
+        ref.simd = false;
+        Rendered a = render(onePage(content, res), vec);
+        Rendered b = render(onePage(content, res), ref);
+        CHECK(a.px == b.px);
+    }
 }

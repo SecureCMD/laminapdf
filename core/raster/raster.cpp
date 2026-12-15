@@ -1096,6 +1096,42 @@ private:
         lineRaw(x0, y0, x1, y1);
     }
 
+    // Signed-area contribution of an edge piece crossing band row r from x to xn, with d = signed height.
+    inline void rowPiece(int r, float x, float xn, float d) {
+        const float w = float(W_);
+        float xa = std::clamp(std::min(x, xn), 0.f, w), xb = std::clamp(std::max(x, xn), 0.f, w);
+        float* row = &acc_[size_t(r) * S_];
+        float xaf = std::floor(xa), xbc = std::ceil(xb);
+        int xai = int(xaf), xbi = int(xbc);
+        if (xbi <= xai + 1) {
+            float xmf = std::clamp(0.5f * (x + xn) - xaf, 0.f, 1.f);
+            row[xai] += d - d * xmf;
+            row[xai + 1] += d * xmf;
+            uint64_t* bw = &bits_[size_t(r) * nw_];  // the one or two 16-px blocks of xai, xai + 1
+            const int b0 = xai >> 4, b1 = (xai + 1) >> 4;
+            bw[b0 >> 6] |= 1ull << (b0 & 63);
+            bw[b1 >> 6] |= 1ull << (b1 & 63);
+        } else {
+            float s = 1.f / (xb - xa);
+            float xf0 = xa - xaf;
+            float a0 = 0.5f * s * (1 - xf0) * (1 - xf0);
+            float xf1 = xb - xbc + 1.f;
+            float am = 0.5f * s * xf1 * xf1;
+            row[xai] += d * a0;
+            if (xbi == xai + 2) {
+                row[xai + 1] += d * (1 - a0 - am);
+            } else {
+                float a1 = s * (1.5f - xf0);
+                row[xai + 1] += d * (a1 - a0);
+                for (int xi = xai + 2; xi < xbi - 1; ++xi) row[xi] += d * s;
+                float a2 = a1 + float(xbi - xai - 3) * s;
+                row[xbi - 1] += d * (1 - a2 - am);
+            }
+            row[xbi] += d * am;
+            mark(r, xai, xbi);
+        }
+    }
+
     void lineRaw(float x0, float y0, float x1, float y1) {
         if (y0 == y1) return;
         st.edges++;
@@ -1103,46 +1139,20 @@ private:
         if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1.f; }
         float ys = std::max(y0, float(Y0_)), ye = std::min(y1, float(Y1_));
         if (ys >= ye) return;
-        float dxdy = (x1 - x0) / (y1 - y0);
-        float x = x0 + (ys - y0) * dxdy;
-        float w = float(W_);
         int iy0 = ifloor(ys), iy1 = iceil(ye);
         int r0 = iy0 - Y0_, r1 = iy1 - 1 - Y0_;
         rmin_ = std::min(rmin_, r0);
         rmax_ = std::max(rmax_, r1);
+        if (iy1 - iy0 == 1 && ys == y0 && ye == y1) {  // the whole edge inside one pixel row: no slope needed
+            rowPiece(r0, x0, x1, (y1 - y0) * dir);
+            return;
+        }
+        float dxdy = (x1 - x0) / (y1 - y0);
+        float x = x0 + (ys - y0) * dxdy;
         for (int iy = iy0; iy < iy1; ++iy) {
             float dy = std::min(float(iy + 1), ye) - std::max(float(iy), ys);
             float xn = x + dxdy * dy;
-            float d = dy * dir;
-            float xa = std::clamp(std::min(x, xn), 0.f, w), xb = std::clamp(std::max(x, xn), 0.f, w);
-            int r = iy - Y0_;
-            float* row = &acc_[size_t(r) * S_];
-            float xaf = std::floor(xa), xbc = std::ceil(xb);
-            int xai = int(xaf), xbi = int(xbc);
-            if (xbi <= xai + 1) {
-                float xmf = std::clamp(0.5f * (x + xn) - xaf, 0.f, 1.f);
-                row[xai] += d - d * xmf;
-                row[xai + 1] += d * xmf;
-                mark(r, xai, xai + 1);
-            } else {
-                float s = 1.f / (xb - xa);
-                float xf0 = xa - xaf;
-                float a0 = 0.5f * s * (1 - xf0) * (1 - xf0);
-                float xf1 = xb - xbc + 1.f;
-                float am = 0.5f * s * xf1 * xf1;
-                row[xai] += d * a0;
-                if (xbi == xai + 2) {
-                    row[xai + 1] += d * (1 - a0 - am);
-                } else {
-                    float a1 = s * (1.5f - xf0);
-                    row[xai + 1] += d * (a1 - a0);
-                    for (int xi = xai + 2; xi < xbi - 1; ++xi) row[xi] += d * s;
-                    float a2 = a1 + float(xbi - xai - 3) * s;
-                    row[xbi - 1] += d * (1 - a2 - am);
-                }
-                row[xbi] += d * am;
-                mark(r, xai, xbi);
-            }
+            rowPiece(iy - Y0_, x, xn, dy * dir);
             x = xn;
         }
     }

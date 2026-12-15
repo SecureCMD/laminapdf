@@ -71,10 +71,10 @@ bool writePng(const char* path, const uint32_t* px, int w, int h) {
     chunk(out, "IHDR", ihdr);
     chunk(out, "IDAT", z);
     chunk(out, "IEND", {});
-    FILE* f = fopen(path, "wb");
-    if (!f) return false;
-    const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
-    return fclose(f) == 0 && ok;
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+    f.close();
+    return bool(f);
 }
 
 int usage() {

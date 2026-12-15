@@ -189,6 +189,107 @@ inline bool blendBlockOpaque(uint32_t* p, const float* sums, bool eo, uint32_t c
 #endif
 }
 
+// As blendSpanOpaque under a clip mask m: pixel x gets alpha (a * m[x]) / 255, none where m[x] is 0.
+inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) {
+    int x = 0;
+#if defined(__aarch64__)
+    const float32x4_t av = vdupq_n_f32(a), k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
+    const float32x4_t half = vdupq_n_f32(0.5f), full = vdupq_n_f32(0.996f);
+    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
+    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
+    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
+    const uint8x16_t spread = vld1q_u8(kSpread);
+    for (; x + 4 <= n; x += 4) {
+        uint32_t m4;
+        memcpy(&m4, m + x, 4);
+        if (!m4) continue;
+        const uint32x4_t mi = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(m4))));
+        const float32x4_t aa = vdivq_f32(vmulq_f32(av, vcvtq_f32_u32(mi)), k255);
+        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(aa, k256), half));
+        const uint32x4_t d = vld1q_u32(p + x);
+        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
+        r = vbslq_u32(vcgeq_f32(aa, full), cOpaque, r);
+        vst1q_u32(p + x, vbslq_u32(vtstq_u32(mi, mi), r, d));
+    }
+#endif
+    for (; x < n; ++x)
+        if (m[x]) blendOpaque(p[x], c, a * m[x] / 255.f);
+}
+
+// As blendBlockOpaque under a clip mask m: alpha is coverage * alpha * (m / 255).
+inline bool blendBlockMasked(uint32_t* p, const uint8_t* m, const float* sums, bool eo, uint32_t c, float alpha) {
+#if defined(__aarch64__)
+    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
+    const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
+    const float32x4_t k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
+    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
+    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
+    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
+    const uint8x16_t spread = vld1q_u8(kSpread);
+    const uint8x16_t m16 = vld1q_u8(m);
+    if (vmaxvq_u8(m16) == 0) return true;  // fully clipped out
+    const uint16x8_t mlo = vmovl_u8(vget_low_u8(m16)), mhi = vmovl_high_u8(m16);
+    const uint32x4_t mq[4] = {vmovl_u16(vget_low_u16(mlo)), vmovl_high_u16(mlo), vmovl_u16(vget_low_u16(mhi)),
+                              vmovl_high_u16(mhi)};
+    for (int i = 0; i < 16; i += 4) {
+        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
+        if (eo) {
+            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
+            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
+        } else {
+            a = vminq_f32(one, a);
+        }
+        const uint32x4_t paint = vcgtq_f32(a, minCov);
+        if (vmaxvq_u32(paint) == 0) continue;
+        a = vmulq_f32(vmulq_f32(a, al), vdivq_f32(vcvtq_f32_u32(mq[i / 4]), k255));
+        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, k256), half));
+        const uint32x4_t d = vld1q_u32(p + i);
+        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
+        r = vbslq_u32(vcgeq_f32(a, full), cOpaque, r);
+        vst1q_u32(p + i, vbslq_u32(paint, r, d));
+    }
+    return true;
+#else
+    (void)p; (void)m; (void)sums; (void)eo; (void)c; (void)alpha;
+    return false;
+#endif
+}
+
+// Running winding sums of one 16-px accumulator block, which it zeroes. s is the sum left of the block; returns
+// the sum at its end. The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added
+// to the carry) so the scalar and NEON versions give identical sums while the carry chain is one add per 4 px.
+inline float prefix16Scalar(float* row, float s, float* sums) {
+    for (int i = 0; i < 16; i += 4) {
+        const float a = row[i], b = row[i + 1], c = row[i + 2], d = row[i + 3];
+        const float t0 = (a + 0.f) + 0.f, t1 = (a + b) + 0.f, t2 = (b + c) + (a + 0.f), t3 = (c + d) + (a + b);
+        sums[i] = s + t0; sums[i + 1] = s + t1; sums[i + 2] = s + t2; sums[i + 3] = s + t3;
+        s = sums[i + 3];
+        row[i] = row[i + 1] = row[i + 2] = row[i + 3] = 0;
+    }
+    return s;
+}
+
+inline float prefix16(float* row, float s, float* sums, bool useSimd) {
+#if defined(__aarch64__)
+    if (useSimd) {
+        const float32x4_t z = vdupq_n_f32(0.f);
+        float32x4_t carry = vdupq_n_f32(s);
+        for (int i = 0; i < 16; i += 4) {
+            float32x4_t v = vld1q_f32(row + i);
+            v = vaddq_f32(v, vextq_f32(z, v, 3));  // a, a+b, b+c, c+d
+            v = vaddq_f32(v, vextq_f32(z, v, 2));  // a, a+b, (b+c)+a, (c+d)+(a+b)
+            v = vaddq_f32(carry, v);
+            vst1q_f32(sums + i, v);
+            vst1q_f32(row + i, z);
+            carry = vdupq_laneq_f32(v, 3);
+        }
+        return vgetq_lane_f32(carry, 0);
+    }
+#endif
+    (void)useSimd;
+    return prefix16Scalar(row, s, sums);
+}
+
 }  // namespace simd
 
 // ---- blend modes (PDF 11.3.5) ------------------------------------------------------------------
@@ -289,7 +390,7 @@ struct StrokeStyle {
 class Band {
 public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
-        : pd_(pd), W_(W), S_(W + 2), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
+        : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
         nw_ = ((W + 2 + 15) / 16 + 63) / 64;
         maxH_ = std::max(4, opt.bandH);
@@ -1065,7 +1166,17 @@ private:
                 float par = pm ? pm[k] / 255.f : 1.f;
                 m[k] = uint8_t(std::min(1.f, cv) * par * 255.f + 0.5f);
             };
-            sweepAll(eo, [&](int row, int x0, int x1, float cv) { for (int x = x0; x < x1; ++x) put(row, x, cv); }, put);
+            auto span = [&](int row, int x0, int x1, float cv) {  // same values as put() pixel by pixel
+                if (row < sr0 || row >= sr1) return;
+                x0 = std::max(x0, sx0); x1 = std::min(x1, sx1);
+                if (x0 >= x1) return;
+                uint8_t* o = &m[size_t(row) * W_];
+                const float v = std::min(1.f, cv);
+                if (!pm) { memset(o + x0, uint8_t(v * 1.f * 255.f + 0.5f), size_t(x1 - x0)); return; }
+                const uint8_t* q = pm + size_t(row) * W_;
+                for (int x = x0; x < x1; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
+            };
+            sweepAll(eo, span, put);
             cl.pending = false;
             cl.mask = slot;
         }
@@ -1187,19 +1298,14 @@ private:
                 while (m) {
                     int blk = wi * 64 + std::countr_zero(m);
                     m &= m - 1;
-                    int bx0 = blk * 16, bx1 = std::min(bx0 + 16, W_ + 2);
+                    const int bx0 = blk * 16, bx1 = bx0 + 16;  // rows are padded to whole blocks
                     if (bx0 > cur && cur < W_) {
                         float cv = coverage(s, eo);
                         if (cv > kMinCov) span(r, cur, std::min(bx0, W_), cv);
                     }
-                    const int n = bx1 - bx0;
-                    for (int i = 0; i < n; ++i) {  // sequential: the same sums as a pixel-by-pixel sweep
-                        s += row[bx0 + i];
-                        sums[i] = s;
-                        row[bx0 + i] = 0;
-                    }
-                    if (!(n == 16 && bx1 <= W_ && block(r, bx0, sums))) {
-                        for (int i = 0; i < n && bx0 + i < W_; ++i) {
+                    s = simd::prefix16(row + bx0, s, sums, simd_);
+                    if (!(bx1 <= W_ && block(r, bx0, sums))) {
+                        for (int i = 0; i < 16 && bx0 + i < W_; ++i) {
                             float cv = coverage(sums[i], eo);
                             if (cv > kMinCov) pix(r, bx0 + i, cv);
                         }
@@ -1251,7 +1357,7 @@ private:
                 });
             return;
         }
-        const bool fast = simd_ && simple_ && !mk;  // opaque page, Normal blend, no soft clip
+        const bool fast = simd_ && simple_;  // opaque page, Normal blend
         sweepAll(
             eo,
             [&](int r, int x0, int x1, float cv) {
@@ -1259,7 +1365,9 @@ private:
                 x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
                 uint32_t* p = rowPtr(r);
                 float a = cv * alpha;
-                if (mk) {
+                if (mk && fast && x1 > x0) {
+                    simd::blendSpanMasked(p + x0, mk + size_t(r) * W_ + x0, x1 - x0, color, a);
+                } else if (mk) {
                     const uint8_t* m = mk + size_t(r) * W_;
                     for (int x = x0; x < x1; ++x) if (m[x]) put(p[x], color, a * m[x] / 255.f);
                 } else if (a >= 0.996f && plain) {
@@ -1279,6 +1387,7 @@ private:
             },
             [&](int r, int x0, const float* sums) {
                 if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
+                if (mk) return simd::blendBlockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
                 return simd::blendBlockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
             });
     }

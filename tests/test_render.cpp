@@ -336,7 +336,11 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
                    " 60 c h " + (i % 2 ? "f* " : "f ");
         content += "0 0 0 RG " + std::to_string(a) + " 0 m " + std::to_string(100 - a) + " 100 l S ";
     }
-    content += "/GS0 gs 0 0 1 rg 13.3 17.7 60.1 50.9 re f 20 20 40 40 re W n 1 0 0 rg 0 0 100 100 re f";
+    content += "/GS0 gs 0 0 1 rg 13.3 17.7 60.1 50.9 re f q 20 20 40 40 re W n 1 0 0 rg 0 0 100 100 re f Q ";
+    // Under a non-rectangular clip (an anti-aliased mask): a filled span, thin strokes and an even-odd fill.
+    content += "q 50 5 m 95 50 l 50 95 l 5 50 l h W n 0 0.6 0 rg 0 0 100 100 re f 0.3 0 0.7 RG 0.4 w ";
+    for (int i = 0; i < 12; ++i) content += std::to_string(i * 8.3) + " 0 m " + std::to_string(100 - i * 6.1) + " 100 l S ";
+    content += "0.9 0.5 0 rg 10 10 m 90 30 l 20 90 l h 15 15 m 85 85 l 70 10 l h f* Q";
     const std::string res = "/ExtGState << /GS0 << /ca 0.37 >> >>";
     for (int width : {100, 333, 1000}) {
         RenderSetup vec, ref;

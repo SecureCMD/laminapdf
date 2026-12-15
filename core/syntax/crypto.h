@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Cryptographic primitives for the PDF standard security handler. Decryption only needs AES-CBC
-// decryption; AES encryption is used by the revision 6 password hash. Small portable implementations.
+// decryption; AES encryption is used by the revision 6 password hash. Small portable implementations; AES
+// uses the ARMv8 AES instructions when the CPU has them.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -23,10 +24,20 @@ public:
     void encryptBlock(const uint8_t in[16], uint8_t out[16]) const;
     void decryptBlock(const uint8_t in[16], uint8_t out[16]) const;
 
+    bool hardware() const { return hw_; }
+
 private:
+    friend void aesCbcDecrypt(const Aes&, const uint8_t*, const uint8_t*, size_t, uint8_t*);
     uint32_t rk_[60];
     int rounds_;
+    bool hw_ = false;
+    alignas(16) uint8_t ek_[15][16];  // hardware path: round keys as bytes, and the inverse-cipher keys
+    alignas(16) uint8_t dk_[15][16];
 };
+
+// Whether Aes uses the CPU's AES instructions (exposed for tests: both paths must agree).
+bool aesHardwareAvailable();
+void setAesHardware(bool enabled);
 
 // AES-CBC; 'len' a multiple of 16 (trailing partial block ignored).
 void aesCbcEncrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out);

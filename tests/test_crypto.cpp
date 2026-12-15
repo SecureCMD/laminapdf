@@ -91,3 +91,29 @@ TEST_CASE("crypto: AES (FIPS 197 appendix C) and CBC") {
     crypto::aesCbcDecrypt(aes, iv.data(), ct.data(), ct.size(), back.data());
     CHECK(back == msg);
 }
+
+TEST_CASE("crypto: AES hardware and portable paths agree") {
+    // Keys of every size, CBC over lengths that exercise the 4-block and the single-block loops, in place too.
+    std::vector<uint8_t> data(16 * 13);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 37 + 11);
+    const uint8_t iv[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    for (int kb : {16, 24, 32}) {
+        std::vector<uint8_t> key(static_cast<size_t>(kb));
+        for (int i = 0; i < kb; ++i) key[size_t(i)] = uint8_t(i * 7 + kb);
+        std::vector<uint8_t> enc[2], dec[2], inplace[2];
+        for (int hw = 0; hw < 2; ++hw) {
+            crypto::setAesHardware(hw == 1);
+            crypto::Aes aes(key.data(), kb);
+            enc[hw].resize(data.size());
+            crypto::aesCbcEncrypt(aes, iv, data.data(), data.size(), enc[hw].data());
+            dec[hw].resize(data.size());
+            crypto::aesCbcDecrypt(aes, iv, enc[hw].data(), enc[hw].size(), dec[hw].data());
+            inplace[hw] = enc[hw];
+            crypto::aesCbcDecrypt(aes, iv, inplace[hw].data(), inplace[hw].size(), inplace[hw].data());
+        }
+        CHECK(enc[0] == enc[1]);
+        CHECK(dec[0] == data && dec[1] == data);
+        CHECK(inplace[0] == data && inplace[1] == data);
+    }
+    crypto::setAesHardware(true);
+}

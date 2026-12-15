@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "syntax/crypto.h"
+
 namespace lamina {
 
 class StandardSecurity {
@@ -37,6 +39,7 @@ private:
     Method stm_ = RC4, str_ = RC4;
     bool encryptMetadata_ = true;
     std::vector<uint8_t> key_;
+    std::unique_ptr<crypto::Aes> aesFile_;  // AES-256: one key for every object, expanded once
 };
 
 }  // namespace lamina

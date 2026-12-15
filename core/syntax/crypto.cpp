@@ -2,7 +2,19 @@
 // SPDX-License-Identifier: MIT
 #include "syntax/crypto.h"
 
+#include <atomic>
 #include <cstring>
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#define LAMINA_AES_ARM 1
+#include <arm_neon.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_AES
+#define HWCAP_AES (1 << 3)
+#endif
+#endif
+#endif
 
 namespace lamina::crypto {
 namespace {
@@ -214,6 +226,70 @@ inline uint8_t mul(uint8_t a, uint8_t b) {
 }
 }  // namespace
 
+namespace {
+bool detectAes() {
+#if !defined(LAMINA_AES_ARM)
+    return false;
+#elif defined(__APPLE__)
+    return true;  // every 64-bit Apple CPU has the AES instructions
+#elif defined(__linux__)
+    return (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+#else
+    return false;
+#endif
+}
+std::atomic<bool>& aesHwFlag() {
+    static std::atomic<bool> f{detectAes()};
+    return f;
+}
+
+#if defined(LAMINA_AES_ARM)
+#define LAMINA_AES_TARGET __attribute__((target("aes")))
+LAMINA_AES_TARGET void hwInverseKeys(const uint8_t (*ek)[16], uint8_t (*dk)[16], int nr) {
+    vst1q_u8(dk[0], vld1q_u8(ek[nr]));
+    for (int i = 1; i < nr; ++i) vst1q_u8(dk[i], vaesimcq_u8(vld1q_u8(ek[nr - i])));
+    vst1q_u8(dk[nr], vld1q_u8(ek[0]));
+}
+LAMINA_AES_TARGET inline uint8x16_t hwEnc(uint8x16_t s, const uint8_t (*k)[16], int nr) {
+    for (int r = 0; r < nr - 1; ++r) s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(k[r])));
+    return veorq_u8(vaeseq_u8(s, vld1q_u8(k[nr - 1])), vld1q_u8(k[nr]));
+}
+LAMINA_AES_TARGET inline uint8x16_t hwDec(uint8x16_t s, const uint8_t (*k)[16], int nr) {
+    for (int r = 0; r < nr - 1; ++r) s = vaesimcq_u8(vaesdq_u8(s, vld1q_u8(k[r])));
+    return veorq_u8(vaesdq_u8(s, vld1q_u8(k[nr - 1])), vld1q_u8(k[nr]));
+}
+// CBC decryption, four independent blocks at a time.
+LAMINA_AES_TARGET void hwCbcDecrypt(const uint8_t (*k)[16], int nr, const uint8_t* iv, const uint8_t* in, size_t len,
+                                    uint8_t* out) {
+    uint8x16_t prev = vld1q_u8(iv);
+    size_t o = 0;
+    for (; o + 64 <= len; o += 64) {
+        uint8x16_t c0 = vld1q_u8(in + o), c1 = vld1q_u8(in + o + 16), c2 = vld1q_u8(in + o + 32), c3 = vld1q_u8(in + o + 48);
+        uint8x16_t s0 = c0, s1 = c1, s2 = c2, s3 = c3;
+        for (int r = 0; r < nr - 1; ++r) {
+            const uint8x16_t kr = vld1q_u8(k[r]);
+            s0 = vaesimcq_u8(vaesdq_u8(s0, kr)); s1 = vaesimcq_u8(vaesdq_u8(s1, kr));
+            s2 = vaesimcq_u8(vaesdq_u8(s2, kr)); s3 = vaesimcq_u8(vaesdq_u8(s3, kr));
+        }
+        const uint8x16_t kl = vld1q_u8(k[nr - 1]), kf = vld1q_u8(k[nr]);
+        vst1q_u8(out + o, veorq_u8(veorq_u8(vaesdq_u8(s0, kl), kf), prev));
+        vst1q_u8(out + o + 16, veorq_u8(veorq_u8(vaesdq_u8(s1, kl), kf), c0));
+        vst1q_u8(out + o + 32, veorq_u8(veorq_u8(vaesdq_u8(s2, kl), kf), c1));
+        vst1q_u8(out + o + 48, veorq_u8(veorq_u8(vaesdq_u8(s3, kl), kf), c2));
+        prev = c3;
+    }
+    for (; o + 16 <= len; o += 16) {
+        uint8x16_t c = vld1q_u8(in + o);
+        vst1q_u8(out + o, veorq_u8(hwDec(c, k, nr), prev));
+        prev = c;
+    }
+}
+#endif
+}  // namespace
+
+bool aesHardwareAvailable() { return detectAes(); }
+void setAesHardware(bool enabled) { aesHwFlag() = enabled && detectAes(); }
+
 Aes::Aes(const uint8_t* key, int keyBytes) {
     const AesTables& t = T();
     const int nk = keyBytes / 4;
@@ -235,9 +311,24 @@ Aes::Aes(const uint8_t* key, int keyBytes) {
         }
         rk_[i] = rk_[i - nk] ^ x;
     }
+    hw_ = aesHwFlag().load(std::memory_order_relaxed);
+#if defined(LAMINA_AES_ARM)
+    if (hw_) {
+        for (int r = 0; r <= rounds_; ++r)
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 4; ++k) ek_[r][4 * c + k] = uint8_t(rk_[4 * r + c] >> (24 - 8 * k));
+        hwInverseKeys(ek_, dk_, rounds_);
+    }
+#endif
 }
 
 void Aes::encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+#if defined(LAMINA_AES_ARM)
+    if (hw_) {
+        vst1q_u8(out, hwEnc(vld1q_u8(in), ek_, rounds_));
+        return;
+    }
+#endif
     const AesTables& t = T();
     uint8_t s[16];
     auto addKey = [&](int r) {
@@ -265,6 +356,12 @@ void Aes::encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
 }
 
 void Aes::decryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+#if defined(LAMINA_AES_ARM)
+    if (hw_) {
+        vst1q_u8(out, hwDec(vld1q_u8(in), dk_, rounds_));
+        return;
+    }
+#endif
     const AesTables& t = T();
     uint8_t s[16];
     auto addKey = [&](int r) {
@@ -303,6 +400,12 @@ void aesCbcEncrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size
 }
 
 void aesCbcDecrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out) {
+#if defined(LAMINA_AES_ARM)
+    if (aes.hw_) {
+        hwCbcDecrypt(aes.dk_, aes.rounds_, iv, in, len, out);
+        return;
+    }
+#endif
     uint8_t prev[16], cur[16];
     memcpy(prev, iv, 16);
     for (size_t o = 0; o + 16 <= len; o += 16) {

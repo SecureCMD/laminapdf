@@ -151,6 +151,7 @@ std::unique_ptr<StandardSecurity> StandardSecurity::open(const Params& prm, cons
     if (!ok) return nullptr;
     auto s = std::make_unique<StandardSecurity>();
     s->key_ = std::move(key);
+    if (s->key_.size() == 32) s->aesFile_ = std::make_unique<crypto::Aes>(s->key_.data(), 32);
     s->encryptMetadata_ = prm.encryptMetadata;
     s->stm_ = prm.v >= 4 ? prm.stm : RC4;
     s->str_ = prm.v >= 4 ? prm.str : RC4;
@@ -182,12 +183,17 @@ void StandardSecurity::decrypt(Method m, uint32_t num, uint32_t gen, const uint8
     }
     out.clear();
     if (len < 32) return;  // IV and at least one block
-    Bytes k = m == AESV3 ? key_ : objectKey(num, gen, true);
-    if (k.size() != 16 && k.size() != 24 && k.size() != 32) return;
-    crypto::Aes aes(k.data(), int(k.size()));
     size_t body = (len - 16) / 16 * 16;
-    out.resize(body);
-    crypto::aesCbcDecrypt(aes, in, in + 16, body, out.data());
+    if (m == AESV3 && aesFile_) {
+        out.resize(body);
+        crypto::aesCbcDecrypt(*aesFile_, in, in + 16, body, out.data());
+    } else {
+        Bytes k = m == AESV3 ? key_ : objectKey(num, gen, true);
+        if (k.size() != 16 && k.size() != 24 && k.size() != 32) return;
+        crypto::Aes aes(k.data(), int(k.size()));
+        out.resize(body);
+        crypto::aesCbcDecrypt(aes, in, in + 16, body, out.data());
+    }
     if (!out.empty()) {  // PKCS#5 padding
         uint8_t p = out.back();
         if (p >= 1 && p <= 16 && p <= out.size()) out.resize(out.size() - p);

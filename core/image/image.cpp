@@ -440,14 +440,32 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 }
                 std::fill(sum.begin(), sum.end(), 0u);
             };
-            size_t got = 0;
-            bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
+            // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
+            auto accumulate = [&](const uint8_t* r) {
+                if (rgb8 && !keyed) {
+                    uint32_t* a = sum.data();
+                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                        const int x1 = std::min(w, x0 + f);
+                        uint32_t s0 = 0, s1 = 0, s2 = 0;
+                        for (const uint8_t* q = r + 3 * x0; q < r + 3 * x1; q += 3) {
+                            s0 += q[0];
+                            s1 += q[1];
+                            s2 += q[2];
+                        }
+                        a[0] += s0; a[1] += s1; a[2] += s2; a[3] += 255u * uint32_t(x1 - x0);
+                    }
+                    return;
+                }
                 convert(r, line.data());
                 for (int x = 0; x < w; ++x) {
                     const uint32_t p = line[size_t(x)];
                     uint32_t* a = &sum[size_t(x / f) * 4];
                     a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
                 }
+            };
+            size_t got = 0;
+            bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
+                accumulate(r);
                 ++y;
                 if (y % f == 0) emit(y / f - 1, f);
                 return y < h;
@@ -457,12 +475,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
                 for (int r = 0; r < rows; ++r) {
-                    convert(raw.data() + size_t(r) * rowBytes, line.data());
-                    for (int x = 0; x < w; ++x) {
-                        const uint32_t p = line[size_t(x)];
-                        uint32_t* a = &sum[size_t(x / f) * 4];
-                        a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
-                    }
+                    accumulate(raw.data() + size_t(r) * rowBytes);
                     ++y;
                     if (y % f == 0) emit(y / f - 1, f);
                 }

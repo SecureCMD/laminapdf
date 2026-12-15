@@ -488,6 +488,46 @@ TEST_CASE("render: large Flate image is box-filtered while decoding") {
     CHECK(near(r.at(50, 80), 255, 255, 255, 4));
 }
 
+TEST_CASE("render: a large RGB image reduced while it is inflated matches the same image unfiltered") {
+    // 5000 x 4600 RGB noise (69 MB, streamed by rows; compressed well over the size inflated on a helper
+    // thread). The same samples stored plain with an explicit default /Decode take the general conversion
+    // path; Flate with and without a PNG predictor take the piped one. All three must agree.
+    const int W = 5000, H = 4600;
+    std::string raw(size_t(W) * 3 * H, '\0');
+    uint32_t seed = 7;
+    for (size_t i = 0; i < raw.size(); i += 3) {
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t v = seed >> 8;
+        raw[i] = char(v & 0xff); raw[i + 1] = char((v >> 8) & 0x3f); raw[i + 2] = char(0x80 | ((v >> 14) & 0x0f));
+    }
+    std::string png;
+    png.reserve(raw.size() + H);
+    for (int y = 0; y < H; ++y) {
+        const char* r = raw.data() + size_t(y) * W * 3;
+        png += char(1);  // Sub
+        for (int x = 0; x < W * 3; ++x) png += char(uint8_t(r[x]) - (x >= 3 ? uint8_t(r[x - 3]) : 0));
+    }
+    const std::string head = "/Type /XObject /Subtype /Image /Width 5000 /Height 4600 /ColorSpace /DeviceRGB "
+                             "/BitsPerComponent 8 ";
+    const std::string zf = zlibCompress(raw), zp = zlibCompress(png);
+    CHECK(zf.size() > (size_t(4) << 20));
+    auto draw = [&](const std::string& img) {
+        RenderSetup rs;
+        rs.width = 230;
+        return render(onePage("q 230 0 0 211.6 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}), rs);
+    };
+    Rendered plain = draw(streamObj(head + "/Decode [0 1 0 1 0 1]", raw));
+    Rendered flate = draw(streamObj(head + "/Filter /FlateDecode", zf));
+    Rendered pred = draw(streamObj(head + "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /Columns 5000 >>", zp));
+    CHECK(plain.ok);
+    CHECK(plain.px.size() > 40000);
+    CHECK(plain.px == flate.px);
+    CHECK(plain.px == pred.px);
+    // Not a flat colour: the reduction kept the per-channel means apart.
+    CHECK(G(plain.at(100, 100)) < 0x30);
+    CHECK(B(plain.at(100, 100)) > 0x80);
+}
+
 TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
     // 400 hairlines across a 100 px page are 4 per pixel: drawn as full one-pixel lines they would paint
     // the page solid black. A single hairline keeps its full weight.

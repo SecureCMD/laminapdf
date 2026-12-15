@@ -36,5 +36,8 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 // Returns the number of bytes delivered.
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
                    const std::function<bool(const uint8_t*, size_t)>& onPiece);
+// Undoes the PNG predictor of one row in place: 'row' starts with the row's filter type byte, followed by
+// 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
+void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);
 
 }  // namespace lamina

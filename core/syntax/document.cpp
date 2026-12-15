@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "syntax/document.h"
+#include "syntax/inflate_pipe.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,6 +34,8 @@ namespace {
 constexpr uint32_t kMaxObjects = 50'000'000;
 // Pages indexed when a document is opened; the rest of the page tree is walked as pages are asked for.
 constexpr size_t kOpenWalkPages = 64;
+// Compressed size from which decodeRows inflates on a helper thread.
+constexpr size_t kRowPipeMin = size_t(1) << 20;
 constexpr int kMaxXrefChain = 32;
 
 std::vector<uint8_t> strBytes(const Obj& o) {
@@ -701,7 +704,29 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         }
         return true;
     }
-    rows = flateRows(data, len, rowBytes, pp, onRow);
+    if (len < kRowPipeMin) {
+        rows = flateRows(data, len, rowBytes, pp, onRow);
+        return true;
+    }
+    // Large: inflated on a helper thread while the rows are used here.
+    const bool png = pp.predictor >= 10;
+    size_t bpp = 1;
+    if (png) {
+        if (pp.colors < 1 || pp.colors > 32) return true;
+        bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
+    }
+    const size_t unit = rowBytes + (png ? 1 : 0);
+    std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
+    InflatePipe pipe(data, len, std::move(dec));
+    while (pipe.read(cur.data(), unit) == unit) {
+        uint8_t* row = cur.data();
+        if (png) {
+            unpredictPngRow(row, prev.data(), rowBytes, bpp);
+            ++row;
+        }
+        ++rows;
+        if (!onRow(row)) break;
+    }
     return true;
 }
 

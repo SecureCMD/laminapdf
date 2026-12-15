@@ -198,6 +198,37 @@ void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
     }
 }
 
+// Starts inflating a zlib stream. A well-formed zlib header is skipped and the deflate data inflated raw: the
+// trailing Adler-32 is then not computed (output is the same; a damaged checksum was never an error here).
+static int inflateStart(z_stream& zs, const uint8_t*& in, size_t& n) {
+    if (n >= 2 && (in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20)) {
+        in += 2;
+        n -= 2;
+        return inflateInit2(&zs, -15);
+    }
+    return inflateInit(&zs);
+}
+
+void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp) {
+    const int type = row[0];
+    row += 1;
+    for (size_t x = 0; x < rowBytes; ++x) {
+        int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+        switch (type) {
+            case 1: row[x] = uint8_t(row[x] + a); break;
+            case 2: row[x] = uint8_t(row[x] + b); break;
+            case 3: row[x] = uint8_t(row[x] + (a + b) / 2); break;
+            case 4: {
+                int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+                row[x] = uint8_t(row[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
+                break;
+            }
+            default: break;
+        }
+    }
+    memcpy(prev, row, rowBytes);
+}
+
 size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& pp,
                  const std::function<bool(const uint8_t*)>& onRow) {
     if (rowBytes == 0) return 0;
@@ -211,7 +242,7 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
     std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
     size_t have = 0, rows = 0;
     z_stream zs{};
-    if (inflateInit(&zs) != Z_OK) return 0;
+    if (inflateStart(zs, in, n) != Z_OK) return 0;
     bool stop = false;
     while (!stop) {
         if (zs.avail_in == 0 && n > 0) {
@@ -228,23 +259,8 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
         if (have == unit) {
             uint8_t* row = cur.data();
             if (png) {
-                const int type = row[0];
+                unpredictPngRow(row, prev.data(), rowBytes, bpp);
                 row += 1;
-                for (size_t x = 0; x < rowBytes; ++x) {
-                    int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
-                    switch (type) {
-                        case 1: row[x] = uint8_t(row[x] + a); break;
-                        case 2: row[x] = uint8_t(row[x] + b); break;
-                        case 3: row[x] = uint8_t(row[x] + (a + b) / 2); break;
-                        case 4: {
-                            int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
-                            row[x] = uint8_t(row[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
-                            break;
-                        }
-                        default: break;
-                    }
-                }
-                memcpy(prev.data(), row, rowBytes);
             }
             ++rows;
             have = 0;
@@ -264,7 +280,7 @@ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
     std::vector<uint8_t> buf(piece);
     size_t have = 0, total = 0;
     z_stream zs{};
-    if (inflateInit(&zs) != Z_OK) return 0;
+    if (inflateStart(zs, in, n) != Z_OK) return 0;
     for (;;) {
         if (zs.avail_in == 0 && n > 0) {
             uInt chunk = uInt(std::min<size_t>(n, 1u << 30));

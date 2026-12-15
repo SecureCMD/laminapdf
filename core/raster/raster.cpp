@@ -29,6 +29,10 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <mutex>
+#include <functional>
+#include <deque>
+#include <condition_variable>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -387,6 +391,18 @@ struct StrokeStyle {
     float miter = 10;
 };
 
+// Accumulator buffers kept per thread between frames: allocating and faulting in fresh ones for every band
+// worker of every frame costs more than drawing a small page.
+struct BandScratch {
+    std::vector<std::vector<float>> acc;
+    std::vector<std::vector<uint64_t>> bits;
+    static BandScratch& mine() {
+        thread_local BandScratch s;
+        return s;
+    }
+    static constexpr size_t kKeep = 2, kMaxBytes = size_t(16) << 20;
+};
+
 class Band {
 public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
@@ -394,9 +410,21 @@ public:
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
         nw_ = ((W + 2 + 15) / 16 + 63) / 64;
         maxH_ = std::max(4, opt.bandH);
+        BandScratch& sc = BandScratch::mine();
+        if (!sc.acc.empty()) { acc_ = std::move(sc.acc.back()); sc.acc.pop_back(); }
+        if (!sc.bits.empty()) { bits_ = std::move(sc.bits.back()); sc.bits.pop_back(); }
         acc_.assign(size_t(S_) * maxH_, 0.f);   // kept zero by the sweep: never cleared per band
         bits_.assign(size_t(nw_) * maxH_, 0);
     }
+    ~Band() {
+        BandScratch& sc = BandScratch::mine();
+        if (sc.acc.size() < BandScratch::kKeep && acc_.capacity() * sizeof(float) <= BandScratch::kMaxBytes)
+            sc.acc.push_back(std::move(acc_));
+        if (sc.bits.size() < BandScratch::kKeep && bits_.capacity() * sizeof(uint64_t) <= BandScratch::kMaxBytes)
+            sc.bits.push_back(std::move(bits_));
+    }
+    Band(const Band&) = delete;
+    Band& operator=(const Band&) = delete;
 
     void begin(int y0, int y1) {
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
@@ -2102,6 +2130,69 @@ static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp
     return true;
 }
 
+namespace {
+
+// Long-lived worker threads shared by all frames: creating threads per frame costs more than a small page.
+class WorkerPool {
+public:
+    static WorkerPool& get() {
+        static WorkerPool p;
+        return p;
+    }
+    // Runs f(0) on the caller and f(1) .. f(n - 1) on workers; returns when all have finished.
+    template <class F>
+    void run(int n, F&& f) {
+        if (n <= 1) { f(0); return; }
+        std::mutex dm;
+        std::condition_variable dcv;
+        int left = n - 1;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            while (int(threads_.size()) < n - 1) threads_.emplace_back([this] { loop(); });
+            for (int i = 1; i < n; ++i)
+                q_.push_back([&, i] {
+                    f(i);
+                    std::lock_guard<std::mutex> l2(dm);
+                    if (--left == 0) dcv.notify_one();
+                });
+        }
+        cv_.notify_all();
+        f(0);
+        std::unique_lock<std::mutex> lk(dm);
+        dcv.wait(lk, [&] { return left == 0; });
+    }
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) t.join();
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                if (q_.empty()) return;
+                job = std::move(q_.front());
+                q_.pop_front();
+            }
+            job();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> q_;
+    std::vector<std::thread> threads_;
+    bool stop_ = false;
+};
+
+}  // namespace
+
 void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
                const PageIndex* ix) {
     using clk = std::chrono::steady_clock;
@@ -2171,10 +2262,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
                 else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
             }
         };
-        std::vector<std::thread> dp;
-        for (int t = 1; t < std::min<int>(T, int(total)); ++t) dp.emplace_back(dec);
-        dec();
-        for (auto& th : dp) th.join();
+        WorkerPool::get().run(std::min<int>(T, int(total)), [&](int) { dec(); });
     }
     auto t1 = clk::now();
     std::atomic<int> next{0};
@@ -2189,10 +2277,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         }
         sts[size_t(t)] = band.st;
     };
-    std::vector<std::thread> pool;
-    for (int t = 1; t < T; ++t) pool.emplace_back(work, t);
-    work(0);
-    for (auto& th : pool) th.join();
+    WorkerPool::get().run(T, work);
     auto t2 = clk::now();
     if (st) {
         *st = {};

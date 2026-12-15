@@ -303,6 +303,24 @@ TEST_CASE("render: thread count does not change the output") {
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: buffers reused across frames of different sizes keep the output") {
+    std::string content = "0.2 w ";
+    for (int i = 0; i < 40; ++i)
+        content += std::to_string(i / 40.0) + " 0.4 0.7 rg " + std::to_string(i * 2.3) + " " + std::to_string(i * 1.7) +
+                   " m " + std::to_string(97 - i) + " " + std::to_string(20 + i) + " l " + std::to_string(i) +
+                   " 95 l h f 0 0 0 RG " + std::to_string(i * 2.5) + " 0 m 100 " + std::to_string(i * 2.5) + " l S ";
+    RenderSetup a, b, one;
+    a.width = 333; b.width = 1000; one.width = 333;
+    a.threads = b.threads = 8;
+    one.threads = 1;
+    Rendered first = render(onePage(content), a);
+    render(onePage(content), b);  // larger frame in between: worker buffers grow, then are reused
+    Rendered again = render(onePage(content), a);
+    Rendered single = render(onePage(content), one);
+    CHECK(first.px == again.px);
+    CHECK(first.px == single.px);
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",

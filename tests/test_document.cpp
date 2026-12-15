@@ -253,6 +253,71 @@ TEST_CASE("document: page resources in all forms, and direct page tree nodes") {
     CHECK(d->page(0).resources && d->page(0).resources->get("Shared"));
 }
 
+TEST_CASE("document: the page tree is walked as far as the pages asked for") {
+    // A flat tree of 'n' pages under one node, with the node's /Count as given ('count' < 0: no /Count).
+    auto build = [](int n, int count, bool directAtEnd) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");  // 1
+        std::string kids;
+        for (int i = 0; i < n; ++i) kids += std::to_string(3 + i) + " 0 R ";
+        if (directAtEnd) kids += "<< /Type /Page /MediaBox [0 0 7 8] >>";
+        std::string c = count >= 0 ? " /Count " + std::to_string(count) : "";
+        b.add("<< /Type /Pages /Kids [" + kids + "]" + c + " /MediaBox [0 0 100 200] >>");  // 2
+        for (int i = 0; i < n; ++i) b.add("<< /Type /Page /MediaBox [0 0 " + std::to_string(10 + i) + " 50] >>");
+        return b;
+    };
+    const int n = 1000;
+    for (bool compressed : {false, true}) {
+        std::string err;
+        auto d = openStr(compressed ? build(n, n, false).buildCompressed() : build(n, n, false).build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK(!d->pagesComplete());  // opening walks only the start
+        CHECK_EQ(d->pageCount(), size_t(n));
+        CHECK_EQ(d->page(700).box[2], 710.0);  // far first, then near
+        CHECK_EQ(d->page(3).box[2], 13.0);
+        CHECK(!d->pagesComplete());
+        CHECK_EQ(d->page(size_t(n - 1)).box[2], double(10 + n - 1));
+        CHECK(d->page(size_t(n)).dict == nullptr);
+        CHECK(d->pagesComplete());
+        CHECK_EQ(d->pageCount(), size_t(n));
+    }
+    {  // /Count larger than the pages there are: the count goes by the file until the walk ends
+        std::string err;
+        auto d = openStr(build(n, n + 2, false).build(), err);  // still no more than the objects in the file
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->pageCount(), size_t(n + 2));
+        CHECK(d->page(size_t(n + 1)).dict == nullptr);
+        CHECK(d->pagesComplete());
+        CHECK_EQ(d->pageCount(), size_t(n));
+    }
+    {  // /Count smaller, or missing: every page is still found
+        std::string err;
+        auto d = openStr(build(n, 10, false).build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->page(500).box[2], 510.0);
+        d->completePages();
+        CHECK_EQ(d->pageCount(), size_t(n));
+        auto d2 = openStr(build(n, -1, false).build(), err);
+        CHECK(d2 != nullptr);
+        if (d2) CHECK_EQ(d2->pageCount(), size_t(n));
+    }
+    {  // a direct page node met after the walk started: indexed by dictionaries instead, same pages
+        std::string err;
+        auto d = openStr(build(n, n + 1, true).build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->page(5).box[2], 15.0);
+        CHECK_EQ(d->page(size_t(n)).box[3], 8.0);
+        CHECK_EQ(d->page(size_t(n - 1)).box[2], double(10 + n - 1));
+        CHECK_EQ(d->page(5).box[2], 15.0);
+        CHECK_EQ(d->pageCount(), size_t(n + 1));
+        CHECK(d->pagesComplete());
+    }
+}
+
 TEST_CASE("document: rejects what is not a PDF") {
     std::string err;
     CHECK(openStr("", err) == nullptr);

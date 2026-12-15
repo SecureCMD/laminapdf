@@ -64,8 +64,14 @@ public:
 
     // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
     // page dictionary and its resources on demand, so opening a document with many pages stays cheap.
-    size_t pageCount() const { return eager_.empty() ? index_.size() : eager_.size(); }
+    // The page tree is walked as far as needed: opening walks a first part of it, page(i) walks on to page i.
+    // While the walk is unfinished, pageCount() is the tree's own /Count (what the file says); once finished
+    // (pagesComplete()), it is the number of pages actually found, and page(i) beyond them is empty.
+    size_t pageCount();
     Page page(size_t i);
+    bool pagesComplete() const { return walk_ == nullptr; }
+    // Walks the rest of the page tree (e.g. in idle time, before jumping far into a long document).
+    void completePages();
     bool encrypted() const { return security_ != nullptr; }
     bool repaired() const { return repaired_; }
     size_t fileSize() const { return size_; }
@@ -113,7 +119,13 @@ private:
         int rotate = 0;
         double box[4];
     };
-    bool walkPages(const Obj& root, bool lazy);
+    struct WalkState;
+    // Walks the page tree from w's stack. Lazy (index_): stops once 'until' pages are indexed; returns false
+    // if the tree cannot be indexed by reference (a direct node), and the eager walk is used instead.
+    bool walkRun(WalkState& w, bool lazy, size_t until);
+    void walkPagesEager(const Obj& root);
+    bool walkTo(size_t until);  // lazy walk on to 'until' pages (or the end); false once fallen back to eager
+    void walkFinish();
     Obj scratchResolve(const Obj& o);
     Obj loadObject(uint32_t num);
     Obj parseIndirectAt(uint64_t off);
@@ -141,6 +153,9 @@ private:
     // (freed one by one they fragment the heap and the allocator keeps the memory). Declared before objstms_,
     // which must be destroyed first.
     std::unique_ptr<std::pmr::monotonic_buffer_resource> walkPool_;
+    bool walking_ = false;               // object streams decoded now go to walkPool_
+    std::unique_ptr<WalkState> walk_;    // page tree walk in progress
+    size_t countHint_ = 0;               // the page tree's /Count, while the walk is unfinished
     std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> keptPools_;
     std::vector<std::unique_ptr<ObjStm>> objstms_;
     std::vector<int32_t> objstmIndex_;

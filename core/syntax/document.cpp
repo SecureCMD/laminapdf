@@ -31,6 +31,8 @@ namespace lamina {
 namespace {
 
 constexpr uint32_t kMaxObjects = 50'000'000;
+// Pages indexed when a document is opened; the rest of the page tree is walked as pages are asked for.
+constexpr size_t kOpenWalkPages = 64;
 constexpr int kMaxXrefChain = 32;
 
 std::vector<uint8_t> strBytes(const Obj& o) {
@@ -390,8 +392,9 @@ Document::ObjStm* Document::objStm(uint32_t num) {
     if (o.t != ObjType::Strm) return nullptr;
     std::vector<uint8_t> raw;
     decode(o.s, raw);
-    auto os = std::make_unique<ObjStm>(walkPool_ ? walkPool_.get() : std::pmr::get_default_resource());
-    os->walkPool = walkPool_ != nullptr;
+    const bool pool = walking_ && walkPool_;
+    auto os = std::make_unique<ObjStm>(pool ? walkPool_.get() : std::pmr::get_default_resource());
+    os->walkPool = pool;
     os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
     int64_t n = 0, first = 0;
     if (const Obj* v = o.s->dict->get("N")) n = toInt64(v->num());
@@ -803,9 +806,30 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
 
 // ---------------------------------------------------------------- pages
 
+struct Document::WalkState {
+    struct Frame {
+        Obj node;
+        RefId res;
+        uint8_t resKind;
+        const Dict* resDict;  // eager mode
+        double box[4];
+        int rot;
+    };
+    Obj root;
+    std::vector<Frame> stack;
+    std::vector<uint8_t> expanded;
+    std::unordered_set<const Dict*> expandedDirect;
+    // Nodes are parsed here, not cached: nothing outlives a node but references (released every few thousand).
+    std::pmr::monotonic_buffer_resource scratch{size_t(1) << 20, systemPages()};
+    size_t sinceRelease = 0;
+};
+
 void Document::loadPages() {
     index_.clear();
     eager_.clear();
+    walk_.reset();
+    countHint_ = 0;
+    if (walkPool_) keptPools_.push_back(std::move(walkPool_));
     if (trailer_.t != ObjType::Dct) return;
     const Obj* rootRef = trailer_.d->get("Root");
     const Dict* root = rootRef ? dictOf(*rootRef) : nullptr;
@@ -813,8 +837,40 @@ void Document::loadPages() {
     loadOptionalContent(root);
     const Obj* pagesObj = root->get("Pages");
     if (!pagesObj) return;
-    if (!walkPages(*pagesObj, true)) walkPages(*pagesObj, false);
+    if (pagesObj->t != ObjType::Ref) {
+        walkPagesEager(*pagesObj);
+        return;
+    }
+    // A first part of the tree now (a few ms at most); the rest as pages are asked for.
+    walk_ = std::make_unique<WalkState>();
+    walk_->root = *pagesObj;
+    walkPool_ = std::make_unique<std::pmr::monotonic_buffer_resource>(size_t(16) << 20, systemPages());
+    walk_->expanded.assign(xref_.size(), 0);
+    walk_->stack.push_back({*pagesObj, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    {
+        std::pmr::memory_resource* saved = parse_;
+        parse_ = &walk_->scratch;
+        walking_ = true;
+        Obj rootObj = scratchResolve(*pagesObj);
+        if (rootObj.t == ObjType::Dct)
+            if (const Obj* rc = rootObj.d->get("Count"); rc && rc->isNum() && rc->num() > 0 &&
+                                                          rc->num() <= double(xref_.size()))
+                countHint_ = size_t(rc->num());
+        walking_ = false;
+        parse_ = saved;
+    }
+    if (countHint_) index_.reserve(std::min<size_t>(countHint_, size_t(1) << 24));
+    walkTo(kOpenWalkPages);
 }
+
+size_t Document::pageCount() {
+    if (!eager_.empty()) return eager_.size();
+    if (walk_ && countHint_ == 0) completePages();  // no /Count to go by
+    if (walk_) return std::max(countHint_, index_.size());
+    return index_.size();
+}
+
+void Document::completePages() { walkTo(SIZE_MAX); }
 
 void Document::loadOptionalContent(const Dict* root) {
     ocOff_.clear();
@@ -853,6 +909,7 @@ Obj Document::scratchResolve(const Obj& o) {
 }
 
 Page Document::page(size_t i) {
+    if (i >= index_.size() && walk_) walkTo(i + 1);
     if (!eager_.empty()) return i < eager_.size() ? eager_[i] : Page();
     Page pg;
     if (i >= index_.size()) return pg;
@@ -882,38 +939,55 @@ Page Document::page(size_t i) {
 // and object streams that no cached object needs are dropped at the end, so the walk does not keep the tree in
 // memory. It needs every node to be an indirect object; it returns false otherwise, and the eager mode (pages
 // hold resolved dictionaries) is used instead.
-bool Document::walkPages(const Obj& root, bool lazy) {
-    struct Frame {
-        Obj node;
-        RefId res;
-        uint8_t resKind;
-        const Dict* resDict;  // eager mode
-        double box[4];
-        int rot;
-    };
-    std::pmr::monotonic_buffer_resource scratch(size_t(1) << 20, systemPages());
-    if (lazy) {
-        parse_ = &scratch;
-        walkPool_ = std::make_unique<std::pmr::monotonic_buffer_resource>(size_t(16) << 20, systemPages());
-        // The root's /Count, when plausible, sizes the index up front (no regrowth of a large vector).
-        const Obj* rc = nullptr;
-        Obj rootObj = scratchResolve(root);
-        if (rootObj.t == ObjType::Dct) rc = rootObj.d->get("Count");
-        if (rc && rc->isNum() && rc->num() > 0 && rc->num() <= double(xref_.size())) index_.reserve(size_t(rc->num()));
+void Document::walkPagesEager(const Obj& root) {
+    WalkState w;
+    w.expanded.assign(xref_.size(), 0);
+    w.stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    walkRun(w, false, SIZE_MAX);
+}
+
+bool Document::walkTo(size_t until) {
+    if (!walk_) return true;
+    std::pmr::memory_resource* saved = parse_;
+    parse_ = &walk_->scratch;
+    walking_ = true;
+    const bool ok = walkRun(*walk_, true, until);
+    walking_ = false;
+    parse_ = saved;
+    if (!ok) {  // a direct node: index the whole tree by its dictionaries instead
+        const Obj root = walk_->root;
+        index_.clear();
+        keptPools_.push_back(std::move(walkPool_));  // the eager walk reuses what was decoded
+        walk_.reset();
+        countHint_ = 0;
+        walkPagesEager(root);
+        return false;
     }
-    std::vector<Frame> stack;
-    stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
-    std::vector<uint8_t> expanded(xref_.size(), 0);
-    std::unordered_set<const Dict*> expandedDirect;
-    bool ok = true;
-    size_t sinceRelease = 0;
-    while (!stack.empty()) {
-        Frame f = std::move(stack.back());
+    if (walk_->stack.empty()) walkFinish();
+    return true;
+}
+
+void Document::walkFinish() {
+    walk_.reset();
+    countHint_ = 0;
+    // Object streams read only for the walk are dropped; one is decoded again if a page needs it.
+    bool poolInUse = false;
+    for (auto& os : objstms_) {
+        if (!os || !os->walkPool) continue;
+        if (os->pinned) poolInUse = true;
+        else os.reset();
+    }
+    if (poolInUse) keptPools_.push_back(std::move(walkPool_));  // cached objects point into it
+    walkPool_.reset();
+    index_.shrink_to_fit();
+}
+
+bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
+    auto& stack = w.stack;
+    while (!stack.empty() && (!lazy || index_.size() < until)) {
+        WalkState::Frame f = std::move(stack.back());
         stack.pop_back();
-        if (lazy && f.node.t != ObjType::Ref) {
-            ok = false;
-            break;
-        }
+        if (lazy && f.node.t != ObjType::Ref) return false;
         const RefId self = f.node.t == ObjType::Ref ? f.node.ref : RefId{0, 0};
         Obj nodeObj = lazy ? scratchResolve(f.node) : resolve(f.node);
         const Dict* d = nodeObj.t == ObjType::Dct ? nodeObj.d : nodeObj.t == ObjType::Strm ? nodeObj.s->dict : nullptr;
@@ -957,9 +1031,9 @@ bool Document::walkPages(const Obj& root, bool lazy) {
         const bool typedPage = type && type->isName("Page");
         if (k.t == ObjType::Arr && !typedPage) {
             if (f.node.t == ObjType::Ref) {
-                if (self.num >= expanded.size() || expanded[self.num]) continue;
-                expanded[self.num] = 1;
-            } else if (!expandedDirect.insert(d).second) {
+                if (self.num >= w.expanded.size() || w.expanded[self.num]) continue;
+                w.expanded[self.num] = 1;
+            } else if (!w.expandedDirect.insert(d).second) {
                 continue;
             }
             const auto& v = k.a->v;
@@ -989,28 +1063,11 @@ bool Document::walkPages(const Obj& root, bool lazy) {
                 }
             }
         }
-        // Nothing parsed into the scratch outlives the node: frames keep references only.
-        if (lazy && ++sinceRelease >= 4096) {
-            scratch.release();
-            sinceRelease = 0;
+        if (lazy && ++w.sinceRelease >= 4096) {
+            w.scratch.release();
+            w.sinceRelease = 0;
         }
     }
-    parse_ = &arena_;
-    if (!lazy) return true;
-    if (!ok) {
-        index_.clear();
-        keptPools_.push_back(std::move(walkPool_));  // the eager walk reuses what was decoded
-        return false;
-    }
-    // Object streams read only for the walk are dropped; one is decoded again if a page needs it.
-    bool poolInUse = false;
-    for (auto& os : objstms_) {
-        if (!os || !os->walkPool) continue;
-        if (os->pinned) poolInUse = true;
-        else os.reset();
-    }
-    if (poolInUse) keptPools_.push_back(std::move(walkPool_));  // cached objects point into it
-    walkPool_.reset();
     return true;
 }
 

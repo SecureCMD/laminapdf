@@ -133,13 +133,13 @@ int main(int argc, char** argv) {
     auto t0 = clk::now();
     std::unique_ptr<Document> doc = Document::openFile(file, err, password);
     if (!doc) { fprintf(stderr, "open failed: %s\n", err.c_str()); return 1; }
-    if (doc->pages().empty()) { fprintf(stderr, "document has no pages\n"); return 1; }
+    if (doc->pageCount() == 0) { fprintf(stderr, "document has no pages\n"); return 1; }
     const double openMs = msSince(t0);
-    if (page < 1 || size_t(page) > doc->pages().size()) {
-        fprintf(stderr, "page %d out of range (document has %zu pages)\n", page, doc->pages().size());
+    if (page < 1 || size_t(page) > doc->pageCount()) {
+        fprintf(stderr, "page %d out of range (document has %zu pages)\n", page, doc->pageCount());
         return 1;
     }
-    const Page& pg = doc->pages()[size_t(page - 1)];
+    const Page pg = doc->page(size_t(page - 1));
 
     FontStore fonts(fontDir);
     ColorStore color(*doc, copt);
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
     std::sort(runs.begin(), runs.end());
 
     printf("page %d/%zu  %dx%d px  open %.1f ms  interpret %.1f ms  compact %.1f ms  raster min %.2f median %.2f ms\n",
-           page, doc->pages().size(), vp.w, vp.h, openMs, interpMs, compactMs, runs.front(), runs[runs.size() / 2]);
+           page, doc->pageCount(), vp.w, vp.h, openMs, interpMs, compactMs, runs.front(), runs[runs.size() / 2]);
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);

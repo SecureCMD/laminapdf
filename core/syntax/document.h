@@ -52,7 +52,10 @@ public:
     // such a filter is an error. CCITT and JBIG2 are decoded here.
     bool decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters = true);
 
-    const std::vector<Page>& pages() const { return pages_; }
+    // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
+    // page dictionary and its resources on demand, so opening a document with many pages stays cheap.
+    size_t pageCount() const { return eager_.empty() ? index_.size() : eager_.size(); }
+    Page page(size_t i);
     bool encrypted() const { return security_ != nullptr; }
     bool repaired() const { return repaired_; }
     size_t fileSize() const { return size_; }
@@ -70,14 +73,16 @@ private:
     Document();
     bool load(std::string& err, const std::string& password);
 
-    struct XEntry {
-        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream
-        uint32_t gen = 0;
+    struct XEntry {        // 16 bytes: documents may hold millions
         uint64_t off = 0;  // file offset, or the object stream's number
         uint32_t idx = 0;  // index inside the object stream
+        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream
     };
     struct ObjStm {
-        std::vector<uint8_t> data;
+        explicit ObjStm(std::pmr::memory_resource* r) : data(r) {}
+        bool pinned = false;  // an object parsed from it is cached (its strings point into 'data')
+        bool walkPool = false;  // 'data' lives in walkPool_
+        std::pmr::vector<uint8_t> data;
         std::vector<std::pair<uint32_t, uint32_t>> offs;  // (object number, offset from /First)
         size_t first = 0;
     };
@@ -89,7 +94,17 @@ private:
     bool repair();
     void loadPages();
     void loadOptionalContent(const Dict* root);
-    void walkPages(const Obj& root);
+    // Page index entry. 'res' is the /Resources object itself (resKind 1) or the node that holds a direct
+    // /Resources dictionary (resKind 2); resKind 0: no resources.
+    struct PageEntry {
+        RefId page;
+        RefId res;
+        uint8_t resKind = 0;
+        int rotate = 0;
+        double box[4];
+    };
+    bool walkPages(const Obj& root, bool lazy);
+    Obj scratchResolve(const Obj& o);
     Obj loadObject(uint32_t num);
     Obj parseIndirectAt(uint64_t off);
     ObjStm* objStm(uint32_t num);
@@ -102,15 +117,30 @@ private:
     size_t size_ = 0;
     std::pmr::monotonic_buffer_resource arena_;
     std::vector<XEntry> xref_;
-    std::vector<Obj> cache_;
+    // Loaded objects, in blocks allocated on first use: a document may number millions of objects of which a
+    // viewer touches few.
+    static constexpr size_t kCacheBlock = 4096;
+    std::vector<std::unique_ptr<Obj[]>> cache_;
     std::vector<uint8_t> cached_;  // 0 not loaded, 1 loaded, 2 loading (cycle guard)
+    Obj& cacheSlot(uint32_t num) {
+        auto& b = cache_[num / kCacheBlock];
+        if (!b) b = std::make_unique<Obj[]>(kCacheBlock);
+        return b[num % kCacheBlock];
+    }
+    // Object streams decoded during the page walk go to a pool of large blocks, released in one piece afterwards
+    // (freed one by one they fragment the heap and the allocator keeps the memory). Declared before objstms_,
+    // which must be destroyed first.
+    std::unique_ptr<std::pmr::monotonic_buffer_resource> walkPool_;
+    std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> keptPools_;
     std::vector<std::unique_ptr<ObjStm>> objstms_;
     std::vector<int32_t> objstmIndex_;
     Obj trailer_;
     bool repaired_ = false;
     std::unique_ptr<StandardSecurity> security_;
     uint32_t encryptNum_ = 0;  // the encryption dictionary's object, which is never decrypted
-    std::vector<Page> pages_;
+    std::vector<PageEntry> index_;
+    std::vector<Page> eager_;  // used instead of index_ when the tree has direct (unreferenced) nodes
+    std::pmr::memory_resource* parse_ = &arena_;  // where parsed objects go: the arena, or a page-walk scratch
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
     std::unordered_map<uint64_t, const Stream*> inline_;

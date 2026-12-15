@@ -7,6 +7,17 @@
 #include <new>
 #include <string_view>
 #include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
@@ -15,6 +26,39 @@
 #include "syntax/security.h"
 
 namespace lamina {
+
+namespace {
+
+// Upstream for the page walk's temporary pools: blocks come straight from the system and go back to it when
+// released. Through the heap they were kept as empty regions after a large walk (hundreds of MB on macOS).
+class SystemPages final : public std::pmr::memory_resource {
+    void* do_allocate(size_t bytes, size_t) override {
+#ifdef _WIN32
+        void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+#else
+        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+#endif
+        return p;
+    }
+    void do_deallocate(void* p, size_t bytes, size_t) override {
+#ifdef _WIN32
+        (void)bytes;
+        VirtualFree(p, 0, MEM_RELEASE);
+#else
+        munmap(p, bytes);
+#endif
+    }
+    bool do_is_equal(const std::pmr::memory_resource& o) const noexcept override { return this == &o; }
+};
+
+std::pmr::memory_resource* systemPages() {
+    static SystemPages r;
+    return &r;
+}
+
+}  // namespace
 
 namespace {
 
@@ -78,7 +122,7 @@ bool Document::load(std::string& err, const std::string& password) {
     }
     if (!setupEncryption(password, err)) return false;
     loadPages();
-    if (pages_.empty() && !repaired_) {
+    if (pageCount() == 0 && !repaired_) {
         xref_.clear();
         resetCaches();
         if (repair()) {
@@ -86,7 +130,7 @@ bool Document::load(std::string& err, const std::string& password) {
             loadPages();
         }
     }
-    if (pages_.empty()) {
+    if (pageCount() == 0) {
         err = "no pages";
         return false;
     }
@@ -174,7 +218,6 @@ bool Document::loadXrefTable(const uint8_t* p) {
             if (end - q < 18) return false;
             // "oooooooooo ggggg n" with tolerance for missing padding and extra spaces.
             uint64_t off = 0;
-            uint32_t gen = 0;
             int digits = 0;
             while (q < end && digits < 10 && isDigit(*q)) {
                 off = off * 10 + uint64_t(*q++ - '0');
@@ -182,8 +225,8 @@ bool Document::loadXrefTable(const uint8_t* p) {
             }
             while (q < end && *q == ' ') ++q;
             digits = 0;
-            while (q < end && digits < 10 && isDigit(*q)) {
-                gen = gen * 10 + uint32_t(*q++ - '0');
+            while (q < end && digits < 10 && isDigit(*q)) {  // generation: not needed to locate the object
+                ++q;
                 ++digits;
             }
             while (q < end && *q == ' ') ++q;
@@ -194,7 +237,6 @@ bool Document::loadXrefTable(const uint8_t* p) {
             if (e.type == 0 && kind == 'n' && off > 0) {  // the newest section wins: it is read first
                 e.type = 1;
                 e.off = off;
-                e.gen = gen;
             }
         }
     }
@@ -240,7 +282,6 @@ bool Document::loadXrefStream(const Stream* s) {
             if (t == 1) {
                 e.type = 1;
                 e.off = f2;
-                e.gen = uint32_t(f3);
             } else if (t == 2) {
                 e.type = 2;
                 e.off = f2;
@@ -271,7 +312,7 @@ bool Document::repair() {
             int64_t num, gen;
             if (!ps.readInt(num) || !ps.readInt(gen) || num <= 0 || num > int64_t(objectLimit(size_)) || gen < 0) continue;
             if (xref_.size() <= size_t(num)) xref_.resize(size_t(num) + 1);
-            xref_[size_t(num)] = {1, uint32_t(gen), uint64_t(ns - data_), 0};
+            xref_[size_t(num)] = {uint64_t(ns - data_), 0, 1};
         } else if (q[0] == 't' && q + 7 <= e && memcmp(q, "trailer", 7) == 0) {
             Parser tp{q + 7, e, &arena_};
             Obj t = tp.parse();
@@ -295,7 +336,7 @@ bool Document::repair() {
                     uint32_t on = os->offs[k].first;
                     if (on == 0 || on > objectLimit(size_)) continue;
                     if (xref_.size() <= on) xref_.resize(size_t(on) + 1);
-                    if (xref_[on].type == 0) xref_[on] = {2, 0, n, k};
+                    if (xref_[on].type == 0) xref_[on] = {n, k, 2};
                 }
             } else if (ty->isName("XRef") && o.s->dict->get("Root") && xref_[n].off >= bestXrefOff) {
                 bestXrefOff = xref_[n].off;
@@ -328,7 +369,7 @@ bool Document::repair() {
 
 Obj Document::parseIndirectAt(uint64_t off) {
     if (off >= size_) return Obj();
-    Parser ps{data_ + off, data_ + size_, &arena_};
+    Parser ps{data_ + off, data_ + size_, parse_};
     int64_t num, gen;
     if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return Obj();
     if (num < 0 || num > int64_t(kMaxObjects) || gen < 0 || gen > 65535) return Obj();
@@ -347,7 +388,7 @@ Obj Document::parseIndirectAt(uint64_t off) {
         Obj lv = l->t == ObjType::Ref ? resolveRef(l->ref) : *l;
         if (lv.isNum() && lv.num() >= 0 && lv.num() <= double(ps.end - q)) {
             len = size_t(lv.num());
-            Parser chk{q + len, ps.end, &arena_};
+            Parser chk{q + len, ps.end, parse_};
             lenOk = chk.keyword("endstream");
         }
     }
@@ -363,7 +404,7 @@ Obj Document::parseIndirectAt(uint64_t off) {
         while (f > q && (f[-1] == '\n' || f[-1] == '\r')) --f;
         len = size_t(f - q);
     }
-    auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, q, len};
+    auto* st = new (parse_->allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, q, len};
     if (dec) {
         st->num = uint32_t(num);
         st->gen = uint32_t(gen);
@@ -376,11 +417,14 @@ Obj Document::parseIndirectAt(uint64_t off) {
 
 Document::ObjStm* Document::objStm(uint32_t num) {
     if (objstmIndex_.size() <= num) objstmIndex_.resize(size_t(num) + 1, -1);
-    if (objstmIndex_[num] >= 0) return objstms_[size_t(objstmIndex_[num])].get();
+    if (objstmIndex_[num] >= 0 && objstms_[size_t(objstmIndex_[num])]) return objstms_[size_t(objstmIndex_[num])].get();
     Obj o = resolveRef({num, 0});
     if (o.t != ObjType::Strm) return nullptr;
-    auto os = std::make_unique<ObjStm>();
-    decode(o.s, os->data);
+    std::vector<uint8_t> raw;
+    decode(o.s, raw);
+    auto os = std::make_unique<ObjStm>(walkPool_ ? walkPool_.get() : std::pmr::get_default_resource());
+    os->walkPool = walkPool_ != nullptr;
+    os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
     int64_t n = 0, first = 0;
     if (const Obj* v = o.s->dict->get("N")) n = toInt64(v->num());
     if (const Obj* v = o.s->dict->get("First")) first = toInt64(v->num());
@@ -390,6 +434,10 @@ Document::ObjStm* Document::objStm(uint32_t num) {
         int64_t on, of;
         if (!ps.readInt(on) || !ps.readInt(of) || on < 0 || of < 0) break;
         os->offs.push_back({uint32_t(on), uint32_t(of)});
+    }
+    if (objstmIndex_[num] >= 0) {  // released after the page walk and needed again
+        objstms_[size_t(objstmIndex_[num])] = std::move(os);
+        return objstms_[size_t(objstmIndex_[num])].get();
     }
     objstmIndex_[num] = int32_t(objstms_.size());
     objstms_.push_back(std::move(os));
@@ -418,7 +466,8 @@ Obj Document::loadObject(uint32_t num) {
                 }
         }
         if (!found || os->first + off >= os->data.size()) return Obj();
-        Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), &arena_};
+        if (parse_ == &arena_) os->pinned = true;
+        Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
         return ps.parse();  // objects in object streams are never encrypted individually
     }
     return Obj();
@@ -426,21 +475,24 @@ Obj Document::loadObject(uint32_t num) {
 
 Obj Document::resolveRef(RefId r) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (cache_.size() < xref_.size()) {
-        cache_.resize(xref_.size());
+    if (cached_.size() < xref_.size()) {
         cached_.resize(xref_.size(), 0);
+        cache_.resize((xref_.size() + kCacheBlock - 1) / kCacheBlock);
     }
     if (r.num >= xref_.size()) return Obj();
-    if (cached_[r.num] == 1) return cache_[r.num];
+    if (cached_[r.num] == 1) return cacheSlot(r.num);
     if (cached_[r.num] == 2) return Obj();  // reference cycle
     cached_[r.num] = 2;
+    std::pmr::memory_resource* saved = parse_;
+    parse_ = &arena_;  // cached objects live as long as the document
     Obj o = loadObject(r.num);
+    parse_ = saved;
     // Loading may have grown the tables (repair of object streams).
-    if (cache_.size() <= r.num) {
-        cache_.resize(size_t(r.num) + 1);
+    if (cached_.size() <= r.num) {
         cached_.resize(size_t(r.num) + 1, 0);
+        cache_.resize(size_t(r.num) / kCacheBlock + 1);
     }
-    cache_[r.num] = o;
+    cacheSlot(r.num) = o;
     cached_[r.num] = 1;
     return o;
 }
@@ -590,7 +642,7 @@ void Document::decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth) {
             std::vector<uint8_t> raw = strBytes(o), out;
             security_->decrypt(security_->stringMethod(), num, gen, raw.data(), raw.size(), out);
             static constexpr char kHex[] = "0123456789abcdef";
-            char* h = static_cast<char*>(arena_.allocate(out.size() * 2 + 1, 1));
+            char* h = static_cast<char*>(parse_->allocate(out.size() * 2 + 1, 1));
             for (size_t i = 0; i < out.size(); ++i) {
                 h[2 * i] = kHex[out[i] >> 4];
                 h[2 * i + 1] = kHex[out[i] & 15];
@@ -715,7 +767,8 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
 // ---------------------------------------------------------------- pages
 
 void Document::loadPages() {
-    pages_.clear();
+    index_.clear();
+    eager_.clear();
     if (trailer_.t != ObjType::Dct) return;
     const Obj* rootRef = trailer_.d->get("Root");
     const Dict* root = rootRef ? dictOf(*rootRef) : nullptr;
@@ -723,7 +776,7 @@ void Document::loadPages() {
     loadOptionalContent(root);
     const Obj* pagesObj = root->get("Pages");
     if (!pagesObj) return;
-    walkPages(*pagesObj);
+    if (!walkPages(*pagesObj, true)) walkPages(*pagesObj, false);
 }
 
 void Document::loadOptionalContent(const Dict* root) {
@@ -746,58 +799,182 @@ void Document::loadOptionalContent(const Dict* root) {
     collect("ON", ocOn_);
 }
 
+// A reference resolved without caching: loaded objects go to the current parse resource (the page-walk scratch).
+// Objects already cached are returned from the cache.
+Obj Document::scratchResolve(const Obj& o) {
+    Obj cur = o;
+    for (int i = 0; i < 16 && cur.t == ObjType::Ref; ++i) {
+        const uint32_t n = cur.ref.num;
+        if (n < cached_.size() && cached_[n] == 1) {
+            cur = cacheSlot(n);
+            continue;
+        }
+        if (n < cached_.size() && cached_[n] == 2) return Obj();
+        cur = loadObject(n);
+    }
+    return cur.t == ObjType::Ref ? Obj() : cur;
+}
+
+Page Document::page(size_t i) {
+    if (!eager_.empty()) return i < eager_.size() ? eager_[i] : Page();
+    Page pg;
+    if (i >= index_.size()) return pg;
+    const PageEntry& e = index_[i];
+    Obj r;
+    r.t = ObjType::Ref;
+    r.ref = e.page;
+    pg.dict = dictOf(r);
+    if (e.resKind == 1) {
+        r.ref = e.res;
+        pg.resources = dictOf(r);
+    } else if (e.resKind == 2) {
+        r.ref = e.res;
+        if (const Dict* holder = dictOf(r))
+            if (const Obj* ro = holder->get("Resources")) pg.resources = dictOf(*ro);
+    }
+    memcpy(pg.box, e.box, sizeof(e.box));
+    pg.rotate = e.rotate;
+    return pg;
+}
+
 // Iterative depth-first walk in document order. Trees may be arbitrarily deep (a degenerate tree of a million
 // levels is valid), so there is no depth limit and no recursion. Each intermediate node is expanded at most once,
 // which breaks cycles and ignores subtrees shared between parents; a leaf listed twice stays two pages.
-void Document::walkPages(const Obj& root) {
+//
+// Lazy mode records references only: nodes are parsed into a scratch arena that is released as the walk goes,
+// and object streams that no cached object needs are dropped at the end, so the walk does not keep the tree in
+// memory. It needs every node to be an indirect object; it returns false otherwise, and the eager mode (pages
+// hold resolved dictionaries) is used instead.
+bool Document::walkPages(const Obj& root, bool lazy) {
     struct Frame {
         Obj node;
-        const Dict* res;
+        RefId res;
+        uint8_t resKind;
+        const Dict* resDict;  // eager mode
         double box[4];
         int rot;
     };
+    std::pmr::monotonic_buffer_resource scratch(size_t(1) << 20, systemPages());
+    if (lazy) {
+        parse_ = &scratch;
+        walkPool_ = std::make_unique<std::pmr::monotonic_buffer_resource>(size_t(16) << 20, systemPages());
+        // The root's /Count, when plausible, sizes the index up front (no regrowth of a large vector).
+        const Obj* rc = nullptr;
+        Obj rootObj = scratchResolve(root);
+        if (rootObj.t == ObjType::Dct) rc = rootObj.d->get("Count");
+        if (rc && rc->isNum() && rc->num() > 0 && rc->num() <= double(xref_.size())) index_.reserve(size_t(rc->num()));
+    }
     std::vector<Frame> stack;
-    stack.push_back({root, nullptr, {0, 0, 612, 792}, 0});
-    std::unordered_set<const Dict*> visited;
+    stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    std::vector<uint8_t> expanded(xref_.size(), 0);
+    std::unordered_set<const Dict*> expandedDirect;
+    bool ok = true;
+    size_t sinceRelease = 0;
     while (!stack.empty()) {
         Frame f = std::move(stack.back());
         stack.pop_back();
-        const Dict* d = dictOf(f.node);
+        if (lazy && f.node.t != ObjType::Ref) {
+            ok = false;
+            break;
+        }
+        const RefId self = f.node.t == ObjType::Ref ? f.node.ref : RefId{0, 0};
+        Obj nodeObj = lazy ? scratchResolve(f.node) : resolve(f.node);
+        const Dict* d = nodeObj.t == ObjType::Dct ? nodeObj.d : nodeObj.t == ObjType::Strm ? nodeObj.s->dict : nullptr;
         if (!d) continue;
-        const Dict* res = f.res;
-        if (const Obj* r = d->get("Resources"))
-            if (const Dict* rd = dictOf(*r)) res = rd;
+        auto get = [&](const Dict* dd, const char* key) { return lazy ? scratchResolve(*dd->get(key)) : resolve(*dd->get(key)); };
+        RefId res = f.res;
+        uint8_t resKind = f.resKind;
+        const Dict* resDict = f.resDict;
+        if (const Obj* r = d->get("Resources")) {
+            if (lazy) {
+                Obj rv = r->t == ObjType::Ref ? scratchResolve(*r) : *r;
+                if (rv.t == ObjType::Dct) {
+                    if (r->t == ObjType::Ref) {
+                        res = r->ref;
+                        resKind = 1;
+                    } else {
+                        res = self;
+                        resKind = 2;
+                    }
+                }
+            } else if (const Dict* rd = dictOf(*r)) {
+                resDict = rd;
+            }
+        }
         double m[4] = {f.box[0], f.box[1], f.box[2], f.box[3]};
         auto readBox = [&](const char* key, double* outBox) {
-            const Obj* b = d->get(key);
-            if (!b) return;
-            Obj a = resolve(*b);
+            if (!d->get(key)) return;
+            Obj a = get(d, key);
             if (a.t == ObjType::Arr && a.a->v.size() >= 4)
-                for (int i = 0; i < 4; ++i) outBox[i] = resolve(a.a->v[size_t(i)]).num();
+                for (int i = 0; i < 4; ++i) {
+                    const Obj& v = a.a->v[size_t(i)];
+                    outBox[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
+                }
         };
         readBox("MediaBox", m);
         int rot = f.rot;
-        if (const Obj* ro = d->get("Rotate")) rot = toInt(resolve(*ro).num());
+        if (d->get("Rotate")) rot = toInt(get(d, "Rotate").num());
         const Obj* kids = d->get("Kids");
-        Obj k = kids ? resolve(*kids) : Obj();
+        Obj k = kids ? get(d, "Kids") : Obj();
         const Obj* type = d->get("Type");
         const bool typedPage = type && type->isName("Page");
         if (k.t == ObjType::Arr && !typedPage) {
-            if (!visited.insert(d).second) continue;
+            if (f.node.t == ObjType::Ref) {
+                if (self.num >= expanded.size() || expanded[self.num]) continue;
+                expanded[self.num] = 1;
+            } else if (!expandedDirect.insert(d).second) {
+                continue;
+            }
             const auto& v = k.a->v;
-            for (size_t i = v.size(); i-- > 0;) stack.push_back({v[i], res, {m[0], m[1], m[2], m[3]}, rot});
-            continue;
+            for (size_t i = v.size(); i-- > 0;) stack.push_back({v[i], res, resKind, resDict, {m[0], m[1], m[2], m[3]}, rot});
+        } else {
+            const bool isPage =
+                typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
+            if (isPage) {
+                double box[4];
+                memcpy(box, m, sizeof(m));
+                readBox("CropBox", box);
+                if (lazy) {
+                    PageEntry e;
+                    e.page = self;
+                    e.res = res;
+                    e.resKind = resKind;
+                    e.rotate = rot;
+                    memcpy(e.box, box, sizeof(box));
+                    index_.push_back(e);
+                } else {
+                    Page pg;
+                    pg.dict = d;
+                    pg.resources = resDict;
+                    memcpy(pg.box, box, sizeof(box));
+                    pg.rotate = rot;
+                    eager_.push_back(pg);
+                }
+            }
         }
-        const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
-        if (!isPage) continue;
-        Page pg;
-        pg.dict = d;
-        pg.resources = res;
-        memcpy(pg.box, m, sizeof(m));
-        readBox("CropBox", pg.box);
-        pg.rotate = rot;
-        pages_.push_back(pg);
+        // Nothing parsed into the scratch outlives the node: frames keep references only.
+        if (lazy && ++sinceRelease >= 4096) {
+            scratch.release();
+            sinceRelease = 0;
+        }
     }
+    parse_ = &arena_;
+    if (!lazy) return true;
+    if (!ok) {
+        index_.clear();
+        keptPools_.push_back(std::move(walkPool_));  // the eager walk reuses what was decoded
+        return false;
+    }
+    // Object streams read only for the walk are dropped; one is decoded again if a page needs it.
+    bool poolInUse = false;
+    for (auto& os : objstms_) {
+        if (!os || !os->walkPool) continue;
+        if (os->pinned) poolInUse = true;
+        else os.reset();
+    }
+    if (poolInUse) keptPools_.push_back(std::move(walkPool_));  // cached objects point into it
+    walkPool_.reset();
+    return true;
 }
 
 }  // namespace lamina

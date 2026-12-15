@@ -72,7 +72,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     Rendered r;
     std::string err;
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
-    if (!doc || doc->pages().empty()) return r;
+    if (!doc || doc->pageCount() == 0) return r;
     FontStore fonts(LAMINA_TEST_FONT_DIR);
     ColorStore color(*doc, rs.color);
     ImageStore images;
@@ -81,7 +81,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.fonts = &fonts;
     io.images = &images;
     io.color = &color;
-    const Page& pg = doc->pages()[0];
+    const Page pg = doc->page(0);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
     Viewport vp = fitViewport(r.pd, pg.rotate, rs.width, 0);

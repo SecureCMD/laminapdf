@@ -66,12 +66,12 @@ TEST_CASE("document: classic xref, page tree inheritance") {
     if (!d) return;
     CHECK(!d->repaired());
     CHECK(!d->encrypted());
-    CHECK_EQ(d->pages().size(), 2u);
-    const Page& p0 = d->pages()[0];
+    CHECK_EQ(d->pageCount(), 2u);
+    const Page p0 = d->page(0);
     CHECK_EQ(p0.box[2], 300.0);
     CHECK_EQ(p0.rotate, 90);
     CHECK(p0.resources != nullptr);
-    const Page& p1 = d->pages()[1];
+    const Page p1 = d->page(1);
     CHECK_EQ(p1.box[0], 10.0);
     CHECK_EQ(p1.box[3], 90.0);
     CHECK_EQ(p1.rotate, 0);
@@ -84,8 +84,8 @@ TEST_CASE("document: object streams and cross-reference streams") {
     CHECK(d != nullptr);
     if (!d) return;
     CHECK(!d->repaired());
-    CHECK_EQ(d->pages().size(), 2u);
-    CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == "0 0 m 10 10 l S");
+    CHECK_EQ(d->pageCount(), 2u);
+    CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == "0 0 m 10 10 l S");
 }
 
 TEST_CASE("document: incremental update overrides older objects") {
@@ -103,7 +103,7 @@ TEST_CASE("document: incremental update overrides older objects") {
     auto d = openStr(base + upd, err);
     CHECK(d != nullptr);
     if (!d) return;
-    CHECK(d->pages()[0].resources->get("Updated") != nullptr);
+    CHECK(d->page(0).resources->get("Updated") != nullptr);
 }
 
 TEST_CASE("document: repair of broken cross-reference data") {
@@ -117,13 +117,13 @@ TEST_CASE("document: repair of broken cross-reference data") {
     CHECK(d != nullptr);
     if (!d) return;
     CHECK(d->repaired());
-    CHECK_EQ(d->pages().size(), 2u);
+    CHECK_EQ(d->pageCount(), 2u);
     // No xref and no trailer at all: the catalog is found by scanning.
     std::string bare = twoPageDoc().build();
     bare.resize(bare.find("xref\n"));
     auto d2 = openStr(bare, err);
     CHECK(d2 != nullptr);
-    if (d2) CHECK_EQ(d2->pages().size(), 2u);
+    if (d2) CHECK_EQ(d2->pageCount(), 2u);
 }
 
 TEST_CASE("document: wrong stream length, filter chains, image filters") {
@@ -171,7 +171,7 @@ TEST_CASE("document: cycles, missing objects, optional content defaults") {
     auto d = openStr(b.build(), err);
     CHECK(d != nullptr);
     if (!d) return;
-    CHECK_EQ(d->pages().size(), 1u);
+    CHECK_EQ(d->pageCount(), 1u);
     Obj r;
     r.t = ObjType::Ref;
     r.ref = {4, 0};
@@ -197,21 +197,60 @@ TEST_CASE("document: very deep page tree with attributes inherited from far ance
         b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n - k) + extra + " >>");
         b.add(k == n - 1 ? "<< /Type /Page /Rotate 180 >>" : "<< /Type /Page >>");
     }
+    for (bool compressed : {false, true}) {
+        std::string err;
+        auto d = openStr(compressed ? b.buildCompressed() : b.build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->pageCount(), size_t(n));
+        const Page first = d->page(0);
+        CHECK_EQ(first.box[3], 300.0);
+        CHECK_EQ(first.rotate, 90);
+        CHECK(first.resources && first.resources->get("Marker"));
+        const Page deep = d->page(size_t(n / 2 + 1));  // below the node that overrides the MediaBox
+        CHECK_EQ(deep.box[3], 60.0);
+        CHECK_EQ(deep.rotate, 90);
+        CHECK(deep.resources && deep.resources->get("Marker"));
+        CHECK_EQ(d->page(size_t(n - 1)).rotate, 180);
+        CHECK_EQ(d->page(size_t(n - 2)).box[3], 60.0);
+        CHECK(d->page(size_t(n)).dict == nullptr);  // out of range
+    }
+}
+
+TEST_CASE("document: page resources in all forms, and direct page tree nodes") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");                                             // 1
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 4 /Resources << /Root 1 >> >>");  // 2
+    b.add("<< /Type /Page /Resources << /Own 1 >> >>");                                     // 3: direct, in the page
+    b.add("<< /Type /Page /Resources 6 0 R >>");                                            // 4: referenced
+    b.add("<< /Type /Pages /Kids [7 0 R] /Count 1 >>");                                     // 5
+    b.add("<< /Shared 1 >>");                                                               // 6
+    b.add("<< /Type /Page >>");                                                             // 7: inherited from 2
+    for (bool compressed : {false, true}) {
+        std::string err;
+        auto d = openStr(compressed ? b.buildCompressed() : b.build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->pageCount(), 3u);
+        CHECK(d->page(0).resources && d->page(0).resources->get("Own"));
+        CHECK(d->page(1).resources && d->page(1).resources->get("Shared"));
+        CHECK(d->page(2).resources && d->page(2).resources->get("Root"));
+        CHECK(d->page(2).dict && d->page(2).dict->get("Type"));
+    }
+    // A page node written inline in /Kids (not an indirect object) still counts.
+    PdfBuilder c;
+    c.add("<< /Type /Catalog /Pages 2 0 R >>");
+    c.add("<< /Type /Pages /Kids [3 0 R << /Type /Page /MediaBox [0 0 5 6] >>] /Count 2 /Resources 4 0 R >>");
+    c.add("<< /Type /Page >>");
+    c.add("<< /Shared 1 >>");
     std::string err;
-    auto d = openStr(b.build(), err);
+    auto d = openStr(c.build(), err);
     CHECK(d != nullptr);
     if (!d) return;
-    CHECK_EQ(d->pages().size(), size_t(n));
-    const Page& first = d->pages()[0];
-    CHECK_EQ(first.box[3], 300.0);
-    CHECK_EQ(first.rotate, 90);
-    CHECK(first.resources && first.resources->get("Marker"));
-    const Page& deep = d->pages()[size_t(n / 2 + 1)];  // below the node that overrides the MediaBox
-    CHECK_EQ(deep.box[3], 60.0);
-    CHECK_EQ(deep.rotate, 90);
-    CHECK(deep.resources && deep.resources->get("Marker"));
-    CHECK_EQ(d->pages()[size_t(n - 1)].rotate, 180);
-    CHECK_EQ(d->pages()[size_t(n - 2)].box[3], 60.0);
+    CHECK_EQ(d->pageCount(), 2u);
+    CHECK_EQ(d->page(1).box[3], 6.0);
+    CHECK(d->page(1).resources && d->page(1).resources->get("Shared"));
+    CHECK(d->page(0).resources && d->page(0).resources->get("Shared"));
 }
 
 TEST_CASE("document: rejects what is not a PDF") {
@@ -248,7 +287,7 @@ TEST_CASE("document: standard security handler, all revisions") {
                 continue;
             }
             CHECK(d->encrypted());
-            CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == content);
+            CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == content);
             const Dict* info = d->dictOf(*d->trailer().d->get("Info"));
             CHECK(info && text(*info->get("Title")) == "Synthetic test");
         }
@@ -256,5 +295,5 @@ TEST_CASE("document: standard security handler, all revisions") {
     std::string err;
     auto d = Document::openMemory(kPdfAes256NoUserPw, sizeof kPdfAes256NoUserPw, err);
     CHECK(d != nullptr);
-    if (d) CHECK(decodeStr(*d, *d->pages()[0].dict->get("Contents")) == content);
+    if (d) CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == content);
 }

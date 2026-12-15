@@ -78,9 +78,9 @@ void renderPages(Document& doc, size_t maxPages, int width) {
     io.fonts = &fonts;
     io.images = &images;
     io.color = &color;
-    const size_t n = std::min(doc.pages().size(), maxPages);
+    const size_t n = std::min(doc.pageCount(), maxPages);
     for (size_t i = 0; i < n; ++i) {
-        const Page& pg = doc.pages()[i];
+        const Page pg = doc.page(i);
         PageDL pd;
         interpretPage(doc, pg, pd, io);
         compactDL(pd);

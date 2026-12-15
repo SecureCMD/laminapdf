@@ -36,3 +36,130 @@ if(NOT MSVC)
   target_compile_definitions(lamina_zlib PRIVATE HAVE_UNISTD_H)
 endif()
 add_library(Lamina::zlib ALIAS lamina_zlib)
+
+# FreeType (FreeType Licence): font program parsing; outlines are rasterized by our own code.
+FetchContent_Declare(freetype
+  URL https://download.savannah.gnu.org/releases/freetype/freetype-2.14.1.tar.xz
+  URL_HASH SHA256=32427e8c471ac095853212a37aef816c60b42052d4d9e48230bab3bdf2936ccc
+  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+foreach(opt ZLIB BZIP2 PNG HARFBUZZ BROTLI)
+  set(FT_DISABLE_${opt} ON CACHE BOOL "" FORCE)
+endforeach()
+set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(freetype)
+
+# Little-CMS (MIT): ICC colour management.
+FetchContent_Declare(lcms2
+  URL https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.20.tar.gz
+  URL_HASH SHA256=49908a4492fe7fc886517d636474bd953ebe698d38ecd3ee5862dfa308dd43ae
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(lcms2)
+file(GLOB _lcms_srcs ${lcms2_SOURCE_DIR}/src/*.c)
+add_library(lamina_lcms2 STATIC ${_lcms_srcs})
+target_include_directories(lamina_lcms2 SYSTEM PUBLIC ${lcms2_SOURCE_DIR}/include PRIVATE ${lcms2_SOURCE_DIR}/src)
+add_library(Lamina::lcms2 ALIAS lamina_lcms2)
+
+# OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.
+FetchContent_Declare(openjpeg
+  URL https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz
+  URL_HASH SHA256=a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(openjpeg)
+set(_opj ${openjpeg_SOURCE_DIR}/src/lib/openjp2)
+set(_opj_cfg ${CMAKE_BINARY_DIR}/openjpeg-config)
+file(WRITE ${_opj_cfg}/opj_config.h
+  "#ifndef OPJ_CONFIG_H_INCLUDED\n#define OPJ_CONFIG_H_INCLUDED\n#define OPJ_VERSION_MAJOR 2\n#define OPJ_VERSION_MINOR 5\n#define OPJ_VERSION_BUILD 4\n#endif\n")
+if(WIN32)
+  file(WRITE ${_opj_cfg}/opj_config_private.h "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n")
+else()
+  file(WRITE ${_opj_cfg}/opj_config_private.h
+    "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n#define OPJ_HAVE_POSIX_MEMALIGN 1\n#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200112L\n#endif\n")
+endif()
+set(_opj_srcs thread.c bio.c cio.c dwt.c event.c ht_dec.c image.c invert.c j2k.c jp2.c mct.c mqc.c openjpeg.c
+  opj_clock.c pi.c t1.c t2.c tcd.c tgt.c function_list.c opj_malloc.c sparse_array.c)
+list(TRANSFORM _opj_srcs PREPEND ${_opj}/)
+add_library(lamina_openjp2 STATIC ${_opj_srcs})
+target_include_directories(lamina_openjp2 SYSTEM PUBLIC ${_opj} ${_opj_cfg})
+find_package(Threads REQUIRED)
+if(WIN32)
+  target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)
+else()
+  target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_pthread)
+endif()
+target_link_libraries(lamina_openjp2 PUBLIC Threads::Threads)
+set_target_properties(lamina_openjp2 PROPERTIES C_STANDARD 99)
+# OpenJPEG dispatches its codecs through function pointers of a generic type, which the
+# function-type sanitizer reports; the calls are valid at the ABI level.
+if(LAMINA_SANITIZE MATCHES "undefined" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+  target_compile_options(lamina_openjp2 PRIVATE -fno-sanitize=function)
+endif()
+add_library(Lamina::openjp2 ALIAS lamina_openjp2)
+
+# libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because
+# its build is not designed to be embedded; SIMD is used where the toolchain supports it.
+include(ExternalProject)
+set(_tj_prefix ${CMAKE_BINARY_DIR}/libjpeg-turbo)
+if(MSVC)
+  set(_tj_lib ${_tj_prefix}/lib/turbojpeg-static.lib)
+else()
+  set(_tj_lib ${_tj_prefix}/lib/libturbojpeg.a)
+endif()
+# Sanitizer and fuzzing instrumentation reach it too.
+set(_tj_args)
+get_directory_property(_tj_copts COMPILE_OPTIONS)
+if(_tj_copts)
+  string(REPLACE ";" " " _tj_cflags "${_tj_copts}")
+  list(APPEND _tj_args "-DCMAKE_C_FLAGS=${_tj_cflags}")
+endif()
+get_directory_property(_tj_lopts LINK_OPTIONS)
+if(_tj_lopts)
+  string(REPLACE ";" " " _tj_ldflags "${_tj_lopts}")
+  list(APPEND _tj_args "-DCMAKE_EXE_LINKER_FLAGS=${_tj_ldflags}")
+endif()
+get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT _multi_config)
+  if(CMAKE_BUILD_TYPE)
+    list(APPEND _tj_args -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE})
+  else()
+    list(APPEND _tj_args -DCMAKE_BUILD_TYPE=Release)
+  endif()
+endif()
+if(CMAKE_OSX_SYSROOT)
+  list(APPEND _tj_args -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT})
+endif()
+if(CMAKE_OSX_ARCHITECTURES)
+  list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
+endif()
+ExternalProject_Add(libjpeg_turbo_ext
+  URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz
+  URL_HASH SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS
+    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+    -DCMAKE_INSTALL_PREFIX=${_tj_prefix}
+    -DCMAKE_INSTALL_LIBDIR=lib
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    ${_tj_args}
+    -DENABLE_SHARED=OFF
+    -DWITH_TURBOJPEG=ON
+    -DWITH_TOOLS=OFF
+    -DWITH_TESTS=OFF
+    -DREQUIRE_SIMD=OFF
+  BUILD_BYPRODUCTS ${_tj_lib})
+file(MAKE_DIRECTORY ${_tj_prefix}/include)
+add_library(lamina_turbojpeg STATIC IMPORTED GLOBAL)
+set_target_properties(lamina_turbojpeg PROPERTIES IMPORTED_LOCATION ${_tj_lib}
+  INTERFACE_INCLUDE_DIRECTORIES ${_tj_prefix}/include)
+add_dependencies(lamina_turbojpeg libjpeg_turbo_ext)
+add_library(Lamina::turbojpeg ALIAS lamina_turbojpeg)
+
+# Liberation fonts (SIL OFL 1.1): metric-compatible substitutes for non-embedded fonts. Data only.
+FetchContent_Declare(liberation_fonts
+  URL https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz
+  URL_HASH SHA256=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(liberation_fonts)
+set(LAMINA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")

@@ -1,0 +1,478 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Image decoding (raw/Flate/LZW, DCT via libjpeg-turbo, JPX via OpenJPEG), colour conversion, masks, mips.
+#include "image/image.h"
+#include "image/jpx.h"
+#include "color/cmyk.h"
+#include "color/color.h"
+
+#include <turbojpeg.h>
+
+#include <cstdlib>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+namespace lamina {
+
+namespace {
+
+
+// Unpacks one row of 'w' single-component samples at bpc <= 8 into codes.
+void unpackCodes(const uint8_t* row, int w, int bpc, uint8_t* out) {
+    if (bpc == 8) { memcpy(out, row, size_t(w)); return; }
+    const int per = 8 / bpc, mask = (1 << bpc) - 1;
+    for (int x = 0; x < w; ++x) out[x] = uint8_t((row[x / per] >> (8 - bpc * (x % per + 1))) & mask);
+}
+
+// Unpacks one row of 'n' components at 'bpc' bits into normalized floats after applying Decode.
+void unpackRow(const uint8_t* row, int w, int comps, int bpc, const float* dmin, const float* dmax, float* out) {
+    int n = w * comps;
+    float maxv = float((1u << std::min(bpc, 16)) - 1);
+    for (int i = 0; i < n; ++i) {
+        uint32_t v;
+        switch (bpc) {
+            case 8: v = row[i]; break;
+            case 16: v = uint32_t(row[2 * i]) << 8 | row[2 * i + 1]; break;
+            case 1: v = (row[i >> 3] >> (7 - (i & 7))) & 1; break;
+            case 2: v = (row[i >> 2] >> (6 - 2 * (i & 3))) & 3; break;
+            case 4: v = (row[i >> 1] >> (4 - 4 * (i & 1))) & 15; break;
+            default: v = 0;
+        }
+        int c = i % comps;
+        out[i] = dmin[c] + float(v) / maxv * (dmax[c] - dmin[c]);
+    }
+}
+
+std::string_view lastFilter(Document& doc, const Dict* d) {
+    const Obj* f = d->get("Filter");
+    if (!f) return {};
+    Obj o = doc.resolve(*f);
+    if (o.t == ObjType::Name) return o.str();
+    if (o.t == ObjType::Arr && !o.a->v.empty()) return doc.resolve(o.a->v.back()).str();
+    return {};
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- ImageEntry
+// Decodes a DCT stream at 1/denom, optionally cropped to (cx, cy, cw, ch) in the scaled grid (cw = 0: whole).
+bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {
+    tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+    if (!tj) return false;
+    bool ok = tj3DecompressHeader(tj, raw.data(), raw.size()) == 0;
+    tjscalingfactor sf{1, denom};
+    ok = ok && tj3SetScalingFactor(tj, sf) == 0;
+    int jw = tj3Get(tj, TJPARAM_JPEGWIDTH), jh = tj3Get(tj, TJPARAM_JPEGHEIGHT);
+    int jcs = tj3Get(tj, TJPARAM_COLORSPACE);
+    int ow = TJSCALED(jw, sf), oh = TJSCALED(jh, sf);
+    if (ok && cw > 0) {
+        cw = std::min(cw, ow - cx); ch = std::min(ch, oh - cy);
+        tjregion r{cx, cy, cw, ch};
+        ok = cw > 0 && ch > 0 && tj3SetCroppingRegion(tj, r) == 0;
+        ow = cw; oh = ch;
+    }
+    if (ok) {
+        out.w = ow; out.h = oh;
+        out.px.resize(size_t(ow) * oh);
+        const CSInfo* cs = jpegCS_;
+        const uint32_t inv = jpegInvert_ ? 255u : 0u;
+        if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
+            std::vector<uint8_t> buf(size_t(ow) * oh * 4);
+            ok = tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK) == 0;
+            // In PDF the samples are ink amounts as decoded, whatever the Adobe marker says; Photoshop-style
+            // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
+            if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
+                const CmykGrid& g = color_->cmykFor(cs);
+                for (size_t i = 0; ok && i < out.px.size(); ++i)
+                    out.px[i] = g.toRGBA(inv ^ buf[i * 4], inv ^ buf[i * 4 + 1], inv ^ buf[i * 4 + 2], inv ^ buf[i * 4 + 3]);
+            } else {  // DeviceN / other 4-component spaces: per pixel, memoized
+                uint32_t lastIn = ~0u, lastOut = 0;
+                for (size_t i = 0; ok && i < out.px.size(); ++i) {
+                    uint32_t key;
+                    memcpy(&key, &buf[i * 4], 4);
+                    if (key != lastIn) {
+                        float v[4];
+                        for (int k = 0; k < 4; ++k) v[k] = float(inv ^ buf[i * 4 + size_t(k)]) / 255.f;
+                        lastIn = key; lastOut = color_->toRGBA(cs, v);
+                    }
+                    out.px[i] = lastOut;
+                }
+            }
+        } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && cs->kind != CSKind::Gray) {
+            // Separation, ICC gray, ...: one table over the 256 codes.
+            std::vector<uint8_t> buf(size_t(ow) * oh);
+            ok = tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY) == 0;
+            uint32_t lut[256];
+            for (int v = 0; v < 256; ++v) { float f = float(int(inv) ^ v) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
+            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
+        } else {
+            ok = tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA) == 0;
+            if (ok && jpegInvert_)
+                for (uint32_t& q : out.px) q ^= 0x00ffffffu;
+            if (ok && jcs != TJCS_GRAY) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
+        }
+    }
+    tj3Destroy(tj);
+    return ok;
+}
+
+int ImageEntry::denomFor(float need) const {
+    if (jpx_) {
+        for (int d : {32, 16, 8, 4, 2})
+            if (1.f / d >= need) return d;
+        return 1;
+    }
+    if (!jpeg_) return 1;
+    for (int d : {8, 4, 2})
+        if (1.f / d >= need) return d;
+    return 1;
+}
+
+bool ImageEntry::tiledAt(int denom) const {
+    return (jpeg_ || jpx_) && !stencil && int64_t(scaledW(denom)) * scaledH(denom) > kWholeMaxPx;
+}
+
+const ImageLevel* ImageEntry::tile(int denom, int tx, int ty, bool decodeIfMissing) {
+    uint64_t key = uint64_t(denom) << 48 | uint64_t(uint32_t(tx)) << 24 | uint32_t(ty);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tiles_.find(key);
+        if (it != tiles_.end()) return it->second.get();
+        if (!decodeIfMissing) return nullptr;
+        if (raw_.empty() && !doc_->decode(s_, raw_, true)) return nullptr;
+    }
+    auto t = std::make_unique<ImageLevel>();  // decoded outside the lock: tiles decode in parallel
+    if (!decodeRegion(denom, tx * kTile, ty * kTile, kTile, kTile, *t)) return nullptr;
+    t->scale = 1.f / denom;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto [it, ins] = tiles_.emplace(key, std::move(t));
+    return it->second.get();
+}
+
+void ImageEntry::decodeTiles(int denom, int tx0, int ty0, int tx1, int ty1) {
+    auto key = [&](int tx, int ty) { return uint64_t(denom) << 48 | uint64_t(uint32_t(tx)) << 24 | uint32_t(ty); };
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool all = true;
+        for (int ty = ty0; ty <= ty1 && all; ++ty)
+            for (int tx = tx0; tx <= tx1 && all; ++tx) all = tiles_.count(key(tx, ty)) != 0;
+        if (all) return;
+        if (raw_.empty() && !doc_->decode(s_, raw_, true)) return;
+    }
+    ImageLevel u;
+    if (!decodeRegion(denom, tx0 * kTile, ty0 * kTile, (tx1 - tx0 + 1) * kTile, (ty1 - ty0 + 1) * kTile, u)) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int ty = ty0; ty <= ty1; ++ty)
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            if (tiles_.count(key(tx, ty))) continue;
+            int ox = (tx - tx0) * kTile, oy = (ty - ty0) * kTile;
+            if (ox >= u.w || oy >= u.h) continue;
+            auto t = std::make_unique<ImageLevel>();
+            t->w = std::min(kTile, u.w - ox); t->h = std::min(kTile, u.h - oy); t->scale = 1.f / denom;
+            t->px.resize(size_t(t->w) * t->h);
+            for (int y = 0; y < t->h; ++y)
+                memcpy(&t->px[size_t(y) * t->w], &u.px[size_t(oy + y) * u.w + ox], size_t(t->w) * 4);
+            tiles_.emplace(key(tx, ty), std::move(t));
+        }
+}
+
+size_t ImageEntry::bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t b = 0;
+    for (auto& l : levels_) b += l->px.size() * 4;
+    for (auto& [k, t] : tiles_) b += t->px.size() * 4;
+    return b;
+}
+
+void ImageEntry::addMips(size_t base) {
+    // Box-filtered halvings down to ~64 px, inserted after 'base' keeping the scale order.
+    std::vector<std::unique_ptr<ImageLevel>> mips;
+    const ImageLevel* src = levels_[base].get();
+    while (src->w > 64 && src->h > 64) {
+        auto m = std::make_unique<ImageLevel>();
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f;
+        m->px.resize(size_t(m->w) * m->h);
+        for (int y = 0; y < m->h; ++y)
+            for (int x = 0; x < m->w; ++x) {
+                int x0 = std::min(2 * x, src->w - 1), x1 = std::min(2 * x + 1, src->w - 1);
+                int y0 = std::min(2 * y, src->h - 1), y1 = std::min(2 * y + 1, src->h - 1);
+                uint32_t p[4] = {src->px[size_t(y0) * src->w + x0], src->px[size_t(y0) * src->w + x1],
+                                 src->px[size_t(y1) * src->w + x0], src->px[size_t(y1) * src->w + x1]};
+                uint32_t o = 0;
+                for (int ch = 0; ch < 4; ++ch) {
+                    uint32_t s = 0;
+                    for (uint32_t q : p) s += (q >> (8 * ch)) & 0xff;
+                    o |= ((s + 2) / 4) << (8 * ch);
+                }
+                m->px[size_t(y) * m->w + x] = o;
+            }
+        mips.push_back(std::move(m));
+        src = mips.back().get();
+    }
+    for (auto& m : mips) {
+        // drop mips that duplicate an existing (decoded) level of the same scale
+        bool dup = false;
+        for (auto& l : levels_) dup |= std::fabs(l->scale - m->scale) < 1e-6f;
+        if (!dup) levels_.push_back(std::move(m));
+    }
+    std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
+}
+
+const ImageLevel* ImageEntry::level(float need) {
+    if (unsupported) return nullptr;
+    need = std::min(need, 1.f);
+    std::lock_guard<std::mutex> lk(mu_);
+    // Smallest level with scale >= need.
+    const ImageLevel* best = nullptr;
+    for (auto& l : levels_)
+        if (l->scale >= need * 0.999f) best = l.get();
+    if (best) return best;
+    int denom = denomFor(need);
+    while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
+    if (!levels_.empty() && !jpeg_ && !jpx_) return levels_.front().get();  // already at full resolution
+    auto lv = std::make_unique<ImageLevel>();
+    if (!decodeAt(denom, *lv)) {
+        unsupported = true;
+        return nullptr;
+    }
+    levels_.push_back(std::move(lv));
+    std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
+    size_t idx = 0;
+    for (size_t i = 0; i < levels_.size(); ++i)
+        if (std::fabs(levels_[i]->scale - 1.f / denom) < 1e-6f) idx = i;
+    addMips(idx);
+    best = nullptr;
+    for (auto& l : levels_)
+        if (l->scale >= need * 0.999f) best = l.get();
+    return best ? best : levels_.front().get();
+}
+
+
+// JPX at 1/denom (resolution reduction), optionally only 'area' (x0, y0, x1, y1 on the full grid).
+// PDF 8.9.5.3 / 7.4.9: colour space from the dictionary if present, else from the codestream;
+// BitsPerComponent and Decode do not apply; SMaskInData selects the embedded alpha channel.
+bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out) {
+    Document& doc = *doc_;
+    const Dict* d = s_->dict;
+    (void)doc;
+    const CSInfo* cs = nullptr;
+    if (const Obj* c = d->get("ColorSpace")) cs = color_->resolve(*c);
+    const bool csGiven = cs && cs->comps > 0 && cs->kind != CSKind::Pattern;
+    const bool indexed = csGiven && cs->kind == CSKind::Indexed;
+    int reduce = 0;
+    while ((1 << reduce) < denom) ++reduce;
+    JpxImage ji;
+    if (!jpxDecode(raw.data(), raw.size(), reduce, area, indexed, ji)) return false;
+    std::vector<int> chans;
+    for (int c = 0; c < ji.comps; ++c)
+        if (c != ji.info.alpha) chans.push_back(c);
+    if (!csGiven) {
+        int n = ji.info.colorComps > 0 ? ji.info.colorComps : int(chans.size());
+        cs = n >= 4 ? &g_cmyk : n >= 3 ? &g_rgb : &g_gray;
+    }
+    const int comps = std::min(cs->comps, 32);
+    const Obj* smid = d->get("SMaskInData");
+    const bool alpha = ji.info.alpha >= 0 && smid && doc.resolve(*smid).num(0) != 0;
+    out.w = ji.w; out.h = ji.h;
+    out.scale = float(ji.w) / float(std::max(1, area ? (area[2] - area[0]) : w));
+    out.px.assign(size_t(ji.w) * ji.h, 0);
+    float v[32] = {};
+    for (size_t i = 0; i < out.px.size(); ++i) {
+        const uint8_t* sp = &ji.px[i * size_t(ji.comps)];
+        for (int c = 0; c < comps; ++c) {
+            int sv = c < int(chans.size()) ? sp[chans[size_t(c)]] : 0;
+            v[c] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+        }
+        uint32_t o = color_->toRGBA(cs, v);
+        if (alpha) o = (o & 0x00ffffffu) | uint32_t(sp[ji.info.alpha]) << 24;
+        out.px[i] = o;
+    }
+    return true;
+}
+
+// Region (cx, cy, cw, ch) of the 1/denom grid, for tiles.
+bool ImageEntry::decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {
+    if (jpeg_) return decodeJpeg(raw_, denom, cx, cy, cw, ch, out);
+    int area[4] = {cx * denom, cy * denom, std::min(w, (cx + cw) * denom), std::min(h, (cy + ch) * denom)};
+    return jpx_ && decodeJpx(raw_, denom, area, out);
+}
+
+
+bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
+    Document& doc = *doc_;
+    const Dict* d = s_->dict;
+    auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
+    auto boolean = [&](const char* k) { const Obj* o = d->get(k); if (!o) return false; Obj r = doc.resolve(*o); return r.t == ObjType::Bool && r.b; };
+    int bpc = int(num("BitsPerComponent", 8));
+    const CSInfo* cs = &g_gray;
+    if (stencil) bpc = 1;
+    else if (const Obj* c = d->get("ColorSpace")) cs = color_->resolve(*c);
+    if (!cs || cs->comps <= 0 || cs->comps > 32) return false;
+    if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
+    std::vector<uint8_t> raw;
+    if (!doc.decode(s_, raw, true)) return false;
+    std::vector<uint32_t>& px = out.px;
+    if (jpeg_) {
+        jpegCS_ = d->get("ColorSpace") ? cs : nullptr;
+        if (!decodeJpeg(raw, denom, 0, 0, 0, 0, out)) return false;
+        out.scale = float(out.w) / float(std::max(1, w));
+    } else if (jpx_) {
+        if (!decodeJpx(raw, denom, nullptr, out)) return false;
+    } else {
+        int comps = cs->comps;
+        out.w = w; out.h = h; out.scale = 1;
+        size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
+        if (w <= 0 || h <= 0 || raw.size() < rowBytes) {
+            return false;
+        }
+        float dmin[32], dmax[32];
+        for (int c = 0; c < comps && c < 32; ++c) ColorStore::defaultDecode(cs, bpc, c, dmin[c], dmax[c]);
+        bool defaultDec = true;
+        if (const Obj* dec = d->get("Decode")) {
+            defaultDec = false;
+            Obj a = doc.resolve(*dec);
+            if (a.t == ObjType::Arr)
+                for (int c = 0; c < comps && size_t(2 * c + 1) < a.a->v.size(); ++c) {
+                    dmin[c] = float(doc.resolve(a.a->v[2 * c]).num());
+                    dmax[c] = float(doc.resolve(a.a->v[2 * c + 1]).num());
+                }
+        }
+        px.assign(size_t(w) * h, 0);
+        int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
+        const bool rgb8 = bpc == 8 && defaultDec && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
+        const bool cmyk8 = bpc == 8 && defaultDec && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
+        if (stencil || (comps == 1 && bpc <= 8)) {
+            // One table over the 2^bpc codes (gray, Separation, Indexed, ICC gray, stencil).
+            const int ncode = 1 << bpc;
+            uint32_t lut[256];
+            for (int k = 0; k < ncode; ++k) {
+                float v = dmin[0] + float(k) / float(ncode - 1) * (dmax[0] - dmin[0]);
+                lut[k] = stencil ? (v < 0.5f ? 0xffffffffu : 0x00ffffffu) : color_->toRGBA(cs, &v);  // stencil: sample 0 paints
+            }
+            std::vector<uint8_t> codes(static_cast<size_t>(w));
+            for (int y = 0; y < rows; ++y) {
+                unpackCodes(raw.data() + size_t(y) * rowBytes, w, bpc, codes.data());
+                uint32_t* o = &px[size_t(y) * w];
+                for (int x = 0; x < w; ++x) o[x] = lut[codes[size_t(x)]];
+            }
+        } else if (rgb8) {
+            for (int y = 0; y < rows; ++y) {
+                const uint8_t* r = raw.data() + size_t(y) * rowBytes;
+                uint32_t* o = &px[size_t(y) * w];
+                for (int x = 0; x < w; ++x) o[x] = uint32_t(r[3 * x]) | uint32_t(r[3 * x + 1]) << 8 | uint32_t(r[3 * x + 2]) << 16 | 0xff000000u;
+            }
+        } else if (cmyk8) {
+            const CmykGrid& g = color_->cmykFor(cs);
+            for (int y = 0; y < rows; ++y) {
+                const uint8_t* r = raw.data() + size_t(y) * rowBytes;
+                uint32_t* o = &px[size_t(y) * w];
+                for (int x = 0; x < w; ++x) o[x] = g.toRGBA(r[4 * x], r[4 * x + 1], r[4 * x + 2], r[4 * x + 3]);
+            }
+        } else {
+            std::vector<float> f(size_t(w) * comps);
+            for (int y = 0; y < rows; ++y) {
+                unpackRow(raw.data() + size_t(y) * rowBytes, w, comps, bpc, dmin, dmax, f.data());
+                color_->row(cs, f.data(), w, &px[size_t(y) * w]);
+            }
+        }
+        // Colour-key masking (8.9.6.4): /Mask [min0 max0 ...] in raw sample values.
+        if (const Obj* mk = stencil ? nullptr : d->get("Mask")) {
+            Obj ma = doc.resolve(*mk);
+            if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * comps)) {
+                int lo[32], hi[32];
+                for (int c = 0; c < comps; ++c) {
+                    lo[c] = int(doc.resolve(ma.a->v[size_t(2 * c)]).num());
+                    hi[c] = int(doc.resolve(ma.a->v[size_t(2 * c + 1)]).num());
+                }
+                for (int y = 0; y < rows; ++y) {
+                    const uint8_t* r = raw.data() + size_t(y) * rowBytes;
+                    uint32_t* o = &px[size_t(y) * w];
+                    size_t bit = 0;
+                    for (int x = 0; x < w; ++x) {
+                        bool in = true;
+                        for (int c = 0; c < comps; ++c, bit += size_t(bpc)) {
+                            int v;
+                            if (bpc == 8) v = r[bit / 8];
+                            else if (bpc == 16) v = r[bit / 8] << 8 | r[bit / 8 + 1];
+                            else v = (r[bit / 8] >> (8 - bpc - int(bit % 8))) & ((1 << bpc) - 1);
+                            in = in && v >= lo[c] && v <= hi[c];
+                        }
+                        if (in) o[x] &= 0x00ffffffu;
+                    }
+                }
+            }
+        }
+    }
+    // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
+    auto applyAlpha = [&](const Stream* ms, bool explicitMask) {
+        ImageEntry me;
+        me.doc_ = doc_; me.s_ = ms; me.color_ = color_;
+        auto mn = [&](const char* k, double def) { const Obj* o = ms->dict->get(k); return o ? doc.resolve(*o).num(def) : def; };
+        me.w = int(mn("Width", 0)); me.h = int(mn("Height", 0));
+        me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
+        me.stencil = explicitMask;
+        ImageLevel ml;
+        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(1, ml)) return;
+        for (int y = 0; y < out.h; ++y) {
+            int my = std::min(ml.h - 1, int((y + 0.5f) * ml.h / out.h));
+            for (int x = 0; x < out.w; ++x) {
+                int mx = std::min(ml.w - 1, int((x + 0.5f) * ml.w / out.w));
+                uint32_t m = ml.px[size_t(my) * ml.w + mx];
+                uint32_t a = explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
+                uint32_t& p = px[size_t(y) * out.w + x];
+                p = (p & 0x00ffffffu) | (((p >> 24) * a / 255) << 24);
+            }
+        }
+    };
+    if (!stencil) {
+        if (const Obj* sm = d->get("SMask")) {
+            Obj so = doc.resolve(*sm);
+            if (so.t == ObjType::Strm) applyAlpha(so.s, false);
+        } else if (const Obj* mk = d->get("Mask")) {
+            Obj mo = doc.resolve(*mk);
+            if (mo.t == ObjType::Strm) applyAlpha(mo.s, true);  // colour-key arrays not handled
+        }
+    }
+    (void)boolean;
+    return true;
+}
+
+// ---------------------------------------------------------------- ImageStore
+ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = images_.find(s);
+    if (it != images_.end()) return it->second.get();
+    auto e = std::make_unique<ImageEntry>();
+    e->doc_ = &doc; e->s_ = s;
+    if (!color && !ownColor_) ownColor_ = std::make_unique<ColorStore>(doc);
+    e->color_ = color ? color : ownColor_.get();
+    const Dict* d = s->dict;
+    auto num = [&](const char* k) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(0) : 0.0; };
+    auto dim = [&](const char* k) { double v = num(k); return v >= 1 && v <= double(1 << 24) ? int(v) : 0; };
+    e->w = dim("Width"); e->h = dim("Height");
+    if (const Obj* im = d->get("ImageMask")) { Obj r = doc.resolve(*im); e->stencil = r.t == ObjType::Bool && r.b; }
+    std::string_view f = lastFilter(doc, d);
+    e->jpeg_ = f == "DCTDecode" || f == "DCT";
+    e->jpx_ = f == "JPXDecode";
+    if (e->jpeg_)
+        if (const Obj* dec = d->get("Decode")) {
+            Obj a = doc.resolve(*dec);
+            if (a.t == ObjType::Arr && a.a->v.size() >= 2)
+                e->jpegInvert_ = doc.resolve(a.a->v[0]).num() > doc.resolve(a.a->v[1]).num();
+        }
+    e->unsupported = e->w <= 0 || e->h <= 0;
+    ImageEntry* r = e.get();
+    images_.emplace(s, std::move(e));
+    return r;
+}
+
+size_t ImageStore::bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t b = 0;
+    for (auto& [k, e] : images_) b += e->bytes();
+    return b;
+}
+
+}  // namespace lamina

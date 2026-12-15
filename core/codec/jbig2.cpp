@@ -1001,7 +1001,10 @@ private:
                 b.align();
                 size_t at = b.byte();
                 Bitmap coll;
-                if (totw > (1 << 24) || !coll.reset(int(totw), int(hcheight))) break;
+                // Charged twice: once decoded, once split into the symbols.
+                if (totw > (1 << 24) || !spend(2 * int64_t(totw) * int64_t(hcheight)) ||
+                    !coll.reset(int(totw), int(hcheight)))
+                    break;
                 if (bmsize == 0) {  // uncompressed, rows byte aligned
                     size_t need = coll.stride * size_t(coll.h);
                     if (at + need > s.len - p) break;

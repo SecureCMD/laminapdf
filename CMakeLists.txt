@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LAMINA_WERROR "Treat warnings as errors" ON)
 option(LAMINA_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
+option(LAMINA_TOOLS "Build the command-line tools" ${PROJECT_IS_TOP_LEVEL})
 option(LAMINA_FUZZ "Build the libFuzzer targets (Clang only)" OFF)
 set(LAMINA_SANITIZE "" CACHE STRING "Sanitizers for all targets, e.g. address,undefined")
 
@@ -20,6 +21,9 @@ include(Dependencies)
 include(Warnings)
 
 add_subdirectory(core)
+if(LAMINA_TOOLS)
+  add_subdirectory(tools/render-cli)
+endif()
 if(LAMINA_TESTS)
   enable_testing()
   add_subdirectory(tests)

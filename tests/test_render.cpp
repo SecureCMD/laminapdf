@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "color/color.h"
+#include "content/interpreter.h"
+#include "displaylist/display_list.h"
+#include "font/font.h"
+#include "image/image.h"
+#include "pdf_builder.h"
+#include "raster/raster.h"
+#include "syntax/document.h"
+
+#ifndef LAMINA_TEST_FONT_DIR
+#define LAMINA_TEST_FONT_DIR "fonts"
+#endif
+
+using namespace lamina;
+using lamina::test::PdfBuilder;
+using lamina::test::streamObj;
+using lamina::test::zlibCompress;
+
+namespace {
+
+class OwnedBytes final : public ByteSource {
+public:
+    explicit OwnedBytes(std::string s) : s_(std::move(s)) {}
+    const uint8_t* data() const override { return reinterpret_cast<const uint8_t*>(s_.data()); }
+    size_t size() const override { return s_.size(); }
+
+private:
+    std::string s_;
+};
+
+// One page of 100 x 100 units with the given content stream and extra resources / page entries.
+std::string onePage(const std::string& content, const std::string& resources = "",
+                    const std::string& pageExtra = "", const std::vector<std::string>& extraObjects = {}) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << " + resources +
+          " >> " + pageExtra + " >>");
+    b.add(streamObj("", content));
+    for (const auto& o : extraObjects) b.add(o);  // numbered from 5
+    return b.build();
+}
+
+struct Rendered {
+    int w = 0, h = 0;
+    std::vector<uint32_t> px;
+    RasterStats st;
+    PageDL pd;
+    bool ok = false;
+    // Device pixel at (x, y), y down; returns 0 outside.
+    uint32_t at(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h ? px[size_t(y) * w + x] : 0; }
+};
+
+struct RenderSetup {
+    int width = 100;
+    bool compact = true;
+    bool thinFull = true;
+    int threads = 2;
+    ColorOptions color;
+};
+
+Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
+    Rendered r;
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    if (!doc || doc->pages().empty()) return r;
+    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    ColorStore color(*doc, rs.color);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    const Page& pg = doc->pages()[0];
+    interpretPage(*doc, pg, r.pd, io);
+    if (rs.compact) compactDL(r.pd);
+    Viewport vp = fitViewport(r.pd, pg.rotate, rs.width, 0);
+    r.w = vp.w;
+    r.h = vp.h;
+    r.px.assign(size_t(vp.w) * vp.h, 0xffffffffu);
+    RasterOptions ro;
+    ro.threads = rs.threads;
+    ro.thinFull = rs.thinFull;
+    PageIndex ix;
+    buildIndex(r.pd, ix);
+    rasterize(r.pd, vp, r.px.data(), ro, &r.st, &ix);
+    r.ok = true;
+    return r;
+}
+
+int R(uint32_t p) { return int(p & 255); }
+int G(uint32_t p) { return int((p >> 8) & 255); }
+int B(uint32_t p) { return int((p >> 16) & 255); }
+bool near(uint32_t p, int r, int g, int b, int tol = 3) {
+    return std::abs(R(p) - r) <= tol && std::abs(G(p) - g) <= tol && std::abs(B(p) - b) <= tol;
+}
+
+}  // namespace
+
+TEST_CASE("render: filled rectangle") {
+    Rendered r = render(onePage("1 0 0 rg 10 10 30 30 re f"));
+    CHECK(r.ok);
+    CHECK_EQ(r.w, 100);
+    CHECK_EQ(r.h, 100);
+    CHECK(near(r.at(25, 75), 255, 0, 0));  // page y 25 -> device row 75
+    CHECK(near(r.at(80, 20), 255, 255, 255));
+    CHECK(near(r.at(25, 25), 255, 255, 255));
+    // Pixel-aligned edges are exact: no bleed outside, full coverage inside.
+    CHECK(near(r.at(9, 75), 255, 255, 255, 0));
+    CHECK(near(r.at(10, 75), 255, 0, 0, 0));
+    CHECK(near(r.at(39, 75), 255, 0, 0, 0));
+    CHECK(near(r.at(40, 75), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: half-covered pixel is blended") {
+    Rendered r = render(onePage("0 g 10.5 10 20 20 re f"));
+    const uint32_t p = r.at(10, 80);
+    CHECK(R(p) > 100 && R(p) < 155);
+    CHECK(near(r.at(20, 80), 0, 0, 0, 0));
+}
+
+TEST_CASE("render: nonzero and even-odd fill rules") {
+    const std::string rings = "0 0 1 rg 10 10 80 80 re 30 30 40 40 re ";
+    Rendered nz = render(onePage(rings + "f"));
+    Rendered eo = render(onePage(rings + "f*"));
+    CHECK(near(nz.at(50, 50), 0, 0, 255));
+    CHECK(near(eo.at(50, 50), 255, 255, 255));
+    CHECK(near(eo.at(15, 50), 0, 0, 255));
+}
+
+TEST_CASE("render: rectangular and path clips") {
+    Rendered r = render(onePage("0 0 50 100 re W n 0 1 0 rg 0 0 100 100 re f"));
+    CHECK(near(r.at(25, 50), 0, 255, 0));
+    CHECK(near(r.at(75, 50), 255, 255, 255));
+    // A triangular clip: inside near the base, outside near the apex corners.
+    Rendered t = render(onePage("10 10 m 90 10 l 50 90 l h W n 1 0 0 rg 0 0 100 100 re f"));
+    CHECK(near(t.at(50, 85), 255, 0, 0));
+    CHECK(near(t.at(12, 15), 255, 255, 255));
+    CHECK(near(t.at(88, 15), 255, 255, 255));
+    // q/Q restores the clip.
+    Rendered q = render(onePage("q 0 0 10 10 re W n Q 0 g 50 50 10 10 re f"));
+    CHECK(near(q.at(55, 45), 0, 0, 0));
+}
+
+TEST_CASE("render: strokes and hairlines") {
+    Rendered r = render(onePage("0 g 4 w 10 50 m 90 50 l S"));
+    CHECK(near(r.at(50, 49), 0, 0, 0));
+    CHECK(near(r.at(50, 51), 0, 0, 0));
+    CHECK(near(r.at(50, 45), 255, 255, 255));
+    // Zero-width lines are one device pixel, fully opaque by default.
+    Rendered h = render(onePage("0 g 0 w 10 50.5 m 90 50.5 l S"));
+    CHECK(near(h.at(50, 49), 0, 0, 0, 0));
+    // With proportional coverage a 0.25 unit line is drawn light.
+    RenderSetup cov;
+    cov.thinFull = false;
+    Rendered t = render(onePage("0 g 0.25 w 10 50.5 m 90 50.5 l S"), cov);
+    CHECK(R(t.at(50, 49)) > 150);
+}
+
+TEST_CASE("render: colour spaces") {
+    Rendered gray = render(onePage("0.5 g 0 0 100 100 re f"));
+    CHECK(near(gray.at(50, 50), 128, 128, 128, 2));
+    Rendered k = render(onePage("0 0 0 1 k 0 0 100 100 re f"));
+    CHECK(R(k.at(50, 50)) < 60);
+    RenderSetup naive;
+    naive.color.cmyk = ColorOptions::Cmyk::Naive;
+    Rendered c = render(onePage("1 0 0 0 k 0 0 100 100 re f"), naive);
+    CHECK(near(c.at(50, 50), 0, 255, 255, 1));
+    // Separation with an exponential tint transform to DeviceRGB.
+    Rendered sep = render(onePage("/CS0 cs 1 scn 0 0 100 100 re f", "/ColorSpace << /CS0 [/Separation /Spot /DeviceRGB "
+                                  "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 1] /N 1 >>] >>"));
+    CHECK(near(sep.at(50, 50), 0, 0, 255, 2));
+    // Indexed palette.
+    Rendered idx = render(onePage("/CS0 cs 1 sc 0 0 100 100 re f",
+                                  "/ColorSpace << /CS0 [/Indexed /DeviceRGB 1 <FF0000 00FF00>] >>"));
+    CHECK(near(idx.at(50, 50), 0, 255, 0, 1));
+}
+
+TEST_CASE("render: constant alpha from ExtGState") {
+    Rendered r = render(onePage("/GS0 gs 0 g 0 0 100 100 re f", "/ExtGState << /GS0 << /ca 0.5 >> >>"));
+    CHECK(near(r.at(50, 50), 128, 128, 128, 3));
+}
+
+TEST_CASE("render: axial shading") {
+    Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                                           "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> "
+                                           "/Extend [true true] >> >>"));
+    CHECK(R(r.at(2, 50)) > 240 && B(r.at(2, 50)) < 15);
+    CHECK(B(r.at(97, 50)) > 240 && R(r.at(97, 50)) < 15);
+    CHECK(std::abs(R(r.at(50, 50)) - 128) < 8);
+}
+
+TEST_CASE("render: inline image") {
+    // 2 x 2 RGB, nearest-neighbour expanded over the 100 x 100 page (image row 0 is the top).
+    static const char kData[] = "\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xFF\xFF\x00";
+    const std::string content = "q 100 0 0 100 0 0 cm BI /W 2 /H 2 /CS /RGB /BPC 8 ID\n" +
+                                std::string(kData, sizeof kData - 1) + "\nEI Q";
+    Rendered r = render(onePage(content));
+    CHECK(near(r.at(20, 20), 255, 0, 0, 4));
+    CHECK(near(r.at(80, 20), 0, 255, 0, 4));
+    CHECK(near(r.at(20, 80), 0, 0, 255, 4));
+    CHECK(near(r.at(80, 80), 255, 255, 0, 4));
+}
+
+TEST_CASE("render: image XObject with Flate and an image mask") {
+    std::string gray(16, '\0');
+    for (int i = 0; i < 16; ++i) gray[size_t(i)] = char(i < 8 ? 0 : 255);  // 4 x 4: top half black
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8 /Filter /FlateDecode", zlibCompress(gray));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+    CHECK(near(r.at(50, 10), 0, 0, 0, 4));
+    CHECK(near(r.at(50, 90), 255, 255, 255, 4));
+    // A stencil mask paints the fill colour where the sample is 0.
+    const std::string mask = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true "
+                                       "/BitsPerComponent 1", std::string("\x0F", 1));
+    Rendered m = render(onePage("1 0 0 rg q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {mask}));
+    CHECK(near(m.at(20, 50), 255, 0, 0, 4));
+    CHECK(near(m.at(80, 50), 255, 255, 255, 4));
+}
+
+TEST_CASE("render: form XObject drawn twice") {
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
+    Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));
+    CHECK(near(r.at(5, 95), 0, 0, 255));
+    CHECK(near(r.at(55, 45), 0, 0, 255));
+    CHECK(near(r.at(30, 70), 255, 255, 255));
+}
+
+TEST_CASE("render: text with a substituted standard font") {
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));
+    CHECK(r.st.glyphsDrawn >= 2);
+    int dark = 0;
+    for (int y = 20; y < 75; ++y)
+        for (int x = 5; x < 70; ++x) dark += R(r.at(x, y)) < 64;
+    CHECK(dark > 150);
+    // Rendering mode 3 (invisible) draws nothing.
+    Rendered inv = render(onePage("BT /F1 40 Tf 3 Tr 10 30 Td (HI) Tj ET", res));
+    int marks = 0;
+    for (uint32_t p : inv.px) marks += p != 0xffffffffu;
+    CHECK_EQ(marks, 0);
+}
+
+TEST_CASE("render: page rotation and crop box") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 /Contents 4 0 R >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 20 100 re f"));
+    Rendered r = render(b.build());
+    CHECK_EQ(r.w, 100);
+    CHECK_EQ(r.h, 200);
+    CHECK(near(r.at(50, 5), 255, 0, 0));      // the left strip ends up at the top
+    CHECK(near(r.at(50, 195), 255, 255, 255));
+    Rendered c = render(onePage("1 0 0 rg 50 50 50 50 re f", "", "/CropBox [50 50 100 100]"));
+    CHECK_EQ(c.w, 100);
+    CHECK(near(c.at(50, 50), 255, 0, 0));
+}
+
+TEST_CASE("render: compacted display list renders like the raw one") {
+    std::string content = "0 g 0.7 w ";
+    for (int i = 0; i < 40; ++i) {
+        const double a = i * 2.3;
+        content += std::to_string(5 + a) + " 5 m " + std::to_string(30 + a) + " 95 " + std::to_string(60 - a / 2) +
+                   " 10 95 " + std::to_string(50 + a / 3) + " c S ";
+    }
+    content += "1 0 0 rg 20 20 m 80 30 l 50 80 l h f";
+    RenderSetup raw, packed;
+    raw.compact = false;
+    raw.width = packed.width = 400;
+    Rendered a = render(onePage(content), raw);
+    Rendered c = render(onePage(content), packed);
+    CHECK_EQ(a.px.size(), c.px.size());
+    int maxd = 0;
+    for (size_t i = 0; i < a.px.size() && i < c.px.size(); ++i)
+        for (int s = 0; s < 24; s += 8) maxd = std::max(maxd, std::abs(int((a.px[i] >> s) & 255) - int((c.px[i] >> s) & 255)));
+    CHECK(maxd <= 8);
+    CHECK(c.pd.bytes() < a.pd.bytes());
+}
+
+TEST_CASE("render: thread count does not change the output") {
+    std::string content;
+    for (int i = 0; i < 30; ++i)
+        content += std::to_string(i / 30.0) + " 0.3 0.6 rg " + std::to_string(i * 3) + " " + std::to_string(i * 2) +
+                   " 40 30 re f ";
+    RenderSetup one, many;
+    one.threads = 1;
+    many.threads = 8;
+    one.width = many.width = 333;
+    Rendered a = render(onePage(content), one);
+    Rendered b = render(onePage(content), many);
+    CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: hostile content streams") {
+    const char* cases[] = {
+        "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",
+        "Q Q Q Q 0 g 0 0 10 10 re f",
+        "1e308 1e308 1e308 1e308 re f 0 0 m 1e38 -1e38 l S",
+        "0 0 0 0 0 0 cm 0 g 0 0 100 100 re f",
+        "BT /F9 12 Tf (no font) Tj ET /X9 Do /Sh9 sh /GS9 gs",
+        "BI /W 100000 /H 100000 /CS /RGB /BPC 8 ID \x01\x02 EI",
+        "[ [ [ [ ( << >> ) ] ] 0 g",
+        "10 10 m 20 20 l 30 c v y W* n f B b* S s",
+        "1 0 0 rg 0 0 100 100 re f 0 w 1e-30 0 0 1e-30 0 0 cm 0 0 1 1 re S",
+    };
+    for (const char* c : cases) {
+        Rendered r = render(onePage(c));
+        CHECK(r.ok);
+    }
+    // A form that draws itself.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /F0 5 0 R >> >>",
+                                       "/F0 Do 0 g 0 0 1 1 re f");
+    Rendered r = render(onePage("/F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+}

@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Font programs through FreeType (parsing only; outlines go into our own pipeline).
+#include "font/font.h"
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+
+#include "displaylist/display_list.h"
+
+namespace lamina {
+
+namespace {
+
+// ---------------------------------------------------------------- encodings
+// WinAnsiEncoding glyph names for 0x20..0xFF ("" = undefined).
+const char* const kWinAnsi[224] = {
+    "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quotesingle", "parenleft",
+    "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four",
+    "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A",
+    "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X",
+    "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore", "grave", "a", "b", "c", "d",
+    "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "braceleft", "bar", "braceright", "asciitilde", "bullet",
+    // 0x80
+    "Euro", "", "quotesinglbase", "florin", "quotedblbase", "ellipsis", "dagger", "daggerdbl", "circumflex",
+    "perthousand", "Scaron", "guilsinglleft", "OE", "", "Zcaron", "", "", "quoteleft", "quoteright", "quotedblleft",
+    "quotedblright", "bullet", "endash", "emdash", "tilde", "trademark", "scaron", "guilsinglright", "oe", "",
+    "zcaron", "Ydieresis",
+    // 0xA0
+    "space", "exclamdown", "cent", "sterling", "currency", "yen", "brokenbar", "section", "dieresis", "copyright",
+    "ordfeminine", "guillemotleft", "logicalnot", "hyphen", "registered", "macron", "degree", "plusminus",
+    "twosuperior", "threesuperior", "acute", "mu", "paragraph", "periodcentered", "cedilla", "onesuperior",
+    "ordmasculine", "guillemotright", "onequarter", "onehalf", "threequarters", "questiondown",
+    // 0xC0
+    "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring", "AE", "Ccedilla", "Egrave", "Eacute",
+    "Ecircumflex", "Edieresis", "Igrave", "Iacute", "Icircumflex", "Idieresis", "Eth", "Ntilde", "Ograve", "Oacute",
+    "Ocircumflex", "Otilde", "Odieresis", "multiply", "Oslash", "Ugrave", "Uacute", "Ucircumflex", "Udieresis",
+    "Yacute", "Thorn", "germandbls", "agrave", "aacute", "acircumflex", "atilde", "adieresis", "aring", "ae",
+    "ccedilla", "egrave", "eacute", "ecircumflex", "edieresis", "igrave", "iacute", "icircumflex", "idieresis", "eth",
+    "ntilde", "ograve", "oacute", "ocircumflex", "otilde", "odieresis", "divide", "oslash", "ugrave", "uacute",
+    "ucircumflex", "udieresis", "yacute", "thorn", "ydieresis"};
+
+// cp1252 code -> Unicode for 0x80..0x9F (0 = undefined); other codes map to themselves.
+const uint16_t kCp1252[32] = {0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+                              0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+                              0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178};
+
+uint32_t winAnsiUnicode(uint32_t code) {
+    if (code >= 0x80 && code < 0xA0) return kCp1252[code - 0x80];
+    if (code == 0x7F) return 0x2022;
+    return code;
+}
+
+// StandardEncoding: differences from WinAnsi in 0x20..0x7F, and its own upper half.
+const char* standardName(uint32_t c) {
+    if (c == 0x27) return "quoteright";
+    if (c == 0x60) return "quoteleft";
+    if (c >= 0x20 && c < 0x7F) return kWinAnsi[c - 0x20];
+    static const std::pair<uint8_t, const char*> hi[] = {
+        {0xA1, "exclamdown"}, {0xA2, "cent"}, {0xA3, "sterling"}, {0xA4, "fraction"}, {0xA5, "yen"}, {0xA6, "florin"},
+        {0xA7, "section"}, {0xA8, "currency"}, {0xA9, "quotesingle"}, {0xAA, "quotedblleft"}, {0xAB, "guillemotleft"},
+        {0xAC, "guilsinglleft"}, {0xAD, "guilsinglright"}, {0xAE, "fi"}, {0xAF, "fl"}, {0xB1, "endash"},
+        {0xB2, "dagger"}, {0xB3, "daggerdbl"}, {0xB4, "periodcentered"}, {0xB6, "paragraph"}, {0xB7, "bullet"},
+        {0xB8, "quotesinglbase"}, {0xB9, "quotedblbase"}, {0xBA, "quotedblright"}, {0xBB, "guillemotright"},
+        {0xBC, "ellipsis"}, {0xBD, "perthousand"}, {0xBF, "questiondown"}, {0xC1, "grave"}, {0xC2, "acute"},
+        {0xC3, "circumflex"}, {0xC4, "tilde"}, {0xC5, "macron"}, {0xC6, "breve"}, {0xC7, "dotaccent"},
+        {0xC8, "dieresis"}, {0xCA, "ring"}, {0xCB, "cedilla"}, {0xCD, "hungarumlaut"}, {0xCE, "ogonek"},
+        {0xCF, "caron"}, {0xD0, "emdash"}, {0xE1, "AE"}, {0xE3, "ordfeminine"}, {0xE8, "Lslash"}, {0xE9, "Oslash"},
+        {0xEA, "OE"}, {0xEB, "ordmasculine"}, {0xF1, "ae"}, {0xF5, "dotlessi"}, {0xF8, "lslash"}, {0xF9, "oslash"},
+        {0xFA, "oe"}, {0xFB, "germandbls"}};
+    for (auto& e : hi)
+        if (e.first == c) return e.second;
+    return "";
+}
+
+const char* baseName(int enc, uint32_t c) {
+    if (c < 0x20 || c > 0xFF) return "";
+    if (enc == 2) return standardName(c);
+    return kWinAnsi[c - 0x20];  // WinAnsi; MacRoman approximated by WinAnsi
+}
+
+// Glyph name -> Unicode (subset of the Adobe Glyph List sufficient for Latin text).
+uint32_t nameToUnicode(const std::string& n) {
+    static const std::unordered_map<std::string, uint32_t> table = [] {
+        std::unordered_map<std::string, uint32_t> t;
+        for (uint32_t c = 0x20; c <= 0xFF; ++c)
+            if (*kWinAnsi[c - 0x20] && c != 0xA0 && c != 0xAD) t.emplace(kWinAnsi[c - 0x20], winAnsiUnicode(c));
+        const std::pair<const char*, uint32_t> extra[] = {
+            {"fraction", 0x2044}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"Lslash", 0x141}, {"lslash", 0x142},
+            {"dotlessi", 0x131}, {"breve", 0x2D8}, {"dotaccent", 0x2D9}, {"ring", 0x2DA}, {"hungarumlaut", 0x2DD},
+            {"ogonek", 0x2DB}, {"caron", 0x2C7}, {"minus", 0x2212}, {"nbspace", 0xA0}, {"sfthyphen", 0xAD},
+            {"Delta", 0x394}, {"Omega", 0x3A9}, {"mu1", 0xB5}, {"micro", 0xB5}, {"pi", 0x3C0}, {"approxequal", 0x2248},
+            {"lessequal", 0x2264}, {"greaterequal", 0x2265}, {"notequal", 0x2260}, {"infinity", 0x221E},
+            {"radical", 0x221A}, {"summation", 0x2211}, {"partialdiff", 0x2202}, {"degree", 0xB0}, {"diameter", 0x2300}};
+        for (auto& e : extra) t.emplace(e.first, e.second);
+        return t;
+    }();
+    auto it = table.find(n);
+    if (it != table.end()) return it->second;
+    if (n.size() == 7 && n.compare(0, 3, "uni") == 0) return uint32_t(strtoul(n.c_str() + 3, nullptr, 16));
+    if (n.size() >= 5 && n.size() <= 7 && n[0] == 'u') return uint32_t(strtoul(n.c_str() + 1, nullptr, 16));
+    return 0;
+}
+
+std::string stripSubset(std::string_view n) {
+    if (n.size() > 7 && n[6] == '+') n.remove_prefix(7);
+    return std::string(n);
+}
+
+// ---------------------------------------------------------------- outline extraction
+struct Decomp {
+    GlyphOutline* o;
+    float s, sx;  // 1/unitsPerEm, horizontal stretch
+    float cx = 0, cy = 0;
+    bool open = false;
+    void pt(float x, float y) { o->pts.push_back(x * s * sx); o->pts.push_back(y * s); }
+};
+
+int moveTo(const FT_Vector* p, void* u) {
+    auto* d = static_cast<Decomp*>(u);
+    if (d->open) d->o->verbs.push_back(uint8_t(Verb::Close));
+    d->o->verbs.push_back(uint8_t(Verb::Move));
+    d->pt(float(p->x), float(p->y));
+    d->cx = float(p->x); d->cy = float(p->y);
+    d->open = true;
+    return 0;
+}
+int lineTo(const FT_Vector* p, void* u) {
+    auto* d = static_cast<Decomp*>(u);
+    d->o->verbs.push_back(uint8_t(Verb::Line));
+    d->pt(float(p->x), float(p->y));
+    d->cx = float(p->x); d->cy = float(p->y);
+    return 0;
+}
+int conicTo(const FT_Vector* c, const FT_Vector* p, void* u) {
+    auto* d = static_cast<Decomp*>(u);
+    float x0 = d->cx, y0 = d->cy, qx = float(c->x), qy = float(c->y), x3 = float(p->x), y3 = float(p->y);
+    d->o->verbs.push_back(uint8_t(Verb::Cubic));
+    d->pt(x0 + 2.f / 3.f * (qx - x0), y0 + 2.f / 3.f * (qy - y0));
+    d->pt(x3 + 2.f / 3.f * (qx - x3), y3 + 2.f / 3.f * (qy - y3));
+    d->pt(x3, y3);
+    d->cx = x3; d->cy = y3;
+    return 0;
+}
+int cubicTo(const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* p, void* u) {
+    auto* d = static_cast<Decomp*>(u);
+    d->o->verbs.push_back(uint8_t(Verb::Cubic));
+    d->pt(float(c1->x), float(c1->y));
+    d->pt(float(c2->x), float(c2->y));
+    d->pt(float(p->x), float(p->y));
+    d->cx = float(p->x); d->cy = float(p->y);
+    return 0;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- FontProgram
+FontProgram::~FontProgram() {
+    if (face_) FT_Done_Face(FT_Face(face_));
+}
+
+uint32_t FontProgram::cidFor(uint32_t code) const {
+    if (identityCmap_) return code;
+    auto it = codeToCid_.find(code);
+    return it == codeToCid_.end() ? 0 : it->second;
+}
+
+uint32_t FontProgram::gidFor(uint32_t code) {
+    FT_Face f = FT_Face(face_);
+    if (cid_) {
+        uint32_t cid = cidFor(code);
+        if (truetype_ && !cidToGid_.empty()) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
+        return cid;  // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself)
+    }
+    std::string nm = code < 256 ? names_[code] : std::string();
+    if (substituted_) {  // our substitute is a Unicode TrueType font
+        uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
+        if (!u) u = code;
+        FT_Select_Charmap(f, FT_ENCODING_UNICODE);
+        return FT_Get_Char_Index(f, u);
+    }
+    if (truetype_) {
+        // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code.
+        FT_CharMap c31 = nullptr, c30 = nullptr, c10 = nullptr;
+        for (int i = 0; i < f->num_charmaps; ++i) {
+            FT_CharMap cm = f->charmaps[i];
+            if (cm->platform_id == 3 && cm->encoding_id == 1) c31 = cm;
+            else if (cm->platform_id == 3 && cm->encoding_id == 0) c30 = cm;
+            else if (cm->platform_id == 1 && cm->encoding_id == 0) c10 = cm;
+        }
+        if (c31 && (!symbolic_ || hasDiff_)) {
+            uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
+            FT_Set_Charmap(f, c31);
+            if (u)
+                if (FT_UInt g = FT_Get_Char_Index(f, u)) return g;
+        }
+        if (c30) {
+            FT_Set_Charmap(f, c30);
+            for (uint32_t base : {0u, 0xF000u, 0xF100u, 0xF200u})
+                if (FT_UInt g = FT_Get_Char_Index(f, base + code)) return g;
+        }
+        if (c10) {
+            FT_Set_Charmap(f, c10);
+            if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
+        }
+        if (!nm.empty())
+            if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
+        if (c31) {
+            FT_Set_Charmap(f, c31);
+            if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
+        }
+        return code < uint32_t(f->num_glyphs) ? code : 0;
+    }
+    // Type 1 / CFF: by glyph name, else the font's built-in encoding.
+    if (!nm.empty())
+        if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
+    for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_LATIN_1})
+        if (FT_Select_Charmap(f, e) == 0)
+            if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
+    return 0;
+}
+
+void FontProgram::extract(uint32_t gid, float sx, GlyphOutline& out) {
+    FT_Face f = FT_Face(face_);
+    if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
+    if (f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
+    FT_Outline_Funcs fn{moveTo, lineTo, conicTo, cubicTo, 0, 0};
+    float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
+    Decomp d{&out, 1.f / upem, sx};
+    FT_Outline_Decompose(&f->glyph->outline, &fn, &d);
+    if (d.open) out.verbs.push_back(uint8_t(Verb::Close));
+    if (!out.pts.empty()) {
+        out.bbox[0] = out.bbox[2] = out.pts[0];
+        out.bbox[1] = out.bbox[3] = out.pts[1];
+        for (size_t i = 0; i < out.pts.size(); i += 2) {
+            out.bbox[0] = std::min(out.bbox[0], out.pts[i]); out.bbox[2] = std::max(out.bbox[2], out.pts[i]);
+            out.bbox[1] = std::min(out.bbox[1], out.pts[i + 1]); out.bbox[3] = std::max(out.bbox[3], out.pts[i + 1]);
+        }
+    }
+}
+
+uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
+    if (code < codeSlotN_) {
+        uint32_t v = codeSlot_[code].load(std::memory_order_acquire);
+        if (v) return uint16_t(v - 1);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!face_) return 0;
+    if (code < codeSlotN_) {
+        uint32_t v = codeSlot_[code].load(std::memory_order_relaxed);
+        if (v) return uint16_t(v - 1);
+    }
+    uint32_t gid = gidFor(code);
+    float sx = 1.f;
+    if (substituted_ && pdfWidth > 0) {  // stretch to the PDF's advance width, as other readers do
+        FT_Face f = FT_Face(face_);
+        if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && f->glyph->metrics.horiAdvance > 0) {
+            float adv = float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
+            sx = std::clamp(pdfWidth / adv, 0.5f, 2.f);
+        }
+    }
+    uint64_t key = uint64_t(gid) << 16 | uint64_t(std::lround(sx * 1000.f) & 0xffff);
+    uint16_t sl = 0;
+    auto it = slots_.find(key);
+    if (it != slots_.end()) {
+        sl = it->second;
+    } else if (outlines_.size() < 65535) {
+        outlines_.emplace_back();
+        extract(gid, sx, outlines_.back());
+        sl = uint16_t(outlines_.size() - 1);
+        slots_.emplace(key, sl);
+    }
+    if (code < codeSlotN_) codeSlot_[code].store(uint32_t(sl) + 1, std::memory_order_release);
+    return sl;
+}
+
+// ---------------------------------------------------------------- FontStore
+FontStore::FontStore(std::string substituteDir) : substituteDir_(std::move(substituteDir)) {
+    FT_Library l = nullptr;
+    FT_Init_FreeType(&l);
+    lib_ = l;
+}
+
+FontStore::~FontStore() {
+    fonts_.clear();
+    if (lib_) FT_Done_FreeType(FT_Library(lib_));
+}
+
+
+static void parseEmbeddedCMap(const std::vector<uint8_t>& b, std::unordered_map<uint32_t, uint32_t>& out) {
+    // Minimal: begincidrange / begincidchar with hex codes; enough for the "Custom" Type0 encodings seen.
+    std::string s(b.begin(), b.end());
+    auto hexv = [](const std::string& h) { return uint32_t(strtoul(h.c_str(), nullptr, 16)); };
+    size_t p = 0;
+    while ((p = s.find("begincid", p)) != std::string::npos) {
+        bool range = s.compare(p, 13, "begincidrange") == 0;
+        size_t e = s.find(range ? "endcidrange" : "endcidchar", p);
+        if (e == std::string::npos) break;
+        size_t q = p + (range ? 13 : 12);  // entries are tokens: line breaks are irrelevant
+        while (q < e) {
+            size_t a0 = s.find('<', q); if (a0 >= e) break;
+            size_t a1 = s.find('>', a0); if (a1 >= e) break;
+            uint32_t lo = hexv(s.substr(a0 + 1, a1 - a0 - 1)), hi = lo;
+            size_t r = a1 + 1;
+            if (range) {
+                size_t b0 = s.find('<', r), b1 = s.find('>', b0);
+                if (b1 >= e) break;
+                hi = hexv(s.substr(b0 + 1, b1 - b0 - 1));
+                r = b1 + 1;
+            }
+            uint32_t cid = uint32_t(strtoul(s.c_str() + r, nullptr, 10));
+            for (uint32_t c = lo; c <= hi && c - lo < 65536; ++c) out[c] = cid + (c - lo);
+            q = r;
+        }
+        p = e;
+    }
+}
+
+FontProgram* FontStore::get(Document& doc, const Dict* fd) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = fonts_.find(fd);
+    if (it != fonts_.end()) return it->second.get();
+    auto fp = std::make_unique<FontProgram>();
+    FontProgram& P = *fp;
+    const Obj* st = fd->get("Subtype");
+    const Dict* desc = nullptr;
+    const Dict* cidFont = nullptr;
+    if (const Obj* bf = fd->get("BaseFont")) P.name_ = stripSubset(doc.resolve(*bf).str());
+    if (st && st->isName("Type0")) {
+        P.cid_ = true;
+        if (const Obj* df = fd->get("DescendantFonts")) {
+            Obj arr = doc.resolve(*df);
+            if (arr.t == ObjType::Arr && !arr.a->v.empty()) cidFont = doc.dictOf(arr.a->v[0]);
+        }
+        if (const Obj* enc = fd->get("Encoding")) {
+            Obj e = doc.resolve(*enc);
+            if (e.t == ObjType::Strm) {
+                std::vector<uint8_t> b;
+                if (doc.decode(e.s, b)) parseEmbeddedCMap(b, P.codeToCid_);
+                P.identityCmap_ = P.codeToCid_.empty();
+            }
+        }
+        if (cidFont) {
+            if (const Obj* fdd = cidFont->get("FontDescriptor")) desc = doc.dictOf(*fdd);
+            if (const Obj* s2 = cidFont->get("Subtype")) P.truetype_ = s2->isName("CIDFontType2");
+            if (const Obj* m = cidFont->get("CIDToGIDMap")) {
+                Obj mo = doc.resolve(*m);
+                std::vector<uint8_t> b;
+                if (mo.t == ObjType::Strm && doc.decode(mo.s, b))
+                    for (size_t i = 0; i + 1 < b.size(); i += 2) P.cidToGid_.push_back(uint16_t(b[i] << 8 | b[i + 1]));
+            }
+        }
+    } else {
+        P.truetype_ = st && st->isName("TrueType");
+        if (const Obj* fdd = fd->get("FontDescriptor")) desc = doc.dictOf(*fdd);
+        // Encoding: base + Differences
+        if (const Obj* enc = fd->get("Encoding")) {
+            Obj e = doc.resolve(*enc);
+            auto setBase = [&](const Obj& n) {
+                if (n.isName("WinAnsiEncoding")) P.baseEnc_ = 1;
+                else if (n.isName("StandardEncoding")) P.baseEnc_ = 2;
+                else if (n.isName("MacRomanEncoding")) P.baseEnc_ = 3;
+            };
+            if (e.t == ObjType::Name) setBase(e);
+            else if (const Dict* ed = doc.dictOf(e)) {
+                if (const Obj* be = ed->get("BaseEncoding")) setBase(doc.resolve(*be));
+                if (const Obj* df = ed->get("Differences")) {
+                    Obj d = doc.resolve(*df);
+                    if (d.t == ObjType::Arr) {
+                        int code = 0;
+                        for (auto& x : d.a->v) {
+                            Obj v = doc.resolve(x);
+                            if (v.isNum()) code = int(v.num());
+                            else if (v.t == ObjType::Name && code >= 0 && code < 256) { P.names_[code++] = std::string(v.str()); P.hasDiff_ = true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    int flags = 0;
+    const Stream* prog = nullptr;
+    if (desc) {
+        if (const Obj* f = desc->get("Flags")) flags = int(doc.resolve(*f).num());
+        for (const char* k : {"FontFile2", "FontFile3", "FontFile"})
+            if (const Obj* ff = desc->get(k)) {
+                Obj o = doc.resolve(*ff);
+                if (o.t == ObjType::Strm) { prog = o.s; break; }
+            }
+    }
+    P.symbolic_ = (flags & 4) != 0 && (flags & 32) == 0;
+    if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
+        int be = P.baseEnc_;
+        if (be == 0 && (P.truetype_ || !prog) && !P.symbolic_) be = 1;  // non-embedded/TrueType default: WinAnsi-like
+        if (be)
+            for (uint32_t c = 0; c < 256; ++c)
+                if (P.names_[c].empty()) P.names_[c] = baseName(be, c);
+    }
+    FT_Face face = nullptr;
+    if (prog && doc.decode(prog, P.data_) && !P.data_.empty())
+        FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
+    if (!face) {  // substitute (non-embedded or unreadable program)
+        std::string n = P.name_;
+        std::string low = n;
+        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+        bool mono = low.find("courier") != std::string::npos || low.find("mono") != std::string::npos || (flags & 1);
+        bool serif = !mono && (low.find("times") != std::string::npos || low.find("roman") != std::string::npos ||
+                               low.find("serif") != std::string::npos || low.find("georgia") != std::string::npos ||
+                               low.find("garamond") != std::string::npos || ((flags & 2) && low.find("sans") == std::string::npos));
+        bool bold = low.find("bold") != std::string::npos || low.find("black") != std::string::npos || low.find("heavy") != std::string::npos;
+        bool italic = low.find("italic") != std::string::npos || low.find("oblique") != std::string::npos || (flags & 64);
+        std::string file = std::string(mono ? "LiberationMono" : serif ? "LiberationSerif" : "LiberationSans") + "-" +
+                           (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular") + ".ttf";
+        auto& buf = subst_[file];
+        if (!buf) {
+            buf = std::make_shared<std::vector<uint8_t>>();
+            std::ifstream in(substituteDir_ + "/" + file, std::ios::binary);
+            buf->assign(std::istreambuf_iterator<char>(in), {});
+        }
+        if (!buf->empty()) {
+            P.data_ = *buf;
+            FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
+            P.substituted_ = true;
+            P.truetype_ = true;
+            P.cid_ = P.cid_ && false;  // CID codes cannot be mapped onto the substitute; treated as simple
+        }
+    }
+    P.face_ = face;
+    P.codeSlotN_ = P.cid_ ? 65536 : 256;
+    P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);
+    for (uint32_t i = 0; i < P.codeSlotN_; ++i) P.codeSlot_[i].store(0, std::memory_order_relaxed);
+    FontProgram* r = fp.get();
+    fonts_.emplace(fd, std::move(fp));
+    return r;
+}
+
+}  // namespace lamina

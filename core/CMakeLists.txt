@@ -9,8 +9,17 @@ add_library(lamina_core STATIC
   syntax/security.cpp
   codec/ccitt.cpp
   codec/jbig2.cpp
-  function/function.cpp)
+  function/function.cpp
+  color/cmyk.cpp
+  color/color.cpp
+  font/font.cpp
+  image/image.cpp
+  image/jpx.cpp
+  content/interpreter.cpp
+  displaylist/compact.cpp
+  raster/raster.cpp)
 add_library(Lamina::core ALIAS lamina_core)
 target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib)
+target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib freetype Lamina::lcms2
+                                          Lamina::openjp2 Lamina::turbojpeg)
 lamina_warnings(lamina_core)

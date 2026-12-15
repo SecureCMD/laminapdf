@@ -1,0 +1,400 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include "color/color.h"
+
+#include <lcms2.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#include "syntax/lexer.h"
+
+namespace lamina {
+
+namespace {
+CSInfo deviceSpace(CSKind kind, int comps) {
+    CSInfo i;
+    i.kind = kind;
+    i.comps = comps;
+    i.baseComps = comps;
+    return i;
+}
+}  // namespace
+
+CSInfo g_gray = deviceSpace(CSKind::Gray, 1), g_rgb = deviceSpace(CSKind::RGB, 3), g_cmyk = deviceSpace(CSKind::CMYK, 4),
+       g_pattern = deviceSpace(CSKind::Pattern, 0);
+
+namespace {
+
+inline uint32_t pack(double r, double g, double b) {
+    auto c = [](double v) { return uint32_t(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    return c(r) | c(g) << 8 | c(b) << 16 | 0xff000000u;
+}
+
+bool nums(Document& doc, const Obj* o, double* out, int n) {
+    if (!o) return false;
+    Obj a = doc.resolve(*o);
+    if (a.t != ObjType::Arr || int(a.a->v.size()) < n) return false;
+    for (int i = 0; i < n; ++i) {
+        Obj e = doc.resolve(a.a->v[size_t(i)]);
+        if (!e.isNum()) return false;
+        out[i] = e.num();
+    }
+    return true;
+}
+
+// Rendering intent for ICCBased -> sRGB: perceptual, which is what most CMYK profiles are tuned for.
+// 1 would select relative colorimetric with black point compensation.
+constexpr int iccIntent() { return 0; }
+
+}  // namespace
+
+struct IccLink {
+    int comps = 0;
+    bool identity = false;               // sRGB profile: no conversion
+    cmsHTRANSFORM t16 = nullptr;         // TYPE_{GRAY,RGB,CMYK}_16 -> TYPE_RGB_8
+    cmsHTRANSFORM t8 = nullptr;          // RGB profiles: TYPE_RGBA_8 -> TYPE_RGBA_8 (decoded JPEG rows, in place)
+    std::shared_ptr<CmykGrid> grid;      // CMYK profiles: 17^4 grid built from the profile
+    ~IccLink() {
+        if (t16) cmsDeleteTransform(t16);
+        if (t8) cmsDeleteTransform(t8);
+    }
+
+    static std::shared_ptr<IccLink> create(const uint8_t* data, size_t len, int n) {
+        cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
+        if (!p) return nullptr;
+        return fromProfile(p, n);
+    }
+
+    // Takes ownership of 'p'.
+    static std::shared_ptr<IccLink> fromProfile(cmsHPROFILE p, int n) {
+        cmsColorSpaceSignature sig = cmsGetColorSpace(p);
+        int pc = sig == cmsSigGrayData ? 1 : sig == cmsSigRgbData ? 3 : sig == cmsSigCmykData ? 4 : 0;
+        if (pc == 0 || (n > 0 && pc != n)) { cmsCloseProfile(p); return nullptr; }
+        auto L = std::make_shared<IccLink>();
+        L->comps = pc;
+        if (pc == 3) {
+            char desc[256] = {0};
+            cmsGetProfileInfoASCII(p, cmsInfoDescription, "en", "US", desc, sizeof desc);
+            L->identity = strstr(desc, "sRGB") != nullptr;
+        }
+        if (!L->identity) {
+            cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+            const int intent = iccIntent() == 1 ? INTENT_RELATIVE_COLORIMETRIC : INTENT_PERCEPTUAL;
+            cmsUInt32Number flags = cmsFLAGS_NOCACHE | (iccIntent() == 1 ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
+            cmsUInt32Number in16 = pc == 1 ? TYPE_GRAY_16 : pc == 3 ? TYPE_RGB_16 : TYPE_CMYK_16;
+            L->t16 = cmsCreateTransform(p, in16, srgb, TYPE_RGB_8, cmsUInt32Number(intent), flags);
+            if (pc == 3) L->t8 = cmsCreateTransform(p, TYPE_RGBA_8, srgb, TYPE_RGBA_8, cmsUInt32Number(intent), flags);
+            cmsCloseProfile(srgb);
+            if (!L->t16) { cmsCloseProfile(p); return nullptr; }
+            if (pc == 4) {
+                cmsHTRANSFORM t = L->t16;
+                L->grid = CmykGrid::fromBatch([t](const uint16_t* in, uint8_t* out, size_t n2) {
+                    cmsDoTransform(t, in, out, cmsUInt32Number(n2));
+                });
+            }
+        }
+        cmsCloseProfile(p);
+        return L;
+    }
+};
+
+ColorStore::ColorStore(Document& doc, const ColorOptions& opt) : doc_(doc), opt_(opt) {
+    cmyk_ = &CmykGrid::reference();
+    if (opt_.cmyk == ColorOptions::Cmyk::Naive) {
+        ownCmyk_ = CmykGrid::naive();
+    } else if (opt_.cmyk == ColorOptions::Cmyk::Profile && !opt_.cmykProfile.empty()) {
+        if (auto L = IccLink::create(opt_.cmykProfile.data(), opt_.cmykProfile.size(), 4)) ownCmyk_ = L->grid;
+    }
+    if (opt_.outputIntent) {  // PDF/X, PDF/A: /OutputIntents [<< /DestOutputProfile stream >>] in the catalog
+        const Dict* root = doc_.trailer().t == ObjType::Dct && doc_.trailer().d->get("Root") ? doc_.dictOf(*doc_.trailer().d->get("Root")) : nullptr;
+        Obj ois = root && root->get("OutputIntents") ? doc_.resolve(*root->get("OutputIntents")) : Obj();
+        if (ois.t == ObjType::Arr)
+            for (const Obj& e : ois.a->v) {
+                const Dict* oi = doc_.dictOf(e);
+                Obj ps = oi && oi->get("DestOutputProfile") ? doc_.resolve(*oi->get("DestOutputProfile")) : Obj();
+                if (ps.t != ObjType::Strm) continue;
+                std::vector<uint8_t> b;
+                if (!doc_.decode(ps.s, b)) continue;
+                if (auto L = IccLink::create(b.data(), b.size(), 4)) { ownCmyk_ = L->grid; break; }
+            }
+    }
+    if (ownCmyk_) cmyk_ = ownCmyk_.get();
+}
+
+ColorStore::~ColorStore() = default;
+
+std::shared_ptr<IccLink> ColorStore::link(const Stream* s, int n) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    auto it = links_.find(s);
+    if (it != links_.end()) return it->second;
+    std::vector<uint8_t> b;
+    std::shared_ptr<IccLink> L;
+    if (doc_.decode(s, b) && b.size() >= 128) L = IccLink::create(b.data(), b.size(), n);
+    links_.emplace(s, L);
+    return L;
+}
+
+const CSInfo* ColorStore::resolve(const Obj& def) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    const void* key = def.t == ObjType::Ref ? reinterpret_cast<const void*>(uintptr_t(def.ref.num) << 1 | 1)
+                    : def.t == ObjType::Arr ? static_cast<const void*>(def.a)
+                    : def.t == ObjType::Name ? static_cast<const void*>(def.sv.p) : nullptr;
+    if (key) {
+        auto it = cache_.find(key);
+        if (it != cache_.end()) return it->second.get();
+    }
+    auto info = std::make_unique<CSInfo>();
+    describe(doc_.resolve(def), *info, 0);
+    const CSInfo* r = info.get();
+    if (key) cache_.emplace(key, std::move(info));
+    else cache_.emplace(r, std::move(info));
+    return r;
+}
+
+void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
+    if (depth > 4) return;
+    Obj def = doc_.resolve(def0);
+    if (def.t == ObjType::Name) {
+        std::string_view n = def.str();
+        if (n == "DeviceRGB" || n == "CalRGB" || n == "RGB") info = g_rgb;
+        else if (n == "DeviceCMYK" || n == "CMYK") info = g_cmyk;
+        else if (n == "Pattern") info = g_pattern;
+        else info = g_gray;
+        return;
+    }
+    if (def.t != ObjType::Arr || def.a->v.empty()) return;
+    std::string_view fam = doc_.resolve(def.a->v[0]).str();
+    auto& v = def.a->v;
+    if (fam == "ICCBased" && v.size() > 1) {
+        Obj so = doc_.resolve(v[1]);
+        const Dict* sd = so.t == ObjType::Strm ? so.s->dict : nullptr;
+        int n = sd && sd->get("N") ? int(doc_.resolve(*sd->get("N")).num()) : 3;
+        if (n != 1 && n != 3 && n != 4) n = 3;
+        std::shared_ptr<IccLink> L = opt_.iccBased && so.t == ObjType::Strm ? link(so.s, n) : nullptr;
+        if (L) {
+            info = CSInfo{};
+            info.kind = CSKind::ICC;
+            info.comps = n;
+            info.icc = std::move(L);
+            return;
+        }
+        if (sd && sd->get("Alternate")) {
+            describe(*sd->get("Alternate"), info, depth + 1);
+            if (info.comps == n) return;
+        }
+        info = n == 1 ? g_gray : n == 4 ? g_cmyk : g_rgb;
+    } else if (fam == "CalRGB" || fam == "CalGray") {
+        // CIE-based ABC / A (8.6.5.2-3): a matrix/TRC profile built from the dictionary.
+        const bool rgb = fam == "CalRGB";
+        info = rgb ? g_rgb : g_gray;
+        const Dict* cd = v.size() > 1 ? doc_.dictOf(v[1]) : nullptr;
+        double wp[3];
+        if (!opt_.iccBased || !cd || !nums(doc_, cd->get("WhitePoint"), wp, 3) || !(wp[1] > 0)) return;
+        cmsCIExyY w{wp[0] / (wp[0] + wp[1] + wp[2]), wp[1] / (wp[0] + wp[1] + wp[2]), 1.0};
+        cmsHPROFILE p = nullptr;
+        if (rgb) {
+            double g[3] = {1, 1, 1}, m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            nums(doc_, cd->get("Gamma"), g, 3);
+            nums(doc_, cd->get("Matrix"), m, 9);
+            cmsCIExyYTRIPLE prim;
+            cmsCIExyY* pr[3] = {&prim.Red, &prim.Green, &prim.Blue};
+            for (int i = 0; i < 3; ++i) {
+                double X = m[3 * i], Y = m[3 * i + 1], Z = m[3 * i + 2], sum = X + Y + Z;
+                if (!(sum > 0)) return;
+                *pr[i] = cmsCIExyY{X / sum, Y / sum, Y};
+            }
+            cmsToneCurve* tc[3];
+            for (int i = 0; i < 3; ++i) tc[i] = cmsBuildGamma(nullptr, g[i] > 0 ? g[i] : 1.0);
+            p = cmsCreateRGBProfile(&w, &prim, tc);
+            for (auto* t : tc) cmsFreeToneCurve(t);
+        } else {
+            double g = 1;
+            if (const Obj* go = cd->get("Gamma")) g = doc_.resolve(*go).num(1);
+            cmsToneCurve* t = cmsBuildGamma(nullptr, g > 0 ? g : 1.0);
+            p = cmsCreateGrayProfile(&w, t);
+            cmsFreeToneCurve(t);
+        }
+        if (!p) return;
+        if (auto L = IccLink::fromProfile(p, rgb ? 3 : 1)) {
+            info = CSInfo{};
+            info.kind = CSKind::ICC;
+            info.comps = rgb ? 3 : 1;
+            info.icc = std::move(L);
+        }
+    } else if (fam == "Lab") {
+        info = CSInfo{};
+        info.kind = CSKind::Lab;
+        info.comps = 3;
+        if (const Dict* ld = v.size() > 1 ? doc_.dictOf(v[1]) : nullptr) {
+            double w[3], r[4];
+            if (nums(doc_, ld->get("WhitePoint"), w, 3)) for (int i = 0; i < 3; ++i) info.wp[i] = float(w[i]);
+            if (nums(doc_, ld->get("Range"), r, 4)) for (int i = 0; i < 4; ++i) info.range[i] = float(r[i]);
+        }
+    } else if (fam == "Separation") {
+        info = CSInfo{};
+        info.kind = CSKind::Sep;
+        info.comps = 1;
+        tintOf(v, 2, info, depth);
+    } else if ((fam == "DeviceN" || fam == "NChannel") && v.size() > 1) {
+        Obj names = doc_.resolve(v[1]);
+        info = CSInfo{};
+        info.kind = CSKind::N;
+        info.comps = names.t == ObjType::Arr ? std::clamp(int(names.a->v.size()), 1, 32) : 1;
+        tintOf(v, 2, info, depth);
+    } else if ((fam == "Indexed" || fam == "I") && v.size() > 3) {
+        auto base = std::make_shared<CSInfo>();
+        describe(v[1], *base, depth + 1);
+        info = CSInfo{};
+        info.kind = CSKind::Indexed;
+        info.comps = 1;
+        info.baseComps = base->comps;
+        info.alt = std::move(base);
+        Obj lk = doc_.resolve(v[3]);
+        if (lk.t == ObjType::Str) decodeLiteral(lk.str(), info.lookup);
+        else if (lk.t == ObjType::HexStr) decodeHex(lk.str(), info.lookup);
+        else if (lk.t == ObjType::Strm) {
+            std::vector<uint8_t> b;
+            doc_.decode(lk.s, b);
+            info.lookup.assign(b.begin(), b.end());
+        }
+    } else if (fam == "Pattern") {
+        info = g_pattern;
+        if (v.size() > 1) {  // uncoloured patterns: components in the underlying space
+            auto base = std::make_shared<CSInfo>();
+            describe(v[1], *base, depth + 1);
+            if (base->kind != CSKind::Pattern) { info.alt = std::move(base); info.comps = info.alt->comps; }
+        }
+    } else if (fam == "DeviceRGB" || fam == "DeviceCMYK" || fam == "DeviceGray") {
+        describe(v[0], info, depth + 1);
+    }
+}
+
+// Separation/DeviceN: alternate space (v[k]) and tint transform (v[k+1]).
+void ColorStore::tintOf(const std::pmr::vector<Obj>& v, size_t k, CSInfo& info, int depth) {
+    if (v.size() <= k + 1) return;
+    auto alt = std::make_shared<CSInfo>();
+    describe(v[k], *alt, depth + 1);
+    auto fn = PdfFunction::parse(doc_, v[k + 1]);
+    if (!fn || fn->nIn != info.comps || fn->nOut < alt->comps) return;
+    info.tint = std::move(fn);
+    info.alt = std::move(alt);
+}
+
+bool ColorStore::needsTransform(const CSInfo* cs) {
+    return cs && cs->kind == CSKind::ICC && cs->icc && !cs->icc->identity;
+}
+
+const CmykGrid& ColorStore::cmykFor(const CSInfo* cs) const {
+    if (cs && cs->icc && cs->icc->grid) return *cs->icc->grid;
+    return *cmyk_;
+}
+
+uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
+    if (!cs || depth > 4) return pack(0, 0, 0);
+    auto cl = [](float x) { return std::clamp(double(x), 0.0, 1.0); };
+    switch (cs->kind) {
+        case CSKind::Gray: return pack(cl(v[0]), cl(v[0]), cl(v[0]));
+        case CSKind::RGB: return pack(cl(v[0]), cl(v[1]), cl(v[2]));
+        case CSKind::CMYK: return cmyk_->toRGBAf(v[0], v[1], v[2], v[3]);
+        case CSKind::ICC: {
+            const IccLink& L = *cs->icc;
+            if (L.grid) return L.grid->toRGBAf(v[0], v[1], v[2], v[3]);
+            if (L.identity || !L.t16) {
+                if (L.comps == 1) return pack(cl(v[0]), cl(v[0]), cl(v[0]));
+                return pack(cl(v[0]), cl(v[1]), cl(v[2]));
+            }
+            uint16_t in[4];
+            uint8_t out[3];
+            for (int i = 0; i < L.comps; ++i) in[i] = uint16_t(cl(v[i]) * 65535.0 + 0.5);
+            cmsDoTransform(L.t16, in, out, 1);
+            return uint32_t(out[0]) | uint32_t(out[1]) << 8 | uint32_t(out[2]) << 16 | 0xff000000u;
+        }
+        case CSKind::Lab: {
+            // L*a*b* -> XYZ (white point) -> linear sRGB (D65 matrix, no adaptation) -> sRGB
+            float L = std::clamp(v[0], 0.f, 100.f), a = std::clamp(v[1], cs->range[0], cs->range[1]),
+                  b = std::clamp(v[2], cs->range[2], cs->range[3]);
+            auto g = [](float t) { return t > 6.f / 29 ? t * t * t : 3 * (6.f / 29) * (6.f / 29) * (t - 4.f / 29); };
+            float M = (L + 16) / 116;
+            float X = cs->wp[0] * g(M + a / 500), Y = cs->wp[1] * g(M), Z = cs->wp[2] * g(M - b / 200);
+            float r = 3.2406f * X - 1.5372f * Y - 0.4986f * Z;
+            float gg = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
+            float bb = 0.0557f * X - 0.2040f * Y + 1.0570f * Z;
+            auto enc = [](float c) {
+                c = std::clamp(c, 0.f, 1.f);
+                return double(c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f);
+            };
+            return pack(enc(r), enc(gg), enc(bb));
+        }
+        case CSKind::Sep:
+        case CSKind::N: {
+            if (cs->tint && cs->alt) {
+                float out[32];
+                cs->tint->eval(v, out);
+                return toRGBA(cs->alt.get(), out, depth + 1);
+            }
+            double s = 0;
+            for (int i = 0; i < cs->comps; ++i) s += cl(v[i]);
+            double g = 1 - std::min(1.0, s);
+            return pack(g, g, g);
+        }
+        case CSKind::Indexed: {
+            int hi = cs->baseComps > 0 ? int(cs->lookup.size()) / cs->baseComps - 1 : -1;
+            if (hi < 0) return pack(0.5, 0.5, 0.5);
+            size_t i = size_t(std::clamp(int(std::lround(v[0])), 0, hi)) * size_t(cs->baseComps);
+            float b[32] = {};
+            int n = std::min(cs->baseComps, 32);
+            for (int k = 0; k < n; ++k) b[k] = uint8_t(cs->lookup[i + size_t(k)]) / 255.f;
+            if (cs->alt && cs->alt->kind == CSKind::Lab) {  // lookup bytes span L 0..100, a/b over Range
+                b[0] *= 100; b[1] = cs->alt->range[0] + b[1] * (cs->alt->range[1] - cs->alt->range[0]);
+                b[2] = cs->alt->range[2] + b[2] * (cs->alt->range[3] - cs->alt->range[2]);
+            }
+            if (cs->alt) return toRGBA(cs->alt.get(), b, depth + 1);
+            if (n == 1) return pack(b[0], b[0], b[0]);
+            if (n == 4) return cmyk_->toRGBAf(b[0], b[1], b[2], b[3]);
+            return pack(b[0], b[1], b[2]);
+        }
+        case CSKind::Pattern: return pack(0.6, 0.6, 0.6);
+    }
+    return pack(0, 0, 0);
+}
+
+void ColorStore::row(const CSInfo* cs, const float* v, int n, uint32_t* out) const {
+    if (cs && cs->kind == CSKind::ICC && !cs->icc->grid && !cs->icc->identity && cs->icc->t16) {
+        const int nc = cs->icc->comps;
+        uint16_t in[256 * 4];
+        uint8_t rgb[256 * 3];
+        for (int x0 = 0; x0 < n; x0 += 256) {
+            int m = std::min(256, n - x0);
+            for (int i = 0; i < m * nc; ++i) in[i] = uint16_t(std::clamp(v[size_t(x0) * nc + i], 0.f, 1.f) * 65535.f + 0.5f);
+            cmsDoTransform(cs->icc->t16, in, rgb, cmsUInt32Number(m));
+            for (int i = 0; i < m; ++i)
+                out[x0 + i] = uint32_t(rgb[3 * i]) | uint32_t(rgb[3 * i + 1]) << 8 | uint32_t(rgb[3 * i + 2]) << 16 | 0xff000000u;
+        }
+        return;
+    }
+    const int nc = cs ? std::max(cs->comps, 1) : 1;
+    for (int x = 0; x < n; ++x) out[x] = toRGBA(cs, v + size_t(x) * nc);
+}
+
+void ColorStore::defaultDecode(const CSInfo* cs, int bpc, int c, float& dmin, float& dmax) {
+    dmin = 0; dmax = 1;
+    if (!cs) return;
+    if (cs->kind == CSKind::Indexed) dmax = float((1 << std::min(bpc, 16)) - 1);
+    else if (cs->kind == CSKind::Lab) {
+        if (c == 0) dmax = 100;
+        else if (c <= 2) { dmin = cs->range[2 * (c - 1)]; dmax = cs->range[2 * (c - 1) + 1]; }
+    }
+}
+
+void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
+    if (!cs || cs->kind != CSKind::ICC || !cs->icc->t8 || cs->icc->identity) return;
+    for (size_t o = 0; o < n; o += 1u << 16) {
+        size_t m = std::min<size_t>(1u << 16, n - o);
+        cmsDoTransform(cs->icc->t8, px + o, px + o, cmsUInt32Number(m));
+    }
+}
+
+}  // namespace lamina

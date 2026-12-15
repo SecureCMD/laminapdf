@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// lamina-render: renders one page of a PDF to PNG and reports timings.
+//
+//   lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
+//                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
+//                          [--no-annotations] [--no-compact]
+#include <zlib.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "color/color.h"
+#include "content/interpreter.h"
+#include "displaylist/display_list.h"
+#include "font/font.h"
+#include "image/image.h"
+#include "raster/raster.h"
+#include "syntax/document.h"
+
+#ifndef LAMINA_DEFAULT_FONT_DIR
+#define LAMINA_DEFAULT_FONT_DIR "fonts"
+#endif
+
+namespace {
+
+using clk = std::chrono::steady_clock;
+double msSince(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
+
+void put32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
+}
+
+void chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+    put32(out, uint32_t(data.size()));
+    const size_t start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    put32(out, uint32_t(crc32(0, out.data() + start, uInt(out.size() - start))));
+}
+
+// Pixels are RGBA8 with R in the low byte; written as 8-bit RGB.
+bool writePng(const char* path, const uint32_t* px, int w, int h) {
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t(w) * 3 + 1) * h);
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < w; ++x) {
+            const uint32_t p = px[size_t(y) * w + x];
+            raw.push_back(uint8_t(p));
+            raw.push_back(uint8_t(p >> 8));
+            raw.push_back(uint8_t(p >> 16));
+        }
+    }
+    uLongf zn = compressBound(uLong(raw.size()));
+    std::vector<uint8_t> z(zn);
+    if (compress2(z.data(), &zn, raw.data(), uLong(raw.size()), 6) != Z_OK) return false;
+    z.resize(zn);
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    std::vector<uint8_t> ihdr;
+    put32(ihdr, uint32_t(w));
+    put32(ihdr, uint32_t(h));
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    chunk(out, "IHDR", ihdr);
+    chunk(out, "IDAT", z);
+    chunk(out, "IEND", {});
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+    return fclose(f) == 0 && ok;
+}
+
+int usage() {
+    fprintf(stderr,
+            "usage: lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
+            "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
+            "                     [--no-annotations] [--no-compact]\n");
+    return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    using namespace lamina;
+    if (argc < 2) return usage();
+    const char* file = argv[1];
+    int page = 1, width = 1240, repeat = 1;
+    double zoom = 0;
+    const char* out = nullptr;
+    std::string password, fontDir = LAMINA_DEFAULT_FONT_DIR;
+    bool compact = true;
+    RasterOptions ropt;
+    ropt.threads = 4;
+    ColorOptions copt;
+    InterpOptions iopt;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--no-annotations") { iopt.annotations = false; continue; }
+        if (a == "--no-compact") { compact = false; continue; }
+        if (i + 1 >= argc) return usage();
+        const char* v = argv[++i];
+        if (a == "--page") page = atoi(v);
+        else if (a == "--width") width = std::clamp(atoi(v), 1, 32768);
+        else if (a == "--zoom") zoom = atof(v);
+        else if (a == "--threads") ropt.threads = std::clamp(atoi(v), 1, 256);
+        else if (a == "--repeat") repeat = std::clamp(atoi(v), 1, 1000);
+        else if (a == "--out") out = v;
+        else if (a == "--password") password = v;
+        else if (a == "--fonts") fontDir = v;
+        else if (a == "--thin") ropt.thinFull = std::string(v) != "coverage";
+        else if (a == "--cmyk") {
+            const std::string c = v;
+            if (c == "naive") copt.cmyk = ColorOptions::Cmyk::Naive;
+            else if (c != "reference") {
+                std::ifstream in(c, std::ios::binary);
+                if (!in) { fprintf(stderr, "cannot read %s\n", v); return 1; }
+                copt.cmykProfile.assign(std::istreambuf_iterator<char>(in), {});
+                copt.cmyk = ColorOptions::Cmyk::Profile;
+            }
+        } else return usage();
+    }
+
+    std::string err;
+    auto t0 = clk::now();
+    std::unique_ptr<Document> doc = Document::openFile(file, err, password);
+    if (!doc) { fprintf(stderr, "open failed: %s\n", err.c_str()); return 1; }
+    if (doc->pages().empty()) { fprintf(stderr, "document has no pages\n"); return 1; }
+    const double openMs = msSince(t0);
+    page = std::clamp(page, 1, int(doc->pages().size()));
+    const Page& pg = doc->pages()[size_t(page - 1)];
+
+    FontStore fonts(fontDir);
+    ColorStore color(*doc, copt);
+    ImageStore images;
+    images.color = &color;
+    iopt.fonts = &fonts;
+    iopt.images = &images;
+    iopt.color = &color;
+
+    auto t1 = clk::now();
+    PageDL pd;
+    interpretPage(*doc, pg, pd, iopt);
+    const double interpMs = msSince(t1);
+    auto t2 = clk::now();
+    std::pair<size_t, size_t> dlBytes{pd.bytes(), pd.bytes()};
+    if (compact) dlBytes = compactDL(pd);
+    const double compactMs = msSince(t2);
+
+    const Viewport vp = fitViewport(pd, pg.rotate, width, zoom);
+    PageIndex index;
+    buildIndex(pd, index);
+    std::vector<uint32_t> px(size_t(vp.w) * vp.h);
+    std::vector<double> runs;
+    RasterStats st;
+    for (int r = 0; r < repeat; ++r) {
+        std::fill(px.begin(), px.end(), 0xffffffffu);
+        auto ts = clk::now();
+        rasterize(pd, vp, px.data(), ropt, &st, &index);
+        runs.push_back(msSince(ts));
+    }
+    std::sort(runs.begin(), runs.end());
+
+    printf("page %d/%zu  %dx%d px  open %.1f ms  interpret %.1f ms  compact %.1f ms  raster min %.2f median %.2f ms\n",
+           page, doc->pages().size(), vp.w, vp.h, openMs, interpMs, compactMs, runs.front(), runs[runs.size() / 2]);
+    printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
+           dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
+           (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
+    if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }
+    return 0;
+}

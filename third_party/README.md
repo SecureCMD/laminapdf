@@ -7,6 +7,17 @@ be shipped with binary distributions.
 | Component | Version | Licence | Use |
 |---|---|---|---|
 | [libdeflate](https://github.com/ebiggers/libdeflate) | 1.24 | MIT | Fast zlib decompression |
-| [zlib](https://zlib.net) | 1.3.1 | Zlib | Streaming decompression of damaged streams |
+| [zlib](https://zlib.net) | 1.3.1 | Zlib | Streaming decompression of damaged streams; PNG output |
+| [FreeType](https://freetype.org) | 2.14.1 | FreeType Licence (FTL) | Font program parsing |
+| [libjpeg-turbo](https://libjpeg-turbo.org) | 3.1.2 | BSD-3-Clause, IJG | JPEG decoding |
+| [OpenJPEG](https://www.openjpeg.org) | 2.5.4 | BSD-2-Clause | JPEG 2000 decoding |
+| [Little-CMS](https://www.littlecms.com) | 2.20 | MIT | ICC colour management |
+| [Liberation fonts](https://github.com/liberationfonts/liberation-fonts) | 2.1.5 | SIL OFL 1.1 | Substitutes for non-embedded fonts (data, not linked) |
+
+## Included data
+
+`core/color/cmyk_table.inc` is a DeviceCMYK to sRGB conversion grid sampled from PDFium's conversion,
+Copyright 2014 The PDFium Authors, BSD-3-Clause; its licence is in [pdfium.LICENSE](pdfium.LICENSE).
+Applications that do not want this data can select the formula-based or ICC-based conversion instead.
 
 Test fixtures are synthetic: generated bitmaps and hand-written PDF files.

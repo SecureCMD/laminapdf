@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Display list: the immutable, resolution-independent result of interpreting a page.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "syntax/document.h"
+
+namespace lamina {
+
+class FontProgram;
+class FontStore;
+class ImageEntry;
+class ImageStore;
+class ColorStore;
+
+struct Mat {
+    double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
+    Mat mul(const Mat& m) const {  // this * m  (apply this first, then m)
+        return {a * m.a + b * m.c,       a * m.b + b * m.d,       c * m.a + d * m.c,
+                c * m.b + d * m.d,       e * m.a + f * m.c + m.e, e * m.b + f * m.d + m.f};
+    }
+    double scale() const {
+        double det = a * d - b * c;
+        return std::sqrt(std::abs(det));
+    }
+};
+
+enum class Verb : uint8_t { Move, Line, Cubic, Close };
+
+enum class Op : uint8_t { Path, ClipPush, ClipPop, Glyphs, Image, Shading, Instance };
+
+enum : uint8_t {
+    kFill = 1,
+    kEvenOdd = 2,
+    kStroke = 4,
+    kClipEvenOdd = 8,
+    kPatternFill = 16,
+    kGroup = 32,     // Instance: transparency group (Cmd::paint = 1 + index into PageDL::groups, 0 = none)
+    kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
+    kStencil = 64,  // Image: ImageMask painted with the fill paint
+    kChunked = 128,  // Path/Clip (compact): geometry split into subpath groups with bboxes
+};
+
+struct Paint {
+    uint32_t fill = 0xff000000;    // ABGR
+    uint32_t stroke = 0xff000000;  // ABGR
+    float width = 1;               // in DL coordinate units; 0 = hairline
+    float miter = 10;              // miter limit (ratio)
+    uint8_t cap = 0, join = 0;     // PDF line cap / join style
+    uint8_t blend = 0, pad = 0;    // BlendMode
+    uint16_t dash = 0;             // 0 = solid, else 1 + index into PageDL::dashes
+    uint16_t fillShade = 0, strokeShade = 0;  // shading pattern: 1 + index into PageDL::shadings (0 = colour)
+    bool operator==(const Paint& o) const {
+        return fill == o.fill && stroke == o.stroke && width == o.width && miter == o.miter && cap == o.cap &&
+               join == o.join && blend == o.blend && dash == o.dash && fillShade == o.fillShade &&
+               strokeShade == o.strokeShade;
+    }
+};
+
+// PDF blend modes (11.3.5), in the order of the specification's tables.
+enum BlendMode : uint8_t {
+    kBlendNormal, kBlendMultiply, kBlendScreen, kBlendOverlay, kBlendDarken, kBlendLighten, kBlendColorDodge,
+    kBlendColorBurn, kBlendHardLight, kBlendSoftLight, kBlendDifference, kBlendExclusion,
+    kBlendHue, kBlendSaturation, kBlendColor, kBlendLuminosity
+};
+
+// A shading (PDF 8.7.4.5), resolved for rendering: colours are final RGB (ABGR, alpha from the paint).
+struct Shading {
+    uint8_t type = 0;  // PDF ShadingType 1..7
+    uint8_t extend0 = 0, extend1 = 0, hasBBox = 0, hasBackground = 0, useT = 0;
+    uint32_t background = 0;  // ABGR (shading patterns only)
+    Mat m;                    // shading space -> DL space
+    float bbox[4] = {0, 0, 0, 0};
+    float coords[6] = {0, 0, 0, 0, 0, 0};  // axial x0 y0 x1 y1 | radial x0 y0 r0 x1 y1 r1
+    std::vector<uint32_t> lut;             // axial/radial and parametric meshes: colour at t in [0,1]
+    // type 1 (function-based): colours sampled on a grid over Domain, grid space -> shading space via fmat
+    float domain[4] = {0, 1, 0, 1};
+    Mat fmat;
+    int gw = 0, gh = 0;
+    std::vector<uint32_t> grid;
+    // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
+    std::vector<float> tri;       // x, y per vertex
+    std::vector<uint32_t> triC;   // colour per vertex (useT = 0)
+    std::vector<float> triT;      // t in [0,1] per vertex (useT = 1, colour from lut)
+    // type kTiling: tiling pattern. The cell is a sub-DL in pattern space (m: pattern space -> DL space),
+    // clipped to bbox, repeated every xstep / ystep.
+    static constexpr uint8_t kTiling = 32;
+    uint32_t cell = 0;
+    float xstep = 0, ystep = 0;
+};
+
+// Transparency group parameters of an Instance (alpha and blend mode in effect at the Do).
+struct GroupInfo {
+    float alpha = 1;
+    uint8_t blend = kBlendNormal, isolated = 0, knockout = 0, pad = 0;
+};
+
+// Soft mask (ExtGState /SMask): the group's content is a sub-DL in the coordinates of the DL holding the
+// ClipPush; the mask is its luminosity over the backdrop colour, or its alpha.
+struct SoftMask {
+    uint32_t dl = 0;
+    uint8_t luminosity = 1;
+    uint32_t backdrop = 0xff000000u;  // ABGR, luminosity masks
+    std::vector<uint8_t> transfer;    // 256-entry /TR table, empty = identity
+};
+
+// Dash pattern in DL coordinate units (like Paint::width): even number of on/off lengths, sum > 0.
+struct DashPattern {
+    float phase = 0;
+    std::vector<float> len;
+};
+
+// How far a stroke reaches beyond its centre line, in units of the half width: miter joins up to
+// the miter limit, square caps sqrt(2) at the corners.
+inline float strokeReach(const Paint& p) {
+    float r = p.cap == 2 ? 1.4143f : 1.f;
+    return p.join == 0 ? std::max(r, std::min(p.miter, 100.f)) : r;
+}
+
+struct PaintHash {
+    size_t operator()(const Paint& p) const {
+        uint64_t h = p.fill * 0x9E3779B97F4A7C15ull ^ p.stroke;
+        uint32_t w;
+        memcpy(&w, &p.width, 4);
+        return size_t(h ^ (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
+                      uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52);
+    }
+};
+
+// 28 bytes
+struct Cmd {
+    Op op;
+    uint8_t flags;
+    uint16_t ocg;     // optional content group index (0 = none)
+    uint32_t paint;   // index into paints
+    uint32_t a;       // Path/Clip: first verb    | Glyphs: first glyph | Image/Instance/Shading: matrix index
+    uint32_t b;       // Path/Clip: verb count    | Glyphs: count | font<<16 | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
+    uint32_t c;       // Path/Clip: first point   | Glyphs: run matrix index (2x2 text->DL, no translation)
+    int16_t bb[4];    // bbox x0, y0, x1, y1 in the DL's box frame, rounded outwards (DL::box / DL::setBox)
+};
+
+struct Box {
+    float v[4];
+    operator const float*() const { return v; }
+    float operator[](int i) const { return v[i]; }
+};
+
+// Path geometry has two encodings. Raw (as produced by the interpreter): Cmd.a = first verb in DL::verbs,
+// Cmd.b = verb count, Cmd.c = first point in DL::pts. Compact (after compactDL): Cmd.a = byte offset in
+// DL::geom, Cmd.b = verb count, Cmd.c = point count. Read paths through pathData() only.
+struct DL {
+    std::vector<Cmd> cmds;
+    std::vector<uint8_t> verbs;
+    std::vector<float> pts;  // x,y pairs
+    std::vector<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
+    float gq = 0;               // compact quantum (DL units); 0 = raw encoding
+    bool gExactF = false;       // all coordinates < 2^24 quanta: float math is exact
+    int32_t gox = 0, goy = 0;   // compact origin of the DL, in quanta
+    // Box frame: command bboxes are int16 steps of fs around (fcx, fcy). Boxes beyond the frame are clamped
+    // to it, so the frame must cover everything that can be viewed (page DL: page box with margin; forms: BBox).
+    float fcx = 0, fcy = 0, fs = 32.f;
+    void setFrame(double x0, double y0, double x1, double y1) {
+        double w = std::max(x1 - x0, y1 - y0);
+        if (!(w > 0) || !std::isfinite(w)) return;
+        fcx = float((x0 + x1) * 0.5); fcy = float((y0 + y1) * 0.5);
+        fs = float(std::max(w / 65000.0, 1e-7));
+    }
+    void setBox(Cmd& c, float x0, float y0, float x1, float y1) const {
+        if (!(x0 <= x1 && y0 <= y1)) { c.bb[0] = c.bb[1] = 32767; c.bb[2] = c.bb[3] = -32768; return; }
+        auto lo = [&](float v, float cc) { return int16_t(std::clamp(std::floor((double(v) - cc) / fs) - 1, -32768.0, 32767.0)); };
+        auto hi = [&](float v, float cc) { return int16_t(std::clamp(std::ceil((double(v) - cc) / fs) + 1, -32768.0, 32767.0)); };
+        c.bb[0] = lo(x0, fcx); c.bb[1] = lo(y0, fcy); c.bb[2] = hi(x1, fcx); c.bb[3] = hi(y1, fcy);
+    }
+    void setBox(Cmd& c, const float b[4]) const { setBox(c, b[0], b[1], b[2], b[3]); }
+    Box box(const Cmd& c) const {
+        return {{fcx + c.bb[0] * fs, fcy + c.bb[1] * fs, fcx + c.bb[2] * fs, fcy + c.bb[3] * fs}};
+    }
+    void growBox(Cmd& c, float by) const {  // by >= 0, in DL units
+        if (c.bb[0] > c.bb[2]) return;
+        const float kf = std::ceil(by / fs);
+        const int k = kf < 65536.f ? int(kf) : 65536;  // also NaN
+        c.bb[0] = int16_t(std::max(-32768, c.bb[0] - k)); c.bb[1] = int16_t(std::max(-32768, c.bb[1] - k));
+        c.bb[2] = int16_t(std::min(32767, c.bb[2] + k)); c.bb[3] = int16_t(std::min(32767, c.bb[3] + k));
+    }
+    std::vector<float> glyphPos;
+    std::vector<uint16_t> glyphs;   // glyph slots in the run's FontProgram (or raw codes without a FontStore)
+    std::vector<Mat> mats;
+    size_t bytes() const {
+        return cmds.capacity() * sizeof(Cmd) + verbs.capacity() + pts.capacity() * 4 + geom.capacity() +
+               glyphPos.capacity() * 4 + glyphs.capacity() * 2 + mats.capacity() * sizeof(Mat);
+    }
+};
+
+struct Stats {
+    uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
+    uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
+    uint64_t contentBytes = 0;
+    uint64_t dedupPaths = 0;    // paths sharing an identical compact encoding
+    uint64_t chunkedPaths = 0;  // paths split into subpath groups
+    double decodeMs = 0;
+};
+
+struct PageDL {
+    std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
+    std::vector<Paint> paints;
+    std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
+    std::vector<GroupInfo> groups;          // indexed by Instance Cmd::paint - 1
+    std::vector<Shading> shadings;          // Shading cmd b / Paint fill|strokeShade - 1
+    std::vector<SoftMask> softMasks;        // indexed by soft-mask ClipPush Cmd::paint
+    std::vector<std::string> ocgNames;
+    std::vector<uint8_t> ocgHidden;  // per OCG index - 1: hidden in the default configuration
+    bool hidden(const Cmd& c) const { return c.ocg && c.ocg <= ocgHidden.size() && ocgHidden[c.ocg - 1]; }
+    std::vector<const FontProgram*> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
+    std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
+    Stats st;
+    double box[4];
+    size_t bytes() const {
+        size_t b = paints.capacity() * sizeof(Paint);
+        for (auto& q : dashes) b += sizeof(DashPattern) + q.len.capacity() * sizeof(float);
+        for (auto& d : dls) b += d.bytes();
+        return b;
+    }
+    // expanded segment count including form instances
+    uint64_t expandedSegments(size_t dl = 0, int depth = 0) const;
+};
+
+// ---- path access (both encodings)
+struct PathScratch {  // grows only; never zero-filled
+    std::unique_ptr<uint8_t[]> verbs;
+    std::unique_ptr<float[]> pts;
+    uint32_t vcap = 0, pcap = 0;
+    void reserve(uint32_t nv, uint32_t np) {
+        if (nv > vcap) { vcap = std::max(nv, vcap * 2); verbs.reset(new uint8_t[vcap]); }
+        if (np * 2 > pcap) { pcap = std::max(np * 2, pcap * 2); pts.reset(new float[pcap]); }
+    }
+};
+struct PathData {
+    const uint8_t* verbs;
+    uint32_t nv;
+    const float* pts;
+};
+PathData decodePath(const DL& d, const Cmd& c, PathScratch& s);
+void decodePathInto(const DL& d, const Cmd& c, uint8_t* verbsOut, float* ptsOut);  // c.b verbs, 2*c.c floats
+// Chunked paths: only the subpath groups whose device bbox (via M, grown by pad) meets view[x0,y0,x1,y1].
+// Subpaths outside a band contribute nothing to it, for fills and strokes alike.
+PathData decodePathCulled(const DL& d, const Cmd& c, PathScratch& s, const Mat& M, const float view[4], float pad);
+inline PathData pathData(const DL& d, const Cmd& c, PathScratch& s) {
+    if (d.gq == 0) return {d.verbs.data() + c.a, c.b, d.pts.data() + size_t(c.c) * 2};
+    return decodePath(d, c, s);
+}
+// Re-encodes every DL of the page compactly (quantum 1/512 page unit, adapted to form instance scales);
+// expands command bboxes by one quantum so culling stays conservative. Returns bytes before/after.
+std::pair<size_t, size_t> compactDL(PageDL& pd);
+
+}  // namespace lamina

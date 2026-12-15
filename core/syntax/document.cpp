@@ -458,6 +458,63 @@ const Dict* Document::dictOf(const Obj& o) {
     return nullptr;
 }
 
+const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
+                                     const Dict* res) {
+    uint64_t h = 1469598103934665603ull;  // FNV-1a over dictionary, data and resources
+    auto mix = [&](const uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+    };
+    mix(dictBeg, size_t(dictEnd - dictBeg));
+    mix(data, len);
+    uintptr_t rp = reinterpret_cast<uintptr_t>(res);
+    mix(reinterpret_cast<const uint8_t*>(&rp), sizeof rp);
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    static const std::pair<std::string_view, std::string_view> kKeys[] = {
+        {"W", "Width"},   {"H", "Height"},      {"BPC", "BitsPerComponent"}, {"CS", "ColorSpace"},
+        {"F", "Filter"},  {"DP", "DecodeParms"}, {"IM", "ImageMask"},        {"D", "Decode"},
+        {"I", "Interpolate"}, {"L", "Length"}};
+    auto* d = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+    // Parsed names and strings point into their input: parse a document-lifetime copy.
+    const size_t dn = size_t(dictEnd - dictBeg);
+    auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dn ? dn : 1, 1));
+    if (dn) memcpy(dcopy, dictBeg, dn);
+    Parser ps{dcopy, dcopy + dn, &arena_};
+    for (int guard = 0; guard < 64; ++guard) {
+        ps.skipWs();
+        if (ps.p >= ps.end) break;
+        Obj k = ps.parse();
+        if (k.t != ObjType::Name) {
+            if (k.isNull() && ps.p < ps.end) ++ps.p;
+            continue;
+        }
+        Obj v = ps.parse();
+        std::string_view kn = k.str();
+        for (auto& [abbr, full] : kKeys)
+            if (kn == abbr) {
+                kn = full;
+                break;
+            }
+        if (kn == "ColorSpace" && v.t == ObjType::Name && res) {  // named colour space resource
+            std::string_view n = v.str();
+            bool device = n == "G" || n == "RGB" || n == "CMYK" || n == "I" || n.substr(0, 6) == "Device";
+            if (!device)
+                if (const Obj* csr = res->get("ColorSpace"))
+                    if (const Dict* cd = dictOf(*csr))
+                        if (const Obj* e = cd->get(n)) v = resolve(*e);
+        }
+        d->v.emplace_back(kn, v);
+    }
+    auto* bytes = static_cast<uint8_t*>(arena_.allocate(len ? len : 1, 1));
+    if (len) memcpy(bytes, data, len);
+    auto* s = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{d, bytes, len};
+    inline_.emplace(h, s);
+    return s;
+}
+
 // ---------------------------------------------------------------- encryption
 
 bool Document::setupEncryption(const std::string& password, std::string& err) {

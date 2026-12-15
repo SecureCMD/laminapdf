@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Image XObjects: decode on demand at the resolution the view needs, cache mip levels.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "color/color.h"
+#include "syntax/document.h"
+
+namespace lamina {
+
+struct ImageLevel {
+    int w = 0, h = 0;
+    float scale = 1;            // relative to the native sample grid
+    std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
+};
+
+class ImageEntry {
+public:
+    int w = 0, h = 0;           // native size in samples
+    bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
+    bool unsupported = false;   // undecodable (damaged data, unknown filter)
+    // Smallest cached level whose resolution is >= 'need' device px per native sample (clamped to 1),
+    // decoding a finer one if required. Thread-safe; the returned level stays valid.
+    const ImageLevel* level(float need);
+    size_t bytes() const;
+
+    // Tiled mode: when the needed resolution of a DCT image exceeds kWholeMaxPx, only the visible
+    // tiles are decoded (crop + DCT scaling) and cached. Tile size is kTile samples of the scaled grid.
+    static constexpr int kTile = 1024;
+    static constexpr int64_t kWholeMaxPx = 16 << 20;
+    int denomFor(float need) const;
+    bool tiledAt(int denom) const;
+    int scaledW(int denom) const { return (w + denom - 1) / denom; }
+    int scaledH(int denom) const { return (h + denom - 1) / denom; }
+    const ImageLevel* tile(int denom, int tx, int ty, bool decodeIfMissing);
+    // Decodes the missing tiles of [tx0..tx1] x [ty0..ty1] with a single cropped decode (one entropy pass).
+    void decodeTiles(int denom, int tx0, int ty0, int tx1, int ty1);
+
+private:
+    friend class ImageStore;
+    bool decodeAt(int denom, ImageLevel& out);  // denom: 1, 2, 4, 8 (DCT scaling; others decode 1)
+    bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
+    bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
+    bool decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLevel& out);  // tiles: JPEG or JPX
+    std::vector<uint8_t> raw_;                  // encoded DCT data, kept for tile decoding
+    std::unordered_map<uint64_t, std::unique_ptr<ImageLevel>> tiles_;
+    void addMips(size_t base);
+    Document* doc_ = nullptr;
+    const Stream* s_ = nullptr;
+    bool jpeg_ = false;
+    bool jpegInvert_ = false;                   // DCT with /Decode [1 0 ...]: samples inverted (Adobe CMYK)
+    const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
+    ColorStore* color_ = nullptr;
+    bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling
+    mutable std::mutex mu_;
+    std::vector<std::unique_ptr<ImageLevel>> levels_;  // sorted by scale, descending
+};
+
+class ImageStore {
+public:
+    ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
+    ImageEntry* get(Document& doc, const Stream* s);
+    size_t bytes() const;
+private:
+    mutable std::mutex mu_;
+    std::unordered_map<const Stream*, std::unique_ptr<ImageEntry>> images_;
+    std::unique_ptr<ColorStore> ownColor_;
+};
+
+}  // namespace lamina

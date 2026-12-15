@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -60,6 +61,10 @@ public:
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
     std::pmr::memory_resource* arena() { return &arena_; }
+    // An inline image (BI ... ID data EI) as a document-lifetime image stream: abbreviated keys expanded,
+    // named colour spaces resolved through 'res', bytes copied. Identical images are interned.
+    const Stream* internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
+                               const Dict* res);
 
 private:
     Document();
@@ -109,6 +114,7 @@ private:
     std::unordered_set<const Dict*> walking_;  // page tree nodes on the current path
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
+    std::unordered_map<uint64_t, const Stream*> inline_;
     std::recursive_mutex mu_;
 };
 

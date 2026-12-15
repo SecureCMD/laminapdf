@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// CPU rasterizer for display lists: band-parallel, signed-area coverage.
+#pragma once
+#include <cstdint>
+#include <vector>
+
+#include "displaylist/display_list.h"
+
+namespace lamina {
+
+struct Viewport {
+    int w = 0, h = 0;
+    Mat m;  // page space -> device pixels (y down)
+};
+
+// Fit the (rotated) page to 'width' pixels; zoom > 1 shows the page centre at zoom x fit.
+Viewport fitViewport(const PageDL& pd, int rotate, int width, double zoom);
+
+struct RasterOptions {
+    int threads = 1;
+    int bandH = 32;
+    float tolerance = 0.25f;  // curve flattening, device pixels
+    // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
+    // false = 1 px with width-proportional alpha.
+    bool thinFull = true;
+};
+
+struct RasterStats {
+    uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
+    double binMs = 0, rasterMs = 0;
+    uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
+};
+
+// Spatial index over the top-level commands of a page, built once per page (the real engine keeps one per
+// DL chunk). Lets deep-zoom frames touch only the visible commands, and skip whole clip groups.
+struct PageIndex {
+    int g = 64;
+    double x0 = 0, y0 = 0, cw = 1, ch = 1;
+    std::vector<std::vector<uint32_t>> cells;
+    std::vector<uint32_t> always;   // commands without a usable bbox
+    std::vector<uint32_t> clips;    // ClipPush/ClipPop, in order
+    std::vector<uint32_t> popOf;    // for each command: matching ClipPop index if it is a ClipPush
+    mutable std::vector<uint32_t> stamp;
+    mutable uint32_t epoch = 0;
+};
+void buildIndex(const PageDL& pd, PageIndex& ix);
+
+// pixels: w*h RGBA8 (R in the low byte), cleared by the caller.
+void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
+               const PageIndex* ix = nullptr);
+
+}  // namespace lamina

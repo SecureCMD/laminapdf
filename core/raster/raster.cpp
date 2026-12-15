@@ -1,0 +1,1994 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// CPU rasterizer.
+//
+// Design:
+//  * The viewport is split into horizontal bands; bands are rasterized in parallel, each one walking the
+//    commands that touch it in painter's order (commands are binned per band beforehand).
+//  * Coverage by signed-area accumulation (the technique popularised by font-rs): every edge adds its
+//    signed area contribution into a dense float buffer of the band; a prefix sum along each row yields
+//    the winding/coverage. A bitmap of touched 16-px blocks per row lets the sweep skip untouched runs
+//    and fill interior runs as constant spans, so large thin outlines cost what they touch.
+//  * Rectangular clips become a scissor; other clips rasterize into an 8-bit mask for the band.
+//  * Strokes become one quad per segment (plus bevel joins for wide strokes), unioned with nonzero.
+//    Zero-width strokes are 1 px; thinner positive widths are 1 px with proportionally reduced alpha.
+#include "raster/raster.h"
+
+#include "font/font.h"
+#include "image/image.h"
+
+#include <algorithm>
+#include <bit>
+#include <climits>
+#include <map>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+#if defined(_MSC_VER)
+#define LAMINA_NOINLINE __declspec(noinline)
+#else
+#define LAMINA_NOINLINE __attribute__((noinline))
+#endif
+
+namespace lamina {
+
+namespace {
+
+// Device-space float to int, saturating (NaN maps to INT_MIN): coordinates of hostile content can be huge.
+inline int satInt(double v) {
+    return v < 2147483647.0 ? (v > -2147483648.0 ? int(v) : INT_MIN) : INT_MAX;
+}
+inline int ifloor(double v) { return satInt(std::floor(v)); }
+inline int iceil(double v) { return satInt(std::ceil(v)); }
+
+struct Pt {
+    float x, y;
+};
+
+inline Pt xf(const Mat& m, float x, float y) {
+    return {float(m.a * x + m.c * y + m.e), float(m.b * x + m.d * y + m.f)};
+}
+
+struct DevBox {
+    float x0, y0, x1, y1;
+};
+
+DevBox xfBox(const Mat& m, const float* b) {
+    Pt p[4] = {xf(m, b[0], b[1]), xf(m, b[2], b[1]), xf(m, b[0], b[3]), xf(m, b[2], b[3])};
+    DevBox r{p[0].x, p[0].y, p[0].x, p[0].y};
+    for (int i = 1; i < 4; ++i) {
+        r.x0 = std::min(r.x0, p[i].x); r.y0 = std::min(r.y0, p[i].y);
+        r.x1 = std::max(r.x1, p[i].x); r.y1 = std::max(r.y1, p[i].y);
+    }
+    return r;
+}
+
+inline bool validBox(const float* b) { return b[0] <= b[2] && b[1] <= b[3]; }
+
+// Tile range [tx0, tx1] x [ty0, ty1] of image 'ie' at 'denom' covering device rect r, for unit->device IM.
+bool visibleTiles(const ImageEntry& ie, int denom, const Mat& IM, const float r[4], int out[4]) {
+    double det = IM.a * IM.d - IM.b * IM.c;
+    if (std::fabs(det) < 1e-12) return false;
+    Mat inv{IM.d / det, -IM.b / det, -IM.c / det, IM.a / det, (IM.c * IM.f - IM.d * IM.e) / det, (IM.b * IM.e - IM.a * IM.f) / det};
+    DevBox u = xfBox(inv, r);  // device rect in unit space
+    float u0 = std::clamp(u.x0, 0.f, 1.f), u1 = std::clamp(u.x1, 0.f, 1.f);
+    float v0 = std::clamp(u.y0, 0.f, 1.f), v1 = std::clamp(u.y1, 0.f, 1.f);
+    if (u0 >= u1 || v0 >= v1) return false;
+    int sw = ie.scaledW(denom), sh = ie.scaledH(denom), T = ImageEntry::kTile;
+    out[0] = std::clamp(int(u0 * sw - 1) / T, 0, (sw - 1) / T);
+    out[2] = std::clamp(int(u1 * sw + 1) / T, 0, (sw - 1) / T);
+    out[1] = std::clamp(int((1 - v1) * sh - 1) / T, 0, (sh - 1) / T);  // sample rows grow downwards
+    out[3] = std::clamp(int((1 - v0) * sh + 1) / T, 0, (sh - 1) / T);
+    return true;
+}
+
+// Source-over of straight colour c with alpha a onto an opaque destination (the page).
+inline void blendOpaque(uint32_t& d, uint32_t c, float a) {
+    if (a >= 0.996f) {
+        d = c | 0xff000000u;
+        return;
+    }
+    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
+    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
+    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
+    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
+    d = 0xff000000u | b << 16 | g << 8 | r;
+}
+
+// Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
+inline void blend(uint32_t& d, uint32_t c, float a) {
+    if (a >= 0.996f) {
+        d = c | 0xff000000u;
+        return;
+    }
+    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
+    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
+    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
+    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
+    uint32_t al = ((d >> 24) * ia + 255u * ai) >> 8;
+    d = al << 24 | b << 16 | g << 8 | r;
+}
+
+// ---- blend modes (PDF 11.3.5) ------------------------------------------------------------------
+inline float blendSep(int mode, float cb, float cs) {
+    switch (mode) {
+        case kBlendMultiply: return cb * cs;
+        case kBlendScreen: return cb + cs - cb * cs;
+        case kBlendOverlay: return cb <= 0.5f ? 2 * cb * cs : 1 - 2 * (1 - cb) * (1 - cs);  // HardLight(cs, cb)
+        case kBlendDarken: return std::min(cb, cs);
+        case kBlendLighten: return std::max(cb, cs);
+        case kBlendColorDodge: return cb <= 0 ? 0.f : cs >= 1 ? 1.f : std::min(1.f, cb / (1 - cs));
+        case kBlendColorBurn: return cb >= 1 ? 1.f : cs <= 0 ? 0.f : 1 - std::min(1.f, (1 - cb) / cs);
+        case kBlendHardLight: return cs <= 0.5f ? 2 * cb * cs : 1 - 2 * (1 - cb) * (1 - cs);
+        case kBlendSoftLight: {
+            if (cs <= 0.5f) return cb - (1 - 2 * cs) * cb * (1 - cb);
+            float d = cb <= 0.25f ? ((16 * cb - 12) * cb + 4) * cb : std::sqrt(cb);
+            return cb + (2 * cs - 1) * (d - cb);
+        }
+        case kBlendDifference: return std::fabs(cb - cs);
+        case kBlendExclusion: return cb + cs - 2 * cb * cs;
+        default: return cs;
+    }
+}
+
+inline float lumOf(const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+inline void clipColor(float* c) {
+    float l = lumOf(c), n = std::min({c[0], c[1], c[2]}), x = std::max({c[0], c[1], c[2]});
+    for (int i = 0; i < 3; ++i) {
+        if (n < 0 && l - n > 1e-6f) c[i] = l + (c[i] - l) * l / (l - n);
+        if (x > 1 && x - l > 1e-6f) c[i] = l + (c[i] - l) * (1 - l) / (x - l);
+    }
+}
+inline void setLum(float* c, float l) {
+    float d = l - lumOf(c);
+    for (int i = 0; i < 3; ++i) c[i] += d;
+    clipColor(c);
+}
+inline float satOf(const float* c) { return std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}); }
+inline void setSat(float* c, float s) {
+    int mx = 0, mn = 0;
+    for (int i = 1; i < 3; ++i) { if (c[i] > c[mx]) mx = i; if (c[i] < c[mn]) mn = i; }
+    if (mx == mn) { c[0] = c[1] = c[2] = 0; return; }
+    int md = 3 - mx - mn;
+    c[md] = (c[md] - c[mn]) * s / (c[mx] - c[mn]);
+    c[mx] = s;
+    c[mn] = 0;
+}
+
+// Composites straight colour c with alpha a onto premultiplied d using blend mode 'mode'.
+inline void blendMode(uint32_t& d, uint32_t c, float a, int mode) {
+    if (a <= 0) return;
+    float da = (d >> 24) / 255.f;
+    float cb[3], cs[3], r[3];
+    for (int i = 0; i < 3; ++i) {
+        cb[i] = da > 0 ? std::min(1.f, ((d >> (8 * i)) & 0xff) / (255.f * da)) : 0.f;
+        cs[i] = ((c >> (8 * i)) & 0xff) / 255.f;
+    }
+    if (mode < kBlendHue) {
+        for (int i = 0; i < 3; ++i) r[i] = blendSep(mode, cb[i], cs[i]);
+    } else {
+        float t[3];
+        switch (mode) {
+            case kBlendHue: std::copy(cs, cs + 3, t); setSat(t, satOf(cb)); setLum(t, lumOf(cb)); break;
+            case kBlendSaturation: std::copy(cb, cb + 3, t); setSat(t, satOf(cs)); setLum(t, lumOf(cb)); break;
+            case kBlendColor: std::copy(cs, cs + 3, t); setLum(t, lumOf(cb)); break;
+            default: std::copy(cb, cb + 3, t); setLum(t, lumOf(cs)); break;  // Luminosity
+        }
+        std::copy(t, t + 3, r);
+    }
+    a = std::min(a, 1.f);
+    uint32_t out = 0;
+    for (int i = 0; i < 3; ++i) {
+        float cr = (1 - da) * cs[i] + da * r[i];
+        float v = ((d >> (8 * i)) & 0xff) * (1 - a) + 255.f * cr * a;
+        out |= uint32_t(std::clamp(v + 0.5f, 0.f, 255.f)) << (8 * i);
+    }
+    float al = (d >> 24) * (1 - a) + 255.f * a;
+    d = out | uint32_t(std::clamp(al + 0.5f, 0.f, 255.f)) << 24;
+}
+
+struct Clip {
+    int x0, y0, x1, y1;   // scissor, device pixels (y absolute)
+    int mask = -1;        // index into the band's mask pool (-1: pure rectangle, no mask)
+    int soft = -1;        // soft mask: index into PageDL::softMasks
+    // Lazy mask: rasterized only when something is actually drawn under it.
+    bool pending = false;
+    const DL* d = nullptr;
+    const Cmd* c = nullptr;
+    Mat M{};
+};
+
+constexpr float kMinCov = 1.f / 256.f;
+
+struct StrokeStyle {
+    uint8_t cap = 0, join = 2;  // PDF cap (0 butt, 1 round, 2 square) / join (0 miter, 1 round, 2 bevel)
+    float miter = 10;
+};
+
+class Band {
+public:
+    Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
+        : pd_(pd), W_(W), S_(W + 2), tol_(opt.tolerance), thinFull_(opt.thinFull), opt_(opt) {
+        base_ = pixels; baseY_ = 0; rowStride_ = stride;
+        nw_ = ((W + 2 + 15) / 16 + 63) / 64;
+        maxH_ = std::max(4, opt.bandH);
+        acc_.assign(size_t(S_) * maxH_, 0.f);   // kept zero by the sweep: never cleared per band
+        bits_.assign(size_t(nw_) * maxH_, 0);
+    }
+
+    void begin(int y0, int y1) {
+        Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
+        clips_.clear();
+        clips_.push_back(Clip{0, y0, W_, y1});
+        rmin_ = H_; rmax_ = -1;
+    }
+
+    void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
+        const DL& d = pd_.dls[0];
+        float sc = float(M.scale());
+        for (uint32_t i : bin) cmd(d, d.cmds[i], M, sc, 0, false);
+    }
+
+    RasterStats st;
+
+private:
+    // ---- command dispatch -------------------------------------------------------------------
+    void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
+        if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c)) return;  // clips keep the stack balanced
+        if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image)
+        {
+            mode_ = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : 0;
+            updateSimple();
+        }
+        switch (c.op) {
+            case Op::Path: {
+                if (test && validBox(d.box(c))) {
+                    const Paint& p = pd_.paints[c.paint];
+                    float pad = (c.flags & kStroke) ? std::max(p.width * sc, 1.f) * 0.5f + 1 : 1;
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
+                }
+                path(d, c, M, sc);
+                break;
+            }
+            case Op::ClipPush: pushClip(d, c, M); break;
+            case Op::ClipPop:
+                if (clips_.size() > 1) clips_.pop_back();
+                break;
+            case Op::Instance: {
+                if (depth > 16 || c.b >= pd_.dls.size()) return;
+                if (test && validBox(d.box(c))) {
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;
+                }
+                Mat M2 = d.mats[c.a].mul(M);
+                float sc2 = float(M2.scale());
+                const DL& sub = pd_.dls[c.b];
+                const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                if (gi && nest_ < kMaxNest &&
+                    (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)))) {
+                    if (gi->alpha <= 0) return;
+                    groupLayer(sub, c.b, M2, sc2, depth, *gi);
+                    break;
+                }
+                size_t depthClips = clips_.size();
+                for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+                clips_.resize(std::max<size_t>(1, std::min(clips_.size(), depthClips)));
+                break;
+            }
+            case Op::Glyphs: {
+                if (test && validBox(d.box(c))) {
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;
+                }
+                glyphs(d, c, M);
+                break;
+            }
+            case Op::Image: {
+                if (test && validBox(d.box(c))) {
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 <= Y0_ || b.y0 >= Y1_ || b.x1 <= 0 || b.x0 >= W_) return;
+                }
+                image(d, c, M);
+                break;
+            }
+            case Op::Shading: {
+                if (test && validBox(d.box(c))) {
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 <= Y0_ || b.y0 >= Y1_ || b.x1 <= 0 || b.x0 >= W_) return;
+                }
+                shadeFill(d, c, M);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    // ---- path geometry ------------------------------------------------------------------------
+    template <class F>
+    void flatten(Pt p0, Pt p1, Pt p2, Pt p3, float pad, F&& lineTo) {
+        float ymin = std::min(std::min(p0.y, p1.y), std::min(p2.y, p3.y)) - pad;
+        float ymax = std::max(std::max(p0.y, p1.y), std::max(p2.y, p3.y)) + pad;
+        float xmin = std::min(std::min(p0.x, p1.x), std::min(p2.x, p3.x)) - pad;
+        float xmax = std::max(std::max(p0.x, p1.x), std::max(p2.x, p3.x)) + pad;
+        // Outside the band vertically, or entirely left/right of it: the chord has the same effect.
+        if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) { lineTo(p3); return; }
+        float ax = p0.x - 2 * p1.x + p2.x, ay = p0.y - 2 * p1.y + p2.y;
+        float bx = p1.x - 2 * p2.x + p3.x, by = p1.y - 2 * p2.y + p3.y;
+        float dd = std::sqrt(std::max(ax * ax + ay * ay, bx * bx + by * by));
+        int n = std::clamp(iceil(std::sqrt(0.75f * dd / tol_)), 1, 512);
+        float dt = 1.f / n;
+        for (int i = 1; i < n; ++i) {
+            float t = i * dt, u = 1 - t;
+            float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+            lineTo(Pt{w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x, w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y});
+        }
+        lineTo(p3);
+    }
+
+    // Walks a path in device space. onMove(p) starts a subpath, onLine(p) extends it, onClose() closes it.
+    template <class MoveF, class LineF, class CloseF>
+    void walk(const DL& d, const Cmd& c, const Mat& M, float pad, MoveF&& onMove, LineF&& onLine, CloseF&& onClose) {
+        PathData pd = pathOf(d, c, M, pad);
+        walkRaw(pd.verbs, pd.nv, pd.pts, M, pad, onMove, onLine, onClose);
+    }
+
+    template <class MoveF, class LineF, class CloseF>
+    void walkRaw(const uint8_t* verbs, uint32_t nv, const float* p, const Mat& M, float pad, MoveF&& onMove,
+                 LineF&& onLine, CloseF&& onClose) {
+        Pt cur{0, 0};
+        for (uint32_t i = 0; i < nv; ++i) {
+            switch (Verb(verbs[i])) {
+                case Verb::Move: cur = xf(M, p[0], p[1]); onMove(cur); p += 2; break;
+                case Verb::Line: cur = xf(M, p[0], p[1]); onLine(cur); p += 2; break;
+                case Verb::Cubic: {
+                    Pt a = xf(M, p[0], p[1]), b = xf(M, p[2], p[3]), e = xf(M, p[4], p[5]);
+                    flatten(cur, a, b, e, pad, onLine);
+                    cur = e;
+                    p += 6;
+                    break;
+                }
+                case Verb::Close: onClose(); break;
+            }
+        }
+    }
+
+    void emitFill(const DL& d, const Cmd& c, const Mat& M) {
+        PathData pd = pathOf(d, c, M, 1.f);
+        emitFillRaw(pd.verbs, pd.nv, pd.pts, M);
+    }
+
+    void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M) {
+        Pt start{0, 0}, cur{0, 0};
+        bool open = false;
+        auto closeSub = [&] {
+            if (open && (cur.x != start.x || cur.y != start.y)) line(cur.x, cur.y, start.x, start.y);
+            cur = start;
+        };
+        walkRaw(
+            verbs, nv, pts, M, 0,
+            [&](Pt p) { closeSub(); start = cur = p; open = true; },
+            [&](Pt p) { line(cur.x, cur.y, p.x, p.y); cur = p; },
+            [&] { closeSub(); });
+        closeSub();
+    }
+
+    void quadSeg(Pt a, Pt b, float hw) {
+        float dx = b.x - a.x, dy = b.y - a.y;
+        float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1e-6f) return;
+        if (std::max(a.y, b.y) + hw <= Y0_ || std::min(a.y, b.y) - hw >= Y1_) return;
+        if (std::max(a.x, b.x) + hw <= 0 || std::min(a.x, b.x) - hw >= W_) return;
+        float nx = -dy / len * hw, ny = dx / len * hw;
+        Pt A{a.x + nx, a.y + ny}, B{a.x - nx, a.y - ny}, C{b.x - nx, b.y - ny}, D{b.x + nx, b.y + ny};
+        line(A.x, A.y, B.x, B.y); line(B.x, B.y, C.x, C.y);
+        line(C.x, C.y, D.x, D.y); line(D.x, D.y, A.x, A.y);
+    }
+
+    // Convex polygon with the orientation of the segment quads (positive shoelace sum), or nonzero union fails.
+    LAMINA_NOINLINE void polyPos(Pt* q, int n) {
+        float area = 0, ymin = q[0].y, ymax = q[0].y;
+        for (int i = 0; i < n; ++i) {
+            const Pt &a = q[i], &b = q[(i + 1) % n];
+            area += a.x * b.y - b.x * a.y;
+            ymin = std::min(ymin, a.y); ymax = std::max(ymax, a.y);
+        }
+        if (ymax <= Y0_ || ymin >= Y1_) return;
+        if (area < 0) std::reverse(q, q + n);
+        for (int i = 0; i < n; ++i) line(q[i].x, q[i].y, q[(i + 1) % n].x, q[(i + 1) % n].y);
+    }
+
+    LAMINA_NOINLINE void disc(Pt c, float r) {
+        if (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_) return;
+        Pt q[64];
+        int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
+        for (int i = 0; i < n; ++i) {
+            float t = 6.2831853f * i / n;
+            q[i] = {c.x + r * std::cos(t), c.y + r * std::sin(t)};
+        }
+        polyPos(q, n);
+    }
+
+    LAMINA_NOINLINE void join(Pt p, Pt a, Pt b, float hw, const StrokeStyle& ss) {  // a -> p -> b
+        float d1x = p.x - a.x, d1y = p.y - a.y, d2x = b.x - p.x, d2y = b.y - p.y;
+        float l1 = std::sqrt(d1x * d1x + d1y * d1y), l2 = std::sqrt(d2x * d2x + d2y * d2y);
+        if (l1 < 1e-6f || l2 < 1e-6f) return;
+        if (p.y + hw * ss.miter <= Y0_ || p.y - hw * ss.miter >= Y1_) return;
+        d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2;
+        float cr = d1x * d2y - d1y * d2x;
+        // nearly straight on (flattened curves): the outer gap between the quads is < 0.2 px
+        if (d1x * d2x + d1y * d2y > 0 && hw * std::fabs(cr) < 0.2f) return;
+        float side = cr > 0 ? -1.f : 1.f;   // outer side
+        float n1x = -d1y * side, n1y = d1x * side, n2x = -d2y * side, n2y = d2x * side;
+        Pt q[4] = {p, {p.x + n1x * hw, p.y + n1y * hw}, {0, 0}, {p.x + n2x * hw, p.y + n2y * hw}};
+        if (ss.join == 1) {  // fan on the outer side, segments by angle (flattened curves: a bevel)
+            float a0 = std::atan2(n1y, n1x), a1 = std::atan2(n2y, n2x);
+            float da = a1 - a0;
+            while (da > 3.14159265f) da -= 6.2831853f;
+            while (da < -3.14159265f) da += 6.2831853f;
+            int segs = std::min(32, int(std::fabs(da) * std::sqrt(hw) * 0.8f));
+            if (segs >= 2) {
+                Pt f[34];
+                f[0] = p;
+                for (int k = 0; k <= segs; ++k) {
+                    float t = a0 + da * k / segs;
+                    f[k + 1] = {p.x + hw * std::cos(t), p.y + hw * std::sin(t)};
+                }
+                polyPos(f, segs + 2);
+                return;
+            }
+            Pt t[3] = {q[0], q[1], q[3]};
+            polyPos(t, 3);
+            return;
+        }
+        if (ss.join == 0) {
+            float c = n1x * n2x + n1y * n2y;  // cos of the angle between the normals
+            // miter length / line width = 1 / sin(phi / 2) = sqrt(2 / (1 + c))
+            if (c > -0.9999f && 2.f / (1.f + c) <= ss.miter * ss.miter) {
+                float k = hw / (1.f + c);
+                q[2] = {p.x + (n1x + n2x) * k, p.y + (n1y + n2y) * k};
+                polyPos(q, 4);
+                return;
+            }
+        }
+        Pt t[3] = {q[0], q[1], q[3]};  // bevel
+        polyPos(t, 3);
+    }
+
+    LAMINA_NOINLINE void capAt(Pt e, Pt from, float hw, uint8_t cap) {  // end point e of a segment coming from 'from'
+        float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
+        if (l < 1e-6f || cap == 0) return;
+        dx /= l; dy /= l;
+        if (e.y + hw <= Y0_ || e.y - hw >= Y1_ || e.x + hw <= 0 || e.x - hw >= W_) return;
+        if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
+        Pt f[34];  // round: half disc beyond the end
+        int segs = std::clamp(int(2.5f * std::sqrt(hw)), 2, 32);  // hw 1.5: 3, 4: 5, 16: 10
+        float a0 = std::atan2(-dx, dy);  // normal (-dy, dx) rotated: start at +normal
+        for (int k = 0; k <= segs; ++k) {
+            float t = a0 - 3.14159265f * k / segs;
+            f[k] = {e.x + hw * std::cos(t), e.y + hw * std::sin(t)};
+        }
+        polyPos(f, segs + 1);
+    }
+
+    void strokePoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss = StrokeStyle{}) {
+        size_t n = v.size();
+        if (n == 0) return;
+        bool degenerate = true;
+        for (size_t i = 1; i < n && degenerate; ++i) degenerate = v[i].x == v[0].x && v[i].y == v[0].y;
+        if (degenerate) {  // zero-length subpath / dash: a dot for round and square caps (dotted lines)
+            if (ss.cap == 1) disc(v[0], hw);
+            else if (ss.cap == 2) { Pt q[4] = {{v[0].x - hw, v[0].y - hw}, {v[0].x + hw, v[0].y - hw}, {v[0].x + hw, v[0].y + hw}, {v[0].x - hw, v[0].y + hw}}; polyPos(q, 4); }
+            return;
+        }
+        bool joins = hw > 1.f;
+        // square caps: lengthen the first and last segment by hw (no extra geometry)
+        Pt s0 = v[0], s1 = v[n - 1];
+        bool square = !closed && ss.cap == 2 && hw > 1.f;
+        if (square) {
+            auto ext = [&](Pt e, Pt from) {
+                float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
+                return l < 1e-6f ? e : Pt{e.x + dx / l * hw, e.y + dy / l * hw};
+            };
+            s0 = ext(v[0], v[1]);
+            s1 = ext(v[n - 1], v[n - 2]);
+        }
+        for (size_t i = 0; i + 1 < n; ++i) {
+            quadSeg(i == 0 ? s0 : v[i], i + 2 == n ? s1 : v[i + 1], hw);
+            if (joins && i + 2 < n) join(v[i + 1], v[i], v[i + 2], hw, ss);
+        }
+        if (closed) {
+            quadSeg(v[n - 1], v[0], hw);
+            if (joins && n > 2) {
+                join(v[n - 1], v[n - 2], v[0], hw, ss);
+                join(v[0], v[n - 1], v[1], hw, ss);
+            }
+        } else if (ss.cap == 1 && hw > 1.f) {  // round caps (thin lines: a half-pixel cap is invisible)
+            size_t f = 1, l = n - 2;  // first/last distinct neighbours
+            while (f + 1 < n && v[f].x == v[0].x && v[f].y == v[0].y) ++f;
+            while (l > 0 && v[l].x == v[n - 1].x && v[l].y == v[n - 1].y) --l;
+            capAt(v[0], v[f], hw, ss.cap);
+            capAt(v[n - 1], v[l], hw, ss.cap);
+        }
+    }
+
+    // Dashes along one polyline (device space; lengths already scaled). The pattern runs on across
+    // vertices and restarts with each subpath; segments outside the band only advance the pattern.
+    LAMINA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
+                  float phase) {
+        const int n = int(len.size());
+        float period = 0;
+        for (float x : len) period += x;
+        if (v.size() < 2 || n == 0 || !(period > 0)) return;
+        phase = std::fmod(phase, period);
+        if (phase < 0) phase += period;
+        int i = 0;
+        float rem = len[0];
+        // '>' keeps a zero-length first dash (a dot at the start of dotted lines)
+        for (int g = 0; phase > rem && g < 4 * n; ++g) { phase -= rem; i = (i + 1) % n; rem = len[i]; }
+        rem -= phase;
+        bool on = (i & 1) == 0;
+        dash_.clear();
+        if (on) dash_.push_back(v[0]);
+        const float m = hw * std::max(1.f, ss.miter) + 2;
+        auto seg = [&](Pt a, Pt b, bool outside) {
+            float dx = b.x - a.x, dy = b.y - a.y, L = std::sqrt(dx * dx + dy * dy);
+            if (outside) {  // advance the pattern only
+                if (L < rem) { rem -= L; }
+                else {
+                    float t = L - rem;
+                    i = (i + 1) % n; rem = len[i]; on = !on;
+                    t = std::fmod(t, period);  // whole periods keep index and parity (n is even)
+                    for (int g = 0; t >= rem && g < 4 * n; ++g) { t -= rem; i = (i + 1) % n; rem = len[i]; on = !on; }
+                    rem -= t;
+                }
+                if (!dash_.empty() && dash_.size() > 1) strokePoly(dash_, false, hw, ss);  // piece entering from the band
+                dash_.clear();
+                if (on) dash_.push_back(b);
+                return;
+            }
+            float t0 = 0;
+            for (int g = 0; L - t0 > rem && g < (1 << 20); ++g) {
+                t0 += rem;
+                Pt q{a.x + dx * (t0 / L), a.y + dy * (t0 / L)};
+                if (on) { dash_.push_back(q); strokePoly(dash_, false, hw, ss); dash_.clear(); }
+                else { dash_.clear(); dash_.push_back(q); }
+                on = !on;
+                i = (i + 1) % n;
+                rem = len[i];
+            }
+            rem -= L - t0;
+            if (on) dash_.push_back(b);
+        };
+        // Clip each segment to the band rectangle (Liang-Barsky): outside parts only advance the pattern,
+        // so a huge segment with a fine pattern costs dashes for the visible part only.
+        auto clipped = [&](Pt a, Pt b) {
+            float t0 = 0, t1 = 1, dx = b.x - a.x, dy = b.y - a.y;
+            auto edge = [&](float p, float q) {  // p * t <= q
+                if (p == 0) return q >= 0;
+                float r = q / p;
+                if (p < 0) { if (r > t1) return false; t0 = std::max(t0, r); }
+                else { if (r < t0) return false; t1 = std::min(t1, r); }
+                return true;
+            };
+            if (!edge(-dx, a.x + m) || !edge(dx, W_ + m - a.x) || !edge(-dy, a.y - (Y0_ - m)) || !edge(dy, Y1_ + m - a.y)) {
+                seg(a, b, true);  // fully outside: advance only
+                return;
+            }
+            Pt p0{a.x + dx * t0, a.y + dy * t0}, p1{a.x + dx * t1, a.y + dy * t1};
+            if (t0 > 0) seg(a, p0, true);
+            seg(p0, p1, false);
+            if (t1 < 1) seg(p1, b, true);
+        };
+        for (size_t k = 0; k + 1 < v.size(); ++k) clipped(v[k], v[k + 1]);
+        if (closed) clipped(v.back(), v[0]);
+        if (on && !dash_.empty()) strokePoly(dash_, false, hw, ss);
+        dash_.clear();
+    }
+
+    void emitStroke(const DL& d, const Cmd& c, const Mat& M, float hw, const StrokeStyle& ss = StrokeStyle{},
+                    const std::vector<float>* dash = nullptr, float phase = 0) {
+        poly_.clear();
+        bool seg = false;  // the subpath has a segment (a lone moveto, or the point left by closepath, draws nothing)
+        auto flush = [&](bool closed) {
+            if (seg) {
+                if (dash) dashPoly(poly_, closed, hw, ss, *dash, phase);
+                else strokePoly(poly_, closed, hw, ss);
+            }
+            poly_.clear();
+            seg = false;
+        };
+        walk(
+            d, c, M, hw,
+            [&](Pt p) { flush(false); poly_.push_back(p); },
+            [&](Pt p) {
+                seg = true;
+                // micro-segments (< 1/64 px) carry no direction, only noise for the joins: skip them
+                if (poly_.empty() || std::fabs(p.x - poly_.back().x) + std::fabs(p.y - poly_.back().y) >= 1.f / 64)
+                    poly_.push_back(p);
+            },
+            [&] {
+                Pt s = poly_.empty() ? Pt{0, 0} : poly_.front();
+                seg = seg || !poly_.empty();  // closepath is a segment back to the start (a closed point is a dot)
+                flush(true);
+                poly_.push_back(s);
+            });
+        flush(false);
+    }
+
+    void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
+        const Paint& p = pd_.paints[c.paint];
+        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        st.pathsDrawn++;
+        if ((c.flags & kFill) && (p.fill >> 24)) {
+            emitFill(d, c, M);
+            if (p.fillShade) { shade_ = prepShade(p.fillShade, M); if (!shade_) { discard(); return; } }
+            composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
+            shade_ = nullptr;
+        }
+        if ((c.flags & kStroke) && (p.stroke >> 24)) {
+            float wdev = p.width * sc, hw = 0.5f, alpha = 1.f;
+            if (wdev >= 1.f) hw = wdev * 0.5f;
+            else if (wdev > 0.f && !thinFull_) alpha = wdev;
+            StrokeStyle ss{p.cap, p.join, p.miter};
+            const std::vector<float>* dash = nullptr;
+            float phase = 0;
+            if (p.dash && p.dash <= pd_.dashes.size()) {
+                const DashPattern& dp = pd_.dashes[p.dash - 1];
+                float period = 0, onLen = 0;
+                for (size_t k = 0; k < dp.len.size(); ++k) { period += dp.len[k]; if (!(k & 1)) onLen += dp.len[k]; }
+                if (period * sc >= 2.f) {  // dashes visible: generate them in device space
+                    dashDev_.resize(dp.len.size());
+                    for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
+                    dash = &dashDev_;
+                    phase = dp.phase * sc;
+                } else if (period > 0) {  // sub-2-px period: solid at the duty-cycle coverage
+                    alpha *= std::clamp(onLen / period, 0.f, 1.f);
+                }
+            }
+            emitStroke(d, c, M, hw, ss, dash, phase);
+            if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
+            composite(false, p.stroke, alpha);
+            shade_ = nullptr;
+        }
+    }
+
+    // ---- text ---------------------------------------------------------------------------------
+    // Glyph outlines (1 em = 1 unit) are placed with the run's 2x2 matrix at each glyph origin and
+    // accumulated together; the whole run is composited with one sweep.
+    void glyphs(const DL& d, const Cmd& c, const Mat& M) {
+        uint32_t fi = c.b >> 16, n = c.b & 0xffff;
+        if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
+        const FontProgram& fp = *pd_.fonts[fi];
+        const Paint& p = pd_.paints[c.paint];
+        bool fill = (c.flags & kFill) && (p.fill >> 24), stroke = (c.flags & kStroke) && (p.stroke >> 24);
+        if (!fill && !stroke) return;
+        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        const Mat& R = d.mats[c.c];
+        Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
+        float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
+        if (em < 0.05f) return;
+        auto pass = [&](bool isStroke) {
+            float hw = 0.5f;
+            if (isStroke) {
+                float wdev = p.width * float(M.scale());
+                if (wdev >= 1.f) hw = wdev * 0.5f;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                float x = d.glyphPos[(c.a + i) * 2], y = d.glyphPos[(c.a + i) * 2 + 1];
+                Pt o = xf(M, x, y);
+                float r = em * 1.5f + hw;
+                if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
+                const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
+                if (g.verbs.empty()) continue;
+                Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
+                if (!isStroke) {
+                    emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
+                } else {
+                    poly_.clear();
+                    auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };
+                    walkRaw(
+                        g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, hw,
+                        [&](Pt q) { flush(false); poly_.push_back(q); },
+                        [&](Pt q) { poly_.push_back(q); },
+                        [&] { Pt s0 = poly_.empty() ? Pt{0, 0} : poly_.front(); flush(true); poly_.push_back(s0); });
+                    flush(false);
+                }
+                st.glyphsDrawn++;
+            }
+            uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
+            if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
+            composite(false, isStroke ? p.stroke : p.fill, 1.f);
+            shade_ = nullptr;
+        };
+        if (fill) pass(false);
+        if (stroke) pass(true);
+    }
+
+    // ---- images -------------------------------------------------------------------------------
+    // Inverse-mapped, bilinear sampling from the mip level that matches the device resolution.
+    void image(const DL& d, const Cmd& c, const Mat& M) {
+        if (c.b >= pd_.images.size() || !pd_.images[c.b] || pd_.images[c.b]->unsupported) return;
+        ImageEntry& ie = *pd_.images[c.b];
+        const Clip& cl0 = clips_.back();
+        if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        const Clip& cl = clips_.back();
+        Mat IM = d.mats[c.a].mul(M);  // unit square -> device
+        float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
+        int denom = ie.denomFor(need);
+        bool tiled = ie.tiledAt(denom);
+        const ImageLevel* L = tiled ? nullptr : ie.level(need);
+        if (!tiled && (!L || L->w <= 0 || L->h <= 0)) return;
+        // Tiled: grid of tile pointers covering this band's part of the image.
+        int tr[4] = {0, 0, -1, -1};
+        std::vector<const ImageLevel*> tg;
+        int sw = 0, sh = 0;
+        if (tiled) {
+            float rb[4] = {float(std::max(0, cl.x0)), float(std::max(Y0_, cl.y0)), float(std::min(W_, cl.x1)), float(std::min(Y1_, cl.y1))};
+            if (!visibleTiles(ie, denom, IM, rb, tr)) return;
+            for (int ty = tr[1]; ty <= tr[3]; ++ty)
+                for (int tx = tr[0]; tx <= tr[2]; ++tx) tg.push_back(ie.tile(denom, tx, ty, true));
+            sw = ie.scaledW(denom); sh = ie.scaledH(denom);
+        }
+        const int TS = ImageEntry::kTile, tgw = tr[2] - tr[0] + 1;
+        auto fetchTiled = [&](int x, int y) -> uint32_t {  // x, y in the scaled sample grid
+            x = std::clamp(x, tr[0] * TS, std::min(sw, (tr[2] + 1) * TS) - 1);
+            y = std::clamp(y, tr[1] * TS, std::min(sh, (tr[3] + 1) * TS) - 1);
+            const ImageLevel* t = tg[size_t(y / TS - tr[1]) * tgw + (x / TS - tr[0])];
+            if (!t) return 0;
+            int lx = std::min(x % TS, t->w - 1), ly = std::min(y % TS, t->h - 1);
+            return t->px[size_t(ly) * t->w + lx];
+        };
+        double det = IM.a * IM.d - IM.b * IM.c;
+        if (std::fabs(det) < 1e-12) return;
+        float unit[4] = {0, 0, 1, 1};
+        DevBox b = xfBox(IM, unit);
+        int x0 = std::max({0, cl.x0, ifloor(b.x0)}), x1 = std::min({W_, cl.x1, iceil(b.x1)});
+        int y0 = std::max({Y0_, cl.y0, ifloor(b.y0)}), y1 = std::min({Y1_, cl.y1, iceil(b.y1)});
+        if (x0 >= x1 || y0 >= y1) return;
+        const Paint& p = pd_.paints[c.paint];
+        bool stencil = (c.flags & kStencil) != 0;
+        float galpha = c.paint < pd_.paints.size() ? (p.fill >> 24) / 255.f : 1.f;
+        if (galpha <= 0) return;
+        if (grp_) grp_->q = galpha;
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        // u = (d*(x-e) - c*(y-f))/det, v = (-b*(x-e) + a*(y-f))/det
+        double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;
+        const int lw = tiled ? sw : L->w, lh = tiled ? sh : L->h;
+        const uint32_t* src = tiled ? nullptr : L->px.data();
+        if (src && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
+            imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk);
+            st.imagesDrawn++;
+            return;
+        }
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = rowAt(y);
+            double dy = y + 0.5 - IM.f;
+            double u = ia * (x0 + 0.5 - IM.e) + ic * dy, v = ib * (x0 + 0.5 - IM.e) + id * dy;
+            for (int x = x0; x < x1; ++x, u += ia, v += ib) {
+                if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+                float sx = float(u * lw - 0.5), sy = float((1 - v) * lh - 0.5);
+                int ix = ifloor(sx), iy = ifloor(sy);
+                float fx = sx - ix, fy = sy - iy;
+                int ix0 = std::clamp(ix, 0, lw - 1), ix1 = std::clamp(ix + 1, 0, lw - 1);
+                int iy0 = std::clamp(iy, 0, lh - 1), iy1 = std::clamp(iy + 1, 0, lh - 1);
+                uint32_t q00, q10, q01, q11;
+                if (src) {
+                    q00 = src[size_t(iy0) * lw + ix0]; q10 = src[size_t(iy0) * lw + ix1];
+                    q01 = src[size_t(iy1) * lw + ix0]; q11 = src[size_t(iy1) * lw + ix1];
+                } else {
+                    q00 = fetchTiled(ix0, iy0); q10 = fetchTiled(ix1, iy0);
+                    q01 = fetchTiled(ix0, iy1); q11 = fetchTiled(ix1, iy1);
+                }
+                auto ch = [&](int k) {
+                    float a = float((q00 >> k) & 0xff) * (1 - fx) + float((q10 >> k) & 0xff) * fx;
+                    float bb = float((q01 >> k) & 0xff) * (1 - fx) + float((q11 >> k) & 0xff) * fx;
+                    return a * (1 - fy) + bb * fy;
+                };
+                float a = ch(24) / 255.f * galpha;
+                if (mk) a *= mk[size_t(y - Y0_) * W_ + x] / 255.f;
+                if (a <= kMinCov) continue;
+                uint32_t col = stencil ? p.fill
+                                       : uint32_t(ch(0) + .5f) | uint32_t(ch(8) + .5f) << 8 | uint32_t(ch(16) + .5f) << 16;
+                put(row[x], col, a);
+            }
+        }
+        st.imagesDrawn++;
+    }
+
+    // Axis-aligned or 90-degree-rotated image: the source address of a device pixel is
+    // rowPart(y) + colPart(x), each with its own fraction, so both are tabulated once.
+    void imageAxisAligned(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int x1, int y1,
+                          bool stencil, uint32_t fill, float galpha, const uint8_t* mk) {
+        const bool swap = IM.a == 0 && IM.d == 0;  // x drives v (source rows), y drives u (source columns)
+        // non-swap: u = (x + .5 - e) / a, v = (y + .5 - f) / d;  swap: v = (x + .5 - e) / c, u = (y + .5 - f) / b
+        // sample grid: sx = u*lw - .5 (columns), sy = (1 - v)*lh - .5 (rows)
+        auto axis = [&](double t, bool isV, int32_t& o0, int32_t& o1, uint32_t& f) -> bool {
+            if (t < 0 || t >= 1) return false;
+            double sc = isV ? (1 - t) * lh - 0.5 : t * lw - 0.5;
+            int i = ifloor(sc);
+            f = uint32_t((sc - i) * 256.0);
+            int lim = isV ? lh - 1 : lw - 1, mul = isV ? lw : 1;
+            o0 = std::clamp(i, 0, lim) * mul;
+            o1 = std::clamp(i + 1, 0, lim) * mul;
+            return true;
+        };
+        std::vector<int32_t>& cx0 = cx0_, &cx1 = cx1_;
+        std::vector<uint16_t>& cfx = cfx_;
+        int n = x1 - x0;
+        cx0.resize(size_t(n)); cx1.resize(size_t(n)); cfx.resize(size_t(n));
+        int xa = x1, xb = x0;
+        for (int i = 0; i < n; ++i) {
+            double t = swap ? (x0 + i + 0.5 - IM.e) / IM.c : (x0 + i + 0.5 - IM.e) / IM.a;
+            uint32_t f;
+            if (!axis(t, swap, cx0[size_t(i)], cx1[size_t(i)], f)) { cx0[size_t(i)] = -1; continue; }
+            cfx[size_t(i)] = uint16_t(f);
+            xa = std::min(xa, x0 + i); xb = std::max(xb, x0 + i + 1);
+        }
+        if (xa >= xb) return;
+        const int ga = int(galpha * 256.f + .5f);
+        if (simple_) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
+        else axisRows<false>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
+    }
+
+    template <bool Simple, class Axis>
+    void axisRows(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int y1, int xa, int xb, bool swap,
+                  bool stencil, uint32_t fill, int ga, const uint8_t* mk, Axis& axis) {
+        (void)lw; (void)lh;
+        // raw restrict pointers: pixel stores (uint32_t) may otherwise alias the int32 tables
+        const int32_t* __restrict cx0 = cx0_.data();
+        const int32_t* __restrict cx1 = cx1_.data();
+        const uint16_t* __restrict cfx = cfx_.data();
+        for (int y = y0; y < y1; ++y) {
+            double t = swap ? (y + 0.5 - IM.f) / IM.b : (y + 0.5 - IM.f) / IM.d;
+            int32_t b0, b1;
+            uint32_t fy;
+            if (!axis(t, !swap, b0, b1, fy)) continue;
+            const uint32_t* r0 = src + b0;
+            const uint32_t* r1 = src + b1;
+            uint32_t* row = rowAt(y);
+            const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            for (int x = xa; x < xb; ++x) {
+                const size_t i = size_t(x - x0);
+                const int32_t i0 = cx0[i];
+                if (i0 < 0) continue;
+                const int32_t i1 = cx1[i];
+                const uint32_t q00 = r0[i0], q10 = r0[i1], q01 = r1[i0], q11 = r1[i1];
+                if (((q00 | q10 | q01 | q11) >> 24) == 0) continue;  // fully transparent (sparse stencil masks)
+                const uint32_t fx = cfx[i];
+                auto lerp2 = [&](int k) -> uint32_t {  // 0 .. 255 * 65536
+                    uint32_t t0 = ((q00 >> k) & 0xff) * (256 - fx) + ((q10 >> k) & 0xff) * fx;
+                    uint32_t t1 = ((q01 >> k) & 0xff) * (256 - fx) + ((q11 >> k) & 0xff) * fx;
+                    return t0 * (256 - fy) + t1 * fy;
+                };
+                uint32_t a16 = ((q00 & q10 & q01 & q11) >> 24) == 255 ? 255u << 16 : lerp2(24);
+                uint32_t a = uint32_t((uint64_t(a16) * uint32_t(ga)) >> 8);
+                if (mrow) a = uint32_t((uint64_t(a) * mrow[x]) / 255);
+                if (a <= (255u << 16) / 256) continue;  // kMinCov
+                uint32_t col = stencil ? fill
+                                       : ((lerp2(0) + 32768) >> 16) | ((lerp2(8) + 32768) >> 16) << 8 |
+                                             ((lerp2(16) + 32768) >> 16) << 16;
+                if constexpr (Simple) blendOpaque(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
+                else put(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
+            }
+        }
+    }
+
+    // ---- clips --------------------------------------------------------------------------------
+    bool rectClip(const DL& d, const Cmd& c, const Mat& M, int r[4]) {
+        if (c.b < 4 || c.b > 6) return false;
+        PathData pd = pathOf(d, c, M, -1.f);
+        const float* p = pd.pts;
+        Pt q[5];
+        int n = 0;
+        for (uint32_t i = 0; i < c.b; ++i) {
+            Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Cubic) return false;
+            if (v == Verb::Close) continue;
+            if (n >= 5 || (v == Verb::Move && i != 0)) return false;
+            q[n++] = xf(M, p[0], p[1]);
+            p += 2;
+        }
+        if (n == 5) {
+            if (std::fabs(q[4].x - q[0].x) > 1e-3f || std::fabs(q[4].y - q[0].y) > 1e-3f) return false;
+            n = 4;
+        }
+        if (n != 4) return false;
+        for (int i = 0; i < 4; ++i) {
+            Pt a = q[i], b = q[(i + 1) % 4];
+            if (std::fabs(a.x - b.x) > 1e-3f && std::fabs(a.y - b.y) > 1e-3f) return false;
+        }
+        float x0 = q[0].x, x1 = q[0].x, y0 = q[0].y, y1 = q[0].y;
+        for (int i = 1; i < 4; ++i) {
+            x0 = std::min(x0, q[i].x); x1 = std::max(x1, q[i].x);
+            y0 = std::min(y0, q[i].y); y1 = std::max(y1, q[i].y);
+        }
+        r[0] = int(std::lround(std::clamp(x0, -1e6f, 1e6f))); r[1] = int(std::lround(std::clamp(y0, -1e6f, 1e6f)));
+        r[2] = int(std::lround(std::clamp(x1, -1e6f, 1e6f))); r[3] = int(std::lround(std::clamp(y1, -1e6f, 1e6f)));
+        return true;
+    }
+
+    void pushClip(const DL& d, const Cmd& c, const Mat& M) {
+        const Clip& parent = clips_.back();
+        Clip nc{parent.x0, parent.y0, parent.x1, parent.y1};
+        nc.mask = parent.mask;
+        if ((c.flags & kSoftMask) && c.paint < pd_.softMasks.size()) {
+            if (validBox(d.box(c))) {
+                DevBox b = xfBox(M, d.box(c));
+                nc.x0 = std::max(nc.x0, ifloor(b.x0)); nc.y0 = std::max(nc.y0, ifloor(b.y0));
+                nc.x1 = std::min(nc.x1, iceil(b.x1)); nc.y1 = std::min(nc.y1, iceil(b.y1));
+            }
+            if (nc.x0 < nc.x1 && nc.y0 < nc.y1) {
+                nc.pending = true;
+                nc.soft = int(c.paint);
+                nc.d = &d; nc.c = &c; nc.M = M;
+            }
+            clips_.push_back(nc);
+            return;
+        }
+        if (validBox(d.box(c))) {
+            DevBox b = xfBox(M, d.box(c));
+            nc.x0 = std::max(nc.x0, ifloor(b.x0)); nc.y0 = std::max(nc.y0, ifloor(b.y0));
+            nc.x1 = std::min(nc.x1, iceil(b.x1)); nc.y1 = std::min(nc.y1, iceil(b.y1));
+        }
+        int r[4];
+        if (nc.x0 < nc.x1 && nc.y0 < nc.y1) {
+            if (rectClip(d, c, M, r)) {
+                st.clipsRect++;
+                nc.x0 = std::max(nc.x0, r[0]); nc.y0 = std::max(nc.y0, r[1]);
+                nc.x1 = std::min(nc.x1, r[2]); nc.y1 = std::min(nc.y1, r[3]);
+                nc.pending = false;  // shares the parent's mask (resolved in ensureMask)
+            } else {
+                nc.pending = true;
+                nc.d = &d; nc.c = &c; nc.M = M;
+            }
+        }
+        clips_.push_back(nc);
+    }
+
+    // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
+    // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
+    void ensureMask(int top) {
+        for (int i = 1; i <= top; ++i) {
+            Clip& cl = clips_[size_t(i)];
+            int parentMask = clips_[size_t(i - 1)].mask;
+            if (!cl.pending) {
+                if (cl.d == nullptr) cl.mask = parentMask;  // rectangle: inherit (parent may have just materialized)
+                continue;
+            }
+            int slot = i;
+            if (pool_.size() <= size_t(slot)) pool_.resize(size_t(slot) + 1);
+            std::vector<uint8_t>& m = pool_[size_t(slot)];
+            if (m.size() < size_t(W_) * maxH_) m.assign(size_t(W_) * maxH_, 0);
+            int sx0 = cl.x0, sx1 = cl.x1, sr0 = std::max(cl.y0 - Y0_, 0), sr1 = std::min(cl.y1 - Y0_, H_);
+            for (int rr = sr0; rr < sr1; ++rr) memset(&m[size_t(rr) * W_ + sx0], 0, size_t(sx1 - sx0));
+            const uint8_t* pm = parentMask >= 0 ? pool_[size_t(parentMask)].data() : nullptr;
+            st.clipsMask++;
+            if (cl.soft >= 0) {
+                cl.pending = false;  // before rendering: the layer swaps the clip stack out
+                std::vector<uint8_t> mm = std::move(m);  // the pool moves with the layer
+                renderSoftMask(cl, mm, pm, sr0, sr1);
+                pool_[size_t(slot)] = std::move(mm);
+                Clip& cl2 = clips_[size_t(i)];
+                cl2.mask = slot;
+                continue;
+            }
+            emitFill(*cl.d, *cl.c, cl.M);
+            bool eo = (cl.c->flags & kClipEvenOdd) != 0;
+            auto put = [&](int row, int x, float cv) {
+                if (row < sr0 || row >= sr1 || x < sx0 || x >= sx1) return;
+                size_t k = size_t(row) * W_ + x;
+                float par = pm ? pm[k] / 255.f : 1.f;
+                m[k] = uint8_t(std::min(1.f, cv) * par * 255.f + 0.5f);
+            };
+            sweepAll(eo, [&](int row, int x0, int x1, float cv) { for (int x = x0; x < x1; ++x) put(row, x, cv); }, put);
+            cl.pending = false;
+            cl.mask = slot;
+        }
+    }
+
+    // ---- accumulation -------------------------------------------------------------------------
+    inline void mark(int r, int x0, int x1) {
+        uint64_t* b = &bits_[size_t(r) * nw_];
+        for (int blk = x0 >> 4, e = x1 >> 4; blk <= e; ++blk) b[blk >> 6] |= 1ull << (blk & 63);
+    }
+
+    void line(float x0, float y0, float x1, float y1) {
+        if (y0 == y1) return;
+        float by0 = float(Y0_), by1 = float(Y1_), w = float(W_);
+        if ((y0 <= by0 && y1 <= by0) || (y0 >= by1 && y1 >= by1)) return;
+        if (!(std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1))) return;
+        if (x0 >= w && x1 >= w) return;
+        if (x0 <= 0 && x1 <= 0) { lineRaw(0, y0, 0, y1); return; }
+        if ((x0 < 0) != (x1 < 0)) {  // split at x = 0; the left part becomes vertical at x = 0
+            float ym = y0 + (0 - x0) / (x1 - x0) * (y1 - y0);
+            if (x0 < 0) { lineRaw(0, y0, 0, ym); x0 = 0; y0 = ym; }
+            else { lineRaw(x0, y0, 0, ym); lineRaw(0, ym, 0, y1); return; }
+        }
+        if ((x0 > w) != (x1 > w)) {  // drop the part right of the band: it cannot affect visible pixels
+            float ym = y0 + (w - x0) / (x1 - x0) * (y1 - y0);
+            if (x0 > w) { x0 = w; y0 = ym; } else { x1 = w; y1 = ym; }
+        }
+        lineRaw(x0, y0, x1, y1);
+    }
+
+    void lineRaw(float x0, float y0, float x1, float y1) {
+        if (y0 == y1) return;
+        st.edges++;
+        float dir = 1.f;
+        if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1.f; }
+        float ys = std::max(y0, float(Y0_)), ye = std::min(y1, float(Y1_));
+        if (ys >= ye) return;
+        float dxdy = (x1 - x0) / (y1 - y0);
+        float x = x0 + (ys - y0) * dxdy;
+        float w = float(W_);
+        int iy0 = ifloor(ys), iy1 = iceil(ye);
+        int r0 = iy0 - Y0_, r1 = iy1 - 1 - Y0_;
+        rmin_ = std::min(rmin_, r0);
+        rmax_ = std::max(rmax_, r1);
+        for (int iy = iy0; iy < iy1; ++iy) {
+            float dy = std::min(float(iy + 1), ye) - std::max(float(iy), ys);
+            float xn = x + dxdy * dy;
+            float d = dy * dir;
+            float xa = std::clamp(std::min(x, xn), 0.f, w), xb = std::clamp(std::max(x, xn), 0.f, w);
+            int r = iy - Y0_;
+            float* row = &acc_[size_t(r) * S_];
+            float xaf = std::floor(xa), xbc = std::ceil(xb);
+            int xai = int(xaf), xbi = int(xbc);
+            if (xbi <= xai + 1) {
+                float xmf = std::clamp(0.5f * (x + xn) - xaf, 0.f, 1.f);
+                row[xai] += d - d * xmf;
+                row[xai + 1] += d * xmf;
+                mark(r, xai, xai + 1);
+            } else {
+                float s = 1.f / (xb - xa);
+                float xf0 = xa - xaf;
+                float a0 = 0.5f * s * (1 - xf0) * (1 - xf0);
+                float xf1 = xb - xbc + 1.f;
+                float am = 0.5f * s * xf1 * xf1;
+                row[xai] += d * a0;
+                if (xbi == xai + 2) {
+                    row[xai + 1] += d * (1 - a0 - am);
+                } else {
+                    float a1 = s * (1.5f - xf0);
+                    row[xai + 1] += d * (a1 - a0);
+                    for (int xi = xai + 2; xi < xbi - 1; ++xi) row[xi] += d * s;
+                    float a2 = a1 + float(xbi - xai - 3) * s;
+                    row[xbi - 1] += d * (1 - a2 - am);
+                }
+                row[xbi] += d * am;
+                mark(r, xai, xbi);
+            }
+            x = xn;
+        }
+    }
+
+    static inline float coverage(float s, bool eo) {
+        float a = std::fabs(s);
+        if (!eo) return std::min(1.f, a);
+        a -= 2.f * std::floor(a * 0.5f);
+        return a > 1.f ? 2.f - a : a;
+    }
+
+    // Sweeps every touched row: span(row, x0, x1, cov) for constant runs, pix(row, x, cov) inside
+    // touched blocks. Clears the accumulation state as it goes.
+    template <class SpanF, class PixF>
+    void sweepAll(bool eo, SpanF&& span, PixF&& pix) {
+        for (int r = std::max(rmin_, 0); r <= std::min(rmax_, H_ - 1); ++r) {
+            float* row = &acc_[size_t(r) * S_];
+            uint64_t* b = &bits_[size_t(r) * nw_];
+            float s = 0;
+            int cur = 0;
+            for (int wi = 0; wi < nw_; ++wi) {
+                uint64_t m = b[wi];
+                b[wi] = 0;
+                while (m) {
+                    int blk = wi * 64 + std::countr_zero(m);
+                    m &= m - 1;
+                    int bx0 = blk * 16, bx1 = std::min(bx0 + 16, W_ + 2);
+                    if (bx0 > cur && cur < W_) {
+                        float cv = coverage(s, eo);
+                        if (cv > kMinCov) span(r, cur, std::min(bx0, W_), cv);
+                    }
+                    for (int x = bx0; x < bx1; ++x) {
+                        s += row[x];
+                        row[x] = 0;
+                        if (x < W_) {
+                            float cv = coverage(s, eo);
+                            if (cv > kMinCov) pix(r, x, cv);
+                        }
+                    }
+                    cur = bx1;
+                }
+            }
+            if (cur < W_) {
+                float cv = coverage(s, eo);
+                if (cv > kMinCov) span(r, cur, W_, cv);
+            }
+        }
+        rmin_ = H_;
+        rmax_ = -1;
+    }
+
+    void composite(bool eo, uint32_t color, float alpha) {
+        const Clip& cl = clips_.back();
+        alpha *= (color >> 24) / 255.f;
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        int cx0 = cl.x0, cx1 = cl.x1, cy0 = cl.y0 - Y0_, cy1 = cl.y1 - Y0_;
+        auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
+        const bool plain = mode_ == kBlendNormal && !grp_;
+        if (grp_) grp_->q = alpha;
+        if (shade_) {  // per-pixel colour from a shading
+            const ShadeSampler& sh = *shade_;
+            sweepAll(
+                eo,
+                [&](int r, int x0, int x1, float cv) {
+                    if (r < cy0 || r >= cy1) return;
+                    x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
+                    uint32_t* p = rowPtr(r);
+                    const uint8_t* m = mk ? mk + size_t(r) * W_ : nullptr;
+                    float yc = float(Y0_ + r) + 0.5f;
+                    for (int x = x0; x < x1; ++x) {
+                        float a = cv * alpha * (m ? m[x] / 255.f : 1.f);
+                        if (a <= kMinCov) continue;
+                        uint32_t col = sh.at(float(x) + 0.5f, yc, x, r);
+                        if (col >> 24) put(p[x], col, a * float(col >> 24) * (1.f / 255.f));
+                    }
+                },
+                [&](int r, int x, float cv) {
+                    if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
+                    float a = cv * alpha;
+                    if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
+                    if (a <= kMinCov) return;
+                    uint32_t col = sh.at(float(x) + 0.5f, float(Y0_ + r) + 0.5f, x, r);
+                    if (col >> 24) put(rowPtr(r)[x], col, a * float(col >> 24) * (1.f / 255.f));
+                });
+            return;
+        }
+        sweepAll(
+            eo,
+            [&](int r, int x0, int x1, float cv) {
+                if (r < cy0 || r >= cy1) return;
+                x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
+                uint32_t* p = rowPtr(r);
+                float a = cv * alpha;
+                if (mk) {
+                    const uint8_t* m = mk + size_t(r) * W_;
+                    for (int x = x0; x < x1; ++x) if (m[x]) put(p[x], color, a * m[x] / 255.f);
+                } else if (a >= 0.996f && plain) {
+                    uint32_t c = color | 0xff000000u;
+                    for (int x = x0; x < x1; ++x) p[x] = c;
+                } else {
+                    for (int x = x0; x < x1; ++x) put(p[x], color, a);
+                }
+            },
+            [&](int r, int x, float cv) {
+                if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
+                float a = cv * alpha;
+                if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
+                put(rowPtr(r)[x], color, a);
+            });
+    }
+
+    // ---- shadings --------------------------------------------------------------------------------
+    // Colour of a shading at a device pixel (alpha 0 = not painted). Meshes are rendered per band into a
+    // buffer first (Gouraud, pixel-centre rule: shared edges leave no seams).
+    // A tiling pattern rendered once per thread and frame at device resolution: one period of the
+    // lattice (or several cells when a cell is tiny), straight colour + alpha.
+    struct Tile {
+        int tw = 0, th = 0;
+        float ox = 0, oy = 0, spanX = 1, spanY = 1;
+        bool smooth = false;          // rotated / sheared: bilinear on premultiplied px
+        std::vector<uint32_t> px;     // straight colour (nearest), or premultiplied (smooth)
+    };
+
+    struct ShadeSampler {
+        const Shading* S = nullptr;
+        Mat inv;   // device -> shading space
+        Mat inv2;  // type 1: device -> function domain
+        float dx = 0, dy = 0, il2 = 0;            // axial
+        float ra = 0;                             // radial: dc.dc - dr^2
+        const uint32_t* mesh = nullptr;           // band buffer (types 4-7), row r = band row
+        const Tile* tile = nullptr;               // tiling pattern
+        uint32_t tileAt(float sx, float sy) const {
+            float u = (sx - tile->ox) / tile->spanX, v = (sy - tile->oy) / tile->spanY;
+            u -= std::floor(u); v -= std::floor(v);
+            if (tile->smooth) return tileSmooth(u, v);
+            int ix = std::min(int(u * tile->tw), tile->tw - 1), iy = std::min(int(v * tile->th), tile->th - 1);
+            return tile->px[size_t(std::max(iy, 0)) * tile->tw + std::max(ix, 0)];
+        }
+        uint32_t tileSmooth(float u, float v) const {
+            const int tw = tile->tw, th = tile->th;
+            float fx = u * tw - 0.5f, fy = v * th - 0.5f;
+            int x0 = ifloor(fx), y0 = ifloor(fy);
+            float ax = fx - x0, ay = fy - y0;
+            auto P = [&](int x, int y) { x = (x % tw + tw) % tw; y = (y % th + th) % th; return tile->px[size_t(y) * tw + x]; };
+            uint32_t q00 = P(x0, y0), q10 = P(x0 + 1, y0), q01 = P(x0, y0 + 1), q11 = P(x0 + 1, y0 + 1);
+            float w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay;
+            float ch[4];
+            for (int k = 0; k < 4; ++k)
+                ch[k] = w00 * ((q00 >> (8 * k)) & 0xff) + w10 * ((q10 >> (8 * k)) & 0xff) + w01 * ((q01 >> (8 * k)) & 0xff) + w11 * ((q11 >> (8 * k)) & 0xff);
+            if (ch[3] < 0.5f) return 0;
+            uint32_t o = uint32_t(ch[3] + 0.5f) << 24;
+            for (int k = 0; k < 3; ++k) o |= uint32_t(std::min(255.f, ch[k] * 255.f / ch[3] + 0.5f)) << (8 * k);
+            return o;
+        }
+        int W = 0;
+        uint32_t bg = 0;
+        uint32_t lutAt(float t) const { return S->lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))]; }
+        uint32_t at(float x, float y, int ix, int r) const {
+            float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
+            const Shading& s = *S;
+            if (s.type == Shading::kTiling) return tileAt(sx, sy);
+            if (s.hasBBox && (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3])) return 0;
+            switch (s.type) {
+                case 1: {
+                    float u = float(inv2.a * x + inv2.c * y + inv2.e), v = float(inv2.b * x + inv2.d * y + inv2.f);
+                    float fu = (u - s.domain[0]) / (s.domain[1] - s.domain[0]), fv = (v - s.domain[2]) / (s.domain[3] - s.domain[2]);
+                    if (!(fu >= 0 && fu <= 1 && fv >= 0 && fv <= 1)) return bg;
+                    int gx = std::clamp(int(fu * s.gw), 0, s.gw - 1), gy = std::clamp(int(fv * s.gh), 0, s.gh - 1);
+                    return s.grid[size_t(gy) * s.gw + gx] | 0xff000000u;
+                }
+                case 2: {
+                    float t = ((sx - s.coords[0]) * dx + (sy - s.coords[1]) * dy) * il2;
+                    if (t < 0) { if (!s.extend0) return bg; t = 0; }
+                    if (t > 1) { if (!s.extend1) return bg; t = 1; }
+                    return lutAt(t) | 0xff000000u;
+                }
+                case 3: {
+                    float x0 = s.coords[0], y0 = s.coords[1], r0 = s.coords[2];
+                    float dcx = s.coords[3] - x0, dcy = s.coords[4] - y0, dr = s.coords[5] - r0;
+                    float px = sx - x0, py = sy - y0;
+                    float b = px * dcx + py * dcy + r0 * dr, cc = px * px + py * py - r0 * r0;
+                    float t;
+                    auto ok = [&](float u) {
+                        if (r0 + u * dr < 0) return false;
+                        if (u < 0 && !s.extend0) return false;
+                        if (u > 1 && !s.extend1) return false;
+                        return true;
+                    };
+                    if (std::fabs(ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f)) {
+                        if (std::fabs(b) < 1e-12f) return bg;
+                        t = cc / (2 * b);
+                        if (!ok(t)) return bg;
+                    } else {
+                        float disc = b * b - ra * cc;
+                        if (disc < 0) return bg;
+                        float sq = std::sqrt(disc);
+                        float t1 = (b + sq) / ra, t2 = (b - sq) / ra;
+                        if (t1 < t2) std::swap(t1, t2);  // larger first
+                        if (ok(t1)) t = t1;
+                        else if (ok(t2)) t = t2;
+                        else return bg;
+                    }
+                    return lutAt(std::clamp(t, 0.f, 1.f)) | 0xff000000u;
+                }
+                default: {
+                    uint32_t c = mesh[size_t(r) * W + ix];
+                    return c >> 24 ? c : bg;
+                }
+            }
+        }
+    };
+
+    static bool invert(const Mat& m, Mat& o) {
+        double det = m.a * m.d - m.b * m.c;
+        if (!(std::fabs(det) > 1e-18)) return false;
+        o = {m.d / det, -m.b / det, -m.c / det, m.a / det, (m.c * m.f - m.d * m.e) / det, (m.b * m.e - m.a * m.f) / det};
+        return true;
+    }
+
+    const Tile* tileFor(const Shading& S, uint16_t ref, const Mat& dev) {
+        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d);
+        if (auto it = tiles_.find(key); it != tiles_.end()) return it->second.tw ? &it->second : nullptr;
+        Tile& t = tiles_[key];
+        if (tileDepth_ >= 3 || S.cell >= pd_.dls.size()) return nullptr;
+        double kx = std::hypot(dev.a, dev.b), ky = std::hypot(dev.c, dev.d);  // device px per pattern unit
+        double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
+        if (!(kx > 0) || !(ky > 0)) return nullptr;
+        // At least ~64 device px per tile side: the rounding of the tile size to whole pixels then drifts
+        // by < 1 px per tile, instead of skipping a tile pixel every few pixels (aliasing in tiny cells).
+        int nx = int(std::clamp(std::ceil(64.0 / (ax * kx)), 1.0, 256.0)), ny = int(std::clamp(std::ceil(64.0 / (ay * ky)), 1.0, 256.0));
+        t.spanX = float(ax * nx); t.spanY = float(ay * ny);
+        t.tw = int(std::clamp(std::ceil(t.spanX * kx), 1.0, 2048.0));
+        t.th = int(std::clamp(std::ceil(t.spanY * ky), 1.0, 2048.0));
+        t.ox = S.bbox[0]; t.oy = S.bbox[1];
+        // Axis-aligned patterns (hatches) keep crisp nearest sampling; others are filtered.
+        t.smooth = std::fabs(dev.b) > 1e-6 * kx || std::fabs(dev.c) > 1e-6 * ky;
+        double sx = t.tw / double(t.spanX), sy = t.th / double(t.spanY);
+        Mat T{sx, 0, 0, sy, -t.ox * sx, -t.oy * sy};  // pattern space -> tile pixels
+        t.px.assign(size_t(t.tw) * t.th, 0);
+        Band tb(pd_, t.tw, t.tw, t.px.data(), opt_);
+        tb.transparent_ = true;
+        tb.tileDepth_ = tileDepth_ + 1;
+        tb.updateSimple();
+        const DL& cell = pd_.dls[S.cell];
+        float bw = S.bbox[2] - S.bbox[0], bh = S.bbox[3] - S.bbox[1];
+        int K = int(std::min(320.0, std::ceil((bw + t.spanX) / ax) + 1)), L = int(std::min(320.0, std::ceil((bh + t.spanY) / ay) + 1));
+        const int BH = std::max(4, opt_.bandH);
+        for (int y0 = 0; y0 < t.th; y0 += BH) {
+            tb.begin(y0, std::min(t.th, y0 + BH));
+            for (int l = -L; l <= L; ++l)
+                for (int k = -K; k <= K; ++k) {
+                    float dx = k * S.xstep, dy = l * S.ystep;
+                    if (S.bbox[2] + dx <= t.ox || S.bbox[0] + dx >= t.ox + t.spanX) continue;
+                    if (S.bbox[3] + dy <= t.oy || S.bbox[1] + dy >= t.oy + t.spanY) continue;
+                    Mat Tk = Mat{1, 0, 0, 1, dx, dy}.mul(T);
+                    int rx0 = std::max(0, ifloor((S.bbox[0] + dx - t.ox) * sx)), rx1 = std::min(t.tw, iceil((S.bbox[2] + dx - t.ox) * sx));
+                    int ry0 = std::max(y0, ifloor((S.bbox[1] + dy - t.oy) * sy)), ry1 = std::min(std::min(t.th, y0 + BH), iceil((S.bbox[3] + dy - t.oy) * sy));
+                    if (rx0 >= rx1 || ry0 >= ry1) continue;
+                    tb.clips_.resize(1);
+                    tb.clips_[0] = Clip{rx0, ry0, rx1, ry1};
+                    float sc = float(Tk.scale());
+                    for (const Cmd& cc : cell.cmds) tb.cmd(cell, cc, Tk, sc, 1, true);
+                }
+        }
+        if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
+            uint32_t a = q >> 24;
+            if (a == 0 || a == 255) continue;
+            uint32_t o = a << 24;
+            for (int k = 0; k < 3; ++k) o |= std::min(255u, (((q >> (8 * k)) & 0xff) * 255u + a / 2) / a) << (8 * k);
+            q = o;
+        }
+        return &t;
+    }
+
+    const ShadeSampler* prepShade(uint16_t ref, const Mat& M) {
+        if (ref == 0 || ref > pd_.shadings.size()) return nullptr;
+        const Shading& S = pd_.shadings[ref - 1];
+        ShadeSampler& o = sampler_;
+        o = ShadeSampler{};
+        o.S = &S;
+        o.W = W_;
+        o.bg = S.hasBackground ? (S.background | 0xff000000u) : 0;
+        Mat dev = S.m.mul(M);
+        if (!invert(dev, o.inv)) return nullptr;
+        if (S.type == Shading::kTiling) {
+            o.tile = tileFor(S, ref, dev);
+            if (!o.tile) return nullptr;
+        } else if (S.type == 1) {
+            if (!invert(S.fmat.mul(dev), o.inv2) || S.grid.empty()) return nullptr;
+        } else if (S.type == 2) {
+            o.dx = S.coords[2] - S.coords[0]; o.dy = S.coords[3] - S.coords[1];
+            float l2 = o.dx * o.dx + o.dy * o.dy;
+            if (!(l2 > 0) || S.lut.empty()) return nullptr;
+            o.il2 = 1.f / l2;
+        } else if (S.type == 3) {
+            float dcx = S.coords[3] - S.coords[0], dcy = S.coords[4] - S.coords[1], dr = S.coords[5] - S.coords[2];
+            o.ra = dcx * dcx + dcy * dcy - dr * dr;
+            if (S.lut.empty()) return nullptr;
+        } else {
+            o.mesh = meshBuffer(S, ref, dev);
+            if (!o.mesh) return nullptr;
+        }
+        return &o;
+    }
+
+    const uint32_t* meshBuffer(const Shading& S, uint16_t ref, const Mat& dev) {
+        if (meshKey_ == ref && meshY0_ == Y0_ && meshM_.a == dev.a && meshM_.b == dev.b && meshM_.c == dev.c &&
+            meshM_.d == dev.d && meshM_.e == dev.e && meshM_.f == dev.f)
+            return meshBuf_.data();
+        if (meshBuf_.size() < size_t(W_) * maxH_) meshBuf_.assign(size_t(W_) * maxH_, 0);
+        else memset(meshBuf_.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
+        meshKey_ = ref; meshY0_ = Y0_; meshM_ = dev;
+        size_t nv = S.tri.size() / 2;
+        bool useT = S.useT && S.lut.size() == 512 && S.triT.size() >= nv;
+        if (!useT && S.triC.size() < nv) return nullptr;
+        for (size_t v = 0; v + 2 < nv; v += 3) {
+            float X[3], Y[3], C[3][3];
+            for (int k = 0; k < 3; ++k) {
+                Pt q = xf(dev, S.tri[(v + k) * 2], S.tri[(v + k) * 2 + 1]);
+                X[k] = q.x; Y[k] = q.y;
+                if (useT) { C[k][0] = S.triT[v + k]; C[k][1] = C[k][2] = 0; }
+                else {
+                    uint32_t c = S.triC[v + k];
+                    C[k][0] = float(c & 0xff); C[k][1] = float((c >> 8) & 0xff); C[k][2] = float((c >> 16) & 0xff);
+                }
+            }
+            float ymin = std::min({Y[0], Y[1], Y[2]}), ymax = std::max({Y[0], Y[1], Y[2]});
+            float xmin = std::min({X[0], X[1], X[2]}), xmax = std::max({X[0], X[1], X[2]});
+            if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) continue;
+            float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+            if (std::fabs(area) < 1e-12f) continue;
+            // colour as a plane: c = A x + B y + K
+            float gA[3], gB[3], gK[3];
+            int nch = useT ? 1 : 3;
+            for (int ch = 0; ch < nch; ++ch) {
+                float c0 = C[0][ch], c1 = C[1][ch], c2 = C[2][ch];
+                gA[ch] = ((c1 - c0) * (Y[2] - Y[0]) - (c2 - c0) * (Y[1] - Y[0])) / area;
+                gB[ch] = ((c2 - c0) * (X[1] - X[0]) - (c1 - c0) * (X[2] - X[0])) / area;
+                gK[ch] = c0 - gA[ch] * X[0] - gB[ch] * Y[0];
+            }
+            int ry0 = std::max(Y0_, iceil(ymin - 0.5f)), ry1 = std::min(Y1_, iceil(ymax - 0.5f));
+            for (int y = ry0; y < ry1; ++y) {
+                float py = y + 0.5f, xl = 1e30f, xr = -1e30f;
+                for (int e = 0; e < 3; ++e) {
+                    float ax = X[e], ay = Y[e], bx = X[(e + 1) % 3], by = Y[(e + 1) % 3];
+                    if ((py < ay) == (py < by)) continue;  // half-open crossing
+                    float xx = ax + (py - ay) * (bx - ax) / (by - ay);
+                    xl = std::min(xl, xx); xr = std::max(xr, xx);
+                }
+                if (xl > xr) continue;
+                int x0 = std::max(0, iceil(xl - 0.5f)), x1 = std::min(W_, iceil(xr - 0.5f));
+                uint32_t* row = meshBuf_.data() + size_t(y - Y0_) * W_;
+                for (int x = x0; x < x1; ++x) {
+                    float px = x + 0.5f;
+                    if (useT) {
+                        float t = gA[0] * px + gB[0] * py + gK[0];
+                        row[x] = S.lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))] | 0xff000000u;
+                    } else {
+                        auto ch = [&](int k) { return uint32_t(std::clamp(gA[k] * px + gB[k] * py + gK[k] + 0.5f, 0.f, 255.f)); };
+                        row[x] = 0xff000000u | ch(2) << 16 | ch(1) << 8 | ch(0);
+                    }
+                }
+            }
+        }
+        return meshBuf_.data();
+    }
+
+    // sh: paint the shading over the current clip (and the shading's BBox).
+    void shadeFill(const DL& d, const Cmd& c, const Mat& M) {
+        if (c.paint >= pd_.paints.size()) return;
+        const Paint& p = pd_.paints[c.paint];
+        const Clip& cl0 = clips_.back();
+        if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        const Clip& cl = clips_.back();
+        const ShadeSampler* sh = prepShade(p.fillShade, M);
+        if (!sh) return;
+        float alpha = (p.fill >> 24) / 255.f;
+        int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (validBox(d.box(c))) {
+            DevBox b = xfBox(M, d.box(c));
+            x0 = std::max(x0, ifloor(b.x0)); x1 = std::min(x1, iceil(b.x1));
+            y0 = std::max(y0, ifloor(b.y0)); y1 = std::min(y1, iceil(b.y1));
+        }
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        if (grp_) grp_->q = alpha;
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = rowAt(y);
+            const uint8_t* m = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            for (int x = x0; x < x1; ++x) {
+                float a = alpha * (m ? m[x] / 255.f : 1.f);
+                if (a <= kMinCov) continue;
+                uint32_t col = sh->at(x + 0.5f, y + 0.5f, x, y - Y0_);
+                if (col >> 24) put(row[x], col, a * float(col >> 24) * (1.f / 255.f));
+            }
+        }
+    }
+
+    void discard() {  // drop accumulated edges without painting
+        sweepAll(false, [](int, int, int, float) {}, [](int, int, float) {});
+    }
+
+    inline void put(uint32_t& d, uint32_t c, float a) {
+        if (simple_) blendOpaque(d, c, a);
+        else if (grp_) groupPut(d, c, a);
+        else if (mode_ == kBlendNormal) blend(d, c, a);
+        else blendMode(d, c, a, mode_);
+    }
+
+    // Drawing inside a knockout and/or non-isolated group layer (11.4.8 / 11.6.6).
+    struct GroupCtx {
+        bool knockout = false;
+        const uint32_t* b0 = nullptr;  // initial backdrop (non-isolated knockout), else transparent
+        uint8_t* ag = nullptr;         // group alpha alone (non-isolated), same layout as the layer
+        float q = 1.f;                 // opacity of the element being drawn (shape = coverage / q)
+    };
+    LAMINA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
+        const GroupCtx& g = *grp_;
+        const size_t i = size_t(&d - base_);
+        if (!g.knockout) {
+            if (mode_ == kBlendNormal) blend(d, c, a);
+            else blendMode(d, c, a, mode_);
+            if (g.ag) g.ag[i] = uint8_t(g.ag[i] + (255 - g.ag[i]) * std::min(a, 1.f) + 0.5f);
+            return;
+        }
+        // Knockout: the element is composited with the group's initial backdrop, then replaces what is
+        // there in proportion to its shape.
+        const float q = g.q > 1e-4f ? g.q : 1.f, f = std::min(1.f, a / q);
+        uint32_t S = g.b0 ? g.b0[i] : 0u;
+        if (mode_ == kBlendNormal) blend(S, c, std::min(q, 1.f));
+        else blendMode(S, c, std::min(q, 1.f), mode_);
+        if (f >= 0.996f) d = S;
+        else {
+            const uint32_t fi = uint32_t(f * 256.f + 0.5f), ia = 256 - fi;
+            uint32_t o = 0;
+            for (int k = 0; k < 32; k += 8) o |= ((((d >> k) & 0xff) * ia + ((S >> k) & 0xff) * fi) >> 8) << k;
+            d = o;
+        }
+        if (g.ag) g.ag[i] = uint8_t(g.ag[i] * (1.f - f) + 255.f * q * f + 0.5f);
+    }
+    void updateSimple() { simple_ = mode_ == kBlendNormal && nest_ == 0 && !transparent_ && !grp_; }
+    uint32_t* rowAt(int y) const { return base_ + size_t(y - baseY_) * rowStride_; }
+
+    // ---- transparency layers --------------------------------------------------------------------
+    // A layer is a transparent, premultiplied band-sized buffer. Drawing is redirected to it with a
+    // fresh clip stack limited to the parent clip's rectangle; the parent's mask applies when the
+    // layer is composited (so it is not applied twice).
+    struct LayerState {
+        uint32_t* base;
+        int baseY, rowStride, mode;
+        GroupCtx* grp;
+        std::vector<Clip> clips;
+        std::vector<std::vector<uint8_t>> pool;
+    };
+    static constexpr int kMaxNest = 8;
+
+    uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
+        int lv = nest_++;
+        if (layerBufs_.size() <= size_t(lv)) { layerBufs_.resize(size_t(lv) + 1); poolCache_.resize(size_t(lv) + 1); }
+        std::vector<uint32_t>& buf = layerBufs_[size_t(lv)];
+        if (buf.size() < size_t(W_) * maxH_) buf.assign(size_t(W_) * maxH_, 0);
+        else memset(buf.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
+        layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_)});
+        grp_ = nullptr;
+        base_ = buf.data(); baseY_ = Y0_; rowStride_ = W_;
+        updateSimple();
+        clips_.clear();
+        clips_.push_back(Clip{std::max(0, x0), std::max(Y0_, y0), std::min(W_, x1), std::min(Y1_, y1)});
+        pool_ = std::move(poolCache_[size_t(lv)]);
+        return buf.data();
+    }
+
+    void endLayer() {
+        LayerState& s = layerStack_.back();
+        int lv = --nest_;
+        poolCache_[size_t(lv)] = std::move(pool_);
+        base_ = s.base; baseY_ = s.baseY; rowStride_ = s.rowStride; mode_ = s.mode;
+        grp_ = s.grp;
+        updateSimple();
+        clips_ = std::move(s.clips);
+        pool_ = std::move(s.pool);
+        layerStack_.pop_back();
+    }
+
+    // Does a DL (or a form it instantiates) paint with a blend mode other than Normal? Such content
+    // depends on the group's backdrop, so isolated / non-isolated groups really differ.
+    bool blendInside(uint32_t dl, int depth = 0) {
+        if (blendIn_.size() != pd_.dls.size()) blendIn_.assign(pd_.dls.size(), -1);
+        if (dl >= blendIn_.size()) return false;
+        if (blendIn_[dl] >= 0) return blendIn_[dl] != 0;
+        blendIn_[dl] = 0;  // cycles and depth: assume Normal
+        bool r = false;
+        if (depth < 16)
+            for (const Cmd& c : pd_.dls[dl].cmds) {
+                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < pd_.paints.size() &&
+                    pd_.paints[c.paint].blend != kBlendNormal) { r = true; break; }
+                if (c.op == Op::Instance) {
+                    if ((c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() && pd_.groups[c.paint - 1].blend != kBlendNormal) { r = true; break; }
+                    if (blendInside(c.b, depth + 1)) { r = true; break; }
+                }
+            }
+        blendIn_[dl] = r ? 1 : 0;
+        return r;
+    }
+
+    // Transparency group: draw into a layer, then composite it with the group's alpha and blend mode
+    // through the current clip. Non-isolated groups whose content depends on the backdrop (blend modes,
+    // knockout) start from a copy of it and track their own alpha, which is removed at the end (11.4.8).
+    void groupLayer(const DL& sub, uint32_t subIndex, const Mat& M2, float sc2, int depth, const GroupInfo& gi) {
+        const Clip& cl0 = clips_.back();
+        if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        const Clip cl = clips_.back();
+        int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (x0 >= x1 || y0 >= y1) return;
+        const bool backdrop = !gi.isolated && (gi.knockout || blendInside(subIndex));
+        const int lv = nest_;
+        std::vector<uint32_t> parentRows;
+        uint32_t* L = beginLayer(x0, y0, x1, y1);
+        GroupCtx g;
+        if (backdrop || gi.knockout) {
+            if (agBufs_.size() <= size_t(lv)) { agBufs_.resize(size_t(lv) + 1); b0Bufs_.resize(size_t(lv) + 1); }
+            if (backdrop) {
+                const LayerState& ps = layerStack_.back();
+                for (int y = y0; y < y1; ++y)
+                    memcpy(L + size_t(y - Y0_) * W_ + x0, ps.base + size_t(y - ps.baseY) * ps.rowStride + x0, size_t(x1 - x0) * 4);
+                std::vector<uint8_t>& ag = agBufs_[size_t(lv)];
+                if (ag.size() < size_t(W_) * maxH_) ag.assign(size_t(W_) * maxH_, 0);
+                else memset(ag.data(), 0, size_t(W_) * H_);
+                g.ag = ag.data();
+                if (gi.knockout) {
+                    std::vector<uint32_t>& b0 = b0Bufs_[size_t(lv)];
+                    if (b0.size() < size_t(W_) * maxH_) b0.resize(size_t(W_) * maxH_);
+                    memcpy(b0.data(), L, size_t(W_) * H_ * 4);
+                    g.b0 = b0.data();
+                }
+            }
+            g.knockout = gi.knockout;
+            grp_ = &g;
+            updateSimple();
+        }
+        for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+        endLayer();
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        // Composite through put() with the group's blend mode, so that an enclosing knockout or
+        // non-isolated group sees this group as one element.
+        const int savedMode = mode_;
+        mode_ = gi.blend;
+        updateSimple();
+        if (grp_) grp_->q = gi.alpha;
+        for (int y = y0; y < y1; ++y) {
+            const uint32_t* src = L + size_t(y - Y0_) * W_;
+            const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;
+            uint32_t* dst = rowAt(y);
+            const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            for (int x = x0; x < x1; ++x) {
+                uint32_t s = src[x];
+                uint32_t sa = s >> 24;
+                if (sa == 0) continue;
+                uint32_t c = 0;
+                float a;
+                if (agr) {
+                    // Remove the backdrop: C = Cn + (Cn - C0) * (a0 / ag - a0), non-premultiplied.
+                    uint32_t gA = agr[x];
+                    if (gA == 0) continue;
+                    const uint32_t b = dst[x], ba = b >> 24;
+                    const float a0 = ba / 255.f, ag = gA / 255.f, k = a0 / ag - a0;
+                    for (int ch = 0; ch < 24; ch += 8) {
+                        float cn = float((s >> ch) & 0xff) / float(sa);
+                        float c0 = ba ? float((b >> ch) & 0xff) / float(ba) : 0.f;
+                        float v = std::clamp(cn + (cn - c0) * k, 0.f, 1.f);
+                        c |= uint32_t(v * 255.f + 0.5f) << ch;
+                    }
+                    a = ag * gi.alpha;
+                } else {
+                    a = sa / 255.f * gi.alpha;
+                    for (int k = 0; k < 3; ++k) c |= std::min(255u, (((s >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
+                }
+                if (mrow) a *= mrow[x] / 255.f;
+                if (a <= kMinCov) continue;
+                put(dst[x], c, a);
+            }
+        }
+        mode_ = savedMode;
+        updateSimple();
+    }
+
+    // Soft-mask clip: render the mask group into a layer (over the backdrop colour for luminosity
+    // masks), take luminosity or alpha, apply /TR, multiply by the parent's mask.
+    void renderSoftMask(Clip& cl, std::vector<uint8_t>& m, const uint8_t* pm, int sr0, int sr1) {
+        const SoftMask& sm = pd_.softMasks[size_t(cl.soft)];
+        if (sm.dl >= pd_.dls.size() || nest_ >= kMaxNest) return;
+        int sx0 = std::max(0, cl.x0), sx1 = std::min(W_, cl.x1);
+        if (sx0 >= sx1) return;
+        uint32_t* L = beginLayer(sx0, Y0_ + sr0, sx1, Y0_ + sr1);
+        if (sm.luminosity)
+            for (int r = sr0; r < sr1; ++r) std::fill(L + size_t(r) * W_ + sx0, L + size_t(r) * W_ + sx1, sm.backdrop | 0xff000000u);
+        const DL& sub = pd_.dls[sm.dl];
+        float sc = float(cl.M.scale());
+        for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+        endLayer();
+        const uint8_t* tr = sm.transfer.size() == 256 ? sm.transfer.data() : nullptr;
+        for (int r = sr0; r < sr1; ++r)
+            for (int x = sx0; x < sx1; ++x) {
+                uint32_t px = L[size_t(r) * W_ + x];
+                uint32_t v = sm.luminosity ? ((px & 0xff) * 77u + ((px >> 8) & 0xff) * 151u + ((px >> 16) & 0xff) * 28u + 128u) >> 8
+                                           : px >> 24;
+                if (tr) v = tr[v];
+                size_t k = size_t(r) * W_ + x;
+                m[k] = pm ? uint8_t((v * pm[k] + 127) / 255) : uint8_t(v);
+            }
+    }
+
+    const PageDL& pd_;
+    int W_, S_, nw_ = 0;
+    float tol_;
+    bool thinFull_;
+    int Y0_ = 0, Y1_ = 0, H_ = 0, rmin_ = 0, rmax_ = -1;
+    std::vector<float> acc_;
+    PathScratch ps_;  // decoded compact path (one at a time)
+    // Compact paths that span several bands are decoded once per thread and frame into a bounded arena.
+    struct CacheRef { uint32_t v, p, nv, np; int lastY; };
+    std::unordered_map<uint64_t, CacheRef> dcache_;  // key: DL index << 32 | geometry offset (shared by dedup)
+    std::vector<uint8_t> arenaV_;
+    std::vector<float> arenaP_;
+    static constexpr size_t kArenaPts = 1u << 20;  // floats (4 MB) per thread
+    // pad < 0: whole path (no group culling).
+    PathData pathOf(const DL& d, const Cmd& c, const Mat& M, float pad) {
+        if (d.gq == 0) return pathData(d, c, ps_);
+        if (c.flags & kChunked) {
+            if (pad < 0) return decodePath(d, c, ps_);
+            float view[4] = {0.f, float(Y0_), float(W_), float(Y1_)};
+            PathData r = decodePathCulled(d, c, ps_, M, view, pad + 1.f);
+            st.decDirect += r.nv;
+            return r;
+        }
+        bool multi = false;
+        int lastY = INT32_MAX;
+        if (validBox(d.box(c))) {
+            DevBox b = xfBox(M, d.box(c));
+            multi = ifloor(b.y0 / maxH_) != ifloor(b.y1 / maxH_);
+            lastY = iceil(b.y1) + 2;
+        } else {
+            multi = c.c >= 64;
+        }
+        if (!multi || size_t(c.c) * 2 > kArenaPts) { st.decDirect += c.c; return pathData(d, c, ps_); }
+        uint64_t key = uint64_t(&d - pd_.dls.data()) << 32 | c.a;  // d is an element of pd_.dls
+        auto it = dcache_.find(key);
+        if (it != dcache_.end()) st.decHit += c.c;
+        if (it != dcache_.end()) return {arenaV_.data() + it->second.v, c.b, arenaP_.data() + it->second.p};
+        if (arenaV_.capacity() == 0) { arenaV_.reserve(kArenaPts); arenaP_.reserve(kArenaPts); }
+        if (arenaP_.size() + size_t(c.c) * 2 > kArenaPts || arenaV_.size() + c.b > kArenaPts) evictAbove();
+        if (arenaP_.size() + size_t(c.c) * 2 > kArenaPts || arenaV_.size() + c.b > kArenaPts) {
+            dcache_.clear(); arenaV_.clear(); arenaP_.clear();
+        }
+        CacheRef r{uint32_t(arenaV_.size()), uint32_t(arenaP_.size()), c.b, c.c, lastY};
+        arenaV_.resize(arenaV_.size() + c.b);       // within reserved capacity: no reallocation
+        arenaP_.resize(arenaP_.size() + size_t(c.c) * 2);
+        decodePathInto(d, c, arenaV_.data() + r.v, arenaP_.data() + r.p);
+        st.decMiss += c.c;
+        dcache_.emplace(key, r);
+        return {arenaV_.data() + r.v, c.b, arenaP_.data() + r.p};
+    }
+    // Bands are processed top-down per thread: drop entries whose path ends above the current band
+    // and pack the survivors to the front of the arena.
+    void evictAbove() {
+        std::vector<std::pair<uint64_t, CacheRef>> live;
+        for (auto& [k, r] : dcache_)
+            if (r.lastY >= Y0_) live.push_back({k, r});
+        std::sort(live.begin(), live.end(), [](auto& a, auto& b) { return a.second.p < b.second.p; });
+        dcache_.clear();
+        uint32_t v = 0, p = 0;
+        for (auto& [k, r] : live) {
+            memmove(arenaV_.data() + v, arenaV_.data() + r.v, r.nv);
+            memmove(arenaP_.data() + p, arenaP_.data() + r.p, size_t(r.np) * 2 * sizeof(float));
+            CacheRef n = r; n.v = v; n.p = p;
+            dcache_.emplace(k, n);
+            v += r.nv; p += r.np * 2;
+        }
+        arenaV_.resize(v); arenaP_.resize(p);
+    }
+    std::vector<uint64_t> bits_;
+    uint32_t* base_ = nullptr;  // drawing target rows: rowAt(y) = base_ + (y - baseY_) * rowStride_
+    int baseY_ = 0, rowStride_ = 0;
+    int mode_ = 0;              // blend mode of the command being drawn
+    bool simple_ = true;        // Normal blend onto the opaque page: the fast path
+    bool transparent_ = false;  // target starts transparent (pattern tiles): never the opaque path
+    GroupCtx* grp_ = nullptr;   // innermost knockout / non-isolated group being drawn (null: plain layer)
+    std::vector<std::vector<uint8_t>> agBufs_;
+    std::vector<std::vector<uint32_t>> b0Bufs_;
+    std::vector<int8_t> blendIn_;
+    int tileDepth_ = 0;
+    RasterOptions opt_;
+    std::map<std::tuple<uint16_t, double, double, double, double>, Tile> tiles_;
+    const ShadeSampler* shade_ = nullptr;  // per-pixel colour for composite (shading patterns)
+    ShadeSampler sampler_;
+    std::vector<uint32_t> meshBuf_;
+    uint16_t meshKey_ = 0;
+    int meshY0_ = -1;
+    Mat meshM_;
+    std::vector<int32_t> cx0_, cx1_;  // axis-aligned image column tables
+    std::vector<uint16_t> cfx_;
+    int nest_ = 0;
+    std::vector<LayerState> layerStack_;
+    std::vector<std::vector<uint32_t>> layerBufs_;
+    std::vector<std::vector<std::vector<uint8_t>>> poolCache_;
+    std::vector<Clip> clips_;
+    std::vector<std::vector<uint8_t>> pool_;
+    std::vector<Pt> poly_, dash_;
+    std::vector<float> dashDev_;
+    int maxH_ = 32;
+};
+
+}  // namespace
+
+Viewport fitViewport(const PageDL& pd, int rotate, int width, double zoom) {
+    double x0 = pd.box[0], y0 = pd.box[1], x1 = pd.box[2], y1 = pd.box[3];
+    double pw = x1 - x0, ph = y1 - y0;
+    int rot = ((rotate % 360) + 360) % 360;
+    bool swap = rot == 90 || rot == 270;
+    double s = width / (swap ? ph : pw);
+    Viewport v;
+    v.w = width;
+    v.h = satInt(std::lround(std::clamp((swap ? pw : ph) * s, -1e9, 1e9)));
+    Mat m;
+    switch (rot) {
+        case 90: m = {0, s, s, 0, -y0 * s, -x0 * s}; break;    // px = (y - y0) s, py = (x - x0) s
+        case 180: m = {-s, 0, 0, s, x1 * s, -y0 * s}; break;   // px = (x1 - x) s, py = (y - y0) s
+        case 270: m = {0, -s, -s, 0, y1 * s, x1 * s}; break;   // px = (y1 - y) s, py = (x1 - x) s
+        default: m = {s, 0, 0, -s, -x0 * s, y1 * s}; break;    // px = (x - x0) s, py = (y1 - y) s
+    }
+    if (zoom > 1) {
+        double cx = v.w / 2.0, cy = v.h / 2.0;
+        Mat z{zoom, 0, 0, zoom, cx - zoom * cx, cy - zoom * cy};
+        m = m.mul(z);
+    }
+    v.m = m;
+    return v;
+}
+
+// Grid cell of a coordinate already divided by the cell size (NaN and overflow safe).
+static int cellOf(double v, int g) {
+    if (!(v >= 0)) return 0;
+    return v >= g - 1 ? g - 1 : int(v);
+}
+
+void buildIndex(const PageDL& pd, PageIndex& ix) {
+    const DL& d = pd.dls[0];
+    ix.x0 = pd.box[0]; ix.y0 = pd.box[1];
+    ix.cw = std::max(1e-6, (pd.box[2] - pd.box[0]) / ix.g);
+    ix.ch = std::max(1e-6, (pd.box[3] - pd.box[1]) / ix.g);
+    ix.cells.assign(size_t(ix.g) * ix.g, {});
+    ix.always.clear(); ix.clips.clear();
+    ix.popOf.assign(d.cmds.size(), 0);
+    ix.stamp.assign(d.cmds.size(), 0);
+    ix.epoch = 0;
+    std::vector<uint32_t> open;
+    for (uint32_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) { ix.clips.push_back(i); open.push_back(i); continue; }
+        if (c.op == Op::ClipPop) {
+            ix.clips.push_back(i);
+            if (!open.empty()) { ix.popOf[open.back()] = i; open.pop_back(); }
+            continue;
+        }
+        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+        if (!validBox(d.box(c))) { ix.always.push_back(i); continue; }
+        // Strokes may extend beyond the bbox by half their width.
+        float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
+        int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
+        int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
+        for (int y = cy0; y <= cy1; ++y)
+            for (int x = cx0; x <= cx1; ++x) ix.cells[size_t(y) * ix.g + x].push_back(i);
+    }
+    for (uint32_t o : open) ix.popOf[o] = uint32_t(d.cmds.size());  // unbalanced: runs to the end
+}
+
+// Commands possibly visible in the viewport, in painter's order; clip groups outside the view are skipped.
+static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp, std::vector<uint32_t>& out) {
+    const Mat& m = vp.m;
+    double det = m.a * m.d - m.b * m.c;
+    Mat inv{m.d / det, -m.b / det, -m.c / det, m.a / det, (m.c * m.f - m.d * m.e) / det, (m.b * m.e - m.a * m.f) / det};
+    float vb[4] = {0, 0, float(vp.w), float(vp.h)};
+    DevBox pb = xfBox(inv, vb);  // viewport in page space
+    // Margin for strokes and antialiasing: 2 device px in page units.
+    double mg = 2.0 / std::max(1e-9, m.scale());
+    if (!std::isfinite(pb.x0) || !std::isfinite(pb.x1) || !std::isfinite(pb.y0) || !std::isfinite(pb.y1)) return false;
+    int cx0 = cellOf((pb.x0 - mg - ix.x0) / ix.cw, ix.g), cx1 = cellOf((pb.x1 + mg - ix.x0) / ix.cw, ix.g);
+    int cy0 = cellOf((pb.y0 - mg - ix.y0) / ix.ch, ix.g), cy1 = cellOf((pb.y1 + mg - ix.y0) / ix.ch, ix.g);
+    // Mostly-visible page: a linear walk is cheaper than gathering and sorting.
+    if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) * 2 > ix.g * ix.g) return false;
+    uint32_t e = ++ix.epoch;
+    out.clear();
+    for (int y = cy0; y <= cy1; ++y)
+        for (int x = cx0; x <= cx1; ++x)
+            for (uint32_t i : ix.cells[size_t(y) * ix.g + x])
+                if (ix.stamp[i] != e) { ix.stamp[i] = e; out.push_back(i); }
+    out.insert(out.end(), ix.always.begin(), ix.always.end());
+    out.insert(out.end(), ix.clips.begin(), ix.clips.end());
+    std::sort(out.begin(), out.end());
+    // Drop clip groups whose clip path is outside the viewport: nothing inside them can be visible.
+    const DL& d = pd.dls[0];
+    size_t w = 0;
+    for (size_t k = 0; k < out.size(); ++k) {
+        uint32_t i = out[k];
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush && validBox(d.box(c))) {
+            DevBox b = xfBox(m, d.box(c));
+            if (b.x1 <= 0 || b.x0 >= vp.w || b.y1 <= 0 || b.y0 >= vp.h) {
+                uint32_t pop = ix.popOf[i];
+                while (k + 1 < out.size() && out[k + 1] <= pop) ++k;
+                continue;
+            }
+        }
+        out[w++] = i;
+    }
+    out.resize(w);
+    return true;
+}
+
+void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
+               const PageIndex* ix) {
+    using clk = std::chrono::steady_clock;
+    auto t0 = clk::now();
+    const int BH = std::max(4, opt.bandH);
+    const int nb = (vp.h + BH - 1) / BH;
+    std::vector<std::vector<uint32_t>> bins(static_cast<size_t>(nb));
+    const DL& d = pd.dls[0];
+    float sc = float(vp.m.scale());
+    std::vector<uint32_t> visible;
+    bool useIx = ix && queryIndex(pd, *ix, vp, visible);
+    size_t ncand = useIx ? visible.size() : d.cmds.size();
+    for (size_t k = 0; k < ncand; ++k) {
+        uint32_t i = useIx ? visible[k] : uint32_t(k);
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush || c.op == Op::ClipPop) {
+            for (auto& b : bins) b.push_back(i);
+            continue;
+        }
+        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+        if (pd.hidden(c)) continue;
+        int b0 = 0, b1 = nb - 1;
+        if (validBox(d.box(c))) {
+            float pad = 2;
+            if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
+            DevBox bx = xfBox(vp.m, d.box(c));
+            if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
+            if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
+            float f0 = std::floor((bx.y0 - pad) / BH), f1 = std::floor((bx.y1 + pad) / BH);
+            if (f0 == f0 && f1 == f1) {  // NaN coordinates keep every band
+                b0 = int(std::clamp(f0, 0.f, float(nb - 1)));
+                b1 = int(std::clamp(f1, 0.f, float(nb - 1)));
+            }
+        }
+        for (int b = b0; b <= b1; ++b) bins[size_t(b)].push_back(i);
+    }
+    int T = std::max(1, opt.threads);
+    {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
+        std::vector<std::pair<ImageEntry*, float>> jobs;
+        struct TileJob { ImageEntry* ie; int denom, tx0, ty0, tx1, ty1; };
+        std::vector<TileJob> tjobs;
+        for (auto& bin : bins)
+            for (uint32_t i : bin) {
+                const Cmd& c = d.cmds[i];
+                if (c.op != Op::Image || c.b >= pd.images.size() || !pd.images[c.b]) continue;
+                ImageEntry* ie = pd.images[c.b];
+                Mat IM = d.mats[c.a].mul(vp.m);
+                float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
+                int denom = ie->denomFor(need);
+                if (ie->tiledAt(denom)) {
+                    float vr[4] = {0, 0, float(vp.w), float(vp.h)};
+                    int tr[4];
+                    if (visibleTiles(*ie, denom, IM, vr, tr)) tjobs.push_back({ie, denom, tr[0], tr[1], tr[2], tr[3]});
+                } else {
+                    jobs.emplace_back(ie, need);
+                }
+            }
+        std::sort(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return std::tie(a.ie, a.denom) < std::tie(b.ie, b.denom); });
+        tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
+        std::sort(jobs.begin(), jobs.end());
+        jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) { return a.first == b.first; }), jobs.end());
+        std::atomic<size_t> nj{0};
+        size_t total = jobs.size() + tjobs.size();
+        auto dec = [&] {
+            for (size_t k; (k = nj.fetch_add(1)) < total;) {
+                if (k < jobs.size()) jobs[k].first->level(jobs[k].second);
+                else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
+            }
+        };
+        std::vector<std::thread> dp;
+        for (int t = 1; t < std::min<int>(T, int(total)); ++t) dp.emplace_back(dec);
+        dec();
+        for (auto& th : dp) th.join();
+    }
+    auto t1 = clk::now();
+    std::atomic<int> next{0};
+    std::vector<RasterStats> sts(static_cast<size_t>(T));
+    auto work = [&](int t) {
+        Band band(pd, vp.w, vp.w, pixels, opt);
+        for (;;) {
+            int b = next.fetch_add(1);
+            if (b >= nb) break;
+            band.begin(b * BH, std::min(vp.h, (b + 1) * BH));
+            band.runTop(bins[size_t(b)], vp.m);
+        }
+        sts[size_t(t)] = band.st;
+    };
+    std::vector<std::thread> pool;
+    for (int t = 1; t < T; ++t) pool.emplace_back(work, t);
+    work(0);
+    for (auto& th : pool) th.join();
+    auto t2 = clk::now();
+    if (st) {
+        *st = {};
+        for (auto& s : sts) {
+            st->pathsDrawn += s.pathsDrawn; st->edges += s.edges;
+            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+        }
+        st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    }
+}
+
+}  // namespace lamina

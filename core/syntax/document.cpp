@@ -1096,4 +1096,28 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
     return true;
 }
 
+double Document::version() {
+    double v = 0;
+    const uint8_t* d = source_->data();
+    const size_t n = std::min<size_t>(source_->size(), 1024);
+    for (size_t i = 0; i + 8 <= n; ++i) {
+        if (memcmp(d + i, "%PDF-", 5) != 0) continue;
+        if (d[i + 5] >= '1' && d[i + 5] <= '9' && d[i + 6] == '.' && d[i + 7] >= '0' && d[i + 7] <= '9')
+            v = (d[i + 5] - '0') + (d[i + 7] - '0') / 10.0;
+        break;
+    }
+    const Obj* r = trailer_.t == ObjType::Dct ? trailer_.d->get("Root") : nullptr;
+    if (const Dict* root = r ? dictOf(*r) : nullptr) {
+        if (const Obj* ver = root->get("Version")) {
+            const Obj nv = resolve(*ver);
+            if (nv.t == ObjType::Name) {
+                const std::string_view sv = nv.str();
+                if (sv.size() == 3 && sv[0] >= '1' && sv[0] <= '9' && sv[1] == '.' && sv[2] >= '0' && sv[2] <= '9')
+                    v = std::max(v, (sv[0] - '0') + (sv[2] - '0') / 10.0);
+            }
+        }
+    }
+    return v;
+}
+
 }  // namespace lamina

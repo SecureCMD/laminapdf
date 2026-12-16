@@ -26,7 +26,15 @@ public:
 // Memory-maps a file read-only. Returns null and sets 'err' on failure.
 std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err);
 
+// Memory-maps an open file descriptor read-only (POSIX). The descriptor stays the caller's: the mapping keeps
+// the file referenced, so it may be closed after this call. Returns null and sets 'err' on failure, and
+// always on Windows.
+std::unique_ptr<ByteSource> mapFd(int fd, std::string& err);
+
 // Wraps caller-owned memory, which must outlive the source.
 std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size);
+
+// Takes ownership of 'data' (size bytes).
+std::unique_ptr<ByteSource> adoptMemory(std::unique_ptr<uint8_t[]> data, size_t size);
 
 }  // namespace lamina

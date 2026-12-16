@@ -584,155 +584,166 @@ private:
         emitFillRaw(pd.verbs, pd.nv, pd.pts, M);
     }
 
-    // ---- dense fills --------------------------------------------------------------------------
-    // Signed-area accumulation integrates the winding number over each pixel. Where pieces of one fill
-    // overlap inside a pixel (thousands of hairline triangles crossing each other), that sums their areas
-    // instead of taking their union, and the pixel comes out too dark; opposite windings side by side cancel.
-    // For fills with many edges per pixel, the fill rule is applied exactly along kDenseLines sample lines per
-    // pixel row, and pixels where pieces overlap take that coverage. Others keep the accumulated area.
+    // ---- dense outlines -------------------------------------------------------------------------
+    // Signed-area accumulation integrates the winding number over each pixel. Where pieces of one fill or
+    // stroke overlap inside a pixel (thousands of hairline triangles or lines crossing each other), that sums
+    // their areas instead of taking their union, and the pixel comes out too dark; opposite windings side by
+    // side cancel. For outlines with many edge crossings per pixel, the fill rule is applied exactly along
+    // kDenseLines sample lines per pixel row; pixels where pieces overlap scale their area by the share the
+    // lines found covered. Others keep the accumulated area.
     static constexpr uint32_t kDenseMinVerbs = 4096;
     static constexpr float kDenseCrossings = 4;   // edge crossings per pixel, on average, to sample the union
-    static constexpr int kDenseLines = 4;
+    static constexpr int kDenseLines = 2;
     struct DEdge {
         float y0, y1, x0, dxdy;  // y0 < y1; x at y0
         int dir;
     };
-    std::vector<DEdge> dEdges_;
-    std::vector<uint32_t> dActive_;  // indices into dEdges_
-    std::vector<float> dU_, dV_;
-    std::vector<uint32_t> dK_, dKs_;
+    std::vector<DEdge> dEdges_, dActive_;
+    std::vector<float> dV_;
+    std::vector<uint32_t> dU_, dK_, dKs_, dCnt_;
     std::vector<uint8_t> dFlag_;
-    static constexpr float kDenseFix = 2048;  // crossings in fixed point: 1/2048 px
+    static constexpr int kDenseShift = 11;  // crossings in fixed point: 1/2048 px
+    std::vector<uint64_t> dP_;
 
-    // LSD radix sort of keys below 2^bits, in as few passes of at most 12 bits as possible; the result ends in v.
-    std::vector<uint32_t> dCnt_;
-    void radixSort(std::vector<uint32_t>& v, std::vector<uint32_t>& tmp, int bits) {
-        tmp.resize(v.size());
-        const int passes = (bits + 11) / 12, digit = (bits + passes - 1) / passes;
-        const uint32_t mask = (1u << digit) - 1;
-        dCnt_.resize(size_t(mask) + 1);
-        uint32_t* cnt = dCnt_.data();
-        for (int sh = 0; sh < bits; sh += digit) {
-            std::fill(dCnt_.begin(), dCnt_.end(), 0u);
-            for (uint32_t k : v) cnt[(k >> sh) & mask]++;
-            uint32_t sum = 0;
-            for (uint32_t i = 0; i <= mask; ++i) { const uint32_t t = cnt[i]; cnt[i] = sum; sum += t; }
-            for (uint32_t k : v) tmp[cnt[(k >> sh) & mask]++] = k;
-            v.swap(tmp);
-        }
+    // A span [a, b) of winding |w| = aw over several pixels (see densify).
+    void coverSpan(uint32_t a, uint32_t b, uint32_t in, uint32_t aw, uint8_t f) {
+        const uint32_t pa = a >> kDenseShift, pb = (b - 1) >> kDenseShift;
+        auto add = [&](uint32_t px, uint32_t len) {
+            dU_[px] += len & in;
+            dP_[px] += uint64_t(len) * aw;
+            dFlag_[px] |= f;
+        };
+        add(pa, ((pa + 1) << kDenseShift) - a);
+        for (uint32_t x = pa + 1; x < pb; ++x) add(x, 1u << kDenseShift);
+        add(pb, b - (pb << kDenseShift));
     }
 
-    void densify(const DL& d, const Cmd& c, const Mat& M, bool eo) {
-        PathData pd = pathOf(d, c, M, 1.f);
-        if (pd.nv < kDenseMinVerbs || rmax_ < rmin_ || double(W_) * kDenseFix >= double(1u << 30)) return;
+    // Paths with at least kDenseMinVerbs verbs are measured as their outline (fill, stroke quads, joins, caps)
+    // reaches lineRaw: kCount totals the crossings. Only a dense one is emitted again to keep its edges:
+    // kStore also accumulates them, kStoreOnly does not (they were accumulated by the first pass).
+    enum Capture : uint8_t { kNoCapture, kCount, kStore, kStoreOnly };
+    Capture capture_ = kNoCapture;
+    double capLo_ = 0, capHi_ = 0, capDy_ = 0;
+    void startCapture(uint32_t verbs, Capture mode = kCount) {
+        capture_ = verbs >= kDenseMinVerbs && W_ < (1 << (30 - kDenseShift)) ? mode : kNoCapture;
         dEdges_.clear();
-        const float by0 = float(Y0_), by1 = float(Y1_);
-        double xlo = 1e30, xhi = -1e30, sumDy = 0;
-        auto edge = [&](Pt a, Pt b) {
-            if (a.y == b.y || !(std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(b.x) && std::isfinite(b.y)))
-                return;
-            int dir = 1;
-            if (a.y > b.y) { std::swap(a, b); dir = -1; }
-            if (b.y <= by0 || a.y >= by1) return;
-            const float dxdy = (b.x - a.x) / (b.y - a.y);
-            dEdges_.push_back({a.y, b.y, a.x, dxdy, dir});
-            sumDy += std::min(b.y, by1) - std::max(a.y, by0);
-            xlo = std::min<double>(xlo, std::min(a.x, b.x));
-            xhi = std::max<double>(xhi, std::max(a.x, b.x));
-        };
-        Pt start{0, 0}, cur{0, 0};
-        bool open = false;
-        auto closeSub = [&] {
-            if (open && (cur.x != start.x || cur.y != start.y)) edge(cur, start);
-            cur = start;
-        };
-        walkRaw(
-            pd.verbs, pd.nv, pd.pts, M, 0,
-            [&](Pt p) { closeSub(); start = cur = p; open = true; },
-            [&](Pt p) { edge(cur, p); cur = p; },
-            [&] { closeSub(); });
-        closeSub();
-        if (dEdges_.empty()) return;
+        capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
+    }
+    // Whether the captured edges cross pixel rows often enough for overlaps to matter.
+    bool captureDense() const {
+        if (!capture_ || capDy_ <= 0 || rmax_ < rmin_) return false;
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
-        const double width = std::clamp(xhi, 0.0, double(W_)) - std::clamp(xlo, 0.0, double(W_));
-        if (r1 < r0 || sumDy < kDenseCrossings * std::max(1.0, width) * double(r1 - r0 + 1)) return;
+        const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
+        return r1 >= r0 && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(r1 - r0 + 1);
+    }
+
+    // Applies the fill rule exactly where captured pieces overlap (see above); ends the capture.
+    void densify(bool eo) {
+        const bool dense = capture_ >= kStore && captureDense();
+        capture_ = kNoCapture;
+        if (!dense) { dEdges_.clear(); return; }
+        const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
         st.denseFills++;
 
         std::sort(dEdges_.begin(), dEdges_.end(), [](const DEdge& a, const DEdge& b) { return a.y0 < b.y0; });
         const int W = W_;
-        dU_.assign(size_t(W) + 1, 0.f);
+        dU_.assign(size_t(W) + 1, 0u);
+        dP_.assign(size_t(W) + 1, 0u);
         dV_.resize(size_t(W) + 1);
         dFlag_.assign(size_t(W) + 1, 0);
         dActive_.clear();
-        const int keyBits = int(std::bit_width(uint32_t(float(W) * kDenseFix) << 1 | 1u));
+        // Keys: x in fixed point (kDenseShift fraction bits), shifted left by one with the direction in bit 0.
+        const int keyBits = int(std::bit_width(uint32_t(W) << (kDenseShift + 1) | 1u));
+        const int passes = (keyBits + 11) / 12, digit = (keyBits + passes - 1) / passes;
+        const uint32_t dmask = (1u << digit) - 1;
+        dCnt_.resize(size_t(passes) << digit);
         size_t next = 0;
-        const float wline = 1.f / kDenseLines;
-        auto inside = [eo](int w) { return eo ? (w & 1) != 0 : w != 0; };
-        // Adds the part of [a, b) (a < b) inside pixels to U, with the flags of winding w.
-        auto cover = [&](float a, float b, int w) {
-            const uint8_t f = uint8_t((w > 0 ? 1 : 0) | (w < 0 ? 2 : 0) | (w >= 2 || w <= -2 ? 4 : 0));
-            const bool in = inside(w);
-            int xa = std::min(int(a), W - 1), xb = std::min(int(b), W - 1);
-            if (xa == xb) {
-                if (in) dU_[size_t(xa)] += (b - a) * wline;
-                dFlag_[size_t(xa)] |= f;
-                return;
-            }
-            if (in) dU_[size_t(xa)] += (float(xa + 1) - a) * wline;
-            dFlag_[size_t(xa)] |= f;
-            for (int x = xa + 1; x < xb; ++x) {
-                if (in) dU_[size_t(x)] += wline;
-                dFlag_[size_t(x)] |= f;
-            }
-            if (b > float(xb)) {
-                if (in) dU_[size_t(xb)] += (b - float(xb)) * wline;
-                dFlag_[size_t(xb)] |= f;
-            }
-        };
+        const float wline = 1.f / kDenseLines, fix = float(1 << kDenseShift), xmax = float(W);
         for (int r = r0; r <= r1; ++r) {
             for (int k = 0; k < kDenseLines; ++k) {
                 const float ys = float(Y0_ + r) + (float(k) + 0.5f) * wline;
-                while (next < dEdges_.size() && dEdges_[next].y0 <= ys) dActive_.push_back(uint32_t(next++));
-                // Crossings as keys: x in fixed point (1/4096 px, finer than float x near a few thousand),
-                // shifted left by one with the direction in bit 0; radix sorted.
-                dK_.clear();
-                for (size_t i = 0; i < dActive_.size();) {
-                    const DEdge& e = dEdges_[dActive_[i]];
-                    if (e.y1 <= ys) { dActive_[i] = dActive_.back(); dActive_.pop_back(); continue; }
-                    const float x = std::clamp(e.x0 + (ys - e.y0) * e.dxdy, 0.f, float(W));
-                    dK_.push_back(uint32_t(x * kDenseFix) << 1 | uint32_t(e.dir > 0));
-                    ++i;
+                while (next < dEdges_.size() && dEdges_[next].y0 <= ys) dActive_.push_back(dEdges_[next++]);
+                // Live edges stay in place, in order; their crossings become keys, counted for every radix digit.
+                std::fill(dCnt_.begin(), dCnt_.end(), 0u);
+                uint32_t* cnt = dCnt_.data();
+                dK_.resize(dActive_.size());
+                uint32_t* keys = dK_.data();
+                size_t live = 0;
+                for (size_t i = 0; i < dActive_.size(); ++i) {
+                    const DEdge e = dActive_[i];
+                    if (e.y1 <= ys) continue;
+                    dActive_[live] = e;
+                    const float x = std::clamp(e.x0 + (ys - e.y0) * e.dxdy, 0.f, xmax);
+                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.dir > 0);
+                    keys[live++] = key;
+                    for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
                 }
-                if (dK_.empty()) continue;
-                radixSort(dK_, dKs_, keyBits);
+                dActive_.resize(live);
+                dK_.resize(live);
+                if (!live) continue;
+                dKs_.resize(live);
+                for (int p = 0; p < passes; ++p) {  // LSD radix sort; the result ends in dK_
+                    uint32_t* c = cnt + (size_t(p) << digit);
+                    uint32_t sum = 0;
+                    for (uint32_t i = 0; i <= dmask; ++i) { const uint32_t t = c[i]; c[i] = sum; sum += t; }
+                    const int sh = p * digit;
+                    uint32_t* out = dKs_.data();
+                    for (uint32_t key : dK_) out[c[(key >> sh) & dmask]++] = key;
+                    dK_.swap(dKs_);
+                }
+                // Per pixel, in fixed point: U, the length where the fill rule holds; P, the length weighted by
+                // |winding| (what area accumulation integrates); flags of the windings seen.
                 int w = 0;
-                float pos = 0;
+                uint32_t pos = 0;
+                uint8_t f = 0;
+                uint32_t in = 0, aw = 0;  // in: all ones where the rule holds
                 for (uint32_t key : dK_) {
-                    const float x = float(key >> 1) * (1.f / kDenseFix);
-                    if (w != 0 && x > pos) cover(pos, x, w);
+                    const uint32_t x = key >> 1;
+                    const uint32_t pa = pos >> kDenseShift, pb = x > pos ? (x - 1) >> kDenseShift : pa;
+                    if (pa == pb) {  // the usual case: no branch on the winding
+                        const uint32_t len = x - pos;
+                        dU_[pa] += len & in;
+                        dP_[pa] += uint64_t(len) * aw;
+                        dFlag_[pa] |= f;
+                    } else if (w != 0) {
+                        coverSpan(pos, x, in, aw, f);
+                    }
                     pos = x;
                     w += (key & 1) ? 1 : -1;
+                    aw = uint32_t(w < 0 ? -w : w);
+                    f = uint8_t((w > 0 ? 1 : 0) | (w < 0 ? 2 : 0) | (aw >= 2 ? 4 : 0));
+                    in = (eo ? (w & 1) != 0 : w != 0) ? ~0u : 0u;
                 }
-                if (w != 0 && pos < float(W)) cover(pos, float(W), w);
+                const uint32_t end = uint32_t(W) << kDenseShift;
+                if (w != 0 && pos < end) coverSpan(pos, end, in, aw, f);
             }
-            // Where pieces overlapped (|winding| > 1, or both signs), the sampled union replaces the area.
+            // Where pieces overlapped (|winding| > 1), the accumulated area integrates |winding|: scale it by the
+            // share of that the sample lines found covered, U / P. Sampling only measures the overlap; edges keep
+            // their exact coverage. Where both signs met, area accumulation cancelled them: U is used directly.
             float* row = &acc_[size_t(r) * S_];
+            const float unit = 1.f / float(kDenseLines << kDenseShift);
             float v = 0;
             for (int x = 0; x < W; ++x) { v += row[x]; dV_[size_t(x)] = v; }
             for (int x = 0; x < W; ++x) {
-                const uint8_t f = dFlag_[size_t(x)];
-                if ((f & 4) || (f & 3) == 3) {
-                    const float delta = dU_[size_t(x)] - dV_[size_t(x)];
-                    if (std::fabs(std::min(1.f, dU_[size_t(x)]) - coverage(dV_[size_t(x)], eo)) >= kMinCov) {
+                const uint8_t fl = dFlag_[size_t(x)];
+                if ((fl & 4) || (fl & 3) == 3) {
+                    const float vx = dV_[size_t(x)];
+                    float u;
+                    if ((fl & 3) == 3 || dP_[size_t(x)] == 0) u = float(dU_[size_t(x)]) * unit;
+                    else u = std::min(1.f, std::fabs(vx) * float(double(dU_[size_t(x)]) / double(dP_[size_t(x)])));
+                    if (std::fabs(std::min(1.f, u) - coverage(vx, eo)) >= kMinCov) {
+                        const float delta = u - vx;
                         row[x] += delta;
                         row[x + 1] -= delta;
                         mark(r, x, x + 1);
                     }
                 }
                 dU_[size_t(x)] = 0;
+                dP_[size_t(x)] = 0;
                 dFlag_[size_t(x)] = 0;
             }
             dU_[size_t(W)] = 0;
+            dP_[size_t(W)] = 0;
             dFlag_[size_t(W)] = 0;
         }
     }
@@ -1008,8 +1019,13 @@ private:
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
         if ((c.flags & kFill) && (p.fill >> 24)) {
+            startCapture(c.b);
             emitFill(d, c, M);
-            densify(d, c, M, (c.flags & kEvenOdd) != 0);
+            if (captureDense()) {
+                startCapture(c.b, kStoreOnly);
+                emitFill(d, c, M);
+            }
+            densify((c.flags & kEvenOdd) != 0);
             if (p.fillShade) { shade_ = prepShade(p.fillShade, M); if (!shade_) { discard(); return; } }
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
             shade_ = nullptr;
@@ -1034,8 +1050,23 @@ private:
                     alpha *= std::clamp(onLen / period, 0.f, 1.f);
                 }
             }
+            startCapture(c.b);
             emitStroke(d, c, M, hw, ss, dash, phase);
-            if (wdev < 1.f && thinFull_ && validBox(d.box(c))) alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
+            if (wdev > 0.f && wdev < 1.f && captureDense()) {
+                // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
+                // merge into a solid area.
+                discard();
+                startCapture(c.b, kStore);
+                hw = wdev * 0.5f;
+                if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
+                emitStroke(d, c, M, hw, ss, dash, phase);
+            } else if (captureDense()) {
+                startCapture(c.b, kStoreOnly);
+                emitStroke(d, c, M, hw, ss, dash, phase);
+            } else if (wdev < 1.f && thinFull_ && validBox(d.box(c))) {
+                alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
+            }
+            densify(false);
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             composite(false, p.stroke, alpha);
             shade_ = nullptr;
@@ -1480,6 +1511,15 @@ private:
         if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1.f; }
         float ys = std::max(y0, float(Y0_)), ye = std::min(y1, float(Y1_));
         if (ys >= ye) return;
+        if (capture_) {
+            capDy_ += ye - ys;
+            capLo_ = std::min<double>(capLo_, std::min(x0, x1));
+            capHi_ = std::max<double>(capHi_, std::max(x0, x1));
+            if (capture_ >= kStore) {
+                dEdges_.push_back({y0, y1, x0, (x1 - x0) / (y1 - y0), int(dir)});
+                if (capture_ == kStoreOnly) return;
+            }
+        }
         int iy0 = ifloor(ys), iy1 = iceil(ye);
         int r0 = iy0 - Y0_, r1 = iy1 - 1 - Y0_;
         rmin_ = std::min(rmin_, r0);

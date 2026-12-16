@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -787,4 +788,28 @@ TEST_CASE("render: pieces of one fill overlapping inside a pixel are unioned") {
     CHECK(near(b.at(10, 50), 128, 128, 255, 12));  // opposite windings side by side no longer cancel
     CHECK(near(a.at(11, 50), 255, 255, 255));
     CHECK(near(a.at(9, 50), 255, 255, 255));
+
+    // Stacked copies keep the antialiasing of their edges: the top edge covers 30 % of its pixel row.
+    std::string stack = "0 0 1 rg ";
+    for (int i = 0; i < 3000; ++i) stack += "10 10.3 50 50 re ";
+    Rendered c = render(onePage(stack + "f"));
+    CHECK(near(c.at(30, 39), 178, 178, 255, 6));
+    CHECK(near(c.at(30, 89), 77, 77, 255, 6));
+    CHECK(near(c.at(30, 60), 0, 0, 255));
+}
+
+TEST_CASE("render: thin strokes packed into a pixel are drawn at their true width") {
+    // 2500 parallel lines 0.01 wide, 0.0001 apart, in a quarter-pixel column: a quarter covered, where the
+    // thin-line policy would have drawn them a pixel wide.
+    std::string lines = "0 0 1 RG 0.01 w ";
+    char buf[64];
+    for (int i = 0; i < 2500; ++i) {
+        const double x = 20.005 + i * 0.0001;
+        std::snprintf(buf, sizeof buf, "%.6f 0 m %.6f 100 l ", x, x);
+        lines += buf;
+    }
+    lines += "S";
+    Rendered r = render(onePage(lines));
+    CHECK(near(r.at(20, 50), 191, 191, 255, 8));
+    CHECK(near(r.at(21, 50), 255, 255, 255));
 }

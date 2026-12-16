@@ -826,7 +826,7 @@ public:
                         st[r] = v;
                         wroteEnd[r] = here;
                     } else {        // a home under a branch keeps either value past it
-                        st[r] = regionEnds.empty() || st[r] == v ? v : Oth;
+                        st[r] = regionEnds.empty() || st[r] == v ? v : uint8_t(Oth);
                     }
                 };
                 switch (J.op) {

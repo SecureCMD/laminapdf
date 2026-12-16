@@ -25,6 +25,14 @@
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
 
+#if defined(_MSC_VER)
+#define LAMINA_NOINLINE __declspec(noinline)
+#define LAMINA_ALWAYS_INLINE __forceinline
+#else
+#define LAMINA_NOINLINE __attribute__((noinline))
+#define LAMINA_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
 namespace lamina {
 
 bool g_lexOnly = false;
@@ -54,7 +62,7 @@ public:
     }
     ~ContentChain() { stopPipe(); }
 
-    [[gnu::noinline]] bool next(const uint8_t*& p, size_t& n, bool pending) {
+    LAMINA_NOINLINE bool next(const uint8_t*& p, size_t& n, bool pending) {
         stopPipe();
         if (!pending && !keep_.empty()) {
             spare_.swap(keep_.back());
@@ -97,8 +105,8 @@ public:
     // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
     // by value: the lexer's position must not have its address taken, or it is kept in memory.)
     struct Window { const uint8_t *from, *p, *end; };
-    [[gnu::noinline]] Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
-                                    bool pending) {
+    LAMINA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
+                                  bool pending) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> b;
         b.swap(spare_);
@@ -1448,7 +1456,7 @@ private:
     }
 
     // An "EI" keyword after p (inline image end), as a whole word.
-    [[gnu::noinline]] static bool hasEI(const uint8_t* p, const uint8_t* end) {
+    LAMINA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
         for (const uint8_t* q = p; q + 2 <= end; ++q)
             if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
         return false;
@@ -1854,7 +1862,7 @@ private:
     }
 
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
-    [[gnu::always_inline]] inline void exec(Ctx& c, uint32_t k) {
+    LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
         out_.st.ops++;
         GState& g = c.gs;
         if (c.uncolored)

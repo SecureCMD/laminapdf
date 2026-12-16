@@ -2089,7 +2089,7 @@ private:
         for (const Cmd& c : pd_.dls[dl].cmds) {
             int m;
             if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-                m = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : kBlendNormal;
+                m = c.paint < pd_.paints.size() ? int(pd_.paints[c.paint].blend) : int(kBlendNormal);
             } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
                 const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
                 m = depth < 8 ? instanceBlend(c.b, g, depth + 1) : -1;

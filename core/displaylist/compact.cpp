@@ -51,9 +51,9 @@ void encodeRun(DL::Vec<uint8_t>& g, const uint8_t* v, uint32_t nv, const float* 
     static constexpr uint8_t kLen[4] = {0, 1, 2, 4};
     const double iq = 1.0 / q;
     // Coordinates beyond what the quantum spans (the range is capped at 1e30 units) are clamped to it.
-    auto quant = [](double v) {
+    auto quant = [](double x) {
         constexpr double kLim = double(1 << 29);
-        return int32_t(std::lrint(v >= -kLim ? (v <= kLim ? v : kLim) : (v < 0 ? -kLim : 0)));
+        return int32_t(std::lrint(x >= -kLim ? (x <= kLim ? x : kLim) : (x < 0 ? -kLim : 0)));
     };
     int32_t px = ox, py = oy;
     uint8_t* ctrl = nullptr;

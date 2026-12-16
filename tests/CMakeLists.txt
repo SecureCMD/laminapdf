@@ -8,8 +8,20 @@ add_executable(lamina_tests
   test_document.cpp
   test_codecs.cpp
   test_function.cpp
-  test_render.cpp)
-target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib)
+  test_render.cpp
+  test_c_api.cpp)
+target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib LaminaPDF::laminapdf)
 target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}")
 lamina_warnings(lamina_tests)
 add_test(NAME lamina_tests COMMAND lamina_tests)
+
+# The C API compiled as C99, as an application written in C would use it.
+add_executable(lamina_c_api_test c_api/c_api_test.c)
+set_target_properties(lamina_c_api_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(lamina_c_api_test PRIVATE LaminaPDF::laminapdf)
+if(MSVC)
+  target_compile_options(lamina_c_api_test PRIVATE /W4 $<$<BOOL:${LAMINA_WERROR}>:/WX>)
+else()
+  target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
+endif()
+add_test(NAME lamina_c_api COMMAND lamina_c_api_test)

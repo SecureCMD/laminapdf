@@ -1,0 +1,218 @@
+/* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+ * SPDX-License-Identifier: MIT
+ *
+ * LaminaPDF C API.
+ *
+ * Conventions
+ * - Every fallible function returns lp_status; LP_OK is 0. Results come back through out-parameters, which
+ *   are left untouched on failure. lp_error_message() describes the last failure on the calling thread.
+ * - Handles are opaque. Each *_create / *_open / *_load has a matching *_destroy / *_close; passing NULL to
+ *   those is allowed and does nothing.
+ * - Structs that start with a 'size' field are initialized with their *_init function before use, which sets
+ *   'size' and the defaults. Fields may be added at the end in later versions.
+ * - Strings are UTF-8 and NUL-terminated, file paths included, on every platform.
+ * - Thread safety: a context and a document may be used from any number of threads at once. A loaded page
+ *   is immutable: any number of threads may render it at the same time.
+ * - Until version 1.0, anything in this API may change between releases.
+ */
+#ifndef LAMINAPDF_H
+#define LAMINAPDF_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "laminapdf/laminapdf_version.h"
+
+#if defined(_WIN32) && defined(LAMINAPDF_SHARED)
+#if defined(LAMINAPDF_BUILDING)
+#define LP_API __declspec(dllexport)
+#else
+#define LP_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define LP_API __attribute__((visibility("default")))
+#else
+#define LP_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- version ---------------------------------------------------------------------------------------- */
+
+/* The version of the library loaded at run time: (major << 16) | (minor << 8) | patch. Compare with
+   LAMINAPDF_VERSION to detect a header and a library that do not match. */
+LP_API uint32_t lp_version(void);
+LP_API const char* lp_version_string(void);
+
+/* ---- status ----------------------------------------------------------------------------------------- */
+
+typedef enum lp_status {
+    LP_OK = 0,
+    LP_ERR_ARGUMENT = 1,    /* null handle, index out of range, struct 'size' too small, bad bitmap      */
+    LP_ERR_IO = 2,          /* the file cannot be opened or read                                         */
+    LP_ERR_FORMAT = 3,      /* not a PDF, or damaged beyond repair                                       */
+    LP_ERR_PASSWORD = 4,    /* encrypted: the password is missing or wrong                               */
+    LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
+    LP_ERR_MEMORY = 6,
+    LP_ERR_CANCELLED = 7    /* the call's cancel token was fired                                         */
+} lp_status;
+
+/* Description of the last failure on the calling thread. Valid until the next call on this thread. */
+LP_API const char* lp_error_message(void);
+
+/* ---- context ---------------------------------------------------------------------------------------- */
+
+typedef struct lp_context lp_context;
+
+typedef struct lp_context_options {
+    uint32_t size;
+    int threads;          /* default threads per call; 0 = number of cores                                */
+    const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
+    size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+} lp_context_options;
+
+LP_API void lp_context_options_init(lp_context_options* options);
+/* options may be NULL for the defaults. */
+LP_API lp_status lp_context_create(const lp_context_options* options, lp_context** out);
+/* Documents opened in the context keep it alive until they are closed. */
+LP_API void lp_context_destroy(lp_context* ctx);
+/* Frees decoded images until each open document keeps at most target_bytes (for a memory warning). */
+LP_API void lp_context_trim(lp_context* ctx, size_t target_bytes);
+
+/* ---- document --------------------------------------------------------------------------------------- */
+
+typedef struct lp_document lp_document;
+
+/* A source of document bytes for files that cannot be opened by path or descriptor. The whole document is
+   read into memory when it is opened. */
+typedef struct lp_reader {
+    uint32_t size;
+    uint64_t length;                                                         /* total bytes            */
+    size_t (*read)(void* user, uint64_t offset, void* dst, size_t count);   /* bytes read, 0 on error */
+    void (*close)(void* user);                                               /* may be NULL            */
+    void* user;
+} lp_reader;
+
+LP_API void lp_reader_init(lp_reader* reader);
+
+/* password may be NULL. On LP_ERR_PASSWORD no document is returned: open again with a password. */
+LP_API lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* password, lp_document** out);
+/* The descriptor stays the caller's and may be closed after the call (POSIX; LP_ERR_UNSUPPORTED on Windows). */
+LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_document** out);
+/* data must stay valid until release(user) is called, when the document is gone; release may be NULL. */
+LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
+                                         void (*release)(void* user), void* user, lp_document** out);
+/* reader->close, if set, is called exactly once: when the call fails, or when the document is gone. */
+LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const char* password,
+                                         lp_document** out);
+/* Loaded pages keep the document alive until they are closed. */
+LP_API void lp_document_close(lp_document* doc);
+
+typedef struct lp_document_info {
+    uint32_t size;
+    int page_count;     /* as the file declares it until pages_complete; then the pages actually found  */
+    int pages_complete; /* the whole page tree has been read                                            */
+    int encrypted;
+    int repaired;       /* the cross-reference was rebuilt from a damaged file                          */
+    int32_t permissions;/* the /P permission bits of an encrypted file; -1 (all) when not encrypted      */
+    double pdf_version; /* e.g. 1.7 or 2.0; 0 when the file does not say                                */
+} lp_document_info;
+
+LP_API void lp_document_info_init(lp_document_info* info);
+LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
+/* Reads the rest of the page tree, so that page_count is final. */
+LP_API lp_status lp_document_complete_pages(lp_document* doc);
+
+typedef struct lp_page_box {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch                     */
+    int rotate;            /* 0, 90, 180 or 270, clockwise                                              */
+} lp_page_box;
+
+LP_API void lp_page_box_init(lp_page_box* box);
+/* Page geometry without interpreting the page. index is 0-based. */
+LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
+
+/* ---- cancellation ----------------------------------------------------------------------------------- */
+
+typedef struct lp_cancel lp_cancel;
+
+LP_API lp_status lp_cancel_create(lp_cancel** out);
+/* Any thread. Calls using the token return LP_ERR_CANCELLED as soon as they notice. */
+LP_API void lp_cancel_fire(lp_cancel* cancel);
+LP_API void lp_cancel_reset(lp_cancel* cancel);
+LP_API void lp_cancel_destroy(lp_cancel* cancel);
+
+/* ---- page ------------------------------------------------------------------------------------------- */
+
+typedef struct lp_page lp_page;
+
+typedef struct lp_load_options {
+    uint32_t size;
+    int annotations;   /* draw annotation appearances; default 1                                          */
+    lp_cancel* cancel; /* optional                                                                        */
+} lp_load_options;
+
+LP_API void lp_load_options_init(lp_load_options* options);
+/* Interprets the page once. options may be NULL for the defaults. */
+LP_API lp_status lp_page_load(lp_document* doc, int index, const lp_load_options* options, lp_page** out);
+LP_API void lp_page_close(lp_page* page);
+LP_API lp_status lp_page_get_box(const lp_page* page, lp_page_box* out);
+
+/* Content a limit left out while loading or rendering: the page is still drawn without it. */
+enum {
+    LP_DROP_MESH_SIZE = 1,
+    LP_DROP_SHADING_COUNT = 2,
+    LP_DROP_DASH_COUNT = 4,
+    LP_DROP_FORM_DEPTH = 8,
+    LP_DROP_MASK_DEPTH = 16,
+    LP_DROP_PATTERN_DEPTH = 32,
+    LP_DROP_GROUP_DEPTH = 64
+};
+/* LP_DROP_* bits for the page so far, from loading and from every render. */
+LP_API uint32_t lp_page_dropped(const lp_page* page);
+
+/* ---- render ----------------------------------------------------------------------------------------- */
+
+typedef enum lp_pixel_format {
+    LP_PIXEL_NATIVE = 0,      /* LP_BGRA8_PREMULTIPLIED on Apple platforms and Windows, else LP_RGBA8_PREMULTIPLIED */
+    LP_RGBA8_PREMULTIPLIED = 1,
+    LP_BGRA8_PREMULTIPLIED = 2,
+    LP_RGBA8 = 3,             /* straight alpha                                                           */
+    LP_BGRA8 = 4              /* straight alpha                                                           */
+} lp_pixel_format;
+
+/* Memory owned by the caller: height rows of stride bytes, 4 bytes per pixel. stride is a multiple of 4. */
+typedef struct lp_bitmap {
+    void* pixels;
+    int width, height;
+    size_t stride;
+    lp_pixel_format format;
+} lp_bitmap;
+
+typedef struct lp_render_params {
+    uint32_t size;
+    double matrix[6];     /* page units -> bitmap pixels: x' = a x + c y + e, y' = b x + d y + f          */
+    uint32_t background;  /* 0xAARRGGBB painted first (default opaque white). With alpha 0 the bitmap's  */
+                          /* current pixels are the backdrop; they must then be opaque.                   */
+    int threads;          /* 0 = the context's default; 1 = the calling thread only                       */
+    int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
+    lp_cancel* cancel;    /* optional                                                                     */
+} lp_render_params;
+
+LP_API void lp_render_params_init(lp_render_params* params);
+/* The matrix that fits the page's rotated box to width_px pixels wide, magnified zoom times around the
+   centre (zoom <= 1: no magnification). The bitmap height for it is lp_fit_height(box, width_px). */
+LP_API void lp_fit_matrix(const lp_page_box* box, int width_px, double zoom, double out_matrix[6]);
+LP_API int lp_fit_height(const lp_page_box* box, int width_px);
+/* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
+   bitmap is partly drawn. */
+LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LAMINAPDF_H */

@@ -27,6 +27,28 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
 | Annotations (§12.5) | Appearance streams |
 
+## Using the library
+
+The public interface is a C API, [`include/laminapdf/laminapdf.h`](include/laminapdf/laminapdf.h), built as
+`liblaminapdf` (static, or shared with `-DBUILD_SHARED_LIBS=ON`) and linked as the CMake target
+`LaminaPDF::laminapdf`.
+
+```c
+lp_context* ctx;   lp_context_create(NULL, &ctx);
+lp_document* doc;  lp_document_open_file(ctx, "drawing.pdf", NULL, &doc);
+lp_page* page;     lp_page_load(doc, 0, NULL, &page);
+
+lp_page_box box;          lp_page_box_init(&box);  lp_page_get_box(page, &box);
+lp_render_params params;  lp_render_params_init(&params);
+lp_fit_matrix(&box, 2000, 1.0, params.matrix);
+lp_bitmap bitmap = { pixels, 2000, lp_fit_height(&box, 2000), 2000 * 4, LP_PIXEL_NATIVE };
+lp_page_render(page, &params, &bitmap);
+
+lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
+```
+
+The API is not stable before version 1.0.
+
 ## Building
 
 CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at

@@ -813,3 +813,22 @@ TEST_CASE("render: thin strokes packed into a pixel are drawn at their true widt
     CHECK(near(r.at(20, 50), 191, 191, 255, 8));
     CHECK(near(r.at(21, 50), 255, 255, 255));
 }
+
+TEST_CASE("render: a form reused at a few pixels keeps its structure") {
+    // 400 instances, 3 px each, of a form whose left half is blue: drawn from a cached tile, each pixel
+    // column still shows full, half and no coverage.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 5 10 re f");
+    std::string content;
+    char buf[96];
+    for (int j = 0; j < 20; ++j)
+        for (int i = 0; i < 20; ++i) {
+            std::snprintf(buf, sizeof buf, "q 0.3 0 0 0.3 %d %d cm /F0 Do Q ", 10 + 3 * i, 10 + 3 * j);
+            content += buf;
+        }
+    Rendered r = render(onePage(content, "/XObject << /F0 5 0 R >>", "", {form}));
+    for (int y : {31, 60, 88}) {  // image rows: the instances span y 10..70 on the page
+        CHECK(near(r.at(31, y), 0, 0, 255, 16));
+        CHECK(near(r.at(32, y), 128, 128, 255, 16));
+        CHECK(near(r.at(33, y), 255, 255, 255, 16));
+    }
+}

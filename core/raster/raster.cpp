@@ -489,6 +489,7 @@ private:
                 float sc2 = float(M2.scale());
                 const DL& sub = pd_.dls[c.b];
                 const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                if (tinyInstance(c.b, M2, gi)) break;
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
@@ -1031,8 +1032,9 @@ private:
             shade_ = nullptr;
         }
         if ((c.flags & kStroke) && (p.stroke >> 24)) {
-            float wdev = p.width * sc, hw = 0.5f, alpha = 1.f;
-            if (wdev >= 1.f) hw = wdev * 0.5f;
+            // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
+            float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
+            if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             StrokeStyle ss{p.cap, p.join, p.miter};
             const std::vector<float>* dash = nullptr;
@@ -1041,7 +1043,7 @@ private:
                 const DashPattern& dp = pd_.dashes[p.dash - 1];
                 float period = 0, onLen = 0;
                 for (size_t k = 0; k < dp.len.size(); ++k) { period += dp.len[k]; if (!(k & 1)) onLen += dp.len[k]; }
-                if (period * sc >= 2.f) {  // dashes visible: generate them in device space
+                if (period * sc >= 2.f * vpx_) {  // dashes visible: generate them in device space
                     dashDev_.resize(dp.len.size());
                     for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
                     dash = &dashDev_;
@@ -1057,7 +1059,7 @@ private:
                 // merge into a solid area.
                 discard();
                 startCapture(c.b, kStore);
-                hw = wdev * 0.5f;
+                hw = wdev * 0.5f * vpx_;
                 if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
                 emitStroke(d, c, M, hw, ss, dash, phase);
             } else if (captureDense()) {
@@ -1082,9 +1084,9 @@ private:
         // strokeLen_ counts the segments that reach this band: measure the area there too
         const float x0 = std::max(b.x0 - 2.f, 0.f), x1 = std::min(b.x1 + 2.f, float(W_));
         const float y0 = std::max(b.y0 - 2.f, float(Y0_)), y1 = std::min(b.y1 + 2.f, float(Y1_));
-        const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f);
+        const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f) / (vpx_ * vpx_);  // device px
         if (area < kThinMinArea) return 1.f;  // symbols, hatches and stroked text keep their weight
-        const float density = len / area;  // share of the box a 1-px line would cover
+        const float density = len / vpx_ / area;  // share of the box a 1-px line would cover
         if (density <= kThinSparse) return 1.f;
         const float floor = std::max(wdev, 0.15f);
         if (density >= kThinDense) return floor;
@@ -1114,10 +1116,10 @@ private:
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
         if (em < 0.05f) return;
         auto pass = [&](bool isStroke) {
-            float hw = 0.5f;
+            float hw = 0.5f * vpx_;
             if (isStroke) {
                 float wdev = p.width * float(M.scale());
-                if (wdev >= 1.f) hw = wdev * 0.5f;
+                if (wdev >= vpx_) hw = wdev * 0.5f;
             }
             for (uint32_t i = 0; i < n; ++i) {
                 float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
@@ -2010,6 +2012,198 @@ private:
         }
     }
 
+    // ---- tiny form instances ---------------------------------------------------------------------
+    // A form whose content spans less than kInstanceTileBelow px per side is drawn once into a small tile
+    // (kInstanceTile px over its content box) and every instance at that scale is composited from it,
+    // sampled through the instance's own transform, with its opacity and blend mode. The tile is drawn as the
+    // form would be at that size (thin lines, small symbols: see vpx_); forms nested in it that are small
+    // there come from tiles in turn. Thousands of nested forms shrinking below a pixel (a fractal) then cost
+    // one small drawing each, and keep their structure down to the pixel for blend modes and masks.
+    static constexpr double kInstanceTileBelow = 4;
+    static constexpr int kInstanceTile = 32;
+    struct InstanceTile {
+        float box[4] = {0, 0, 0, 0};
+        double k = 0, ox = 0, oy = 0;  // form units -> tile px: (u - box) * k + o
+        std::vector<uint32_t> px;      // premultiplied
+        bool valid = false, busy = false;
+    };
+    // Per form and scale (eighths of an octave): the policies for thin lines depend on the size in pixels.
+    std::unordered_map<uint64_t, InstanceTile> instTiles_;
+    std::unordered_map<uint32_t, int> instBlend_;
+    std::vector<uint32_t> instRefs_;                 // Instance commands naming each DL, counted on first need
+    static constexpr size_t kMaxInstanceTiles = 1024;  // per thread: 4 MB of tiles
+
+    // Only forms drawn more than once are worth a tile: a form used once is cheaper to draw.
+    bool reused(uint32_t dl) {
+        Band& owner = cacheOwner();
+        if (owner.instRefs_.empty()) {
+            owner.instRefs_.assign(pd_.dls.size(), 0);
+            for (const DL& d : pd_.dls)
+                for (const Cmd& c : d.cmds)
+                    if (c.op == Op::Instance && c.b < pd_.dls.size() && owner.instRefs_[c.b] < 2) owner.instRefs_[c.b]++;
+        }
+        return owner.instRefs_[dl] >= 2;
+    }
+
+    // The blend mode a form's content is composited with when one holds for all of it (a group's own; for a
+    // plain form, the one shared by everything it paints); -1 when they differ.
+    int instanceBlend(uint32_t dl, const GroupInfo* gi, int depth = 0) {
+        if (gi) return gi->blend;
+        Band& owner = cacheOwner();
+        if (auto it = owner.instBlend_.find(dl); it != owner.instBlend_.end()) return it->second;
+        int mode = -2;  // nothing painted yet
+        for (const Cmd& c : pd_.dls[dl].cmds) {
+            int m;
+            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+                m = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : kBlendNormal;
+            } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
+                const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                m = depth < 8 ? instanceBlend(c.b, g, depth + 1) : -1;
+            } else {
+                continue;
+            }
+            if (m == -2) continue;
+            if (m == -1 || (mode != -2 && m != mode)) { mode = -1; break; }
+            mode = m;
+        }
+        if (mode == -2) mode = kBlendNormal;
+        owner.instBlend_[dl] = mode;
+        return mode;
+    }
+
+    bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
+        Band& owner = cacheOwner();
+        const double scale = M2.scale() / vpx_;  // device px per form unit
+        if (!(scale > 0) || !std::isfinite(scale)) return false;
+        const int bin = int(std::lround(std::log2(scale) * 8));
+        const uint64_t key = uint64_t(dl) << 32 | uint32_t(bin);
+        auto it = owner.instTiles_.find(key);
+        if (it == owner.instTiles_.end()) {
+            if (owner.instTiles_.size() >= kMaxInstanceTiles || !reused(dl)) return false;
+            InstanceTile t;
+            if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
+            it = owner.instTiles_.emplace(key, std::move(t)).first;
+        }
+        InstanceTile& t = it->second;  // nodes stay put while drawing the tile adds entries
+        const float* b = t.box;
+        if (!(b[2] > b[0] && b[3] > b[1])) return false;
+        const Pt p0 = xf(M2, b[0], b[1]), p1 = xf(M2, b[2], b[1]), p2 = xf(M2, b[2], b[3]), p3 = xf(M2, b[0], b[3]);
+        const float qx0 = std::min({p0.x, p1.x, p2.x, p3.x}), qx1 = std::max({p0.x, p1.x, p2.x, p3.x});
+        const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
+        if (!(std::max(qx1 - qx0, qy1 - qy0) < kInstanceTileBelow * vpx_)) return false;
+        const int blend = instanceBlend(dl, gi);
+        if (blend < 0) return false;
+        Mat inv;
+        if (!invert(M2, inv)) return true;  // degenerate: nothing to see
+        if (!t.valid) {
+            if (t.busy) return true;  // a form that contains itself: transparent inside its own tile
+            if (stackSpent()) return false;
+            t.busy = true;
+            drawInstanceTile(dl, t, std::exp2(bin / 8.0));
+            t.busy = false;
+            t.valid = true;
+        }
+        const Clip& cl = clips_.back();
+        const int x0 = std::max({0, cl.x0, ifloor(qx0)}), x1 = std::min({W_, cl.x1, iceil(qx1)});
+        const int y0 = std::max({Y0_, cl.y0, ifloor(qy0)}), y1 = std::min({Y1_, cl.y1, iceil(qy1)});
+        if (x0 >= x1 || y0 >= y1) return true;
+        ensureMask(int(clips_.size()) - 1);
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        const float alpha = gi ? gi->alpha : 1.f;
+        const int savedMode = mode_;
+        mode_ = blend;
+        updateSimple();
+        if (grp_) grp_->q = alpha;
+        // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
+        const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
+        const int N = kInstanceTile;
+        const float inv2 = 1.f / float(S * S);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = rowAt(y);
+            const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            for (int x = x0; x < x1; ++x) {
+                float m = mrow ? mrow[x] / 255.f : 1.f;
+                if (m <= 0) continue;
+                uint32_t sum[4] = {0, 0, 0, 0};
+                for (int j = 0; j < S; ++j)
+                    for (int i = 0; i < S; ++i) {
+                        const double dx = x + (i + 0.5) / S, dy = y + (j + 0.5) / S;
+                        const double u = inv.a * dx + inv.c * dy + inv.e, v = inv.b * dx + inv.d * dy + inv.f;
+                        const double tx = (u - b[0]) * t.k + t.ox, ty = (v - b[1]) * t.k + t.oy;
+                        if (!(tx >= 0 && ty >= 0 && tx < N && ty < N)) continue;
+                        const uint32_t q = t.px[size_t(int(ty)) * N + size_t(int(tx))];
+                        for (int ch = 0; ch < 4; ++ch) sum[ch] += (q >> (8 * ch)) & 0xff;
+                    }
+                if (!sum[3]) continue;
+                const float a = float(sum[3]) * inv2 / 255.f;
+                uint32_t col = 0;
+                for (int ch = 0; ch < 3; ++ch) col |= std::min(255u, (sum[ch] * 255u + sum[3] / 2) / sum[3]) << (8 * ch);
+                const float cov = a * alpha * m;
+                if (cov > kMinCov) put(row[x], col, cov);
+            }
+        }
+        mode_ = savedMode;
+        updateSimple();
+        return true;
+    }
+
+    // Draws a form's content box into t at kInstanceTile px, as it would be drawn at 'scale' device pixels per
+    // unit: thin lines, dashes and small symbols follow the policies of that size.
+    void drawInstanceTile(uint32_t dl, InstanceTile& t, double scale) {
+        const int N = kInstanceTile;
+        t.px.assign(size_t(N) * N, 0);
+        const double bw = t.box[2] - t.box[0], bh = t.box[3] - t.box[1];
+        t.k = N / std::max(bw, bh);  // the same along both axes
+        t.ox = (N - bw * t.k) / 2;
+        t.oy = (N - bh * t.k) / 2;
+        const Mat T{t.k, 0, 0, t.k, -t.box[0] * t.k + t.ox, -t.box[1] * t.k + t.oy};
+        auto tb = std::make_unique<Band>(pd_, N, N, t.px.data(), opt_);
+        tb->transparent_ = true;
+        tb->tileDepth_ = tileDepth_ + 1;
+        tb->root_ = &cacheOwner();
+        tb->stackTop_ = stackTop_;
+        tb->vpx_ = float(t.k / scale);
+        tb->avgMode_ = avgMode_;
+        tb->updateSimple();
+        const DL& sub = pd_.dls[dl];
+        const float sc = float(T.scale());
+        const int BH = std::max(4, opt_.bandH);
+        for (int y0 = 0; y0 < N; y0 += BH) {
+            tb->begin(y0, std::min(N, y0 + BH));
+            for (const Cmd& cc : sub.cmds) tb->cmd(sub, cc, T, sc, 1, true);
+        }
+    }
+
+    // Union of the boxes of a DL's commands, in its own coordinates.
+    bool contentBox(uint32_t dl, float* out) const {
+        const DL& d = pd_.dls[dl];
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        std::vector<Box> clipsIn;  // boxes of the clips in force (an unbounded shading takes its clip's)
+        for (const Cmd& c : d.cmds) {
+            if (c.op == Op::ClipPush) {
+                Box b = validBox(d.box(c)) ? d.box(c) : Box{{-1e30f, -1e30f, 1e30f, 1e30f}};
+                if (!clipsIn.empty()) {
+                    const Box& o = clipsIn.back();
+                    b = Box{{std::max(b[0], o[0]), std::max(b[1], o[1]), std::min(b[2], o[2]), std::min(b[3], o[3])}};
+                }
+                clipsIn.push_back(b);
+                continue;
+            }
+            if (c.op == Op::ClipPop) {
+                if (!clipsIn.empty()) clipsIn.pop_back();
+                continue;
+            }
+            Box bx;
+            if (validBox(d.box(c))) bx = d.box(c);
+            else if (!clipsIn.empty() && clipsIn.back()[2] < 1e29f && clipsIn.back()[0] > -1e29f) bx = clipsIn.back();
+            else return false;  // unbounded content: no box
+            x0 = std::min(x0, bx[0]); y0 = std::min(y0, bx[1]); x1 = std::max(x1, bx[2]); y1 = std::max(y1, bx[3]);
+        }
+        if (!(x1 > x0 && y1 > y0)) return false;
+        out[0] = x0; out[1] = y0; out[2] = x1; out[3] = y1;
+        return true;
+    }
+
     uint32_t drawAverage(const Shading& S) {
         Tile t;
         t.tw = t.th = kAverageSide;
@@ -2558,6 +2752,7 @@ private:
     static constexpr double kDirectAbove = 2048; // px: larger cells are drawn over the view, not per period
     std::map<std::tuple<uint16_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
     Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
+    float vpx_ = 1.f;  // band pixels per device pixel, for the policies stated in pixels (tiles for averages)
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use
     bool stackSpent() const {

@@ -59,6 +59,9 @@ otherwise fetched).
 lamina-viewer [--page N] [--zoom F] [--fit-width] [--screenshot out.png] file.pdf
 ```
 
+It responds to touch (pinch, drag, double tap, swipe) as well as mouse and keyboard.
+`examples/viewer/android/build.sh` packages it as an Android APK (arm64).
+
 ## Building
 
 CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at

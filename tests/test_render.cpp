@@ -693,3 +693,84 @@ TEST_CASE("render: large Flate contents read through a window give the same page
     CHECK(a.pd.st.inlineImages > 0);
     CHECK(a.px == b.px);
 }
+
+TEST_CASE("render: a function-based shading is evaluated at every pixel") {
+    // A 70 x 70 checkerboard over the page: cells of 1.43 px, finer than any fixed sampling grid would keep.
+    const std::string fn = streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+                                     "{ 70 mul floor exch 70 mul floor add 2 mod }");
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {fn, "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 1 0 1] "
+                                     "/Matrix [100 0 0 100 0 0] /Function 5 0 R >>"}));
+    CHECK(r.ok && r.w == 100 && r.h == 100);
+    int bad = 0;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x) {
+            const double u = (x + 0.5) / 100, v = 1 - (y + 0.5) / 100;
+            const int want = (int(std::floor(u * 70)) + int(std::floor(v * 70))) % 2 ? 255 : 0;
+            bad += !near(r.at(x, y), want, want, want, 1);
+        }
+    CHECK(bad == 0);
+}
+
+TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
+    std::string ps = "{ 0 0 0\n";
+    for (int i = 0; i < 2000; ++i)
+        ps += "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add "
+              "exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n";
+    ps += "pop pop 3 1 roll pop pop 2000 ge { 0 } { 1 } ifelse }";
+    // Domain [-2 1] x [-1.5 1.5] over the page: inside the set is black.
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {streamObj("/FunctionType 4 /Domain [-2 1 -1.5 1.5] /Range [0 1]", ps),
+                                 "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-2 1 -1.5 1.5] "
+                                 "/Matrix [33.333333 0 0 33.333333 66.666667 50] /Function 5 0 R >>"}));
+    CHECK(r.ok);
+    auto px = [&](double cx, double cy) { return r.at(int((cx + 2) * 100 / 3), int((1.5 - cy) * 100 / 3)); };
+    CHECK(near(px(-0.2, 0.0), 0, 0, 0));        // main cardioid
+    CHECK(near(px(-1.0, 0.0), 0, 0, 0));        // period-2 bulb
+    CHECK(near(px(0.5, 0.0), 255, 255, 255));   // escapes
+    CHECK(near(px(-1.9, 1.2), 255, 255, 255));
+}
+
+TEST_CASE("render: tiling patterns nested 40 deep") {
+    // Each cell is nine tenths the next level's pattern, scaled down tenfold, and one tenth black; the deepest is
+    // white. Every level counts: the page's mean is 0.9^40 of white, about 4 / 255.
+    std::vector<std::string> objs;
+    const int levels = 40;
+    for (int k = 0; k < levels; ++k) {
+        const bool last = k == levels - 1;
+        const std::string m = k == 0 ? "1 0 0 1 0 0" : "0.1 0 0 0.1 0 0";
+        objs.push_back(streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 "
+                                 "/YStep 100 /Matrix [" + m + "] /Resources << " +
+                                     (last ? std::string() : "/Pattern << /P " + std::to_string(6 + k) + " 0 R >>") + " >>",
+                                 last ? "1 g 0 0 100 100 re f" : "/Pattern cs /P scn 0 0 100 100 re f 0 g 0 0 10 100 re f"));
+    }
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "", objs));
+    CHECK(r.ok && r.pd.dropped == 0 && r.st.dropped == 0);
+    double sum = 0;
+    for (uint32_t p : r.px) sum += G(p);
+    const double mean = sum / double(r.px.size());
+    CHECK(mean < 9 && mean > 1);
+    CHECK(near(r.at(5, 50), 0, 0, 0));  // level 0's own black tenth
+}
+
+TEST_CASE("render: a tiling pattern magnified far beyond the view") {
+    // One cell is red on its left half and blue on its right; at 1e12 times, the page centre sits on the line
+    // between them. (PDF numbers have no exponent: the matrix is written out.)
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] "
+                                           "/XStep 100 /YStep 100 /Matrix [1000000000000 0 0 1000000000000 -49999999999950 -49999999999950] "
+                                           "/Resources << >>",
+                                           "1 0 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f")}));
+    CHECK(r.ok && r.pd.dropped == 0);
+    CHECK(near(r.at(20, 50), 255, 0, 0));
+    CHECK(near(r.at(80, 50), 0, 0, 255));
+    CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
+}
+
+TEST_CASE("render: a tiling pattern that draws itself ends") {
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [0.5 0 0 0.5 0 0] /Resources << /Pattern << /P 5 0 R >> >>",
+                                           "/Pattern cs /P scn 0 0 10 10 re f 1 0 0 rg 0 0 5 5 re f")}));
+    CHECK(r.ok);
+}

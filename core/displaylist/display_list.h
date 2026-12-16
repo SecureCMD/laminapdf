@@ -83,10 +83,22 @@ struct Shading {
     float bbox[4] = {0, 0, 0, 0};
     float coords[6] = {0, 0, 0, 0, 0, 0};  // axial x0 y0 x1 y1 | radial x0 y0 r0 x1 y1 r1
     std::vector<uint32_t> lut;             // axial/radial and parametric meshes: colour at t in [0,1]
-    // type 1 (function-based): colours sampled on a grid over Domain, grid space -> shading space via fmat
+    // type 1 (function-based): the colour at a point of Domain, evaluated at every device pixel (fmat: domain
+    // space -> shading space). A sampled grid would blur detail the function has at any zoom.
+    struct Func {
+        virtual ~Func() = default;
+        virtual uint32_t color(const float* in) const = 0;  // opaque ABGR; thread-safe
+        // n points (x, y pairs) at once: lets the function work on several in lockstep.
+        virtual void colors(const float* in, int n, uint32_t* out) const {
+            for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
+        }
+    };
     float domain[4] = {0, 1, 0, 1};
     Mat fmat;
-    int gw = 0, gh = 0;
+    std::shared_ptr<const Func> func;
+    // The function sampled on a kGrid x kGrid grid over Domain: as good as evaluating every pixel where the
+    // whole domain covers no more pixels than that (a shading drawn small, many times over).
+    static constexpr int kGrid = 64;
     std::vector<uint32_t> grid;
     // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
     SysVec<float> tri;       // x, y per vertex

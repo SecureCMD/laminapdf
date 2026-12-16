@@ -260,7 +260,7 @@ class Interp {
 public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
-        else { ownColor_ = std::make_unique<ColorStore>(doc); color_ = ownColor_.get(); }
+        else { ownColor_ = std::make_shared<ColorStore>(doc); color_ = ownColor_.get(); }
     }
 
     void runPage(const Page& pg) {
@@ -274,6 +274,7 @@ public:
         Mat ctm;  // DL space = PDF user space of the page (y up)
         runContents(pg, ctm);
         if (opt_.annotations) runAnnotations(pg, ctm);
+        drainTiles();
     }
 
 private:
@@ -370,7 +371,7 @@ private:
 private:
     Document& doc_;
     ColorStore* color_ = nullptr;
-    std::unique_ptr<ColorStore> ownColor_;
+    std::shared_ptr<ColorStore> ownColor_;  // shared with type 1 shadings, which convert colours when drawn
     PageDL& out_;
     const InterpOptions& opt_;
     std::pmr::monotonic_buffer_resource tmp_;
@@ -624,13 +625,40 @@ private:
     // Tiling pattern (8.7.3): the cell content becomes a sub-DL in pattern space. Uncoloured cells
     // (PaintType 2) are drawn in the current colour with colour operators ignored.
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, uint32_t>, uint16_t> tileIdx_;
-    int tileDepth_ = 0;
+    static constexpr int kMaxTileDepth = 64;  // tiling patterns nested in tiling patterns
+    int tileDepth_ = 0;                       // of the cell being interpreted
+    struct PendingTile {
+        const Stream* s;
+        const Dict* res;
+        uint32_t dl;
+        GState g0;
+        bool uncolored;
+        int tileDepth;
+        std::vector<uint64_t> chain;  // forms and patterns it is drawn from: a cycle back to them is cut
+    };
+    std::vector<PendingTile> pendingTiles_;
+
+    // Interprets the cells of the tiling patterns met so far, and of those they use in turn.
+    void drainTiles() {
+        for (size_t i = 0; i < pendingTiles_.size(); ++i) {
+            PendingTile t = std::move(pendingTiles_[i]);
+            std::vector<uint64_t> forms = std::move(activeForms_);
+            activeForms_ = std::move(t.chain);
+            tileDepth_ = t.tileDepth;
+            // No BBox clip in the cell: the rasterizer clips each copy itself (a pixel-snapped rect clip here
+            // would drop partial pixels of cells only a pixel or two wide).
+            runForm(t.s, t.res, t.dl, t.g0, 1, nullptr, Mat{}, t.uncolored);
+            activeForms_ = std::move(forms);
+        }
+        pendingTiles_.clear();
+        tileDepth_ = 0;
+    }
 
     uint16_t tilingRef(Ctx& c, const Obj& ref, bool fill) {
         Obj po = doc_.resolve(ref);
         if (po.t != ObjType::Strm) return 0;
-        if (out_.shadings.size() >= 65000 || tileDepth_ > 4) {
-            out_.dropped |= tileDepth_ > 4 ? kDropPatternDepth : kDropShadingCount;
+        if (out_.shadings.size() >= 65000 || tileDepth_ >= kMaxTileDepth) {
+            out_.dropped |= tileDepth_ >= kMaxTileDepth ? kDropPatternDepth : kDropShadingCount;
             return 0;
         }
         const Dict* d = po.s->dict;
@@ -669,13 +697,12 @@ private:
         if (paintType == 2) {
             g0.paint.fill = g0.paint.stroke = colour;
         }
-        activeForms_.push_back(key);
-        ++tileDepth_;
-        // No BBox clip in the cell: the rasterizer clips each copy itself (a pixel-snapped rect clip here
-        // would drop partial pixels of cells only a pixel or two wide).
-        runForm(po.s, fres, sub, g0, c.depth + 1, nullptr, Mat{}, paintType == 2);
-        --tileDepth_;
-        activeForms_.pop_back();
+        // The cell is interpreted later, from the top of the stack (drainTiles): it starts from the default
+        // graphics state in its own space, so nothing of the current state is needed, and patterns nested
+        // dozens of levels deep cost no stack.
+        std::vector<uint64_t> chain = activeForms_;
+        chain.push_back(key);
+        pendingTiles_.push_back({po.s, fres, sub, g0, paintType == 2, tileDepth_ + 1, std::move(chain)});
         S.cell = sub;
         out_.shadings.push_back(std::move(S));
         uint16_t r = uint16_t(out_.shadings.size());
@@ -789,13 +816,43 @@ private:
             numArray(d->get("Matrix"), fm, 6);
             S.fmat = {fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]};
             for (int i = 0; i < 4; ++i) S.domain[i] = float(dom[i]);
-            S.gw = S.gh = 64;
-            S.grid.resize(size_t(S.gw) * S.gh);
-            for (int y = 0; y < S.gh; ++y)
-                for (int x = 0; x < S.gw; ++x) {
-                    float in[2] = {float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / S.gw), float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / S.gh)};
-                    S.grid[size_t(y) * S.gw + x] = colorOf(in);
+            struct Fn final : Shading::Func {
+                std::shared_ptr<ColorStore> keep;  // the interpreter's own store, when it made one
+                const ColorStore* store = nullptr;
+                CSInfo cs;
+                std::unique_ptr<PdfFunction> fn;
+                uint32_t color(const float* in) const override {
+                    float out[32] = {0};
+                    fn->eval(in, out);
+                    return store->toRGBA(&cs, out);
                 }
+                void colors(const float* in, int n, uint32_t* out) const override {
+                    constexpr int kChunk = 64;
+                    float o[kChunk * 32];
+                    const int k = fn->nOut;
+                    for (int i = 0; i < n; i += kChunk) {
+                        const int m = std::min(kChunk, n - i);
+                        std::fill(o, o + m * k, 0.f);
+                        fn->evalBatch(in + 2 * i, o, m);
+                        for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
+                    }
+                }
+            };
+            auto f = std::make_shared<Fn>();
+            f->keep = ownColor_;
+            f->store = color_;
+            f->cs = cs;
+            f->fn = std::move(fn);
+            constexpr int G = Shading::kGrid;
+            std::vector<float> at(size_t(2) * G * G);
+            for (int y = 0; y < G; ++y)
+                for (int x = 0; x < G; ++x) {
+                    at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
+                    at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
+                }
+            S.grid.resize(size_t(G) * G);
+            f->colors(at.data(), G * G, S.grid.data());
+            S.func = std::move(f);
         } else if (S.type == 2 || S.type == 3) {
             int nco = S.type == 2 ? 4 : 6;
             if (!numArray(d->get("Coords"), v, nco)) return 0;

@@ -1413,9 +1413,20 @@ private:
                 [&](int r, int x0, int x1, float cv) {
                     if (r < cy0 || r >= cy1) return;
                     x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
+                    if (x0 >= x1 || !ensureTile()) return;
                     uint32_t* p = rowPtr(r);
                     const uint8_t* m = mk ? mk + size_t(r) * W_ : nullptr;
                     float yc = float(Y0_ + r) + 0.5f;
+                    if (sh.S->type == 1 && x1 > x0) {  // the function evaluated for the whole run
+                        rowCols_.resize(size_t(x1 - x0));
+                        sh.type1Row(x0, x1, yc, rowCols_.data());
+                        for (int x = x0; x < x1; ++x) {
+                            float a = cv * alpha * (m ? m[x] / 255.f : 1.f);
+                            uint32_t col = rowCols_[size_t(x - x0)];
+                            if (a > kMinCov && (col >> 24)) put(p[x], col, a * float(col >> 24) * (1.f / 255.f));
+                        }
+                        return;
+                    }
                     for (int x = x0; x < x1; ++x) {
                         float a = cv * alpha * (m ? m[x] / 255.f : 1.f);
                         if (a <= kMinCov) continue;
@@ -1427,7 +1438,7 @@ private:
                     if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
                     float a = cv * alpha;
                     if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
-                    if (a <= kMinCov) return;
+                    if (a <= kMinCov || !ensureTile()) return;
                     uint32_t col = sh.at(float(x) + 0.5f, float(Y0_ + r) + 0.5f, x, r);
                     if (col >> 24) put(rowPtr(r)[x], col, a * float(col >> 24) * (1.f / 255.f));
                 });
@@ -1477,6 +1488,8 @@ private:
         int tw = 0, th = 0;
         float ox = 0, oy = 0, spanX = 1, spanY = 1;
         bool smooth = false;          // rotated / sheared: bilinear on premultiplied px
+        bool direct = false;          // cells far larger than the view: the pattern drawn over device px
+        int dx0 = 0, dy0 = 0;         // direct: device position of px[0]
         std::vector<uint32_t> px;     // straight colour (nearest), or premultiplied (smooth)
     };
 
@@ -1487,7 +1500,15 @@ private:
         float dx = 0, dy = 0, il2 = 0;            // axial
         float ra = 0;                             // radial: dc.dc - dr^2
         const uint32_t* mesh = nullptr;           // band buffer (types 4-7), row r = band row
-        const Tile* tile = nullptr;               // tiling pattern
+        const Tile* tile = nullptr;               // tiling pattern, drawn on first use (Band::ensureTile)
+        uint16_t tileRef = 0;
+        Mat tileDev;                              // pattern space -> device
+        bool tileTried = false;
+        uint32_t tileDirect(int ix, int iy) const {
+            ix -= tile->dx0; iy -= tile->dy0;
+            if (ix < 0 || iy < 0 || ix >= tile->tw || iy >= tile->th) return 0;
+            return tile->px[size_t(iy) * tile->tw + ix];
+        }
         uint32_t tileAt(float sx, float sy) const {
             float u = (sx - tile->ox) / tile->spanX, v = (sy - tile->oy) / tile->spanY;
             u -= std::floor(u); v -= std::floor(v);
@@ -1511,21 +1532,57 @@ private:
             for (int k = 0; k < 3; ++k) o |= uint32_t(std::min(255.f, ch[k] * 255.f / ch[3] + 0.5f)) << (8 * k);
             return o;
         }
+        bool useGrid = false;  // type 1: the domain covers so few pixels that the sampled grid is as fine
+        uint32_t gridAt(double u, double v) const {
+            const Shading& s = *S;
+            constexpr int G = Shading::kGrid;
+            int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
+            int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
+            return s.grid[size_t(gy) * G + gx] | 0xff000000u;
+        }
+        // Type 1 colours of pixels x0..x1-1 of a row at device y (pixel centres): the function is evaluated
+        // for the whole run at once.
+        void type1Row(int x0, int x1, float y, uint32_t* out) const {
+            const Shading& s = *S;
+            constexpr int kChunk = 64;
+            float in[2 * kChunk];
+            int idx[kChunk];
+            uint32_t got[kChunk];
+            for (int xb = x0; xb < x1; xb += kChunk) {
+                const int xe = std::min(x1, xb + kChunk);
+                int n = 0;
+                for (int x = xb; x < xe; ++x) {
+                    const double px = x + 0.5;
+                    double u = inv2.a * px + inv2.c * y + inv2.e, v = inv2.b * px + inv2.d * y + inv2.f;
+                    if (s.hasBBox) {
+                        float sx = float(inv.a * px + inv.c * y + inv.e), sy = float(inv.b * px + inv.d * y + inv.f);
+                        if (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3]) { out[x - x0] = 0; continue; }
+                    }
+                    if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) { out[x - x0] = bg; continue; }
+                    if (useGrid) { out[x - x0] = gridAt(u, v); continue; }
+                    in[2 * n] = float(u);
+                    in[2 * n + 1] = float(v);
+                    idx[n++] = x - x0;
+                }
+                if (n) s.func->colors(in, n, got);
+                for (int i = 0; i < n; ++i) out[idx[i]] = got[i] | 0xff000000u;
+            }
+        }
         int W = 0;
         uint32_t bg = 0;
         uint32_t lutAt(float t) const { return S->lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))]; }
         uint32_t at(float x, float y, int ix, int r) const {
             float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
             const Shading& s = *S;
-            if (s.type == Shading::kTiling) return tileAt(sx, sy);
+            if (s.type == Shading::kTiling) return tile->direct ? tileDirect(ix, ifloor(y)) : tileAt(sx, sy);
             if (s.hasBBox && (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3])) return 0;
             switch (s.type) {
                 case 1: {
-                    float u = float(inv2.a * x + inv2.c * y + inv2.e), v = float(inv2.b * x + inv2.d * y + inv2.f);
-                    float fu = (u - s.domain[0]) / (s.domain[1] - s.domain[0]), fv = (v - s.domain[2]) / (s.domain[3] - s.domain[2]);
-                    if (!(fu >= 0 && fu <= 1 && fv >= 0 && fv <= 1)) return bg;
-                    int gx = std::clamp(int(fu * s.gw), 0, s.gw - 1), gy = std::clamp(int(fv * s.gh), 0, s.gh - 1);
-                    return s.grid[size_t(gy) * s.gw + gx] | 0xff000000u;
+                    double u = inv2.a * x + inv2.c * y + inv2.e, v = inv2.b * x + inv2.d * y + inv2.f;
+                    if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) return bg;
+                    if (useGrid) return gridAt(u, v);
+                    const float in[2] = {float(u), float(v)};
+                    return s.func->color(in) | 0xff000000u;
                 }
                 case 2: {
                     float t = ((sx - s.coords[0]) * dx + (sy - s.coords[1]) * dy) * il2;
@@ -1576,36 +1633,232 @@ private:
         return true;
     }
 
+    // Tiles and average colours are shared by a band and the bands it draws tiles with.
+    Band& cacheOwner() { return root_ ? *root_ : *this; }
+
+    // The tile of the tiling pattern being painted, drawn the first time a pixel needs it.
+    bool ensureTile() {
+        ShadeSampler& o = sampler_;
+        if (!o.S || o.S->type != Shading::kTiling || o.tile) return true;
+        if (o.tileTried) return false;
+        o.tileTried = true;
+        o.tile = tileFor(*o.S, o.tileRef, o.tileDev);
+        return o.tile != nullptr;
+    }
+
     const Tile* tileFor(const Shading& S, uint16_t ref, const Mat& dev) {
-        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d);
-        if (auto it = tiles_.find(key); it != tiles_.end()) return it->second.tw ? &it->second : nullptr;
-        Tile& t = tiles_[key];
-        if (tileDepth_ >= 3 || S.cell >= pd_.dls.size()) return nullptr;
-        double kx = std::hypot(dev.a, dev.b), ky = std::hypot(dev.c, dev.d);  // device px per pattern unit
-        double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
+        if (tileDepth_ >= kMaxTileDepth || S.cell >= pd_.dls.size()) return nullptr;
+        const double kx = std::hypot(dev.a, dev.b), ky = std::hypot(dev.c, dev.d);  // device px per pattern unit
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
         if (!(kx > 0) || !(ky > 0)) return nullptr;
-        // At least ~64 device px per tile side: the rounding of the tile size to whole pixels then drifts
-        // by < 1 px per tile, instead of skipping a tile pixel every few pixels (aliasing in tiny cells).
-        int nx = int(std::clamp(std::ceil(64.0 / (ax * kx)), 1.0, 256.0)), ny = int(std::clamp(std::ceil(64.0 / (ay * ky)), 1.0, 256.0));
-        t.spanX = float(ax * nx); t.spanY = float(ay * ny);
-        t.tw = int(std::clamp(std::ceil(t.spanX * kx), 1.0, 2048.0));
-        t.th = int(std::clamp(std::ceil(t.spanY * ky), 1.0, 2048.0));
+        if (stackSpent()) {  // tiles in tiles in tiles...: stop well before the thread's stack ends
+            st.dropped |= kDropPatternDepth;
+            return nullptr;
+        }
+        if (std::max(ax * kx, ay * ky) > kDirectAbove) return directTile(S, ref, dev);
+        Band& owner = cacheOwner();
+        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d);
+        if (auto it = owner.tiles_.find(key); it != owner.tiles_.end()) return it->second.tw ? &it->second : nullptr;
+        Tile& t = owner.tiles_[key];
         t.ox = S.bbox[0]; t.oy = S.bbox[1];
+        if (avgMode_ || std::min(ax * kx, ay * ky) < kAverageBelow) {
+            // A cell of a pixel or two shows only its average colour. This also ends patterns nested in
+            // ever smaller patterns: the average is computed once per pattern.
+            t.tw = t.th = 1;
+            t.spanX = float(ax); t.spanY = float(ay);
+            t.px.assign(1, averageOf(S, ref));
+            return &t;
+        }
+        // Each cell gets a whole number of tile pixels, so copies meet on pixel edges: copies meeting inside a
+        // pixel would each antialias their side and leave a seam. Sampling maps the true period onto them.
+        // At least ~64 px per tile side, so the tile is not drawn again for every few pixels.
+        const double cx = std::round(ax * kx), cy = std::round(ay * ky);
+        int nx = int(std::clamp(std::ceil(64.0 / cx), 1.0, 256.0)), ny = int(std::clamp(std::ceil(64.0 / cy), 1.0, 256.0));
+        t.spanX = float(ax * nx); t.spanY = float(ay * ny);
+        t.tw = int(nx * cx);
+        t.th = int(ny * cy);
         // Axis-aligned patterns (hatches) keep crisp nearest sampling; others are filtered.
         t.smooth = std::fabs(dev.b) > 1e-6 * kx || std::fabs(dev.c) > 1e-6 * ky;
+        // Cells this small make a texture: thin lines in them keep their true coverage instead of being
+        // drawn a pixel wide in every copy, which would darken the whole fill.
+        paintCells(S, t, false, std::min(ax * kx, ay * ky) < kTextureBelow);
+        if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
+            uint32_t a = q >> 24;
+            if (a == 0 || a == 255) continue;
+            uint32_t o = a << 24;
+            for (int k = 0; k < 3; ++k) o |= std::min(255u, (((q >> (8 * k)) & 0xff) * 255u + a / 2) / a) << (8 * k);
+            q = o;
+        }
+        return &t;
+    }
+
+    // A pattern whose cells are far larger than the view (a deep zoom) cannot be drawn one period at a time:
+    // the copies that meet the part of the band being painted are drawn there, in device space.
+    const Tile* directTile(const Shading& S, uint16_t ref, const Mat& dev) {
+        const Clip& cl = clips_.back();
+        const int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (x0 >= x1 || y0 >= y1) return nullptr;
+        Band& owner = cacheOwner();
+        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d, dev.e, dev.f, x0, y0, x1, y1);
+        if (auto it = owner.direct_.find(key); it != owner.direct_.end()) return it->second.tw ? &it->second : nullptr;
+        Tile& t = owner.direct_[key];
+        t.direct = true;
+        t.dx0 = x0; t.dy0 = y0;
+        const int tw = x1 - x0, th = y1 - y0;
+        Mat D = dev.mul(Mat{1, 0, 0, 1, double(-x0), double(-y0)});  // pattern space -> tile px
+        Mat inv;
+        if (!invert(D, inv)) return nullptr;
+        // The tile's corners in pattern space, and the copies whose BBox can meet them.
+        double px[4], py[4], u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
+        for (int i = 0; i < 4; ++i) {
+            const double X = (i & 1) ? tw : 0, Y = (i & 2) ? th : 0;
+            px[i] = inv.a * X + inv.c * Y + inv.e; py[i] = inv.b * X + inv.d * Y + inv.f;
+            u0 = std::min(u0, px[i]); u1 = std::max(u1, px[i]); v0 = std::min(v0, py[i]); v1 = std::max(v1, py[i]);
+        }
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
+        const double bx0 = S.bbox[0], by0 = S.bbox[1], bx1 = S.bbox[2], by1 = S.bbox[3];
+        const double ka = std::floor((u0 - bx1) / ax), kb = std::ceil((u1 - bx0) / ax);
+        const double la = std::floor((v0 - by1) / ay), lb = std::ceil((v1 - by0) / ay);
+        if (!(kb - ka <= 64 && lb - la <= 64)) return nullptr;
+        t.tw = tw; t.th = th;
+        t.px.assign(size_t(tw) * th, 0);
+        auto tb = std::make_unique<Band>(pd_, tw, tw, t.px.data(), opt_);
+        tb->transparent_ = true;
+        tb->tileDepth_ = tileDepth_ + 1;
+        tb->root_ = &owner;
+        tb->stackTop_ = stackTop_;
+        tb->updateSimple();
+        tb->begin(0, th);
+        // The BBox of a copy as a clip path (raw geometry, in pattern space).
+        DL box;
+        box.setFrame(bx0, by0, bx1, by1);
+        box.verbs = {uint8_t(Verb::Move), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Close)};
+        box.pts = {float(bx0), float(by0), float(bx1), float(by0), float(bx1), float(by1), float(bx0), float(by1)};
+        Cmd clipCmd{};
+        clipCmd.op = Op::ClipPush;
+        clipCmd.b = 5;
+        box.setBox(clipCmd, float(bx0), float(by0), float(bx1), float(by1));
+        const DL& cell = pd_.dls[S.cell];
+        for (double l = la; l <= lb; ++l)
+            for (double k = ka; k <= kb; ++k) {
+                const double dx = k * ax, dy = l * ay;  // the copies sit at every multiple of the steps
+                bool inside = true, apart = u1 - dx < bx0 || u0 - dx > bx1 || v1 - dy < by0 || v0 - dy > by1;
+                if (apart) continue;
+                for (int i = 0; i < 4 && inside; ++i)
+                    inside = px[i] - dx >= bx0 && px[i] - dx <= bx1 && py[i] - dy >= by0 && py[i] - dy <= by1;
+                Mat Tk = Mat{1, 0, 0, 1, dx, dy}.mul(D);
+                float sc = float(Tk.scale());
+                tb->clips_.resize(1);
+                tb->clips_[0] = Clip{0, 0, tw, th};
+                if (!inside) tb->pushClip(box, clipCmd, Tk);  // the view crosses the copy's edge
+                for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+            }
+        for (uint32_t& q : t.px) {  // premultiplied -> straight
+            uint32_t a = q >> 24;
+            if (a == 0 || a == 255) continue;
+            uint32_t o = a << 24;
+            for (int c = 0; c < 3; ++c) o |= std::min(255u, (((q >> (8 * c)) & 0xff) * 255u + a / 2) / a) << (8 * c);
+            q = o;
+        }
+        return &t;
+    }
+
+    // Average colour of one period of a tiling pattern (straight colour + alpha). The patterns its cell uses
+    // are averaged first, deepest first and without recursion, so patterns nested any number of levels deep
+    // cost one small drawing each.
+    uint32_t averageOf(const Shading& S, uint16_t ref) {
+        Band& owner = cacheOwner();
+        if (auto it = owner.avg_.find(ref); it != owner.avg_.end()) return it->second;
+        struct Item { uint16_t ref; bool expanded; };
+        std::vector<Item> todo{{ref, false}};
+        std::vector<uint16_t> kids;
+        while (!todo.empty()) {
+            Item& it = todo.back();
+            const uint16_t r = it.ref;
+            if (owner.avg_.count(r) || r == 0 || r > pd_.shadings.size()) { todo.pop_back(); continue; }
+            if (!it.expanded) {
+                it.expanded = true;
+                tilingKids(pd_.shadings[r - 1], kids);
+                for (uint16_t k : kids) {
+                    bool pending = false;  // already waiting below: a cycle
+                    for (const Item& t : todo) pending |= t.ref == k;
+                    if (!pending && !owner.avg_.count(k)) todo.push_back({k, false});
+                }
+                continue;
+            }
+            todo.pop_back();
+            owner.avg_[r] = 0;  // transparent to a cell that reaches itself while it is drawn
+            owner.avg_[r] = drawAverage(pd_.shadings[r - 1]);
+        }
+        (void)S;
+        return owner.avg_[ref];
+    }
+
+    // The tiling patterns that the cell of S paints with (through its forms too).
+    void tilingKids(const Shading& S, std::vector<uint16_t>& out) const {
+        out.clear();
+        if (S.type != Shading::kTiling || S.cell >= pd_.dls.size()) return;
+        std::vector<uint32_t> dls{S.cell};
+        for (size_t i = 0; i < dls.size() && i < 4096; ++i) {
+            for (const Cmd& c : pd_.dls[dls[i]].cmds) {
+                if (c.op == Op::Instance) {
+                    if (c.b < pd_.dls.size() && std::find(dls.begin(), dls.end(), c.b) == dls.end()) dls.push_back(c.b);
+                    continue;
+                }
+                if (c.op != Op::Path && c.op != Op::Glyphs) continue;
+                if (c.paint >= pd_.paints.size()) continue;
+                const Paint& p = pd_.paints[c.paint];
+                for (uint16_t r : {p.fillShade, p.strokeShade})
+                    if (r && r <= pd_.shadings.size() && pd_.shadings[r - 1].type == Shading::kTiling &&
+                        std::find(out.begin(), out.end(), r) == out.end())
+                        out.push_back(r);
+            }
+        }
+    }
+
+    uint32_t drawAverage(const Shading& S) {
+        Tile t;
+        t.tw = t.th = kAverageSide;
+        t.spanX = std::fabs(S.xstep); t.spanY = std::fabs(S.ystep);
+        t.ox = S.bbox[0]; t.oy = S.bbox[1];
+        // True coverage of thin lines: drawing them a pixel wide keeps a lone line visible, but here it
+        // would only darken the colour of the whole cell.
+        paintCells(S, t, /*average=*/true);
+        double sum[4] = {0, 0, 0, 0};
+        for (uint32_t q : t.px)
+            for (int k = 0; k < 4; ++k) sum[k] += (q >> (8 * k)) & 0xff;
+        const double n = double(t.px.size()), a = sum[3] / n;
+        uint32_t c = 0;
+        if (a >= 0.5) {
+            c = uint32_t(a + 0.5) << 24;
+            for (int k = 0; k < 3; ++k) c |= uint32_t(std::min(255.0, sum[k] / n * 255.0 / a + 0.5)) << (8 * k);
+        }
+        return c;
+    }
+
+    // Draws the copies of a pattern cell that fall in tile t (t.tw x t.th px over spanX x spanY pattern units
+    // from ox, oy), premultiplied, into t.px.
+    // average: drawn to be averaged (true coverage of thin lines; nested patterns by their average colour).
+    // exact: thin lines keep their true coverage.
+    void paintCells(const Shading& S, Tile& t, bool average = false, bool exact = false) {
         double sx = t.tw / double(t.spanX), sy = t.th / double(t.spanY);
         Mat T{sx, 0, 0, sy, -t.ox * sx, -t.oy * sy};  // pattern space -> tile pixels
         t.px.assign(size_t(t.tw) * t.th, 0);
-        Band tb(pd_, t.tw, t.tw, t.px.data(), opt_);
-        tb.transparent_ = true;
-        tb.tileDepth_ = tileDepth_ + 1;
-        tb.updateSimple();
+        auto tb = std::make_unique<Band>(pd_, t.tw, t.tw, t.px.data(), opt_);  // on the heap: tiles nest deep
+        tb->transparent_ = true;
+        tb->tileDepth_ = tileDepth_ + 1;
+        tb->root_ = &cacheOwner();
+        tb->stackTop_ = stackTop_;
+        if (average || exact) tb->thinFull_ = false;
+        tb->avgMode_ = average;
+        tb->updateSimple();
         const DL& cell = pd_.dls[S.cell];
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
         float bw = S.bbox[2] - S.bbox[0], bh = S.bbox[3] - S.bbox[1];
         int K = int(std::min(320.0, std::ceil((bw + t.spanX) / ax) + 1)), L = int(std::min(320.0, std::ceil((bh + t.spanY) / ay) + 1));
         const int BH = std::max(4, opt_.bandH);
         for (int y0 = 0; y0 < t.th; y0 += BH) {
-            tb.begin(y0, std::min(t.th, y0 + BH));
+            tb->begin(y0, std::min(t.th, y0 + BH));
             for (int l = -L; l <= L; ++l)
                 for (int k = -K; k <= K; ++k) {
                     float dx = k * S.xstep, dy = l * S.ystep;
@@ -1615,20 +1868,12 @@ private:
                     int rx0 = std::max(0, ifloor((S.bbox[0] + dx - t.ox) * sx)), rx1 = std::min(t.tw, iceil((S.bbox[2] + dx - t.ox) * sx));
                     int ry0 = std::max(y0, ifloor((S.bbox[1] + dy - t.oy) * sy)), ry1 = std::min(std::min(t.th, y0 + BH), iceil((S.bbox[3] + dy - t.oy) * sy));
                     if (rx0 >= rx1 || ry0 >= ry1) continue;
-                    tb.clips_.resize(1);
-                    tb.clips_[0] = Clip{rx0, ry0, rx1, ry1};
+                    tb->clips_.resize(1);
+                    tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
                     float sc = float(Tk.scale());
-                    for (const Cmd& cc : cell.cmds) tb.cmd(cell, cc, Tk, sc, 1, true);
+                    for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
                 }
         }
-        if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
-            uint32_t a = q >> 24;
-            if (a == 0 || a == 255) continue;
-            uint32_t o = a << 24;
-            for (int k = 0; k < 3; ++k) o |= std::min(255u, (((q >> (8 * k)) & 0xff) * 255u + a / 2) / a) << (8 * k);
-            q = o;
-        }
-        return &t;
     }
 
     const ShadeSampler* prepShade(uint16_t ref, const Mat& M) {
@@ -1642,10 +1887,15 @@ private:
         Mat dev = S.m.mul(M);
         if (!invert(dev, o.inv)) return nullptr;
         if (S.type == Shading::kTiling) {
-            o.tile = tileFor(S, ref, dev);
-            if (!o.tile) return nullptr;
+            if (S.cell >= pd_.dls.size()) return nullptr;
+            o.tileRef = ref;  // drawn when a pixel needs it: a fill whose box meets the band may still miss it
+            o.tileDev = dev;
         } else if (S.type == 1) {
-            if (!invert(S.fmat.mul(dev), o.inv2) || S.grid.empty()) return nullptr;
+            const Mat F = S.fmat.mul(dev);  // domain -> device
+            if (!invert(F, o.inv2) || !S.func || S.grid.size() != size_t(Shading::kGrid) * Shading::kGrid) return nullptr;
+            const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
+            const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
+            o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
         } else if (S.type == 2) {
             o.dx = S.coords[2] - S.coords[0]; o.dy = S.coords[3] - S.coords[1];
             float l2 = o.dx * o.dx + o.dy * o.dy;
@@ -1775,7 +2025,7 @@ private:
         ensureMask(int(clips_.size()) - 1);
         const Clip& cl = clips_.back();
         const ShadeSampler* sh = prepShade(p.fillShade, M);
-        if (!sh) return;
+        if (!sh || !ensureTile()) return;
         float alpha = (p.fill >> 24) / 255.f;
         int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
         if (validBox(d.box(c))) {
@@ -1788,6 +2038,16 @@ private:
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             const uint8_t* m = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            if (sh->S->type == 1 && x1 > x0) {  // the function evaluated for the whole row
+                rowCols_.resize(size_t(x1 - x0));
+                sh->type1Row(x0, x1, y + 0.5f, rowCols_.data());
+                for (int x = x0; x < x1; ++x) {
+                    float a = alpha * (m ? m[x] / 255.f : 1.f);
+                    uint32_t col = rowCols_[size_t(x - x0)];
+                    if (a > kMinCov && (col >> 24)) put(row[x], col, a * float(col >> 24) * (1.f / 255.f));
+                }
+                continue;
+            }
             for (int x = x0; x < x1; ++x) {
                 float a = alpha * (m ? m[x] / 255.f : 1.f);
                 if (a <= kMinCov) continue;
@@ -2046,7 +2306,7 @@ private:
         if (validBox(d.box(c))) {
             DevBox b = xfBox(M, d.box(c));
             multi = ifloor(b.y0 / maxH_) != ifloor(b.y1 / maxH_);
-            lastY = iceil(b.y1) + 2;
+            lastY = int(std::min<int64_t>(int64_t(iceil(b.y1)) + 2, INT32_MAX));  // a path far beyond the view
         } else {
             multi = c.c >= 64;
         }
@@ -2097,6 +2357,20 @@ private:
     std::vector<std::vector<uint32_t>> b0Bufs_;
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
+    static constexpr int kMaxTileDepth = 64;
+    static constexpr double kAverageBelow = 2;  // px: smaller pattern cells are drawn in their average colour
+    static constexpr int kAverageSide = 32;     // px per side when drawing a cell to average it
+    static constexpr double kTextureBelow = 16;  // px: thin lines in smaller cells keep their true coverage
+    static constexpr double kDirectAbove = 2048; // px: larger cells are drawn over the view, not per period
+    std::map<std::tuple<uint16_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
+    Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
+    bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
+    static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use
+    bool stackSpent() const {
+        char probe;
+        return stackTop_ && stackTop_ - &probe > kStackBudget;  // the stack grows down on every target
+    }
+    std::map<uint16_t, uint32_t> avg_;          // average colour per tiling pattern
     // device-space vertices of the lattice level last used by meshBuffer
     uint16_t latKey_ = 0;
     size_t latLevel_ = 0;
@@ -2137,10 +2411,14 @@ private:
 
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+    // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
+    // thread may have little stack (512 KB on Apple platforms).
+    const char* stackTop_ = nullptr;
 
 private:
     RasterOptions opt_;
     std::map<std::tuple<uint16_t, double, double, double, double>, Tile> tiles_;
+    std::vector<uint32_t> rowCols_;  // type 1 shading colours of one run
     const ShadeSampler* shade_ = nullptr;  // per-pixel colour for composite (shading patterns)
     ShadeSampler sampler_;
     std::vector<uint32_t> meshBuf_;
@@ -2408,6 +2686,8 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     auto work = [&](int t) {
         Band band(pd, vp.w, vp.w, pixels, opt);
         band.latShare_ = &latShare;
+        char top;
+        band.stackTop_ = &top;
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;

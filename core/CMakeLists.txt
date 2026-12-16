@@ -24,4 +24,5 @@ add_library(Lamina::core ALIAS lamina_core)
 target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib freetype Lamina::lcms2
                                           Lamina::openjp2 Lamina::turbojpeg)
+set_target_properties(lamina_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 lamina_warnings(lamina_core)

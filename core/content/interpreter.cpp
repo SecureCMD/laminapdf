@@ -271,6 +271,8 @@ public:
         else { ownColor_ = std::make_shared<ColorStore>(doc); color_ = ownColor_.get(); }
     }
 
+    bool cancelled() const { return cancelled_; }
+
     void runPage(const Page& pg) {
         out_.dls.emplace_back();
         {   // box frame: the page box with a full page of margin on every side
@@ -382,6 +384,8 @@ private:
     std::shared_ptr<ColorStore> ownColor_;  // shared with type 1 shadings, which convert colours when drawn
     PageDL& out_;
     const InterpOptions& opt_;
+    bool cancelled_ = false;
+    uint32_t cancelTick_ = 0;
     std::pmr::monotonic_buffer_resource tmp_;
     std::unordered_map<const Dict*, std::unique_ptr<FontInfo>> fonts_;
     std::map<std::pair<const Dict*, std::string>, std::unique_ptr<CSInfo>> cs_;
@@ -1609,6 +1613,7 @@ private:
         int tokN = nops_;
         size_t tokA = arr_.size();
         bool win = kWindow;
+        if (cancelled_) return;
         for (;;) {
             if (p >= end) {
                 if (!kWindow || !win) break;
@@ -1791,6 +1796,10 @@ private:
                     inlineImage(c, p, end);
                 } else if (!g_lexOnly) {
                     exec(c, k);
+                }
+                if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed)) {
+                    cancelled_ = true;
+                    return;
                 }
             }
             nops_ = 0;
@@ -2325,10 +2334,13 @@ private:
 
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
+    bool cancelled;
     {
         Interp in(doc, out, opt);
         in.runPage(page);
+        cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }
+    if (cancelled) return false;
     if (opt.compact) compactDL(out);
     return true;
 }

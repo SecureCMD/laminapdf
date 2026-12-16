@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // CPU rasterizer for display lists: band-parallel, signed-area coverage.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -27,6 +28,10 @@ struct RasterOptions {
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;
+    int stride = 0;  // pixels per row of the output (0: the viewport width)
+    // Checked before each band and each image decode: once set, the call returns early, leaving the output
+    // partly drawn, and reports it in RasterStats::cancelled.
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 struct RasterStats {
@@ -35,6 +40,7 @@ struct RasterStats {
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
+    bool cancelled = false;
 };
 
 // Spatial index over the top-level commands of a page, built once per page (the real engine keeps one per
@@ -46,12 +52,11 @@ struct PageIndex {
     std::vector<uint32_t> always;   // commands without a usable bbox
     std::vector<uint32_t> clips;    // ClipPush/ClipPop, in order
     std::vector<uint32_t> popOf;    // for each command: matching ClipPop index if it is a ClipPush
-    mutable std::vector<uint32_t> stamp;
-    mutable uint32_t epoch = 0;
 };
 void buildIndex(const PageDL& pd, PageIndex& ix);
 
-// pixels: w*h RGBA8 (R in the low byte), cleared by the caller.
+// pixels: h rows of opt.stride (or w) RGBA8 pixels (R in the low byte), cleared by the caller. The page is
+// drawn opaque: alpha is 255 wherever the caller's background was.
 void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
                const PageIndex* ix = nullptr);
 

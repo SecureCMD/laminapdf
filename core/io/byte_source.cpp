@@ -32,6 +32,17 @@ private:
     size_t n_;
 };
 
+class OwnedSource final : public ByteSource {
+public:
+    OwnedSource(std::unique_ptr<uint8_t[]> d, size_t n) : d_(std::move(d)), n_(n) {}
+    const uint8_t* data() const override { return d_.get(); }
+    size_t size() const override { return n_; }
+
+private:
+    std::unique_ptr<uint8_t[]> d_;
+    size_t n_;
+};
+
 // An empty file cannot be mapped; it is represented by an empty memory source.
 const uint8_t kEmpty[1] = {0};
 
@@ -89,6 +100,11 @@ std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size) {
     return std::make_unique<MemorySource>(size ? data : kEmpty, size);
 }
 
+std::unique_ptr<ByteSource> adoptMemory(std::unique_ptr<uint8_t[]> data, size_t size) {
+    if (!size) return std::make_unique<MemorySource>(kEmpty, 0);
+    return std::make_unique<OwnedSource>(std::move(data), size);
+}
+
 #ifdef _WIN32
 std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
     HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -119,31 +135,37 @@ std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
     }
     return std::make_unique<MappedFile>(f, m, static_cast<const uint8_t*>(v), size_t(sz.QuadPart));
 }
+
+std::unique_ptr<ByteSource> mapFd(int, std::string& err) {
+    err = "file descriptors are not supported on this platform";
+    return nullptr;
+}
 #else
+std::unique_ptr<ByteSource> mapFd(int fd, std::string& err) {
+    struct stat st {};
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0) {
+        err = "cannot read file size";
+        return nullptr;
+    }
+    size_t n = size_t(st.st_size);
+    if (n == 0) return std::make_unique<MappedFile>(kEmpty, 0);
+    void* m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) {
+        err = "cannot map file";
+        return nullptr;
+    }
+    return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n);
+}
+
 std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         err = "cannot open file";
         return nullptr;
     }
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 0) {
-        ::close(fd);
-        err = "cannot read file size";
-        return nullptr;
-    }
-    size_t n = size_t(st.st_size);
-    if (n == 0) {
-        ::close(fd);
-        return std::make_unique<MappedFile>(kEmpty, 0);
-    }
-    void* m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    auto s = mapFd(fd, err);
     ::close(fd);  // the mapping keeps the file referenced
-    if (m == MAP_FAILED) {
-        err = "cannot map file";
-        return nullptr;
-    }
-    return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n);
+    return s;
 }
 #endif
 

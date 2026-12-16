@@ -21,6 +21,7 @@ include(Dependencies)
 include(Warnings)
 
 add_subdirectory(core)
+add_subdirectory(capi)
 if(LAMINA_TOOLS)
   add_subdirectory(tools/render-cli)
 endif()

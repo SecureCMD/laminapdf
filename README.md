@@ -49,6 +49,16 @@ lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 
 The API is not stable before version 1.0.
 
+### Example viewer
+
+[`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
+file, move between pages, zoom and pan. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+otherwise fetched).
+
+```sh
+lamina-viewer [--page N] [--zoom F] [--fit-width] [--screenshot out.png] file.pdf
+```
+
 ## Building
 
 CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at
@@ -65,6 +75,7 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_TESTS` | top-level | Unit tests |
 | `LAMINA_TOOLS` | top-level | `lamina-render` |
 | `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
+| `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
 

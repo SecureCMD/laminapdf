@@ -218,12 +218,13 @@ TEST_CASE("filters: parallel inflate of truncated and damaged streams stops wher
         const std::vector<uint8_t> t(z.begin(), z.begin() + ptrdiff_t(cut));
         bad += !parallelMatches(t, 4096, 4);
     }
+    CHECK(z.size() > 64);
     uint32_t r = 5;
     for (int k = 0; k < 24; ++k) {
         auto d = z;
         r = r * 1664525u + 1013904223u;
         const size_t at = 2 + (r >> 8) % (d.size() - 2);
-        d[at] ^= uint8_t(1 + (r & 0x7f));
+        if (at < d.size()) d[at] ^= uint8_t(1 + (r & 0x7f));  // always true; tells GCC the write is in bounds
         bad += !parallelMatches(d, 4096, 4);
     }
     CHECK(bad == 0);

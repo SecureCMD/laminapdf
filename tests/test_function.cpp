@@ -206,3 +206,38 @@ TEST_CASE("function: PostScript branches, and stacks whose depth depends on the 
     count->eval(&x, &y);
     CHECK(near(y, 10.25f));
 }
+
+TEST_CASE("function: PostScript repeats that cycle give the same result as running every pass") {
+    std::string flip = "{ 0\n", wrap = "{ 0\n";
+    for (int i = 0; i < 1001; ++i) {
+        flip += "exch 1 exch sub exch 1 add\n";     // x flips with period 2; n only counts
+        wrap += "1 add dup 7 ge { 7 sub } if\n";    // n counts modulo 7: it decides a branch
+    }
+    flip += "}";
+    wrap += "}";
+    Fixture fx(withFunctions({
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1 0 2000]", flip),
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1 0 2000]", wrap),
+    }));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto f = fx.fn(4), g = fx.fn(5);
+    CHECK(f && g);
+    if (!f || !g) return;
+    float in[20], out[40], one[2];
+    for (int i = 0; i < 20; ++i) in[i] = (i + 0.5f) / 20;
+    f->evalBatch(in, out, 20);
+    int bad = 0;
+    for (int i = 0; i < 20; ++i) {
+        f->eval(&in[i], one);
+        bad += !near(out[2 * i], 1 - in[i]) || out[2 * i + 1] != 1001.f || one[0] != out[2 * i] || one[1] != 1001.f;
+    }
+    CHECK(bad == 0);
+    g->evalBatch(in, out, 20);
+    bad = 0;
+    for (int i = 0; i < 20; ++i) {
+        g->eval(&in[i], one);
+        bad += out[2 * i] != in[i] || out[2 * i + 1] != float(1001 % 7) || one[1] != out[2 * i + 1];
+    }
+    CHECK(bad == 0);
+}

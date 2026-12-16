@@ -388,6 +388,8 @@ public:
         for (int i = 0; i < nIn; ++i) R[i] = x[i];
         std::copy(consts.begin(), consts.end(), R + kHomes);
         uint32_t left = 0;
+        int counter = -1;
+        CycleSearch cs;
         const RInstr* const base = rcode.data();
         const RInstr* const end = base + rcode.size();
         const RInstr* I = base;
@@ -397,11 +399,24 @@ public:
                 case rMov: R[J.d] = R[J.a]; break;
                 case rBrz: if (R[J.a] == 0) I = base + J.to; break;
                 case rJump: I = base + J.to; break;
-                case rRepeat: left = J.to; std::copy(R, R + J.d, seen); break;
+                case rRepeat:
+                    left = J.to;
+                    std::copy(R, R + J.d, seen);
+                    counter = int(J.a) - 1;
+                    cs = CycleSearch{};
+                    break;
                 case rRepeatEnd: {
                     bool same = std::equal(R, R + J.d, seen);
                     std::copy(R, R + J.d, seen);
-                    if (--left != 0 && !same) I = base + J.to;
+                    if (--left != 0 && !same) {
+                        if (counter >= 0) {
+                            double add = 0;
+                            const uint32_t skip = skipPeriods(cs, R, J.d, counter, left, add);
+                            if (skip) { left -= skip; R[counter] += add; seen[counter] = R[counter]; }
+                            if (left == 0) break;
+                        }
+                        I = base + J.to;
+                    }
                     break;
                 }
                 case kAdd: R[J.d] = R[J.a] + R[J.b]; break;
@@ -432,6 +447,12 @@ public:
             for (int l = 0; l < L; ++l) R[kHomes + c][l] = consts[c];
         struct Frame { uint32_t saved, elseMask, elseAt, merge, left; };
         Frame F[96];
+        // the repeat with a counter running now (it holds no other repeat): per lane, its cycle search, and for
+        // a lane that found its period, the passes it still runs before taking the skip and stopping
+        int counter = -1;
+        CycleSearch cs[L];
+        int32_t stopIn[L];
+        double bonus[L];
         int fp = 0;
         const uint32_t all = n >= 32 ? ~0u : (1u << n) - 1;
         uint32_t M = all;
@@ -482,6 +503,9 @@ public:
                     if (fp >= 95) return runEach(in, out, n);
                     F[fp++] = {M, 0, 0, ~0u, J.to};
                     for (int k = 0; k < J.d; ++k) std::copy(R[k], R[k] + L, seen[k]);
+                    counter = int(J.a) - 1;
+                    if (counter >= 0)
+                        for (int l = 0; l < L; ++l) { cs[l] = CycleSearch{}; stopIn[l] = -1; }
                     break;
                 case rRepeatEnd: {
                     Frame& f = F[fp - 1];
@@ -492,7 +516,25 @@ public:
                             seen[k][l] = R[k][l];
                         }
                     M &= moved;  // lanes whose block changed nothing are done
-                    if (--f.left == 0 || M == 0) M = F[--fp].saved;
+                    if (counter >= 0 && f.left > 1) {
+                        for (int l = 0; l < L; ++l) {
+                            if (!(M >> l & 1)) continue;
+                            if (stopIn[l] >= 0) {
+                                if (--stopIn[l] == 0) { R[counter][l] += bonus[l]; M &= ~(1u << l); }
+                                continue;
+                            }
+                            double h[kHomes];
+                            for (int k = 0; k < J.d; ++k) h[k] = R[k][l];
+                            double add = 0;
+                            const uint32_t skip = skipPeriods(cs[l], h, J.d, counter, f.left - 1, add);
+                            if (!skip) continue;
+                            // the passes left after the skip still run; then the lane stops with the skipped ones added
+                            stopIn[l] = int32_t(f.left - 1 - skip);
+                            bonus[l] = add;
+                            if (stopIn[l] == 0) { R[counter][l] += add; M &= ~(1u << l); }
+                        }
+                    }
+                    if (--f.left == 0 || M == 0) { M = F[--fp].saved; counter = -1; }
                     else pc = J.to;
                     break;
                 }
@@ -741,7 +783,123 @@ public:
         }
         for (int i = 0; i < nOut; ++i) outRegs.push_back(regOf(C, C.st[C.st.size() - size_t(nOut) + size_t(i)]));
         if (!C.ok) { rcode.clear(); consts.clear(); outRegs.clear(); return; }
+        for (size_t i = 0; i < rcode.size(); ++i)
+            if (rcode[i].op == rRepeat) rcode[i].a = uint16_t(findCounter(i) + 1);
         compiled = true;
+    }
+
+    // A repeat's counter: a home the block only adds integer constants to, which nothing else in the block
+    // depends on (no condition, no other home). The rest of the state then decides the path through each
+    // pass, and once it cycles with period p the counter grows by the same D every p passes: whole periods
+    // can be skipped, adding D for each (see skipPeriods), with the result of running them all. -1 if none.
+    int findCounter(size_t at) const {
+        const int d = rcode[at].d;
+        size_t end = at + 1;
+        while (end < rcode.size() && !(rcode[end].op == rRepeatEnd && rcode[end].to == at + 1)) {
+            if (rcode[end].op == rRepeat) return -1;  // nested repeats: not analysed
+            ++end;
+        }
+        if (end >= rcode.size() || d == 0) return -1;
+        const int tb = tempBase();
+        auto integralConst = [&](uint16_t r) {
+            if (r < kHomes || r >= tb) return false;
+            const double v = consts[size_t(r - kHomes)];
+            return std::isfinite(v) && v == std::trunc(v) && std::fabs(v) < 1e9;
+        };
+        for (int k = 0; k < d; ++k) {
+            enum : uint8_t { Free, Aff, Oth };  // no counter in it; counter + integer constants; anything else
+            std::vector<uint8_t> st(kMaxRegs, Free);
+            std::vector<uint32_t> wroteEnd(kMaxRegs, 0);  // end of the region of a temporary's last write
+            std::vector<uint32_t> regionEnds;             // ends of the branch regions around pc
+            st[size_t(k)] = Aff;
+            bool ok = true;
+            for (size_t pc = at + 1; pc < end && ok; ++pc) {
+                while (!regionEnds.empty() && pc >= regionEnds.back()) regionEnds.pop_back();
+                const RInstr& J = rcode[pc];
+                const uint32_t here = regionEnds.empty() ? uint32_t(end) : regionEnds.back();
+                auto readOk = [&](uint16_t r) {  // temporaries must not carry anything from the previous pass
+                    if (r < kHomes || r < tb) return true;
+                    return wroteEnd[r] != 0 && pc < wroteEnd[r];
+                };
+                auto write = [&](uint16_t r, uint8_t v) {
+                    if (r >= tb) {  // a temporary only lives in its region (readOk)
+                        st[r] = v;
+                        wroteEnd[r] = here;
+                    } else {        // a home under a branch keeps either value past it
+                        st[r] = regionEnds.empty() || st[r] == v ? v : Oth;
+                    }
+                };
+                switch (J.op) {
+                    case rBrz: {
+                        if (!readOk(J.a) || st[J.a] != Free) { ok = false; break; }
+                        const uint32_t stop = J.b ? rcode[J.to - 1].to : J.to;  // the whole if or ifelse
+                        regionEnds.push_back(stop);
+                        break;
+                    }
+                    case rJump: break;
+                    case rMov:
+                        if (!readOk(J.a)) { ok = false; break; }
+                        write(J.d, st[J.a]);
+                        break;
+                    case kAdd: case kSub: {
+                        if (!readOk(J.a) || !readOk(J.b)) { ok = false; break; }
+                        const uint8_t a = st[J.a], b = st[J.b];
+                        uint8_t v = Oth;
+                        if (a == Free && b == Free) v = Free;
+                        else if (a == Aff && b == Free && integralConst(J.b)) v = Aff;
+                        else if (J.op == kAdd && b == Aff && a == Free && integralConst(J.a)) v = Aff;
+                        write(J.d, v);
+                        break;
+                    }
+                    default: {
+                        const bool bin = psBinary(PsOp(J.op));
+                        if (!readOk(J.a) || (bin && !readOk(J.b))) { ok = false; break; }
+                        write(J.d, st[J.a] == Free && (!bin || st[J.b] == Free) ? Free : Oth);
+                    }
+                }
+            }
+            if (!ok || st[size_t(k)] != Aff) continue;
+            for (int j = 0; j < d && ok; ++j)
+                if (j != k && st[size_t(j)] != Free) ok = false;
+            if (ok) return k;
+        }
+        return -1;
+    }
+
+    // Brent's cycle search over a repeat's state without its counter, one per evaluation (or lane).
+    struct CycleSearch {
+        double snap[kHomes], count = 0;
+        uint32_t since = 0, power = 1;  // passes since the snapshot; the next snapshot is taken after 'power'
+        bool snapped = false, off = false;
+    };
+    // At the end of a pass, with 'left' passes still to run after it: if the state (but the counter) is back to
+    // the snapshot's, returns how many passes can be skipped and what they add to the counter. Exact: the counter
+    // only adds integers, and stays below 2^53.
+    static uint32_t skipPeriods(CycleSearch& c, const double* homes, int d, int k, uint32_t left, double& add) {
+        if (c.off) return 0;
+        if (c.snapped) {
+            ++c.since;
+            bool same = true;
+            for (int j = 0; j < d && same; ++j)
+                if (j != k && std::memcmp(&homes[j], &c.snap[j], sizeof(double)) != 0) same = false;
+            if (same) {
+                c.off = true;  // one skip: what is left after it is shorter than a period
+                const uint32_t p = c.since, m = left / p;
+                const double D = homes[k] - c.count;
+                if (m == 0 || !(D == std::trunc(D)) ||
+                    !(std::fabs(homes[k]) + double(m) * std::fabs(D) < 9007199254740992.0))
+                    return 0;
+                add = double(m) * D;
+                return m * p;
+            }
+            if (c.since < c.power) return 0;
+            c.power *= 2;  // a new snapshot, twice as far
+        }
+        std::copy(homes, homes + d, c.snap);
+        c.count = homes[k];
+        c.since = 0;
+        c.snapped = true;
+        return 0;
     }
 
 private:

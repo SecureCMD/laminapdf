@@ -2,6 +2,9 @@
  * SPDX-License-Identifier: MIT
  * The C API from C99: the header compiles as C, and the calls behave as documented. */
 #define _CRT_SECURE_NO_WARNINGS
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* fileno */
+#endif
 #include <laminapdf/laminapdf.h>
 
 #include <stdio.h>

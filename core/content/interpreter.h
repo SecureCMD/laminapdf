@@ -3,6 +3,8 @@
 // Content stream interpreter: executes a page's content streams (and its annotation appearances) into an
 // immutable display list. No rasterization happens here.
 #pragma once
+#include <atomic>
+
 #include "displaylist/display_list.h"
 #include "syntax/document.h"
 
@@ -18,8 +20,11 @@ struct InterpOptions {
     // holding every path of the page until the end. The result is compacted either way.
     bool compact = false;
     size_t compactBatchPts = size_t(1) << 20;  // raw point coordinates per batch (small in tests)
+    // Checked between operators: once set, interpretation stops and interpretPage returns false.
+    const std::atomic<bool>* cancel = nullptr;
 };
 
+// Returns false when opt.cancel stopped it (the display list is then incomplete).
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt);
 
 }  // namespace lamina

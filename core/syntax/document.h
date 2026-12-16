@@ -77,6 +77,8 @@ public:
     size_t fileSize() const { return size_; }
     size_t objectCount() const { return xref_.size(); }
     const Obj& trailer() const { return trailer_; }
+    // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.
+    double version();
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
     std::pmr::memory_resource* arena() { return &arena_; }

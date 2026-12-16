@@ -1,0 +1,329 @@
+/* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+ * SPDX-License-Identifier: MIT
+ * The C API from C99: the header compiles as C, and the calls behave as documented. */
+#define _CRT_SECURE_NO_WARNINGS
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* fileno */
+#endif
+#include <laminapdf/laminapdf.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failed = 0, g_checks = 0;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        ++g_checks;                                                      \
+        if (!(c)) {                                                      \
+            ++g_failed;                                                  \
+            fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+        }                                                                \
+    } while (0)
+
+/* ---- a two-page PDF with a correct cross-reference table ---- */
+
+static char g_pdf[4096];
+static size_t g_pdfLen = 0;
+
+static void put(const char* s) {
+    size_t n = strlen(s);
+    memcpy(g_pdf + g_pdfLen, s, n);
+    g_pdfLen += n;
+}
+
+static void buildPdf(void) {
+    /* Page 1: 200 x 100, left half red. Page 2: same box, /Rotate 90, all blue. */
+    static const char* objs[] = {
+        "<< /Type /Catalog /Pages 2 0 R /Version /2.0 >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>",
+        NULL, /* stream 4 */
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 /Contents 6 0 R >>",
+        NULL, /* stream 6 */
+    };
+    static const char* c4 = "1 0 0 rg 0 0 100 100 re f";
+    static const char* c6 = "0 0 1 rg 0 0 200 100 re f";
+    size_t offs[7];
+    char buf[256];
+    int i;
+    g_pdfLen = 0;
+    put("%PDF-1.7\n");
+    for (i = 1; i <= 6; ++i) {
+        offs[i] = g_pdfLen;
+        snprintf(buf, sizeof buf, "%d 0 obj\n", i);
+        put(buf);
+        if (objs[i - 1]) {
+            put(objs[i - 1]);
+        } else {
+            const char* c = i == 4 ? c4 : c6;
+            snprintf(buf, sizeof buf, "<< /Length %u >>\nstream\n", (unsigned)strlen(c));
+            put(buf);
+            put(c);
+            put("\nendstream");
+        }
+        put("\nendobj\n");
+    }
+    {
+        size_t xref = g_pdfLen;
+        put("xref\n0 7\n0000000000 65535 f \n");
+        for (i = 1; i <= 6; ++i) {
+            snprintf(buf, sizeof buf, "%010u 00000 n \n", (unsigned)offs[i]);
+            put(buf);
+        }
+        snprintf(buf, sizeof buf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%u\n%%%%EOF\n", (unsigned)xref);
+        put(buf);
+    }
+}
+
+/* ---- helpers ---- */
+
+static const unsigned char* px(const lp_bitmap* b, int x, int y) {
+    return (const unsigned char*)b->pixels + (size_t)y * b->stride + (size_t)x * 4;
+}
+
+static int is(const unsigned char* p, int r, int g, int b) {
+    return p[0] == r && p[1] == g && p[2] == b && p[3] == 255;
+}
+
+static int g_releases = 0, g_closes = 0;
+static void onRelease(void* user) {
+    (void)user;
+    ++g_releases;
+}
+static void onClose(void* user) {
+    (void)user;
+    ++g_closes;
+}
+static size_t readMem(void* user, uint64_t offset, void* dst, size_t n) {
+    (void)user;
+    if (offset >= g_pdfLen) return 0;
+    if (n > g_pdfLen - (size_t)offset) n = g_pdfLen - (size_t)offset;
+    if (n > 100) n = 100; /* short reads: the engine must loop */
+    memcpy(dst, g_pdf + offset, n);
+    return n;
+}
+static size_t readFail(void* user, uint64_t offset, void* dst, size_t n) {
+    (void)user, (void)offset, (void)dst, (void)n;
+    return 0;
+}
+
+int main(void) {
+    lp_context* ctx = NULL;
+    lp_document* doc = NULL;
+    lp_page* page = NULL;
+    lp_context_options co;
+    lp_document_info info;
+    lp_page_box box;
+    lp_render_params rp;
+    lp_bitmap bmp;
+    unsigned char* mem;
+    double m[6];
+
+    buildPdf();
+    CHECK(lp_version() == LAMINAPDF_VERSION);
+    CHECK(strcmp(lp_version_string(), LAMINAPDF_VERSION_STRING) == 0);
+
+    /* context */
+    lp_context_options_init(&co);
+    co.size = 4;
+    CHECK(lp_context_create(&co, &ctx) == LP_ERR_ARGUMENT && ctx == NULL);
+    CHECK(strlen(lp_error_message()) > 0);
+    lp_context_options_init(&co);
+    co.threads = 3;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK && ctx != NULL);
+
+    /* errors when opening */
+    CHECK(lp_document_open_file(ctx, "/nonexistent/dir/file.pdf", NULL, &doc) == LP_ERR_IO && doc == NULL);
+    CHECK(lp_document_open_memory(ctx, "not a pdf at all", 16, NULL, onRelease, NULL, &doc) == LP_ERR_FORMAT);
+    CHECK(g_releases == 1); /* released on failure too */
+    g_releases = 0;
+
+    /* open from memory; the release callback runs only when the last page is closed */
+    CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, onRelease, NULL, &doc) == LP_OK);
+    lp_document_info_init(&info);
+    CHECK(lp_document_get_info(doc, &info) == LP_OK);
+    CHECK(info.page_count == 2);
+    CHECK(info.encrypted == 0 && info.repaired == 0 && info.permissions == -1);
+    CHECK(info.pdf_version > 1.95 && info.pdf_version < 2.05); /* the catalog's /Version is later */
+    CHECK(lp_document_complete_pages(doc) == LP_OK);
+
+    lp_page_box_init(&box);
+    CHECK(lp_document_page_box(doc, 2, &box) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_page_box(doc, 1, &box) == LP_OK);
+    CHECK(box.rotate == 90 && box.x1 == 200 && box.y1 == 100);
+    CHECK(lp_fit_height(&box, 100) == 200); /* rotated: 100 wide, 200 tall */
+    CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
+    CHECK(box.rotate == 0 && lp_fit_height(&box, 200) == 100);
+
+    CHECK(lp_page_load(doc, 5, NULL, &page) == LP_ERR_ARGUMENT && page == NULL);
+    CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK && page != NULL);
+    CHECK(lp_page_dropped(page) == 0);
+    lp_document_close(doc); /* the page keeps it alive */
+    CHECK(g_releases == 0);
+
+    /* render: RGBA, 200 x 100 with a padded stride whose padding must stay untouched */
+    mem = (unsigned char*)malloc(100 * 1000);
+    memset(mem, 0xab, 100 * 1000);
+    bmp.pixels = mem;
+    bmp.width = 200;
+    bmp.height = 100;
+    bmp.stride = 1000;
+    bmp.format = LP_RGBA8;
+    lp_render_params_init(&rp);
+    lp_fit_matrix(&box, 200, 1.0, rp.matrix);
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+    CHECK(is(px(&bmp, 150, 50), 255, 255, 255));
+    CHECK(mem[800] == 0xab && mem[999] == 0xab && mem[99 * 1000 + 800] == 0xab);
+
+    /* BGRA */
+    bmp.format = LP_BGRA8_PREMULTIPLIED;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 0, 0, 255));
+
+    /* native */
+    bmp.format = LP_PIXEL_NATIVE;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+#if defined(__APPLE__) || defined(_WIN32)
+    CHECK(is(px(&bmp, 10, 50), 0, 0, 255));
+#else
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+#endif
+
+    /* background colour, 0xAARRGGBB */
+    bmp.format = LP_RGBA8;
+    rp.background = 0xff00ff00u;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 150, 50), 0, 255, 0) && is(px(&bmp, 10, 50), 255, 0, 0));
+
+    /* background alpha 0: the bitmap's pixels are the backdrop (in its own format) */
+    {
+        int x, y;
+        bmp.format = LP_BGRA8;
+        for (y = 0; y < 100; ++y)
+            for (x = 0; x < 200; ++x) {
+                unsigned char* q = mem + (size_t)y * 1000 + (size_t)x * 4;
+                q[0] = 200, q[1] = 100, q[2] = 50, q[3] = 255; /* B G R A */
+            }
+        rp.background = 0;
+        CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+        CHECK(px(&bmp, 150, 50)[0] == 200 && px(&bmp, 150, 50)[2] == 50);
+        CHECK(is(px(&bmp, 10, 50), 0, 0, 255));
+    }
+
+    /* a tile: the right half of the page, through a translated matrix */
+    rp.background = 0xffffffffu;
+    bmp.format = LP_RGBA8;
+    bmp.width = 100;
+    memcpy(m, rp.matrix, sizeof m);
+    rp.matrix[4] -= 100;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 255, 255) && is(px(&bmp, 90, 10), 255, 255, 255));
+    memcpy(rp.matrix, m, sizeof m);
+    bmp.width = 200;
+
+    /* single-threaded gives the same */
+    rp.threads = 1;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+    rp.threads = 0;
+
+    /* bad bitmaps and params */
+    bmp.stride = 799;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_ARGUMENT);
+    bmp.stride = 400;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_ARGUMENT); /* narrower than the width */
+    bmp.stride = 1000;
+    rp.size = 8;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_ARGUMENT);
+    lp_render_params_init(&rp);
+    lp_fit_matrix(&box, 200, 1.0, rp.matrix);
+
+    /* cancellation */
+    {
+        lp_cancel* cancel = NULL;
+        lp_load_options lo;
+        lp_page* p2 = NULL;
+        CHECK(lp_cancel_create(&cancel) == LP_OK);
+        lp_cancel_fire(cancel);
+        rp.cancel = cancel;
+        CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_CANCELLED);
+        lp_cancel_reset(cancel);
+        CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+        rp.cancel = NULL;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        lp_load_options_init(&lo);
+        lo.cancel = cancel;
+        lp_cancel_fire(cancel);
+        CHECK(lp_page_load(doc, 1, &lo, &p2) == LP_ERR_CANCELLED && p2 == NULL);
+        lp_cancel_reset(cancel);
+        CHECK(lp_page_load(doc, 1, &lo, &p2) == LP_OK);
+        /* the rotated page: 100 x 200 portrait, all blue */
+        CHECK(lp_page_get_box(p2, &box) == LP_OK && box.rotate == 90);
+        bmp.width = 100;
+        bmp.height = 200;
+        bmp.stride = 400;
+        lp_fit_matrix(&box, 100, 1.0, rp.matrix);
+        CHECK(lp_page_render(p2, &rp, &bmp) == LP_OK);
+        CHECK(is(px(&bmp, 50, 20), 0, 0, 255) && is(px(&bmp, 50, 180), 0, 0, 255));
+        lp_page_close(p2);
+        lp_document_close(doc);
+        lp_cancel_destroy(cancel);
+    }
+
+    lp_page_close(page);
+    CHECK(g_releases == 1);
+
+    /* reader: short reads, close called once; a failing reader is closed too */
+    {
+        lp_reader r;
+        lp_reader_init(&r);
+        r.length = g_pdfLen;
+        r.read = readMem;
+        r.close = onClose;
+        CHECK(lp_document_open_reader(ctx, &r, NULL, &doc) == LP_OK);
+        CHECK(g_closes == 1);
+        lp_document_info_init(&info);
+        CHECK(lp_document_get_info(doc, &info) == LP_OK && info.page_count == 2);
+        lp_document_close(doc);
+        r.read = readFail;
+        CHECK(lp_document_open_reader(ctx, &r, NULL, &doc) == LP_ERR_IO);
+        CHECK(g_closes == 2);
+    }
+
+#ifndef _WIN32
+    /* descriptor: may be closed right after opening */
+    {
+        FILE* f = tmpfile();
+        CHECK(f != NULL);
+        if (f) {
+            fwrite(g_pdf, 1, g_pdfLen, f);
+            fflush(f);
+            CHECK(lp_document_open_fd(ctx, fileno(f), NULL, &doc) == LP_OK);
+            fclose(f);
+            CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK);
+            bmp.width = 200;
+            bmp.height = 100;
+            bmp.stride = 800;
+            bmp.format = LP_RGBA8;
+            lp_document_page_box(doc, 0, &box);
+            lp_fit_matrix(&box, 200, 1.0, rp.matrix);
+            CHECK(lp_page_render(page, &rp, &bmp) == LP_OK && is(px(&bmp, 10, 50), 255, 0, 0));
+            lp_page_close(page);
+            lp_document_close(doc);
+        }
+    }
+#endif
+
+    /* trimming with nothing cached, and closing NULL handles, are harmless */
+    lp_context_trim(ctx, 0);
+    lp_document_close(NULL);
+    lp_page_close(NULL);
+    lp_cancel_destroy(NULL);
+    lp_context_destroy(ctx);
+
+    free(mem);
+    printf("c_api: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}

@@ -2902,8 +2902,6 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
     ix.cells.assign(size_t(ix.g) * ix.g, {});
     ix.always.clear(); ix.clips.clear();
     ix.popOf.assign(d.cmds.size(), 0);
-    ix.stamp.assign(d.cmds.size(), 0);
-    ix.epoch = 0;
     std::vector<uint32_t> open;
     for (uint32_t i = 0; i < d.cmds.size(); ++i) {
         const Cmd& c = d.cmds[i];
@@ -2939,15 +2937,17 @@ static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp
     int cy0 = cellOf((pb.y0 - mg - ix.y0) / ix.ch, ix.g), cy1 = cellOf((pb.y1 + mg - ix.y0) / ix.ch, ix.g);
     // Mostly-visible page: a linear walk is cheaper than gathering and sorting.
     if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) * 2 > ix.g * ix.g) return false;
-    uint32_t e = ++ix.epoch;
+    // The index is shared by every thread rendering the page: nothing in it is written here.
     out.clear();
     for (int y = cy0; y <= cy1; ++y)
-        for (int x = cx0; x <= cx1; ++x)
-            for (uint32_t i : ix.cells[size_t(y) * ix.g + x])
-                if (ix.stamp[i] != e) { ix.stamp[i] = e; out.push_back(i); }
+        for (int x = cx0; x <= cx1; ++x) {
+            const auto& cell = ix.cells[size_t(y) * ix.g + x];
+            out.insert(out.end(), cell.begin(), cell.end());
+        }
     out.insert(out.end(), ix.always.begin(), ix.always.end());
     out.insert(out.end(), ix.clips.begin(), ix.clips.end());
     std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     // Drop clip groups whose clip path is outside the viewport: nothing inside them can be visible.
     const DL& d = pd.dls[0];
     size_t w = 0;
@@ -3096,6 +3096,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         size_t total = jobs.size() + tjobs.size();
         auto dec = [&] {
             for (size_t k; (k = nj.fetch_add(1)) < total;) {
+                if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
                 if (k < jobs.size()) jobs[k].first->level(jobs[k].second);
                 else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
             }
@@ -3107,13 +3108,14 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
     auto work = [&](int t) {
-        Band band(pd, vp.w, vp.w, pixels, opt);
+        Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.latShare_ = &latShare;
         char top;
         band.stackTop_ = &top;
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;
+            if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
             band.begin(b * BH, std::min(vp.h, (b + 1) * BH));
             band.runTop(bins[size_t(b)], vp.m);
         }
@@ -3129,6 +3131,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        st->cancelled = opt.cancel && opt.cancel->load(std::memory_order_relaxed);
     }
 }
 

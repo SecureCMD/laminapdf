@@ -1,13 +1,87 @@
 # LaminaPDF
 
-A fast, cross-platform PDF reader built for very complex documents — architectural
-and engineering drawings, maps, large technical sets — with fluid scrolling and
-zooming on modest hardware.
+A PDF rendering engine and reader for documents that break ordinary viewers: architectural and engineering
+sheets with millions of path segments, multi-gigabyte scanned maps, deep transparency stacks, and content
+streams that decompress to hundreds of megabytes. Written from scratch in C++20 against ISO 32000-2.
 
 Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 
-> **Status:** early development. Nothing to install yet.
+> **Status:** early development. The core engine and a command-line renderer build and run; the
+> platform applications are not public yet.
+
+## Coverage of ISO 32000-2
+
+| Area | Supported |
+|---|---|
+| File structure (§7.5) | Cross-reference tables and streams, hybrid files, incremental updates, object streams; repair of broken cross-references |
+| Encryption (§7.6) | Standard security handler R2–R6: RC4 40–128, AESV2, AESV3 (AES-256), crypt filters, user and owner passwords |
+| Filters (§7.4) | Flate and LZW with PNG and TIFF predictors, ASCIIHex, ASCII85, RunLength, CCITTFax (G3 1-D/2-D, G4), JBIG2 (generic, refinement, text and halftone regions), DCT, JPX |
+| Functions (§7.10) | Sampled, exponential, stitching, PostScript calculator |
+| Graphics state (§8.4) | CTM, line width, caps, joins, miter limit, dashes, rendering intent, blend mode, constant alpha, soft masks |
+| Colour (§8.6) | DeviceGray/RGB/CMYK, CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, output intents |
+| Patterns and shadings (§8.7) | Tiling patterns (coloured and uncoloured, nested at any depth); shading types 1–7 as fills, patterns and `sh` |
+| Images (§8.9) | 1–16 bits per component, `/Decode`, stencil and colour-key masks, `/SMask`, `/SMaskInData`, inline images |
+| Form XObjects (§8.10) | Supported, including deep nesting |
+| Optional content (§8.11) | OCGs, OCMDs with `/P` policies, default configuration, marked-content nesting |
+| Text (§9) | Type 1, CFF, TrueType, CID-keyed and Type 3 fonts; substitutes for non-embedded fonts; fill, stroke and invisible rendering modes (text clipping not yet) |
+| Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
+| Annotations (§12.5) | Appearance streams |
+
+## Using the library
+
+The public interface is a C API, [`include/laminapdf/laminapdf.h`](include/laminapdf/laminapdf.h), built as
+`liblaminapdf` (static, or shared with `-DBUILD_SHARED_LIBS=ON`) and linked as the CMake target
+`LaminaPDF::laminapdf`.
+
+```c
+lp_context* ctx;   lp_context_create(NULL, &ctx);
+lp_document* doc;  lp_document_open_file(ctx, "drawing.pdf", NULL, &doc);
+lp_page* page;     lp_page_load(doc, 0, NULL, &page);
+
+lp_page_box box;          lp_page_box_init(&box);  lp_page_get_box(page, &box);
+lp_render_params params;  lp_render_params_init(&params);
+lp_fit_matrix(&box, 2000, 1.0, params.matrix);
+lp_bitmap bitmap = { pixels, 2000, lp_fit_height(&box, 2000), 2000 * 4, LP_PIXEL_NATIVE };
+lp_page_render(page, &params, &bitmap);
+
+lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
+```
+
+The API is not stable before version 1.0.
+
+### Example viewer
+
+[`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
+file, move between pages, zoom and pan. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+otherwise fetched).
+
+```sh
+lamina-viewer [--page N] [--zoom F] [--fit-width] [--screenshot out.png] file.pdf
+```
+
+It responds to touch (pinch, drag, double tap, swipe) as well as mouse and keyboard.
+`examples/viewer/android/build.sh` packages it as an Android APK (arm64).
+
+## Building
+
+CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at
+configure time from pinned releases verified by SHA-256 (see [third_party](third_party/README.md)).
+
+```sh
+cmake --preset release && cmake --build --preset release
+ctest --test-dir build/release
+build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --threads 8 --out page.png
+```
+
+| Option | Default | |
+|---|---|---|
+| `LAMINA_TESTS` | top-level | Unit tests |
+| `LAMINA_TOOLS` | top-level | `lamina-render` |
+| `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
+| `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
+| `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
+| `LAMINA_WERROR` | `ON` | Warnings as errors |
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Copyright SECURE CODE METADYNAMICS SL. Third-party notices are in [third_party](third_party/README.md).

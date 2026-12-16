@@ -33,6 +33,7 @@ struct RasterStats {
     uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
+    uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
 };
 

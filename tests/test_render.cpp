@@ -774,3 +774,17 @@ TEST_CASE("render: a tiling pattern that draws itself ends") {
                                            "/Pattern cs /P scn 0 0 10 10 re f 1 0 0 rg 0 0 5 5 re f")}));
     CHECK(r.ok);
 }
+
+TEST_CASE("render: pieces of one fill overlapping inside a pixel are unioned") {
+    // 2000 copies of a half-pixel strip: their areas sum to 1000 pixels, their union is half of one.
+    std::string same = "0 0 1 rg ", both = "0 0 1 rg ";
+    for (int i = 0; i < 2000; ++i) same += "10 0 0.5 100 re ";
+    for (int i = 0; i < 1000; ++i)  // a quarter-pixel strip, and one beside it with the opposite winding
+        both += "10 0 0.25 100 re 10.25 0 m 10.25 100 l 10.5 100 l 10.5 0 l h ";
+    Rendered a = render(onePage(same + "f"));
+    Rendered b = render(onePage(both + "f"));
+    CHECK(near(a.at(10, 50), 128, 128, 255, 12));
+    CHECK(near(b.at(10, 50), 128, 128, 255, 12));  // opposite windings side by side no longer cancel
+    CHECK(near(a.at(11, 50), 255, 255, 255));
+    CHECK(near(a.at(9, 50), 255, 255, 255));
+}

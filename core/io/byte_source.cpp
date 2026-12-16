@@ -69,6 +69,13 @@ public:
     }
     const uint8_t* data() const override { return d_; }
     size_t size() const override { return n_; }
+    void release(const uint8_t* p, size_t n) const override {
+        if (!d_ || d_ == kEmpty || p < d_ || n > n_ || size_t(p - d_) > n_ - n) return;
+        static const size_t page = size_t(sysconf(_SC_PAGESIZE));
+        const uintptr_t lo = (reinterpret_cast<uintptr_t>(p) + page - 1) & ~(page - 1);
+        const uintptr_t hi = (reinterpret_cast<uintptr_t>(p) + n) & ~(page - 1);
+        if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);  // read-only file pages
+    }
 
 private:
     const uint8_t* d_;

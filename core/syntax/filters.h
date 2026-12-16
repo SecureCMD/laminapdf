@@ -36,6 +36,13 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 // Returns the number of bytes delivered.
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
                    const std::function<bool(const uint8_t*, size_t)>& onPiece);
+// The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
+// buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
+// 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
+// takes at a time) and 'threads' are chosen when 0.
+// 'consumed', when given, learns as the decoding goes how many bytes of 'in' it will not read again.
+bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
+                   size_t chunk = 0, int threads = 0, const std::function<void(size_t)>& consumed = nullptr);
 // Undoes the PNG predictor of one row in place: 'row' starts with the row's filter type byte, followed by
 // 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);

@@ -15,6 +15,12 @@ public:
     virtual ~ByteSource() = default;
     virtual const uint8_t* data() const = 0;
     virtual size_t size() const = 0;
+    // The bytes [p, p + n) of data() will not be needed again soon: a mapped file gives the memory of their
+    // whole pages back to the system (they are read from the file again if used). Other sources keep them.
+    virtual void release(const uint8_t* p, size_t n) const {
+        (void)p;
+        (void)n;
+    }
 };
 
 // Memory-maps a file read-only. Returns null and sets 'err' on failure.

@@ -717,7 +717,7 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
     }
     const size_t unit = rowBytes + (png ? 1 : 0);
     std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
-    InflatePipe pipe(data, len, std::move(dec));
+    InflatePipe pipe(data, len, std::move(dec), true, source_.get());
     while (pipe.read(cur.data(), unit) == unit) {
         uint8_t* row = cur.data();
         if (png) {

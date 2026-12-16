@@ -6,6 +6,7 @@ add_library(lamina_core STATIC
   syntax/crypto.cpp
   syntax/document.cpp
   syntax/filters.cpp
+  syntax/inflate_par.cpp
   syntax/lexer.cpp
   syntax/security.cpp
   codec/ccitt.cpp

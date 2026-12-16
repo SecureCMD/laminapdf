@@ -123,3 +123,121 @@ TEST_CASE("filters: row streaming matches whole decoding") {
     n = flateRows(bad.data(), bad.size(), rowLen, PredictorParams{}, [](const uint8_t*) { return true; });
     CHECK(n > 0 && n < 300);
 }
+
+namespace {
+// Compresses with the given level and strategy; 'flushEvery' > 0 flushes (sync, or full) every that many bytes.
+std::vector<uint8_t> deflateWith(const std::vector<uint8_t>& in, int level, int strategy, size_t flushEvery,
+                                 int flush) {
+    z_stream zs{};
+    deflateInit2(&zs, level, Z_DEFLATED, 15, 8, strategy);
+    std::vector<uint8_t> out(deflateBound(&zs, uLong(in.size())) + in.size() / 8 + 1024);
+    zs.next_out = out.data();
+    zs.avail_out = uInt(out.size());
+    size_t at = 0;
+    while (at < in.size()) {
+        const size_t k = flushEvery ? std::min(flushEvery, in.size() - at) : in.size() - at;
+        zs.next_in = const_cast<Bytef*>(in.data() + at);
+        zs.avail_in = uInt(k);
+        at += k;
+        deflate(&zs, at == in.size() ? Z_FINISH : flushEvery ? flush : Z_NO_FLUSH);
+    }
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+std::vector<uint8_t> serial(const std::vector<uint8_t>& z) {
+    std::vector<uint8_t> out;
+    flateChunks(z.data(), z.size(), 4096, [&](const uint8_t* b, size_t n) {
+        out.insert(out.end(), b, b + n);
+        return true;
+    });
+    return out;
+}
+
+bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads) {
+    std::vector<uint8_t> out;
+    if (!flateParallel(z.data(), z.size(), [&](std::vector<uint8_t>&& b) {
+            out.insert(out.end(), b.begin(), b.end());
+            return true;
+        }, chunk, threads))
+        return false;
+    return out == serial(z);
+}
+
+// Data that compresses in several ways: noise, runs, repeats near and 32 KB away.
+std::vector<uint8_t> mixed(size_t n, uint32_t seed) {
+    std::vector<uint8_t> v;
+    v.reserve(n);
+    uint32_t r = seed;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
+    while (v.size() < n) {
+        switch (rnd() % 5) {
+            case 0: for (int i = 0, k = int(rnd() % 3000); i < k; ++i) v.push_back(uint8_t(rnd())); break;
+            case 1: v.insert(v.end(), rnd() % 2000, uint8_t(rnd())); break;
+            case 2: for (int i = 0, k = int(rnd() % 4000); i < k; ++i) v.push_back(uint8_t(64 + rnd() % 8)); break;
+            default: {
+                if (v.size() < 10) break;
+                const size_t back = 1 + rnd() % std::min<size_t>(v.size(), 32768), len = 3 + rnd() % 5000;
+                for (size_t i = 0; i < len; ++i) v.push_back(v[v.size() - back]);
+            }
+        }
+    }
+    v.resize(n);
+    return v;
+}
+}  // namespace
+
+TEST_CASE("filters: parallel inflate gives the serial output") {
+    const auto src = mixed(1 << 20, 7);
+    struct Way { int level, strategy; size_t every; int flush; };
+    const Way ways[] = {
+        {1, Z_DEFAULT_STRATEGY, 0, 0}, {6, Z_DEFAULT_STRATEGY, 0, 0}, {9, Z_FILTERED, 0, 0},
+        {6, Z_HUFFMAN_ONLY, 0, 0},     {6, Z_RLE, 0, 0},              {6, Z_FIXED, 0, 0},
+        {0, Z_DEFAULT_STRATEGY, 0, 0}, {1, Z_DEFAULT_STRATEGY, 100000, Z_SYNC_FLUSH},
+        {6, Z_DEFAULT_STRATEGY, 77777, Z_FULL_FLUSH},
+    };
+    int bad = 0, cases = 0;
+    for (const Way& w : ways) {
+        const auto z = deflateWith(src, w.level, w.strategy, w.every, w.flush);
+        for (size_t chunk : {size_t(1000), size_t(40000)})
+            for (int threads : {1, 3}) {
+                ++cases;
+                bad += !parallelMatches(z, chunk, threads);
+            }
+    }
+    CHECK(cases == 36);
+    CHECK(bad == 0);
+}
+
+TEST_CASE("filters: parallel inflate of truncated and damaged streams stops where the serial one does") {
+    const auto src = mixed(1 << 20, 11);
+    const auto z = deflateWith(src, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    int bad = 0;
+    for (size_t cut : {size_t(3), z.size() / 3, z.size() / 2 + 1, z.size() - 5}) {
+        const std::vector<uint8_t> t(z.begin(), z.begin() + ptrdiff_t(cut));
+        bad += !parallelMatches(t, 4096, 4);
+    }
+    uint32_t r = 5;
+    for (int k = 0; k < 24; ++k) {
+        auto d = z;
+        r = r * 1664525u + 1013904223u;
+        const size_t at = 2 + (r >> 8) % (d.size() - 2);
+        d[at] ^= uint8_t(1 + (r & 0x7f));
+        bad += !parallelMatches(d, 4096, 4);
+    }
+    CHECK(bad == 0);
+    // Data after the final block is not part of the stream, even when it would decode: here a stored block
+    // in place of the checksum, after a final block that spans many chunks.
+    {
+        auto t = deflateWith(mixed(300000, 3), 0, Z_DEFAULT_STRATEGY, 0, 0);
+        t.resize(t.size() - 4);
+        t.insert(t.end(), {0x01, 0x03, 0x00, 0xfc, 0xff, 'a', 'b', 'c'});
+        CHECK(serial(t).size() == 300000);
+        CHECK(parallelMatches(t, 4096, 3));
+    }
+    // Not worth it on its own for small streams, nor for data that is not zlib-wrapped.
+    CHECK(!flateParallel(z.data(), z.size(), [](std::vector<uint8_t>&&) { return true; }));
+    const std::vector<uint8_t> raw(z.begin() + 2, z.end());
+    CHECK(!flateParallel(raw.data(), raw.size(), [](std::vector<uint8_t>&&) { return true; }, 4096, 4));
+}

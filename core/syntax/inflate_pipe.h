@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "io/byte_source.h"
 #include "syntax/document.h"
 #include "syntax/filters.h"
 
@@ -21,17 +22,31 @@ class InflatePipe {
 public:
     static constexpr size_t kPiece = size_t(1) << 20;
     // 'data' must stay valid until the pipe is destroyed; 'own' (decrypted data) is kept here for that.
-    InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}) : own_(std::move(own)) {
-        if (!own_.empty()) data = own_.data(), len = own_.size();
-        th_ = std::thread([this, data, len] {
-            flateChunks(data, len, kPiece, [this](const uint8_t* b, size_t n) {
+    // 'parallel': a large stream may be inflated on several threads (for readers that keep up with that);
+    // 'source', when 'data' lies in it, then gets back the memory of what has been read.
+    InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}, bool parallel = false,
+                const ByteSource* source = nullptr)
+        : own_(std::move(own)) {
+        if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
+        th_ = std::thread([this, data, len, parallel, source] {
+            size_t released = 0;
+            auto consumed = [&released, data, source](size_t k) {
+                if (!source || k <= released) return;
+                source->release(data + released, k - released);
+                released = k;
+            };
+            auto push = [this](std::vector<uint8_t>&& v) {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [this] { return stop_ || ready_.size() < 2; });
                 if (stop_) return false;
-                ready_.emplace_back(b, b + n);
+                ready_.push_back(std::move(v));
                 cv_.notify_all();
                 return true;
-            });
+            };
+            if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
+                flateChunks(data, len, kPiece, [&push](const uint8_t* b, size_t n) {
+                    return push(std::vector<uint8_t>(b, b + n));
+                });
             std::lock_guard<std::mutex> lk(mu_);
             done_ = true;
             cv_.notify_all();

@@ -12,9 +12,10 @@
  *     --password P      password for an encrypted document
  *     --screenshot F    save the window as a PNG once the page is rendered, and quit
  *
- * One page at a time; zoom and pan; the page is rendered on a worker thread into a bitmap the size of
- * the visible part of the page, and while a render is pending the previous one is shown scaled.
- * Press H for the keys.
+ * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
+ * swipe or edge taps to turn pages, a tap shows the toolbar). The page is rendered on a worker thread
+ * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
+ * is shown scaled. Press H for the keys.
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -235,10 +236,31 @@ static struct {
     char message[300];
     Uint64 message_until;
 
+    bool toolbar;
+
     const char* screenshot; /* --screenshot: save and quit when the view is rendered */
     bool quit_after_shot;
     int shot_count;
 } V;
+
+/* Touch: one finger pans (with inertia), two fingers pinch, taps and swipes are recognised on release. */
+static struct {
+    SDL_FingerID id[2];
+    double x[2], y[2]; /* window pixels */
+    int n;
+    bool multi, moved; /* this gesture had two fingers / moved beyond the tap slop */
+    double sx, sy;     /* where the gesture started */
+    double vx, vy;     /* pan velocity, pixels per second */
+    Uint64 last_move;
+    double d0, px0, mx0, my0, ox0, oy0; /* pinch start */
+    bool tap_pending;
+    Uint64 tap_time;
+    double tap_x, tap_y;
+    bool flinging;
+    Uint64 fling_time;
+} T;
+
+#define TAP_MS 280
 
 static void message(const char* text) {
     SDL_strlcpy(V.message, text, sizeof V.message);
@@ -344,20 +366,48 @@ static void close_document(void) {
     V.tex = NULL;
 }
 
+static lp_status open_source(const char* path, const char* password, lp_document** doc, char* err, size_t n) {
+    if (SDL_strncmp(path, "content://", 10) == 0) {
+        /* Android document URI: SDL opens it as a file descriptor, which the engine maps without copying. */
+        SDL_IOStream* io = SDL_IOFromFile(path, "rb");
+        if (!io) {
+            SDL_strlcpy(err, SDL_GetError(), n);
+            return LP_ERR_IO;
+        }
+        const Sint64 fd = SDL_GetNumberProperty(SDL_GetIOProperties(io), SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1);
+        const lp_status st = fd >= 0 ? lp_document_open_fd(V.ctx, (int)fd, password, doc) : LP_ERR_IO;
+        SDL_strlcpy(err, fd >= 0 ? lp_error_message() : "no file descriptor", n);
+        SDL_CloseIO(io);
+        return st;
+    }
+    const lp_status st = lp_document_open_file(V.ctx, path, password, doc);
+    SDL_strlcpy(err, lp_error_message(), n);
+    return st;
+}
+
+static void start_input(Input kind) {
+    V.input = kind;
+    V.text[0] = 0;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
+                          kind == INPUT_GOTO ? SDL_TEXTINPUT_TYPE_NUMBER : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
+    SDL_StartTextInputWithProperties(V.window, props);
+    SDL_DestroyProperties(props);
+}
+
 static void open_document(const char* path, const char* password) {
     lp_document* doc = NULL;
-    const lp_status st = lp_document_open_file(V.ctx, path, password, &doc);
+    char err[256];
+    const lp_status st = open_source(path, password, &doc, err, sizeof err);
     if (st == LP_ERR_PASSWORD) {
-        SDL_strlcpy(V.path, path, sizeof V.path);
-        V.input = INPUT_PASSWORD;
-        V.text[0] = 0;
-        SDL_StartTextInput(V.window);
+        if (path != V.path) SDL_strlcpy(V.path, path, sizeof V.path);
+        start_input(INPUT_PASSWORD);
         message(password ? "Wrong password" : "This document needs a password");
         return;
     }
     if (st != LP_OK) {
         char m[300];
-        SDL_snprintf(m, sizeof m, "Cannot open: %s", lp_error_message());
+        SDL_snprintf(m, sizeof m, "Cannot open: %s", err);
         message(m);
         return;
     }
@@ -437,6 +487,47 @@ static void take_result(void) {
 
 static void text_at(float x, float y, const char* s) { SDL_RenderDebugText(V.renderer, x, y, s); }
 
+static float ui_scale(void) { return SDL_max(1.0f, SDL_roundf(SDL_GetWindowDisplayScale(V.window) * 1.5f)); }
+
+/* Toolbar, for touch screens: a row of buttons along the bottom edge. */
+typedef enum Button { B_OPEN, B_PREV, B_NEXT, B_GOTO, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT } Button;
+static const char* const button_label[B_COUNT] = {"Open", "<", ">", "Go to", "Fit", "Width", "Thin", "Info", "Shot"};
+
+static SDL_FRect toolbar_rect(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    const float h = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE * ui_scale() * 4;
+    const SDL_FRect r = {0, wh - h, (float)ww, h};
+    return r;
+}
+
+static int toolbar_hit(double x, double y) {
+    if (!V.toolbar) return -1;
+    const SDL_FRect r = toolbar_rect();
+    if (y < r.y || x < 0 || x >= r.w) return -1;
+    return (int)(x / (r.w / B_COUNT));
+}
+
+static void draw_toolbar(void) {
+    const SDL_FRect r = toolbar_rect();
+    const float scale = ui_scale(), ch = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE, bw = r.w / B_COUNT;
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(V.renderer, 0, 0, 0, 200);
+    SDL_RenderFillRect(V.renderer, &r);
+    SDL_SetRenderDrawColor(V.renderer, 90, 90, 90, 255);
+    for (int i = 1; i < B_COUNT; ++i) SDL_RenderLine(V.renderer, i * bw, r.y + r.h / 5, i * bw, r.y + r.h * 4 / 5);
+    SDL_SetRenderScale(V.renderer, scale, scale);
+    for (int i = 0; i < B_COUNT; ++i) {
+        const bool on = (i == B_THIN && V.thin_lines) || (i == B_INFO && V.info) ||
+                        (i == B_FIT && V.fit == FIT_PAGE) || (i == B_WIDTH && V.fit == FIT_WIDTH);
+        if (on) SDL_SetRenderDrawColor(V.renderer, 120, 200, 255, 255);
+        else SDL_SetRenderDrawColor(V.renderer, 240, 240, 240, 255);
+        const float tw = (float)SDL_strlen(button_label[i]) * ch;
+        text_at((i * bw + bw / 2) / scale - tw / 2, (r.y + r.h / 2) / scale - ch / 2, button_label[i]);
+    }
+    SDL_SetRenderScale(V.renderer, 1, 1);
+}
+
 /* A dark panel with lines of text at window pixel (x, y); a negative x or y centres it on that axis. */
 static void draw_text_panel(float scale, float x, float y, const char* const* lines, int n) {
     int maxlen = 0;
@@ -461,7 +552,7 @@ static void draw(void) {
     SDL_RenderClear(V.renderer);
     int ww, wh;
     window_px(&ww, &wh);
-    const float scale = SDL_max(1.0f, SDL_roundf(SDL_GetWindowDisplayScale(V.window) * 2));
+    const float scale = ui_scale();
 
     if (V.doc) {
         const SDL_FRect page = {(float)V.ox, (float)V.oy, (float)V.page_px, (float)page_h_px()};
@@ -476,8 +567,11 @@ static void draw(void) {
             SDL_RenderTexture(V.renderer, V.tex, NULL, &dst);
         }
     } else {
-        const char* lines[] = {"LaminaPDF viewer", "", "Drop a PDF here or press O.",
-                               "H shows the keys."};
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+        const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
+#else
+        const char* lines[] = {"LaminaPDF viewer", "", "Drop a PDF here or press O.", "H shows the keys."};
+#endif
         draw_text_panel(scale, -1, -1, lines, 4);
     }
 
@@ -520,6 +614,7 @@ static void draw(void) {
     }
     if (n) draw_text_panel(scale, 8 * scale / 2, 8 * scale / 2, lines, n);
 
+    if (V.toolbar) draw_toolbar();
     if (V.help) {
         static const char* const keys[] = {
             "O, Ctrl+O           open a file (or drop one on the window)",
@@ -538,7 +633,11 @@ static void draw(void) {
             "R                   reload",
             "F                   full screen",
             "H                   this help",
+            "B                   toolbar",
             "Q                   quit",
+            "",
+            "Touch: pinch to zoom, drag to move, double tap to zoom in / fit,",
+            "swipe or tap the side edges to turn pages, tap to show the toolbar.",
         };
         const int nk = (int)(sizeof keys / sizeof keys[0]);
         draw_text_panel(scale, -1, -1, keys, nk);
@@ -589,21 +688,50 @@ static void finish_input(bool accept) {
     }
 }
 
+static void next_screenshot(void) {
+    static char name[1100];
+#ifdef SDL_PLATFORM_ANDROID
+    const char* dir = SDL_GetAndroidExternalStoragePath(); /* readable with adb, no permission needed */
+    SDL_snprintf(name, sizeof name, "%s/lamina-viewer-%d.png", dir ? dir : ".", ++V.shot_count);
+#else
+    const char* dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
+    SDL_snprintf(name, sizeof name, "%slamina-viewer-%d.png", dir ? dir : "", ++V.shot_count);
+#endif
+    V.screenshot = name;
+}
+
+static void press(int button) {
+    switch (button) {
+    case B_OPEN: show_open_dialog(); break;
+    case B_PREV: go_to(V.page - 1, false); break;
+    case B_NEXT: go_to(V.page + 1, false); break;
+    case B_GOTO: if (V.doc) start_input(INPUT_GOTO); break;
+    case B_FIT: V.fit = FIT_PAGE; apply_fit(); break;
+    case B_WIDTH: V.fit = FIT_WIDTH; apply_fit(); break;
+    case B_THIN: V.thin_lines = !V.thin_lines; break;
+    case B_INFO: V.info = !V.info; break;
+    case B_SHOT: next_screenshot(); break;
+    default: break;
+    }
+}
+
 static bool key_down(const SDL_KeyboardEvent* k) {
     int ww, wh;
     window_px(&ww, &wh);
     if (V.input != INPUT_NONE) {
-        if (k->key == SDLK_ESCAPE) finish_input(false);
+        if (k->key == SDLK_ESCAPE || k->key == SDLK_AC_BACK) finish_input(false);
         if (k->key == SDLK_RETURN || k->key == SDLK_KP_ENTER) finish_input(true);
         if (k->key == SDLK_BACKSPACE && V.text[0]) V.text[SDL_strlen(V.text) - 1] = 0;
         return true;
     }
     switch (k->key) {
     case SDLK_Q: return false;
-    case SDLK_ESCAPE:
+    case SDLK_ESCAPE: case SDLK_AC_BACK:
         if (V.help) V.help = false;
+        else if (V.toolbar && k->key == SDLK_AC_BACK) V.toolbar = false;
         else return false;
         break;
+    case SDLK_B: V.toolbar = !V.toolbar; break;
     case SDLK_O: show_open_dialog(); break;
     case SDLK_RIGHT: case SDLK_PAGEDOWN: case SDLK_SPACE: go_to(V.page + 1, false); break;
     case SDLK_LEFT: case SDLK_PAGEUP: go_to(V.page - 1, false); break;
@@ -617,13 +745,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
     case SDLK_T: V.thin_lines = !V.thin_lines; break;
     case SDLK_I: V.info = !V.info; break;
-    case SDLK_S: {
-        static char name[1100];
-        const char* dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
-        SDL_snprintf(name, sizeof name, "%slamina-viewer-%d.png", dir ? dir : "", ++V.shot_count);
-        V.screenshot = name;
-        break;
-    }
+    case SDLK_S: next_screenshot(); break;
     case SDLK_H: case SDLK_F1: V.help = !V.help; break;
     case SDLK_F: SDL_SetWindowFullscreen(V.window, !(SDL_GetWindowFlags(V.window) & SDL_WINDOW_FULLSCREEN)); break;
     case SDLK_R:
@@ -635,13 +757,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
             if (V.doc) go_to(p, false);
         }
         break;
-    case SDLK_G:
-        if (V.doc) {
-            V.input = INPUT_GOTO;
-            V.text[0] = 0;
-            SDL_StartTextInput(V.window);
-        }
-        break;
+    case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     default: break;
     }
     return true;
@@ -686,7 +802,159 @@ static void wheel(const SDL_MouseWheelEvent* e) {
     }
 }
 
+static void toggle_zoom_at(double cx, double cy) {
+    if (!V.doc) return;
+    if (V.fit == FIT_PAGE) {
+        zoom_at(2.5, cx, cy);
+    } else {
+        V.fit = FIT_PAGE;
+        apply_fit();
+    }
+}
+
+static bool direct_touch(const SDL_TouchFingerEvent* f) {
+    return SDL_GetTouchDeviceType(f->touchID) == SDL_TOUCH_DEVICE_DIRECT;
+}
+
+static int finger_index(SDL_FingerID id) {
+    for (int i = 0; i < T.n; ++i)
+        if (T.id[i] == id) return i;
+    return -1;
+}
+
+static void pinch_begin(void) {
+    T.d0 = SDL_max(1.0, SDL_sqrt((T.x[0] - T.x[1]) * (T.x[0] - T.x[1]) + (T.y[0] - T.y[1]) * (T.y[0] - T.y[1])));
+    T.mx0 = (T.x[0] + T.x[1]) / 2, T.my0 = (T.y[0] + T.y[1]) / 2;
+    T.px0 = V.page_px, T.ox0 = V.ox, T.oy0 = V.oy;
+}
+
+/* Two fingers: the page point first under their midpoint follows the midpoint, scaled by their spread. */
+static void pinch_update(void) {
+    if (!V.doc) return;
+    const double d = SDL_sqrt((T.x[0] - T.x[1]) * (T.x[0] - T.x[1]) + (T.y[0] - T.y[1]) * (T.y[0] - T.y[1]));
+    const double mx = (T.x[0] + T.x[1]) / 2, my = (T.y[0] + T.y[1]) / 2;
+    V.page_px = SDL_clamp(T.px0 * d / T.d0, MIN_PAGE_PX, MAX_PAGE_PX);
+    const double k = V.page_px / T.px0;
+    V.ox = mx - (T.mx0 - T.ox0) * k;
+    V.oy = my - (T.my0 - T.oy0) * k;
+    V.fit = FIT_NONE;
+    clamp_view();
+}
+
+static bool page_fits_width(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    return V.page_px <= ww + 0.5;
+}
+
+static void single_tap(double x, double y) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    (void)y;
+    if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
+    else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
+    else V.toolbar = !V.toolbar;
+}
+
+static void finger_down(const SDL_TouchFingerEvent* f, int ww, int wh) {
+    T.flinging = false;
+    if (T.n == 2 || finger_index(f->fingerID) >= 0) return;
+    const int i = T.n++;
+    T.id[i] = f->fingerID, T.x[i] = f->x * ww, T.y[i] = f->y * wh;
+    if (T.n == 1) {
+        T.sx = T.x[0], T.sy = T.y[0];
+        T.moved = T.multi = false;
+        T.vx = T.vy = 0;
+        T.last_move = SDL_GetTicksNS();
+    } else {
+        T.multi = true;
+        pinch_begin();
+    }
+}
+
+static void finger_motion(const SDL_TouchFingerEvent* f, int ww, int wh) {
+    const int i = finger_index(f->fingerID);
+    if (i < 0) return;
+    const double x = f->x * ww, y = f->y * wh, dx = x - T.x[i], dy = y - T.y[i];
+    T.x[i] = x, T.y[i] = y;
+    const double slop = 12 * SDL_GetWindowPixelDensity(V.window);
+    if (SDL_fabs(x - T.sx) > slop || SDL_fabs(y - T.sy) > slop) T.moved = true;
+    if (T.n == 2) {
+        pinch_update();
+    } else if (T.moved && V.doc) {
+        pan(dx, dy);
+        const Uint64 now = SDL_GetTicksNS();
+        const double dt = (double)(now - T.last_move) / 1e9;
+        if (dt > 0) {
+            T.vx = 0.7 * (dx / dt) + 0.3 * T.vx;
+            T.vy = 0.7 * (dy / dt) + 0.3 * T.vy;
+        }
+        T.last_move = now;
+    }
+}
+
+static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
+    const int i = finger_index(f->fingerID);
+    if (i < 0) return;
+    const double x = T.x[i], y = T.y[i];
+    T.id[i] = T.id[T.n - 1], T.x[i] = T.x[T.n - 1], T.y[i] = T.y[T.n - 1];
+    if (--T.n > 0) return; /* back to one finger: it keeps panning from where it is */
+    (void)ww, (void)wh;
+    const Uint64 now = SDL_GetTicksNS();
+    if (!T.moved && !T.multi) {
+        const int b = toolbar_hit(x, y);
+        if (b >= 0) {
+            press(b);
+        } else if (T.tap_pending && (now - T.tap_time) / 1000000 < TAP_MS &&
+                   SDL_fabs(x - T.tap_x) < 60 * SDL_GetWindowPixelDensity(V.window) &&
+                   SDL_fabs(y - T.tap_y) < 60 * SDL_GetWindowPixelDensity(V.window)) {
+            T.tap_pending = false;
+            toggle_zoom_at(x, y);
+        } else {
+            T.tap_pending = true, T.tap_time = now, T.tap_x = x, T.tap_y = y;
+        }
+        return;
+    }
+    if (T.multi || !V.doc) return;
+    /* A horizontal swipe on a page that fits the width turns the page. */
+    const double dx = x - T.sx, dy = y - T.sy;
+    int cw, chh;
+    window_px(&cw, &chh);
+    if (page_fits_width() && SDL_fabs(dx) > cw * 0.12 && SDL_fabs(dx) > 2 * SDL_fabs(dy)) {
+        go_to(V.page + (dx < 0 ? 1 : -1), false);
+        return;
+    }
+    /* Otherwise keep moving with the release velocity. */
+    const double speed = SDL_sqrt(T.vx * T.vx + T.vy * T.vy);
+    if ((now - T.last_move) / 1000000 < 80 && speed > 300) {
+        T.flinging = true;
+        T.fling_time = now;
+    }
+}
+
+/* Timed work: a pending single tap once the double-tap window has passed, and inertial scrolling. */
+static void tick(void) {
+    const Uint64 now = SDL_GetTicksNS();
+    if (T.tap_pending && (now - T.tap_time) / 1000000 >= TAP_MS) {
+        T.tap_pending = false;
+        single_tap(T.tap_x, T.tap_y);
+    }
+    if (T.flinging) {
+        const double dt = SDL_min(0.05, (double)(now - T.fling_time) / 1e9);
+        T.fling_time = now;
+        const double ox = V.ox, oy = V.oy;
+        pan(T.vx * dt, T.vy * dt);
+        if (V.ox == ox) T.vx = 0;
+        if (V.oy == oy) T.vy = 0;
+        const double decay = SDL_exp(-3.5 * dt);
+        T.vx *= decay, T.vy *= decay;
+        if (SDL_sqrt(T.vx * T.vx + T.vy * T.vy) < 20) T.flinging = false;
+    }
+}
+
 int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); /* touch is handled as touch */
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         SDL_Log("SDL_Init: %s", SDL_GetError());
         return 1;
@@ -712,6 +980,15 @@ int main(int argc, char** argv) {
         } else file = a;
     }
 
+#ifdef SDL_PLATFORM_ANDROID
+    /* A file name without a directory goes to the app's external files directory, readable with adb. */
+    static char shot_path[1100];
+    if (V.screenshot && !SDL_strchr(V.screenshot, '/')) {
+        const char* dir = SDL_GetAndroidExternalStoragePath();
+        SDL_snprintf(shot_path, sizeof shot_path, "%s/%s", dir ? dir : ".", V.screenshot);
+        V.screenshot = shot_path;
+    }
+#endif
     V.window = SDL_CreateWindow("LaminaPDF", SDL_max(200, win_w), SDL_max(200, win_h), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     V.renderer = V.window ? SDL_CreateRenderer(V.window, NULL) : NULL;
     if (!V.renderer) {
@@ -731,6 +1008,9 @@ int main(int argc, char** argv) {
     lp_cancel_create(&W.cancel);
     W.thread = SDL_CreateThread(worker_main, "render", NULL);
     V.info = true;
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+    V.toolbar = true;
+#endif
 
     if (file) open_document(file, password);
     if (V.doc) {
@@ -745,8 +1025,18 @@ int main(int argc, char** argv) {
     bool dragging = false, running = true;
     while (running) {
         SDL_Event e;
-        if (!SDL_WaitEvent(&e)) break; /* nothing runs while nothing happens */
-        do {
+        bool got;
+        if (T.flinging) {
+            got = SDL_PollEvent(&e);
+        } else if (T.tap_pending) {
+            const Sint64 left = TAP_MS - (Sint64)((SDL_GetTicksNS() - T.tap_time) / 1000000);
+            got = SDL_WaitEventTimeout(&e, (Sint32)SDL_max(1, left));
+        } else {
+            got = SDL_WaitEvent(&e); /* nothing runs while nothing happens */
+        }
+        int ww, wh;
+        window_px(&ww, &wh);
+        if (got) do {
             if (e.type == W.event) {
                 take_result();
             } else if (e.type == V.open_event) {
@@ -764,20 +1054,26 @@ int main(int argc, char** argv) {
                     else clamp_view();
                 }
                 break;
-            case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if (e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && V.doc) {
-                    double cx, cy;
-                    mouse_px(e.button.x, e.button.y, &cx, &cy);
-                    if (V.fit == FIT_PAGE) {
-                        zoom_at(2.5, cx, cy);
-                    } else {
-                        V.fit = FIT_PAGE;
-                        apply_fit();
-                    }
-                } else if (e.button.button == SDL_BUTTON_LEFT) {
-                    dragging = true;
-                }
+            /* Touch screens only: trackpads arrive as wheel and pinch events. */
+            case SDL_EVENT_FINGER_DOWN:
+                if (direct_touch(&e.tfinger)) finger_down(&e.tfinger, ww, wh);
                 break;
+            case SDL_EVENT_FINGER_MOTION:
+                if (direct_touch(&e.tfinger)) finger_motion(&e.tfinger, ww, wh);
+                break;
+            case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
+                if (direct_touch(&e.tfinger)) finger_up(&e.tfinger, ww, wh);
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+                if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
+                double cx, cy;
+                mouse_px(e.button.x, e.button.y, &cx, &cy);
+                const int b = toolbar_hit(cx, cy);
+                if (b >= 0) press(b);
+                else if (e.button.clicks == 2) toggle_zoom_at(cx, cy);
+                else dragging = true;
+                break;
+            }
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (e.button.button == SDL_BUTTON_LEFT) dragging = false;
                 break;
@@ -789,7 +1085,7 @@ int main(int argc, char** argv) {
                 break;
             case SDL_EVENT_MOUSE_WHEEL: if (V.doc) wheel(&e.wheel); break;
             case SDL_EVENT_PINCH_UPDATE:
-                if (V.doc) {
+                if (V.doc && T.n == 0) { /* trackpads; touch screens are handled through the fingers */
                     float mx, my;
                     double cx, cy;
                     SDL_GetMouseState(&mx, &my);
@@ -800,7 +1096,8 @@ int main(int argc, char** argv) {
             default: break;
             }
         } while (running && SDL_PollEvent(&e));
-        request_render();
+        tick();
+        if (T.n < 2) request_render(); /* during a pinch the last render is shown scaled */
         draw();
     }
 

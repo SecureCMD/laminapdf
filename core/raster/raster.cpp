@@ -595,11 +595,14 @@ private:
     static constexpr uint32_t kDenseMinVerbs = 4096;
     static constexpr float kDenseCrossings = 4;   // edge crossings per pixel, on average, to sample the union
     static constexpr int kDenseLines = 2;
+    // An edge as the sample lines see it: s0, the first line it crosses (lines numbered from the band's top,
+    // kDenseLines per row), n of them, x on line s0 and its step per line. Edges between two lines are not kept.
     struct DEdge {
-        float y0, y1, x0, dxdy;  // y0 < y1; x at y0
-        int dir;
+        float x, dx;
+        uint16_t s0, nd;  // nd: n << 1 | upward
     };
-    std::vector<DEdge> dEdges_, dActive_;
+    static constexpr int kDenseMaxRows = 32767 / kDenseLines;  // n and s0 fit in 15 bits
+    std::vector<DEdge> dEdges_;
     std::vector<float> dV_;
     std::vector<uint32_t> dU_, dK_, dKs_, dCnt_;
     std::vector<uint8_t> dFlag_;
@@ -632,10 +635,31 @@ private:
     }
     // Whether the captured edges cross pixel rows often enough for overlaps to matter.
     bool captureDense() const {
-        if (!capture_ || capDy_ <= 0 || rmax_ < rmin_) return false;
+        if (!capture_ || capDy_ <= 0 || rmax_ < rmin_ || H_ > kDenseMaxRows) return false;
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
         const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
         return r1 >= r0 && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(r1 - r0 + 1);
+    }
+
+    // Orders dEdges_ by first line, in place (a counting sort over the band's lines, by cycles).
+    void sortByLine() {
+        const size_t nb = size_t(H_) * kDenseLines + 1;
+        dCnt_.assign(nb + 1, 0u);
+        for (const DEdge& e : dEdges_) dCnt_[size_t(e.s0) + 1]++;
+        for (size_t i = 1; i <= nb; ++i) dCnt_[i] += dCnt_[i - 1];
+        dK_.assign(dCnt_.begin(), dCnt_.begin() + ptrdiff_t(nb));  // next free slot of each line
+        DEdge* E = dEdges_.data();
+        for (size_t b = 0; b < nb; ++b) {
+            const uint32_t end = dCnt_[b + 1];
+            for (uint32_t& i = dK_[b]; i < end;) {
+                DEdge e = E[i];
+                if (e.s0 == b) { ++i; continue; }
+                do {  // carry e to its line's next slot, picking up what was there
+                    std::swap(e, E[dK_[e.s0]++]);
+                } while (e.s0 != b);
+                E[i++] = e;
+            }
+        }
     }
 
     // Applies the fill rule exactly where captured pieces overlap (see above); ends the capture.
@@ -646,40 +670,42 @@ private:
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
         st.denseFills++;
 
-        std::sort(dEdges_.begin(), dEdges_.end(), [](const DEdge& a, const DEdge& b) { return a.y0 < b.y0; });
+        sortByLine();
         const int W = W_;
         dU_.assign(size_t(W) + 1, 0u);
         dP_.assign(size_t(W) + 1, 0u);
         dV_.resize(size_t(W) + 1);
         dFlag_.assign(size_t(W) + 1, 0);
-        dActive_.clear();
+        size_t nlive = 0;  // live edges are kept in place, in the front of dEdges_ already read
         // Keys: x in fixed point (kDenseShift fraction bits), shifted left by one with the direction in bit 0.
         const int keyBits = int(std::bit_width(uint32_t(W) << (kDenseShift + 1) | 1u));
         const int passes = (keyBits + 11) / 12, digit = (keyBits + passes - 1) / passes;
         const uint32_t dmask = (1u << digit) - 1;
         dCnt_.resize(size_t(passes) << digit);
         size_t next = 0;
-        const float wline = 1.f / kDenseLines, fix = float(1 << kDenseShift), xmax = float(W);
+        const float fix = float(1 << kDenseShift), xmax = float(W);
         for (int r = r0; r <= r1; ++r) {
             for (int k = 0; k < kDenseLines; ++k) {
-                const float ys = float(Y0_ + r) + (float(k) + 0.5f) * wline;
-                while (next < dEdges_.size() && dEdges_[next].y0 <= ys) dActive_.push_back(dEdges_[next++]);
+                const int sl = r * kDenseLines + k;
+                DEdge* E = dEdges_.data();
+                while (next < dEdges_.size() && E[next].s0 <= sl) E[nlive++] = E[next++];
                 // Live edges stay in place, in order; their crossings become keys, counted for every radix digit.
                 std::fill(dCnt_.begin(), dCnt_.end(), 0u);
                 uint32_t* cnt = dCnt_.data();
-                dK_.resize(dActive_.size());
+                dK_.resize(nlive);
                 uint32_t* keys = dK_.data();
                 size_t live = 0;
-                for (size_t i = 0; i < dActive_.size(); ++i) {
-                    const DEdge e = dActive_[i];
-                    if (e.y1 <= ys) continue;
-                    dActive_[live] = e;
-                    const float x = std::clamp(e.x0 + (ys - e.y0) * e.dxdy, 0.f, xmax);
-                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.dir > 0);
+                for (size_t i = 0; i < nlive; ++i) {
+                    const DEdge e = E[i];
+                    const int ds = sl - int(e.s0);
+                    if (ds >= int(e.nd >> 1)) continue;
+                    E[live] = e;
+                    const float x = std::clamp(e.x + float(ds) * e.dx, 0.f, xmax);
+                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.nd & 1);
                     keys[live++] = key;
                     for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
                 }
-                dActive_.resize(live);
+                nlive = live;
                 dK_.resize(live);
                 if (!live) continue;
                 dKs_.resize(live);
@@ -1518,7 +1544,15 @@ private:
             capLo_ = std::min<double>(capLo_, std::min(x0, x1));
             capHi_ = std::max<double>(capHi_, std::max(x0, x1));
             if (capture_ >= kStore) {
-                dEdges_.push_back({y0, y1, x0, (x1 - x0) / (y1 - y0), int(dir)});
+                // Line s lies at Y0_ + (s + 0.5) / kDenseLines; the edge holds for y0 <= y < y1.
+                const float L = float(kDenseLines);
+                const int s0 = std::max(0, int(std::ceil((y0 - float(Y0_)) * L - 0.5f)));
+                const int s1 = std::min(H_ * kDenseLines, int(std::ceil((y1 - float(Y0_)) * L - 0.5f)));
+                if (s1 > s0) {
+                    const float dxdy = (x1 - x0) / (y1 - y0);
+                    const float yl = float(Y0_) + (float(s0) + 0.5f) / L;
+                    dEdges_.push_back({x0 + (yl - y0) * dxdy, dxdy / L, uint16_t(s0), uint16_t((s1 - s0) << 1 | (dir > 0))});
+                }
                 if (capture_ == kStoreOnly) return;
             }
         }

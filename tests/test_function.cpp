@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include <cmath>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "function/function.h"
@@ -117,4 +118,91 @@ TEST_CASE("function: malformed definitions are rejected") {
     CHECK(fx.fn(4) == nullptr);
     fx.fn(5);  // must terminate
     CHECK(fx.fn(6) == nullptr);
+}
+
+namespace {
+
+// Mandelbrot escape count of c = (x, y) after at most n steps, as the PostScript below computes it.
+int escapeCount(double cx, double cy, int n) {
+    double zx = 0, zy = 0;
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!(zx * zx + zy * zy < 4)) continue;
+        const double t = zx * zx - zy * zy + cx;
+        zy = 2 * zx * zy + cy;
+        zx = t;
+        ++k;
+    }
+    return k;
+}
+
+// The iteration unrolled n times (the language has no loops): stack cx cy k zx zy.
+std::string mandelbrot(int n) {
+    std::string s = "{ 0 0 0\n";
+    for (int i = 0; i < n; ++i)
+        s += "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add "
+             "exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n";
+    return s + "pop pop 3 1 roll pop pop " + std::to_string(n) + " div }";
+}
+
+}  // namespace
+
+TEST_CASE("function: PostScript with thousands of unrolled iterations") {
+    const int n = 3000;  // ~120,000 operators
+    Fixture fx(withFunctions({
+        streamObj("/FunctionType 4 /Domain [-2 1 -1.5 1.5] /Range [0 1]", mandelbrot(n)),
+    }));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    // Points that escape at once, late, never (inside the set), and on both sides of the boundary.
+    std::vector<float> in;
+    for (int i = 0; i < 37; ++i) {
+        const double t = i / 36.0;
+        in.push_back(float(-2 + 3 * t));
+        in.push_back(float(-1.2 + 1.5 * t * t));
+    }
+    in.insert(in.end(), {-0.5f, 0.f, 0.25f, 0.5f, -0.75f, 0.1f, -1.f, 0.f, 0.3f, 0.f});
+    const int pts = int(in.size() / 2);
+    std::vector<float> batch(static_cast<size_t>(pts));
+    f->evalBatch(in.data(), batch.data(), pts);
+    int bad = 0;
+    for (int i = 0; i < pts; ++i) {
+        float one;
+        f->eval(&in[size_t(2 * i)], &one);
+        const float want = float(escapeCount(in[size_t(2 * i)], in[size_t(2 * i + 1)], n)) / n;
+        bad += !(std::fabs(one - want) < 1e-6f) || one != batch[size_t(i)];
+    }
+    CHECK(bad == 0);
+}
+
+TEST_CASE("function: PostScript branches, and stacks whose depth depends on the input") {
+    Fixture fx(withFunctions({
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 0.5 lt { 2 mul } { 1 exch sub } ifelse }"),
+        // The 'if' leaves one more value when taken: run on the stack, not in registers.
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 0.5 gt { dup } if pop }"),
+        // A block repeated that keeps changing the stack: every copy runs.
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 100]",
+                  "{ 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add }"),
+    }));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto tent = fx.fn(4), uneven = fx.fn(5), count = fx.fn(6);
+    CHECK(tent && uneven && count);
+    if (!tent || !uneven || !count) return;
+    float in[20], out[20];
+    for (int i = 0; i < 20; ++i) in[i] = (i + 0.5f) / 20;
+    tent->evalBatch(in, out, 20);
+    int bad = 0;
+    for (int i = 0; i < 20; ++i) bad += !near(out[i], in[i] < 0.5f ? 2 * in[i] : 1 - in[i]);
+    CHECK(bad == 0);
+    uneven->evalBatch(in, out, 20);
+    bad = 0;
+    for (int i = 0; i < 20; ++i) bad += !near(out[i], in[i] > 0.5f ? in[i] : 0.f);
+    CHECK(bad == 0);
+    float x = 0.25f, y;
+    count->eval(&x, &y);
+    CHECK(near(y, 10.25f));
 }

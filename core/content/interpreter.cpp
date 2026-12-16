@@ -36,7 +36,7 @@ bool g_lexOnly = false;
 class ContentChain {
 public:
     static constexpr size_t kPiece = InflatePipe::kPiece;  // window step
-    static constexpr size_t kMargin = size_t(1) << 20;    // bytes ahead of the reader before the window moves on
+    static constexpr size_t kMargin = size_t(1) << 18;    // bytes ahead of the reader before the window moves on
     // Compressed size from which a stream is piped. Decoding whole (libdeflate) is about twice as fast as
     // inflating in pieces (zlib); piping pays off when the whole decoded stream would cost more. On Apple systems
     // that is early: the heap keeps freed large blocks, so each decoded stream of a few MB stays charged to the
@@ -395,8 +395,8 @@ private:
         const Dict* res;
         std::vector<GState> stack;
         GState gs;
-        std::vector<uint8_t> verbs;
-        std::vector<float> pts;
+        SysVec<uint8_t> verbs;  // the path being built: from the system once large (see system_pages.h)
+        SysVec<float> pts;
         double cx = 0, cy = 0, sx = 0, sy = 0;  // current & subpath start (user space)
         bool clipPending = false, clipEO = false;
         bool inText = false;

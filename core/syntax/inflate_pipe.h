@@ -19,7 +19,7 @@ namespace lamina {
 // A Flate stream inflated on a helper thread, a few pieces ahead of the reader (decoding overlaps its use).
 class InflatePipe {
 public:
-    static constexpr size_t kPiece = size_t(4) << 20;
+    static constexpr size_t kPiece = size_t(1) << 20;
     // 'data' must stay valid until the pipe is destroyed; 'own' (decrypted data) is kept here for that.
     InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}) : own_(std::move(own)) {
         if (!own_.empty()) data = own_.data(), len = own_.size();

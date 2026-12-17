@@ -430,7 +430,7 @@ lp_status documentInfo(Call& c) {
 }
 
 lp_status outline(Call& c) {
-    long max;
+    long max = 0;
     if (!c.integer("max_items", 1000, 1, 100000, max)) return LP_OK;
     lp_outline* toc = nullptr;
     if (lp_document_outline(c.doc, &toc) != LP_OK) return c.problem("%s", lp_error_message()), LP_OK;
@@ -458,7 +458,7 @@ lp_status outline(Call& c) {
 }
 
 lp_status pageText(Call& c) {
-    long first, last, max;
+    long first = 0, last = 0, max = 0;
     if (!c.page("page", 1, first) || !c.page("last_page", first, last)) return LP_OK;
     if (!c.integer("max_chars", 40000, 100, 1000000, max)) return LP_OK;
     if (last < first) last = first;
@@ -493,7 +493,7 @@ lp_status pageText(Call& c) {
 struct Hits {
     std::string* out;
     lp_document* doc;
-    long max;
+    long max = 0;
     int count;
 };
 
@@ -523,7 +523,7 @@ int onHit(void* user, int page, int index, int count, const char* snippet, int o
 lp_status search(Call& c) {
     const char* q = c.str("query");
     if (!q || !*q) return c.problem("Missing argument \"query\"."), LP_OK;
-    long first, last, max, context;
+    long first = 0, last = 0, max = 0, context = 0;
     if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last)) return LP_OK;
     if (!c.integer("max_results", 50, 1, 1000, max) || !c.integer("context", 60, 0, 500, context)) return LP_OK;
     lp_search_options so;
@@ -543,7 +543,7 @@ lp_status search(Call& c) {
 }
 
 lp_status pageLayout(Call& c) {
-    long p;
+    long p = 0;
     if (!c.page("page", 1, p)) return LP_OK;
     Page pg;
     if (const lp_status st = load(c, p, true, pg); st != LP_OK) return c.out.error ? LP_OK : st;
@@ -564,7 +564,7 @@ lp_status pageLayout(Call& c) {
 }
 
 lp_status regionImage(Call& c) {
-    long p, width;
+    long p = 0, width = 0;
     if (!c.page("page", 1, p) || !c.integer("width", 1024, 16, 2048, width)) return LP_OK;
     Page pg;
     if (const lp_status st = load(c, p, false, pg); st != LP_OK) return c.out.error ? LP_OK : st;
@@ -637,7 +637,7 @@ std::string coveredText(const lp_text* text, const std::vector<lp_quad>& quads) 
 }
 
 lp_status annotations(Call& c) {
-    long first, last, max;
+    long first = 0, last = 0, max = 0;
     if (!c.page("page", 1, first) || !c.page("last_page", c.args.get("page") ? first : c.pages(), last)) return LP_OK;
     if (!c.integer("max_items", 500, 1, 10000, max)) return LP_OK;
     const bool all = c.flag("all", false);
@@ -690,8 +690,8 @@ lp_status annotations(Call& c) {
 
 struct Chunks {
     std::string* out;
-    long max;
-    long count;
+    long max = 0;
+    long count = 0;
 };
 
 int onChunk(void* user, const lp_chunk* ch) {
@@ -709,7 +709,7 @@ int onChunk(void* user, const lp_chunk* ch) {
 }
 
 lp_status chunks(Call& c) {
-    long first, last, maxChars, max;
+    long first = 0, last = 0, maxChars = 0, max = 0;
     if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last)) return LP_OK;
     if (!c.integer("max_chars", 2000, 0, 100000, maxChars) || !c.integer("max_chunks", 200, 1, 5000, max)) return LP_OK;
     lp_chunk_options co;

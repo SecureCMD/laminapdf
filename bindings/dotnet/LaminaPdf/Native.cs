@@ -72,6 +72,7 @@ internal struct LoadOptions
     public int annotations;
     public IntPtr cancel;
     public int text;
+    public int intent;
 }
 
 [StructLayout(LayoutKind.Sequential)]

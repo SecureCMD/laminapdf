@@ -614,3 +614,110 @@ TEST_CASE("chunks by block and by section") {
     CHECK(cut);
     CHECK_EQ(run(LP_CHUNK_BLOCKS, 0, 2).size(), size_t(2));  // stopped
 }
+
+TEST_CASE("tables: detected on untagged pages, not in running text") {
+    std::string grid = "BT /F1 10 Tf 40 700 Td (Prices by region) Tj ET ";
+    const char* cells[4][3] = {{"Region", "Units", "Price"}, {"North", "120", "4.50"}, {"South", "80", "4.75"},
+                               {"East", "95", "5.10"}};
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 3; ++c)
+            grid += "BT /F1 10 Tf " + std::to_string(40 + c * 120) + " " + std::to_string(670 - r * 14) + " Td (" +
+                    cells[r][c] + ") Tj ET ";
+    grid += "BT /F1 10 Tf 40 580 Td (The table ends here.) Tj ET";
+    // Two columns of running text side by side.
+    std::string cols;
+    const char* words = "the quick brown fox jumps over the lazy dog and keeps running far away";
+    for (int r = 0; r < 8; ++r)
+        for (int c = 0; c < 2; ++c)
+            cols += "BT /F1 10 Tf " + std::to_string(40 + c * 270) + " " + std::to_string(700 - r * 12) + " Td (" +
+                    words + ") Tj ET ";
+    Doc d(pages({grid, cols}, "/Font << " + kHelv + " >>"));
+    lp_text* t = d.text(0);
+    int cellsFound = 0, maxRow = -1, maxCol = -1;
+    for (int i = 0; i < lp_text_block_count(t); ++i) {
+        lp_text_block b;
+        lp_text_block_init(&b);
+        lp_text_get_block(t, i, &b);
+        if (b.kind != LP_BLOCK_TABLE_CELL) continue;
+        ++cellsFound;
+        CHECK_EQ(b.table, 0);
+        maxRow = std::max(maxRow, b.row), maxCol = std::max(maxCol, b.col);
+        char buf[32];
+        lp_text_plain(t, b.first, b.count, buf, sizeof buf);
+        CHECK_EQ(std::string(buf), cells[b.row][b.col]);
+    }
+    CHECK(cellsFound == 12 && maxRow == 3 && maxCol == 2);
+    std::string md(lp_text_markdown(t, 0, nullptr, 0), '\0');
+    lp_text_markdown(t, 0, md.data(), md.size() + 1);
+    CHECK_EQ(md, "Prices by region\n\n| Region | Units | Price |\n| --- | --- | --- |\n| North | 120 | 4.50 |\n"
+                 "| South | 80 | 4.75 |\n| East | 95 | 5.10 |\n\nThe table ends here.\n");
+    std::string js(lp_text_json(t, nullptr, 0), '\0');
+    lp_text_json(t, js.data(), js.size() + 1);
+    CHECK(js.find("\"kind\":\"table_cell\",\"table\":0,\"row\":1,\"col\":2,") != std::string::npos);
+    lp_text_close(t);
+
+    t = d.text(1);
+    for (int i = 0; i < lp_text_block_count(t); ++i) {
+        lp_text_block b;
+        lp_text_block_init(&b);
+        lp_text_get_block(t, i, &b);
+        CHECK(b.kind != LP_BLOCK_TABLE_CELL);
+    }
+    lp_text_close(t);
+
+    // A table is one chunk.
+    std::vector<std::string> chunks;
+    lp_chunk_options o;
+    lp_chunk_options_init(&o);
+    lp_document_chunks(d.doc, &o, 0, 0,
+                       [](void* u, const lp_chunk* c) {
+                           static_cast<std::vector<std::string>*>(u)->push_back(c->text);
+                           return 0;
+                       },
+                       &chunks, nullptr);
+    CHECK_EQ(chunks.size(), size_t(3));
+    if (chunks.size() == 3) CHECK_EQ(chunks[1], "Region | Units | Price\nNorth | 120 | 4.50\nSouth | 80 | 4.75\nEast | 95 | 5.10");
+}
+
+TEST_CASE("tagged pages: block kinds from the structure") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << " + kHelv +
+          " >> >> >>");
+    // The heading is set like body text, and the table cells are close together: only the tags tell.
+    b.add(streamObj("", "/H2 << /MCID 0 >> BDC BT /F1 10 Tf 40 700 Td (Overview) Tj ET EMC "
+                        "/P << /MCID 1 >> BDC BT /F1 10 Tf 40 680 Td (Some words here.) Tj ET EMC "
+                        "/TD << /MCID 2 >> BDC BT /F1 10 Tf 40 650 Td (A1) Tj ET EMC "
+                        "/TD << /MCID 3 >> BDC BT /F1 10 Tf 60 650 Td (B1) Tj ET EMC "
+                        "/TD << /MCID 4 >> BDC BT /F1 10 Tf 40 638 Td (A2) Tj ET EMC "
+                        "/TD << /MCID 5 >> BDC BT /F1 10 Tf 60 638 Td (B2) Tj ET EMC"));
+    b.add("<< /Type /StructTreeRoot /K 6 0 R >>");
+    b.add("<< /S /Document /K [7 0 R 8 0 R 9 0 R] >>");                     // 6
+    b.add("<< /S /H2 /Pg 3 0 R /K 0 >>");                                  // 7
+    b.add("<< /S /P /Pg 3 0 R /K << /S /Span /Pg 3 0 R /K 1 >> >>");       // 8: text in a span
+    b.add("<< /S /Table /Pg 3 0 R /K [10 0 R 11 0 R] >>");                 // 9
+    b.add("<< /S /TR /Pg 3 0 R /K [<< /S /TD /Pg 3 0 R /K 2 >> << /S /TD /Pg 3 0 R /K 3 >>] >>");
+    b.add("<< /S /TR /Pg 3 0 R /K [<< /S /TD /Pg 3 0 R /K 4 >> << /S /TD /Pg 3 0 R /K 5 >>] >>");
+    Doc d(b.build());
+    lp_text* t = d.text(0);
+    std::vector<lp_text_block> v;
+    for (int i = 0; i < lp_text_block_count(t); ++i) {
+        lp_text_block x;
+        lp_text_block_init(&x);
+        lp_text_get_block(t, i, &x);
+        v.push_back(x);
+    }
+    CHECK_EQ(v.size(), size_t(6));
+    if (v.size() == 6) {
+        CHECK(v[0].kind == LP_BLOCK_HEADING && v[0].level == 2 && v[0].element == 1);
+        CHECK(v[1].kind == LP_BLOCK_PARAGRAPH && v[1].element == 2);  // the span's paragraph
+        CHECK(v[2].kind == LP_BLOCK_TABLE_CELL && v[2].table == 0 && v[2].row == 0 && v[2].col == 0);
+        CHECK(v[3].kind == LP_BLOCK_TABLE_CELL && v[3].row == 0 && v[3].col == 1);
+        CHECK(v[5].kind == LP_BLOCK_TABLE_CELL && v[5].row == 1 && v[5].col == 1);
+    }
+    std::string md(lp_text_markdown(t, 0, nullptr, 0), '\0');
+    lp_text_markdown(t, 0, md.data(), md.size() + 1);
+    CHECK_EQ(md, "## Overview\n\nSome words here.\n\n| A1 | B1 |\n| --- | --- |\n| A2 | B2 |\n");
+    lp_text_close(t);
+}

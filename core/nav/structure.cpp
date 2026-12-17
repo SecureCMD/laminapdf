@@ -10,6 +10,7 @@
 
 #include "nav/nav.h"
 #include "syntax/document.h"
+#include "text/layout.h"
 
 namespace lamina {
 
@@ -205,6 +206,71 @@ Structure readStructure(Document& doc) {
             if (const Dict* td = doc.dictOf(doc.resolve(t))) r.element(td, -1, 0, -1, lang);
     }
     return s;
+}
+
+std::vector<std::unordered_map<int32_t, LayoutTag>> layoutTags(const Structure& s, size_t pageCount) {
+    std::vector<std::unordered_map<int32_t, LayoutTag>> out(std::min<size_t>(pageCount, 1u << 24));
+    const auto& el = s.elements;
+    if (el.empty() || out.empty()) return out;
+    auto role = [&](int e) -> const std::string& { return el[size_t(e)].role; };
+    // Elements that sit inside a block, and containers that do not make one.
+    static const std::unordered_set<std::string_view> inlineRoles = {
+        "", "Span", "Link", "Annot", "Em", "Strong", "Quote", "Reference", "BibEntry", "Sub", "Ruby", "RB", "RT", "RP",
+        "Warichu", "WT", "WP", "Lbl", "LBody", "Private", "NonStruct"};
+    // Tables: rows in order within their table, cells in order within their row.
+    std::vector<int32_t> tableOf(el.size(), -1), rowOf(el.size(), -1), colOf(el.size(), -1);
+    std::unordered_map<int32_t, int32_t> rowCount, colCount;
+    for (size_t i = 0; i < el.size(); ++i) {
+        const std::string& r = el[i].role;
+        if (r != "TR" && r != "TD" && r != "TH") continue;
+        int p = el[i].parent;
+        for (int k = 0; k < 8 && p >= 0 && role(p) != "Table"; ++k) p = el[size_t(p)].parent;
+        if (p < 0 || role(p) != "Table") continue;
+        tableOf[i] = p;
+        if (r == "TR") {
+            rowOf[i] = rowCount[p]++;
+        } else if (const int tr = el[i].parent; tr >= 0 && role(tr) == "TR") {
+            rowOf[i] = rowOf[size_t(tr)];
+            colOf[i] = colCount[tr]++;
+        }
+    }
+    std::vector<int32_t> blockOf(el.size(), -2);  // -2: not computed
+    for (size_t i = 0; i < el.size(); ++i) {
+        const StructElement& e = el[i];
+        for (uint32_t k = 0; k < e.itemCount; ++k) {
+            const StructItem& it = s.items[e.firstItem + k];
+            if (it.kind != StructItem::Content || it.inForm || it.page < 0 || size_t(it.page) >= out.size()) continue;
+            int32_t& b = blockOf[i];
+            if (b == -2) {
+                int x = int(i);
+                for (int up = 0; up < 32 && inlineRoles.count(role(x)) && el[size_t(x)].parent >= 0; ++up)
+                    x = el[size_t(x)].parent;
+                b = x;
+            }
+            LayoutTag t;
+            t.element = b;
+            const std::string& r = role(b);
+            if (r.size() == 2 && r[0] == 'H' && r[1] >= '1' && r[1] <= '6') {
+                t.kind = LayoutBlock::Heading;
+                t.level = int8_t(r[1] - '0');
+            } else if (r == "H" || r == "Title") {
+                t.kind = LayoutBlock::Heading;
+            } else if (r == "P" || r == "BlockQuote" || r == "Note" || r == "Code" || r == "FENote") {
+                t.kind = LayoutBlock::Paragraph;
+            } else if (r == "LI") {
+                t.kind = LayoutBlock::ListItem;
+            } else if (r == "Caption") {
+                t.kind = LayoutBlock::Caption;
+            } else if ((r == "TD" || r == "TH") && tableOf[size_t(b)] >= 0 && colOf[size_t(b)] >= 0) {
+                t.kind = LayoutBlock::TableCell;
+                t.table = tableOf[size_t(b)];
+                t.row = rowOf[size_t(b)];
+                t.col = colOf[size_t(b)];
+            }
+            out[size_t(it.page)][it.mcid] = t;
+        }
+    }
+    return out;
 }
 
 }  // namespace lamina

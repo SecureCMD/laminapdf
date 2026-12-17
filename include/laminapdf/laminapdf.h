@@ -282,15 +282,17 @@ enum { LP_FONT_BOLD = 1, LP_FONT_ITALIC = 2, LP_FONT_MONO = 4, LP_FONT_SERIF = 8
    name lives as long as the text. NULL when font is out of range. */
 LP_API const char* lp_text_font(const lp_text* text, int font, uint32_t* style);
 
-/* Blocks: the page text as typed units in reading order. Character ranges are stable references: for the
-   same file and library version, (page, first, count) names the same text, to cite or highlight it. */
+/* Blocks: the page text as typed units in reading order; in tagged documents their kinds come from the
+   structure tree. Character ranges are stable references: for the same file and library version, (page,
+   first, count) names the same text, to cite or highlight it. */
 typedef enum lp_block_kind {
     LP_BLOCK_PARAGRAPH = 0,
     LP_BLOCK_HEADING,
     LP_BLOCK_LIST_ITEM,
     LP_BLOCK_CAPTION,       /* "Figure 3 …", "Table 2 …"                                               */
     LP_BLOCK_HEADER,        /* running header at the top of the page                                    */
-    LP_BLOCK_FOOTER         /* running footer, page number                                              */
+    LP_BLOCK_FOOTER,        /* running footer, page number                                              */
+    LP_BLOCK_TABLE_CELL     /* a cell's text; a cell may have several blocks (wrapped lines)            */
 } lp_block_kind;
 
 typedef struct lp_text_block {
@@ -301,6 +303,8 @@ typedef struct lp_text_block {
     double x0, y0, x1, y1;  /* page units                                                               */
     double font_size;       /* the most common in the block                                             */
     int bold, italic;       /* most of its characters                                                   */
+    int table, row, col;    /* table cells: the page's table, row and column from 0; -1 otherwise       */
+    int element;            /* tagged documents: the structure element (lp_structure_get), -1 when none */
 } lp_text_block;
 
 LP_API int lp_text_block_count(const lp_text* text);
@@ -348,7 +352,7 @@ LP_API lp_status lp_document_search(lp_document* doc, const char* query, const l
                                     int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
 /* Chunks: the text of pages first..last (last < 0: to the end) in pieces for indexing, in reading order. */
 enum {
-    LP_CHUNK_BLOCKS = 0,     /* one per block (lp_text_get_block)                                          */
+    LP_CHUNK_BLOCKS = 0,     /* one per block (lp_text_get_block); a table is one                          */
     LP_CHUNK_SECTIONS = 1    /* one per section: from a heading to the next, across pages                  */
 };
 typedef struct lp_chunk_options {

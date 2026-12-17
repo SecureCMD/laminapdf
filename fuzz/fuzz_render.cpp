@@ -12,6 +12,7 @@
 
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "nav/structure.h"
 #include "text/chunk.h"
 #include "text/layout.h"
 #include "text/text.h"
@@ -73,6 +74,7 @@ std::string wrap(const std::string& content, const std::string& extra) {
 }
 
 void renderPages(Document& doc, size_t maxPages, int width) {
+    const std::vector<LayoutTags> tags = layoutTags(readStructure(doc), std::min(doc.pageCount(), maxPages));
     FontStore fonts(LAMINA_FUZZ_FONT_DIR);
     ColorStore color(doc);
     ImageStore images;
@@ -100,10 +102,11 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             (void)tp.utf8(0, 64);
             size_t at = 0, len = 0;
             (void)tp.snippet(tp.chars().size() / 2, 3, 20, at, len);
-            Layout lay(tp, pd.box, pg.rotate);  // blocks, Markdown, JSON
+            Layout lay(tp, pd.box, pg.rotate, i < tags.size() ? &tags[i] : nullptr);  // blocks, Markdown, JSON
             (void)lay.markdown(true);
             (void)lay.json(int(i));
             for (const LayoutBlock& b : lay.blocks()) (void)lay.text(b.first, b.count);
+            for (int ti = 0; ti < lay.tableCount(); ++ti) (void)lay.table(ti, (ti & 1) != 0);
             Chunker::Options co;
             co.sections = (i & 1) != 0;
             co.maxChars = 32;

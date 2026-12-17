@@ -82,6 +82,8 @@ struct lp_document {
     void* releaseUser = nullptr;
     std::once_flag labelsOnce;
     std::unique_ptr<PageLabels> labels;
+    std::once_flag tagsOnce;
+    std::vector<LayoutTags> tags;  // per page, from the structure tree
 };
 
 struct lp_page {
@@ -105,6 +107,7 @@ struct lp_page {
 };
 
 struct lp_text {
+    lp_document* doc = nullptr;  // held for the structure tree
     std::shared_ptr<const TextPage> t;
     double box[4] = {0, 0, 0, 0};
     int rotate = 0;
@@ -112,6 +115,7 @@ struct lp_text {
     std::once_flag layoutOnce;
     std::unique_ptr<Layout> layout;
     std::vector<int32_t> blockOf;  // per char: layout block, -1 for none
+    ~lp_text();
 };
 
 struct lp_outline {
@@ -277,6 +281,9 @@ Viewport fit(const lp_page_box* b, int width, double zoom) {
 }  // namespace
 
 lp_annots::~lp_annots() { docRelease(doc); }
+lp_text::~lp_text() {
+    if (doc) docRelease(doc);
+}
 lp_attachments::~lp_attachments() { docRelease(doc); }
 
 extern "C" {
@@ -670,12 +677,26 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
 
 namespace {
 
+// The structure tree's tags of a page; null when untagged.
+const LayoutTags* tagsOf(lp_document* d, int page) {
+    std::call_once(d->tagsOnce, [d] {
+        try {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            const Structure s = readStructure(*d->doc);
+            if (!s.elements.empty()) d->tags = layoutTags(s, d->doc->pageCount());
+        } catch (...) {
+            d->tags.clear();
+        }
+    });
+    return page >= 0 && size_t(page) < d->tags.size() && !d->tags[size_t(page)].empty() ? &d->tags[size_t(page)] : nullptr;
+}
+
 // The page's layout, built on first use; null when it cannot be built.
 const Layout* layoutOf(const lp_text* ct) {
     lp_text* t = const_cast<lp_text*>(ct);
     try {
         std::call_once(t->layoutOnce, [t] {
-            auto lay = std::make_unique<Layout>(*t->t, t->box, t->rotate);
+            auto lay = std::make_unique<Layout>(*t->t, t->box, t->rotate, t->doc ? tagsOf(t->doc, t->page) : nullptr);
             t->blockOf.assign(t->t->chars().size(), -1);
             for (size_t b = 0; b < lay->blocks().size(); ++b) {
                 const LayoutBlock& lb = lay->blocks()[b];
@@ -805,6 +826,8 @@ lp_status lp_page_text(lp_page* page, lp_text** out) {
     std::memcpy(t->box, page->page.box, sizeof t->box);
     t->rotate = page->page.rotate;
     t->page = page->index;
+    page->doc->refs.fetch_add(1);
+    t->doc = page->doc;
     *out = t.release();
     return LP_OK;
     LP_GUARD_END
@@ -1467,8 +1490,8 @@ lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
     if (!t || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or block size too small");
     const Layout* l = layoutOf(t);
     if (!l || i < 0 || size_t(i) >= l->blocks().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
-    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM,
-                                           LP_BLOCK_CAPTION,   LP_BLOCK_HEADER,  LP_BLOCK_FOOTER};
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
     const LayoutBlock& b = l->blocks()[size_t(i)];
     out->kind = kKinds[b.kind];
     out->level = b.level;
@@ -1478,6 +1501,10 @@ lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
     out->font_size = b.size;
     out->bold = b.bold;
     out->italic = b.italic;
+    out->table = b.table;
+    out->row = b.row;
+    out->col = b.col;
+    out->element = b.element;
     return LP_OK;
 }
 
@@ -1635,15 +1662,15 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
         co.markdown = o->markdown != 0;
         co.headersAndFooters = o->headers_footers != 0;
     }
-    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM,
-                                           LP_BLOCK_CAPTION,   LP_BLOCK_HEADER,  LP_BLOCK_FOOTER};
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
     Chunker ch(co, [&](const Chunk& c) {
         lp_chunk out;
         std::memset(&out, 0, sizeof out);
         out.size = sizeof out;
         out.text = c.text.c_str();
         out.headings = c.headings.c_str();
-        out.kind = c.kind >= 0 && c.kind < 6 ? int(kKinds[c.kind]) : -1;
+        out.kind = c.kind >= 0 && c.kind < 7 ? int(kKinds[c.kind]) : -1;
         out.level = c.level;
         out.first_page = c.firstPage;
         out.first_char = int(c.firstChar);
@@ -1673,7 +1700,7 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
         TextPage tp(sink, &pd.ocgHidden);
-        Layout lay(tp, page.box, page.rotate);
+        Layout lay(tp, page.box, page.rotate, tagsOf(d, p));
         if (!ch.page(p, lay)) return LP_OK;
     }
     ch.finish();

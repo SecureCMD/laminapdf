@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lamina {
@@ -40,5 +41,9 @@ struct Structure {
 };
 
 Structure readStructure(Document& doc);
+
+struct LayoutTag;
+// Per page (pageCount of them), by marked-content id: the block-level element and the kind of block it makes.
+std::vector<std::unordered_map<int32_t, LayoutTag>> layoutTags(const Structure& s, size_t pageCount);
 
 }  // namespace lamina

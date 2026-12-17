@@ -64,10 +64,27 @@ bool Chunker::flush() {
 bool Chunker::page(int index, const Layout& lay) {
     if (stopped_) return false;
     const auto& blocks = lay.blocks();
+    // A table is one unit, from its first cell to its last.
+    std::vector<std::pair<uint32_t, uint32_t>> tableSpan(size_t(lay.tableCount()), {UINT32_MAX, 0});
+    for (const LayoutBlock& b : blocks)
+        if (b.kind == LayoutBlock::TableCell && b.table >= 0 && b.table < lay.tableCount()) {
+            auto& sp = tableSpan[size_t(b.table)];
+            sp.first = std::min(sp.first, b.first), sp.second = std::max(sp.second, b.first + b.count);
+        }
+    std::vector<bool> tableDone(tableSpan.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
-        const LayoutBlock& b = blocks[i];
+        LayoutBlock b = blocks[i];
         if (!o_.headersAndFooters && (b.kind == LayoutBlock::Header || b.kind == LayoutBlock::Footer)) continue;
-        std::string t = o_.markdown ? lay.blockMarkdown(i) : lay.text(b.first, b.count);
+        std::string t;
+        if (b.kind == LayoutBlock::TableCell && b.table >= 0 && b.table < lay.tableCount()) {
+            if (tableDone[size_t(b.table)]) continue;
+            tableDone[size_t(b.table)] = true;
+            t = lay.table(b.table, o_.markdown);
+            b.first = tableSpan[size_t(b.table)].first;
+            b.count = tableSpan[size_t(b.table)].second - b.first;
+        } else {
+            t = o_.markdown ? lay.blockMarkdown(i) : lay.text(b.first, b.count);
+        }
         if (t.empty()) continue;
         const bool heading = b.kind == LayoutBlock::Heading;
         const float weight = b.size + (b.bold ? 0.25f : 0.f);

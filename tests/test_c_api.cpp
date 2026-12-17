@@ -170,3 +170,247 @@ TEST_CASE("c api: document fingerprint") {
     std::remove(path.c_str());
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A row of 10 x 10 slots across a page 'slots' wide: 'k' where slot i is drawn (black), 'w' where it is blank.
+std::string slotRow(const lp_page* page, int slots, const lp_layers* layers = nullptr) {
+    const int w = slots * 10;
+    std::vector<uint8_t> px(size_t(w) * 10 * 4);
+    lp_bitmap b{px.data(), w, 10, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 10};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.layers = layers;
+    if (lp_page_render(page, &rp, &b) != LP_OK) return "";
+    std::string s;
+    for (int i = 0; i < slots; ++i) s += px[size_t(5 * w + i * 10 + 5) * 4] < 128 ? 'k' : 'w';
+    return s;
+}
+
+struct AnnotCase {
+    const char* subtype;
+    int flags;
+};
+
+// Annotation flags: Hidden 2, Print 4, NoView 32.
+const AnnotCase kAnnotCases[] = {
+    {"Square", 0},  {"Square", 2},  {"Square", 4},  {"Square", 6},  {"Square", 32}, {"Square", 34},
+    {"Square", 36}, {"Square", 38}, {"Widget", 0},  {"Widget", 4},  {"Widget", 36}, {"Widget", 6},
+    {"Popup", 4},   {"Popup", 0},
+};
+constexpr int kAnnotSlots = int(sizeof kAnnotCases / sizeof kAnnotCases[0]);
+
+// One annotation per slot, each drawing a black square through its appearance.
+std::string annotsPdf() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    std::string annots;
+    for (int i = 0; i < kAnnotSlots; ++i) annots += std::to_string(5 + i) + " 0 R ";
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + std::to_string(kAnnotSlots * 10) +
+          " 10] /Annots [" + annots + "] >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 g 0 0 10 10 re f"));
+    for (int i = 0; i < kAnnotSlots; ++i) {
+        const int x = i * 10;
+        b.add(std::string("<< /Type /Annot /Subtype /") + kAnnotCases[i].subtype + " /Rect [" + std::to_string(x) +
+              " 0 " + std::to_string(x + 10) + " 10] /F " + std::to_string(kAnnotCases[i].flags) +
+              " /AP << /N 4 0 R >> >>");
+    }
+    return b.build();
+}
+
+std::string expectedAnnots(int intent, int filter) {
+    std::string s;
+    for (const AnnotCase& c : kAnnotCases) {
+        const int f = c.flags;
+        bool drawn = intent == LP_INTENT_VIEW ? (f & (2 | 32)) == 0 : (f & (2 | 4)) == 4;
+        if (std::string(c.subtype) == "Popup" || filter == LP_ANNOTS_NONE) drawn = false;
+        if (filter == LP_ANNOTS_FORMS && std::string(c.subtype) != "Widget") drawn = false;
+        s += drawn ? 'k' : 'w';
+    }
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("c api: annotations drawn by intent and filter") {
+    const std::string pdf = annotsPdf();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+
+    // The defaults: the view intent with every annotation, as without options.
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    const std::string byDefault = slotRow(page, kAnnotSlots);
+    CHECK_EQ(byDefault, expectedAnnots(LP_INTENT_VIEW, LP_ANNOTS_ALL));
+    CHECK_EQ(byDefault, "kwkwwwwwkkww" "ww");
+    lp_page_close(page);
+
+    for (int intent : {LP_INTENT_VIEW, LP_INTENT_PRINT, LP_INTENT_EXPORT})
+        for (int filter : {LP_ANNOTS_NONE, LP_ANNOTS_ALL, LP_ANNOTS_FORMS}) {
+            lp_load_options lo;
+            lp_load_options_init(&lo);
+            lo.intent = intent;
+            lo.annotations = filter;
+            page = nullptr;
+            CHECK(lp_page_load(doc, 0, &lo, &page) == LP_OK);
+            if (!page) continue;
+            CHECK_EQ(slotRow(page, kAnnotSlots), expectedAnnots(intent, filter));
+            lp_page_close(page);
+        }
+    CHECK_EQ(expectedAnnots(LP_INTENT_PRINT, LP_ANNOTS_ALL), "wwkwwwkwwkkw" "ww");
+
+    // The annotation list is not filtered: it reports the Print flag.
+    page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_annots* list = nullptr;
+    CHECK(lp_page_annots(page, &list) == LP_OK);
+    CHECK_EQ(lp_annots_count(list), kAnnotSlots);
+    lp_annot a;
+    lp_annot_init(&a);
+    CHECK(lp_annots_get(list, 2, &a) == LP_OK);
+    CHECK_EQ(a.flags, uint32_t(LP_ANNOT_PRINT));
+    lp_annots_close(list);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+// Five layers, one black square each: A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON),
+// D (no usage), L (locked, Print OFF). The default configuration's /AS applies each event's category to all
+// of them; configuration "Alt" turns everything on and B off for printing.
+std::string usagePdf(bool autoState) {
+    const std::string all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]";
+    std::string as;
+    if (autoState)
+        as = "/AS [<< /Event /View /OCGs " + all + " /Category [/View] >> << /Event /Print /OCGs " + all +
+             " /Category [/Print] >> << /Event /Export /OCGs " + all + " /Category [/Export] >>]";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs " + all + " /D << /OFF [7 0 R] /Locked [9 0 R] " +
+          as +
+          " >> /Configs [<< /Name (Alt) /BaseState /ON "
+          "/AS [<< /Event /Print /OCGs [6 0 R] /Category [/Print] >>] >>] >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 10] /Contents 4 0 R /Resources << "
+          "/Properties << /A 5 0 R /B 6 0 R /C 7 0 R /D 8 0 R /L 9 0 R >> >> >>");
+    std::string content;
+    const char* names[] = {"A", "B", "C", "D", "L"};
+    for (int i = 0; i < 5; ++i)
+        content += std::string("/OC /") + names[i] + " BDC 0 g " + std::to_string(i * 10) + " 0 10 10 re f EMC\n";
+    b.add(streamObj("", content));
+    b.add("<< /Type /OCG /Name (A) /Usage << /View << /ViewState /OFF >> /Print << /PrintState /ON >> >> >>");
+    b.add("<< /Type /OCG /Name (B) /Usage << /Print << /PrintState /OFF >> >> >>");
+    b.add("<< /Type /OCG /Name (C) /Usage << /Export << /ExportState /ON >> >> >>");
+    b.add("<< /Type /OCG /Name (D) >>");
+    b.add("<< /Type /OCG /Name (L) /Usage << /Print << /PrintState /OFF >> >> >>");
+    return b.build();
+}
+
+std::string loadAndShow(lp_document* doc, int intent, const lp_layers* layers = nullptr) {
+    lp_load_options lo;
+    lp_load_options_init(&lo);
+    lo.intent = intent;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, 0, &lo, &page) != LP_OK) return "";
+    std::string s = slotRow(page, 5, layers);
+    lp_page_close(page);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("c api: layer visibility by intent") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+
+    // Without /AS every intent shows the default configuration.
+    const std::string plain = usagePdf(false);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, plain.data(), plain.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    for (int intent : {LP_INTENT_VIEW, LP_INTENT_PRINT, LP_INTENT_EXPORT})
+        CHECK_EQ(loadAndShow(doc, intent), "kkwkk");
+    lp_layers* L = nullptr;
+    CHECK(lp_document_layers(doc, &L) == LP_OK);
+    CHECK(lp_layers_apply_intent(L, LP_INTENT_PRINT) == LP_OK);
+    CHECK_EQ(loadAndShow(doc, LP_INTENT_VIEW, L), "kkwkk");
+    lp_layers_close(L);
+    lp_document_close(doc);
+
+    const std::string pdf = usagePdf(true);
+    doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    // Renders without layers follow the page's intent.
+    CHECK_EQ(loadAndShow(doc, LP_INTENT_VIEW), "wkwkk");
+    CHECK_EQ(loadAndShow(doc, LP_INTENT_PRINT), "kwwkw");
+    CHECK_EQ(loadAndShow(doc, LP_INTENT_EXPORT), "kkkkk");
+
+    L = nullptr;
+    CHECK(lp_document_layers(doc, &L) == LP_OK);
+    if (!L) return;
+    CHECK_EQ(lp_layers_count(L), 5);
+    lp_layer x;
+    lp_layer_init(&x);
+    auto visible = [&] {
+        std::string s;
+        for (int i = 0; i < lp_layers_count(L); ++i) {
+            lp_layers_get(L, i, &x);
+            s += x.visible ? '1' : '0';
+        }
+        return s;
+    };
+    CHECK_EQ(visible(), "01011");  // initially the view intent
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    if (!page) return;
+    CHECK_EQ(slotRow(page, 5, L), "wkwkk");
+
+    // A page loaded for viewing, drawn with the layer states of other intents.
+    CHECK(lp_layers_apply_intent(L, LP_INTENT_PRINT) == LP_OK);
+    CHECK_EQ(visible(), "10010");
+    CHECK_EQ(slotRow(page, 5, L), "kwwkw");
+    lp_layers_get(L, 4, &x);
+    CHECK(x.locked == 1 && x.visible == 0);  // the automatic state applies to a locked layer
+    CHECK(lp_layers_apply_intent(L, LP_INTENT_EXPORT) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "kkkkk");
+
+    // User choices after an intent, and back to the intent's defaults.
+    CHECK(lp_layers_apply_intent(L, LP_INTENT_PRINT) == LP_OK);
+    CHECK(lp_layers_set_visible(L, 1, 1) == LP_OK);
+    CHECK(lp_layers_set_visible(L, 3, 0) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "kkwww");
+    CHECK(lp_layers_apply_config(L, -1) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "kwwkw");
+
+    // An alternate configuration with its automatic states for the object's intent.
+    CHECK(lp_layers_apply_config(L, 0) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "kwkkk");
+    CHECK(lp_layers_apply_intent(L, LP_INTENT_VIEW) == LP_OK);
+    CHECK(lp_layers_apply_config(L, 0) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "kkkkk");
+    CHECK(lp_layers_apply_config(L, -1) == LP_OK);
+    CHECK_EQ(slotRow(page, 5, L), "wkwkk");
+
+    // Out-of-range intents change nothing.
+    CHECK(lp_layers_apply_intent(L, 3) == LP_ERR_ARGUMENT);
+    CHECK(lp_layers_apply_intent(L, -1) == LP_ERR_ARGUMENT);
+    CHECK_EQ(visible(), "01011");
+    lp_load_options lo;
+    lp_load_options_init(&lo);
+    lo.intent = 7;
+    lp_page* bad = nullptr;
+    CHECK(lp_page_load(doc, 0, &lo, &bad) == LP_ERR_ARGUMENT);
+    CHECK(bad == nullptr);
+
+    lp_page_close(page);
+    lp_layers_close(L);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

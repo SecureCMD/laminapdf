@@ -954,6 +954,84 @@ void Document::loadOptionalContent(const Dict* root) {
     };
     collect("OFF", ocOff_);
     collect("ON", ocOn_);
+    std::vector<std::pair<uint32_t, bool>> states;
+    for (int intent = 0; intent < 3; ++intent) {
+        ocAuto_[intent].clear();
+        states.clear();
+        autoStates(d, intent, states);
+        for (const auto& [num, on] : states) ocAuto_[intent][num] = on;
+    }
+}
+
+bool Document::ocgHidden(uint32_t num, int intent) const {
+    if (intent >= 0 && intent < 3) {
+        auto it = ocAuto_[intent].find(num);
+        if (it != ocAuto_[intent].end()) return !it->second;
+    }
+    return ocgHiddenByDefault(num);
+}
+
+void Document::autoStates(const Dict* config, int intent, std::vector<std::pair<uint32_t, bool>>& out) {
+    // Usage categories evaluated: the event names, their usage sub-dictionaries and state keys.
+    static constexpr std::string_view kCategory[3] = {"View", "Print", "Export"};
+    static constexpr std::string_view kStateKey[3] = {"ViewState", "PrintState", "ExportState"};
+    constexpr size_t kMaxEntries = 1 << 16;
+    if (!config || intent < 0 || intent > 2) return;
+    const Obj* as = config->get("AS");
+    const Obj av = as ? resolve(*as) : Obj();
+    if (av.t != ObjType::Arr) return;
+    size_t budget = kMaxEntries;
+    for (const Obj& e : av.a->v) {
+        if (budget == 0) break;
+        --budget;
+        const Dict* u = dictOf(e);
+        if (!u) continue;
+        const Obj* ev = u->get("Event");
+        if (!ev || !resolve(*ev).isName(kCategory[intent])) continue;
+        bool cats[3] = {false, false, false};
+        auto addCategory = [&](const Obj& n) {
+            for (int k = 0; k < 3; ++k)
+                if (n.isName(kCategory[k])) cats[k] = true;
+        };
+        if (const Obj* ca = u->get("Category")) {
+            const Obj cv = resolve(*ca);
+            if (cv.t == ObjType::Arr) {
+                for (const Obj& n : cv.a->v) addCategory(resolve(n));
+            } else {
+                addCategory(cv);
+            }
+        }
+        if (!cats[0] && !cats[1] && !cats[2]) continue;
+        auto apply = [&](const Obj& ref) {
+            if (ref.t != ObjType::Ref || budget == 0) return;
+            --budget;
+            const Dict* g = dictOf(ref);
+            const Obj* uo = g ? g->get("Usage") : nullptr;
+            const Dict* usage = uo ? dictOf(*uo) : nullptr;
+            if (!usage) return;
+            bool anyOn = false, anyOff = false;
+            for (int k = 0; k < 3; ++k) {
+                if (!cats[k]) continue;
+                const Obj* so = usage->get(kCategory[k]);
+                const Dict* sub = so ? dictOf(*so) : nullptr;
+                const Obj* st = sub ? sub->get(kStateKey[k]) : nullptr;
+                if (!st) continue;
+                const Obj sv = resolve(*st);
+                if (sv.isName("OFF")) anyOff = true;
+                else if (sv.isName("ON")) anyOn = true;
+            }
+            if (anyOff) out.emplace_back(ref.ref.num, false);
+            else if (anyOn) out.emplace_back(ref.ref.num, true);
+        };
+        if (const Obj* go = u->get("OCGs")) {
+            const Obj gv = resolve(*go);
+            if (gv.t == ObjType::Arr) {
+                for (const Obj& r : gv.a->v) apply(r);
+            } else {
+                apply(*go);
+            }
+        }
+    }
 }
 
 // A reference resolved without caching: loaded objects go to the current parse resource (the page-walk scratch).

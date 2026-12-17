@@ -160,11 +160,31 @@ LP_API void lp_cancel_destroy(lp_cancel* cancel);
 
 typedef struct lp_page lp_page;
 
+/* What a page is loaded for. The intent selects the annotations drawn by their flags (/F) and the initial
+   visibility of layers: the default configuration with its automatic states (/AS) for the intent's event.
+   - LP_INTENT_VIEW: annotations without the Hidden and NoView flags; /AS entries for the View event.
+   - LP_INTENT_PRINT: annotations with the Print flag and without Hidden; /AS entries for the Print event.
+   - LP_INTENT_EXPORT: annotations as for LP_INTENT_PRINT; /AS entries for the Export event. */
+typedef enum lp_intent {
+    LP_INTENT_VIEW = 0,
+    LP_INTENT_PRINT = 1,
+    LP_INTENT_EXPORT = 2
+} lp_intent;
+
+/* Which annotations are drawn (lp_load_options.annotations). Popups are never drawn. */
+enum {
+    LP_ANNOTS_NONE = 0,
+    LP_ANNOTS_ALL = 1,  /* every annotation the intent selects                                             */
+    LP_ANNOTS_FORMS = 2 /* only form fields (widget annotations) the intent selects                        */
+};
+
 typedef struct lp_load_options {
     uint32_t size;
-    int annotations;   /* draw annotation appearances; default 1                                          */
+    int annotations;   /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                              */
     lp_cancel* cancel; /* optional                                                                        */
     int text;          /* collect the page's text for lp_page_text; default 1                              */
+    int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
+                       /* lp_render_params.layers, of the page's text and of its images                   */
 } lp_load_options;
 
 LP_API void lp_load_options_init(lp_load_options* options);
@@ -494,7 +514,7 @@ LP_API int lp_document_page_from_label(lp_document* doc, const char* label);
 
 /* ---- layers (optional content) ---------------------------------------------------------------------- */
 
-/* The document's layers with a visibility state of their own, initially the default configuration. Pass
+/* The document's layers with a visibility state of their own, initially that of LP_INTENT_VIEW. Pass
    it in lp_render_params to render with that state; the pages need not be loaded again. A layers object
    may be changed while pages render with it: each render uses the state it finds when it starts. */
 LP_API lp_status lp_document_layers(lp_document* doc, lp_layers** out);
@@ -528,8 +548,11 @@ LP_API lp_status lp_layers_get_row(const lp_layers* layers, int row, lp_layer_ro
 /* Alternate configurations the document defines (e.g. "Print", "Night"). */
 LP_API int lp_layers_config_count(const lp_layers* layers);
 LP_API const char* lp_layers_config_name(const lp_layers* layers, int config);
-/* Sets the state to a configuration; -1: the default one. */
+/* Sets the state to a configuration, with its automatic states for the object's intent; -1: the default one. */
 LP_API lp_status lp_layers_apply_config(lp_layers* layers, int config);
+/* Sets the object's intent (lp_intent; initially LP_INTENT_VIEW) and the state to the default configuration
+   with the automatic states for the intent's event. Layers may be changed afterwards as before. */
+LP_API lp_status lp_layers_apply_intent(lp_layers* layers, int intent);
 
 /* ---- annotations and attachments ------------------------------------------------------------------- */
 
@@ -539,6 +562,7 @@ typedef struct lp_annots lp_annots;
 
 enum {
     LP_ANNOT_HIDDEN = 2,    /* annotation flags (/F) of interest to a reader                             */
+    LP_ANNOT_PRINT = 4,
     LP_ANNOT_NO_VIEW = 32,
     LP_ANNOT_READ_ONLY = 64,
     LP_ANNOT_LOCKED = 128

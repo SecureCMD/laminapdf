@@ -321,8 +321,13 @@ private:
             if (!ad) continue;
             int flags = 0;
             if (const Obj* f = ad->get("F")) flags = int(doc_.resolve(*f).num());
-            if (flags & (2 | 32)) continue;  // Hidden, NoView
-            if (const Obj* st = ad->get("Subtype"); st && doc_.resolve(*st).isName("Popup")) continue;
+            const bool shown = opt_.intent == kIntentView ? (flags & (2 | 32)) == 0  // not Hidden or NoView
+                                                          : (flags & (2 | 4)) == 4;  // Print, not Hidden
+            if (!shown) continue;
+            const Obj* st = ad->get("Subtype");
+            const Obj sub = st ? doc_.resolve(*st) : Obj();
+            if (sub.isName("Popup")) continue;
+            if (opt_.formsOnly && !sub.isName("Widget")) continue;
             const Dict* ap = ad->get("AP") ? doc_.dictOf(*ad->get("AP")) : nullptr;
             const Obj* n = ap ? ap->get("N") : nullptr;
             if (!n) continue;  // no appearance (generating one per subtype is a later step)
@@ -1650,7 +1655,7 @@ private:
         if (out_.ocgTerms.size() >= 65535) return 0;  // out of indices: shown
         uint16_t idx = uint16_t(out_.ocgNames.size() + 1);
         std::string nm;
-        bool hid = doc_.ocgHiddenByDefault(uint32_t(num));
+        bool hid = doc_.ocgHidden(uint32_t(num), opt_.intent);
         PageDL::OcTerm term;
         term.groups.push_back(uint32_t(num));
         if (o.t == ObjType::Dct) {
@@ -1665,12 +1670,12 @@ private:
                 if (const Obj* g = o.d->get("OCGs")) {
                     Obj gv = doc_.resolve(*g);
                     if (gv.t == ObjType::Ref) {
-                        st.push_back(!doc_.ocgHiddenByDefault(gv.ref.num));
+                        st.push_back(!doc_.ocgHidden(gv.ref.num, opt_.intent));
                         term.groups.push_back(gv.ref.num);
                     } else if (gv.t == ObjType::Arr) {
                         for (const Obj& e : gv.a->v)
                             if (e.t == ObjType::Ref) {
-                                st.push_back(!doc_.ocgHiddenByDefault(e.ref.num));
+                                st.push_back(!doc_.ocgHidden(e.ref.num, opt_.intent));
                                 term.groups.push_back(e.ref.num);
                             }
                     }

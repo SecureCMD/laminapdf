@@ -294,6 +294,7 @@ TEST_CASE("form report: calculation and other scripts, per field") {
     lp_form_info_init(&info);
     CHECK_EQ(lp_document_form_info(d.doc, &info), LP_OK);
     CHECK(info.xfa == LP_XFA_NONE && info.has_calculations && info.has_scripts && info.field_count == 4);
+    CHECK(!info.has_document_scripts);  // field value scripts only
 
     lp_form* f = nullptr;
     CHECK_EQ(lp_document_form(d.doc, &f), LP_OK);
@@ -310,4 +311,58 @@ TEST_CASE("form report: calculation and other scripts, per field") {
     const lp_form_info co = formInfo("/AcroForm << /Fields [4 0 R] /CO [4 0 R] >>",
                                      {"<< /FT /Tx /T (a) /Subtype /Widget /Rect [0 0 10 10] >>"});
     CHECK(co.has_calculations && !co.has_scripts);
+}
+
+namespace {
+
+// Form report of a one-page document whose page has 'pageExtra' and annotations 5.. ('annots'); 4 is free.
+lp_form_info pageScripts(const std::string& pageExtra, const std::vector<std::string>& annots) {
+    PdfBuilder b;
+    std::string refs;
+    for (size_t i = 0; i < annots.size(); ++i) refs += std::to_string(5 + i) + " 0 R ";
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [" + refs + "] " + pageExtra + " >>");
+    b.add("<< >>");
+    for (const std::string& o : annots) b.add(o);
+    Doc d(b.build(), nullptr);
+    lp_form_info info;
+    lp_form_info_init(&info);
+    if (lp_document_form_info(d.doc, &info) != LP_OK) info.xfa = -2;
+    return info;
+}
+
+}  // namespace
+
+TEST_CASE("form report: JavaScript outside field values") {
+    const std::string js = "<< /S /JavaScript /JS (app.alert\\(1\\);) >>";
+    CHECK(!formInfo("", {}).has_document_scripts);
+    // document-level scripts, without a form
+    lp_form_info i = formInfo("/Names << /JavaScript << /Names [(init) 4 0 R] >> >>", {js});
+    CHECK(i.has_document_scripts && i.xfa == LP_XFA_NONE && i.field_count == 0);
+    CHECK(!formInfo("/Names << /JavaScript << /Names [] >> >>", {}).has_document_scripts);
+    CHECK(formInfo("/Names << /JavaScript << /Kids [4 0 R] >> >>", {"<< /Names [(a) 5 0 R] >>", js})
+              .has_document_scripts);
+    // the open action, directly or later in its chain; document actions
+    CHECK(formInfo("/OpenAction 4 0 R", {js}).has_document_scripts);
+    CHECK(formInfo("/OpenAction << /S /GoTo /D [3 0 R /Fit] /Next [5 0 R 4 0 R] >>",
+                   {js, "<< /S /Named /N /NextPage >>"})
+              .has_document_scripts);
+    CHECK(!formInfo("/OpenAction [3 0 R /Fit]", {}).has_document_scripts);
+    CHECK(!formInfo("/OpenAction 4 0 R", {"<< /S /GoTo /D [3 0 R /Fit] /Next 4 0 R >>"}).has_document_scripts);
+    CHECK(formInfo("/AA << /WC 4 0 R >>", {js}).has_document_scripts);
+    // bookmarks
+    CHECK(formInfo("/Outlines << /First 4 0 R /Last 4 0 R >>", {"<< /Title (a) /A " + js + " >>"})
+              .has_document_scripts);
+    // page actions, a push button, a link, a widget's mouse action; field value actions do not count
+    CHECK(pageScripts("/AA << /O " + js + " >>", {}).has_document_scripts);
+    CHECK(pageScripts("", {"<< /Subtype /Widget /FT /Btn /Ff 65536 /Rect [0 0 9 9] /A " + js + " >>"})
+              .has_document_scripts);
+    CHECK(pageScripts("", {"<< /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (x) /Next " + js + " >> >>"})
+              .has_document_scripts);
+    CHECK(pageScripts("", {"<< /Subtype /Widget /Rect [0 0 9 9] /AA << /U " + js + " >> >>"}).has_document_scripts);
+    CHECK(!pageScripts("", {"<< /Subtype /Widget /Rect [0 0 9 9] /AA << /K " + js + " /F " + js + " >> >>"})
+               .has_document_scripts);
+    CHECK(!pageScripts("", {"<< /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (x) >> >>", "7"})
+               .has_document_scripts);
 }

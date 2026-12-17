@@ -737,10 +737,14 @@ typedef struct lp_form_info {
     int has_calculations;  /* fields whose values a script computes (calculate actions, calculation order) */
     int has_scripts;       /* fields with keystroke, format or validate JavaScript                         */
     int field_count;       /* AcroForm fields that hold a value (not their parents)                        */
+    int has_document_scripts; /* other JavaScript: document-level scripts, the open action, document and     */
+                              /* page actions, annotation and button actions, bookmarks; with or without a   */
+                              /* form                                                                        */
 } lp_form_info;
 
 /* The engine does not run JavaScript: with has_calculations, computed values in the file may be stale; with
-   has_scripts, formatting and checks of values are not applied. */
+   has_scripts, formatting and checks of values are not applied; with has_document_scripts, what those scripts
+   do (on opening, on clicks) does not happen. */
 LP_API void lp_form_info_init(lp_form_info* info);
 LP_API lp_status lp_document_form_info(lp_document* doc, lp_form_info* out);
 

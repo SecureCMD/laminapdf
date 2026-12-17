@@ -1575,6 +1575,7 @@ lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
     out->has_calculations = x.hasCalculations;
     out->has_scripts = x.hasScripts;
     out->field_count = x.fieldCount;
+    out->has_document_scripts = x.hasDocumentScripts;
     return LP_OK;
     LP_GUARD_END
 }

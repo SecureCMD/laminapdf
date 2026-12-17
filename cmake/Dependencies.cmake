@@ -18,7 +18,8 @@ endif()
 FetchContent_Declare(libdeflate
   URL https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz
   URL_HASH SHA256=a0dda1c4b804742066db07b9510876edd09cc0ca06cdc32c5dfe1b2016a26463
-  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR _none)  # added below without its install rules
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
@@ -27,6 +28,7 @@ set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_ZLIB_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_DECOMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(libdeflate)
+add_subdirectory(${libdeflate_SOURCE_DIR} ${libdeflate_BINARY_DIR} EXCLUDE_FROM_ALL)
 
 # zlib (Zlib licence): streaming inflate that recovers data from damaged streams. Only the codec
 # sources are built; the gz* file API is not needed.

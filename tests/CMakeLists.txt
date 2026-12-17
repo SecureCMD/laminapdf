@@ -29,3 +29,10 @@ else()
   target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
 endif()
 add_test(NAME lamina_c_api COMMAND lamina_c_api_test)
+
+# An application built against the installed package.
+if(LAMINA_INSTALL)
+  add_test(NAME lamina_package COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${PROJECT_BINARY_DIR}
+    -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/package -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package-test
+    -DCONFIG=$<CONFIG> -DGENERATOR=${CMAKE_GENERATOR} -P ${CMAKE_CURRENT_SOURCE_DIR}/package/run.cmake)
+endif()

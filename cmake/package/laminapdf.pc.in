@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/@LAMINA_PC_LIBDIR@
+includedir=${prefix}/@LAMINA_PC_INCLUDEDIR@
+
+Name: LaminaPDF
+Description: PDF rendering and reading library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -llaminapdf
+Libs.private: @LAMINA_PC_PRIVATE@
+Cflags: -I${includedir} @LAMINA_PC_CFLAGS@

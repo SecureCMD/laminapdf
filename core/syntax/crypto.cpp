@@ -5,8 +5,7 @@
 #include <atomic>
 #include <cstring>
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-#define LAMINA_AES_ARM 1
+#if defined(LAMINA_AES_ARM)
 #include <arm_neon.h>
 #if defined(__linux__)
 #include <sys/auxv.h>

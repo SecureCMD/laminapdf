@@ -46,7 +46,10 @@ foreach(opt ZLIB BZIP2 PNG HARFBUZZ BROTLI)
   set(FT_DISABLE_${opt} ON CACHE BOOL "" FORCE)
 endforeach()
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+set(_lamina_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)  # linked into liblaminapdf, also when that is shared
 FetchContent_MakeAvailable(freetype)
+set(BUILD_SHARED_LIBS ${_lamina_shared})
 
 # Little-CMS (MIT): ICC colour management.
 FetchContent_Declare(lcms2

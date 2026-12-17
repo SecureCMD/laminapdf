@@ -348,6 +348,34 @@ FontStore::~FontStore() {
 }
 
 
+std::string FontStore::substituteName(const std::string& baseName, int flags) {
+    std::string low = baseName;
+    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+    auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
+    const bool mono = has("courier") || has("mono") || (flags & 1);
+    const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
+                                 ((flags & 2) && !has("sans")));
+    const bool bold = has("bold") || has("black") || has("heavy");
+    const bool italic = has("italic") || has("oblique") || (flags & 64);
+    return std::string(mono ? "LiberationMono" : serif ? "LiberationSerif" : "LiberationSans") + "-" +
+           (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
+}
+
+const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std::string& name) {
+    auto& buf = subst_[name];
+    if (!buf) {
+        buf = std::make_shared<std::vector<uint8_t>>();
+        std::ifstream in(substituteDir_ + "/" + name + ".ttf", std::ios::binary);
+        buf->assign(std::istreambuf_iterator<char>(in), {});
+    }
+    return buf;
+}
+
+bool FontStore::hasSubstitute(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !substituteData(name)->empty();
+}
+
 FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = fonts_.find(fd);
@@ -452,23 +480,7 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     if (prog && doc.decode(prog, P.data_) && !P.data_.empty())
         FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
     if (!face) {  // substitute (non-embedded or unreadable program)
-        std::string n = P.name_;
-        std::string low = n;
-        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
-        bool mono = low.find("courier") != std::string::npos || low.find("mono") != std::string::npos || (flags & 1);
-        bool serif = !mono && (low.find("times") != std::string::npos || low.find("roman") != std::string::npos ||
-                               low.find("serif") != std::string::npos || low.find("georgia") != std::string::npos ||
-                               low.find("garamond") != std::string::npos || ((flags & 2) && low.find("sans") == std::string::npos));
-        bool bold = low.find("bold") != std::string::npos || low.find("black") != std::string::npos || low.find("heavy") != std::string::npos;
-        bool italic = low.find("italic") != std::string::npos || low.find("oblique") != std::string::npos || (flags & 64);
-        std::string file = std::string(mono ? "LiberationMono" : serif ? "LiberationSerif" : "LiberationSans") + "-" +
-                           (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular") + ".ttf";
-        auto& buf = subst_[file];
-        if (!buf) {
-            buf = std::make_shared<std::vector<uint8_t>>();
-            std::ifstream in(substituteDir_ + "/" + file, std::ios::binary);
-            buf->assign(std::istreambuf_iterator<char>(in), {});
-        }
+        const auto& buf = substituteData(substituteName(P.name_, flags));
         if (!buf->empty()) {
             P.data_ = *buf;
             FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);

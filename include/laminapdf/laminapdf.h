@@ -602,6 +602,75 @@ LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index
 /* Like lp_annots_file. */
 LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
 
+/* ---- fonts ------------------------------------------------------------------------------------------ */
+
+/* The fonts the document refers to, each font object once, in the order first found: those named in the
+   resources of its pages, of the form XObjects, patterns, soft masks and Type3 fonts these reach, of its
+   annotations' appearance streams, and of the form's default resources. The resources are read, not the
+   content: a font named there but never drawn is listed too. Strings live as long as the list; empty strings
+   are "" (never NULL). */
+typedef struct lp_fonts lp_fonts;
+
+typedef enum lp_font_type {
+    LP_FONT_TYPE_UNKNOWN = 0, /* no /Subtype, or one not listed here                                         */
+    LP_FONT_TYPE_TYPE1,       /* Type 1, compact (CFF) Type 1 included                                       */
+    LP_FONT_TYPE_MMTYPE1,     /* multiple master                                                             */
+    LP_FONT_TYPE_TRUETYPE,
+    LP_FONT_TYPE_TYPE3,       /* glyphs drawn by content streams                                             */
+    LP_FONT_TYPE_TYPE0,       /* composite, with a missing or unknown descendant font                       */
+    LP_FONT_TYPE_CID_TYPE0,   /* composite, CFF-based (CIDFontType0)                                         */
+    LP_FONT_TYPE_CID_TYPE2,   /* composite, TrueType-based (CIDFontType2)                                    */
+    LP_FONT_TYPE_OPENTYPE     /* embedded as an OpenType program (FontFile3 /OpenType), simple or composite  */
+} lp_font_type;
+
+typedef struct lp_font {
+    uint32_t size;
+    const char* name;         /* /BaseFont without the subset prefix; "" when the font names none          */
+    int subset;               /* the name has a subset prefix ("ABCDEF+"): only the glyphs used are embedded */
+    lp_font_type type;
+    int composite;            /* a Type0 font                                                                */
+    int embedded;             /* the font program is in the file; always for Type3 fonts                     */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+                              /* "" when embedded                                                            */
+    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
+                              /* text is not drawn                                                           */
+    const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
+                              /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
+    int page;                 /* the first page that refers to it; -1 when only the form's default resources */
+} lp_font;
+
+/* Reads the resources of every page, without loading the pages: run it on a worker. LP_ERR_CANCELLED when
+   cancel (may be NULL) fired. */
+LP_API lp_status lp_document_fonts(lp_document* doc, lp_cancel* cancel, lp_fonts** out);
+LP_API void lp_fonts_close(lp_fonts* fonts);
+LP_API int lp_fonts_count(const lp_fonts* fonts);
+LP_API void lp_font_init(lp_font* font);
+LP_API lp_status lp_fonts_get(const lp_fonts* fonts, int index, lp_font* out);
+
+/* ---- form report: XFA and scripts ------------------------------------------------------------------- */
+
+enum {
+    LP_XFA_NONE = 0,    /* no XFA form                                                                    */
+    LP_XFA_HYBRID = 1,  /* XFA together with AcroForm fields and pages that show them: the document is     */
+                        /* shown and filled through its AcroForm fields                                    */
+    LP_XFA_ONLY = 2     /* dynamic XFA (/NeedsRendering) or XFA without AcroForm fields: the pages hold     */
+                        /* only what a reader without XFA shows, often a "please wait" message             */
+};
+
+typedef struct lp_form_info {
+    uint32_t size;
+    int xfa;               /* LP_XFA_*                                                                    */
+    int needs_rendering;   /* the document asks to be drawn from its XFA form                             */
+    int has_calculations;  /* fields whose values a script computes (calculate actions, calculation order) */
+    int has_scripts;       /* fields with keystroke, format or validate JavaScript                         */
+    int field_count;       /* AcroForm fields that hold a value (not their parents)                        */
+} lp_form_info;
+
+/* The engine does not run JavaScript: with has_calculations, computed values in the file may be stale; with
+   has_scripts, formatting and checks of values are not applied. */
+LP_API void lp_form_info_init(lp_form_info* info);
+LP_API lp_status lp_document_form_info(lp_document* doc, lp_form_info* out);
+
 /* ---- form fields ------------------------------------------------------------------------------------ */
 
 /* The document's interactive form fields as data, in tree order. Strings live as long as the form object;
@@ -642,6 +711,8 @@ typedef struct lp_field {
     int widget_count;          /* places the field appears                                                */
     int max_length;            /* text fields; -1 when not limited                                        */
     int is_signed;             /* a signature field with a signature                                      */
+    int has_calculation;       /* a script computes its value (calculate action); not run by the engine   */
+    int has_scripts;           /* keystroke, format or validate JavaScript; not run by the engine         */
 } lp_field;
 
 typedef struct lp_field_widget {

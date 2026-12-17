@@ -22,6 +22,7 @@
 #include "image/image.h"
 #include "io/byte_source.h"
 #include "nav/annots.h"
+#include "nav/fonts.h"
 #include "nav/forms.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -156,6 +157,12 @@ struct lp_attachments {
 
 struct lp_form {
     std::vector<FormField> f;
+};
+
+struct lp_fonts {
+    std::vector<FontInfo> f;
+    std::vector<std::string> substitute;  // per font
+    std::vector<uint8_t> available;       // per font
 };
 
 struct lp_layers {
@@ -1427,6 +1434,100 @@ int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t ca
 }
 
 
+// ---------------------------------------------------------------- fonts
+
+void lp_font_init(lp_font* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->name = f->substitute = f->encoding = "";
+    f->page = -1;
+}
+
+lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto r = std::make_unique<lp_fonts>();
+    FontCollector fc(*d->doc);
+    // The page count is read again on each step: it is final once the page tree walk has reached the end.
+    for (size_t p = 0; p < size_t(INT32_MAX); ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (p >= d->doc->pageCount()) break;
+        const Page page = d->doc->page(p);
+        if (page.dict) fc.addPage(page, int(p));
+    }
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const Dict* cat = d->doc->catalog();
+        const Obj* af = cat ? cat->get("AcroForm") : nullptr;
+        const Dict* form = af ? d->doc->dictOf(*af) : nullptr;
+        const Obj* dr = form ? form->get("DR") : nullptr;
+        if (dr) fc.addResources(d->doc->dictOf(*dr), -1);
+    }
+    if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+    r->f = std::move(fc.fonts());
+    r->substitute.resize(r->f.size());
+    r->available.resize(r->f.size(), 0);
+    for (size_t i = 0; i < r->f.size(); ++i) {
+        const FontInfo& x = r->f[i];
+        if (x.embedded) continue;
+        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags);
+        r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_fonts_close(lp_fonts* f) { delete f; }
+
+int lp_fonts_count(const lp_fonts* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_fonts_get(const lp_fonts* f, int i, lp_font* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or font size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_font_type kTypes[] = {LP_FONT_TYPE_UNKNOWN,  LP_FONT_TYPE_TYPE1,     LP_FONT_TYPE_MMTYPE1,
+                                          LP_FONT_TYPE_TRUETYPE, LP_FONT_TYPE_TYPE3,     LP_FONT_TYPE_TYPE0,
+                                          LP_FONT_TYPE_CID_TYPE0, LP_FONT_TYPE_CID_TYPE2, LP_FONT_TYPE_OPENTYPE};
+    const FontInfo& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->subset = x.subset;
+    out->type = kTypes[size_t(x.type)];
+    out->composite = x.composite;
+    out->embedded = x.embedded;
+    out->substitute = f->substitute[size_t(i)].c_str();
+    out->substitute_available = f->available[size_t(i)];
+    out->encoding = x.encoding.c_str();
+    out->page = x.page;
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- form report
+
+void lp_form_info_init(lp_form_info* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+}
+
+lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or form info size too small");
+    LP_GUARD_BEGIN
+    FormInfo x;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        x = readFormInfo(*d->doc);
+    }
+    out->xfa = x.xfa == FormInfo::XfaOnly ? LP_XFA_ONLY : x.xfa == FormInfo::Hybrid ? LP_XFA_HYBRID : LP_XFA_NONE;
+    out->needs_rendering = x.needsRendering;
+    out->has_calculations = x.hasCalculations;
+    out->has_scripts = x.hasScripts;
+    out->field_count = x.fieldCount;
+    return LP_OK;
+    LP_GUARD_END
+}
+
 // ---------------------------------------------------------------- form fields
 
 void lp_field_init(lp_field* f) {
@@ -1477,6 +1578,8 @@ lp_status lp_form_get(const lp_form* f, int i, lp_field* out) {
     out->widget_count = int(x.widgets.size());
     out->max_length = x.maxLen;
     out->is_signed = x.isSigned;
+    out->has_calculation = x.hasCalculation;
+    out->has_scripts = x.hasScripts;
     return LP_OK;
 }
 

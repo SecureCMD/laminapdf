@@ -88,8 +88,14 @@ public:
     ~FontStore();
     FontProgram* get(Document& doc, const Dict* fontDict);
     const std::string& substituteDir() const { return substituteDir_; }
+    // The substitute font for a font that is not embedded, by its base name (subset prefix removed) and its
+    // font descriptor's /Flags: a font file name without extension, e.g. "LiberationSans-Bold".
+    static std::string substituteName(const std::string& baseName, int flags);
+    // Whether the substitute font 'name' (from substituteName) can be loaded from the substitute directory.
+    bool hasSubstitute(const std::string& name);
 
 private:
+    const std::shared_ptr<std::vector<uint8_t>>& substituteData(const std::string& name);  // under mu_
     std::string substituteDir_;
     void* lib_ = nullptr;  // FT_Library
     std::mutex mu_;

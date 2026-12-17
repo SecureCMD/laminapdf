@@ -11,10 +11,11 @@
  *     --thin            thin lines by coverage
  *     --password P      password for an encrypted document
  *     --outline         show the outline
+ *     --layers          show the layers
  *     --screenshot F    save the window as a PNG once the page is rendered, and quit
  *
  * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
- * swipe or edge taps to turn pages, a tap shows the toolbar), links and the outline. The page is rendered on a worker thread
+ * swipe or edge taps to turn pages, a tap shows the toolbar), links, the outline and layers. The page is rendered on a worker thread
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
  * is shown scaled. Press H for the keys.
  */
@@ -43,6 +44,8 @@ typedef struct Job {
     double ox, oy; /* page's top-left corner in window pixels */
     int win_w, win_h;
     int thin_lines;
+    const lp_layers* layers;
+    unsigned layers_gen; /* changes when a layer is turned on or off */
 } Job;
 
 typedef struct Result {
@@ -76,7 +79,8 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines;
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines &&
+           a->layers == b->layers && a->layers_gen == b->layers_gen;
 }
 
 static void run_job(lp_document* doc, const Job* j, Result* r) {
@@ -136,6 +140,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
     rp.cancel = W.cancel;
+    rp.layers = j->layers;
     lp_bitmap bm = {r->pixels, r->w, r->h, (size_t)r->w * 4, LP_PIXEL_NATIVE};
     r->status = lp_page_render(worker_page, &rp, &bm);
     if (r->status != LP_OK) SDL_strlcpy(r->error, lp_error_message(), sizeof r->error);
@@ -257,6 +262,12 @@ static struct {
     lp_outline_item* toc_items;
     bool* toc_open;
     int toc_scroll; /* first visible row */
+
+    /* The layer panel (shares the outline panel's place). */
+    bool lay;
+    lp_layers* layers; /* null until the panel is first shown */
+    unsigned layers_gen;
+    int lay_scroll;
 
     Fit fit;
     double page_px; /* displayed page width in pixels */
@@ -398,6 +409,8 @@ static void request_render(void) {
     j.win_w = ww;
     j.win_h = wh;
     j.thin_lines = V.thin_lines;
+    j.layers = V.layers;
+    j.layers_gen = V.layers_gen;
     if (V.any_requested && same_job(&j, &V.requested)) return;
     V.requested = j;
     V.any_requested = true;
@@ -599,6 +612,8 @@ static void toc_free(void) {
 static void close_document(void) {
     search_stop();
     toc_free();
+    V.lay = false;
+    V.lay_scroll = 0;
     lp_text_close(V.text);
     V.text = NULL;
     lp_links_close(V.links);
@@ -606,6 +621,8 @@ static void close_document(void) {
     V.hit_page = -1;
     clear_selection();
     lp_document* old = worker_set_document(NULL);
+    lp_layers_close(V.layers); /* the worker is idle */
+    V.layers = NULL;
     lp_document_close(old);
     V.doc = NULL;
     V.any_requested = false;
@@ -758,10 +775,10 @@ static float ui_scale(void) { return SDL_max(1.0f, SDL_roundf(SDL_GetWindowDispl
 
 /* Toolbar, for touch screens: a row of buttons along the bottom edge. */
 typedef enum Button {
-    B_OPEN, B_TOC, B_PREV, B_NEXT, B_GOTO, B_FIND, B_COPY, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT
+    B_OPEN, B_TOC, B_LAYERS, B_PREV, B_NEXT, B_GOTO, B_FIND, B_COPY, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT
 } Button;
-static const char* const button_label[B_COUNT] = {"Open", "Index", "<",     ">",    "Go to", "Find",
-                                                  "Copy", "Fit",   "Width", "Thin", "Info",  "Shot"};
+static const char* const button_label[B_COUNT] = {"Open", "Index", "Layers", "<",    ">",    "Go to", "Find",
+                                                  "Copy", "Fit",   "Width",  "Thin", "Info", "Shot"};
 
 static SDL_FRect toolbar_rect(void) {
     int ww, wh;
@@ -788,7 +805,7 @@ static void draw_toolbar(void) {
     for (int i = 1; i < B_COUNT; ++i) SDL_RenderLine(V.renderer, i * bw, r.y + r.h / 5, i * bw, r.y + r.h * 4 / 5);
     SDL_SetRenderScale(V.renderer, scale, scale);
     for (int i = 0; i < B_COUNT; ++i) {
-        const bool on = (i == B_THIN && V.thin_lines) || (i == B_INFO && V.info) || (i == B_TOC && V.toc) ||
+        const bool on = (i == B_THIN && V.thin_lines) || (i == B_INFO && V.info) || (i == B_TOC && V.toc) || (i == B_LAYERS && V.lay) ||
                         (i == B_FIT && V.fit == FIT_PAGE) || (i == B_WIDTH && V.fit == FIT_WIDTH);
         if (on) SDL_SetRenderDrawColor(V.renderer, 120, 200, 255, 255);
         else SDL_SetRenderDrawColor(V.renderer, 240, 240, 240, 255);
@@ -928,6 +945,7 @@ static void toc_toggle(void) {
     }
     V.toc = !V.toc;
     if (!V.toc) return;
+    V.lay = false;
     /* Show the current row, a few rows from the top. */
     const int cur = toc_current();
     if (cur < 0) return;
@@ -1053,6 +1071,85 @@ static void draw_toc(void) {
     SDL_free(rows);
 }
 
+static void lay_toggle(void) {
+    if (!V.doc) return;
+    if (!V.layers && lp_document_layers(V.doc, &V.layers) != LP_OK) V.layers = NULL;
+    if (!V.layers || lp_layers_row_count(V.layers) == 0) {
+        message("This document has no layers");
+        V.lay = false;
+        return;
+    }
+    V.lay = !V.lay;
+    if (V.lay) V.toc = false;
+}
+
+static bool in_lay(double x, double y) {
+    if (!V.lay) return false;
+    const SDL_FRect r = toc_rect();
+    return x < r.w && y < r.y + r.h;
+}
+
+static void lay_scroll(int rows) {
+    const int n = lp_layers_row_count(V.layers);
+    V.lay_scroll = SDL_clamp(V.lay_scroll + rows, 0, SDL_max(0, n - toc_visible_rows()));
+}
+
+/* A click on a layer turns it on or off, unless the document locks it. */
+static void lay_click(double x, double y) {
+    (void)x;
+    const int row = V.lay_scroll + (int)(y / toc_row_h());
+    lp_layer_row r;
+    lp_layer_row_init(&r);
+    if (lp_layers_get_row(V.layers, row, &r) != LP_OK || r.layer < 0) return;
+    lp_layer l;
+    lp_layer_init(&l);
+    lp_layers_get(V.layers, r.layer, &l);
+    if (l.locked) {
+        message("This layer is locked");
+        return;
+    }
+    lp_layers_set_visible(V.layers, r.layer, !l.visible);
+    V.layers_gen++;
+}
+
+static void draw_lay(void) {
+    const SDL_FRect r = toc_rect();
+    const float scale = ui_scale(), ch = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE, rh = toc_row_h();
+    const int n = lp_layers_row_count(V.layers), vis = toc_visible_rows();
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(V.renderer, 20, 22, 26, 235);
+    SDL_RenderFillRect(V.renderer, &r);
+    const int maxc = (int)(r.w / (ch * scale)) - 2;
+    char line[512];
+    SDL_SetRenderScale(V.renderer, scale, scale);
+    for (int k = V.lay_scroll; k < n && k < V.lay_scroll + vis; ++k) {
+        lp_layer_row row;
+        lp_layer_row_init(&row);
+        lp_layers_get_row(V.layers, k, &row);
+        const int depth = SDL_min(row.depth, 12);
+        if (row.layer >= 0) {
+            lp_layer l;
+            lp_layer_init(&l);
+            lp_layers_get(V.layers, row.layer, &l);
+            SDL_snprintf(line, sizeof line, "%*s[%c] %s", depth * 2, "", l.visible ? 'x' : ' ', l.name);
+            if (l.locked) SDL_SetRenderDrawColor(V.renderer, 150, 150, 150, 255);
+            else SDL_SetRenderDrawColor(V.renderer, 230, 230, 230, 255);
+        } else {
+            SDL_snprintf(line, sizeof line, "%*s%s", depth * 2, "", row.label);
+            SDL_SetRenderDrawColor(V.renderer, 120, 200, 255, 255);
+        }
+        int cut = 0, chars = 0;
+        while (line[cut] && chars < maxc) {
+            ++cut;
+            while (((unsigned char)line[cut] & 0xC0) == 0x80) ++cut;
+            ++chars;
+        }
+        line[cut] = 0;
+        text_at(ch, ((k - V.lay_scroll) * rh + (rh - ch * scale) / 2) / scale, line);
+    }
+    SDL_SetRenderScale(V.renderer, 1, 1);
+}
+
 static void draw(void) {
     SDL_SetRenderDrawColor(V.renderer, BACKDROP, 255);
     SDL_RenderClear(V.renderer);
@@ -1076,6 +1173,7 @@ static void draw(void) {
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
         if (V.toc) draw_toc();
+        if (V.lay) draw_lay();
     } else {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
         const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
@@ -1130,7 +1228,7 @@ static void draw(void) {
         SDL_strlcpy(l2, V.message, sizeof l2);
         lines[n++] = l2;
     }
-    if (n) draw_text_panel(scale, (V.toc ? toc_rect().w : 0) + 8 * scale / 2, 8 * scale / 2, lines, n);
+    if (n) draw_text_panel(scale, (V.toc || V.lay ? toc_rect().w : 0) + 8 * scale / 2, 8 * scale / 2, lines, n);
 
     if (V.toolbar) draw_toolbar();
     if (V.help) {
@@ -1141,6 +1239,7 @@ static void draw(void) {
             "Home, End           first, last page",
             "G                   go to page",
             "C                   outline (contents)",
+            "L                   layers",
             "Click a link        follow it",
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
@@ -1235,6 +1334,7 @@ static void press(int button) {
     switch (button) {
     case B_OPEN: show_open_dialog(); break;
     case B_TOC: toc_toggle(); break;
+    case B_LAYERS: lay_toggle(); break;
     case B_PREV: go_to(V.page - 1, false); break;
     case B_NEXT: go_to(V.page + 1, false); break;
     case B_GOTO: if (V.doc) start_input(INPUT_GOTO); break;
@@ -1274,6 +1374,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_ESCAPE: case SDLK_AC_BACK:
         if (V.help) V.help = false;
         else if (V.toc) V.toc = false;
+        else if (V.lay) V.lay = false;
         else if (V.sel_page >= 0 || V.hit_page >= 0) V.sel_page = V.hit_page = -1;
         else if (V.toolbar && k->key == SDLK_AC_BACK) V.toolbar = false;
         else return false;
@@ -1306,6 +1407,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         break;
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
+    case SDLK_L: lay_toggle(); break;
     default: break;
     }
     return true;
@@ -1329,6 +1431,10 @@ static void wheel(const SDL_MouseWheelEvent* e) {
     mouse_px(e->mouse_x, e->mouse_y, &cx, &cy);
     if (in_toc(cx, cy)) {
         toc_scroll(e->y > 0 ? -3 : e->y < 0 ? 3 : 0);
+        return;
+    }
+    if (in_lay(cx, cy)) {
+        lay_scroll(e->y > 0 ? -3 : e->y < 0 ? 3 : 0);
         return;
     }
     if (SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) {
@@ -1403,6 +1509,7 @@ static void single_tap(double x, double y) {
     int ww, wh;
     window_px(&ww, &wh);
     if (in_toc(x, y)) toc_click(x, y);
+    else if (in_lay(x, y)) lay_click(x, y);
     else if (follow_link_at(x, y)) {}
     else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
@@ -1438,11 +1545,15 @@ static void finger_motion(const SDL_TouchFingerEvent* f, int ww, int wh) {
         if (c >= 0 && V.sel_page == V.page) V.sel_b = c;
         return;
     }
-    if (T.n == 1 && in_toc(T.sx, T.sy)) { /* scroll the panel */
+    if (T.n == 1 && (in_toc(T.sx, T.sy) || in_lay(T.sx, T.sy))) { /* scroll the panel */
         if (!T.moved) return;
         T.toc_drag += dy;
         const int rows = (int)(T.toc_drag / toc_row_h());
-        if (rows) toc_scroll(-rows), T.toc_drag -= rows * toc_row_h();
+        if (rows) {
+            if (V.toc) toc_scroll(-rows);
+            else lay_scroll(-rows);
+            T.toc_drag -= rows * toc_row_h();
+        }
         return;
     }
     if (T.n == 2) {
@@ -1476,9 +1587,10 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
         const int b = toolbar_hit(x, y);
         if (b >= 0) {
             press(b);
-        } else if (in_toc(x, y)) {
+        } else if (in_toc(x, y) || in_lay(x, y)) {
             T.tap_pending = false;
-            toc_click(x, y);
+            if (V.toc) toc_click(x, y);
+            else lay_click(x, y);
         } else if (T.tap_pending && (now - T.tap_time) / 1000000 < TAP_MS &&
                    SDL_fabs(x - T.tap_x) < 60 * SDL_GetWindowPixelDensity(V.window) &&
                    SDL_fabs(y - T.tap_y) < 60 * SDL_GetWindowPixelDensity(V.window)) {
@@ -1507,7 +1619,9 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
 }
 
 /* Timed work: a pending single tap once the double-tap window has passed, and inertial scrolling. */
-static bool long_press_due(void) { return T.n == 1 && !T.moved && !T.multi && !T.long_press && !in_toc(T.sx, T.sy); }
+static bool long_press_due(void) {
+    return T.n == 1 && !T.moved && !T.multi && !T.long_press && !in_toc(T.sx, T.sy) && !in_lay(T.sx, T.sy);
+}
 
 static void tick(void) {
     const Uint64 now = SDL_GetTicksNS();
@@ -1549,7 +1663,7 @@ int main(int argc, char** argv) {
     const char* password = NULL;
     int start_page = 1, win_w = 1000, win_h = 1200;
     double start_zoom = 1;
-    bool fit_width = false, show_outline = false;
+    bool fit_width = false, show_outline = false, show_layers = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
@@ -1563,6 +1677,7 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
         else if (!SDL_strcmp(a, "--outline")) show_outline = true;
+        else if (!SDL_strcmp(a, "--layers")) show_layers = true;
         else if (a[0] == '-' && a[1] == '-') {
             SDL_Log("unknown option %s", a);
             return 2;
@@ -1614,6 +1729,7 @@ int main(int argc, char** argv) {
         if (start_zoom > 1) zoom_center(start_zoom);
         if (V.query[0]) find_next();
         if (show_outline) toc_toggle();
+        if (show_layers) lay_toggle();
     }
 
     bool dragging = false, running = true, click = false;
@@ -1674,6 +1790,7 @@ int main(int argc, char** argv) {
                 click_x = cx, click_y = cy, click = false;
                 if (b >= 0) press(b);
                 else if (in_toc(cx, cy)) toc_click(cx, cy);
+                else if (in_lay(cx, cy)) lay_click(cx, cy);
                 else if (c >= 0) V.sel_page = V.page, V.sel_a = V.sel_b = c, V.selecting = true;
                 else if (e.button.clicks == 2) toggle_zoom_at(cx, cy);
                 else dragging = click = true, clear_selection();
@@ -1702,7 +1819,7 @@ int main(int argc, char** argv) {
                 } else if (e.motion.which != SDL_TOUCH_MOUSEID) {
                     double cx, cy;
                     mouse_px(e.motion.x, e.motion.y, &cx, &cy);
-                    const bool hand = !in_toc(cx, cy) && link_at(cx, cy) >= 0;
+                    const bool hand = !in_toc(cx, cy) && !in_lay(cx, cy) && link_at(cx, cy) >= 0;
                     if (hand != V.hand) {
                         V.hand = hand;
                         SDL_SetCursor(hand ? hand_cursor : SDL_GetDefaultCursor());

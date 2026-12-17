@@ -22,7 +22,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Patterns and shadings (§8.7) | Tiling patterns (coloured and uncoloured, nested at any depth); shading types 1–7 as fills, patterns and `sh` |
 | Images (§8.9) | 1–16 bits per component, `/Decode`, stencil and colour-key masks, `/SMask`, `/SMaskInData`, inline images |
 | Form XObjects (§8.10) | Supported, including deep nesting |
-| Optional content (§8.11) | OCGs, OCMDs with `/P` policies, default configuration, marked-content nesting |
+| Optional content (§8.11) | OCGs, OCMDs with `/P` policies, marked-content nesting; layer list, panel order, configurations, radio-button groups, visibility chosen per render |
 | Text (§9) | Type 1, CFF, TrueType, CID-keyed and Type 3 fonts; embedded CMaps; substitutes for non-embedded fonts; fill, stroke and invisible rendering modes (text clipping not yet) |
 | Text extraction (§9.10) | ToUnicode CMaps, glyph names and font tables; lines and blocks, hit testing, selection, search |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
@@ -63,11 +63,11 @@ The API is not stable before version 1.0.
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
-file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline, show and hide layers. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
 otherwise fetched).
 
 ```sh
-lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--screenshot out.png] file.pdf
+lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--layers] [--screenshot out.png] file.pdf
 ```
 
 It responds to touch (pinch, drag, double tap, swipe, press and hold to select) as well as mouse and keyboard.

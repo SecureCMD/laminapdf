@@ -25,6 +25,11 @@ include(Sanitizers)
 include(Dependencies)
 include(Warnings)
 
+# Windows finds a program's DLLs next to it: one output folder for the shared library and its programs.
+if(WIN32 AND BUILD_SHARED_LIBS AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
+endif()
+
 add_subdirectory(core)
 add_subdirectory(capi)
 if(LAMINA_VIEWER)

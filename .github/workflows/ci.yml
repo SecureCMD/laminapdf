@@ -75,7 +75,7 @@ jobs:
           out=native/runtimes/${{ matrix.rid }}/native
           mkdir -p "$out"
           case "${{ matrix.rid }}" in
-            win-*) cp build/capi/Release/laminapdf.dll "$out/" ;;
+            win-*) cp build/bin/Release/laminapdf.dll "$out/" ;;
             osx-*) cp build/capi/liblaminapdf.dylib "$out/" && strip -x "$out/liblaminapdf.dylib" ;;
             *) cp build/capi/liblaminapdf.so "$out/" && strip --strip-unneeded "$out/liblaminapdf.so" ;;
           esac

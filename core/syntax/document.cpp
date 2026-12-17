@@ -1228,11 +1228,15 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
         auto readBox = [&](const char* key, double* outBox) {
             if (!d->get(key)) return;
             Obj a = get(d, key);
-            if (a.t == ObjType::Arr && a.a->v.size() >= 4)
+            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
                 for (int i = 0; i < 4; ++i) {
                     const Obj& v = a.a->v[size_t(i)];
                     outBox[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
                 }
+                // Any two opposite corners (PDF 7.9.5): lower left first.
+                if (outBox[0] > outBox[2]) std::swap(outBox[0], outBox[2]);
+                if (outBox[1] > outBox[3]) std::swap(outBox[1], outBox[3]);
+            }
         };
         readBox("MediaBox", m);
         int rot = f.rot;

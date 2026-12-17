@@ -77,9 +77,10 @@ target_include_directories(lamina_lcms2 ${_lamina_sys} BEFORE PUBLIC ${lcms2_SOU
 add_library(Lamina::lcms2 ALIAS lamina_lcms2)
 
 # OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.
+# 2.5.4 plus the later decoder fixes of its repository.
 FetchContent_Declare(openjpeg
-  URL https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz
-  URL_HASH SHA256=a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a
+  URL https://github.com/uclouvain/openjpeg/archive/919663142e549b1f339da4ad12949da85e91e1d9.tar.gz
+  URL_HASH SHA256=b4392bd78ab48b896fc64373ecfcdb3d4aad5bea564cefe63b24b592ba172373
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(openjpeg)

@@ -179,6 +179,32 @@ int main(void) {
         lp_text_close(text);
         lp_text_close(NULL);
     }
+    {   /* navigation and metadata of a document without them */
+        lp_outline* toc = NULL;
+        lp_links* links = NULL;
+        lp_action act;
+        lp_link link;
+        lp_outline_item item;
+        char buf[8] = "x";
+        CHECK(lp_document_outline(doc, &toc) == LP_OK && lp_outline_count(toc) == 0);
+        lp_outline_item_init(&item);
+        CHECK(lp_outline_get(toc, 0, &item) == LP_ERR_ARGUMENT);
+        lp_outline_close(toc);
+        lp_outline_close(NULL);
+        CHECK(lp_page_links(page, &links) == LP_OK && lp_links_count(links) == 0);
+        lp_link_init(&link);
+        CHECK(lp_links_get(links, 0, &link) == LP_ERR_ARGUMENT);
+        CHECK(lp_links_hit(links, 1, 1) == -1);
+        lp_links_close(links);
+        lp_links_close(NULL);
+        lp_action_init(&act);
+        CHECK(act.page == -1 && act.kind == LP_ACTION_NONE);
+        CHECK(lp_document_find_dest(doc, "x", &act) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_page_label(doc, 0, buf, sizeof buf) == 0 && buf[0] == 0);
+        CHECK(lp_document_page_from_label(doc, "1") == -1);
+        CHECK(lp_document_metadata(doc, "Title", buf, sizeof buf) == 0);
+        CHECK(lp_document_xmp(doc, NULL, 0) == 0);
+    }
     CHECK(lp_page_dropped(page) == 0);
     lp_document_close(doc); /* the page keeps it alive */
     CHECK(g_releases == 0);

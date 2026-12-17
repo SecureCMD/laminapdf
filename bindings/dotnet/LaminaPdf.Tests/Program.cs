@@ -79,6 +79,10 @@ byte[] pdf = BuildPdf();
 string tmp = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-{Environment.ProcessId}.pdf");
 File.WriteAllBytes(tmp, pdf);
 
+// every struct passed to the library has the library's size
+List<string> layouts = Native.LayoutMismatches();
+Check(layouts.Count == 0, string.Join(", ", layouts));
+
 Check(Lamina.Version >> 16 == 0 && Lamina.VersionString.StartsWith("0."), Lamina.VersionString);
 
 using var ctx = new LaminaContext(threads: 2);

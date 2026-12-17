@@ -60,7 +60,9 @@ FetchContent_Declare(lcms2
 FetchContent_MakeAvailable(lcms2)
 file(GLOB _lcms_srcs ${lcms2_SOURCE_DIR}/src/*.c)
 add_library(lamina_lcms2 STATIC ${_lcms_srcs})
-target_include_directories(lamina_lcms2 SYSTEM PUBLIC ${lcms2_SOURCE_DIR}/include PRIVATE ${lcms2_SOURCE_DIR}/src)
+# Ahead of any other copy of the headers (an older one installed in /usr/local, for example).
+target_include_directories(lamina_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/include ${lcms2_SOURCE_DIR}/src)
+target_include_directories(lamina_lcms2 SYSTEM BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
 add_library(Lamina::lcms2 ALIAS lamina_lcms2)
 
 # OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.

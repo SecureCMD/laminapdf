@@ -211,7 +211,7 @@ int main(void) {
         lp_page_image im;
         lp_text* tx = NULL;
         lp_text_block blk;
-        lp_chunk_options co;
+        lp_chunk_options cho;
         CHECK(lp_document_structure(doc, &st) == LP_OK && lp_structure_count(st) == 0 && !lp_structure_marked(st));
         lp_struct_element_init(&el);
         CHECK(lp_structure_get(st, 0, &el) == LP_ERR_ARGUMENT);
@@ -225,8 +225,8 @@ int main(void) {
             CHECK(lp_text_json(tx, NULL, 0) > 0);
             lp_text_close(tx);
         }
-        lp_chunk_options_init(&co);
-        CHECK(co.mode == LP_CHUNK_BLOCKS && co.max_chars == 0);
+        lp_chunk_options_init(&cho);
+        CHECK(cho.mode == LP_CHUNK_BLOCKS && cho.max_chars == 0);
     }
     CHECK(lp_page_dropped(page) == 0);
     lp_document_close(doc); /* the page keeps it alive */

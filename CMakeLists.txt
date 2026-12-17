@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(LaminaPDF VERSION 0.4.0 LANGUAGES C CXX)
+project(LaminaPDF VERSION 0.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

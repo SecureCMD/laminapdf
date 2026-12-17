@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -188,6 +189,7 @@ internal struct TextBlockNative
     public int bold, italic;
     public int table, row, col;
     public int element;
+    public int rtl;
 }
 
 internal static unsafe partial class Native
@@ -297,4 +299,38 @@ internal static unsafe partial class Native
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     internal static void FreeMemory(void* user) => NativeMemory.Free(user);
+
+    /// <summary>The structs whose size differs from the native library's, as "name managed/native".</summary>
+    internal static List<string> LayoutMismatches()
+    {
+        var bad = new List<string>();
+        Probe<ContextOptions>(&lp_context_options_init, nameof(ContextOptions), bad);
+        Probe<DocumentInfoNative>(&lp_document_info_init, nameof(DocumentInfoNative), bad);
+        Probe<OutlineItemNative>(&lp_outline_item_init, nameof(OutlineItemNative), bad);
+        Probe<ActionNative>(&lp_action_init, nameof(ActionNative), bad);
+        Probe<LoadOptions>(&lp_load_options_init, nameof(LoadOptions), bad);
+        Probe<RenderParams>(&lp_render_params_init, nameof(RenderParams), bad);
+        Probe<TextCharNative>(&lp_text_char_init, nameof(TextCharNative), bad);
+        Probe<TextBlockNative>(&lp_text_block_init, nameof(TextBlockNative), bad);
+        Probe<SearchOptionsNative>(&lp_search_options_init, nameof(SearchOptionsNative), bad);
+        Probe<ChunkOptionsNative>(&lp_chunk_options_init, nameof(ChunkOptionsNative), bad);
+        return bad;
+    }
+
+    private static void Probe<T>(delegate*<ref T, void> init, string name, List<string> bad) where T : unmanaged
+    {
+        const int room = 4096;  // more than any struct: an init that writes past the managed size stays inside
+        byte* p = (byte*)NativeMemory.AllocZeroed(room);
+        try
+        {
+            init(ref Unsafe.AsRef<T>(p));
+            uint native = *(uint*)p;
+            if (native != (uint)sizeof(T)) bad.Add($"{name} {sizeof(T)}/{native}");
+        }
+        finally
+        {
+            NativeMemory.Free(p);
+        }
+    }
 }
+

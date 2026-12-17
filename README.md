@@ -67,6 +67,8 @@ lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 
 The API is not stable before version 1.0.
 
+Swift (macOS, iOS): a Swift package over the C API, in [`bindings/swift`](bindings/swift/README.md).
+
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a

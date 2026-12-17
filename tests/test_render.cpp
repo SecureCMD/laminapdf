@@ -306,6 +306,35 @@ TEST_CASE("render: page rotation and crop box") {
     CHECK(near(c.at(50, 50), 255, 0, 0));
 }
 
+TEST_CASE("render: page boxes given by any two opposite corners") {
+    // MediaBox [0 100 200 0] is the same page as [0 0 200 100]; CropBox [100 100 50 50] as [50 50 100 100].
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [200 100 0 0] /Contents 4 0 R >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 20 100 re f"));
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK_EQ(r.w, 100);
+    CHECK_EQ(r.h, 50);
+    CHECK(near(r.at(5, 25), 255, 0, 0));
+    CHECK(near(r.at(50, 25), 255, 255, 255));
+    Rendered c = render(onePage("1 0 0 rg 50 50 50 50 re f", "", "/CropBox [100 100 50 50]"));
+    CHECK_EQ(c.w, 100);
+    CHECK(near(c.at(50, 50), 255, 0, 0));
+}
+
+TEST_CASE("render: CID widths out of range are skipped") {
+    // W entries with CIDs beyond 65535, negative or not finite: the valid ones still apply.
+    const std::string font =
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [6 0 R] >>";
+    const std::string cid = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) "
+                            "/Ordering (Identity) /Supplement 0 >> /DW 500 "
+                            "/W [9007199254740993 [100] -5 [200] 1e400 9e15 300 70000 80000 400 1 [700] 2 5 600] >>";
+    Rendered r = render(onePage("BT /F1 10 Tf 10 50 Td <00010002> Tj ET", "/Font << /F1 5 0 R >>", "", {font, cid}));
+    CHECK(r.ok);
+}
+
 TEST_CASE("render: compacted display list renders like the raw one") {
     std::string content = "0 g 0.7 w ";
     for (int i = 0; i < 40; ++i) {

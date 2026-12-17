@@ -1205,17 +1205,26 @@ private:
                     Obj w = d->get("W") ? doc_.resolve(*d->get("W")) : Obj();
                     if (w.t == ObjType::Arr) {
                         auto& v = w.a->v;
+                        // CIDs are 0..65535; other values are skipped.
+                        auto cidOf = [](double x, uint32_t& out) {
+                            if (!(x >= 0 && x <= 65535)) return false;
+                            out = uint32_t(x);
+                            return true;
+                        };
                         for (size_t i = 0; i + 1 < v.size();) {
-                            uint32_t c0 = uint32_t(doc_.resolve(v[i]).num());
+                            uint32_t c0 = 0;
+                            const bool ok0 = cidOf(doc_.resolve(v[i]).num(), c0);
                             Obj nx = doc_.resolve(v[i + 1]);
                             if (nx.t == ObjType::Arr) {
-                                for (size_t k = 0; k < nx.a->v.size(); ++k)
+                                for (size_t k = 0; ok0 && k < nx.a->v.size() && c0 + k <= 65535; ++k)
                                     fi->cidW[c0 + uint32_t(k)] = float(doc_.resolve(nx.a->v[k]).num());
                                 i += 2;
                             } else if (i + 2 < v.size()) {
-                                uint32_t c1 = uint32_t(nx.num());
+                                uint32_t c1 = 0;
+                                const bool ok1 = cidOf(nx.num(), c1);
                                 float wv = float(doc_.resolve(v[i + 2]).num());
-                                for (uint32_t cc = c0; cc <= c1 && cc - c0 < 65536; ++cc) fi->cidW[cc] = wv;
+                                if (ok0 && ok1)
+                                    for (uint32_t cc = c0; cc <= c1; ++cc) fi->cidW[cc] = wv;
                                 i += 3;
                             } else {
                                 break;

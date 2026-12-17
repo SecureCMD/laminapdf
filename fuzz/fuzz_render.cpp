@@ -12,6 +12,7 @@
 
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "text/layout.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
 #include "font/font.h"
@@ -96,6 +97,13 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             size_t f, k;
             (void)tp.search(U"e a", SearchOptions{}, 0, f, k);
             (void)tp.utf8(0, 64);
+            size_t at = 0, len = 0;
+            (void)tp.snippet(tp.chars().size() / 2, 3, 20, at, len);
+            Layout lay(tp, pd.box, pg.rotate);  // blocks, Markdown, JSON
+            (void)lay.markdown(true);
+            (void)lay.json(int(i));
+            for (const LayoutBlock& b : lay.blocks()) (void)lay.text(b.first, b.count);
+            (void)pd.mcidAt(uint32_t(i));
         }
         compactDL(pd);
         Viewport vp = fitViewport(pd, pg.rotate, width, i == 1 ? 8.0 : 0.0);

@@ -447,3 +447,92 @@ TEST_CASE("page images and region render") {
     CHECK_EQ(lp_region_matrix(&box, 0, 0, 0, 10, 100, m), 0);
     lp_page_close(pg);
 }
+
+TEST_CASE("logical structure: elements, roles, alt text and marked content") {
+    std::string gray(4, '\x80');
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R /Lang (en-US) >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /StructParents 0 /Resources << "
+          "/Font << " + kHelv + " >> /XObject << /Im0 10 0 R >> /Properties << /fig << /MCID 2 >> >> >> >>");
+    b.add(streamObj("", "/H1 << /MCID 0 >> BDC BT /F1 20 Tf 40 700 Td (Title) Tj ET EMC "
+                        "/P << /MCID 1 >> BDC BT /F1 10 Tf 40 680 Td (Body text) Tj ET EMC "
+                        "/Figure /fig BDC q 100 0 0 50 40 500 cm /Im0 Do Q EMC "
+                        "/Artifact BMC BT /F1 8 Tf 40 20 Td (Footer) Tj ET EMC"));
+    b.add("<< /Type /StructTreeRoot /K 6 0 R /RoleMap << /Heading1 /H1 /MyPara /Para /Para /P >> >>");
+    b.add("<< /Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R] >>");
+    b.add("<< /Type /StructElem /S /Heading1 /P 6 0 R /Pg 3 0 R /K 0 /T (Intro) >>");
+    b.add("<< /Type /StructElem /S /MyPara /P 6 0 R /Pg 3 0 R /K [1 << /Type /OBJR /Obj 11 0 R >>] /Lang (es-ES) "
+          "/ActualText (Body text!) >>");
+    b.add("<< /Type /StructElem /S /Figure /P 6 0 R /Pg 3 0 R /K [<< /Type /MCR /MCID 2 >> 6 0 R] /Alt (A chart) "
+          "/A << /O /Layout /BBox [140 550 40 500] >> >>");
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    gray));
+    b.add("<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] >>");
+    Doc d(b.build());
+
+    lp_structure* s = nullptr;
+    CHECK_EQ(lp_document_structure(d.doc, &s), LP_OK);
+    CHECK(lp_structure_marked(s));
+    CHECK_EQ(lp_structure_count(s), 4);
+    lp_struct_element e;
+    lp_struct_element_init(&e);
+    lp_structure_get(s, 0, &e);
+    CHECK(std::string(e.type) == "Document" && std::string(e.role) == "Document" && e.parent == -1 &&
+          e.item_count == 3 && std::string(e.lang) == "en-US");
+    lp_structure_get(s, 1, &e);
+    CHECK(std::string(e.type) == "Heading1" && std::string(e.role) == "H1" && std::string(e.title) == "Intro" &&
+          e.parent == 0 && e.depth == 1 && e.page == 0 && std::string(e.lang) == "en-US");
+    lp_structure_get(s, 2, &e);
+    CHECK(std::string(e.type) == "MyPara" && std::string(e.role) == "P" && std::string(e.lang) == "es-ES" &&
+          std::string(e.actual_text) == "Body text!" && e.item_count == 2);
+    lp_struct_item it;
+    lp_struct_item_init(&it);
+    lp_structure_get_item(s, 2, 0, &it);
+    CHECK(it.kind == LP_STRUCT_CONTENT && it.mcid == 1 && it.page == 0);
+    lp_structure_get_item(s, 2, 1, &it);
+    CHECK(it.kind == LP_STRUCT_OBJECT && it.object == 11);
+    lp_structure_get(s, 3, &e);
+    CHECK(std::string(e.role) == "Figure" && std::string(e.alt) == "A chart" && e.has_bbox && e.x0 == 40 &&
+          e.y0 == 500 && e.x1 == 140 && e.y1 == 550);
+    CHECK_EQ(e.item_count, 1);  // the cycle back to the document is cut
+    lp_structure_get_item(s, 3, 0, &it);
+    CHECK(it.kind == LP_STRUCT_CONTENT && it.mcid == 2 && !it.in_form);
+    lp_structure_get_item(s, 0, 2, &it);
+    CHECK(it.kind == LP_STRUCT_ELEMENT && it.element == 3);
+    CHECK(lp_structure_get_item(s, 0, 3, &it) != LP_OK);
+    lp_structure_close(s);
+
+    lp_text* t = d.text(0);
+    int first = -1, count = 0;
+    CHECK(lp_text_find_mcid(t, 1, 0, &first, &count));
+    char buf[64];
+    lp_text_utf8(t, first, count, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), "Body text");
+    CHECK(lp_text_find_mcid(t, 0, 0, &first, &count));
+    lp_text_utf8(t, first, count, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), "Title");
+    CHECK(!lp_text_find_mcid(t, 2, 0, &first, &count));
+    const int f = find(t, "Footer");
+    lp_text_char c;
+    lp_text_char_init(&c);
+    lp_text_get_char(t, f, &c);
+    CHECK_EQ(c.mcid, -1);
+    lp_text_close(t);
+
+    lp_page* pg = nullptr;
+    lp_page_load(d.doc, 0, nullptr, &pg);
+    lp_page_image im;
+    lp_page_image_init(&im);
+    CHECK_EQ(lp_page_get_image(pg, 0, &im), LP_OK);
+    CHECK_EQ(im.mcid, 2);
+    lp_page_close(pg);
+}
+
+TEST_CASE("logical structure: untagged document") {
+    Doc d(pages({"BT /F1 10 Tf 40 700 Td (Plain) Tj ET"}, "/Font << " + kHelv + " >>"));
+    lp_structure* s = nullptr;
+    CHECK_EQ(lp_document_structure(d.doc, &s), LP_OK);
+    CHECK(!lp_structure_marked(s) && lp_structure_count(s) == 0);
+    lp_structure_close(s);
+}

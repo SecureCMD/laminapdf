@@ -229,6 +229,7 @@ typedef struct lp_page_image {
     double matrix[6];       /* the image's unit square -> page units                                     */
     int width, height;      /* samples                                                                   */
     int stencil;            /* a mask painted with a colour                                               */
+    int mcid;               /* marked-content id in the page's content (lp_struct_item), -1 when none     */
 } lp_page_image;
 
 LP_API void lp_page_image_init(lp_page_image* image);
@@ -258,6 +259,7 @@ typedef struct lp_text_char {
     int block;             /* the block (lp_text_get_block) it belongs to; -1 for a break between blocks  */
     uint32_t flags;        /* LP_CHAR_*                                                                  */
     int font;              /* index for lp_text_font; 0 when unknown                                     */
+    int mcid;              /* marked-content id in the page's content (lp_struct_item), -1 when none     */
 } lp_text_char;
 
 /* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
@@ -268,6 +270,9 @@ LP_API void lp_text_close(lp_text* text);
 LP_API int lp_text_count(const lp_text* text);
 LP_API void lp_text_char_init(lp_text_char* ch);
 LP_API lp_status lp_text_get_char(const lp_text* text, int index, lp_text_char* out);
+/* The next run of characters with marked-content id mcid at or after start, in *first and *count. Returns 0
+   when there is none. */
+LP_API int lp_text_find_mcid(const lp_text* text, int mcid, int start, int* first, int* count);
 /* UTF-8 of count characters from index, NUL-terminated in buf when cap > 0 (cut at a character boundary).
    Returns the bytes the whole range needs, without the NUL. */
 LP_API size_t lp_text_utf8(const lp_text* text, int index, int count, char* buf, size_t cap);
@@ -620,6 +625,59 @@ LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_
 LP_API size_t lp_document_metadata(lp_document* doc, const char* key, char* buf, size_t cap);
 /* The XMP metadata packet of the document, like lp_document_page_label; 0 when there is none. */
 LP_API size_t lp_document_xmp(lp_document* doc, char* buf, size_t cap);
+
+/* ---- logical structure (tagged PDF) ------------------------------------------------------------------ */
+
+typedef struct lp_structure lp_structure;
+
+/* The structure tree; empty (count 0) when the document is not tagged. */
+LP_API lp_status lp_document_structure(lp_document* doc, lp_structure** out);
+LP_API void lp_structure_close(lp_structure* structure);
+/* Nonzero when the document says it is tagged (/MarkInfo /Marked). */
+LP_API int lp_structure_marked(const lp_structure* structure);
+LP_API int lp_structure_count(const lp_structure* structure);
+
+/* Elements in depth-first order. Strings live as long as the structure; "" when absent. */
+typedef struct lp_struct_element {
+    uint32_t size;
+    const char* type;        /* as in the file ("H1", "P", "Figure", or a custom type)                      */
+    const char* role;        /* the standard type it maps to; "" when none                                  */
+    const char* title;
+    const char* alt;         /* alternate description (figures, formulas)                                   */
+    const char* actual_text; /* replacement text                                                            */
+    const char* expansion;   /* of an abbreviation                                                          */
+    const char* id;
+    const char* lang;        /* own or inherited                                                            */
+    int parent;              /* -1 at the top                                                               */
+    int depth;
+    int page;                /* -1 when not known                                                           */
+    int item_count;
+    int has_bbox;
+    double x0, y0, x1, y1;   /* layout bounding box, when has_bbox                                          */
+} lp_struct_element;
+
+LP_API void lp_struct_element_init(lp_struct_element* element);
+LP_API lp_status lp_structure_get(const lp_structure* structure, int index, lp_struct_element* out);
+
+typedef enum lp_struct_item_kind {
+    LP_STRUCT_ELEMENT = 0,   /* a child element                                                             */
+    LP_STRUCT_CONTENT,       /* marked content: the characters (lp_text_char.mcid) and images of a page     */
+    LP_STRUCT_OBJECT         /* an object, such as an annotation                                            */
+} lp_struct_item_kind;
+
+/* An element's children in order. */
+typedef struct lp_struct_item {
+    uint32_t size;
+    lp_struct_item_kind kind;
+    int element;             /* LP_STRUCT_ELEMENT                                                           */
+    int page;                /* LP_STRUCT_CONTENT, LP_STRUCT_OBJECT; -1 when not known                      */
+    int mcid;                /* LP_STRUCT_CONTENT                                                           */
+    int in_form;             /* LP_STRUCT_CONTENT inside a form XObject: not matched by page text           */
+    uint32_t object;         /* LP_STRUCT_OBJECT: object number                                             */
+} lp_struct_item;
+
+LP_API void lp_struct_item_init(lp_struct_item* item);
+LP_API lp_status lp_structure_get_item(const lp_structure* structure, int element, int index, lp_struct_item* out);
 
 #ifdef __cplusplus
 }

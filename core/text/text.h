@@ -35,6 +35,7 @@ public:
         uint8_t flags;
         uint16_t ocg;   // optional content index, as in the display list (0: none)
         uint16_t font;  // index into fonts()
+        int32_t mcid = -1;  // marked-content id in the page's content (-1: none)
     };
     struct Font {
         std::string name;
@@ -44,8 +45,9 @@ public:
     uint16_t font(const void* key, const std::string& name, uint8_t style);
     const std::vector<Font>& fonts() const { return fonts_; }
     void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0,
-               uint16_t font = 0);
-    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0);
+               uint16_t font = 0, int32_t mcid = -1);
+    // A form's glyphs take the instance's mcid (the ids inside a form are not the page's).
+    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1);
     // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
     // glyphs of hidden content are left out.
     void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden = nullptr) const;
@@ -57,6 +59,7 @@ private:
         uint32_t a, n;
         Mat m;
         uint16_t ocg = 0;  // of an instance
+        int32_t mcid = -1;
     };
     static constexpr uint32_t kGlyphs = UINT32_MAX;
     std::vector<std::vector<Entry>> lists_;
@@ -64,8 +67,8 @@ private:
     std::vector<char32_t> uni_;
     std::vector<Font> fonts_{Font{{}, 0}};  // 0: unknown
     std::unordered_map<const void*, uint16_t> fontIndex_;
-    void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni,
-                     const std::vector<uint8_t>* hidden) const;
+    void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
+                     std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const;
 };
 
 struct SearchOptions {
@@ -83,6 +86,7 @@ public:
         uint32_t line;
         uint8_t flags;
         uint16_t font;  // index into fonts()
+        int32_t mcid;   // marked-content id (-1: none)
     };
     struct Line {
         uint32_t first, count;  // chars, without the break that follows

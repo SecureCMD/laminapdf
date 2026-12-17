@@ -305,6 +305,13 @@ struct PageDL {
     }
     std::vector<const FontProgram*> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
+    // Marked-content ids of the page's own content: from command index first (in dls[0]), the id (-1: none).
+    std::vector<std::pair<uint32_t, int32_t>> mcidRuns;
+    int32_t mcidAt(uint32_t cmd) const {
+        auto it = std::upper_bound(mcidRuns.begin(), mcidRuns.end(), cmd,
+                                   [](uint32_t v, const std::pair<uint32_t, int32_t>& r) { return v < r.first; });
+        return it == mcidRuns.begin() ? -1 : std::prev(it)->second;
+    }
     Stats st;
     double box[4];
     uint32_t dropped = 0;  // Dropped bits

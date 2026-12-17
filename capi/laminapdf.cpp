@@ -24,6 +24,7 @@
 #include "nav/annots.h"
 #include "nav/forms.h"
 #include "nav/layers.h"
+#include "nav/structure.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
@@ -96,6 +97,7 @@ struct lp_page {
         Mat m;
         int w, h;
         bool stencil;
+        int32_t mcid;
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
@@ -124,6 +126,10 @@ struct lp_annots {
     lp_document* doc = nullptr;
     std::vector<AnnotInfo> a;
     ~lp_annots();
+};
+
+struct lp_structure {
+    Structure s;
 };
 
 struct lp_attachments {
@@ -232,16 +238,19 @@ void swapRB(uint8_t* row, int w) {
 }
 
 // The images a DL draws, through its form instances, with their matrices to page units.
-void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, std::vector<lp_page::ImageUse>& out) {
+void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t mcid,
+                   std::vector<lp_page::ImageUse>& out) {
     if (depth > 16 || dl >= pd.dls.size() || out.size() >= 65536) return;
     const DL& d = pd.dls[dl];
-    for (const Cmd& c : d.cmds) {
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
         if (pd.hidden(c)) continue;
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
         if (c.op == Op::Image && c.a < d.mats.size()) {
             const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
-            out.push_back({d.mats[c.a].mul(M), e ? e->w : 0, e ? e->h : 0, (c.flags & kStencil) != 0});
+            out.push_back({d.mats[c.a].mul(M), e ? e->w : 0, e ? e->h : 0, (c.flags & kStencil) != 0, id});
         } else if (c.op == Op::Instance && c.a < d.mats.size()) {
-            collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, out);
+            collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
         }
     }
 }
@@ -250,7 +259,7 @@ const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
     lp_page* p = const_cast<lp_page*>(cp);
     std::call_once(p->imagesOnce, [p] {
         try {
-            collectImages(p->pd, 0, Mat{}, 0, p->images);
+            collectImages(p->pd, 0, Mat{}, 0, -1, p->images);
         } catch (...) {
             p->images.clear();
         }
@@ -582,6 +591,7 @@ lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
     out->width = u.w;
     out->height = u.h;
     out->stencil = u.stencil;
+    out->mcid = u.mcid;
     return LP_OK;
 }
 
@@ -820,6 +830,7 @@ lp_status lp_text_get_char(const lp_text* t, int i, lp_text_char* out) {
     out->block = lay ? t->blockOf[size_t(i)] : -1;
     out->flags = (c.flags & kTextInvisible ? LP_CHAR_INVISIBLE : 0) | (c.flags & kTextSynthetic ? LP_CHAR_SYNTHETIC : 0);
     out->font = c.font;
+    out->mcid = c.mcid;
     return LP_OK;
 }
 
@@ -1517,6 +1528,91 @@ size_t lp_text_snippet(const lp_text* t, int i, int count, int context, char* bu
     } catch (...) {
         return 0;
     }
+}
+
+
+int lp_text_find_mcid(const lp_text* t, int mcid, int start, int* first, int* count) {
+    if (!t || mcid < 0) return 0;
+    const auto& ch = t->t->chars();
+    size_t i = size_t(std::max(0, start));
+    while (i < ch.size() && ch[i].mcid != mcid) ++i;
+    if (i >= ch.size()) return 0;
+    size_t j = i;
+    while (j < ch.size() && (ch[j].mcid == mcid || ((ch[j].flags & kTextSynthetic) && j + 1 < ch.size() &&
+                                                   ch[j + 1].mcid == mcid)))
+        ++j;
+    if (first) *first = int(i);
+    if (count) *count = int(j - i);
+    return 1;
+}
+
+// ---------------------------------------------------------------- logical structure
+
+lp_status lp_document_structure(lp_document* d, lp_structure** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto s = std::make_unique<lp_structure>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->s = readStructure(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_structure_close(lp_structure* s) { delete s; }
+int lp_structure_marked(const lp_structure* s) { return s && s->s.marked; }
+int lp_structure_count(const lp_structure* s) { return s ? int(s->s.elements.size()) : 0; }
+
+void lp_struct_element_init(lp_struct_element* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+}
+
+lp_status lp_structure_get(const lp_structure* s, int i, lp_struct_element* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or element size too small");
+    if (i < 0 || size_t(i) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructElement& e = s->s.elements[size_t(i)];
+    out->type = e.type.c_str();
+    out->role = e.role.c_str();
+    out->title = e.title.c_str();
+    out->alt = e.alt.c_str();
+    out->actual_text = e.actualText.c_str();
+    out->expansion = e.expansion.c_str();
+    out->id = e.id.c_str();
+    out->lang = e.lang.c_str();
+    out->parent = e.parent;
+    out->depth = e.depth;
+    out->page = e.page;
+    out->item_count = int(e.itemCount);
+    out->has_bbox = e.hasBBox;
+    out->x0 = e.bbox[0], out->y0 = e.bbox[1], out->x1 = e.bbox[2], out->y1 = e.bbox[3];
+    return LP_OK;
+}
+
+void lp_struct_item_init(lp_struct_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+}
+
+lp_status lp_structure_get_item(const lp_structure* s, int el, int i, lp_struct_item* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (el < 0 || size_t(el) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "element out of range");
+    const StructElement& e = s->s.elements[size_t(el)];
+    if (i < 0 || uint32_t(i) >= e.itemCount) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructItem& x = s->s.items[e.firstItem + uint32_t(i)];
+    out->kind = x.kind == StructItem::Element ? LP_STRUCT_ELEMENT
+                : x.kind == StructItem::Content ? LP_STRUCT_CONTENT
+                                                : LP_STRUCT_OBJECT;
+    out->element = x.element;
+    out->page = x.page;
+    out->mcid = x.mcid;
+    out->in_form = x.inForm;
+    out->object = x.obj;
+    return LP_OK;
 }
 
 }  // extern "C"

@@ -417,6 +417,8 @@ private:
         bool inText = false;
         Mat tm, tlm;
         std::vector<uint16_t> mc;  // marked content stack (ocg index or 0)
+        std::vector<int32_t> mcids;  // marked content stack: MCID or -1
+        int32_t mcid = -1;           // innermost MCID
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
         Mat baseCtm;               // CTM at the start of this content stream (pattern space parent)
         uint16_t ocg = 0;
@@ -1258,7 +1260,7 @@ private:
                 if (g.font && g.font->textFont < 0)
                     g.font->textFont = text->font(g.font, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
                 text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg,
-                            g.font ? uint16_t(g.font->textFont) : 0);
+                            g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
@@ -1453,7 +1455,7 @@ private:
                 out_.groups.push_back(gi);
                 gidx = uint32_t(out_.groups.size());
             }
-            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg);
+            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
             dl.cmds.push_back(cmd);
@@ -1573,6 +1575,33 @@ private:
         const Stream* is = doc_.internInline(dictBeg, dictEnd, q, size_t(dataEnd - q), c.res);
         emitImage(c, is, uint32_t(reinterpret_cast<uintptr_t>(is)), c.ocg);
         out_.st.inlineImages++;
+    }
+
+    // The MCID of a BDC property list (inline or named in /Properties), or -1.
+    int32_t mcidFor(const Ctx& c, const Operand& props) {
+        const Dict* d = nullptr;
+        Obj o;
+        if (props.k == 1 && c.res) {
+            if (const Obj* pr = c.res->get("Properties"))
+                if (const Dict* pd = doc_.dictOf(*pr))
+                    if (const Obj* e = pd->get(props.s)) d = doc_.dictOf(*e);
+        } else if (props.k == 5) {
+            d = doc_.dictOf(props.obj);
+        }
+        const Obj* m = d ? d->get("MCID") : nullptr;
+        if (!m) return -1;
+        o = doc_.resolve(*m);
+        return o.isNum() && o.num() >= 0 && o.num() < 2147483647.0 ? int32_t(o.num()) : -1;
+    }
+
+    void setMcid(Ctx& c, int32_t id) {
+        if (id == c.mcid) return;
+        c.mcid = id;
+        if (c.depth != 0 || c.dl != 0) return;  // ids inside forms are not the page's
+        const uint32_t at = uint32_t(out_.dls[0].cmds.size());
+        auto& r = out_.mcidRuns;
+        if (!r.empty() && r.back().first == at) r.back().second = id;
+        else if (r.size() < (1u << 24)) r.emplace_back(at, id);
     }
 
     uint16_t ocgFor(const Ctx& c, const Operand& props) {
@@ -2227,19 +2256,33 @@ private:
                 break;
             }
             // ---- marked content
-            case K("BMC"): c.mc.push_back(0); break;
+            case K("BMC"):
+                c.mc.push_back(0);
+                c.mcids.push_back(-1);
+                break;
             case K("BDC"): {
                 uint16_t o = 0;
                 if (nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC") o = ocgFor(c, ops_[1]);
                 c.mc.push_back(o);
                 c.ocg = ocgNest(c.ocg, o);
+                const int32_t id = nops_ >= 2 ? mcidFor(c, ops_[1]) : -1;
+                c.mcids.push_back(id);
+                if (id >= 0) setMcid(c, id);
                 break;
             }
-            case K("EMC"):
+            case K("EMC"): {
                 if (!c.mc.empty()) c.mc.pop_back();
                 c.ocg = c.gs.ocgBase;
                 for (uint16_t m : c.mc) c.ocg = ocgNest(c.ocg, m);
+                if (!c.mcids.empty()) {
+                    c.mcids.pop_back();
+                    int32_t id = -1;
+                    for (int32_t v : c.mcids)
+                        if (v >= 0) id = v;
+                    setMcid(c, id);
+                }
                 break;
+            }
             default: break;
         }
     }

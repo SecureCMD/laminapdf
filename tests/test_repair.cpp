@@ -330,6 +330,69 @@ TEST_CASE("repair report: page tree") {
     }
 }
 
+// Objects written as given, numbered by the caller, with no cross-reference or trailer.
+std::string bareObjects(const std::vector<std::pair<int, std::string>>& objs) {
+    std::string out = "%PDF-1.7\n";
+    for (const auto& [n, body] : objs) out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+    return out;
+}
+
+TEST_CASE("repair report: pages found without a usable page tree") {
+    const std::string page = "/Type /Page /MediaBox [0 0 100 100] /Contents 9 0 R";
+    {  // the first catalog found leads nowhere; another one does
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+                                              {2, "<< /Type /Pages /Kids [] /Count 0 >>"},
+                                              {3, "<< " + page + " /Parent 4 0 R >>"},
+                                              {4, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+                                              {5, "<< /Type /Catalog /Pages 4 0 R >>"},
+                                              {9, streamObj("", "0 0 10 10 re f")}}));
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 1);
+        CHECK_EQ(r.count(LP_REPAIR_PAGE_TREE), 1u);
+    }
+    {  // no catalog leads to a page: the page objects, in file order
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+                                              {2, "(not a page tree)"},
+                                              {4, "<< " + page + " /Parent 2 0 R >>"},
+                                              {3, "<< " + page + " /Parent 2 0 R >>"},
+                                              {9, streamObj("", "0 0 10 10 re f")}}));
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 2);
+        CHECK_EQ(r.count(LP_REPAIR_PAGE_TREE), 2u);  // the unreadable tree, and the pages found without it
+    }
+    {  // nothing to recover
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"}, {2, "[3 0 R]"}}));
+        CHECK(!r.opened);
+    }
+}
+
+TEST_CASE("repair report: object numbers far above the file size") {
+    // A small file keeping the numbers of a large document, as extracts do; and a cross-reference
+    // subsection beyond any plausible number, which is skipped.
+    const char* bodies[] = {"<< /Type /Catalog /Pages 200002 0 R >>", "<< /Type /Pages /Kids [200003 0 R] /Count 1 >>",
+                            "<< /Type /Page /Parent 200002 0 R /MediaBox [0 0 100 100] >>"};
+    std::string pdf = "%PDF-1.7\n";
+    size_t offs[3];
+    for (int i = 0; i < 3; ++i) {
+        offs[i] = pdf.size();
+        pdf += std::to_string(200001 + i) + " 0 obj\n" + bodies[i] + "\nendobj\n";
+    }
+    const size_t xref = pdf.size();
+    pdf += "xref\n0 1\n0000000000 65535 f \n200001 3\n";
+    for (size_t o : offs) {
+        char e[24];
+        std::snprintf(e, sizeof e, "%010zu 00000 n \n", o);
+        pdf += e;
+    }
+    pdf += "40000000 1\n0000000009 00000 n \n";
+    pdf += "trailer\n<< /Size 40000001 /Root 200001 0 R >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n";
+    const Report r = inspect(pdf);
+    CHECK(r.opened);
+    CHECK_EQ(r.pages, 1);
+    CHECK_EQ(r.count(LP_REPAIR_XREF_REBUILT), 0u);
+    CHECK_EQ(r.count(LP_REPAIR_XREF_DAMAGED), 1u);
+}
+
 TEST_CASE("repair report: pages read in part") {
     // Content syntax: an unknown operator, stray delimiters, operands left without an operator.
     for (const char* bad : {"0 0 m 10 10 lx S\n", "0 0 m 10 10 l } S\n", "0 0 m 10 10 l S 1 2\n"}) {

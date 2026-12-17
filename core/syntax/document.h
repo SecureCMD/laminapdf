@@ -151,6 +151,7 @@ private:
     bool loadXrefStream(const Stream* s);
     bool repair();
     void loadPages();
+    bool recoverPages();
     void loadOptionalContent(const Dict* root);
     // Page index entry. 'res' is the /Resources object itself (resKind 1) or the node that holds a direct
     // /Resources dictionary (resKind 2); resKind 0: no resources.

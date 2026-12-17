@@ -12,6 +12,9 @@
 //  * Rectangular clips become a scissor; other clips rasterize into an 8-bit mask for the band.
 //  * Strokes become one quad per segment (plus bevel joins for wide strokes), unioned with nonzero.
 //    Zero-width strokes are 1 px; thinner positive widths are 1 px with proportionally reduced alpha.
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 #include "raster/raster.h"
 
 #include "font/font.h"
@@ -391,8 +394,16 @@ struct StrokeStyle {
     float miter = 10;
 };
 
+// The current position in the machine stack (not a local's address, which a sanitizer may keep elsewhere).
+#if defined(_MSC_VER) && !defined(__clang__)
+inline const char* stackHere() { return static_cast<const char*>(_AddressOfReturnAddress()); }
+#else
+inline const char* stackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
+#endif
+
 // Accumulator buffers kept per thread between frames: allocating and faulting in fresh ones for every band
 // worker of every frame costs more than drawing a small page.
+
 struct BandScratch {
     std::vector<std::vector<float>> acc;
     std::vector<std::vector<uint64_t>> bits;
@@ -2797,8 +2808,7 @@ private:
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use
     bool stackSpent() const {
-        char probe;
-        return stackTop_ && stackTop_ - &probe > kStackBudget;  // the stack grows down on every target
+        return stackTop_ && stackTop_ - stackHere() > kStackBudget;  // the stack grows down on every target
     }
     std::map<uint16_t, uint32_t> avg_;          // average colour per tiling pattern
     // device-space vertices of the lattice level last used by meshBuffer
@@ -3117,8 +3127,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     auto work = [&](int t) {
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.latShare_ = &latShare;
-        char top;
-        band.stackTop_ = &top;
+        band.stackTop_ = stackHere();
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;

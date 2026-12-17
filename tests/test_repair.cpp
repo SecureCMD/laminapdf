@@ -286,7 +286,7 @@ TEST_CASE("repair report: damaged compressed data") {
     // Invalid deflate data.
     {
         std::string bad = z;
-        for (size_t i = 2; i < 12; ++i) bad[i] = char(0xff);
+        for (size_t i = 2; i < 12; ++i) bad[i] = '\xff';
         PdfBuilder b = doc();
         b.objects[3] = streamObj("/Filter /FlateDecode", bad);
         const Report r = inspect(b.build());

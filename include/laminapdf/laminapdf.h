@@ -341,7 +341,9 @@ typedef struct lp_text_char {
 
 /* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
    lives on after the page is closed, and keeps the document open until it is closed. LP_ERR_UNSUPPORTED
-   when the page was loaded with text = 0. */
+   when the page was loaded with text = 0. Right-to-left text (Arabic, Hebrew) is in logical order, the
+   order it is read and typed in, whatever order the page draws it in; presentation forms are replaced by
+   the letters they show. On pages that are mostly right-to-left, columns are read from the right. */
 LP_API lp_status lp_page_text(lp_page* page, lp_text** out);
 LP_API void lp_text_close(lp_text* text);
 /* Characters (code points), synthetic ones included: indices below run over 0 .. count - 1. */
@@ -383,6 +385,7 @@ typedef struct lp_text_block {
     int bold, italic;       /* most of its characters                                                   */
     int table, row, col;    /* table cells: the page's table, row and column from 0; -1 otherwise       */
     int element;            /* tagged documents: the structure element (lp_structure_get), -1 when none */
+    int rtl;                /* most of its lines run right to left (Arabic, Hebrew)                      */
 } lp_text_block;
 
 LP_API int lp_text_block_count(const lp_text* text);
@@ -395,14 +398,14 @@ enum { LP_MARKDOWN_HEADERS_FOOTERS = 1 };
 /* The page as Markdown (headings, lists, bold and italic). Like lp_text_utf8. */
 LP_API size_t lp_text_markdown(const lp_text* text, uint32_t flags, char* buf, size_t cap);
 /* The page as JSON: {"page", "width", "height", "rotate", "body_font_size", "blocks": [{"kind", "level",
-   "first", "count", "bbox", "font_size", "bold", "italic", "text"}]}. Like lp_text_utf8. */
+   "first", "count", "bbox", "font_size", "bold", "italic", "rtl", "text"}]}. Like lp_text_utf8. */
 LP_API size_t lp_text_json(const lp_text* text, char* buf, size_t cap);
 /* The character at page point (x, y), else the nearest within tolerance page units; -1 when none. */
 LP_API int lp_text_hit(const lp_text* text, double x, double y, double tolerance);
 /* The word around index: its first character and length (0 when index is not in a word). */
 LP_API int lp_text_word(const lp_text* text, int index, int* first);
-/* Quads covering characters [index, index + count), one per line. Returns how many there are; writes up to
-   cap of them. */
+/* Quads covering characters [index, index + count), one per line, or one per piece of a line where
+   right-to-left and left-to-right text mix. Returns how many there are; writes up to cap of them. */
 LP_API int lp_text_selection(const lp_text* text, int index, int count, lp_quad* quads, int cap);
 
 typedef struct lp_search_options {

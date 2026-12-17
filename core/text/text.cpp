@@ -3,8 +3,11 @@
 #include "text/text.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
+
+#include "text/bidi.h"
 
 namespace lamina {
 
@@ -136,6 +139,9 @@ bool isWordChar(char32_t c) {
     if (c < 0x80) return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     if (c >= 0xA0 && c <= 0xBF) return c == 0xAA || c == 0xB5 || c == 0xBA;
     if (c == 0xD7 || c == 0xF7) return false;
+    if (c >= 0x5BE && c <= 0x6D4)  // Hebrew and Arabic punctuation
+        return !(c == 0x5BE || c == 0x5C0 || c == 0x5C3 || c == 0x5C6 || c == 0x60C ||
+                 c == 0x60D || c == 0x61B || c == 0x61F || (c >= 0x66A && c <= 0x66D) || c == 0x6D4);
     if (c >= 0x2000 && c <= 0x206F) return false;
     if (c >= 0x3000 && c <= 0x303F) return false;
     if (c >= 0xFF00 && c <= 0xFF0F) return false;
@@ -177,6 +183,19 @@ char32_t foldCase(char32_t c) {
 
 char32_t foldDiacritic(char32_t c) {
     if (c >= 0x300 && c <= 0x36F) return 0;  // combining marks: dropped
+    if (c >= 0x591 && c <= 0x6ED) {  // Hebrew points and cantillation, Arabic vowel signs: dropped
+        if ((c <= 0x5BD) || c == 0x5BF || c == 0x5C1 || c == 0x5C2 || c == 0x5C4 || c == 0x5C5 || c == 0x5C7 ||
+            (c >= 0x610 && c <= 0x61A) || (c >= 0x64B && c <= 0x65F) || c == 0x670 || (c >= 0x6D6 && c <= 0x6DC) ||
+            (c >= 0x6DF && c <= 0x6E4) || c == 0x6E7 || c == 0x6E8 || (c >= 0x6EA && c <= 0x6ED))
+            return 0;
+        switch (c) {  // alef with hamza or madda, alef maksura, and the Persian forms of yeh, heh and kaf
+            case 0x622: case 0x623: case 0x625: case 0x671: return 0x627;
+            case 0x649: case 0x6CC: return 0x64A;
+            case 0x6BE: case 0x6C1: return 0x647;
+            case 0x6A9: return 0x643;
+            default: return c;
+        }
+    }
     if (c >= 0xC0 && c <= 0xFF) {
         char b = kLatin1Base[(c - 0xC0) >> 4][(c - 0xC0) & 15];
         return b == '.' ? c : char32_t(b);
@@ -277,6 +296,237 @@ Quad pointQuad(V2 p) {
     return q;
 }
 
+// Extent of a quad along dir from o.
+void extent(const Quad& q, V2 o, V2 dir, double& lo, double& hi) {
+    lo = DBL_MAX, hi = -DBL_MAX;
+    for (int k = 0; k < 4; ++k) {
+        const double t = dot(dir, sub(corner(q, k), o));
+        lo = std::min(lo, t), hi = std::max(hi, t);
+    }
+}
+
+double charHeight(const TextPage::Char& c) {
+    const double h = std::max<double>(c.size, std::hypot(c.q.p[6] - c.q.p[0], c.q.p[7] - c.q.p[1]));
+    return h > 0 ? h : 1;
+}
+
+// The chars of a line holding right-to-left text, in logical order, appended to out. ch: the line's chars in
+// drawing order (synthetic spaces are dropped and made again); gid: the glyph each came from. Units (the chars
+// of a glyph, with the marks drawn on it) are put in visual order by position, spaces are added at the gaps
+// between them, and the bidirectional algorithm gives the logical order. A line drawn in logical order
+// (right-to-left letters moving leftwards) takes its direction from its first strong character; one drawn
+// in visual order from the strong characters at both ends, else from 'hint' (the block's direction), and its
+// mirrored brackets are swapped back. Returns the paragraph level.
+int bidiLine(const TextPage::Char* ch, const uint32_t* gid, size_t n, V2 o, V2 dir, int hint,
+             std::vector<TextPage::Char>& out) {
+    struct Group {
+        uint32_t a, b;  // [a, b) in real
+        uint32_t unit;
+        bool mark;
+        double lo, hi;
+    };
+    std::vector<uint32_t> real;
+    real.reserve(n);
+    for (uint32_t k = 0; k < n; ++k)
+        if (!(ch[k].flags & kTextSynthetic)) real.push_back(k);
+    std::vector<Group> gs;
+    for (uint32_t i = 0; i < real.size();) {
+        uint32_t j = i + 1;
+        while (j < real.size() && gid[real[j]] == gid[real[i]]) ++j;
+        Group g{i, j, UINT32_MAX, true, DBL_MAX, -DBL_MAX};
+        for (uint32_t k = i; k < j; ++k) {
+            g.mark = g.mark && bidiClass(ch[real[k]].u) == Bidi::NSM;
+            double lo, hi;
+            extent(ch[real[k]].q, o, dir, lo, hi);
+            g.lo = std::min(g.lo, lo), g.hi = std::max(g.hi, hi);
+        }
+        gs.push_back(g);
+        i = j;
+    }
+    struct Unit {
+        uint32_t group;  // the base glyph
+        double lo, hi, mid;
+        Bidi cls;
+    };
+    std::vector<Unit> us;
+    for (uint32_t i = 0; i < gs.size(); ++i)
+        if (!gs[i].mark) {
+            gs[i].unit = uint32_t(us.size());
+            us.push_back({i, gs[i].lo, gs[i].hi, (gs[i].lo + gs[i].hi) / 2, bidiClass(ch[real[gs[i].a]].u)});
+        }
+    if (us.empty()) {  // marks only
+        for (auto& g : gs) {
+            g.unit = uint32_t(us.size());
+            us.push_back({uint32_t(&g - gs.data()), g.lo, g.hi, (g.lo + g.hi) / 2, Bidi::ON});
+        }
+    }
+    auto strongRtl = [](Bidi b) { return b == Bidi::R || b == Bidi::AL; };
+    // Drawing order: logical when right-to-left letters mostly follow each other leftwards.
+    int left = 0, right = 0;
+    for (size_t i = 1; i < us.size(); ++i)
+        if (strongRtl(us[i - 1].cls) && strongRtl(us[i].cls)) (us[i].mid < us[i - 1].mid ? left : right)++;
+    const bool logical = left > right;
+    // Marks join the glyph they sit on: of the glyphs drawn before and after, the one that covers the mark's
+    // origin (marks usually have no advance), else the nearest.
+    for (uint32_t i = 0; i < gs.size(); ++i) {
+        if (gs[i].unit != UINT32_MAX) continue;
+        uint32_t p = i, q = i;
+        while (p > 0 && gs[p].mark) --p;
+        while (q + 1 < gs.size() && gs[q].mark) ++q;
+        const bool hasP = !gs[p].mark, hasQ = !gs[q].mark;
+        const double m = gs[i].lo, tol = 0.05 * charHeight(ch[real[gs[i].a]]);
+        auto covers = [&](uint32_t k) { return m >= gs[k].lo - tol && m <= gs[k].hi + tol; };
+        auto dist = [&](uint32_t k) { return std::abs(m - (gs[k].lo + gs[k].hi) / 2); };
+        uint32_t to;
+        if (hasP && hasQ) {
+            const bool cp = covers(p), cq = covers(q);
+            if (cp != cq) to = cp ? p : q;
+            else if (cp) to = logical ? p : q;
+            else to = dist(p) <= dist(q) ? p : q;
+        } else {
+            to = hasP ? p : q;
+        }
+        gs[i].unit = gs[to].unit;
+    }
+    // Each unit's chars: the base glyph's, then its marks in drawing order.
+    std::vector<uint32_t> start(us.size() + 1, 0), list(real.size());
+    for (const auto& g : gs) start[g.unit + 1] += g.b - g.a;
+    for (size_t u = 0; u < us.size(); ++u) start[u + 1] += start[u];
+    {
+        std::vector<uint32_t> fill(start.begin(), start.end() - 1);
+        for (size_t u = 0; u < us.size(); ++u) {
+            const Group& g = gs[us[u].group];
+            for (uint32_t k = g.a; k < g.b; ++k) list[fill[u]++] = real[k];
+        }
+        for (uint32_t i = 0; i < gs.size(); ++i)
+            if (i != us[gs[i].unit].group)
+                for (uint32_t k = gs[i].a; k < gs[i].b; ++k) list[fill[gs[i].unit]++] = real[k];
+    }
+    // Visual order, with the spaces between units.
+    std::vector<uint32_t> vis(us.size());
+    for (uint32_t u = 0; u < vis.size(); ++u) vis[u] = u;
+    std::stable_sort(vis.begin(), vis.end(), [&](uint32_t a, uint32_t b) { return us[a].mid < us[b].mid; });
+    struct Item {
+        uint32_t unit;           // UINT32_MAX: a space
+        uint32_t before, after;  // spaces: the units on its left and right
+        Bidi cls;
+    };
+    std::vector<Item> items;
+    items.reserve(vis.size() * 2);
+    for (size_t i = 0; i < vis.size(); ++i) {
+        if (i) {
+            const Unit &a = us[vis[i - 1]], &b = us[vis[i]];
+            const TextPage::Char &ca = ch[list[start[vis[i - 1]]]], &cb = ch[list[start[vis[i]]]];
+            const double sz = std::min(ca.size > 0 ? double(ca.size) : charHeight(ca), cb.size > 0 ? double(cb.size) : charHeight(cb));
+            if (b.lo - a.hi > 0.18 * sz && !isSpace(ca.u) && !isSpace(cb.u))
+                items.push_back({UINT32_MAX, vis[i - 1], vis[i], Bidi::WS});
+        }
+        items.push_back({vis[i], 0, 0, us[vis[i]].cls});
+    }
+    // The paragraph direction.
+    int para = -1;
+    if (logical) {
+        for (const Unit& u : us)
+            if (u.cls == Bidi::L || strongRtl(u.cls)) {
+                para = u.cls == Bidi::L ? 0 : 1;
+                break;
+            }
+    } else {
+        int first = -1, last = -1;
+        for (const Item& it : items)
+            if (it.cls == Bidi::L || strongRtl(it.cls)) {
+                last = it.cls == Bidi::L ? 0 : 1;
+                if (first < 0) first = last;
+            }
+        if (first == last) para = first;
+    }
+    if (para < 0) para = hint >= 0 ? hint : 1;
+    if (para) {
+        // A full stop, comma, colon or slash just right of left-to-right text and before a space or the line
+        // end closes that text (an abbreviation, an address).
+        for (size_t i = 1; i < items.size(); ++i)
+            if (items[i].cls == Bidi::CS && items[i - 1].unit != UINT32_MAX && items[i - 1].cls == Bidi::L &&
+                (i + 1 == items.size() || items[i + 1].unit == UINT32_MAX || items[i + 1].cls == Bidi::WS))
+                items[i].cls = Bidi::L;
+    }
+    // Levels, resolved over the items in their approximate logical order (reversed for a right-to-left
+    // paragraph), then rule L2 over the visual order.
+    const size_t m = items.size();
+    std::vector<Bidi> types(m);
+    std::vector<uint8_t> lv(m), vlv(m);
+    for (size_t i = 0; i < m; ++i) types[i] = items[para ? m - 1 - i : i].cls;
+    bidiLevels(types.data(), m, para, lv.data());
+    for (size_t i = 0; i < m; ++i) vlv[para ? m - 1 - i : i] = lv[i];
+    std::vector<uint32_t> order(m);
+    bidiReorder(vlv.data(), m, order.data());
+    for (size_t i = 0; i < m; ++i) {
+        const Item& it = items[order[i]];
+        if (it.unit == UINT32_MAX) {
+            const Group& lg = gs[us[it.before].group];
+            const TextPage::Char& a = ch[list[start[it.before] + (lg.b - lg.a) - 1]];
+            const TextPage::Char& b = ch[list[start[it.after]]];
+            const V2 l = corner(a.q, 1), r = corner(b.q, 0);
+            const float ux = b.q.p[6] - b.q.p[0], uy = b.q.p[7] - b.q.p[1];
+            Quad sq{{float(l.x), float(l.y), float(r.x), float(r.y), float(r.x) + ux, float(r.y) + uy, float(l.x) + ux,
+                     float(l.y) + uy}};
+            out.push_back({U' ', sq, b.size, 0, kTextSynthetic, b.font, b.mcid});
+            continue;
+        }
+        for (uint32_t k = start[it.unit]; k < start[it.unit + 1]; ++k) {
+            out.push_back(ch[list[k]]);
+            if (!logical && (vlv[order[i]] & 1)) out.back().u = mirrored(out.back().u);
+        }
+    }
+    return para;
+}
+
+// Reading order of blocks on a right-to-left page: cut into bands from top to bottom and columns from right
+// to left, recursively; blocks that cannot be cut apart keep their order. box: per block, u0, u1 along the
+// text and v0, v1 downwards.
+void cutBlocks(std::vector<uint32_t> ids, const std::vector<std::array<double, 4>>& box, int depth,
+               std::vector<uint32_t>& out) {
+    auto split = [&](std::vector<uint32_t> s, int axis, std::vector<std::vector<uint32_t>>& parts) {
+        parts.clear();
+        std::stable_sort(s.begin(), s.end(), [&](uint32_t a, uint32_t b) { return box[a][2 * axis] < box[b][2 * axis]; });
+        const double tol = axis ? 0.5 : 0;  // lines of blocks above each other may touch
+        double end = -DBL_MAX;
+        for (uint32_t b : s) {
+            if (parts.empty() || box[b][2 * axis] > end - tol) parts.emplace_back();
+            parts.back().push_back(b);
+            end = std::max(end, box[b][2 * axis + 1]);
+        }
+    };
+    if (ids.size() > 1 && depth < 64) {
+        std::vector<std::vector<uint32_t>> parts, sub;
+        split(ids, 0, parts);
+        if (parts.size() > 1) {
+            for (size_t k = parts.size(); k-- > 0;) cutBlocks(std::move(parts[k]), box, depth + 1, out);
+            return;
+        }
+        split(ids, 1, parts);
+        if (parts.size() > 1) {
+            // Bands that together make columns (paragraphs side by side that happen to line up) stay together.
+            std::vector<uint32_t> cur = parts[0];
+            for (size_t k = 1; k <= parts.size(); ++k) {
+                if (k < parts.size()) {
+                    std::vector<uint32_t> both = cur;
+                    both.insert(both.end(), parts[k].begin(), parts[k].end());
+                    split(both, 0, sub);
+                    if (sub.size() > 1) {
+                        cur = std::move(both);
+                        continue;
+                    }
+                }
+                cutBlocks(std::move(cur), box, depth + 1, out);
+                if (k < parts.size()) cur = parts[k];
+            }
+            return;
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    out.insert(out.end(), ids.begin(), ids.end());
+}
+
 }  // namespace
 
 TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
@@ -285,7 +535,9 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     sink.flatten(gl, uni, hidden);
     fonts_ = sink.fonts();
 
-    // Expand glyphs to characters: multi-code-point mappings and ligatures share the glyph's quad.
+    // Expand glyphs to characters: multi-code-point mappings and ligatures share the glyph's quad (split along
+    // it left to right; a right-to-left glyph's characters each take the whole quad). Presentation forms
+    // become the letters they show.
     struct G {
         char32_t u;
         Quad q;
@@ -293,39 +545,53 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
         uint8_t flags;
         uint16_t font;
         int32_t mcid;
+        uint32_t glyph;
     };
     std::vector<G> g;
     g.reserve(gl.size());
-    for (const auto& x : gl) {
-        char32_t buf[16];
+    bool anyRtl = false;
+    for (size_t gi = 0; gi < gl.size(); ++gi) {
+        const auto& x = gl[gi];
+        char32_t buf[48];
         int n = 0;
         for (int k = 0; k < x.nu && n < 12; ++k) {
             char32_t c = uni[x.u + size_t(k)];
             int l = ligature(c, buf + n);
+            if (!l) l = presentationForm(c, buf + n, 32);
             n += l ? l : (buf[n] = c, 1);
         }
         if (!n) buf[n++] = 0xFFFD;
         int kept = 0;
-        for (int k = 0; k < n; ++k) kept += buf[k] >= 0x20 && buf[k] != 0x7F;
+        bool rtl = false;
+        for (int k = 0; k < n; ++k) {
+            if (buf[k] < 0x20 || buf[k] == 0x7F) continue;
+            if (!kept) rtl = rtlChar(buf[k]);
+            ++kept;
+        }
         if (!kept) continue;  // control characters only
+        anyRtl = anyRtl || rtl;
         int i = 0;
         for (int k = 0; k < n; ++k) {
             if (buf[k] < 0x20 || buf[k] == 0x7F) continue;
-            g.push_back({buf[k], kept > 1 ? lerpQuad(x.q, double(i) / kept, double(i + 1) / kept) : x.q, x.size, x.flags,
-                         x.font, x.mcid});
+            g.push_back({buf[k], kept > 1 && !rtl ? lerpQuad(x.q, double(i) / kept, double(i + 1) / kept) : x.q, x.size,
+                         x.flags, x.font, x.mcid, uint32_t(gi)});
+            anyRtl = anyRtl || rtlChar(buf[k]);
             ++i;
         }
     }
 
-    // Lines: glyphs in content order continue a line while they stay on its baseline and move forward.
+    // Lines: glyphs in content order continue a line while they stay on its baseline and move forward; in a
+    // line with right-to-left text they may also move backwards.
     struct L {
         size_t a, b;  // [a, b) in chars_
         V2 dir;
         double h;
         double lo, hi;  // extent along dir from the first glyph's origin
         V2 o;
+        bool rtl;       // holds right-to-left characters
     };
     std::vector<L> ls;
+    std::vector<uint32_t> gid;  // per char of chars_, on pages with right-to-left text: its glyph
     chars_.reserve(g.size() + g.size() / 4);
     size_t lastReal = SIZE_MAX;
     for (const G& c : g) {
@@ -333,6 +599,7 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
         V2 bl = corner(c.q, 0);
         double h = std::max<double>(c.size, std::hypot(c.q.p[6] - c.q.p[0], c.q.p[7] - c.q.p[1]));
         if (h <= 0) h = 1;
+        const bool rtl = anyRtl && rtlChar(c.u);
         bool cont = false, space = false;
         if (!ls.empty() && lastReal != SIZE_MAX) {
             const L& l = ls.back();
@@ -348,6 +615,10 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
                     cont = true;
                     double sz = std::min<double>(c.size > 0 ? c.size : h, p.size > 0 ? p.size : h);
                     space = along > 0.18 * sz && !isSpace(c.u) && !isSpace(p.u);
+                } else if (perp < 0.5 * H && (l.rtl || rtl)) {
+                    double lo, hi;
+                    extent(c.q, l.o, l.dir, lo, hi);
+                    cont = hi > l.lo - 30 * H && lo < l.hi + 30 * H;
                 }
             }
         }
@@ -358,13 +629,15 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
                 Quad sq{{float(pbr.x), float(pbr.y), float(bl.x), float(bl.y), float(bl.x) + ux, float(bl.y) + uy,
                          float(pbr.x) + ux, float(pbr.y) + uy}};
                 chars_.push_back({U' ', sq, c.size, uint32_t(ls.size() - 1), kTextSynthetic, c.font, c.mcid});
+                if (anyRtl) gid.push_back(UINT32_MAX);
             }
         } else {
             if (!ls.empty()) ls.back().b = chars_.size();
-            ls.push_back({chars_.size(), chars_.size(), dir, h, 0, 0, bl});
+            ls.push_back({chars_.size(), chars_.size(), dir, h, 0, 0, bl, false});
         }
         L& l = ls.back();
         l.h = std::max(l.h, h);
+        l.rtl = l.rtl || rtl;
         for (int k = 0; k < 4; ++k) {
             double t = dot(l.dir, sub(corner(c.q, k), l.o));
             l.lo = std::min(l.lo, t);
@@ -372,6 +645,7 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
         }
         lastReal = chars_.size();
         chars_.push_back({c.u, c.q, c.size, uint32_t(ls.size() - 1), c.flags, c.font, c.mcid});
+        if (anyRtl) gid.push_back(c.glyph);
     }
     if (!ls.empty()) ls.back().b = chars_.size();
 
@@ -391,21 +665,78 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     }
     blocks_ = ls.empty() ? 0 : block.back() + 1;
 
-    // Final order: chars per line, with synthetic breaks between lines (two between blocks).
+    // Lines in order: as drawn, but on a page that is mostly right-to-left, blocks in reading order (bands from
+    // the top, columns from the right).
+    std::vector<uint32_t> lineOrder(ls.size());
+    for (uint32_t i = 0; i < lineOrder.size(); ++i) lineOrder[i] = i;
+    if (anyRtl) {
+        std::vector<int64_t> strong(blocks_, 0);  // right-to-left minus left-to-right strong characters
+        int64_t page = 0;
+        size_t longest = 0;
+        for (size_t i = 0; i < ls.size(); ++i) {
+            for (size_t k = ls[i].a; k < ls[i].b; ++k) {
+                const Bidi b = bidiClass(chars_[k].u);
+                const int d = b == Bidi::L ? -1 : b == Bidi::R || b == Bidi::AL ? 1 : 0;
+                strong[block[i]] += d;
+                page += d;
+            }
+            if (ls[i].b - ls[i].a > ls[longest].b - ls[longest].a) longest = i;
+        }
+        blockRtl_.assign(blocks_, 0);
+        for (uint32_t b = 0; b < blocks_; ++b) blockRtl_[b] = strong[b] > 0;
+        if (page > 0 && blocks_ > 1 && blocks_ <= 1024) {
+            const V2 d = ls[longest].dir;
+            std::vector<std::array<double, 4>> box(blocks_, {DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX});
+            for (size_t i = 0; i < ls.size(); ++i)
+                for (size_t k = ls[i].a; k < ls[i].b; ++k)
+                    for (int q = 0; q < 4; ++q) {
+                        const V2 p = corner(chars_[k].q, q);
+                        const double u = dot(d, p), v = -cross(d, p);
+                        auto& x = box[block[i]];
+                        x[0] = std::min(x[0], u), x[1] = std::max(x[1], u), x[2] = std::min(x[2], v), x[3] = std::max(x[3], v);
+                    }
+            std::vector<uint32_t> ids(blocks_), order;
+            for (uint32_t b = 0; b < blocks_; ++b) ids[b] = b;
+            cutBlocks(std::move(ids), box, 0, order);
+            std::vector<uint32_t> rank(blocks_);
+            for (uint32_t k = 0; k < order.size(); ++k) rank[order[k]] = k;
+            std::stable_sort(lineOrder.begin(), lineOrder.end(), [&](uint32_t a, uint32_t b) { return rank[block[a]] < rank[block[b]]; });
+            std::vector<uint8_t> dirs(blocks_);
+            for (uint32_t b = 0; b < blocks_; ++b) dirs[rank[b]] = blockRtl_[b];
+            blockRtl_ = std::move(dirs);
+            for (auto& b : block) b = rank[b];
+        }
+    }
+
+    // Final order: chars per line, with synthetic breaks between lines (two between blocks). Lines with
+    // right-to-left text are put in logical order.
     std::vector<Char> out;
     out.reserve(chars_.size() + 2 * ls.size());
     lines_.reserve(ls.size());
-    for (size_t i = 0; i < ls.size(); ++i) {
+    for (size_t oi = 0; oi < ls.size(); ++oi) {
+        const size_t i = lineOrder[oi];
         uint32_t li = uint32_t(lines_.size());
         lines_.push_back({uint32_t(out.size()), uint32_t(ls[i].b - ls[i].a), block[i]});
-        for (size_t k = ls[i].a; k < ls[i].b; ++k) {
-            out.push_back(chars_[k]);
-            out.back().line = li;
+        bool rtlPara = false;
+        if (ls[i].rtl) {
+            const size_t at = out.size();
+            const int para = bidiLine(chars_.data() + ls[i].a, gid.data() + ls[i].a, ls[i].b - ls[i].a, ls[i].o, ls[i].dir,
+                                      blockRtl(block[i]) ? 1 : 0, out);
+            for (size_t k = at; k < out.size(); ++k) out[k].line = li;
+            rtlPara = para != 0;
+            lines_.back().count = uint32_t(out.size() - at);
+            lines_.back().flags = uint8_t(kLineBidi | (rtlPara ? kLineRtl : 0));
+        } else {
+            for (size_t k = ls[i].a; k < ls[i].b; ++k) {
+                out.push_back(chars_[k]);
+                out.back().line = li;
+            }
+            if (blockRtl(block[i])) lines_.back().flags = kLineRtl;
         }
-        if (i + 1 < ls.size()) {
-            V2 end = corner(out.back().q, 1);
+        if (oi + 1 < ls.size()) {
+            V2 end = corner(out.back().q, rtlPara ? 0 : 1);
             out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic, 0, -1});
-            if (block[i + 1] != block[i]) out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic, 0, -1});
+            if (block[lineOrder[oi + 1]] != block[i]) out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic, 0, -1});
         }
     }
     chars_ = std::move(out);
@@ -468,6 +799,43 @@ void TextPage::selection(size_t from, size_t count, std::vector<Quad>& out) cons
         while (i < end && chars_[i].u == U'\n' && (chars_[i].flags & kTextSynthetic)) ++i;
         if (i >= end) break;
         uint32_t line = chars_[i].line;
+        if (line < lines_.size() && (lines_[line].flags & kLineBidi)) {
+            // Chars in logical order: the range may cover several pieces of the line, each given a quad.
+            size_t j = i;
+            while (j < end && chars_[j].line == line && !(chars_[j].u == U'\n' && (chars_[j].flags & kTextSynthetic))) ++j;
+            const Line& ln = lines_[line];
+            const V2 o = corner(chars_[ln.first].q, 0), dir = direction(chars_[ln.first].q), nrm{-dir.y, dir.x};
+            std::vector<std::pair<double, uint32_t>> vis;
+            vis.reserve(ln.count);
+            for (uint32_t k = ln.first; k < ln.first + ln.count; ++k) {
+                double lo, hi;
+                extent(chars_[k].q, o, dir, lo, hi);
+                vis.push_back({(lo + hi) / 2, k});
+            }
+            std::stable_sort(vis.begin(), vis.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t v = 0; v < vis.size();) {
+                if (vis[v].second < i || vis[v].second >= j) {
+                    ++v;
+                    continue;
+                }
+                double a0 = DBL_MAX, a1 = -DBL_MAX, n0 = DBL_MAX, n1 = -DBL_MAX;
+                for (; v < vis.size() && vis[v].second >= i && vis[v].second < j; ++v)
+                    for (int k = 0; k < 4; ++k) {
+                        V2 d = sub(corner(chars_[vis[v].second].q, k), o);
+                        a0 = std::min(a0, dot(d, dir)), a1 = std::max(a1, dot(d, dir));
+                        n0 = std::min(n0, dot(d, nrm)), n1 = std::max(n1, dot(d, nrm));
+                    }
+                Quad q;
+                const double ax[4] = {a0, a1, a1, a0}, nx[4] = {n0, n0, n1, n1};
+                for (int k = 0; k < 4; ++k) {
+                    q.p[2 * k] = float(o.x + dir.x * ax[k] + nrm.x * nx[k]);
+                    q.p[2 * k + 1] = float(o.y + dir.y * ax[k] + nrm.y * nx[k]);
+                }
+                out.push_back(q);
+            }
+            i = j;
+            continue;
+        }
         V2 o = corner(chars_[i].q, 0), dir = direction(chars_[i].q), nrm{-dir.y, dir.x};
         double a0 = DBL_MAX, a1 = -DBL_MAX, n0 = DBL_MAX, n1 = -DBL_MAX;
         for (; i < end && chars_[i].line == line && !(chars_[i].u == U'\n' && (chars_[i].flags & kTextSynthetic)); ++i)
@@ -499,13 +867,14 @@ bool TextPage::search(const std::u32string& query, const SearchOptions& o, size_
     };
     std::u32string q;
     for (char32_t c : query) {
-        if (c == 0xAD) continue;
+        if (c == 0xAD || c == 0x640) continue;
         if (isSpace(c)) {
             if (!q.empty() && q.back() != ' ') q.push_back(' ');
             continue;
         }
-        char32_t l[4];
+        char32_t l[32];
         int n = ligature(c, l);
+        if (!n) n = presentationForm(c, l, 32);
         if (!n) l[n++] = c;
         for (int k = 0; k < n; ++k)
             if (char32_t f = fold(l[k])) q.push_back(f);
@@ -519,7 +888,7 @@ bool TextPage::search(const std::u32string& query, const SearchOptions& o, size_
     map.reserve(chars_.size());
     for (size_t i = 0; i < chars_.size(); ++i) {
         char32_t c = chars_[i].u;
-        if (c == 0xAD) continue;
+        if (c == 0xAD || c == 0x640) continue;  // soft hyphen, Arabic tatweel
         // A hyphen that ends a line inside a block joins the word across the break.
         if ((c == '-' || c == 0x2010) && i + 2 < chars_.size() && chars_[i + 1].u == U'\n' &&
             (chars_[i + 1].flags & kTextSynthetic) && chars_[i + 2].u != U'\n') {

@@ -10,10 +10,11 @@
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
  *     --password P      password for an encrypted document
+ *     --outline         show the outline
  *     --screenshot F    save the window as a PNG once the page is rendered, and quit
  *
  * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
- * swipe or edge taps to turn pages, a tap shows the toolbar). The page is rendered on a worker thread
+ * swipe or edge taps to turn pages, a tap shows the toolbar), links and the outline. The page is rendered on a worker thread
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
  * is shown scaled. Press H for the keys.
  */
@@ -52,6 +53,7 @@ typedef struct Result {
     double load_ms, ms; /* load_ms: 0 when the page was already loaded */
     unsigned dropped;
     lp_text* text;      /* the page's text, the first time the page is delivered */
+    lp_links* links;    /* the page's links, with the text */
     char error[256];
 } Result;
 
@@ -98,7 +100,10 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
         worker_text_sent = false;
         r->load_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
     }
-    if (!worker_text_sent && lp_page_text(worker_page, &r->text) != LP_OK) r->text = NULL;
+    if (!worker_text_sent) {
+        if (lp_page_text(worker_page, &r->text) != LP_OK) r->text = NULL;
+        if (lp_page_links(worker_page, &r->links) != LP_OK) r->links = NULL;
+    }
     const Uint64 t1 = SDL_GetTicksNS();
 
     lp_page_box box;
@@ -159,13 +164,19 @@ static int SDLCALL worker_main(void* unused) {
         if (r.status == LP_ERR_CANCELLED) {
             SDL_free(r.pixels);
             lp_text_close(r.text); /* sent with the next result instead */
+            lp_links_close(r.links);
         } else {
             if (W.has_result) {
                 SDL_free(W.result.pixels);
-                if (!r.text && W.result.text && W.result.job.page == r.job.page) r.text = W.result.text;
-                else lp_text_close(W.result.text);
+                if (!r.text && W.result.text && W.result.job.page == r.job.page) {
+                    r.text = W.result.text;
+                    r.links = W.result.links;
+                } else {
+                    lp_text_close(W.result.text);
+                    lp_links_close(W.result.links);
+                }
             }
-            if (r.text) worker_text_sent = true;
+            if (r.text || r.links) worker_text_sent = true;
             W.result = r;
             W.has_result = true;
             SDL_Event e;
@@ -235,6 +246,17 @@ static struct {
     int hit_page, hit_index, hit_count; /* current search match; hit_page -1: none */
     bool hit_reveal;                    /* scroll the match into view once its text is here */
     bool select_all_pending;            /* --select-all: once the text is here */
+    lp_links* links;                    /* links of page text_page */
+    bool hand;                          /* the pointer is over a link */
+
+    /* The outline panel. */
+    bool toc;
+    bool toc_loaded;
+    int toc_n;
+    lp_outline* outline;
+    lp_outline_item* toc_items;
+    bool* toc_open;
+    int toc_scroll; /* first visible row */
 
     Fit fit;
     double page_px; /* displayed page width in pixels */
@@ -280,6 +302,7 @@ static struct {
     Uint64 fling_time;
     Uint64 down_time;
     bool long_press; /* the finger is selecting text */
+    double toc_drag; /* panel scrolling not yet applied, pixels */
 } T;
 
 #define TAP_MS 280
@@ -564,10 +587,22 @@ static void find_next(void) {
     search_pages((V.page + 1) % V.pages);
 }
 
+static void toc_free(void) {
+    lp_outline_close(V.outline);
+    SDL_free(V.toc_items);
+    SDL_free(V.toc_open);
+    V.outline = NULL, V.toc_items = NULL, V.toc_open = NULL;
+    V.toc_n = V.toc_scroll = 0;
+    V.toc_loaded = V.toc = false;
+}
+
 static void close_document(void) {
     search_stop();
+    toc_free();
     lp_text_close(V.text);
     V.text = NULL;
+    lp_links_close(V.links);
+    V.links = NULL;
     V.hit_page = -1;
     clear_selection();
     lp_document* old = worker_set_document(NULL);
@@ -678,7 +713,12 @@ static void take_result(void) {
     if (r.job.doc_gen != V.doc_gen) {
         SDL_free(r.pixels);
         lp_text_close(r.text);
+        lp_links_close(r.links);
         return;
+    }
+    if (r.text || r.links) {
+        lp_links_close(V.links);
+        V.links = r.links;
     }
     if (r.text) {
         lp_text_close(V.text);
@@ -717,9 +757,11 @@ static void text_at(float x, float y, const char* s) { SDL_RenderDebugText(V.ren
 static float ui_scale(void) { return SDL_max(1.0f, SDL_roundf(SDL_GetWindowDisplayScale(V.window) * 1.5f)); }
 
 /* Toolbar, for touch screens: a row of buttons along the bottom edge. */
-typedef enum Button { B_OPEN, B_PREV, B_NEXT, B_GOTO, B_FIND, B_COPY, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT } Button;
-static const char* const button_label[B_COUNT] = {"Open", "<", ">", "Go to", "Find", "Copy",
-                                                  "Fit", "Width", "Thin", "Info", "Shot"};
+typedef enum Button {
+    B_OPEN, B_TOC, B_PREV, B_NEXT, B_GOTO, B_FIND, B_COPY, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT
+} Button;
+static const char* const button_label[B_COUNT] = {"Open", "Index", "<",     ">",    "Go to", "Find",
+                                                  "Copy", "Fit",   "Width", "Thin", "Info",  "Shot"};
 
 static SDL_FRect toolbar_rect(void) {
     int ww, wh;
@@ -746,7 +788,7 @@ static void draw_toolbar(void) {
     for (int i = 1; i < B_COUNT; ++i) SDL_RenderLine(V.renderer, i * bw, r.y + r.h / 5, i * bw, r.y + r.h * 4 / 5);
     SDL_SetRenderScale(V.renderer, scale, scale);
     for (int i = 0; i < B_COUNT; ++i) {
-        const bool on = (i == B_THIN && V.thin_lines) || (i == B_INFO && V.info) ||
+        const bool on = (i == B_THIN && V.thin_lines) || (i == B_INFO && V.info) || (i == B_TOC && V.toc) ||
                         (i == B_FIT && V.fit == FIT_PAGE) || (i == B_WIDTH && V.fit == FIT_WIDTH);
         if (on) SDL_SetRenderDrawColor(V.renderer, 120, 200, 255, 255);
         else SDL_SetRenderDrawColor(V.renderer, 240, 240, 240, 255);
@@ -775,6 +817,242 @@ static void draw_text_panel(float scale, float x, float y, const char* const* li
     SDL_SetRenderScale(V.renderer, 1, 1);
 }
 
+/* ------------------------------------------------------------------------------------------------ */
+/* Links and the outline                                                                             */
+
+/* The link under a window point, or -1. */
+static int link_at(double wx, double wy) {
+    double x, y;
+    if (!V.doc || !V.links || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return -1;
+    return lp_links_hit(V.links, x, y);
+}
+
+static void follow(const lp_action* a) {
+    char m[300];
+    switch (a->kind) {
+    case LP_ACTION_GOTO:
+        if (a->page < 0) {
+            message("The link's destination is missing");
+            break;
+        }
+        go_to(a->page, false);
+        if (!SDL_isnan(a->top) && (a->fit == LP_FIT_XYZ || a->fit == LP_FIT_H || a->fit == LP_FIT_BOX_H ||
+                                   a->fit == LP_FIT_RECT)) {
+            double mt[6];
+            float wx, wy;
+            view_matrix(mt);
+            to_window(mt, SDL_isnan(a->left) ? V.box.x0 : a->left, a->top, &wx, &wy);
+            pan(0, -wy);
+        }
+        break;
+    case LP_ACTION_URI:
+        if (a->uri && (!SDL_strncasecmp(a->uri, "http://", 7) || !SDL_strncasecmp(a->uri, "https://", 8) ||
+                       !SDL_strncasecmp(a->uri, "mailto:", 7))) {
+            SDL_snprintf(m, sizeof m, "Opening %s", a->uri);
+            message(m);
+            SDL_OpenURL(a->uri);
+        } else {
+            SDL_snprintf(m, sizeof m, "Not opened: %s", a->uri ? a->uri : "");
+            message(m);
+        }
+        break;
+    case LP_ACTION_NAMED:
+        if (!a->name) break;
+        if (!SDL_strcmp(a->name, "NextPage")) go_to(V.page + 1, false);
+        else if (!SDL_strcmp(a->name, "PrevPage")) go_to(V.page - 1, false);
+        else if (!SDL_strcmp(a->name, "FirstPage")) go_to(0, false);
+        else if (!SDL_strcmp(a->name, "LastPage")) go_to(V.pages - 1, false);
+        break;
+    case LP_ACTION_REMOTE: case LP_ACTION_LAUNCH:
+        SDL_snprintf(m, sizeof m, "Link to another file: %s", a->file ? a->file : "?");
+        message(m);
+        break;
+    case LP_ACTION_JAVASCRIPT: message("Script links are not run"); break;
+    default: break;
+    }
+}
+
+static bool follow_link_at(double wx, double wy) {
+    const int i = link_at(wx, wy);
+    if (i < 0) return false;
+    lp_action a;
+    lp_action_init(&a);
+    if (lp_links_action(V.links, i, &a) == LP_OK) follow(&a);
+    return true;
+}
+
+static void toc_load(void) {
+    if (V.toc_loaded || !V.doc) return;
+    V.toc_loaded = true;
+    if (lp_document_outline(V.doc, &V.outline) != LP_OK) return;
+    const int n = lp_outline_count(V.outline);
+    V.toc_items = (lp_outline_item*)SDL_calloc((size_t)SDL_max(n, 1), sizeof *V.toc_items);
+    V.toc_open = (bool*)SDL_calloc((size_t)SDL_max(n, 1), sizeof *V.toc_open);
+    if (!V.toc_items || !V.toc_open) return;
+    for (int i = 0; i < n; ++i) {
+        lp_outline_item_init(&V.toc_items[i]);
+        lp_outline_get(V.outline, i, &V.toc_items[i]);
+        V.toc_open[i] = V.toc_items[i].open;
+    }
+    V.toc_n = n;
+}
+
+/* The row that stands for the current page: the last item in document order that starts at or before it,
+   or its outermost collapsed ancestor when it is hidden. -1 when none. */
+static int toc_current(void) {
+    int current = -1;
+    for (int i = 0; i < V.toc_n; ++i) {
+        lp_action a;
+        lp_action_init(&a);
+        lp_outline_action(V.outline, i, &a);
+        if (a.kind == LP_ACTION_GOTO && a.page >= 0 && a.page <= V.page) current = i;
+    }
+    if (current < 0) return -1;
+    int shown = current;
+    for (int p = V.toc_items[current].parent; p >= 0; p = V.toc_items[p].parent)
+        if (!V.toc_open[p]) shown = p;
+    return shown;
+}
+
+static int toc_visible_rows(void);
+static void toc_scroll(int rows);
+static int toc_rows(int* rows, int cap);
+
+static void toc_toggle(void) {
+    if (!V.doc) return;
+    toc_load();
+    if (V.toc_n == 0) {
+        message("This document has no outline");
+        V.toc = false;
+        return;
+    }
+    V.toc = !V.toc;
+    if (!V.toc) return;
+    /* Show the current row, a few rows from the top. */
+    const int cur = toc_current();
+    if (cur < 0) return;
+    int* rows = (int*)SDL_malloc(sizeof(int) * (size_t)V.toc_n);
+    if (!rows) return;
+    const int n = toc_rows(rows, V.toc_n);
+    for (int k = 0; k < n; ++k)
+        if (rows[k] == cur && (k < V.toc_scroll || k >= V.toc_scroll + toc_visible_rows())) {
+            V.toc_scroll = k - 3;
+            toc_scroll(0);
+        }
+    SDL_free(rows);
+}
+
+/* Visible rows: items whose ancestors are all expanded. Fills rows (up to cap, may be NULL when cap is 0);
+   returns the count. */
+static int toc_rows(int* rows, int cap) {
+    int n = 0;
+    for (int i = 0; i < V.toc_n;) {
+        if (n < cap) rows[n] = i;
+        ++n;
+        if (V.toc_items[i].child_count > 0 && !V.toc_open[i]) { /* skip the subtree */
+            const int d = V.toc_items[i].depth;
+            ++i;
+            while (i < V.toc_n && V.toc_items[i].depth > d) ++i;
+        } else {
+            ++i;
+        }
+    }
+    return n;
+}
+
+static float toc_row_h(void) { return (SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE + 8) * ui_scale(); }
+
+static SDL_FRect toc_rect(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    const float w = SDL_min((float)ww, SDL_max(ww * 0.4f, 32 * SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE * ui_scale()));
+    const SDL_FRect r = {0, 0, w, (float)wh - (V.toolbar ? toolbar_rect().h : 0)};
+    return r;
+}
+
+static bool in_toc(double x, double y) {
+    if (!V.toc) return false;
+    const SDL_FRect r = toc_rect();
+    return x < r.w && y < r.y + r.h;
+}
+
+static int toc_visible_rows(void) { return SDL_max(1, (int)(toc_rect().h / toc_row_h())); }
+
+static void toc_scroll(int rows) {
+    const int n = toc_rows(NULL, 0);
+    V.toc_scroll = SDL_clamp(V.toc_scroll + rows, 0, SDL_max(0, n - toc_visible_rows()));
+}
+
+/* A click in the panel: the marker expands or collapses, the title follows the item. */
+static void toc_click(double x, double y) {
+    const int vis = toc_visible_rows();
+    int* rows = (int*)SDL_malloc(sizeof(int) * (size_t)(V.toc_scroll + vis));
+    if (!rows) return;
+    const int n = SDL_min(toc_rows(rows, V.toc_scroll + vis), V.toc_scroll + vis);
+    const int row = V.toc_scroll + (int)(y / toc_row_h());
+    if (row >= n) {
+        SDL_free(rows);
+        return;
+    }
+    const int i = rows[row];
+    SDL_free(rows);
+    const float ch = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE * ui_scale();
+    const float indent = ch * (1 + 2 * SDL_min(V.toc_items[i].depth, 12));
+    if (V.toc_items[i].child_count > 0 && x < indent + 2 * ch) {
+        V.toc_open[i] = !V.toc_open[i];
+        toc_scroll(0);
+        return;
+    }
+    lp_action a;
+    lp_action_init(&a);
+    if (lp_outline_action(V.outline, i, &a) == LP_OK) follow(&a);
+    int ww, wh;
+    window_px(&ww, &wh);
+    if (toc_rect().w > ww * 0.6f) V.toc = false; /* narrow window: show the page */
+}
+
+static void draw_toc(void) {
+    const SDL_FRect r = toc_rect();
+    const float scale = ui_scale(), ch = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE, rh = toc_row_h();
+    const int vis = toc_visible_rows();
+    int* rows = (int*)SDL_malloc(sizeof(int) * (size_t)(V.toc_scroll + vis));
+    if (!rows) return;
+    const int n = SDL_min(toc_rows(rows, V.toc_scroll + vis), V.toc_scroll + vis);
+    const int current = toc_current();
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(V.renderer, 20, 22, 26, 235);
+    SDL_RenderFillRect(V.renderer, &r);
+    const int maxc = (int)(r.w / (ch * scale)) - 2;
+    char line[512];
+    for (int k = V.toc_scroll; k < n; ++k) {
+        const int i = rows[k];
+        const lp_outline_item* it = &V.toc_items[i];
+        const float y = (k - V.toc_scroll) * rh;
+        if (i == current) {
+            const SDL_FRect hl = {0, y, r.w, rh};
+            SDL_SetRenderDrawColor(V.renderer, 40, 90, 160, 255);
+            SDL_RenderFillRect(V.renderer, &hl);
+        }
+        const int depth = SDL_min(it->depth, 12);
+        SDL_snprintf(line, sizeof line, "%*s%s %s", depth * 2, "", it->child_count ? (V.toc_open[i] ? "-" : "+") : " ",
+                     it->title);
+        /* Cut to the panel width, at a character boundary. */
+        int cut = 0, chars = 0;
+        while (line[cut] && chars < maxc) {
+            ++cut;
+            while (((unsigned char)line[cut] & 0xC0) == 0x80) ++cut;
+            ++chars;
+        }
+        line[cut] = 0;
+        SDL_SetRenderScale(V.renderer, scale, scale);
+        if (it->bold) SDL_SetRenderDrawColor(V.renderer, 255, 255, 255, 255);
+        else SDL_SetRenderDrawColor(V.renderer, 215, 215, 215, 255);
+        text_at(ch, (y + (rh - ch * scale) / 2) / scale, line);
+        SDL_SetRenderScale(V.renderer, 1, 1);
+    }
+    SDL_free(rows);
+}
+
 static void draw(void) {
     SDL_SetRenderDrawColor(V.renderer, BACKDROP, 255);
     SDL_RenderClear(V.renderer);
@@ -797,6 +1075,7 @@ static void draw(void) {
         if (have_text() && V.hit_page == V.page) draw_range(V.hit_index, V.hit_count, 255, 200, 0, 110);
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
+        if (V.toc) draw_toc();
     } else {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
         const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
@@ -815,7 +1094,12 @@ static void draw(void) {
         SDL_UnlockMutex(W.lock);
         /* 100 %: one point of the page is one point of the screen. */
         const double zoom = V.page_px / V.page_w / SDL_GetWindowDisplayScale(V.window);
-        SDL_snprintf(l0, sizeof l0, "page %d / %d  zoom %.0f%%  %s", V.page + 1, V.pages,
+        char label[64] = "", shown[80] = "";
+        char number[16];
+        SDL_snprintf(number, sizeof number, "%d", V.page + 1);
+        if (lp_document_page_label(V.doc, V.page, label, sizeof label) > 0 && SDL_strcmp(label, number) != 0)
+            SDL_snprintf(shown, sizeof shown, " (%s)", label);
+        SDL_snprintf(l0, sizeof l0, "page %d%s / %d  zoom %.0f%%  %s", V.page + 1, shown, V.pages,
                      zoom * 100, V.fit == FIT_PAGE ? "fit page" : V.fit == FIT_WIDTH ? "fit width" : "");
         lines[n++] = l0;
         if (V.has_shown && V.shown.job.page == V.page) {
@@ -846,7 +1130,7 @@ static void draw(void) {
         SDL_strlcpy(l2, V.message, sizeof l2);
         lines[n++] = l2;
     }
-    if (n) draw_text_panel(scale, 8 * scale / 2, 8 * scale / 2, lines, n);
+    if (n) draw_text_panel(scale, (V.toc ? toc_rect().w : 0) + 8 * scale / 2, 8 * scale / 2, lines, n);
 
     if (V.toolbar) draw_toolbar();
     if (V.help) {
@@ -856,6 +1140,8 @@ static void draw(void) {
             "Left, PgUp          previous page",
             "Home, End           first, last page",
             "G                   go to page",
+            "C                   outline (contents)",
+            "Click a link        follow it",
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
@@ -948,6 +1234,7 @@ static void next_screenshot(void) {
 static void press(int button) {
     switch (button) {
     case B_OPEN: show_open_dialog(); break;
+    case B_TOC: toc_toggle(); break;
     case B_PREV: go_to(V.page - 1, false); break;
     case B_NEXT: go_to(V.page + 1, false); break;
     case B_GOTO: if (V.doc) start_input(INPUT_GOTO); break;
@@ -986,6 +1273,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_F3: case SDLK_N: find_next(); break;
     case SDLK_ESCAPE: case SDLK_AC_BACK:
         if (V.help) V.help = false;
+        else if (V.toc) V.toc = false;
         else if (V.sel_page >= 0 || V.hit_page >= 0) V.sel_page = V.hit_page = -1;
         else if (V.toolbar && k->key == SDLK_AC_BACK) V.toolbar = false;
         else return false;
@@ -1017,6 +1305,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         }
         break;
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
+    case SDLK_C: toc_toggle(); break;
     default: break;
     }
     return true;
@@ -1038,6 +1327,10 @@ static void mouse_px(float x, float y, double* px, double* py) {
 static void wheel(const SDL_MouseWheelEvent* e) {
     double cx, cy;
     mouse_px(e->mouse_x, e->mouse_y, &cx, &cy);
+    if (in_toc(cx, cy)) {
+        toc_scroll(e->y > 0 ? -3 : e->y < 0 ? 3 : 0);
+        return;
+    }
     if (SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) {
         zoom_at(SDL_pow(1.15, e->y), cx, cy);
         return;
@@ -1109,8 +1402,9 @@ static bool page_fits_width(void) {
 static void single_tap(double x, double y) {
     int ww, wh;
     window_px(&ww, &wh);
-    (void)y;
-    if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
+    if (in_toc(x, y)) toc_click(x, y);
+    else if (follow_link_at(x, y)) {}
+    else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
     else V.toolbar = !V.toolbar;
 }
@@ -1123,6 +1417,7 @@ static void finger_down(const SDL_TouchFingerEvent* f, int ww, int wh) {
     if (T.n == 1) {
         T.sx = T.x[0], T.sy = T.y[0];
         T.moved = T.multi = T.long_press = false;
+        T.toc_drag = 0;
         T.vx = T.vy = 0;
         T.last_move = T.down_time = SDL_GetTicksNS();
     } else {
@@ -1141,6 +1436,13 @@ static void finger_motion(const SDL_TouchFingerEvent* f, int ww, int wh) {
     if (T.long_press) { /* drag the end of the selection */
         const int c = char_at(x, y);
         if (c >= 0 && V.sel_page == V.page) V.sel_b = c;
+        return;
+    }
+    if (T.n == 1 && in_toc(T.sx, T.sy)) { /* scroll the panel */
+        if (!T.moved) return;
+        T.toc_drag += dy;
+        const int rows = (int)(T.toc_drag / toc_row_h());
+        if (rows) toc_scroll(-rows), T.toc_drag -= rows * toc_row_h();
         return;
     }
     if (T.n == 2) {
@@ -1174,6 +1476,9 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
         const int b = toolbar_hit(x, y);
         if (b >= 0) {
             press(b);
+        } else if (in_toc(x, y)) {
+            T.tap_pending = false;
+            toc_click(x, y);
         } else if (T.tap_pending && (now - T.tap_time) / 1000000 < TAP_MS &&
                    SDL_fabs(x - T.tap_x) < 60 * SDL_GetWindowPixelDensity(V.window) &&
                    SDL_fabs(y - T.tap_y) < 60 * SDL_GetWindowPixelDensity(V.window)) {
@@ -1202,7 +1507,7 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
 }
 
 /* Timed work: a pending single tap once the double-tap window has passed, and inertial scrolling. */
-static bool long_press_due(void) { return T.n == 1 && !T.moved && !T.multi && !T.long_press; }
+static bool long_press_due(void) { return T.n == 1 && !T.moved && !T.multi && !T.long_press && !in_toc(T.sx, T.sy); }
 
 static void tick(void) {
     const Uint64 now = SDL_GetTicksNS();
@@ -1244,7 +1549,7 @@ int main(int argc, char** argv) {
     const char* password = NULL;
     int start_page = 1, win_w = 1000, win_h = 1200;
     double start_zoom = 1;
-    bool fit_width = false;
+    bool fit_width = false, show_outline = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
@@ -1257,6 +1562,7 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
+        else if (!SDL_strcmp(a, "--outline")) show_outline = true;
         else if (a[0] == '-' && a[1] == '-') {
             SDL_Log("unknown option %s", a);
             return 2;
@@ -1307,9 +1613,12 @@ int main(int argc, char** argv) {
         go_to(start_page - 1, false);
         if (start_zoom > 1) zoom_center(start_zoom);
         if (V.query[0]) find_next();
+        if (show_outline) toc_toggle();
     }
 
-    bool dragging = false, running = true;
+    bool dragging = false, running = true, click = false;
+    double click_x = 0, click_y = 0;
+    SDL_Cursor* hand_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
     while (running) {
         SDL_Event e;
         bool got;
@@ -1362,14 +1671,24 @@ int main(int argc, char** argv) {
                 mouse_px(e.button.x, e.button.y, &cx, &cy);
                 const int b = toolbar_hit(cx, cy);
                 const int c = (SDL_GetModState() & SDL_KMOD_SHIFT) ? char_at(cx, cy) : -1;
+                click_x = cx, click_y = cy, click = false;
                 if (b >= 0) press(b);
+                else if (in_toc(cx, cy)) toc_click(cx, cy);
                 else if (c >= 0) V.sel_page = V.page, V.sel_a = V.sel_b = c, V.selecting = true;
                 else if (e.button.clicks == 2) toggle_zoom_at(cx, cy);
-                else dragging = true, clear_selection();
+                else dragging = click = true, clear_selection();
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_UP:
-                if (e.button.button == SDL_BUTTON_LEFT) dragging = V.selecting = false;
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    double cx, cy;
+                    mouse_px(e.button.x, e.button.y, &cx, &cy);
+                    const double slop = 4 * SDL_GetWindowPixelDensity(V.window);
+                    if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
+                        SDL_fabs(cy - click_y) <= slop)
+                        follow_link_at(cx, cy);
+                    dragging = V.selecting = click = false;
+                }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
                 if (V.selecting && e.motion.which != SDL_TOUCH_MOUSEID) {
@@ -1380,6 +1699,14 @@ int main(int argc, char** argv) {
                 } else if (dragging && V.doc) {
                     const float d = SDL_GetWindowPixelDensity(V.window);
                     pan(e.motion.xrel * d, e.motion.yrel * d);
+                } else if (e.motion.which != SDL_TOUCH_MOUSEID) {
+                    double cx, cy;
+                    mouse_px(e.motion.x, e.motion.y, &cx, &cy);
+                    const bool hand = !in_toc(cx, cy) && link_at(cx, cy) >= 0;
+                    if (hand != V.hand) {
+                        V.hand = hand;
+                        SDL_SetCursor(hand ? hand_cursor : SDL_GetDefaultCursor());
+                    }
                 }
                 break;
             case SDL_EVENT_MOUSE_WHEEL: if (V.doc) wheel(&e.wheel); break;
@@ -1401,6 +1728,7 @@ int main(int argc, char** argv) {
     }
 
     close_document();
+    SDL_DestroyCursor(hand_cursor);
     SDL_LockMutex(W.lock);
     W.quit = true;
     lp_cancel_fire(W.cancel);
@@ -1410,6 +1738,7 @@ int main(int argc, char** argv) {
     if (W.has_result) {
         SDL_free(W.result.pixels);
         lp_text_close(W.result.text);
+        lp_links_close(W.result.links);
     }
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);

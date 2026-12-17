@@ -27,6 +27,8 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Text extraction (§9.10) | ToUnicode CMaps, glyph names and font tables; lines and blocks, hit testing, selection, search |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
 | Annotations (§12.5) | Appearance streams |
+| Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
+| Metadata (§14.3) | Document information dictionary, XMP packet |
 
 ## Using the library
 
@@ -49,6 +51,10 @@ lp_text* text;     lp_page_text(page, &text);   /* characters with quads, in rea
 int at, len;       lp_text_find(text, "valve", NULL, 0, &at, &len);
 lp_text_close(text);
 
+lp_links* links;   lp_page_links(page, &links);  /* rectangles and targets */
+lp_outline* toc;   lp_document_outline(doc, &toc);
+lp_links_close(links);  lp_outline_close(toc);
+
 lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 ```
 
@@ -57,11 +63,11 @@ The API is not stable before version 1.0.
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
-file, move between pages, zoom and pan, find, select and copy text. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
 otherwise fetched).
 
 ```sh
-lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--screenshot out.png] file.pdf
+lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--screenshot out.png] file.pdf
 ```
 
 It responds to touch (pinch, drag, double tap, swipe, press and hold to select) as well as mouse and keyboard.

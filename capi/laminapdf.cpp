@@ -28,6 +28,7 @@
 #include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
+#include "text/chunk.h"
 #include "text/layout.h"
 #include "text/text.h"
 
@@ -1613,6 +1614,71 @@ lp_status lp_structure_get_item(const lp_structure* s, int el, int i, lp_struct_
     out->in_form = x.inForm;
     out->object = x.obj;
     return LP_OK;
+}
+
+
+void lp_chunk_options_init(lp_chunk_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int first, int last, lp_chunk_found found,
+                             void* user, lp_cancel* cancel) {
+    if (!d || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    Chunker::Options co;
+    if (o) {
+        co.sections = o->mode == LP_CHUNK_SECTIONS;
+        co.maxChars = o->max_chars > 0 ? size_t(o->max_chars) : 0;
+        co.markdown = o->markdown != 0;
+        co.headersAndFooters = o->headers_footers != 0;
+    }
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM,
+                                           LP_BLOCK_CAPTION,   LP_BLOCK_HEADER,  LP_BLOCK_FOOTER};
+    Chunker ch(co, [&](const Chunk& c) {
+        lp_chunk out;
+        std::memset(&out, 0, sizeof out);
+        out.size = sizeof out;
+        out.text = c.text.c_str();
+        out.headings = c.headings.c_str();
+        out.kind = c.kind >= 0 && c.kind < 6 ? int(kKinds[c.kind]) : -1;
+        out.level = c.level;
+        out.first_page = c.firstPage;
+        out.first_char = int(c.firstChar);
+        out.last_page = c.lastPage;
+        out.end_char = int(c.endChar);
+        out.continued = c.continued;
+        return found(user, &out) == 0;
+    });
+    const int n = int(std::min<size_t>(d->doc->pageCount(), INT32_MAX));
+    if (last < 0 || last >= n) last = n - 1;
+    for (int p = std::max(0, first); p <= last; ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        TextSink sink;
+        PageDL pd;
+        Page page;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            page = d->doc->page(size_t(p));
+            if (!page.dict) continue;
+            InterpOptions io;
+            io.fonts = d->fonts.get();
+            io.images = nullptr;  // text only
+            io.color = d->color.get();
+            io.compact = true;
+            io.cancel = cancel ? &cancel->fired : nullptr;
+            io.text = &sink;
+            if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        }
+        TextPage tp(sink, &pd.ocgHidden);
+        Layout lay(tp, page.box, page.rotate);
+        if (!ch.page(p, lay)) return LP_OK;
+    }
+    ch.finish();
+    return LP_OK;
+    LP_GUARD_END
 }
 
 }  // extern "C"

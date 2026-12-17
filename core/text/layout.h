@@ -32,6 +32,8 @@ public:
     std::string text(uint32_t first, uint32_t count) const;
     // The page as Markdown. Running headers and footers are left out unless asked for.
     std::string markdown(bool headersAndFooters = false) const;
+    // One block as Markdown.
+    std::string blockMarkdown(size_t block) const;
     // The page as JSON: size, and blocks with kind, level, bbox, char range, font size, style and text.
     std::string json(int pageIndex) const;
 

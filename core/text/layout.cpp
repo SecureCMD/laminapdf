@@ -376,8 +376,22 @@ std::string Layout::styled(uint32_t first, uint32_t count, bool blockBold, bool 
 
 std::string Layout::markdown(bool headersAndFooters) const {
     std::string out;
-    for (const LayoutBlock& b : blocks_) {
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        const LayoutBlock& b = blocks_[i];
         if (!headersAndFooters && (b.kind == LayoutBlock::Header || b.kind == LayoutBlock::Footer)) continue;
+        const std::string t = blockMarkdown(i);
+        if (t.empty()) continue;
+        if (!out.empty()) out += "\n\n";
+        out += t;
+    }
+    if (!out.empty()) out += '\n';
+    return out;
+}
+
+std::string Layout::blockMarkdown(size_t i) const {
+    if (i >= blocks_.size()) return {};
+    const LayoutBlock& b = blocks_[i];
+    {
         std::string t;
         switch (b.kind) {
             case LayoutBlock::Heading:
@@ -402,12 +416,8 @@ std::string Layout::markdown(bool headersAndFooters) const {
                 break;
             }
         }
-        if (t.empty()) continue;
-        if (!out.empty()) out += "\n\n";
-        out += t;
+        return t;
     }
-    if (!out.empty()) out += '\n';
-    return out;
 }
 
 std::string Layout::json(int pageIndex) const {

@@ -536,3 +536,81 @@ TEST_CASE("logical structure: untagged document") {
     CHECK(!lp_structure_marked(s) && lp_structure_count(s) == 0);
     lp_structure_close(s);
 }
+
+TEST_CASE("chunks by block and by section") {
+    const std::string res = "/Font << " + kHelv +
+                            " /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >> >>";
+    Doc d(pages({"BT /F2 20 Tf 40 720 Td (Guide) Tj ET "
+                 "BT /F1 10 Tf 40 690 Td (Welcome to the guide.) Tj ET "
+                 "BT /F2 14 Tf 40 650 Td (Install) Tj ET "
+                 "BT /F1 10 Tf 40 620 Td (Run the installer and follow the steps.) Tj ET "
+                 "BT /F1 8 Tf 290 20 Td (1) Tj ET",
+                 "BT /F1 10 Tf 40 720 Td (Then restart the computer.) Tj ET "
+                 "BT /F2 14 Tf 40 680 Td (Use) Tj ET "
+                 "BT /F1 10 Tf 40 650 Td (Open the app.) Tj ET "
+                 "BT /F1 8 Tf 290 20 Td (2) Tj ET"},
+                res));
+    struct C {
+        std::string text, headings;
+        int kind, level, fp, fc, lp, ec, cont;
+    };
+    auto run = [&](int mode, int maxChars, int stopAfter = 0) {
+        std::vector<C> v;
+        struct U {
+            std::vector<C>* v;
+            int stop;
+        } u{&v, stopAfter};
+        lp_chunk_options o;
+        lp_chunk_options_init(&o);
+        o.mode = mode;
+        o.max_chars = maxChars;
+        lp_document_chunks(d.doc, &o, 0, -1,
+                           [](void* p, const lp_chunk* c) {
+                               U* x = static_cast<U*>(p);
+                               x->v->push_back({c->text, c->headings, c->kind, c->level, c->first_page, c->first_char,
+                                                c->last_page, c->end_char, c->continued});
+                               return x->stop && int(x->v->size()) >= x->stop ? 1 : 0;
+                           },
+                           &u, nullptr);
+        return v;
+    };
+    std::vector<C> b = run(LP_CHUNK_BLOCKS, 0);
+    CHECK_EQ(b.size(), size_t(7));  // footers left out
+    if (b.size() == 7) {
+        CHECK(b[0].text == "Guide" && b[0].kind == LP_BLOCK_HEADING && b[0].level == 1 && b[0].headings.empty());
+        CHECK(b[1].text == "Welcome to the guide." && b[1].headings == "Guide" && b[1].kind == LP_BLOCK_PARAGRAPH);
+        CHECK(b[2].text == "Install" && b[2].level == 2 && b[2].headings == "Guide");
+        CHECK(b[3].headings == "Guide > Install");
+        CHECK(b[4].text == "Then restart the computer." && b[4].fp == 1 && b[4].headings == "Guide > Install");
+        CHECK(b[6].text == "Open the app." && b[6].headings == "Guide > Use");
+        lp_text* t = d.text(1);
+        char buf[64];
+        lp_text_utf8(t, b[6].fc, b[6].ec - b[6].fc, buf, sizeof buf);
+        CHECK_EQ(std::string(buf), "Open the app.");
+        lp_text_close(t);
+    }
+    std::vector<C> s = run(LP_CHUNK_SECTIONS, 0);
+    CHECK_EQ(s.size(), size_t(3));
+    if (s.size() == 3) {
+        CHECK(s[0].text == "Guide\nWelcome to the guide." && s[0].level == 1 && s[0].headings.empty() && s[0].kind == -1);
+        CHECK(s[1].text == "Install\nRun the installer and follow the steps.\nThen restart the computer.");
+        CHECK(s[1].headings == "Guide" && s[1].fp == 0 && s[1].lp == 1 && s[1].level == 2);
+        CHECK(s[2].text == "Use\nOpen the app." && s[2].headings == "Guide");
+    }
+    // A limit cuts the section between blocks, and a long block between words.
+    std::vector<C> m = run(LP_CHUNK_SECTIONS, 40);
+    CHECK_EQ(m.size(), size_t(5));
+    if (m.size() == 5) {
+        CHECK(m[1].text == "Install" && !m[1].cont);
+        CHECK(m[2].text == "Run the installer and follow the steps." && m[2].cont && m[2].headings == "Guide");
+        CHECK(m[3].text == "Then restart the computer." && m[3].cont && m[3].fp == 1);
+    }
+    std::vector<C> w = run(LP_CHUNK_BLOCKS, 10);
+    bool cut = false;
+    for (const C& c : w) {
+        CHECK(c.text.size() <= 10);
+        cut |= c.text == "Run the" || c.text == "installer";
+    }
+    CHECK(cut);
+    CHECK_EQ(run(LP_CHUNK_BLOCKS, 0, 2).size(), size_t(2));  // stopped
+}

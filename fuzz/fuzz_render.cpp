@@ -12,6 +12,7 @@
 
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "text/chunk.h"
 #include "text/layout.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
@@ -103,6 +104,13 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             (void)lay.markdown(true);
             (void)lay.json(int(i));
             for (const LayoutBlock& b : lay.blocks()) (void)lay.text(b.first, b.count);
+            Chunker::Options co;
+            co.sections = (i & 1) != 0;
+            co.maxChars = 32;
+            co.markdown = i == 0;
+            Chunker ch(co, [](const Chunk&) { return true; });
+            ch.page(int(i), lay);
+            ch.finish();
             (void)pd.mcidAt(uint32_t(i));
         }
         compactDL(pd);

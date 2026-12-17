@@ -346,6 +346,37 @@ typedef int (*lp_search_found)(void* user, int page, int match_index, int match_
    fired. Thread-safe like lp_page_load: run it on a worker. */
 LP_API lp_status lp_document_search(lp_document* doc, const char* query, const lp_search_options* options,
                                     int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
+/* Chunks: the text of pages first..last (last < 0: to the end) in pieces for indexing, in reading order. */
+enum {
+    LP_CHUNK_BLOCKS = 0,     /* one per block (lp_text_get_block)                                          */
+    LP_CHUNK_SECTIONS = 1    /* one per section: from a heading to the next, across pages                  */
+};
+typedef struct lp_chunk_options {
+    uint32_t size;
+    int mode;                /* LP_CHUNK_*                                                                 */
+    int max_chars;           /* 0: no limit. Sections are cut between blocks, longer blocks between words   */
+    int markdown;            /* the text as Markdown                                                       */
+    int headers_footers;     /* include running headers and footers                                        */
+} lp_chunk_options;
+
+typedef struct lp_chunk {
+    uint32_t size;
+    const char* text;
+    const char* headings;    /* the headings it is under, outermost first, joined with " > "               */
+    int kind;                /* LP_CHUNK_BLOCKS: the lp_block_kind; LP_CHUNK_SECTIONS: -1                   */
+    int level;               /* the heading level of a heading block or of the section's heading; 0 none   */
+    int first_page, first_char;  /* where it starts: lp_page_text indices                                  */
+    int last_page, end_char;     /* where it ends: one past its last character on last_page                */
+    int continued;           /* a later piece of a section or block cut at max_chars; a block's pieces all  */
+                             /* refer to the whole block                                                    */
+} lp_chunk;
+
+LP_API void lp_chunk_options_init(lp_chunk_options* options);
+/* The chunk and its strings are valid during the call only. Nonzero stops. */
+typedef int (*lp_chunk_found)(void* user, const lp_chunk* chunk);
+LP_API lp_status lp_document_chunks(lp_document* doc, const lp_chunk_options* options, int first, int last,
+                                    lp_chunk_found found, void* user, lp_cancel* cancel);
+
 /* Like lp_document_search, with a snippet of each match (lp_text_snippet with context characters); the
    snippet is valid during the call only. */
 typedef int (*lp_search_snippet_found)(void* user, int page, int match_index, int match_count, const char* snippet,

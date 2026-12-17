@@ -122,6 +122,11 @@ typedef struct lp_document_info {
 
 LP_API void lp_document_info_init(lp_document_info* info);
 LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
+/* An identity of the file as 64 hexadecimal digits and a terminating zero, for caches and remembered view
+   state: the same for the same bytes wherever the file is and whatever its name; an incremental save
+   changes it. It is computed from part of the file's bytes, quickly for files of any size, so it is not a
+   checksum of the whole file. */
+LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 

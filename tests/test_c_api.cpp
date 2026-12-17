@@ -112,3 +112,60 @@ TEST_CASE("c api: one page rendered from many threads gives the single-threaded 
     lp_page_close(page);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: document fingerprint") {
+    auto make = [](size_t pad, char fill) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+        b.add(streamObj("", std::string(pad, fill)));
+        return b.build();
+    };
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    auto print = [&](const std::string& bytes) {
+        lp_document* doc = nullptr;
+        std::string out;
+        if (lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc) == LP_OK) {
+            char fp[65];
+            std::memset(fp, 'x', sizeof fp);
+            if (lp_document_fingerprint(doc, fp) == LP_OK) out = fp;
+            char again[65];
+            CHECK(lp_document_fingerprint(doc, again) == LP_OK && out == again);
+            lp_document_close(doc);
+        }
+        return out;
+    };
+    for (size_t pad : {size_t(10), size_t(3) << 20}) {
+        const std::string a = make(pad, 'a');
+        const std::string fa = print(a);
+        CHECK(fa.size() == 64);
+        CHECK(fa.find_first_not_of("0123456789abcdef") == std::string::npos);
+        CHECK(print(a) == fa);                 // the same bytes in another document
+        CHECK(print(make(pad, 'b')) != fa);    // other content of the same size
+        CHECK(print(make(pad + 1, 'a')) != fa);  // another size
+        std::string head = a, tail = a;
+        head[20] ^= 1;
+        tail[tail.size() - 30] ^= 1;
+        CHECK(print(head) != fa);
+        CHECK(print(tail) != fa);
+        // an incremental update appended to the file
+        CHECK(print(a + "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n") != fa);
+    }
+    // a file and the same bytes in memory
+    const std::string a = make(1000, 'z');
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/fingerprint.pdf";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(a.data(), 1, a.size(), f);
+        std::fclose(f);
+    }
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    char fp[65] = "";
+    CHECK(lp_document_fingerprint(doc, fp) == LP_OK && print(a) == fp);
+    CHECK(lp_document_fingerprint(doc, nullptr) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    std::remove(path.c_str());
+    lp_context_destroy(ctx);
+}

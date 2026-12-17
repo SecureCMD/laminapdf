@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
@@ -720,4 +721,47 @@ TEST_CASE("tagged pages: block kinds from the structure") {
     lp_text_markdown(t, 0, md.data(), md.size() + 1);
     CHECK_EQ(md, "## Overview\n\nSome words here.\n\n| A1 | B1 |\n| --- | --- |\n| A2 | B2 |\n");
     lp_text_close(t);
+}
+
+TEST_CASE("page structure from several threads") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << " + kHelv +
+          " >> >> >>");
+    b.add(streamObj("", "/H1 << /MCID 0 >> BDC BT /F1 20 Tf 40 700 Td (Title) Tj ET EMC "
+                        "/P << /MCID 1 >> BDC BT /F1 10 Tf 40 680 Td (Body) Tj ET EMC"));
+    b.add("<< /Type /StructTreeRoot /K [6 0 R 7 0 R] >>");
+    b.add("<< /S /H1 /Pg 3 0 R /K 0 >>");
+    b.add("<< /S /P /Pg 3 0 R /K 1 >>");
+    Doc d(b.build());
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    if (!pg) return;
+    lp_text* shared = nullptr;
+    lp_page_text(pg, &shared);
+    std::vector<std::thread> th;
+    std::vector<int> counts(8, -1);
+    for (int i = 0; i < 8; ++i)
+        th.emplace_back([&, i] {
+            lp_text* own = nullptr;
+            lp_page_text(pg, &own);  // each its own layout, all the document's tags
+            const lp_text* t = i & 1 ? own : shared;
+            counts[size_t(i)] = lp_text_block_count(t);
+            std::string md(lp_text_markdown(t, 0, nullptr, 0), '\0');
+            lp_text_markdown(t, 0, md.data(), md.size() + 1);
+            lp_text_char c;
+            lp_text_char_init(&c);
+            lp_text_get_char(t, 0, &c);
+            (void)lp_page_image_count(pg);
+            lp_text_close(own);
+        });
+    for (auto& x : th) x.join();
+    for (int c : counts) CHECK_EQ(c, 2);
+    lp_text_block blk;
+    lp_text_block_init(&blk);
+    lp_text_get_block(shared, 0, &blk);
+    CHECK(blk.kind == LP_BLOCK_HEADING && blk.level == 1);
+    lp_text_close(shared);
+    lp_page_close(pg);
 }

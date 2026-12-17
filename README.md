@@ -67,6 +67,8 @@ lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 
 The API is not stable before version 1.0.
 
+Kotlin bindings for Android (an AAR) and desktop JVMs: [`bindings/kotlin`](bindings/kotlin/README.md).
+
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
@@ -109,6 +111,7 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
 | `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
 | `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
+| `LAMINA_KOTLIN` | `OFF` | `liblaminapdf_jni` for the Kotlin bindings (needs a JDK) |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
 | `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |

@@ -1,0 +1,62 @@
+<!-- SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+     SPDX-License-Identifier: MIT -->
+# Kotlin bindings
+
+Kotlin access to LaminaPDF for Android and desktop JVMs, package `com.securecmd.laminapdf`: the Kotlin classes
+in [`src/main/kotlin`](src/main/kotlin/com/securecmd/laminapdf) over `liblaminapdf_jni`, a JNI library with the C
+library linked in. The API uses no Android classes.
+
+- `Context`, `Document`, `Page`, `Text` and `CancelToken` are `AutoCloseable`; close them, or use `use { }`.
+  After `close()` a call throws `IllegalStateException`; the native handle is released when calls in progress
+  on other threads have returned.
+- Failures throw `LaminaException` with a `Status` (the C API's `lp_status`) and the library's message.
+- Pages are numbered from 0, as in the C API (the tools for AI agents number them from 1 in their JSON).
+- Documents, pages and text objects may be used from several threads at once. Loaded pages and their text keep
+  the document alive.
+
+Covered: version, contexts, opening files and byte arrays with a password, document information, metadata,
+XMP, fingerprint, page labels and boxes, outline, search with snippets, chunks, the tools for AI agents,
+page loading and rendering (fitted, a region, or into a direct `ByteBuffer`), and page text (plain, Markdown,
+JSON, snippets, find), with cancellation.
+
+```kotlin
+import com.securecmd.laminapdf.*
+
+Context().use { ctx ->
+    ctx.open("manual.pdf").use { doc ->
+        println("${doc.pageCount} pages, ${doc.metadata("Title")}")
+        doc.search("valve").forEach { println("page ${it.page}: ${it.snippet}") }
+        doc.loadPage(0).use { page ->
+            val bitmap = page.render(1200)          // RGBA, bitmap.width x bitmap.height
+            page.text().use { println(it.markdown()) }
+        }
+    }
+}
+```
+
+On Android, `Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).copyPixelsFromBuffer(ByteBuffer.wrap(bitmap.pixels))`
+takes the default `PixelFormat.RGBA_PREMULTIPLIED` as it is.
+
+## Android archive
+
+```sh
+bindings/kotlin/build-aar.sh      # build/kotlin/laminapdf-<version>.aar
+```
+
+The script needs the Android SDK and NDK, CMake, `kotlinc` and a JDK 17 or later (see its header for the
+variables it reads). It builds `liblaminapdf_jni.so` for `arm64-v8a`, `armeabi-v7a` and `x86_64` (minimum API
+level 28) and checks that the classes convert to DEX. The archive does not bundle the Kotlin standard library:
+the application provides it.
+
+## Desktop
+
+```sh
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DLAMINA_KOTLIN=ON
+cmake --build build/release --target laminapdf_jni
+kotlinc bindings/kotlin/src/main/kotlin -d laminapdf.jar
+```
+
+`LAMINA_KOTLIN` needs the JNI headers of a JDK (`JAVA_HOME`). The library is loaded with
+`System.loadLibrary("laminapdf_jni")` (from `java.library.path`), or from the path in the system property
+`laminapdf.library`. With `LAMINA_TESTS`, a JDK and `kotlinc`, the test `lamina_kotlin` runs
+[`src/test/kotlin/LaminaTest.kt`](src/test/kotlin/LaminaTest.kt).

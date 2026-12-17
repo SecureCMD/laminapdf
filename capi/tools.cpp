@@ -425,6 +425,22 @@ lp_status documentInfo(Call& c) {
                 box.rotate);
     char fp[65];
     if (lp_document_fingerprint(c.doc, fp) == LP_OK) printf_(t, ",\"fingerprint\":\"%s\"", fp);
+    lp_repair rep[32];
+    const int nrep = std::min(lp_document_repairs(c.doc, rep, 32), 32);
+    if (nrep > 0) {
+        static const char* const kRepairNames[] = {
+            "xref_rebuilt",   "xref_damaged",   "xref_offset",     "truncated",     "trailer_missing",
+            "object_missing", "object_damaged", "stream_length",   "object_stream", "page_tree",
+            "stream_data",    "encryption",     "duplicate_object"};
+        t += ",\"repairs\":{";
+        for (int i = 0; i < nrep; ++i) {
+            const size_t k = size_t(rep[i].code) - 1;
+            if (k >= sizeof kRepairNames / sizeof kRepairNames[0]) continue;
+            if (t.back() != '{') t += ',';
+            printf_(t, "\"%s\":%u", kRepairNames[k], unsigned(rep[i].count));
+        }
+        t += "}";
+    }
     t += "}";
     return LP_OK;
 }

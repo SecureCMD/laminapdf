@@ -146,6 +146,37 @@ LP_API void lp_page_box_init(lp_page_box* box);
 /* Page geometry without interpreting the page. index is 0-based. */
 LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
 
+/* ---- repair report ---------------------------------------------------------------------------------- */
+
+/* Damage found in the file and worked around. Each code is counted once per place where it was found (an
+   object, a stream, a cross-reference section). Objects and streams are read as they are needed, so the counts
+   grow as the document is used (pages loaded, lp_document_complete_pages): they report what has been found so
+   far. A file without damage reports nothing. Per-page effects are reported by lp_page_problems. */
+typedef enum lp_repair_code {
+    LP_REPAIR_XREF_REBUILT = 1,     /* the cross-reference was rebuilt by scanning the file (info.repaired)     */
+    LP_REPAIR_XREF_DAMAGED = 2,     /* a cross-reference section, or the startxref pointer to it, is unreadable */
+    LP_REPAIR_XREF_OFFSET = 3,      /* a cross-reference entry does not point to its object                     */
+    LP_REPAIR_TRUNCATED = 4,        /* the end of the file is missing (no startxref or %%EOF)                   */
+    LP_REPAIR_TRAILER_MISSING = 5,  /* no trailer: the document catalog was found by scanning                   */
+    LP_REPAIR_OBJECT_MISSING = 6,   /* a reference to an object the file does not contain                       */
+    LP_REPAIR_OBJECT_DAMAGED = 7,   /* an object whose syntax is broken (it ends before its endobj)             */
+    LP_REPAIR_STREAM_LENGTH = 8,    /* a stream's /Length is wrong or missing: its end was found by scanning    */
+    LP_REPAIR_OBJECT_STREAM = 9,    /* an object stream that is unreadable or lacks objects it should hold      */
+    LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
+    LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
+    LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
+    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+} lp_repair_code;
+
+typedef struct lp_repair {
+    lp_repair_code code;
+    uint32_t count;
+} lp_repair;
+
+/* Writes the codes found so far with their counts, in code order, at most cap of them into out, and returns how
+   many codes have a count (call with NULL, 0 to size the array). 0 for a NULL document. Any thread. */
+LP_API int lp_document_repairs(lp_document* doc, lp_repair* out, int cap);
+
 /* ---- cancellation ----------------------------------------------------------------------------------- */
 
 typedef struct lp_cancel lp_cancel;
@@ -185,6 +216,21 @@ enum {
 };
 /* LP_DROP_* bits for the page so far, from loading and from every render. */
 LP_API uint32_t lp_page_dropped(const lp_page* page);
+
+/* Content that damage in the file kept from being read completely: the page is drawn without it (only partly
+   readable). Unlike LP_DROP_*, these come from errors in the file, not from limits. See also lp_document_repairs. */
+enum {
+    LP_PROBLEM_CONTENT_SYNTAX = 1,   /* unknown operators or malformed tokens in the page's content            */
+    LP_PROBLEM_MISSING_RESOURCE = 2, /* a font, image, form, graphics state, colour space, pattern or shading  */
+                                     /* the content names is missing                                           */
+    LP_PROBLEM_STREAM_DATA = 4,      /* content stream data damaged or cut short                               */
+    LP_PROBLEM_MISSING_CONTENT = 8,  /* a content stream of the page is missing                                */
+    LP_PROBLEM_IMAGE = 16,           /* an image that cannot be decoded                                        */
+    LP_PROBLEM_FONT = 32             /* an embedded font that cannot be read: a substitute font is used        */
+};
+/* LP_PROBLEM_* bits for the page so far, from loading and from every render (images are decoded when drawn).
+   0 for a page read without errors. */
+LP_API uint32_t lp_page_problems(const lp_page* page);
 
 /* ---- render ----------------------------------------------------------------------------------------- */
 

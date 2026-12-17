@@ -415,10 +415,12 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     }
     int flags = 0;
     const Stream* prog = nullptr;
+    bool namesProgram = false;
     if (desc) {
         if (const Obj* f = desc->get("Flags")) flags = int(doc.resolve(*f).num());
         for (const char* k : {"FontFile2", "FontFile3", "FontFile"})
             if (const Obj* ff = desc->get(k)) {
+                namesProgram = true;
                 Obj o = doc.resolve(*ff);
                 if (o.t == ObjType::Strm) { prog = o.s; break; }
             }
@@ -451,6 +453,7 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     FT_Face face = nullptr;
     if (prog && doc.decode(prog, P.data_) && !P.data_.empty())
         FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
+    P.embeddedDamaged_ = namesProgram && !face;
     if (!face) {  // substitute (non-embedded or unreadable program)
         std::string n = P.name_;
         std::string low = n;

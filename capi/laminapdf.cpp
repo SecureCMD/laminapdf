@@ -104,6 +104,7 @@ struct lp_page {
     PageDL pd;
     PageIndex ix;
     mutable std::atomic<uint32_t> dropped{0};
+    mutable std::atomic<uint32_t> problems{0};
     std::unique_ptr<TextSink> sink;  // until the text is built
     std::once_flag textOnce;
     std::shared_ptr<const TextPage> text;
@@ -470,6 +471,32 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     LP_GUARD_END
 }
 
+/* ---- repair report ---- */
+
+static_assert(size_t(LP_REPAIR_DUPLICATE_OBJECT) == kRepairKinds &&
+              LP_REPAIR_XREF_REBUILT == 1 + int(Repair::XrefRebuilt) &&
+              LP_REPAIR_STREAM_DATA == 1 + int(Repair::StreamData));
+static_assert(uint32_t(LP_PROBLEM_CONTENT_SYNTAX) == kProblemSyntax &&
+              uint32_t(LP_PROBLEM_MISSING_RESOURCE) == kProblemResource &&
+              uint32_t(LP_PROBLEM_STREAM_DATA) == kProblemStreamData &&
+              uint32_t(LP_PROBLEM_MISSING_CONTENT) == kProblemMissingContent &&
+              uint32_t(LP_PROBLEM_IMAGE) == kProblemImage && uint32_t(LP_PROBLEM_FONT) == kProblemFont);
+
+int lp_document_repairs(lp_document* d, lp_repair* out, int cap) {
+    if (!d) return 0;
+    int n = 0;
+    for (size_t i = 0; i < kRepairKinds; ++i) {
+        const uint32_t count = d->doc->repairCount(Repair(i));
+        if (count == 0) continue;
+        if (out && n < cap) {
+            out[n].code = lp_repair_code(i + 1);
+            out[n].count = count;
+        }
+        ++n;
+    }
+    return n;
+}
+
 /* ---- cancellation ---- */
 
 lp_status lp_cancel_create(lp_cancel** out) {
@@ -523,6 +550,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         buildIndex(pg->pd, pg->ix);
     }
     pg->dropped.store(pg->pd.dropped);
+    pg->problems.store(pg->pd.problems);
     d->refs.fetch_add(1);
     pg->doc = d;
     *out = pg.release();
@@ -544,6 +572,8 @@ lp_status lp_page_get_box(const lp_page* page, lp_page_box* out) {
 }
 
 uint32_t lp_page_dropped(const lp_page* page) { return page ? page->dropped.load() : 0; }
+
+uint32_t lp_page_problems(const lp_page* page) { return page ? page->problems.load() : 0; }
 
 /* ---- render ---- */
 
@@ -673,6 +703,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
     page->dropped.fetch_or(st.dropped);
+    page->problems.fetch_or(st.problems);
     if (d->ctx->budget) {
         std::unique_lock<std::shared_mutex> lk(d->use, std::try_to_lock);
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);

@@ -17,8 +17,10 @@ struct PredictorParams {
     int columns = 1;
 };
 
-// zlib-wrapped deflate. Appends to 'out'. Returns false only if nothing could be decoded.
-bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
+// zlib-wrapped deflate. Appends to 'out'. Returns false only if nothing could be decoded. 'damaged', when
+// given, is set when the data is invalid or ends before the deflate stream does (a missing or wrong
+// checksum after complete data does not count).
+bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr);
 void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int earlyChange = 1);
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);

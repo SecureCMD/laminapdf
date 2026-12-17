@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Whole-file fuzzing of the syntax layer: cross-reference loading and repair, decryption, every object,
-// every stream's filter chain and the page tree.
+// every stream's filter chain, the page tree and navigation (outline, links, page labels, metadata).
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "function/function.h"
+#include "nav/nav.h"
 #include "syntax/document.h"
 
 using namespace lamina;
@@ -31,5 +33,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             }
         }
     }
+    readOutline(*doc);
+    PageLabels labels(*doc);
+    const size_t pages = std::min<size_t>(doc->pageCount(), 64);
+    for (size_t i = 0; i < pages; ++i) {
+        readLinks(*doc, doc->page(i).dict);
+        labels.label(int(i));
+    }
+    infoString(*doc, "Title");
+    xmpMetadata(*doc);
+    Dest d;
+    findDest(*doc, "a", d);
     return 0;
 }

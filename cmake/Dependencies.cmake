@@ -157,6 +157,14 @@ endif()
 if(CMAKE_OSX_ARCHITECTURES)
   list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
 endif()
+# A NASM assembler from the toolchain that cannot be started on this host: no SIMD code.
+if(CMAKE_CROSSCOMPILING AND CMAKE_ASM_NASM_COMPILER)
+  execute_process(COMMAND ${CMAKE_ASM_NASM_COMPILER} --version RESULT_VARIABLE _tj_nasm OUTPUT_QUIET ERROR_QUIET)
+  if(NOT _tj_nasm MATCHES "^[0-9]+$")
+    message(STATUS "libjpeg-turbo without SIMD: ${CMAKE_ASM_NASM_COMPILER} cannot be started (${_tj_nasm})")
+    list(APPEND _tj_args -DWITH_SIMD=OFF)
+  endif()
+endif()
 ExternalProject_Add(libjpeg_turbo_ext
   URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz
   URL_HASH SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf

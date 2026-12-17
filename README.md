@@ -71,6 +71,7 @@ The API is not stable before version 1.0.
 
 - .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LaminaPdf` NuGet package.
 - Swift (macOS, iOS): [`bindings/swift`](bindings/swift/README.md), a Swift package with an XCFramework.
+- Kotlin (Android AAR, desktop JVMs): [`bindings/kotlin`](bindings/kotlin/README.md).
 
 ### Example viewer
 
@@ -114,6 +115,7 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
 | `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
 | `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
+| `LAMINA_KOTLIN` | `OFF` | `liblaminapdf_jni` for the Kotlin bindings (needs a JDK) |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
 | `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |

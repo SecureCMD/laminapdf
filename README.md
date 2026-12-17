@@ -70,6 +70,7 @@ The API is not stable before version 1.0.
 ### Bindings
 
 - .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LaminaPdf` NuGet package.
+- Swift (macOS, iOS): [`bindings/swift`](bindings/swift/README.md), a Swift package with an XCFramework.
 
 ### Example viewer
 

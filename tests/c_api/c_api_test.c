@@ -205,6 +205,29 @@ int main(void) {
         CHECK(lp_document_metadata(doc, "Title", buf, sizeof buf) == 0);
         CHECK(lp_document_xmp(doc, NULL, 0) == 0);
     }
+    {   /* structure of an untagged document; images; page structure of its text */
+        lp_structure* st = NULL;
+        lp_struct_element el;
+        lp_page_image im;
+        lp_text* tx = NULL;
+        lp_text_block blk;
+        lp_chunk_options co;
+        CHECK(lp_document_structure(doc, &st) == LP_OK && lp_structure_count(st) == 0 && !lp_structure_marked(st));
+        lp_struct_element_init(&el);
+        CHECK(lp_structure_get(st, 0, &el) == LP_ERR_ARGUMENT);
+        lp_structure_close(st);
+        CHECK(lp_page_image_count(page) == 0);
+        lp_page_image_init(&im);
+        CHECK(lp_page_get_image(page, 0, &im) == LP_ERR_ARGUMENT);
+        if (lp_page_text(page, &tx) == LP_OK) {
+            lp_text_block_init(&blk);
+            CHECK(lp_text_get_block(tx, lp_text_block_count(tx), &blk) == LP_ERR_ARGUMENT);
+            CHECK(lp_text_json(tx, NULL, 0) > 0);
+            lp_text_close(tx);
+        }
+        lp_chunk_options_init(&co);
+        CHECK(co.mode == LP_CHUNK_BLOCKS && co.max_chars == 0);
+    }
     CHECK(lp_page_dropped(page) == 0);
     lp_document_close(doc); /* the page keeps it alive */
     CHECK(g_releases == 0);

@@ -263,7 +263,8 @@ typedef struct lp_text_char {
 } lp_text_char;
 
 /* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
-   lives on after the page is closed. LP_ERR_UNSUPPORTED when the page was loaded with text = 0. */
+   lives on after the page is closed, and keeps the document open until it is closed. LP_ERR_UNSUPPORTED
+   when the page was loaded with text = 0. */
 LP_API lp_status lp_page_text(lp_page* page, lp_text** out);
 LP_API void lp_text_close(lp_text* text);
 /* Characters (code points), synthetic ones included: indices below run over 0 .. count - 1. */

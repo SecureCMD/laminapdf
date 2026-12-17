@@ -359,3 +359,40 @@ TEST_CASE("text: block kinds, Markdown and JSON") {
           std::string::npos);
     lp_text_close(t);
 }
+
+TEST_CASE("text: snippets") {
+    Doc d(pages({"BT /F1 10 Tf 40 700 Td (The quick brown fox jumps over the lazy dog) Tj ET "
+                 "BT /F1 10 Tf 40 688 Td (and runs away.) Tj ET"},
+                "/Font << " + kHelv + " >>"));
+    lp_text* t = d.text(0);
+    int n = 0;
+    const int at = find(t, "fox", &n);
+    CHECK(at >= 0);
+    char buf[128];
+    int mo = -1, ml = -1;
+    lp_text_snippet(t, at, n, 12, buf, sizeof buf, &mo, &ml);
+    CHECK_EQ(std::string(buf), "\xE2\x80\xA6quick brown fox jumps over\xE2\x80\xA6");
+    CHECK_EQ(std::string(buf + mo, size_t(ml)), "fox");
+    lp_text_snippet(t, at, n, 1000, buf, sizeof buf, &mo, &ml);
+    CHECK_EQ(std::string(buf), "The quick brown fox jumps over the lazy dog and runs away.");
+    const int at2 = find(t, "dog and", &n);
+    lp_text_snippet(t, at2, n, 0, buf, sizeof buf, &mo, &ml);
+    CHECK_EQ(std::string(buf + mo, size_t(ml)), "dog and");
+    lp_text_close(t);
+
+    struct Hit {
+        int page, index;
+        std::string snippet, match;
+    };
+    std::vector<Hit> hits;
+    auto cb = [](void* u, int page, int index, int, const char* s, int o, int l) {
+        static_cast<std::vector<Hit>*>(u)->push_back({page, index, s, std::string(s + o, size_t(l))});
+        return 0;
+    };
+    CHECK_EQ(lp_document_search_snippets(d.doc, "LAZY", nullptr, 0, -1, 8, cb, &hits, nullptr), LP_OK);
+    CHECK_EQ(hits.size(), size_t(1));
+    if (!hits.empty()) {
+        CHECK(hits[0].page == 0 && hits[0].index == 35 && hits[0].match == "lazy");
+        CHECK_EQ(hits[0].snippet, "\xE2\x80\xA6the lazy dog and\xE2\x80\xA6");
+    }
+}

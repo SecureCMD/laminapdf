@@ -79,6 +79,45 @@ size_t TextSink::bytes() const {
     return b;
 }
 
+std::string TextPage::snippet(size_t from, size_t count, size_t context, size_t& matchAt, size_t& matchLen) const {
+    const size_t n = chars_.size();
+    from = std::min(from, n);
+    count = std::min(count, n - from);
+    auto sp = [&](size_t i) { return chars_[i].u == ' ' || chars_[i].u == '\n' || chars_[i].u == '\t' || chars_[i].u == 0xA0; };
+    size_t a = from > context ? from - context : 0;
+    size_t b = std::min(n, from + count + context);
+    const bool cutA = a > 0, cutB = b < n;
+    if (cutA && !sp(a - 1) && !sp(a)) {  // start at a word
+        size_t k = a;
+        while (k < from && !sp(k)) ++k;
+        if (k < from) a = k + 1;
+    }
+    if (cutB && !sp(b - 1) && !sp(b)) {  // end at a word
+        size_t k = b;
+        while (k > from + count && !sp(k - 1)) --k;
+        if (k > from + count) b = k - 1;
+    }
+    std::string out;
+    if (cutA) out += "\xE2\x80\xA6";  // …
+    bool lastSpace = true;
+    for (size_t i = a; i < b; ++i) {
+        if (i == from) matchAt = out.size();
+        const Char& c = chars_[i];
+        if (sp(i)) {
+            if (!lastSpace || (i >= from && i < from + count)) out += ' ';
+            lastSpace = true;
+        } else if (c.u != 0xAD) {
+            appendUtf8(out, c.u);
+            lastSpace = false;
+        }
+        if (i + 1 == from + count) matchLen = out.size() - matchAt;
+    }
+    if (count == 0) matchLen = 0;
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (cutB) out += "\xE2\x80\xA6";
+    return out;
+}
+
 // ---------------------------------------------------------------- folding
 
 namespace {

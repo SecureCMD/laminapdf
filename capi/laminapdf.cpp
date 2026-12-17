@@ -800,9 +800,13 @@ int lp_text_find(const lp_text* t, const char* query, const lp_search_options* o
     }
 }
 
-lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
-                             lp_search_found found, void* user, lp_cancel* cancel) {
-    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+}  // extern "C"
+
+namespace {
+
+template <class Found>
+lp_status searchPages(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                      lp_cancel* cancel, Found&& found) {
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
     const std::u32string q = utf8ToUtf32(query, std::strlen(query));
@@ -829,13 +833,38 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
         TextPage tp(sink, &pd.ocgHidden);
         size_t at = 0, f, k;
         while (tp.search(q, so, at, f, k)) {
-            if (found(user, p, int(f), int(k))) return LP_OK;
+            if (found(p, tp, f, k)) return LP_OK;
             at = f + 1;
         }
     }
     return LP_OK;
     LP_GUARD_END
 }
+
+}  // namespace
+
+extern "C" {
+
+lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                             lp_search_found found, void* user, lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage&, size_t f, size_t k) {
+        return found(user, p, int(f), int(k)) != 0;
+    });
+}
+
+lp_status lp_document_search_snippets(lp_document* d, const char* query, const lp_search_options* o, int first,
+                                      int last, int context, lp_search_snippet_found found, void* user,
+                                      lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage& tp, size_t f, size_t k) {
+        size_t at = 0, len = 0;
+        const std::string s = tp.snippet(f, k, size_t(std::max(0, context)), at, len);
+        return found(user, p, int(f), int(k), s.c_str(), int(at), int(len)) != 0;
+    });
+}
+
+
 
 
 // ---------------------------------------------------------------- navigation
@@ -1382,6 +1411,23 @@ size_t lp_text_json(const lp_text* t, char* buf, size_t cap) {
     try {
         const Layout* l = layoutOf(t);
         return l ? copyOut(l->json(t->page), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+size_t lp_text_snippet(const lp_text* t, int i, int count, int context, char* buf, size_t cap, int* mo, int* ml) {
+    if (cap && buf) buf[0] = 0;
+    if (mo) *mo = 0;
+    if (ml) *ml = 0;
+    if (!inRange(t, i) || count < 0) return 0;
+    try {
+        size_t at = 0, len = 0;
+        const std::string s = t->t->snippet(size_t(i), size_t(count), size_t(std::max(0, context)), at, len);
+        if (mo) *mo = int(at);
+        if (ml) *ml = int(len);
+        return copyOut(s, buf, cap);
     } catch (...) {
         return 0;
     }

@@ -104,6 +104,10 @@ public:
     // Next match at or after char 'start': returns false when none.
     bool search(const std::u32string& query, const SearchOptions& o, size_t start, size_t& matchFrom,
                 size_t& matchCount) const;
+    // The text around chars [from, from + count) as one line of UTF-8: about 'context' characters on each side,
+    // cut at word boundaries and marked with an ellipsis where cut. matchAt and matchLen locate the range in it
+    // (bytes).
+    std::string snippet(size_t from, size_t count, size_t context, size_t& matchAt, size_t& matchLen) const;
     size_t bytes() const { return chars_.capacity() * sizeof(Char) + lines_.capacity() * sizeof(Line); }
 
 private:

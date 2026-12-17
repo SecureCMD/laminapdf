@@ -310,12 +310,24 @@ LP_API void lp_search_options_init(lp_search_options* options);
    hyphen that breaks a word across lines is skipped. Returns 1 and the match, or 0. options may be NULL. */
 LP_API int lp_text_find(const lp_text* text, const char* query, const lp_search_options* options, int start,
                         int* match_index, int* match_count);
+/* The text around characters [index, index + count) on one line: about context characters on each side,
+   cut at words and marked "…" where cut. *match_offset and *match_length (may be NULL) locate the range in
+   it, in bytes. Like lp_text_utf8. */
+LP_API size_t lp_text_snippet(const lp_text* text, int index, int count, int context, char* buf, size_t cap,
+                              int* match_offset, int* match_length);
 /* Called for each match, in page order. Indices are those of lp_page_text for that page. Nonzero stops. */
 typedef int (*lp_search_found)(void* user, int page, int match_index, int match_count);
 /* Searches pages first .. last (inclusive; last < 0 means the last page). LP_ERR_CANCELLED when cancel
    fired. Thread-safe like lp_page_load: run it on a worker. */
 LP_API lp_status lp_document_search(lp_document* doc, const char* query, const lp_search_options* options,
                                     int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
+/* Like lp_document_search, with a snippet of each match (lp_text_snippet with context characters); the
+   snippet is valid during the call only. */
+typedef int (*lp_search_snippet_found)(void* user, int page, int match_index, int match_count, const char* snippet,
+                                       int match_offset, int match_length);
+LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query, const lp_search_options* options,
+                                             int first, int last, int context, lp_search_snippet_found found,
+                                             void* user, lp_cancel* cancel);
 
 /* ---- navigation ------------------------------------------------------------------------------------- */
 

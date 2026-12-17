@@ -4,6 +4,7 @@
 #include <laminapdf/laminapdf.h>
 
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -156,9 +157,9 @@ TEST_CASE("c api: document fingerprint") {
     // a file and the same bytes in memory
     const std::string a = make(1000, 'z');
     const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/fingerprint.pdf";
-    if (FILE* f = std::fopen(path.c_str(), "wb")) {
-        std::fwrite(a.data(), 1, a.size(), f);
-        std::fclose(f);
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(a.data(), static_cast<std::streamsize>(a.size()));
     }
     lp_document* doc = nullptr;
     CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);

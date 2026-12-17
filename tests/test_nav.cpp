@@ -426,3 +426,74 @@ TEST_CASE("nav: annotations and attachments") {
     CHECK_EQ(lp_annots_file(a, 5, buf, sizeof buf), 5);
     lp_annots_close(a);
 }
+
+TEST_CASE("nav: form fields") {
+    const std::string ap = "/AP << /N << /Yes 20 0 R /Off 20 0 R >> >>";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 8 0 R 9 0 R 12 0 R 13 0 R] >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [5 0 R 7 0 R] >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [8 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>");
+    b.add("<< /FT /Tx /T (name) /TU (Your name) /V (Ann) /MaxLen 20 /Subtype /Widget /Rect [10 10 110 30] "  // 5
+          "/P 3 0 R /Ff 2 >>");
+    b.add("<< /FT /Tx /T (addr) /Kids [7 0 R] >>");                                                     // 6
+    b.add("<< /T (city) /V <FEFF004D0061006400720069006400F1> /Parent 6 0 R /Subtype /Widget "            // 7
+          "/Rect [10 40 110 60] >>");
+    b.add("<< /FT /Btn /T (agree) /V /Yes /AS /Yes /Subtype /Widget /Rect [0 0 10 10] " + ap + " >>");  // 8
+    b.add("<< /FT /Btn /T (color) /Ff 49152 /V /blue /Kids [10 0 R 11 0 R] >>");                        // 9
+    b.add("<< /Parent 9 0 R /Subtype /Widget /Rect [0 20 10 30] /AS /Off "                              // 10
+          "/AP << /N << /red 20 0 R /Off 20 0 R >> >> >>");
+    b.add("<< /Parent 9 0 R /Subtype /Widget /Rect [20 20 30 30] /AS /blue "                            // 11
+          "/AP << /N << /Off 20 0 R /blue 20 0 R >> >> >>");
+    b.add("<< /FT /Ch /T (list) /Ff 2097152 /Opt [[(r) (Red)] (Green)] /V [(r) (Green)] /DV (r) "        // 12
+          "/Subtype /Widget /Rect [0 40 50 80] >>");
+    b.add("<< /FT /Sig /T (sig) /Subtype /Widget /Rect [0 0 0 0] >>");                                  // 13
+    for (int i = 14; i < 20; ++i) b.add("null");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", ""));                            // 20
+    Doc d(b.build());
+    lp_form* f = nullptr;
+    CHECK_EQ(lp_document_form(d.doc, &f), LP_OK);
+    CHECK_EQ(lp_form_count(f), 6);
+    lp_field x;
+    lp_field_init(&x);
+    lp_field_widget w;
+    lp_field_widget_init(&w);
+
+    lp_form_get(f, 0, &x);
+    CHECK(std::string(x.name) == "name" && std::string(x.label) == "Your name" && x.type == LP_FIELD_TEXT);
+    CHECK(std::string(x.value) == "Ann" && x.max_length == 20 && (x.flags & LP_FIELD_REQUIRED) && x.widget_count == 1);
+    lp_form_widget(f, 0, 0, &w);
+    CHECK(w.page == 0 && w.x0 == 10 && w.y1 == 30);
+
+    lp_form_get(f, 1, &x);
+    CHECK(std::string(x.name) == "addr.city" && x.type == LP_FIELD_TEXT && std::string(x.value) == "Madrid\xC3\xB1");
+    lp_form_widget(f, 1, 0, &w);
+    CHECK_EQ(w.page, 0);  // found through the page's /Annots
+
+    lp_form_get(f, 2, &x);
+    CHECK(x.type == LP_FIELD_CHECKBOX && std::string(x.value) == "Yes");
+    lp_form_widget(f, 2, 0, &w);
+    CHECK(w.page == 1 && std::string(w.on_state) == "Yes" && w.on);
+
+    lp_form_get(f, 3, &x);
+    CHECK(x.type == LP_FIELD_RADIO && std::string(x.value) == "blue" && x.widget_count == 2);
+    lp_form_widget(f, 3, 0, &w);
+    CHECK(std::string(w.on_state) == "red" && !w.on && w.page == 1);
+    lp_form_widget(f, 3, 1, &w);
+    CHECK(std::string(w.on_state) == "blue" && w.on);
+
+    lp_form_get(f, 4, &x);
+    CHECK(x.type == LP_FIELD_LIST && (x.flags & LP_FIELD_MULTISELECT) && x.value_count == 2 && x.option_count == 2);
+    CHECK(std::string(lp_form_value(f, 4, 1)) == "Green" && lp_form_value(f, 4, 2) == nullptr);
+    CHECK_EQ(std::string(x.default_value), "r");
+    const char *ev = nullptr, *disp = nullptr;
+    CHECK_EQ(lp_form_option(f, 4, 0, &ev, &disp), LP_OK);
+    CHECK(std::string(ev) == "r" && std::string(disp) == "Red");
+    lp_form_option(f, 4, 1, &ev, &disp);
+    CHECK(std::string(ev) == "Green" && std::string(disp) == "Green");
+
+    lp_form_get(f, 5, &x);
+    CHECK(x.type == LP_FIELD_SIGNATURE && !x.is_signed && std::string(x.value).empty());
+    CHECK_EQ(lp_form_get(f, 6, &x), LP_ERR_ARGUMENT);
+    lp_form_close(f);
+}

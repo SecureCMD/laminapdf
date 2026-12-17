@@ -477,6 +477,68 @@ LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index
 /* Like lp_annots_file. */
 LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
 
+/* ---- form fields ------------------------------------------------------------------------------------ */
+
+/* The document's interactive form fields as data, in tree order. Strings live as long as the form object;
+   empty strings are "" (never NULL). */
+typedef struct lp_form lp_form;
+
+typedef enum lp_field_type {
+    LP_FIELD_UNKNOWN = 0,
+    LP_FIELD_TEXT,
+    LP_FIELD_CHECKBOX,
+    LP_FIELD_RADIO,
+    LP_FIELD_BUTTON,    /* a push button                                                                 */
+    LP_FIELD_COMBO,
+    LP_FIELD_LIST,
+    LP_FIELD_SIGNATURE
+} lp_field_type;
+
+enum {                  /* some of the field flags (/Ff)                                                 */
+    LP_FIELD_READ_ONLY = 1,
+    LP_FIELD_REQUIRED = 2,
+    LP_FIELD_NO_EXPORT = 4,
+    LP_FIELD_MULTILINE = 1 << 12,
+    LP_FIELD_PASSWORD = 1 << 13,
+    LP_FIELD_MULTISELECT = 1 << 21
+};
+
+typedef struct lp_field {
+    uint32_t size;
+    const char* name;          /* fully qualified, e.g. "applicant.address.city"                          */
+    const char* label;         /* the name shown to users (/TU); "" when not given                        */
+    lp_field_type type;
+    uint32_t flags;
+    const char* value;         /* the first value; "" when none. A check box or radio group: the state    */
+                               /* name of the button that is on ("Off" when none)                         */
+    int value_count;           /* several for a list with more than one selection                        */
+    const char* default_value;
+    int option_count;          /* choices of a combo box or list                                          */
+    int widget_count;          /* places the field appears                                                */
+    int max_length;            /* text fields; -1 when not limited                                        */
+    int is_signed;             /* a signature field with a signature                                      */
+} lp_field;
+
+typedef struct lp_field_widget {
+    uint32_t size;
+    int page;                  /* 0-based; -1 when not found                                              */
+    double x0, y0, x1, y1;     /* page units                                                              */
+    const char* on_state;      /* a check box or radio button: its state name when on                     */
+    int on;                    /* it is on                                                                */
+} lp_field_widget;
+
+LP_API lp_status lp_document_form(lp_document* doc, lp_form** out);
+LP_API void lp_form_close(lp_form* form);
+LP_API int lp_form_count(const lp_form* form);
+LP_API void lp_field_init(lp_field* field);
+LP_API lp_status lp_form_get(const lp_form* form, int index, lp_field* out);
+/* The k-th value of a field; NULL when out of range. */
+LP_API const char* lp_form_value(const lp_form* form, int index, int k);
+LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const char** export_value,
+                                const char** display);
+LP_API void lp_field_widget_init(lp_field_widget* widget);
+LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
+
 /* ---- metadata --------------------------------------------------------------------------------------- */
 
 /* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",

@@ -22,6 +22,7 @@
 #include "image/image.h"
 #include "io/byte_source.h"
 #include "nav/annots.h"
+#include "nav/forms.h"
 #include "nav/layers.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
@@ -114,6 +115,10 @@ struct lp_attachments {
     lp_document* doc = nullptr;
     std::vector<EmbeddedFile> f;
     ~lp_attachments();
+};
+
+struct lp_form {
+    std::vector<FormField> f;
 };
 
 struct lp_layers {
@@ -1187,6 +1192,88 @@ lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out)
 int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t cap) {
     if (!a || i < 0 || size_t(i) >= a->f.size()) return -1;
     return fileData(a->doc, a->f[size_t(i)], buf, cap);
+}
+
+
+// ---------------------------------------------------------------- form fields
+
+void lp_field_init(lp_field* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->max_length = -1;
+}
+
+void lp_field_widget_init(lp_field_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_document_form(lp_document* d, lp_form** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto f = std::make_unique<lp_form>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        f->f = readForm(*d->doc);
+    }
+    *out = f.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_form_close(lp_form* f) { delete f; }
+
+int lp_form_count(const lp_form* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_form_get(const lp_form* f, int i, lp_field* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or field size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_field_type kTypes[] = {LP_FIELD_UNKNOWN, LP_FIELD_TEXT,  LP_FIELD_CHECKBOX, LP_FIELD_RADIO,
+                                           LP_FIELD_BUTTON,  LP_FIELD_COMBO, LP_FIELD_LIST,     LP_FIELD_SIGNATURE};
+    const FormField& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->label = x.label.c_str();
+    out->type = kTypes[size_t(x.type)];
+    out->flags = x.flags;
+    out->value = x.values.empty() ? "" : x.values[0].c_str();
+    out->value_count = int(x.values.size());
+    out->default_value = x.defaults.empty() ? "" : x.defaults[0].c_str();
+    out->option_count = int(x.options.size());
+    out->widget_count = int(x.widgets.size());
+    out->max_length = x.maxLen;
+    out->is_signed = x.isSigned;
+    return LP_OK;
+}
+
+const char* lp_form_value(const lp_form* f, int i, int k) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return nullptr;
+    const auto& v = f->f[size_t(i)].values;
+    return k >= 0 && size_t(k) < v.size() ? v[size_t(k)].c_str() : nullptr;
+}
+
+lp_status lp_form_option(const lp_form* f, int i, int k, const char** ev, const char** display) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& o = f->f[size_t(i)].options;
+    if (k < 0 || size_t(k) >= o.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    if (ev) *ev = o[size_t(k)].exportValue.c_str();
+    if (display) *display = o[size_t(k)].display.c_str();
+    return LP_OK;
+}
+
+lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = f->f[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const FormField::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->on_state = x.onState.c_str();
+    out->on = x.on;
+    return LP_OK;
 }
 
 }  // extern "C"

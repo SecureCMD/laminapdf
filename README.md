@@ -29,6 +29,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Annotations (§12.5) | Appearance streams; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
 | Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
 | Metadata (§14.3) | Document information dictionary, XMP packet |
+| Forms (§12.7) | Fields as data: names, types, flags, values, options, widgets and their pages (no filling yet) |
 | Embedded files (§7.11.4) | Document attachments with names, descriptions, dates and contents |
 
 ## Using the library

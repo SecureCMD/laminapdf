@@ -459,7 +459,7 @@ public:
 private:
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
-        if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c)) return;  // clips keep the stack balanced
+        if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
             mode_ = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : 0;
             updateSimple();
@@ -3051,7 +3051,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
             continue;
         }
         if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
-        if (pd.hidden(c)) continue;
+        if (pd.hidden(c, opt.ocgHidden)) continue;
         int b0 = 0, b1 = nb - 1;
         if (validBox(d.box(c))) {
             float pad = 2;

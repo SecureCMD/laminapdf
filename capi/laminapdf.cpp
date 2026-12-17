@@ -21,8 +21,15 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "io/byte_source.h"
+#include "nav/annots.h"
+#include "nav/forms.h"
+#include "nav/layers.h"
+#include "nav/structure.h"
+#include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
+#include "text/chunk.h"
+#include "text/layout.h"
 #include "text/text.h"
 
 using namespace lamina;
@@ -73,10 +80,15 @@ struct lp_document {
     std::shared_mutex use;
     void (*release)(void*) = nullptr;
     void* releaseUser = nullptr;
+    std::once_flag labelsOnce;
+    std::unique_ptr<PageLabels> labels;
+    std::once_flag tagsOnce;
+    std::vector<LayoutTags> tags;  // per page, from the structure tree
 };
 
 struct lp_page {
     lp_document* doc = nullptr;
+    int index = 0;
     Page page;
     PageDL pd;
     PageIndex ix;
@@ -84,10 +96,62 @@ struct lp_page {
     std::unique_ptr<TextSink> sink;  // until the text is built
     std::once_flag textOnce;
     std::shared_ptr<const TextPage> text;
+    struct ImageUse {
+        Mat m;
+        int w, h;
+        bool stencil;
+        int32_t mcid;
+    };
+    std::once_flag imagesOnce;
+    std::vector<ImageUse> images;
 };
 
 struct lp_text {
+    lp_document* doc = nullptr;  // held for the structure tree
     std::shared_ptr<const TextPage> t;
+    double box[4] = {0, 0, 0, 0};
+    int rotate = 0;
+    int page = 0;
+    std::once_flag layoutOnce;
+    std::unique_ptr<Layout> layout;
+    std::vector<int32_t> blockOf;  // per char: layout block, -1 for none
+    ~lp_text();
+};
+
+struct lp_outline {
+    std::vector<OutlineItem> items;
+};
+
+struct lp_links {
+    std::vector<Link> links;
+};
+
+// Annotations and attachments keep the document alive: their files are read from it on demand.
+struct lp_annots {
+    lp_document* doc = nullptr;
+    std::vector<AnnotInfo> a;
+    ~lp_annots();
+};
+
+struct lp_structure {
+    Structure s;
+};
+
+struct lp_attachments {
+    lp_document* doc = nullptr;
+    std::vector<EmbeddedFile> f;
+    ~lp_attachments();
+};
+
+struct lp_form {
+    std::vector<FormField> f;
+};
+
+struct lp_layers {
+    lp_document* doc = nullptr;  // identity only: a render with layers of another document uses its own
+    std::unique_ptr<Layers> l;
+    mutable std::mutex mu;
+    std::vector<uint8_t> state;  // per layer
 };
 
 struct lp_cancel {
@@ -178,6 +242,36 @@ void swapRB(uint8_t* row, int w) {
     }
 }
 
+// The images a DL draws, through its form instances, with their matrices to page units.
+void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t mcid,
+                   std::vector<lp_page::ImageUse>& out) {
+    if (depth > 16 || dl >= pd.dls.size() || out.size() >= 65536) return;
+    const DL& d = pd.dls[dl];
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (pd.hidden(c)) continue;
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
+        if (c.op == Op::Image && c.a < d.mats.size()) {
+            const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
+            out.push_back({d.mats[c.a].mul(M), e ? e->w : 0, e ? e->h : 0, (c.flags & kStencil) != 0, id});
+        } else if (c.op == Op::Instance && c.a < d.mats.size()) {
+            collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
+        }
+    }
+}
+
+const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
+    lp_page* p = const_cast<lp_page*>(cp);
+    std::call_once(p->imagesOnce, [p] {
+        try {
+            collectImages(p->pd, 0, Mat{}, 0, -1, p->images);
+        } catch (...) {
+            p->images.clear();
+        }
+    });
+    return p->images;
+}
+
 Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
@@ -185,6 +279,12 @@ Viewport fit(const lp_page_box* b, int width, double zoom) {
 }
 
 }  // namespace
+
+lp_annots::~lp_annots() { docRelease(doc); }
+lp_text::~lp_text() {
+    if (doc) docRelease(doc);
+}
+lp_attachments::~lp_attachments() { docRelease(doc); }
 
 extern "C" {
 
@@ -395,6 +495,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         pg->page = d->doc->page(size_t(index));
+        pg->index = index;
         if (!pg->page.dict) return fail(LP_ERR_FORMAT, "page not found");
         InterpOptions io;
         io.fonts = d->fonts.get();
@@ -449,6 +550,59 @@ void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
     m[0] = v.a, m[1] = v.b, m[2] = v.c, m[3] = v.d, m[4] = v.e, m[5] = v.f;
 }
 
+int lp_region_matrix(const lp_page_box* b, double x0, double y0, double x1, double y1, int width, double m[6]) {
+    if (!b || !m || width <= 0) return 0;
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    if (!(x1 > x0 && y1 > y0) || !std::isfinite(x1 - x0) || !std::isfinite(y1 - y0)) return 0;
+    lp_page_box unit = *b;  // the page's rotation, at 1 px per unit
+    const double pw = std::max(1e-9, std::abs(b->x1 - b->x0)), ph = std::max(1e-9, std::abs(b->y1 - b->y0));
+    const bool side = (b->rotate / 90) % 2 != 0;
+    const Mat r = fit(&unit, int(std::clamp(std::ceil(side ? ph : pw), 1.0, 1e6)), 0).m;
+    double dx0 = 1e300, dy0 = 1e300, dx1 = -1e300, dy1 = -1e300;
+    for (double x : {x0, x1})
+        for (double y : {y0, y1}) {
+            const double u = r.a * x + r.c * y + r.e, v = r.b * x + r.d * y + r.f;
+            dx0 = std::min(dx0, u), dx1 = std::max(dx1, u), dy0 = std::min(dy0, v), dy1 = std::max(dy1, v);
+        }
+    if (!(dx1 > dx0 && dy1 > dy0)) return 0;
+    const double s = width / (dx1 - dx0);
+    m[0] = r.a * s, m[1] = r.b * s, m[2] = r.c * s, m[3] = r.d * s;
+    m[4] = (r.e - dx0) * s, m[5] = (r.f - dy0) * s;
+    const double h = std::ceil((dy1 - dy0) * s - 1e-6);
+    return h >= 1 && h < 1e7 ? int(h) : 0;
+}
+
+void lp_page_image_init(lp_page_image* i) {
+    if (!i) return;
+    std::memset(i, 0, sizeof *i);
+    i->size = sizeof *i;
+}
+
+int lp_page_image_count(const lp_page* p) { return p ? int(imagesOf(p).size()) : 0; }
+
+lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
+    if (!p || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or image size too small");
+    const auto& v = imagesOf(p);
+    if (i < 0 || size_t(i) >= v.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_page::ImageUse& u = v[size_t(i)];
+    const Mat& m = u.m;
+    out->matrix[0] = m.a, out->matrix[1] = m.b, out->matrix[2] = m.c;
+    out->matrix[3] = m.d, out->matrix[4] = m.e, out->matrix[5] = m.f;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (double x : {0.0, 1.0})
+        for (double y : {0.0, 1.0}) {
+            const double u2 = m.a * x + m.c * y + m.e, v2 = m.b * x + m.d * y + m.f;
+            x0 = std::min(x0, u2), x1 = std::max(x1, u2), y0 = std::min(y0, v2), y1 = std::max(y1, v2);
+        }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    out->width = u.w;
+    out->height = u.h;
+    out->stencil = u.stencil;
+    out->mcid = u.mcid;
+    return LP_OK;
+}
+
 int lp_fit_height(const lp_page_box* b, int width) {
     if (!b || width <= 0) return 0;
     return std::max(0, fit(b, width, 0).h);
@@ -483,6 +637,23 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.thinFull = p->thin_lines == 0;
     ro.stride = int(dst->stride / 4);
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
+    std::vector<uint8_t> hidden;
+    if (p->layers && p->layers->doc == d && !page->pd.ocgTerms.empty()) {
+        std::vector<uint8_t> state;
+        {
+            std::lock_guard<std::mutex> lk(p->layers->mu);
+            state = p->layers->state;
+        }
+        const Layers& L = *p->layers->l;
+        const Document& doc = *d->doc;
+        page->pd.ocgState(
+            [&](uint32_t num) {
+                const int i = L.indexOf(num);
+                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHiddenByDefault(num);
+            },
+            hidden);
+        ro.ocgHidden = &hidden;
+    }
     RasterStats st;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -506,9 +677,123 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
 
 namespace {
 
+// The structure tree's tags of a page; null when untagged.
+const LayoutTags* tagsOf(lp_document* d, int page) {
+    std::call_once(d->tagsOnce, [d] {
+        try {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            const Structure s = readStructure(*d->doc);
+            if (!s.elements.empty()) d->tags = layoutTags(s, d->doc->pageCount());
+        } catch (...) {
+            d->tags.clear();
+        }
+    });
+    return page >= 0 && size_t(page) < d->tags.size() && !d->tags[size_t(page)].empty() ? &d->tags[size_t(page)] : nullptr;
+}
+
+// The page's layout, built on first use; null when it cannot be built.
+const Layout* layoutOf(const lp_text* ct) {
+    lp_text* t = const_cast<lp_text*>(ct);
+    try {
+        std::call_once(t->layoutOnce, [t] {
+            auto lay = std::make_unique<Layout>(*t->t, t->box, t->rotate, t->doc ? tagsOf(t->doc, t->page) : nullptr);
+            t->blockOf.assign(t->t->chars().size(), -1);
+            for (size_t b = 0; b < lay->blocks().size(); ++b) {
+                const LayoutBlock& lb = lay->blocks()[b];
+                for (uint32_t k = lb.first; k < lb.first + lb.count && k < t->blockOf.size(); ++k)
+                    t->blockOf[k] = int32_t(b);
+            }
+            t->layout = std::move(lay);
+        });
+    } catch (...) {
+        return nullptr;
+    }
+    return t->layout.get();
+}
+
 void toQuad(const Quad& q, lp_quad* o) {
     o->x0 = q.p[0], o->y0 = q.p[1], o->x1 = q.p[2], o->y1 = q.p[3];
     o->x2 = q.p[4], o->y2 = q.p[5], o->x3 = q.p[6], o->y3 = q.p[7];
+}
+
+// Copies a string out like lp_text_utf8: NUL-terminated, truncated at a character boundary; returns its size.
+size_t copyOut(const std::string& s, char* buf, size_t cap) {
+    if (buf && cap) {
+        size_t n = std::min(s.size(), cap - 1);
+        while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;
+        std::memcpy(buf, s.data(), n);
+        buf[n] = 0;
+    }
+    return s.size();
+}
+
+void toAction(const Action& a, lp_action* o) {
+    static const lp_action_kind kKinds[] = {LP_ACTION_NONE,   LP_ACTION_GOTO,  LP_ACTION_URI,
+                                            LP_ACTION_REMOTE, LP_ACTION_LAUNCH, LP_ACTION_NAMED,
+                                            LP_ACTION_JAVASCRIPT, LP_ACTION_OTHER};
+    static const lp_fit kFits[] = {LP_FIT_NONE, LP_FIT_XYZ,    LP_FIT_PAGE,  LP_FIT_H,    LP_FIT_V,
+                                   LP_FIT_RECT, LP_FIT_BOX,    LP_FIT_BOX_H, LP_FIT_BOX_V};
+    o->kind = kKinds[size_t(a.kind)];
+    o->page = a.dest.page;
+    o->fit = kFits[size_t(a.dest.fit)];
+    o->left = a.dest.left;
+    o->top = a.dest.top;
+    o->right = a.dest.right;
+    o->bottom = a.dest.bottom;
+    o->zoom = a.dest.zoom;
+    o->uri = a.uri.empty() ? nullptr : a.uri.c_str();
+    o->file = a.file.empty() ? nullptr : a.file.c_str();
+    o->name = a.name.empty() ? nullptr : a.name.c_str();
+    o->new_window = a.newWindow;
+}
+
+// /QuadPoints are written in two orders: upper-left, upper-right, lower-left, lower-right (the common one),
+// or counterclockwise from lower-left. The one whose diagonals bisect each other is taken.
+void linkQuad(const double* p, lp_quad* o) {
+    auto mid = [&](int a, int b, int k) { return (p[2 * a + k] + p[2 * b + k]) / 2; };
+    const double z = std::abs(mid(0, 3, 0) - mid(1, 2, 0)) + std::abs(mid(0, 3, 1) - mid(1, 2, 1));
+    const double c = std::abs(mid(0, 2, 0) - mid(1, 3, 0)) + std::abs(mid(0, 2, 1) - mid(1, 3, 1));
+    static const int kZ[4] = {2, 3, 1, 0}, kC[4] = {0, 1, 2, 3};
+    const int* m = c < z ? kC : kZ;
+    double* d = &o->x0;
+    for (int k = 0; k < 4; ++k) {
+        d[2 * k] = p[2 * m[k]];
+        d[2 * k + 1] = p[2 * m[k] + 1];
+    }
+}
+
+bool inQuad(const lp_quad& q, double x, double y) {
+    const double* v = &q.x0;
+    int pos = 0, neg = 0;
+    for (int k = 0; k < 4; ++k) {
+        const double ax = v[2 * k], ay = v[2 * k + 1], bx = v[2 * ((k + 1) % 4)], by = v[2 * ((k + 1) % 4) + 1];
+        const double cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if (cr > 0) ++pos;
+        else if (cr < 0) ++neg;
+    }
+    return pos == 0 || neg == 0;
+}
+
+int64_t fileData(lp_document* d, const EmbeddedFile& f, void* buf, size_t cap) {
+    try {
+        std::vector<uint8_t> data;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            if (!readEmbeddedFile(*d->doc, f, data)) return -1;
+        }
+        if (buf && cap) std::memcpy(buf, data.data(), std::min(cap, data.size()));
+        return int64_t(data.size());
+    } catch (...) {
+        return -1;
+    }
+}
+
+const PageLabels* labelsOf(lp_document* d) {
+    std::call_once(d->labelsOnce, [d] {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        d->labels = std::make_unique<PageLabels>(*d->doc);
+    });
+    return d->labels.get();
 }
 
 SearchOptions searchOptions(const lp_search_options* o) {
@@ -532,11 +817,18 @@ lp_status lp_page_text(lp_page* page, lp_text** out) {
     LP_GUARD_BEGIN
     std::call_once(page->textOnce, [&] {
         if (!page->sink) return;
-        page->text = std::make_shared<const TextPage>(*page->sink);
+        page->text = std::make_shared<const TextPage>(*page->sink, &page->pd.ocgHidden);
         page->sink.reset();
     });
     if (!page->text) return fail(LP_ERR_UNSUPPORTED, "page loaded without text");
-    *out = new lp_text{page->text};
+    auto t = std::make_unique<lp_text>();
+    t->t = page->text;
+    std::memcpy(t->box, page->page.box, sizeof t->box);
+    t->rotate = page->page.rotate;
+    t->page = page->index;
+    page->doc->refs.fetch_add(1);
+    t->doc = page->doc;
+    *out = t.release();
     return LP_OK;
     LP_GUARD_END
 }
@@ -558,8 +850,11 @@ lp_status lp_text_get_char(const lp_text* t, int i, lp_text_char* out) {
     toQuad(c.q, &out->quad);
     out->font_size = c.size;
     out->line = int(c.line);
-    out->block = c.line < t->t->lines().size() ? int(t->t->lines()[c.line].block) : 0;
+    const Layout* lay = layoutOf(t);
+    out->block = lay ? t->blockOf[size_t(i)] : -1;
     out->flags = (c.flags & kTextInvisible ? LP_CHAR_INVISIBLE : 0) | (c.flags & kTextSynthetic ? LP_CHAR_SYNTHETIC : 0);
+    out->font = c.font;
+    out->mcid = c.mcid;
     return LP_OK;
 }
 
@@ -626,9 +921,13 @@ int lp_text_find(const lp_text* t, const char* query, const lp_search_options* o
     }
 }
 
-lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
-                             lp_search_found found, void* user, lp_cancel* cancel) {
-    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+}  // extern "C"
+
+namespace {
+
+template <class Found>
+lp_status searchPages(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                      lp_cancel* cancel, Found&& found) {
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
     const std::u32string q = utf8ToUtf32(query, std::strlen(query));
@@ -638,11 +937,11 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
     for (int p = std::max(0, first); p <= last; ++p) {
         if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
         TextSink sink;
+        PageDL pd;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
             Page page = d->doc->page(size_t(p));
             if (!page.dict) continue;
-            PageDL pd;
             InterpOptions io;
             io.fonts = d->fonts.get();
             io.images = nullptr;  // text only: images are not decoded
@@ -652,13 +951,759 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
             io.text = &sink;
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
-        TextPage tp(sink);
+        TextPage tp(sink, &pd.ocgHidden);
         size_t at = 0, f, k;
         while (tp.search(q, so, at, f, k)) {
-            if (found(user, p, int(f), int(k))) return LP_OK;
+            if (found(p, tp, f, k)) return LP_OK;
             at = f + 1;
         }
     }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+}  // namespace
+
+extern "C" {
+
+lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                             lp_search_found found, void* user, lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage&, size_t f, size_t k) {
+        return found(user, p, int(f), int(k)) != 0;
+    });
+}
+
+lp_status lp_document_search_snippets(lp_document* d, const char* query, const lp_search_options* o, int first,
+                                      int last, int context, lp_search_snippet_found found, void* user,
+                                      lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage& tp, size_t f, size_t k) {
+        size_t at = 0, len = 0;
+        const std::string s = tp.snippet(f, k, size_t(std::max(0, context)), at, len);
+        return found(user, p, int(f), int(k), s.c_str(), int(at), int(len)) != 0;
+    });
+}
+
+
+
+
+// ---------------------------------------------------------------- navigation
+
+void lp_action_init(lp_action* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->page = -1;
+    a->left = a->top = a->right = a->bottom = a->zoom = std::nan("");
+}
+
+void lp_outline_item_init(lp_outline_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+    it->parent = it->next = -1;
+}
+
+void lp_link_init(lp_link* l) {
+    if (!l) return;
+    std::memset(l, 0, sizeof *l);
+    l->size = sizeof *l;
+}
+
+lp_status lp_document_outline(lp_document* d, lp_outline** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto o = std::make_unique<lp_outline>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        o->items = readOutline(*d->doc);
+    }
+    *out = o.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_outline_close(lp_outline* o) { delete o; }
+
+int lp_outline_count(const lp_outline* o) { return o ? int(o->items.size()) : 0; }
+
+lp_status lp_outline_get(const lp_outline* o, int i, lp_outline_item* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const OutlineItem& it = o->items[size_t(i)];
+    out->title = it.title.c_str();
+    out->depth = it.depth;
+    out->parent = it.parent;
+    out->next = it.next;
+    out->child_count = it.children;
+    out->open = it.open;
+    out->bold = it.bold;
+    out->italic = it.italic;
+    for (int k = 0; k < 3; ++k) out->color[k] = it.color[k];
+    return LP_OK;
+}
+
+lp_status lp_outline_action(const lp_outline* o, int i, lp_action* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(o->items[size_t(i)].action, out);
+    return LP_OK;
+}
+
+lp_status lp_page_links(const lp_page* pg, lp_links** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_links>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        l->links = readLinks(*pg->doc->doc, pg->page.dict);
+    }
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_links_close(lp_links* l) { delete l; }
+
+int lp_links_count(const lp_links* l) { return l ? int(l->links.size()) : 0; }
+
+lp_status lp_links_get(const lp_links* l, int i, lp_link* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or link size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Link& k = l->links[size_t(i)];
+    out->x0 = k.rect[0];
+    out->y0 = k.rect[1];
+    out->x1 = k.rect[2];
+    out->y1 = k.rect[3];
+    out->quad_count = int(k.quads.size() / 8);
+    return LP_OK;
+}
+
+lp_status lp_links_action(const lp_links* l, int i, lp_action* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(l->links[size_t(i)].action, out);
+    return LP_OK;
+}
+
+int lp_links_quads(const lp_links* l, int i, lp_quad* quads, int cap) {
+    if (!l || i < 0 || size_t(i) >= l->links.size()) return 0;
+    const std::vector<double>& q = l->links[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int lp_links_hit(const lp_links* l, double x, double y) {
+    if (!l || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    for (size_t i = l->links.size(); i-- > 0;) {
+        const Link& k = l->links[i];
+        if (k.quads.empty()) {
+            if (x >= k.rect[0] && x <= k.rect[2] && y >= k.rect[1] && y <= k.rect[3]) return int(i);
+            continue;
+        }
+        for (size_t j = 0; j + 8 <= k.quads.size(); j += 8) {
+            lp_quad q;
+            linkQuad(&k.quads[j], &q);
+            if (inQuad(q, x, y)) return int(i);
+        }
+    }
+    return -1;
+}
+
+lp_status lp_document_find_dest(lp_document* d, const char* name, lp_action* out) {
+    if (!d || !name || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    LP_GUARD_BEGIN
+    Action a;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!findDest(*d->doc, name, a.dest)) return fail(LP_ERR_ARGUMENT, "destination not found");
+    }
+    a.kind = ActionKind::GoTo;
+    toAction(a, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_document_page_label(lp_document* d, int index, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        return pl ? copyOut(pl->label(index), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lp_document_page_from_label(lp_document* d, const char* label) {
+    if (!d || !label) return -1;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        if (!pl || pl->empty()) return -1;
+        return pl->find(label, int(std::min<size_t>(d->doc->pageCount(), INT32_MAX)));
+    } catch (...) {
+        return -1;
+    }
+}
+
+size_t lp_document_metadata(lp_document* d, const char* key, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d || !key) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = infoString(*d->doc, key);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = xmpMetadata(*d->doc);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+// ---------------------------------------------------------------- layers
+
+lp_status lp_document_layers(lp_document* d, lp_layers** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_layers>();
+    l->doc = d;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        l->l = std::make_unique<Layers>(*d->doc);
+    }
+    l->state = l->l->defaults();
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_layers_close(lp_layers* l) { delete l; }
+
+int lp_layers_count(const lp_layers* l) { return l ? int(l->l->layers().size()) : 0; }
+
+void lp_layer_init(lp_layer* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+void lp_layer_row_init(lp_layer_row* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->layer = -1;
+}
+
+lp_status lp_layers_get(const lp_layers* l, int i, lp_layer* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or layer size too small");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Layer& x = l->l->layers()[size_t(i)];
+    out->name = x.name.c_str();
+    out->locked = x.locked;
+    std::lock_guard<std::mutex> lk(l->mu);
+    out->visible = l->state[size_t(i)] != 0;
+    return LP_OK;
+}
+
+lp_status lp_layers_set_visible(lp_layers* l, int i, int visible) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->set(i, visible != 0, l->state);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_layers_row_count(const lp_layers* l) { return l ? int(l->l->rows().size()) : 0; }
+
+lp_status lp_layers_get_row(const lp_layers* l, int i, lp_layer_row* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or row size too small");
+    if (i < 0 || size_t(i) >= l->l->rows().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Row& r = l->l->rows()[size_t(i)];
+    out->layer = r.layer;
+    out->label = r.layer < 0 ? r.label.c_str() : nullptr;
+    out->depth = r.depth;
+    return LP_OK;
+}
+
+int lp_layers_config_count(const lp_layers* l) { return l ? int(l->l->configs().size()) : 0; }
+
+const char* lp_layers_config_name(const lp_layers* l, int k) {
+    if (!l || k < 0 || size_t(k) >= l->l->configs().size()) return nullptr;
+    return l->l->configs()[size_t(k)].name.c_str();
+}
+
+lp_status lp_layers_apply_config(lp_layers* l, int k) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (k < -1 || (k >= 0 && size_t(k) >= l->l->configs().size())) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->apply(k, l->state);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+
+// ---------------------------------------------------------------- annotations and attachments
+
+void lp_annot_init(lp_annot* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->in_reply_to = a->popup = a->parent = -1;
+    a->file_size = -1;
+    a->opacity = 1;
+}
+
+void lp_attachment_init(lp_attachment* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->file_size = -1;
+}
+
+lp_status lp_page_annots(const lp_page* pg, lp_annots** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto a = std::make_unique<lp_annots>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        a->a = readAnnots(*pg->doc->doc, pg->page.dict);
+    }
+    pg->doc->refs.fetch_add(1);
+    a->doc = pg->doc;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_annots_close(lp_annots* a) { delete a; }
+
+int lp_annots_count(const lp_annots* a) { return a ? int(a->a.size()) : 0; }
+
+lp_status lp_annots_get(const lp_annots* a, int i, lp_annot* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or annot size too small");
+    if (i < 0 || size_t(i) >= a->a.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const AnnotInfo& x = a->a[size_t(i)];
+    out->type = x.type.c_str();
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->contents = x.contents.c_str();
+    out->author = x.author.c_str();
+    out->subject = x.subject.c_str();
+    out->name = x.name.c_str();
+    out->modified = x.modified.c_str();
+    out->created = x.created.c_str();
+    out->state = x.state.c_str();
+    out->state_model = x.stateModel.c_str();
+    out->in_reply_to = x.inReplyTo;
+    out->reply_is_group = x.replyGroup;
+    out->popup = x.popup;
+    out->parent = x.parent;
+    out->flags = x.flags;
+    out->has_color = x.hasColor;
+    for (int k = 0; k < 3; ++k) out->color[k] = x.color[k];
+    out->opacity = x.opacity;
+    out->quad_count = int(x.quads.size() / 8);
+    out->has_file = x.hasFile;
+    out->file_name = x.file.name.c_str();
+    out->file_size = x.file.size;
+    return LP_OK;
+}
+
+int lp_annots_quads(const lp_annots* a, int i, lp_quad* quads, int cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    const std::vector<double>& q = a->a[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size() || !a->a[size_t(i)].hasFile) return -1;
+    return fileData(a->doc, a->a[size_t(i)].file, buf, cap);
+}
+
+lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto a = std::make_unique<lp_attachments>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        a->f = readAttachments(*d->doc);
+    }
+    d->refs.fetch_add(1);
+    a->doc = d;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_attachments_close(lp_attachments* a) { delete a; }
+
+int lp_attachments_count(const lp_attachments* a) { return a ? int(a->f.size()) : 0; }
+
+lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or attachment size too small");
+    if (i < 0 || size_t(i) >= a->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const EmbeddedFile& f = a->f[size_t(i)];
+    out->name = f.name.c_str();
+    out->description = f.description.c_str();
+    out->mime = f.mime.c_str();
+    out->created = f.created.c_str();
+    out->modified = f.modified.c_str();
+    out->file_size = f.size;
+    return LP_OK;
+}
+
+int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->f.size()) return -1;
+    return fileData(a->doc, a->f[size_t(i)], buf, cap);
+}
+
+
+// ---------------------------------------------------------------- form fields
+
+void lp_field_init(lp_field* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->max_length = -1;
+}
+
+void lp_field_widget_init(lp_field_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_document_form(lp_document* d, lp_form** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto f = std::make_unique<lp_form>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        f->f = readForm(*d->doc);
+    }
+    *out = f.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_form_close(lp_form* f) { delete f; }
+
+int lp_form_count(const lp_form* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_form_get(const lp_form* f, int i, lp_field* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or field size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_field_type kTypes[] = {LP_FIELD_UNKNOWN, LP_FIELD_TEXT,  LP_FIELD_CHECKBOX, LP_FIELD_RADIO,
+                                           LP_FIELD_BUTTON,  LP_FIELD_COMBO, LP_FIELD_LIST,     LP_FIELD_SIGNATURE};
+    const FormField& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->label = x.label.c_str();
+    out->type = kTypes[size_t(x.type)];
+    out->flags = x.flags;
+    out->value = x.values.empty() ? "" : x.values[0].c_str();
+    out->value_count = int(x.values.size());
+    out->default_value = x.defaults.empty() ? "" : x.defaults[0].c_str();
+    out->option_count = int(x.options.size());
+    out->widget_count = int(x.widgets.size());
+    out->max_length = x.maxLen;
+    out->is_signed = x.isSigned;
+    return LP_OK;
+}
+
+const char* lp_form_value(const lp_form* f, int i, int k) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return nullptr;
+    const auto& v = f->f[size_t(i)].values;
+    return k >= 0 && size_t(k) < v.size() ? v[size_t(k)].c_str() : nullptr;
+}
+
+lp_status lp_form_option(const lp_form* f, int i, int k, const char** ev, const char** display) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& o = f->f[size_t(i)].options;
+    if (k < 0 || size_t(k) >= o.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    if (ev) *ev = o[size_t(k)].exportValue.c_str();
+    if (display) *display = o[size_t(k)].display.c_str();
+    return LP_OK;
+}
+
+lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = f->f[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const FormField::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->on_state = x.onState.c_str();
+    out->on = x.on;
+    return LP_OK;
+}
+
+
+// ---------------------------------------------------------------- page structure
+
+const char* lp_text_font(const lp_text* t, int font, uint32_t* style) {
+    if (!t || font < 0 || size_t(font) >= t->t->fonts().size()) return nullptr;
+    const TextSink::Font& f = t->t->fonts()[size_t(font)];
+    if (style) {
+        *style = (f.style & FontProgram::kBold ? LP_FONT_BOLD : 0) | (f.style & FontProgram::kItalic ? LP_FONT_ITALIC : 0) |
+                 (f.style & FontProgram::kMono ? LP_FONT_MONO : 0) | (f.style & FontProgram::kSerif ? LP_FONT_SERIF : 0);
+    }
+    return f.name.c_str();
+}
+
+int lp_text_block_count(const lp_text* t) {
+    const Layout* l = t ? layoutOf(t) : nullptr;
+    return l ? int(l->blocks().size()) : 0;
+}
+
+void lp_text_block_init(lp_text_block* b) {
+    if (!b) return;
+    std::memset(b, 0, sizeof *b);
+    b->size = sizeof *b;
+}
+
+lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
+    if (!t || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or block size too small");
+    const Layout* l = layoutOf(t);
+    if (!l || i < 0 || size_t(i) >= l->blocks().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
+    const LayoutBlock& b = l->blocks()[size_t(i)];
+    out->kind = kKinds[b.kind];
+    out->level = b.level;
+    out->first = int(b.first);
+    out->count = int(b.count);
+    out->x0 = b.bbox[0], out->y0 = b.bbox[1], out->x1 = b.bbox[2], out->y1 = b.bbox[3];
+    out->font_size = b.size;
+    out->bold = b.bold;
+    out->italic = b.italic;
+    out->table = b.table;
+    out->row = b.row;
+    out->col = b.col;
+    out->element = b.element;
+    return LP_OK;
+}
+
+size_t lp_text_plain(const lp_text* t, int i, int count, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->text(uint32_t(i), uint32_t(count)), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_markdown(const lp_text* t, uint32_t flags, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->markdown(flags & LP_MARKDOWN_HEADERS_FOOTERS), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_json(const lp_text* t, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->json(t->page), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+size_t lp_text_snippet(const lp_text* t, int i, int count, int context, char* buf, size_t cap, int* mo, int* ml) {
+    if (cap && buf) buf[0] = 0;
+    if (mo) *mo = 0;
+    if (ml) *ml = 0;
+    if (!inRange(t, i) || count < 0) return 0;
+    try {
+        size_t at = 0, len = 0;
+        const std::string s = t->t->snippet(size_t(i), size_t(count), size_t(std::max(0, context)), at, len);
+        if (mo) *mo = int(at);
+        if (ml) *ml = int(len);
+        return copyOut(s, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+int lp_text_find_mcid(const lp_text* t, int mcid, int start, int* first, int* count) {
+    if (!t || mcid < 0) return 0;
+    const auto& ch = t->t->chars();
+    size_t i = size_t(std::max(0, start));
+    while (i < ch.size() && ch[i].mcid != mcid) ++i;
+    if (i >= ch.size()) return 0;
+    size_t j = i;
+    while (j < ch.size() && (ch[j].mcid == mcid || ((ch[j].flags & kTextSynthetic) && j + 1 < ch.size() &&
+                                                   ch[j + 1].mcid == mcid)))
+        ++j;
+    if (first) *first = int(i);
+    if (count) *count = int(j - i);
+    return 1;
+}
+
+// ---------------------------------------------------------------- logical structure
+
+lp_status lp_document_structure(lp_document* d, lp_structure** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto s = std::make_unique<lp_structure>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->s = readStructure(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_structure_close(lp_structure* s) { delete s; }
+int lp_structure_marked(const lp_structure* s) { return s && s->s.marked; }
+int lp_structure_count(const lp_structure* s) { return s ? int(s->s.elements.size()) : 0; }
+
+void lp_struct_element_init(lp_struct_element* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+}
+
+lp_status lp_structure_get(const lp_structure* s, int i, lp_struct_element* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or element size too small");
+    if (i < 0 || size_t(i) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructElement& e = s->s.elements[size_t(i)];
+    out->type = e.type.c_str();
+    out->role = e.role.c_str();
+    out->title = e.title.c_str();
+    out->alt = e.alt.c_str();
+    out->actual_text = e.actualText.c_str();
+    out->expansion = e.expansion.c_str();
+    out->id = e.id.c_str();
+    out->lang = e.lang.c_str();
+    out->parent = e.parent;
+    out->depth = e.depth;
+    out->page = e.page;
+    out->item_count = int(e.itemCount);
+    out->has_bbox = e.hasBBox;
+    out->x0 = e.bbox[0], out->y0 = e.bbox[1], out->x1 = e.bbox[2], out->y1 = e.bbox[3];
+    return LP_OK;
+}
+
+void lp_struct_item_init(lp_struct_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+}
+
+lp_status lp_structure_get_item(const lp_structure* s, int el, int i, lp_struct_item* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (el < 0 || size_t(el) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "element out of range");
+    const StructElement& e = s->s.elements[size_t(el)];
+    if (i < 0 || uint32_t(i) >= e.itemCount) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructItem& x = s->s.items[e.firstItem + uint32_t(i)];
+    out->kind = x.kind == StructItem::Element ? LP_STRUCT_ELEMENT
+                : x.kind == StructItem::Content ? LP_STRUCT_CONTENT
+                                                : LP_STRUCT_OBJECT;
+    out->element = x.element;
+    out->page = x.page;
+    out->mcid = x.mcid;
+    out->in_form = x.inForm;
+    out->object = x.obj;
+    return LP_OK;
+}
+
+
+void lp_chunk_options_init(lp_chunk_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int first, int last, lp_chunk_found found,
+                             void* user, lp_cancel* cancel) {
+    if (!d || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    Chunker::Options co;
+    if (o) {
+        co.sections = o->mode == LP_CHUNK_SECTIONS;
+        co.maxChars = o->max_chars > 0 ? size_t(o->max_chars) : 0;
+        co.markdown = o->markdown != 0;
+        co.headersAndFooters = o->headers_footers != 0;
+    }
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
+    Chunker ch(co, [&](const Chunk& c) {
+        lp_chunk out;
+        std::memset(&out, 0, sizeof out);
+        out.size = sizeof out;
+        out.text = c.text.c_str();
+        out.headings = c.headings.c_str();
+        out.kind = c.kind >= 0 && c.kind < 7 ? int(kKinds[c.kind]) : -1;
+        out.level = c.level;
+        out.first_page = c.firstPage;
+        out.first_char = int(c.firstChar);
+        out.last_page = c.lastPage;
+        out.end_char = int(c.endChar);
+        out.continued = c.continued;
+        return found(user, &out) == 0;
+    });
+    const int n = int(std::min<size_t>(d->doc->pageCount(), INT32_MAX));
+    if (last < 0 || last >= n) last = n - 1;
+    for (int p = std::max(0, first); p <= last; ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        TextSink sink;
+        PageDL pd;
+        Page page;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            page = d->doc->page(size_t(p));
+            if (!page.dict) continue;
+            InterpOptions io;
+            io.fonts = d->fonts.get();
+            io.images = nullptr;  // text only
+            io.color = d->color.get();
+            io.compact = true;
+            io.cancel = cancel ? &cancel->fired : nullptr;
+            io.text = &sink;
+            if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        }
+        TextPage tp(sink, &pd.ocgHidden);
+        Layout lay(tp, page.box, page.rotate, tagsOf(d, p));
+        if (!ch.page(p, lay)) return LP_OK;
+    }
+    ch.finish();
     return LP_OK;
     LP_GUARD_END
 }

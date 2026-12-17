@@ -179,6 +179,55 @@ int main(void) {
         lp_text_close(text);
         lp_text_close(NULL);
     }
+    {   /* navigation and metadata of a document without them */
+        lp_outline* toc = NULL;
+        lp_links* links = NULL;
+        lp_action act;
+        lp_link link;
+        lp_outline_item item;
+        char buf[8] = "x";
+        CHECK(lp_document_outline(doc, &toc) == LP_OK && lp_outline_count(toc) == 0);
+        lp_outline_item_init(&item);
+        CHECK(lp_outline_get(toc, 0, &item) == LP_ERR_ARGUMENT);
+        lp_outline_close(toc);
+        lp_outline_close(NULL);
+        CHECK(lp_page_links(page, &links) == LP_OK && lp_links_count(links) == 0);
+        lp_link_init(&link);
+        CHECK(lp_links_get(links, 0, &link) == LP_ERR_ARGUMENT);
+        CHECK(lp_links_hit(links, 1, 1) == -1);
+        lp_links_close(links);
+        lp_links_close(NULL);
+        lp_action_init(&act);
+        CHECK(act.page == -1 && act.kind == LP_ACTION_NONE);
+        CHECK(lp_document_find_dest(doc, "x", &act) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_page_label(doc, 0, buf, sizeof buf) == 0 && buf[0] == 0);
+        CHECK(lp_document_page_from_label(doc, "1") == -1);
+        CHECK(lp_document_metadata(doc, "Title", buf, sizeof buf) == 0);
+        CHECK(lp_document_xmp(doc, NULL, 0) == 0);
+    }
+    {   /* structure of an untagged document; images; page structure of its text */
+        lp_structure* st = NULL;
+        lp_struct_element el;
+        lp_page_image im;
+        lp_text* tx = NULL;
+        lp_text_block blk;
+        lp_chunk_options co;
+        CHECK(lp_document_structure(doc, &st) == LP_OK && lp_structure_count(st) == 0 && !lp_structure_marked(st));
+        lp_struct_element_init(&el);
+        CHECK(lp_structure_get(st, 0, &el) == LP_ERR_ARGUMENT);
+        lp_structure_close(st);
+        CHECK(lp_page_image_count(page) == 0);
+        lp_page_image_init(&im);
+        CHECK(lp_page_get_image(page, 0, &im) == LP_ERR_ARGUMENT);
+        if (lp_page_text(page, &tx) == LP_OK) {
+            lp_text_block_init(&blk);
+            CHECK(lp_text_get_block(tx, lp_text_block_count(tx), &blk) == LP_ERR_ARGUMENT);
+            CHECK(lp_text_json(tx, NULL, 0) > 0);
+            lp_text_close(tx);
+        }
+        lp_chunk_options_init(&co);
+        CHECK(co.mode == LP_CHUNK_BLOCKS && co.max_chars == 0);
+    }
     CHECK(lp_page_dropped(page) == 0);
     lp_document_close(doc); /* the page keeps it alive */
     CHECK(g_releases == 0);

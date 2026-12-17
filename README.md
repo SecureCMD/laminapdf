@@ -79,6 +79,18 @@ lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--l
 It responds to touch (pinch, drag, double tap, swipe, press and hold to select) as well as mouse and keyboard.
 `examples/viewer/android/build.sh` packages it as an Android APK (arm64).
 
+### MCP server for AI assistants
+
+[`examples/ai-tools`](examples/ai-tools/mcp.c) builds `lamina-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio that gives an AI assistant read-only access to the PDF files named on its command line (files, or
+folders of them). Its tools: `list_documents`, `document_info`, `outline`, `page_text` (Markdown or plain text),
+`search` (with snippets), `page_layout` (blocks, tables and images as JSON), `region_image` (a page or a region of it
+as PNG) and `chunks` (the text by section or block). In a client's configuration:
+
+```json
+{ "mcpServers": { "pdf": { "command": "/path/to/lamina-mcp", "args": ["/path/to/documents"] } } }
+```
+
 ## Building
 
 CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at
@@ -96,6 +108,7 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_TOOLS` | top-level | `lamina-render` |
 | `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
 | `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
+| `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
 

@@ -32,6 +32,8 @@ struct RasterOptions {
     // Checked before each band and each image decode: once set, the call returns early, leaving the output
     // partly drawn, and reports it in RasterStats::cancelled.
     const std::atomic<bool>* cancel = nullptr;
+    // Optional content visibility per OCG index - 1 (PageDL::ocgState); null: the default configuration.
+    const std::vector<uint8_t>* ocgHidden = nullptr;
 };
 
 struct RasterStats {

@@ -268,9 +268,50 @@ struct PageDL {
     std::vector<SoftMask> softMasks;        // indexed by soft-mask ClipPush Cmd::paint
     std::vector<std::string> ocgNames;
     std::vector<uint8_t> ocgHidden;  // per OCG index - 1: hidden in the default configuration
-    bool hidden(const Cmd& c) const { return c.ocg && c.ocg <= ocgHidden.size() && ocgHidden[c.ocg - 1]; }
+    // Per OCG index - 1: the conditions for its content to be visible, all of which must hold (a group or
+    // membership dictionary, and those of enclosing content).
+    struct OcTerm {
+        enum Policy : uint8_t { One, AnyOn, AllOn, AnyOff, AllOff } policy = One;
+        std::vector<uint32_t> groups;  // object numbers of the optional content groups
+    };
+    std::vector<std::vector<OcTerm>> ocgTerms;
+    // With 'state' (per OCG index - 1, as from ocgState), else the default configuration.
+    bool hidden(const Cmd& c, const std::vector<uint8_t>* state = nullptr) const {
+        const std::vector<uint8_t>& h = state ? *state : ocgHidden;
+        return c.ocg && c.ocg <= h.size() && h[c.ocg - 1];
+    }
+    // Hidden flags for every OCG index, given which groups are on.
+    template <class IsOn>
+    void ocgState(IsOn&& on, std::vector<uint8_t>& hiddenOut) const {
+        hiddenOut.assign(ocgTerms.size(), 0);
+        for (size_t i = 0; i < ocgTerms.size(); ++i)
+            for (const OcTerm& t : ocgTerms[i]) {
+                bool any = false, all = true;
+                for (uint32_t g : t.groups) {
+                    const bool v = on(g);
+                    any |= v;
+                    all &= v;
+                }
+                const bool vis = t.groups.empty()            ? true
+                                 : t.policy == OcTerm::AllOn  ? all
+                                 : t.policy == OcTerm::AnyOff ? !all
+                                 : t.policy == OcTerm::AllOff ? !any
+                                                              : any;
+                if (!vis) {
+                    hiddenOut[i] = 1;
+                    break;
+                }
+            }
+    }
     std::vector<const FontProgram*> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
+    // Marked-content ids of the page's own content: from command index first (in dls[0]), the id (-1: none).
+    std::vector<std::pair<uint32_t, int32_t>> mcidRuns;
+    int32_t mcidAt(uint32_t cmd) const {
+        auto it = std::upper_bound(mcidRuns.begin(), mcidRuns.end(), cmd,
+                                   [](uint32_t v, const std::pair<uint32_t, int32_t>& r) { return v < r.first; });
+        return it == mcidRuns.begin() ? -1 : std::prev(it)->second;
+    }
     Stats st;
     double box[4];
     uint32_t dropped = 0;  // Dropped bits

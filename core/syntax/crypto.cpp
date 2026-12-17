@@ -5,8 +5,7 @@
 #include <atomic>
 #include <cstring>
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-#define LAMINA_AES_ARM 1
+#if defined(LAMINA_AES_ARM)
 #include <arm_neon.h>
 #if defined(__linux__)
 #include <sys/auxv.h>
@@ -244,7 +243,11 @@ std::atomic<bool>& aesHwFlag() {
 }
 
 #if defined(LAMINA_AES_ARM)
+#if defined(__clang__)
 #define LAMINA_AES_TARGET __attribute__((target("aes")))
+#else
+#define LAMINA_AES_TARGET __attribute__((target("+aes")))
+#endif
 LAMINA_AES_TARGET void hwInverseKeys(const uint8_t (*ek)[16], uint8_t (*dk)[16], int nr) {
     vst1q_u8(dk[0], vld1q_u8(ek[nr]));
     for (int i = 1; i < nr; ++i) vst1q_u8(dk[i], vaesimcq_u8(vld1q_u8(ek[nr - i])));

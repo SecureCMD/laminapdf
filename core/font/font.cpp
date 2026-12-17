@@ -424,6 +424,23 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
             }
     }
     P.symbolic_ = (flags & 4) != 0 && (flags & 32) == 0;
+    {
+        std::string low = P.name_;
+        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+        auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
+        double weight = 0, angle = 0;
+        if (desc) {
+            if (const Obj* w = desc->get("FontWeight")) weight = doc.resolve(*w).num();
+            if (const Obj* a = desc->get("ItalicAngle")) angle = doc.resolve(*a).num();
+        }
+        uint8_t sty = 0;
+        if ((flags & (1 << 18)) || weight >= 600 || has("bold") || has("black") || has("heavy") || has("demi"))
+            sty |= FontProgram::kBold;
+        if ((flags & 64) || (angle != 0 && std::isfinite(angle)) || has("italic") || has("oblique")) sty |= FontProgram::kItalic;
+        if ((flags & 1) || has("mono") || has("courier") || has("consol")) sty |= FontProgram::kMono;
+        if (((flags & 2) || has("times") || has("serif")) && !has("sans")) sty |= FontProgram::kSerif;
+        P.style_ = sty;
+    }
     if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
         if (be == 0 && (P.truetype_ || !prog) && !P.symbolic_) be = 1;  // non-embedded/TrueType default: WinAnsi-like

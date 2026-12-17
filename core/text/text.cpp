@@ -10,35 +10,49 @@ namespace lamina {
 
 // ---------------------------------------------------------------- sink
 
-void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags) {
+uint16_t TextSink::font(const void* key, const std::string& name, uint8_t style) {
+    auto it = fontIndex_.find(key);
+    if (it != fontIndex_.end()) return it->second;
+    if (fonts_.size() >= 65535) return 0;
+    const uint16_t i = uint16_t(fonts_.size());
+    fonts_.push_back({name, style});
+    fontIndex_.emplace(key, i);
+    return i;
+}
+
+void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg,
+                     uint16_t font, int32_t mcid) {
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
     auto& l = lists_[dl];
     const uint32_t gi = uint32_t(glyphs_.size());
-    Glyph g{q, size, uint32_t(uni_.size()), uint8_t(std::clamp(nu, 0, 255)), flags};
+    Glyph g{q, size, uint32_t(uni_.size()), uint8_t(std::clamp(nu, 0, 255)), flags, ocg, font, mcid};
     uni_.insert(uni_.end(), u, u + g.nu);
     glyphs_.push_back(g);
     if (!l.empty() && l.back().sub == kGlyphs && l.back().a + l.back().n == gi) l.back().n++;
     else l.push_back({kGlyphs, gi, 1, Mat{}});
 }
 
-void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m) {
+void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, int32_t mcid) {
     if (sub >= lists_.size() || lists_[sub].empty()) return;  // a form without text
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
-    lists_[dl].push_back({sub, 0, 0, m});
+    lists_[dl].push_back({sub, 0, 0, m, ocg, mcid});
 }
 
-void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out,
-                           std::vector<char32_t>& uni) const {
+void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
+                           std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const {
+    auto isHidden = [hidden](uint16_t ocg) { return hidden && ocg && ocg <= hidden->size() && (*hidden)[ocg - 1]; };
     if (dl >= lists_.size() || depth > 32) return;
     const bool ident = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0;
     const float sc = float(m.scale());
     for (const Entry& e : lists_[dl]) {
         if (e.sub != kGlyphs) {
-            flattenList(e.sub, e.m.mul(m), depth + 1, out, uni);
+            if (!isHidden(e.ocg)) flattenList(e.sub, e.m.mul(m), depth + 1, depth ? mcid : e.mcid, out, uni, hidden);
             continue;
         }
         for (uint32_t i = e.a; i < e.a + e.n; ++i) {
+            if (isHidden(glyphs_[i].ocg)) continue;
             Glyph g = glyphs_[i];
+            if (depth) g.mcid = mcid;
             g.u = uint32_t(uni.size());
             uni.insert(uni.end(), uni_.begin() + glyphs_[i].u, uni_.begin() + glyphs_[i].u + g.nu);
             if (!ident) {
@@ -54,16 +68,55 @@ void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Gly
     }
 }
 
-void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni) const {
+void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const {
     out.clear();
     uni.clear();
-    flattenList(0, Mat{}, 0, out, uni);
+    flattenList(0, Mat{}, 0, -1, out, uni, hidden);
 }
 
 size_t TextSink::bytes() const {
     size_t b = glyphs_.capacity() * sizeof(Glyph) + uni_.capacity() * sizeof(char32_t);
     for (auto& l : lists_) b += l.capacity() * sizeof(Entry);
     return b;
+}
+
+std::string TextPage::snippet(size_t from, size_t count, size_t context, size_t& matchAt, size_t& matchLen) const {
+    const size_t n = chars_.size();
+    from = std::min(from, n);
+    count = std::min(count, n - from);
+    auto sp = [&](size_t i) { return chars_[i].u == ' ' || chars_[i].u == '\n' || chars_[i].u == '\t' || chars_[i].u == 0xA0; };
+    size_t a = from > context ? from - context : 0;
+    size_t b = std::min(n, from + count + context);
+    const bool cutA = a > 0, cutB = b < n;
+    if (cutA && !sp(a - 1) && !sp(a)) {  // start at a word
+        size_t k = a;
+        while (k < from && !sp(k)) ++k;
+        if (k < from) a = k + 1;
+    }
+    if (cutB && !sp(b - 1) && !sp(b)) {  // end at a word
+        size_t k = b;
+        while (k > from + count && !sp(k - 1)) --k;
+        if (k > from + count) b = k - 1;
+    }
+    std::string out;
+    if (cutA) out += "\xE2\x80\xA6";  // …
+    bool lastSpace = true;
+    for (size_t i = a; i < b; ++i) {
+        if (i == from) matchAt = out.size();
+        const Char& c = chars_[i];
+        if (sp(i)) {
+            if (!lastSpace || (i >= from && i < from + count)) out += ' ';
+            lastSpace = true;
+        } else if (c.u != 0xAD) {
+            appendUtf8(out, c.u);
+            lastSpace = false;
+        }
+        if (i + 1 == from + count) matchLen = out.size() - matchAt;
+    }
+    if (count == 0) matchLen = 0;
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (cutB) out += "\xE2\x80\xA6";
+    return out;
 }
 
 // ---------------------------------------------------------------- folding
@@ -226,10 +279,11 @@ Quad pointQuad(V2 p) {
 
 }  // namespace
 
-TextPage::TextPage(const TextSink& sink) {
+TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     std::vector<TextSink::Glyph> gl;
     std::vector<char32_t> uni;
-    sink.flatten(gl, uni);
+    sink.flatten(gl, uni, hidden);
+    fonts_ = sink.fonts();
 
     // Expand glyphs to characters: multi-code-point mappings and ligatures share the glyph's quad.
     struct G {
@@ -237,6 +291,8 @@ TextPage::TextPage(const TextSink& sink) {
         Quad q;
         float size;
         uint8_t flags;
+        uint16_t font;
+        int32_t mcid;
     };
     std::vector<G> g;
     g.reserve(gl.size());
@@ -255,7 +311,8 @@ TextPage::TextPage(const TextSink& sink) {
         int i = 0;
         for (int k = 0; k < n; ++k) {
             if (buf[k] < 0x20 || buf[k] == 0x7F) continue;
-            g.push_back({buf[k], kept > 1 ? lerpQuad(x.q, double(i) / kept, double(i + 1) / kept) : x.q, x.size, x.flags});
+            g.push_back({buf[k], kept > 1 ? lerpQuad(x.q, double(i) / kept, double(i + 1) / kept) : x.q, x.size, x.flags,
+                         x.font, x.mcid});
             ++i;
         }
     }
@@ -300,7 +357,7 @@ TextPage::TextPage(const TextSink& sink) {
                 const float ux = c.q.p[6] - c.q.p[0], uy = c.q.p[7] - c.q.p[1];  // the glyph's up side
                 Quad sq{{float(pbr.x), float(pbr.y), float(bl.x), float(bl.y), float(bl.x) + ux, float(bl.y) + uy,
                          float(pbr.x) + ux, float(pbr.y) + uy}};
-                chars_.push_back({U' ', sq, c.size, uint32_t(ls.size() - 1), kTextSynthetic});
+                chars_.push_back({U' ', sq, c.size, uint32_t(ls.size() - 1), kTextSynthetic, c.font, c.mcid});
             }
         } else {
             if (!ls.empty()) ls.back().b = chars_.size();
@@ -314,7 +371,7 @@ TextPage::TextPage(const TextSink& sink) {
             l.hi = std::max(l.hi, t);
         }
         lastReal = chars_.size();
-        chars_.push_back({c.u, c.q, c.size, uint32_t(ls.size() - 1), c.flags});
+        chars_.push_back({c.u, c.q, c.size, uint32_t(ls.size() - 1), c.flags, c.font, c.mcid});
     }
     if (!ls.empty()) ls.back().b = chars_.size();
 
@@ -347,8 +404,8 @@ TextPage::TextPage(const TextSink& sink) {
         }
         if (i + 1 < ls.size()) {
             V2 end = corner(out.back().q, 1);
-            out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic});
-            if (block[i + 1] != block[i]) out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic});
+            out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic, 0, -1});
+            if (block[i + 1] != block[i]) out.push_back({U'\n', pointQuad(end), 0, li, kTextSynthetic, 0, -1});
         }
     }
     chars_ = std::move(out);

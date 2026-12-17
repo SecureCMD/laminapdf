@@ -10,7 +10,8 @@ add_executable(lamina_tests
   test_function.cpp
   test_render.cpp
   test_c_api.cpp
-  test_text.cpp)
+  test_text.cpp
+  test_nav.cpp)
 target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib LaminaPDF::laminapdf)
 target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}")
 lamina_warnings(lamina_tests)

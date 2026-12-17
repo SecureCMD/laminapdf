@@ -47,6 +47,8 @@ public:
     bool vertical() const { return enc_ && enc_->vertical(); }
     bool substituted() const { return substituted_; }
     const std::string& name() const { return name_; }
+    enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
+    uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
 
 private:
     friend class FontStore;
@@ -66,6 +68,7 @@ private:
     char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)
     std::unordered_map<uint32_t, char32_t> gidUni_;  // CID fonts without ToUnicode: from the font's cmap
     float ascent_ = 0.8f, descent_ = -0.2f;
+    uint8_t style_ = 0;
     uint32_t gidForCid(uint32_t cid) const;
     std::mutex mu_;
     // code -> slot+1 (0 = unresolved), readable without the lock by any page thread.

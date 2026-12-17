@@ -5,6 +5,15 @@
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
 
+# The libraries' headers come ahead of any other copy installed on the machine. On macOS an older copy in
+# /usr/local/include can be searched before -isystem directories, so there they are plain -I directories.
+if(APPLE)
+  set(_lamina_sys "")
+  set(CMAKE_NO_SYSTEM_FROM_IMPORTED ON)
+else()
+  set(_lamina_sys SYSTEM)
+endif()
+
 # libdeflate (MIT): fast whole-buffer zlib decompression.
 FetchContent_Declare(libdeflate
   URL https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz
@@ -31,7 +40,7 @@ set(_z ${zlib_SOURCE_DIR})
 add_library(lamina_zlib STATIC
   ${_z}/adler32.c ${_z}/compress.c ${_z}/crc32.c ${_z}/deflate.c ${_z}/infback.c ${_z}/inffast.c
   ${_z}/inflate.c ${_z}/inftrees.c ${_z}/trees.c ${_z}/uncompr.c ${_z}/zutil.c)
-target_include_directories(lamina_zlib SYSTEM PUBLIC ${_z})
+target_include_directories(lamina_zlib ${_lamina_sys} BEFORE PUBLIC ${_z})
 if(NOT MSVC)
   target_compile_definitions(lamina_zlib PRIVATE HAVE_UNISTD_H)
 endif()
@@ -46,7 +55,10 @@ foreach(opt ZLIB BZIP2 PNG HARFBUZZ BROTLI)
   set(FT_DISABLE_${opt} ON CACHE BOOL "" FORCE)
 endforeach()
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+set(_lamina_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)  # linked into liblaminapdf, also when that is shared
 FetchContent_MakeAvailable(freetype)
+set(BUILD_SHARED_LIBS ${_lamina_shared})
 
 # Little-CMS (MIT): ICC colour management.
 FetchContent_Declare(lcms2
@@ -57,7 +69,8 @@ FetchContent_Declare(lcms2
 FetchContent_MakeAvailable(lcms2)
 file(GLOB _lcms_srcs ${lcms2_SOURCE_DIR}/src/*.c)
 add_library(lamina_lcms2 STATIC ${_lcms_srcs})
-target_include_directories(lamina_lcms2 SYSTEM PUBLIC ${lcms2_SOURCE_DIR}/include PRIVATE ${lcms2_SOURCE_DIR}/src)
+target_include_directories(lamina_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/src)
+target_include_directories(lamina_lcms2 ${_lamina_sys} BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
 add_library(Lamina::lcms2 ALIAS lamina_lcms2)
 
 # OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.
@@ -81,7 +94,7 @@ set(_opj_srcs thread.c bio.c cio.c dwt.c event.c ht_dec.c image.c invert.c j2k.c
   opj_clock.c pi.c t1.c t2.c tcd.c tgt.c function_list.c opj_malloc.c sparse_array.c)
 list(TRANSFORM _opj_srcs PREPEND ${_opj}/)
 add_library(lamina_openjp2 STATIC ${_opj_srcs})
-target_include_directories(lamina_openjp2 SYSTEM PUBLIC ${_opj} ${_opj_cfg})
+target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj} ${_opj_cfg})
 find_package(Threads REQUIRED)
 if(WIN32)
   target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)

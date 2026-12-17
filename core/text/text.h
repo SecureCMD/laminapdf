@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "displaylist/display_list.h"
@@ -32,11 +33,24 @@ public:
         uint32_t u;     // first code point in uni
         uint8_t nu;     // code points (0: unknown)
         uint8_t flags;
+        uint16_t ocg;   // optional content index, as in the display list (0: none)
+        uint16_t font;  // index into fonts()
+        int32_t mcid = -1;  // marked-content id in the page's content (-1: none)
     };
-    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags);
-    void instance(uint32_t dl, uint32_t sub, const Mat& m);
-    // Glyphs of the page in content order, in page space.
-    void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+    struct Font {
+        std::string name;
+        uint8_t style;  // FontProgram::Style bits
+    };
+    // The index of a font, added on first use ('key' identifies it).
+    uint16_t font(const void* key, const std::string& name, uint8_t style);
+    const std::vector<Font>& fonts() const { return fonts_; }
+    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0,
+               uint16_t font = 0, int32_t mcid = -1);
+    // A form's glyphs take the instance's mcid (the ids inside a form are not the page's).
+    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1);
+    // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
+    // glyphs of hidden content are left out.
+    void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden = nullptr) const;
     size_t bytes() const;
 
 private:
@@ -44,12 +58,17 @@ private:
         uint32_t sub;  // kGlyphs: glyphs [a, a + n); else the instanced list
         uint32_t a, n;
         Mat m;
+        uint16_t ocg = 0;  // of an instance
+        int32_t mcid = -1;
     };
     static constexpr uint32_t kGlyphs = UINT32_MAX;
     std::vector<std::vector<Entry>> lists_;
     std::vector<Glyph> glyphs_;
     std::vector<char32_t> uni_;
-    void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+    std::vector<Font> fonts_{Font{{}, 0}};  // 0: unknown
+    std::unordered_map<const void*, uint16_t> fontIndex_;
+    void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
+                     std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const;
 };
 
 struct SearchOptions {
@@ -66,15 +85,18 @@ public:
         float size;
         uint32_t line;
         uint8_t flags;
+        uint16_t font;  // index into fonts()
+        int32_t mcid;   // marked-content id (-1: none)
     };
     struct Line {
         uint32_t first, count;  // chars, without the break that follows
         uint32_t block;
     };
-    explicit TextPage(const TextSink& sink);
+    explicit TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden = nullptr);
 
     const std::vector<Char>& chars() const { return chars_; }
     const std::vector<Line>& lines() const { return lines_; }
+    const std::vector<TextSink::Font>& fonts() const { return fonts_; }
     uint32_t blockCount() const { return blocks_; }
     std::string utf8(size_t from, size_t count) const;
     // The char under (x, y), else the nearest within tol page units; -1 when none.
@@ -86,11 +108,16 @@ public:
     // Next match at or after char 'start': returns false when none.
     bool search(const std::u32string& query, const SearchOptions& o, size_t start, size_t& matchFrom,
                 size_t& matchCount) const;
+    // The text around chars [from, from + count) as one line of UTF-8: about 'context' characters on each side,
+    // cut at word boundaries and marked with an ellipsis where cut. matchAt and matchLen locate the range in it
+    // (bytes).
+    std::string snippet(size_t from, size_t count, size_t context, size_t& matchAt, size_t& matchLen) const;
     size_t bytes() const { return chars_.capacity() * sizeof(Char) + lines_.capacity() * sizeof(Line); }
 
 private:
     std::vector<Char> chars_;
     std::vector<Line> lines_;
+    std::vector<TextSink::Font> fonts_;
     uint32_t blocks_ = 0;
 };
 

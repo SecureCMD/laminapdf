@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include "nav/forms.h"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "nav/nav.h"
+#include "syntax/document.h"
+
+namespace lamina {
+
+namespace {
+
+constexpr size_t kMaxFields = 1 << 16;
+constexpr size_t kMaxNodes = 1 << 18;
+constexpr size_t kMaxWidgets = 1 << 12;
+constexpr int kMaxDepth = 64;
+
+struct Inherited {
+    std::string ft;
+    uint32_t ff = 0;
+    Obj v, dv;
+    int maxLen = -1;
+};
+
+void values(Document& doc, const Obj& o, std::vector<std::string>& out) {
+    const Obj v = doc.resolve(o);
+    if (v.t == ObjType::Str || v.t == ObjType::HexStr) out.push_back(textString(v));
+    else if (v.t == ObjType::Name) out.push_back(nameString(v.str()));
+    else if (v.t == ObjType::Arr)
+        for (const Obj& e : v.a->v) {
+            if (out.size() >= kMaxWidgets) break;
+            const Obj ev = doc.resolve(e);
+            if (ev.t == ObjType::Str || ev.t == ObjType::HexStr) out.push_back(textString(ev));
+            else if (ev.t == ObjType::Name) out.push_back(nameString(ev.str()));
+        }
+}
+
+}  // namespace
+
+std::vector<FormField> readForm(Document& doc) {
+    std::vector<FormField> out;
+    const Dict* cat = doc.catalog();
+    const Obj* af = cat ? cat->get("AcroForm") : nullptr;
+    const Dict* form = af ? doc.dictOf(*af) : nullptr;
+    const Obj* fo = form ? form->get("Fields") : nullptr;
+    const Obj fields = fo ? doc.resolve(*fo) : Obj();
+    if (fields.t != ObjType::Arr) return out;
+
+    // Widgets without /P: found through the pages' /Annots, indexed on first need.
+    std::unordered_map<const Dict*, int> pageOf;
+    bool indexed = false;
+    auto widgetPage = [&](const Dict* w) -> int {
+        if (const Obj* p = w->get("P")) {
+            const int i = doc.pageIndex(*p);
+            if (i >= 0) return i;
+        }
+        if (!indexed) {
+            indexed = true;
+            doc.completePages();
+            const size_t n = doc.pageCount();
+            for (size_t i = 0; i < n; ++i) {
+                const Dict* pd = doc.page(i).dict;
+                const Obj* an = pd ? pd->get("Annots") : nullptr;
+                const Obj a = an ? doc.resolve(*an) : Obj();
+                if (a.t != ObjType::Arr) continue;
+                for (const Obj& e : a.a->v)
+                    if (const Dict* ad = doc.dictOf(e)) pageOf.emplace(ad, int(i));
+            }
+        }
+        auto it = pageOf.find(w);
+        return it == pageOf.end() ? -1 : it->second;
+    };
+
+    auto addWidget = [&](FormField& f, const Dict* w) {
+        if (f.widgets.size() >= kMaxWidgets) return;
+        FormField::Widget x;
+        if (const Obj* r = w->get("Rect")) {
+            const Obj ra = doc.resolve(*r);
+            if (ra.t == ObjType::Arr && ra.a->v.size() >= 4) {
+                for (size_t i = 0; i < 4; ++i) {
+                    const double v = doc.resolve(ra.a->v[i]).num();
+                    x.rect[i] = std::isfinite(v) ? v : 0;
+                }
+                if (x.rect[0] > x.rect[2]) std::swap(x.rect[0], x.rect[2]);
+                if (x.rect[1] > x.rect[3]) std::swap(x.rect[1], x.rect[3]);
+            }
+        }
+        if (const Obj* ap = w->get("AP"))
+            if (const Dict* apd = doc.dictOf(*ap))
+                if (const Obj* n = apd->get("N"))
+                    if (const Dict* nd = doc.dictOf(*n))
+                        for (const auto& [k, v] : nd->v)
+                            if (k != "Off") {
+                                x.onState = nameString(k);
+                                break;
+                            }
+        if (const Obj* as = w->get("AS")) {
+            const Obj a = doc.resolve(*as);
+            x.on = a.t == ObjType::Name && !x.onState.empty() && nameString(a.str()) == x.onState;
+        }
+        x.page = widgetPage(w);
+        f.widgets.push_back(std::move(x));
+    };
+
+    struct Frame {
+        Obj node;
+        std::string prefix;
+        Inherited inh;
+        int depth;
+    };
+    std::vector<Frame> stack;
+    for (size_t i = fields.a->v.size(); i-- > 0;) stack.push_back({fields.a->v[i], {}, {}, 0});
+    std::unordered_set<const Dict*> seen;
+    size_t visits = 0;
+    while (!stack.empty() && visits++ < kMaxNodes && out.size() < kMaxFields) {
+        Frame fr = std::move(stack.back());
+        stack.pop_back();
+        const Dict* n = doc.dictOf(fr.node);
+        if (!n || !seen.insert(n).second) continue;
+        Inherited inh = fr.inh;
+        if (const Obj* ft = n->get("FT")) {
+            const Obj v = doc.resolve(*ft);
+            if (v.t == ObjType::Name) inh.ft.assign(v.str());
+        }
+        if (const Obj* ff = n->get("Ff")) inh.ff = uint32_t(std::clamp(doc.resolve(*ff).num(), 0.0, 4294967295.0));
+        if (const Obj* v = n->get("V")) inh.v = *v;
+        if (const Obj* v = n->get("DV")) inh.dv = *v;
+        if (const Obj* m = n->get("MaxLen")) {
+            const double v = doc.resolve(*m).num(-1);
+            inh.maxLen = v >= 0 && v < 1e9 ? int(v) : -1;
+        }
+        std::string name = fr.prefix;
+        if (const Obj* t = n->get("T")) {
+            const std::string part = textString(doc.resolve(*t));
+            name = name.empty() ? part : name + "." + part;
+        }
+
+        std::vector<const Dict*> widgets;
+        std::vector<Obj> children;
+        if (const Obj* k = n->get("Kids")) {
+            const Obj ka = doc.resolve(*k);
+            if (ka.t == ObjType::Arr)
+                for (const Obj& kid : ka.a->v) {
+                    const Dict* kd = doc.dictOf(kid);
+                    if (!kd) continue;
+                    if (kd->get("T")) children.push_back(kid);
+                    else if (!seen.count(kd)) widgets.push_back(kd);
+                }
+        } else {
+            widgets.push_back(n);  // a field and its widget in one dictionary
+        }
+        for (size_t i = children.size(); i-- > 0;)
+            if (fr.depth < kMaxDepth) stack.push_back({children[i], name, inh, fr.depth + 1});
+        if (!children.empty() && widgets.empty()) continue;  // a non-terminal field
+
+        FormField f;
+        f.name = name;
+        if (const Obj* tu = n->get("TU")) f.label = textString(doc.resolve(*tu));
+        f.flags = inh.ff;
+        f.maxLen = inh.maxLen;
+        if (inh.ft == "Tx") f.type = FormField::Text;
+        else if (inh.ft == "Btn") f.type = inh.ff & (1u << 16) ? FormField::Push : inh.ff & (1u << 15) ? FormField::Radio : FormField::Checkbox;
+        else if (inh.ft == "Ch") f.type = inh.ff & (1u << 17) ? FormField::Combo : FormField::List;
+        else if (inh.ft == "Sig") f.type = FormField::Signature;
+        if (f.type == FormField::Signature) f.isSigned = doc.resolve(inh.v).t == ObjType::Dct;
+        else values(doc, inh.v, f.values);
+        if (f.type != FormField::Signature) values(doc, inh.dv, f.defaults);
+        if (const Obj* opt = n->get("Opt")) {
+            const Obj oa = doc.resolve(*opt);
+            if (oa.t == ObjType::Arr)
+                for (const Obj& e : oa.a->v) {
+                    if (f.options.size() >= kMaxWidgets) break;
+                    const Obj ev = doc.resolve(e);
+                    FormField::Option o;
+                    if (ev.t == ObjType::Arr && ev.a->v.size() >= 2) {
+                        o.exportValue = textString(doc.resolve(ev.a->v[0]));
+                        o.display = textString(doc.resolve(ev.a->v[1]));
+                    } else {
+                        o.exportValue = o.display = textString(ev);
+                    }
+                    f.options.push_back(std::move(o));
+                }
+        }
+        for (const Dict* w : widgets) {
+            seen.insert(w);
+            addWidget(f, w);
+        }
+        out.push_back(std::move(f));
+    }
+    return out;
+}
+
+}  // namespace lamina

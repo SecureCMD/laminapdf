@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#define LAMINA_AES_ARM 1
+#endif
+
 namespace lamina::crypto {
 
 void md5(const uint8_t* data, size_t len, uint8_t out[16]);
@@ -31,8 +35,10 @@ private:
     uint32_t rk_[60];
     int rounds_;
     bool hw_ = false;
+#if defined(LAMINA_AES_ARM)
     alignas(16) uint8_t ek_[15][16];  // hardware path: round keys as bytes, and the inverse-cipher keys
     alignas(16) uint8_t dk_[15][16];
+#endif
 };
 
 // Whether Aes uses the CPU's AES instructions (exposed for tests: both paths must agree).

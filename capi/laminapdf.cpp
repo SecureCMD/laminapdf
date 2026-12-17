@@ -23,6 +23,7 @@
 #include "io/byte_source.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
+#include "text/text.h"
 
 using namespace lamina;
 
@@ -80,6 +81,13 @@ struct lp_page {
     PageDL pd;
     PageIndex ix;
     mutable std::atomic<uint32_t> dropped{0};
+    std::unique_ptr<TextSink> sink;  // until the text is built
+    std::once_flag textOnce;
+    std::shared_ptr<const TextPage> text;
+};
+
+struct lp_text {
+    std::shared_ptr<const TextPage> t;
 };
 
 struct lp_cancel {
@@ -375,6 +383,7 @@ void lp_load_options_init(lp_load_options* o) {
     std::memset(o, 0, sizeof *o);
     o->size = sizeof *o;
     o->annotations = 1;
+    o->text = 1;
 }
 
 lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_page** out) {
@@ -394,6 +403,10 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.compact = true;
         io.annotations = !o || o->annotations;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
+        if (!o || o->text) {
+            pg->sink = std::make_unique<TextSink>();
+            io.text = pg->sink.get();
+        }
         if (!interpretPage(*d->doc, pg->page, pg->pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         buildIndex(pg->pd, pg->ix);
     }
@@ -483,6 +496,169 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
     }
     if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- text ---- */
+
+}  // extern "C"
+
+namespace {
+
+void toQuad(const Quad& q, lp_quad* o) {
+    o->x0 = q.p[0], o->y0 = q.p[1], o->x1 = q.p[2], o->y1 = q.p[3];
+    o->x2 = q.p[4], o->y2 = q.p[5], o->x3 = q.p[6], o->y3 = q.p[7];
+}
+
+SearchOptions searchOptions(const lp_search_options* o) {
+    SearchOptions so;
+    if (o) {
+        so.matchCase = o->match_case != 0;
+        so.diacritics = o->match_diacritics != 0;
+        so.wholeWord = o->whole_word != 0;
+    }
+    return so;
+}
+
+bool inRange(const lp_text* t, int i) { return t && i >= 0 && size_t(i) < t->t->chars().size(); }
+
+}  // namespace
+
+extern "C" {
+
+lp_status lp_page_text(lp_page* page, lp_text** out) {
+    if (!page || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::call_once(page->textOnce, [&] {
+        if (!page->sink) return;
+        page->text = std::make_shared<const TextPage>(*page->sink);
+        page->sink.reset();
+    });
+    if (!page->text) return fail(LP_ERR_UNSUPPORTED, "page loaded without text");
+    *out = new lp_text{page->text};
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_text_close(lp_text* t) { delete t; }
+
+int lp_text_count(const lp_text* t) { return t ? int(std::min<size_t>(t->t->chars().size(), INT32_MAX)) : 0; }
+
+void lp_text_char_init(lp_text_char* c) {
+    if (!c) return;
+    std::memset(c, 0, sizeof *c);
+    c->size = sizeof *c;
+}
+
+lp_status lp_text_get_char(const lp_text* t, int i, lp_text_char* out) {
+    if (!sized(out) || !inRange(t, i)) return fail(LP_ERR_ARGUMENT, "null argument, size too small or index out of range");
+    const TextPage::Char& c = t->t->chars()[size_t(i)];
+    out->code_point = uint32_t(c.u);
+    toQuad(c.q, &out->quad);
+    out->font_size = c.size;
+    out->line = int(c.line);
+    out->block = c.line < t->t->lines().size() ? int(t->t->lines()[c.line].block) : 0;
+    out->flags = (c.flags & kTextInvisible ? LP_CHAR_INVISIBLE : 0) | (c.flags & kTextSynthetic ? LP_CHAR_SYNTHETIC : 0);
+    return LP_OK;
+}
+
+size_t lp_text_utf8(const lp_text* t, int i, int count, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        std::string s = t->t->utf8(size_t(i), size_t(count));
+        if (buf && cap) {
+            size_t n = std::min(s.size(), cap - 1);
+            while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;  // whole characters only
+            std::memcpy(buf, s.data(), n);
+            buf[n] = 0;
+        }
+        return s.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lp_text_hit(const lp_text* t, double x, double y, double tol) {
+    if (!t || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    return int(t->t->hit(x, y, std::isfinite(tol) ? std::max(0.0, tol) : 0.0));
+}
+
+int lp_text_word(const lp_text* t, int i, int* first) {
+    if (first) *first = i;
+    if (!inRange(t, i)) return 0;
+    size_t f, n;
+    t->t->word(size_t(i), f, n);
+    if (first) *first = int(f);
+    return int(n);
+}
+
+int lp_text_selection(const lp_text* t, int i, int count, lp_quad* quads, int cap) {
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        std::vector<Quad> q;
+        t->t->selection(size_t(i), size_t(count), q);
+        for (int k = 0; quads && k < cap && size_t(k) < q.size(); ++k) toQuad(q[size_t(k)], &quads[k]);
+        return int(q.size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+void lp_search_options_init(lp_search_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+int lp_text_find(const lp_text* t, const char* query, const lp_search_options* o, int start, int* mi, int* mc) {
+    if (!t || !query || (o && !sized(o))) return 0;
+    try {
+        size_t f, n;
+        if (!t->t->search(utf8ToUtf32(query, std::strlen(query)), searchOptions(o), size_t(std::max(0, start)), f, n))
+            return 0;
+        if (mi) *mi = int(f);
+        if (mc) *mc = int(n);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                             lp_search_found found, void* user, lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    const std::u32string q = utf8ToUtf32(query, std::strlen(query));
+    const SearchOptions so = searchOptions(o);
+    const int n = int(std::min<size_t>(d->doc->pageCount(), INT32_MAX));
+    if (last < 0 || last >= n) last = n - 1;
+    for (int p = std::max(0, first); p <= last; ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        TextSink sink;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            Page page = d->doc->page(size_t(p));
+            if (!page.dict) continue;
+            PageDL pd;
+            InterpOptions io;
+            io.fonts = d->fonts.get();
+            io.images = nullptr;  // text only: images are not decoded
+            io.color = d->color.get();
+            io.compact = true;
+            io.cancel = cancel ? &cancel->fired : nullptr;
+            io.text = &sink;
+            if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        }
+        TextPage tp(sink);
+        size_t at = 0, f, k;
+        while (tp.search(q, so, at, f, k)) {
+            if (found(user, p, int(f), int(k))) return LP_OK;
+            at = f + 1;
+        }
+    }
     return LP_OK;
     LP_GUARD_END
 }

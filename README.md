@@ -23,7 +23,8 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Images (§8.9) | 1–16 bits per component, `/Decode`, stencil and colour-key masks, `/SMask`, `/SMaskInData`, inline images |
 | Form XObjects (§8.10) | Supported, including deep nesting |
 | Optional content (§8.11) | OCGs, OCMDs with `/P` policies, default configuration, marked-content nesting |
-| Text (§9) | Type 1, CFF, TrueType, CID-keyed and Type 3 fonts; substitutes for non-embedded fonts; fill, stroke and invisible rendering modes (text clipping not yet) |
+| Text (§9) | Type 1, CFF, TrueType, CID-keyed and Type 3 fonts; embedded CMaps; substitutes for non-embedded fonts; fill, stroke and invisible rendering modes (text clipping not yet) |
+| Text extraction (§9.10) | ToUnicode CMaps, glyph names and font tables; lines and blocks, hit testing, selection, search |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
 | Annotations (§12.5) | Appearance streams |
 
@@ -44,6 +45,10 @@ lp_fit_matrix(&box, 2000, 1.0, params.matrix);
 lp_bitmap bitmap = { pixels, 2000, lp_fit_height(&box, 2000), 2000 * 4, LP_PIXEL_NATIVE };
 lp_page_render(page, &params, &bitmap);
 
+lp_text* text;     lp_page_text(page, &text);   /* characters with quads, in reading order */
+int at, len;       lp_text_find(text, "valve", NULL, 0, &at, &len);
+lp_text_close(text);
+
 lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 ```
 
@@ -52,14 +57,14 @@ The API is not stable before version 1.0.
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
-file, move between pages, zoom and pan. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+file, move between pages, zoom and pan, find, select and copy text. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
 otherwise fetched).
 
 ```sh
-lamina-viewer [--page N] [--zoom F] [--fit-width] [--screenshot out.png] file.pdf
+lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--screenshot out.png] file.pdf
 ```
 
-It responds to touch (pinch, drag, double tap, swipe) as well as mouse and keyboard.
+It responds to touch (pinch, drag, double tap, swipe, press and hold to select) as well as mouse and keyboard.
 `examples/viewer/android/build.sh` packages it as an Android APK (arm64).
 
 ## Building

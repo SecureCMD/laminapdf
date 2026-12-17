@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "font/cmap.h"
 #include "syntax/document.h"
 
 namespace lamina {
@@ -34,6 +35,16 @@ public:
         return slot < outlines_.size() ? outlines_[slot] : empty;
     }
     bool valid() const { return face_ != nullptr; }
+    // Type0: splits the next character code off a string by the encoding CMap's codespace (two bytes
+    // without one). Simple fonts: one byte.
+    size_t nextCode(const uint8_t* p, size_t n, uint32_t& code) const;
+    // Unicode of a character code (ToUnicode, then glyph names, then the font's own Unicode cmap); returns the
+    // count written to out (up to cap), 0 when unknown. Thread-safe.
+    int unicode(uint32_t code, char32_t* out, int cap) const;
+    // Ascent and descent in em (from the font descriptor, else defaults).
+    float ascent() const { return ascent_; }
+    float descent() const { return descent_; }
+    bool vertical() const { return enc_ && enc_->vertical(); }
     bool substituted() const { return substituted_; }
     const std::string& name() const { return name_; }
 
@@ -50,8 +61,12 @@ private:
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
     std::vector<uint16_t> cidToGid_; // CIDFontType2 with a CIDToGIDMap stream
-    std::unordered_map<uint32_t, uint32_t> codeToCid_;  // Type0 with an embedded CMap
-    bool identityCmap_ = true;
+    std::shared_ptr<const CMap> enc_;  // Type0: the encoding CMap when embedded (else Identity)
+    CMap toUnicode_;
+    char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)
+    std::unordered_map<uint32_t, char32_t> gidUni_;  // CID fonts without ToUnicode: from the font's cmap
+    float ascent_ = 0.8f, descent_ = -0.2f;
+    uint32_t gidForCid(uint32_t cid) const;
     std::mutex mu_;
     // code -> slot+1 (0 = unresolved), readable without the lock by any page thread.
     std::unique_ptr<std::atomic<uint32_t>[]> codeSlot_;

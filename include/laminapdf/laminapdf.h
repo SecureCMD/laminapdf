@@ -153,6 +153,7 @@ typedef struct lp_load_options {
     uint32_t size;
     int annotations;   /* draw annotation appearances; default 1                                          */
     lp_cancel* cancel; /* optional                                                                        */
+    int text;          /* collect the page's text for lp_page_text; default 1                              */
 } lp_load_options;
 
 LP_API void lp_load_options_init(lp_load_options* options);
@@ -210,6 +211,67 @@ LP_API int lp_fit_height(const lp_page_box* box, int width_px);
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+
+/* ---- text ------------------------------------------------------------------------------------------- */
+
+typedef struct lp_text lp_text;
+
+/* bottom-left, bottom-right, top-right, top-left of the text (rotated with it), in page units */
+typedef struct lp_quad {
+    double x0, y0, x1, y1, x2, y2, x3, y3;
+} lp_quad;
+
+enum {
+    LP_CHAR_INVISIBLE = 1, /* not painted (render mode 3, an OCR layer for example)                         */
+    LP_CHAR_SYNTHETIC = 2  /* a space or line break between words, lines and blocks that the page lacks     */
+};
+
+typedef struct lp_text_char {
+    uint32_t size;
+    uint32_t code_point;
+    lp_quad quad;          /* a point for line breaks                                                    */
+    double font_size;      /* in page units                                                              */
+    int line, block;
+    uint32_t flags;        /* LP_CHAR_*                                                                  */
+} lp_text_char;
+
+/* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
+   lives on after the page is closed. LP_ERR_UNSUPPORTED when the page was loaded with text = 0. */
+LP_API lp_status lp_page_text(lp_page* page, lp_text** out);
+LP_API void lp_text_close(lp_text* text);
+/* Characters (code points), synthetic ones included: indices below run over 0 .. count - 1. */
+LP_API int lp_text_count(const lp_text* text);
+LP_API void lp_text_char_init(lp_text_char* ch);
+LP_API lp_status lp_text_get_char(const lp_text* text, int index, lp_text_char* out);
+/* UTF-8 of count characters from index, NUL-terminated in buf when cap > 0 (cut at a character boundary).
+   Returns the bytes the whole range needs, without the NUL. */
+LP_API size_t lp_text_utf8(const lp_text* text, int index, int count, char* buf, size_t cap);
+/* The character at page point (x, y), else the nearest within tolerance page units; -1 when none. */
+LP_API int lp_text_hit(const lp_text* text, double x, double y, double tolerance);
+/* The word around index: its first character and length (0 when index is not in a word). */
+LP_API int lp_text_word(const lp_text* text, int index, int* first);
+/* Quads covering characters [index, index + count), one per line. Returns how many there are; writes up to
+   cap of them. */
+LP_API int lp_text_selection(const lp_text* text, int index, int count, lp_quad* quads, int cap);
+
+typedef struct lp_search_options {
+    uint32_t size;
+    int match_case;       /* default 0                                                                  */
+    int match_diacritics; /* default 0: "e" also finds "é"                                              */
+    int whole_word;       /* default 0                                                                  */
+} lp_search_options;
+
+LP_API void lp_search_options_init(lp_search_options* options);
+/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space and a
+   hyphen that breaks a word across lines is skipped. Returns 1 and the match, or 0. options may be NULL. */
+LP_API int lp_text_find(const lp_text* text, const char* query, const lp_search_options* options, int start,
+                        int* match_index, int* match_count);
+/* Called for each match, in page order. Indices are those of lp_page_text for that page. Nonzero stops. */
+typedef int (*lp_search_found)(void* user, int page, int match_index, int match_count);
+/* Searches pages first .. last (inclusive; last < 0 means the last page). LP_ERR_CANCELLED when cancel
+   fired. Thread-safe like lp_page_load: run it on a worker. */
+LP_API lp_status lp_document_search(lp_document* doc, const char* query, const lp_search_options* options,
+                                    int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
 
 #ifdef __cplusplus
 }

@@ -76,6 +76,29 @@ static void buildPdf(void) {
     }
 }
 
+/* ---- a PDF from object bodies (numbered from 1, no streams), for fonts and forms ---- */
+
+static size_t buildObjects(char* buf, size_t cap, const char* const* objs, int n) {
+    size_t len = 0, offs[32] = {0};
+    int i;
+    len += (size_t)snprintf(buf + len, cap - len, "%%PDF-1.7\n");
+    for (i = 0; i < n && i < 32 && len < cap; ++i) {
+        offs[i] = len;
+        len += (size_t)snprintf(buf + len, cap - len, "%d 0 obj\n%s\nendobj\n", i + 1, objs[i]);
+    }
+    if (len >= cap) return 0;
+    {
+        const size_t xref = len;
+        len += (size_t)snprintf(buf + len, cap - len, "xref\n0 %d\n0000000000 65535 f \n", n + 1);
+        for (i = 0; i < n && len < cap; ++i)
+            len += (size_t)snprintf(buf + len, cap - len, "%010u 00000 n \n", (unsigned)offs[i]);
+        if (len < cap)
+            len += (size_t)snprintf(buf + len, cap - len, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%u\n%%%%EOF\n",
+                                    n + 1, (unsigned)xref);
+    }
+    return len < cap ? len : 0;
+}
+
 /* ---- helpers ---- */
 
 static const unsigned char* px(const lp_bitmap* b, int x, int y) {
@@ -440,6 +463,87 @@ int main(void) {
         CHECK(lp_tool_result_image(tr, &png, &mime) != NULL && png > 8 && strcmp(mime, "image/png") == 0);
         lp_tool_result_close(tr);
         CHECK(lp_tool_call(doc, "no_such_tool", NULL, NULL, &tr) == LP_ERR_ARGUMENT && tr == NULL);
+        lp_document_close(doc);
+    }
+
+    /* fonts: embedded subset, not embedded, Type3, composite, one only in a form XObject's resources */
+    {
+        static const char* const objs[] = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /Resources 12 0 R >>",
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FontDescriptor 9 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Font /Subtype /Type3 /Encoding << /Differences [0 /a] >> /Resources << >> >>",
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Gothic /Encoding /Identity-H /DescendantFonts [8 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Gothic >>",
+            "<< /Type /FontDescriptor /FontFile2 3 0 R /FontFile3 1 0 R >>", /* not streams: not embedded */
+            "<< /Type /XObject /Subtype /Form /Resources << /Font << /Z 11 0 R >> >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
+            "<< /Font << /A 4 0 R /B 5 0 R /C 6 0 R /D 7 0 R /A2 4 0 R /Bad 99 >> /XObject << /X 10 0 R >> >>",
+        };
+        static char fpdf[4096];
+        const size_t flen = buildObjects(fpdf, sizeof fpdf, objs, (int)(sizeof objs / sizeof objs[0]));
+        lp_fonts* fonts = NULL;
+        lp_font font;
+        lp_cancel* cancel = NULL;
+        CHECK(flen > 0);
+        CHECK(lp_document_open_memory(ctx, fpdf, flen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_cancel_create(&cancel) == LP_OK);
+        lp_cancel_fire(cancel);
+        CHECK(lp_document_fonts(doc, cancel, &fonts) == LP_ERR_CANCELLED && fonts == NULL);
+        lp_cancel_destroy(cancel);
+        CHECK(lp_document_fonts(doc, NULL, &fonts) == LP_OK);
+        CHECK(lp_fonts_count(fonts) == 5);
+        lp_font_init(&font);
+        CHECK(lp_fonts_get(fonts, 0, &font) == LP_OK);
+        CHECK(strcmp(font.name, "Arial") == 0 && font.subset && !font.embedded && font.type == LP_FONT_TYPE_TRUETYPE);
+        CHECK(strcmp(font.substitute, "LiberationSans-Regular") == 0 && !font.substitute_available);
+        CHECK(lp_fonts_get(fonts, 1, &font) == LP_OK);
+        CHECK(strcmp(font.name, "Courier-Bold") == 0 && strcmp(font.substitute, "LiberationMono-Bold") == 0);
+        CHECK(strcmp(font.encoding, "WinAnsiEncoding") == 0 && font.page == 0);
+        CHECK(lp_fonts_get(fonts, 2, &font) == LP_OK);
+        CHECK(font.type == LP_FONT_TYPE_TYPE3 && font.embedded && strcmp(font.substitute, "") == 0);
+        CHECK(strcmp(font.encoding, "custom") == 0 && strcmp(font.name, "") == 0);
+        CHECK(lp_fonts_get(fonts, 3, &font) == LP_OK);
+        CHECK(font.type == LP_FONT_TYPE_CID_TYPE0 && font.composite && strcmp(font.encoding, "Identity-H") == 0);
+        CHECK(lp_fonts_get(fonts, 4, &font) == LP_OK && strcmp(font.name, "Times-Roman") == 0);
+        CHECK(lp_fonts_get(fonts, 5, &font) == LP_ERR_ARGUMENT);
+        lp_fonts_close(fonts);
+        lp_fonts_close(NULL);
+        lp_document_close(doc);
+    }
+
+    /* form report: hybrid XFA with a calculated field */
+    {
+        static const char* const objs[] = {
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /XFA [(template) 6 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R] >>",
+            "<< /FT /Tx /T (a) /Subtype /Widget /Rect [0 0 10 10] /V (1) >>",
+            "<< /FT /Tx /T (sum) /Subtype /Widget /Rect [0 20 10 30] /AA << /C << /S /JavaScript /JS (x) >> >> >>",
+            "<< >>",
+        };
+        static char xpdf[4096];
+        const size_t xlen = buildObjects(xpdf, sizeof xpdf, objs, (int)(sizeof objs / sizeof objs[0]));
+        lp_form_info fi;
+        lp_form* form = NULL;
+        lp_field field;
+        CHECK(lp_document_open_memory(ctx, xpdf, xlen, NULL, NULL, NULL, &doc) == LP_OK);
+        lp_form_info_init(&fi);
+        CHECK(lp_document_form_info(doc, &fi) == LP_OK);
+        CHECK(fi.xfa == LP_XFA_HYBRID && !fi.needs_rendering && fi.has_calculations && !fi.has_scripts);
+        CHECK(fi.field_count == 2);
+        CHECK(lp_document_form(doc, &form) == LP_OK && lp_form_count(form) == 2);
+        lp_field_init(&field);
+        CHECK(lp_form_get(form, 0, &field) == LP_OK && !field.has_calculation);
+        CHECK(lp_form_get(form, 1, &field) == LP_OK && field.has_calculation && !field.has_scripts);
+        lp_form_close(form);
+        lp_document_close(doc);
+        /* the two-page document has no form */
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        lp_form_info_init(&fi);
+        CHECK(lp_document_form_info(doc, &fi) == LP_OK && fi.xfa == LP_XFA_NONE && fi.field_count == 0);
         lp_document_close(doc);
     }
 

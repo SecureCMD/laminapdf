@@ -1,0 +1,42 @@
+# LaminaPdf for .NET
+
+.NET 10 bindings for [LaminaPDF](https://github.com/SecureCMD/laminapdf): open, render and read PDF documents — text,
+Markdown, page layout, search with snippets, outline, metadata, chunks for indexing, and a catalogue of read-only tools
+for AI agents. The native library is included for each supported platform (`runtimes/<rid>/native`).
+
+```csharp
+using LaminaPdf;
+
+using var context = new LaminaContext();
+using var doc = PdfDocument.Open(context, "manual.pdf");
+Console.WriteLine($"{doc.PageCount} pages, {doc.Metadata("Title")}");
+
+using (var page = doc.LoadPage(0))
+{
+    RenderedImage image = page.Render(width: 1200);   // RGBA pixels
+    using var text = page.Text();
+    Console.WriteLine(text.Markdown());
+}
+
+foreach (var hit in doc.Search("warranty"))
+    Console.WriteLine($"page {hit.Page + 1}: {hit.Snippet}");
+
+ToolResult result = doc.CallTool("page_text", """{"page": 1}""");   // for an AI agent; see Lamina.ToolsJson
+```
+
+Pages are numbered from 0, except in the arguments and results of the agent tools, which number them from 1.
+Documents are thread-safe: pages can be loaded, drawn and read from several threads at once. Failures throw
+`LaminaException` with a `Status`; a fired `CancelToken` makes a call throw `OperationCanceledLaminaException`.
+
+## Building
+
+`build-nuget.sh` builds the native library for the machine it runs on and packs `LaminaPdf.<version>.nupkg` into
+`build/dotnet`. Native libraries built on other platforms are added with `NATIVE_DIRS` (folders holding
+`runtimes/<rid>/native/`).
+
+The tests run against a shared build of the library:
+
+```sh
+cmake -S . -B build/shared -DBUILD_SHARED_LIBS=ON -DLAMINA_DOTNET=ON && cmake --build build/shared
+ctest --test-dir build/shared -R dotnet
+```

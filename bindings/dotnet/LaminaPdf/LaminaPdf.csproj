@@ -1,0 +1,35 @@
+<!-- SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+     SPDX-License-Identifier: MIT -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>LaminaPdf</RootNamespace>
+
+    <PackageId>LaminaPdf</PackageId>
+    <Version>0.0.0-local</Version>
+    <Authors>SECURE CODE METADYNAMICS SL</Authors>
+    <Company>SECURE CODE METADYNAMICS SL</Company>
+    <Copyright>Copyright 2026 SECURE CODE METADYNAMICS SL</Copyright>
+    <Description>.NET bindings for LaminaPDF: open, render and read PDF documents (text, Markdown, layout, search, outline, metadata, tools for AI agents).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/SecureCMD/laminapdf</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/SecureCMD/laminapdf</RepositoryUrl>
+    <PackageTags>pdf;render;text;markdown;mcp</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <!-- Native libraries: runtimes/<rid>/native/ under LaminaNativeDir (see build-nuget.sh). -->
+    <None Include="$(LaminaNativeDir)/runtimes/**/*" Condition="'$(LaminaNativeDir)' != ''" Pack="true"
+          PackagePath="runtimes/" />
+  </ItemGroup>
+
+</Project>

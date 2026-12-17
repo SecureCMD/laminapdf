@@ -67,6 +67,10 @@ lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 
 The API is not stable before version 1.0.
 
+### Bindings
+
+- .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LaminaPdf` NuGet package.
+
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
@@ -112,6 +116,7 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
 | `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
+| `LAMINA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
 | `BUILD_SHARED_LIBS` | `OFF` | `liblaminapdf` as a shared library |
 
 `cmake --install build/release --prefix /opt/laminapdf` installs the header, the library (a static build gives

@@ -76,7 +76,10 @@ public:
                 single_ = nullptr;
             } else if (i_ < items_.size()) {
                 Obj so = doc_.resolve(*items_[i_++]);
-                if (so.t != ObjType::Strm) continue;
+                if (so.t != ObjType::Strm) {
+                    missing = true;
+                    continue;
+                }
                 s = so.s;
             } else {
                 return false;
@@ -89,7 +92,9 @@ public:
                 pipeEnd_ = false;
                 fill(b, kPiece);
             } else {
-                doc_.decode(s, b);
+                bool dmg = false;
+                doc_.decode(s, b, true, &dmg);
+                damaged |= dmg;
                 b.push_back('\n');  // streams are separated as if by white space
                 bytes += b.size();
             }
@@ -125,6 +130,8 @@ public:
     }
     double ms = 0;
     uint64_t bytes = 0;
+    bool missing = false;  // a stream of the contents array is missing
+    bool damaged = false;  // a stream's data is damaged
 
 private:
     // Appends pieces to b until it holds 'want' bytes or the stream ends (then with the separating space).
@@ -294,7 +301,10 @@ private:
         const Obj* c = pg.dict->get("Contents");
         if (!c) return;
         Obj co = doc_.resolve(*c);
-        if (co.t != ObjType::Strm && co.t != ObjType::Arr) return;
+        if (co.t != ObjType::Strm && co.t != ObjType::Arr) {
+            problem(kProblemMissingContent);
+            return;
+        }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
         ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
         const uint8_t* p = nullptr;
@@ -307,6 +317,8 @@ private:
         }
         out_.st.decodeMs += chain.ms;
         out_.st.contentBytes += chain.bytes;
+        if (chain.missing) problem(kProblemMissingContent);
+        if (chain.damaged) problem(kProblemStreamData);
     }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
@@ -408,6 +420,23 @@ private:
     std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
+    int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
+
+    LAMINA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
+    // A token longer than three characters: an operand keyword, or an unknown operator.
+    LAMINA_NOINLINE void longToken(std::string_view t) {
+        if (t != "true" && t != "false" && t != "null") otherOperator(0);
+    }
+    // An operator the interpreter does not execute: valid ones are ignored, others are syntax errors unless
+    // inside BX/EX. 'k' is the operator's packed name (K), 0 for one longer than three characters.
+    LAMINA_NOINLINE void otherOperator(uint32_t k) {
+        switch (k) {
+            case K("BX"): ++compat_; return;
+            case K("EX"): if (compat_ > 0) --compat_; return;
+            case K("d0"): case K("d1"): case K("MP"): case K("DP"): case K("ID"): case K("EI"): return;
+            default: if (compat_ == 0) problem(kProblemSyntax); return;
+        }
+    }
 
     // per-run state (saved/restored around recursion)
     struct Ctx {
@@ -600,6 +629,7 @@ private:
         if (c.res)
             if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.dictOf(*o);
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
+        if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
         CSInfo* r = info.get();
         cs_.emplace(key, std::move(info));
@@ -626,13 +656,15 @@ private:
         std::string_view name;
         for (int i = 0; i < nops_; ++i)
             if (ops_[i].k == 1) name = ops_[i].s;
-        if (name.empty() || !c.res) return 0;
-        const Obj* po = c.res->get("Pattern");
+        if (name.empty()) return 0;
+        const Obj* po = c.res ? c.res->get("Pattern") : nullptr;
         const Dict* pd = po ? doc_.dictOf(*po) : nullptr;
         const Obj* e = pd ? pd->get(name) : nullptr;
-        if (!e) return 0;
-        const Dict* d = doc_.dictOf(*e);
-        if (!d) return 0;
+        const Dict* d = e ? doc_.dictOf(*e) : nullptr;
+        if (!d) {
+            problem(kProblemResource);
+            return 0;
+        }
         const Obj* pt = d->get("PatternType");
         if (pt && doc_.resolve(*pt).num() == 1) return tilingRef(c, *e, fill);
         if (!pt || doc_.resolve(*pt).num() != 2) return 0;
@@ -1155,7 +1187,10 @@ private:
             if (const Obj* f = c.res->get("Font"))
                 if (const Dict* fonts = doc_.dictOf(*f))
                     if (const Obj* e = fonts->get(name)) fd = doc_.dictOf(*e);
-        if (!fd) return nullptr;
+        if (!fd) {
+            problem(kProblemResource);
+            return nullptr;
+        }
         auto it = fonts_.find(fd);
         if (it != fonts_.end()) return it->second.get();
         auto fi = std::make_unique<FontInfo>();
@@ -1205,6 +1240,7 @@ private:
         }
         if (opt_.fonts) {
             fi->prog = opt_.fonts->get(doc_, fd);
+            if (fi->prog && fi->prog->embeddedDamaged()) problem(kProblemFont);
             fi->pageIdx = uint16_t(std::min<size_t>(out_.fonts.size(), 65535));
             out_.fonts.push_back(fi->prog);
         }
@@ -1331,14 +1367,15 @@ private:
     }
 
     void doXObject(Ctx& c, std::string_view name) {
-        if (!c.res) return;
-        const Obj* xo = c.res->get("XObject");
+        const Obj* xo = c.res ? c.res->get("XObject") : nullptr;
         const Dict* xd = xo ? doc_.dictOf(*xo) : nullptr;
         const Obj* e = xd ? xd->get(name) : nullptr;
-        if (!e) return;
+        Obj so = e ? doc_.resolve(*e) : Obj();
+        if (so.t != ObjType::Strm) {
+            problem(kProblemResource);
+            return;
+        }
         uint64_t key = e->t == ObjType::Ref ? e->ref.num : uint64_t(reinterpret_cast<uintptr_t>(e));
-        Obj so = doc_.resolve(*e);
-        if (so.t != ObjType::Strm) return;
         const Dict* sd = so.s->dict;
         const Obj* st = sd->get("Subtype");
         uint16_t xocg = c.ocg;
@@ -1359,6 +1396,7 @@ private:
             Cmd cmd{Op::Image, 0, ocg, 0, mi, key, 0, {}};
             if (opt_.images) {
                 ImageEntry* ie = opt_.images->get(doc_, is);
+                if (ie->w <= 0 || ie->h <= 0) problem(kProblemImage);
                 cmd.b = uint32_t(out_.images.size());
                 out_.images.push_back(ie);
                 if (ie->stencil) {
@@ -1481,7 +1519,9 @@ private:
                  const Mat& bbm, bool uncolored = false) {
         std::vector<uint8_t> buf;
         auto t0 = std::chrono::steady_clock::now();
-        doc_.decode(s, buf);
+        bool damaged = false;
+        doc_.decode(s, buf, true, &damaged);
+        if (damaged) problem(kProblemStreamData);
         out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         out_.st.contentBytes += buf.size();
         GState g = g0;
@@ -1869,6 +1909,7 @@ private:
                 case '}':
                 case ')':
                     ++p;
+                    problem(kProblemSyntax);
                     continue;
                 default:
                     break;
@@ -1899,6 +1940,8 @@ private:
                     cancelled_ = true;
                     return;
                 }
+            } else {
+                longToken(std::string_view(reinterpret_cast<const char*>(s), len));
             }
             nops_ = 0;
             arr_.clear();
@@ -1958,6 +2001,7 @@ private:
                 end = np + nn;
             }
         }
+        if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
         // unwind
         while (!c.stack.empty()) {
             int d = c.stack.back().clipDepth;
@@ -2237,11 +2281,14 @@ private:
                 if (nops_ > 0 && ops_[0].k == 1) doXObject(c, ops_[0].s);
                 break;
             case K("sh"): {
-                if (nops_ < 1 || ops_[0].k != 1 || !c.res) break;
-                const Obj* so = c.res->get("Shading");
+                if (nops_ < 1 || ops_[0].k != 1) break;
+                const Obj* so = c.res ? c.res->get("Shading") : nullptr;
                 const Dict* sd = so ? doc_.dictOf(*so) : nullptr;
                 const Obj* e = sd ? sd->get(ops_[0].s) : nullptr;
-                if (!e) break;
+                if (!e) {
+                    problem(kProblemResource);
+                    break;
+                }
                 uint16_t si = shadingRef(c, *e, g.ctm, false);
                 if (!si) break;
                 DL& dl = out_.dls[c.dl];
@@ -2288,7 +2335,7 @@ private:
                 }
                 break;
             }
-            default: break;
+            default: otherOperator(k); break;
         }
     }
 
@@ -2409,11 +2456,13 @@ private:
     }
 
     void extGState(Ctx& c, std::string_view name) {
-        if (!c.res) return;
-        const Obj* eg = c.res->get("ExtGState");
+        const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
         const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
         const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
-        if (!d) return;
+        if (!d) {
+            problem(kProblemResource);
+            return;
+        }
         GState& g = c.gs;
         for (auto& [k, v0] : d->v) {
             Obj v = doc_.resolve(v0);

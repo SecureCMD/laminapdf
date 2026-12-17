@@ -547,6 +547,44 @@ int main(void) {
         lp_document_close(doc);
     }
 
+    /* repair report: nothing for a sound file; a file cut before its cross-reference, with an unknown operator */
+    {
+        static char damaged[4096];
+        lp_repair rep[16];
+        size_t cut = 0;
+        int n, i, rebuilt = 0, trailer = 0;
+        char* op;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_document_repairs(doc, rep, 16) == 0);
+        CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK);
+        CHECK(lp_page_problems(page) == 0);
+        lp_page_close(page);
+        lp_document_close(doc);
+        CHECK(lp_document_repairs(NULL, rep, 16) == 0 && lp_page_problems(NULL) == 0);
+
+        memcpy(damaged, g_pdf, g_pdfLen);
+        while (cut + 5 < g_pdfLen && memcmp(damaged + cut, "xref\n", 5) != 0) ++cut;
+        op = strstr(damaged, " rg ");
+        CHECK(op != NULL);
+        if (op) memcpy(op, " zz ", 4);
+        CHECK(lp_document_open_memory(ctx, damaged, cut, NULL, NULL, NULL, &doc) == LP_OK);
+        n = lp_document_repairs(doc, NULL, 0);
+        CHECK(n >= 2 && n <= 16);
+        CHECK(lp_document_repairs(doc, rep, 1) == n);
+        CHECK(lp_document_repairs(doc, rep, 16) == n);
+        for (i = 0; i < n && i < 16; ++i) {
+            CHECK(rep[i].count > 0);
+            rebuilt += rep[i].code == LP_REPAIR_XREF_REBUILT;
+            trailer += rep[i].code == LP_REPAIR_TRAILER_MISSING;
+        }
+        CHECK(rebuilt == 1 && trailer == 1);
+        CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK);
+        CHECK(lp_page_problems(page) == LP_PROBLEM_CONTENT_SYNTAX);
+        CHECK(lp_page_dropped(page) == 0);
+        lp_page_close(page);
+        lp_document_close(doc);
+    }
+
     /* trimming with nothing cached, and closing NULL handles, are harmless */
     lp_context_trim(ctx, 0);
     lp_document_close(NULL);

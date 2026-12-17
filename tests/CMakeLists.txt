@@ -10,6 +10,7 @@ add_executable(lamina_tests
   test_function.cpp
   test_render.cpp
   test_c_api.cpp
+  test_repair.cpp
   test_text.cpp
   test_nav.cpp
   test_tools.cpp

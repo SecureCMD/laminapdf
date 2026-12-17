@@ -3,6 +3,7 @@
 // A PDF document: cross-reference loading (tables, streams, hybrid files, incremental updates), repair of
 // damaged files, lazy object loading, decryption, stream decoding and the page tree.
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -24,6 +25,23 @@ class StandardSecurity;
 
 // What a page is drawn for: selects annotations by their flags and optional content by its usage.
 enum RenderIntent : int { kIntentView = 0, kIntentPrint = 1, kIntentExport = 2 };
+// Damage found in a file and worked around. Each is counted once per place found (object, stream, section).
+enum class Repair : uint8_t {
+    XrefRebuilt,      // the cross-reference was rebuilt by scanning the file
+    XrefDamaged,      // a cross-reference section (or the startxref pointer to it) could not be read
+    XrefOffset,       // a cross-reference entry does not point to its object
+    Truncated,        // the end of the file (startxref, %%EOF) is missing
+    TrailerMissing,   // no trailer: the catalog was found by scanning
+    ObjectMissing,    // a reference to an object the file does not contain
+    ObjectDamaged,    // an object whose syntax ends before its endobj
+    StreamLength,     // a stream's /Length is wrong or missing: its end was found by scanning
+    ObjectStream,     // an object stream that is unreadable or lacks an object it should hold
+    PageTree,         // page tree nodes that are unreadable or repeated, or a /Count that does not match
+    StreamData,       // compressed stream data damaged or cut short: decoded up to the damage
+    Encryption,       // an unusable encryption dictionary, ignored
+    DuplicateObject,  // an object number found more than once while scanning: the last one is used
+};
+constexpr size_t kRepairKinds = size_t(Repair::DuplicateObject) + 1;
 
 struct Page {
     const Dict* dict = nullptr;
@@ -55,7 +73,8 @@ public:
     // Decrypts and runs the stream's filter chain. With 'stopAtImageFilters', decoding stops before the first
     // image codec that is not handled here (DCT, JPX) and returns the data still encoded with it; otherwise
     // such a filter is an error. CCITT and JBIG2 are decoded here.
-    bool decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters = true);
+    // 'damaged', when given, is set when the stream's data is damaged (it is then decoded up to the damage).
+    bool decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters = true, bool* damaged = nullptr);
     // Streams the rows of an image stream whose only filter is FlateDecode (with or without a PNG predictor)
     // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
@@ -83,6 +102,11 @@ public:
     const Dict* catalog();
     bool encrypted() const { return security_ != nullptr; }
     bool repaired() const { return repaired_; }
+    // How many times each kind of damage has been found so far. Objects and streams are read as they are
+    // needed, so counts grow as the document is used. Thread-safe.
+    uint32_t repairCount(Repair r) const { return repairs_[size_t(r)].load(std::memory_order_relaxed); }
+    // Counts 'r' at 'key' (an object number, offset or address) unless it was counted there before.
+    void noteRepair(Repair r, uint64_t key);
     size_t fileSize() const { return size_; }
     const ByteSource& source() const { return *source_; }
     size_t objectCount() const { return xref_.size(); }
@@ -146,7 +170,8 @@ private:
     void walkFinish();
     Obj scratchResolve(const Obj& o);
     Obj loadObject(uint32_t num);
-    Obj parseIndirectAt(uint64_t off);
+    // 'expect': the object number the cross-reference gives for 'off' (checked when not negative).
+    Obj parseIndirectAt(uint64_t off, int64_t expect = -1);
     ObjStm* objStm(uint32_t num);
     bool setupEncryption(const std::string& password, std::string& err);
     void decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth = 0);
@@ -192,6 +217,9 @@ private:
     std::unordered_map<uint32_t, bool> ocAuto_[3];  // per intent: group -> on, from the default configuration
     std::unordered_map<uint64_t, const Stream*> inline_;
     std::recursive_mutex mu_;
+    std::atomic<uint32_t> repairs_[kRepairKinds]{};
+    std::mutex repairMu_;  // guards repairSeen_ only
+    std::unordered_set<uint64_t> repairSeen_;
 };
 
 }  // namespace lamina

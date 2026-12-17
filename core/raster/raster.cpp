@@ -1181,7 +1181,11 @@ private:
     // ---- images -------------------------------------------------------------------------------
     // Inverse-mapped, bilinear sampling from the mip level that matches the device resolution.
     void image(const DL& d, const Cmd& c, const Mat& M) {
-        if (c.b >= pd_.images.size() || !pd_.images[c.b] || pd_.images[c.b]->unsupported) return;
+        if (c.b >= pd_.images.size() || !pd_.images[c.b]) return;
+        if (pd_.images[c.b]->unsupported) {
+            st.problems |= kProblemImage;
+            return;
+        }
         ImageEntry& ie = *pd_.images[c.b];
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
@@ -1192,7 +1196,10 @@ private:
         int denom = ie.denomFor(need);
         bool tiled = ie.tiledAt(denom);
         const ImageLevel* L = tiled ? nullptr : ie.level(need);
-        if (!tiled && (!L || L->w <= 0 || L->h <= 0)) return;
+        if (!tiled && (!L || L->w <= 0 || L->h <= 0)) {
+            if (!L) st.problems |= kProblemImage;
+            return;
+        }
         // Tiled: grid of tile pointers covering this band's part of the image.
         int tr[4] = {0, 0, -1, -1};
         std::vector<const ImageLevel*> tg;
@@ -3127,6 +3134,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         *st = {};
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->dropped |= s.dropped;
+            st->problems |= s.problems;
             st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();

@@ -11,6 +11,12 @@
  * - Structs that start with a 'size' field are initialized with their *_init function before use, which sets
  *   'size' and the defaults. Fields may be added at the end in later versions.
  * - Strings are UTF-8 and NUL-terminated, file paths included, on every platform.
+ * - Functions that take (buf, cap) and return a size_t copy at most cap - 1 bytes and a terminating NUL into
+ *   buf (when cap > 0) and return the full length without the NUL: call with (NULL, 0) to size the buffer.
+ * - Lists (outline, links, annotations, attachments, form fields, structure) are copies that own their data:
+ *   they stay valid after the page or document they come from is closed. *_count gives the number of items,
+ *   *_get fills a struct whose strings live as long as the list, and a list may be read from any number of
+ *   threads at once.
  * - Thread safety: a context and a document may be used from any number of threads at once. A loaded page
  *   is immutable: any number of threads may render it at the same time.
  * - Until version 1.0, anything in this API may change between releases.

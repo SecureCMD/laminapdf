@@ -38,12 +38,13 @@ struct Json {
     double n = 0;
     std::string s;
     std::vector<Json> a;
-    std::vector<std::pair<std::string, Json>> o;
+    std::vector<std::string> keys;  // object members: keys[i] names vals[i]
+    std::vector<Json> vals;
 
     const Json* get(std::string_view key) const {
         if (t != Obj) return nullptr;
-        for (const auto& [k, v] : o)
-            if (k == key) return &v;
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (keys[i] == key) return &vals[i];
         return nullptr;
     }
 };
@@ -160,7 +161,8 @@ private:
                     if (p_ >= e_ || *p_ != ':') return false;
                     ++p_;
                     if (!value(item, depth + 1)) return false;
-                    v.o.emplace_back(std::move(key), std::move(item));
+                    v.keys.push_back(std::move(key));
+                    v.vals.push_back(std::move(item));
                 } else {
                     if (!value(item, depth + 1)) return false;
                     v.a.push_back(std::move(item));

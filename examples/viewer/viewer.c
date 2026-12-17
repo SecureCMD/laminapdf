@@ -51,6 +51,7 @@ typedef struct Result {
     void* pixels;
     double load_ms, ms; /* load_ms: 0 when the page was already loaded */
     unsigned dropped;
+    lp_text* text;      /* the page's text, the first time the page is delivered */
     char error[256];
 } Result;
 
@@ -69,6 +70,7 @@ static struct {
 static lp_page* worker_page;
 static lp_document* worker_page_doc;
 static int worker_page_index = -1;
+static bool worker_text_sent; /* the text of worker_page has reached the main thread */
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
@@ -93,8 +95,10 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
         }
         worker_page_doc = doc;
         worker_page_index = j->page;
+        worker_text_sent = false;
         r->load_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
     }
+    if (!worker_text_sent && lp_page_text(worker_page, &r->text) != LP_OK) r->text = NULL;
     const Uint64 t1 = SDL_GetTicksNS();
 
     lp_page_box box;
@@ -154,8 +158,14 @@ static int SDLCALL worker_main(void* unused) {
         W.busy = false;
         if (r.status == LP_ERR_CANCELLED) {
             SDL_free(r.pixels);
+            lp_text_close(r.text); /* sent with the next result instead */
         } else {
-            if (W.has_result) SDL_free(W.result.pixels);
+            if (W.has_result) {
+                SDL_free(W.result.pixels);
+                if (!r.text && W.result.text && W.result.job.page == r.job.page) r.text = W.result.text;
+                else lp_text_close(W.result.text);
+            }
+            if (r.text) worker_text_sent = true;
             W.result = r;
             W.has_result = true;
             SDL_Event e;
@@ -200,7 +210,7 @@ static lp_document* worker_set_document(lp_document* doc) {
 /* Viewer state                                                                                      */
 
 typedef enum Fit { FIT_PAGE, FIT_WIDTH, FIT_NONE } Fit;
-typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD } Input;
+typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND } Input;
 
 static struct {
     SDL_Window* window;
@@ -215,6 +225,16 @@ static struct {
     int pages;
     int page;
     double page_w, page_h; /* displayed page size in points (rotation applied) */
+    lp_page_box box;       /* of the current page */
+
+    lp_text* text;         /* text of page text_page, from the render worker */
+    int text_page;
+    int sel_page, sel_a, sel_b; /* selection: anchor and moving end, characters; sel_page -1: none */
+    bool selecting;
+    char query[128];
+    int hit_page, hit_index, hit_count; /* current search match; hit_page -1: none */
+    bool hit_reveal;                    /* scroll the match into view once its text is here */
+    bool select_all_pending;            /* --select-all: once the text is here */
 
     Fit fit;
     double page_px; /* displayed page width in pixels */
@@ -224,7 +244,7 @@ static struct {
     double wheel; /* accumulated wheel steps for page turns */
 
     Input input;
-    char text[128];
+    char input_text[128];
 
     Job requested;
     bool any_requested;
@@ -258,9 +278,12 @@ static struct {
     double tap_x, tap_y;
     bool flinging;
     Uint64 fling_time;
+    Uint64 down_time;
+    bool long_press; /* the finger is selecting text */
 } T;
 
 #define TAP_MS 280
+#define LONG_PRESS_MS 500
 
 static void message(const char* text) {
     SDL_strlcpy(V.message, text, sizeof V.message);
@@ -322,10 +345,12 @@ static void go_to(int page, bool from_bottom) {
     if (lp_document_page_box(V.doc, page, &box) != LP_OK) { /* still being read: keep the last size */
         box.x0 = box.y0 = 0, box.x1 = V.page_w > 0 ? V.page_w : 612, box.y1 = V.page_h > 0 ? V.page_h : 792;
     }
+    V.box = box;
     const bool swap = box.rotate == 90 || box.rotate == 270;
     const double w = SDL_fabs(box.x1 - box.x0), h = SDL_fabs(box.y1 - box.y0);
     const double nw = swap ? h : w, nh = swap ? w : h;
     if (V.fit == FIT_NONE && V.page_w > 0) V.page_px *= nw / V.page_w; /* same scale across page sizes */
+    if (page != V.page) V.sel_page = -1, V.selecting = false;
     V.page = page;
     V.page_w = nw > 0 ? nw : 1;
     V.page_h = nh > 0 ? nh : 1;
@@ -356,7 +381,195 @@ static void request_render(void) {
     worker_request(&j);
 }
 
+/* ------------------------------------------------------------------------------------------------ */
+/* Text: selection and search                                                                        */
+
+/* Page units -> window pixels for the current view. */
+static void view_matrix(double m[6]) {
+    lp_fit_matrix(&V.box, (int)SDL_lround(V.page_px), 1.0, m);
+    m[4] += V.ox, m[5] += V.oy;
+}
+
+static void to_window(const double m[6], double x, double y, float* wx, float* wy) {
+    *wx = (float)(m[0] * x + m[2] * y + m[4]);
+    *wy = (float)(m[1] * x + m[3] * y + m[5]);
+}
+
+static bool to_page(double wx, double wy, double* x, double* y) {
+    double m[6];
+    view_matrix(m);
+    const double det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0) return false;
+    const double dx = wx - m[4], dy = wy - m[5];
+    *x = (m[3] * dx - m[2] * dy) / det;
+    *y = (m[0] * dy - m[1] * dx) / det;
+    return true;
+}
+
+static bool have_text(void) { return V.doc && V.text && V.text_page == V.page; }
+
+/* The character under a window point, else the nearest one within a finger's width; -1 when none. */
+static int char_at(double wx, double wy) {
+    double x, y;
+    if (!have_text() || !to_page(wx, wy, &x, &y)) return -1;
+    const double tol = 24 * SDL_GetWindowPixelDensity(V.window) * V.page_w / V.page_px;
+    return lp_text_hit(V.text, x, y, tol);
+}
+
+static void clear_selection(void) {
+    V.sel_page = -1;
+    V.selecting = false;
+}
+
+static void select_all(void) {
+    if (!have_text() || lp_text_count(V.text) == 0) return;
+    V.sel_page = V.page, V.sel_a = 0, V.sel_b = lp_text_count(V.text) - 1;
+}
+
+static void copy_selection(void) {
+    if (V.sel_page != V.page || !have_text()) return;
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    const size_t len = lp_text_utf8(V.text, a, n, NULL, 0);
+    char* s = (char*)SDL_malloc(len + 1);
+    if (!s) return;
+    lp_text_utf8(V.text, a, n, s, len + 1);
+    SDL_SetClipboardText(s);
+    SDL_free(s);
+    message("Copied");
+}
+
+/* Translucent quads over characters [first, first + count) of the current page. */
+static void draw_range(int first, int count, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    lp_quad q[64];
+    const int n = SDL_min(64, lp_text_selection(V.text, first, count, q, 64));
+    double m[6];
+    view_matrix(m);
+    static const int idx[6] = {0, 1, 2, 0, 2, 3};
+    const SDL_FColor c = {r / 255.f, g / 255.f, b / 255.f, a / 255.f};
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    for (int i = 0; i < n; ++i) {
+        const double p[8] = {q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].x2, q[i].y2, q[i].x3, q[i].y3};
+        SDL_Vertex v[4];
+        for (int k = 0; k < 4; ++k) {
+            SDL_zero(v[k]);
+            to_window(m, p[2 * k], p[2 * k + 1], &v[k].position.x, &v[k].position.y);
+            v[k].color = c;
+        }
+        SDL_RenderGeometry(V.renderer, NULL, v, 4, idx, 6);
+    }
+}
+
+/* Scrolls the current match into view once the page's text is here. */
+static void reveal_hit(void) {
+    if (!V.hit_reveal || V.hit_page != V.page || !have_text()) return;
+    V.hit_reveal = false;
+    lp_quad q;
+    if (lp_text_selection(V.text, V.hit_index, V.hit_count, &q, 1) < 1) return;
+    double m[6];
+    view_matrix(m);
+    const double p[8] = {q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3};
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int k = 0; k < 4; ++k) {
+        float x, y;
+        to_window(m, p[2 * k], p[2 * k + 1], &x, &y);
+        x0 = SDL_min(x0, x), y0 = SDL_min(y0, y), x1 = SDL_max(x1, x), y1 = SDL_max(y1, y);
+    }
+    int ww, wh;
+    window_px(&ww, &wh);
+    const float margin = 40 * SDL_GetWindowPixelDensity(V.window);
+    if (x0 >= margin && y0 >= margin && x1 <= ww - margin && y1 <= wh - margin) return;
+    pan(ww / 2.0 - (x0 + x1) / 2, wh / 2.0 - (y0 + y1) / 2);
+}
+
+/* Document search on its own thread: from a page to the end, then from the start. */
+static struct {
+    SDL_Thread* thread;
+    lp_cancel* cancel;
+    lp_document* doc;
+    char query[128];
+    int start;
+    int page, index, count; /* the match; page -1: none */
+    Sint32 serial;
+    Uint32 event;
+} S;
+
+static int SDLCALL found_first(void* user, int page, int index, int count) {
+    (void)user;
+    S.page = page, S.index = index, S.count = count;
+    return 1;
+}
+
+static int SDLCALL search_main(void* serial) {
+    S.page = -1;
+    lp_status st = lp_document_search(S.doc, S.query, NULL, S.start, -1, found_first, NULL, S.cancel);
+    if (st == LP_OK && S.page < 0 && S.start > 0)
+        st = lp_document_search(S.doc, S.query, NULL, 0, S.start - 1, found_first, NULL, S.cancel);
+    if (st != LP_ERR_CANCELLED) {
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = S.event;
+        e.user.code = (Sint32)(intptr_t)serial;
+        SDL_PushEvent(&e);
+    }
+    return 0;
+}
+
+static void search_stop(void) {
+    if (!S.thread) return;
+    lp_cancel_fire(S.cancel);
+    SDL_WaitThread(S.thread, NULL);
+    S.thread = NULL;
+    lp_cancel_reset(S.cancel);
+}
+
+static void search_pages(int start) {
+    search_stop();
+    S.doc = V.doc;
+    SDL_strlcpy(S.query, V.query, sizeof S.query);
+    S.start = start;
+    S.serial++;
+    S.thread = SDL_CreateThread(search_main, "search", (void*)(intptr_t)S.serial);
+    if (S.thread) message("Searching...");
+}
+
+static void search_done(Sint32 serial) {
+    if (serial != S.serial || !S.thread) return; /* a search that was replaced */
+    SDL_WaitThread(S.thread, NULL);
+    S.thread = NULL;
+    if (S.page < 0) {
+        V.hit_page = -1;
+        message("No matches");
+        return;
+    }
+    message("");
+    V.hit_page = S.page, V.hit_index = S.index, V.hit_count = S.count, V.hit_reveal = true;
+    if (S.page != V.page) go_to(S.page, false);
+    reveal_hit();
+}
+
+/* The match after the current one: on this page if there is one, else on the pages after it. */
+static void find_next(void) {
+    if (!V.doc || !V.query[0]) return;
+    if (!have_text()) {
+        search_pages(V.page);
+        return;
+    }
+    int i, n;
+    const int from = V.hit_page == V.page ? V.hit_index + 1 : 0;
+    if (lp_text_find(V.text, V.query, NULL, from, &i, &n)) {
+        V.hit_page = V.page, V.hit_index = i, V.hit_count = n, V.hit_reveal = true;
+        reveal_hit();
+        return;
+    }
+    search_pages((V.page + 1) % V.pages);
+}
+
 static void close_document(void) {
+    search_stop();
+    lp_text_close(V.text);
+    V.text = NULL;
+    V.hit_page = -1;
+    clear_selection();
     lp_document* old = worker_set_document(NULL);
     lp_document_close(old);
     V.doc = NULL;
@@ -387,10 +600,13 @@ static lp_status open_source(const char* path, const char* password, lp_document
 
 static void start_input(Input kind) {
     V.input = kind;
-    V.text[0] = 0;
+    V.input_text[0] = 0;
+    if (kind == INPUT_FIND) SDL_strlcpy(V.input_text, V.query, sizeof V.input_text);
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
-                          kind == INPUT_GOTO ? SDL_TEXTINPUT_TYPE_NUMBER : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
+                          kind == INPUT_GOTO   ? SDL_TEXTINPUT_TYPE_NUMBER
+                          : kind == INPUT_FIND ? SDL_TEXTINPUT_TYPE_TEXT
+                                               : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
     SDL_StartTextInputWithProperties(V.window, props);
     SDL_DestroyProperties(props);
 }
@@ -461,7 +677,18 @@ static void take_result(void) {
     if (!has) return;
     if (r.job.doc_gen != V.doc_gen) {
         SDL_free(r.pixels);
+        lp_text_close(r.text);
         return;
+    }
+    if (r.text) {
+        lp_text_close(V.text);
+        V.text = r.text;
+        V.text_page = r.job.page;
+        if (V.select_all_pending && V.text_page == V.page) {
+            V.select_all_pending = false;
+            select_all();
+        }
+        reveal_hit();
     }
     if (r.status != LP_OK) {
         char m[300];
@@ -490,8 +717,9 @@ static void text_at(float x, float y, const char* s) { SDL_RenderDebugText(V.ren
 static float ui_scale(void) { return SDL_max(1.0f, SDL_roundf(SDL_GetWindowDisplayScale(V.window) * 1.5f)); }
 
 /* Toolbar, for touch screens: a row of buttons along the bottom edge. */
-typedef enum Button { B_OPEN, B_PREV, B_NEXT, B_GOTO, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT } Button;
-static const char* const button_label[B_COUNT] = {"Open", "<", ">", "Go to", "Fit", "Width", "Thin", "Info", "Shot"};
+typedef enum Button { B_OPEN, B_PREV, B_NEXT, B_GOTO, B_FIND, B_COPY, B_FIT, B_WIDTH, B_THIN, B_INFO, B_SHOT, B_COUNT } Button;
+static const char* const button_label[B_COUNT] = {"Open", "<", ">", "Go to", "Find", "Copy",
+                                                  "Fit", "Width", "Thin", "Info", "Shot"};
 
 static SDL_FRect toolbar_rect(void) {
     int ww, wh;
@@ -566,6 +794,9 @@ static void draw(void) {
                                    (float)(V.shown.h * k)};
             SDL_RenderTexture(V.renderer, V.tex, NULL, &dst);
         }
+        if (have_text() && V.hit_page == V.page) draw_range(V.hit_index, V.hit_count, 255, 200, 0, 110);
+        if (have_text() && V.sel_page == V.page)
+            draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
     } else {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
         const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
@@ -599,11 +830,14 @@ static void draw(void) {
         if (V.has_shown && V.shown.dropped) lines[n++] = "some content was left out by safety limits";
     }
     if (V.input == INPUT_GOTO) {
-        SDL_snprintf(l2, sizeof l2, "Go to page (1-%d): %s_", V.pages, V.text);
+        SDL_snprintf(l2, sizeof l2, "Go to page (1-%d): %s_", V.pages, V.input_text);
+        lines[n++] = l2;
+    } else if (V.input == INPUT_FIND) {
+        SDL_snprintf(l2, sizeof l2, "Find: %s_", V.input_text);
         lines[n++] = l2;
     } else if (V.input == INPUT_PASSWORD) {
         char stars[128];
-        const size_t len = SDL_min(SDL_strlen(V.text), sizeof stars - 1);
+        const size_t len = SDL_min(SDL_strlen(V.input_text), sizeof stars - 1);
         SDL_memset(stars, '*', len);
         stars[len] = 0;
         SDL_snprintf(l2, sizeof l2, "Password: %s_", stars);
@@ -622,6 +856,9 @@ static void draw(void) {
             "Left, PgUp          previous page",
             "Home, End           first, last page",
             "G                   go to page",
+            "Ctrl+F, N or F3     find, next match",
+            "Shift+drag          select text (Ctrl+A: the whole page)",
+            "Ctrl+C              copy the selection",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -637,7 +874,8 @@ static void draw(void) {
             "Q                   quit",
             "",
             "Touch: pinch to zoom, drag to move, double tap to zoom in / fit,",
-            "swipe or tap the side edges to turn pages, tap to show the toolbar.",
+            "swipe or tap the side edges to turn pages, tap to show the toolbar,",
+            "press and hold on text to select it, then drag.",
         };
         const int nk = (int)(sizeof keys / sizeof keys[0]);
         draw_text_panel(scale, -1, -1, keys, nk);
@@ -646,7 +884,8 @@ static void draw(void) {
         SDL_LockMutex(W.lock);
         const bool idle = !W.busy && !W.has_job && !W.has_result;
         SDL_UnlockMutex(W.lock);
-        const bool ready = !V.doc || (idle && V.has_shown && same_job(&V.shown.job, &V.requested));
+        const bool ready = !V.doc || (idle && !S.thread && !V.hit_reveal && !V.select_all_pending && V.has_shown &&
+                                      same_job(&V.shown.job, &V.requested));
         if (ready) {
             SDL_Surface* shot = SDL_RenderReadPixels(V.renderer, NULL);
             if (!shot || !SDL_SavePNG(shot, V.screenshot)) SDL_Log("screenshot: %s", SDL_GetError());
@@ -677,12 +916,18 @@ static void finish_input(bool accept) {
     SDL_StopTextInput(V.window);
     if (!accept) return;
     if (in == INPUT_GOTO) {
-        const int p = SDL_atoi(V.text);
+        const int p = SDL_atoi(V.input_text);
         if (p >= 1) go_to(p - 1, false);
+    } else if (in == INPUT_FIND) {
+        if (SDL_strcmp(V.input_text, V.query) != 0) { /* a new query starts on this page */
+            SDL_strlcpy(V.query, V.input_text, sizeof V.query);
+            V.hit_page = -1;
+        }
+        find_next();
     } else if (in == INPUT_PASSWORD) {
         char pw[128];
-        SDL_strlcpy(pw, V.text, sizeof pw);
-        SDL_memset(V.text, 0, sizeof V.text);
+        SDL_strlcpy(pw, V.input_text, sizeof pw);
+        SDL_memset(V.input_text, 0, sizeof V.input_text);
         open_document(V.path, pw);
         SDL_memset(pw, 0, sizeof pw);
     }
@@ -706,6 +951,8 @@ static void press(int button) {
     case B_PREV: go_to(V.page - 1, false); break;
     case B_NEXT: go_to(V.page + 1, false); break;
     case B_GOTO: if (V.doc) start_input(INPUT_GOTO); break;
+    case B_FIND: if (V.doc) start_input(INPUT_FIND); break;
+    case B_COPY: copy_selection(); break;
     case B_FIT: V.fit = FIT_PAGE; apply_fit(); break;
     case B_WIDTH: V.fit = FIT_WIDTH; apply_fit(); break;
     case B_THIN: V.thin_lines = !V.thin_lines; break;
@@ -721,13 +968,25 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     if (V.input != INPUT_NONE) {
         if (k->key == SDLK_ESCAPE || k->key == SDLK_AC_BACK) finish_input(false);
         if (k->key == SDLK_RETURN || k->key == SDLK_KP_ENTER) finish_input(true);
-        if (k->key == SDLK_BACKSPACE && V.text[0]) V.text[SDL_strlen(V.text) - 1] = 0;
+        if (k->key == SDLK_BACKSPACE && V.input_text[0]) { /* one whole UTF-8 character */
+            size_t n = SDL_strlen(V.input_text);
+            while (n > 0 && ((unsigned char)V.input_text[--n] & 0xC0) == 0x80) {}
+            V.input_text[n] = 0;
+        }
         return true;
     }
+    const bool cmd = (k->mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    if (cmd && k->key == SDLK_C) copy_selection();
+    else if (cmd && k->key == SDLK_A) select_all();
+    else if (cmd && k->key == SDLK_F) { if (V.doc) start_input(INPUT_FIND); }
+    else if (cmd && k->key == SDLK_O) show_open_dialog();
+    if (cmd) return true;
     switch (k->key) {
     case SDLK_Q: return false;
+    case SDLK_F3: case SDLK_N: find_next(); break;
     case SDLK_ESCAPE: case SDLK_AC_BACK:
         if (V.help) V.help = false;
+        else if (V.sel_page >= 0 || V.hit_page >= 0) V.sel_page = V.hit_page = -1;
         else if (V.toolbar && k->key == SDLK_AC_BACK) V.toolbar = false;
         else return false;
         break;
@@ -766,8 +1025,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
 static void text_input(const char* s) {
     for (; *s; ++s) {
         if (V.input == INPUT_GOTO && (*s < '0' || *s > '9')) continue;
-        const size_t n = SDL_strlen(V.text);
-        if (n + 1 < sizeof V.text) V.text[n] = *s, V.text[n + 1] = 0;
+        const size_t n = SDL_strlen(V.input_text);
+        if (n + 1 < sizeof V.input_text) V.input_text[n] = *s, V.input_text[n + 1] = 0;
     }
 }
 
@@ -863,9 +1122,9 @@ static void finger_down(const SDL_TouchFingerEvent* f, int ww, int wh) {
     T.id[i] = f->fingerID, T.x[i] = f->x * ww, T.y[i] = f->y * wh;
     if (T.n == 1) {
         T.sx = T.x[0], T.sy = T.y[0];
-        T.moved = T.multi = false;
+        T.moved = T.multi = T.long_press = false;
         T.vx = T.vy = 0;
-        T.last_move = SDL_GetTicksNS();
+        T.last_move = T.down_time = SDL_GetTicksNS();
     } else {
         T.multi = true;
         pinch_begin();
@@ -879,6 +1138,11 @@ static void finger_motion(const SDL_TouchFingerEvent* f, int ww, int wh) {
     T.x[i] = x, T.y[i] = y;
     const double slop = 12 * SDL_GetWindowPixelDensity(V.window);
     if (SDL_fabs(x - T.sx) > slop || SDL_fabs(y - T.sy) > slop) T.moved = true;
+    if (T.long_press) { /* drag the end of the selection */
+        const int c = char_at(x, y);
+        if (c >= 0 && V.sel_page == V.page) V.sel_b = c;
+        return;
+    }
     if (T.n == 2) {
         pinch_update();
     } else if (T.moved && V.doc) {
@@ -901,6 +1165,11 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
     if (--T.n > 0) return; /* back to one finger: it keeps panning from where it is */
     (void)ww, (void)wh;
     const Uint64 now = SDL_GetTicksNS();
+    if (T.long_press) {
+        T.long_press = V.selecting = false;
+        V.toolbar = true; /* for Copy */
+        return;
+    }
     if (!T.moved && !T.multi) {
         const int b = toolbar_hit(x, y);
         if (b >= 0) {
@@ -933,8 +1202,20 @@ static void finger_up(const SDL_TouchFingerEvent* f, int ww, int wh) {
 }
 
 /* Timed work: a pending single tap once the double-tap window has passed, and inertial scrolling. */
+static bool long_press_due(void) { return T.n == 1 && !T.moved && !T.multi && !T.long_press; }
+
 static void tick(void) {
     const Uint64 now = SDL_GetTicksNS();
+    if (long_press_due() && (now - T.down_time) / 1000000 >= LONG_PRESS_MS) {
+        const int c = char_at(T.x[0], T.y[0]);
+        if (c >= 0) { /* select the word under the finger; moving then extends the selection */
+            int first = c;
+            const int n = lp_text_word(V.text, c, &first);
+            V.sel_page = V.page, V.sel_a = n ? first : c, V.sel_b = n ? first + n - 1 : c;
+            T.long_press = V.selecting = true;
+            T.tap_pending = false;
+        }
+    }
     if (T.tap_pending && (now - T.tap_time) / 1000000 >= TAP_MS) {
         T.tap_pending = false;
         single_tap(T.tap_x, T.tap_y);
@@ -974,6 +1255,8 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
+        else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
+        else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
         else if (a[0] == '-' && a[1] == '-') {
             SDL_Log("unknown option %s", a);
             return 2;
@@ -1003,9 +1286,12 @@ int main(int argc, char** argv) {
     }
     W.lock = SDL_CreateMutex();
     W.cond = SDL_CreateCondition();
-    W.event = SDL_RegisterEvents(2);
+    W.event = SDL_RegisterEvents(3);
     V.open_event = W.event + 1;
+    S.event = W.event + 2;
     lp_cancel_create(&W.cancel);
+    lp_cancel_create(&S.cancel);
+    V.sel_page = V.hit_page = V.text_page = -1;
     W.thread = SDL_CreateThread(worker_main, "render", NULL);
     V.info = true;
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
@@ -1020,6 +1306,7 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (start_zoom > 1) zoom_center(start_zoom);
+        if (V.query[0]) find_next();
     }
 
     bool dragging = false, running = true;
@@ -1031,6 +1318,9 @@ int main(int argc, char** argv) {
         } else if (T.tap_pending) {
             const Sint64 left = TAP_MS - (Sint64)((SDL_GetTicksNS() - T.tap_time) / 1000000);
             got = SDL_WaitEventTimeout(&e, (Sint32)SDL_max(1, left));
+        } else if (long_press_due()) {
+            const Sint64 left = LONG_PRESS_MS - (Sint64)((SDL_GetTicksNS() - T.down_time) / 1000000);
+            got = SDL_WaitEventTimeout(&e, (Sint32)SDL_max(1, left));
         } else {
             got = SDL_WaitEvent(&e); /* nothing runs while nothing happens */
         }
@@ -1039,6 +1329,8 @@ int main(int argc, char** argv) {
         if (got) do {
             if (e.type == W.event) {
                 take_result();
+            } else if (e.type == S.event) {
+                search_done(e.user.code);
             } else if (e.type == V.open_event) {
                 open_document((const char*)e.user.data1, NULL);
                 SDL_free(e.user.data1);
@@ -1069,16 +1361,23 @@ int main(int argc, char** argv) {
                 double cx, cy;
                 mouse_px(e.button.x, e.button.y, &cx, &cy);
                 const int b = toolbar_hit(cx, cy);
+                const int c = (SDL_GetModState() & SDL_KMOD_SHIFT) ? char_at(cx, cy) : -1;
                 if (b >= 0) press(b);
+                else if (c >= 0) V.sel_page = V.page, V.sel_a = V.sel_b = c, V.selecting = true;
                 else if (e.button.clicks == 2) toggle_zoom_at(cx, cy);
-                else dragging = true;
+                else dragging = true, clear_selection();
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_UP:
-                if (e.button.button == SDL_BUTTON_LEFT) dragging = false;
+                if (e.button.button == SDL_BUTTON_LEFT) dragging = V.selecting = false;
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (dragging && V.doc) {
+                if (V.selecting && e.motion.which != SDL_TOUCH_MOUSEID) {
+                    double cx, cy;
+                    mouse_px(e.motion.x, e.motion.y, &cx, &cy);
+                    const int c = char_at(cx, cy);
+                    if (c >= 0 && V.sel_page == V.page) V.sel_b = c;
+                } else if (dragging && V.doc) {
                     const float d = SDL_GetWindowPixelDensity(V.window);
                     pan(e.motion.xrel * d, e.motion.yrel * d);
                 }
@@ -1108,8 +1407,12 @@ int main(int argc, char** argv) {
     SDL_SignalCondition(W.cond);
     SDL_UnlockMutex(W.lock);
     SDL_WaitThread(W.thread, NULL);
-    if (W.has_result) SDL_free(W.result.pixels);
+    if (W.has_result) {
+        SDL_free(W.result.pixels);
+        lp_text_close(W.result.text);
+    }
     lp_cancel_destroy(W.cancel);
+    lp_cancel_destroy(S.cancel);
     lp_context_destroy(V.ctx);
     SDL_DestroyCondition(W.cond);
     SDL_DestroyMutex(W.lock);

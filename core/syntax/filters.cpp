@@ -42,13 +42,42 @@ bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
     return false;
 }
 
+// Whether raw deflate data (no zlib header or checksum) runs to its final block.
+bool deflateComplete(const uint8_t* in, size_t n) {
+    z_stream zs{};
+    if (inflateInit2(&zs, -15) != Z_OK) return false;
+    uint8_t sink[16384];
+    int ret = Z_OK;
+    while (ret == Z_OK) {
+        if (zs.avail_in == 0 && n > 0) {
+            uInt chunk = uInt(std::min<size_t>(n, UINT_MAX));
+            zs.next_in = const_cast<Bytef*>(in);
+            zs.avail_in = chunk;
+            in += chunk;
+            n -= chunk;
+        }
+        zs.next_out = sink;
+        zs.avail_out = sizeof sink;
+        ret = inflate(&zs, Z_NO_FLUSH);
+        if (ret == Z_BUF_ERROR) {
+            if (zs.avail_in != 0 || n == 0) break;
+            ret = Z_OK;
+        }
+    }
+    inflateEnd(&zs);
+    return ret == Z_STREAM_END;
+}
+
 // Slow path: streaming inflate that keeps everything produced before an error.
-bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
+    const uint8_t* const in0 = in;
+    const size_t n0 = n;
     z_stream zs{};
     if (inflateInit(&zs) != Z_OK) return false;
     const size_t base = out.size();
     size_t pos = base;
     out.resize(pos + std::max<size_t>(n * 4, 4096));
+    bool end = false, checksumOnly = false, dataError = false;
     while (n > 0 || zs.avail_in > 0) {
         if (zs.avail_in == 0) {
             uInt chunk = uInt(std::min<size_t>(n, UINT_MAX));
@@ -63,20 +92,29 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
         zs.avail_out = uInt(room);
         int ret = inflate(&zs, Z_NO_FLUSH);
         pos += room - zs.avail_out;
-        if (ret == Z_STREAM_END) break;
-        if (ret != Z_OK && ret != Z_BUF_ERROR) break;  // damaged: keep what we have
+        if (ret == Z_STREAM_END) {
+            end = true;
+            break;
+        }
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {  // damaged: keep what we have
+            dataError = true;
+            checksumOnly = ret == Z_DATA_ERROR && zs.msg && std::strcmp(zs.msg, "incorrect data check") == 0;
+            break;
+        }
         if (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0) break;
     }
     out.resize(pos);
     inflateEnd(&zs);
+    // Not damaged when only the checksum is wrong or missing: the deflate data itself is complete.
+    if (damaged && !end && !checksumOnly && n0 > 0) *damaged = dataError || n0 < 2 || !deflateComplete(in0 + 2, n0 - 2);
     return pos > base;
 }
 
 }  // namespace
 
-bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
     if (inflateWhole(in, n, out)) return true;
-    return inflateStreaming(in, n, out);
+    return inflateStreaming(in, n, out, damaged);
 }
 
 void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early) {

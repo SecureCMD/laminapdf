@@ -15,6 +15,10 @@ class TextSink;
 struct InterpOptions {
     bool instanceForms = true;
     bool annotations = true;     // draw annotation normal appearances (PDF 12.5.5)
+    bool formsOnly = false;      // of the annotations, draw only widgets (form fields)
+    // RenderIntent: which annotations are drawn by their flags (view: not Hidden or NoView; print and export:
+    // Print and not Hidden), and the automatic optional content states applied.
+    int intent = kIntentView;
     FontStore* fonts = nullptr;  // resolve glyph outlines (one store per document)
     ImageStore* images = nullptr;  // image XObjects (one store per document)
     ColorStore* color = nullptr;   // colour spaces, ICC profiles, CMYK conversion (one per document)

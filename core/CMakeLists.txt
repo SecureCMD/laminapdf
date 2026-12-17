@@ -16,6 +16,7 @@ add_library(lamina_core STATIC
   color/color.cpp
   font/cmap.cpp
   font/font.cpp
+  text/bidi.cpp
   text/text.cpp
   text/layout.cpp
   text/chunk.cpp
@@ -23,6 +24,7 @@ add_library(lamina_core STATIC
   nav/layers.cpp
   nav/annots.cpp
   nav/forms.cpp
+  nav/fonts.cpp
   nav/structure.cpp
   image/image.cpp
   image/jpx.cpp

@@ -249,6 +249,15 @@ enum Dropped : uint32_t {
 };
 // Comma-separated names of the bits set in 'dropped'.
 std::string droppedNames(uint32_t dropped);
+// Content that damage in the file kept from being read completely: the page is drawn without it.
+enum Problem : uint32_t {
+    kProblemSyntax = 1,          // unknown operators or malformed tokens in a content stream
+    kProblemResource = 2,        // a named resource (font, XObject, ExtGState, colour space, pattern, shading) missing
+    kProblemStreamData = 4,      // a content stream's compressed data is damaged or cut short
+    kProblemMissingContent = 8,  // a content stream of the page or of a form is missing
+    kProblemImage = 16,          // an image that cannot be decoded
+    kProblemFont = 32,           // an embedded font program that cannot be read (a substitute is used)
+};
 
 struct Stats {
     uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
@@ -314,7 +323,8 @@ struct PageDL {
     }
     Stats st;
     double box[4];
-    uint32_t dropped = 0;  // Dropped bits
+    uint32_t dropped = 0;   // Dropped bits
+    uint32_t problems = 0;  // Problem bits
     size_t bytes() const {
         size_t b = paints.capacity() * sizeof(Paint);
         for (auto& q : dashes) b += sizeof(DashPattern) + q.len.capacity() * sizeof(float);

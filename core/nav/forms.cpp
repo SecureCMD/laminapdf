@@ -39,13 +39,85 @@ void values(Document& doc, const Obj& o, std::vector<std::string>& out) {
         }
 }
 
+// Adds what the additional actions (/AA) of a field or widget dictionary do to 'calc' and 'script'.
+void fieldActions(Document& doc, const Dict* d, bool& calc, bool& script) {
+    const Obj* aa = d ? d->get("AA") : nullptr;
+    const Dict* aad = aa ? doc.dictOf(*aa) : nullptr;
+    if (!aad) return;
+    if (const Obj* c = aad->get("C"))
+        if (doc.dictOf(*c)) calc = true;
+    for (const char* k : {"K", "F", "V"}) {
+        const Obj* a = aad->get(k);
+        const Dict* ad = a ? doc.dictOf(*a) : nullptr;
+        if (!ad) continue;
+        const Obj* s = ad->get("S");
+        if (ad->get("JS") || (s && doc.resolve(*s).isName("JavaScript"))) script = true;
+    }
+}
+
+const Dict* acroForm(Document& doc) {
+    const Dict* cat = doc.catalog();
+    const Obj* af = cat ? cat->get("AcroForm") : nullptr;
+    return af ? doc.dictOf(*af) : nullptr;
+}
+
 }  // namespace
+
+FormInfo readFormInfo(Document& doc) {
+    FormInfo info;
+    const Dict* cat = doc.catalog();
+    const Dict* form = acroForm(doc);
+    if (!form) return info;
+    if (const Obj* nr = cat->get("NeedsRendering")) {
+        const Obj v = doc.resolve(*nr);
+        info.needsRendering = v.t == ObjType::Bool && v.b;
+    }
+    if (const Obj* co = form->get("CO")) {
+        const Obj v = doc.resolve(*co);
+        if (v.t == ObjType::Arr && !v.a->v.empty()) info.hasCalculations = true;
+    }
+    const Obj* fo = form->get("Fields");
+    const Obj fields = fo ? doc.resolve(*fo) : Obj();
+    if (fields.t == ObjType::Arr) {
+        std::vector<std::pair<Obj, int>> stack;
+        for (size_t i = fields.a->v.size(); i-- > 0;) stack.push_back({fields.a->v[i], 0});
+        std::unordered_set<const Dict*> seen;
+        size_t visits = 0;
+        while (!stack.empty() && visits++ < kMaxNodes) {
+            const auto [node, depth] = stack.back();
+            stack.pop_back();
+            const Dict* n = doc.dictOf(node);
+            if (!n || !seen.insert(n).second) continue;
+            fieldActions(doc, n, info.hasCalculations, info.hasScripts);
+            bool terminal = true;
+            if (const Obj* k = n->get("Kids")) {
+                const Obj ka = doc.resolve(*k);
+                if (ka.t == ObjType::Arr)
+                    for (const Obj& kid : ka.a->v) {
+                        const Dict* kd = doc.dictOf(kid);
+                        if (!kd) continue;
+                        if (kd->get("T")) {
+                            terminal = false;
+                            if (depth < kMaxDepth) stack.push_back({kid, depth + 1});
+                        } else {
+                            fieldActions(doc, kd, info.hasCalculations, info.hasScripts);  // a widget
+                        }
+                    }
+            }
+            if (terminal) ++info.fieldCount;
+        }
+    }
+    if (const Obj* x = form->get("XFA")) {
+        const Obj v = doc.resolve(*x);
+        if (v.t == ObjType::Arr || v.t == ObjType::Strm)
+            info.xfa = info.needsRendering || info.fieldCount == 0 ? FormInfo::XfaOnly : FormInfo::Hybrid;
+    }
+    return info;
+}
 
 std::vector<FormField> readForm(Document& doc) {
     std::vector<FormField> out;
-    const Dict* cat = doc.catalog();
-    const Obj* af = cat ? cat->get("AcroForm") : nullptr;
-    const Dict* form = af ? doc.dictOf(*af) : nullptr;
+    const Dict* form = acroForm(doc);
     const Obj* fo = form ? form->get("Fields") : nullptr;
     const Obj fields = fo ? doc.resolve(*fo) : Obj();
     if (fields.t != ObjType::Arr) return out;
@@ -185,9 +257,11 @@ std::vector<FormField> readForm(Document& doc) {
                     f.options.push_back(std::move(o));
                 }
         }
+        fieldActions(doc, n, f.hasCalculation, f.hasScripts);
         for (const Dict* w : widgets) {
             seen.insert(w);
             addWidget(f, w);
+            if (w != n) fieldActions(doc, w, f.hasCalculation, f.hasScripts);
         }
         out.push_back(std::move(f));
     }

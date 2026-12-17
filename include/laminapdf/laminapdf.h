@@ -146,6 +146,37 @@ LP_API void lp_page_box_init(lp_page_box* box);
 /* Page geometry without interpreting the page. index is 0-based. */
 LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
 
+/* ---- repair report ---------------------------------------------------------------------------------- */
+
+/* Damage found in the file and worked around. Each code is counted once per place where it was found (an
+   object, a stream, a cross-reference section). Objects and streams are read as they are needed, so the counts
+   grow as the document is used (pages loaded, lp_document_complete_pages): they report what has been found so
+   far. A file without damage reports nothing. Per-page effects are reported by lp_page_problems. */
+typedef enum lp_repair_code {
+    LP_REPAIR_XREF_REBUILT = 1,     /* the cross-reference was rebuilt by scanning the file (info.repaired)     */
+    LP_REPAIR_XREF_DAMAGED = 2,     /* a cross-reference section, or the startxref pointer to it, is unreadable */
+    LP_REPAIR_XREF_OFFSET = 3,      /* a cross-reference entry does not point to its object                     */
+    LP_REPAIR_TRUNCATED = 4,        /* the end of the file is missing (no startxref or %%EOF)                   */
+    LP_REPAIR_TRAILER_MISSING = 5,  /* no trailer: the document catalog was found by scanning                   */
+    LP_REPAIR_OBJECT_MISSING = 6,   /* a reference to an object the file does not contain                       */
+    LP_REPAIR_OBJECT_DAMAGED = 7,   /* an object whose syntax is broken (it ends before its endobj)             */
+    LP_REPAIR_STREAM_LENGTH = 8,    /* a stream's /Length is wrong or missing: its end was found by scanning    */
+    LP_REPAIR_OBJECT_STREAM = 9,    /* an object stream that is unreadable or lacks objects it should hold      */
+    LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
+    LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
+    LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
+    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+} lp_repair_code;
+
+typedef struct lp_repair {
+    lp_repair_code code;
+    uint32_t count;
+} lp_repair;
+
+/* Writes the codes found so far with their counts, in code order, at most cap of them into out, and returns how
+   many codes have a count (call with NULL, 0 to size the array). 0 for a NULL document. Any thread. */
+LP_API int lp_document_repairs(lp_document* doc, lp_repair* out, int cap);
+
 /* ---- cancellation ----------------------------------------------------------------------------------- */
 
 typedef struct lp_cancel lp_cancel;
@@ -160,11 +191,31 @@ LP_API void lp_cancel_destroy(lp_cancel* cancel);
 
 typedef struct lp_page lp_page;
 
+/* What a page is loaded for. The intent selects the annotations drawn by their flags (/F) and the initial
+   visibility of layers: the default configuration with its automatic states (/AS) for the intent's event.
+   - LP_INTENT_VIEW: annotations without the Hidden and NoView flags; /AS entries for the View event.
+   - LP_INTENT_PRINT: annotations with the Print flag and without Hidden; /AS entries for the Print event.
+   - LP_INTENT_EXPORT: annotations as for LP_INTENT_PRINT; /AS entries for the Export event. */
+typedef enum lp_intent {
+    LP_INTENT_VIEW = 0,
+    LP_INTENT_PRINT = 1,
+    LP_INTENT_EXPORT = 2
+} lp_intent;
+
+/* Which annotations are drawn (lp_load_options.annotations). Popups are never drawn. */
+enum {
+    LP_ANNOTS_NONE = 0,
+    LP_ANNOTS_ALL = 1,  /* every annotation the intent selects                                             */
+    LP_ANNOTS_FORMS = 2 /* only form fields (widget annotations) the intent selects                        */
+};
+
 typedef struct lp_load_options {
     uint32_t size;
-    int annotations;   /* draw annotation appearances; default 1                                          */
+    int annotations;   /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                              */
     lp_cancel* cancel; /* optional                                                                        */
     int text;          /* collect the page's text for lp_page_text; default 1                              */
+    int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
+                       /* lp_render_params.layers, of the page's text and of its images                   */
 } lp_load_options;
 
 LP_API void lp_load_options_init(lp_load_options* options);
@@ -185,6 +236,21 @@ enum {
 };
 /* LP_DROP_* bits for the page so far, from loading and from every render. */
 LP_API uint32_t lp_page_dropped(const lp_page* page);
+
+/* Content that damage in the file kept from being read completely: the page is drawn without it (only partly
+   readable). Unlike LP_DROP_*, these come from errors in the file, not from limits. See also lp_document_repairs. */
+enum {
+    LP_PROBLEM_CONTENT_SYNTAX = 1,   /* unknown operators or malformed tokens in the page's content            */
+    LP_PROBLEM_MISSING_RESOURCE = 2, /* a font, image, form, graphics state, colour space, pattern or shading  */
+                                     /* the content names is missing                                           */
+    LP_PROBLEM_STREAM_DATA = 4,      /* content stream data damaged or cut short                               */
+    LP_PROBLEM_MISSING_CONTENT = 8,  /* a content stream of the page is missing                                */
+    LP_PROBLEM_IMAGE = 16,           /* an image that cannot be decoded                                        */
+    LP_PROBLEM_FONT = 32             /* an embedded font that cannot be read: a substitute font is used        */
+};
+/* LP_PROBLEM_* bits for the page so far, from loading and from every render (images are decoded when drawn).
+   0 for a page read without errors. */
+LP_API uint32_t lp_page_problems(const lp_page* page);
 
 /* ---- render ----------------------------------------------------------------------------------------- */
 
@@ -275,7 +341,9 @@ typedef struct lp_text_char {
 
 /* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
    lives on after the page is closed, and keeps the document open until it is closed. LP_ERR_UNSUPPORTED
-   when the page was loaded with text = 0. */
+   when the page was loaded with text = 0. Right-to-left text (Arabic, Hebrew) is in logical order, the
+   order it is read and typed in, whatever order the page draws it in; presentation forms are replaced by
+   the letters they show. On pages that are mostly right-to-left, columns are read from the right. */
 LP_API lp_status lp_page_text(lp_page* page, lp_text** out);
 LP_API void lp_text_close(lp_text* text);
 /* Characters (code points), synthetic ones included: indices below run over 0 .. count - 1. */
@@ -317,6 +385,7 @@ typedef struct lp_text_block {
     int bold, italic;       /* most of its characters                                                   */
     int table, row, col;    /* table cells: the page's table, row and column from 0; -1 otherwise       */
     int element;            /* tagged documents: the structure element (lp_structure_get), -1 when none */
+    int rtl;                /* most of its lines run right to left (Arabic, Hebrew)                      */
 } lp_text_block;
 
 LP_API int lp_text_block_count(const lp_text* text);
@@ -329,14 +398,14 @@ enum { LP_MARKDOWN_HEADERS_FOOTERS = 1 };
 /* The page as Markdown (headings, lists, bold and italic). Like lp_text_utf8. */
 LP_API size_t lp_text_markdown(const lp_text* text, uint32_t flags, char* buf, size_t cap);
 /* The page as JSON: {"page", "width", "height", "rotate", "body_font_size", "blocks": [{"kind", "level",
-   "first", "count", "bbox", "font_size", "bold", "italic", "text"}]}. Like lp_text_utf8. */
+   "first", "count", "bbox", "font_size", "bold", "italic", "rtl", "text"}]}. Like lp_text_utf8. */
 LP_API size_t lp_text_json(const lp_text* text, char* buf, size_t cap);
 /* The character at page point (x, y), else the nearest within tolerance page units; -1 when none. */
 LP_API int lp_text_hit(const lp_text* text, double x, double y, double tolerance);
 /* The word around index: its first character and length (0 when index is not in a word). */
 LP_API int lp_text_word(const lp_text* text, int index, int* first);
-/* Quads covering characters [index, index + count), one per line. Returns how many there are; writes up to
-   cap of them. */
+/* Quads covering characters [index, index + count), one per line, or one per piece of a line where
+   right-to-left and left-to-right text mix. Returns how many there are; writes up to cap of them. */
 LP_API int lp_text_selection(const lp_text* text, int index, int count, lp_quad* quads, int cap);
 
 typedef struct lp_search_options {
@@ -494,7 +563,7 @@ LP_API int lp_document_page_from_label(lp_document* doc, const char* label);
 
 /* ---- layers (optional content) ---------------------------------------------------------------------- */
 
-/* The document's layers with a visibility state of their own, initially the default configuration. Pass
+/* The document's layers with a visibility state of their own, initially that of LP_INTENT_VIEW. Pass
    it in lp_render_params to render with that state; the pages need not be loaded again. A layers object
    may be changed while pages render with it: each render uses the state it finds when it starts. */
 LP_API lp_status lp_document_layers(lp_document* doc, lp_layers** out);
@@ -528,8 +597,11 @@ LP_API lp_status lp_layers_get_row(const lp_layers* layers, int row, lp_layer_ro
 /* Alternate configurations the document defines (e.g. "Print", "Night"). */
 LP_API int lp_layers_config_count(const lp_layers* layers);
 LP_API const char* lp_layers_config_name(const lp_layers* layers, int config);
-/* Sets the state to a configuration; -1: the default one. */
+/* Sets the state to a configuration, with its automatic states for the object's intent; -1: the default one. */
 LP_API lp_status lp_layers_apply_config(lp_layers* layers, int config);
+/* Sets the object's intent (lp_intent; initially LP_INTENT_VIEW) and the state to the default configuration
+   with the automatic states for the intent's event. Layers may be changed afterwards as before. */
+LP_API lp_status lp_layers_apply_intent(lp_layers* layers, int intent);
 
 /* ---- annotations and attachments ------------------------------------------------------------------- */
 
@@ -539,6 +611,7 @@ typedef struct lp_annots lp_annots;
 
 enum {
     LP_ANNOT_HIDDEN = 2,    /* annotation flags (/F) of interest to a reader                             */
+    LP_ANNOT_PRINT = 4,
     LP_ANNOT_NO_VIEW = 32,
     LP_ANNOT_READ_ONLY = 64,
     LP_ANNOT_LOCKED = 128
@@ -602,6 +675,75 @@ LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index
 /* Like lp_annots_file. */
 LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
 
+/* ---- fonts ------------------------------------------------------------------------------------------ */
+
+/* The fonts the document refers to, each font object once, in the order first found: those named in the
+   resources of its pages, of the form XObjects, patterns, soft masks and Type3 fonts these reach, of its
+   annotations' appearance streams, and of the form's default resources. The resources are read, not the
+   content: a font named there but never drawn is listed too. Strings live as long as the list; empty strings
+   are "" (never NULL). */
+typedef struct lp_fonts lp_fonts;
+
+typedef enum lp_font_type {
+    LP_FONT_TYPE_UNKNOWN = 0, /* no /Subtype, or one not listed here                                         */
+    LP_FONT_TYPE_TYPE1,       /* Type 1, compact (CFF) Type 1 included                                       */
+    LP_FONT_TYPE_MMTYPE1,     /* multiple master                                                             */
+    LP_FONT_TYPE_TRUETYPE,
+    LP_FONT_TYPE_TYPE3,       /* glyphs drawn by content streams                                             */
+    LP_FONT_TYPE_TYPE0,       /* composite, with a missing or unknown descendant font                       */
+    LP_FONT_TYPE_CID_TYPE0,   /* composite, CFF-based (CIDFontType0)                                         */
+    LP_FONT_TYPE_CID_TYPE2,   /* composite, TrueType-based (CIDFontType2)                                    */
+    LP_FONT_TYPE_OPENTYPE     /* embedded as an OpenType program (FontFile3 /OpenType), simple or composite  */
+} lp_font_type;
+
+typedef struct lp_font {
+    uint32_t size;
+    const char* name;         /* /BaseFont without the subset prefix; "" when the font names none          */
+    int subset;               /* the name has a subset prefix ("ABCDEF+"): only the glyphs used are embedded */
+    lp_font_type type;
+    int composite;            /* a Type0 font                                                                */
+    int embedded;             /* the font program is in the file; always for Type3 fonts                     */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+                              /* "" when embedded                                                            */
+    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
+                              /* text is not drawn                                                           */
+    const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
+                              /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
+    int page;                 /* the first page that refers to it; -1 when only the form's default resources */
+} lp_font;
+
+/* Reads the resources of every page, without loading the pages: run it on a worker. LP_ERR_CANCELLED when
+   cancel (may be NULL) fired. */
+LP_API lp_status lp_document_fonts(lp_document* doc, lp_cancel* cancel, lp_fonts** out);
+LP_API void lp_fonts_close(lp_fonts* fonts);
+LP_API int lp_fonts_count(const lp_fonts* fonts);
+LP_API void lp_font_init(lp_font* font);
+LP_API lp_status lp_fonts_get(const lp_fonts* fonts, int index, lp_font* out);
+
+/* ---- form report: XFA and scripts ------------------------------------------------------------------- */
+
+enum {
+    LP_XFA_NONE = 0,    /* no XFA form                                                                    */
+    LP_XFA_HYBRID = 1,  /* XFA together with AcroForm fields and pages that show them: the document is     */
+                        /* shown and filled through its AcroForm fields                                    */
+    LP_XFA_ONLY = 2     /* dynamic XFA (/NeedsRendering) or XFA without AcroForm fields: the pages hold     */
+                        /* only what a reader without XFA shows, often a "please wait" message             */
+};
+
+typedef struct lp_form_info {
+    uint32_t size;
+    int xfa;               /* LP_XFA_*                                                                    */
+    int needs_rendering;   /* the document asks to be drawn from its XFA form                             */
+    int has_calculations;  /* fields whose values a script computes (calculate actions, calculation order) */
+    int has_scripts;       /* fields with keystroke, format or validate JavaScript                         */
+    int field_count;       /* AcroForm fields that hold a value (not their parents)                        */
+} lp_form_info;
+
+/* The engine does not run JavaScript: with has_calculations, computed values in the file may be stale; with
+   has_scripts, formatting and checks of values are not applied. */
+LP_API void lp_form_info_init(lp_form_info* info);
+LP_API lp_status lp_document_form_info(lp_document* doc, lp_form_info* out);
+
 /* ---- form fields ------------------------------------------------------------------------------------ */
 
 /* The document's interactive form fields as data, in tree order. Strings live as long as the form object;
@@ -642,6 +784,8 @@ typedef struct lp_field {
     int widget_count;          /* places the field appears                                                */
     int max_length;            /* text fields; -1 when not limited                                        */
     int is_signed;             /* a signature field with a signature                                      */
+    int has_calculation;       /* a script computes its value (calculate action); not run by the engine   */
+    int has_scripts;           /* keystroke, format or validate JavaScript; not run by the engine         */
 } lp_field;
 
 typedef struct lp_field_widget {

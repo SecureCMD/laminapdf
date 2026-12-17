@@ -46,6 +46,8 @@ public:
     float descent() const { return descent_; }
     bool vertical() const { return enc_ && enc_->vertical(); }
     bool substituted() const { return substituted_; }
+    // The font descriptor names an embedded font program that cannot be read.
+    bool embeddedDamaged() const { return embeddedDamaged_; }
     const std::string& name() const { return name_; }
     enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
     uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
@@ -59,6 +61,7 @@ private:
     std::vector<uint8_t> data_;      // font program bytes (must outlive the face)
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
+    bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
@@ -88,8 +91,14 @@ public:
     ~FontStore();
     FontProgram* get(Document& doc, const Dict* fontDict);
     const std::string& substituteDir() const { return substituteDir_; }
+    // The substitute font for a font that is not embedded, by its base name (subset prefix removed) and its
+    // font descriptor's /Flags: a font file name without extension, e.g. "LiberationSans-Bold".
+    static std::string substituteName(const std::string& baseName, int flags);
+    // Whether the substitute font 'name' (from substituteName) can be loaded from the substitute directory.
+    bool hasSubstitute(const std::string& name);
 
 private:
+    const std::shared_ptr<std::vector<uint8_t>>& substituteData(const std::string& name);  // under mu_
     std::string substituteDir_;
     void* lib_ = nullptr;  // FT_Library
     std::mutex mu_;

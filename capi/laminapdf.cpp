@@ -22,6 +22,7 @@
 #include "image/image.h"
 #include "io/byte_source.h"
 #include "nav/annots.h"
+#include "nav/fonts.h"
 #include "nav/forms.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -100,10 +101,12 @@ struct lp_document {
 struct lp_page {
     lp_document* doc = nullptr;
     int index = 0;
+    int intent = LP_INTENT_VIEW;  // from the load options
     Page page;
     PageDL pd;
     PageIndex ix;
     mutable std::atomic<uint32_t> dropped{0};
+    mutable std::atomic<uint32_t> problems{0};
     std::unique_ptr<TextSink> sink;  // until the text is built
     std::once_flag textOnce;
     std::shared_ptr<const TextPage> text;
@@ -158,11 +161,18 @@ struct lp_form {
     std::vector<FormField> f;
 };
 
+struct lp_fonts {
+    std::vector<FontInfo> f;
+    std::vector<std::string> substitute;  // per font
+    std::vector<uint8_t> available;       // per font
+};
+
 struct lp_layers {
     lp_document* doc = nullptr;  // identity only: a render with layers of another document uses its own
     std::unique_ptr<Layers> l;
     mutable std::mutex mu;
     std::vector<uint8_t> state;  // per layer
+    int intent = LP_INTENT_VIEW;
 };
 
 struct lp_cancel {
@@ -470,6 +480,32 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     LP_GUARD_END
 }
 
+/* ---- repair report ---- */
+
+static_assert(size_t(LP_REPAIR_DUPLICATE_OBJECT) == kRepairKinds &&
+              LP_REPAIR_XREF_REBUILT == 1 + int(Repair::XrefRebuilt) &&
+              LP_REPAIR_STREAM_DATA == 1 + int(Repair::StreamData));
+static_assert(uint32_t(LP_PROBLEM_CONTENT_SYNTAX) == kProblemSyntax &&
+              uint32_t(LP_PROBLEM_MISSING_RESOURCE) == kProblemResource &&
+              uint32_t(LP_PROBLEM_STREAM_DATA) == kProblemStreamData &&
+              uint32_t(LP_PROBLEM_MISSING_CONTENT) == kProblemMissingContent &&
+              uint32_t(LP_PROBLEM_IMAGE) == kProblemImage && uint32_t(LP_PROBLEM_FONT) == kProblemFont);
+
+int lp_document_repairs(lp_document* d, lp_repair* out, int cap) {
+    if (!d) return 0;
+    int n = 0;
+    for (size_t i = 0; i < kRepairKinds; ++i) {
+        const uint32_t count = d->doc->repairCount(Repair(i));
+        if (count == 0) continue;
+        if (out && n < cap) {
+            out[n].code = lp_repair_code(i + 1);
+            out[n].count = count;
+        }
+        ++n;
+    }
+    return n;
+}
+
 /* ---- cancellation ---- */
 
 lp_status lp_cancel_create(lp_cancel** out) {
@@ -500,9 +536,12 @@ void lp_load_options_init(lp_load_options* o) {
 lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_page** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    if (o && (o->intent < LP_INTENT_VIEW || o->intent > LP_INTENT_EXPORT))
+        return fail(LP_ERR_ARGUMENT, "unknown intent");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     auto pg = std::make_unique<lp_page>();
+    pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         pg->page = d->doc->page(size_t(index));
@@ -513,7 +552,9 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.images = d->images.get();
         io.color = d->color.get();
         io.compact = true;
-        io.annotations = !o || o->annotations;
+        io.annotations = !o || o->annotations != LP_ANNOTS_NONE;
+        io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
+        io.intent = pg->intent;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
         if (!o || o->text) {
             pg->sink = std::make_unique<TextSink>();
@@ -523,6 +564,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         buildIndex(pg->pd, pg->ix);
     }
     pg->dropped.store(pg->pd.dropped);
+    pg->problems.store(pg->pd.problems);
     d->refs.fetch_add(1);
     pg->doc = d;
     *out = pg.release();
@@ -544,6 +586,8 @@ lp_status lp_page_get_box(const lp_page* page, lp_page_box* out) {
 }
 
 uint32_t lp_page_dropped(const lp_page* page) { return page ? page->dropped.load() : 0; }
+
+uint32_t lp_page_problems(const lp_page* page) { return page ? page->problems.load() : 0; }
 
 /* ---- render ---- */
 
@@ -657,10 +701,11 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         }
         const Layers& L = *p->layers->l;
         const Document& doc = *d->doc;
+        const int intent = page->intent;
         page->pd.ocgState(
             [&](uint32_t num) {
                 const int i = L.indexOf(num);
-                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHiddenByDefault(num);
+                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHidden(num, intent);
             },
             hidden);
         ro.ocgHidden = &hidden;
@@ -673,6 +718,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
     page->dropped.fetch_or(st.dropped);
+    page->problems.fetch_or(st.problems);
     if (d->ctx->budget) {
         std::unique_lock<std::shared_mutex> lk(d->use, std::try_to_lock);
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
@@ -1304,7 +1350,19 @@ lp_status lp_layers_apply_config(lp_layers* l, int k) {
     if (k < -1 || (k >= 0 && size_t(k) >= l->l->configs().size())) return fail(LP_ERR_ARGUMENT, "index out of range");
     LP_GUARD_BEGIN
     std::lock_guard<std::mutex> lk(l->mu);
-    l->l->apply(k, l->state);
+    l->l->apply(k, l->state, l->intent);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_layers_apply_intent(lp_layers* l, int intent) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (intent < LP_INTENT_VIEW || intent > LP_INTENT_EXPORT) return fail(LP_ERR_ARGUMENT, "unknown intent");
+    LP_GUARD_BEGIN
+    std::vector<uint8_t> state = l->l->defaults(intent);
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->state = std::move(state);
+    l->intent = intent;
     return LP_OK;
     LP_GUARD_END
 }
@@ -1427,6 +1485,100 @@ int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t ca
 }
 
 
+// ---------------------------------------------------------------- fonts
+
+void lp_font_init(lp_font* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->name = f->substitute = f->encoding = "";
+    f->page = -1;
+}
+
+lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto r = std::make_unique<lp_fonts>();
+    FontCollector fc(*d->doc);
+    // The page count is read again on each step: it is final once the page tree walk has reached the end.
+    for (size_t p = 0; p < size_t(INT32_MAX); ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (p >= d->doc->pageCount()) break;
+        const Page page = d->doc->page(p);
+        if (page.dict) fc.addPage(page, int(p));
+    }
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const Dict* cat = d->doc->catalog();
+        const Obj* af = cat ? cat->get("AcroForm") : nullptr;
+        const Dict* form = af ? d->doc->dictOf(*af) : nullptr;
+        const Obj* dr = form ? form->get("DR") : nullptr;
+        if (dr) fc.addResources(d->doc->dictOf(*dr), -1);
+    }
+    if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+    r->f = std::move(fc.fonts());
+    r->substitute.resize(r->f.size());
+    r->available.resize(r->f.size(), 0);
+    for (size_t i = 0; i < r->f.size(); ++i) {
+        const FontInfo& x = r->f[i];
+        if (x.embedded) continue;
+        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags);
+        r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_fonts_close(lp_fonts* f) { delete f; }
+
+int lp_fonts_count(const lp_fonts* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_fonts_get(const lp_fonts* f, int i, lp_font* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or font size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_font_type kTypes[] = {LP_FONT_TYPE_UNKNOWN,  LP_FONT_TYPE_TYPE1,     LP_FONT_TYPE_MMTYPE1,
+                                          LP_FONT_TYPE_TRUETYPE, LP_FONT_TYPE_TYPE3,     LP_FONT_TYPE_TYPE0,
+                                          LP_FONT_TYPE_CID_TYPE0, LP_FONT_TYPE_CID_TYPE2, LP_FONT_TYPE_OPENTYPE};
+    const FontInfo& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->subset = x.subset;
+    out->type = kTypes[size_t(x.type)];
+    out->composite = x.composite;
+    out->embedded = x.embedded;
+    out->substitute = f->substitute[size_t(i)].c_str();
+    out->substitute_available = f->available[size_t(i)];
+    out->encoding = x.encoding.c_str();
+    out->page = x.page;
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- form report
+
+void lp_form_info_init(lp_form_info* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+}
+
+lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or form info size too small");
+    LP_GUARD_BEGIN
+    FormInfo x;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        x = readFormInfo(*d->doc);
+    }
+    out->xfa = x.xfa == FormInfo::XfaOnly ? LP_XFA_ONLY : x.xfa == FormInfo::Hybrid ? LP_XFA_HYBRID : LP_XFA_NONE;
+    out->needs_rendering = x.needsRendering;
+    out->has_calculations = x.hasCalculations;
+    out->has_scripts = x.hasScripts;
+    out->field_count = x.fieldCount;
+    return LP_OK;
+    LP_GUARD_END
+}
+
 // ---------------------------------------------------------------- form fields
 
 void lp_field_init(lp_field* f) {
@@ -1477,6 +1629,8 @@ lp_status lp_form_get(const lp_form* f, int i, lp_field* out) {
     out->widget_count = int(x.widgets.size());
     out->max_length = x.maxLen;
     out->is_signed = x.isSigned;
+    out->has_calculation = x.hasCalculation;
+    out->has_scripts = x.hasScripts;
     return LP_OK;
 }
 
@@ -1551,6 +1705,7 @@ lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
     out->row = b.row;
     out->col = b.col;
     out->element = b.element;
+    out->rtl = b.rtl;
     return LP_OK;
 }
 

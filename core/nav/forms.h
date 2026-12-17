@@ -31,9 +31,23 @@ struct FormField {
     std::vector<Widget> widgets;
     int maxLen = -1;
     bool isSigned = false;
+    bool hasCalculation = false;  // a calculate action (/AA /C) on the field or its widgets
+    bool hasScripts = false;      // keystroke, format or validate JavaScript (/AA /K, /F, /V)
 };
 
 // Terminal fields of the document's AcroForm, in tree order.
 std::vector<FormField> readForm(Document& doc);
+
+// The form as a whole: XFA, and the scripts that compute or check field values.
+struct FormInfo {
+    enum Xfa : uint8_t { None, Hybrid, XfaOnly };
+    Xfa xfa = None;               // Hybrid: XFA with AcroForm fields; XfaOnly: dynamic XFA, or no fields
+    bool needsRendering = false;  // the catalog's /NeedsRendering
+    bool hasCalculations = false; // a field with a calculate action, or a calculation order (/CO)
+    bool hasScripts = false;      // a field with keystroke, format or validate JavaScript
+    int fieldCount = 0;           // terminal fields
+};
+
+FormInfo readFormInfo(Document& doc);
 
 }  // namespace lamina

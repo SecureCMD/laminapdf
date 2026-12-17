@@ -96,6 +96,7 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             TextPage tp(sink);
             std::vector<Quad> q;
             tp.selection(0, tp.chars().size(), q);
+            tp.selection(tp.chars().size() / 3, tp.chars().size() / 3, q);
             (void)tp.hit(10, 10, 5);
             size_t f, k;
             (void)tp.search(U"e a", SearchOptions{}, 0, f, k);

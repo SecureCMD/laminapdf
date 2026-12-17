@@ -23,6 +23,7 @@ struct LayoutBlock {
     float bbox[4] = {0, 0, 0, 0};   // page space
     float size = 0;              // the most common font size
     bool bold = false, italic = false;  // most of its characters
+    bool rtl = false;            // most of its lines run right to left
 };
 
 // What the structure tree says about a marked-content id of the page: its block-level element and kind.
@@ -50,7 +51,7 @@ public:
     int tableCount() const { return tables_; }
     // A table as a Markdown pipe table, or as plain text (cells joined with " | ", a row per line).
     std::string table(int index, bool markdown) const;
-    // The page as JSON: size, and blocks with kind, level, bbox, char range, font size, style and text.
+    // The page as JSON: size, and blocks with kind, level, bbox, char range, font size, style, direction and text.
     std::string json(int pageIndex) const;
 
 private:

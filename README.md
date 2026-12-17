@@ -26,9 +26,10 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Text (§9) | Type 1, CFF, TrueType, CID-keyed and Type 3 fonts; embedded CMaps; substitutes for non-embedded fonts; fill, stroke and invisible rendering modes (text clipping not yet) |
 | Text extraction (§9.10) | ToUnicode CMaps, glyph names and font tables; lines and blocks, hit testing, selection, search |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
-| Annotations (§12.5) | Appearance streams |
+| Annotations (§12.5) | Appearance streams; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
 | Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
 | Metadata (§14.3) | Document information dictionary, XMP packet |
+| Embedded files (§7.11.4) | Document attachments with names, descriptions, dates and contents |
 
 ## Using the library
 
@@ -63,7 +64,7 @@ The API is not stable before version 1.0.
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
-file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline, show and hide layers. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline, show and hide layers, read comments. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
 otherwise fetched).
 
 ```sh

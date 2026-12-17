@@ -57,6 +57,7 @@ typedef struct Result {
     unsigned dropped;
     lp_text* text;      /* the page's text, the first time the page is delivered */
     lp_links* links;    /* the page's links, with the text */
+    lp_annots* annots;  /* the page's annotations, with the text */
     char error[256];
 } Result;
 
@@ -107,6 +108,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     if (!worker_text_sent) {
         if (lp_page_text(worker_page, &r->text) != LP_OK) r->text = NULL;
         if (lp_page_links(worker_page, &r->links) != LP_OK) r->links = NULL;
+        if (lp_page_annots(worker_page, &r->annots) != LP_OK) r->annots = NULL;
     }
     const Uint64 t1 = SDL_GetTicksNS();
 
@@ -170,18 +172,21 @@ static int SDLCALL worker_main(void* unused) {
             SDL_free(r.pixels);
             lp_text_close(r.text); /* sent with the next result instead */
             lp_links_close(r.links);
+            lp_annots_close(r.annots);
         } else {
             if (W.has_result) {
                 SDL_free(W.result.pixels);
                 if (!r.text && W.result.text && W.result.job.page == r.job.page) {
                     r.text = W.result.text;
                     r.links = W.result.links;
+                    r.annots = W.result.annots;
                 } else {
                     lp_text_close(W.result.text);
                     lp_links_close(W.result.links);
+                    lp_annots_close(W.result.annots);
                 }
             }
-            if (r.text || r.links) worker_text_sent = true;
+            if (r.text || r.links || r.annots) worker_text_sent = true;
             W.result = r;
             W.has_result = true;
             SDL_Event e;
@@ -252,6 +257,7 @@ static struct {
     bool hit_reveal;                    /* scroll the match into view once its text is here */
     bool select_all_pending;            /* --select-all: once the text is here */
     lp_links* links;                    /* links of page text_page */
+    lp_annots* annots;                  /* annotations of page text_page */
     bool hand;                          /* the pointer is over a link */
 
     /* The outline panel. */
@@ -618,6 +624,8 @@ static void close_document(void) {
     V.text = NULL;
     lp_links_close(V.links);
     V.links = NULL;
+    lp_annots_close(V.annots);
+    V.annots = NULL;
     V.hit_page = -1;
     clear_selection();
     lp_document* old = worker_set_document(NULL);
@@ -731,11 +739,14 @@ static void take_result(void) {
         SDL_free(r.pixels);
         lp_text_close(r.text);
         lp_links_close(r.links);
+        lp_annots_close(r.annots);
         return;
     }
-    if (r.text || r.links) {
+    if (r.text || r.links || r.annots) {
         lp_links_close(V.links);
         V.links = r.links;
+        lp_annots_close(V.annots);
+        V.annots = r.annots;
     }
     if (r.text) {
         lp_text_close(V.text);
@@ -887,6 +898,36 @@ static void follow(const lp_action* a) {
     case LP_ACTION_JAVASCRIPT: message("Script links are not run"); break;
     default: break;
     }
+}
+
+/* A comment under a window point: its author, text and replies go to the message line. */
+static bool show_comment_at(double wx, double wy) {
+    double x, y;
+    if (!V.doc || !V.annots || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return false;
+    const int n = lp_annots_count(V.annots);
+    for (int i = n - 1; i >= 0; --i) {
+        lp_annot a;
+        lp_annot_init(&a);
+        if (lp_annots_get(V.annots, i, &a) != LP_OK) continue;
+        if (!a.contents[0] || a.in_reply_to >= 0 || !SDL_strcmp(a.type, "Popup") || !SDL_strcmp(a.type, "Link") ||
+            !SDL_strcmp(a.type, "Widget") || (a.flags & (LP_ANNOT_HIDDEN | LP_ANNOT_NO_VIEW)))
+            continue;
+        if (x < a.x0 || x > a.x1 || y < a.y0 || y > a.y1) continue;
+        char m[300];
+        int len = SDL_snprintf(m, sizeof m, "%s%s%s", a.author, a.author[0] ? ": " : "", a.contents);
+        for (int k = 0; k < n && len < (int)sizeof m; ++k) { /* replies and review states */
+            lp_annot r;
+            lp_annot_init(&r);
+            if (lp_annots_get(V.annots, k, &r) != LP_OK || r.in_reply_to != i) continue;
+            if (r.state[0]) len += SDL_snprintf(m + len, sizeof m - (size_t)len, "  [%s: %s]", r.author, r.state);
+            else len += SDL_snprintf(m + len, sizeof m - (size_t)len, "  | %s: %s", r.author, r.contents);
+        }
+        for (char* c = m; *c; ++c)
+            if (*c == '\r' || *c == '\n') *c = ' ';
+        message(m);
+        return true;
+    }
+    return false;
 }
 
 static bool follow_link_at(double wx, double wy) {
@@ -1240,7 +1281,7 @@ static void draw(void) {
             "G                   go to page",
             "C                   outline (contents)",
             "L                   layers",
-            "Click a link        follow it",
+            "Click a link        follow it; a comment: show it",
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
@@ -1510,7 +1551,7 @@ static void single_tap(double x, double y) {
     window_px(&ww, &wh);
     if (in_toc(x, y)) toc_click(x, y);
     else if (in_lay(x, y)) lay_click(x, y);
-    else if (follow_link_at(x, y)) {}
+    else if (follow_link_at(x, y) || show_comment_at(x, y)) {}
     else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
     else V.toolbar = !V.toolbar;
@@ -1803,7 +1844,7 @@ int main(int argc, char** argv) {
                     const double slop = 4 * SDL_GetWindowPixelDensity(V.window);
                     if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
                         SDL_fabs(cy - click_y) <= slop)
-                        follow_link_at(cx, cy);
+                        if (!follow_link_at(cx, cy)) show_comment_at(cx, cy);
                     dragging = V.selecting = click = false;
                 }
                 break;
@@ -1856,6 +1897,7 @@ int main(int argc, char** argv) {
         SDL_free(W.result.pixels);
         lp_text_close(W.result.text);
         lp_links_close(W.result.links);
+        lp_annots_close(W.result.annots);
     }
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);

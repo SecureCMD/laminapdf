@@ -21,6 +21,7 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "io/byte_source.h"
+#include "nav/layers.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
@@ -99,6 +100,13 @@ struct lp_outline {
 
 struct lp_links {
     std::vector<Link> links;
+};
+
+struct lp_layers {
+    lp_document* doc = nullptr;  // identity only: a render with layers of another document uses its own
+    std::unique_ptr<Layers> l;
+    mutable std::mutex mu;
+    std::vector<uint8_t> state;  // per layer
 };
 
 struct lp_cancel {
@@ -494,6 +502,23 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.thinFull = p->thin_lines == 0;
     ro.stride = int(dst->stride / 4);
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
+    std::vector<uint8_t> hidden;
+    if (p->layers && p->layers->doc == d && !page->pd.ocgTerms.empty()) {
+        std::vector<uint8_t> state;
+        {
+            std::lock_guard<std::mutex> lk(p->layers->mu);
+            state = p->layers->state;
+        }
+        const Layers& L = *p->layers->l;
+        const Document& doc = *d->doc;
+        page->pd.ocgState(
+            [&](uint32_t num) {
+                const int i = L.indexOf(num);
+                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHiddenByDefault(num);
+            },
+            hidden);
+        ro.ocgHidden = &hidden;
+    }
     RasterStats st;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -609,7 +634,7 @@ lp_status lp_page_text(lp_page* page, lp_text** out) {
     LP_GUARD_BEGIN
     std::call_once(page->textOnce, [&] {
         if (!page->sink) return;
-        page->text = std::make_shared<const TextPage>(*page->sink);
+        page->text = std::make_shared<const TextPage>(*page->sink, &page->pd.ocgHidden);
         page->sink.reset();
     });
     if (!page->text) return fail(LP_ERR_UNSUPPORTED, "page loaded without text");
@@ -715,11 +740,11 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
     for (int p = std::max(0, first); p <= last; ++p) {
         if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
         TextSink sink;
+        PageDL pd;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
             Page page = d->doc->page(size_t(p));
             if (!page.dict) continue;
-            PageDL pd;
             InterpOptions io;
             io.fonts = d->fonts.get();
             io.images = nullptr;  // text only: images are not decoded
@@ -729,7 +754,7 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
             io.text = &sink;
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
-        TextPage tp(sink);
+        TextPage tp(sink, &pd.ocgHidden);
         size_t at = 0, f, k;
         while (tp.search(q, so, at, f, k)) {
             if (found(user, p, int(f), int(k))) return LP_OK;
@@ -929,6 +954,91 @@ size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
     } catch (...) {
         return 0;
     }
+}
+
+
+// ---------------------------------------------------------------- layers
+
+lp_status lp_document_layers(lp_document* d, lp_layers** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_layers>();
+    l->doc = d;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        l->l = std::make_unique<Layers>(*d->doc);
+    }
+    l->state = l->l->defaults();
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_layers_close(lp_layers* l) { delete l; }
+
+int lp_layers_count(const lp_layers* l) { return l ? int(l->l->layers().size()) : 0; }
+
+void lp_layer_init(lp_layer* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+void lp_layer_row_init(lp_layer_row* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->layer = -1;
+}
+
+lp_status lp_layers_get(const lp_layers* l, int i, lp_layer* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or layer size too small");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Layer& x = l->l->layers()[size_t(i)];
+    out->name = x.name.c_str();
+    out->locked = x.locked;
+    std::lock_guard<std::mutex> lk(l->mu);
+    out->visible = l->state[size_t(i)] != 0;
+    return LP_OK;
+}
+
+lp_status lp_layers_set_visible(lp_layers* l, int i, int visible) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->set(i, visible != 0, l->state);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_layers_row_count(const lp_layers* l) { return l ? int(l->l->rows().size()) : 0; }
+
+lp_status lp_layers_get_row(const lp_layers* l, int i, lp_layer_row* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or row size too small");
+    if (i < 0 || size_t(i) >= l->l->rows().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Row& r = l->l->rows()[size_t(i)];
+    out->layer = r.layer;
+    out->label = r.layer < 0 ? r.label.c_str() : nullptr;
+    out->depth = r.depth;
+    return LP_OK;
+}
+
+int lp_layers_config_count(const lp_layers* l) { return l ? int(l->l->configs().size()) : 0; }
+
+const char* lp_layers_config_name(const lp_layers* l, int k) {
+    if (!l || k < 0 || size_t(k) >= l->l->configs().size()) return nullptr;
+    return l->l->configs()[size_t(k)].name.c_str();
+}
+
+lp_status lp_layers_apply_config(lp_layers* l, int k) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (k < -1 || (k >= 0 && size_t(k) >= l->l->configs().size())) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->apply(k, l->state);
+    return LP_OK;
+    LP_GUARD_END
 }
 
 }  // extern "C"

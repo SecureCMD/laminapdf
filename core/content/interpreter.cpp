@@ -399,6 +399,7 @@ private:
     std::map<std::vector<float>, uint16_t> dashIdx_;
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
+    std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
 
@@ -1253,7 +1254,7 @@ private:
                     q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);
                     q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
                 }
-                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0);
+                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg);
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
@@ -1448,7 +1449,7 @@ private:
                 out_.groups.push_back(gi);
                 gidx = uint32_t(out_.groups.size());
             }
-            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm);
+            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg);
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
             dl.cmds.push_back(cmd);
@@ -1586,11 +1587,22 @@ private:
         return ocgForRef(num, o);
     }
 
-    // Combines the enclosing group with a nested one: a hidden enclosing group dominates.
-    uint16_t ocgNest(uint16_t outer, uint16_t inner) const {
-        if (!inner) return outer;
-        if (outer && out_.ocgHidden[outer - 1]) return outer;
-        return inner;
+    // Combines the enclosing group with a nested one: the content is visible only when both are.
+    uint16_t ocgNest(uint16_t outer, uint16_t inner) {
+        if (!inner || inner == outer) return outer;
+        if (!outer) return inner;
+        const uint32_t key = uint32_t(outer) << 16 | inner;
+        auto it = ocgPair_.find(key);
+        if (it != ocgPair_.end()) return it->second;
+        if (out_.ocgTerms.size() >= 65535) return out_.ocgHidden[outer - 1] ? outer : inner;  // out of indices
+        std::vector<PageDL::OcTerm> terms = out_.ocgTerms[outer - 1];
+        terms.insert(terms.end(), out_.ocgTerms[inner - 1].begin(), out_.ocgTerms[inner - 1].end());
+        out_.ocgTerms.push_back(std::move(terms));
+        out_.ocgNames.push_back(out_.ocgNames[inner - 1]);
+        out_.ocgHidden.push_back(out_.ocgHidden[outer - 1] || out_.ocgHidden[inner - 1]);
+        const uint16_t idx = uint16_t(out_.ocgTerms.size());
+        ocgPair_.emplace(key, idx);
+        return idx;
     }
 
     uint16_t ocgForEntry(const Obj& e) {
@@ -1602,9 +1614,12 @@ private:
         if (!num) return 0;
         auto it = ocgIdx_.find(uint32_t(num));
         if (it != ocgIdx_.end()) return it->second;
+        if (out_.ocgTerms.size() >= 65535) return 0;  // out of indices: shown
         uint16_t idx = uint16_t(out_.ocgNames.size() + 1);
         std::string nm;
         bool hid = doc_.ocgHiddenByDefault(uint32_t(num));
+        PageDL::OcTerm term;
+        term.groups.push_back(uint32_t(num));
         if (o.t == ObjType::Dct) {
             if (const Obj* n = o.d->get("Name")) {
                 Obj nv = doc_.resolve(*n);
@@ -1613,15 +1628,26 @@ private:
             if (const Obj* ty = o.d->get("Type"); ty && doc_.resolve(*ty).isName("OCMD")) {
                 // Membership dictionary: /P AnyOn (default), AllOn, AnyOff, AllOff over /OCGs.
                 std::vector<bool> st;
+                term.groups.clear();
                 if (const Obj* g = o.d->get("OCGs")) {
                     Obj gv = doc_.resolve(*g);
-                    if (gv.t == ObjType::Ref) st.push_back(!doc_.ocgHiddenByDefault(gv.ref.num));
-                    else if (gv.t == ObjType::Arr)
+                    if (gv.t == ObjType::Ref) {
+                        st.push_back(!doc_.ocgHiddenByDefault(gv.ref.num));
+                        term.groups.push_back(gv.ref.num);
+                    } else if (gv.t == ObjType::Arr) {
                         for (const Obj& e : gv.a->v)
-                            if (e.t == ObjType::Ref) st.push_back(!doc_.ocgHiddenByDefault(e.ref.num));
+                            if (e.t == ObjType::Ref) {
+                                st.push_back(!doc_.ocgHiddenByDefault(e.ref.num));
+                                term.groups.push_back(e.ref.num);
+                            }
+                    }
                 }
                 std::string_view pol = "AnyOn";
                 if (const Obj* pp = o.d->get("P")) { Obj pv = doc_.resolve(*pp); if (pv.t == ObjType::Name) pol = pv.str(); }
+                term.policy = pol == "AllOn"    ? PageDL::OcTerm::AllOn
+                              : pol == "AnyOff" ? PageDL::OcTerm::AnyOff
+                              : pol == "AllOff" ? PageDL::OcTerm::AllOff
+                                                : PageDL::OcTerm::AnyOn;
                 bool any = false, all = true;
                 for (bool v : st) { any |= v; all &= v; }
                 bool vis = st.empty() ? true
@@ -1631,6 +1657,7 @@ private:
         }
         out_.ocgNames.push_back(nm);
         out_.ocgHidden.push_back(hid);
+        out_.ocgTerms.push_back({std::move(term)});
         ocgIdx_.emplace(uint32_t(num), idx);
         return idx;
     }

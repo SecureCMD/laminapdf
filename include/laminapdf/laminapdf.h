@@ -177,6 +177,8 @@ LP_API uint32_t lp_page_dropped(const lp_page* page);
 
 /* ---- render ----------------------------------------------------------------------------------------- */
 
+typedef struct lp_layers lp_layers; /* see "layers" below */
+
 typedef enum lp_pixel_format {
     LP_PIXEL_NATIVE = 0,      /* LP_BGRA8_PREMULTIPLIED on Apple platforms and Windows, else LP_RGBA8_PREMULTIPLIED */
     LP_RGBA8_PREMULTIPLIED = 1,
@@ -201,6 +203,7 @@ typedef struct lp_render_params {
     int threads;          /* 0 = the context's default; 1 = the calling thread only                       */
     int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
     lp_cancel* cancel;    /* optional                                                                     */
+    const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
 } lp_render_params;
 
 LP_API void lp_render_params_init(lp_render_params* params);
@@ -363,6 +366,45 @@ LP_API lp_status lp_document_find_dest(lp_document* doc, const char* name, lp_ac
 LP_API size_t lp_document_page_label(lp_document* doc, int index, char* buf, size_t cap);
 /* The first page whose label is 'label', or -1. */
 LP_API int lp_document_page_from_label(lp_document* doc, const char* label);
+
+/* ---- layers (optional content) ---------------------------------------------------------------------- */
+
+/* The document's layers with a visibility state of their own, initially the default configuration. Pass
+   it in lp_render_params to render with that state; the pages need not be loaded again. A layers object
+   may be changed while pages render with it: each render uses the state it finds when it starts. */
+LP_API lp_status lp_document_layers(lp_document* doc, lp_layers** out);
+LP_API void lp_layers_close(lp_layers* layers);
+LP_API int lp_layers_count(const lp_layers* layers);
+
+typedef struct lp_layer {
+    uint32_t size;
+    const char* name;  /* lives as long as the layers object                                             */
+    int visible;       /* in this object's current state                                                 */
+    int locked;        /* the document asks viewers not to let the user change it                        */
+} lp_layer;
+
+LP_API void lp_layer_init(lp_layer* layer);
+LP_API lp_status lp_layers_get(const lp_layers* layers, int index, lp_layer* out);
+/* Turning a layer on turns off the others of its radio-button groups. */
+LP_API lp_status lp_layers_set_visible(lp_layers* layers, int index, int visible);
+
+/* The layer panel as the document presents it: layers and labels, nested. */
+typedef struct lp_layer_row {
+    uint32_t size;
+    int layer;         /* layer index, or -1 for a label                                                 */
+    const char* label; /* for a label; NULL for a layer                                                  */
+    int depth;
+} lp_layer_row;
+
+LP_API void lp_layer_row_init(lp_layer_row* row);
+LP_API int lp_layers_row_count(const lp_layers* layers);
+LP_API lp_status lp_layers_get_row(const lp_layers* layers, int row, lp_layer_row* out);
+
+/* Alternate configurations the document defines (e.g. "Print", "Night"). */
+LP_API int lp_layers_config_count(const lp_layers* layers);
+LP_API const char* lp_layers_config_name(const lp_layers* layers, int config);
+/* Sets the state to a configuration; -1: the default one. */
+LP_API lp_status lp_layers_apply_config(lp_layers* layers, int config);
 
 /* ---- metadata --------------------------------------------------------------------------------------- */
 

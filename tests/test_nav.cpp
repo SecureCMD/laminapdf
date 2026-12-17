@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 #include <string>
 
 #include "check.h"
@@ -226,4 +227,120 @@ TEST_CASE("nav: a document without navigation") {
     CHECK_EQ(lp_document_page_label(d.doc, 0, nullptr, 0), size_t(0));
     CHECK_EQ(lp_document_page_from_label(d.doc, "1"), -1);
     CHECK_EQ(lp_document_xmp(d.doc, nullptr, 0), size_t(0));
+}
+
+namespace {
+
+// Four squares: A (red) in layer A, B (blue) in layer B, green in A nested in B, black when both are off.
+// Layer B starts off; A and B form a radio-button group; "None" turns everything off.
+std::string layersPdf() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] "
+          "/Order [[(Group) 5 0 R] 6 0 R] /RBGroups [[5 0 R 6 0 R]] /Locked [6 0 R] >> "
+          "/Configs [<< /Name (None) /BaseState /OFF >>] >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 80] /Contents 4 0 R /Resources << "
+          "/Properties << /a 5 0 R /b 6 0 R /m 7 0 R >> "
+          "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> >>");
+    b.add(streamObj("", "/OC /a BDC 1 0 0 rg 0 60 20 20 re f BT /F1 4 Tf 2 2 Td (Shown) Tj ET EMC "
+                        "/OC /b BDC 0 0 1 rg 30 60 20 20 re f BT /F1 4 Tf 30 2 Td (Hidden) Tj ET "
+                        "/OC /a BDC 0 1 0 rg 0 20 20 20 re f EMC EMC "
+                        "/OC /m BDC 0 g 30 20 20 20 re f EMC"));
+    b.add("<< /Type /OCG /Name (Layer A) >>");
+    b.add("<< /Type /OCG /Name (Layer B) >>");
+    b.add("<< /Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOff >>");
+    return b.build();
+}
+
+struct Shot {
+    std::vector<uint8_t> px = std::vector<uint8_t>(60 * 80 * 4);
+    // The colour at page point (x, y) as 'r', 'g', 'b', 'k' or 'w'.
+    char at(int x, int y) const {
+        const uint8_t* p = &px[size_t((80 - y) * 60 + x) * 4];
+        if (p[0] > 200 && p[1] > 200 && p[2] > 200) return 'w';
+        if (p[0] > 200) return 'r';
+        if (p[1] > 200) return 'g';
+        if (p[2] > 200) return 'b';
+        return 'k';
+    }
+    std::string squares() const { return {at(10, 70), at(40, 70), at(10, 30), at(40, 30)}; }
+};
+
+Shot render(lp_page* pg, const lp_layers* layers) {
+    Shot s;
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 80};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.layers = layers;
+    lp_bitmap bm = {s.px.data(), 60, 80, 60 * 4, LP_RGBA8};
+    lp_page_render(pg, &rp, &bm);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("nav: layers") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    lp_context_create(&co, &ctx);
+    const std::string bytes = layersPdf();
+    lp_document* doc = nullptr;
+    CHECK_EQ(lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc), LP_OK);
+    lp_layers* L = nullptr;
+    CHECK_EQ(lp_document_layers(doc, &L), LP_OK);
+    CHECK_EQ(lp_layers_count(L), 2);
+    lp_layer x;
+    lp_layer_init(&x);
+    lp_layers_get(L, 0, &x);
+    CHECK(std::string(x.name) == "Layer A" && x.visible && !x.locked);
+    lp_layers_get(L, 1, &x);
+    CHECK(std::string(x.name) == "Layer B" && !x.visible && x.locked);
+
+    CHECK_EQ(lp_layers_row_count(L), 3);
+    lp_layer_row r;
+    lp_layer_row_init(&r);
+    lp_layers_get_row(L, 0, &r);
+    CHECK(r.layer == -1 && std::string(r.label) == "Group" && r.depth == 0);
+    lp_layers_get_row(L, 1, &r);
+    CHECK(r.layer == 0 && r.label == nullptr && r.depth == 1);
+    lp_layers_get_row(L, 2, &r);
+    CHECK(r.layer == 1 && r.depth == 0);
+    CHECK_EQ(lp_layers_config_count(L), 1);
+    CHECK_EQ(std::string(lp_layers_config_name(L, 0)), "None");
+
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(doc, 0, nullptr, &pg), LP_OK);
+    CHECK_EQ(render(pg, nullptr).squares(), "rwww");
+    CHECK_EQ(render(pg, L).squares(), "rwww");
+    CHECK_EQ(lp_layers_set_visible(L, 1, 1), LP_OK);  // B on turns A off
+    CHECK_EQ(render(pg, L).squares(), "wbww");
+    lp_layers_set_visible(L, 0, 1);  // A on turns B off
+    lp_layers_get(L, 1, &x);
+    CHECK(!x.visible);
+    CHECK_EQ(lp_layers_apply_config(L, 0), LP_OK);
+    CHECK_EQ(render(pg, L).squares(), "wwwk");
+    lp_layers_set_visible(L, 0, 1);
+    lp_layers_set_visible(L, 1, 1);  // the radio group turns A off again
+    lp_layers_get(L, 0, &x);
+    CHECK(!x.visible);
+    CHECK_EQ(lp_layers_apply_config(L, -1), LP_OK);
+    CHECK_EQ(render(pg, L).squares(), "rwww");
+    CHECK_EQ(lp_layers_apply_config(L, 1), LP_ERR_ARGUMENT);
+    CHECK_EQ(lp_layers_set_visible(L, 2, 1), LP_ERR_ARGUMENT);
+
+    // Text in hidden content is not extracted.
+    lp_text* t = nullptr;
+    CHECK_EQ(lp_page_text(pg, &t), LP_OK);
+    std::string s(lp_text_utf8(t, 0, lp_text_count(t), nullptr, 0), '\0');
+    lp_text_utf8(t, 0, lp_text_count(t), s.data(), s.size() + 1);
+    CHECK_EQ(s, "Shown");
+    lp_text_close(t);
+
+    lp_page_close(pg);
+    lp_layers_close(L);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
 }

@@ -32,11 +32,13 @@ public:
         uint32_t u;     // first code point in uni
         uint8_t nu;     // code points (0: unknown)
         uint8_t flags;
+        uint16_t ocg;   // optional content index, as in the display list (0: none)
     };
-    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags);
-    void instance(uint32_t dl, uint32_t sub, const Mat& m);
-    // Glyphs of the page in content order, in page space.
-    void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0);
+    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0);
+    // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
+    // glyphs of hidden content are left out.
+    void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden = nullptr) const;
     size_t bytes() const;
 
 private:
@@ -44,12 +46,14 @@ private:
         uint32_t sub;  // kGlyphs: glyphs [a, a + n); else the instanced list
         uint32_t a, n;
         Mat m;
+        uint16_t ocg = 0;  // of an instance
     };
     static constexpr uint32_t kGlyphs = UINT32_MAX;
     std::vector<std::vector<Entry>> lists_;
     std::vector<Glyph> glyphs_;
     std::vector<char32_t> uni_;
-    void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+    void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni,
+                     const std::vector<uint8_t>* hidden) const;
 };
 
 struct SearchOptions {
@@ -71,7 +75,7 @@ public:
         uint32_t first, count;  // chars, without the break that follows
         uint32_t block;
     };
-    explicit TextPage(const TextSink& sink);
+    explicit TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden = nullptr);
 
     const std::vector<Char>& chars() const { return chars_; }
     const std::vector<Line>& lines() const { return lines_; }

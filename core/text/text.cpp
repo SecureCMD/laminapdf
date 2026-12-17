@@ -10,34 +10,36 @@ namespace lamina {
 
 // ---------------------------------------------------------------- sink
 
-void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags) {
+void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg) {
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
     auto& l = lists_[dl];
     const uint32_t gi = uint32_t(glyphs_.size());
-    Glyph g{q, size, uint32_t(uni_.size()), uint8_t(std::clamp(nu, 0, 255)), flags};
+    Glyph g{q, size, uint32_t(uni_.size()), uint8_t(std::clamp(nu, 0, 255)), flags, ocg};
     uni_.insert(uni_.end(), u, u + g.nu);
     glyphs_.push_back(g);
     if (!l.empty() && l.back().sub == kGlyphs && l.back().a + l.back().n == gi) l.back().n++;
     else l.push_back({kGlyphs, gi, 1, Mat{}});
 }
 
-void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m) {
+void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg) {
     if (sub >= lists_.size() || lists_[sub].empty()) return;  // a form without text
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
-    lists_[dl].push_back({sub, 0, 0, m});
+    lists_[dl].push_back({sub, 0, 0, m, ocg});
 }
 
-void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out,
-                           std::vector<char32_t>& uni) const {
+void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni,
+                           const std::vector<uint8_t>* hidden) const {
+    auto isHidden = [hidden](uint16_t ocg) { return hidden && ocg && ocg <= hidden->size() && (*hidden)[ocg - 1]; };
     if (dl >= lists_.size() || depth > 32) return;
     const bool ident = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0;
     const float sc = float(m.scale());
     for (const Entry& e : lists_[dl]) {
         if (e.sub != kGlyphs) {
-            flattenList(e.sub, e.m.mul(m), depth + 1, out, uni);
+            if (!isHidden(e.ocg)) flattenList(e.sub, e.m.mul(m), depth + 1, out, uni, hidden);
             continue;
         }
         for (uint32_t i = e.a; i < e.a + e.n; ++i) {
+            if (isHidden(glyphs_[i].ocg)) continue;
             Glyph g = glyphs_[i];
             g.u = uint32_t(uni.size());
             uni.insert(uni.end(), uni_.begin() + glyphs_[i].u, uni_.begin() + glyphs_[i].u + g.nu);
@@ -54,10 +56,10 @@ void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Gly
     }
 }
 
-void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni) const {
+void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const {
     out.clear();
     uni.clear();
-    flattenList(0, Mat{}, 0, out, uni);
+    flattenList(0, Mat{}, 0, out, uni, hidden);
 }
 
 size_t TextSink::bytes() const {
@@ -226,10 +228,10 @@ Quad pointQuad(V2 p) {
 
 }  // namespace
 
-TextPage::TextPage(const TextSink& sink) {
+TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     std::vector<TextSink::Glyph> gl;
     std::vector<char32_t> uni;
-    sink.flatten(gl, uni);
+    sink.flatten(gl, uni, hidden);
 
     // Expand glyphs to characters: multi-code-point mappings and ligatures share the glyph's quad.
     struct G {

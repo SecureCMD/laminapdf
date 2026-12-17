@@ -11,6 +11,12 @@
  * - Structs that start with a 'size' field are initialized with their *_init function before use, which sets
  *   'size' and the defaults. Fields may be added at the end in later versions.
  * - Strings are UTF-8 and NUL-terminated, file paths included, on every platform.
+ * - Functions that take (buf, cap) and return a size_t copy at most cap - 1 bytes and a terminating NUL into
+ *   buf (when cap > 0) and return the full length without the NUL: call with (NULL, 0) to size the buffer.
+ * - Lists (outline, links, annotations, attachments, form fields, structure) are copies that own their data:
+ *   they stay valid after the page or document they come from is closed. *_count gives the number of items,
+ *   *_get fills a struct whose strings live as long as the list, and a list may be read from any number of
+ *   threads at once.
  * - Thread safety: a context and a document may be used from any number of threads at once. A loaded page
  *   is immutable: any number of threads may render it at the same time.
  * - Until version 1.0, anything in this API may change between releases.
@@ -122,6 +128,11 @@ typedef struct lp_document_info {
 
 LP_API void lp_document_info_init(lp_document_info* info);
 LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
+/* An identity of the file as 64 hexadecimal digits and a terminating zero, for caches and remembered view
+   state: the same for the same bytes wherever the file is and whatever its name; an incremental save
+   changes it. It is computed from part of the file's bytes, quickly for files of any size, so it is not a
+   checksum of the whole file. */
+LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 
@@ -714,6 +725,34 @@ typedef struct lp_struct_item {
 
 LP_API void lp_struct_item_init(lp_struct_item* item);
 LP_API lp_status lp_structure_get_item(const lp_structure* structure, int element, int index, lp_struct_item* out);
+
+/* ---- tools for AI agents ---------------------------------------------------------------------------- */
+
+/* A catalogue of read-only tools over one document, for an AI agent: an application lists them to its model
+   and runs the calls the model makes. Tools: document_info, outline, page_text, search, page_layout,
+   region_image, annotations, chunks. Pages are numbered from 1 in arguments and results.
+
+   The catalogue as a JSON array of {"name", "description", "inputSchema", "annotations"} (the shape of a
+   Model Context Protocol tool). Like lp_text_utf8. */
+LP_API size_t lp_tools_json(char* buf, size_t cap);
+
+typedef struct lp_tool_result lp_tool_result;
+
+/* Runs the tool 'name' with 'arguments', a JSON object (NULL or "" for none; unknown members are ignored).
+   LP_OK gives a result, also when the tool reports a problem to the model (lp_tool_result_is_error);
+   other statuses are failures of the call: unknown tool or arguments that are not a JSON object
+   (LP_ERR_ARGUMENT), LP_ERR_CANCELLED, LP_ERR_MEMORY. Calls on the same document may run on several threads
+   at once. */
+LP_API lp_status lp_tool_call(lp_document* doc, const char* name, const char* arguments, lp_cancel* cancel,
+                              lp_tool_result** out);
+LP_API void lp_tool_result_close(lp_tool_result* result);
+/* The result for the model: JSON, Markdown or a message (UTF-8). Lives as long as the result. */
+LP_API const char* lp_tool_result_text(const lp_tool_result* result);
+/* 1 when the text tells the model what was wrong with its call (page out of range, missing argument, …). */
+LP_API int lp_tool_result_is_error(const lp_tool_result* result);
+/* An image that goes with the text (region_image): its bytes and size, NULL when there is none. *mime (may
+   be NULL) is set to its type, "image/png". Lives as long as the result. */
+LP_API const void* lp_tool_result_image(const lp_tool_result* result, size_t* size, const char** mime);
 
 #ifdef __cplusplus
 }

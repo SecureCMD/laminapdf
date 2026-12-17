@@ -28,6 +28,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Page structure | Blocks by kind (heading with level, paragraph, list item, caption, table cell with row and column, running header and footer); Markdown and JSON per page; chunks by block or section with the headings above them; character ranges as stable references |
 | Logical structure (§14.7–14.9) | Structure tree with types, standard roles, alternate text, ActualText and languages; marked content of text and images; block kinds of tagged pages |
 | Figures | Images drawn on a page with their placement and pixel size; any region rendered alone |
+| Tools for AI agents | A catalogue of read-only tools over a document (JSON Schemas, calls in JSON): information, outline, page text, search, page layout, region images, annotations, chunks; document fingerprint |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
 | Annotations (§12.5) | Appearance streams; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
 | Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
@@ -66,6 +67,12 @@ lp_page_close(page);  lp_document_close(doc);  lp_context_destroy(ctx);
 
 The API is not stable before version 1.0.
 
+### Bindings
+
+- .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LaminaPdf` NuGet package.
+- Swift (macOS, iOS): [`bindings/swift`](bindings/swift/README.md), a Swift package with an XCFramework.
+- Kotlin (Android AAR, desktop JVMs): [`bindings/kotlin`](bindings/kotlin/README.md).
+
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
@@ -83,9 +90,8 @@ It responds to touch (pinch, drag, double tap, swipe, press and hold to select) 
 
 [`examples/ai-tools`](examples/ai-tools/mcp.c) builds `lamina-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
 server over stdio that gives an AI assistant read-only access to the PDF files named on its command line (files, or
-folders of them). Its tools: `list_documents`, `document_info`, `outline`, `page_text` (Markdown or plain text),
-`search` (with snippets), `page_layout` (blocks, tables and images as JSON), `region_image` (a page or a region of it
-as PNG) and `chunks` (the text by section or block). In a client's configuration:
+folders of them), with the library's tools for AI agents (`lp_tools_json`, `lp_tool_call`) and `list_documents`.
+In a client's configuration:
 
 ```json
 { "mcpServers": { "pdf": { "command": "/path/to/lamina-mcp", "args": ["/path/to/documents"] } } }
@@ -109,8 +115,20 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
 | `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
 | `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
+| `LAMINA_KOTLIN` | `OFF` | `liblaminapdf_jni` for the Kotlin bindings (needs a JDK) |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
+| `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
+| `LAMINA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
+| `BUILD_SHARED_LIBS` | `OFF` | `liblaminapdf` as a shared library |
+
+`cmake --install build/release --prefix /opt/laminapdf` installs the header, the library (a static build gives
+one archive with everything it uses), a CMake package and a pkg-config file:
+
+```cmake
+find_package(LaminaPDF REQUIRED)
+target_link_libraries(app PRIVATE LaminaPDF::laminapdf)
+```
 
 ## License
 

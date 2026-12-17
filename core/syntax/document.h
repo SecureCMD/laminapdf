@@ -80,6 +80,7 @@ public:
     bool encrypted() const { return security_ != nullptr; }
     bool repaired() const { return repaired_; }
     size_t fileSize() const { return size_; }
+    const ByteSource& source() const { return *source_; }
     size_t objectCount() const { return xref_.size(); }
     const Obj& trailer() const { return trailer_; }
     // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.

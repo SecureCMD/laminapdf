@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MIT
 # lamina-mcp: MCP server over stdio on the C API.
 add_library(lamina_mcp_server STATIC mcp.c)
-# zlib: the copy the library is built with; outside this tree, any zlib.
-target_link_libraries(lamina_mcp_server PUBLIC LaminaPDF::laminapdf PRIVATE Lamina::zlib)
+target_link_libraries(lamina_mcp_server PUBLIC LaminaPDF::laminapdf)
 target_include_directories(lamina_mcp_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(lamina_mcp_server PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 

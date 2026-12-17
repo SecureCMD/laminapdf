@@ -45,3 +45,122 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  dotnet:
+    name: dotnet ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { os: macos-15, rid: osx-arm64 }
+          - { os: macos-15-intel, rid: osx-x64 }
+          - { os: windows-2022, rid: win-x64 }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLAMINA_DOTNET=ON -DLAMINA_AI_TOOLS=OFF -DLAMINA_TOOLS=OFF
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Native library
+        shell: bash
+        run: |
+          out=native/runtimes/${{ matrix.rid }}/native
+          mkdir -p "$out"
+          case "${{ matrix.rid }}" in
+            win-*) cp build/bin/Release/laminapdf.dll "$out/" ;;
+            osx-*) cp build/capi/liblaminapdf.dylib "$out/" && strip -x "$out/liblaminapdf.dylib" ;;
+            *) cp build/capi/liblaminapdf.so "$out/" && strip --strip-unneeded "$out/liblaminapdf.so" ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.rid }}
+          path: native
+
+  nuget:
+    needs: dotnet
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native
+      - name: Pack
+        shell: bash
+        run: |
+          version=$(sed -n 's/^project(LaminaPDF VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          dotnet pack bindings/dotnet/LaminaPdf/LaminaPdf.csproj -c Release -p:Version=$version \
+            -p:LaminaNativeDir=$PWD/native -p:PackageOutputPath=$PWD/out
+          unzip -l out/*.nupkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget
+          path: out/*.nupkg
+
+  kotlin:
+    name: kotlin ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    env:
+      KOTLIN_VERSION: 2.5.0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Kotlin compiler
+        shell: bash
+        run: |
+          base=https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip
+          curl -sSfL -o kotlin.zip "$base"
+          curl -sSfL -o kotlin.zip.sha256 "$base.sha256"
+          echo "$(cut -d' ' -f1 kotlin.zip.sha256)  kotlin.zip" | sha256sum -c -
+          if command -v unzip >/dev/null; then unzip -q kotlin.zip -d "$RUNNER_TEMP"; else 7z x -y -o"$RUNNER_TEMP" kotlin.zip >/dev/null; fi
+          echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Configure
+        shell: bash
+        run: |
+          kotlinc=$(command -v kotlinc)
+          if [ "$RUNNER_OS" = Windows ]; then kotlinc="$RUNNER_TEMP/kotlinc/bin/kotlinc.bat"; fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLAMINA_KOTLIN=ON -DLAMINA_AI_TOOLS=OFF -DLAMINA_TOOLS=OFF \
+            -DLAMINA_KOTLINC="$kotlinc"
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure -R kotlin
+      - name: AAR
+        if: runner.os == 'Linux'
+        run: bindings/kotlin/build-aar.sh
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: aar
+          path: build/kotlin/*.aar
+
+  swift:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Assembler
+        run: brew install nasm
+      - name: XCFramework (macOS)
+        run: SLICES=macos bindings/swift/build-xcframework.sh
+      - name: Test
+        working-directory: bindings/swift
+        run: swift test

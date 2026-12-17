@@ -11,9 +11,11 @@ add_executable(lamina_tests
   test_render.cpp
   test_c_api.cpp
   test_text.cpp
-  test_nav.cpp)
+  test_nav.cpp
+  test_tools.cpp)
 target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib LaminaPDF::laminapdf)
-target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}")
+target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}"
+  LAMINA_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 lamina_warnings(lamina_tests)
 add_test(NAME lamina_tests COMMAND lamina_tests)
 
@@ -27,3 +29,10 @@ else()
   target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
 endif()
 add_test(NAME lamina_c_api COMMAND lamina_c_api_test)
+
+# An application built against the installed package.
+if(LAMINA_INSTALL)
+  add_test(NAME lamina_package COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${PROJECT_BINARY_DIR}
+    -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/package -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package-test
+    -DCONFIG=$<CONFIG> -DGENERATOR=${CMAKE_GENERATOR} -P ${CMAKE_CURRENT_SOURCE_DIR}/package/run.cmake)
+endif()

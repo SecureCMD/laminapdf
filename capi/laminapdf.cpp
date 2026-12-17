@@ -27,6 +27,7 @@
 #include "nav/structure.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
+#include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "text/chunk.h"
 #include "text/layout.h"
@@ -42,6 +43,14 @@ lp_status fail(lp_status s, const char* msg) {
     g_error = msg;
     return s;
 }
+
+}  // namespace
+
+namespace lamina::capi {
+lp_status fail(lp_status s, const char* msg) { return ::fail(s, msg); }
+}  // namespace lamina::capi
+
+namespace {
 
 #define LP_GUARD_BEGIN try {
 #define LP_GUARD_END                                                    \
@@ -84,6 +93,8 @@ struct lp_document {
     std::unique_ptr<PageLabels> labels;
     std::once_flag tagsOnce;
     std::vector<LayoutTags> tags;  // per page, from the structure tree
+    std::once_flag printOnce;
+    char print[65] = {};
 };
 
 struct lp_page {
@@ -1161,6 +1172,41 @@ size_t lp_document_metadata(lp_document* d, const char* key, char* buf, size_t c
     } catch (...) {
         return 0;
     }
+}
+
+lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::call_once(d->printOnce, [d] {
+        const ByteSource& src = d->doc->source();
+        const uint8_t* p = src.data();
+        const uint64_t n = src.size();
+        constexpr size_t kEnd = 64 * 1024, kSample = 4096, kSamples = 16;
+        std::vector<uint8_t> in;
+        in.reserve(16 + 2 * kEnd + kSamples * kSample);
+        static const char tag[] = "LPF1";
+        in.insert(in.end(), tag, tag + 4);
+        for (int i = 0; i < 8; ++i) in.push_back(static_cast<uint8_t>(n >> (8 * i)));
+        if (n <= 2 * kEnd + kSamples * kSample) {
+            in.insert(in.end(), p, p + n);
+        } else {
+            in.insert(in.end(), p, p + kEnd);
+            const uint64_t span = n - 2 * kEnd - kSample;
+            for (size_t i = 0; i < kSamples; ++i) {
+                const uint64_t at = kEnd + span * (2 * i + 1) / (2 * kSamples);
+                in.insert(in.end(), p + at, p + at + kSample);
+            }
+            in.insert(in.end(), p + n - kEnd, p + n);
+        }
+        uint8_t h[32];
+        crypto::sha256(in.data(), in.size(), h);
+        static const char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 32; ++i) d->print[2 * i] = hex[h[i] >> 4], d->print[2 * i + 1] = hex[h[i] & 15];
+        d->print[64] = 0;
+    });
+    std::memcpy(out, d->print, 65);
+    return LP_OK;
+    LP_GUARD_END
 }
 
 size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {

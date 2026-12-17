@@ -18,7 +18,8 @@ endif()
 FetchContent_Declare(libdeflate
   URL https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz
   URL_HASH SHA256=a0dda1c4b804742066db07b9510876edd09cc0ca06cdc32c5dfe1b2016a26463
-  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR _none)  # added below without its install rules
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
@@ -27,6 +28,7 @@ set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_ZLIB_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_DECOMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(libdeflate)
+add_subdirectory(${libdeflate_SOURCE_DIR} ${libdeflate_BINARY_DIR} EXCLUDE_FROM_ALL)
 
 # zlib (Zlib licence): streaming inflate that recovers data from damaged streams. Only the codec
 # sources are built; the gz* file API is not needed.
@@ -49,6 +51,7 @@ add_library(Lamina::zlib ALIAS lamina_zlib)
 # FreeType (FreeType Licence): font program parsing; outlines are rasterized by our own code.
 FetchContent_Declare(freetype
   URL https://download.savannah.gnu.org/releases/freetype/freetype-2.14.1.tar.xz
+      https://downloads.sourceforge.net/project/freetype/freetype2/2.14.1/freetype-2.14.1.tar.xz
   URL_HASH SHA256=32427e8c471ac095853212a37aef816c60b42052d4d9e48230bab3bdf2936ccc
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
 foreach(opt ZLIB BZIP2 PNG HARFBUZZ BROTLI)
@@ -154,6 +157,14 @@ if(CMAKE_SYSTEM_NAME MATCHES "iOS|tvOS|visionOS" AND NOT CMAKE_SYSTEM_PROCESSOR)
 endif()
 if(CMAKE_OSX_ARCHITECTURES)
   list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
+endif()
+# A NASM assembler from the toolchain that cannot be started on this host: no SIMD code.
+if(CMAKE_CROSSCOMPILING AND CMAKE_ASM_NASM_COMPILER)
+  execute_process(COMMAND ${CMAKE_ASM_NASM_COMPILER} --version RESULT_VARIABLE _tj_nasm OUTPUT_QUIET ERROR_QUIET)
+  if(NOT _tj_nasm MATCHES "^[0-9]+$")
+    message(STATUS "libjpeg-turbo without SIMD: ${CMAKE_ASM_NASM_COMPILER} cannot be started (${_tj_nasm})")
+    list(APPEND _tj_args -DWITH_SIMD=OFF)
+  endif()
 endif()
 ExternalProject_Add(libjpeg_turbo_ext
   URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz

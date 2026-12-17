@@ -163,15 +163,15 @@ Layout::Layout(const TextPage& tp, const double box[4], int rotate, const Layout
             e.first++;
             e.second = &it->second;
         }
-        int32_t best = -1;
+        int32_t top = -1;
         size_t m = 0;
         for (auto& [el, e] : cnt)
-            if (e.first > m) m = e.first, best = el, tag ? (void)(*tag = e.second) : (void)0;
-        if (m * 2 < n || best < 0) {
+            if (e.first > m) m = e.first, top = el, tag ? (void)(*tag = e.second) : (void)0;
+        if (m * 2 < n || top < 0) {
             if (tag) *tag = nullptr;
             return -1;
         }
-        return best;
+        return top;
     };
     std::vector<LineInfo> li(lines.size());
     for (size_t i = 0; i < lines.size(); ++i) {

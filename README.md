@@ -111,6 +111,16 @@ build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --th
 | `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
 | `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
 | `LAMINA_WERROR` | `ON` | Warnings as errors |
+| `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
+| `BUILD_SHARED_LIBS` | `OFF` | `liblaminapdf` as a shared library |
+
+`cmake --install build/release --prefix /opt/laminapdf` installs the header, the library (a static build gives
+one archive with everything it uses), a CMake package and a pkg-config file:
+
+```cmake
+find_package(LaminaPDF REQUIRED)
+target_link_libraries(app PRIVATE LaminaPDF::laminapdf)
+```
 
 ## License
 

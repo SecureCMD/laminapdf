@@ -720,6 +720,34 @@ typedef struct lp_struct_item {
 LP_API void lp_struct_item_init(lp_struct_item* item);
 LP_API lp_status lp_structure_get_item(const lp_structure* structure, int element, int index, lp_struct_item* out);
 
+/* ---- tools for AI agents ---------------------------------------------------------------------------- */
+
+/* A catalogue of read-only tools over one document, for an AI agent: an application lists them to its model
+   and runs the calls the model makes. Tools: document_info, outline, page_text, search, page_layout,
+   region_image, annotations, chunks. Pages are numbered from 1 in arguments and results.
+
+   The catalogue as a JSON array of {"name", "description", "inputSchema", "annotations"} (the shape of a
+   Model Context Protocol tool). Like lp_text_utf8. */
+LP_API size_t lp_tools_json(char* buf, size_t cap);
+
+typedef struct lp_tool_result lp_tool_result;
+
+/* Runs the tool 'name' with 'arguments', a JSON object (NULL or "" for none; unknown members are ignored).
+   LP_OK gives a result, also when the tool reports a problem to the model (lp_tool_result_is_error);
+   other statuses are failures of the call: unknown tool or arguments that are not a JSON object
+   (LP_ERR_ARGUMENT), LP_ERR_CANCELLED, LP_ERR_MEMORY. Calls on the same document may run on several threads
+   at once. */
+LP_API lp_status lp_tool_call(lp_document* doc, const char* name, const char* arguments, lp_cancel* cancel,
+                              lp_tool_result** out);
+LP_API void lp_tool_result_close(lp_tool_result* result);
+/* The result for the model: JSON, Markdown or a message (UTF-8). Lives as long as the result. */
+LP_API const char* lp_tool_result_text(const lp_tool_result* result);
+/* 1 when the text tells the model what was wrong with its call (page out of range, missing argument, …). */
+LP_API int lp_tool_result_is_error(const lp_tool_result* result);
+/* An image that goes with the text (region_image): its bytes and size, NULL when there is none. *mime (may
+   be NULL) is set to its type, "image/png". Lives as long as the result. */
+LP_API const void* lp_tool_result_image(const lp_tool_result* result, size_t* size, const char** mime);
+
 #ifdef __cplusplus
 }
 #endif

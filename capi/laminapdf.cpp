@@ -44,6 +44,14 @@ lp_status fail(lp_status s, const char* msg) {
     return s;
 }
 
+}  // namespace
+
+namespace lamina::capi {
+lp_status fail(lp_status s, const char* msg) { return ::fail(s, msg); }
+}  // namespace lamina::capi
+
+namespace {
+
 #define LP_GUARD_BEGIN try {
 #define LP_GUARD_END                                                    \
     }                                                                   \

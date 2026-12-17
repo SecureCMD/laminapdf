@@ -16,6 +16,7 @@ add_library(lamina_core STATIC
   color/color.cpp
   font/cmap.cpp
   font/font.cpp
+  text/bidi.cpp
   text/text.cpp
   text/layout.cpp
   text/chunk.cpp

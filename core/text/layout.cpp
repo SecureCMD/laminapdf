@@ -202,6 +202,21 @@ Layout::Layout(const TextPage& tp, const double box[4], int rotate, const Layout
             const size_t mk = listMarker(li[i].text);
             li[i].textStart = mk && mk < lines[i].count ? along(chars[lines[i].first + mk].q.p[0], chars[lines[i].first + mk].q.p[1])
                                                         : li[i].start;
+            if ((lines[i].flags & TextPage::kLineBidi) || tp.blockRtl(lines[i].block)) {
+                // Chars not in page order: the extremes, measured from the right in a right-to-left block.
+                const double sg = tp.blockRtl(lines[i].block) ? -1 : 1;
+                double a = 1e300, b = -1e300;
+                for (uint32_t k = lines[i].first; k < lines[i].first + lines[i].count; ++k) {
+                    const auto& q = chars[k].q;
+                    a = std::min(a, sg * along(sg > 0 ? q.p[0] : q.p[2], sg > 0 ? q.p[1] : q.p[3]));
+                    b = std::max(b, sg * along(sg > 0 ? q.p[2] : q.p[0], sg > 0 ? q.p[3] : q.p[1]));
+                }
+                li[i].start = a;
+                li[i].end = b;
+                const auto& mq = chars[lines[i].first + (mk && mk < lines[i].count ? mk : 0)].q;
+                li[i].textStart = mk && mk < lines[i].count ? sg * along(sg > 0 ? mq.p[0] : mq.p[2], sg > 0 ? mq.p[1] : mq.p[3])
+                                                            : li[i].start;
+            }
             for (size_t k = li[i].text.size(); k-- > 0;)
                 if (!spaceChar(li[i].text[k])) {
                     li[i].last = li[i].text[k];
@@ -247,6 +262,59 @@ Layout::Layout(const TextPage& tp, const double box[4], int rotate, const Layout
             if (!(ub - ua > 0) || std::abs(vb - va) > 0.2 * (ub - ua)) continue;
         }
         const size_t s0 = segs.size();
+        if (lines[i].flags & TextPage::kLineBidi) {
+            // Chars in logical order: segments from their places on the page, each the span of chars it holds;
+            // the line is one segment when those spans interleave.
+            struct P {
+                double u0, u1, v0, v1;
+                uint32_t k;
+            };
+            std::vector<P> ps;
+            for (uint32_t k = lines[i].first; k < lines[i].first + lines[i].count; ++k) {
+                const auto& c = chars[k];
+                if (!real(c)) continue;
+                P p{1e300, -1e300, 1e300, -1e300, k};
+                for (int q = 0; q < 4; ++q) {
+                    double u, v;
+                    vis(c.q.p[2 * q], c.q.p[2 * q + 1], u, v);
+                    p.u0 = std::min(p.u0, u), p.u1 = std::max(p.u1, u), p.v0 = std::min(p.v0, v), p.v1 = std::max(p.v1, v);
+                }
+                ps.push_back(p);
+            }
+            std::stable_sort(ps.begin(), ps.end(), [](const P& a, const P& b) { return a.u0 < b.u0; });
+            double prevU1 = 0;
+            float prevSize = 0;
+            for (const P& p : ps) {
+                const float size = chars[p.k].size;
+                const double em = std::max(1.0f, std::max(prevSize, size));
+                if (segs.size() == s0 || p.u0 - prevU1 > 1.0 * em) {
+                    if (segs.size() - s0 >= 64) break;
+                    segs.push_back({uint32_t(i), p.k, p.k + 1, p.u0, p.u1, p.v0, p.v1});
+                } else {
+                    Seg& g = segs.back();
+                    g.first = std::min(g.first, p.k), g.end = std::max(g.end, p.k + 1);
+                    g.u0 = std::min(g.u0, p.u0), g.u1 = std::max(g.u1, p.u1);
+                    g.v0 = std::min(g.v0, p.v0), g.v1 = std::max(g.v1, p.v1);
+                }
+                prevU1 = p.u1;
+                prevSize = size;
+            }
+            std::sort(segs.begin() + std::ptrdiff_t(s0), segs.end(), [](const Seg& a, const Seg& b) { return a.first < b.first; });
+            for (size_t k = s0 + 1; k < segs.size(); ++k)
+                if (segs[k].first < segs[k - 1].end) {
+                    Seg all = segs[s0];
+                    for (size_t x = s0 + 1; x < segs.size(); ++x) {
+                        all.first = std::min(all.first, segs[x].first), all.end = std::max(all.end, segs[x].end);
+                        all.u0 = std::min(all.u0, segs[x].u0), all.u1 = std::max(all.u1, segs[x].u1);
+                        all.v0 = std::min(all.v0, segs[x].v0), all.v1 = std::max(all.v1, segs[x].v1);
+                    }
+                    segs.resize(s0);
+                    segs.push_back(all);
+                    break;
+                }
+            lineSegs[i] = {uint32_t(s0), uint32_t(segs.size())};
+            continue;
+        }
         double prevU1 = 0;
         float prevSize = 0;
         for (uint32_t k = lines[i].first; k < lines[i].first + lines[i].count; ++k) {
@@ -387,12 +455,15 @@ Layout::Layout(const TextPage& tp, const double box[4], int rotate, const Layout
                 continue;
             }
             const int t = tables_++;
+            size_t rtl = 0;  // a right-to-left table numbers its columns from the right
+            for (const auto& [ri, tr] : chain)
+                for (uint32_t a : rows[ri].s) rtl += tp.blockRtl(lines[segs[a].line].block);
             for (const auto& [ri, tr] : chain)
                 for (uint32_t a : rows[ri].s) {
                     Seg& g = segs[a];
                     g.table = t;
                     g.row = tr;
-                    g.col = colOf(g);
+                    g.col = rtl * 2 > cells ? int(cols.size()) - 1 - colOf(g) : colOf(g);
                     lineInTable[g.line] = true;
                 }
             r = k;
@@ -520,6 +591,10 @@ Layout::Layout(const TextPage& tp, const double box[4], int rotate, const Layout
         size_t m = 0;
         for (auto& [s, k] : hs)
             if (k > m) m = k, b.size = s;
+        size_t rtlLines = 0;
+        for (uint32_t k = b.firstLine; k < b.firstLine + b.lines && k < lines.size(); ++k)
+            rtlLines += (lines[k].flags & TextPage::kLineRtl) != 0;
+        b.rtl = rtlLines * 2 > b.lines;
         b.bold = n > 0 && nb * 10 >= n * 6;
         b.italic = n > 0 && ni * 10 >= n * 6;
         if (n) b.bbox[0] = x0, b.bbox[1] = y0, b.bbox[2] = x1, b.bbox[3] = y1;
@@ -782,6 +857,7 @@ std::string Layout::json(int pageIndex) const {
         out += ",\"font_size\":" + num(b.size);
         if (b.bold) out += ",\"bold\":true";
         if (b.italic) out += ",\"italic\":true";
+        if (b.rtl) out += ",\"rtl\":true";
         out += ",\"text\":";
         appendJson(out, text(b.first, b.count));
         out += '}';

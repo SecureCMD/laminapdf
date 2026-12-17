@@ -1551,6 +1551,7 @@ lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
     out->row = b.row;
     out->col = b.col;
     out->element = b.element;
+    out->rtl = b.rtl;
     return LP_OK;
 }
 

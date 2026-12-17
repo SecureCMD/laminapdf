@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Page text: glyphs with Unicode and quads, collected while the page is interpreted, then arranged into
-// lines and blocks for extraction, hit testing, selection and search.
+// lines and blocks for extraction, hit testing, selection and search. Lines with right-to-left text hold
+// their chars in logical order (see bidi.h).
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -88,9 +89,14 @@ public:
         uint16_t font;  // index into fonts()
         int32_t mcid;   // marked-content id (-1: none)
     };
+    enum LineFlags : uint8_t {
+        kLineRtl = 1,   // the paragraph runs right to left
+        kLineBidi = 2,  // holds right-to-left text: its chars are in logical order, not in their order on the page
+    };
     struct Line {
         uint32_t first, count;  // chars, without the break that follows
         uint32_t block;
+        uint8_t flags = 0;  // LineFlags
     };
     explicit TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden = nullptr);
 
@@ -98,12 +104,15 @@ public:
     const std::vector<Line>& lines() const { return lines_; }
     const std::vector<TextSink::Font>& fonts() const { return fonts_; }
     uint32_t blockCount() const { return blocks_; }
+    // Whether most strong characters of block b run right to left.
+    bool blockRtl(uint32_t b) const { return b < blockRtl_.size() && blockRtl_[b]; }
     std::string utf8(size_t from, size_t count) const;
     // The char under (x, y), else the nearest within tol page units; -1 when none.
     long hit(double x, double y, double tol) const;
     // The word containing char i: [from, from + count); count 0 when i is not in a word.
     void word(size_t i, size_t& from, size_t& count) const;
-    // One quad per line covered by chars [from, from + count).
+    // Quads covering chars [from, from + count): one per line, or one per piece of a line that holds
+    // right-to-left text, where a range of chars may cover separate places on the page.
     void selection(size_t from, size_t count, std::vector<Quad>& out) const;
     // Next match at or after char 'start': returns false when none.
     bool search(const std::u32string& query, const SearchOptions& o, size_t start, size_t& matchFrom,
@@ -112,12 +121,15 @@ public:
     // cut at word boundaries and marked with an ellipsis where cut. matchAt and matchLen locate the range in it
     // (bytes).
     std::string snippet(size_t from, size_t count, size_t context, size_t& matchAt, size_t& matchLen) const;
-    size_t bytes() const { return chars_.capacity() * sizeof(Char) + lines_.capacity() * sizeof(Line); }
+    size_t bytes() const {
+        return chars_.capacity() * sizeof(Char) + lines_.capacity() * sizeof(Line) + blockRtl_.capacity();
+    }
 
 private:
     std::vector<Char> chars_;
     std::vector<Line> lines_;
     std::vector<TextSink::Font> fonts_;
+    std::vector<uint8_t> blockRtl_;  // per block, only on pages with right-to-left text
     uint32_t blocks_ = 0;
 };
 

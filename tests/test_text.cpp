@@ -3,7 +3,9 @@
 // CMaps, and page text through the C API: extraction, lines and blocks, hit testing, selection, search.
 #include <laminapdf/laminapdf.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -12,6 +14,7 @@
 #include "check.h"
 #include "font/cmap.h"
 #include "pdf_builder.h"
+#include "text/bidi.h"
 #include "text/text.h"
 
 using namespace lamina;
@@ -764,4 +767,312 @@ TEST_CASE("page structure from several threads") {
     CHECK(blk.kind == LP_BLOCK_HEADING && blk.level == 1);
     lp_text_close(shared);
     lp_page_close(pg);
+}
+
+// ---------------------------------------------------------------- right-to-left text
+
+namespace {
+
+// A Type0 font whose two-byte codes are Unicode code points (its ToUnicode maps each code to itself): glyphs
+// 500 units wide, Hebrew points and Arabic vowel signs without advance. Objects tu and tu + 1 are kUniObjs.
+std::string uniFont(int tu) {
+    return "/U << /Type /Font /Subtype /Type0 /BaseFont /Uni /Encoding " + std::to_string(tu + 1) + " 0 R /ToUnicode " +
+           std::to_string(tu) + " 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Uni /DW 500 "
+           "/W [1456 1479 0 1611 1618 0] /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >>";
+}
+
+const std::vector<std::string> kUniObjs = {
+    streamObj("", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 5 beginbfrange <0000> <00FF> <0000> "
+                  "<0500> <05FF> <0500> <0600> <06FF> <0600> <FB00> <FBFF> <FB00> <FE00> <FEFF> <FE00> endbfrange endcmap"),
+    streamObj("/Type /CMap", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange "
+                             "1 begincidrange <0000> <FFFF> 0 endcidrange endcmap")};
+
+std::string hex(const std::u32string& s) {
+    std::string out = "<";
+    char b[8];
+    for (char32_t c : s) {
+        std::snprintf(b, sizeof b, "%04X", unsigned(c));
+        out += b;
+    }
+    return out + ">";
+}
+
+std::string utf8(const std::u32string& s) {
+    std::string out;
+    for (char32_t c : s) appendUtf8(out, c);
+    return out;
+}
+
+// The visual order (left to right) of a right-to-left paragraph whose left-to-right runs are Latin letters,
+// digits and full stops between them: pos[i] is where logical char i is shown.
+std::u32string visualOf(const std::u32string& logical, std::vector<size_t>* pos = nullptr) {
+    auto ltr = [](char32_t c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.'; };
+    const size_t n = logical.size();
+    std::vector<size_t> at(n);  // visual position -> logical index
+    for (size_t i = 0; i < n; ++i) at[i] = n - 1 - i;
+    for (size_t i = 0; i < n;) {
+        if (!ltr(logical[at[i]]) || logical[at[i]] == '.') {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < n && ltr(logical[at[j]])) ++j;
+        std::reverse(at.begin() + std::ptrdiff_t(i), at.begin() + std::ptrdiff_t(j));
+        i = j;
+    }
+    std::u32string v(n, 0);
+    if (pos) pos->assign(n, 0);
+    for (size_t k = 0; k < n; ++k) {
+        v[k] = logical[at[k]];
+        if (pos) (*pos)[at[k]] = k;
+    }
+    return v;
+}
+
+// A line drawn in visual order at (x, y), 12 units high: one string, left to right.
+std::string drawVisual(const std::u32string& logical, double x, double y) {
+    return "BT /U 12 Tf " + std::to_string(x) + " " + std::to_string(y) + " Td " + hex(visualOf(logical)) + " Tj ET ";
+}
+
+// The same line drawn in logical order: each glyph placed where the visual order shows it.
+std::string drawLogical(const std::u32string& logical, double x, double y) {
+    std::vector<size_t> pos;
+    visualOf(logical, &pos);
+    std::string s = "BT /U 12 Tf ";
+    for (size_t i = 0; i < logical.size(); ++i)
+        s += "1 0 0 1 " + std::to_string(x + 6.0 * double(pos[i])) + " " + std::to_string(y) + " Tm " +
+             hex(logical.substr(i, 1)) + " Tj ";
+    return s + "ET ";
+}
+
+std::string md(const lp_text* t) {
+    std::string s(lp_text_markdown(t, 0, nullptr, 0), '\0');
+    lp_text_markdown(t, 0, s.data(), s.size() + 1);
+    return s;
+}
+
+std::string json(const lp_text* t) {
+    std::string s(lp_text_json(t, nullptr, 0), '\0');
+    lp_text_json(t, s.data(), s.size() + 1);
+    return s;
+}
+
+std::string range(const lp_text* t, int from, int count) {
+    std::string s(lp_text_utf8(t, from, count, nullptr, 0), '\0');
+    lp_text_utf8(t, from, count, s.data(), s.size() + 1);
+    return s;
+}
+
+const std::u32string kMixed = U"שנת 2024 היא קובץ PDF חדש";
+
+}  // namespace
+
+TEST_CASE("rtl: bidi classes, levels and presentation forms") {
+    CHECK(rtlChar(U'א') && rtlChar(U'ب') && rtlChar(0xFEFB) && !rtlChar(U'a') && !rtlChar(U'1') && !rtlChar(0x0661));
+    CHECK(bidiClass(U'٣') == Bidi::AN && bidiClass(U'۳') == Bidi::EN && bidiClass(0x05B4) == Bidi::NSM);
+    CHECK(bidiClass(U',') == Bidi::CS && bidiClass(U'$') == Bidi::ET && bidiClass(U' ') == Bidi::WS);
+    // "abc 12 DEF" with abc, DEF right-to-left: 12 is a number inside right-to-left text.
+    const Bidi in[] = {Bidi::R, Bidi::R, Bidi::WS, Bidi::EN, Bidi::EN, Bidi::WS, Bidi::L, Bidi::L};
+    uint8_t lv[8];
+    bidiLevels(in, 8, 1, lv);
+    const uint8_t want[] = {1, 1, 1, 2, 2, 1, 2, 2};
+    CHECK(std::equal(lv, lv + 8, want));
+    uint32_t order[8];
+    bidiReorder(lv, 8, order);
+    const uint32_t shown[] = {6, 7, 5, 3, 4, 2, 1, 0};
+    CHECK(std::equal(order, order + 8, shown));
+    bidiLevels(in, 8, 0, lv);  // in a left-to-right paragraph
+    const uint8_t want0[] = {1, 1, 1, 2, 2, 0, 0, 0};
+    CHECK(std::equal(lv, lv + 8, want0));
+    char32_t f[32];
+    CHECK_EQ(presentationForm(0xFEFB, f, 32), 2);  // lam-alef
+    CHECK(f[0] == 0x644 && f[1] == 0x627);
+    CHECK_EQ(presentationForm(0xFEB3, f, 32), 1);  // seen, initial
+    CHECK(f[0] == 0x633);
+    CHECK_EQ(presentationForm(0xFB2A, f, 32), 2);  // shin with shin dot
+    CHECK_EQ(presentationForm(U'a', f, 32), 0);
+    CHECK_EQ(presentationForm(0xFDFA, f, 32), 18);
+    CHECK_EQ(uint32_t(mirrored(U'(')), uint32_t(U')'));
+    CHECK_EQ(uint32_t(foldDiacritic(0x64E)), 0u);  // fatha
+    CHECK_EQ(uint32_t(foldDiacritic(0x5B8)), 0u);  // qamats
+}
+
+TEST_CASE("rtl: Hebrew in visual and in logical order") {
+    for (int logical = 0; logical < 2; ++logical) {
+        const std::u32string a = U"שלום עולם", b = kMixed;
+        const std::string c = logical ? drawLogical(a, 300, 700) + drawLogical(b, 200, 600)
+                                      : drawVisual(a, 300, 700) + drawVisual(b, 200, 600);
+        Doc d(pages({c}, "/Font << " + uniFont(5) + " >>", kUniObjs));
+        lp_text* t = d.text(0);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        CHECK_EQ(all(t), utf8(a) + "\n\n" + utf8(b));
+        lp_text_char ch;
+        lp_text_char_init(&ch);
+        CHECK(lp_text_get_char(t, 0, &ch) == LP_OK);  // ש: the rightmost glyph
+        CHECK(std::abs(ch.quad.x0 - (300 + 6 * 8)) < 0.01);
+        CHECK_EQ(ch.line, 0);
+        lp_text_get_char(t, int(a.size()) - 1, &ch);
+        CHECK(std::abs(ch.quad.x0 - 300) < 0.01);
+        // Search over a word next to a number, and plain text of a range.
+        int n = 0;
+        const int y = find(t, "שנת 2024 היא", &n);
+        CHECK(y > 0);
+        CHECK_EQ(n, 12);
+        CHECK(find(t, "PDF חדש") > y);
+        CHECK(find(t, "2024 היא קובץ") > y);
+        CHECK_EQ(range(t, y + 4, 4), "2024");
+        std::string plain(lp_text_plain(t, y, 12, nullptr, 0), '\0');
+        lp_text_plain(t, y, 12, plain.data(), plain.size() + 1);
+        CHECK_EQ(plain, "שנת 2024 היא");
+        // "ת 2": the end of a word and the start of the number shown left of it, two pieces of the line.
+        lp_quad q[4];
+        CHECK_EQ(lp_text_selection(t, y + 2, 3, q, 4), 2);
+        const double right = 200 + 6.0 * double(b.size());
+        CHECK(std::abs(q[0].x0 - (right - 6 * 8)) < 0.01 && std::abs(q[0].x1 - (right - 6 * 7)) < 0.01);  // 2
+        CHECK(std::abs(q[1].x0 - (right - 6 * 4)) < 0.01 && std::abs(q[1].x1 - (right - 6 * 2)) < 0.01);  // " ת"
+        // "2024 ה": one piece.
+        CHECK_EQ(lp_text_selection(t, y + 4, 6, q, 4), 1);
+        CHECK(std::abs(q[0].x0 - (right - 6 * 10)) < 0.01 && std::abs(q[0].x1 - (right - 6 * 4)) < 0.01);
+        // The word under a point, in logical order.
+        int first = -1;
+        lp_text_get_char(t, y + 13, &ch);  // ק
+        CHECK_EQ(lp_text_hit(t, (ch.quad.x0 + ch.quad.x1) / 2, ch.quad.y0 + 3, 0), y + 13);
+        CHECK_EQ(lp_text_word(t, y + 14, &first), 4);
+        CHECK_EQ(first, y + 13);
+        lp_text_block blk;
+        lp_text_block_init(&blk);
+        CHECK(lp_text_get_block(t, 0, &blk) == LP_OK);
+        CHECK_EQ(blk.rtl, 1);
+        CHECK(json(t).find("\"rtl\":true,\"text\":\"" + utf8(a) + "\"") != std::string::npos);
+        lp_text_close(t);
+    }
+}
+
+TEST_CASE("rtl: Arabic presentation forms, lam-alef and vowel signs") {
+    // السلام as shaped glyphs, left to right: meem, lam-alef, seen, lam, alef.
+    const std::u32string salam = {0xFEE1, 0xFEFC, 0xFEB4, 0xFEDF, 0xFE8D};
+    // كَتَبَ in visual order with each fatha drawn before its letter at the same place.
+    const std::string kataba = "BT /U 12 Tf 300 600 Td [<064E> <0628> <064E> <062A> <064E> <0643>] TJ ET ";
+    Doc d(pages({"BT /U 12 Tf 300 700 Td " + hex(salam) + " Tj ET " + kataba},
+                "/Font << " + uniFont(5) + " >>", kUniObjs));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK_EQ(s, utf8(U"\u0627\u0644\u0633\u0644\u0627\u0645\n\n\u0643\u064E\u062A\u064E\u0628\u064E"));
+    CHECK_EQ(find(t, "السلام"), 0);
+    CHECK_EQ(find(t, "سلام"), 2);
+    CHECK_EQ(find(t, "\xEF\xBA\xB3\xEF\xBB\xBC\xD9\x85"), 2);  // a query in presentation forms
+    CHECK_EQ(find(t, "كتب"), 8);                        // vowel signs ignored
+    lp_search_options o;
+    lp_search_options_init(&o);
+    o.match_diacritics = 1;
+    CHECK_EQ(find(t, "كتب", nullptr, 0, &o), -1);
+    // Lam and alef come from one glyph: both have its quad.
+    lp_text_char l, a;
+    lp_text_char_init(&l);
+    lp_text_char_init(&a);
+    lp_text_get_char(t, 3, &l);
+    lp_text_get_char(t, 4, &a);
+    CHECK(l.code_point == 0x644 && a.code_point == 0x627);
+    CHECK(std::abs(l.quad.x0 - 306) < 0.01 && std::abs(l.quad.x1 - 312) < 0.01);
+    CHECK(std::abs(a.quad.x0 - 306) < 0.01 && std::abs(a.quad.x1 - 312) < 0.01);
+    lp_quad q[2];
+    CHECK_EQ(lp_text_selection(t, 4, 1, q, 2), 1);
+    CHECK(std::abs(q[0].x0 - 306) < 0.01 && std::abs(q[0].x1 - 312) < 0.01);
+    lp_text_close(t);
+}
+
+TEST_CASE("rtl: two columns read from the right, Markdown and JSON") {
+    const std::u32string title = U"כותרת המסמך", r[3] = {U"עמודה ימנית שורה אחת", U"עמודה ימנית שורה שתיים", U"סוף הימנית"},
+                         l[3] = {U"עמודה שמאלית שורה אחת", U"עמודה שמאלית שורה שתיים", U"סוף השמאלית"};
+    std::string c;
+    for (int i = 0; i < 3; ++i)  // the left column first
+        c += drawVisual(l[i], 280 - 6.0 * double(l[i].size()), 700 - 14.0 * i);
+    for (int i = 0; i < 3; ++i) c += drawVisual(r[i], 560 - 6.0 * double(r[i].size()), 700 - 14.0 * i);
+    c += "BT /U 20 Tf " + std::to_string(560 - 10.0 * double(title.size())) + " 750 Td " + hex(visualOf(title)) + " Tj ET";
+    Doc d(pages({c}, "/Font << " + uniFont(5) + " >>", kUniObjs));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string want = utf8(title) + "\n\n" + utf8(r[0]) + "\n" + utf8(r[1]) + "\n" + utf8(r[2]) + "\n\n" +
+                             utf8(l[0]) + "\n" + utf8(l[1]) + "\n" + utf8(l[2]);
+    CHECK_EQ(all(t), want);
+    CHECK_EQ(md(t), "# " + utf8(title) + "\n\n" + utf8(r[0]) + " " + utf8(r[1]) + " " + utf8(r[2]) + "\n\n" + utf8(l[0]) +
+                        " " + utf8(l[1]) + " " + utf8(l[2]) + "\n");
+    const std::string js = json(t);
+    CHECK(js.find("\"rtl\":true,\"text\":\"" + utf8(r[0])) != std::string::npos);
+    CHECK(js.find(utf8(r[2])) < js.find(utf8(l[0])));
+    CHECK_EQ(lp_text_block_count(t), 3);
+    lp_text_close(t);
+}
+
+TEST_CASE("rtl: a table read from the right") {
+    std::string c;
+    const std::u32string cells[3][3] = {{U"שם", U"כמות", U"מחיר"}, {U"צפון", U"120", U"4.50"}, {U"דרום", U"80", U"4.75"}};
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) {
+            const std::u32string& s = cells[row][col];
+            c += drawVisual(s, 500 - 120.0 * col - 6.0 * double(s.size()), 700 - 14.0 * row);
+        }
+    Doc d(pages({c}, "/Font << " + uniFont(5) + " >>", kUniObjs));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(md(t), "| שם | כמות | מחיר |\n| --- | --- | --- |\n| צפון | 120 | 4.50 |\n| דרום | 80 | 4.75 |\n");
+    lp_text_close(t);
+}
+
+TEST_CASE("rtl: mirrored brackets, Latin text and points") {
+    // Visual order: "(" drawn left is the closing bracket; the trailing full stop of "Inc." sits right of it.
+    const std::u32string v = U"(םולש) Apple Inc. לש";
+    // שָׁלוֹם with each point centred over its letter, in visual order.
+    const std::string pointed = "BT /U 12 Tf 300 600 Td [<05DD> <05D5> 250 <05B9> -250 <05DC> <05E9> 250 <05B8> <05C1> -250] TJ ET";
+    Doc d(pages({"BT /U 12 Tf 300 700 Td " + hex(v) + " Tj ET " + pointed}, "/Font << " + uniFont(5) + " >>", kUniObjs));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(all(t), "של Apple Inc. (שלום)\n\n" + utf8(U"\u05E9\u05B8\u05C1\u05DC\u05D5\u05B9\u05DD"));
+    CHECK_EQ(find(t, "שלום", nullptr, 21), 22);
+    lp_text_close(t);
+}
+
+TEST_CASE("rtl: left-to-right pages keep their text") {
+    // The block kinds page above, with a table, two columns and rotated text: its text, Markdown, JSON, quads
+    // and words, hashed.
+    std::string c =
+        "BT /F1 8 Tf 40 780 Td (Annual report) Tj ET BT /F1 20 Tf 40 720 Td (Results) Tj ET "
+        "BT /F1 10 Tf 40 690 Td [(Sales grew in) -300 (every region and the infor-)] TJ ET "
+        "BT /F1 10 Tf 40 678 Td (mation is \\(final\\) for *all* of them.) Tj ET BT /F1 10 Tf 40 620 Td (\\225 North) Tj ET "
+        "BT /F1 10 Tf 40 570 Td (1. First) Tj ET BT /F1 9 Tf 40 520 Td (Figure 2. Sales by region) Tj ET "
+        "BT /F1 10 Tf 0 1 -1 0 560 100 Tm (Up the side) Tj ET BT /F1 8 Tf 290 20 Td (12) Tj ET ";
+    const char* cells[3][3] = {{"Region", "Units", "Price"}, {"North", "120", "4.50"}, {"South", "80", "4.75"}};
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k)
+            c += "BT /F1 10 Tf " + std::to_string(40 + k * 120) + " " + std::to_string(470 - r * 14) + " Td (" +
+                 cells[r][k] + ") Tj ET ";
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 2; ++k)
+            c += "BT /F1 10 Tf " + std::to_string(40 + k * 270) + " " + std::to_string(300 - r * 12) +
+                 " Td (the quick brown fox jumps over the lazy dog) Tj ET ";
+    Doc d(pages({c}, "/Font << " + kHelv + " >>"));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    std::string s = all(t) + md(t) + json(t);
+    char b[160];
+    for (int i = 0; i < lp_text_count(t); ++i) {
+        lp_quad q[4];
+        const int n = lp_text_selection(t, i, 5, q, 4);
+        int first = 0;
+        const int w = lp_text_word(t, i, &first);
+        std::snprintf(b, sizeof b, "%d %.1f %.1f %.1f %.1f %d %d;", n, q[0].x0, q[0].y0, q[0].x2, q[0].y2, w, first);
+        s += b;
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char x : s) h = (h ^ x) * 1099511628211ull;
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
+    CHECK_EQ(std::string(b), "b2acb7ad6416a541");  // the output of this page, which must not change
+    lp_text_close(t);
 }

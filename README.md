@@ -28,6 +28,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Page structure | Blocks by kind (heading with level, paragraph, list item, caption, table cell with row and column, running header and footer); Markdown and JSON per page; chunks by block or section with the headings above them; character ranges as stable references |
 | Logical structure (§14.7–14.9) | Structure tree with types, standard roles, alternate text, ActualText and languages; marked content of text and images; block kinds of tagged pages |
 | Figures | Images drawn on a page with their placement and pixel size; any region rendered alone |
+| Tools for AI agents | A catalogue of read-only tools over a document (JSON Schemas, calls in JSON): information, outline, page text, search, page layout, region images, annotations, chunks; document fingerprint |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
 | Annotations (§12.5) | Appearance streams; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
 | Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
@@ -83,9 +84,8 @@ It responds to touch (pinch, drag, double tap, swipe, press and hold to select) 
 
 [`examples/ai-tools`](examples/ai-tools/mcp.c) builds `lamina-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
 server over stdio that gives an AI assistant read-only access to the PDF files named on its command line (files, or
-folders of them). Its tools: `list_documents`, `document_info`, `outline`, `page_text` (Markdown or plain text),
-`search` (with snippets), `page_layout` (blocks, tables and images as JSON), `region_image` (a page or a region of it
-as PNG) and `chunks` (the text by section or block). In a client's configuration:
+folders of them), with the library's tools for AI agents (`lp_tools_json`, `lp_tool_call`) and `list_documents`.
+In a client's configuration:
 
 ```json
 { "mcpServers": { "pdf": { "command": "/path/to/lamina-mcp", "args": ["/path/to/documents"] } } }

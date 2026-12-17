@@ -386,6 +386,26 @@ int main(void) {
     }
 #endif
 
+    /* fingerprint and agent tools */
+    {
+        char fp[65];
+        lp_tool_result* tr = NULL;
+        size_t png = 0;
+        const char* mime = NULL;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_document_fingerprint(doc, fp) == LP_OK && strlen(fp) == 64);
+        CHECK(lp_tools_json(NULL, 0) > 100);
+        CHECK(lp_tool_call(doc, "document_info", NULL, NULL, &tr) == LP_OK && !lp_tool_result_is_error(tr));
+        CHECK(strstr(lp_tool_result_text(tr), "\"pages\":2") != NULL);
+        CHECK(lp_tool_result_image(tr, &png, &mime) == NULL && png == 0 && mime == NULL);
+        lp_tool_result_close(tr);
+        CHECK(lp_tool_call(doc, "region_image", "{\"page\": 1, \"width\": 32}", NULL, &tr) == LP_OK);
+        CHECK(lp_tool_result_image(tr, &png, &mime) != NULL && png > 8 && strcmp(mime, "image/png") == 0);
+        lp_tool_result_close(tr);
+        CHECK(lp_tool_call(doc, "no_such_tool", NULL, NULL, &tr) == LP_ERR_ARGUMENT && tr == NULL);
+        lp_document_close(doc);
+    }
+
     /* trimming with nothing cached, and closing NULL handles, are harmless */
     lp_context_trim(ctx, 0);
     lp_document_close(NULL);

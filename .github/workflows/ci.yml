@@ -131,7 +131,7 @@ jobs:
           curl -sSfL -o kotlin.zip "$base"
           curl -sSfL -o kotlin.zip.sha256 "$base.sha256"
           echo "$(cut -d' ' -f1 kotlin.zip.sha256)  kotlin.zip" | sha256sum -c -
-          unzip -q kotlin.zip -d "$RUNNER_TEMP"
+          if command -v unzip >/dev/null; then unzip -q kotlin.zip -d "$RUNNER_TEMP"; else 7z x -y -o"$RUNNER_TEMP" kotlin.zip >/dev/null; fi
           echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
       - name: Configure
         shell: bash

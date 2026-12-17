@@ -344,3 +344,85 @@ TEST_CASE("nav: layers") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("nav: annotations and attachments") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 13 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
+          "/Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>");
+    b.add("<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Please fix) /T (Ann) /NM (c1) "
+          "/M (D:20240131120000Z) /Popup 7 0 R /C [1 0 0] >>");                                         // 4: 0
+    b.add("<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Done) /T (Bob) /IRT 4 0 R >>");  // 5: 1
+    b.add("<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /T (Bob) /IRT 4 0 R /State (Accepted) "
+          "/StateModel (Review) /F 32 >>");                                                            // 6: 2
+    b.add("<< /Type /Annot /Subtype /Popup /Rect [40 40 200 120] /Parent 4 0 R >>");                  // 7: 3
+    b.add("<< /Type /Annot /Subtype /Highlight /Rect [100 100 50 90] /QuadPoints [50 100 100 100 50 90 100 90] "
+          "/C [1 1 0] /CA 0.5 /Contents (key) >>");                                                    // 8: 4
+    b.add("<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS << /Type /Filespec /F (notes.txt) "
+          "/EF << /F 12 0 R >> >> >>");                                                                // 9: 5
+    b.add("<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 11 0 R >>");                            // 10: 6
+    b.add("<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 10 0 R >>");                            // 11: 7
+    b.add(streamObj("/Type /EmbeddedFile /Subtype /text#2Fplain /Params << /Size 5 >>", "hello"));     // 12
+    b.add("<< /Type /Filespec /F (a.txt) /UF <FEFF0061002E007400780074> /Desc (An attachment) "
+          "/EF << /F " + std::to_string(14) + " 0 R >> >>");                                          // 13
+    b.add(streamObj("/Type /EmbeddedFile /Filter /FlateDecode", zlibCompress("abc")));                 // 14
+    Doc d(b.build());
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    lp_annots* a = nullptr;
+    CHECK_EQ(lp_page_annots(pg, &a), LP_OK);
+    lp_page_close(pg);
+    CHECK_EQ(lp_annots_count(a), 8);
+    lp_annot x;
+    lp_annot_init(&x);
+    lp_annots_get(a, 0, &x);
+    CHECK(std::string(x.type) == "Text" && std::string(x.contents) == "Please fix" && std::string(x.author) == "Ann");
+    CHECK(std::string(x.name) == "c1" && std::string(x.modified) == "D:20240131120000Z" && std::string(x.state).empty());
+    CHECK(x.in_reply_to == -1 && x.popup == 3 && x.has_color && x.color[0] == 1 && x.color[1] == 0 && !x.has_file);
+    lp_annots_get(a, 1, &x);
+    CHECK(x.in_reply_to == 0 && std::string(x.contents) == "Done" && !x.reply_is_group);
+    lp_annots_get(a, 2, &x);
+    CHECK(x.in_reply_to == 0 && std::string(x.state) == "Accepted" && std::string(x.state_model) == "Review");
+    CHECK(x.flags == LP_ANNOT_NO_VIEW);
+    lp_annots_get(a, 3, &x);
+    CHECK(std::string(x.type) == "Popup" && x.parent == 0 && x.x1 == 200);
+    lp_annots_get(a, 4, &x);
+    CHECK(std::string(x.type) == "Highlight" && x.quad_count == 1 && x.opacity == 0.5f && x.y0 == 90 && x.y1 == 100);
+    lp_quad q;
+    CHECK_EQ(lp_annots_quads(a, 4, &q, 1), 1);
+    CHECK(q.x0 == 50 && q.y0 == 90 && q.x2 == 100 && q.y2 == 100);
+    lp_annots_get(a, 5, &x);
+    CHECK(x.has_file && std::string(x.file_name) == "notes.txt" && x.file_size == 5);
+    CHECK_EQ(nameString("text#2Fplain"), "text/plain");
+    CHECK_EQ(nameString("a#2"), "a#2");
+    char buf[16] = {};
+    CHECK_EQ(lp_annots_file(a, 5, buf, sizeof buf), 5);
+    CHECK_EQ(std::string(buf), "hello");
+    CHECK_EQ(lp_annots_file(a, 0, buf, sizeof buf), -1);
+    int cut = 0;  // a reply cycle is cut
+    for (int i = 6; i < 8; ++i) {
+        lp_annots_get(a, i, &x);
+        cut += x.in_reply_to == -1;
+    }
+    CHECK_EQ(cut, 1);
+
+    lp_attachments* at = nullptr;
+    CHECK_EQ(lp_document_attachments(d.doc, &at), LP_OK);
+    CHECK_EQ(lp_attachments_count(at), 1);
+    lp_attachment f;
+    lp_attachment_init(&f);
+    lp_attachments_get(at, 0, &f);
+    CHECK(std::string(f.name) == "a.txt" && std::string(f.description) == "An attachment" && f.file_size == -1);
+    CHECK_EQ(lp_attachments_data(at, 0, nullptr, 0), 3);
+    char small[2] = {};
+    CHECK_EQ(lp_attachments_data(at, 0, small, 2), 3);
+    CHECK(small[0] == 'a' && small[1] == 'b');
+    lp_document_close(d.doc);  // the annotations and attachments keep the document alive
+    d.doc = nullptr;
+    lp_attachments_get(at, 0, &f);
+    CHECK_EQ(lp_attachments_data(at, 0, buf, sizeof buf), 3);
+    lp_attachments_close(at);
+    CHECK_EQ(lp_annots_file(a, 5, buf, sizeof buf), 5);
+    lp_annots_close(a);
+}

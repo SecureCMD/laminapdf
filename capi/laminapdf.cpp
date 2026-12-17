@@ -21,6 +21,7 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "io/byte_source.h"
+#include "nav/annots.h"
 #include "nav/layers.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
@@ -100,6 +101,19 @@ struct lp_outline {
 
 struct lp_links {
     std::vector<Link> links;
+};
+
+// Annotations and attachments keep the document alive: their files are read from it on demand.
+struct lp_annots {
+    lp_document* doc = nullptr;
+    std::vector<AnnotInfo> a;
+    ~lp_annots();
+};
+
+struct lp_attachments {
+    lp_document* doc = nullptr;
+    std::vector<EmbeddedFile> f;
+    ~lp_attachments();
 };
 
 struct lp_layers {
@@ -204,6 +218,9 @@ Viewport fit(const lp_page_box* b, int width, double zoom) {
 }
 
 }  // namespace
+
+lp_annots::~lp_annots() { docRelease(doc); }
+lp_attachments::~lp_attachments() { docRelease(doc); }
 
 extern "C" {
 
@@ -603,6 +620,20 @@ bool inQuad(const lp_quad& q, double x, double y) {
         else if (cr < 0) ++neg;
     }
     return pos == 0 || neg == 0;
+}
+
+int64_t fileData(lp_document* d, const EmbeddedFile& f, void* buf, size_t cap) {
+    try {
+        std::vector<uint8_t> data;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            if (!readEmbeddedFile(*d->doc, f, data)) return -1;
+        }
+        if (buf && cap) std::memcpy(buf, data.data(), std::min(cap, data.size()));
+        return int64_t(data.size());
+    } catch (...) {
+        return -1;
+    }
 }
 
 const PageLabels* labelsOf(lp_document* d) {
@@ -1039,6 +1070,123 @@ lp_status lp_layers_apply_config(lp_layers* l, int k) {
     l->l->apply(k, l->state);
     return LP_OK;
     LP_GUARD_END
+}
+
+
+// ---------------------------------------------------------------- annotations and attachments
+
+void lp_annot_init(lp_annot* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->in_reply_to = a->popup = a->parent = -1;
+    a->file_size = -1;
+    a->opacity = 1;
+}
+
+void lp_attachment_init(lp_attachment* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->file_size = -1;
+}
+
+lp_status lp_page_annots(const lp_page* pg, lp_annots** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto a = std::make_unique<lp_annots>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        a->a = readAnnots(*pg->doc->doc, pg->page.dict);
+    }
+    pg->doc->refs.fetch_add(1);
+    a->doc = pg->doc;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_annots_close(lp_annots* a) { delete a; }
+
+int lp_annots_count(const lp_annots* a) { return a ? int(a->a.size()) : 0; }
+
+lp_status lp_annots_get(const lp_annots* a, int i, lp_annot* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or annot size too small");
+    if (i < 0 || size_t(i) >= a->a.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const AnnotInfo& x = a->a[size_t(i)];
+    out->type = x.type.c_str();
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->contents = x.contents.c_str();
+    out->author = x.author.c_str();
+    out->subject = x.subject.c_str();
+    out->name = x.name.c_str();
+    out->modified = x.modified.c_str();
+    out->created = x.created.c_str();
+    out->state = x.state.c_str();
+    out->state_model = x.stateModel.c_str();
+    out->in_reply_to = x.inReplyTo;
+    out->reply_is_group = x.replyGroup;
+    out->popup = x.popup;
+    out->parent = x.parent;
+    out->flags = x.flags;
+    out->has_color = x.hasColor;
+    for (int k = 0; k < 3; ++k) out->color[k] = x.color[k];
+    out->opacity = x.opacity;
+    out->quad_count = int(x.quads.size() / 8);
+    out->has_file = x.hasFile;
+    out->file_name = x.file.name.c_str();
+    out->file_size = x.file.size;
+    return LP_OK;
+}
+
+int lp_annots_quads(const lp_annots* a, int i, lp_quad* quads, int cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    const std::vector<double>& q = a->a[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size() || !a->a[size_t(i)].hasFile) return -1;
+    return fileData(a->doc, a->a[size_t(i)].file, buf, cap);
+}
+
+lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto a = std::make_unique<lp_attachments>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        a->f = readAttachments(*d->doc);
+    }
+    d->refs.fetch_add(1);
+    a->doc = d;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_attachments_close(lp_attachments* a) { delete a; }
+
+int lp_attachments_count(const lp_attachments* a) { return a ? int(a->f.size()) : 0; }
+
+lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or attachment size too small");
+    if (i < 0 || size_t(i) >= a->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const EmbeddedFile& f = a->f[size_t(i)];
+    out->name = f.name.c_str();
+    out->description = f.description.c_str();
+    out->mime = f.mime.c_str();
+    out->created = f.created.c_str();
+    out->modified = f.modified.c_str();
+    out->file_size = f.size;
+    return LP_OK;
+}
+
+int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->f.size()) return -1;
+    return fileData(a->doc, a->f[size_t(i)], buf, cap);
 }
 
 }  // extern "C"

@@ -406,6 +406,77 @@ LP_API const char* lp_layers_config_name(const lp_layers* layers, int config);
 /* Sets the state to a configuration; -1: the default one. */
 LP_API lp_status lp_layers_apply_config(lp_layers* layers, int config);
 
+/* ---- annotations and attachments ------------------------------------------------------------------- */
+
+/* Every annotation of a page as data, in drawing order. Strings live as long as the annots object; empty
+   strings are "" (never NULL). */
+typedef struct lp_annots lp_annots;
+
+enum {
+    LP_ANNOT_HIDDEN = 2,    /* annotation flags (/F) of interest to a reader                             */
+    LP_ANNOT_NO_VIEW = 32,
+    LP_ANNOT_READ_ONLY = 64,
+    LP_ANNOT_LOCKED = 128
+};
+
+typedef struct lp_annot {
+    uint32_t size;
+    const char* type;      /* "Text", "Highlight", "Underline", "StrikeOut", "FreeText", "Ink", "Popup",  */
+                           /* "FileAttachment", "Link", "Widget", …                                       */
+    double x0, y0, x1, y1; /* page units                                                                  */
+    const char* contents;  /* the comment text                                                            */
+    const char* author;
+    const char* subject;
+    const char* name;      /* unique name within the page (/NM)                                           */
+    const char* modified;  /* dates as written: "D:20240131120000+01'00'"                                 */
+    const char* created;
+    const char* state;     /* a review state set by a reply: "Accepted", "Rejected", "Completed", …       */
+    const char* state_model; /* "Review" or "Marked"                                                     */
+    int in_reply_to;       /* index of the annotation this one replies to; -1 when none                   */
+    int reply_is_group;    /* grouped with in_reply_to rather than replying to it                         */
+    int popup;             /* index of its popup annotation; -1 when none                                 */
+    int parent;            /* for a popup: index of the annotation it shows; -1 otherwise                 */
+    uint32_t flags;        /* LP_ANNOT_*                                                                  */
+    int has_color;
+    float color[3];        /* RGB, 0..1                                                                   */
+    float opacity;
+    int quad_count;        /* text markup quadrilaterals, from lp_annots_quads                            */
+    int has_file;          /* a file attachment: file_name, file_size and lp_annots_file                  */
+    const char* file_name;
+    int64_t file_size;     /* as declared; -1 when not given                                              */
+} lp_annot;
+
+LP_API lp_status lp_page_annots(const lp_page* page, lp_annots** out);
+LP_API void lp_annots_close(lp_annots* annots);
+LP_API int lp_annots_count(const lp_annots* annots);
+LP_API void lp_annot_init(lp_annot* annot);
+LP_API lp_status lp_annots_get(const lp_annots* annots, int index, lp_annot* out);
+LP_API int lp_annots_quads(const lp_annots* annots, int index, lp_quad* quads, int cap);
+/* The attached file's contents: copies up to cap bytes and returns the full size; -1 when there is no file
+   or it cannot be read. */
+LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, size_t cap);
+
+/* Files attached to the document itself. */
+typedef struct lp_attachments lp_attachments;
+
+typedef struct lp_attachment {
+    uint32_t size;
+    const char* name;
+    const char* description;
+    const char* mime;      /* e.g. "application/pdf"; "" when not given                                  */
+    const char* created;
+    const char* modified;
+    int64_t file_size;     /* as declared; -1 when not given                                              */
+} lp_attachment;
+
+LP_API lp_status lp_document_attachments(lp_document* doc, lp_attachments** out);
+LP_API void lp_attachments_close(lp_attachments* attachments);
+LP_API int lp_attachments_count(const lp_attachments* attachments);
+LP_API void lp_attachment_init(lp_attachment* attachment);
+LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index, lp_attachment* out);
+/* Like lp_annots_file. */
+LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
+
 /* ---- metadata --------------------------------------------------------------------------------------- */
 
 /* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",

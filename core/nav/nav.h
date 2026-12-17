@@ -18,6 +18,8 @@ class Document;
 // Language escapes are removed.
 std::string textString(const Obj& o);
 std::string textStringBytes(std::string_view bytes);
+// A name's characters with #xx escapes decoded.
+std::string nameString(std::string_view raw);
 
 enum class Fit : uint8_t { None, XYZ, Page, H, V, R, B, BH, BV };
 

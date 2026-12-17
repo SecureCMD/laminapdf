@@ -229,6 +229,20 @@ std::string textStringBytes(std::string_view b) {
     return out;
 }
 
+std::string nameString(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '#' && i + 2 < raw.size() && hexValue(raw[i + 1]) >= 0 && hexValue(raw[i + 2]) >= 0) {
+            out += char(hexValue(raw[i + 1]) << 4 | hexValue(raw[i + 2]));
+            i += 2;
+        } else {
+            out += raw[i];
+        }
+    }
+    return out;
+}
+
 std::string textString(const Obj& o) {
     if (o.t != ObjType::Str && o.t != ObjType::HexStr) return {};
     return textStringBytes(bytesOf(o));
@@ -338,12 +352,12 @@ Action parseAction(Document& doc, const Obj& in) {
     } else if (type == "Named") {
         act.kind = ActionKind::Named;
         const Obj n = get("N");
-        if (n.t == ObjType::Name) act.name.assign(n.str());
+        if (n.t == ObjType::Name) act.name = nameString(n.str());
     } else if (type == "JavaScript") {
         act.kind = ActionKind::JavaScript;
     } else if (!type.empty()) {
         act.kind = ActionKind::Other;
-        act.name.assign(type);
+        act.name = nameString(type);
     }
     return act;
 }
@@ -529,7 +543,7 @@ std::string infoString(Document& doc, std::string_view key) {
     const Obj* v = d ? d->get(key) : nullptr;
     if (!v) return {};
     const Obj o = doc.resolve(*v);
-    if (o.t == ObjType::Name) return std::string(o.str());
+    if (o.t == ObjType::Name) return nameString(o.str());
     return textString(o);
 }
 

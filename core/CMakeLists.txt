@@ -19,6 +19,7 @@ add_library(lamina_core STATIC
   text/text.cpp
   nav/nav.cpp
   nav/layers.cpp
+  nav/annots.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

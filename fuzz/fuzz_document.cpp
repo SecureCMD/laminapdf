@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Whole-file fuzzing of the syntax layer: cross-reference loading and repair, decryption, every object,
-// every stream's filter chain, the page tree and navigation (outline, links, page labels, metadata).
+// every stream's filter chain, the page tree and navigation (outline, links, page labels, metadata), annotations, attachments and layers.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "function/function.h"
+#include "nav/annots.h"
+#include "nav/layers.h"
 #include "nav/nav.h"
 #include "syntax/document.h"
 
@@ -38,10 +40,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const size_t pages = std::min<size_t>(doc->pageCount(), 64);
     for (size_t i = 0; i < pages; ++i) {
         readLinks(*doc, doc->page(i).dict);
+        for (const AnnotInfo& a : readAnnots(*doc, doc->page(i).dict))
+            if (a.hasFile) readEmbeddedFile(*doc, a.file, out);
         labels.label(int(i));
     }
     infoString(*doc, "Title");
     xmpMetadata(*doc);
+    for (const EmbeddedFile& f : readAttachments(*doc)) readEmbeddedFile(*doc, f, out);
+    Layers layers(*doc);
+    std::vector<uint8_t> state = layers.defaults();
+    for (int i = 0; i < int(layers.configs().size()) && i < 8; ++i) layers.apply(i, state);
+    for (int i = 0; i < int(layers.layers().size()) && i < 64; ++i) layers.set(i, true, state);
     Dest d;
     findDest(*doc, "a", d);
     return 0;

@@ -211,9 +211,29 @@ LP_API void lp_render_params_init(lp_render_params* params);
    centre (zoom <= 1: no magnification). The bitmap height for it is lp_fit_height(box, width_px). */
 LP_API void lp_fit_matrix(const lp_page_box* box, int width_px, double zoom, double out_matrix[6]);
 LP_API int lp_fit_height(const lp_page_box* box, int width_px);
+/* The matrix that draws the region x0,y0-x1,y1 (page units) of a page width_px pixels wide, with the page's
+   rotation. Returns the bitmap height for it; 0 for an empty region. */
+LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double x1, double y1, int width_px,
+                            double out_matrix[6]);
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+
+/* ---- images ------------------------------------------------------------------------------------------ */
+
+/* The images the page draws, in drawing order, each time it draws one (an image drawn twice is listed twice).
+   Hidden layers are left out. */
+typedef struct lp_page_image {
+    uint32_t size;
+    double x0, y0, x1, y1;  /* bounding box in page units                                                */
+    double matrix[6];       /* the image's unit square -> page units                                     */
+    int width, height;      /* samples                                                                   */
+    int stencil;            /* a mask painted with a colour                                               */
+} lp_page_image;
+
+LP_API void lp_page_image_init(lp_page_image* image);
+LP_API int lp_page_image_count(const lp_page* page);
+LP_API lp_status lp_page_get_image(const lp_page* page, int index, lp_page_image* out);
 
 /* ---- text ------------------------------------------------------------------------------------------- */
 

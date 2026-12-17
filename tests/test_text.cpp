@@ -396,3 +396,54 @@ TEST_CASE("text: snippets") {
         CHECK_EQ(hits[0].snippet, "\xE2\x80\xA6the lazy dog and\xE2\x80\xA6");
     }
 }
+
+TEST_CASE("page images and region render") {
+    std::string gray(16, '\0');
+    for (int i = 0; i < 16; ++i) gray[size_t(i)] = char(i * 16);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", gray);
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [50 0 0 25 0 0] "
+                                       "/Resources << /XObject << /Im0 5 0 R >> >>",
+                                       "/Im0 Do");
+    Doc d(pages({"q 200 0 0 200 100 150 cm /Im0 Do Q q 1 0 0 1 400 600 cm /Fm0 Do Q"},
+                "/XObject << /Im0 5 0 R /Fm0 6 0 R >>", {img, form}));
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    if (!pg) return;
+    CHECK_EQ(lp_page_image_count(pg), 2);
+    lp_page_image im;
+    lp_page_image_init(&im);
+    CHECK_EQ(lp_page_get_image(pg, 0, &im), LP_OK);
+    CHECK(im.x0 == 100 && im.y0 == 150 && im.x1 == 300 && im.y1 == 350 && im.width == 4 && im.height == 4 &&
+          !im.stencil);
+    CHECK_EQ(lp_page_get_image(pg, 1, &im), LP_OK);
+    CHECK(im.x0 == 400 && im.y0 == 600 && im.x1 == 450 && im.y1 == 625);
+    CHECK(im.matrix[0] == 50 && im.matrix[3] == 25 && im.matrix[4] == 400 && im.matrix[5] == 600);
+    CHECK(lp_page_get_image(pg, 2, &im) != LP_OK);
+
+    // A region drawn alone matches the same pixels of the whole page at the same scale.
+    lp_page_box box;
+    lp_page_box_init(&box);
+    lp_document_page_box(d.doc, 0, &box);
+    std::vector<uint32_t> full(600 * 800), part(200 * 100);
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    lp_fit_matrix(&box, 600, 0, rp.matrix);
+    lp_bitmap bm{full.data(), 600, 800, 600 * 4, LP_RGBA8};
+    CHECK_EQ(lp_page_render(pg, &rp, &bm), LP_OK);
+    CHECK_EQ(lp_region_matrix(&box, 120, 180, 320, 280, 200, rp.matrix), 100);
+    lp_bitmap pb{part.data(), 200, 100, 200 * 4, LP_RGBA8};
+    CHECK_EQ(lp_page_render(pg, &rp, &pb), LP_OK);
+    int diff = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 200; ++x) diff += part[size_t(y) * 200 + x] != full[size_t(800 - 280 + y) * 600 + 120 + x];
+    CHECK_EQ(diff, 0);
+    // Rotated: the region keeps its size, turned, and twice the width doubles the scale.
+    box.rotate = 90;
+    double m[6];
+    CHECK_EQ(lp_region_matrix(&box, 120, 180, 320, 280, 200, m), 400);
+    CHECK(std::abs(m[0] * 120 + m[2] * 180 + m[4]) < 1e-9);  // turned clockwise: its bottom-left at the origin
+    CHECK(std::abs(m[1] * 120 + m[3] * 180 + m[5]) < 1e-9);
+    CHECK_EQ(lp_region_matrix(&box, 0, 0, 0, 10, 100, m), 0);
+    lp_page_close(pg);
+}

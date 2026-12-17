@@ -92,6 +92,13 @@ struct lp_page {
     std::unique_ptr<TextSink> sink;  // until the text is built
     std::once_flag textOnce;
     std::shared_ptr<const TextPage> text;
+    struct ImageUse {
+        Mat m;
+        int w, h;
+        bool stencil;
+    };
+    std::once_flag imagesOnce;
+    std::vector<ImageUse> images;
 };
 
 struct lp_text {
@@ -222,6 +229,33 @@ void swapRB(uint8_t* row, int w) {
         const uint32_t v = p[x];
         p[x] = (v & 0xff00ff00u) | (v & 0xffu) << 16 | (v >> 16 & 0xffu);
     }
+}
+
+// The images a DL draws, through its form instances, with their matrices to page units.
+void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, std::vector<lp_page::ImageUse>& out) {
+    if (depth > 16 || dl >= pd.dls.size() || out.size() >= 65536) return;
+    const DL& d = pd.dls[dl];
+    for (const Cmd& c : d.cmds) {
+        if (pd.hidden(c)) continue;
+        if (c.op == Op::Image && c.a < d.mats.size()) {
+            const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
+            out.push_back({d.mats[c.a].mul(M), e ? e->w : 0, e ? e->h : 0, (c.flags & kStencil) != 0});
+        } else if (c.op == Op::Instance && c.a < d.mats.size()) {
+            collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, out);
+        }
+    }
+}
+
+const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
+    lp_page* p = const_cast<lp_page*>(cp);
+    std::call_once(p->imagesOnce, [p] {
+        try {
+            collectImages(p->pd, 0, Mat{}, 0, p->images);
+        } catch (...) {
+            p->images.clear();
+        }
+    });
+    return p->images;
 }
 
 Viewport fit(const lp_page_box* b, int width, double zoom) {
@@ -497,6 +531,58 @@ void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
     if (!b || !m || width <= 0) return;
     const Mat v = fit(b, width, zoom).m;
     m[0] = v.a, m[1] = v.b, m[2] = v.c, m[3] = v.d, m[4] = v.e, m[5] = v.f;
+}
+
+int lp_region_matrix(const lp_page_box* b, double x0, double y0, double x1, double y1, int width, double m[6]) {
+    if (!b || !m || width <= 0) return 0;
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    if (!(x1 > x0 && y1 > y0) || !std::isfinite(x1 - x0) || !std::isfinite(y1 - y0)) return 0;
+    lp_page_box unit = *b;  // the page's rotation, at 1 px per unit
+    const double pw = std::max(1e-9, std::abs(b->x1 - b->x0)), ph = std::max(1e-9, std::abs(b->y1 - b->y0));
+    const bool side = (b->rotate / 90) % 2 != 0;
+    const Mat r = fit(&unit, int(std::clamp(std::ceil(side ? ph : pw), 1.0, 1e6)), 0).m;
+    double dx0 = 1e300, dy0 = 1e300, dx1 = -1e300, dy1 = -1e300;
+    for (double x : {x0, x1})
+        for (double y : {y0, y1}) {
+            const double u = r.a * x + r.c * y + r.e, v = r.b * x + r.d * y + r.f;
+            dx0 = std::min(dx0, u), dx1 = std::max(dx1, u), dy0 = std::min(dy0, v), dy1 = std::max(dy1, v);
+        }
+    if (!(dx1 > dx0 && dy1 > dy0)) return 0;
+    const double s = width / (dx1 - dx0);
+    m[0] = r.a * s, m[1] = r.b * s, m[2] = r.c * s, m[3] = r.d * s;
+    m[4] = (r.e - dx0) * s, m[5] = (r.f - dy0) * s;
+    const double h = std::ceil((dy1 - dy0) * s - 1e-6);
+    return h >= 1 && h < 1e7 ? int(h) : 0;
+}
+
+void lp_page_image_init(lp_page_image* i) {
+    if (!i) return;
+    std::memset(i, 0, sizeof *i);
+    i->size = sizeof *i;
+}
+
+int lp_page_image_count(const lp_page* p) { return p ? int(imagesOf(p).size()) : 0; }
+
+lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
+    if (!p || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or image size too small");
+    const auto& v = imagesOf(p);
+    if (i < 0 || size_t(i) >= v.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_page::ImageUse& u = v[size_t(i)];
+    const Mat& m = u.m;
+    out->matrix[0] = m.a, out->matrix[1] = m.b, out->matrix[2] = m.c;
+    out->matrix[3] = m.d, out->matrix[4] = m.e, out->matrix[5] = m.f;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (double x : {0.0, 1.0})
+        for (double y : {0.0, 1.0}) {
+            const double u2 = m.a * x + m.c * y + m.e, v2 = m.b * x + m.d * y + m.f;
+            x0 = std::min(x0, u2), x1 = std::max(x1, u2), y0 = std::min(y0, v2), y1 = std::max(y1, v2);
+        }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    out->width = u.w;
+    out->height = u.h;
+    out->stencil = u.stencil;
+    return LP_OK;
 }
 
 int lp_fit_height(const lp_page_box* b, int width) {

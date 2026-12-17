@@ -27,6 +27,7 @@
 #include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
+#include "text/layout.h"
 #include "text/text.h"
 
 using namespace lamina;
@@ -83,6 +84,7 @@ struct lp_document {
 
 struct lp_page {
     lp_document* doc = nullptr;
+    int index = 0;
     Page page;
     PageDL pd;
     PageIndex ix;
@@ -94,6 +96,12 @@ struct lp_page {
 
 struct lp_text {
     std::shared_ptr<const TextPage> t;
+    double box[4] = {0, 0, 0, 0};
+    int rotate = 0;
+    int page = 0;
+    std::once_flag layoutOnce;
+    std::unique_ptr<Layout> layout;
+    std::vector<int32_t> blockOf;  // per char: layout block, -1 for none
 };
 
 struct lp_outline {
@@ -436,6 +444,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         pg->page = d->doc->page(size_t(index));
+        pg->index = index;
         if (!pg->page.dict) return fail(LP_ERR_FORMAT, "page not found");
         InterpOptions io;
         io.fonts = d->fonts.get();
@@ -564,6 +573,26 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
 
 namespace {
 
+// The page's layout, built on first use; null when it cannot be built.
+const Layout* layoutOf(const lp_text* ct) {
+    lp_text* t = const_cast<lp_text*>(ct);
+    try {
+        std::call_once(t->layoutOnce, [t] {
+            auto lay = std::make_unique<Layout>(*t->t, t->box, t->rotate);
+            t->blockOf.assign(t->t->chars().size(), -1);
+            for (size_t b = 0; b < lay->blocks().size(); ++b) {
+                const LayoutBlock& lb = lay->blocks()[b];
+                for (uint32_t k = lb.first; k < lb.first + lb.count && k < t->blockOf.size(); ++k)
+                    t->blockOf[k] = int32_t(b);
+            }
+            t->layout = std::move(lay);
+        });
+    } catch (...) {
+        return nullptr;
+    }
+    return t->layout.get();
+}
+
 void toQuad(const Quad& q, lp_quad* o) {
     o->x0 = q.p[0], o->y0 = q.p[1], o->x1 = q.p[2], o->y1 = q.p[3];
     o->x2 = q.p[4], o->y2 = q.p[5], o->x3 = q.p[6], o->y3 = q.p[7];
@@ -674,7 +703,12 @@ lp_status lp_page_text(lp_page* page, lp_text** out) {
         page->sink.reset();
     });
     if (!page->text) return fail(LP_ERR_UNSUPPORTED, "page loaded without text");
-    *out = new lp_text{page->text};
+    auto t = std::make_unique<lp_text>();
+    t->t = page->text;
+    std::memcpy(t->box, page->page.box, sizeof t->box);
+    t->rotate = page->page.rotate;
+    t->page = page->index;
+    *out = t.release();
     return LP_OK;
     LP_GUARD_END
 }
@@ -696,8 +730,10 @@ lp_status lp_text_get_char(const lp_text* t, int i, lp_text_char* out) {
     toQuad(c.q, &out->quad);
     out->font_size = c.size;
     out->line = int(c.line);
-    out->block = c.line < t->t->lines().size() ? int(t->t->lines()[c.line].block) : 0;
+    const Layout* lay = layoutOf(t);
+    out->block = lay ? t->blockOf[size_t(i)] : -1;
     out->flags = (c.flags & kTextInvisible ? LP_CHAR_INVISIBLE : 0) | (c.flags & kTextSynthetic ? LP_CHAR_SYNTHETIC : 0);
+    out->font = c.font;
     return LP_OK;
 }
 
@@ -1274,6 +1310,81 @@ lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
     out->on_state = x.onState.c_str();
     out->on = x.on;
     return LP_OK;
+}
+
+
+// ---------------------------------------------------------------- page structure
+
+const char* lp_text_font(const lp_text* t, int font, uint32_t* style) {
+    if (!t || font < 0 || size_t(font) >= t->t->fonts().size()) return nullptr;
+    const TextSink::Font& f = t->t->fonts()[size_t(font)];
+    if (style) {
+        *style = (f.style & FontProgram::kBold ? LP_FONT_BOLD : 0) | (f.style & FontProgram::kItalic ? LP_FONT_ITALIC : 0) |
+                 (f.style & FontProgram::kMono ? LP_FONT_MONO : 0) | (f.style & FontProgram::kSerif ? LP_FONT_SERIF : 0);
+    }
+    return f.name.c_str();
+}
+
+int lp_text_block_count(const lp_text* t) {
+    const Layout* l = t ? layoutOf(t) : nullptr;
+    return l ? int(l->blocks().size()) : 0;
+}
+
+void lp_text_block_init(lp_text_block* b) {
+    if (!b) return;
+    std::memset(b, 0, sizeof *b);
+    b->size = sizeof *b;
+}
+
+lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
+    if (!t || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or block size too small");
+    const Layout* l = layoutOf(t);
+    if (!l || i < 0 || size_t(i) >= l->blocks().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM,
+                                           LP_BLOCK_CAPTION,   LP_BLOCK_HEADER,  LP_BLOCK_FOOTER};
+    const LayoutBlock& b = l->blocks()[size_t(i)];
+    out->kind = kKinds[b.kind];
+    out->level = b.level;
+    out->first = int(b.first);
+    out->count = int(b.count);
+    out->x0 = b.bbox[0], out->y0 = b.bbox[1], out->x1 = b.bbox[2], out->y1 = b.bbox[3];
+    out->font_size = b.size;
+    out->bold = b.bold;
+    out->italic = b.italic;
+    return LP_OK;
+}
+
+size_t lp_text_plain(const lp_text* t, int i, int count, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->text(uint32_t(i), uint32_t(count)), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_markdown(const lp_text* t, uint32_t flags, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->markdown(flags & LP_MARKDOWN_HEADERS_FOOTERS), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_json(const lp_text* t, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->json(t->page), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 }  // extern "C"

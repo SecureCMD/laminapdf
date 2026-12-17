@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "displaylist/display_list.h"
@@ -33,8 +34,17 @@ public:
         uint8_t nu;     // code points (0: unknown)
         uint8_t flags;
         uint16_t ocg;   // optional content index, as in the display list (0: none)
+        uint16_t font;  // index into fonts()
     };
-    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0);
+    struct Font {
+        std::string name;
+        uint8_t style;  // FontProgram::Style bits
+    };
+    // The index of a font, added on first use ('key' identifies it).
+    uint16_t font(const void* key, const std::string& name, uint8_t style);
+    const std::vector<Font>& fonts() const { return fonts_; }
+    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0,
+               uint16_t font = 0);
     void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0);
     // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
     // glyphs of hidden content are left out.
@@ -52,6 +62,8 @@ private:
     std::vector<std::vector<Entry>> lists_;
     std::vector<Glyph> glyphs_;
     std::vector<char32_t> uni_;
+    std::vector<Font> fonts_{Font{{}, 0}};  // 0: unknown
+    std::unordered_map<const void*, uint16_t> fontIndex_;
     void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni,
                      const std::vector<uint8_t>* hidden) const;
 };
@@ -70,6 +82,7 @@ public:
         float size;
         uint32_t line;
         uint8_t flags;
+        uint16_t font;  // index into fonts()
     };
     struct Line {
         uint32_t first, count;  // chars, without the break that follows
@@ -79,6 +92,7 @@ public:
 
     const std::vector<Char>& chars() const { return chars_; }
     const std::vector<Line>& lines() const { return lines_; }
+    const std::vector<TextSink::Font>& fonts() const { return fonts_; }
     uint32_t blockCount() const { return blocks_; }
     std::string utf8(size_t from, size_t count) const;
     // The char under (x, y), else the nearest within tol page units; -1 when none.
@@ -95,6 +109,7 @@ public:
 private:
     std::vector<Char> chars_;
     std::vector<Line> lines_;
+    std::vector<TextSink::Font> fonts_;
     uint32_t blocks_ = 0;
 };
 

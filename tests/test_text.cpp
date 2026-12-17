@@ -294,3 +294,68 @@ TEST_CASE("text: document search, without text, and cancellation") {
     CHECK(t == nullptr);
     lp_page_close(pg);
 }
+
+TEST_CASE("text: block kinds, Markdown and JSON") {
+    const std::string res = "/Font << " + kHelv +
+                            " /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >> >>";
+    const std::string content =
+        "BT /F1 8 Tf 40 780 Td (Annual report) Tj ET "                            // running header
+        "BT /F2 20 Tf 40 720 Td (Results) Tj ET "                                 // heading 1
+        "BT /F1 10 Tf 40 690 Td (Sales grew in every region and the infor-) Tj ET "
+        "BT /F1 10 Tf 40 678 Td (mation is \\(final\\) for *all* of them.) Tj ET "
+        "BT /F2 12 Tf 40 640 Td (Regions) Tj ET "                                 // heading 2
+        "BT /F1 10 Tf 40 620 Td (\\225 North) Tj ET "                             // list items (WinAnsi bullet)
+        "BT /F1 10 Tf 40 608 Td (\\225 South with ) Tj /F2 10 Tf (bold) Tj /F1 10 Tf ( words) Tj ET "
+        "BT /F1 10 Tf 40 570 Td (1. First) Tj ET "
+        "BT /F1 9 Tf 40 520 Td (Figure 2. Sales by region) Tj ET "                // caption
+        "BT /F1 8 Tf 290 20 Td (12) Tj ET";                                       // footer
+    Doc d(pages({content}, res));
+    lp_text* t = d.text(0);
+    CHECK(t);
+    std::vector<lp_text_block> b;
+    for (int i = 0; i < lp_text_block_count(t); ++i) {
+        lp_text_block x;
+        lp_text_block_init(&x);
+        lp_text_get_block(t, i, &x);
+        b.push_back(x);
+    }
+    CHECK_EQ(b.size(), size_t(9));
+    if (b.size() == 9) {
+        CHECK_EQ(b[0].kind, LP_BLOCK_HEADER);
+        CHECK(b[1].kind == LP_BLOCK_HEADING && b[1].level == 1 && b[1].bold && b[1].font_size == 20);
+        CHECK(b[2].kind == LP_BLOCK_PARAGRAPH && !b[2].bold);
+        CHECK(b[3].kind == LP_BLOCK_HEADING && b[3].level == 2);
+        CHECK(b[4].kind == LP_BLOCK_LIST_ITEM && b[5].kind == LP_BLOCK_LIST_ITEM && b[6].kind == LP_BLOCK_LIST_ITEM);
+        CHECK_EQ(b[7].kind, LP_BLOCK_CAPTION);
+        CHECK_EQ(b[8].kind, LP_BLOCK_FOOTER);
+        char buf[256];
+        lp_text_plain(t, b[2].first, b[2].count, buf, sizeof buf);
+        CHECK_EQ(std::string(buf), "Sales grew in every region and the information is (final) for *all* of them.");
+        lp_text_char c;
+        lp_text_char_init(&c);
+        lp_text_get_char(t, b[2].first, &c);
+        CHECK_EQ(c.block, 2);
+        uint32_t style = 99;
+        CHECK_EQ(std::string(lp_text_font(t, c.font, &style)), "Helvetica");
+        CHECK_EQ(style, 0u);
+        lp_text_get_char(t, b[1].first, &c);
+        CHECK_EQ(std::string(lp_text_font(t, c.font, &style)), "Helvetica-Bold");
+        CHECK_EQ(style, uint32_t(LP_FONT_BOLD));
+        CHECK(lp_text_font(t, 99, nullptr) == nullptr);
+    }
+    std::string md(lp_text_markdown(t, 0, nullptr, 0), '\0');
+    lp_text_markdown(t, 0, md.data(), md.size() + 1);
+    CHECK_EQ(md, "# Results\n\nSales grew in every region and the information is (final) for \\*all\\* of them.\n\n"
+                 "## Regions\n\n- North\n\n- South with **bold** words\n\n- 1. First\n\nFigure 2. Sales by region\n");
+    std::string all(lp_text_markdown(t, LP_MARKDOWN_HEADERS_FOOTERS, nullptr, 0), '\0');
+    lp_text_markdown(t, LP_MARKDOWN_HEADERS_FOOTERS, all.data(), all.size() + 1);
+    CHECK(all.find("Annual report") == 0 && all.find("12\n") != std::string::npos);
+    std::string js(lp_text_json(t, nullptr, 0), '\0');
+    lp_text_json(t, js.data(), js.size() + 1);
+    CHECK(js.find("{\"page\":0,\"width\":600,\"height\":800,\"rotate\":0,\"body_font_size\":10,\"blocks\":[") == 0);
+    CHECK(js.find("{\"kind\":\"heading\",\"level\":1,") != std::string::npos);
+    CHECK(js.find("\"kind\":\"list_item\"") != std::string::npos);
+    CHECK(js.find("\"text\":\"Sales grew in every region and the information is (final) for *all* of them.\"") !=
+          std::string::npos);
+    lp_text_close(t);
+}

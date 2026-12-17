@@ -234,8 +234,10 @@ typedef struct lp_text_char {
     uint32_t code_point;
     lp_quad quad;          /* a point for line breaks                                                    */
     double font_size;      /* in page units                                                              */
-    int line, block;
+    int line;
+    int block;             /* the block (lp_text_get_block) it belongs to; -1 for a break between blocks  */
     uint32_t flags;        /* LP_CHAR_*                                                                  */
+    int font;              /* index for lp_text_font; 0 when unknown                                     */
 } lp_text_char;
 
 /* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
@@ -249,6 +251,45 @@ LP_API lp_status lp_text_get_char(const lp_text* text, int index, lp_text_char* 
 /* UTF-8 of count characters from index, NUL-terminated in buf when cap > 0 (cut at a character boundary).
    Returns the bytes the whole range needs, without the NUL. */
 LP_API size_t lp_text_utf8(const lp_text* text, int index, int count, char* buf, size_t cap);
+
+enum { LP_FONT_BOLD = 1, LP_FONT_ITALIC = 2, LP_FONT_MONO = 4, LP_FONT_SERIF = 8 };
+/* The name of a font of the page ("" when unknown) and its LP_FONT_* style in *style (may be NULL). The
+   name lives as long as the text. NULL when font is out of range. */
+LP_API const char* lp_text_font(const lp_text* text, int font, uint32_t* style);
+
+/* Blocks: the page text as typed units in reading order. Character ranges are stable references: for the
+   same file and library version, (page, first, count) names the same text, to cite or highlight it. */
+typedef enum lp_block_kind {
+    LP_BLOCK_PARAGRAPH = 0,
+    LP_BLOCK_HEADING,
+    LP_BLOCK_LIST_ITEM,
+    LP_BLOCK_CAPTION,       /* "Figure 3 …", "Table 2 …"                                               */
+    LP_BLOCK_HEADER,        /* running header at the top of the page                                    */
+    LP_BLOCK_FOOTER         /* running footer, page number                                              */
+} lp_block_kind;
+
+typedef struct lp_text_block {
+    uint32_t size;
+    lp_block_kind kind;
+    int level;              /* headings: 1 (largest) to 6                                               */
+    int first, count;       /* characters                                                               */
+    double x0, y0, x1, y1;  /* page units                                                               */
+    double font_size;       /* the most common in the block                                             */
+    int bold, italic;       /* most of its characters                                                   */
+} lp_text_block;
+
+LP_API int lp_text_block_count(const lp_text* text);
+LP_API void lp_text_block_init(lp_text_block* block);
+LP_API lp_status lp_text_get_block(const lp_text* text, int index, lp_text_block* out);
+/* A range as plain text: lines joined with spaces, words broken at a line end joined. Like lp_text_utf8. */
+LP_API size_t lp_text_plain(const lp_text* text, int index, int count, char* buf, size_t cap);
+
+enum { LP_MARKDOWN_HEADERS_FOOTERS = 1 };
+/* The page as Markdown (headings, lists, bold and italic). Like lp_text_utf8. */
+LP_API size_t lp_text_markdown(const lp_text* text, uint32_t flags, char* buf, size_t cap);
+/* The page as JSON: {"page", "width", "height", "rotate", "body_font_size", "blocks": [{"kind", "level",
+   "first", "count", "bbox", "font_size", "bold", "italic", "text"}]}. Like lp_text_utf8. */
+LP_API size_t lp_text_json(const lp_text* text, char* buf, size_t cap);
 /* The character at page point (x, y), else the nearest within tolerance page units; -1 when none. */
 LP_API int lp_text_hit(const lp_text* text, double x, double y, double tolerance);
 /* The word around index: its first character and length (0 when index is not in a word). */

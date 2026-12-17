@@ -205,6 +205,7 @@ struct FontInfo {
     bool cid = false;
     FontProgram* prog = nullptr;
     uint16_t pageIdx = 0;
+    int textFont = -1;  // index in the TextSink
     // Per-page code -> slot cache (no locking, no FreeType on the hot path).
     int32_t slot8[256];
     std::unordered_map<uint32_t, uint16_t> slotCid;
@@ -1254,7 +1255,10 @@ private:
                     q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);
                     q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
                 }
-                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg);
+                if (g.font && g.font->textFont < 0)
+                    g.font->textFont = text->font(g.font, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
+                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg,
+                            g.font ? uint16_t(g.font->textFont) : 0);
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);

@@ -158,6 +158,27 @@ int main(void) {
 
     CHECK(lp_page_load(doc, 5, NULL, &page) == LP_ERR_ARGUMENT && page == NULL);
     CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK && page != NULL);
+    {   /* a page without text */
+        lp_text* text = NULL;
+        lp_text_char ch;
+        lp_search_options so;
+        lp_quad q;
+        char buf[8] = "x";
+        int mi = -1, mc = -1;
+        CHECK(lp_page_text(page, &text) == LP_OK && text != NULL);
+        CHECK(lp_text_count(text) == 0);
+        lp_text_char_init(&ch);
+        CHECK(lp_text_get_char(text, 0, &ch) == LP_ERR_ARGUMENT);
+        CHECK(lp_text_utf8(text, 0, 1, buf, sizeof buf) == 0 && buf[0] == 0);
+        CHECK(lp_text_hit(text, 50, 50, 100) == -1);
+        CHECK(lp_text_selection(text, 0, 1, &q, 1) == 0);
+        lp_search_options_init(&so);
+        so.whole_word = 1;
+        CHECK(lp_text_find(text, "abc", &so, 0, &mi, &mc) == 0);
+        CHECK(lp_text_find(NULL, "abc", NULL, 0, &mi, &mc) == 0);
+        lp_text_close(text);
+        lp_text_close(NULL);
+    }
     CHECK(lp_page_dropped(page) == 0);
     lp_document_close(doc); /* the page keeps it alive */
     CHECK(g_releases == 0);

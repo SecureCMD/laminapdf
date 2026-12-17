@@ -8,6 +8,7 @@
 #include FT_OUTLINE_H
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -110,6 +111,23 @@ uint32_t nameToUnicode(const std::string& n) {
     return 0;
 }
 
+// Glyph names some producers use for plain codes: one to three letters and the code in decimal ("MT111",
+// "C65"), or "g"/"G" and two hex digits. Only for text, never for glyph selection.
+uint32_t codeNameToUnicode(const std::string& n) {
+    size_t i = 0;
+    while (i < n.size() && i < 3 && isalpha(uint8_t(n[i]))) ++i;
+    if (i == 0 || n.size() - i < 2 || n.size() - i > 3) return 0;
+    for (size_t k = i; k < n.size(); ++k)
+        if (!isxdigit(uint8_t(n[k]))) return 0;
+    bool hex = i == 1 && (n[0] == 'g' || n[0] == 'G') && n.size() == 3;
+    if (!hex)
+        for (size_t k = i; k < n.size(); ++k)
+            if (!isdigit(uint8_t(n[k]))) return 0;
+    uint32_t v = uint32_t(strtoul(n.c_str() + i, nullptr, hex ? 16 : 10));
+    if (v < 0x20 || v > 0xFF) return 0;
+    return winAnsiUnicode(v);
+}
+
 std::string stripSubset(std::string_view n) {
     if (n.size() > 7 && n[6] == '+') n.remove_prefix(7);
     return std::string(n);
@@ -168,9 +186,44 @@ FontProgram::~FontProgram() {
 }
 
 uint32_t FontProgram::cidFor(uint32_t code) const {
-    if (identityCmap_) return code;
-    auto it = codeToCid_.find(code);
-    return it == codeToCid_.end() ? 0 : it->second;
+    if (!enc_ || !enc_->hasCid()) return code;
+    return enc_->cid(code);
+}
+
+uint32_t FontProgram::gidForCid(uint32_t cid) const {
+    if (truetype_ && !cidToGid_.empty()) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
+    return cid;
+}
+
+size_t FontProgram::nextCode(const uint8_t* p, size_t n, uint32_t& code) const {
+    if (!cid_ && !enc_) {
+        if (!n) return 0;
+        code = p[0];
+        return 1;
+    }
+    if (enc_) return enc_->next(p, n, code);
+    static const CMap identity = CMap::identity();
+    return identity.next(p, n, code);
+}
+
+int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
+    if (cap <= 0) return 0;
+    if (int k = toUnicode_.unicode(code, out, cap)) return k;
+    if (!cid_) {
+        if (code < 256 && uni8_[code]) {
+            out[0] = uni8_[code];
+            return 1;
+        }
+        return 0;
+    }
+    if (!gidUni_.empty()) {
+        auto it = gidUni_.find(gidForCid(cidFor(code)));
+        if (it != gidUni_.end()) {
+            out[0] = it->second;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 uint32_t FontProgram::gidFor(uint32_t code) {
@@ -295,35 +348,6 @@ FontStore::~FontStore() {
 }
 
 
-static void parseEmbeddedCMap(const std::vector<uint8_t>& b, std::unordered_map<uint32_t, uint32_t>& out) {
-    // Minimal: begincidrange / begincidchar with hex codes; enough for the "Custom" Type0 encodings seen.
-    std::string s(b.begin(), b.end());
-    auto hexv = [](const std::string& h) { return uint32_t(strtoul(h.c_str(), nullptr, 16)); };
-    size_t p = 0;
-    while ((p = s.find("begincid", p)) != std::string::npos) {
-        bool range = s.compare(p, 13, "begincidrange") == 0;
-        size_t e = s.find(range ? "endcidrange" : "endcidchar", p);
-        if (e == std::string::npos) break;
-        size_t q = p + (range ? 13 : 12);  // entries are tokens: line breaks are irrelevant
-        while (q < e) {
-            size_t a0 = s.find('<', q); if (a0 >= e) break;
-            size_t a1 = s.find('>', a0); if (a1 >= e) break;
-            uint32_t lo = hexv(s.substr(a0 + 1, a1 - a0 - 1)), hi = lo;
-            size_t r = a1 + 1;
-            if (range) {
-                size_t b0 = s.find('<', r), b1 = s.find('>', b0);
-                if (b1 >= e) break;
-                hi = hexv(s.substr(b0 + 1, b1 - b0 - 1));
-                r = b1 + 1;
-            }
-            uint32_t cid = uint32_t(strtoul(s.c_str() + r, nullptr, 10));
-            for (uint32_t c = lo; c <= hi && c - lo < 65536; ++c) out[c] = cid + (c - lo);
-            q = r;
-        }
-        p = e;
-    }
-}
-
 FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = fonts_.find(fd);
@@ -344,8 +368,11 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
             Obj e = doc.resolve(*enc);
             if (e.t == ObjType::Strm) {
                 std::vector<uint8_t> b;
-                if (doc.decode(e.s, b)) parseEmbeddedCMap(b, P.codeToCid_);
-                P.identityCmap_ = P.codeToCid_.empty();
+                auto m = std::make_shared<CMap>();
+                if (doc.decode(e.s, b) && m->parse(b.data(), b.size())) P.enc_ = std::move(m);
+            } else if (e.isName("Identity-V")) {
+                auto m = std::make_shared<CMap>(CMap::identity(true));
+                P.enc_ = std::move(m);
             }
         }
         if (cidFont) {
@@ -434,6 +461,54 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
+    // ---- text: Unicode and vertical metrics
+    if (const Obj* tu = fd->get("ToUnicode")) {
+        Obj o = doc.resolve(*tu);
+        std::vector<uint8_t> b;
+        if (o.t == ObjType::Strm && doc.decode(o.s, b)) P.toUnicode_.parse(b.data(), b.size());
+    }
+    if (desc) {
+        auto num = [&](const char* k, double d) { const Obj* o = desc->get(k); return o ? doc.resolve(*o).num(d) : d; };
+        double a = num("Ascent", 0) / 1000.0, d = num("Descent", 0) / 1000.0;
+        if (a <= 0.2 || d >= 0) {
+            Obj bb = desc->get("FontBBox") ? doc.resolve(*desc->get("FontBBox")) : Obj();
+            if (bb.t == ObjType::Arr && bb.a->v.size() >= 4) {
+                if (a <= 0.2) a = doc.resolve(bb.a->v[3]).num() / 1000.0;
+                if (d >= 0) d = doc.resolve(bb.a->v[1]).num() / 1000.0;
+            }
+        }
+        if (a > 0.2) P.ascent_ = float(std::min(a, 1.2));
+        if (d < 0) P.descent_ = float(std::max(d, -0.5));
+    }
+    auto gidUnicode = [&]() {  // reverse of the face's Unicode cmap: gid -> first code point
+        std::unordered_map<uint32_t, char32_t> m;
+        if (!face || FT_Select_Charmap(face, FT_ENCODING_UNICODE) != 0) return m;
+        FT_UInt g = 0;
+        for (FT_ULong u = FT_Get_First_Char(face, &g); g; u = FT_Get_Next_Char(face, u, &g))
+            if (u >= 0x20 && !(u >= 0xE000 && u < 0xF900)) m.emplace(g, char32_t(u));  // not private use
+        return m;
+    };
+    if (!P.cid_) {
+        bool needGid = false;
+        for (uint32_t c = 0; c < 256; ++c) {
+            if (!P.names_[c].empty()) P.uni8_[c] = nameToUnicode(P.names_[c]);
+            if (!P.uni8_[c] && !P.names_[c].empty()) P.uni8_[c] = codeNameToUnicode(P.names_[c]);
+            needGid |= c >= 0x20 && !P.uni8_[c];
+        }
+        if (needGid && face) {
+            auto rev = gidUnicode();
+            for (uint32_t c = 0; c < 256; ++c)
+                if (!P.uni8_[c]) {
+                    uint32_t gid = P.gidFor(c);
+                    auto ru = gid ? rev.find(gid) : rev.end();
+                    if (ru != rev.end()) P.uni8_[c] = ru->second;
+                }
+        }
+        for (uint32_t c = 0x20; c < 0x7f; ++c)
+            if (!P.uni8_[c] && P.names_[c].empty()) P.uni8_[c] = c;  // unknown encoding: ASCII
+    } else if (!P.toUnicode_.hasUnicode()) {
+        P.gidUni_ = gidUnicode();
+    }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);
     for (uint32_t i = 0; i < P.codeSlotN_; ++i) P.codeSlot_[i].store(0, std::memory_order_relaxed);

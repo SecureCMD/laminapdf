@@ -14,7 +14,9 @@ add_library(lamina_core STATIC
   function/function.cpp
   color/cmyk.cpp
   color/color.cpp
+  font/cmap.cpp
   font/font.cpp
+  text/text.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

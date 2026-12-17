@@ -91,11 +91,6 @@ else()
 endif()
 target_link_libraries(lamina_openjp2 PUBLIC Threads::Threads)
 set_target_properties(lamina_openjp2 PROPERTIES C_STANDARD 99)
-# OpenJPEG dispatches its codecs through function pointers of a generic type, which the
-# function-type sanitizer reports; the calls are valid at the ABI level.
-if(LAMINA_SANITIZE MATCHES "undefined" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-  target_compile_options(lamina_openjp2 PRIVATE -fno-sanitize=function)
-endif()
 add_library(Lamina::openjp2 ALIAS lamina_openjp2)
 
 # libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because

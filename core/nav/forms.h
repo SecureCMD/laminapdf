@@ -46,6 +46,9 @@ struct FormInfo {
     bool hasCalculations = false; // a field with a calculate action, or a calculation order (/CO)
     bool hasScripts = false;      // a field with keystroke, format or validate JavaScript
     int fieldCount = 0;           // terminal fields
+    // JavaScript elsewhere: document-level scripts, the open action, document and page actions,
+    // annotation and button actions, bookmarks. Found with or without an AcroForm.
+    bool hasDocumentScripts = false;
 };
 
 FormInfo readFormInfo(Document& doc);

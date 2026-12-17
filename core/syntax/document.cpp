@@ -49,7 +49,11 @@ bool isDigit(uint8_t c) { return unsigned(c - '0') < 10; }
 
 // Object numbers far beyond the file size are legal but only appear in hostile files; capping them keeps
 // the per-object tables proportional to the input.
-uint32_t objectLimit(size_t fileSize) { return uint32_t(std::min<uint64_t>(kMaxObjects, uint64_t(fileSize) + 4096)); }
+// The highest object number kept, which bounds the cross-reference's memory. Files extracted from larger
+// documents keep their high numbers, hence the floor.
+uint32_t objectLimit(size_t fileSize) {
+    return uint32_t(std::min<uint64_t>(kMaxObjects, std::max<uint64_t>(uint64_t(fileSize) + 4096, 1u << 18)));
+}
 
 // A repair key that is no object number: damage that belongs to no object.
 constexpr uint64_t kNoObject = uint64_t(1) << 40;
@@ -115,11 +119,91 @@ bool Document::load(std::string& err, const std::string& password) {
             loadPages();
         }
     }
+    if (pageCount() == 0 && repaired_) recoverPages();
     if (pageCount() == 0) {
         err = "no pages";
         return false;
     }
     return true;
+}
+
+// Last resort for a rebuilt file whose catalog leads to no page: another catalog of the file, else the page
+// objects found in it, in file order.
+bool Document::recoverPages() {
+    const Obj* cur = trailer_.t == ObjType::Dct ? trailer_.d->get("Root") : nullptr;
+    const uint32_t curRoot = cur && cur->t == ObjType::Ref ? cur->ref.num : 0;
+    std::vector<std::pair<uint64_t, uint32_t>> catalogs, pages;  // (file offset, object number)
+    for (uint32_t n = 1; n < xref_.size(); ++n) {
+        if (xref_[n].type != 1) continue;
+        const Obj o = resolveRef({n, 0});
+        const Obj* ty = o.t == ObjType::Dct ? o.d->get("Type") : nullptr;
+        if (!ty) continue;
+        if (ty->isName("Catalog") && n != curRoot && o.d->get("Pages")) catalogs.push_back({xref_[n].off, n});
+        else if (ty->isName("Page")) pages.push_back({xref_[n].off, n});
+    }
+    auto ref = [](uint32_t n) {
+        Obj r;
+        r.t = ObjType::Ref;
+        r.ref = {n, 0};
+        return r;
+    };
+    auto name = [](const char* v) {
+        Obj o;
+        o.t = ObjType::Name;
+        o.sv = {v, uint32_t(std::strlen(v))};
+        return o;
+    };
+    auto newDict = [&] { return new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_); };
+    // The trailer with another root; its other entries (encryption, identifiers) stay.
+    const Obj oldTrailer = trailer_;
+    auto tryRoot = [&](const Obj& root) {
+        Dict* t = newDict();
+        if (oldTrailer.t == ObjType::Dct)
+            for (const auto& kv : oldTrailer.d->v)
+                if (kv.first != "Root") t->v.push_back(kv);
+        t->v.emplace_back("Root", root);
+        trailer_.t = ObjType::Dct;
+        trailer_.d = t;
+        loadPages();
+        return pageCount() > 0;
+    };
+    std::sort(catalogs.rbegin(), catalogs.rend());  // the latest first
+    for (const auto& c : catalogs)
+        if (tryRoot(ref(c.second))) {
+            noteRepair(Repair::PageTree, kNoObject);
+            return true;
+        }
+    if (!pages.empty()) {
+        std::sort(pages.begin(), pages.end());
+        auto* kids = new (arena_.allocate(sizeof(Array), alignof(Array))) Array(&arena_);
+        for (const auto& pg : pages) kids->v.push_back(ref(pg.second));
+        Dict* tree = newDict();
+        Obj k;
+        k.t = ObjType::Arr;
+        k.a = kids;
+        Obj count;
+        count.t = ObjType::Int;
+        count.i = int64_t(pages.size());
+        tree->v.emplace_back("Type", name("Pages"));
+        tree->v.emplace_back("Kids", k);
+        tree->v.emplace_back("Count", count);
+        Dict* cat = newDict();
+        Obj tr;
+        tr.t = ObjType::Dct;
+        tr.d = tree;
+        cat->v.emplace_back("Type", name("Catalog"));
+        cat->v.emplace_back("Pages", tr);
+        Obj c;
+        c.t = ObjType::Dct;
+        c.d = cat;
+        if (tryRoot(c)) {
+            noteRepair(Repair::PageTree, kNoObject);
+            return true;
+        }
+    }
+    trailer_ = oldTrailer;
+    loadPages();
+    return false;
 }
 
 // ---------------------------------------------------------------- cross-reference
@@ -205,8 +289,9 @@ bool Document::loadXrefTable(const uint8_t* p) {
             ps.p = save;
             break;
         }
-        if (first < 0 || count < 0 || first + count > int64_t(objectLimit(size_))) return false;
-        if (xref_.size() < size_t(first + count)) xref_.resize(size_t(first + count));
+        if (first < 0 || count < 0) return false;
+        const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
+        if (int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count; ++k) {
             ps.skipWs();
             const uint8_t* q = ps.p;
@@ -228,6 +313,10 @@ bool Document::loadXrefTable(const uint8_t* p) {
             if (q >= end) return false;
             char kind = char(*q++);
             ps.p = q;
+            if (first + k >= last) {
+                noteRepair(Repair::XrefDamaged, kNoObject);
+                continue;
+            }
             XEntry& e = xref_[size_t(first + k)];
             if (e.type == 0 && kind == 'n' && off > 0) {  // the newest section wins: it is read first
                 e.type = 1;
@@ -268,10 +357,15 @@ bool Document::loadXrefStream(const Stream* s) {
     };
     for (size_t g = 0; g + 1 < index.size(); g += 2) {
         int64_t first = index[g], count = index[g + 1];
-        if (first < 0 || count < 0 || first + count > int64_t(objectLimit(size_))) return false;
-        if (xref_.size() < size_t(first + count)) xref_.resize(size_t(first + count));
+        if (first < 0 || count < 0) return false;
+        const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
+        if (int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count && pos + rec <= data.size(); ++k) {
             uint64_t t = field(ws[0], 1), f2 = field(ws[1], 0), f3 = field(ws[2], 0);
+            if (first + k >= last) {
+                noteRepair(Repair::XrefDamaged, kNoObject);
+                continue;
+            }
             XEntry& e = xref_[size_t(first + k)];
             if (e.type != 0) continue;
             if (t == 1) {

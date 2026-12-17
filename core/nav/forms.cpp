@@ -55,6 +55,78 @@ void fieldActions(Document& doc, const Dict* d, bool& calc, bool& script) {
     }
 }
 
+// True if 'o' is a JavaScript action, or a chain of actions (/Next) that holds one.
+bool scriptAction(Document& doc, const Obj& o, size_t& budget) {
+    std::vector<Obj> stack{o};
+    std::unordered_set<const Dict*> seen;
+    while (!stack.empty() && budget > 0) {
+        --budget;
+        const Obj v = doc.resolve(stack.back());
+        stack.pop_back();
+        if (v.t == ObjType::Arr) {
+            for (const Obj& e : v.a->v) stack.push_back(e);
+            continue;
+        }
+        const Dict* a = doc.dictOf(v);
+        if (!a || !seen.insert(a).second) continue;
+        const Obj* s = a->get("S");
+        if (a->get("JS") || (s && doc.resolve(*s).isName("JavaScript"))) return true;
+        if (const Obj* nx = a->get("Next")) stack.push_back(*nx);
+    }
+    return false;
+}
+
+// True if any action of an additional-actions dictionary (/AA) is JavaScript. The field value actions
+// (calculate, keystroke, format, validate) are reported per field instead.
+bool scriptActions(Document& doc, const Dict* holder, size_t& budget) {
+    const Obj* aa = holder ? holder->get("AA") : nullptr;
+    const Dict* aad = aa ? doc.dictOf(*aa) : nullptr;
+    if (!aad) return false;
+    for (const auto& kv : aad->v) {
+        if (kv.first == "C" || kv.first == "K" || kv.first == "F" || kv.first == "V") continue;
+        if (scriptAction(doc, kv.second, budget)) return true;
+    }
+    return false;
+}
+
+bool documentScripts(Document& doc) {
+    const Dict* cat = doc.catalog();
+    if (!cat) return false;
+    size_t budget = kMaxNodes;
+    if (const Obj* n = cat->get("Names"))
+        if (const Dict* nd = doc.dictOf(*n))
+            if (const Obj* js = nd->get("JavaScript"))
+                if (const Dict* jd = doc.dictOf(*js)) {
+                    for (const char* k : {"Names", "Kids"}) {
+                        const Obj* e = jd->get(k);
+                        const Obj ev = e ? doc.resolve(*e) : Obj();
+                        if (ev.t == ObjType::Arr && !ev.a->v.empty()) return true;
+                    }
+                }
+    if (const Obj* oa = cat->get("OpenAction"))
+        if (scriptAction(doc, *oa, budget)) return true;
+    if (scriptActions(doc, cat, budget)) return true;
+    for (const OutlineItem& it : readOutline(doc))
+        if (it.action.kind == ActionKind::JavaScript) return true;
+    for (size_t i = 0, n = doc.pageCount(); i < n && budget > 0; ++i) {
+        const Page pg = doc.page(i);
+        if (scriptActions(doc, pg.dict, budget)) return true;
+        const Obj* an = pg.dict ? pg.dict->get("Annots") : nullptr;
+        const Obj arr = an ? doc.resolve(*an) : Obj();
+        if (arr.t != ObjType::Arr) continue;
+        for (const Obj& e : arr.a->v) {
+            if (budget == 0) break;
+            --budget;
+            const Dict* a = doc.dictOf(e);
+            if (!a) continue;
+            if (const Obj* act = a->get("A"))
+                if (scriptAction(doc, *act, budget)) return true;
+            if (scriptActions(doc, a, budget)) return true;
+        }
+    }
+    return false;
+}
+
 const Dict* acroForm(Document& doc) {
     const Dict* cat = doc.catalog();
     const Obj* af = cat ? cat->get("AcroForm") : nullptr;
@@ -65,6 +137,7 @@ const Dict* acroForm(Document& doc) {
 
 FormInfo readFormInfo(Document& doc) {
     FormInfo info;
+    info.hasDocumentScripts = documentScripts(doc);
     const Dict* cat = doc.catalog();
     const Dict* form = acroForm(doc);
     if (!form) return info;

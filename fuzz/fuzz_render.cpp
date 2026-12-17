@@ -12,6 +12,7 @@
 
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "text/text.h"
 #include "displaylist/display_list.h"
 #include "font/font.h"
 #include "image/image.h"
@@ -84,7 +85,18 @@ void renderPages(Document& doc, size_t maxPages, int width) {
         PageDL pd;
         io.compact = (i & 1) == 0;  // even pages: compacted while interpreting, in small batches
         io.compactBatchPts = 64;
+        TextSink sink;
+        io.text = &sink;
         interpretPage(doc, pg, pd, io);
+        {   // the page text, a hit, a selection and a search over it
+            TextPage tp(sink);
+            std::vector<Quad> q;
+            tp.selection(0, tp.chars().size(), q);
+            (void)tp.hit(10, 10, 5);
+            size_t f, k;
+            (void)tp.search(U"e a", SearchOptions{}, 0, f, k);
+            (void)tp.utf8(0, 64);
+        }
         compactDL(pd);
         Viewport vp = fitViewport(pd, pg.rotate, width, i == 1 ? 8.0 : 0.0);
         if (vp.w <= 0 || vp.h <= 0 || size_t(vp.w) * size_t(vp.h) > (1u << 20)) continue;

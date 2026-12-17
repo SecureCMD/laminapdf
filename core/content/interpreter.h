@@ -10,6 +10,8 @@
 
 namespace lamina {
 
+class TextSink;
+
 struct InterpOptions {
     bool instanceForms = true;
     bool annotations = true;     // draw annotation normal appearances (PDF 12.5.5)
@@ -22,6 +24,7 @@ struct InterpOptions {
     size_t compactBatchPts = size_t(1) << 20;  // raw point coordinates per batch (small in tests)
     // Checked between operators: once set, interpretation stops and interpretPage returns false.
     const std::atomic<bool>* cancel = nullptr;
+    TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
 };
 
 // Returns false when opt.cancel stopped it (the display list is then incomplete).

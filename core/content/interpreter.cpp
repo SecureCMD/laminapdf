@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "text/text.h"
 #include "displaylist/display_list.h"
 #include "function/function.h"
 #include "color/cmyk.h"
@@ -1214,15 +1215,46 @@ private:
         const uint32_t p0 = uint32_t(dl.glyphPos.size());
         dl.glyphPos.push_back(0.f);  // run header: matrix index, set below
         float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
-        size_t step = cid ? 2 : 1;
         Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         Mat run = base.mul(c.tm).mul(g.ctm);  // the 2x2 part is constant within the string
-        for (size_t i = 0; i + step <= sbuf_.size() && dl.glyphs.size() - g0 < 65535; i += step) {
-            uint32_t code = cid ? (uint32_t(uint8_t(sbuf_[i])) << 8 | uint8_t(sbuf_[i + 1])) : uint8_t(sbuf_[i]);
+        TextSink* text = opt_.text;
+        const int tr3 = g.tr & 3;
+        const float runSize = text ? float(std::hypot(run.c, run.d)) : 0.f;
+        const auto* sb = reinterpret_cast<const uint8_t*>(sbuf_.data());
+        const size_t sn = sbuf_.size();
+        for (size_t i = 0; i < sn && dl.glyphs.size() - g0 < 65535;) {
+            uint32_t code;
+            size_t k;
+            if (prog) {
+                k = prog->nextCode(sb + i, sn - i, code);
+            } else if (cid) {
+                k = sn - i >= 2 ? 2 : 0;
+                code = k ? uint32_t(sb[i]) << 8 | sb[i + 1] : 0;
+            } else {
+                k = 1;
+                code = sb[i];
+            }
+            if (!k) break;
+            i += k;
             uint32_t wkey = cid && prog ? prog->cidFor(code) : code;
             Mat trm = base.mul(c.tm).mul(g.ctm);
             float px = float(trm.e), py = float(trm.f);
             double w0 = (g.font ? g.font->width(wkey) : 500) / 1000.0;
+            if (text) {
+                char32_t u[8];
+                int nu = 0;
+                if (prog) nu = prog->unicode(code, u, 8);
+                else if (code >= 0x20 && code < 0x7f) u[nu++] = char32_t(code);
+                const double asc = prog ? prog->ascent() : 0.8, des = prog ? prog->descent() : -0.2;
+                const double w = w0 > 0 ? w0 : 0.5;
+                const double xs[4] = {0, w, w, 0}, ys[4] = {des, des, asc, asc};
+                Quad q;
+                for (int j = 0; j < 4; ++j) {
+                    q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);
+                    q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
+                }
+                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0);
+            }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
             dl.glyphs.push_back(prog ? g.font->slot(code, float(w0 * 1000.0)) : uint16_t(code));
@@ -1230,7 +1262,7 @@ private:
             y0 = std::min(y0, py);
             x1 = std::max(x1, px);
             y1 = std::max(y1, py);
-            double tx = (w0 * g.fs + g.tc + (!cid && code == 32 ? g.tw : 0)) * g.th;
+            double tx = (w0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0)) * g.th;
             c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
         }
         uint32_t n = uint32_t(dl.glyphs.size()) - g0;
@@ -1416,6 +1448,7 @@ private:
                 out_.groups.push_back(gi);
                 gidx = uint32_t(out_.groups.size());
             }
+            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm);
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
             dl.cmds.push_back(cmd);

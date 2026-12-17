@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Page text: glyphs with Unicode and quads, collected while the page is interpreted, then arranged into
+// lines and blocks for extraction, hit testing, selection and search.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "displaylist/display_list.h"
+
+namespace lamina {
+
+// A quadrilateral in page units: bottom-left, bottom-right, top-right, top-left (relative to the text).
+struct Quad {
+    float p[8];
+};
+
+enum TextFlags : uint8_t {
+    kTextInvisible = 1,  // render mode 3/7 (an OCR layer, for example)
+    kTextSynthetic = 2,  // a space or line break the page did not contain
+};
+
+// Filled by the interpreter. Glyphs land in the display list they were drawn into; a form drawn as an
+// instance is recorded once and placed by the instance matrix when the page text is built.
+class TextSink {
+public:
+    struct Glyph {
+        Quad q;
+        float size;     // font size in page units
+        uint32_t u;     // first code point in uni
+        uint8_t nu;     // code points (0: unknown)
+        uint8_t flags;
+    };
+    void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags);
+    void instance(uint32_t dl, uint32_t sub, const Mat& m);
+    // Glyphs of the page in content order, in page space.
+    void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+    size_t bytes() const;
+
+private:
+    struct Entry {
+        uint32_t sub;  // kGlyphs: glyphs [a, a + n); else the instanced list
+        uint32_t a, n;
+        Mat m;
+    };
+    static constexpr uint32_t kGlyphs = UINT32_MAX;
+    std::vector<std::vector<Entry>> lists_;
+    std::vector<Glyph> glyphs_;
+    std::vector<char32_t> uni_;
+    void flattenList(uint32_t dl, const Mat& m, int depth, std::vector<Glyph>& out, std::vector<char32_t>& uni) const;
+};
+
+struct SearchOptions {
+    bool matchCase = false;
+    bool diacritics = false;  // false: "e" also finds "é"
+    bool wholeWord = false;
+};
+
+class TextPage {
+public:
+    struct Char {
+        char32_t u;
+        Quad q;
+        float size;
+        uint32_t line;
+        uint8_t flags;
+    };
+    struct Line {
+        uint32_t first, count;  // chars, without the break that follows
+        uint32_t block;
+    };
+    explicit TextPage(const TextSink& sink);
+
+    const std::vector<Char>& chars() const { return chars_; }
+    const std::vector<Line>& lines() const { return lines_; }
+    uint32_t blockCount() const { return blocks_; }
+    std::string utf8(size_t from, size_t count) const;
+    // The char under (x, y), else the nearest within tol page units; -1 when none.
+    long hit(double x, double y, double tol) const;
+    // The word containing char i: [from, from + count); count 0 when i is not in a word.
+    void word(size_t i, size_t& from, size_t& count) const;
+    // One quad per line covered by chars [from, from + count).
+    void selection(size_t from, size_t count, std::vector<Quad>& out) const;
+    // Next match at or after char 'start': returns false when none.
+    bool search(const std::u32string& query, const SearchOptions& o, size_t start, size_t& matchFrom,
+                size_t& matchCount) const;
+    size_t bytes() const { return chars_.capacity() * sizeof(Char) + lines_.capacity() * sizeof(Line); }
+
+private:
+    std::vector<Char> chars_;
+    std::vector<Line> lines_;
+    uint32_t blocks_ = 0;
+};
+
+// Case and diacritic folding used by search (exposed for tests).
+char32_t foldCase(char32_t c);
+char32_t foldDiacritic(char32_t c);
+std::u32string utf8ToUtf32(const char* s, size_t n);
+void appendUtf8(std::string& out, char32_t c);
+
+}  // namespace lamina

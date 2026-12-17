@@ -10,6 +10,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
+    <!-- Not LaminaPdf.dll: Windows file names ignore case, and the native library is laminapdf.dll -->
+    <AssemblyName>LaminaPdf.Net</AssemblyName>
     <RootNamespace>LaminaPdf</RootNamespace>
 
     <PackageId>LaminaPdf</PackageId>

@@ -273,6 +273,106 @@ typedef int (*lp_search_found)(void* user, int page, int match_index, int match_
 LP_API lp_status lp_document_search(lp_document* doc, const char* query, const lp_search_options* options,
                                     int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
 
+/* ---- navigation ------------------------------------------------------------------------------------- */
+
+typedef enum lp_fit {
+    LP_FIT_NONE = 0, /* no view given: show the page                                                       */
+    LP_FIT_XYZ,      /* left, top, zoom                                                                     */
+    LP_FIT_PAGE,     /* the whole page                                                                      */
+    LP_FIT_H,        /* the page width, top at 'top'                                                        */
+    LP_FIT_V,        /* the page height, left at 'left'                                                     */
+    LP_FIT_RECT,     /* the rectangle left, bottom, right, top                                              */
+    LP_FIT_BOX,      /* the bounding box of the page content                                                */
+    LP_FIT_BOX_H,
+    LP_FIT_BOX_V
+} lp_fit;
+
+typedef enum lp_action_kind {
+    LP_ACTION_NONE = 0,
+    LP_ACTION_GOTO,       /* a page of this document                                                       */
+    LP_ACTION_URI,        /* uri                                                                            */
+    LP_ACTION_REMOTE,     /* a page (page, or the named destination 'name') of another document, 'file'     */
+    LP_ACTION_LAUNCH,     /* open 'file'                                                                    */
+    LP_ACTION_NAMED,      /* 'name': NextPage, PrevPage, FirstPage, LastPage, …                             */
+    LP_ACTION_JAVASCRIPT, /* a script; not run by the engine                                                */
+    LP_ACTION_OTHER       /* 'name' is the action type                                                     */
+} lp_action_kind;
+
+/* Strings belong to the object the action came from and live as long as it; NULL when absent. */
+typedef struct lp_action {
+    uint32_t size;
+    lp_action_kind kind;
+    int page;       /* 0-based; -1 when unknown                                                           */
+    lp_fit fit;
+    double left, top, right, bottom, zoom; /* page units; NaN when the view leaves them unchanged          */
+    const char* uri;
+    const char* file;
+    const char* name;
+    int new_window;
+} lp_action;
+
+LP_API void lp_action_init(lp_action* action);
+
+/* The outline (bookmarks), in pre-order. Empty when the document has none. */
+typedef struct lp_outline lp_outline;
+
+typedef struct lp_outline_item {
+    uint32_t size;
+    const char* title;  /* lives as long as the outline                                                    */
+    int depth;          /* 0 at the top level                                                              */
+    int parent;         /* index of the parent item, -1 at the top level                                   */
+    int next;           /* index of the next sibling, -1 for the last                                      */
+    int child_count;    /* children follow their parent directly                                           */
+    int open;           /* shown expanded by default                                                       */
+    int bold, italic;
+    float color[3];     /* RGB, 0..1                                                                       */
+} lp_outline_item;
+
+LP_API lp_status lp_document_outline(lp_document* doc, lp_outline** out);
+LP_API void lp_outline_close(lp_outline* outline);
+LP_API int lp_outline_count(const lp_outline* outline);
+LP_API void lp_outline_item_init(lp_outline_item* item);
+LP_API lp_status lp_outline_get(const lp_outline* outline, int index, lp_outline_item* out);
+LP_API lp_status lp_outline_action(const lp_outline* outline, int index, lp_action* out);
+
+/* The link annotations of a page, in drawing order. */
+typedef struct lp_links lp_links;
+
+typedef struct lp_link {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the active rectangle, page units                                            */
+    int quad_count;        /* quadrilaterals that refine the area, from lp_link_quads                      */
+} lp_link;
+
+LP_API lp_status lp_page_links(const lp_page* page, lp_links** out);
+LP_API void lp_links_close(lp_links* links);
+LP_API int lp_links_count(const lp_links* links);
+LP_API void lp_link_init(lp_link* link);
+LP_API lp_status lp_links_get(const lp_links* links, int index, lp_link* out);
+LP_API lp_status lp_links_action(const lp_links* links, int index, lp_action* out);
+/* Copies up to cap quadrilaterals of a link; returns how many it has. */
+LP_API int lp_links_quads(const lp_links* links, int index, lp_quad* quads, int cap);
+/* The topmost link containing the point (page units), or -1. */
+LP_API int lp_links_hit(const lp_links* links, double x, double y);
+
+/* Resolves a named destination: LP_ACTION_GOTO with its page and view. LP_ERR_ARGUMENT when not found. */
+LP_API lp_status lp_document_find_dest(lp_document* doc, const char* name, lp_action* out);
+
+/* The label of a page ("iv", "A-3", …) into buf, NUL-terminated and truncated to cap. Returns the bytes
+   the label needs without the NUL; 0 when the document defines no label for the page. */
+LP_API size_t lp_document_page_label(lp_document* doc, int index, char* buf, size_t cap);
+/* The first page whose label is 'label', or -1. */
+LP_API int lp_document_page_from_label(lp_document* doc, const char* label);
+
+/* ---- metadata --------------------------------------------------------------------------------------- */
+
+/* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+   "CreationDate", "ModDate", or any other key) into buf, like lp_document_page_label. Dates are returned as
+   written, e.g. "D:20240131120000+01'00'". */
+LP_API size_t lp_document_metadata(lp_document* doc, const char* key, char* buf, size_t cap);
+/* The XMP metadata packet of the document, like lp_document_page_label; 0 when there is none. */
+LP_API size_t lp_document_xmp(lp_document* doc, char* buf, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -72,6 +72,11 @@ public:
     bool pagesComplete() const { return walk_ == nullptr; }
     // Walks the rest of the page tree (e.g. in idle time, before jumping far into a long document).
     void completePages();
+    // The index of the page a destination names: a page reference, a page dictionary, or (in damaged files) a
+    // 0-based page number. -1 when it names no page. Walks the whole page tree.
+    int pageIndex(const Obj& target);
+    // The document catalog, or null.
+    const Dict* catalog();
     bool encrypted() const { return security_ != nullptr; }
     bool repaired() const { return repaired_; }
     size_t fileSize() const { return size_; }
@@ -167,6 +172,9 @@ private:
     uint32_t encryptNum_ = 0;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;
     std::vector<Page> eager_;  // used instead of index_ when the tree has direct (unreferenced) nodes
+    std::unordered_map<uint32_t, int> pageOfRef_;      // built by pageIndex
+    std::unordered_map<const Dict*, int> pageOfDict_;  // built by pageIndex
+    bool pageMapBuilt_ = false;
     std::pmr::memory_resource* parse_ = &arena_;  // where parsed objects go: the arena, or a page-walk scratch
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;

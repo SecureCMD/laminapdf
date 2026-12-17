@@ -21,6 +21,7 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "io/byte_source.h"
+#include "nav/nav.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
 #include "text/text.h"
@@ -73,6 +74,8 @@ struct lp_document {
     std::shared_mutex use;
     void (*release)(void*) = nullptr;
     void* releaseUser = nullptr;
+    std::once_flag labelsOnce;
+    std::unique_ptr<PageLabels> labels;
 };
 
 struct lp_page {
@@ -88,6 +91,14 @@ struct lp_page {
 
 struct lp_text {
     std::shared_ptr<const TextPage> t;
+};
+
+struct lp_outline {
+    std::vector<OutlineItem> items;
+};
+
+struct lp_links {
+    std::vector<Link> links;
 };
 
 struct lp_cancel {
@@ -511,6 +522,72 @@ void toQuad(const Quad& q, lp_quad* o) {
     o->x2 = q.p[4], o->y2 = q.p[5], o->x3 = q.p[6], o->y3 = q.p[7];
 }
 
+// Copies a string out like lp_text_utf8: NUL-terminated, truncated at a character boundary; returns its size.
+size_t copyOut(const std::string& s, char* buf, size_t cap) {
+    if (buf && cap) {
+        size_t n = std::min(s.size(), cap - 1);
+        while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;
+        std::memcpy(buf, s.data(), n);
+        buf[n] = 0;
+    }
+    return s.size();
+}
+
+void toAction(const Action& a, lp_action* o) {
+    static const lp_action_kind kKinds[] = {LP_ACTION_NONE,   LP_ACTION_GOTO,  LP_ACTION_URI,
+                                            LP_ACTION_REMOTE, LP_ACTION_LAUNCH, LP_ACTION_NAMED,
+                                            LP_ACTION_JAVASCRIPT, LP_ACTION_OTHER};
+    static const lp_fit kFits[] = {LP_FIT_NONE, LP_FIT_XYZ,    LP_FIT_PAGE,  LP_FIT_H,    LP_FIT_V,
+                                   LP_FIT_RECT, LP_FIT_BOX,    LP_FIT_BOX_H, LP_FIT_BOX_V};
+    o->kind = kKinds[size_t(a.kind)];
+    o->page = a.dest.page;
+    o->fit = kFits[size_t(a.dest.fit)];
+    o->left = a.dest.left;
+    o->top = a.dest.top;
+    o->right = a.dest.right;
+    o->bottom = a.dest.bottom;
+    o->zoom = a.dest.zoom;
+    o->uri = a.uri.empty() ? nullptr : a.uri.c_str();
+    o->file = a.file.empty() ? nullptr : a.file.c_str();
+    o->name = a.name.empty() ? nullptr : a.name.c_str();
+    o->new_window = a.newWindow;
+}
+
+// /QuadPoints are written in two orders: upper-left, upper-right, lower-left, lower-right (the common one),
+// or counterclockwise from lower-left. The one whose diagonals bisect each other is taken.
+void linkQuad(const double* p, lp_quad* o) {
+    auto mid = [&](int a, int b, int k) { return (p[2 * a + k] + p[2 * b + k]) / 2; };
+    const double z = std::abs(mid(0, 3, 0) - mid(1, 2, 0)) + std::abs(mid(0, 3, 1) - mid(1, 2, 1));
+    const double c = std::abs(mid(0, 2, 0) - mid(1, 3, 0)) + std::abs(mid(0, 2, 1) - mid(1, 3, 1));
+    static const int kZ[4] = {2, 3, 1, 0}, kC[4] = {0, 1, 2, 3};
+    const int* m = c < z ? kC : kZ;
+    double* d = &o->x0;
+    for (int k = 0; k < 4; ++k) {
+        d[2 * k] = p[2 * m[k]];
+        d[2 * k + 1] = p[2 * m[k] + 1];
+    }
+}
+
+bool inQuad(const lp_quad& q, double x, double y) {
+    const double* v = &q.x0;
+    int pos = 0, neg = 0;
+    for (int k = 0; k < 4; ++k) {
+        const double ax = v[2 * k], ay = v[2 * k + 1], bx = v[2 * ((k + 1) % 4)], by = v[2 * ((k + 1) % 4) + 1];
+        const double cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if (cr > 0) ++pos;
+        else if (cr < 0) ++neg;
+    }
+    return pos == 0 || neg == 0;
+}
+
+const PageLabels* labelsOf(lp_document* d) {
+    std::call_once(d->labelsOnce, [d] {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        d->labels = std::make_unique<PageLabels>(*d->doc);
+    });
+    return d->labels.get();
+}
+
 SearchOptions searchOptions(const lp_search_options* o) {
     SearchOptions so;
     if (o) {
@@ -661,6 +738,197 @@ lp_status lp_document_search(lp_document* d, const char* query, const lp_search_
     }
     return LP_OK;
     LP_GUARD_END
+}
+
+
+// ---------------------------------------------------------------- navigation
+
+void lp_action_init(lp_action* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->page = -1;
+    a->left = a->top = a->right = a->bottom = a->zoom = std::nan("");
+}
+
+void lp_outline_item_init(lp_outline_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+    it->parent = it->next = -1;
+}
+
+void lp_link_init(lp_link* l) {
+    if (!l) return;
+    std::memset(l, 0, sizeof *l);
+    l->size = sizeof *l;
+}
+
+lp_status lp_document_outline(lp_document* d, lp_outline** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto o = std::make_unique<lp_outline>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        o->items = readOutline(*d->doc);
+    }
+    *out = o.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_outline_close(lp_outline* o) { delete o; }
+
+int lp_outline_count(const lp_outline* o) { return o ? int(o->items.size()) : 0; }
+
+lp_status lp_outline_get(const lp_outline* o, int i, lp_outline_item* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const OutlineItem& it = o->items[size_t(i)];
+    out->title = it.title.c_str();
+    out->depth = it.depth;
+    out->parent = it.parent;
+    out->next = it.next;
+    out->child_count = it.children;
+    out->open = it.open;
+    out->bold = it.bold;
+    out->italic = it.italic;
+    for (int k = 0; k < 3; ++k) out->color[k] = it.color[k];
+    return LP_OK;
+}
+
+lp_status lp_outline_action(const lp_outline* o, int i, lp_action* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(o->items[size_t(i)].action, out);
+    return LP_OK;
+}
+
+lp_status lp_page_links(const lp_page* pg, lp_links** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_links>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        l->links = readLinks(*pg->doc->doc, pg->page.dict);
+    }
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_links_close(lp_links* l) { delete l; }
+
+int lp_links_count(const lp_links* l) { return l ? int(l->links.size()) : 0; }
+
+lp_status lp_links_get(const lp_links* l, int i, lp_link* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or link size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Link& k = l->links[size_t(i)];
+    out->x0 = k.rect[0];
+    out->y0 = k.rect[1];
+    out->x1 = k.rect[2];
+    out->y1 = k.rect[3];
+    out->quad_count = int(k.quads.size() / 8);
+    return LP_OK;
+}
+
+lp_status lp_links_action(const lp_links* l, int i, lp_action* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(l->links[size_t(i)].action, out);
+    return LP_OK;
+}
+
+int lp_links_quads(const lp_links* l, int i, lp_quad* quads, int cap) {
+    if (!l || i < 0 || size_t(i) >= l->links.size()) return 0;
+    const std::vector<double>& q = l->links[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int lp_links_hit(const lp_links* l, double x, double y) {
+    if (!l || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    for (size_t i = l->links.size(); i-- > 0;) {
+        const Link& k = l->links[i];
+        if (k.quads.empty()) {
+            if (x >= k.rect[0] && x <= k.rect[2] && y >= k.rect[1] && y <= k.rect[3]) return int(i);
+            continue;
+        }
+        for (size_t j = 0; j + 8 <= k.quads.size(); j += 8) {
+            lp_quad q;
+            linkQuad(&k.quads[j], &q);
+            if (inQuad(q, x, y)) return int(i);
+        }
+    }
+    return -1;
+}
+
+lp_status lp_document_find_dest(lp_document* d, const char* name, lp_action* out) {
+    if (!d || !name || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    LP_GUARD_BEGIN
+    Action a;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!findDest(*d->doc, name, a.dest)) return fail(LP_ERR_ARGUMENT, "destination not found");
+    }
+    a.kind = ActionKind::GoTo;
+    toAction(a, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_document_page_label(lp_document* d, int index, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        return pl ? copyOut(pl->label(index), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lp_document_page_from_label(lp_document* d, const char* label) {
+    if (!d || !label) return -1;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        if (!pl || pl->empty()) return -1;
+        return pl->find(label, int(std::min<size_t>(d->doc->pageCount(), INT32_MAX)));
+    } catch (...) {
+        return -1;
+    }
+}
+
+size_t lp_document_metadata(lp_document* d, const char* key, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d || !key) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = infoString(*d->doc, key);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = xmpMetadata(*d->doc);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
 }
 
 }  // extern "C"

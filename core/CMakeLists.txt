@@ -17,6 +17,7 @@ add_library(lamina_core STATIC
   font/cmap.cpp
   font/font.cpp
   text/text.cpp
+  nav/nav.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

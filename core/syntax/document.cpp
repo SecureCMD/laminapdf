@@ -889,13 +889,52 @@ void Document::loadPages() {
 }
 
 size_t Document::pageCount() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!eager_.empty()) return eager_.size();
     if (walk_ && countHint_ == 0) completePages();  // no /Count to go by
     if (walk_) return std::max(countHint_, index_.size());
     return index_.size();
 }
 
-void Document::completePages() { walkTo(SIZE_MAX); }
+void Document::completePages() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    walkTo(SIZE_MAX);
+}
+
+const Dict* Document::catalog() {
+    const Obj* r = trailer_.t == ObjType::Dct ? trailer_.d->get("Root") : nullptr;
+    return r ? dictOf(*r) : nullptr;
+}
+
+int Document::pageIndex(const Obj& target) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    completePages();
+    const size_t n = pageCount();
+    if (target.isNum()) {
+        const double v = target.num();
+        return v >= 0 && v < double(n) && v == double(int64_t(v)) ? int(v) : -1;
+    }
+    if (!pageMapBuilt_) {
+        pageMapBuilt_ = true;
+        if (!eager_.empty()) {
+            for (size_t i = eager_.size(); i-- > 0;)
+                if (eager_[i].dict) pageOfDict_[eager_[i].dict] = int(i);
+        } else {
+            for (size_t i = index_.size(); i-- > 0;) pageOfRef_[index_[i].page.num] = int(i);
+        }
+    }
+    if (target.t == ObjType::Ref && eager_.empty()) {
+        auto it = pageOfRef_.find(target.ref.num);
+        return it == pageOfRef_.end() ? -1 : it->second;
+    }
+    const Dict* d = target.t == ObjType::Ref || target.t == ObjType::Dct ? dictOf(target) : nullptr;
+    if (!d) return -1;
+    if (!eager_.empty()) {
+        auto it = pageOfDict_.find(d);
+        return it == pageOfDict_.end() ? -1 : it->second;
+    }
+    return -1;
+}
 
 void Document::loadOptionalContent(const Dict* root) {
     ocOff_.clear();
@@ -934,6 +973,7 @@ Obj Document::scratchResolve(const Obj& o) {
 }
 
 Page Document::page(size_t i) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i >= index_.size() && walk_) walkTo(i + 1);
     if (!eager_.empty()) return i < eager_.size() ? eager_[i] : Page();
     Page pg;

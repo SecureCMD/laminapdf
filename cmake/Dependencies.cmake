@@ -76,29 +76,13 @@ target_include_directories(lamina_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/src)
 target_include_directories(lamina_lcms2 ${_lamina_sys} BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
 add_library(Lamina::lcms2 ALIAS lamina_lcms2)
 
-# OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.
-# 2.5.4 plus the later decoder fixes of its repository.
-FetchContent_Declare(openjpeg
-  URL https://github.com/uclouvain/openjpeg/archive/919663142e549b1f339da4ad12949da85e91e1d9.tar.gz
-  URL_HASH SHA256=b4392bd78ab48b896fc64373ecfcdb3d4aad5bea564cefe63b24b592ba172373
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
-  SOURCE_SUBDIR do-not-add)
-FetchContent_MakeAvailable(openjpeg)
-set(_opj ${openjpeg_SOURCE_DIR}/src/lib/openjp2)
-set(_opj_cfg ${CMAKE_BINARY_DIR}/openjpeg-config)
-file(WRITE ${_opj_cfg}/opj_config.h
-  "#ifndef OPJ_CONFIG_H_INCLUDED\n#define OPJ_CONFIG_H_INCLUDED\n#define OPJ_VERSION_MAJOR 2\n#define OPJ_VERSION_MINOR 5\n#define OPJ_VERSION_BUILD 4\n#endif\n")
-if(WIN32)
-  file(WRITE ${_opj_cfg}/opj_config_private.h "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n")
-else()
-  file(WRITE ${_opj_cfg}/opj_config_private.h
-    "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n#define OPJ_HAVE_POSIX_MEMALIGN 1\n#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200112L\n#endif\n")
-endif()
+# OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. The decoder sources are kept in third_party/openjpeg.
+set(_opj ${PROJECT_SOURCE_DIR}/third_party/openjpeg/src)
 set(_opj_srcs thread.c bio.c cio.c dwt.c event.c ht_dec.c image.c invert.c j2k.c jp2.c mct.c mqc.c openjpeg.c
   opj_clock.c pi.c t1.c t2.c tcd.c tgt.c function_list.c opj_malloc.c sparse_array.c)
 list(TRANSFORM _opj_srcs PREPEND ${_opj}/)
 add_library(lamina_openjp2 STATIC ${_opj_srcs})
-target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj} ${_opj_cfg})
+target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj})
 find_package(Threads REQUIRED)
 if(WIN32)
   target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)

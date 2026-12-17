@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "io/byte_source.h"
@@ -20,6 +21,9 @@
 namespace lamina {
 
 class StandardSecurity;
+
+// What a page is drawn for: selects annotations by their flags and optional content by its usage.
+enum RenderIntent : int { kIntentView = 0, kIntentPrint = 1, kIntentExport = 2 };
 
 struct Page {
     const Dict* dict = nullptr;
@@ -87,6 +91,12 @@ public:
     double version();
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
+    // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for
+    // the intent's event (ISO 32000-2 8.11.4.4) applied.
+    bool ocgHidden(uint32_t num, int intent) const;
+    // The automatic states of a configuration dictionary for an intent's event, as (group, on) pairs in the
+    // order they apply. A group whose usage gives no state for any listed category is not included.
+    void autoStates(const Dict* config, int intent, std::vector<std::pair<uint32_t, bool>>& out);
     std::pmr::memory_resource* arena() { return &arena_; }
     // An inline image (BI ... ID data EI) as a document-lifetime image stream: abbreviated keys expanded,
     // named colour spaces resolved through 'res', bytes copied. Identical images are interned.
@@ -179,6 +189,7 @@ private:
     std::pmr::memory_resource* parse_ = &arena_;  // where parsed objects go: the arena, or a page-walk scratch
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
+    std::unordered_map<uint32_t, bool> ocAuto_[3];  // per intent: group -> on, from the default configuration
     std::unordered_map<uint64_t, const Stream*> inline_;
     std::recursive_mutex mu_;
 };

@@ -34,7 +34,7 @@ Layers::Layers(Document& doc) {
         Layer l;
         l.num = ref.ref.num;
         if (const Obj* n = g->get("Name")) l.name = textString(doc.resolve(*n));
-        l.on = !doc.ocgHiddenByDefault(l.num);
+        l.on = !doc.ocgHidden(l.num, kIntentView);
         const int i = int(layers_.size());
         layers_.push_back(std::move(l));
         index_.emplace(ref.ref.num, i);
@@ -110,6 +110,12 @@ Layers::Layers(Document& doc) {
             }
         }
 
+    std::vector<std::pair<uint32_t, bool>> states;
+    for (int intent = 0; intent < 3; ++intent) {
+        initial_[intent].resize(layers_.size());
+        for (size_t i = 0; i < layers_.size(); ++i) initial_[intent][i] = !doc.ocgHidden(layers_[i].num, intent);
+    }
+
     if (const Array* cfgs = array(ocp, "Configs"))
         for (const Obj& e : cfgs->v) {
             if (configs_.size() >= kMaxRows) break;
@@ -124,6 +130,13 @@ Layers::Layers(Document& doc) {
             }
             cf.on = layerList(array(c, "ON"));
             cf.off = layerList(array(c, "OFF"));
+            for (int intent = 0; intent < 3; ++intent) {
+                states.clear();
+                doc.autoStates(c, intent, states);
+                for (const auto& [num, on] : states)
+                    if (auto it = index_.find(num); it != index_.end())
+                        cf.autoStates[intent].emplace_back(it->second, on);
+            }
             configs_.push_back(std::move(cf));
         }
 }
@@ -133,22 +146,25 @@ int Layers::indexOf(uint32_t num) const {
     return it == index_.end() ? -1 : it->second;
 }
 
-std::vector<uint8_t> Layers::defaults() const {
-    std::vector<uint8_t> s(layers_.size());
-    for (size_t i = 0; i < layers_.size(); ++i) s[i] = layers_[i].on;
+std::vector<uint8_t> Layers::defaults(int intent) const {
+    if (intent < 0 || intent > 2) intent = kIntentView;
+    std::vector<uint8_t> s = initial_[intent];
+    s.resize(layers_.size(), 1);
     return s;
 }
 
-void Layers::apply(int config, std::vector<uint8_t>& state) const {
+void Layers::apply(int config, std::vector<uint8_t>& state, int intent) const {
     state.resize(layers_.size(), 1);
     if (config < 0 || size_t(config) >= configs_.size()) {
-        state = defaults();
+        state = defaults(intent);
         return;
     }
     const Config& c = configs_[size_t(config)];
     if (c.base != Config::Unchanged) std::fill(state.begin(), state.end(), uint8_t(c.base == Config::On));
     for (int i : c.on) state[size_t(i)] = 1;
     for (int i : c.off) state[size_t(i)] = 0;
+    if (intent >= 0 && intent < 3)
+        for (const auto& [i, on] : c.autoStates[intent]) state[size_t(i)] = on;
 }
 
 void Layers::set(int layer, bool on, std::vector<uint8_t>& state) const {

@@ -342,6 +342,43 @@ int main(void) {
         lp_cancel_destroy(cancel);
     }
 
+    /* render intents: defaults, and pages without annotations or layers drawn alike for every intent */
+    {
+        lp_load_options lo;
+        lp_page* p2 = NULL;
+        lp_layers* layers = NULL;
+        int intent;
+        lp_load_options_init(&lo);
+        CHECK(lo.annotations == LP_ANNOTS_ALL && lo.intent == LP_INTENT_VIEW);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        lo.intent = 3;
+        CHECK(lp_page_load(doc, 0, &lo, &p2) == LP_ERR_ARGUMENT && p2 == NULL);
+        lo.intent = -1;
+        CHECK(lp_page_load(doc, 0, &lo, &p2) == LP_ERR_ARGUMENT && p2 == NULL);
+        CHECK(lp_page_get_box(page, &box) == LP_OK);
+        bmp.width = 200;
+        bmp.height = 100;
+        bmp.stride = 800;
+        bmp.format = LP_RGBA8;
+        lp_fit_matrix(&box, 200, 1.0, rp.matrix);
+        for (intent = LP_INTENT_VIEW; intent <= LP_INTENT_EXPORT; ++intent) {
+            lo.intent = intent;
+            lo.annotations = intent == LP_INTENT_EXPORT ? LP_ANNOTS_FORMS : LP_ANNOTS_ALL;
+            CHECK(lp_page_load(doc, 0, &lo, &p2) == LP_OK && p2 != NULL);
+            CHECK(lp_page_render(p2, &rp, &bmp) == LP_OK);
+            CHECK(is(px(&bmp, 50, 50), 255, 0, 0) && is(px(&bmp, 150, 50), 255, 255, 255));
+            lp_page_close(p2);
+            p2 = NULL;
+        }
+        CHECK(lp_document_layers(doc, &layers) == LP_OK && lp_layers_count(layers) == 0);
+        CHECK(lp_layers_apply_intent(layers, LP_INTENT_PRINT) == LP_OK);
+        CHECK(lp_layers_apply_intent(layers, 3) == LP_ERR_ARGUMENT);
+        CHECK(lp_layers_apply_intent(NULL, LP_INTENT_VIEW) == LP_ERR_ARGUMENT);
+        CHECK(lp_layers_apply_config(layers, -1) == LP_OK);
+        lp_layers_close(layers);
+        lp_document_close(doc);
+    }
+
     lp_page_close(page);
     CHECK(g_releases == 1);
 

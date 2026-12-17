@@ -100,6 +100,7 @@ struct lp_document {
 struct lp_page {
     lp_document* doc = nullptr;
     int index = 0;
+    int intent = LP_INTENT_VIEW;  // from the load options
     Page page;
     PageDL pd;
     PageIndex ix;
@@ -163,6 +164,7 @@ struct lp_layers {
     std::unique_ptr<Layers> l;
     mutable std::mutex mu;
     std::vector<uint8_t> state;  // per layer
+    int intent = LP_INTENT_VIEW;
 };
 
 struct lp_cancel {
@@ -500,9 +502,12 @@ void lp_load_options_init(lp_load_options* o) {
 lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_page** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    if (o && (o->intent < LP_INTENT_VIEW || o->intent > LP_INTENT_EXPORT))
+        return fail(LP_ERR_ARGUMENT, "unknown intent");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     auto pg = std::make_unique<lp_page>();
+    pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         pg->page = d->doc->page(size_t(index));
@@ -513,7 +518,9 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.images = d->images.get();
         io.color = d->color.get();
         io.compact = true;
-        io.annotations = !o || o->annotations;
+        io.annotations = !o || o->annotations != LP_ANNOTS_NONE;
+        io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
+        io.intent = pg->intent;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
         if (!o || o->text) {
             pg->sink = std::make_unique<TextSink>();
@@ -657,10 +664,11 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         }
         const Layers& L = *p->layers->l;
         const Document& doc = *d->doc;
+        const int intent = page->intent;
         page->pd.ocgState(
             [&](uint32_t num) {
                 const int i = L.indexOf(num);
-                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHiddenByDefault(num);
+                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHidden(num, intent);
             },
             hidden);
         ro.ocgHidden = &hidden;
@@ -1304,7 +1312,19 @@ lp_status lp_layers_apply_config(lp_layers* l, int k) {
     if (k < -1 || (k >= 0 && size_t(k) >= l->l->configs().size())) return fail(LP_ERR_ARGUMENT, "index out of range");
     LP_GUARD_BEGIN
     std::lock_guard<std::mutex> lk(l->mu);
-    l->l->apply(k, l->state);
+    l->l->apply(k, l->state, l->intent);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_layers_apply_intent(lp_layers* l, int intent) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (intent < LP_INTENT_VIEW || intent > LP_INTENT_EXPORT) return fail(LP_ERR_ARGUMENT, "unknown intent");
+    LP_GUARD_BEGIN
+    std::vector<uint8_t> state = l->l->defaults(intent);
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->state = std::move(state);
+    l->intent = intent;
     return LP_OK;
     LP_GUARD_END
 }

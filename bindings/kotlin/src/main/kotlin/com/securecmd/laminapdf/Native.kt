@@ -105,11 +105,11 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
     )
 
     @JvmStatic external fun pageText(page: Long): Long

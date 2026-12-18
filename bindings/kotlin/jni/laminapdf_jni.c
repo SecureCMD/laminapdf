@@ -1629,8 +1629,9 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 }
 
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
-                        jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jlong cancel,
-                        jlong layers) {
+                        jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
+                        jlong cancel, jlong layers) {
+    jint v[8];
     lp_render_params p;
     lp_bitmap b;
     lp_render_params_init(&p);
@@ -1638,6 +1639,15 @@ static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint hei
     p.background = (uint32_t)background;
     p.threads = threads;
     p.thin_lines = thin_lines ? 1 : 0;
+    (*env)->GetIntArrayRegion(env, look, 0, 8, v);
+    p.look = (uint32_t)v[0];
+    p.paper = (uint32_t)v[1];
+    p.text_darken = v[2];
+    p.contrast = v[3];
+    p.levels = v[4];
+    p.dither = v[5];
+    p.dither_x = v[6];
+    p.dither_y = v[7];
     p.cancel = PTR(lp_cancel, cancel);
     p.layers = PTR(const lp_layers, layers);
     b.pixels = pixels;
@@ -1655,7 +1665,7 @@ static int bitmap_fits(jint width, jint height, jint stride, jlong capacity) {
 
 JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixels, jint width, jint height,
                               jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                              jboolean thin_lines, jlong cancel, jlong layers) {
+                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
     jbyte* px;
     lp_status s;
     (void)cls;
@@ -1665,14 +1675,15 @@ JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixel
     }
     px = (*env)->GetByteArrayElements(env, pixels, NULL);
     if (!px) return;
-    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, cancel, layers);
+    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
+               layers);
     (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
     if (s != LP_OK) throw_status(env, s);
 }
 
 JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject buffer, jint width, jint height,
                                     jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                                    jboolean thin_lines, jlong cancel, jlong layers) {
+                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
     void* px = (*env)->GetDirectBufferAddress(env, buffer);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
     lp_status s;
@@ -1681,7 +1692,8 @@ JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject bu
         throw_message(env, LP_ERR_ARGUMENT, "bitmap size, stride or buffer capacity out of range");
         return;
     }
-    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, cancel, layers);
+    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
+               layers);
     if (s != LP_OK) throw_status(env, s);
 }
 

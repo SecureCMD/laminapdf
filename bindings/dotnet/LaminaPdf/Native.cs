@@ -127,6 +127,13 @@ internal unsafe struct RenderParams
     public int thin_lines;
     public IntPtr cancel;
     public IntPtr layers;
+    public uint look;
+    public uint paper;
+    public int text_darken;
+    public int contrast;
+    public int levels;
+    public int dither;
+    public int dither_x, dither_y;
 }
 
 [StructLayout(LayoutKind.Sequential)]

@@ -262,7 +262,8 @@ TEST_CASE("render: text with a substituted standard font") {
 }
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
-    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string res =
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
     auto inkIn = [](const Rendered& r, int x0, int y0, int x1, int y1) {
         int n = 0;
         for (int y = y0; y < y1; ++y)

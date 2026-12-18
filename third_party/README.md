@@ -21,4 +21,8 @@ are fetched at build time from pinned upstream releases (verified by SHA-256).
 Copyright 2014 The PDFium Authors, BSD-3-Clause; its licence is in [pdfium.LICENSE](pdfium.LICENSE).
 Applications that do not want this data can select the formula-based or ICC-based conversion instead.
 
+`core/font/cjk_data.inc` holds the predefined Chinese, Japanese and Korean CMaps and the CID to Unicode tables
+of Adobe's CMap resources, Copyright 1990-2022 Adobe, BSD-3-Clause; its licence is in
+[adobe-cmaps/LICENSE](adobe-cmaps/LICENSE).
+
 Test fixtures are synthetic: generated bitmaps and hand-written PDF files.

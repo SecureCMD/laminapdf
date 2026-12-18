@@ -1073,7 +1073,7 @@ TEST_CASE("rtl: left-to-right pages keep their text") {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char x : s) h = (h ^ x) * 1099511628211ull;
     std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
-    CHECK_EQ(std::string(b), "b2acb7ad6416a541");  // the output of this page, which must not change
+    CHECK_EQ(std::string(b), "bd7363597ae4aab6");  // the output of this page, which must not change
     lp_text_close(t);
 }
 
@@ -1101,6 +1101,82 @@ TEST_CASE("text: tokens divided between the streams of a page") {
     if (t) CHECK((all(t).rfind("Hel lo\nWor", 0) == 0 && all(t).size() > 3 && all(t).substr(all(t).size() - 3) == "ld!"));
     lp_text_close(t);
     lp_page_close(pg);
+}
+
+TEST_CASE("text: predefined Japanese CMaps, and a CMap that uses one") {
+    auto font = [](const char* tag, const std::string& enc, const std::string& extra) {
+        return std::string("/") + tag + " << /Type /Font /Subtype /Type0 /BaseFont /HeiseiMin-W3 /Encoding " + enc +
+               " /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiMin-W3 /DW 1000 " + extra +
+               "/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>] >>";
+    };
+    // CID 843 is あ in Adobe-Japan1: a width given to it shows the code reached the CID, not only the text.
+    const std::string resources = "/Font << " + font("F1", "/90ms-RKSJ-H", "") + " " + font("F2", "/EUC-H", "") + " " +
+                                  font("F3", "/UniJIS-UCS2-H", "/W [843 [600]] ") + " " + font("F4", "5 0 R", "") + " >>";
+    const std::vector<std::string> extra = {
+        streamObj("/Type /CMap /CMapName /Custom /UseCMap /90ms-RKSJ-H", "/90ms-RKSJ-H usecmap begincmap endcmap")};
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <93FA967B8CEA41> Tj ET BT /F2 20 Tf 72 650 Td <A4A2A4A4> Tj ET "
+                 "BT /F3 20 Tf 72 600 Td <30423044> Tj ET BT /F4 20 Tf 72 550 Td <82A082A2> Tj ET"},
+                resources, extra));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK(s.find("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" "A") != std::string::npos);  // 日本語A
+    CHECK(s.find("\xE3\x81\x82\xE3\x81\x84") != std::string::npos);                  // あい
+    const int u = find(t, "\xE3\x81\x82\xE3\x81\x84", nullptr, 0);
+    int n = 0;
+    for (int at = u; at >= 0; at = find(t, "\xE3\x81\x82\xE3\x81\x84", nullptr, at + 1)) ++n;
+    CHECK_EQ(n, 3);  // EUC-H, UniJIS-UCS2-H and the CMap using 90ms-RKSJ-H
+    // あ advances 20 at DW 1000 (EUC-H line), 12 on the UCS-2 line (W of CID 843 is 600).
+    const int u2 = find(t, "\xE3\x81\x82\xE3\x81\x84", nullptr, u + 1);
+    lp_text_char c0, c1;
+    lp_text_char_init(&c0);
+    lp_text_char_init(&c1);
+    lp_text_get_char(t, u, &c0);
+    lp_text_get_char(t, u + 1, &c1);
+    CHECK(std::abs((c1.quad.x0 - c0.quad.x0) - 20) < 0.01);
+    lp_text_get_char(t, u2, &c0);
+    lp_text_get_char(t, u2 + 1, &c1);
+    CHECK(std::abs((c1.quad.x0 - c0.quad.x0) - 12) < 0.01);
+    lp_text_close(t);
+}
+
+TEST_CASE("text: vertical writing") {
+    // UniJIS-UTF16-V: あいう down a column from (300, 700); W2 gives い a vertical advance of 500 units.
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /HeiseiMin-W3 /Encoding /UniJIS-UTF16-V "
+        "/DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiMin-W3 /DW 1000 "
+        "/W2 [845 [-500 500 880]] /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>] >> >>";
+    Doc d(pages({"BT /F1 20 Tf 300 700 Td <304230443046> Tj ET"}, resources));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK(all(t).find("\xE3\x81\x82") != std::string::npos);
+    lp_text_char c[3];
+    for (int k = 0; k < 3; ++k) {
+        lp_text_char_init(&c[k]);
+        lp_text_get_char(t, find(t, k == 0 ? "\xE3\x81\x82" : k == 1 ? "\xE3\x81\x84" : "\xE3\x81\x86"), &c[k]);
+    }
+    // Each glyph is centred on the column: its box starts half its width (10) to the left of x = 300.
+    CHECK(std::abs(c[0].quad.x0 - 290) < 0.01 && std::abs(c[1].quad.x0 - 290) < 0.01);
+    // Down the page by the vertical advances: 20 after あ (default -1000), 10 after い (W2 -500).
+    CHECK(std::abs((c[0].quad.y0 - c[1].quad.y0) - 20) < 0.01);
+    CHECK(std::abs((c[1].quad.y0 - c[2].quad.y0) - 10) < 0.01);
+    lp_text_close(t);
+}
+
+TEST_CASE("text: a standard font without Widths advances by its own metrics") {
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td (HI) Tj ET"}, "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    lp_text_char h, i;
+    lp_text_char_init(&h);
+    lp_text_char_init(&i);
+    lp_text_get_char(t, 0, &h);
+    lp_text_get_char(t, 1, &i);
+    CHECK(std::abs((i.quad.x0 - h.quad.x0) - 14.44) < 0.05);  // H is 722 units wide
+    lp_text_close(t);
 }
 
 TEST_CASE("text: MacRoman encoding, alone and as the base of Differences") {

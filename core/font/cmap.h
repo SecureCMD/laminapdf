@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,11 +20,13 @@ public:
 
     // Splits the next character code off a string: returns the bytes it takes (at least 1 while n > 0).
     size_t next(const uint8_t* p, size_t n, uint32_t& code) const;
-    bool hasCodespace() const { return !spaces_.empty(); }
-    bool hasCid() const { return !cidSingle_.empty() || !cidRanges_.empty(); }
-    bool hasUnicode() const { return !uniSingle_.empty() || !uniRanges_.empty(); }
+    bool hasCodespace() const { return !spaces_.empty() || (parent_ && parent_->hasCodespace()); }
+    bool hasCid() const { return !cidSingle_.empty() || !cidRanges_.empty() || (parent_ && parent_->hasCid()); }
+    bool hasUnicode() const { return !uniSingle_.empty() || !uniRanges_.empty() || (parent_ && parent_->hasUnicode()); }
     bool vertical() const { return vertical_; }
     const std::string& useCMap() const { return use_; }
+    // The CMap named by usecmap: codes this one does not map (and its codespace, when it has none) come from it.
+    void setParent(std::shared_ptr<const CMap> parent) { parent_ = std::move(parent); }
     // CID of a code; 'found' says whether a mapping covered it (else 0, the notdef CID).
     uint32_t cid(uint32_t code, bool* found = nullptr) const;
     // UTF-32 of a code into out (up to cap); returns the count, 0 when unmapped.
@@ -39,6 +42,7 @@ private:
     std::unordered_map<uint32_t, std::u32string> uniSingle_;
     std::vector<UniRange> uniRanges_;
     std::string use_;
+    std::shared_ptr<const CMap> parent_;
     bool vertical_ = false;
     size_t minLen_ = 1;
     void addSpace(const std::string& lo, const std::string& hi);

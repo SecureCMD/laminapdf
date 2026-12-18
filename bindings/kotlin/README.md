@@ -6,18 +6,25 @@ Kotlin access to LaminaPDF for Android and desktop JVMs, package `com.securecmd.
 in [`src/main/kotlin`](src/main/kotlin/com/securecmd/laminapdf) over `liblaminapdf_jni`, a JNI library with the C
 library linked in. The API uses no Android classes.
 
-- `Context`, `Document`, `Page`, `Text` and `CancelToken` are `AutoCloseable`; close them, or use `use { }`.
-  After `close()` a call throws `IllegalStateException`; the native handle is released when calls in progress
-  on other threads have returned.
+- `Context`, `Document`, `Page`, `Text`, `Layers` and `CancelToken` are `AutoCloseable`; close them, or use
+  `use { }`. After `close()` a call throws `IllegalStateException`; the native handle is released when calls in
+  progress on other threads have returned.
 - Failures throw `LaminaException` with a `Status` (the C API's `lp_status`) and the library's message.
 - Pages are numbered from 0, as in the C API (the tools for AI agents number them from 1 in their JSON).
 - Documents, pages and text objects may be used from several threads at once. Loaded pages and their text keep
   the document alive.
+- Lists (links, annotations, attachments, form fields, fonts, structure, images, text characters and blocks) are
+  plain Kotlin data.
 
-Covered: version, contexts, opening files and byte arrays with a password, document information, metadata,
-XMP, fingerprint, page labels and boxes, outline, search with snippets, chunks, the tools for AI agents,
-page loading and rendering (fitted, a region, or into a direct `ByteBuffer`), and page text (plain, Markdown,
-JSON, snippets, find), with cancellation.
+Covered: version; contexts; opening files, byte arrays, file descriptors (`openFd`, for
+Android's `ParcelFileDescriptor`) and `DocumentReader`s, with a password; document information, metadata, XMP,
+fingerprint and repair report; page labels and boxes; outline, links and named destinations with their actions;
+layers with their panel, configurations and intents, applied when rendering; annotations and their attached
+files, document attachments; form fields and the form report (XFA and scripts); fonts; the logical structure;
+search with snippets, chunks and the tools for AI agents; page loading by render intent and annotation filter,
+dropped content and page problems, images, rendering (fitted, a region, or into a direct `ByteBuffer`); page text
+(plain, Markdown, JSON, snippets, find, characters, blocks, fonts, hit testing, words, selection quads, marked
+content); with cancellation.
 
 ```kotlin
 import com.securecmd.laminapdf.*

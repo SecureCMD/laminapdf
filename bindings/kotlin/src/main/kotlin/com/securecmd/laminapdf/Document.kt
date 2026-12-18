@@ -27,6 +27,8 @@ data class DocumentInfo(
  * @property open shown expanded by default
  * @property page the target page in this document (from 0); null when the item goes elsewhere or nowhere
  * @property uri the target of a link to a URI; null otherwise
+ * @property color the title's colour
+ * @property action what the item does
  */
 data class OutlineItem(
     val title: String,
@@ -39,7 +41,64 @@ data class OutlineItem(
     val italic: Boolean,
     val page: Int?,
     val uri: String?,
+    val color: Rgb,
+    val action: Action,
 )
+
+/** Damage found in the file and worked around. */
+enum class RepairCode(val code: Int) {
+    /** A code this version of the bindings does not know. */
+    UNKNOWN(0),
+
+    /** The cross-reference was rebuilt by scanning the file ([DocumentInfo.repaired]). */
+    XREF_REBUILT(1),
+
+    /** A cross-reference section, or the startxref pointer to it, is unreadable. */
+    XREF_DAMAGED(2),
+
+    /** A cross-reference entry does not point to its object. */
+    XREF_OFFSET(3),
+
+    /** The end of the file is missing (no startxref or %%EOF). */
+    TRUNCATED(4),
+
+    /** No trailer: the document catalog was found by scanning. */
+    TRAILER_MISSING(5),
+
+    /** A reference to an object the file does not contain. */
+    OBJECT_MISSING(6),
+
+    /** An object whose syntax is broken (it ends before its endobj). */
+    OBJECT_DAMAGED(7),
+
+    /** A stream's /Length is wrong or missing: its end was found by scanning. */
+    STREAM_LENGTH(8),
+
+    /** An object stream that is unreadable or lacks objects it should hold. */
+    OBJECT_STREAM(9),
+
+    /** Page tree nodes unreadable or repeated, or a page count that is wrong. */
+    PAGE_TREE(10),
+
+    /** Compressed stream data damaged or cut short: decoded up to the damage. */
+    STREAM_DATA(11),
+
+    /** An unusable encryption dictionary, ignored. */
+    ENCRYPTION(12),
+
+    /** An object found more than once while scanning: the last one is used. */
+    DUPLICATE_OBJECT(13);
+
+    companion object {
+        fun of(code: Int): RepairCode = entries.firstOrNull { it.code == code } ?: UNKNOWN
+    }
+}
+
+/**
+ * A kind of damage and the number of places (objects, streams, cross-reference sections) where it was found.
+ * [rawCode] is the C API's lp_repair_code.
+ */
+data class Repair(val code: RepairCode, val count: Int, val rawCode: Int)
 
 data class SearchOptions(
     val matchCase: Boolean = false,
@@ -169,16 +228,65 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /** The outline (bookmarks) in pre-order; empty when the document has none. */
-    fun outline(): List<OutlineItem> {
-        val items = ArrayList<OutlineItem>()
-        withHandle { h ->
-            Native.documentOutline(h) { title, depth, parent, next, childCount, open, bold, italic, kind, page, uri ->
-                val target = if (kind == ACTION_GOTO && page >= 0) page else null
-                items += OutlineItem(title.utf8(), depth, parent, next, childCount, open, bold, italic, target, uri?.utf8())
-            }
-        }
-        return items
+    fun outline(): List<OutlineItem> = withHandle { Native.documentOutline(it) }.list {
+        val title = string()
+        val depth = int()
+        val parent = int()
+        val next = int()
+        val childCount = int()
+        val open = bool()
+        val bold = bool()
+        val italic = bool()
+        val color = rgb()
+        val action = action()
+        val page = if (action.kind == ActionKind.GOTO) action.page else null
+        val uri = if (action.kind == ActionKind.URI) action.uri else null
+        OutlineItem(title, depth, parent, next, childCount, open, bold, italic, page, uri, color, action)
     }
+
+    /** Resolves a named destination to an [ActionKind.GOTO] action with its page and view; null when not found. */
+    fun findDest(name: String): Action? = withHandle { Native.documentFindDest(it, name.cString()) }?.action()
+
+    /**
+     * Damage found in the file and worked around so far, in code order. Objects and streams are read as they are
+     * needed, so the list grows as the document is used. Empty for a file without damage. Per-page effects are
+     * in [Page.problems].
+     */
+    fun repairs(): List<Repair> {
+        val v = withHandle { Native.documentRepairs(it) }
+        return List(v.size / 2) { Repair(RepairCode.of(v[2 * it]), v[2 * it + 1], v[2 * it]) }
+    }
+
+    /** What the document's form needs that the engine does not do: XFA and scripts. */
+    val formInfo: FormInfo
+        get() {
+            val v = withHandle { Native.documentFormInfo(it) }
+            return FormInfo(Xfa.entries.getOrElse(v[0]) { Xfa.NONE }, v[1] != 0, v[2] != 0, v[3] != 0, v[4], v[5] != 0)
+        }
+
+    /** The interactive form fields in tree order; empty when the document has no form. */
+    fun formFields(): List<FormField> = withHandle { Native.documentForm(it) }.list { formField() }
+
+    /**
+     * The fonts the document refers to, each once, in the order first found: those named in the resources of its
+     * pages (and of what these reach), of its annotations' appearances and of the form's default resources. The
+     * resources are read, not the content: a font named there but never drawn is listed too. Reads every page's
+     * resources: run it on a worker.
+     */
+    fun fonts(cancel: CancelToken? = null): List<Font> =
+        withHandle { h -> withCancel(cancel) { c -> Native.documentFonts(h, c) } }.list { font() }
+
+    /** The files attached to the document. */
+    fun attachments(): List<Attachment> = withHandle { Native.documentAttachments(it) }.list { attachment() }
+
+    /** The contents of attachment [index] of [attachments]; null when it has none or it cannot be read. */
+    fun attachmentData(index: Int): ByteArray? = withHandle { Native.documentAttachmentData(it, index) }
+
+    /** The logical structure (tagged PDF); empty when the document is not tagged. */
+    fun structure(): Structure = withHandle { Native.documentStructure(it) }.structure()
+
+    /** The document's layers with a visibility state of their own, for [RenderOptions.layers]. Close it. */
+    fun layers(): Layers = withHandle { Layers(Native.documentLayers(it)) }
 
     /**
      * Calls [onHit] for each match of [query] on pages [firstPage]..[lastPage] (inclusive; -1: the last page), in
@@ -287,13 +395,20 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     /**
      * Interprets page [index] once.
      *
-     * @param annotations draw annotation appearances
+     * @param annotations which annotation appearances are drawn
      * @param text collect the page's text for [Page.text]
+     * @param intent what the page is loaded for: it selects the annotations drawn by their flags and the initial
+     *   visibility of layers (also of renders without [RenderOptions.layers], of the page's text and of its images)
      */
-    fun loadPage(index: Int, annotations: Boolean = true, text: Boolean = true, cancel: CancelToken? = null): Page =
-        withHandle { h -> withCancel(cancel) { c -> Page(Native.pageLoad(h, index, annotations, text, c), index) } }
-
-    private companion object {
-        const val ACTION_GOTO = 1
+    fun loadPage(
+        index: Int,
+        annotations: AnnotationFilter = AnnotationFilter.ALL,
+        text: Boolean = true,
+        intent: RenderIntent = RenderIntent.VIEW,
+        cancel: CancelToken? = null,
+    ): Page = withHandle { h ->
+        withCancel(cancel) { c ->
+            Page(Native.pageLoad(h, index, annotations.ordinal, text, intent.ordinal, c), index)
+        }
     }
 }

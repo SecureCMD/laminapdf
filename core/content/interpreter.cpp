@@ -241,8 +241,12 @@ struct FontInfo {
     int textFont = -1;  // index in the TextSink
     // Per-page code -> slot cache (no locking, no FreeType on the hot path).
     int32_t slot8[256];
+    mutable float adv8[256];
     std::unordered_map<uint32_t, uint16_t> slotCid;
-    FontInfo() { std::fill(std::begin(slot8), std::end(slot8), -1); }
+    FontInfo() {
+        std::fill(std::begin(slot8), std::end(slot8), -1);
+        std::fill(std::begin(adv8), std::end(adv8), -1.f);
+    }
     uint16_t slot(uint32_t code, float w) {
         if (!cid && code < 256) {
             if (slot8[code] < 0) slot8[code] = prog->slotFor(code, w);
@@ -260,6 +264,15 @@ struct FontInfo {
     float missing = 0;
     float scale = 1;  // Type3 FontMatrix factor
     std::unordered_map<uint32_t, float> cidW;
+    // Vertical writing (9.7.4.3): DW2 and W2 give each CID's vertical advance w1 and position vector (vx, vy).
+    bool vertical = false;
+    float dw2vy = 880, dw2w1 = -1000;
+    struct VMetrics { float w1, vx, vy; };
+    std::unordered_map<uint32_t, VMetrics> cidW2;
+    VMetrics vmetrics(uint32_t c, float w0) const {
+        auto it = cidW2.find(c);
+        return it != cidW2.end() ? it->second : VMetrics{dw2w1, w0 * 0.5f, dw2vy};
+    }
     float width(uint32_t code) const {
         if (cid) {
             auto it = cidW.find(code);
@@ -267,6 +280,10 @@ struct FontInfo {
         }
         int i = int(code) - firstChar;
         if (i >= 0 && i < int(widths.size())) return widths[size_t(i)] * scale;
+        if (widths.empty() && prog && code < 256) {  // no Widths (standard fonts): the font program's own
+            if (adv8[code] < 0) adv8[code] = prog->advance(code);
+            if (adv8[code] > 0) return adv8[code];
+        }
         return widths.empty() ? 500 : missing * scale;
     }
 };
@@ -1228,6 +1245,36 @@ private:
                 const Dict* d = arr.t == ObjType::Arr && !arr.a->v.empty() ? doc_.dictOf(arr.a->v[0]) : nullptr;
                 if (d) {
                     if (const Obj* dw = d->get("DW")) fi->dw = float(doc_.resolve(*dw).num(1000));
+                    Obj dw2 = d->get("DW2") ? doc_.resolve(*d->get("DW2")) : Obj();
+                    if (dw2.t == ObjType::Arr && dw2.a->v.size() >= 2) {
+                        fi->dw2vy = float(doc_.resolve(dw2.a->v[0]).num(880));
+                        fi->dw2w1 = float(doc_.resolve(dw2.a->v[1]).num(-1000));
+                    }
+                    Obj w2 = d->get("W2") ? doc_.resolve(*d->get("W2")) : Obj();
+                    if (w2.t == ObjType::Arr) {  // c [w1 vx vy ...]  or  cfirst clast w1 vx vy
+                        auto& v = w2.a->v;
+                        auto num = [&](size_t i) { return float(doc_.resolve(v[i]).num()); };
+                        for (size_t i = 0; i + 1 < v.size() && fi->cidW2.size() < 65536;) {
+                            const double c0 = doc_.resolve(v[i]).num(-1);
+                            Obj nx = doc_.resolve(v[i + 1]);
+                            if (nx.t == ObjType::Arr) {
+                                auto& a = nx.a->v;
+                                for (size_t k = 0; k + 2 < a.size() && c0 >= 0 && c0 + double(k / 3) <= 65535; k += 3)
+                                    fi->cidW2[uint32_t(c0) + uint32_t(k / 3)] = {float(doc_.resolve(a[k]).num()),
+                                                                                 float(doc_.resolve(a[k + 1]).num()),
+                                                                                 float(doc_.resolve(a[k + 2]).num())};
+                                i += 2;
+                            } else if (i + 4 < v.size()) {
+                                const double c1 = nx.num(-1);
+                                const FontInfo::VMetrics m{num(i + 2), num(i + 3), num(i + 4)};
+                                if (c0 >= 0 && c1 >= c0 && c1 <= 65535)
+                                    for (uint32_t cc = uint32_t(c0); cc <= uint32_t(c1); ++cc) fi->cidW2[cc] = m;
+                                i += 5;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     Obj w = d->get("W") ? doc_.resolve(*d->get("W")) : Obj();
                     if (w.t == ObjType::Arr) {
                         auto& v = w.a->v;
@@ -1277,6 +1324,7 @@ private:
             std::shared_ptr<FontProgram> held = opt_.fonts->get(doc_, fd);
             fi->prog = held.get();
             if (fi->prog && fi->prog->embeddedDamaged()) problem(kProblemFont);
+            fi->vertical = fi->cid && fi->prog && fi->prog->vertical();
             fi->pageIdx = uint16_t(std::min<size_t>(out_.fonts.size(), 65535));
             out_.fonts.push_back(std::move(held));
         }
@@ -1291,6 +1339,7 @@ private:
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
+        const bool vert = g.font && g.font->vertical;
         FontProgram* prog = g.font ? g.font->prog : nullptr;
         uint32_t g0 = uint32_t(dl.glyphs.size());
         const uint32_t p0 = uint32_t(dl.glyphPos.size());
@@ -1318,9 +1367,17 @@ private:
             if (!k) break;
             i += k;
             uint32_t wkey = cid && prog ? prog->cidFor(code) : code;
-            Mat trm = base.mul(c.tm).mul(g.ctm);
-            float px = float(trm.e), py = float(trm.f);
             double w0 = (g.font ? g.font->width(wkey) : 500) / 1000.0;
+            FontInfo::VMetrics vm{0, 0, 0};
+            Mat trm = base.mul(c.tm).mul(g.ctm);
+            if (vert) {  // the glyph's vertical origin, at (vx, vy) of its horizontal one, is the current point
+                vm = g.font->vmetrics(wkey, float(w0 * 1000.0));
+                Mat b2 = base;
+                b2.e -= vm.vx / 1000.0 * g.fs * g.th;
+                b2.f -= vm.vy / 1000.0 * g.fs;
+                trm = b2.mul(c.tm).mul(g.ctm);
+            }
+            float px = float(trm.e), py = float(trm.f);
             if (text) {
                 char32_t u[8];
                 int nu = 0;
@@ -1346,8 +1403,13 @@ private:
             y0 = std::min(y0, py);
             x1 = std::max(x1, px);
             y1 = std::max(y1, py);
-            double tx = (w0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0)) * g.th;
-            c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
+            if (vert) {
+                const double ty = vm.w1 / 1000.0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0);
+                c.tm = Mat{1, 0, 0, 1, 0, ty}.mul(c.tm);
+            } else {
+                double tx = (w0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0)) * g.th;
+                c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
+            }
         }
         uint32_t n = uint32_t(dl.glyphs.size()) - g0;
         if (!n) {
@@ -2302,7 +2364,9 @@ private:
                     uint32_t a0 = ops_[0].a0, an = ops_[0].an;
                     for (uint32_t i = 0; i < an; ++i) {
                         const Operand& e = arr_[a0 + i];
-                        if (e.k == 0) {
+                        if (e.k == 0 && g.font && g.font->vertical) {
+                            c.tm = Mat{1, 0, 0, 1, 0, -e.n / 1000.0 * g.fs}.mul(c.tm);
+                        } else if (e.k == 0) {
                             double tx = -e.n / 1000.0 * g.fs * g.th;
                             c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
                         } else if (e.k == 2 || e.k == 3) {

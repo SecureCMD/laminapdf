@@ -35,6 +35,8 @@ public:
         return slot < outlines_.size() ? outlines_[slot] : empty;
     }
     bool valid() const { return face_ != nullptr; }
+    // Advance width of a simple font's code in 1/1000 em, from the font program; 0 when unknown.
+    float advance(uint32_t code);
     // Type0: splits the next character code off a string by the encoding CMap's codespace (two bytes
     // without one). Simple fonts: one byte.
     size_t nextCode(const uint8_t* p, size_t n, uint32_t& code) const;
@@ -55,7 +57,7 @@ public:
 private:
     friend class FontStore;
     uint32_t gidFor(uint32_t code);
-    void extract(uint32_t gid, float sx, GlyphOutline& out);
+    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out);
 
     std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face
@@ -65,6 +67,7 @@ private:
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
     bool ucs2_ = false;              // Type0 with a predefined CMap whose codes are UCS-2 / UTF-16 units
+    uint8_t coll_ = 0;               // Type0: the Adobe character collection of its CIDs (Collection), 0 none
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
     std::vector<uint16_t> cidToGid_; // CIDFontType2 with a CIDToGIDMap stream
@@ -79,7 +82,9 @@ private:
     // code -> slot+1 (0 = unresolved), readable without the lock by any page thread.
     std::unique_ptr<std::atomic<uint32_t>[]> codeSlot_;
     uint32_t codeSlotN_ = 0;
-    std::unordered_map<uint64_t, uint16_t> slots_;  // (gid, quantized x-scale) -> slot
+    std::unordered_map<uint64_t, uint16_t> slots_;  // (gid, quantized x-scale and shift) -> slot
+    bool vertLoaded_ = false;
+    std::unordered_map<uint16_t, uint16_t> vert_;  // substitutes in vertical writing: glyph -> vertical form
     std::deque<GlyphOutline> outlines_;
 public:
     uint32_t cidFor(uint32_t code) const;  // Type0 only

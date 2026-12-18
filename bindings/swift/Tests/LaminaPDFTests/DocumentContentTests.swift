@@ -62,7 +62,7 @@ final class DocumentContentTests: XCTestCase {
         }
         let bytes = TestPDF.twoPages()
         var source: Source? = Source(bytes)
-        weak let released = source
+        weak var released = source
         var doc: Document? = try Document(context: context, length: UInt64(bytes.count)) { [source] offset, buffer in
             guard let source, offset < UInt64(source.data.count) else { return 0 }
             source.reads += 1

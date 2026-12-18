@@ -674,6 +674,7 @@ class Decoder {
 public:
     Bitmap page;
     bool havePage = false;
+    int maxW = 0, maxH = 0;  // the PDF image: the page is cut to it (0: no limit)
 
     void run(std::vector<Segment>& segs) {
         for (auto& s : segs) {
@@ -718,6 +719,7 @@ private:
     }
 
     void growPage(int h) {
+        if (maxH > 0) h = std::min(h, maxH);
         if (h <= page.h || int64_t(page.w) * h > kMaxPixels) return;
         page.d.resize(page.stride * size_t(h), defPixel_ ? 0xff : 0x00);
         page.h = h;
@@ -764,7 +766,10 @@ private:
         maxStripe_ = st & 0x7fff;
         int ph = h == 0xffffffff ? 0 : int(std::min<uint32_t>(h, 1u << 30));
         if (h == 0xffffffff) striped_ = true;
-        havePage = page.reset(int(std::min<uint32_t>(w, 1u << 30)), ph, defPixel_);
+        int pw = int(std::min<uint32_t>(w, 1u << 30));
+        if (maxW > 0) pw = std::min(pw, maxW);
+        if (maxH > 0) ph = std::min(ph, maxH);
+        havePage = page.reset(pw, ph, defPixel_);
     }
 
     // 7.4.6 generic region segment
@@ -1251,6 +1256,7 @@ bool jbig2Decode(const uint8_t* data, size_t len, const uint8_t* globals, size_t
         }
     tlBudget += 8 * int64_t(std::min(area, double(int64_t(1) << 33)));
     Decoder dec;
+    if (width > 0 && height > 0) dec.maxW = width, dec.maxH = height;
     dec.run(segs);
     Bitmap& pg = dec.page;
     if (!dec.havePage) {  // no page information segment: use the PDF dimensions

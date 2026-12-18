@@ -306,6 +306,28 @@ TEST_CASE("render: page rotation and crop box") {
     CHECK(near(c.at(50, 50), 255, 0, 0));
 }
 
+TEST_CASE("render: Brotli-compressed content") {
+    // "1 0 0 rg 10 10 30 30 re f / 0 0 1 rg 50 50 30 30 re f", quality 11 (reference encoder)
+    const uint8_t br[] = {
+        0xa1, 0x68, 0x03, 0x80, 0xe3, 0x4c, 0xb0, 0x63, 0x21, 0xe6, 0x27, 0x50, 0x40, 0x7e, 0xd9, 0x08, 0x95, 0x9e,
+        0x31, 0x35, 0x66, 0x0d, 0x02, 0x53, 0xa2, 0xb0, 0x61, 0x62, 0x66, 0xe4, 0xe4, 0x59, 0x99, 0x02, 0x38, 0xe4,
+        0xf8, 0xc0, 0x90, 0xb4, 0xa5, 0x9a, 0x43, 0x05, 0x40, 0x13, 0x5c, 0x84, 0x74, 0xb9, 0x00, 0x23, 0x26, 0xe6,
+        0xbb, 0x40, 0x53, 0xa4, 0xe6, 0x1b, 0x6c, 0xea, 0x01};
+    const std::string data(reinterpret_cast<const char*>(br), sizeof br);
+    for (const char* filter : {"/Filter /BrotliDecode", "/Filter [/Br]"}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+        b.add(streamObj(filter, data));
+        Rendered r = render(b.build());
+        CHECK(r.ok);
+        CHECK(near(r.at(25, 75), 255, 0, 0));
+        CHECK(near(r.at(65, 35), 0, 0, 255));
+        CHECK(near(r.at(90, 10), 255, 255, 255));
+    }
+}
+
 TEST_CASE("render: page boxes given by any two opposite corners") {
     // MediaBox [0 100 200 0] is the same page as [0 0 200 100]; CropBox [100 100 50 50] as [50 50 100 100].
     PdfBuilder b;

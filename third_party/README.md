@@ -1,8 +1,8 @@
 # Third-party components
 
 LaminaPDF is MIT-licensed. The components below are linked into the library; their licences require
-that the notices be shipped with binary distributions. OpenJPEG is kept in this folder; the others are
-fetched at build time from pinned upstream releases (verified by SHA-256).
+that the notices be shipped with binary distributions. OpenJPEG and Brotli are kept in this folder; the others
+are fetched at build time from pinned upstream releases (verified by SHA-256).
 
 | Component | Version | Licence | Use |
 |---|---|---|---|
@@ -11,6 +11,7 @@ fetched at build time from pinned upstream releases (verified by SHA-256).
 | [FreeType](https://freetype.org) | 2.14.1 | FreeType Licence (FTL) | Font program parsing |
 | [libjpeg-turbo](https://libjpeg-turbo.org) | 3.1.2 | BSD-3-Clause, IJG | JPEG decoding |
 | [OpenJPEG](https://www.openjpeg.org) | 2.5.4 + fixes, in [openjpeg](openjpeg) | BSD-2-Clause | JPEG 2000 decoding |
+| [Brotli](https://github.com/google/brotli) | 1.2.1, in [brotli](brotli) | MIT | BrotliDecode streams |
 | [Little-CMS](https://www.littlecms.com) | 2.20 | MIT | ICC colour management |
 | [Liberation fonts](https://github.com/liberationfonts/liberation-fonts) | 2.1.5 | SIL OFL 1.1 | Substitutes for non-embedded fonts (data, not linked) |
 

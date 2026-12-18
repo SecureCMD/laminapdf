@@ -406,7 +406,6 @@ void FontStore::trim(size_t keepBytes) {
 }
 
 void FontStore::trimLocked(size_t keepBytes) {
-    // Only the store holds an unused font, and only get() (under mu_) hands out new holds.
     std::vector<std::pair<uint64_t, const Dict*>> unused;
     size_t unusedBytes = 0;
     for (auto& [key, e] : fonts_)

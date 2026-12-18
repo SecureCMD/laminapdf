@@ -64,6 +64,7 @@ private:
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
+    bool ucs2_ = false;              // Type0 with a predefined CMap whose codes are UCS-2 / UTF-16 units
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
     std::vector<uint16_t> cidToGid_; // CIDFontType2 with a CIDToGIDMap stream

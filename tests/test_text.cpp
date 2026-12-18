@@ -1121,3 +1121,52 @@ TEST_CASE("text: MacRoman encoding, alone and as the base of Differences") {
     CHECK(s.find("\xC3\x89\xC3\xA9\xE2\x80\xA2") != std::string::npos);                          // Éé•
     lp_text_close(t);
 }
+
+TEST_CASE("text: Type0 font not embedded, with Identity-H and with a UCS-2 CMap") {
+    auto font = [](const char* tag, const std::string& enc, const std::string& extra) {
+        return std::string("/") + tag + " << /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding " + enc + extra +
+               " /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /DW 600 "
+               "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >>";
+    };
+    const std::string resources =
+        "/Font << " + font("F1", "/Identity-H", " /ToUnicode 5 0 R") + " " + font("F2", "/UniGB-UCS2-H", "") + " >>";
+    const std::vector<std::string> extra = {streamObj(
+        "", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange "
+            "2 beginbfrange <0000> <00FF> <0000> <0300> <03FF> <0300> endbfrange endcmap")};
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <03A903BC0041> Tj ET BT /F2 20 Tf 72 600 Td <03B103B2> Tj ET"}, resources,
+                extra));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK(s.find("\xCE\xA9\xCE\xBC" "A") != std::string::npos);  // ΩμA
+    CHECK(s.find("\xCE\xB1\xCE\xB2") != std::string::npos);      // αβ
+    const int a = find(t, "A");
+    lp_text_char c0, c2;
+    lp_text_char_init(&c0);
+    lp_text_char_init(&c2);
+    CHECK(a == 2);
+    lp_text_get_char(t, 0, &c0);
+    lp_text_get_char(t, a, &c2);
+    CHECK(std::abs((c2.quad.x0 - c0.quad.x0) - 24) < 0.01);  // two codes of 600 units at 20
+    lp_text_close(t);
+    lp_page* pg = nullptr;
+    CHECK(lp_page_load(d.doc, 0, nullptr, &pg) == LP_OK);
+    if (!pg) return;
+    std::vector<uint32_t> px(600 * 800);
+    lp_bitmap b{px.data(), 600, 800, 600 * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 800};
+    std::memcpy(rp.matrix, m, sizeof rp.matrix);
+    CHECK(lp_page_render(pg, &rp, &b) == LP_OK);
+    lp_page_close(pg);
+    auto ink = [&](int y0, int y1) {  // dark pixels in the first 24 units of a line
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = 72; x < 96; ++x) n += (px[size_t(y) * 600 + size_t(x)] & 0xff) < 128;
+        return n;
+    };
+    CHECK(ink(80, 106) > 20);   // Ωμ
+    CHECK(ink(180, 206) > 20);  // αβ
+}

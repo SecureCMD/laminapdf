@@ -110,7 +110,7 @@ LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* passwo
 /* data must stay valid until release(user) is called, when the document is gone; release may be NULL. */
 LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
                                          void (*release)(void* user), void* user, lp_document** out);
-/* reader->close, if set, is called exactly once: when the call fails, or when the document is gone. */
+/* reader->close, if set, is called exactly once, at the latest when the document is gone. */
 LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const char* password,
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */

@@ -883,3 +883,28 @@ TEST_CASE("render: a form reused at a few pixels keeps its structure") {
         CHECK(near(r.at(33, y), 255, 255, 255, 16));
     }
 }
+
+TEST_CASE("render: thin fills along a pixel axis") {
+    // An area painted with rows of slivers a third of a pixel high, each made of two triangles: solid.
+    std::string rows = "0 0 1 rg ";
+    char buf[160];
+    for (int i = 0; i < 60; ++i) {
+        const double y = 20 + i / 3.0, t = y + 1 / 3.0;
+        std::snprintf(buf, sizeof buf, "10 %.4f m 60 %.4f l 60 %.4f l f 10 %.4f m 60 %.4f l 10 %.4f l f ", y, y, t, y,
+                      t, t);
+        rows += buf;
+    }
+    // a lone thin rectangle keeps the weight of a hairline; a speck keeps its coverage
+    rows += "10 70.2 50 0.3 re f 80 30.2 0.3 0.3 re f";
+    Rendered r = render(onePage(rows));
+    int light = 0;
+    for (int y = 61; y < 80; ++y)  // device rows of the painted area (y down)
+        for (int x = 15; x < 55; ++x) light += !near(r.at(x, y), 0, 0, 255, 8);
+    CHECK_EQ(light, 0);
+    CHECK(near(r.at(30, 29), 0, 0, 255, 8));
+    CHECK(R(r.at(80, 69)) > 200);
+    RenderSetup cover;
+    cover.thinFull = false;  // drawn by coverage
+    Rendered c = render(onePage(rows), cover);
+    CHECK(R(c.at(30, 29)) > 100);
+}

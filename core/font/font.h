@@ -57,8 +57,9 @@ private:
     uint32_t gidFor(uint32_t code);
     void extract(uint32_t gid, float sx, GlyphOutline& out);
 
+    std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face
-    std::vector<uint8_t> data_;      // font program bytes (must outlive the face)
+    std::shared_ptr<const std::vector<uint8_t>> data_;  // font program bytes (must outlive the face)
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool embeddedDamaged_ = false;
@@ -89,7 +90,13 @@ public:
     // 'substituteDir': directory of the substitute fonts for non-embedded fonts.
     explicit FontStore(std::string substituteDir = "fonts");
     ~FontStore();
-    FontProgram* get(Document& doc, const Dict* fontDict);
+    // The font of a font dictionary; whoever holds it keeps it in memory.
+    std::shared_ptr<FontProgram> get(Document& doc, const Dict* fontDict);
+    // Fonts nobody else holds are kept up to about kUnusedBytes, least recently used dropped first.
+    static constexpr size_t kUnusedBytes = size_t(32) << 20;
+    // Drops fonts nobody else holds until those kept take about keepBytes.
+    void trim(size_t keepBytes);
+    size_t fontCount();
     const std::string& substituteDir() const { return substituteDir_; }
     // The substitute font for a font that is not embedded, by its base name (subset prefix removed) and its
     // font descriptor's /Flags: a font file name without extension, e.g. "LiberationSans-Bold".
@@ -100,9 +107,17 @@ public:
 private:
     const std::shared_ptr<std::vector<uint8_t>>& substituteData(const std::string& name);  // under mu_
     std::string substituteDir_;
-    void* lib_ = nullptr;  // FT_Library
+    std::shared_ptr<void> lib_;  // FT_Library, kept until its last font is gone
     std::mutex mu_;
-    std::unordered_map<const Dict*, std::unique_ptr<FontProgram>> fonts_;
+    struct Entry {
+        std::shared_ptr<FontProgram> font;
+        size_t bytes = 0;
+        uint64_t lastUse = 0;
+    };
+    void trimLocked(size_t keepBytes);  // under mu_
+    std::unordered_map<const Dict*, Entry> fonts_;
+    size_t bytes_ = 0;  // all fonts kept
+    uint64_t clock_ = 0;
     std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> subst_;
 };
 

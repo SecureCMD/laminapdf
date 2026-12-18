@@ -84,7 +84,8 @@ LP_API void lp_context_options_init(lp_context_options* options);
 LP_API lp_status lp_context_create(const lp_context_options* options, lp_context** out);
 /* Documents opened in the context keep it alive until they are closed. */
 LP_API void lp_context_destroy(lp_context* ctx);
-/* Frees decoded images until each open document keeps at most target_bytes (for a memory warning). */
+/* Frees decoded images, and fonts no open page uses, until each open document keeps at most target_bytes of
+   each (for a memory warning). Fonts no open page uses are also dropped on their own beyond a fixed amount. */
 LP_API void lp_context_trim(lp_context* ctx, size_t target_bytes);
 
 /* ---- document --------------------------------------------------------------------------------------- */

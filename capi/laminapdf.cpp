@@ -376,6 +376,7 @@ void lp_context_trim(lp_context* ctx, size_t target) {
                 std::unique_lock<std::shared_mutex> lk(d->use);
                 d->images->trim(target);
             }
+            d->fonts->trim(target);
             docRelease(d);
         }
     } catch (...) {

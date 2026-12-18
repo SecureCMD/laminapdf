@@ -359,13 +359,11 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
 // ---------------------------------------------------------------- FontStore
 FontStore::FontStore(std::string substituteDir) : substituteDir_(std::move(substituteDir)) {
     FT_Library l = nullptr;
-    FT_Init_FreeType(&l);
-    lib_ = l;
+    if (FT_Init_FreeType(&l) == 0) lib_ = std::shared_ptr<void>(l, [](void* p) { FT_Done_FreeType(FT_Library(p)); });
 }
 
 FontStore::~FontStore() {
     fonts_.clear();
-    if (lib_) FT_Done_FreeType(FT_Library(lib_));
 }
 
 
@@ -397,11 +395,44 @@ bool FontStore::hasSubstitute(const std::string& name) {
     return !substituteData(name)->empty();
 }
 
-FontProgram* FontStore::get(Document& doc, const Dict* fd) {
+size_t FontStore::fontCount() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return fonts_.size();
+}
+
+void FontStore::trim(size_t keepBytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    trimLocked(keepBytes);
+}
+
+void FontStore::trimLocked(size_t keepBytes) {
+    // Only the store holds an unused font, and only get() (under mu_) hands out new holds.
+    std::vector<std::pair<uint64_t, const Dict*>> unused;
+    size_t unusedBytes = 0;
+    for (auto& [key, e] : fonts_)
+        if (e.font.use_count() == 1) {
+            unused.emplace_back(e.lastUse, key);
+            unusedBytes += e.bytes;
+        }
+    std::sort(unused.begin(), unused.end());
+    for (auto& [use, key] : unused) {
+        if (unusedBytes <= keepBytes) break;
+        auto it = fonts_.find(key);
+        unusedBytes -= it->second.bytes;
+        bytes_ -= it->second.bytes;
+        fonts_.erase(it);
+    }
+}
+
+std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = fonts_.find(fd);
-    if (it != fonts_.end()) return it->second.get();
-    auto fp = std::make_unique<FontProgram>();
+    if (it != fonts_.end()) {
+        it->second.lastUse = ++clock_;
+        return it->second.font;
+    }
+    if (bytes_ > kUnusedBytes) trimLocked(kUnusedBytes);
+    auto fp = std::make_shared<FontProgram>();
     FontProgram& P = *fp;
     const Obj* st = fd->get("Subtype");
     const Dict* desc = nullptr;
@@ -500,20 +531,26 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
                 if (P.names_[c].empty()) P.names_[c] = baseName(be, c);
     }
     FT_Face face = nullptr;
-    if (prog && doc.decode(prog, P.data_) && !P.data_.empty())
-        FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
+    if (prog) {
+        auto bytes = std::make_shared<std::vector<uint8_t>>();
+        if (doc.decode(prog, *bytes) && !bytes->empty()) {
+            P.data_ = std::move(bytes);
+            FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
+        }
+    }
     P.embeddedDamaged_ = namesProgram && !face;
     if (!face) {  // substitute (non-embedded or unreadable program)
         const auto& buf = substituteData(substituteName(P.name_, flags));
         if (!buf->empty()) {
-            P.data_ = *buf;
-            FT_New_Memory_Face(FT_Library(lib_), P.data_.data(), FT_Long(P.data_.size()), 0, &face);
+            P.data_ = buf;
+            FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
             P.substituted_ = true;
             P.truetype_ = true;
             P.cid_ = P.cid_ && false;  // CID codes cannot be mapped onto the substitute; treated as simple
         }
     }
     P.face_ = face;
+    P.lib_ = lib_;
     // ---- text: Unicode and vertical metrics
     if (const Obj* tu = fd->get("ToUnicode")) {
         Obj o = doc.resolve(*tu);
@@ -565,9 +602,13 @@ FontProgram* FontStore::get(Document& doc, const Dict* fd) {
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);
     for (uint32_t i = 0; i < P.codeSlotN_; ++i) P.codeSlot_[i].store(0, std::memory_order_relaxed);
-    FontProgram* r = fp.get();
-    fonts_.emplace(fd, std::move(fp));
-    return r;
+    Entry e;
+    e.bytes = size_t(P.codeSlotN_) * 4 + (16u << 10) + (P.data_ && !P.substituted_ ? 2 * P.data_->size() : 0);
+    e.lastUse = ++clock_;
+    e.font = fp;
+    bytes_ += e.bytes;
+    fonts_.emplace(fd, std::move(e));
+    return fp;
 }
 
 }  // namespace lamina

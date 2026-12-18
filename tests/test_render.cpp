@@ -908,3 +908,64 @@ TEST_CASE("render: thin fills along a pixel axis") {
     Rendered c = render(onePage(rows), cover);
     CHECK(R(c.at(30, 29)) > 100);
 }
+
+TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
+    std::string ttf;
+    {
+        FILE* f = std::fopen(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", "rb");
+        CHECK(f != nullptr);
+        if (!f) return;
+        char buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) ttf.append(buf, n);
+        std::fclose(f);
+    }
+    // n pages, each with its own font dictionary embedding the same program.
+    const int n = 120;
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int i = 0; i < n; ++i) kids += std::to_string(5 + 3 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>");
+    b.add(streamObj("/Length1 " + std::to_string(ttf.size()), ttf));
+    b.add("<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+          "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 3 0 R >>");
+    for (int i = 0; i < n; ++i) {
+        const int page = 5 + 3 * i;
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents " + std::to_string(page + 1) +
+              " 0 R /Resources << /Font << /F1 " + std::to_string(page + 2) + " 0 R >> >> >>");
+        b.add(streamObj("", "BT /F1 40 Tf 10 30 Td (H) Tj ET"));
+        b.add("<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 32 /LastChar 126 "
+              "/Encoding /WinAnsiEncoding /FontDescriptor 4 0 R >>");
+    }
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(b.build()), err, "");
+    CHECK(doc && doc->pageCount() == n);
+    if (!doc || doc->pageCount() != n) return;
+    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    InterpOptions io;
+    io.fonts = &fonts;
+    auto load = [&](int i, PageDL& pd) { interpretPage(*doc, doc->page(i), pd, io); };
+    PageDL first;
+    load(0, first);
+    CHECK(first.fonts.size() == 1 && first.fonts[0] && first.fonts[0]->valid());
+    for (int i = 1; i < n; ++i) {
+        PageDL pd;
+        load(i, pd);
+    }
+    const size_t kept = fonts.fontCount();
+    CHECK(kept < size_t(n) / 2);  // the rest were dropped as pages were read
+    CHECK(kept >= 2);
+    fonts.trim(0);
+    CHECK(fonts.fontCount() == 1);  // the first page still holds its font
+    CHECK(first.fonts[0]->valid());
+    Viewport vp = fitViewport(first, 0, 100, 0);
+    std::vector<uint32_t> px(size_t(vp.w) * vp.h, 0xffffffffu);
+    RasterOptions ro;
+    rasterize(first, vp, px.data(), ro, nullptr);
+    int dark = 0;
+    for (uint32_t p : px) dark += (p & 0xff) < 128;
+    CHECK(dark > 50);  // the H is drawn
+    first = PageDL{};
+    fonts.trim(0);
+    CHECK(fonts.fontCount() == 0);
+}

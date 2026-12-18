@@ -2,6 +2,27 @@
 // SPDX-License-Identifier: MIT
 package com.securecmd.laminapdf
 
+import java.nio.ByteBuffer
+
+/**
+ * A source of document bytes for files that cannot be opened by path, descriptor or byte array. The whole
+ * document is read when it is opened ([Context.open]).
+ */
+interface DocumentReader : AutoCloseable {
+    /** The total number of bytes. */
+    val length: Long
+
+    /**
+     * Reads bytes from [offset] into [buffer], from its position up to its limit, and returns how many were read
+     * (fewer is allowed; 0 or less on error). [buffer] is valid during the call only. An exception thrown here
+     * fails the opening and is thrown by [Context.open].
+     */
+    fun read(offset: Long, buffer: ByteBuffer): Int
+
+    /** Called once when the reader is no longer needed, also when opening fails. Exceptions are ignored. */
+    override fun close() {}
+}
+
 /**
  * Shared state for documents: worker threads, substitute fonts and the image cache. Documents opened in it keep
  * it alive until they are closed. Thread-safe.
@@ -26,6 +47,38 @@ class Context(threads: Int = 0, fontDir: String? = null, cacheBudget: Long = 0) 
     /** Opens a document from bytes; they are copied. */
     fun open(data: ByteArray, password: String? = null): Document = withHandle {
         Document(Native.documentOpenMemory(it, data, password?.cString()))
+    }
+
+    /**
+     * Opens a file from a POSIX file descriptor. The descriptor stays the caller's and may be closed after the call;
+     * on Android, pass ParcelFileDescriptor.getFd() and close the ParcelFileDescriptor afterwards. Throws
+     * [LaminaException] with [Status.UNSUPPORTED] on Windows.
+     */
+    fun openFd(fd: Int, password: String? = null): Document = withHandle {
+        Document(Native.documentOpenFd(it, fd, password?.cString()))
+    }
+
+    /** Opens a document from [reader], read whole into memory. The reader is closed in every case. */
+    fun open(reader: DocumentReader, password: String? = null): Document {
+        val h: Long
+        val pw: ByteArray?
+        val length: Long
+        try {
+            pw = password?.cString()
+            length = reader.length
+            h = acquire()
+        } catch (e: Throwable) {
+            try {
+                reader.close()
+            } catch (_: Exception) {
+            }
+            throw e
+        }
+        try {
+            return Document(Native.documentOpenReader(h, reader, length, pw))
+        } finally {
+            release()
+        }
     }
 }
 

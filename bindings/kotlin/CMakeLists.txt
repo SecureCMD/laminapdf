@@ -46,7 +46,8 @@ if(LAMINA_TESTS AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
       COMMENT "Compiling the Kotlin bindings and their test"
       VERBATIM)
     add_custom_target(laminapdf_kotlin_test ALL DEPENDS ${_jar})
-    add_test(NAME lamina_kotlin COMMAND ${Java_JAVA_EXECUTABLE} -Xcheck:jni
+    # java.io is opened to the test for the descriptor of an open file.
+    add_test(NAME lamina_kotlin COMMAND ${Java_JAVA_EXECUTABLE} -Xcheck:jni --add-opens=java.base/java.io=ALL-UNNAMED
              -Dlaminapdf.library=$<TARGET_FILE:laminapdf_jni> -jar ${_jar} ${CMAKE_CURRENT_BINARY_DIR})
   else()
     message(STATUS "Kotlin test not built: needs kotlinc and a Java runtime")

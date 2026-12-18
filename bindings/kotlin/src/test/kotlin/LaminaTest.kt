@@ -1,26 +1,49 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Test of the Kotlin bindings on the desktop JVM. Usage: LaminaTest [work directory]. Exit status 1 on failure.
+import com.securecmd.laminapdf.ActionKind
+import com.securecmd.laminapdf.Annotation
+import com.securecmd.laminapdf.AnnotationFilter
 import com.securecmd.laminapdf.BlockKind
 import com.securecmd.laminapdf.CancelToken
 import com.securecmd.laminapdf.ChunkMode
 import com.securecmd.laminapdf.ChunkOptions
 import com.securecmd.laminapdf.Context
 import com.securecmd.laminapdf.Document
+import com.securecmd.laminapdf.DocumentReader
+import com.securecmd.laminapdf.FieldType
+import com.securecmd.laminapdf.Fit
+import com.securecmd.laminapdf.FontType
+import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
+import com.securecmd.laminapdf.Layers
+import com.securecmd.laminapdf.Page
 import com.securecmd.laminapdf.PageBox
 import com.securecmd.laminapdf.PixelFormat
+import com.securecmd.laminapdf.Quad
+import com.securecmd.laminapdf.RenderIntent
 import com.securecmd.laminapdf.RenderOptions
+import com.securecmd.laminapdf.RepairCode
+import com.securecmd.laminapdf.Rgb
 import com.securecmd.laminapdf.SearchOptions
 import com.securecmd.laminapdf.Status
+import com.securecmd.laminapdf.StructItemKind
 import com.securecmd.laminapdf.Text
+import com.securecmd.laminapdf.TextChar
+import com.securecmd.laminapdf.TextRange
+import com.securecmd.laminapdf.Xfa
+import com.securecmd.laminapdf.hit
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileDescriptor
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.Deflater
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -85,6 +108,38 @@ private fun stream(dict: String, data: ByteArray): ByteArray {
     out.write(data)
     out.write(latin1("\nendstream"))
     return out.toByteArray()
+}
+
+// A PDF from object bodies: strings (Latin-1) or bytes (streams).
+private fun pdf(vararg objects: Any, trailer: String = ""): ByteArray =
+    buildPdf(objects.map { if (it is ByteArray) it else latin1(it as String) }, trailer)
+
+private fun stream(dict: String, data: String) = stream(dict, latin1(data))
+
+private fun zlib(data: ByteArray): ByteArray {
+    val d = Deflater()
+    d.setInput(data)
+    d.finish()
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(256)
+    while (!d.finished()) out.write(buf, 0, d.deflate(buf))
+    d.end()
+    return out.toByteArray()
+}
+
+private const val HELV = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+
+// Pages of 600 x 800 with the given contents; extra objects are numbered after the pages' content streams.
+private fun pages(contents: List<String>, resources: String, extra: List<Any> = emptyList(), catalog: String = ""): ByteArray {
+    val objects = ArrayList<Any>()
+    objects += "<< /Type /Catalog /Pages 2 0 R $catalog >>"
+    objects += "<< /Type /Pages /Kids [${contents.indices.joinToString(" ") { "${3 + 2 * it} 0 R" }}] /Count ${contents.size} >>"
+    contents.forEachIndexed { i, c ->
+        objects += "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents ${4 + 2 * i} 0 R /Resources << $resources >> >>"
+        objects += stream("", c)
+    }
+    objects.addAll(extra)
+    return pdf(*objects.toTypedArray())
 }
 
 private val pageTexts = listOf(
@@ -215,6 +270,9 @@ private fun testDocument(ctx: Context, path: String, bytes: ByteArray) {
                 outline[1].page == null && outline[1].uri == "https://example.com/", "outline item 1 ${outline[1]}")
             check(outline[2].title == "Second part" && outline[2].page == 1 && outline[2].uri == null,
                 "outline item 2 ${outline[2]}")
+            check(outline[0].action.kind == ActionKind.GOTO && outline[0].action.fit == Fit.PAGE &&
+                outline[1].action.kind == ActionKind.URI && outline[0].color == Rgb(0f, 0f, 0f),
+                "outline actions ${outline.map { it.action }}")
         }
     }
 }
@@ -317,7 +375,7 @@ private fun testPage(doc: Document) {
     }
     expectStatus(Status.ARGUMENT, "page index out of range") { doc.loadPage(3) }
     expectStatus(Status.ARGUMENT, "negative page index") { doc.loadPage(-1) }
-    doc.loadPage(1, annotations = false, text = false).use { page ->
+    doc.loadPage(1, annotations = AnnotationFilter.NONE, text = false).use { page ->
         expectStatus(Status.UNSUPPORTED, "text of a page loaded without text") { page.text() }
     }
 }
@@ -345,6 +403,692 @@ private fun testText(doc: Document) {
         }
     }
     expectThrows<IllegalStateException>("closed text") { text.count }
+}
+
+// ---- links, destinations, annotations, attachments ----------------------------------------------------------
+
+private fun navPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R /Dests 14 0 R /Names << /Dests 15 0 R >> >>",
+    "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Annots [16 0 R 17 0 R 18 0 R 19 0 R 20 0 R] >>",
+    stream("", ""),
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 6 0 R >>",
+    stream("", ""),
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 8 0 R >>",
+    stream("", ""),
+    "<< /Type /Outlines /First 10 0 R /Last 11 0 R /Count 2 >>", // 9
+    "<< /Title (Chapter 1) /Parent 9 0 R /Dest [5 0 R /XYZ 10 700 0] /Next 11 0 R /F 2 /C [1 0 0] >>",
+    "<< /Title (Named) /Parent 9 0 R /Prev 10 0 R /A << /S /Named /N /NextPage >> >>", // 11
+    "<< /intro [7 0 R /Fit] >>", // 12 (unused)
+    "<< /Limits [(a) (m)] /Names [(alpha) [3 0 R /FitH 500] (beta) [5 0 R /FitR 1 2 3 4]] >>", // 13
+    "<< /intro [7 0 R /Fit] >>", // 14
+    "<< /Kids [13 0 R 21 0 R] >>", // 15
+    "<< /Type /Annot /Subtype /Link /Rect [100 100 50 50] /Dest /intro >>", // 16
+    "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /GoToR /F (other.pdf) /D [4 /Fit] /NewWindow true >> >>",
+    "<< /Type /Annot /Subtype /Link /Rect [200 200 300 220] /QuadPoints [200 220 300 220 200 200 300 200] " +
+        "/A << /S /URI /URI (http://x.y) >> >>", // 18
+    "<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] /Dest (beta) >>", // 19
+    "<< /Type /Annot /Subtype /Text /Rect [0 0 5 5] >>", // 20
+    "<< /Limits [(n) (z)] /Names [(sec2) << /D [5 0 R /XYZ null 400 2] >>] >>", // 21
+)
+
+private fun testLinks(ctx: Context) {
+    ctx.open(navPdf()).use { doc ->
+        val outline = doc.outline()
+        check(outline.size == 2 && outline[0].action.kind == ActionKind.GOTO && outline[0].action.fit == Fit.XYZ &&
+            outline[0].action.left == 10.0 && outline[0].action.top == 700.0 && outline[0].page == 1 &&
+            outline[0].bold && !outline[0].italic && outline[0].color == Rgb(1f, 0f, 0f), "outline action ${outline.firstOrNull()}")
+        check(outline.getOrNull(1)?.action?.let { it.kind == ActionKind.NAMED && it.name == "NextPage" && it.page == null } == true,
+            "named action ${outline.getOrNull(1)}")
+
+        val links = doc.loadPage(0).use { it.links() } // the list outlives the page
+        check(links.size == 4, "links ${links.size}")
+        if (links.size == 4) {
+            val l0 = links[0]
+            check(l0.x0 == 50.0 && l0.y0 == 50.0 && l0.x1 == 100.0 && l0.y1 == 100.0 && l0.quads.isEmpty(), "link 0 $l0")
+            check(l0.action.kind == ActionKind.GOTO && l0.action.page == 2 && l0.action.fit == Fit.PAGE, "link 0 action")
+            val a1 = links[1].action
+            check(a1.kind == ActionKind.REMOTE && a1.file == "other.pdf" && a1.page == 4 && a1.fit == Fit.PAGE && a1.newWindow,
+                "link 1 $a1")
+            check(links[2].quads == listOf(Quad(200.0, 200.0, 300.0, 200.0, 300.0, 220.0, 200.0, 220.0)),
+                "link 2 quads ${links[2].quads}")
+            check(links[2].action.kind == ActionKind.URI && links[2].action.uri == "http://x.y" && links[2].action.file == null,
+                "link 2 action")
+            val a3 = links[3].action
+            check(a3.kind == ActionKind.GOTO && a3.page == 1 && a3.fit == Fit.RECT && a3.left == 1.0 && a3.bottom == 2.0 &&
+                a3.right == 3.0 && a3.top == 4.0, "link 3 $a3")
+            check(links.hit(250.0, 210.0) === links[2] && links.hit(75.0, 75.0) === links[0], "link hit")
+            check(links.hit(0.5, 0.5) === links[3] && links.hit(500.0, 500.0) == null, "topmost link hit, no link")
+            check(links.hit(Double.NaN, 0.5) == null, "link hit at NaN")
+        }
+
+        val alpha = doc.findDest("alpha")
+        check(alpha != null && alpha.kind == ActionKind.GOTO && alpha.page == 0 && alpha.fit == Fit.H && alpha.top == 500.0,
+            "dest alpha $alpha")
+        check(doc.findDest("intro")?.let { it.page == 2 && it.fit == Fit.PAGE } == true, "dest intro")
+        check(doc.findDest("sec2")?.let { it.page == 1 && it.left.isNaN() && it.top == 400.0 } == true,
+            "dest sec2 ${doc.findDest("sec2")}")
+        check(doc.findDest("nope") == null && doc.findDest("") == null, "missing dest")
+        expectThrows<IllegalArgumentException>("NUL in a destination name") { doc.findDest("a\u0000") }
+    }
+}
+
+private fun annotationsPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 13 0 R] >> >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
+    "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Please fix) /T (Ann) /NM (c1) " +
+        "/M (D:20240131120000Z) /Popup 7 0 R /C [1 0 0] >>", // 4: 0
+    "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Done) /T (Bob) /IRT 4 0 R >>", // 5: 1
+    "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /T (Bob) /IRT 4 0 R /State (Accepted) " +
+        "/StateModel (Review) /F 32 >>", // 6: 2
+    "<< /Type /Annot /Subtype /Popup /Rect [40 40 200 120] /Parent 4 0 R >>", // 7: 3
+    "<< /Type /Annot /Subtype /Highlight /Rect [100 100 50 90] /QuadPoints [50 100 100 100 50 90 100 90] " +
+        "/C [1 1 0] /CA 0.5 /Contents (key) >>", // 8: 4
+    "<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS << /Type /Filespec /F (notes.txt) " +
+        "/EF << /F 12 0 R >> >> >>", // 9: 5
+    "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 11 0 R >>", // 10: 6
+    "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 10 0 R >>", // 11: 7
+    stream("/Type /EmbeddedFile /Subtype /text#2Fplain /Params << /Size 5 >>", "hello"), // 12
+    "<< /Type /Filespec /F (a.txt) /UF <FEFF0061002E007400780074> /Desc (An attachment) /EF << /F 14 0 R >> >>",
+    stream("/Type /EmbeddedFile /Filter /FlateDecode", zlib(latin1("abc"))), // 14
+)
+
+// One annotation per 10 x 10 slot (subtype, flags), each drawing a black square through its appearance.
+private val annotSlots = listOf(
+    "Square" to 0, "Square" to 2, "Square" to 4, "Square" to 6, "Square" to 32, "Square" to 34, "Square" to 36,
+    "Square" to 38, "Widget" to 0, "Widget" to 4, "Widget" to 36, "Widget" to 6, "Popup" to 4, "Popup" to 0,
+)
+
+private fun annotSlotsPdf(): ByteArray {
+    val n = annotSlots.size
+    val objects = arrayListOf<Any>(
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n * 10} 10] /Annots [${(0 until n).joinToString(" ") { "${5 + it} 0 R" }}] >>",
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 g 0 0 10 10 re f"),
+    )
+    annotSlots.forEachIndexed { i, (subtype, flags) ->
+        objects += "<< /Type /Annot /Subtype /$subtype /Rect [${i * 10} 0 ${i * 10 + 10} 10] /F $flags /AP << /N 4 0 R >> >>"
+    }
+    return pdf(*objects.toTypedArray())
+}
+
+// A row of 10 x 10 slots: 'k' where slot i is drawn black, 'w' where it is blank.
+private fun slotRow(page: Page, slots: Int, layers: Layers? = null): String {
+    val w = slots * 10
+    val bmp = page.render(doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 10.0), w, 10, RenderOptions(format = PixelFormat.RGBA, layers = layers))
+    return (0 until slots).map { if ((bmp.pixels[(5 * w + it * 10 + 5) * 4].toInt() and 0xFF) < 128) 'k' else 'w' }
+        .joinToString("")
+}
+
+private fun expectedSlots(intent: RenderIntent, filter: AnnotationFilter): String = annotSlots.map { (subtype, f) ->
+    var drawn = if (intent == RenderIntent.VIEW) (f and (2 or 32)) == 0 else (f and (2 or 4)) == 4
+    if (subtype == "Popup" || filter == AnnotationFilter.NONE) drawn = false
+    if (filter == AnnotationFilter.FORMS && subtype != "Widget") drawn = false
+    if (drawn) 'k' else 'w'
+}.joinToString("")
+
+private fun testAnnotations(ctx: Context) {
+    ctx.open(annotationsPdf()).use { doc ->
+        val page = doc.loadPage(0)
+        val a = page.annotations()
+        check(a.size == 8, "annotations ${a.size}")
+        if (a.size == 8) {
+            check(a[0].type == "Text" && a[0].contents == "Please fix" && a[0].author == "Ann" && a[0].name == "c1" &&
+                a[0].modified == "D:20240131120000Z" && a[0].state == "" && a[0].created == "", "annotation 0 ${a[0]}")
+            check(a[0].inReplyTo == null && a[0].popup == 3 && a[0].color == Rgb(1f, 0f, 0f) && !a[0].hasFile,
+                "annotation 0 links")
+            check(a[1].inReplyTo == 0 && a[1].contents == "Done" && !a[1].replyIsGroup && a[1].color == null, "reply ${a[1]}")
+            check(a[2].inReplyTo == 0 && a[2].state == "Accepted" && a[2].stateModel == "Review" &&
+                a[2].flags == Annotation.NO_VIEW, "review state ${a[2]}")
+            check(a[3].type == "Popup" && a[3].parent == 0 && a[3].x1 == 200.0, "popup ${a[3]}")
+            check(a[4].type == "Highlight" && a[4].quads.size == 1 && a[4].opacity == 0.5f && a[4].y0 == 90.0 &&
+                a[4].y1 == 100.0, "highlight ${a[4]}")
+            check(a[4].quads.firstOrNull()?.let { it.x0 == 50.0 && it.y0 == 90.0 && it.x2 == 100.0 && it.y2 == 100.0 } == true,
+                "highlight quad")
+            check(a[5].hasFile && a[5].fileName == "notes.txt" && a[5].fileSize == 5L, "file attachment ${a[5]}")
+            check(page.annotationFile(5)?.let { String(it, Charsets.UTF_8) } == "hello", "annotation file")
+            check(page.annotationFile(0) == null && page.annotationFile(99) == null, "annotation without a file")
+            check(a.subList(6, 8).count { it.inReplyTo == null } == 1, "reply cycle cut")
+        }
+        page.close()
+
+        val at = doc.attachments()
+        check(at.size == 1 && at[0].name == "a.txt" && at[0].description == "An attachment" && at[0].fileSize == -1L &&
+            at[0].mime == "", "attachments $at")
+        check(doc.attachmentData(0)?.contentEquals(latin1("abc")) == true, "attachment data")
+        check(doc.attachmentData(1) == null && doc.attachmentData(-1) == null, "attachment out of range")
+    }
+    ctx.open(samplePdf()).use { doc ->
+        check(doc.attachments().isEmpty(), "no attachments")
+        doc.loadPage(0).use { check(it.annotations().isEmpty() && it.links().isEmpty(), "no annotations") }
+    }
+
+    // Annotations drawn by intent and filter; the list is not filtered.
+    ctx.open(annotSlotsPdf()).use { doc ->
+        val n = annotSlots.size
+        doc.loadPage(0).use { page ->
+            check(slotRow(page, n) == "kwkwwwwwkkwwww", "annotations drawn by default: ${slotRow(page, n)}")
+            val list = page.annotations()
+            check(list.size == n && list[2].flags == Annotation.PRINT, "annotation list not filtered")
+        }
+        for (intent in RenderIntent.entries) for (filter in AnnotationFilter.entries) {
+            doc.loadPage(0, annotations = filter, intent = intent).use { page ->
+                val row = slotRow(page, n)
+                check(row == expectedSlots(intent, filter), "annotations for $intent $filter: $row")
+            }
+        }
+        check(expectedSlots(RenderIntent.PRINT, AnnotationFilter.ALL) == "wwkwwwkwwkkwww", "print expectation")
+    }
+}
+
+// ---- layers ----------------------------------------------------------------------------------------------
+
+// Four squares: A (red) in layer A, B (blue) in layer B, green in A nested in B, black when both are off.
+// Layer B starts off; A and B form a radio-button group; "None" turns everything off.
+private fun layersPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] " +
+        "/Order [[(Group) 5 0 R] 6 0 R] /RBGroups [[5 0 R 6 0 R]] /Locked [6 0 R] >> " +
+        "/Configs [<< /Name (None) /BaseState /OFF >>] >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 80] /Contents 4 0 R /Resources << " +
+        "/Properties << /a 5 0 R /b 6 0 R /m 7 0 R >> /Font << $HELV >> >> >>",
+    stream("", "/OC /a BDC 1 0 0 rg 0 60 20 20 re f BT /F1 4 Tf 2 2 Td (Shown) Tj ET EMC " +
+        "/OC /b BDC 0 0 1 rg 30 60 20 20 re f BT /F1 4 Tf 30 2 Td (Hidden) Tj ET " +
+        "/OC /a BDC 0 1 0 rg 0 20 20 20 re f EMC EMC " +
+        "/OC /m BDC 0 g 30 20 20 20 re f EMC"),
+    "<< /Type /OCG /Name (Layer A) >>",
+    "<< /Type /OCG /Name (Layer B) >>",
+    "<< /Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOff >>",
+)
+
+// The colours of the four squares: 'r', 'g', 'b', 'k' or 'w'.
+private fun squares(page: Page, layers: Layers?): String {
+    val bmp = page.render(doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 80.0), 60, 80,
+        RenderOptions(format = PixelFormat.RGBA, layers = layers))
+    fun at(x: Int, y: Int): Char {
+        val o = ((80 - y) * 60 + x) * 4
+        val r = bmp.pixels[o].toInt() and 0xFF
+        val g = bmp.pixels[o + 1].toInt() and 0xFF
+        val b = bmp.pixels[o + 2].toInt() and 0xFF
+        return when {
+            r > 200 && g > 200 && b > 200 -> 'w'
+            r > 200 -> 'r'
+            g > 200 -> 'g'
+            b > 200 -> 'b'
+            else -> 'k'
+        }
+    }
+    return "${at(10, 70)}${at(40, 70)}${at(10, 30)}${at(40, 30)}"
+}
+
+// Five layers, one black square each: A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON),
+// D (no usage), L (locked, Print OFF). The default configuration's /AS applies each event's category to all of
+// them; configuration "Alt" turns everything on and B off for printing.
+private fun usagePdf(): ByteArray {
+    val all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]"
+    val auto = "/AS [<< /Event /View /OCGs $all /Category [/View] >> << /Event /Print /OCGs $all /Category [/Print] >> " +
+        "<< /Event /Export /OCGs $all /Category [/Export] >>]"
+    val content = listOf("A", "B", "C", "D", "L").mapIndexed { i, n -> "/OC /$n BDC 0 g ${i * 10} 0 10 10 re f EMC\n" }
+        .joinToString("")
+    return pdf(
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs $all /D << /OFF [7 0 R] /Locked [9 0 R] $auto >> " +
+            "/Configs [<< /Name (Alt) /BaseState /ON /AS [<< /Event /Print /OCGs [6 0 R] /Category [/Print] >>] >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 10] /Contents 4 0 R /Resources << " +
+            "/Properties << /A 5 0 R /B 6 0 R /C 7 0 R /D 8 0 R /L 9 0 R >> >> >>",
+        stream("", content),
+        "<< /Type /OCG /Name (A) /Usage << /View << /ViewState /OFF >> /Print << /PrintState /ON >> >> >>",
+        "<< /Type /OCG /Name (B) /Usage << /Print << /PrintState /OFF >> >> >>",
+        "<< /Type /OCG /Name (C) /Usage << /Export << /ExportState /ON >> >> >>",
+        "<< /Type /OCG /Name (D) >>",
+        "<< /Type /OCG /Name (L) /Usage << /Print << /PrintState /OFF >> >> >>",
+    )
+}
+
+private fun testLayers(ctx: Context) {
+    ctx.open(layersPdf()).use { doc ->
+        val page = doc.loadPage(0)
+        doc.layers().use { layers ->
+            val list = layers.layers
+            check(list.size == 2 && list[0].name == "Layer A" && list[0].visible && !list[0].locked &&
+                list[1].name == "Layer B" && !list[1].visible && list[1].locked, "layers $list")
+            val rows = layers.rows
+            check(rows.size == 3 && rows[0].layer == null && rows[0].label == "Group" && rows[0].depth == 0 &&
+                rows[1].layer == 0 && rows[1].label == null && rows[1].depth == 1 && rows[2].layer == 1 && rows[2].depth == 0,
+                "layer rows $rows")
+            check(layers.configs == listOf("None"), "layer configs ${layers.configs}")
+            check(squares(page, null) == "rwww" && squares(page, layers) == "rwww", "default layers")
+            layers.setVisible(1, true) // B on turns A off
+            check(squares(page, layers) == "wbww", "radio group: ${squares(page, layers)}")
+            check(squares(page, null) == "rwww", "renders without the layers object keep the default")
+            layers.setVisible(0, true)
+            check(!layers.layers[1].visible, "A on turns B off")
+            layers.applyConfig(0)
+            check(squares(page, layers) == "wwwk", "configuration None: ${squares(page, layers)}")
+            layers.applyConfig(null)
+            check(squares(page, layers) == "rwww", "default configuration")
+            expectStatus(Status.ARGUMENT, "configuration out of range") { layers.applyConfig(1) }
+            expectStatus(Status.ARGUMENT, "layer out of range") { layers.setVisible(2, true) }
+            page.text().use { check(it.string() == "Shown", "text of hidden layers left out: '${it.string()}'") }
+
+            // Changing the layers while other threads render with them.
+            val errors = AtomicInteger()
+            val workers = (0 until 4).map {
+                thread {
+                    try {
+                        repeat(20) { if (squares(page, layers) !in setOf("rwww", "wbww")) errors.incrementAndGet() }
+                    } catch (e: Throwable) {
+                        System.err.println("layers thread: $e")
+                        errors.incrementAndGet()
+                    }
+                }
+            }
+            repeat(40) { layers.setVisible(it % 2, true) }
+            workers.forEach { it.join() }
+            check(errors.get() == 0, "renders while layers change: ${errors.get()} errors")
+        }
+        val closed = doc.layers()
+        closed.close()
+        expectThrows<IllegalStateException>("render with closed layers") { squares(page, closed) }
+        page.close()
+    }
+
+    // Initial visibility by intent, and layers set to the states of another intent.
+    ctx.open(usagePdf()).use { doc ->
+        val shown = RenderIntent.entries.associateWith { i -> doc.loadPage(0, intent = i).use { slotRow(it, 5) } }
+        check(shown == mapOf(RenderIntent.VIEW to "wkwkk", RenderIntent.PRINT to "kwwkw", RenderIntent.EXPORT to "kkkkk"),
+            "layers by intent $shown")
+        doc.layers().use { layers ->
+            check(layers.layers.joinToString("") { if (it.visible) "1" else "0" } == "01011", "view state")
+            doc.loadPage(0).use { page ->
+                layers.applyIntent(RenderIntent.PRINT)
+                check(slotRow(page, 5, layers) == "kwwkw", "print state on a view page")
+                check(layers.layers[4].let { it.locked && !it.visible }, "automatic state of a locked layer")
+                layers.applyIntent(RenderIntent.EXPORT)
+                check(slotRow(page, 5, layers) == "kkkkk", "export state")
+                layers.applyIntent(RenderIntent.PRINT)
+                layers.applyConfig(0)
+                check(slotRow(page, 5, layers) == "kwkkk", "alternate configuration for print")
+            }
+        }
+    }
+}
+
+// ---- forms and fonts -------------------------------------------------------------------------------------
+
+private fun formPdf(): ByteArray {
+    val ap = "/AP << /N << /Yes 20 0 R /Off 20 0 R >> >>"
+    val objects = arrayListOf<Any>(
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 8 0 R 9 0 R 12 0 R 13 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [5 0 R 7 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [8 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>",
+        "<< /FT /Tx /T (name) /TU (Your name) /V (Ann) /MaxLen 20 /Subtype /Widget /Rect [10 10 110 30] /P 3 0 R /Ff 2 >>",
+        "<< /FT /Tx /T (addr) /Kids [7 0 R] >>", // 6
+        "<< /T (city) /V <FEFF004D0061006400720069006400F1> /Parent 6 0 R /Subtype /Widget /Rect [10 40 110 60] >>",
+        "<< /FT /Btn /T (agree) /V /Yes /AS /Yes /Subtype /Widget /Rect [0 0 10 10] $ap >>", // 8
+        "<< /FT /Btn /T (color) /Ff 49152 /V /blue /Kids [10 0 R 11 0 R] >>", // 9
+        "<< /Parent 9 0 R /Subtype /Widget /Rect [0 20 10 30] /AS /Off /AP << /N << /red 20 0 R /Off 20 0 R >> >> >>",
+        "<< /Parent 9 0 R /Subtype /Widget /Rect [20 20 30 30] /AS /blue /AP << /N << /Off 20 0 R /blue 20 0 R >> >> >>",
+        "<< /FT /Ch /T (list) /Ff 2097152 /Opt [[(r) (Red)] (Green)] /V [(r) (Green)] /DV (r) " +
+            "/Subtype /Widget /Rect [0 40 50 80] >>", // 12
+        "<< /FT /Sig /T (sig) /Subtype /Widget /Rect [0 0 0 0] >>", // 13
+    )
+    repeat(6) { objects += "null" }
+    objects += stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "") // 20
+    return pdf(*objects.toTypedArray())
+}
+
+private fun testForms(ctx: Context) {
+    ctx.open(formPdf()).use { doc ->
+        val f = doc.formFields()
+        check(f.size == 6, "form fields ${f.size}")
+        if (f.size == 6) {
+            check(f[0].name == "name" && f[0].label == "Your name" && f[0].type == FieldType.TEXT && f[0].value == "Ann" &&
+                f[0].maxLength == 20 && f[0].flags and FormField.REQUIRED != 0 && f[0].widgets.size == 1, "text field ${f[0]}")
+            check(f[0].widgets[0].let { it.page == 0 && it.x0 == 10.0 && it.y1 == 30.0 }, "text field widget")
+            check(f[1].name == "addr.city" && f[1].value == "Madridñ" && f[1].widgets.firstOrNull()?.page == 0 &&
+                f[1].maxLength == null, "inherited field ${f[1]}")
+            check(f[2].type == FieldType.CHECKBOX && f[2].value == "Yes" &&
+                f[2].widgets.firstOrNull()?.let { it.page == 1 && it.onState == "Yes" && it.on } == true, "check box ${f[2]}")
+            check(f[3].type == FieldType.RADIO && f[3].value == "blue" && f[3].widgets.size == 2 &&
+                f[3].widgets[0].onState == "red" && !f[3].widgets[0].on && f[3].widgets[1].onState == "blue" &&
+                f[3].widgets[1].on, "radio group ${f[3]}")
+            check(f[4].type == FieldType.LIST && f[4].flags and FormField.MULTISELECT != 0 &&
+                f[4].values == listOf("r", "Green") && f[4].defaultValue == "r", "list ${f[4]}")
+            check(f[4].options.map { it.exportValue to it.display } == listOf("r" to "Red", "Green" to "Green"),
+                "list options ${f[4].options}")
+            check(f[5].type == FieldType.SIGNATURE && !f[5].isSigned && f[5].value == "" && f[5].values.isEmpty(),
+                "signature ${f[5]}")
+        }
+        val info = doc.formInfo
+        check(info.xfa == Xfa.NONE && info.fieldCount == 6 && !info.hasCalculations && !info.hasDocumentScripts,
+            "form info $info")
+    }
+
+    // Hybrid XFA with a calculated field.
+    val hybrid = pdf(
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /XFA [(template) 6 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R] >>",
+        "<< /FT /Tx /T (a) /Subtype /Widget /Rect [0 0 10 10] /V (1) >>",
+        "<< /FT /Tx /T (sum) /Subtype /Widget /Rect [0 20 10 30] /AA << /C << /S /JavaScript /JS (x) >> >> >>",
+        "<< >>",
+    )
+    ctx.open(hybrid).use { doc ->
+        val info = doc.formInfo
+        check(info.xfa == Xfa.HYBRID && !info.needsRendering && info.hasCalculations && !info.hasScripts &&
+            info.fieldCount == 2 && !info.hasDocumentScripts, "hybrid form info $info")
+        val f = doc.formFields()
+        check(f.size == 2 && !f[0].hasCalculation && f[1].hasCalculation && !f[1].hasScripts, "calculated field")
+    }
+
+    // Document scripts without a form.
+    val scripted = pdf(
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /S /JavaScript /JS (app.alert\\(1\\);) >>",
+    )
+    ctx.open(scripted).use { doc ->
+        val info = doc.formInfo
+        check(info.hasDocumentScripts && info.xfa == Xfa.NONE && info.fieldCount == 0, "document scripts $info")
+        check(doc.formFields().isEmpty(), "no form fields")
+    }
+}
+
+private fun testFonts(ctx: Context) {
+    val fontsPdf = pdf(
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Resources 12 0 R >>",
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FontDescriptor 9 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Font /Subtype /Type3 /Encoding << /Differences [0 /a] >> /Resources << >> >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Gothic /Encoding /Identity-H /DescendantFonts [8 0 R] >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Gothic >>",
+        "<< /Type /FontDescriptor /FontFile2 3 0 R /FontFile3 1 0 R >>",
+        "<< /Type /XObject /Subtype /Form /Resources << /Font << /Z 11 0 R >> >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
+        "<< /Font << /A 4 0 R /B 5 0 R /C 6 0 R /D 7 0 R /A2 4 0 R /Bad 99 >> /XObject << /X 10 0 R >> >>",
+    )
+    ctx.open(fontsPdf).use { doc ->
+        CancelToken().use { cancel ->
+            cancel.fire()
+            expectStatus(Status.CANCELLED, "cancelled fonts") { doc.fonts(cancel) }
+        }
+        val f = doc.fonts()
+        check(f.size == 5, "fonts ${f.size}")
+        if (f.size == 5) {
+            check(f[0].name == "Arial" && f[0].subset && !f[0].embedded && f[0].type == FontType.TRUETYPE &&
+                f[0].substitute == "LiberationSans-Regular" && !f[0].substituteAvailable && f[0].page == 0, "font 0 ${f[0]}")
+            check(f[1].name == "Courier-Bold" && f[1].substitute == "LiberationMono-Bold" &&
+                f[1].encoding == "WinAnsiEncoding", "font 1 ${f[1]}")
+            check(f[2].type == FontType.TYPE3 && f[2].embedded && f[2].substitute == "" && f[2].encoding == "custom" &&
+                f[2].name == "", "font 2 ${f[2]}")
+            check(f[3].type == FontType.CID_TYPE0 && f[3].composite && f[3].encoding == "Identity-H", "font 3 ${f[3]}")
+            check(f[4].name == "Times-Roman", "font 4 ${f[4]}")
+        }
+    }
+}
+
+// ---- structure, images and text details -----------------------------------------------------------------
+
+private fun taggedPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R /Lang (en-US) >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /StructParents 0 /Resources << " +
+        "/Font << $HELV >> /XObject << /Im0 10 0 R >> /Properties << /fig << /MCID 2 >> >> >> >>",
+    stream("", "/H1 << /MCID 0 >> BDC BT /F1 20 Tf 40 700 Td (Title) Tj ET EMC " +
+        "/P << /MCID 1 >> BDC BT /F1 10 Tf 40 680 Td (Body text) Tj ET EMC " +
+        "/Figure /fig BDC q 100 0 0 50 40 500 cm /Im0 Do Q EMC " +
+        "/Artifact BMC BT /F1 8 Tf 40 20 Td (Footer) Tj ET EMC"),
+    "<< /Type /StructTreeRoot /K 6 0 R /RoleMap << /Heading1 /H1 /MyPara /Para /Para /P >> >>",
+    "<< /Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R] >>",
+    "<< /Type /StructElem /S /Heading1 /P 6 0 R /Pg 3 0 R /K 0 /T (Intro) >>",
+    "<< /Type /StructElem /S /MyPara /P 6 0 R /Pg 3 0 R /K [1 << /Type /OBJR /Obj 11 0 R >>] /Lang (es-ES) " +
+        "/ActualText (Body text!) >>",
+    "<< /Type /StructElem /S /Figure /P 6 0 R /Pg 3 0 R /K [<< /Type /MCR /MCID 2 >> 6 0 R] /Alt (A chart) " +
+        "/A << /O /Layout /BBox [140 550 40 500] >> >>",
+    stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        byteArrayOf(-128, -128, -128, -128)),
+    "<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] >>",
+)
+
+private fun testStructure(ctx: Context) {
+    ctx.open(taggedPdf()).use { doc ->
+        val s = doc.structure()
+        val e = s.elements
+        check(s.marked && e.size == 4, "structure ${e.size}")
+        if (e.size == 4) {
+            check(e[0].type == "Document" && e[0].role == "Document" && e[0].parent == null && e[0].items.size == 3 &&
+                e[0].lang == "en-US", "element 0 ${e[0]}")
+            check(e[1].type == "Heading1" && e[1].role == "H1" && e[1].title == "Intro" && e[1].parent == 0 &&
+                e[1].depth == 1 && e[1].page == 0, "element 1 ${e[1]}")
+            check(e[2].role == "P" && e[2].lang == "es-ES" && e[2].actualText == "Body text!" && e[2].items.size == 2,
+                "element 2 ${e[2]}")
+            check(e[2].items[0].let { it.kind == StructItemKind.CONTENT && it.mcid == 1 && it.page == 0 } &&
+                e[2].items[1].let { it.kind == StructItemKind.OBJECT && it.objectNumber == 11L }, "element 2 items")
+            check(e[3].role == "Figure" && e[3].alt == "A chart" && e[3].hasBbox && e[3].x0 == 40.0 && e[3].y0 == 500.0 &&
+                e[3].x1 == 140.0 && e[3].y1 == 550.0 && e[3].items.size == 1 && !e[3].items[0].inForm, "figure ${e[3]}")
+            check(e[0].items[2].kind == StructItemKind.ELEMENT && e[0].items[2].element == 3, "child element item")
+        }
+        doc.loadPage(0).use { page ->
+            page.text().use { t ->
+                val body = t.findMcid(1)
+                check(body != null && t.string(body.index, body.count) == "Body text", "marked content 1")
+                val title = t.findMcid(0)
+                check(title != null && t.string(title.index, title.count) == "Title", "marked content 0")
+                check(t.findMcid(2) == null, "no text with mcid 2")
+                val footer = t.find("Footer")
+                check(footer != null && t.char(footer.index).mcid == -1, "artifact without mcid")
+                if (body != null) check(t.char(body.index).mcid == 1, "char mcid")
+                val blocks = t.blocks()
+                check(blocks.any { it.kind == BlockKind.HEADING && it.element == 1 }, "heading block from the structure $blocks")
+            }
+            val images = page.images()
+            check(images.size == 1 && images[0].mcid == 2, "image mcid $images")
+        }
+    }
+    ctx.open(samplePdf()).use { doc ->
+        val s = doc.structure()
+        check(!s.marked && s.elements.isEmpty(), "untagged structure")
+    }
+}
+
+private fun testImages(ctx: Context) {
+    val gray = ByteArray(16) { (it * 16).toByte() }
+    val bytes = pages(
+        listOf("q 200 0 0 200 100 150 cm /Im0 Do Q q 1 0 0 1 400 600 cm /Fm0 Do Q"),
+        "/XObject << /Im0 5 0 R /Fm0 6 0 R >>",
+        listOf(
+            stream("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8", gray),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [50 0 0 25 0 0] /Resources << /XObject << /Im0 5 0 R >> >>",
+                "/Im0 Do"),
+        ),
+    )
+    ctx.open(bytes).use { doc ->
+        doc.loadPage(0).use { page ->
+            val im = page.images()
+            check(im.size == 2, "images ${im.size}")
+            if (im.size == 2) {
+                check(im[0].x0 == 100.0 && im[0].y0 == 150.0 && im[0].x1 == 300.0 && im[0].y1 == 350.0 && im[0].width == 4 &&
+                    im[0].height == 4 && !im[0].stencil && im[0].mcid == -1, "image 0 ${im[0]}")
+                check(im[1].x0 == 400.0 && im[1].y0 == 600.0 && im[1].x1 == 450.0 && im[1].y1 == 625.0, "image 1 ${im[1]}")
+                check(im[1].matrix[0] == 50.0 && im[1].matrix[3] == 25.0 && im[1].matrix[4] == 400.0 && im[1].matrix[5] == 600.0,
+                    "image 1 matrix")
+            }
+        }
+    }
+    ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
+}
+
+private fun testTextDetails(ctx: Context) {
+    val bytes = pages(
+        listOf("BT /F1 20 Tf 72 700 Td [(Hello) -400 (World)] TJ ( again) Tj 0 -24 Td (second line) Tj " +
+            "0 -200 Td (Far \\351t\\351) Tj ET"),
+        "/Font << $HELV >>",
+    )
+    ctx.open(bytes).use { doc ->
+        val t = doc.loadPage(0).use { it.text() }
+        t.use {
+            check(t.string() == "Hello World again\nsecond line\n\nFar été", "text '${t.string()}'")
+            val c = t.char(0)
+            check(c.codePoint == 'H'.code && Math.abs(c.quad.x0 - 72) < 0.01 && Math.abs(c.quad.y0 - 696) < 1.5 &&
+                c.quad.y3 > 710 && c.quad.x1 > 80 && c.quad.x1 < 90 && Math.abs(c.fontSize - 20) < 0.01 && c.line == 0,
+                "char 0 $c")
+            val space = t.char(5)
+            check(space.codePoint == ' '.code && space.flags and TextChar.SYNTHETIC != 0, "synthetic space $space")
+            val second = t.find("second")!!.index
+            check(t.char(second).line == 1 && t.char(second).block == 0, "second line")
+            val far = t.find("far")!!.index
+            check(t.char(far).line == 2 && t.char(far).block == 1, "second block")
+            val all = t.chars()
+            check(all.size == t.count && all[0] == c && all[far] == t.char(far), "all chars")
+            check(t.chars(t.count - 2, 10).size == 2 && t.chars(-5, 6).size == 1 && t.chars(0, 0).isEmpty(), "char ranges")
+            expectStatus(Status.ARGUMENT, "char out of range") { t.char(t.count) }
+            check(String(Character.toChars(all[far + 4].codePoint)) == "é", "Latin-1 code point")
+
+            val font = t.font(c.font)
+            check(font != null && font.name.contains("Helvetica") && !font.bold && !font.italic, "font $font")
+            check(t.font(-1) == null && t.font(1000) == null, "font out of range")
+
+            val w = t.find("world")!!.index
+            val wc = t.char(w)
+            check(t.hit((wc.quad.x0 + wc.quad.x2) / 2, (wc.quad.y0 + wc.quad.y2) / 2) == w, "hit W")
+            check(t.hit(300.0, 400.0, 5.0) == null && t.hit(71.0, 705.0, 5.0) == 0, "hit near and far")
+            check(t.word(w + 2) == TextRange(w, 5), "word ${t.word(w + 2)}")
+            check(t.word(5) == null, "no word at a space")
+
+            val from = t.find("again")!!.index
+            val sel = t.selection(from, t.find("line")!!.index + 4 - from)
+            check(sel.size == 2 && sel[1].y0 < sel[0].y0 - 20, "selection $sel")
+            check(t.selection(0, 0).isEmpty(), "empty selection")
+
+            val blocks = t.blocks()
+            check(blocks.size == 2 && blocks[0].first == 0 && blocks[1].first == far && blocks[1].count == 7 &&
+                !blocks[0].rtl && blocks[0].table == -1 && blocks[0].element == -1, "blocks $blocks")
+            check(blocks[0].x0 < 73 && blocks[0].y1 > 710 && Math.abs(blocks[0].fontSize - 20) < 0.01, "block geometry")
+        }
+    }
+}
+
+// ---- repairs, readers and descriptors ---------------------------------------------------------------------
+
+private fun testRepairs(ctx: Context) {
+    val bytes = samplePdf()
+    ctx.open(bytes).use { doc ->
+        doc.loadPage(0).use { check(it.problems == 0 && it.dropped == 0, "no problems") }
+        check(doc.repairs().isEmpty(), "no repairs")
+    }
+    // Cut before the cross-reference table, with an unknown operator on page 1.
+    val text = String(bytes, Charsets.ISO_8859_1)
+    val damaged = latin1(text.substring(0, text.indexOf("xref\n")).replace(" rg", " zz"))
+    ctx.open(damaged).use { doc ->
+        check(doc.info.repaired, "repaired info")
+        val r = doc.repairs()
+        check(r.all { it.count > 0 } && r.map { it.code }.containsAll(listOf(RepairCode.XREF_REBUILT, RepairCode.TRAILER_MISSING)),
+            "repairs $r")
+        check(r.zipWithNext().all { (a, b) -> a.rawCode < b.rawCode }, "repairs in code order")
+        doc.loadPage(0).use { check(it.problems == Page.PROBLEM_CONTENT_SYNTAX, "content syntax problem ${it.problems}") }
+        doc.loadPage(1).use { check(it.problems == 0, "page without problems") }
+    }
+}
+
+private class BytesReader(private val data: ByteArray, private val chunk: Int = 100) : DocumentReader {
+    var closes = 0
+    var reads = 0
+    var fail = false
+    var throwAt = -1L
+    override val length: Long
+        get() = data.size.toLong()
+
+    override fun read(offset: Long, buffer: ByteBuffer): Int {
+        ++reads
+        if (fail) return 0
+        if (throwAt in offset until offset + buffer.remaining()) throw IOException("read error at $throwAt")
+        val n = minOf(buffer.remaining(), chunk, data.size - offset.toInt())
+        buffer.put(data, offset.toInt(), n)
+        return n
+    }
+
+    override fun close() {
+        ++closes
+    }
+}
+
+private fun testReader(ctx: Context) {
+    val bytes = samplePdf()
+    val reader = BytesReader(bytes)
+    ctx.open(reader).use { doc ->
+        check(doc.pageCount == 3 && doc.metadata("Title") == "Kotlin test", "document from a reader")
+        check(reader.reads >= bytes.size / 100, "short reads: ${reader.reads}")
+        doc.loadPage(0).use { p -> p.text().use { check(it.string().contains("widget"), "text from a reader") } }
+    }
+    check(reader.closes == 1, "reader closed once: ${reader.closes}")
+
+    val failing = BytesReader(bytes).apply { fail = true }
+    expectStatus(Status.IO, "failing reader") { ctx.open(failing) }
+    check(failing.closes == 1, "failing reader closed")
+
+    val throwing = BytesReader(bytes).apply { throwAt = 1000 }
+    expectThrows<IOException>("reader exception") { ctx.open(throwing) }
+    check(throwing.closes == 1, "throwing reader closed")
+
+    val encrypted = BytesReader(encryptedPdf())
+    expectStatus(Status.PASSWORD, "reader without password") { ctx.open(encrypted) }
+    ctx.open(BytesReader(encryptedPdf()), "secret").use { check(it.info.encrypted, "encrypted from a reader") }
+
+    // A reader whose close throws, read from another thread.
+    val quiet = object : DocumentReader {
+        override val length = bytes.size.toLong()
+        override fun read(offset: Long, buffer: ByteBuffer): Int {
+            val n = minOf(buffer.remaining(), bytes.size - offset.toInt())
+            buffer.put(bytes, offset.toInt(), n)
+            return n
+        }
+        override fun close() = throw IllegalStateException("ignored")
+    }
+    var count = 0
+    thread { ctx.open(quiet).use { count = it.pageCount } }.join()
+    check(count == 3, "reader on another thread, close exception ignored")
+
+    val closedCtx = Context()
+    closedCtx.close()
+    val unused = BytesReader(bytes)
+    expectThrows<IllegalStateException>("reader with a closed context") { closedCtx.open(unused) }
+    check(unused.closes == 1, "reader closed when the context is closed")
+}
+
+// The POSIX descriptor of an open file, through reflection; null when it is not accessible.
+private fun descriptorOf(fd: FileDescriptor): Int? {
+    for (name in listOf("fd", "descriptor")) {
+        try {
+            val f = FileDescriptor::class.java.getDeclaredField(name)
+            f.isAccessible = true
+            return f.getInt(fd)
+        } catch (_: Exception) {
+        }
+    }
+    return null
+}
+
+private fun testFd(ctx: Context, file: File) {
+    if (System.getProperty("os.name").orEmpty().startsWith("Windows")) return
+    RandomAccessFile(file, "r").use { raf ->
+        val fd = descriptorOf(raf.fd)
+        check(fd != null, "file descriptor accessible")
+        if (fd == null) return
+        val doc = ctx.openFd(fd)
+        raf.close() // the descriptor may be closed once the document is open
+        doc.use {
+            check(it.pageCount == 3, "document from a descriptor")
+            it.loadPage(0).use { p -> check(p.render(30).argb()[19 * 30 + 1] == 0xFFFF0000.toInt(), "render from a descriptor") }
+        }
+    }
+    expectStatus(Status.ARGUMENT, "bad descriptor") { ctx.openFd(-1) }
 }
 
 private fun testCancel(doc: Document) {
@@ -488,6 +1232,17 @@ fun main(args: Array<String>) {
                 testCancel(doc)
             }
             testPasswords(ctx)
+            testLinks(ctx)
+            testAnnotations(ctx)
+            testLayers(ctx)
+            testForms(ctx)
+            testFonts(ctx)
+            testStructure(ctx)
+            testImages(ctx)
+            testTextDetails(ctx)
+            testRepairs(ctx)
+            testReader(ctx)
+            testFd(ctx, file)
         }
         testClosed(bytes)
         testThreads(bytes)

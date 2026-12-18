@@ -78,8 +78,9 @@ cat >"$STAGE/proguard.txt" <<EOF
 -keep class com.securecmd.laminapdf.LaminaException { <init>(int, byte[]); }
 -keep interface com.securecmd.laminapdf.SearchSink { *; }
 -keep interface com.securecmd.laminapdf.ChunkSink { *; }
--keep interface com.securecmd.laminapdf.OutlineSink { *; }
 -keep interface com.securecmd.laminapdf.ToolSink { *; }
+-keep interface com.securecmd.laminapdf.DocumentReader { *; }
+-keep class com.securecmd.laminapdf.Packed { <init>(int[], double[], byte[][]); }
 EOF
 
 rm -f "$AAR"

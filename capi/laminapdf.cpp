@@ -166,6 +166,10 @@ struct lp_signatures {
     SignatureReport r;
 };
 
+struct lp_revisions {
+    std::vector<lp_revision> r;
+};
+
 struct lp_fonts {
     std::vector<FontInfo> f;
     std::vector<std::string> substitute;  // per font
@@ -217,6 +221,20 @@ lp_status openStatus(const std::string& err) {
 }
 
 // Opens a document over 'src'. On failure the release callback is not called here: the caller decides.
+// The first bytes of another document's source; keeps that document alive.
+class PrefixSource final : public ByteSource {
+public:
+    PrefixSource(lp_document* d, size_t n) : d_(d), n_(n) { d_->refs.fetch_add(1); }
+    ~PrefixSource() override { docRelease(d_); }
+    const uint8_t* data() const override { return d_->doc->source().data(); }
+    size_t size() const override { return n_; }
+    void release(const uint8_t* p, size_t n) const override { d_->doc->source().release(p, n); }
+
+private:
+    lp_document* d_;
+    size_t n_;
+};
+
 lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out) {
     std::string err;
     std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "");
@@ -1748,6 +1766,62 @@ lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signatur
     out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
     out->visible = x.visible;
     return LP_OK;
+}
+
+// ---------------------------------------------------------------- revisions
+
+lp_status lp_document_revisions(lp_document* d, lp_revisions** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto r = std::make_unique<lp_revisions>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!d->doc->repaired())
+            for (const Document::Revision& v : d->doc->revisions()) {
+                lp_revision x;
+                lp_revision_init(&x);
+                x.length = v.end;
+                for (const Document::RevisionEntry& e : v.entries) ++(e.type == 0 ? x.freed : x.objects);
+                r->r.push_back(x);
+            }
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_revisions_close(lp_revisions* r) { delete r; }
+
+int lp_revisions_count(const lp_revisions* r) { return r ? int(r->r.size()) : 0; }
+
+void lp_revision_init(lp_revision* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+lp_status lp_revisions_get(const lp_revisions* r, int i, lp_revision* out) {
+    if (!r || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or revision size too small");
+    if (i < 0 || size_t(i) >= r->r.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_revision& x = r->r[size_t(i)];
+    out->length = x.length;
+    out->objects = x.objects;
+    out->freed = x.freed;
+    return LP_OK;
+}
+
+lp_status lp_document_open_revision(lp_document* d, int i, const char* password, lp_document** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    uint64_t end = 0;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const auto& revs = d->doc->revisions();
+        if (d->doc->repaired() || i < 0 || size_t(i) >= revs.size()) return fail(LP_ERR_ARGUMENT, "no such revision");
+        end = revs[size_t(i)].end;
+    }
+    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out);
+    LP_GUARD_END
 }
 
 // ---------------------------------------------------------------- page structure

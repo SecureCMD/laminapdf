@@ -888,6 +888,29 @@ LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_sign
 LP_API void lp_signature_widget_init(lp_signature_widget* widget);
 LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
 
+/* ---- revisions -------------------------------------------------------------------------------------- */
+
+/* The document's revisions: the original and one per incremental update, oldest first. A revision is the file
+   from its start up to the end of an update; lp_signature.revision gives the revision a signature signs.
+   A file whose cross-reference was rebuilt, or whose chain of updates cannot be followed, has none. */
+typedef struct lp_revisions lp_revisions;
+
+typedef struct lp_revision {
+    uint32_t size;
+    uint64_t length;   /* bytes of the file up to the end of the revision                            */
+    int objects;       /* objects the revision writes                                                */
+    int freed;         /* objects the revision marks free                                            */
+} lp_revision;
+
+LP_API lp_status lp_document_revisions(lp_document* doc, lp_revisions** out);
+LP_API void lp_revisions_close(lp_revisions* revs);
+LP_API int lp_revisions_count(const lp_revisions* revs);
+LP_API void lp_revision_init(lp_revision* rev);
+LP_API lp_status lp_revisions_get(const lp_revisions* revs, int index, lp_revision* out);
+/* Opens the document as it was at revision 'index' (from lp_document_revisions): its own document, which reads
+   the bytes of 'doc' and keeps it alive until it is closed. password as for lp_document_open_file. */
+LP_API lp_status lp_document_open_revision(lp_document* doc, int index, const char* password, lp_document** out);
+
 /* ---- metadata --------------------------------------------------------------------------------------- */
 
 /* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",

@@ -15,6 +15,7 @@ workflow:
 
 linux:
   stage: test
+  tags: [docker]
   script:
     - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     - cmake --build build --parallel
@@ -22,6 +23,7 @@ linux:
 
 sanitizers:
   stage: test
+  tags: [ebro]
   rules:
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"
   script:

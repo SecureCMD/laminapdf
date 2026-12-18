@@ -116,7 +116,7 @@ TEST_CASE("document: repair of broken cross-reference data") {
     auto d = openStr(pdf, err);
     CHECK(d != nullptr);
     if (!d) return;
-    CHECK(d->repaired());
+    CHECK(d->repairCount(Repair::XrefOffset) > 0);
     CHECK_EQ(d->pageCount(), 2u);
     // No xref and no trailer at all: the catalog is found by scanning.
     std::string bare = twoPageDoc().build();

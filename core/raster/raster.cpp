@@ -593,7 +593,44 @@ private:
 
     void emitFill(const DL& d, const Cmd& c, const Mat& M) {
         PathData pd = pathOf(d, c, M, 1.f);
+        if (thinFull_ && thinFill(pd, M)) return;
         emitFillRaw(pd.verbs, pd.nv, pd.pts, M);
+    }
+
+    // A fill of a few straight edges, thinner than a pixel across one of the pixel axes and a few pixels long
+    // along the other: drawn as its box, one pixel across and opaque there.
+    static constexpr uint32_t kThinFillMaxPoints = 8;
+    static constexpr float kThinFillMinLength = 4.f;  // device pixels
+    bool thinFill(const PathData& pd, const Mat& M) {
+        if (pd.nv < 3 || pd.nv > kThinFillMaxPoints + 1 || Verb(pd.verbs[0]) != Verb::Move) return false;
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        const float* p = pd.pts;
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Close) {
+                if (i + 1 != pd.nv) return false;
+                break;
+            }
+            if ((v == Verb::Move) != (i == 0) || v == Verb::Cubic) return false;
+            const Pt q = xf(M, p[0], p[1]);
+            p += 2;
+            x0 = std::min(x0, q.x), x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
+        }
+        const float thin = std::min(x1 - x0, y1 - y0), lng = std::max(x1 - x0, y1 - y0);
+        if (!(thin < vpx_) || !(lng >= kThinFillMinLength * vpx_) || !std::isfinite(x0 + x1 + y0 + y1)) return false;
+        auto snap = [&](float& a, float& b) {
+            if (b - a >= vpx_) return;
+            a = std::floor((a + b) * 0.5f / vpx_) * vpx_;  // the pixel under the middle
+            b = a + vpx_;
+        };
+        snap(x0, x1);
+        snap(y0, y1);
+        line(x0, y0, x1, y0);
+        line(x1, y0, x1, y1);
+        line(x1, y1, x0, y1);
+        line(x0, y1, x0, y0);
+        return true;
     }
 
     // ---- dense outlines -------------------------------------------------------------------------

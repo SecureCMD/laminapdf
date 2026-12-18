@@ -1102,3 +1102,22 @@ TEST_CASE("text: tokens divided between the streams of a page") {
     lp_text_close(t);
     lp_page_close(pg);
 }
+
+TEST_CASE("text: MacRoman encoding, alone and as the base of Differences") {
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >> "
+        "/F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding "
+        "/BaseEncoding /MacRomanEncoding /Differences [65 /Eacute] >> >> >>";
+    const std::string mac = "\x87\x8E\x92\x97\x9C\x96 \xD2Le\x97n\xD3 Do\x96" "a \xDEn \xD0 \xD1";
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td (" + mac + ") Tj ET BT /F2 20 Tf 72 600 Td (A\x8E\xA5) Tj ET"}, resources));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK(s.find("\xC3\xA1\xC3\xA9\xC3\xAD\xC3\xB3\xC3\xBA\xC3\xB1") != std::string::npos);    // áéíóúñ
+    CHECK(s.find("\xE2\x80\x9CLe\xC3\xB3n\xE2\x80\x9D Do\xC3\xB1" "a") != std::string::npos);  // “León” Doña
+    CHECK((s.find("\xEF\xAC\x81n") != std::string::npos || s.find("fin") != std::string::npos));  // ﬁn
+    CHECK(s.find("\xE2\x80\x93 \xE2\x80\x94") != std::string::npos);                             // – —
+    CHECK(s.find("\xC3\x89\xC3\xA9\xE2\x80\xA2") != std::string::npos);                          // Éé•
+    lp_text_close(t);
+}

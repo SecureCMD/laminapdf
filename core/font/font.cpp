@@ -60,6 +60,25 @@ uint32_t winAnsiUnicode(uint32_t code) {
     return code;
 }
 
+// MacRomanEncoding glyph names for 0x80..0xFF (0x20..0x7E as WinAnsi).
+const char* const kMacRoman[128] = {
+    "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute", "agrave",
+    "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave", "ecircumflex", "edieresis",
+    "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex", "odieresis",
+    "otilde", "uacute", "ugrave", "ucircumflex", "udieresis", "dagger", "degree", "cent", "sterling", "section",
+    "bullet", "paragraph", "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal",
+    "AE", "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff", "summation",
+    "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash", "questiondown",
+    "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta", "guillemotleft", "guillemotright",
+    "ellipsis", "space", "Agrave", "Atilde", "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft",
+    "quotedblright", "quoteleft", "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction",
+    "currency", "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase",
+    "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute",
+    "Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex",
+    "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
+    "ogonek", "caron",
+};
+
 // StandardEncoding: differences from WinAnsi in 0x20..0x7F, and its own upper half.
 const char* standardName(uint32_t c) {
     if (c == 0x27) return "quoteright";
@@ -85,7 +104,8 @@ const char* standardName(uint32_t c) {
 const char* baseName(int enc, uint32_t c) {
     if (c < 0x20 || c > 0xFF) return "";
     if (enc == 2) return standardName(c);
-    return kWinAnsi[c - 0x20];  // WinAnsi; MacRoman approximated by WinAnsi
+    if (enc == 3) return c >= 0x80 ? kMacRoman[c - 0x80] : c == 0x7F ? "" : kWinAnsi[c - 0x20];
+    return kWinAnsi[c - 0x20];
 }
 
 // Glyph name -> Unicode (subset of the Adobe Glyph List sufficient for Latin text).
@@ -100,7 +120,8 @@ uint32_t nameToUnicode(const std::string& n) {
             {"ogonek", 0x2DB}, {"caron", 0x2C7}, {"minus", 0x2212}, {"nbspace", 0xA0}, {"sfthyphen", 0xAD},
             {"Delta", 0x394}, {"Omega", 0x3A9}, {"mu1", 0xB5}, {"micro", 0xB5}, {"pi", 0x3C0}, {"approxequal", 0x2248},
             {"lessequal", 0x2264}, {"greaterequal", 0x2265}, {"notequal", 0x2260}, {"infinity", 0x221E},
-            {"radical", 0x221A}, {"summation", 0x2211}, {"partialdiff", 0x2202}, {"degree", 0xB0}, {"diameter", 0x2300}};
+            {"radical", 0x221A}, {"summation", 0x2211}, {"partialdiff", 0x2202}, {"degree", 0xB0}, {"diameter", 0x2300},
+            {"product", 0x220F}, {"integral", 0x222B}, {"lozenge", 0x25CA}, {"apple", 0xF8FF}};
         for (auto& e : extra) t.emplace(e.first, e.second);
         return t;
     }();

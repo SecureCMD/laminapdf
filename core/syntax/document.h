@@ -146,10 +146,16 @@ private:
     };
 
     bool loadXref(std::string& err);
-    bool loadXrefAt(uint64_t off, int depth);
+    bool loadXrefChain(uint64_t first);
+    // One section at 'off' (a table with its trailer, or a stream); 'hybridStream': the /XRefStm of a table.
+    bool loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream = false);
     bool loadXrefTable(const uint8_t* p);
     bool loadXrefStream(const Stream* s);
     bool repair();
+    // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
+    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
+    bool objectHeaderAt(uint64_t off, uint32_t num);
+    bool relocateObject(uint32_t num, uint64_t off, uint64_t& at);
     void loadPages();
     bool recoverPages();
     void loadOptionalContent(const Dict* root);
@@ -221,6 +227,8 @@ private:
     std::atomic<uint32_t> repairs_[kRepairKinds]{};
     std::mutex repairMu_;  // guards repairSeen_ only
     std::unordered_set<uint64_t> repairSeen_;
+    bool scanned_ = false;  // scanIndex_ built (by relocateObject)
+    std::vector<std::pair<uint32_t, uint64_t>> scanIndex_;  // (object number, header offset), sorted
 };
 
 }  // namespace lamina

@@ -36,7 +36,8 @@ constexpr uint32_t kMaxObjects = 50'000'000;
 constexpr size_t kOpenWalkPages = 64;
 // Compressed size from which decodeRows inflates on a helper thread.
 constexpr size_t kRowPipeMin = size_t(1) << 20;
-constexpr int kMaxXrefChain = 32;
+// Cross-reference sections followed through /Prev: one per incremental update.
+constexpr size_t kMaxXrefSections = 1 << 16;
 
 std::vector<uint8_t> strBytes(const Obj& o) {
     std::string t;
@@ -235,19 +236,41 @@ bool Document::loadXref(std::string& err) {
     }
     Parser ps{found + 9, data_ + size_, &arena_};
     int64_t off;
-    if (!ps.readInt(off) || off <= 0 || uint64_t(off) >= size_ || !loadXrefAt(uint64_t(off), 0) || trailer_.isNull()) {
+    if (!ps.readInt(off) || off <= 0 || uint64_t(off) >= size_ || !loadXrefChain(uint64_t(off)) || trailer_.isNull()) {
         noteRepair(Repair::XrefDamaged, uint64_t(found - data_));
         return false;
     }
     return true;
 }
 
-bool Document::loadXrefAt(uint64_t off, int depth) {
-    if (depth > kMaxXrefChain || off >= size_) return false;
+bool Document::loadXrefChain(uint64_t first) {
+    std::unordered_set<uint64_t> seen;
+    uint64_t off = first;
+    for (bool head = true;; head = false) {
+        if (off >= size_ || seen.size() >= kMaxXrefSections || !seen.insert(off).second) {
+            if (head) return false;
+            noteRepair(Repair::XrefDamaged, off);  // out of the file, or a /Prev loop
+            break;
+        }
+        Obj trailer;
+        if (!loadXrefSection(off, trailer)) {
+            if (head) return false;
+            noteRepair(Repair::XrefDamaged, off);
+            break;
+        }
+        if (trailer_.isNull()) trailer_ = trailer;
+        const Obj* prev = trailer.d->get("Prev");
+        if (!prev || !prev->isNum() || prev->num() <= 0) break;
+        off = uint64_t(toInt64(prev->num()));
+    }
+    return true;
+}
+
+bool Document::loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream) {
+    if (off >= size_) return false;
     Parser ps{data_ + off, data_ + size_, &arena_};
     ps.skipWs();
-    Obj trailer;
-    if (ps.keyword("xref")) {
+    if (!hybridStream && ps.keyword("xref")) {
         if (!loadXrefTable(ps.p)) return false;
         const uint8_t* e = data_ + size_;
         const uint8_t* t = nullptr;
@@ -260,22 +283,21 @@ bool Document::loadXrefAt(uint64_t off, int depth) {
         Parser tp{t, e, &arena_};
         trailer = tp.parse();
         if (trailer.t != ObjType::Dct) return false;
-        if (const Obj* xs = trailer.d->get("XRefStm"); xs && xs->isNum() && xs->num() > 0)
-            if (!loadXrefAt(uint64_t(toInt64(xs->num())), depth + 1))
+        // A hybrid file: the stream adds the entries of this section that the table leaves out.
+        if (const Obj* xs = trailer.d->get("XRefStm"); xs && xs->isNum() && xs->num() > 0) {
+            Obj ignored;
+            if (!loadXrefSection(uint64_t(toInt64(xs->num())), ignored, true))
                 noteRepair(Repair::XrefDamaged, uint64_t(toInt64(xs->num())));
-    } else {
-        int64_t num, gen;
-        if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return false;
-        Obj o = parseIndirectAt(off);
-        if (o.t != ObjType::Strm) return false;
-        if (!loadXrefStream(o.s)) return false;
-        trailer.t = ObjType::Dct;
-        trailer.d = o.s->dict;
+        }
+        return true;
     }
-    if (trailer_.isNull()) trailer_ = trailer;
-    if (const Obj* prev = trailer.d->get("Prev"); prev && prev->isNum() && prev->num() > 0)
-        if (!loadXrefAt(uint64_t(toInt64(prev->num())), depth + 1))
-            noteRepair(Repair::XrefDamaged, uint64_t(toInt64(prev->num())));
+    int64_t num, gen;
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return false;
+    Obj o = parseIndirectAt(off);
+    if (o.t != ObjType::Strm) return false;
+    if (!loadXrefStream(o.s)) return false;
+    trailer.t = ObjType::Dct;
+    trailer.d = o.s->dict;
     return true;
 }
 
@@ -389,28 +411,17 @@ bool Document::repair() {
     xref_.clear();
     trailer_ = Obj();
     const uint8_t* e = data_ + size_;
-    for (const uint8_t* q = data_; q + 4 < e; ++q) {
-        if (q > data_ && q[0] == 'o' && q[1] == 'b' && q[2] == 'j' && !isRegular(q[3])) {
-            const uint8_t* b = q - 1;  // walk back over "num gen "
-            while (b > data_ && isWs(*b)) --b;
-            while (b > data_ && isDigit(*b)) --b;
-            while (b > data_ && isWs(*b)) --b;
-            const uint8_t* ns = b;
-            while (ns > data_ && isDigit(ns[-1])) --ns;
-            if (ns >= b + 1 || !isDigit(*ns)) continue;
-            Parser ps{ns, e, &arena_};
-            int64_t num, gen;
-            if (!ps.readInt(num) || !ps.readInt(gen) || num <= 0 || num > int64_t(objectLimit(size_)) || gen < 0) continue;
-            if (xref_.size() <= size_t(num)) xref_.resize(size_t(num) + 1);
-            if (xref_[size_t(num)].type == 1 && xref_[size_t(num)].off != uint64_t(ns - data_))
-                noteRepair(Repair::DuplicateObject, uint64_t(num));
-            xref_[size_t(num)] = {uint64_t(ns - data_), 0, 1};
-        } else if (q[0] == 't' && q + 7 <= e && memcmp(q, "trailer", 7) == 0) {
+    scanObjects([&](uint32_t num, uint64_t at) {
+        if (xref_.size() <= num) xref_.resize(size_t(num) + 1);
+        if (xref_[num].type == 1 && xref_[num].off != at) noteRepair(Repair::DuplicateObject, num);
+        xref_[num] = {at, 0, 1};
+    });
+    for (const uint8_t* q = data_; q + 7 <= e; ++q)
+        if (q[0] == 't' && memcmp(q, "trailer", 7) == 0) {
             Parser tp{q + 7, e, &arena_};
             Obj t = tp.parse();
             if (t.t == ObjType::Dct && t.d->get("Root")) trailer_ = t;
         }
-    }
     resetCaches();
     {
         uint64_t bestXrefOff = 0;
@@ -460,17 +471,70 @@ bool Document::repair() {
 
 // ---------------------------------------------------------------- objects
 
+void Document::scanObjects(const std::function<void(uint32_t, uint64_t)>& found) {
+    const uint8_t* e = data_ + size_;
+    for (const uint8_t* q = data_ + 1; q + 4 < e; ++q) {
+        if (q[0] != 'o' || q[1] != 'b' || q[2] != 'j' || isRegular(q[3])) continue;
+        const uint8_t* b = q - 1;  // walk back over "num gen "
+        while (b > data_ && isWs(*b)) --b;
+        while (b > data_ && isDigit(*b)) --b;
+        while (b > data_ && isWs(*b)) --b;
+        const uint8_t* ns = b;
+        while (ns > data_ && isDigit(ns[-1])) --ns;
+        if (ns >= b + 1 || !isDigit(*ns)) continue;
+        Parser ps{ns, e, &arena_};
+        int64_t num, gen;
+        if (!ps.readInt(num) || !ps.readInt(gen) || num <= 0 || num > int64_t(objectLimit(size_)) || gen < 0) continue;
+        found(uint32_t(num), uint64_t(ns - data_));
+    }
+}
+
+bool Document::objectHeaderAt(uint64_t off, uint32_t num) {
+    if (off >= size_) return false;
+    if (off > 0 && isDigit(data_[off - 1])) return false;
+    Parser ps{data_ + off, data_ + size_, &arena_};
+    int64_t n, gen;
+    return ps.readInt(n) && ps.readInt(gen) && ps.keyword("obj") && n == int64_t(num);
+}
+
+// The object a cross-reference entry misses: the nearest header for it around the entry's offset, else the
+// definition nearest to that offset anywhere in the file.
+bool Document::relocateObject(uint32_t num, uint64_t off, uint64_t& at) {
+    constexpr uint64_t kWindow = 4096;
+    const uint64_t lo = off > kWindow ? off - kWindow : 0, hi = std::min<uint64_t>(off + kWindow, size_);
+    bool have = false;
+    for (uint64_t q = lo; q < hi; ++q)
+        if (isDigit(data_[q]) && objectHeaderAt(q, num)) {
+            const uint64_t d = q > off ? q - off : off - q;
+            if (!have || d < (at > off ? at - off : off - at)) at = q, have = true;
+        }
+    if (have) return true;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!scanned_) {
+        scanned_ = true;
+        scanObjects([&](uint32_t n, uint64_t a) { scanIndex_.emplace_back(n, a); });
+        std::sort(scanIndex_.begin(), scanIndex_.end());
+    }
+    auto it = std::lower_bound(scanIndex_.begin(), scanIndex_.end(), std::make_pair(num, uint64_t(0)));
+    for (; it != scanIndex_.end() && it->first == num; ++it) {
+        const uint64_t d = it->second > off ? it->second - off : off - it->second;
+        if (!have || d < (at > off ? at - off : off - at)) at = it->second, have = true;
+    }
+    return have;
+}
+
 Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
-    auto badOffset = [&] {
-        if (expect >= 0) noteRepair(Repair::XrefOffset, uint64_t(expect));
-        return Obj();
-    };
-    if (off >= size_) return badOffset();
+    if (expect >= 0 && (expect > int64_t(kMaxObjects) || !objectHeaderAt(off, uint32_t(expect)))) {
+        noteRepair(Repair::XrefOffset, uint64_t(expect));
+        uint64_t at = 0;
+        if (expect > int64_t(kMaxObjects) || !relocateObject(uint32_t(expect), off, at)) return Obj();
+        off = at;
+    }
+    if (off >= size_) return Obj();
     Parser ps{data_ + off, data_ + size_, parse_};
     int64_t num, gen;
-    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return badOffset();
-    if (num < 0 || num > int64_t(kMaxObjects) || gen < 0 || gen > 65535) return badOffset();
-    if (expect >= 0 && num != expect) noteRepair(Repair::XrefOffset, uint64_t(expect));
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return Obj();
+    if (num < 0 || num > int64_t(kMaxObjects) || gen < 0 || gen > 65535) return Obj();
     Obj o = ps.parse();
     const bool dec = security_ && uint32_t(num) != encryptNum_;
     if (dec) decryptStrings(o, uint32_t(num), uint32_t(gen));

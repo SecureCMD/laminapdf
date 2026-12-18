@@ -25,6 +25,7 @@ import com.securecmd.laminapdf.Quad
 import com.securecmd.laminapdf.RenderIntent
 import com.securecmd.laminapdf.RenderOptions
 import com.securecmd.laminapdf.RepairCode
+import com.securecmd.laminapdf.Revision
 import com.securecmd.laminapdf.Rgb
 import com.securecmd.laminapdf.SearchOptions
 import com.securecmd.laminapdf.Signature
@@ -871,6 +872,49 @@ private fun testSignatures(ctx: Context) {
     }
 }
 
+// A one-page form with an empty text field "Name", and an incremental update that sets it to "Ana".
+private fun revisedPdf(): Pair<ByteArray, Int> {
+    val base = pdf(
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R >>",
+    )
+    val text = String(base, Charsets.ISO_8859_1)
+    val prev = text.substring(text.lastIndexOf("startxref") + 9).trim().lines().first().trim()
+    val out = ByteArrayOutputStream()
+    out.write(base)
+    val obj = out.size()
+    out.write(latin1("4 0 obj\n<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>\nendobj\n"))
+    val xref = out.size()
+    out.write(latin1("xref\n4 1\n%010d 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev $prev >>\n".format(obj)))
+    out.write(latin1("startxref\n$xref\n%%EOF\n"))
+    return out.toByteArray() to base.size
+}
+
+private fun testRevisions(ctx: Context) {
+    val (bytes, baseSize) = revisedPdf()
+    val doc = ctx.open(bytes)
+    val revs = doc.revisions()
+    check(revs.size == 2, "revisions ${revs.size}")
+    if (revs.size == 2) {
+        check(revs[0].length == baseSize.toLong(), "revision 0 ${revs[0]}, base $baseSize")
+        check(revs[1] == Revision(bytes.size.toLong(), 1, 0), "revision 1 ${revs[1]}, size ${bytes.size}")
+    }
+    check(doc.formFields().firstOrNull { it.name == "Name" }?.value == "Ana", "current field value")
+    expectStatus(Status.ARGUMENT, "revision out of range") { doc.openRevision(2) }
+    expectStatus(Status.ARGUMENT, "negative revision") { doc.openRevision(-1) }
+    val first = doc.openRevision(0)
+    doc.close() // the revision keeps the data alive
+    first.use {
+        val name = it.formFields().firstOrNull { f -> f.name == "Name" }
+        check(name != null && name.value == "", "revision 0 field ${name?.value}")
+        check(it.revisions().size == 1, "revision 0 revisions ${it.revisions()}")
+        check(it.pageCount == 1, "revision 0 pages")
+    }
+    ctx.open(samplePdf()).use { check(it.revisions().size == 1, "single revision") }
+}
+
 // ---- structure, images and text details -----------------------------------------------------------------
 
 private fun taggedPdf(): ByteArray = pdf(
@@ -1275,6 +1319,7 @@ fun main(args: Array<String>) {
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)
+            testRevisions(ctx)
             testStructure(ctx)
             testImages(ctx)
             testTextDetails(ctx)

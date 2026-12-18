@@ -400,6 +400,15 @@ internal struct SignatureWidgetNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct RevisionNative
+{
+    public uint size;
+    public ulong length;  // aligned to 8 after size, as in C
+    public int objects;
+    public int freed;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct StructElementNative
 {
     public uint size;
@@ -603,6 +612,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_signature_widget_init(ref SignatureWidgetNative widget);
     [LibraryImport(Lib)] internal static partial Status lp_signatures_widget(IntPtr sigs, int index, int k, ref SignatureWidgetNative widget);
 
+    [LibraryImport(Lib)] internal static partial Status lp_document_revisions(DocumentHandle doc, out IntPtr revs);
+    [LibraryImport(Lib)] internal static partial void lp_revisions_close(IntPtr revs);
+    [LibraryImport(Lib)] internal static partial int lp_revisions_count(IntPtr revs);
+    [LibraryImport(Lib)] internal static partial void lp_revision_init(ref RevisionNative rev);
+    [LibraryImport(Lib)] internal static partial Status lp_revisions_get(IntPtr revs, int index, ref RevisionNative rev);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_open_revision(DocumentHandle doc, int index, string? password, out DocumentHandle revision);
+
     [LibraryImport(Lib)] internal static partial Status lp_document_structure(DocumentHandle doc, out IntPtr structure);
     [LibraryImport(Lib)] internal static partial void lp_structure_close(IntPtr structure);
     [LibraryImport(Lib)] internal static partial int lp_structure_marked(IntPtr structure);
@@ -668,6 +685,7 @@ internal static unsafe partial class Native
         Probe<FieldWidgetNative>(&lp_field_widget_init, nameof(FieldWidgetNative), bad);
         Probe<SignatureNative>(&lp_signature_init, nameof(SignatureNative), bad);
         Probe<SignatureWidgetNative>(&lp_signature_widget_init, nameof(SignatureWidgetNative), bad);
+        Probe<RevisionNative>(&lp_revision_init, nameof(RevisionNative), bad);
         Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
         Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);
         return bad;

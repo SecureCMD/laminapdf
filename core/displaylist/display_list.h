@@ -204,13 +204,16 @@ struct DL {
     void setFrame(double x0, double y0, double x1, double y1) {
         double w = std::max(x1 - x0, y1 - y0);
         if (!(w > 0) || !std::isfinite(w)) return;
-        fcx = float((x0 + x1) * 0.5); fcy = float((y0 + y1) * 0.5);
+        const float cx = float((x0 + x1) * 0.5), cy = float((y0 + y1) * 0.5);
+        if (!std::isfinite(cx) || !std::isfinite(cy)) return;
+        fcx = cx; fcy = cy;
         fs = float(std::max(w / 65000.0, 1e-7));
     }
     void setBox(Cmd& c, float x0, float y0, float x1, float y1) const {
         if (!(x0 <= x1 && y0 <= y1)) { c.bb[0] = c.bb[1] = 32767; c.bb[2] = c.bb[3] = -32768; return; }
-        auto lo = [&](float v, float cc) { return int16_t(std::clamp(std::floor((double(v) - cc) / fs) - 1, -32768.0, 32767.0)); };
-        auto hi = [&](float v, float cc) { return int16_t(std::clamp(std::ceil((double(v) - cc) / fs) + 1, -32768.0, 32767.0)); };
+        auto q = [&](double t) { return int16_t(t == t ? std::clamp(t, -32768.0, 32767.0) : 0.0); };
+        auto lo = [&](float v, float cc) { return q(std::floor((double(v) - cc) / fs) - 1); };
+        auto hi = [&](float v, float cc) { return q(std::ceil((double(v) - cc) / fs) + 1); };
         c.bb[0] = lo(x0, fcx); c.bb[1] = lo(y0, fcy); c.bb[2] = hi(x1, fcx); c.bb[3] = hi(y1, fcy);
     }
     void setBox(Cmd& c, const float b[4]) const { setBox(c, b[0], b[1], b[2], b[3]); }

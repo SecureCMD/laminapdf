@@ -204,6 +204,69 @@ public struct Bitmap: Sendable, Equatable {
     }
 }
 
+/// Looks for `RenderLook.look`.
+public struct Look: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    /// Lightness inverted, hue kept: dark page, light text.
+    public static let night = Look(rawValue: UInt32(LP_LOOK_NIGHT))
+    /// A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.
+    public static let colorPanel = Look(rawValue: UInt32(LP_LOOK_COLOR_PANEL))
+}
+
+/// How colours between levels of `RenderLook.levels` are drawn.
+public enum Dither: Int, Sendable {
+    /// A fixed pattern: the same pixels in every tile.
+    case ordered = 0
+    /// Error diffusion: smoother, for whole pages.
+    case diffusion = 1
+}
+
+/// How a page looks when rendered. Images keep their colours under `look` and `paper`, except on a page mostly
+/// covered by images (a scan); `contrast` and `levels` act on the finished pixels, images included. Invalid values
+/// make rendering throw `.argument`.
+public struct RenderLook: Sendable, Equatable {
+    public var look: Look
+    /// 0xRRGGBB the page's white becomes, every other colour scaled with it; also applied to the background.
+    /// 0xFFFFFF: none.
+    public var paper: UInt32
+    /// 0-100: text drawn darker (0: as the file says).
+    public var textDarken: Int
+    /// 0-100: contrast raised.
+    public var contrast: Int
+    /// 0: full colour; 2-256: levels of grey (with `.colorPanel`: per channel, 0 meaning 16).
+    public var levels: Int
+    public var dither: Dither
+    /// Where the bitmap's top-left pixel lies in the whole page image at this scale, so that ordered dither
+    /// and the colour panel's layer line up across tiles.
+    public var ditherX: Int
+    public var ditherY: Int
+
+    public init(look: Look = [], paper: UInt32 = 0xFF_FFFF, textDarken: Int = 0, contrast: Int = 0, levels: Int = 0,
+                dither: Dither = .ordered, ditherX: Int = 0, ditherY: Int = 0) {
+        self.look = look
+        self.paper = paper
+        self.textDarken = textDarken
+        self.contrast = contrast
+        self.levels = levels
+        self.dither = dither
+        self.ditherX = ditherX
+        self.ditherY = ditherY
+    }
+
+    func apply(to p: inout lp_render_params) throws {
+        p.look = look.rawValue
+        p.paper = paper
+        p.text_darken = try cInt(textDarken, "textDarken")
+        p.contrast = try cInt(contrast, "contrast")
+        p.levels = try cInt(levels, "levels")
+        p.dither = Int32(dither.rawValue)
+        p.dither_x = try cInt(ditherX, "ditherX")
+        p.dither_y = try cInt(ditherY, "ditherY")
+    }
+}
+
 /// Options for `Text.markdown`.
 public struct MarkdownOptions: OptionSet, Sendable {
     public let rawValue: UInt32

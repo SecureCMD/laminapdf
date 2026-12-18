@@ -281,7 +281,29 @@ typedef struct lp_render_params {
     int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
+    /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
+    /* by images (a scan); contrast and levels act on the finished pixels, images included.                */
+    uint32_t look;        /* LP_LOOK_* bits                                                               */
+    uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
+                          /* (default 0xFFFFFF: none); also applied to the background                     */
+    int text_darken;      /* 0-100: text drawn darker (0: as the file says)                                */
+    int contrast;         /* 0-100: contrast raised                                                       */
+    int levels;           /* 0: full colour; 2-256: levels of grey (with LP_LOOK_COLOR_PANEL: per channel, */
+                          /* 0 meaning 16)                                                                */
+    int dither;           /* LP_DITHER_*: how colours between levels are drawn                            */
+    int dither_x, dither_y; /* where the bitmap's top-left pixel lies in the whole page image at this     */
+                          /* scale: ordered dither and the colour panel's layer then line up across tiles  */
 } lp_render_params;
+
+enum {
+    LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
+    LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
+                             /* levels per channel                                                         */
+};
+enum {
+    LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
+    LP_DITHER_DIFFUSION = 1  /* error diffusion: smoother, for whole pages                                  */
+};
 
 LP_API void lp_render_params_init(lp_render_params* params);
 /* The matrix that fits the page's rotated box to width_px pixels wide, magnified zoom times around the

@@ -431,6 +431,36 @@ else
     RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = true });
     Check(img.Height == 80);
 }
+// ---- looks
+{
+    // a red square on the left half of a white page
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Contents 4 0 R >>",
+        Strm("", "1 0 0 rg 0 0 10 10 re f"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    byte[] Draw(RenderOptions? o) => page.Render(20, options: o).Rgba;
+    string Pixel(byte[] px, int x) => $"{px[(5 * 20 + x) * 4]:X2}{px[(5 * 20 + x) * 4 + 1]:X2}{px[(5 * 20 + x) * 4 + 2]:X2}";
+    byte[] plain = Draw(new RenderOptions());
+    Check(Pixel(plain, 5) == "FF0000" && Pixel(plain, 15) == "FFFFFF");
+    Check(new RenderOptions() is { Look: Look.None, Paper: 0xFFFFFF, TextDarken: 0, Contrast: 0, Levels: 0, Dither: Dither.Ordered, DitherX: 0, DitherY: 0 });
+    byte[] night = Draw(new RenderOptions { Look = Look.Night });
+    Check(Pixel(night, 5) == "FF0000" && Pixel(night, 15) == "000000", $"{Pixel(night, 5)} {Pixel(night, 15)}");
+    byte[] paper = Draw(new RenderOptions { Paper = 0xF0E0C0 });
+    Check(Pixel(paper, 15) == "F0E0C0", Pixel(paper, 15));
+    byte[] grey = Draw(new RenderOptions { Levels = 2, Dither = Dither.Diffusion });
+    bool blackOrWhite = true;
+    for (int i = 0; i < grey.Length; i += 4)
+        blackOrWhite &= grey[i] == grey[i + 1] && grey[i] == grey[i + 2] && grey[i] is 0 or 255;
+    Check(blackOrWhite && Pixel(grey, 15) == "FFFFFF");
+    Check(Draw(new RenderOptions { TextDarken = 100, Contrast = 100, DitherX = 3, DitherY = 7, Levels = 16 }).Length == 20 * 10 * 4);
+    Check(Throws<LaminaException>(() => Draw(new RenderOptions { Levels = 1 }))?.Status == Status.Argument);
+    Check(Throws<LaminaException>(() => Draw(new RenderOptions { Contrast = 101 }))?.Status == Status.Argument);
+    Check(Throws<LaminaException>(() => Draw(new RenderOptions { Look = (Look)4 }))?.Status == Status.Argument);
+    Check(Throws<LaminaException>(() => Draw(new RenderOptions { Dither = (Dither)2 }))?.Status == Status.Argument);
+}
 {
     // A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON), D, L (locked, Print OFF); automatic states
     const string all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]";

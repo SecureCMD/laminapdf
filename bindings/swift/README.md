@@ -18,7 +18,8 @@ The bindings cover the whole C API:
   outline, named destinations, attachments, form fields and the form report (XFA, scripts), signatures,
   fonts, logical structure, layers, and the repair report.
 - Pages: loading for an intent (view, print, export) with an annotation filter, rendering whole or by
-  region with a layer state, links with hit testing, annotations with their attached files, images, and the
+  region with a layer state and a look (night, paper tint, darker text, contrast, levels of grey with
+  dither, colour panel), links with hit testing, annotations with their attached files, images, and the
   content left out by limits or by damage.
 - Text: plain, Markdown, JSON, characters, blocks, fonts, hit testing, words, selection quads, marked
   content, find and snippets; document search and chunks.

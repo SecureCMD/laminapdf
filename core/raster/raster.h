@@ -10,6 +10,8 @@
 
 namespace lamina {
 
+struct Recolor;
+
 struct Viewport {
     int w = 0, h = 0;
     Mat m;  // page space -> device pixels (y down)
@@ -34,6 +36,8 @@ struct RasterOptions {
     const std::atomic<bool>* cancel = nullptr;
     // Optional content visibility per OCG index - 1 (PageDL::ocgState); null: the default configuration.
     const std::vector<uint8_t>* ocgHidden = nullptr;
+    // Paints, shadings and group blend modes recoloured for a look (looks.h); null: the page's own.
+    const Recolor* recolor = nullptr;
 };
 
 struct RasterStats {

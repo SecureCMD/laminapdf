@@ -37,6 +37,20 @@
 /* ------------------------------------------------------------------------------------------------ */
 /* Render worker                                                                                     */
 
+/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel. */
+enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
+static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
+
+static void set_look(lp_render_params* rp, int look) {
+    if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
+    if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
+    if (look == LOOK_EPAPER) {
+        rp->text_darken = 60;
+        rp->contrast = 20;
+        rp->levels = 16;
+    }
+}
+
 typedef struct Job {
     unsigned doc_gen; /* which document the job belongs to */
     int page;
@@ -44,6 +58,7 @@ typedef struct Job {
     double ox, oy; /* page's top-left corner in window pixels */
     int win_w, win_h;
     int thin_lines;
+    int look; /* LOOK_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
 } Job;
@@ -80,7 +95,7 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines &&
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look &&
            a->layers == b->layers && a->layers_gen == b->layers_gen;
 }
 
@@ -141,6 +156,9 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
+    set_look(&rp, j->look);
+    rp.dither_x = x0 - (int)SDL_floor(j->ox);
+    rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
     rp.layers = j->layers;
     lp_bitmap bm = {r->pixels, r->w, r->h, (size_t)r->w * 4, LP_PIXEL_NATIVE};
@@ -279,6 +297,7 @@ static struct {
     double page_px; /* displayed page width in pixels */
     double ox, oy;  /* page's top-left corner in window pixels */
     int thin_lines;
+    int look;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -415,6 +434,7 @@ static void request_render(void) {
     j.win_w = ww;
     j.win_h = wh;
     j.thin_lines = V.thin_lines;
+    j.look = V.look;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
     if (V.any_requested && same_job(&j, &V.requested)) return;
@@ -1246,6 +1266,8 @@ static void draw(void) {
             if (V.shown.load_ms > 0) SDL_snprintf(load, sizeof load, "load %.0f ms  ", V.shown.load_ms);
             SDL_snprintf(l1, sizeof l1, "%srender %.0f ms  %dx%d%s%s", load, V.shown.ms, V.shown.w,
                          V.shown.h, V.thin_lines ? "  thin lines" : "", busy ? "  ..." : "");
+            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : "  e-paper",
+                                    sizeof l1);
         }
         else
             SDL_snprintf(l1, sizeof l1, "%s", busy ? "rendering..." : "");
@@ -1291,6 +1313,7 @@ static void draw(void) {
             "0  W                fit page, fit width",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
+            "V                   look: normal, night, sepia, e-paper",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -1433,6 +1456,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_0: case SDLK_KP_0: V.fit = FIT_PAGE; apply_fit(); break;
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
     case SDLK_T: V.thin_lines = !V.thin_lines; break;
+    case SDLK_V: V.look = (V.look + 1) % LOOK_COUNT; break;
     case SDLK_I: V.info = !V.info; break;
     case SDLK_S: next_screenshot(); break;
     case SDLK_H: case SDLK_F1: V.help = !V.help; break;
@@ -1715,6 +1739,11 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
+        else if (!SDL_strcmp(a, "--look") && more) {
+            const char* name = argv[++i];
+            for (int k = 0; k < LOOK_COUNT; ++k)
+                if (!SDL_strcmp(name, look_names[k])) V.look = k;
+        }
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
         else if (!SDL_strcmp(a, "--outline")) show_outline = true;

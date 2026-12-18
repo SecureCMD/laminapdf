@@ -22,7 +22,8 @@ fingerprint and repair report; page labels and boxes; outline, links and named d
 layers with their panel, configurations and intents, applied when rendering; annotations and their attached
 files, document attachments; form fields and the form report (XFA and scripts); fonts; the logical structure;
 search with snippets, chunks and the tools for AI agents; page loading by render intent and annotation filter,
-dropped content and page problems, images, rendering (fitted, a region, or into a direct `ByteBuffer`); page text
+dropped content and page problems, images, rendering (fitted, a region, or into a direct `ByteBuffer`; night,
+paper tint, darker text, contrast, levels of grey with dither, colour panel); page text
 (plain, Markdown, JSON, snippets, find, characters, blocks, fonts, hit testing, words, selection quads, marked
 content); with cancellation.
 

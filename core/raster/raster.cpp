@@ -16,6 +16,7 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "raster/looks.h"
 
 #include "font/font.h"
 #include "image/image.h"
@@ -434,6 +435,12 @@ public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
         : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
+        if (opt.recolor) {
+            paints_ = &opt.recolor->paints;
+            glyphPaints_ = opt.recolor->glyphPaints.empty() ? paints_ : &opt.recolor->glyphPaints;
+            shadings_ = &opt.recolor->shadings;
+            groups_ = &opt.recolor->groups;
+        }
         nw_ = ((W + 2 + 15) / 16 + 63) / 64;
         maxH_ = std::max(4, opt.bandH);
         BandScratch& sc = BandScratch::mine();
@@ -472,13 +479,13 @@ private:
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-            mode_ = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : 0;
+            mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
             updateSimple();
         }
         switch (c.op) {
             case Op::Path: {
                 if (test && validBox(d.box(c))) {
-                    const Paint& p = pd_.paints[c.paint];
+                    const Paint& p = (*paints_)[c.paint];
                     float pad = (c.flags & kStroke) ? std::max(p.width * sc, 1.f) * 0.5f + 1 : 1;
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
@@ -499,7 +506,7 @@ private:
                 Mat M2 = d.mats[c.a].mul(M);
                 float sc2 = float(M2.scale());
                 const DL& sub = pd_.dls[c.b];
-                const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
                 if (tinyInstance(c.b, M2, gi)) break;
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
@@ -1089,7 +1096,7 @@ private:
     }
 
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*paints_)[c.paint];
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
@@ -1175,7 +1182,7 @@ private:
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;
         if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
         const FontProgram& fp = *pd_.fonts[fi];
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*glyphPaints_)[c.paint];
         bool fill = (c.flags & kFill) && (p.fill >> 24), stroke = (c.flags & kStroke) && (p.stroke >> 24);
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
@@ -1275,9 +1282,9 @@ private:
         int x0 = std::max({0, cl.x0, ifloor(b.x0)}), x1 = std::min({W_, cl.x1, iceil(b.x1)});
         int y0 = std::max({Y0_, cl.y0, ifloor(b.y0)}), y1 = std::min({Y1_, cl.y1, iceil(b.y1)});
         if (x0 >= x1 || y0 >= y1) return;
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*paints_)[c.paint];
         bool stencil = (c.flags & kStencil) != 0;
-        float galpha = c.paint < pd_.paints.size() ? (p.fill >> 24) / 255.f : 1.f;
+        float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
         if (galpha <= 0) return;
         if (grp_) grp_->q = galpha;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
@@ -2060,10 +2067,10 @@ private:
         while (!todo.empty()) {
             Item& it = todo.back();
             const uint16_t r = it.ref;
-            if (owner.avg_.count(r) || r == 0 || r > pd_.shadings.size()) { todo.pop_back(); continue; }
+            if (owner.avg_.count(r) || r == 0 || r > (*shadings_).size()) { todo.pop_back(); continue; }
             if (!it.expanded) {
                 it.expanded = true;
-                tilingKids(pd_.shadings[r - 1], kids);
+                tilingKids((*shadings_)[r - 1], kids);
                 for (uint16_t k : kids) {
                     bool pending = false;  // already waiting below: a cycle
                     for (const Item& t : todo) pending |= t.ref == k;
@@ -2073,7 +2080,7 @@ private:
             }
             todo.pop_back();
             owner.avg_[r] = 0;  // transparent to a cell that reaches itself while it is drawn
-            owner.avg_[r] = drawAverage(pd_.shadings[r - 1]);
+            owner.avg_[r] = drawAverage((*shadings_)[r - 1]);
         }
         (void)S;
         return owner.avg_[ref];
@@ -2091,10 +2098,10 @@ private:
                     continue;
                 }
                 if (c.op != Op::Path && c.op != Op::Glyphs) continue;
-                if (c.paint >= pd_.paints.size()) continue;
-                const Paint& p = pd_.paints[c.paint];
+                if (c.paint >= (*paints_).size()) continue;
+                const Paint& p = (*paints_)[c.paint];
                 for (uint16_t r : {p.fillShade, p.strokeShade})
-                    if (r && r <= pd_.shadings.size() && pd_.shadings[r - 1].type == Shading::kTiling &&
+                    if (r && r <= (*shadings_).size() && (*shadings_)[r - 1].type == Shading::kTiling &&
                         std::find(out.begin(), out.end(), r) == out.end())
                         out.push_back(r);
             }
@@ -2144,9 +2151,9 @@ private:
         for (const Cmd& c : pd_.dls[dl].cmds) {
             int m;
             if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-                m = c.paint < pd_.paints.size() ? int(pd_.paints[c.paint].blend) : int(kBlendNormal);
+                m = c.paint < (*paints_).size() ? int((*paints_)[c.paint].blend) : int(kBlendNormal);
             } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
-                const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
                 m = depth < 8 ? instanceBlend(c.b, g, depth + 1) : -1;
             } else {
                 continue;
@@ -2354,8 +2361,8 @@ private:
     }
 
     const ShadeSampler* prepShade(uint16_t ref, const Mat& M) {
-        if (ref == 0 || ref > pd_.shadings.size()) return nullptr;
-        const Shading& S = pd_.shadings[ref - 1];
+        if (ref == 0 || ref > (*shadings_).size()) return nullptr;
+        const Shading& S = (*shadings_)[ref - 1];
         ShadeSampler& o = sampler_;
         o = ShadeSampler{};
         o.S = &S;
@@ -2495,8 +2502,8 @@ private:
 
     // sh: paint the shading over the current clip (and the shading's BBox).
     void shadeFill(const DL& d, const Cmd& c, const Mat& M) {
-        if (c.paint >= pd_.paints.size()) return;
-        const Paint& p = pd_.paints[c.paint];
+        if (c.paint >= (*paints_).size()) return;
+        const Paint& p = (*paints_)[c.paint];
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
         ensureMask(int(clips_.size()) - 1);
@@ -2630,10 +2637,10 @@ private:
         bool r = false;
         if (depth < 16)
             for (const Cmd& c : pd_.dls[dl].cmds) {
-                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < pd_.paints.size() &&
-                    pd_.paints[c.paint].blend != kBlendNormal) { r = true; break; }
+                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < (*paints_).size() &&
+                    (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
                 if (c.op == Op::Instance) {
-                    if ((c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() && pd_.groups[c.paint - 1].blend != kBlendNormal) { r = true; break; }
+                    if ((c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() && (*groups_)[c.paint - 1].blend != kBlendNormal) { r = true; break; }
                     if (blendInside(c.b, depth + 1)) { r = true; break; }
                 }
             }
@@ -2739,7 +2746,14 @@ private:
             for (int r = sr0; r < sr1; ++r) std::fill(L + size_t(r) * W_ + sx0, L + size_t(r) * W_ + sx1, sm.backdrop | 0xff000000u);
         const DL& sub = pd_.dls[sm.dl];
         float sc = float(cl.M.scale());
-        for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+        {   // the mask is made from the page's own colours, whatever the look
+            const auto saved = std::make_tuple(paints_, glyphPaints_, shadings_, groups_);
+            paints_ = glyphPaints_ = &pd_.paints;
+            shadings_ = &pd_.shadings;
+            groups_ = &pd_.groups;
+            for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+            std::tie(paints_, glyphPaints_, shadings_, groups_) = saved;
+        }
         endLayer();
         const uint8_t* tr = sm.transfer.size() == 256 ? sm.transfer.data() : nullptr;
         for (int r = sr0; r < sr1; ++r)
@@ -2754,6 +2768,10 @@ private:
     }
 
     const PageDL& pd_;
+    const DL::Vec<Paint>* paints_ = &pd_.paints;
+    const DL::Vec<Paint>* glyphPaints_ = &pd_.paints;
+    const std::vector<Shading>* shadings_ = &pd_.shadings;
+    const std::vector<GroupInfo>* groups_ = &pd_.groups;
     int W_, S_, nw_ = 0;
     float tol_;
     bool thinFull_;

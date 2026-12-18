@@ -134,6 +134,14 @@ public sealed class PdfPage : IDisposable
         {
             p.threads = options.Threads;
             p.thin_lines = options.ThinLines ? 1 : 0;
+            p.look = (uint)options.Look;
+            p.paper = options.Paper;
+            p.text_darken = options.TextDarken;
+            p.contrast = options.Contrast;
+            p.levels = options.Levels;
+            p.dither = (int)options.Dither;
+            p.dither_x = options.DitherX;
+            p.dither_y = options.DitherY;
         }
         fixed (byte* px = rgba)
         {

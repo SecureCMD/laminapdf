@@ -243,6 +243,36 @@ final class LaminaPDFTests: XCTestCase {
         assertThrows(.argument) { try page.renderRegion(x0: 10, y0: 10, x1: 10, y1: 50, width: 80) }
     }
 
+    func testRenderLook() throws {
+        let page = try document.page(0)
+        XCTAssertEqual(try page.render(width: 300, look: RenderLook()), try page.render(width: 300))
+        // Night: the white page turns black, the full red square stays red.
+        let night = try page.render(width: 300, look: RenderLook(look: .night))
+        let dark = night.pixel(x: 200, y: 10)
+        XCTAssertEqual(dark.r, 0); XCTAssertEqual(dark.g, 0); XCTAssertEqual(dark.b, 0); XCTAssertEqual(dark.a, 255)
+        let red = night.pixel(x: 270, y: 160)
+        XCTAssertEqual(red.r, 255); XCTAssertEqual(red.g, 0); XCTAssertEqual(red.b, 0)
+        // Paper: the page's white becomes the paper colour.
+        let paper = try page.render(width: 300, look: RenderLook(paper: 0xFFF0D0)).pixel(x: 200, y: 10)
+        XCTAssertEqual(paper.r, 0xFF); XCTAssertEqual(paper.g, 0xF0); XCTAssertEqual(paper.b, 0xD0)
+        // Two levels: only black and white, for both kinds of dither.
+        for dither in [Dither.ordered, .diffusion] {
+            let bw = try page.render(width: 300, look: RenderLook(levels: 2, dither: dither))
+            for y in 0..<bw.height {
+                for x in 0..<bw.width {
+                    let p = bw.pixel(x: x, y: y)
+                    XCTAssertTrue((p.r == 0 || p.r == 255) && p.g == p.r && p.b == p.r, "\(dither) (\(x), \(y)): \(p)")
+                }
+            }
+        }
+        assertThrows(.argument) { try page.render(width: 30, look: RenderLook(textDarken: 101)) }
+        assertThrows(.argument) { try page.render(width: 30, look: RenderLook(contrast: -1)) }
+        assertThrows(.argument) { try page.render(width: 30, look: RenderLook(levels: 1)) }
+        assertThrows(.argument) {
+            try page.renderRegion(x0: 0, y0: 0, x1: 50, y1: 50, width: 50, look: RenderLook(levels: 257))
+        }
+    }
+
     #if canImport(CoreGraphics)
     func testCGImage() throws {
         let bm = try document.page(0).render(width: 120)

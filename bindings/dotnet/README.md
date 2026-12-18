@@ -1,11 +1,12 @@
 # LaminaPdf for .NET
 
 .NET 10 bindings for [LaminaPDF](https://github.com/SecureCMD/laminapdf): open PDF documents from a path, memory, a
-stream, a file handle or a read callback; render them with layers, render intents and annotation filters; read text
-(characters, blocks, hit testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named
-destinations, page labels, metadata, annotations, attachments, form fields, layers, the logical structure, images,
-fonts, repair reports and chunks for indexing; and a catalogue of read-only tools for AI agents. The native library is
-included for each supported platform (`runtimes/<rid>/native`).
+stream, a file handle or a read callback; render them with layers, render intents, annotation filters and looks (night,
+paper tint, darker text, contrast, grey levels with dither, colour e-paper panels); read text (characters, blocks, hit
+testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named destinations, page
+labels, metadata, annotations, attachments, form fields, layers, the logical structure, images, fonts, repair reports
+and chunks for indexing; and a catalogue of read-only tools for AI agents. The native library is included for each
+supported platform (`runtimes/<rid>/native`).
 
 ```csharp
 using LaminaPdf;

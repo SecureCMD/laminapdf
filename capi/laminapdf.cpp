@@ -29,6 +29,7 @@
 #include "nav/structure.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
+#include "raster/looks.h"
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "text/chunk.h"
@@ -119,6 +120,10 @@ struct lp_page {
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
+    mutable std::mutex lookMu;
+    mutable uint64_t lookKey = 0;
+    mutable std::shared_ptr<const Recolor> look;
 };
 
 struct lp_text {
@@ -314,6 +319,25 @@ const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
         }
     });
     return p->images;
+}
+
+// A scanned page: images (not masks) cover at least half of the page. Looks then act on the whole page, images
+// included, since the page's text is in them.
+bool isScan(const lp_page* page) {
+    const double* bx = page->pd.box;
+    const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
+    if (!(area > 0)) return false;
+    double covered = 0;
+    for (const lp_page::ImageUse& u : imagesOf(page)) {
+        if (u.stencil) continue;
+        const Mat& m = u.m;  // the unit square's corners on the page
+        const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
+        const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
+        const double w = std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
+        const double h = std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
+        if (w > 0 && h > 0) covered += w * h;
+    }
+    return covered >= 0.5 * area;
 }
 
 Viewport fit(const lp_page_box* b, int width, double zoom) {
@@ -620,6 +644,7 @@ void lp_render_params_init(lp_render_params* p) {
     p->size = sizeof *p;
     p->matrix[0] = p->matrix[3] = 1;
     p->background = 0xffffffffu;
+    p->paper = 0xffffffu;
 }
 
 void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
@@ -691,6 +716,11 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
         return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    if (p->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL)) return fail(LP_ERR_ARGUMENT, "unknown look");
+    if (p->text_darken < 0 || p->text_darken > 100 || p->contrast < 0 || p->contrast > 100)
+        return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
+    if (p->levels != 0 && (p->levels < 2 || p->levels > 256)) return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
+    if (p->dither != LP_DITHER_ORDERED && p->dither != LP_DITHER_DIFFUSION) return fail(LP_ERR_ARGUMENT, "unknown dither");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -698,10 +728,22 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     const bool bgra = isBgra(dst->format);
     const int w = dst->width, h = dst->height;
     uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    ColorLook look;
+    look.night = (p->look & LP_LOOK_NIGHT) != 0;
+    look.paper = p->paper & 0xffffffu;
+    look.textDarken = float(p->text_darken) / 100.f;
+    // On a scanned page night and paper act on the finished pixels instead.
+    ColorLook whole;
+    if ((look.night || (look.paper & 0xffffff) != 0xffffff) && isScan(page)) {
+        whole = look;
+        whole.textDarken = 0;
+        look.night = false;
+        look.paper = 0xffffff;
+    }
     if (p->background >> 24) {
         // 0xAARRGGBB -> RGBA bytes; drawn opaque whatever its alpha, as the page is.
-        const uint32_t bg = 0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
-                            (p->background & 0xff) << 16;
+        const uint32_t bg = look.map(0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
+                                     (p->background & 0xff) << 16);
         for (int y = 0; y < h; ++y) std::fill_n(reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride), w, bg);
     } else if (bgra) {
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
@@ -733,11 +775,34 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             hidden);
         ro.ocgHidden = &hidden;
     }
+    std::shared_ptr<const Recolor> recolored;
+    if (!look.identity()) {
+        std::lock_guard<std::mutex> lk(page->lookMu);
+        if (!page->look || page->lookKey != look.key()) {
+            page->look = std::make_shared<const Recolor>(recolor(page->pd, look));
+            page->lookKey = look.key();
+        }
+        recolored = page->look;
+        ro.recolor = recolored.get();
+    }
     RasterStats st;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }
+    PanelLook panel;
+    panel.contrast = float(p->contrast) / 100.f;
+    panel.colorPanel = (p->look & LP_LOOK_COLOR_PANEL) != 0;
+    panel.levels = p->levels;
+    panel.diffusion = p->dither == LP_DITHER_DIFFUSION;
+    panel.originX = p->dither_x;
+    panel.originY = p->dither_y;
+    if (!st.cancelled && !whole.identity())
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+            for (int x = 0; x < w; ++x) row[x] = whole.map(row[x]);
+        }
+    if (!st.cancelled) applyPanel(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), panel);
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
     page->dropped.fetch_or(st.dropped);

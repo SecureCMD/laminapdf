@@ -116,6 +116,18 @@ class PageImage(
  * @property threads 0 = the context's default; 1 = the calling thread only
  * @property thinLines false: lines thinner than a pixel are drawn 1 px opaque; true: by coverage
  * @property layers which layers are shown; null: those of the intent the page was loaded with
+ * @property looks how the page looks. Images keep their colours under [looks] and [paper], except on a
+ *   page mostly covered by images (a scan); [contrast] and [levels] act on the finished pixels, images included.
+ * @property paper 0xRRGGBB the page's white becomes, every other colour scaled with it (0xFFFFFF: none); also
+ *   applied to the background
+ * @property textDarken 0-100: text drawn darker (0: as the file says)
+ * @property contrast 0-100: contrast raised
+ * @property levels 0: full colour; 2-256: levels of grey (with [Look.COLOR_PANEL]: per channel, 0 meaning 16)
+ * @property dither how colours between levels are drawn
+ * @property ditherX where the bitmap's top-left pixel lies in the whole page image at this scale (also
+ *   [ditherY]): ordered dither and the colour panel's layer then line up across tiles
+ *
+ * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
 data class RenderOptions(
     val background: Int = 0xFFFFFFFF.toInt(),
@@ -124,7 +136,37 @@ data class RenderOptions(
     val format: PixelFormat = PixelFormat.RGBA_PREMULTIPLIED,
     val cancel: CancelToken? = null,
     val layers: Layers? = null,
-)
+    val looks: Set<Look> = emptySet(),
+    val paper: Int = 0xFFFFFF,
+    val textDarken: Int = 0,
+    val contrast: Int = 0,
+    val levels: Int = 0,
+    val dither: Dither = Dither.ORDERED,
+    val ditherX: Int = 0,
+    val ditherY: Int = 0,
+) {
+    internal fun lookValues() = intArrayOf(
+        looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
+    )
+}
+
+/** How a page looks ([RenderOptions.looks]). */
+enum class Look(internal val bit: Int) {
+    /** Lightness inverted, hue kept: dark page, light text. */
+    NIGHT(1),
+
+    /** A colour e-paper panel: stronger colours, colour at half resolution, [RenderOptions.levels] per channel. */
+    COLOR_PANEL(2),
+}
+
+/** How colours between [RenderOptions.levels] are drawn. */
+enum class Dither(internal val code: Int) {
+    /** A fixed pattern: the same pixels in every tile. */
+    ORDERED(0),
+
+    /** Error diffusion: smoother, for whole pages. */
+    DIFFUSION(1),
+}
 
 /** Rendered pixels: [height] rows of [stride] bytes, 4 bytes per pixel in [format]. */
 class Bitmap(val width: Int, val height: Int, val stride: Int, val format: PixelFormat, val pixels: ByteArray) {
@@ -233,7 +275,7 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
                 withLayers(options.layers) { l ->
                     Native.pageRender(
                         h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, c, l,
+                        options.threads, options.thinLines, options.lookValues(), c, l,
                     )
                 }
             }
@@ -260,7 +302,7 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
                 withLayers(options.layers) { l ->
                     Native.pageRenderBuffer(
                         h, buffer, width, height, stride, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, c, l,
+                        options.threads, options.thinLines, options.lookValues(), c, l,
                     )
                 }
             }

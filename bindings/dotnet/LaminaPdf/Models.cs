@@ -254,6 +254,48 @@ public sealed record RenderOptions
     public int Threads { get; init; }
     /// <summary>Lines thinner than a pixel drawn by their coverage instead of 1 pixel wide and opaque.</summary>
     public bool ThinLines { get; init; }
+    /// <summary>How the page looks. Images keep their colours under <see cref="LaminaPdf.Look"/> and
+    /// <see cref="Paper"/>, except on a page mostly covered by images (a scan); <see cref="Contrast"/> and <see cref="Levels"/> act on the finished pixels, images
+    /// included.</summary>
+    public Look Look { get; init; }
+    /// <summary>The colour, 0xRRGGBB, that the page's white becomes, every other colour scaled with it; also applied
+    /// to the background. 0xFFFFFF for none.</summary>
+    public uint Paper { get; init; } = 0xFFFFFF;
+    /// <summary>Text drawn darker, 0-100; 0 for as the file says.</summary>
+    public int TextDarken { get; init; }
+    /// <summary>Contrast raised, 0-100.</summary>
+    public int Contrast { get; init; }
+    /// <summary>0 for full colour; 2-256 for levels of grey (with <see cref="LaminaPdf.Look.ColorPanel"/>: per channel, 0
+    /// meaning 16).</summary>
+    public int Levels { get; init; }
+    /// <summary>How colours between <see cref="Levels"/> are drawn.</summary>
+    public Dither Dither { get; init; }
+    /// <summary>Where the bitmap's top-left pixel lies in the whole page image at this scale: ordered dither and the
+    /// colour panel's layer then line up across tiles.</summary>
+    public int DitherX { get; init; }
+    /// <inheritdoc cref="DitherX"/>
+    public int DitherY { get; init; }
+}
+
+/// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>
+[Flags]
+public enum Look
+{
+    /// <summary>As the file says.</summary>
+    None = 0,
+    /// <summary>Lightness inverted, hue kept: a dark page with light text.</summary>
+    Night = 1,
+    /// <summary>A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.</summary>
+    ColorPanel = 2,
+}
+
+/// <summary>How colours between levels are drawn (<see cref="RenderOptions.Dither"/>).</summary>
+public enum Dither
+{
+    /// <summary>A fixed pattern: the same pixels in every tile.</summary>
+    Ordered = 0,
+    /// <summary>Error diffusion: smoother, for whole pages.</summary>
+    Diffusion = 1,
 }
 
 /// <summary>Damage found in a file and worked around (<see cref="PdfDocument.Repairs"/>).</summary>

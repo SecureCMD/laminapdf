@@ -10,6 +10,7 @@ import com.securecmd.laminapdf.ChunkMode
 import com.securecmd.laminapdf.ChunkOptions
 import com.securecmd.laminapdf.Context
 import com.securecmd.laminapdf.Document
+import com.securecmd.laminapdf.Dither
 import com.securecmd.laminapdf.DocumentReader
 import com.securecmd.laminapdf.FieldType
 import com.securecmd.laminapdf.Fit
@@ -18,6 +19,7 @@ import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
 import com.securecmd.laminapdf.Layers
+import com.securecmd.laminapdf.Look
 import com.securecmd.laminapdf.Page
 import com.securecmd.laminapdf.PageBox
 import com.securecmd.laminapdf.PixelFormat
@@ -721,6 +723,53 @@ private fun testLayers(ctx: Context) {
     }
 }
 
+// ---- looks ------------------------------------------------------------------------------------------------
+
+// A page of 30 x 10: a black square, a red square, then white.
+private fun looksPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 30 10] /Contents 4 0 R >>",
+    stream("", "0 g 0 0 10 10 re f 1 0 0 rg 10 0 10 10 re f"),
+)
+
+// The 0xRRGGBB colours of the page rendered 30 x 10 with [options].
+private fun looksRow(page: Page, options: RenderOptions): IntArray =
+    page.render(doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 10.0), 30, 10, options.copy(format = PixelFormat.RGBA))
+        .argb().map { it and 0xFFFFFF }.toIntArray()
+
+private fun testLooks(ctx: Context) {
+    ctx.open(looksPdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val plain = looksRow(page, RenderOptions())
+            check(plain[5 * 30 + 5] == 0x000000 && plain[5 * 30 + 15] == 0xFF0000 && plain[5 * 30 + 25] == 0xFFFFFF,
+                "plain look")
+            val night = looksRow(page, RenderOptions(looks = setOf(Look.NIGHT)))
+            check(night[5 * 30 + 5] == 0xFFFFFF && night[5 * 30 + 15] == 0xFF0000 && night[5 * 30 + 25] == 0x000000,
+                "night look: %06x %06x %06x".format(night[5 * 30 + 5], night[5 * 30 + 15], night[5 * 30 + 25]))
+            val sepia = looksRow(page, RenderOptions(paper = 0xF0E0C0))
+            check(sepia[5 * 30 + 5] == 0x000000 && sepia[5 * 30 + 25] == 0xF0E0C0, "paper tint")
+            val two = looksRow(page, RenderOptions(levels = 2))
+            check(two.all { it == 0x000000 || it == 0xFFFFFF } && 0x000000 in two && 0xFFFFFF in two,
+                "two levels of grey")
+            val diffusion = looksRow(page, RenderOptions(levels = 2, dither = Dither.DIFFUSION, ditherX = 3, ditherY = 1))
+            check(diffusion.all { it == 0x000000 || it == 0xFFFFFF }, "two levels with diffusion")
+            val panel = looksRow(page, RenderOptions(looks = setOf(Look.COLOR_PANEL), levels = 4, contrast = 50,
+                textDarken = 50))
+            check(panel.all { c -> (0..2).all { (c shr (8 * it) and 0xFF) in setOf(0, 85, 170, 255) } },
+                "colour panel levels")
+            expectStatus(Status.ARGUMENT, "one level") { looksRow(page, RenderOptions(levels = 1)) }
+            expectStatus(Status.ARGUMENT, "contrast out of range") { looksRow(page, RenderOptions(contrast = 101)) }
+            expectStatus(Status.ARGUMENT, "text darken out of range") { looksRow(page, RenderOptions(textDarken = -1)) }
+            val buffer = ByteBuffer.allocateDirect(30 * 10 * 4)
+            expectStatus(Status.ARGUMENT, "levels out of range into a buffer") {
+                page.renderInto(buffer, 30, 10, doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 10.0),
+                    options = RenderOptions(levels = 257))
+            }
+        }
+    }
+}
+
 // ---- forms and fonts -------------------------------------------------------------------------------------
 
 private fun formPdf(): ByteArray {
@@ -1316,6 +1365,7 @@ fun main(args: Array<String>) {
             testLinks(ctx)
             testAnnotations(ctx)
             testLayers(ctx)
+            testLooks(ctx)
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)

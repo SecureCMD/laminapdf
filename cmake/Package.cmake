@@ -18,7 +18,7 @@ if(BUILD_SHARED_LIBS)
 else()
   set(_parts $<TARGET_FILE:laminapdf> $<TARGET_FILE:lamina_core> $<TARGET_FILE:libdeflate_static>
              $<TARGET_FILE:lamina_zlib> $<TARGET_FILE:freetype> $<TARGET_FILE:lamina_lcms2>
-             $<TARGET_FILE:lamina_openjp2> ${_tj_lib})
+             $<TARGET_FILE:lamina_openjp2> $<TARGET_FILE:lamina_brotli> ${_tj_lib})
   set(_merged ${_pkg}/${CMAKE_STATIC_LIBRARY_PREFIX}laminapdf${CMAKE_STATIC_LIBRARY_SUFFIX})
   if(APPLE)
     set(_merge_tool libtool)

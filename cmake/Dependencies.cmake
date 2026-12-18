@@ -93,6 +93,17 @@ target_link_libraries(lamina_openjp2 PUBLIC Threads::Threads)
 set_target_properties(lamina_openjp2 PROPERTIES C_STANDARD 99)
 add_library(Lamina::openjp2 ALIAS lamina_openjp2)
 
+# Brotli (MIT): BrotliDecode streams (PDF 2.0). The decoder sources are kept in third_party/brotli.
+set(_br ${PROJECT_SOURCE_DIR}/third_party/brotli/c)
+file(GLOB _br_srcs ${_br}/common/*.c ${_br}/dec/*.c)
+add_library(lamina_brotli STATIC ${_br_srcs})
+target_include_directories(lamina_brotli ${_lamina_sys} BEFORE PUBLIC ${_br}/include)
+set_target_properties(lamina_brotli PROPERTIES C_STANDARD 99)
+if(MSVC)
+  target_compile_definitions(lamina_brotli PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_library(Lamina::brotli ALIAS lamina_brotli)
+
 # libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because
 # its build is not designed to be embedded; SIMD is used where the toolchain supports it.
 include(ExternalProject)

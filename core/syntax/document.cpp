@@ -935,6 +935,14 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
                 if (damaged) *damaged = true;
             }
             applyPredictor(next, predictor(pd));
+        } else if (name == "BrotliDecode" || name == "Br") {
+            bool bad = false;
+            brotliDecode(cur.data(), cur.size(), next, &bad);
+            if (bad) {
+                noteRepair(Repair::StreamData, uint64_t(reinterpret_cast<uintptr_t>(s->data)));
+                if (damaged) *damaged = true;
+            }
+            applyPredictor(next, predictor(pd));
         } else if (name == "LZWDecode" || name == "LZW") {
             lzwDecode(cur.data(), cur.size(), next, toInt(num(pd, "EarlyChange", 1)));
             applyPredictor(next, predictor(pd));

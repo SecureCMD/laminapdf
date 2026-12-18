@@ -25,6 +25,9 @@ void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
+// Brotli (RFC 7932, PDF 2.0 BrotliDecode). Appends to 'out'; damaged or truncated data keeps what was decoded
+// before the damage and sets 'damaged' when given.
+bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr);
 // TIFF predictor 2 and PNG predictors (10-15), in place.
 void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& p);
 

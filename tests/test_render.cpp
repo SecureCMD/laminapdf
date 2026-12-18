@@ -3,6 +3,8 @@
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -912,12 +914,10 @@ TEST_CASE("render: thin fills along a pixel axis") {
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     std::string ttf;
     {
-        FILE* f = std::fopen(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", "rb");
-        CHECK(f != nullptr);
+        std::ifstream f(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
+        CHECK(f.good());
         if (!f) return;
-        char buf[65536];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) ttf.append(buf, n);
-        std::fclose(f);
+        ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
     // n pages, each with its own font dictionary embedding the same program.
     const int n = 120;

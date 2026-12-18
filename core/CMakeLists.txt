@@ -31,7 +31,8 @@ add_library(lamina_core STATIC
   image/jpx.cpp
   content/interpreter.cpp
   displaylist/compact.cpp
-  raster/raster.cpp)
+  raster/raster.cpp
+  raster/looks.cpp)
 add_library(Lamina::core ALIAS lamina_core)
 target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib freetype Lamina::lcms2

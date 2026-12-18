@@ -4,6 +4,7 @@
 #include <laminapdf/laminapdf.h>
 
 #include <cstring>
+#include <functional>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -411,6 +412,148 @@ TEST_CASE("c api: layer visibility by intent") {
 
     lp_page_close(page);
     lp_layers_close(L);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+// Four 10 x 10 slots: black, red, a blue image, and the page's white; under it a mid grey band for the dither.
+std::string looksPdf() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "0 g 0 10 10 10 re f 1 0 0 rg 10 10 10 10 re f q 10 0 0 10 20 10 cm /Im0 Do Q "
+                        "0.5 g 0 0 40 10 re f"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    std::string("\x00\x00\xff", 3)));
+    return b.build();
+}
+
+struct LookRender {
+    std::vector<uint8_t> px;
+    lp_status status = LP_OK;
+    uint32_t at(int x, int y) const {  // 0xRRGGBB at a pixel of the 40 x 20 page
+        const uint8_t* p = &px[(size_t(y) * 40 + x) * 4];
+        return uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
+    }
+};
+
+LookRender renderLook(const lp_page* page, const std::function<void(lp_render_params&)>& set, int x0 = 0, int w = 40,
+                      LookRender* into = nullptr) {
+    LookRender r;
+    LookRender& out = into ? *into : r;
+    out.px.resize(size_t(40) * 20 * 4);
+    lp_bitmap b{out.px.data() + size_t(x0) * 4, w, 20, size_t(40) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, double(-x0), 20};
+    std::memcpy(rp.matrix, m, sizeof m);
+    set(rp);
+    out.status = lp_page_render(page, &rp, &b);
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("c api: night mode, paper tint, levels and dither") {
+    const std::string pdf = looksPdf();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    if (!page) {
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return;
+    }
+
+    const LookRender plain = renderLook(page, [](lp_render_params&) {});
+    CHECK(plain.at(5, 5) == 0x000000);
+    CHECK(plain.at(15, 5) == 0xff0000);
+    CHECK(plain.at(25, 5) == 0x0000ff);
+    CHECK(plain.at(35, 5) == 0xffffff);
+
+    const LookRender night = renderLook(page, [](lp_render_params& p) { p.look = LP_LOOK_NIGHT; });
+    CHECK(night.at(5, 5) == 0xffffff);   // black becomes white
+    CHECK(night.at(15, 5) == 0xff0000);  // a full colour keeps its lightness
+    CHECK(night.at(25, 5) == 0x0000ff);  // images keep their colours
+    CHECK(night.at(35, 5) == 0x000000);  // the page goes dark
+
+    const LookRender sepia = renderLook(page, [](lp_render_params& p) { p.paper = 0xf0e0c0; });
+    CHECK(sepia.at(5, 5) == 0x000000);
+    CHECK(sepia.at(25, 5) == 0x0000ff);
+    CHECK(sepia.at(35, 5) == 0xf0e0c0);
+
+    const LookRender dusk = renderLook(page, [](lp_render_params& p) {
+        p.look = LP_LOOK_NIGHT;
+        p.paper = 0xf0e0c0;
+    });
+    CHECK(dusk.at(5, 5) == 0xf0e0c0);
+    CHECK(dusk.at(35, 5) == 0x000000);
+
+    // Two levels of grey: only black and white, mid grey as a pattern of both.
+    const LookRender two = renderLook(page, [](lp_render_params& p) { p.levels = 2; });
+    int black = 0, white = 0;
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 40; ++x) {
+            const uint32_t c = two.at(x, y);
+            CHECK((c == 0 || c == 0xffffff));
+            if (y >= 10) (c ? white : black)++;
+        }
+    CHECK(black > 100);
+    CHECK(white > 100);
+
+    // The colour panel: four levels per channel.
+    const LookRender panel = renderLook(page, [](lp_render_params& p) {
+        p.look = LP_LOOK_COLOR_PANEL;
+        p.levels = 4;
+    });
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 40; ++x)
+            for (int k = 0; k < 3; ++k) {
+                const uint8_t v = panel.px[(size_t(y) * 40 + x) * 4 + size_t(k)];
+                CHECK((v == 0 || v == 85 || v == 170 || v == 255));
+            }
+
+    // Ordered dither and the colour layer line up when the page is drawn in two tiles.
+    for (uint32_t look : {0u, uint32_t(LP_LOOK_COLOR_PANEL)}) {
+        auto set = [look](int x0) {
+            return [look, x0](lp_render_params& p) {
+                p.look = look;
+                p.levels = look ? 4 : 2;
+                p.dither_x = x0;
+            };
+        };
+        const LookRender whole = renderLook(page, set(0));
+        LookRender tiled;
+        renderLook(page, set(0), 0, 13, &tiled);
+        renderLook(page, set(13), 13, 27, &tiled);
+        CHECK(whole.status == LP_OK);
+        CHECK(tiled.status == LP_OK);
+        CHECK(whole.px == tiled.px);
+    }
+
+    // Diffusion keeps black and white exact.
+    const LookRender diff = renderLook(page, [](lp_render_params& p) {
+        p.levels = 2;
+        p.dither = LP_DITHER_DIFFUSION;
+    });
+    CHECK(diff.at(5, 5) == 0x000000);
+    CHECK(diff.at(35, 5) == 0xffffff);
+
+    CHECK(renderLook(page, [](lp_render_params& p) { p.levels = 1; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.levels = 257; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.look = 4; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.contrast = 101; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.text_darken = -1; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.dither = 2; }).status == LP_ERR_ARGUMENT);
+
+    lp_page_close(page);
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }

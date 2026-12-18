@@ -113,7 +113,7 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
     uint8_t con[256];
     for (int i = 0; i < 256; ++i) con[i] = clamp8(f == 1 ? float(i) : (float(i) - 128.f) * f + 128.f);
     if (!look.colorPanel) {
-        // Grey, a row at a time.
+        // Grey.
         auto grey = [&](uint32_t p) {
             return (77u * con[p & 0xff] + 151u * con[p >> 8 & 0xff] + 28u * con[p >> 16 & 0xff] + 128u) >> 8;
         };
@@ -128,7 +128,6 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
         uint8_t out[256];
         for (int q = 0; q < L; ++q) out[q] = uint8_t((q * 255 * 2 + (L - 1)) / (2 * (L - 1)));
         if (!look.diffusion) {
-            // floor(v (L-1) / 255 + (b + 0.5) / 64), in integers
             const uint32_t den = 255u * 128u;
             for (int y = 0; y < h; ++y) {
                 uint32_t* row = px + size_t(y) * stride;
@@ -141,7 +140,7 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
             }
             return;
         }
-        // Floyd-Steinberg, serpentine, within the bitmap.
+        // Error diffusion within the bitmap.
         const float step = 255.f / float(L - 1);
         std::vector<float> cur(size_t(w) + 2, 0.f), nxt(size_t(w) + 2, 0.f);
         for (int y = 0; y < h; ++y) {
@@ -164,7 +163,7 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
         return;
     }
     const int chans = 3;
-    // Working copy in float: contrast, then grey or the colour panel's gamut and colour layer.
+    // Contrast, then the colour panel's colours and colour layer.
     std::vector<float> v(size_t(w) * h * chans);
     for (int y = 0; y < h; ++y) {
         const uint32_t* row = px + size_t(y) * stride;
@@ -175,7 +174,7 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
                 o[0] = luma(c[0], c[1], c[2]);
             } else {
                 const float Y = luma(c[0], c[1], c[2]);
-                for (int i = 0; i < 3; ++i) o[i] = Y + (c[i] - Y) * 1.4f;  // the panel's colours are faint
+                for (int i = 0; i < 3; ++i) o[i] = Y + (c[i] - Y) * 1.4f;
             }
         }
     }
@@ -205,7 +204,7 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
     if (L >= 2) {
         const float step = 255.f / float(L - 1);
         if (look.diffusion) {
-            // Floyd-Steinberg, serpentine, within the bitmap.
+            // Error diffusion within the bitmap.
             std::vector<float> cur(size_t(w + 2) * chans, 0.f), nxt(size_t(w + 2) * chans, 0.f);
             for (int y = 0; y < h; ++y) {
                 const bool ltr = (y & 1) == 0;

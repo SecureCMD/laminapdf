@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 using System;
+using System.Collections.Generic;
 
 namespace LaminaPdf;
 
@@ -22,7 +23,46 @@ public readonly record struct PageBox(double X0, double Y0, double X1, double Y1
     /// <summary>Height before rotation.</summary>
     public double Height => Y1 - Y0;
 
-    internal PageBoxNative ToNative() => new() { size = (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<PageBoxNative>(), x0 = X0, y0 = Y0, x1 = X1, y1 = Y1, rotate = Rotate };
+    internal PageBoxNative ToNative()
+    {
+        PageBoxNative b = default;
+        Native.lp_page_box_init(ref b);
+        b.x0 = X0;
+        b.y0 = Y0;
+        b.x1 = X1;
+        b.y1 = Y1;
+        b.rotate = Rotate;
+        return b;
+    }
+
+    /// <summary>The matrix { a, b, c, d, e, f } that fits the rotated page to <paramref name="width"/> pixels wide,
+    /// magnified <paramref name="zoom"/> times around the centre (1 or less: no magnification). The bitmap's height is
+    /// <see cref="FitHeight"/>.</summary>
+    public unsafe double[] FitMatrix(int width, double zoom = 0)
+    {
+        PageBoxNative b = ToNative();
+        double* m = stackalloc double[6];
+        Native.lp_fit_matrix(ref b, width, zoom, m);
+        return [m[0], m[1], m[2], m[3], m[4], m[5]];
+    }
+
+    /// <summary>The height in pixels of the rotated page drawn <paramref name="width"/> pixels wide.</summary>
+    public int FitHeight(int width)
+    {
+        PageBoxNative b = ToNative();
+        return Native.lp_fit_height(ref b, width);
+    }
+
+    /// <summary>The matrix that draws the region <paramref name="x0"/>, <paramref name="y0"/> – <paramref name="x1"/>,
+    /// <paramref name="y1"/> (page units) <paramref name="width"/> pixels wide, with the page's rotation, and the bitmap
+    /// height for it; null for an empty region.</summary>
+    public unsafe (double[] Matrix, int Height)? RegionMatrix(double x0, double y0, double x1, double y1, int width)
+    {
+        PageBoxNative b = ToNative();
+        double* m = stackalloc double[6];
+        int h = Native.lp_region_matrix(ref b, x0, y0, x1, y1, width, m);
+        return h <= 0 ? null : ([m[0], m[1], m[2], m[3], m[4], m[5]], h);
+    }
 }
 
 /// <summary>An entry of the document's outline (bookmarks).</summary>
@@ -31,7 +71,23 @@ public readonly record struct PageBox(double X0, double Y0, double X1, double Y1
 /// <param name="Parent">Index of the parent entry; -1 at the top level.</param>
 /// <param name="Page">The page it goes to, from 0; -1 when it goes elsewhere or nowhere.</param>
 /// <param name="Uri">The address it opens, when it is a link to the web.</param>
-public sealed record OutlineItem(string Title, int Depth, int Parent, int Page, string? Uri);
+public sealed record OutlineItem(string Title, int Depth, int Parent, int Page, string? Uri)
+{
+    /// <summary>Index of the next sibling; -1 for the last.</summary>
+    public int Next { get; init; } = -1;
+    /// <summary>Its children, which follow it directly.</summary>
+    public int ChildCount { get; init; }
+    /// <summary>Shown expanded by default.</summary>
+    public bool Open { get; init; }
+    /// <summary>Shown in bold.</summary>
+    public bool Bold { get; init; }
+    /// <summary>Shown in italic.</summary>
+    public bool Italic { get; init; }
+    /// <summary>Its colour.</summary>
+    public RgbColor Color { get; init; }
+    /// <summary>What it does.</summary>
+    public PdfAction? Action { get; init; }
+}
 
 /// <summary>A match of <see cref="PdfDocument.Search"/>.</summary>
 /// <param name="Page">The page, from 0.</param>
@@ -85,7 +141,13 @@ public enum BlockKind
 
 /// <summary>A block of a page's text.</summary>
 public readonly record struct TextBlock(BlockKind Kind, int Level, int First, int Count, double X0, double Y0, double X1,
-                                        double Y1, double FontSize, bool Bold, bool Italic, int Table, int Row, int Column);
+                                        double Y1, double FontSize, bool Bold, bool Italic, int Table, int Row, int Column)
+{
+    /// <summary>In tagged documents, the structure element (<see cref="DocumentStructure.Elements"/>); -1 when none.</summary>
+    public int Element { get; init; }
+    /// <summary>Most of its lines run right to left.</summary>
+    public bool RightToLeft { get; init; }
+}
 
 /// <summary>A character of a page's text.</summary>
 /// <param name="CodePoint">The Unicode code point.</param>
@@ -96,7 +158,13 @@ public readonly record struct TextBlock(BlockKind Kind, int Level, int First, in
 /// <param name="Synthetic">A space or line break the page lacks.</param>
 /// <param name="Invisible">Not painted (an OCR layer, for example).</param>
 public readonly record struct TextChar(int CodePoint, double[] Quad, double FontSize, int Line, int Block, bool Synthetic,
-                                       bool Invisible);
+                                       bool Invisible)
+{
+    /// <summary>Its font, for <see cref="PdfText.Font"/>; 0 when unknown.</summary>
+    public int Font { get; init; }
+    /// <summary>Its marked-content id in the page's content (<see cref="StructItem"/>); -1 when none.</summary>
+    public int Mcid { get; init; }
+}
 
 /// <summary>Options of text searches.</summary>
 public sealed record SearchOptions
@@ -128,3 +196,503 @@ public sealed record RenderedImage(int Width, int Height, byte[] Rgba);
 /// <param name="Image">An image that goes with the text (region_image); null when there is none.</param>
 /// <param name="ImageMimeType">The image's type, "image/png"; null when there is none.</param>
 public sealed record ToolResult(string Text, bool IsError, byte[]? Image, string? ImageMimeType);
+
+/// <summary>Four corners of a piece of text or of an area, in page units: bottom-left (X0, Y0), bottom-right
+/// (X1, Y1), top-right (X2, Y2), top-left (X3, Y3), rotated with the text.</summary>
+public readonly record struct Quad(double X0, double Y0, double X1, double Y1, double X2, double Y2, double X3, double Y3)
+{
+    internal static Quad From(in QuadNative q) => new(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3);
+}
+
+/// <summary>An RGB colour, each component from 0 to 1.</summary>
+public readonly record struct RgbColor(float R, float G, float B);
+
+/// <summary>What a page is loaded for: it selects the annotations drawn (by their flags) and the initial visibility of
+/// layers.</summary>
+public enum RenderIntent
+{
+    /// <summary>On screen: annotations without the Hidden and NoView flags.</summary>
+    View = 0,
+    /// <summary>Printing: annotations with the Print flag and without Hidden.</summary>
+    Print = 1,
+    /// <summary>Exporting: annotations as for printing; layers as the document sets them for export.</summary>
+    Export = 2,
+}
+
+/// <summary>Which annotations a loaded page draws. Popups are never drawn.</summary>
+public enum AnnotationFilter
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>Every annotation the intent selects.</summary>
+    All = 1,
+    /// <summary>Only form fields (widget annotations) the intent selects.</summary>
+    Forms = 2,
+}
+
+/// <summary>The memory layout of the pixels of <see cref="PdfPage.Render(System.Span{byte}, int, int, int, System.ReadOnlySpan{double}, uint, CancelToken?, RenderOptions?, PixelFormat)"/>.</summary>
+public enum PixelFormat
+{
+    /// <summary><see cref="Bgra8Premultiplied"/> on Apple platforms and Windows, else <see cref="Rgba8Premultiplied"/>.</summary>
+    Native = 0,
+    /// <summary>RGBA, premultiplied alpha.</summary>
+    Rgba8Premultiplied = 1,
+    /// <summary>BGRA, premultiplied alpha.</summary>
+    Bgra8Premultiplied = 2,
+    /// <summary>RGBA, straight alpha.</summary>
+    Rgba8 = 3,
+    /// <summary>BGRA, straight alpha.</summary>
+    Bgra8 = 4,
+}
+
+/// <summary>Further options of a render.</summary>
+public sealed record RenderOptions
+{
+    /// <summary>The layers shown, in their current state; null for the visibility of the page's intent.</summary>
+    public PdfLayers? Layers { get; init; }
+    /// <summary>Threads; 0 for the context's default, 1 for the calling thread only.</summary>
+    public int Threads { get; init; }
+    /// <summary>Lines thinner than a pixel drawn by their coverage instead of 1 pixel wide and opaque.</summary>
+    public bool ThinLines { get; init; }
+}
+
+/// <summary>Damage found in a file and worked around (<see cref="PdfDocument.Repairs"/>).</summary>
+public enum RepairCode
+{
+    /// <summary>The cross-reference was rebuilt by scanning the file.</summary>
+    XrefRebuilt = 1,
+    /// <summary>A cross-reference section, or the pointer to it, is unreadable.</summary>
+    XrefDamaged = 2,
+    /// <summary>A cross-reference entry does not point to its object.</summary>
+    XrefOffset = 3,
+    /// <summary>The end of the file is missing.</summary>
+    Truncated = 4,
+    /// <summary>No trailer: the document catalog was found by scanning.</summary>
+    TrailerMissing = 5,
+    /// <summary>A reference to an object the file does not contain.</summary>
+    ObjectMissing = 6,
+    /// <summary>An object whose syntax is broken.</summary>
+    ObjectDamaged = 7,
+    /// <summary>A stream's length is wrong or missing.</summary>
+    StreamLength = 8,
+    /// <summary>An object stream that is unreadable or lacks objects it should hold.</summary>
+    ObjectStream = 9,
+    /// <summary>Page tree nodes unreadable or repeated, or a wrong page count.</summary>
+    PageTree = 10,
+    /// <summary>Compressed stream data damaged or cut short: decoded up to the damage.</summary>
+    StreamData = 11,
+    /// <summary>An unusable encryption dictionary, ignored.</summary>
+    Encryption = 12,
+    /// <summary>An object found more than once while scanning: the last one is used.</summary>
+    DuplicateObject = 13,
+}
+
+/// <summary>A kind of damage and the number of places it was found.</summary>
+public readonly record struct Repair(RepairCode Code, int Count);
+
+/// <summary>Content of a page that damage in the file kept from being read completely.</summary>
+[Flags]
+public enum PageProblems
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>Unknown operators or malformed tokens in the page's content.</summary>
+    ContentSyntax = 1,
+    /// <summary>A font, image, form, graphics state, colour space, pattern or shading the content names is missing.</summary>
+    MissingResource = 2,
+    /// <summary>Content stream data damaged or cut short.</summary>
+    StreamData = 4,
+    /// <summary>A content stream of the page is missing.</summary>
+    MissingContent = 8,
+    /// <summary>An image that cannot be decoded.</summary>
+    Image = 16,
+    /// <summary>An embedded font that cannot be read: a substitute is used.</summary>
+    Font = 32,
+}
+
+/// <summary>Content of a page that a limit left out while loading or rendering.</summary>
+[Flags]
+public enum DroppedContent
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>A mesh too large.</summary>
+    MeshSize = 1,
+    /// <summary>Too many shadings.</summary>
+    ShadingCount = 2,
+    /// <summary>A dash pattern too long.</summary>
+    DashCount = 4,
+    /// <summary>Forms nested too deep.</summary>
+    FormDepth = 8,
+    /// <summary>Soft masks nested too deep.</summary>
+    MaskDepth = 16,
+    /// <summary>Patterns nested too deep.</summary>
+    PatternDepth = 32,
+    /// <summary>Transparency groups nested too deep.</summary>
+    GroupDepth = 64,
+}
+
+/// <summary>An image a page draws.</summary>
+/// <param name="X0">Bounding box in page units.</param>
+/// <param name="Y0">Bounding box in page units.</param>
+/// <param name="X1">Bounding box in page units.</param>
+/// <param name="Y1">Bounding box in page units.</param>
+/// <param name="Matrix">The image's unit square to page units: { a, b, c, d, e, f }.</param>
+/// <param name="Width">Samples across.</param>
+/// <param name="Height">Samples down.</param>
+/// <param name="Stencil">A mask painted with a colour.</param>
+/// <param name="Mcid">Its marked-content id in the page's content (<see cref="StructItem"/>); -1 when none.</param>
+public sealed record PageImage(double X0, double Y0, double X1, double Y1, double[] Matrix, int Width, int Height, bool Stencil,
+                               int Mcid);
+
+/// <summary>How a destination shows its page.</summary>
+public enum FitKind
+{
+    /// <summary>No view given: show the page.</summary>
+    None = 0,
+    /// <summary>Left, top and zoom.</summary>
+    Xyz,
+    /// <summary>The whole page.</summary>
+    Page,
+    /// <summary>The page width, top at <see cref="PdfAction.Top"/>.</summary>
+    Horizontal,
+    /// <summary>The page height, left at <see cref="PdfAction.Left"/>.</summary>
+    Vertical,
+    /// <summary>The rectangle left, bottom, right, top.</summary>
+    Rectangle,
+    /// <summary>The bounding box of the page content.</summary>
+    Box,
+    /// <summary>The width of the bounding box of the page content.</summary>
+    BoxHorizontal,
+    /// <summary>The height of the bounding box of the page content.</summary>
+    BoxVertical,
+}
+
+/// <summary>What an action does.</summary>
+public enum ActionKind
+{
+    /// <summary>Nothing.</summary>
+    None = 0,
+    /// <summary>Goes to a page of this document.</summary>
+    GoTo,
+    /// <summary>Opens <see cref="PdfAction.Uri"/>.</summary>
+    Uri,
+    /// <summary>Goes to a page (or the named destination <see cref="PdfAction.Name"/>) of the document <see cref="PdfAction.File"/>.</summary>
+    Remote,
+    /// <summary>Opens <see cref="PdfAction.File"/>.</summary>
+    Launch,
+    /// <summary>A named action (<see cref="PdfAction.Name"/>): NextPage, PrevPage, FirstPage, LastPage, …</summary>
+    Named,
+    /// <summary>A script; not run.</summary>
+    JavaScript,
+    /// <summary>Another action; <see cref="PdfAction.Name"/> is its type.</summary>
+    Other,
+}
+
+/// <summary>An action of a link or outline entry, or a destination.</summary>
+/// <param name="Kind">What it does.</param>
+/// <param name="Page">The page, from 0; -1 when unknown.</param>
+/// <param name="Fit">How the page is shown.</param>
+/// <param name="Left">Page units; NaN when the view leaves it unchanged.</param>
+/// <param name="Top">Page units; NaN when the view leaves it unchanged.</param>
+/// <param name="Right">Page units; NaN when the view leaves it unchanged.</param>
+/// <param name="Bottom">Page units; NaN when the view leaves it unchanged.</param>
+/// <param name="Zoom">NaN when the view leaves it unchanged.</param>
+/// <param name="Uri">The address it opens.</param>
+/// <param name="File">The file it opens or goes to.</param>
+/// <param name="Name">A named destination, named action or action type.</param>
+/// <param name="NewWindow">Opens a new window.</param>
+public sealed record PdfAction(ActionKind Kind, int Page, FitKind Fit, double Left, double Top, double Right, double Bottom,
+                               double Zoom, string? Uri, string? File, string? Name, bool NewWindow)
+{
+    internal static PdfAction From(in ActionNative a) =>
+        new((ActionKind)a.kind, a.page, (FitKind)a.fit, a.left, a.top, a.right, a.bottom, a.zoom, Native.Utf8(a.uri),
+            Native.Utf8(a.file), Native.Utf8(a.name), a.new_window != 0);
+}
+
+/// <summary>A link annotation of a page.</summary>
+/// <param name="X0">Active rectangle in page units.</param>
+/// <param name="Y0">Active rectangle in page units.</param>
+/// <param name="X1">Active rectangle in page units.</param>
+/// <param name="Y1">Active rectangle in page units.</param>
+/// <param name="Quads">Quadrilaterals that refine the area; empty when none.</param>
+/// <param name="Action">What it does.</param>
+public sealed record Link(double X0, double Y0, double X1, double Y1, IReadOnlyList<Quad> Quads, PdfAction Action);
+
+/// <summary>Annotation flags of interest to a reader.</summary>
+[Flags]
+public enum AnnotationFlags
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>Not shown or printed.</summary>
+    Hidden = 2,
+    /// <summary>Printed.</summary>
+    Print = 4,
+    /// <summary>Not shown on screen.</summary>
+    NoView = 32,
+    /// <summary>Not to be changed by the user.</summary>
+    ReadOnly = 64,
+    /// <summary>Not to be moved or deleted.</summary>
+    Locked = 128,
+}
+
+/// <summary>An annotation of a page. Empty strings are "".</summary>
+/// <param name="Type">"Text", "Highlight", "Underline", "StrikeOut", "FreeText", "Ink", "Popup", "FileAttachment", "Link", "Widget", …</param>
+/// <param name="X0">Rectangle in page units.</param>
+/// <param name="Y0">Rectangle in page units.</param>
+/// <param name="X1">Rectangle in page units.</param>
+/// <param name="Y1">Rectangle in page units.</param>
+/// <param name="Contents">The comment text.</param>
+/// <param name="Author">Its author.</param>
+/// <param name="Subject">Its subject.</param>
+/// <param name="Name">Its unique name within the page.</param>
+/// <param name="Modified">Date as written: "D:20240131120000+01'00'".</param>
+/// <param name="Created">Date as written.</param>
+/// <param name="State">A review state set by a reply: "Accepted", "Rejected", "Completed", …</param>
+/// <param name="StateModel">"Review" or "Marked".</param>
+/// <param name="InReplyTo">Index of the annotation this one replies to; -1 when none.</param>
+/// <param name="ReplyIsGroup">Grouped with <paramref name="InReplyTo"/> rather than replying to it.</param>
+/// <param name="Popup">Index of its popup annotation; -1 when none.</param>
+/// <param name="Parent">For a popup, index of the annotation it shows; -1 otherwise.</param>
+/// <param name="Flags">Its flags.</param>
+/// <param name="Color">Its colour; null when it has none.</param>
+/// <param name="Opacity">From 0 to 1.</param>
+/// <param name="Quads">Text markup quadrilaterals.</param>
+/// <param name="HasFile">A file attachment: <paramref name="FileName"/>, <paramref name="FileSize"/> and <see cref="PdfAnnotations.FileData"/>.</param>
+/// <param name="FileName">The attached file's name.</param>
+/// <param name="FileSize">As declared; -1 when not given.</param>
+public sealed record Annotation(string Type, double X0, double Y0, double X1, double Y1, string Contents, string Author,
+                                string Subject, string Name, string Modified, string Created, string State,
+                                string StateModel, int InReplyTo, bool ReplyIsGroup, int Popup, int Parent,
+                                AnnotationFlags Flags, RgbColor? Color, float Opacity, IReadOnlyList<Quad> Quads,
+                                bool HasFile, string FileName, long FileSize);
+
+/// <summary>A file attached to the document.</summary>
+/// <param name="Name">Its file name.</param>
+/// <param name="Description">Its description.</param>
+/// <param name="MimeType">For example "application/pdf"; "" when not given.</param>
+/// <param name="Created">Date as written.</param>
+/// <param name="Modified">Date as written.</param>
+/// <param name="FileSize">As declared; -1 when not given.</param>
+public sealed record Attachment(string Name, string Description, string MimeType, string Created, string Modified, long FileSize);
+
+/// <summary>A layer (optional content group).</summary>
+/// <param name="Name">Its name.</param>
+/// <param name="Visible">Shown in the current state of the <see cref="PdfLayers"/>.</param>
+/// <param name="Locked">The document asks viewers not to let the user change it.</param>
+public readonly record struct Layer(string Name, bool Visible, bool Locked);
+
+/// <summary>A row of the layer panel as the document presents it.</summary>
+/// <param name="Layer">The layer's index; -1 for a label.</param>
+/// <param name="Label">For a label, its text; null for a layer.</param>
+/// <param name="Depth">Nesting, 0 at the top.</param>
+public readonly record struct LayerRow(int Layer, string? Label, int Depth);
+
+/// <summary>The kind of a font.</summary>
+public enum FontType
+{
+    /// <summary>Not given, or not one listed here.</summary>
+    Unknown = 0,
+    /// <summary>Type 1, compact (CFF) Type 1 included.</summary>
+    Type1,
+    /// <summary>Multiple master Type 1.</summary>
+    MMType1,
+    /// <summary>TrueType.</summary>
+    TrueType,
+    /// <summary>Glyphs drawn by content streams.</summary>
+    Type3,
+    /// <summary>Composite, with a missing or unknown descendant font.</summary>
+    Type0,
+    /// <summary>Composite, CFF-based.</summary>
+    CidType0,
+    /// <summary>Composite, TrueType-based.</summary>
+    CidType2,
+    /// <summary>Embedded as an OpenType program.</summary>
+    OpenType,
+}
+
+/// <summary>A font the document refers to. Empty strings are "".</summary>
+/// <param name="Name">Its name without the subset prefix.</param>
+/// <param name="Subset">Only the glyphs used are embedded.</param>
+/// <param name="Type">Its kind.</param>
+/// <param name="Composite">A Type0 font.</param>
+/// <param name="Embedded">The font program is in the file.</param>
+/// <param name="Substitute">When not embedded, the font it is drawn with; "" when embedded.</param>
+/// <param name="SubstituteAvailable">The substitute was found in the context's font folder; when not, the font's text is not drawn.</param>
+/// <param name="Encoding">"WinAnsiEncoding", "Identity-H", a CMap name, …; "custom" for one with differences; "" for the font's own.</param>
+/// <param name="Page">The first page that refers to it; -1 when only the form's default resources do.</param>
+public sealed record DocumentFont(string Name, bool Subset, FontType Type, bool Composite, bool Embedded, string Substitute,
+                                  bool SubstituteAvailable, string Encoding, int Page);
+
+/// <summary>The XFA form of a document.</summary>
+public enum XfaForm
+{
+    /// <summary>No XFA form.</summary>
+    None = 0,
+    /// <summary>XFA together with AcroForm fields: the document is shown and filled through its AcroForm fields.</summary>
+    Hybrid = 1,
+    /// <summary>Dynamic XFA or XFA without AcroForm fields: the pages hold only what a reader without XFA shows.</summary>
+    Only = 2,
+}
+
+/// <summary>A report on the document's form and scripts. Scripts are not run: with <paramref name="HasCalculations"/>
+/// computed values may be stale, with <paramref name="HasScripts"/> formatting and checks are not applied, with
+/// <paramref name="HasDocumentScripts"/> what those scripts do does not happen.</summary>
+/// <param name="Xfa">The XFA form.</param>
+/// <param name="NeedsRendering">The document asks to be drawn from its XFA form.</param>
+/// <param name="HasCalculations">Fields whose values a script computes.</param>
+/// <param name="HasScripts">Fields with keystroke, format or validate scripts.</param>
+/// <param name="FieldCount">Fields that hold a value.</param>
+/// <param name="HasDocumentScripts">Other scripts: document-level, the open action, page, annotation and bookmark actions.</param>
+public readonly record struct FormInfo(XfaForm Xfa, bool NeedsRendering, bool HasCalculations, bool HasScripts, int FieldCount,
+                                       bool HasDocumentScripts);
+
+/// <summary>The type of a form field.</summary>
+public enum FieldType
+{
+    /// <summary>Unknown.</summary>
+    Unknown = 0,
+    /// <summary>Text.</summary>
+    Text,
+    /// <summary>Check box.</summary>
+    CheckBox,
+    /// <summary>Radio button group.</summary>
+    Radio,
+    /// <summary>Push button.</summary>
+    Button,
+    /// <summary>Combo box.</summary>
+    Combo,
+    /// <summary>List box.</summary>
+    List,
+    /// <summary>Signature.</summary>
+    Signature,
+}
+
+/// <summary>Some of the flags of a form field. Other bits may be set.</summary>
+[Flags]
+public enum FieldFlags
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>Read only.</summary>
+    ReadOnly = 1,
+    /// <summary>Required.</summary>
+    Required = 2,
+    /// <summary>Not exported.</summary>
+    NoExport = 4,
+    /// <summary>Text on several lines.</summary>
+    Multiline = 1 << 12,
+    /// <summary>A password.</summary>
+    Password = 1 << 13,
+    /// <summary>Several choices may be selected.</summary>
+    MultiSelect = 1 << 21,
+}
+
+/// <summary>A choice of a combo box or list.</summary>
+/// <param name="ExportValue">Its value.</param>
+/// <param name="Display">The text shown.</param>
+public readonly record struct FieldOption(string ExportValue, string Display);
+
+/// <summary>A place where a form field appears.</summary>
+/// <param name="Page">The page, from 0; -1 when not found.</param>
+/// <param name="X0">Rectangle in page units.</param>
+/// <param name="Y0">Rectangle in page units.</param>
+/// <param name="X1">Rectangle in page units.</param>
+/// <param name="Y1">Rectangle in page units.</param>
+/// <param name="OnState">For a check box or radio button, its state name when on.</param>
+/// <param name="On">It is on.</param>
+public readonly record struct FieldWidget(int Page, double X0, double Y0, double X1, double Y1, string OnState, bool On);
+
+/// <summary>A form field. Empty strings are "".</summary>
+/// <param name="Name">Fully qualified, e.g. "applicant.address.city".</param>
+/// <param name="Label">The name shown to users.</param>
+/// <param name="Type">Its type.</param>
+/// <param name="Flags">Its flags.</param>
+/// <param name="Value">The first value; for a check box or radio group, the state name of the button that is on ("Off" when none).</param>
+/// <param name="Values">All its values (several for a list with more than one selection).</param>
+/// <param name="DefaultValue">Its default value.</param>
+/// <param name="Options">The choices of a combo box or list.</param>
+/// <param name="Widgets">The places it appears.</param>
+/// <param name="MaxLength">For text, the longest value; -1 when not limited.</param>
+/// <param name="IsSigned">A signature field with a signature.</param>
+/// <param name="HasCalculation">A script computes its value; not run.</param>
+/// <param name="HasScripts">Keystroke, format or validate scripts; not run.</param>
+public sealed record FormField(string Name, string Label, FieldType Type, FieldFlags Flags, string Value,
+                               IReadOnlyList<string> Values, string DefaultValue, IReadOnlyList<FieldOption> Options,
+                               IReadOnlyList<FieldWidget> Widgets, int MaxLength, bool IsSigned, bool HasCalculation,
+                               bool HasScripts);
+
+/// <summary>The kind of a child of a structure element.</summary>
+public enum StructItemKind
+{
+    /// <summary>A child element.</summary>
+    Element = 0,
+    /// <summary>Marked content: the characters (<see cref="TextChar.Mcid"/>) and images of a page.</summary>
+    Content,
+    /// <summary>An object, such as an annotation.</summary>
+    Object,
+}
+
+/// <summary>A child of a structure element.</summary>
+/// <param name="Kind">What it is.</param>
+/// <param name="Element">For <see cref="StructItemKind.Element"/>, the element's index.</param>
+/// <param name="Page">For content and objects, the page; -1 when not known.</param>
+/// <param name="Mcid">For content, its marked-content id.</param>
+/// <param name="InForm">Content inside a form XObject: not matched by the page's text.</param>
+/// <param name="ObjectNumber">For an object, its object number.</param>
+public readonly record struct StructItem(StructItemKind Kind, int Element, int Page, int Mcid, bool InForm, uint ObjectNumber);
+
+/// <summary>An element of the logical structure. Strings are "" when absent.</summary>
+/// <param name="Type">As in the file ("H1", "P", "Figure" or a custom type).</param>
+/// <param name="Role">The standard type it maps to; "" when none.</param>
+/// <param name="Title">Its title.</param>
+/// <param name="Alt">Alternate description.</param>
+/// <param name="ActualText">Replacement text.</param>
+/// <param name="Expansion">Of an abbreviation.</param>
+/// <param name="Id">Its id.</param>
+/// <param name="Lang">Its language, own or inherited.</param>
+/// <param name="Parent">Index of the parent element; -1 at the top.</param>
+/// <param name="Depth">0 at the top.</param>
+/// <param name="Page">-1 when not known.</param>
+/// <param name="HasBBox">It has a layout bounding box.</param>
+/// <param name="X0">Bounding box in page units.</param>
+/// <param name="Y0">Bounding box in page units.</param>
+/// <param name="X1">Bounding box in page units.</param>
+/// <param name="Y1">Bounding box in page units.</param>
+/// <param name="Items">Its children in order.</param>
+public sealed record StructElement(string Type, string Role, string Title, string Alt, string ActualText, string Expansion,
+                                   string Id, string Lang, int Parent, int Depth, int Page, bool HasBBox, double X0,
+                                   double Y0, double X1, double Y1, IReadOnlyList<StructItem> Items);
+
+/// <summary>The logical structure of a tagged document.</summary>
+/// <param name="Marked">The document says it is tagged.</param>
+/// <param name="Elements">The elements in depth-first order; empty when the document is not tagged.</param>
+public sealed record DocumentStructure(bool Marked, IReadOnlyList<StructElement> Elements);
+
+/// <summary>The style of a font of a page's text.</summary>
+[Flags]
+public enum FontStyle
+{
+    /// <summary>Regular.</summary>
+    None = 0,
+    /// <summary>Bold.</summary>
+    Bold = 1,
+    /// <summary>Italic.</summary>
+    Italic = 2,
+    /// <summary>Fixed pitch.</summary>
+    Monospace = 4,
+    /// <summary>Serif.</summary>
+    Serif = 8,
+}
+
+/// <summary>A font of a page's text (<see cref="TextChar.Font"/>).</summary>
+/// <param name="Name">Its name; "" when unknown.</param>
+/// <param name="Style">Its style.</param>
+public readonly record struct TextFont(string Name, FontStyle Style);
+
+/// <summary>A match of <see cref="PdfDocument.FindAll"/>.</summary>
+/// <param name="Page">The page, from 0.</param>
+/// <param name="Index">The first character of the match in the page's text.</param>
+/// <param name="Count">Characters in the match.</param>
+public readonly record struct TextMatch(int Page, int Index, int Count);

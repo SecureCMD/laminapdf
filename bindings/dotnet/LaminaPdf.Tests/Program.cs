@@ -44,9 +44,8 @@ T? Throws<T>(Action a, [CallerLineNumber] int line = 0) where T : Exception
 // Two pages of text, a highlight with a reply, an outline entry, a title and page labels.
 static byte[] BuildPdf()
 {
-    string Stream(string data) => $"<< /Length {data.Length} >>\nstream\n{data}\nendstream";
-    var objects = new List<string>
-    {
+    string Stream(string data) => Strm("", data);
+    return Build([
         "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>",
         "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> /Annots [11 0 R 12 0 R] >>",
@@ -60,19 +59,7 @@ static byte[] BuildPdf()
         "<< /Title (Gears) /Parent 9 0 R /Dest [5 0 R /Fit] >>",
         "<< /Type /Annot /Subtype /Highlight /Rect [120 115 160 132] /QuadPoints [120 132 160 132 120 115 160 115] /Contents (Check this) /T (Ana) >>",
         "<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /IRT 11 0 R /Contents (Done) /T (Ben) >>",
-    };
-    var sb = new StringBuilder("%PDF-1.7\n");
-    var offsets = new List<int>();
-    for (int i = 0; i < objects.Count; ++i)
-    {
-        offsets.Add(sb.Length);
-        sb.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
-    }
-    int xref = sb.Length;
-    sb.Append($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
-    foreach (int o in offsets) sb.Append($"{o:D10} 00000 n \n");
-    sb.Append($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R /Info 8 0 R >>\nstartxref\n{xref}\n%%EOF\n");
-    return Encoding.ASCII.GetBytes(sb.ToString());
+    ], "/Info 8 0 R");
 }
 
 byte[] pdf = BuildPdf();
@@ -100,9 +87,14 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(doc.PageLabel(0) == "i" && doc.PageLabel(1) == "ii");
     PageBox box = doc.PageBox(1);
     Check(box.Width == 300 && box.Height == 200 && box.Rotate == 90);
+    Check(doc.PageBox(0).FitMatrix(300).SequenceEqual([1.0, 0, 0, -1, 0, 200]) && doc.PageBox(0).FitHeight(150) == 100);
+    Check(box.FitHeight(100) == 150 && doc.PageBox(0).RegionMatrix(200, 20, 280, 60, 80) is { Height: 40 });
+    Check(doc.PageBox(0).RegionMatrix(10, 10, 10, 10, 50) is null);
     Throws<LaminaException>(() => doc.PageBox(5));
     var outline = doc.Outline();
-    Check(outline.Count == 1 && outline[0] == new OutlineItem("Gears", 0, -1, 1, null));
+    Check(outline.Count == 1 && outline[0] is { Title: "Gears", Depth: 0, Parent: -1, Page: 1, Uri: null, Next: -1, ChildCount: 0 });
+    Check(outline[0].Action is { Kind: ActionKind.GoTo, Page: 1, Fit: FitKind.Page });
+    Check(doc.PageFromLabel("ii") == 1 && doc.PageFromLabel("vii") is null);
 
     // pages and rendering
     using (PdfPage page = doc.LoadPage(0))
@@ -144,7 +136,7 @@ using (var doc = PdfDocument.Open(ctx, pdf))
         Check(ch.CodePoint == 'c' && ch.FontSize == 10 && ch.Quad.Length == 8 && !ch.Synthetic && !ch.Invisible);
         Throws<LaminaException>(() => text.Char(100000));
     }
-    using (PdfPage bare = doc.LoadPage(1, annotations: false, text: false))
+    using (PdfPage bare = doc.LoadPage(1, annotations: AnnotationFilter.None, text: false))
     {
         Check(bare.Render(100).Height == 150);  // rotated 90°: 200 x 300
         Check(Throws<LaminaException>(() => bare.Text())?.Status == Status.Unsupported);
@@ -159,6 +151,9 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(doc.Search("widget", new SearchOptions { WholeWord = true, MatchCase = true }).Count == 2);
     Check(doc.Search("widget", first: 1).Count == 1 && doc.Search("widget", maxResults: 1).Count == 1);
     Check(doc.Search("nothing like it").Count == 0);
+    var matches = doc.FindAll("widget");
+    Check(matches.Count == 3 && matches.Zip(hits).All(p => p.First == new TextMatch(p.Second.Page, p.Second.Index, p.Second.Count)));
+    Check(doc.FindAll("widget", maxResults: 2).Count == 2 && doc.FindAll("widget", first: 1, last: 1).Count == 1);
     var sections = doc.Chunks();
     Check(sections.Count == 2 && sections[1].Text.StartsWith("# Gears") && sections[1].FirstPage == 1 && sections[1].Kind is null);
     var blocksChunks = doc.Chunks(ChunkMode.Blocks, markdown: false);
@@ -185,6 +180,8 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     {
         cancel.Fire();
         Throws<OperationCanceledLaminaException>(() => doc.Search("widget", cancel: cancel));
+        Throws<OperationCanceledLaminaException>(() => doc.FindAll("widget", cancel: cancel));
+        Throws<OperationCanceledLaminaException>(() => doc.Fonts(cancel));
         Throws<OperationCanceledLaminaException>(() => doc.CallTool("region_image", "{\"page\":1}", cancel));
         using (PdfPage p = doc.LoadPage(0))
             Throws<OperationCanceledLaminaException>(() => p.Render(200, cancel: cancel));
@@ -212,6 +209,479 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(bad == 0);
 }
 
+// ---- other ways to open a document
+using (var ms = new MemoryStream(pdf))
+{
+    using (var fromStream = PdfDocument.Open(ctx, ms))
+        Check(fromStream.PageCount == 2 && fromStream.Fingerprint == PdfDocument.Open(ctx, pdf).Fingerprint);
+    Check(!ms.CanRead);  // disposed with the document
+}
+using (var ms = new MemoryStream(pdf))
+{
+    using (var fromStream = PdfDocument.Open(ctx, ms, leaveOpen: true))
+        Check(fromStream.Metadata("Title") == "Tool test");
+    Check(ms.CanRead);
+}
+using (var bad = new MemoryStream("not a pdf"u8.ToArray()))
+{
+    Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, bad))?.Status == Status.Format);
+    Check(!bad.CanRead);  // released when opening fails
+}
+Throws<ArgumentException>(() => PdfDocument.Open(ctx, new UnseekableStream(pdf)));
+using (var viaDelegate = PdfDocument.Open(ctx, pdf.Length, (offset, dst) =>
+       {
+           int n = (int)Math.Min(dst.Length, pdf.Length - offset);
+           pdf.AsSpan((int)offset, n).CopyTo(dst);
+           return n;
+       }))
+    Check(viaDelegate.PageCount == 2);
+Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, pdf.Length, (_, _) => throw new IOException("gone"))) is not null);
+using (var handle = File.OpenHandle(tmp))
+{
+    using (var viaHandle = PdfDocument.Open(ctx, handle))
+        Check(viaHandle.PageCount == 2);
+    Check(!handle.IsClosed);
+}
+if (!OperatingSystem.IsWindows())
+    Check(Throws<LaminaException>(() => PdfDocument.OpenFileDescriptor(ctx, -1)) is not null);
+else
+    Check(Throws<LaminaException>(() => PdfDocument.OpenFileDescriptor(ctx, 0))?.Status == Status.Unsupported);
+
+// ---- links, named destinations, page labels, outline
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R /Dests 14 0 R /Names << /Dests 15 0 R >> /PageLabels 18 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Annots [20 0 R 21 0 R 22 0 R 23 0 R 24 0 R] >>",
+        Strm("", ""),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 6 0 R >>",
+        Strm("", ""),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 8 0 R >>",
+        Strm("", ""),
+        "<< /Type /Outlines /First 10 0 R /Last 12 0 R /Count 3 >>",
+        "<< /Title (Chapter 1) /Parent 9 0 R /Dest [5 0 R /XYZ 10 700 0] /Next 12 0 R /First 11 0 R /Last 11 0 R /Count 1 /F 2 /C [1 0 0] >>",
+        "<< /Title <FEFF0043006100700020004100F1> /Parent 10 0 R /A << /S /GoTo /D (sec2) >> >>",
+        "<< /Title (Appendix) /Parent 9 0 R /A << /S /URI /URI (https://example.com/a) >> /Next 13 0 R /Count -2 >>",
+        "<< /Title (Named) /Parent 9 0 R /A << /S /Named /N /NextPage >> >>",
+        "<< /intro [7 0 R /Fit] >>",
+        "<< /Kids [16 0 R 17 0 R] >>",
+        "<< /Limits [(a) (m)] /Names [(alpha) [3 0 R /FitH 500] (beta) [5 0 R /FitR 1 2 3 4]] >>",
+        "<< /Limits [(n) (z)] /Names [(sec2) << /D [5 0 R /XYZ null 400 2] >>] >>",
+        "<< /Nums [0 << /S /r >> 2 << /S /D /P (A-) /St 3 >>] >>",
+        "null",
+        "<< /Type /Annot /Subtype /Link /Rect [100 100 50 50] /Dest /intro >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /GoToR /F (other.pdf) /D [4 /Fit] /NewWindow true >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [200 200 300 220] /QuadPoints [200 220 300 220 200 200 300 200] /A << /S /URI /URI (http://x.y) >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] /Dest (beta) >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 5 5] >>",
+    ]));
+    var outline = doc.Outline();
+    Check(outline.Count == 4 && outline[0] is { Title: "Chapter 1", Next: 2, ChildCount: 1, Open: true, Bold: true, Italic: false });
+    Check(outline[0].Color == new RgbColor(1, 0, 0) && outline[0].Action is { Kind: ActionKind.GoTo, Page: 1, Fit: FitKind.Xyz, Left: 10, Top: 700 });
+    Check(double.IsNaN(outline[0].Action!.Zoom));
+    Check(outline[1] is { Title: "Cap Añ", Depth: 1, Parent: 0, Page: 1 } && outline[1].Action!.Zoom == 2);
+    Check(outline[2] is { Uri: "https://example.com/a", Open: false } && outline[2].Action!.Kind == ActionKind.Uri);
+    Check(outline[3].Action is { Kind: ActionKind.Named, Name: "NextPage" });
+
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfLinks links = page.Links())
+    {
+        page.Dispose();  // the links outlive the page
+        Check(links.Count == 4);
+        Check(links[0] is { X0: 50, Y0: 50, X1: 100, Y1: 100 } && links[0].Quads.Count == 0);
+        Check(links[0].Action is { Kind: ActionKind.GoTo, Page: 2, Fit: FitKind.Page });
+        Check(links[1].Action is { Kind: ActionKind.Remote, File: "other.pdf", Page: 4, NewWindow: true });
+        Check(links[2].Quads.Count == 1 && links[2].Quads[0] == new Quad(200, 200, 300, 200, 300, 220, 200, 220));
+        Check(links[2].Action is { Kind: ActionKind.Uri, Uri: "http://x.y", File: null });
+        Check(links[3].Action is { Kind: ActionKind.GoTo, Page: 1, Fit: FitKind.Rectangle, Left: 1, Bottom: 2, Right: 3, Top: 4 });
+        Check(links.Hit(250, 210) == 2 && links.Hit(75, 75) == 0 && links.Hit(0.5, 0.5) == 3 && links.Hit(500, 500) is null);
+        Check(links.Select(l => l.Action.Kind).SequenceEqual([ActionKind.GoTo, ActionKind.Remote, ActionKind.Uri, ActionKind.GoTo]));
+    }
+    Check(doc.FindDestination("alpha") is { Kind: ActionKind.GoTo, Page: 0, Fit: FitKind.Horizontal, Top: 500 });
+    Check(doc.FindDestination("intro") is { Page: 2, Fit: FitKind.Page });
+    Check(doc.FindDestination("sec2") is { Page: 1 });
+    Check(doc.FindDestination("nope") is null);
+    Check(doc.PageLabel(2) == "A-3" && doc.PageFromLabel("A-3") == 2 && doc.PageFromLabel("ii") == 1 && doc.PageFromLabel("x") is null);
+}
+
+// ---- annotations and attachments
+{
+    var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 13 0 R] >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Please fix) /T (Ann) /NM (c1) /M (D:20240131120000Z) /Popup 7 0 R /C [1 0 0] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Done) /T (Bob) /IRT 4 0 R >>",
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /T (Bob) /IRT 4 0 R /State (Accepted) /StateModel (Review) /F 32 >>",
+        "<< /Type /Annot /Subtype /Popup /Rect [40 40 200 120] /Parent 4 0 R >>",
+        "<< /Type /Annot /Subtype /Highlight /Rect [100 100 50 90] /QuadPoints [50 100 100 100 50 90 100 90] /C [1 1 0] /CA 0.5 /Contents (key) >>",
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS << /Type /Filespec /F (notes.txt) /EF << /F 12 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 11 0 R >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 10 0 R >>",
+        Strm("/Type /EmbeddedFile /Subtype /text#2Fplain /Params << /Size 5 >>", "hello"),
+        "<< /Type /Filespec /F (a.txt) /UF <FEFF0061002E007400780074> /Desc (An attachment) /EF << /F 14 0 R >> >>",
+        Strm("/Type /EmbeddedFile /Subtype /application#2Fjson /Params << /CreationDate (D:20240101) >>", "abc"),
+    ]));
+    PdfAnnotations annots;
+    using (PdfPage page = doc.LoadPage(0))
+        annots = page.Annotations();
+    using PdfAttachments attachments = doc.Attachments();
+    doc.Dispose();  // the lists keep what they need
+    using (annots)
+    {
+        Check(annots.Count == 8);
+        Annotation a = annots[0];
+        Check(a is { Type: "Text", Contents: "Please fix", Author: "Ann", Name: "c1", Modified: "D:20240131120000Z", State: "", InReplyTo: -1, Popup: 3, HasFile: false });
+        Check(a.Color == new RgbColor(1, 0, 0) && a.Subject == "" && a.Flags == AnnotationFlags.None);
+        Check(annots[1] is { InReplyTo: 0, Contents: "Done", ReplyIsGroup: false });
+        Check(annots[2] is { InReplyTo: 0, State: "Accepted", StateModel: "Review", Flags: AnnotationFlags.NoView });
+        Check(annots[3] is { Type: "Popup", Parent: 0, X1: 200 });
+        Check(annots[4] is { Type: "Highlight", Opacity: 0.5f, Y0: 90, Y1: 100 } && annots[4].Quads.Count == 1);
+        Check(annots[4].Quads[0] is { X0: 50, Y0: 90, X2: 100, Y2: 100 } && annots[4].Color == new RgbColor(1, 1, 0));
+        Check(annots[5] is { HasFile: true, FileName: "notes.txt", FileSize: 5 });
+        Check(annots.FileData(5) is { } file && Encoding.ASCII.GetString(file) == "hello");
+        Check(annots.FileData(0) is null);
+        Check(annots.Skip(6).Count(x => x.InReplyTo == -1) == 1);  // a reply cycle is cut
+    }
+    Check(attachments.Count == 1 && attachments[0] is { Name: "a.txt", Description: "An attachment", MimeType: "application/json", FileSize: -1 });
+    Check(attachments[0].Created == "D:20240101" && attachments[0].Modified == "");
+    Check(attachments.Data(0) is { } data && Encoding.ASCII.GetString(data) == "abc");
+    Throws<ArgumentOutOfRangeException>(() => _ = attachments[1]);
+    Check(attachments.Data(1) is null);
+}
+
+// ---- annotations drawn by intent and filter
+{
+    (string Subtype, int Flags)[] cases =
+    [
+        ("Square", 0), ("Square", 2), ("Square", 4), ("Square", 6), ("Square", 32), ("Square", 34), ("Square", 36),
+        ("Square", 38), ("Widget", 0), ("Widget", 4), ("Widget", 36), ("Widget", 6), ("Popup", 4), ("Popup", 0),
+    ];
+    var objects = new List<string>
+    {
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {cases.Length * 10} 10] /Annots [{string.Join(" ", cases.Select((_, i) => $"{5 + i} 0 R"))}] >>",
+        Strm("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 g 0 0 10 10 re f"),
+    };
+    for (int i = 0; i < cases.Length; ++i)
+        objects.Add($"<< /Type /Annot /Subtype /{cases[i].Subtype} /Rect [{i * 10} 0 {i * 10 + 10} 10] /F {cases[i].Flags} /AP << /N 4 0 R >> >>");
+    using var doc = PdfDocument.Open(ctx, Build(objects));
+    string Row(AnnotationFilter filter, RenderIntent intent)
+    {
+        using PdfPage page = doc.LoadPage(0, filter, intent: intent);
+        return Slots(page, cases.Length);
+    }
+    Check(Row(AnnotationFilter.All, RenderIntent.View) == "kwkwwwwwkkwwww");
+    Check(Row(AnnotationFilter.All, RenderIntent.Print) == "wwkwwwkwwkkwww");
+    Check(Row(AnnotationFilter.All, RenderIntent.Export) == "wwkwwwkwwkkwww");
+    Check(Row(AnnotationFilter.Forms, RenderIntent.View) == "wwwwwwwwkkwwww");
+    Check(Row(AnnotationFilter.Forms, RenderIntent.Print) == "wwwwwwwwwkkwww");
+    Check(Row(AnnotationFilter.None, RenderIntent.View) == new string('w', cases.Length));
+    Check(Throws<LaminaException>(() => doc.LoadPage(0, intent: (RenderIntent)7))?.Status == Status.Argument);
+    using PdfPage p = doc.LoadPage(0, AnnotationFilter.None);
+    using PdfAnnotations all = p.Annotations();  // not filtered
+    Check(all.Count == cases.Length && all[2].Flags == AnnotationFlags.Print);
+}
+
+// ---- layers
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] /Order [[(Group) 5 0 R] 6 0 R] /RBGroups [[5 0 R 6 0 R]] /Locked [6 0 R] >> /Configs [<< /Name (None) /BaseState /OFF >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 80] /Contents 4 0 R /Resources << /Properties << /a 5 0 R /b 6 0 R /m 7 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> >>",
+        Strm("", "/OC /a BDC 1 0 0 rg 0 60 20 20 re f BT /F1 4 Tf 2 2 Td (Shown) Tj ET EMC " +
+                 "/OC /b BDC 0 0 1 rg 30 60 20 20 re f BT /F1 4 Tf 30 2 Td (Hidden) Tj ET " +
+                 "/OC /a BDC 0 1 0 rg 0 20 20 20 re f EMC EMC /OC /m BDC 0 g 30 20 20 20 re f EMC"),
+        "<< /Type /OCG /Name (Layer A) >>",
+        "<< /Type /OCG /Name (Layer B) >>",
+        "<< /Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOff >>",
+    ]));
+    using PdfLayers layers = doc.Layers();
+    Check(layers.Count == 2 && layers[0] == new Layer("Layer A", true, false) && layers[1] == new Layer("Layer B", false, true));
+    Check(layers.Rows().SequenceEqual([new LayerRow(-1, "Group", 0), new LayerRow(0, null, 1), new LayerRow(1, null, 0)]));
+    Check(layers.Configurations().SequenceEqual(["None"]));
+    using PdfPage page = doc.LoadPage(0);
+    string Squares(PdfLayers? l)
+    {
+        var px = new byte[60 * 80 * 4];
+        page.Render(px, 60, 80, 240, [1, 0, 0, -1, 0, 80], options: new RenderOptions { Layers = l, Threads = 1 });
+        char At(int x, int y)
+        {
+            int i = ((80 - y) * 60 + x) * 4;
+            byte r = px[i], g = px[i + 1], b = px[i + 2];
+            return r > 200 && g > 200 && b > 200 ? 'w' : r > 200 ? 'r' : g > 200 ? 'g' : b > 200 ? 'b' : 'k';
+        }
+        return $"{At(10, 70)}{At(40, 70)}{At(10, 30)}{At(40, 30)}";
+    }
+    Check(Squares(null) == "rwww" && Squares(layers) == "rwww");
+    layers.SetVisible(1, true);  // B on turns A off
+    Check(Squares(layers) == "wbww" && !layers[0].Visible);
+    Check(Squares(null) == "rwww");  // without layers: the page's own state
+    layers.SetVisible(0, true);
+    Check(!layers[1].Visible);
+    layers.ApplyConfiguration(0);
+    Check(Squares(layers) == "wwwk" && layers.All(l => !l.Visible));
+    layers.ApplyConfiguration();
+    Check(Squares(layers) == "rwww");
+    Check(Throws<LaminaException>(() => layers.ApplyConfiguration(1))?.Status == Status.Argument);
+    Check(Throws<LaminaException>(() => layers.SetVisible(2, true))?.Status == Status.Argument);
+    using (PdfText text = page.Text())
+        Check(text.ToString() == "Shown", text.ToString());  // hidden content has no text
+    RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = true });
+    Check(img.Height == 80);
+}
+{
+    // A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON), D, L (locked, Print OFF); automatic states
+    const string all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]";
+    string content = string.Concat(new[] { "A", "B", "C", "D", "L" }.Select((n, i) => $"/OC /{n} BDC 0 g {i * 10} 0 10 10 re f EMC\n"));
+    using var doc = PdfDocument.Open(ctx, Build([
+        $"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs {all} /D << /OFF [7 0 R] /Locked [9 0 R] /AS [<< /Event /View /OCGs {all} /Category [/View] >> << /Event /Print /OCGs {all} /Category [/Print] >> << /Event /Export /OCGs {all} /Category [/Export] >>] >> /Configs [<< /Name (Alt) /BaseState /ON /AS [<< /Event /Print /OCGs [6 0 R] /Category [/Print] >>] >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 10] /Contents 4 0 R /Resources << /Properties << /A 5 0 R /B 6 0 R /C 7 0 R /D 8 0 R /L 9 0 R >> >> >>",
+        Strm("", content),
+        "<< /Type /OCG /Name (A) /Usage << /View << /ViewState /OFF >> /Print << /PrintState /ON >> >> >>",
+        "<< /Type /OCG /Name (B) /Usage << /Print << /PrintState /OFF >> >> >>",
+        "<< /Type /OCG /Name (C) /Usage << /Export << /ExportState /ON >> >> >>",
+        "<< /Type /OCG /Name (D) >>",
+        "<< /Type /OCG /Name (L) /Usage << /Print << /PrintState /OFF >> >> >>",
+    ]));
+    string Show(RenderIntent intent, PdfLayers? l = null)
+    {
+        using PdfPage page = doc.LoadPage(0, intent: intent);
+        return Slots(page, 5, l);
+    }
+    Check(Show(RenderIntent.View) == "wkwkk" && Show(RenderIntent.Print) == "kwwkw" && Show(RenderIntent.Export) == "kkkkk");
+    using PdfLayers layers = doc.Layers();
+    string Visible() => string.Concat(layers.Select(l => l.Visible ? '1' : '0'));
+    Check(Visible() == "01011");
+    layers.ApplyIntent(RenderIntent.Print);
+    Check(Visible() == "10010" && Show(RenderIntent.View, layers) == "kwwkw" && layers[4] is { Locked: true, Visible: false });
+    layers.ApplyIntent(RenderIntent.Export);
+    Check(Show(RenderIntent.View, layers) == "kkkkk");
+    layers.ApplyIntent(RenderIntent.Print);
+    layers.ApplyConfiguration(0);
+    Check(Show(RenderIntent.View, layers) == "kwkkk");
+    Check(Throws<LaminaException>(() => layers.ApplyIntent((RenderIntent)3))?.Status == Status.Argument);
+}
+
+// ---- forms
+{
+    const string ap = "/AP << /N << /Yes 20 0 R /Off 20 0 R >> >>";
+    var objects = new List<string>
+    {
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 8 0 R 9 0 R 12 0 R 13 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [5 0 R 7 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Annots [8 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>",
+        "<< /FT /Tx /T (name) /TU (Your name) /V (Ann) /MaxLen 20 /Subtype /Widget /Rect [10 10 110 30] /P 3 0 R /Ff 2 >>",
+        "<< /FT /Tx /T (addr) /Kids [7 0 R] >>",
+        "<< /T (city) /V <FEFF004D0061006400720069006400F1> /Parent 6 0 R /Subtype /Widget /Rect [10 40 110 60] >>",
+        "<< /FT /Btn /T (agree) /V /Yes /AS /Yes /Subtype /Widget /Rect [0 0 10 10] " + ap + " >>",
+        "<< /FT /Btn /T (color) /Ff 49152 /V /blue /Kids [10 0 R 11 0 R] >>",
+        "<< /Parent 9 0 R /Subtype /Widget /Rect [0 20 10 30] /AS /Off /AP << /N << /red 20 0 R /Off 20 0 R >> >> >>",
+        "<< /Parent 9 0 R /Subtype /Widget /Rect [20 20 30 30] /AS /blue /AP << /N << /Off 20 0 R /blue 20 0 R >> >> >>",
+        "<< /FT /Ch /T (list) /Ff 2097152 /Opt [[(r) (Red)] (Green)] /V [(r) (Green)] /DV (r) /Subtype /Widget /Rect [0 40 50 80] >>",
+        "<< /FT /Sig /T (sig) /Subtype /Widget /Rect [0 0 0 0] >>",
+    };
+    while (objects.Count < 19) objects.Add("null");
+    objects.Add(Strm("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", ""));
+    using var doc = PdfDocument.Open(ctx, Build(objects));
+    var fields = doc.FormFields();
+    Check(fields.Count == 6);
+    Check(fields[0] is { Name: "name", Label: "Your name", Type: FieldType.Text, Value: "Ann", MaxLength: 20 } && fields[0].Flags.HasFlag(FieldFlags.Required));
+    Check(fields[0].Widgets.SequenceEqual([new FieldWidget(0, 10, 10, 110, 30, "", false)]), string.Join(",", fields[0].Widgets));
+    Check(fields[1] is { Name: "addr.city", Type: FieldType.Text, Value: "Madridñ" } && fields[1].Widgets[0].Page == 0);
+    Check(fields[2] is { Type: FieldType.CheckBox, Value: "Yes" } && fields[2].Widgets[0] is { Page: 1, OnState: "Yes", On: true });
+    Check(fields[3] is { Type: FieldType.Radio, Value: "blue" } && fields[3].Widgets.Count == 2);
+    Check(fields[3].Widgets[0] is { OnState: "red", On: false, Page: 1 } && fields[3].Widgets[1] is { OnState: "blue", On: true });
+    Check(fields[4] is { Type: FieldType.List, DefaultValue: "r" } && fields[4].Flags.HasFlag(FieldFlags.MultiSelect));
+    Check(fields[4].Values.SequenceEqual(["r", "Green"]) && fields[4].Options.SequenceEqual([new FieldOption("r", "Red"), new FieldOption("Green", "Green")]));
+    Check(fields[5] is { Type: FieldType.Signature, IsSigned: false, Value: "" });
+    Check(doc.FormInfo == new FormInfo(XfaForm.None, false, false, false, 6, false), doc.FormInfo.ToString());
+}
+{
+    const string js = "<< /S /JavaScript /JS (AFSimple_Calculate\\(\"SUM\", [\"a\"]\\);) >>";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R 8 0 R 7 0 R] >>",
+        "<< /FT /Tx /T (total) /Subtype /Widget /Rect [0 0 10 10] /AA << /C " + js + " >> >>",
+        "<< /FT /Tx /T (date) /Subtype /Widget /Rect [0 20 10 30] /AA << /F << /S /JavaScript /JS (AFDate_FormatEx\\(\"dd/mm/yyyy\"\\);) >> >> >>",
+        "<< /FT /Tx /T (parent) /Kids [8 0 R] >>",
+        "<< /FT /Tx /T (plain) /Subtype /Widget /Rect [0 40 10 50] /AA << /K 9 /C (x) >> >>",
+        "<< /Parent 6 0 R /Subtype /Widget /Rect [0 60 10 70] /AA << /V << /JS (1) >> >> >>",
+    ]));
+    Check(doc.FormInfo == new FormInfo(XfaForm.None, false, true, true, 4, false), doc.FormInfo.ToString());
+    var fields = doc.FormFields();
+    Check(fields.Select(f => (f.HasCalculation, f.HasScripts)).SequenceEqual([(true, false), (false, true), (false, true), (false, false)]));
+}
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R /NeedsRendering true /AcroForm << /Fields [6 0 R] /XFA 5 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /S /JavaScript /JS (app.alert\\(1\\);) >>",
+        Strm("", "<xdp:xdp/>"),
+        "<< /FT /Tx /T (a) /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>",
+    ]));
+    Check(doc.FormInfo == new FormInfo(XfaForm.Only, true, false, false, 1, true), doc.FormInfo.ToString());
+}
+{
+    using var doc = PdfDocument.Open(ctx, BuildPdf());
+    Check(doc.FormFields().Count == 0 && doc.FormInfo == new FormInfo(XfaForm.None, false, false, false, 0, false));
+    Check(doc.Attachments().Count == 0 && doc.Structure() is { Marked: false, Elements.Count: 0 });
+    using PdfLayers none = doc.Layers();
+    Check(none.Count == 0 && none.Rows().Count == 0 && none.Configurations().Count == 0);
+    Check(doc.Repairs().Count == 0);
+}
+
+// ---- logical structure, marked content and images
+{
+    const string helv = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R /Lang (en-US) >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /StructParents 0 /Resources << /Font << " + helv + " >> /XObject << /Im0 10 0 R >> /Properties << /fig << /MCID 2 >> >> >> >>",
+        Strm("", "/H1 << /MCID 0 >> BDC BT /F1 20 Tf 40 700 Td (Title) Tj ET EMC " +
+                 "/P << /MCID 1 >> BDC BT /F1 10 Tf 40 680 Td (Body text) Tj ET EMC " +
+                 "/Figure /fig BDC q 100 0 0 50 40 500 cm /Im0 Do Q EMC " +
+                 "/Artifact BMC BT /F1 8 Tf 40 20 Td (Footer) Tj ET EMC"),
+        "<< /Type /StructTreeRoot /K 6 0 R /RoleMap << /Heading1 /H1 /MyPara /Para /Para /P >> >>",
+        "<< /Type /StructElem /S /Document /P 5 0 R /K [7 0 R 8 0 R 9 0 R] >>",
+        "<< /Type /StructElem /S /Heading1 /P 6 0 R /Pg 3 0 R /K 0 /T (Intro) >>",
+        "<< /Type /StructElem /S /MyPara /P 6 0 R /Pg 3 0 R /K [1 << /Type /OBJR /Obj 11 0 R >>] /Lang (es-ES) /ActualText (Body text!) >>",
+        "<< /Type /StructElem /S /Figure /P 6 0 R /Pg 3 0 R /K [<< /Type /MCR /MCID 2 >> 6 0 R] /Alt (A chart) /A << /O /Layout /BBox [140 550 40 500] >> >>",
+        Strm("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", "\x80\x80\x80\x80"),
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 1 1] >>",
+    ]));
+    DocumentStructure s = doc.Structure();
+    Check(s.Marked && s.Elements.Count == 4);
+    var e = s.Elements;
+    Check(e[0] is { Type: "Document", Role: "Document", Parent: -1, Lang: "en-US" } && e[0].Items.Count == 3);
+    Check(e[1] is { Type: "Heading1", Role: "H1", Title: "Intro", Parent: 0, Depth: 1, Page: 0, Lang: "en-US", HasBBox: false });
+    Check(e[2] is { Type: "MyPara", Role: "P", Lang: "es-ES", ActualText: "Body text!" } && e[2].Items.Count == 2);
+    Check(e[2].Items[0] == new StructItem(StructItemKind.Content, e[2].Items[0].Element, 0, 1, false, e[2].Items[0].ObjectNumber));
+    Check(e[2].Items[1] is { Kind: StructItemKind.Object, ObjectNumber: 11 });
+    Check(e[3] is { Role: "Figure", Alt: "A chart", HasBBox: true, X0: 40, Y0: 500, X1: 140, Y1: 550 } && e[3].Items.Count == 1);
+    Check(e[3].Items[0] is { Kind: StructItemKind.Content, Mcid: 2, InForm: false });
+    Check(e[0].Items[2] is { Kind: StructItemKind.Element, Element: 3 });
+
+    using PdfPage page = doc.LoadPage(0);
+    using PdfText text = page.Text();
+    var body = text.FindMarkedContent(1);
+    Check(body is { } b1 && text.Range(b1.Index, b1.Count) == "Body text");
+    Check(text.FindMarkedContent(0) is { } t0 && text.Range(t0.Index, t0.Count) == "Title");
+    Check(text.FindMarkedContent(2) is null && text.FindMarkedContent(1, body!.Value.Index + body.Value.Count) is null);
+    Check(text.Char(text.Find("Footer")!.Value.Index).Mcid == -1 && text.Char(body!.Value.Index).Mcid == 1);
+    Check(text.Blocks().Any(b => b.Element == 1) && text.Blocks().All(b => !b.RightToLeft));
+    var images = page.Images();
+    Check(images.Count == 1 && images[0] is { Mcid: 2, Width: 2, Height: 2, Stencil: false, X0: 40, Y0: 500, X1: 140, Y1: 550 });
+}
+{
+    string gray = new(Enumerable.Range(0, 16).Select(i => (char)(i * 16)).ToArray());
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R /Fm0 6 0 R >> >> >>",
+        Strm("", "q 200 0 0 200 100 150 cm /Im0 Do Q q 1 0 0 1 400 600 cm /Fm0 Do Q"),
+        Strm("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8", gray),
+        Strm("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [50 0 0 25 0 0] /Resources << /XObject << /Im0 5 0 R >> >>", "/Im0 Do"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var images = page.Images();
+    Check(images.Count == 2 && images[0] is { X0: 100, Y0: 150, X1: 300, Y1: 350, Width: 4, Height: 4, Stencil: false, Mcid: -1 });
+    Check(images[1] is { X0: 400, Y0: 600, X1: 450, Y1: 625 } && images[1].Matrix.SequenceEqual([50.0, 0, 0, 25, 400, 600]));
+}
+
+// ---- text: hit testing, words, selection and fonts
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >> >> >> >>",
+        Strm("", "BT /F1 20 Tf 72 700 Td [(Hello) -400 (World)] TJ ( again) Tj 0 -24 Td (second line) Tj 0 -200 Td (Far \\351t\\351) Tj ET"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    using PdfText text = page.Text();
+    Check(text.ToString() == "Hello World again\nsecond line\n\nFar été", text.ToString());
+    int w = text.Find("world")!.Value.Index;
+    TextChar c = text.Char(w);
+    Check(text.Hit((c.Quad[0] + c.Quad[4]) / 2, (c.Quad[1] + c.Quad[5]) / 2) == w);
+    Check(text.Hit(300, 400, 5) is null && text.Hit(71, 705, 5) == 0);
+    Check(text.Word(w + 2) == (w, 5) && text.Word(5) is null);  // 5: the space between the words
+    int from = text.Find("again")!.Value.Index;
+    var quads = text.Selection(from, text.Find("line")!.Value.Index + 4 - from);
+    Check(quads.Count == 2 && quads[1].Y0 < quads[0].Y0 - 20);
+    Check(text.Selection(0, 0).Count == 0);
+    TextFont? font = text.Font(c.Font);
+    Check(font is { } f && f.Name.Contains("Helvetica") && f.Style.HasFlag(FontStyle.Bold), font?.ToString() ?? "");
+    Check(text.Font(1000) is null);
+}
+
+// ---- fonts
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Font << /ZaDb 9 0 R >> >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /A 4 0 R /B 5 0 R /C 6 0 R >> >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /KozMin /Encoding /UniJIS-UCS2-H >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding 7 0 R /DescendantFonts [8 0 R] >>",
+        Strm("/Type /CMap /CMapName /Custom-H", "begincmap endcmap"),
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ABCDEF+X /FontDescriptor << /Flags 1 >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+    ]));
+    var fonts = doc.Fonts();
+    Check(fonts.Count == 4, string.Join("; ", fonts));
+    Check(fonts[0] is { Name: "Helvetica-BoldOblique", Type: FontType.Type1, Embedded: false, Substitute: "LiberationSans-BoldItalic", SubstituteAvailable: false, Page: 0 });
+    Check(fonts[1] is { Type: FontType.Type0, Composite: true, Embedded: false, Encoding: "UniJIS-UCS2-H" });
+    Check(fonts[2] is { Type: FontType.CidType0, Encoding: "Custom-H", Substitute: "LiberationMono-Regular" });
+    Check(fonts[3] is { Name: "ZapfDingbats", Page: -1 });
+}
+
+// ---- repairs, problems and dropped content
+{
+    const string content = "BT /F1 12 Tf 10 10 Td (Hi) Tj ET q 20 0 0 20 50 50 cm /Im1 Do Q /X1 Do 0 0 m 10 10 l S\n";
+    byte[] Doc(string c) => Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> /XObject << /X1 6 0 R /Im1 7 0 R >> >> /Contents 4 0 R >>",
+        Strm("", c),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        Strm("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 5 5 re f"),
+        Strm("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", "\x00\xff\xff\x00"),
+    ]);
+    (IReadOnlyList<Repair> Repairs, PageProblems Problems, DroppedContent Dropped) Inspect(byte[] file)
+    {
+        using var doc = PdfDocument.Open(ctx, file);
+        doc.CompletePages();
+        using PdfPage page = doc.LoadPage(0);
+        page.Render(64);
+        return (doc.Repairs(), page.Problems, page.Dropped);
+    }
+    byte[] healthy = Doc(content);
+    var ok = Inspect(healthy);
+    Check(ok.Repairs.Count == 0 && ok.Problems == PageProblems.None && ok.Dropped == DroppedContent.None);
+    string text = Encoding.Latin1.GetString(healthy);
+    var cut = Inspect(Encoding.Latin1.GetBytes(text[..text.IndexOf("startxref")]));
+    Check(cut.Repairs.SequenceEqual([new Repair(RepairCode.XrefRebuilt, 1), new Repair(RepairCode.Truncated, 1)]), string.Join(", ", cut.Repairs));
+    Check(Inspect(Doc(content + "/X9 Do\n")).Problems == PageProblems.MissingResource);
+    Check(Inspect(Doc(content + "0 0 m 10 10 lx S\n")).Problems == PageProblems.ContentSyntax);
+
+    var objects = new List<string>
+    {
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>",
+        Strm("", "/F Do"),
+    };
+    for (int k = 0; k < 30; ++k)
+        objects.Add(Strm($"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {6 + k} 0 R >> >>",
+                         k == 29 ? "0 0 1 1 re f" : "/F Do"));
+    Check(Inspect(Build(objects)).Dropped.HasFlag(DroppedContent.FormDepth));
+}
+
 // errors at open
 Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, "no such file.pdf"))?.Status == Status.IO);
 Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, "not a pdf"u8))?.Status == Status.Format);
@@ -225,3 +695,37 @@ File.Delete(tmp);
 
 Console.WriteLine($"dotnet: {checks} checks, {failures} failed");
 return failures == 0 ? 0 : 1;
+
+static string Strm(string dict, string data) => $"<< {dict} /Length {data.Length} >>\nstream\n{data}\nendstream";
+
+// A file of the given objects, numbered from 1; characters above 0x7F stand for single bytes.
+static byte[] Build(IReadOnlyList<string> objects, string trailerExtra = "")
+{
+    var sb = new StringBuilder("%PDF-1.7\n");
+    var offsets = new List<int>();
+    for (int i = 0; i < objects.Count; ++i)
+    {
+        offsets.Add(sb.Length);
+        sb.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
+    }
+    int xref = sb.Length;
+    sb.Append($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
+    foreach (int o in offsets) sb.Append($"{o:D10} 00000 n \n");
+    sb.Append($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R {trailerExtra} >>\nstartxref\n{xref}\n%%EOF\n");
+    return Encoding.Latin1.GetBytes(sb.ToString());
+}
+
+// A row of 10 x 10 slots across a page drawn at 1 pixel per unit: 'k' where slot i is drawn dark, 'w' where it is blank.
+static string Slots(PdfPage page, int slots, PdfLayers? layers = null)
+{
+    int w = slots * 10;
+    var px = new byte[w * 10 * 4];
+    page.Render(px, w, 10, w * 4, [1, 0, 0, -1, 0, 10], options: new RenderOptions { Layers = layers });
+    return string.Concat(Enumerable.Range(0, slots).Select(i => px[(5 * w + i * 10 + 5) * 4] < 128 ? 'k' : 'w'));
+}
+
+// A stream that cannot seek.
+sealed class UnseekableStream(byte[] data) : MemoryStream(data)
+{
+    public override bool CanSeek => false;
+}

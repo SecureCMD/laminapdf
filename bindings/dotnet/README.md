@@ -1,8 +1,11 @@
 # LaminaPdf for .NET
 
-.NET 10 bindings for [LaminaPDF](https://github.com/SecureCMD/laminapdf): open, render and read PDF documents — text,
-Markdown, page layout, search with snippets, outline, metadata, chunks for indexing, and a catalogue of read-only tools
-for AI agents. The native library is included for each supported platform (`runtimes/<rid>/native`).
+.NET 10 bindings for [LaminaPDF](https://github.com/SecureCMD/laminapdf): open PDF documents from a path, memory, a
+stream, a file handle or a read callback; render them with layers, render intents and annotation filters; read text
+(characters, blocks, hit testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named
+destinations, page labels, metadata, annotations, attachments, form fields, layers, the logical structure, images,
+fonts, repair reports and chunks for indexing; and a catalogue of read-only tools for AI agents. The native library is
+included for each supported platform (`runtimes/<rid>/native`).
 
 ```csharp
 using LaminaPdf;
@@ -21,10 +24,24 @@ using (var page = doc.LoadPage(0))
 foreach (var hit in doc.Search("warranty"))
     Console.WriteLine($"page {hit.Page + 1}: {hit.Snippet}");
 
+using (var layers = doc.Layers())
+using (var page = doc.LoadPage(0, AnnotationFilter.Forms, intent: RenderIntent.Print))
+{
+    layers.ApplyIntent(RenderIntent.Print);
+    RenderedImage printed = page.Render(2400, options: new RenderOptions { Layers = layers });
+    using var links = page.Links();
+    foreach (Link link in links) Console.WriteLine($"{link.Action.Kind} {link.Action.Uri ?? link.Action.Page.ToString()}");
+}
+
+foreach (FormField field in doc.FormFields())
+    Console.WriteLine($"{field.Name} = {field.Value}");
+
 ToolResult result = doc.CallTool("page_text", """{"page": 1}""");   // for an AI agent; see Lamina.ToolsJson
 ```
 
 Pages are numbered from 0, except in the arguments and results of the agent tools, which number them from 1.
+Coordinates are page units (1/72 inch) with the origin at the bottom left. Lists of links, annotations and attachments
+outlive the page or document they come from; dispose them when done.
 Documents are thread-safe: pages can be loaded, drawn and read from several threads at once. Failures throw
 `LaminaException` with a `Status`; a fired `CancelToken` makes a call throw `OperationCanceledLaminaException`.
 

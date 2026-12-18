@@ -416,15 +416,15 @@ const std::vector<Document::Revision>& Document::revisions() {
     for (size_t i = chain.size(); i-- > 0;) {
         Revision& r = chain[i];
         // within a section the last entry for a number counts; across sections the newer one
-        std::stable_sort(r.entries.begin(), r.entries.end(),
-                         [](const RevisionEntry& a, const RevisionEntry& b) { return a.num < b.num; });
-        std::vector<RevisionEntry> u;
-        u.reserve(r.entries.size());
-        for (const RevisionEntry& e : r.entries) {
-            if (!u.empty() && u.back().num == e.num) u.back() = e;
-            else u.push_back(e);
+        const auto byNum = [](const RevisionEntry& a, const RevisionEntry& b) { return a.num < b.num; };
+        if (!std::is_sorted(r.entries.begin(), r.entries.end(), byNum))
+            std::stable_sort(r.entries.begin(), r.entries.end(), byNum);
+        size_t n = 0;
+        for (size_t k = 0; k < r.entries.size(); ++k) {
+            if (n && r.entries[n - 1].num == r.entries[k].num) r.entries[n - 1] = r.entries[k];
+            else r.entries[n++] = r.entries[k];
         }
-        r.entries.swap(u);
+        r.entries.resize(n);
         if (!revisions_.empty() && r.end <= revisions_.back().end) {  // e.g. the first-page section
             Revision& o = revisions_.back();
             std::vector<RevisionEntry> m;

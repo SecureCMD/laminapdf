@@ -19,6 +19,7 @@
 #include "displaylist/display_list.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "raster/looks.h"
 #include "raster/raster.h"
 #include "syntax/document.h"
 
@@ -127,6 +128,23 @@ void renderPages(Document& doc, size_t maxPages, int width) {
         ro.threads = 1;
         ro.thinFull = (i & 1) == 0;
         rasterize(pd, vp, px.data(), ro, nullptr, &ix);
+        if (i == 0) {  // the same page in night mode with darker text, then levels and dither
+            ColorLook look;
+            look.night = true;
+            look.paper = 0xf0e0c0;
+            look.textDarken = 0.5f;
+            const Recolor rc = recolor(pd, look);
+            ro.recolor = &rc;
+            rasterize(pd, vp, px.data(), ro, nullptr, &ix);
+            PanelLook panel;
+            const size_t k = pd.paints.size() + pd.shadings.size();
+            panel.colorPanel = (k & 1) != 0;
+            panel.levels = (k & 2) ? 4 : 0;
+            panel.diffusion = (k & 4) != 0;
+            panel.contrast = 0.5f;
+            panel.originX = 3;
+            applyPanel(px.data(), vp.w, vp.h, vp.w, panel);
+        }
     }
 }
 

@@ -281,8 +281,8 @@ typedef struct lp_render_params {
     int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
-    /* How the page looks. Images keep their colours under look and paper; contrast and levels act on the */
-    /* finished pixels, images included.                                                                   */
+    /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
+    /* by images (a scan); contrast and levels act on the finished pixels, images included.                */
     uint32_t look;        /* LP_LOOK_* bits                                                               */
     uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
                           /* (default 0xFFFFFF: none); also applied to the background                     */

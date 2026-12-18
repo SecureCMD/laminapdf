@@ -110,15 +110,66 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
     if (look.identity() || w <= 0 || h <= 0) return;
     const float f = 1 + 1.5f * std::clamp(look.contrast, 0.f, 1.f);
     const int L = look.levels > 0 ? std::clamp(look.levels, 2, 256) : (look.colorPanel ? 16 : 0);
-    const int chans = look.colorPanel ? 3 : 1;
+    uint8_t con[256];
+    for (int i = 0; i < 256; ++i) con[i] = clamp8(f == 1 ? float(i) : (float(i) - 128.f) * f + 128.f);
+    if (!look.colorPanel) {
+        // Grey, a row at a time.
+        auto grey = [&](uint32_t p) {
+            return (77u * con[p & 0xff] + 151u * con[p >> 8 & 0xff] + 28u * con[p >> 16 & 0xff] + 128u) >> 8;
+        };
+        auto put = [](uint32_t& p, uint32_t g) { p = (p & 0xff000000u) | g | g << 8 | g << 16; };
+        if (L < 2) {
+            for (int y = 0; y < h; ++y) {
+                uint32_t* row = px + size_t(y) * stride;
+                for (int x = 0; x < w; ++x) put(row[x], grey(row[x]));
+            }
+            return;
+        }
+        uint8_t out[256];
+        for (int q = 0; q < L; ++q) out[q] = uint8_t((q * 255 * 2 + (L - 1)) / (2 * (L - 1)));
+        if (!look.diffusion) {
+            // floor(v (L-1) / 255 + (b + 0.5) / 64), in integers
+            const uint32_t den = 255u * 128u;
+            for (int y = 0; y < h; ++y) {
+                uint32_t* row = px + size_t(y) * stride;
+                const uint8_t* bay = kBayer + ((look.originY + y) & 7) * 8;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t t = (2u * bay[(look.originX + x) & 7] + 1u) * 255u;
+                    const uint32_t q = std::min<uint32_t>((grey(row[x]) * uint32_t(L - 1) * 128u + t) / den, uint32_t(L - 1));
+                    put(row[x], out[q]);
+                }
+            }
+            return;
+        }
+        // Floyd-Steinberg, serpentine, within the bitmap.
+        const float step = 255.f / float(L - 1);
+        std::vector<float> cur(size_t(w) + 2, 0.f), nxt(size_t(w) + 2, 0.f);
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = px + size_t(y) * stride;
+            const bool ltr = (y & 1) == 0;
+            std::fill(nxt.begin(), nxt.end(), 0.f);
+            for (int i = 0; i < w; ++i) {
+                const int x = ltr ? i : w - 1 - i, dx = ltr ? 1 : -1;
+                const float want = std::clamp(float(grey(row[x])) + cur[size_t(x + 1)], 0.f, 255.f);
+                const int q = std::clamp(int(want / step + 0.5f), 0, L - 1);
+                const float e = want - float(q) * step;
+                put(row[x], out[q]);
+                cur[size_t(x + 1 + dx)] += e * 7 / 16;
+                nxt[size_t(x + 1 - dx)] += e * 3 / 16;
+                nxt[size_t(x + 1)] += e * 5 / 16;
+                nxt[size_t(x + 1 + dx)] += e * 1 / 16;
+            }
+            std::swap(cur, nxt);
+        }
+        return;
+    }
+    const int chans = 3;
     // Working copy in float: contrast, then grey or the colour panel's gamut and colour layer.
     std::vector<float> v(size_t(w) * h * chans);
     for (int y = 0; y < h; ++y) {
         const uint32_t* row = px + size_t(y) * stride;
         for (int x = 0; x < w; ++x) {
-            float c[3] = {float(row[x] & 0xff), float(row[x] >> 8 & 0xff), float(row[x] >> 16 & 0xff)};
-            if (f != 1)
-                for (float& k : c) k = std::clamp((k - 128.f) * f + 128.f, 0.f, 255.f);
+            const float c[3] = {float(con[row[x] & 0xff]), float(con[row[x] >> 8 & 0xff]), float(con[row[x] >> 16 & 0xff])};
             float* o = &v[(size_t(y) * w + x) * chans];
             if (chans == 1) {
                 o[0] = luma(c[0], c[1], c[2]);

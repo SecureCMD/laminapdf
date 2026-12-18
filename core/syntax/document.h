@@ -113,6 +113,26 @@ public:
     const Obj& trailer() const { return trailer_; }
     // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.
     double version();
+    // Incremental updates (7.5.6), oldest first: each cross-reference section, where its update ends and the
+    // entries it holds (sorted by object number; type 0 frees the object). Sections whose update ends before
+    // that of an older one (the first-page section of a linearized file) are merged into it. Built on first
+    // use from the /Prev chain; empty when the chain cannot be read.
+    struct RevisionEntry {
+        uint32_t num = 0;
+        uint8_t type = 0;  // 0 free, 1 at a file offset, 2 inside an object stream
+        uint32_t idx = 0;  // index inside the object stream
+        uint64_t off = 0;  // file offset, or the object stream's number
+    };
+    struct Revision {
+        uint64_t xref = 0;  // offset of the (first) section
+        uint64_t eof = 0;   // just past the update's "%%EOF"; the file size when not found
+        uint64_t end = 0;   // eof and the end-of-line marker after it
+        std::vector<RevisionEntry> entries;
+    };
+    const std::vector<Revision>& revisions();
+    // Object 'num' as revision 'rev' (an index into revisions()) left it; null when it was free or not yet
+    // defined. Not cached; references inside it resolve to the current objects.
+    Obj objectAt(uint32_t num, size_t rev);
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
     // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for
@@ -149,8 +169,10 @@ private:
     bool loadXrefChain(uint64_t first);
     // One section at 'off' (a table with its trailer, or a stream); 'hybridStream': the /XRefStm of a table.
     bool loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream = false);
-    bool loadXrefTable(const uint8_t* p);
-    bool loadXrefStream(const Stream* s);
+    // With 'rec', the entries are recorded there and the cross-reference table is left as it is.
+    bool loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec = nullptr);
+    bool loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec = nullptr);
+    bool revisionSection(uint64_t off, Obj& trailer, std::vector<RevisionEntry>& rec, bool hybridStream = false);
     bool repair();
     // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
     void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
@@ -189,6 +211,9 @@ private:
     size_t size_ = 0;
     std::pmr::monotonic_buffer_resource arena_;
     std::vector<XEntry> xref_;
+    uint64_t startXref_ = 0;  // as the file's last startxref gives it
+    bool revisionsBuilt_ = false;
+    std::vector<Revision> revisions_;
     // Loaded objects, in blocks allocated on first use: a document may number millions of objects of which a
     // viewer touches few.
     static constexpr size_t kCacheBlock = 4096;

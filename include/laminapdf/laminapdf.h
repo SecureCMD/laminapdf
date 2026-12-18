@@ -812,6 +812,82 @@ LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const cha
 LP_API void lp_field_widget_init(lp_field_widget* widget);
 LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
 
+/* ---- signatures ------------------------------------------------------------------------------------- */
+
+/* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+   Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+   list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
+   ordered by the revision they sign; unsigned fields come last. */
+typedef struct lp_signatures lp_signatures;
+
+typedef enum lp_signature_kind {
+    LP_SIGNATURE_APPROVAL = 0,
+    LP_SIGNATURE_CERTIFICATION,  /* DocMDP: limits what later revisions may change                       */
+    LP_SIGNATURE_USAGE_RIGHTS,   /* /Perms /UR3: enables features in some viewers                        */
+    LP_SIGNATURE_TIMESTAMP       /* a document time stamp                                                */
+} lp_signature_kind;
+
+typedef enum lp_signature_source {
+    LP_SIGNATURE_FROM_FIELD = 0, /* a signature field of the form                                        */
+    LP_SIGNATURE_FROM_PAGE,      /* a signature widget on a page that the form does not list             */
+    LP_SIGNATURE_FROM_PERMS      /* only in the catalog's /Perms                                          */
+} lp_signature_source;
+
+enum {                           /* what revisions after the signed one changed                           */
+    LP_SIGNATURE_CHANGED_FORM = 1,         /* field values, fields added or removed                      */
+    LP_SIGNATURE_CHANGED_ANNOTATIONS = 2,  /* annotations other than form widgets                        */
+    LP_SIGNATURE_CHANGED_SIGNATURES = 4,   /* signature fields, their values and appearances              */
+    LP_SIGNATURE_CHANGED_DSS = 8,          /* validation data (document security store)                  */
+    LP_SIGNATURE_CHANGED_CONTENT = 16,     /* page contents, resources, sizes or the page tree           */
+    LP_SIGNATURE_CHANGED_OTHER = 32
+};
+
+typedef enum lp_signature_verdict {
+    LP_SIGNATURE_UNCHANGED = 0,  /* nothing changed after it (or it signs no revision)                   */
+    LP_SIGNATURE_CHANGED_ALLOWED,/* only what its kind, or the document's certification, permits          */
+    LP_SIGNATURE_CHANGED_NOT_ALLOWED
+} lp_signature_verdict;
+
+typedef struct lp_signature {
+    uint32_t size;
+    lp_signature_kind kind;
+    lp_signature_source source;
+    const char* field_name;    /* fully qualified; "" for /Perms                                          */
+    int is_signed;             /* the field has a signature value                                         */
+    const char* signer;        /* /Name, else the common name of the signing certificate                  */
+    const char* time;          /* /M as written, else the CMS signing time as "D:YYYYMMDDHHmmSSZ"        */
+    const char* reason;
+    const char* location;
+    const char* contact;
+    const char* filter;        /* e.g. "Adobe.PPKLite"                                                    */
+    const char* sub_filter;    /* e.g. "adbe.pkcs7.detached", "ETSI.CAdES.detached"                       */
+    int mdp_level;             /* certification: 1 no changes, 2 form filling and signing, 3 also        */
+                               /* annotations; 0 otherwise                                                */
+    int widget_count;
+    int revision;              /* 0-based revision the byte range ends with; -1 when none                 */
+    int byte_range_ok;         /* two ranges from the file start around the /Contents string             */
+    int covers_revision;       /* byte_range_ok and it ends where a revision ends                          */
+    uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
+    lp_signature_verdict verdict;
+} lp_signature;
+
+typedef struct lp_signature_widget {
+    uint32_t size;
+    int page;                  /* 0-based; -1 when not found                                              */
+    double x0, y0, x1, y1;     /* page units                                                              */
+    int visible;               /* a non-empty rectangle, not hidden                                       */
+} lp_signature_widget;
+
+LP_API lp_status lp_document_signatures(lp_document* doc, lp_signatures** out);
+LP_API void lp_signatures_close(lp_signatures* sigs);
+LP_API int lp_signatures_count(const lp_signatures* sigs);
+/* Revisions of the document: 1 plus the incremental updates; 0 when they could not be read. */
+LP_API int lp_signatures_revision_count(const lp_signatures* sigs);
+LP_API void lp_signature_init(lp_signature* sig);
+LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_signature* out);
+LP_API void lp_signature_widget_init(lp_signature_widget* widget);
+LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
+
 /* ---- metadata --------------------------------------------------------------------------------------- */
 
 /* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",

@@ -24,6 +24,7 @@ add_library(lamina_core STATIC
   nav/layers.cpp
   nav/annots.cpp
   nav/forms.cpp
+  nav/signatures.cpp
   nav/fonts.cpp
   nav/structure.cpp
   image/image.cpp

@@ -366,3 +366,202 @@ TEST_CASE("form report: JavaScript outside field values") {
     CHECK(!pageScripts("", {"<< /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (x) >> >>", "7"})
                .has_document_scripts);
 }
+
+namespace {
+
+// ---- signatures --------------------------------------------------------------------------------------
+
+std::string der(uint8_t tag, const std::string& body) {
+    std::string out(1, char(tag));
+    if (body.size() < 128) {
+        out += char(body.size());
+    } else {
+        std::string len;
+        for (size_t n = body.size(); n; n >>= 8) len.insert(len.begin(), char(n & 0xff));
+        out += char(0x80 | len.size());
+        out += len;
+    }
+    return out + body;
+}
+std::string seq(const std::string& b) { return der(0x30, b); }
+std::string oid(std::initializer_list<int> bytes) {
+    std::string s;
+    for (int b : bytes) s += char(b);
+    return der(0x06, s);
+}
+std::string commonName(const std::string& cn) { return seq(der(0x31, seq(oid({0x55, 0x04, 0x03}) + der(0x0c, cn)))); }
+std::string certificate(int serial, const std::string& issuer, const std::string& subject) {
+    const std::string alg = seq(oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}));
+    const std::string tbs = seq(der(0xa0, der(0x02, "\x02")) + der(0x02, std::string(1, char(serial))) + alg +
+                                commonName(issuer) + seq(der(0x17, "260101000000Z") + der(0x17, "300101000000Z")) +
+                                commonName(subject) + seq(alg + der(0x03, std::string("\0", 1))));
+    return seq(tbs + alg + der(0x03, std::string("\0", 1)));
+}
+// A CMS SignedData with a CA certificate, the signer's certificate (serial 5) and a signing time.
+std::string cms(const std::string& signer, const std::string& utcTime) {
+    const std::string alg = seq(oid({0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01}));
+    const std::string attrs = der(0xa0, seq(oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05}) +
+                                            der(0x31, der(0x17, utcTime))));
+    const std::string si = seq(der(0x02, "\x01") + seq(commonName("Test CA") + der(0x02, "\x05")) + alg + attrs +
+                               alg + der(0x04, "sig"));
+    const std::string sd = seq(der(0x02, "\x01") + der(0x31, alg) +
+                               seq(oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01})) +
+                               der(0xa0, certificate(1, "Test CA", "Test CA") + certificate(5, "Test CA", signer)) +
+                               der(0x31, si));
+    return seq(oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02}) + der(0xa0, sd));
+}
+std::string hex(const std::string& b) {
+    static const char* d = "0123456789ABCDEF";
+    std::string h;
+    for (unsigned char c : b) h += {d[c >> 4], d[c & 15]};
+    return h;
+}
+
+// A signature dictionary whose byte range is filled in by update().
+std::string sigValue(const std::string& extra, const std::string& contents) {
+    return "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached " + extra +
+           " /ByteRange [0000000000 0000000000 0000000000 0000000000] /Contents <" + hex(contents) + "0000> >>";
+}
+
+// Appends an incremental update; a byte range placeholder in it is set to cover the file up to the update's end.
+void update(std::string& pdf, const std::vector<std::pair<int, std::string>>& objects, int size) {
+    const size_t sx = pdf.rfind("startxref");
+    const long prev = std::stol(pdf.substr(sx + 9));
+    std::vector<std::pair<int, size_t>> offs;
+    for (const auto& [num, body] : objects) {
+        offs.emplace_back(num, pdf.size());
+        pdf += std::to_string(num) + " 0 obj\n" + body + "\nendobj\n";
+    }
+    const size_t xref = pdf.size();
+    pdf += "xref\n";
+    for (const auto& [num, off] : offs) {
+        char e[48];
+        std::snprintf(e, sizeof e, "%d 1\n%010zu 00000 n \n", num, off);
+        pdf += e;
+    }
+    pdf += "trailer\n<< /Size " + std::to_string(size) + " /Root 1 0 R /Prev " + std::to_string(prev) +
+           " >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n";
+    const size_t br = pdf.find("/ByteRange [0000000000", offs.front().second);
+    if (br == std::string::npos) return;
+    const size_t c0 = pdf.find("/Contents <", br) + 10, c1 = pdf.find('>', c0) + 1;
+    char r[64];
+    std::snprintf(r, sizeof r, "[%010zu %010zu %010zu %010zu]", size_t(0), c0, c1, pdf.size() - c1);
+    pdf.replace(br + 11, 45, r);
+}
+
+struct SigRow {
+    lp_signature s;
+    std::string field, signer, time;
+    std::vector<lp_signature_widget> widgets;
+};
+
+std::vector<SigRow> signaturesOf(const std::string& pdf, int* revisions = nullptr) {
+    std::vector<SigRow> rows;
+    Doc d(pdf, nullptr);
+    lp_signatures* s = nullptr;
+    if (!d.doc || lp_document_signatures(d.doc, &s) != LP_OK) return rows;
+    if (revisions) *revisions = lp_signatures_revision_count(s);
+    for (int i = 0; i < lp_signatures_count(s); ++i) {
+        SigRow r;
+        lp_signature_init(&r.s);
+        lp_signatures_get(s, i, &r.s);
+        r.field = r.s.field_name, r.signer = r.s.signer, r.time = r.s.time;
+        for (int k = 0; k < r.s.widget_count; ++k) {
+            lp_signature_widget w;
+            lp_signature_widget_init(&w);
+            lp_signatures_widget(s, i, k, &w);
+            r.widgets.push_back(w);
+        }
+        rows.push_back(std::move(r));
+    }
+    lp_signatures_close(s);
+    return rows;
+}
+
+std::string signedBase(const std::string& catalogExtra = "") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R " + catalogExtra + " >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [6 0 R 7 0 R] >>");
+    b.add(streamObj("", "0 0 m 100 100 l S"));
+    b.add("<< /Fields [6 0 R 7 0 R] >>");
+    b.add("<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>");
+    b.add("<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R >>");
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("signatures: signer from the certificate, a stamp drawn after signing, a widget the form misses") {
+    std::string pdf = signedBase();
+    update(pdf, {{6, "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 8 0 R >>"},
+                 {8, sigValue("/Reason (Design)", cms("Arquitecta de Prueba", "261218091500Z"))}},
+           9);
+    int revs = 0;
+    auto rows = signaturesOf(pdf, &revs);
+    CHECK_EQ(revs, 2);
+    CHECK_EQ(rows.size(), 1u);
+    if (rows.size() != 1) return;
+    CHECK(rows[0].field == "Author");
+    CHECK(rows[0].signer == "Arquitecta de Prueba");  // the signer's certificate, not the CA's
+    CHECK(rows[0].time == "D:20261218091500Z");
+    CHECK_EQ(rows[0].s.kind, LP_SIGNATURE_APPROVAL);
+    CHECK(rows[0].s.byte_range_ok && rows[0].s.covers_revision);
+    CHECK_EQ(rows[0].s.revision, 1);
+    CHECK_EQ(rows[0].s.verdict, LP_SIGNATURE_UNCHANGED);
+    CHECK(rows[0].widgets.size() == 1 && rows[0].widgets[0].page == 0 && !rows[0].widgets[0].visible);
+
+    // A field filled in: allowed after an approval signature.
+    update(pdf, {{7, "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>"}}, 9);
+    rows = signaturesOf(pdf);
+    CHECK(rows.size() == 1 && rows[0].s.changes == LP_SIGNATURE_CHANGED_FORM &&
+          rows[0].s.verdict == LP_SIGNATURE_CHANGED_ALLOWED);
+
+    // A stamp drawn into the page content, and a signature whose field only the page lists.
+    update(pdf, {{4, streamObj("", "0 0 m 100 100 l S 150 10 40 20 re f")},
+                 {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R "
+                     "/Annots [6 0 R 7 0 R 9 0 R] >>"},
+                 {9, "<< /FT /Sig /T (Visado) /Subtype /Widget /Rect [150 10 190 30] /P 3 0 R /V 10 0 R >>"},
+                 {10, sigValue("/Name (Colegio) /M (D:20261218101500+01'00')", cms("Otro", "261218100000Z"))}},
+           11);
+    rows = signaturesOf(pdf, &revs);
+    CHECK_EQ(revs, 4);
+    CHECK_EQ(rows.size(), 2u);
+    if (rows.size() != 2) return;
+    CHECK(rows[0].s.changes == (LP_SIGNATURE_CHANGED_FORM | LP_SIGNATURE_CHANGED_SIGNATURES | LP_SIGNATURE_CHANGED_CONTENT));
+    CHECK_EQ(rows[0].s.verdict, LP_SIGNATURE_CHANGED_NOT_ALLOWED);
+    CHECK(rows[1].field == "Visado" && rows[1].s.source == LP_SIGNATURE_FROM_PAGE);
+    CHECK(rows[1].signer == "Colegio" && rows[1].time == "D:20261218101500+01'00'");  // as the dictionary says
+    CHECK(rows[1].s.revision == 3 && rows[1].s.verdict == LP_SIGNATURE_UNCHANGED);
+    CHECK(rows[1].widgets.size() == 1 && rows[1].widgets[0].visible && rows[1].widgets[0].x1 == 190);
+}
+
+TEST_CASE("signatures: certification levels, usage rights and damaged byte ranges") {
+    // Certification allowing form filling (P 2), then a field filled in, then an annotation added.
+    std::string pdf = signedBase("/Perms << /DocMDP 8 0 R /UR3 9 0 R >>");
+    const std::string mdp = "/Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /P 2 >> >>]";
+    update(pdf, {{6, "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 8 0 R >>"},
+                 {8, sigValue(mdp, cms("Autor", "261218091500Z"))},
+                 {9, "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Rights) "
+                     "/ByteRange [0 1 2 3] /Contents <00> >>"}},
+           10);
+    update(pdf, {{7, "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>"}}, 10);
+    auto rows = signaturesOf(pdf);
+    CHECK_EQ(rows.size(), 2u);
+    if (rows.size() != 2) return;
+    CHECK(rows[0].s.kind == LP_SIGNATURE_CERTIFICATION && rows[0].s.mdp_level == 2);
+    CHECK(rows[0].s.changes == LP_SIGNATURE_CHANGED_FORM && rows[0].s.verdict == LP_SIGNATURE_CHANGED_ALLOWED);
+    CHECK(rows[1].s.kind == LP_SIGNATURE_USAGE_RIGHTS && rows[1].s.source == LP_SIGNATURE_FROM_PERMS);
+    CHECK(rows[1].signer == "Rights" && !rows[1].s.byte_range_ok && rows[1].s.revision == -1);
+
+    update(pdf, {{3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R "
+                     "/Annots [6 0 R 7 0 R 10 0 R] >>"},
+                 {10, "<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] /Contents (Note) >>"}},
+           11);
+    rows = signaturesOf(pdf);
+    CHECK(!rows.empty() && rows[0].s.changes == (LP_SIGNATURE_CHANGED_FORM | LP_SIGNATURE_CHANGED_ANNOTATIONS) &&
+          rows[0].s.verdict == LP_SIGNATURE_CHANGED_NOT_ALLOWED);  // P 2 does not allow annotations
+
+    // An unsigned document has no signatures; an unsigned field is listed last, without a revision.
+    CHECK(signaturesOf(signedBase()).size() == 1 && signaturesOf(signedBase())[0].s.is_signed == 0);
+}

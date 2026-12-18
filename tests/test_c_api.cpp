@@ -557,3 +557,53 @@ TEST_CASE("c api: night mode, paper tint, levels and dither") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: stored thumbnails") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 7 0 R >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 8 0 R >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 9 0 R >>");
+    b.add(streamObj("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    std::string("\xff\x00\x00\x00\x00\xff", 6)));
+    b.add(streamObj("/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceRGB 1 <00ff00ffffff>] /BitsPerComponent 8",
+                    std::string("\x00\x01", 2)));
+    b.add(streamObj("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", ""));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) {
+        lp_context_destroy(ctx);
+        return;
+    }
+    int w = -1, h = -1;
+    CHECK(lp_document_thumbnail_size(doc, 0, &w, &h) == LP_OK && w == 2 && h == 1);
+    CHECK(lp_document_thumbnail_size(doc, 1, &w, &h) == LP_OK && w == 0 && h == 0);
+    CHECK(lp_document_thumbnail_size(doc, 4, &w, &h) == LP_ERR_ARGUMENT);
+    auto draw = [&](int page, int bw, int bh, lp_pixel_format f, std::vector<uint8_t>& px) {
+        px.assign(size_t(bw) * bh * 4, 0);
+        lp_bitmap bm{px.data(), bw, bh, size_t(bw) * 4, f};
+        return lp_document_thumbnail(doc, page, &bm);
+    };
+    std::vector<uint8_t> px;
+    CHECK(draw(0, 2, 1, LP_RGBA8, px) == LP_OK);
+    CHECK(px == std::vector<uint8_t>({255, 0, 0, 255, 0, 0, 255, 255}));
+    CHECK(draw(0, 4, 2, LP_BGRA8, px) == LP_OK);  // enlarged: the ends keep their colours
+    CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255);
+    CHECK(px[12] == 255 && px[13] == 0 && px[14] == 0);
+    CHECK(px[4] != px[8]);  // between them, blended
+    CHECK(draw(0, 1, 1, LP_RGBA8, px) == LP_OK);  // reduced: the average
+    CHECK(px == std::vector<uint8_t>({128, 0, 128, 255}));
+    CHECK(draw(2, 2, 1, LP_RGBA8, px) == LP_OK);
+    CHECK(px == std::vector<uint8_t>({0, 255, 0, 255, 255, 255, 255, 255}));
+    CHECK(draw(1, 2, 1, LP_RGBA8, px) == LP_ERR_FORMAT);  // none
+    CHECK(draw(3, 2, 1, LP_RGBA8, px) == LP_ERR_FORMAT);  // no data
+    lp_bitmap bad{px.data(), 2, 1, 4, LP_RGBA8};
+    CHECK(lp_document_thumbnail(doc, 0, &bad) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

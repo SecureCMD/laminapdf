@@ -315,7 +315,7 @@ struct PageDL {
                 }
             }
     }
-    std::vector<const FontProgram*> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
+    std::vector<std::shared_ptr<const FontProgram>> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
     // Marked-content ids of the page's own content: from command index first (in dls[0]), the id (-1: none).
     std::vector<std::pair<uint32_t, int32_t>> mcidRuns;

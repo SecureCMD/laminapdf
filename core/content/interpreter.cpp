@@ -1274,10 +1274,11 @@ private:
                 }
         }
         if (opt_.fonts) {
-            fi->prog = opt_.fonts->get(doc_, fd);
+            std::shared_ptr<FontProgram> held = opt_.fonts->get(doc_, fd);
+            fi->prog = held.get();
             if (fi->prog && fi->prog->embeddedDamaged()) problem(kProblemFont);
             fi->pageIdx = uint16_t(std::min<size_t>(out_.fonts.size(), 65535));
-            out_.fonts.push_back(fi->prog);
+            out_.fonts.push_back(std::move(held));
         }
         FontInfo* r = fi.get();
         fonts_.emplace(fd, std::move(fi));

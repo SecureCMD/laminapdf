@@ -66,6 +66,12 @@ inline Pt xf(const Mat& m, float x, float y) {
     return {float(m.a * x + m.c * y + m.e), float(m.b * x + m.d * y + m.f)};
 }
 
+// Index into a 512-entry shading LUT for t in [0,1]; any other value, NaN included, clamps.
+inline size_t lutIndex(float t) {
+    const float v = t * 511.f + 0.5f;
+    return v > 0 ? size_t(std::min(v, 511.f)) : 0;
+}
+
 struct DevBox {
     float x0, y0, x1, y1;
 };
@@ -1862,7 +1868,7 @@ private:
         }
         int W = 0;
         uint32_t bg = 0;
-        uint32_t lutAt(float t) const { return S->lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))]; }
+        uint32_t lutAt(float t) const { return S->lut[lutIndex(t)]; }
         uint32_t at(float x, float y, int ix, int r) const {
             float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
             const Shading& s = *S;
@@ -2436,7 +2442,7 @@ private:
                     float px = x + 0.5f;
                     if (useT) {
                         float t = gA[0] * px + gB[0] * py + gK[0];
-                        row[x] = S.lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))] | 0xff000000u;
+                        row[x] = S.lut[lutIndex(t)] | 0xff000000u;
                     } else {
                         auto ch = [&](int k) { return uint32_t(std::clamp(gA[k] * px + gB[k] * py + gK[k] + 0.5f, 0.f, 255.f)); };
                         row[x] = 0xff000000u | ch(2) << 16 | ch(1) << 8 | ch(0);

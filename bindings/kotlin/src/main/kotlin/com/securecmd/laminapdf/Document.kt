@@ -18,6 +18,9 @@ data class DocumentInfo(
     val pdfVersion: Double,
 )
 
+/** A size in pixels. */
+data class ImageSize(val width: Int, val height: Int)
+
 /**
  * A revision of a document: the file from its start up to the end of the original or of an incremental update.
  *
@@ -234,6 +237,36 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         val v = DoubleArray(5)
         withHandle { Native.documentPageBox(it, index, v) }
         return PageBox.of(v)
+    }
+
+    /**
+     * The size in pixels of the thumbnail image the file stores for a page, without loading the page; null when
+     * the page stores none.
+     */
+    fun thumbnailSize(index: Int): ImageSize? {
+        val v = IntArray(2)
+        withHandle { Native.documentThumbnailSize(it, index, v) }
+        return if (v[0] > 0 && v[1] > 0) ImageSize(v[0], v[1]) else null
+    }
+
+    /**
+     * Draws the thumbnail image the file stores for a page, scaled to fill a new [width] x [height] bitmap, on
+     * white and opaque, without loading the page; null when the page stores none. [height] defaults to the stored
+     * aspect ratio. Throws [LaminaException] with [Status.FORMAT] when the stored image cannot be read.
+     */
+    fun thumbnail(
+        index: Int,
+        width: Int,
+        height: Int? = null,
+        format: PixelFormat = PixelFormat.RGBA_PREMULTIPLIED,
+    ): Bitmap? {
+        val size = thumbnailSize(index) ?: return null
+        val h = height ?: maxOf(1L, (width.toLong() * size.height + size.width / 2) / size.width)
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        require(width > 0 && h > 0 && width.toLong() * h * 4 <= Int.MAX_VALUE) { "bad bitmap size" }
+        val pixels = ByteArray(width * h * 4)
+        withHandle { Native.documentThumbnail(it, index, pixels, width, h, width * 4, format.code) }
+        return Bitmap(width, h, width * 4, format, pixels)
     }
 
     /** The outline (bookmarks) in pre-order; empty when the document has none. */

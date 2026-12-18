@@ -709,6 +709,46 @@ JNIEXPORT void FN(documentPageBox)(JNIEnv* env, jclass cls, jlong h, jint index,
     box_out(env, &b, out);
 }
 
+/* width, height; 0, 0 when the page stores no thumbnail. */
+JNIEXPORT void FN(documentThumbnailSize)(JNIEnv* env, jclass cls, jlong h, jint index, jintArray out) {
+    int w = 0, ht = 0;
+    jint v[2];
+    lp_status s;
+    (void)cls;
+    s = lp_document_thumbnail_size(PTR(lp_document, h), index, &w, &ht);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    v[0] = w;
+    v[1] = ht;
+    (*env)->SetIntArrayRegion(env, out, 0, 2, v);
+}
+
+static int bitmap_fits(jint width, jint height, jint stride, jlong capacity);
+
+JNIEXPORT void FN(documentThumbnail)(JNIEnv* env, jclass cls, jlong h, jint index, jbyteArray pixels, jint width,
+                                     jint height, jint stride, jint format) {
+    jbyte* px;
+    lp_bitmap b;
+    lp_status s;
+    (void)cls;
+    if (!bitmap_fits(width, height, stride, (*env)->GetArrayLength(env, pixels))) {
+        throw_message(env, LP_ERR_ARGUMENT, "bitmap size, stride or buffer capacity out of range");
+        return;
+    }
+    px = (*env)->GetByteArrayElements(env, pixels, NULL);
+    if (!px) return;
+    b.pixels = px;
+    b.width = width;
+    b.height = height;
+    b.stride = (size_t)stride;
+    b.format = (lp_pixel_format)format;
+    s = lp_document_thumbnail(PTR(lp_document, h), index, &b);
+    (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 JNIEXPORT jobject FN(documentOutline)(JNIEnv* env, jclass cls, jlong h) {
     lp_outline* o = NULL;
     lp_status s = lp_document_outline(PTR(lp_document, h), &o);

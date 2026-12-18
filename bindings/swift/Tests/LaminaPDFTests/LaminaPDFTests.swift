@@ -136,6 +136,44 @@ final class LaminaPDFTests: XCTestCase {
         assertThrows(.argument) { try document.pageBox(-1) }
     }
 
+    func testThumbnails() throws {
+        // Page 0 stores a 2 x 1 thumbnail (red, blue), page 1 none, page 2 a thumbnail without data.
+        let pdf = TestPDF.build([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 7 0 R >>",
+            TestPDF.stream("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode",
+                           "FF00000000FF>"),
+            TestPDF.stream("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", ""),
+        ])
+        let doc = try Document(context: context, data: pdf)
+        let size = try XCTUnwrap(try doc.thumbnailSize(0))
+        XCTAssertEqual(size.width, 2)
+        XCTAssertEqual(size.height, 1)
+        XCTAssertNil(try doc.thumbnailSize(1))
+        assertThrows(.argument) { try doc.thumbnailSize(3) }
+
+        let bm = try XCTUnwrap(try doc.thumbnail(0, width: 2, height: 1))
+        XCTAssertEqual(bm.width, 2)
+        XCTAssertEqual(bm.height, 1)
+        XCTAssertEqual(bm.pixels, Data([255, 0, 0, 255, 0, 0, 255, 255]))
+        XCTAssertEqual(try doc.thumbnail(0, width: 1)?.pixels, Data([128, 0, 128, 255]))  // reduced: the average
+
+        // The height keeps the stored proportions by default.
+        XCTAssertEqual(try doc.thumbnail(0, width: 2)?.height, 1)
+        XCTAssertEqual(try doc.thumbnail(0, width: 40)?.height, 20)
+        XCTAssertEqual(try doc.thumbnail(0, width: 3)?.height, 2)
+        XCTAssertEqual(try doc.thumbnail(0, width: 40, height: 7)?.height, 7)
+
+        XCTAssertNil(try doc.thumbnail(1, width: 10))
+        assertThrows(.format) { try doc.thumbnail(2, width: 10) }
+        assertThrows(.argument) { try doc.thumbnail(0, width: 0) }
+        assertThrows(.argument) { try doc.thumbnail(0, width: 2, height: 0) }
+        assertThrows(.argument) { try doc.thumbnail(3, width: 2) }
+    }
+
     func testOutline() throws {
         let items = try document.outline()
         XCTAssertEqual(items.count, 2)

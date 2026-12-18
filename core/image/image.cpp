@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -442,6 +443,25 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             };
             // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
             auto accumulate = [&](const uint8_t* r) {
+                if (lutPath && bpc == 1 && !keyed) {  // two colours: count the set bits of each block
+                    uint32_t c0[4], c1[4];
+                    for (int ch = 0; ch < 4; ++ch) {
+                        c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
+                        c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+                    }
+                    uint32_t* a = sum.data();
+                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                        const int x1 = std::min(w, x0 + f);
+                        uint32_t ones = 0;
+                        int x = x0;
+                        for (; x < x1 && (x & 7); ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        for (; x + 8 <= x1; x += 8) ones += uint32_t(std::popcount(unsigned(r[x >> 3])));
+                        for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        const uint32_t zeros = uint32_t(x1 - x0) - ones;
+                        for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                    }
+                    return;
+                }
                 if (rgb8 && !keyed) {
                     uint32_t* a = sum.data();
                     for (int x0 = 0; x0 < w; x0 += f, a += 4) {

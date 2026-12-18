@@ -16,6 +16,7 @@ import com.securecmd.laminapdf.FieldType
 import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
+import com.securecmd.laminapdf.ImageSize
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
 import com.securecmd.laminapdf.Layers
@@ -1055,6 +1056,40 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testThumbnails(ctx: Context) {
+    val bytes = pdf(
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 8 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 9 0 R >>",
+        stream("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", "\u00ff\u0000\u0000\u0000\u0000\u00ff"),
+        stream("/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceRGB 1 <00ff00ffffff>] /BitsPerComponent 8", "\u0000\u0001"),
+        stream("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", ""),
+    )
+    ctx.open(bytes).use { doc ->
+        check(doc.thumbnailSize(0) == ImageSize(2, 1), "thumbnail size ${doc.thumbnailSize(0)}")
+        check(doc.thumbnailSize(1) == null, "no thumbnail size")
+        expectStatus(Status.ARGUMENT, "thumbnail size out of range") { doc.thumbnailSize(4) }
+        val t = doc.thumbnail(0, 2, 1, PixelFormat.RGBA)
+        check(t != null && t.width == 2 && t.height == 1 && t.format == PixelFormat.RGBA &&
+            hex(t.pixels) == "ff0000ff0000ffff", "thumbnail pixels ${t?.let { hex(it.pixels) }}")
+        check(t != null && t.argb().contentEquals(intArrayOf(0xFFFF0000.toInt(), 0xFF0000FF.toInt())), "thumbnail argb")
+        val indexed = doc.thumbnail(2, 2, 1, PixelFormat.RGBA)
+        check(indexed != null && hex(indexed.pixels) == "00ff00ffffffffff", "indexed thumbnail ${indexed?.let { hex(it.pixels) }}")
+        check(doc.thumbnail(1, 2) == null, "no thumbnail")
+        expectStatus(Status.FORMAT, "thumbnail without data") { doc.thumbnail(3, 2) }
+        expectStatus(Status.ARGUMENT, "thumbnail out of range") { doc.thumbnail(4, 2) }
+        expectThrows<IllegalArgumentException>("thumbnail width 0") { doc.thumbnail(0, 0) }
+        val wide = doc.thumbnail(0, 4)
+        check(wide != null && wide.width == 4 && wide.height == 2 && wide.format == PixelFormat.RGBA_PREMULTIPLIED,
+            "default height ${wide?.width} x ${wide?.height}")
+        check(doc.thumbnail(0, 3)?.height == 2, "default height rounded")
+        check(doc.thumbnail(0, 1)?.height == 1, "default height at least 1")
+    }
+}
+
 private fun testTextDetails(ctx: Context) {
     val bytes = pages(
         listOf("BT /F1 20 Tf 72 700 Td [(Hello) -400 (World)] TJ ( again) Tj 0 -24 Td (second line) Tj " +
@@ -1372,6 +1407,7 @@ fun main(args: Array<String>) {
             testRevisions(ctx)
             testStructure(ctx)
             testImages(ctx)
+            testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)
             testReader(ctx)

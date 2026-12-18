@@ -14,7 +14,7 @@ Swift bindings for the LaminaPDF C API, for macOS 13 and iOS 16 or later. The pa
 The bindings cover the whole C API:
 
 - Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password.
-- Document: information, metadata, XMP, fingerprint, page labels and the page for a label, page boxes,
+- Document: information, metadata, XMP, fingerprint, page labels and the page for a label, page boxes, stored thumbnails,
   outline, named destinations, attachments, form fields and the form report (XFA, scripts), signatures,
   fonts, logical structure, layers, and the repair report.
 - Pages: loading for an intent (view, print, export) with an annotation filter, rendering whole or by

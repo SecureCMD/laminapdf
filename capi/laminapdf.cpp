@@ -528,6 +528,101 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     LP_GUARD_END
 }
 
+/* ---- stored thumbnails ---- */
+
+namespace {
+
+// The page's /Thumb image, or null.
+const Stream* thumbOf(lp_document* d, int index) {
+    const Page p = d->doc->page(size_t(index));
+    if (!p.dict) return nullptr;
+    const Obj* t = p.dict->get("Thumb");
+    if (!t) return nullptr;
+    const Obj o = d->doc->resolve(*t);
+    return o.t == ObjType::Strm ? o.s : nullptr;
+}
+
+}  // namespace
+
+lp_status lp_document_thumbnail_size(lp_document* d, int index, int* width, int* height) {
+    if (!d || !width || !height) return fail(LP_ERR_ARGUMENT, "null argument");
+    *width = *height = 0;
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (const Stream* s = thumbOf(d, index)) {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const ImageEntry* ie = d->images->get(*d->doc, s);
+        if (ie && !ie->unsupported && !ie->stencil) {
+            *width = ie->w;
+            *height = ie->h;
+        }
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
+    if (!d || !dst || !dst->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    const Stream* s = thumbOf(d, index);
+    if (!s) return fail(LP_ERR_FORMAT, "the page has no thumbnail");
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    ImageEntry* ie = d->images->get(*d->doc, s);
+    if (!ie || ie->unsupported || ie->stencil) return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int W = dst->width, H = dst->height;
+    float need = std::max(float(W) / float(ie->w), float(H) / float(ie->h));
+    while (ie->tiledAt(ie->denomFor(need)) && need > 1.f / 64) need /= 2;
+    const ImageLevel* L = ie->level(need);
+    if (!L || L->w <= 0 || L->h <= 0 || L->px.size() < size_t(L->w) * size_t(L->h))
+        return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int lw = L->w, lh = L->h;
+    const uint32_t* src = L->px.data();
+    const bool bgra = isBgra(dst->format), up = lw <= W && lh <= H;
+    uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    for (int y = 0; y < H; ++y) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+        for (int x = 0; x < W; ++x) {
+            uint32_t sum[4] = {0, 0, 0, 0};
+            uint32_t n = 0;
+            if (up) {  // bilinear between sample centres
+                const float sx = std::clamp((float(x) + 0.5f) * float(lw) / float(W) - 0.5f, 0.f, float(lw - 1));
+                const float sy = std::clamp((float(y) + 0.5f) * float(lh) / float(H) - 0.5f, 0.f, float(lh - 1));
+                const int x0 = int(sx), y0 = int(sy), x1 = std::min(x0 + 1, lw - 1), y1 = std::min(y0 + 1, lh - 1);
+                const uint32_t fx = uint32_t((sx - float(x0)) * 256), fy = uint32_t((sy - float(y0)) * 256);
+                const uint32_t w4[4] = {(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy};
+                const uint32_t q[4] = {src[size_t(y0) * lw + x0], src[size_t(y0) * lw + x1], src[size_t(y1) * lw + x0],
+                                       src[size_t(y1) * lw + x1]};
+                for (int k = 0; k < 4; ++k)
+                    for (int c = 0; c < 4; ++c) sum[c] += (q[k] >> (8 * c) & 0xff) * w4[k];
+                n = 65536;
+            } else {  // the average of the samples under the pixel
+                const int x0 = int(int64_t(x) * lw / W), x1 = std::max(x0 + 1, int(int64_t(x + 1) * lw / W));
+                const int y0 = int(int64_t(y) * lh / H), y1 = std::max(y0 + 1, int(int64_t(y + 1) * lh / H));
+                for (int yy = y0; yy < y1; ++yy)
+                    for (int xx = x0; xx < x1; ++xx) {
+                        const uint32_t v = src[size_t(yy) * lw + xx];
+                        for (int c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xff;
+                    }
+                n = uint32_t((x1 - x0) * (y1 - y0));
+            }
+            const uint32_t a = (sum[3] + n / 2) / n;
+            uint32_t out = 0xff000000u;
+            for (int c = 0; c < 3; ++c) {  // over white
+                const uint32_t v = (sum[c] + n / 2) / n;
+                out |= ((v * a + 255 * (255 - a) + 127) / 255) << (8 * c);
+            }
+            row[x] = out;
+        }
+        if (bgra) swapRB(reinterpret_cast<uint8_t*>(row), W);
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
 /* ---- repair report ---- */
 
 static_assert(size_t(LP_REPAIR_DUPLICATE_OBJECT) == kRepairKinds &&

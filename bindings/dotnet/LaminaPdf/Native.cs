@@ -471,6 +471,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_document_complete_pages(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial Status lp_document_fingerprint(DocumentHandle doc, byte* out65);
     [LibraryImport(Lib)] internal static partial Status lp_document_page_box(DocumentHandle doc, int index, ref PageBoxNative box);
+    [LibraryImport(Lib)] internal static partial Status lp_document_thumbnail_size(DocumentHandle doc, int index, out int width, out int height);
+    [LibraryImport(Lib)] internal static partial Status lp_document_thumbnail(DocumentHandle doc, int index, ref BitmapNative dst);
     [LibraryImport(Lib)] internal static partial nuint lp_document_page_label(DocumentHandle doc, int index, byte* buf, nuint cap);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nuint lp_document_metadata(DocumentHandle doc, string key, byte* buf, nuint cap);

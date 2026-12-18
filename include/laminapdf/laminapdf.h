@@ -146,6 +146,9 @@ typedef struct lp_page_box {
 LP_API void lp_page_box_init(lp_page_box* box);
 /* Page geometry without interpreting the page. index is 0-based. */
 LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
+/* The size in pixels of the thumbnail image the file stores for a page, without loading the page; 0 x 0
+   when it has none. */
+LP_API lp_status lp_document_thumbnail_size(lp_document* doc, int index, int* width, int* height);
 
 /* ---- repair report ---------------------------------------------------------------------------------- */
 
@@ -318,6 +321,9 @@ LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+/* Draws the thumbnail image the file stores for a page (lp_document_thumbnail_size), scaled to fill dst, on
+   white, without loading the page. LP_ERR_FORMAT when the page has none or it cannot be read. */
+LP_API lp_status lp_document_thumbnail(lp_document* doc, int index, lp_bitmap* dst);
 
 /* ---- images ------------------------------------------------------------------------------------------ */
 

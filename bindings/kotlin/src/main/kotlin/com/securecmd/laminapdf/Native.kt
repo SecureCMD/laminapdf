@@ -58,6 +58,10 @@ internal object Native {
     @JvmStatic external fun documentPageLabel(handle: Long, index: Int): ByteArray?
     @JvmStatic external fun documentPageFromLabel(handle: Long, label: ByteArray): Int
     @JvmStatic external fun documentPageBox(handle: Long, index: Int, out: DoubleArray)
+    @JvmStatic external fun documentThumbnailSize(handle: Long, index: Int, out: IntArray)
+    @JvmStatic external fun documentThumbnail(
+        handle: Long, index: Int, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int,
+    )
     @JvmStatic external fun documentOutline(handle: Long): Packed
     @JvmStatic external fun documentFindDest(handle: Long, name: ByteArray): Packed?
     @JvmStatic external fun documentRepairs(handle: Long): IntArray

@@ -297,6 +297,36 @@ public sealed class PdfDocument : IDisposable
         return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
     }
 
+    /// <summary>The size in pixels of the thumbnail image the file stores for a page, without loading the page;
+    /// null when the page stores none.</summary>
+    public (int Width, int Height)? ThumbnailSize(int index)
+    {
+        LaminaException.Check(Native.lp_document_thumbnail_size(Handle, index, out int w, out int h));
+        return w > 0 && h > 0 ? (w, h) : null;
+    }
+
+    /// <summary>
+    /// Draws the thumbnail image the file stores for a page, scaled to <paramref name="width"/> x
+    /// <paramref name="height"/> pixels, opaque on white, without loading the page. Without a height the thumbnail's
+    /// aspect ratio is kept. Returns null when the page stores no thumbnail.
+    /// </summary>
+    /// <exception cref="LaminaException">The thumbnail cannot be read (<see cref="Status.Format"/>), or the index is out
+    /// of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe RenderedImage? Thumbnail(int index, int width, int? height = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        if (height is { } given) ArgumentOutOfRangeException.ThrowIfLessThan(given, 1, nameof(height));
+        if (ThumbnailSize(index) is not { } size) return null;
+        int h = height ?? checked((int)Math.Max(1, Math.Round((double)width * size.Height / size.Width, MidpointRounding.AwayFromZero)));
+        byte[] px = new byte[checked(width * h * 4)];
+        fixed (byte* p = px)
+        {
+            var bm = new BitmapNative { pixels = (IntPtr)p, width = width, height = h, stride = (nuint)width * 4, format = (int)PixelFormat.Rgba8 };
+            LaminaException.Check(Native.lp_document_thumbnail(Handle, index, ref bm));
+        }
+        return new RenderedImage(width, h, px);
+    }
+
     /// <summary>The outline (bookmarks) in order; a child follows its parent.</summary>
     public IReadOnlyList<OutlineItem> Outline()
     {

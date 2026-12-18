@@ -649,6 +649,35 @@ else
     Check(images[1] is { X0: 400, Y0: 600, X1: 450, Y1: 625 } && images[1].Matrix.SequenceEqual([50.0, 0, 0, 25, 400, 600]));
 }
 
+// ---- stored thumbnails
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 8 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Thumb 9 0 R >>",
+        Strm("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", "\xff\x00\x00\x00\x00\xff"),
+        Strm("/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceRGB 1 <00ff00ffffff>] /BitsPerComponent 8", "\x00\x01"),
+        Strm("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", ""),
+    ]));
+    Check(doc.ThumbnailSize(0) == (2, 1));
+    Check(doc.ThumbnailSize(1) is null && doc.Thumbnail(1, 2) is null);
+    Check(Throws<LaminaException>(() => doc.ThumbnailSize(4))?.Status == Status.Argument);
+    RenderedImage? t = doc.Thumbnail(0, 2, 1);
+    Check(t is { Width: 2, Height: 1 } && t.Rgba.SequenceEqual(new byte[] { 255, 0, 0, 255, 0, 0, 255, 255 }));
+    t = doc.Thumbnail(0, 4);  // the stored aspect ratio
+    Check(t is { Width: 4, Height: 2 } && t.Rgba.Length == 4 * 2 * 4);
+    Check(t!.Rgba.Take(4).SequenceEqual(new byte[] { 255, 0, 0, 255 }) && t.Rgba.Skip(12).Take(4).SequenceEqual(new byte[] { 0, 0, 255, 255 }));
+    Check(doc.Thumbnail(0, 5) is { Height: 3 } && doc.Thumbnail(0, 1) is { Height: 1 });
+    Check(doc.Thumbnail(0, 1, 1)!.Rgba.SequenceEqual(new byte[] { 128, 0, 128, 255 }));
+    Check(doc.Thumbnail(2, 2)!.Rgba.SequenceEqual(new byte[] { 0, 255, 0, 255, 255, 255, 255, 255 }));
+    Check(Throws<LaminaException>(() => doc.Thumbnail(3, 2))?.Status == Status.Format);
+    Throws<ArgumentOutOfRangeException>(() => doc.Thumbnail(0, 0));
+    Throws<ArgumentOutOfRangeException>(() => doc.Thumbnail(0, 2, 0));
+}
+
 // ---- text: hit testing, words, selection and fonts
 {
     using var doc = PdfDocument.Open(ctx, Build([

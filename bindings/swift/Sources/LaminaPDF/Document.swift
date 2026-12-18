@@ -187,6 +187,38 @@ public final class Document: @unchecked Sendable {
         return PageBox(b)
     }
 
+    /// The size in pixels of the thumbnail image the file stores for page `index`, without loading the page;
+    /// nil when the page stores none.
+    public func thumbnailSize(_ index: Int) throws -> (width: Int, height: Int)? {
+        var w: Int32 = 0
+        var h: Int32 = 0
+        try check(lp_document_thumbnail_size(try handle.get(), try cInt(index, "index"), &w, &h))
+        return w > 0 && h > 0 ? (Int(w), Int(h)) : nil
+    }
+
+    /// Draws the thumbnail image the file stores for page `index`, scaled to `width` x `height` pixels, on
+    /// white and opaque, without loading the page. The height defaults to the stored image's proportions
+    /// (rounded, at least 1). Returns nil when the page stores none; throws when it cannot be read.
+    public func thumbnail(_ index: Int, width: Int, height: Int? = nil) throws -> Bitmap? {
+        let w = try cInt(width, "width")
+        guard w > 0 else { throw argumentError("width must be positive") }
+        if let height { guard try cInt(height, "height") > 0 else { throw argumentError("height must be positive") } }
+        guard let size = try thumbnailSize(index) else { return nil }
+        let h = try cInt(height ?? max(1, (width * size.height + size.width / 2) / size.width), "height")
+        let (count, overflow) = width.multipliedReportingOverflow(by: Int(h))
+        guard !overflow, count <= Int.max / 4 else { throw argumentError("bitmap too large") }
+        let doc = try handle.get()
+        let i = try cInt(index, "index")
+        var pixels = Data(count: count * 4)
+        let status = pixels.withUnsafeMutableBytes { px -> lp_status in
+            var bm = lp_bitmap(pixels: px.baseAddress, width: w, height: h, stride: width * 4,
+                               format: LP_RGBA8_PREMULTIPLIED)
+            return lp_document_thumbnail(doc, i, &bm)
+        }
+        try check(status)
+        return Bitmap(width: width, height: Int(h), pixels: pixels)
+    }
+
     /// The outline (bookmarks) in pre-order; empty when the document has none.
     public func outline() throws -> [OutlineItem] {
         var o: OpaquePointer?

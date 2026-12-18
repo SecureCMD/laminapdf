@@ -14,7 +14,7 @@ import Foundation
 public final class Document: @unchecked Sendable {
     let handle: Handle
 
-    private init(_ pointer: OpaquePointer) {
+    init(_ pointer: OpaquePointer) {
         handle = Handle(pointer, kind: "document") { lp_document_close($0) }
     }
 

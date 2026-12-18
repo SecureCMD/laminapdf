@@ -645,6 +645,41 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
+    /// <summary>The document's revisions, oldest first: the original and one per incremental update. Empty when the
+    /// cross-reference was rebuilt or the chain of updates cannot be followed.</summary>
+    public IReadOnlyList<Revision> Revisions()
+    {
+        LaminaException.Check(Native.lp_document_revisions(Handle, out IntPtr revs));
+        try
+        {
+            int n = Native.lp_revisions_count(revs);
+            var revisions = new List<Revision>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                RevisionNative r = default;
+                Native.lp_revision_init(ref r);
+                LaminaException.Check(Native.lp_revisions_get(revs, i, ref r));
+                revisions.Add(new Revision(r.length, r.objects, r.freed));
+            }
+            return revisions;
+        }
+        finally
+        {
+            Native.lp_revisions_close(revs);
+        }
+    }
+
+    /// <summary>Opens the document as it was at a revision of <see cref="Revisions"/>. The result is a document of its
+    /// own: this one may be disposed first.</summary>
+    /// <param name="index">The revision, from 0.</param>
+    /// <param name="password">As for <see cref="Open(LaminaContext, string, string?)"/>.</param>
+    /// <exception cref="LaminaException">An index out of range (<see cref="Status.Argument"/>), a wrong password.</exception>
+    public PdfDocument OpenRevision(int index, string? password = null)
+    {
+        LaminaException.Check(Native.lp_document_open_revision(Handle, index, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
     /// <summary>The document's layers, with a visibility state of their own, initially that of
     /// <see cref="RenderIntent.View"/>. Pass them in <see cref="RenderOptions.Layers"/>.</summary>
     public PdfLayers Layers()

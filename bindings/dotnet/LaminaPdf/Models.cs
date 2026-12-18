@@ -716,6 +716,12 @@ public sealed record Signature(SignatureKind Kind, SignatureSource Source, strin
 /// <param name="Signatures">Ordered by the revision they sign; unsigned fields come last.</param>
 public sealed record SignatureReport(int RevisionCount, IReadOnlyList<Signature> Signatures);
 
+/// <summary>A revision of a document: the file from its start up to the end of the original or of an incremental update.</summary>
+/// <param name="Length">Bytes of the file up to the end of the revision.</param>
+/// <param name="Objects">Objects the revision writes.</param>
+/// <param name="Freed">Objects the revision marks free.</param>
+public readonly record struct Revision(ulong Length, int Objects, int Freed);
+
 /// <summary>The kind of a child of a structure element.</summary>
 public enum StructItemKind
 {

@@ -1125,6 +1125,58 @@ JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
     return r;
 }
 
+/* ---- revisions ---------------------------------------------------------------------------------------- */
+
+JNIEXPORT jobject FN(documentRevisions)(JNIEnv* env, jclass cls, jlong h) {
+    lp_revisions* rv = NULL;
+    lp_status s = lp_document_revisions(PTR(lp_document, h), &rv);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_revisions_count(rv);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_revision x;
+        lp_revision_init(&x);
+        s = lp_revisions_get(rv, i, &x);
+        if (s != LP_OK) break;
+        pack_long(&p, (int64_t)x.length);
+        pack_int(&p, x.objects);
+        pack_int(&p, x.freed);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_revisions_close(rv);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_revisions_close(rv);
+    return r;
+}
+
+JNIEXPORT jlong FN(documentOpenRevision)(JNIEnv* env, jclass cls, jlong h, jint index, jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_status s;
+    int failed = 0;
+    char* pw = cstring(env, password, &failed);
+    (void)cls;
+    if (failed) return 0;
+    s = lp_document_open_revision(PTR(lp_document, h), (int)index, pw, &doc);
+    free(pw);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

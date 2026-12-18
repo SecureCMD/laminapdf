@@ -938,3 +938,15 @@ public struct SearchMatch: Sendable, Equatable {
     /// The matched characters, as indices of `Page.text()` for that page.
     public var characters: Range<Int>
 }
+
+// MARK: - Revisions
+
+/// A revision of the document: the file from its start up to the end of the original or of an update.
+public struct Revision: Sendable, Equatable {
+    /// Bytes of the file up to the end of the revision.
+    public var length: UInt64
+    /// Objects the revision writes.
+    public var objects: Int
+    /// Objects the revision marks free.
+    public var freed: Int
+}

@@ -19,6 +19,15 @@ data class DocumentInfo(
 )
 
 /**
+ * A revision of a document: the file from its start up to the end of the original or of an incremental update.
+ *
+ * @property length bytes of the file up to the end of the revision
+ * @property objects objects the revision writes
+ * @property freed objects the revision marks free
+ */
+data class Revision(val length: Long, val objects: Int, val freed: Int)
+
+/**
  * An outline (bookmark) item. Items are listed in pre-order; children follow their parent directly.
  *
  * @property depth 0 at the top level
@@ -290,6 +299,22 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
      * Ordered by the revision they sign; unsigned fields come last.
      */
     fun signatures(): SignatureReport = withHandle { Native.documentSignatures(it) }.signatureReport()
+
+    /**
+     * The document's revisions, oldest first: the original and one per incremental update. Empty when the
+     * cross-reference was rebuilt or the chain of updates cannot be followed.
+     */
+    fun revisions(): List<Revision> = withHandle { Native.documentRevisions(it) }.list {
+        Revision(long(), int(), int())
+    }
+
+    /**
+     * Opens the document as it was at revision [index] of [revisions], as a document of its own. It keeps this
+     * document's data alive, so this document may be closed first. [password] as for [Context.open].
+     */
+    fun openRevision(index: Int, password: String? = null): Document = withHandle {
+        Document(Native.documentOpenRevision(it, index, password?.cString()))
+    }
 
     /** The document's layers with a visibility state of their own, for [RenderOptions.layers]. Close it. */
     fun layers(): Layers = withHandle { Layers(Native.documentLayers(it)) }

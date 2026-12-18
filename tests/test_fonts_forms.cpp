@@ -565,3 +565,93 @@ TEST_CASE("signatures: certification levels, usage rights and damaged byte range
     // An unsigned document has no signatures; an unsigned field is listed last, without a revision.
     CHECK(signaturesOf(signedBase()).size() == 1 && signaturesOf(signedBase())[0].s.is_signed == 0);
 }
+
+namespace {
+
+std::vector<lp_revision> revisionsOf(lp_document* d) {
+    std::vector<lp_revision> out;
+    lp_revisions* r = nullptr;
+    if (lp_document_revisions(d, &r) != LP_OK) return out;
+    for (int i = 0; i < lp_revisions_count(r); ++i) {
+        lp_revision x;
+        lp_revision_init(&x);
+        lp_revisions_get(r, i, &x);
+        out.push_back(x);
+    }
+    lp_revisions_close(r);
+    return out;
+}
+
+// The value of the field named 'name'; "?" when there is no such field.
+std::string fieldValue(lp_document* d, const char* name) {
+    std::string v = "?";
+    lp_form* f = nullptr;
+    if (lp_document_form(d, &f) != LP_OK) return v;
+    for (int i = 0; i < lp_form_count(f); ++i) {
+        lp_field x;
+        lp_field_init(&x);
+        if (lp_form_get(f, i, &x) == LP_OK && std::string(x.name) == name) v = x.value;
+    }
+    lp_form_close(f);
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("revisions: listed oldest first and opened as they were") {
+    std::string pdf = signedBase();
+    const size_t original = pdf.size();
+    update(pdf, {{6, "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 8 0 R >>"},
+                 {8, sigValue("", cms("Autor", "261218091500Z"))}},
+           9);
+    const size_t signedEnd = pdf.size();
+    update(pdf, {{7, "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>"}}, 9);
+    // that update also marks object 9 free
+    pdf.insert(pdf.rfind("trailer"), "9 1\n0000000000 00001 f \n");
+    pdf += "trailing bytes\n";
+
+    lp_context* ctx = nullptr;
+    lp_context_create(nullptr, &ctx);
+    lp_document* doc = nullptr;
+    CHECK_EQ(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc), LP_OK);
+    const auto revs = revisionsOf(doc);
+    CHECK_EQ(revs.size(), 3u);
+    if (revs.size() == 3) {
+        CHECK(revs[0].length == original && revs[0].objects == 7 && revs[0].freed == 0);
+        CHECK(revs[1].length == signedEnd && revs[1].objects == 2 && revs[1].freed == 0);
+        CHECK(revs[2].length == pdf.size() - 15 && revs[2].objects == 1 && revs[2].freed == 1);
+    }
+    CHECK(fieldValue(doc, "Name") == "Ana");
+
+    // What the author signed: the field still empty, the signature there.
+    lp_document* atSigned = nullptr;
+    CHECK_EQ(lp_document_open_revision(doc, 1, nullptr, &atSigned), LP_OK);
+    lp_document* first = nullptr;
+    CHECK_EQ(lp_document_open_revision(doc, 0, nullptr, &first), LP_OK);
+    lp_document_close(doc);  // the revisions keep the bytes alive
+    CHECK(fieldValue(atSigned, "Name") == "");
+    CHECK_EQ(revisionsOf(atSigned).size(), 2u);
+    lp_signatures* s = nullptr;
+    CHECK_EQ(lp_document_signatures(atSigned, &s), LP_OK);
+    lp_signature g;
+    lp_signature_init(&g);
+    CHECK(lp_signatures_get(s, 0, &g) == LP_OK && g.revision == 1 && g.covers_revision &&
+          g.verdict == LP_SIGNATURE_UNCHANGED);
+    lp_signatures_close(s);
+    CHECK(revisionsOf(first).size() == 1 && fieldValue(first, "Name") == "");
+    lp_document* none = nullptr;
+    CHECK_EQ(lp_document_open_revision(first, 1, nullptr, &none), LP_ERR_ARGUMENT);
+    CHECK_EQ(lp_document_open_revision(first, -1, nullptr, &none), LP_ERR_ARGUMENT);
+    lp_document_close(atSigned);
+    lp_document_close(first);
+
+    // A file whose cross-reference was rebuilt has no revisions.
+    std::string broken = signedBase();
+    broken.replace(broken.rfind("startxref") + 10, 3, "999");
+    lp_document* rebuilt = nullptr;
+    CHECK_EQ(lp_document_open_memory(ctx, broken.data(), broken.size(), nullptr, nullptr, nullptr, &rebuilt), LP_OK);
+    CHECK(revisionsOf(rebuilt).empty());
+    CHECK_EQ(lp_document_open_revision(rebuilt, 0, nullptr, &none), LP_ERR_ARGUMENT);
+    lp_document_close(rebuilt);
+    lp_context_destroy(ctx);
+}

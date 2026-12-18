@@ -654,6 +654,50 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertEqual(none, SignatureReport(revisionCount: 1, signatures: []))
     }
 
+    func testRevisions() throws {
+        // A form with an empty field "Name", then an incremental update that fills it in.
+        let base = TestPDF.build([
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+            "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R >>",
+        ])
+        var pdf = String(decoding: base, as: UTF8.self)
+        let prev = pdf[pdf.range(of: "startxref\n", options: .backwards)!.upperBound...]
+            .prefix { $0.isNumber }
+        let object = pdf.utf8.count
+        pdf += "4 0 obj\n<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>\nendobj\n"
+        let xref = pdf.utf8.count
+        pdf += "xref\n4 1\n" + String(format: "%010d 00000 n \n", object)
+        pdf += "trailer\n<< /Size 5 /Root 1 0 R /Prev \(prev) >>\nstartxref\n\(xref)\n%%EOF\n"
+        let data = Data(pdf.utf8)
+
+        func name(_ doc: Document) throws -> String? {
+            try doc.formFields().first { $0.name == "Name" }?.value
+        }
+        func notARevision(_ doc: Document, _ index: Int, line: UInt = #line) {
+            XCTAssertThrowsError(try doc.revision(at: index), line: line) {
+                XCTAssertEqual(($0 as? LaminaError)?.status, .argument, line: line)
+            }
+        }
+
+        var doc: Document? = try open(data)
+        let revisions = try doc!.revisions()
+        XCTAssertEqual(revisions, [Revision(length: UInt64(base.count), objects: 4, freed: 0),
+                                   Revision(length: UInt64(data.count), objects: 1, freed: 0)])
+        XCTAssertEqual(try name(doc!), "Ana")
+        notARevision(doc!, 2)
+        notARevision(doc!, -1)
+
+        // The revision keeps the bytes alive after the document is gone.
+        let first = try doc!.revision(at: 0)
+        doc!.close()
+        doc = nil
+        XCTAssertEqual(try first.revisions().count, 1)
+        XCTAssertEqual(try name(first), "")
+        notARevision(first, 1)
+    }
+
     // MARK: - Fonts
 
     func testFonts() throws {

@@ -707,6 +707,43 @@ else
     Check(Inspect(Build(objects)).Dropped.HasFlag(DroppedContent.FormDepth));
 }
 
+// ---- revisions
+{
+    byte[] baseFile = Build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R >>",
+    ]);
+    string text = Encoding.Latin1.GetString(baseFile);
+    int startxref = text.LastIndexOf("startxref", StringComparison.Ordinal);
+    int prev = int.Parse(text[(startxref + 9)..].Trim().Split('\n')[0]);
+    var sb = new StringBuilder(text);
+    int obj = sb.Length;
+    sb.Append("4 0 obj\n<< /FT /Tx /T (Name) /Subtype /Widget /Rect [10 150 90 170] /P 3 0 R /V (Ana) >>\nendobj\n");
+    int xref = sb.Length;
+    sb.Append($"xref\n4 1\n{obj:D10} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {prev} >>\nstartxref\n{xref}\n%%EOF\n");
+    byte[] file = Encoding.Latin1.GetBytes(sb.ToString());
+
+    var doc = PdfDocument.Open(ctx, file);
+    IReadOnlyList<Revision> revs = doc.Revisions();
+    Check(revs.Count == 2, string.Join(",", revs));
+    if (revs.Count == 2)
+    {
+        Check(revs[0].Length == (ulong)baseFile.Length, revs[0].ToString());
+        Check(revs[1] is { Objects: 1, Freed: 0 } && revs[1].Length == (ulong)file.Length, revs[1].ToString());
+    }
+    Check(doc.FormFields().Single(f => f.Name == "Name").Value == "Ana");
+    Check(Throws<LaminaException>(() => doc.OpenRevision(2))?.Status == Status.Argument);
+    Check(Throws<LaminaException>(() => doc.OpenRevision(-1))?.Status == Status.Argument);
+    using PdfDocument first = doc.OpenRevision(0);
+    doc.Dispose();  // the revision keeps the bytes alive
+    Check(first.Revisions().Count == 1);
+    Check(first.FormFields().Single(f => f.Name == "Name").Value == "");
+    Check(first.PageCount == 1);
+    Check(Throws<LaminaException>(() => first.OpenRevision(1))?.Status == Status.Argument);
+}
+
 // errors at open
 Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, "no such file.pdf"))?.Status == Status.IO);
 Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, "not a pdf"u8))?.Status == Status.Format);

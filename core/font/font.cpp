@@ -237,6 +237,10 @@ int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
         }
         return 0;
     }
+    if (ucs2_ && code >= 0x20 && !(code >= 0xD800 && code < 0xE000)) {
+        out[0] = char32_t(code);
+        return 1;
+    }
     if (!gidUni_.empty()) {
         auto it = gidUni_.find(gidForCid(cidFor(code)));
         if (it != gidUni_.end()) {
@@ -249,6 +253,12 @@ int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
 
 uint32_t FontProgram::gidFor(uint32_t code) {
     FT_Face f = FT_Face(face_);
+    if (cid_ && substituted_) {  // the substitute is a Unicode TrueType font
+        char32_t u[2];
+        if (unicode(code, u, 2) < 1) return 0;
+        FT_Select_Charmap(f, FT_ENCODING_UNICODE);
+        return FT_Get_Char_Index(f, u[0]);
+    }
     if (cid_) {
         uint32_t cid = cidFor(code);
         if (truetype_ && !cidToGid_.empty()) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
@@ -452,6 +462,9 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             } else if (e.isName("Identity-V")) {
                 auto m = std::make_shared<CMap>(CMap::identity(true));
                 P.enc_ = std::move(m);
+            } else if (e.t == ObjType::Name) {
+                const std::string_view n = e.str();
+                P.ucs2_ = n.find("UCS2") != n.npos || n.find("UTF16") != n.npos;
             }
         }
         if (cidFont) {
@@ -545,7 +558,6 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
             P.substituted_ = true;
             P.truetype_ = true;
-            P.cid_ = P.cid_ && false;  // CID codes cannot be mapped onto the substitute; treated as simple
         }
     }
     P.face_ = face;
@@ -595,7 +607,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
         for (uint32_t c = 0x20; c < 0x7f; ++c)
             if (!P.uni8_[c] && P.names_[c].empty()) P.uni8_[c] = c;  // unknown encoding: ASCII
-    } else if (!P.toUnicode_.hasUnicode()) {
+    } else if (!P.toUnicode_.hasUnicode() && !P.ucs2_ && !P.substituted_) {
         P.gidUni_ = gidUnicode();
     }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;

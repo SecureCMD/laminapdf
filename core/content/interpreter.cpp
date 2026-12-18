@@ -60,6 +60,7 @@ public:
     ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
         if (arr)
             for (const Obj& o : *arr) items_.push_back(&o);
+        join_ = items_.size() > 1;
     }
     ~ContentChain() { stopPipe(); }
 
@@ -105,8 +106,9 @@ public:
             return true;
         }
     }
-    // More of the current stream is still to come.
-    bool partial() const { return pipe_ != nullptr && !pipeEnd_; }
+    // More of the contents are still to come: of the current stream, or the streams after it. The streams of a
+    // page are read as one, separated by white space: a token may go on from one into the next.
+    bool partial() const { return (pipe_ != nullptr && !pipeEnd_) || (join_ && i_ < items_.size()); }
     // Moves the unread part of the window, from 'from' (<= p) on, to a new window holding at least 'want' bytes
     // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
     // by value: the lexer's position must not have its address taken, or it is kept in memory.)
@@ -134,9 +136,32 @@ public:
     bool damaged = false;  // a stream's data is damaged
 
 private:
-    // Appends pieces to b until it holds 'want' bytes or the stream ends (then with the separating space).
+    // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
+    // separating space).
     void fill(std::vector<uint8_t>& b, size_t want) {
         while (b.size() < want && partial()) {
+            if (!pipe_ || pipeEnd_) {  // the next stream
+                stopPipe();
+                Obj so = doc_.resolve(*items_[i_++]);
+                if (so.t != ObjType::Strm) {
+                    missing = true;
+                    continue;
+                }
+                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                const size_t at = b.size();
+                bool dmg = false;
+                doc_.decode(so.s, scratch_, true, &dmg);
+                damaged |= dmg;
+                if (scratch_.size() > b.size()) {  // the larger buffer goes on; the smaller one is kept for reuse
+                    scratch_.insert(scratch_.begin(), b.begin(), b.end());
+                    b.swap(scratch_);
+                } else {
+                    b.insert(b.end(), scratch_.begin(), scratch_.end());
+                }
+                b.push_back('\n');
+                bytes += b.size() - at;
+                continue;
+            }
             const size_t at = b.size();
             b.resize(want);
             const size_t got = pipe_->read(b.data() + at, want - at);
@@ -159,8 +184,9 @@ private:
     std::vector<const Obj*> items_;
     size_t i_ = 0;
     std::vector<std::vector<uint8_t>> keep_;
-    std::vector<uint8_t> spare_;
+    std::vector<uint8_t> spare_, scratch_;
     std::unique_ptr<InflatePipe> pipe_;
+    bool join_ = false;  // several streams
     bool pipeEnd_ = false;
 };
 

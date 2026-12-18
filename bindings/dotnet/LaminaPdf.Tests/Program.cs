@@ -536,6 +536,31 @@ else
     Check(doc.Repairs().Count == 0);
 }
 
+// ---- signatures
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /Perms << /UR3 5 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Rights) /ByteRange [0 1 2 3] /Contents <00> >>",
+    ]));
+    SignatureReport report = doc.Signatures();
+    Check(report.RevisionCount == 1 && report.Signatures.Count == 2, report.ToString());
+    Signature field = report.Signatures[0], rights = report.Signatures[1];
+    Check(field is { Kind: SignatureKind.Approval, Source: SignatureSource.Field, FieldName: "Author", IsSigned: false,
+                     Signer: "", MdpLevel: 0, Revision: null, ByteRangeOk: false, Changes: SignatureChanges.None,
+                     Verdict: SignatureVerdict.Unchanged }, field.ToString());
+    Check(field.Widgets.SequenceEqual([new SignatureWidget(0, 0, 0, 0, 0, false)]), string.Join(",", field.Widgets));
+    Check(rights is { Kind: SignatureKind.UsageRights, Source: SignatureSource.Perms, FieldName: "", IsSigned: true,
+                      Signer: "Rights", Filter: "Adobe.PPKLite", SubFilter: "adbe.pkcs7.detached", Revision: null,
+                      ByteRangeOk: false, CoversRevision: false, Widgets.Count: 0 }, rights.ToString());
+}
+{
+    using var doc = PdfDocument.Open(ctx, BuildPdf());
+    Check(doc.Signatures() is { RevisionCount: 1, Signatures.Count: 0 });
+}
+
 // ---- logical structure, marked content and images
 {
     const string helv = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";

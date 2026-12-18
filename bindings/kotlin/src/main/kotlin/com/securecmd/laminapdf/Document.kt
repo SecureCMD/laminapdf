@@ -285,6 +285,12 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     /** The logical structure (tagged PDF); empty when the document is not tagged. */
     fun structure(): Structure = withHandle { Native.documentStructure(it) }.structure()
 
+    /**
+     * The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+     * Ordered by the revision they sign; unsigned fields come last.
+     */
+    fun signatures(): SignatureReport = withHandle { Native.documentSignatures(it) }.signatureReport()
+
     /** The document's layers with a visibility state of their own, for [RenderOptions.layers]. Close it. */
     fun layers(): Layers = withHandle { Layers(Native.documentLayers(it)) }
 

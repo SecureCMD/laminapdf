@@ -817,7 +817,7 @@ LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_
 /* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
    Signatures come from the form's signature fields, from signature widgets on pages that the form does not
    list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
-   ordered by the revision they sign; unsigned fields come last. */
+   ordered by the revision they sign; those that sign none come last. */
 typedef struct lp_signatures lp_signatures;
 
 typedef enum lp_signature_kind {

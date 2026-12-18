@@ -1061,6 +1061,70 @@ JNIEXPORT jobject FN(documentStructure)(JNIEnv* env, jclass cls, jlong h) {
     return r;
 }
 
+JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
+    lp_signatures* sg = NULL;
+    lp_status s = lp_document_signatures(PTR(lp_document, h), &sg);
+    pack p;
+    int i, k, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, lp_signatures_revision_count(sg));
+    n = lp_signatures_count(sg);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_signature x;
+        lp_signature_init(&x);
+        s = lp_signatures_get(sg, i, &x);
+        if (s != LP_OK) break;
+        pack_int(&p, x.kind);
+        pack_int(&p, x.source);
+        pack_string(&p, x.field_name);
+        pack_int(&p, x.is_signed != 0);
+        pack_string(&p, x.signer);
+        pack_string(&p, x.time);
+        pack_string(&p, x.reason);
+        pack_string(&p, x.location);
+        pack_string(&p, x.contact);
+        pack_string(&p, x.filter);
+        pack_string(&p, x.sub_filter);
+        pack_int(&p, x.mdp_level);
+        pack_int(&p, x.revision);
+        pack_int(&p, x.byte_range_ok != 0);
+        pack_int(&p, x.covers_revision != 0);
+        pack_int(&p, (int32_t)x.changes);
+        pack_int(&p, x.verdict);
+        pack_int(&p, x.widget_count);
+        for (k = 0; k < x.widget_count; ++k) {
+            lp_signature_widget w;
+            lp_signature_widget_init(&w);
+            if (lp_signatures_widget(sg, i, k, &w) != LP_OK) {
+                lp_signature_widget_init(&w);
+                w.page = -1;
+            }
+            pack_int(&p, w.page);
+            pack_int(&p, w.visible != 0);
+            pack_double(&p, w.x0);
+            pack_double(&p, w.y0);
+            pack_double(&p, w.x1);
+            pack_double(&p, w.y1);
+        }
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_signatures_close(sg);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_signatures_close(sg);
+    return r;
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

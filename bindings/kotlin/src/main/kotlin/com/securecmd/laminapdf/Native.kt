@@ -67,6 +67,7 @@ internal object Native {
     @JvmStatic external fun documentAttachments(handle: Long): Packed
     @JvmStatic external fun documentAttachmentData(handle: Long, index: Int): ByteArray?
     @JvmStatic external fun documentStructure(handle: Long): Packed
+    @JvmStatic external fun documentSignatures(handle: Long): Packed
     @JvmStatic external fun documentLayers(handle: Long): Long
     @JvmStatic external fun documentSearch(
         handle: Long, query: ByteArray, matchCase: Boolean, matchDiacritics: Boolean, wholeWord: Boolean,

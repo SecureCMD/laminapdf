@@ -1076,3 +1076,29 @@ TEST_CASE("rtl: left-to-right pages keep their text") {
     CHECK_EQ(std::string(b), "b2acb7ad6416a541");  // the output of this page, which must not change
     lp_text_close(t);
 }
+
+TEST_CASE("text: tokens divided between the streams of a page") {
+    // Streams read as one, separated by white space: a token may go on from one into the next (here a dash
+    // array, a TJ array, a string and a marked-content dictionary).
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] "
+          "/Resources << /Font << " + kHelv + " >> >> >>");
+    b.add(streamObj("", "[3"));
+    b.add(streamObj("", "2] 0 d 10 10 m 100 10 l S BT /F1 20 Tf 72 700 Td [(Hel)"));
+    b.add(streamObj("", "-1000 (lo)] TJ 0 -30 Td (Wor"));
+    b.add(streamObj("", "ld) Tj /Span << /MCID"));
+    b.add(streamObj("", " 3 >> BDC (!) Tj EMC ET"));
+    Doc d(b.build());
+    lp_page* pg = nullptr;
+    CHECK(d.doc && lp_page_load(d.doc, 0, nullptr, &pg) == LP_OK);
+    if (!pg) return;
+    CHECK_EQ(lp_page_problems(pg), 0u);
+    lp_text* t = nullptr;
+    CHECK(lp_page_text(pg, &t) == LP_OK);
+    // the string divided keeps the separating new line: no glyph in this font
+    if (t) CHECK((all(t).rfind("Hel lo\nWor", 0) == 0 && all(t).size() > 3 && all(t).substr(all(t).size() - 3) == "ld!"));
+    lp_text_close(t);
+    lp_page_close(pg);
+}

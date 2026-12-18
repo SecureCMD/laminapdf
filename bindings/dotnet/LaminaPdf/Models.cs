@@ -623,6 +623,99 @@ public sealed record FormField(string Name, string Label, FieldType Type, FieldF
                                IReadOnlyList<FieldWidget> Widgets, int MaxLength, bool IsSigned, bool HasCalculation,
                                bool HasScripts);
 
+/// <summary>The kind of a digital signature.</summary>
+public enum SignatureKind
+{
+    /// <summary>An approval signature.</summary>
+    Approval = 0,
+    /// <summary>A certification signature (DocMDP), which limits what later revisions may change.</summary>
+    Certification,
+    /// <summary>A usage rights signature (/Perms /UR3), which enables features in some viewers.</summary>
+    UsageRights,
+    /// <summary>A document time stamp.</summary>
+    Timestamp,
+}
+
+/// <summary>Where a digital signature was found.</summary>
+public enum SignatureSource
+{
+    /// <summary>A signature field of the form.</summary>
+    Field = 0,
+    /// <summary>A signature widget on a page that the form does not list.</summary>
+    Page,
+    /// <summary>Only the catalog's /Perms.</summary>
+    Perms,
+}
+
+/// <summary>What the revisions after a signed one changed.</summary>
+[Flags]
+public enum SignatureChanges
+{
+    /// <summary>Nothing.</summary>
+    None = 0,
+    /// <summary>Field values, fields added or removed.</summary>
+    Form = 1,
+    /// <summary>Annotations other than form widgets.</summary>
+    Annotations = 2,
+    /// <summary>Signature fields, their values and appearances.</summary>
+    Signatures = 4,
+    /// <summary>Validation data (document security store).</summary>
+    Dss = 8,
+    /// <summary>Page contents, resources, sizes or the page tree.</summary>
+    Content = 16,
+    /// <summary>Other changes.</summary>
+    Other = 32,
+}
+
+/// <summary>Whether the changes after a signature are permitted.</summary>
+public enum SignatureVerdict
+{
+    /// <summary>Nothing changed after it, or it signs no revision.</summary>
+    Unchanged = 0,
+    /// <summary>Only what its kind, or the document's certification, permits.</summary>
+    ChangedAllowed,
+    /// <summary>Changes that are not permitted.</summary>
+    ChangedNotAllowed,
+}
+
+/// <summary>A place where a signature appears.</summary>
+/// <param name="Page">The page, from 0; null when not found.</param>
+/// <param name="X0">Rectangle in page units.</param>
+/// <param name="Y0">Rectangle in page units.</param>
+/// <param name="X1">Rectangle in page units.</param>
+/// <param name="Y1">Rectangle in page units.</param>
+/// <param name="Visible">A non-empty rectangle that is not hidden.</param>
+public readonly record struct SignatureWidget(int? Page, double X0, double Y0, double X1, double Y1, bool Visible);
+
+/// <summary>A digital signature, not verified. Empty strings are "".</summary>
+/// <param name="Kind">Its kind.</param>
+/// <param name="Source">Where it was found.</param>
+/// <param name="FieldName">The field's fully qualified name; "" for /Perms.</param>
+/// <param name="IsSigned">The field has a signature value.</param>
+/// <param name="Signer">/Name, else the common name of the signing certificate.</param>
+/// <param name="Time">/M as written, else the CMS signing time as "D:YYYYMMDDHHmmSSZ".</param>
+/// <param name="Reason">The reason for signing.</param>
+/// <param name="Location">Where it was signed.</param>
+/// <param name="Contact">Contact information of the signer.</param>
+/// <param name="Filter">The signature handler, e.g. "Adobe.PPKLite".</param>
+/// <param name="SubFilter">The signature format, e.g. "adbe.pkcs7.detached" or "ETSI.CAdES.detached".</param>
+/// <param name="MdpLevel">For a certification, 1 no changes, 2 form filling and signing, 3 also annotations; 0 otherwise.</param>
+/// <param name="Revision">The revision, from 0, that its byte range ends with; null when none.</param>
+/// <param name="ByteRangeOk">Two ranges from the start of the file around the /Contents string.</param>
+/// <param name="CoversRevision"><paramref name="ByteRangeOk"/> and it ends where a revision ends.</param>
+/// <param name="Changes">What later revisions changed.</param>
+/// <param name="Verdict">Whether those changes are permitted.</param>
+/// <param name="Widgets">The places it appears.</param>
+public sealed record Signature(SignatureKind Kind, SignatureSource Source, string FieldName, bool IsSigned, string Signer,
+                               string Time, string Reason, string Location, string Contact, string Filter, string SubFilter,
+                               int MdpLevel, int? Revision, bool ByteRangeOk, bool CoversRevision, SignatureChanges Changes,
+                               SignatureVerdict Verdict, IReadOnlyList<SignatureWidget> Widgets);
+
+/// <summary>The digital signatures of a document.</summary>
+/// <param name="RevisionCount">Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.</param>
+/// <param name="Signatures">Ordered by the revision they sign; unsigned fields come last.</param>
+public sealed record SignatureReport(int RevisionCount, IReadOnlyList<Signature> Signatures);
+
 /// <summary>The kind of a child of a structure element.</summary>
 public enum StructItemKind
 {

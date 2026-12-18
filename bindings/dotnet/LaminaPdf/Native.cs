@@ -367,6 +367,39 @@ internal struct FieldWidgetNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct SignatureNative
+{
+    public uint size;
+    public int kind;
+    public int source;
+    public IntPtr field_name;
+    public int is_signed;
+    public IntPtr signer;
+    public IntPtr time;
+    public IntPtr reason;
+    public IntPtr location;
+    public IntPtr contact;
+    public IntPtr filter;
+    public IntPtr sub_filter;
+    public int mdp_level;
+    public int widget_count;
+    public int revision;
+    public int byte_range_ok;
+    public int covers_revision;
+    public uint changes;
+    public int verdict;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SignatureWidgetNative
+{
+    public uint size;
+    public int page;
+    public double x0, y0, x1, y1;
+    public int visible;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct StructElementNative
 {
     public uint size;
@@ -561,6 +594,15 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_field_widget_init(ref FieldWidgetNative widget);
     [LibraryImport(Lib)] internal static partial Status lp_form_widget(IntPtr form, int index, int k, ref FieldWidgetNative widget);
 
+    [LibraryImport(Lib)] internal static partial Status lp_document_signatures(DocumentHandle doc, out IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial void lp_signatures_close(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial int lp_signatures_count(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial int lp_signatures_revision_count(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial void lp_signature_init(ref SignatureNative sig);
+    [LibraryImport(Lib)] internal static partial Status lp_signatures_get(IntPtr sigs, int index, ref SignatureNative sig);
+    [LibraryImport(Lib)] internal static partial void lp_signature_widget_init(ref SignatureWidgetNative widget);
+    [LibraryImport(Lib)] internal static partial Status lp_signatures_widget(IntPtr sigs, int index, int k, ref SignatureWidgetNative widget);
+
     [LibraryImport(Lib)] internal static partial Status lp_document_structure(DocumentHandle doc, out IntPtr structure);
     [LibraryImport(Lib)] internal static partial void lp_structure_close(IntPtr structure);
     [LibraryImport(Lib)] internal static partial int lp_structure_marked(IntPtr structure);
@@ -624,6 +666,8 @@ internal static unsafe partial class Native
         Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);
         Probe<FieldNative>(&lp_field_init, nameof(FieldNative), bad);
         Probe<FieldWidgetNative>(&lp_field_widget_init, nameof(FieldWidgetNative), bad);
+        Probe<SignatureNative>(&lp_signature_init, nameof(SignatureNative), bad);
+        Probe<SignatureWidgetNative>(&lp_signature_widget_init, nameof(SignatureWidgetNative), bad);
         Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
         Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);
         return bad;

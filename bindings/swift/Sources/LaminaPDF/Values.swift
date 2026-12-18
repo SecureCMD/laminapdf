@@ -707,6 +707,106 @@ public struct FormField: Sendable, Equatable {
     public var hasScripts: Bool
 }
 
+// MARK: - Signatures
+
+/// The kind of a digital signature.
+public enum SignatureKind: Int, Sendable {
+    case approval = 0
+    /// Certification (DocMDP): limits what later revisions may change.
+    case certification
+    /// Usage rights (/Perms /UR3): enables features in some viewers.
+    case usageRights
+    /// A document time stamp.
+    case timestamp
+}
+
+/// Where a signature was found.
+public enum SignatureSource: Int, Sendable {
+    /// A signature field of the form.
+    case field = 0
+    /// A signature widget on a page that the form does not list.
+    case page
+    /// Only in the catalog's /Perms.
+    case perms
+}
+
+/// What revisions after the signed one changed.
+public struct SignatureChanges: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    /// Field values, fields added or removed.
+    public static let form = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_FORM))
+    /// Annotations other than form widgets.
+    public static let annotations = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_ANNOTATIONS))
+    /// Signature fields, their values and appearances.
+    public static let signatures = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_SIGNATURES))
+    /// Validation data (document security store).
+    public static let dss = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_DSS))
+    /// Page contents, resources, sizes or the page tree.
+    public static let content = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_CONTENT))
+    public static let other = SignatureChanges(rawValue: UInt32(LP_SIGNATURE_CHANGED_OTHER))
+}
+
+/// Whether the changes after a signature are permitted.
+public enum SignatureVerdict: Int, Sendable {
+    /// Nothing changed after it, or it signs no revision.
+    case unchanged = 0
+    /// Only what its kind, or the document's certification, permits.
+    case changedAllowed
+    case changedNotAllowed
+}
+
+/// A place where a signature field appears.
+public struct SignatureWidget: Sendable, Equatable {
+    /// The 0-based page; nil when not found.
+    public var page: Int?
+    public var rect: PageRect
+    /// A non-empty rectangle, not hidden.
+    public var visible: Bool
+}
+
+/// A digital signature or an unsigned signature field.
+public struct Signature: Sendable, Equatable {
+    public var kind: SignatureKind
+    public var source: SignatureSource
+    /// Fully qualified; "" for /Perms.
+    public var fieldName: String
+    /// The field has a signature value.
+    public var isSigned: Bool
+    /// /Name, else the common name of the signing certificate.
+    public var signer: String
+    /// /M as written, else the CMS signing time as "D:YYYYMMDDHHmmSSZ".
+    public var time: String
+    public var reason: String
+    public var location: String
+    public var contact: String
+    /// E.g. "Adobe.PPKLite".
+    public var filter: String
+    /// E.g. "adbe.pkcs7.detached", "ETSI.CAdES.detached".
+    public var subFilter: String
+    /// Certification: 1 no changes, 2 form filling and signing, 3 also annotations; 0 otherwise.
+    public var mdpLevel: Int
+    /// The 0-based revision the byte range ends with; nil when none.
+    public var revision: Int?
+    /// Two byte ranges from the file start around the /Contents string.
+    public var byteRangeOk: Bool
+    /// `byteRangeOk`, and the byte range ends where a revision ends.
+    public var coversRevision: Bool
+    public var changes: SignatureChanges
+    public var verdict: SignatureVerdict
+    public var widgets: [SignatureWidget]
+}
+
+/// The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+/// Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+/// list, and from the catalog's /Perms. They are ordered by the revision they sign; unsigned fields come last.
+public struct SignatureReport: Sendable, Equatable {
+    /// Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.
+    public var revisionCount: Int
+    public var signatures: [Signature]
+}
+
 // MARK: - Logical structure
 
 /// A child of a structure element.

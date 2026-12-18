@@ -24,6 +24,7 @@
 #include "nav/annots.h"
 #include "nav/fonts.h"
 #include "nav/forms.h"
+#include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
@@ -159,6 +160,10 @@ struct lp_attachments {
 
 struct lp_form {
     std::vector<FormField> f;
+};
+
+struct lp_signatures {
+    SignatureReport r;
 };
 
 struct lp_fonts {
@@ -1663,6 +1668,87 @@ lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
     return LP_OK;
 }
 
+
+// ---------------------------------------------------------------- signatures
+
+static_assert(int(LP_SIGNATURE_TIMESTAMP) == int(SignatureInfo::Timestamp) &&
+                  int(LP_SIGNATURE_FROM_PERMS) == int(SignatureInfo::Perms) &&
+                  int(LP_SIGNATURE_CHANGED_NOT_ALLOWED) == int(SignatureInfo::NotAllowed),
+              "signature enums");
+static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t(LP_SIGNATURE_CHANGED_ANNOTATIONS) == kSigChangedAnnotations &&
+                  uint32_t(LP_SIGNATURE_CHANGED_SIGNATURES) == kSigChangedSignatures && uint32_t(LP_SIGNATURE_CHANGED_DSS) == kSigChangedDss &&
+                  uint32_t(LP_SIGNATURE_CHANGED_CONTENT) == kSigChangedContent && uint32_t(LP_SIGNATURE_CHANGED_OTHER) == kSigChangedOther,
+              "signature change bits");
+
+lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto s = std::make_unique<lp_signatures>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->r = readSignatures(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_signatures_close(lp_signatures* s) { delete s; }
+
+int lp_signatures_count(const lp_signatures* s) { return s ? int(s->r.signatures.size()) : 0; }
+
+int lp_signatures_revision_count(const lp_signatures* s) { return s ? s->r.revisions : 0; }
+
+void lp_signature_init(lp_signature* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->revision = -1;
+}
+
+lp_status lp_signatures_get(const lp_signatures* s, int i, lp_signature* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or signature size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo& x = s->r.signatures[size_t(i)];
+    out->kind = lp_signature_kind(x.kind);
+    out->source = lp_signature_source(x.source);
+    out->field_name = x.field.c_str();
+    out->is_signed = x.isSigned;
+    out->signer = x.signer.c_str();
+    out->time = x.time.c_str();
+    out->reason = x.reason.c_str();
+    out->location = x.location.c_str();
+    out->contact = x.contact.c_str();
+    out->filter = x.filter.c_str();
+    out->sub_filter = x.subFilter.c_str();
+    out->mdp_level = x.mdp;
+    out->widget_count = int(x.widgets.size());
+    out->revision = x.revision;
+    out->byte_range_ok = x.byteRangeOk;
+    out->covers_revision = x.coversRevision;
+    out->changes = x.changes;
+    out->verdict = lp_signature_verdict(x.verdict);
+    return LP_OK;
+}
+
+void lp_signature_widget_init(lp_signature_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signature_widget* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = s->r.signatures[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->visible = x.visible;
+    return LP_OK;
+}
 
 // ---------------------------------------------------------------- page structure
 

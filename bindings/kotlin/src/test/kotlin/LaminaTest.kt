@@ -27,6 +27,10 @@ import com.securecmd.laminapdf.RenderOptions
 import com.securecmd.laminapdf.RepairCode
 import com.securecmd.laminapdf.Rgb
 import com.securecmd.laminapdf.SearchOptions
+import com.securecmd.laminapdf.Signature
+import com.securecmd.laminapdf.SignatureKind
+import com.securecmd.laminapdf.SignatureSource
+import com.securecmd.laminapdf.SignatureVerdict
 import com.securecmd.laminapdf.Status
 import com.securecmd.laminapdf.StructItemKind
 import com.securecmd.laminapdf.Text
@@ -834,6 +838,39 @@ private fun testFonts(ctx: Context) {
     }
 }
 
+private fun testSignatures(ctx: Context) {
+    // An unsigned signature field and usage rights whose byte range does not fit the file.
+    val signed = pdf(
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /Perms << /UR3 5 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Rights) " +
+            "/ByteRange [0 1 2 3] /Contents <00> >>",
+    )
+    ctx.open(signed).use { doc ->
+        val report = doc.signatures()
+        check(report.revisionCount == 1, "signature revisions ${report.revisionCount}")
+        val s = report.signatures
+        check(s.size == 2, "signatures ${s.size}")
+        val field = s.firstOrNull { it.source == SignatureSource.FIELD }
+        check(field != null && field.kind == SignatureKind.APPROVAL && field.fieldName == "Author" && !field.isSigned &&
+            field.revision == null && field.mdpLevel == 0 && field.changes == 0 &&
+            field.verdict == SignatureVerdict.UNCHANGED && field.widgets.size == 1 &&
+            field.widgets[0].page == 0 && !field.widgets[0].visible, "unsigned field $field")
+        val rights = s.firstOrNull { it.source == SignatureSource.PERMS }
+        check(rights != null && rights.kind == SignatureKind.USAGE_RIGHTS && rights.signer == "Rights" &&
+            rights.fieldName == "" && rights.filter == "Adobe.PPKLite" && rights.subFilter == "adbe.pkcs7.detached" &&
+            !rights.byteRangeOk && !rights.coversRevision && rights.revision == null && rights.widgets.isEmpty(),
+            "usage rights $rights")
+        check(Signature.CHANGED_FORM == 1 && Signature.CHANGED_OTHER == 32, "change bits")
+    }
+    ctx.open(samplePdf()).use { doc ->
+        val report = doc.signatures()
+        check(report.signatures.isEmpty() && report.revisionCount == 1, "no signatures $report")
+    }
+}
+
 // ---- structure, images and text details -----------------------------------------------------------------
 
 private fun taggedPdf(): ByteArray = pdf(
@@ -1237,6 +1274,7 @@ fun main(args: Array<String>) {
             testLayers(ctx)
             testForms(ctx)
             testFonts(ctx)
+            testSignatures(ctx)
             testStructure(ctx)
             testImages(ctx)
             testTextDetails(ctx)

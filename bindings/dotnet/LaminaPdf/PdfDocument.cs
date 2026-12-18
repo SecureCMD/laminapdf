@@ -607,6 +607,44 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
+    /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
+    public SignatureReport Signatures()
+    {
+        LaminaException.Check(Native.lp_document_signatures(Handle, out IntPtr sigs));
+        try
+        {
+            int n = Native.lp_signatures_count(sigs);
+            var signatures = new List<Signature>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                SignatureNative s = default;
+                Native.lp_signature_init(ref s);
+                LaminaException.Check(Native.lp_signatures_get(sigs, i, ref s));
+                var widgets = new List<SignatureWidget>(Math.Max(0, s.widget_count));
+                for (int k = 0; k < s.widget_count; ++k)
+                {
+                    SignatureWidgetNative w = default;
+                    Native.lp_signature_widget_init(ref w);
+                    LaminaException.Check(Native.lp_signatures_widget(sigs, i, k, ref w));
+                    widgets.Add(new SignatureWidget(w.page < 0 ? null : w.page, w.x0, w.y0, w.x1, w.y1, w.visible != 0));
+                }
+                signatures.Add(new Signature((SignatureKind)s.kind, (SignatureSource)s.source, Native.Utf8(s.field_name) ?? "",
+                                             s.is_signed != 0, Native.Utf8(s.signer) ?? "", Native.Utf8(s.time) ?? "",
+                                             Native.Utf8(s.reason) ?? "", Native.Utf8(s.location) ?? "",
+                                             Native.Utf8(s.contact) ?? "", Native.Utf8(s.filter) ?? "",
+                                             Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
+                                             s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
+                                             s.covers_revision != 0, (SignatureChanges)s.changes,
+                                             (SignatureVerdict)s.verdict, widgets));
+            }
+            return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
+        }
+        finally
+        {
+            Native.lp_signatures_close(sigs);
+        }
+    }
+
     /// <summary>The document's layers, with a visibility state of their own, initially that of
     /// <see cref="RenderIntent.View"/>. Pass them in <see cref="RenderOptions.Layers"/>.</summary>
     public PdfLayers Layers()

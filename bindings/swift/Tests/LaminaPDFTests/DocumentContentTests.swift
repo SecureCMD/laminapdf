@@ -609,6 +609,51 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertFalse(fieldsOnly.hasDocumentScripts)
     }
 
+    func testSignatures() throws {
+        // An unsigned signature field and usage rights with a damaged byte range; neither signs a revision.
+        let doc = try open(TestPDF.build([
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /Perms << /UR3 5 0 R >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+            "<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>",
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Rights) "
+                + "/ByteRange [0 1 2 3] /Contents <00> >>",
+        ]))
+        let report = try doc.signatures()
+        XCTAssertEqual(report.revisionCount, 1)
+        XCTAssertEqual(report.signatures.count, 2)
+        guard report.signatures.count == 2 else { return }
+
+        let field = report.signatures[0]
+        XCTAssertEqual(field.kind, .approval)
+        XCTAssertEqual(field.source, .field)
+        XCTAssertEqual(field.fieldName, "Author")
+        XCTAssertFalse(field.isSigned)
+        XCTAssertEqual(field.signer, "")
+        XCTAssertEqual(field.mdpLevel, 0)
+        XCTAssertNil(field.revision)
+        XCTAssertEqual(field.changes, [])
+        XCTAssertEqual(field.verdict, .unchanged)
+        XCTAssertEqual(field.widgets, [SignatureWidget(page: 0, rect: PageRect(x0: 0, y0: 0, x1: 0, y1: 0),
+                                                       visible: false)])
+
+        let rights = report.signatures[1]
+        XCTAssertEqual(rights.kind, .usageRights)
+        XCTAssertEqual(rights.source, .perms)
+        XCTAssertEqual(rights.fieldName, "")
+        XCTAssertEqual(rights.signer, "Rights")
+        XCTAssertEqual(rights.filter, "Adobe.PPKLite")
+        XCTAssertEqual(rights.subFilter, "adbe.pkcs7.detached")
+        XCTAssertFalse(rights.byteRangeOk)
+        XCTAssertFalse(rights.coversRevision)
+        XCTAssertNil(rights.revision)
+        XCTAssertEqual(rights.verdict, .unchanged)
+        XCTAssertEqual(rights.widgets, [])
+
+        let none = try open(TestPDF.pages([""])).signatures()
+        XCTAssertEqual(none, SignatureReport(revisionCount: 1, signatures: []))
+    }
+
     // MARK: - Fonts
 
     func testFonts() throws {

@@ -236,7 +236,9 @@ bool Document::loadXref(std::string& err) {
     }
     Parser ps{found + 9, data_ + size_, &arena_};
     int64_t off;
-    if (!ps.readInt(off) || off <= 0 || uint64_t(off) >= size_ || !loadXrefChain(uint64_t(off)) || trailer_.isNull()) {
+    const bool haveOff = ps.readInt(off) && off > 0 && uint64_t(off) < size_;
+    if (haveOff) startXref_ = uint64_t(off);
+    if (!haveOff || !loadXrefChain(uint64_t(off)) || trailer_.isNull()) {
         noteRepair(Repair::XrefDamaged, uint64_t(found - data_));
         return false;
     }
@@ -301,7 +303,7 @@ bool Document::loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream) {
     return true;
 }
 
-bool Document::loadXrefTable(const uint8_t* p) {
+bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec) {
     Parser ps{p, data_ + size_, &arena_};
     const uint8_t* end = data_ + size_;
     for (;;) {
@@ -313,7 +315,7 @@ bool Document::loadXrefTable(const uint8_t* p) {
         }
         if (first < 0 || count < 0) return false;
         const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
-        if (int64_t(xref_.size()) < last) xref_.resize(size_t(last));
+        if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count; ++k) {
             ps.skipWs();
             const uint8_t* q = ps.p;
@@ -336,7 +338,12 @@ bool Document::loadXrefTable(const uint8_t* p) {
             char kind = char(*q++);
             ps.p = q;
             if (first + k >= last) {
-                noteRepair(Repair::XrefDamaged, kNoObject);
+                if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
+                continue;
+            }
+            if (rec) {
+                if (kind == 'n' && off > 0) rec->push_back({uint32_t(first + k), 1, 0, off});
+                else if (kind == 'f' && first + k > 0) rec->push_back({uint32_t(first + k), 0, 0, 0});
                 continue;
             }
             XEntry& e = xref_[size_t(first + k)];
@@ -349,7 +356,138 @@ bool Document::loadXrefTable(const uint8_t* p) {
     return true;
 }
 
-bool Document::loadXrefStream(const Stream* s) {
+bool Document::revisionSection(uint64_t off, Obj& trailer, std::vector<RevisionEntry>& rec, bool hybridStream) {
+    if (off >= size_) return false;
+    Parser ps{data_ + off, data_ + size_, &arena_};
+    ps.skipWs();
+    if (!hybridStream && ps.keyword("xref")) {
+        if (!loadXrefTable(ps.p, &rec)) return false;
+        const uint8_t* e = data_ + size_;
+        const uint8_t* t = nullptr;
+        for (const uint8_t* q = ps.p; q + 7 <= e; ++q)
+            if (*q == 't' && memcmp(q, "trailer", 7) == 0) {
+                t = q + 7;
+                break;
+            }
+        if (!t) return false;
+        Parser tp{t, e, &arena_};
+        trailer = tp.parse();
+        if (trailer.t != ObjType::Dct) return false;
+        if (const Obj* xs = trailer.d->get("XRefStm"); xs && xs->isNum() && xs->num() > 0) {
+            Obj ignored;
+            revisionSection(uint64_t(toInt64(xs->num())), ignored, rec, true);
+        }
+        return true;
+    }
+    int64_t num, gen;
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return false;
+    Obj o = parseIndirectAt(off);
+    if (o.t != ObjType::Strm || !loadXrefStream(o.s, &rec)) return false;
+    trailer.t = ObjType::Dct;
+    trailer.d = o.s->dict;
+    return true;
+}
+
+const std::vector<Document::Revision>& Document::revisions() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (revisionsBuilt_) return revisions_;
+    revisionsBuilt_ = true;
+    std::vector<Revision> chain;  // newest first
+    std::unordered_set<uint64_t> seen;
+    for (uint64_t off = startXref_; off > 0 && off < size_ && chain.size() < kMaxXrefSections && seen.insert(off).second;) {
+        Revision r;
+        r.xref = off;
+        Obj trailer;
+        if (!revisionSection(off, trailer, r.entries)) break;
+        // The update ends at the first "%%EOF" after its section.
+        r.eof = r.end = size_;
+        for (const uint8_t* q = data_ + off; q + 5 <= data_ + size_; ++q)
+            if (*q == '%' && memcmp(q, "%%EOF", 5) == 0) {
+                r.eof = r.end = uint64_t(q + 5 - data_);
+                if (r.end < size_ && data_[r.end] == '\r') ++r.end;
+                if (r.end < size_ && data_[r.end] == '\n') ++r.end;
+                break;
+            }
+        chain.push_back(std::move(r));
+        const Obj* prev = trailer.d->get("Prev");
+        if (!prev || !prev->isNum() || prev->num() <= 0) break;
+        off = uint64_t(toInt64(prev->num()));
+    }
+    for (size_t i = chain.size(); i-- > 0;) {
+        Revision& r = chain[i];
+        // within a section the last entry for a number counts; across sections the newer one
+        const auto byNum = [](const RevisionEntry& a, const RevisionEntry& b) { return a.num < b.num; };
+        if (!std::is_sorted(r.entries.begin(), r.entries.end(), byNum))
+            std::stable_sort(r.entries.begin(), r.entries.end(), byNum);
+        size_t n = 0;
+        for (size_t k = 0; k < r.entries.size(); ++k) {
+            if (n && r.entries[n - 1].num == r.entries[k].num) r.entries[n - 1] = r.entries[k];
+            else r.entries[n++] = r.entries[k];
+        }
+        r.entries.resize(n);
+        if (!revisions_.empty() && r.end <= revisions_.back().end) {  // e.g. the first-page section
+            Revision& o = revisions_.back();
+            std::vector<RevisionEntry> m;
+            m.reserve(o.entries.size() + r.entries.size());
+            size_t a = 0, b = 0;
+            while (a < o.entries.size() || b < r.entries.size()) {
+                if (b == r.entries.size() || (a < o.entries.size() && o.entries[a].num < r.entries[b].num)) {
+                    m.push_back(o.entries[a++]);
+                } else {
+                    if (a < o.entries.size() && o.entries[a].num == r.entries[b].num) ++a;
+                    m.push_back(r.entries[b++]);
+                }
+            }
+            o.entries.swap(m);
+            continue;
+        }
+        revisions_.push_back(std::move(r));
+    }
+    return revisions_;
+}
+
+Obj Document::objectAt(uint32_t num, size_t rev) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    const std::vector<Revision>& revs = revisions();
+    if (revs.empty()) return Obj();
+    for (size_t r = std::min(rev, revs.size() - 1) + 1; r-- > 0;) {
+        const auto& es = revs[r].entries;
+        auto it = std::lower_bound(es.begin(), es.end(), num,
+                                   [](const RevisionEntry& e, uint32_t n) { return e.num < n; });
+        if (it == es.end() || it->num != num) continue;
+        if (it->type == 1) {
+            std::pmr::memory_resource* saved = parse_;
+            parse_ = &arena_;
+            Obj o = parseIndirectAt(it->off, num);
+            parse_ = saved;
+            return o;
+        }
+        if (it->type != 2 || it->off > kMaxObjects || it->off == num) return Obj();
+        const Obj so = objectAt(uint32_t(it->off), r);
+        if (so.t != ObjType::Strm) return Obj();
+        std::vector<uint8_t> raw;
+        decode(so.s, raw);
+        int64_t n = 0, first = 0;
+        if (const Obj* v = so.s->dict->get("N")) n = toInt64(v->num());
+        if (const Obj* v = so.s->dict->get("First")) first = toInt64(v->num());
+        // the parsed object points into the data: keep it with the document
+        auto* buf = static_cast<uint8_t*>(arena_.allocate(raw.size() + 1, 1));
+        if (!raw.empty()) memcpy(buf, raw.data(), raw.size());
+        Parser ps{buf, buf + raw.size(), &arena_};
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t on, of;
+            if (!ps.readInt(on) || !ps.readInt(of) || on < 0 || of < 0) break;
+            if (uint64_t(on) != num) continue;
+            if (first < 0 || uint64_t(first) + uint64_t(of) >= raw.size()) break;
+            Parser op{buf + first + of, buf + raw.size(), &arena_};
+            return op.parse();
+        }
+        return Obj();
+    }
+    return Obj();
+}
+
+bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) {
     std::vector<uint8_t> data;
     if (!decode(s, data)) return false;
     const Obj* w = s->dict->get("W");
@@ -360,8 +498,8 @@ bool Document::loadXrefStream(const Stream* s) {
         if (!(v >= 0 && v <= 8)) return false;
         ws[i] = int(v);
     }
-    const size_t rec = size_t(ws[0] + ws[1] + ws[2]);
-    if (rec == 0) return false;
+    const size_t recLen = size_t(ws[0] + ws[1] + ws[2]);
+    if (recLen == 0) return false;
     int64_t size = 0;
     if (const Obj* sz = s->dict->get("Size"); sz && sz->isNum()) size = toInt64(sz->num());
     std::vector<int64_t> index;
@@ -381,11 +519,16 @@ bool Document::loadXrefStream(const Stream* s) {
         int64_t first = index[g], count = index[g + 1];
         if (first < 0 || count < 0) return false;
         const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
-        if (int64_t(xref_.size()) < last) xref_.resize(size_t(last));
-        for (int64_t k = 0; k < count && pos + rec <= data.size(); ++k) {
+        if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
+        for (int64_t k = 0; k < count && pos + recLen <= data.size(); ++k) {
             uint64_t t = field(ws[0], 1), f2 = field(ws[1], 0), f3 = field(ws[2], 0);
             if (first + k >= last) {
-                noteRepair(Repair::XrefDamaged, kNoObject);
+                if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
+                continue;
+            }
+            if (rec) {
+                if (t == 0 && first + k > 0) rec->push_back({uint32_t(first + k), 0, 0, 0});
+                else if (t == 1 || t == 2) rec->push_back({uint32_t(first + k), uint8_t(t), uint32_t(f3), f2});
                 continue;
             }
             XEntry& e = xref_[size_t(first + k)];

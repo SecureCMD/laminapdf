@@ -139,9 +139,15 @@ final class LaminaPDFTests: XCTestCase {
     func testOutline() throws {
         let items = try document.outline()
         XCTAssertEqual(items.count, 2)
-        XCTAssertEqual(items[0], OutlineItem(title: "Gears", depth: 0, parent: nil, page: 1, uri: nil))
-        XCTAssertEqual(items[1], OutlineItem(title: "Website", depth: 0, parent: nil, page: nil,
-                                             uri: "https://example.com/"))
+        XCTAssertEqual(items.map(\.title), ["Gears", "Website"])
+        XCTAssertEqual(items.map(\.depth), [0, 0])
+        XCTAssertEqual(items.map(\.parent), [nil, nil])
+        XCTAssertEqual(items.map(\.page), [1, nil])
+        XCTAssertEqual(items.map(\.uri), [nil, "https://example.com/"])
+        XCTAssertEqual(items[0].action?.kind, .goTo)
+        XCTAssertEqual(items[0].action?.fit, .fit)
+        XCTAssertEqual(items[1].action?.kind, .uri)
+        XCTAssertEqual(items[1].action?.uri, "https://example.com/")
     }
 
     func testSearch() throws {
@@ -200,7 +206,7 @@ final class LaminaPDFTests: XCTestCase {
         assertThrows(.argument) { try document.page(Int(Int32.max) + 1) }
         let noText = try document.page(0, text: false)
         assertThrows(.unsupported) { try noText.text() }
-        _ = try document.page(0, annotations: false).render(width: 10)
+        _ = try document.page(0, annotations: .none).render(width: 10)
     }
 
     func testRender() throws {

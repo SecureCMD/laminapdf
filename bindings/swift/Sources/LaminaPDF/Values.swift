@@ -59,6 +59,15 @@ public struct OutlineItem: Sendable, Equatable {
     public var page: Int?
     /// The URI it opens; nil when it is not a link to a URI.
     public var uri: String?
+    /// What the item does; nil when it has no action.
+    public var action: Action?
+    /// Its children, which follow it directly.
+    public var childCount: Int
+    /// Shown expanded by default.
+    public var open: Bool
+    public var bold: Bool
+    public var italic: Bool
+    public var color: RGBColor
 }
 
 /// How text is matched by search and find.
@@ -210,4 +219,622 @@ public struct Snippet: Sendable, Equatable {
     /// The range within `text`, in UTF-8 bytes.
     public var matchOffset: Int
     public var matchLength: Int
+}
+
+// MARK: - Geometry
+
+/// A rectangle in page units of 1/72 inch.
+public struct PageRect: Sendable, Equatable {
+    public var x0: Double, y0: Double, x1: Double, y1: Double
+
+    public init(x0: Double, y0: Double, x1: Double, y1: Double) {
+        self.x0 = x0; self.y0 = y0; self.x1 = x1; self.y1 = y1
+    }
+
+    public var width: Double { abs(x1 - x0) }
+    public var height: Double { abs(y1 - y0) }
+
+    /// The point lies inside the rectangle or on its edge.
+    public func contains(x: Double, y: Double) -> Bool {
+        x >= min(x0, x1) && x <= max(x0, x1) && y >= min(y0, y1) && y <= max(y0, y1)
+    }
+}
+
+/// A quadrilateral in page units: the bottom-left, bottom-right, top-right and top-left corners of text or of
+/// a marked area, turned with the text.
+public struct Quad: Sendable, Equatable {
+    public var x0: Double, y0: Double, x1: Double, y1: Double, x2: Double, y2: Double, x3: Double, y3: Double
+
+    public init(x0: Double, y0: Double, x1: Double, y1: Double, x2: Double, y2: Double, x3: Double, y3: Double) {
+        self.x0 = x0; self.y0 = y0; self.x1 = x1; self.y1 = y1
+        self.x2 = x2; self.y2 = y2; self.x3 = x3; self.y3 = y3
+    }
+
+    init(_ q: lp_quad) {
+        self.init(x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1, x2: q.x2, y2: q.y2, x3: q.x3, y3: q.y3)
+    }
+
+    /// The smallest rectangle that contains the four corners.
+    public var bounds: PageRect {
+        PageRect(x0: min(x0, x1, x2, x3), y0: min(y0, y1, y2, y3), x1: max(x0, x1, x2, x3), y1: max(y0, y1, y2, y3))
+    }
+}
+
+/// An affine transformation: x' = a x + c y + e, y' = b x + d y + f.
+public struct Matrix: Sendable, Equatable {
+    public var a: Double, b: Double, c: Double, d: Double, e: Double, f: Double
+
+    public init(a: Double, b: Double, c: Double, d: Double, e: Double, f: Double) {
+        self.a = a; self.b = b; self.c = c; self.d = d; self.e = e; self.f = f
+    }
+
+    init(_ m: (Double, Double, Double, Double, Double, Double)) {
+        self.init(a: m.0, b: m.1, c: m.2, d: m.3, e: m.4, f: m.5)
+    }
+}
+
+/// An RGB colour with components from 0 to 1.
+public struct RGBColor: Sendable, Equatable {
+    public var red: Float, green: Float, blue: Float
+
+    public init(red: Float, green: Float, blue: Float) {
+        self.red = red; self.green = green; self.blue = blue
+    }
+
+    init(_ c: (Float, Float, Float)) {
+        self.init(red: c.0, green: c.1, blue: c.2)
+    }
+}
+
+// MARK: - Loading and rendering
+
+/// What a page is loaded for. The intent selects the annotations drawn by their flags and the initial
+/// visibility of layers: the default configuration with its automatic states for the intent's event.
+public enum Intent: Int, Sendable {
+    /// Annotations without the Hidden and NoView flags; automatic states for the View event.
+    case view = 0
+    /// Annotations with the Print flag and without Hidden; automatic states for the Print event.
+    case print = 1
+    /// Annotations as for `.print`; automatic states for the Export event.
+    case export = 2
+}
+
+/// Which annotations a page draws. Popups are never drawn.
+public enum AnnotationFilter: Int, Sendable {
+    case none = 0
+    /// Every annotation the intent selects.
+    case all = 1
+    /// Only form fields (widget annotations) the intent selects.
+    case forms = 2
+}
+
+/// Content a limit left out while loading or rendering a page: the page is still drawn without it.
+public struct DroppedContent: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let meshSize = DroppedContent(rawValue: UInt32(LP_DROP_MESH_SIZE))
+    public static let shadingCount = DroppedContent(rawValue: UInt32(LP_DROP_SHADING_COUNT))
+    public static let dashCount = DroppedContent(rawValue: UInt32(LP_DROP_DASH_COUNT))
+    public static let formDepth = DroppedContent(rawValue: UInt32(LP_DROP_FORM_DEPTH))
+    public static let maskDepth = DroppedContent(rawValue: UInt32(LP_DROP_MASK_DEPTH))
+    public static let patternDepth = DroppedContent(rawValue: UInt32(LP_DROP_PATTERN_DEPTH))
+    public static let groupDepth = DroppedContent(rawValue: UInt32(LP_DROP_GROUP_DEPTH))
+}
+
+/// Content of a page that damage in the file kept from being read completely: the page is drawn without it.
+public struct PageProblems: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    /// Unknown operators or malformed tokens in the page's content.
+    public static let contentSyntax = PageProblems(rawValue: UInt32(LP_PROBLEM_CONTENT_SYNTAX))
+    /// A font, image, form, graphics state, colour space, pattern or shading the content names is missing.
+    public static let missingResource = PageProblems(rawValue: UInt32(LP_PROBLEM_MISSING_RESOURCE))
+    /// Content stream data damaged or cut short.
+    public static let streamData = PageProblems(rawValue: UInt32(LP_PROBLEM_STREAM_DATA))
+    /// A content stream of the page is missing.
+    public static let missingContent = PageProblems(rawValue: UInt32(LP_PROBLEM_MISSING_CONTENT))
+    /// An image that cannot be decoded.
+    public static let image = PageProblems(rawValue: UInt32(LP_PROBLEM_IMAGE))
+    /// An embedded font that cannot be read: a substitute font is used.
+    public static let font = PageProblems(rawValue: UInt32(LP_PROBLEM_FONT))
+}
+
+/// An image a page draws.
+public struct PageImage: Sendable, Equatable {
+    /// The bounding box on the page.
+    public var rect: PageRect
+    /// The image's unit square to page units.
+    public var matrix: Matrix
+    /// Samples across and down.
+    public var width: Int
+    public var height: Int
+    /// A mask painted with a colour.
+    public var stencil: Bool
+    /// The marked-content id in the page's content (see `StructItem.content`); nil when none.
+    public var mcid: Int?
+}
+
+// MARK: - Repair report
+
+/// Damage found in a file and worked around.
+public enum RepairCode: Int, Sendable {
+    /// The cross-reference was rebuilt by scanning the file.
+    case xrefRebuilt = 1
+    /// A cross-reference section, or the startxref pointer to it, is unreadable.
+    case xrefDamaged = 2
+    /// A cross-reference entry does not point to its object.
+    case xrefOffset = 3
+    /// The end of the file is missing (no startxref or %%EOF).
+    case truncated = 4
+    /// No trailer: the document catalog was found by scanning.
+    case trailerMissing = 5
+    /// A reference to an object the file does not contain.
+    case objectMissing = 6
+    /// An object whose syntax is broken.
+    case objectDamaged = 7
+    /// A stream's /Length is wrong or missing: its end was found by scanning.
+    case streamLength = 8
+    /// An object stream that is unreadable or lacks objects it should hold.
+    case objectStream = 9
+    /// Page tree nodes unreadable or repeated, or a page count that is wrong.
+    case pageTree = 10
+    /// Compressed stream data damaged or cut short: decoded up to the damage.
+    case streamData = 11
+    /// An unusable encryption dictionary, ignored.
+    case encryption = 12
+    /// An object found more than once while scanning: the last one is used.
+    case duplicateObject = 13
+    /// A code this version of the bindings does not know.
+    case unknown = -1
+}
+
+/// A kind of damage and the number of places where it was found.
+public struct Repair: Sendable, Equatable {
+    public var code: RepairCode
+    public var count: Int
+}
+
+// MARK: - Navigation
+
+/// What an action does.
+public enum ActionKind: Int, Sendable {
+    case none = 0
+    /// Go to a page of this document.
+    case goTo
+    /// Open `uri`.
+    case uri
+    /// Go to a page (`page`, or the named destination `name`) of another document, `file`.
+    case remote
+    /// Open `file`.
+    case launch
+    /// `name`: NextPage, PrevPage, FirstPage, LastPage, …
+    case named
+    /// A script; not run by the engine.
+    case javaScript
+    /// `name` is the action type.
+    case other
+}
+
+/// How a destination shows its page.
+public enum Fit: Int, Sendable {
+    /// No view given: show the page.
+    case none = 0
+    /// `left`, `top`, `zoom`.
+    case xyz
+    /// The whole page.
+    case fit
+    /// The page width, top at `top`.
+    case fitH
+    /// The page height, left at `left`.
+    case fitV
+    /// The rectangle `left`, `bottom`, `right`, `top`.
+    case fitR
+    /// The bounding box of the page content.
+    case fitB
+    case fitBH
+    case fitBV
+}
+
+/// An action of a link, outline item or named destination.
+public struct Action: Sendable, Equatable {
+    public var kind: ActionKind
+    /// The 0-based page; nil when unknown.
+    public var page: Int?
+    public var fit: Fit
+    /// The view in page units; nil where the view leaves it unchanged.
+    public var left: Double?
+    public var top: Double?
+    public var right: Double?
+    public var bottom: Double?
+    public var zoom: Double?
+    public var uri: String?
+    public var file: String?
+    public var name: String?
+    public var newWindow: Bool
+
+    init(_ a: lp_action) {
+        kind = ActionKind(rawValue: Int(a.kind.rawValue)) ?? .other
+        page = a.page >= 0 ? Int(a.page) : nil
+        fit = Fit(rawValue: Int(a.fit.rawValue)) ?? .none
+        func v(_ d: Double) -> Double? { d.isNaN ? nil : d }
+        left = v(a.left); top = v(a.top); right = v(a.right); bottom = v(a.bottom); zoom = v(a.zoom)
+        uri = optionalString(a.uri)
+        file = optionalString(a.file)
+        name = optionalString(a.name)
+        newWindow = flag(a.new_window)
+    }
+}
+
+/// A link annotation of a page.
+public struct Link: Sendable, Equatable {
+    /// The active rectangle.
+    public var rect: PageRect
+    /// Quadrilaterals that refine the active area; empty when the whole rectangle is active.
+    public var quads: [Quad]
+    /// What the link does; nil when it has no action.
+    public var action: Action?
+}
+
+// MARK: - Layers
+
+/// A layer (optional content group) in the state of a `Layers` object.
+public struct Layer: Sendable, Equatable {
+    public var name: String
+    public var visible: Bool
+    /// The document asks viewers not to let the user change it.
+    public var locked: Bool
+}
+
+/// A row of the layer panel as the document presents it.
+public struct LayerRow: Sendable, Equatable {
+    /// The layer index in `Layers`; nil for a label.
+    public var layer: Int?
+    /// The text of a label; nil for a layer.
+    public var label: String?
+    public var depth: Int
+}
+
+// MARK: - Annotations and attachments
+
+/// Annotation flags of interest to a reader.
+public struct AnnotationFlags: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let hidden = AnnotationFlags(rawValue: UInt32(LP_ANNOT_HIDDEN))
+    public static let print = AnnotationFlags(rawValue: UInt32(LP_ANNOT_PRINT))
+    public static let noView = AnnotationFlags(rawValue: UInt32(LP_ANNOT_NO_VIEW))
+    public static let readOnly = AnnotationFlags(rawValue: UInt32(LP_ANNOT_READ_ONLY))
+    public static let locked = AnnotationFlags(rawValue: UInt32(LP_ANNOT_LOCKED))
+}
+
+/// An annotation of a page. Indices refer to the page's annotation list.
+public struct Annotation: Sendable, Equatable {
+    /// "Text", "Highlight", "Underline", "StrikeOut", "FreeText", "Ink", "Popup", "FileAttachment", "Link",
+    /// "Widget", …
+    public var type: String
+    public var rect: PageRect
+    /// The comment text.
+    public var contents: String
+    public var author: String
+    public var subject: String
+    /// Unique name within the page.
+    public var name: String
+    /// Dates as written: "D:20240131120000+01'00'".
+    public var modified: String
+    public var created: String
+    /// A review state set by a reply: "Accepted", "Rejected", "Completed", …
+    public var state: String
+    /// "Review" or "Marked".
+    public var stateModel: String
+    /// The annotation this one replies to.
+    public var inReplyTo: Int?
+    /// Grouped with `inReplyTo` rather than replying to it.
+    public var replyIsGroup: Bool
+    /// Its popup annotation.
+    public var popup: Int?
+    /// For a popup: the annotation it shows.
+    public var parent: Int?
+    public var flags: AnnotationFlags
+    public var color: RGBColor?
+    public var opacity: Float
+    /// Text markup quadrilaterals.
+    public var quads: [Quad]
+    /// A file attachment: see `fileName`, `fileSize` and `Annotations.fileContents(at:)`.
+    public var hasFile: Bool
+    public var fileName: String
+    /// As declared; nil when not given.
+    public var fileSize: Int?
+}
+
+/// A file attached to the document.
+public struct Attachment: Sendable, Equatable {
+    public var name: String
+    public var description: String
+    /// For example "application/pdf"; "" when not given.
+    public var mime: String
+    public var created: String
+    public var modified: String
+    /// As declared; nil when not given.
+    public var fileSize: Int?
+}
+
+// MARK: - Fonts
+
+/// The type of a font.
+public enum FontType: Int, Sendable {
+    /// No subtype, or one not listed here.
+    case unknown = 0
+    /// Type 1, compact (CFF) Type 1 included.
+    case type1
+    /// Multiple master.
+    case mmType1
+    case trueType
+    /// Glyphs drawn by content streams.
+    case type3
+    /// Composite, with a missing or unknown descendant font.
+    case type0
+    /// Composite, CFF-based.
+    case cidType0
+    /// Composite, TrueType-based.
+    case cidType2
+    /// Embedded as an OpenType program, simple or composite.
+    case openType
+}
+
+/// A font the document refers to.
+public struct DocumentFont: Sendable, Equatable {
+    /// The base font name without the subset prefix; "" when the font names none.
+    public var name: String
+    /// The name has a subset prefix: only the glyphs used are embedded.
+    public var subset: Bool
+    public var type: FontType
+    /// A Type0 font.
+    public var composite: Bool
+    /// The font program is in the file; always for Type3 fonts.
+    public var embedded: Bool
+    /// Not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; "" when embedded.
+    public var substitute: String
+    /// The substitute was found in the context's font directory; when not, the font's text is not drawn.
+    public var substituteAvailable: Bool
+    /// "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom" for an encoding with
+    /// differences or an unnamed CMap; "" for the font's own.
+    public var encoding: String
+    /// The first page that refers to it; nil when only the form's default resources do.
+    public var page: Int?
+}
+
+// MARK: - Forms
+
+/// The kind of XFA form a document has.
+public enum XFAKind: Int, Sendable {
+    /// No XFA form.
+    case none = 0
+    /// XFA together with AcroForm fields and pages that show them: the document is shown and filled through
+    /// its AcroForm fields.
+    case hybrid = 1
+    /// Dynamic XFA or XFA without AcroForm fields: the pages hold only what a reader without XFA shows.
+    case only = 2
+}
+
+/// What a document's form and scripts need that the engine does not do. The engine does not run JavaScript:
+/// with `hasCalculations`, computed values in the file may be stale; with `hasScripts`, formatting and checks
+/// of values are not applied; with `hasDocumentScripts`, what those scripts do (on opening, on clicks) does
+/// not happen.
+public struct FormInfo: Sendable, Equatable {
+    public var xfa: XFAKind
+    /// The document asks to be drawn from its XFA form.
+    public var needsRendering: Bool
+    /// Fields whose values a script computes.
+    public var hasCalculations: Bool
+    /// Fields with keystroke, format or validate JavaScript.
+    public var hasScripts: Bool
+    /// AcroForm fields that hold a value (not their parents).
+    public var fieldCount: Int
+    /// Other JavaScript: document-level scripts, the open action, document and page actions, annotation and
+    /// button actions, bookmarks; with or without a form.
+    public var hasDocumentScripts: Bool
+}
+
+/// The type of a form field.
+public enum FieldType: Int, Sendable {
+    case unknown = 0
+    case text
+    case checkbox
+    case radio
+    /// A push button.
+    case button
+    case combo
+    case list
+    case signature
+}
+
+/// Some of the field flags.
+public struct FieldFlags: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let readOnly = FieldFlags(rawValue: UInt32(LP_FIELD_READ_ONLY))
+    public static let required = FieldFlags(rawValue: UInt32(LP_FIELD_REQUIRED))
+    public static let noExport = FieldFlags(rawValue: UInt32(LP_FIELD_NO_EXPORT))
+    public static let multiline = FieldFlags(rawValue: UInt32(LP_FIELD_MULTILINE))
+    public static let password = FieldFlags(rawValue: UInt32(LP_FIELD_PASSWORD))
+    public static let multiSelect = FieldFlags(rawValue: UInt32(LP_FIELD_MULTISELECT))
+}
+
+/// A choice of a combo box or list.
+public struct FieldOption: Sendable, Equatable {
+    public var exportValue: String
+    public var display: String
+}
+
+/// A place where a form field appears.
+public struct FieldWidget: Sendable, Equatable {
+    /// The 0-based page; nil when not found.
+    public var page: Int?
+    public var rect: PageRect
+    /// A check box or radio button: its state name when on.
+    public var onState: String
+    /// It is on.
+    public var on: Bool
+}
+
+/// An interactive form field.
+public struct FormField: Sendable, Equatable {
+    /// Fully qualified, e.g. "applicant.address.city".
+    public var name: String
+    /// The name shown to users; "" when not given.
+    public var label: String
+    public var type: FieldType
+    public var flags: FieldFlags
+    /// The first value; "" when none. A check box or radio group: the state name of the button that is on
+    /// ("Off" when none).
+    public var value: String
+    /// Every value: several for a list with more than one selection.
+    public var values: [String]
+    public var defaultValue: String
+    public var options: [FieldOption]
+    public var widgets: [FieldWidget]
+    /// Text fields; nil when not limited.
+    public var maxLength: Int?
+    /// A signature field with a signature.
+    public var isSigned: Bool
+    /// A script computes its value; not run by the engine.
+    public var hasCalculation: Bool
+    /// Keystroke, format or validate JavaScript; not run by the engine.
+    public var hasScripts: Bool
+}
+
+// MARK: - Logical structure
+
+/// A child of a structure element.
+public enum StructItem: Sendable, Equatable {
+    /// A child element, by index in `Structure.elements`.
+    case element(Int)
+    /// Marked content: the characters (`TextChar.mcid`) and images (`PageImage.mcid`) of a page. Content
+    /// inside a form XObject (`inForm`) is not matched by page text.
+    case content(page: Int?, mcid: Int, inForm: Bool)
+    /// An object, such as an annotation, by object number.
+    case object(page: Int?, objectNumber: UInt32)
+}
+
+/// An element of the structure tree.
+public struct StructElement: Sendable, Equatable {
+    /// As in the file ("H1", "P", "Figure", or a custom type).
+    public var type: String
+    /// The standard type it maps to; "" when none.
+    public var role: String
+    public var title: String
+    /// Alternate description (figures, formulas).
+    public var alt: String
+    /// Replacement text.
+    public var actualText: String
+    /// Of an abbreviation.
+    public var expansion: String
+    public var id: String
+    /// Own or inherited.
+    public var lang: String
+    /// Index of the parent element; nil at the top.
+    public var parent: Int?
+    public var depth: Int
+    /// The 0-based page; nil when not known.
+    public var page: Int?
+    /// The layout bounding box, when given.
+    public var bbox: PageRect?
+    /// Its children in order.
+    public var items: [StructItem]
+}
+
+/// The logical structure of a tagged document. Elements come in depth-first order.
+public struct Structure: Sendable, Equatable {
+    /// The document says it is tagged.
+    public var marked: Bool
+    /// Empty when the document is not tagged.
+    public var elements: [StructElement]
+}
+
+// MARK: - Text details
+
+/// Flags of a character of page text.
+public struct CharFlags: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    /// Not painted (render mode 3, an OCR layer for example).
+    public static let invisible = CharFlags(rawValue: UInt32(LP_CHAR_INVISIBLE))
+    /// A space or line break between words, lines and blocks that the page lacks.
+    public static let synthetic = CharFlags(rawValue: UInt32(LP_CHAR_SYNTHETIC))
+}
+
+/// A character of page text.
+public struct TextChar: Sendable, Equatable {
+    public var codePoint: UInt32
+    /// Where it is on the page; a point for line breaks.
+    public var quad: Quad
+    /// In page units.
+    public var fontSize: Double
+    public var line: Int
+    /// The block it belongs to; nil for a break between blocks.
+    public var block: Int?
+    public var flags: CharFlags
+    /// The index for `Text.font(_:)`; 0 when unknown.
+    public var font: Int
+    /// The marked-content id in the page's content (see `StructItem.content`); nil when none.
+    public var mcid: Int?
+
+    /// The character as a Unicode scalar; nil for a value that is not one.
+    public var scalar: Unicode.Scalar? { Unicode.Scalar(codePoint) }
+}
+
+/// Style of a font of page text.
+public struct FontStyle: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let bold = FontStyle(rawValue: UInt32(LP_FONT_BOLD))
+    public static let italic = FontStyle(rawValue: UInt32(LP_FONT_ITALIC))
+    public static let monospaced = FontStyle(rawValue: UInt32(LP_FONT_MONO))
+    public static let serif = FontStyle(rawValue: UInt32(LP_FONT_SERIF))
+}
+
+/// A font of page text.
+public struct TextFont: Sendable, Equatable {
+    /// "" when unknown.
+    public var name: String
+    public var style: FontStyle
+}
+
+/// A block of page text: a typed unit in reading order. In tagged documents its kind comes from the
+/// structure tree. For the same file and library version, (page, characters) names the same text, to cite or
+/// highlight it.
+public struct TextBlock: Sendable, Equatable {
+    public var kind: BlockKind
+    /// Headings: 1 (largest) to 6.
+    public var level: Int
+    /// Its characters, as indices of the text.
+    public var characters: Range<Int>
+    public var rect: PageRect
+    /// The most common in the block.
+    public var fontSize: Double
+    /// Most of its characters.
+    public var bold: Bool
+    public var italic: Bool
+    /// Table cells: the page's table, row and column from 0; nil otherwise.
+    public var table: Int?
+    public var row: Int?
+    public var column: Int?
+    /// Tagged documents: the structure element (index in `Structure.elements`); nil when none.
+    public var element: Int?
+    /// Most of its lines run right to left.
+    public var rightToLeft: Bool
+}
+
+/// A match found by `Document.searchMatches`.
+public struct SearchMatch: Sendable, Equatable {
+    /// 0-based page.
+    public var page: Int
+    /// The matched characters, as indices of `Page.text()` for that page.
+    public var characters: Range<Int>
 }

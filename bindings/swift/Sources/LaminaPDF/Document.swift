@@ -49,6 +49,46 @@ public final class Document: @unchecked Sendable {
         self.init(out!)
     }
 
+    /// Opens the file open as descriptor `fileDescriptor`. The descriptor stays the caller's: it is neither
+    /// closed nor kept, and may be closed after the call. Throws `.unsupported` where descriptors are not
+    /// available.
+    public convenience init(context: Context, fileDescriptor: Int32, password: String? = nil) throws {
+        let ctx = try context.handle.get()
+        var out: OpaquePointer?
+        let status = withOptionalCString(password) { pw in lp_document_open_fd(ctx, fileDescriptor, pw, &out) }
+        try withExtendedLifetime(context) { try check(status) }
+        self.init(out!)
+    }
+
+    /// Opens a document of `length` bytes from a source that reads at an offset, for files that cannot be
+    /// opened by path or descriptor. The whole document is read while it is opened, on the calling thread;
+    /// `read` is released once, at the latest when the document is gone.
+    /// - Parameter read: copies the bytes at `offset` into `buffer` and returns how many it copied; 0 or a
+    ///   thrown error is a read failure.
+    public convenience init(context: Context, length: UInt64, password: String? = nil,
+                            read: @escaping (_ offset: UInt64, _ buffer: UnsafeMutableRawBufferPointer) throws -> Int)
+        throws {
+        let ctx = try context.handle.get()
+        var reader = lp_reader()
+        lp_reader_init(&reader)
+        reader.length = length
+        reader.read = { user, offset, dst, count in
+            guard let user, let dst else { return 0 }
+            let source = Unmanaged<ReadSource>.fromOpaque(user).takeUnretainedValue()
+            let n = (try? source.read(offset, UnsafeMutableRawBufferPointer(start: dst, count: count))) ?? 0
+            return n > 0 ? min(n, count) : 0
+        }
+        // The library calls close exactly once, at the latest when the document is gone.
+        reader.close = { user in
+            if let user { Unmanaged<ReadSource>.fromOpaque(user).release() }
+        }
+        reader.user = Unmanaged.passRetained(ReadSource(read)).toOpaque()
+        var out: OpaquePointer?
+        let status = withOptionalCString(password) { pw in lp_document_open_reader(ctx, &reader, pw, &out) }
+        try withExtendedLifetime(context) { try check(status) }
+        self.init(out!)
+    }
+
     /// Releases the document now rather than when it is deinitialised. Further calls on it throw.
     public func close() { handle.close() }
 
@@ -103,6 +143,42 @@ public final class Document: @unchecked Sendable {
         return readOptionalString { lp_document_page_label(d, i, $0, $1) }
     }
 
+    /// The first page whose label is `label`; nil when none has it.
+    public func page(label: String) throws -> Int? {
+        optionalIndex(lp_document_page_from_label(try handle.get(), label))
+    }
+
+    /// Resolves the named destination `name` to an action of kind `.goTo` with its page and view; nil when
+    /// the document has no destination of that name.
+    public func destination(named name: String) throws -> Action? {
+        let d = try handle.get()
+        var a = lp_action()
+        lp_action_init(&a)
+        let status = lp_document_find_dest(d, name, &a)
+        if status == LP_ERR_ARGUMENT { return nil }
+        try check(status)
+        return Action(a)
+    }
+
+    /// Damage found in the file and worked around so far, in code order. Objects and streams are read as
+    /// they are needed, so the report grows as the document is used. Empty for a file without damage. Per-page
+    /// effects are in `Page.problems`.
+    public func repairs() throws -> [Repair] {
+        let d = try handle.get()
+        var n = lp_document_repairs(d, nil, 0)
+        while n > 0 {
+            var buf = [lp_repair](repeating: lp_repair(), count: Int(n))
+            let got = lp_document_repairs(d, &buf, n)
+            if got <= n {
+                return buf.prefix(Int(got)).map {
+                    Repair(code: RepairCode(rawValue: Int($0.code.rawValue)) ?? .unknown, count: Int($0.count))
+                }
+            }
+            n = got
+        }
+        return []
+    }
+
     /// The geometry of page `index` without interpreting the page.
     public func pageBox(_ index: Int) throws -> PageBox {
         var b = lp_page_box()
@@ -127,11 +203,15 @@ public final class Document: @unchecked Sendable {
             lp_action_init(&a)
             try check(lp_outline_action(o, i, &a))
             items.append(OutlineItem(
-                title: it.title.map { String(cString: $0) } ?? "",
+                title: string(it.title),
                 depth: Int(it.depth),
-                parent: it.parent >= 0 ? Int(it.parent) : nil,
+                parent: optionalIndex(it.parent),
                 page: a.kind == LP_ACTION_GOTO && a.page >= 0 ? Int(a.page) : nil,
-                uri: a.kind == LP_ACTION_URI ? a.uri.map { String(cString: $0) } : nil))
+                uri: a.kind == LP_ACTION_URI ? optionalString(a.uri) : nil,
+                action: a.kind == LP_ACTION_NONE ? nil : Action(a),
+                childCount: Int(it.child_count),
+                open: flag(it.open), bold: flag(it.bold), italic: flag(it.italic),
+                color: RGBColor(it.color)))
         }
         return items
     }
@@ -140,17 +220,21 @@ public final class Document: @unchecked Sendable {
 
     /// Loads (interprets) page `index`.
     /// - Parameters:
-    ///   - annotations: draw annotation appearances when rendering.
+    ///   - annotations: the annotations drawn when rendering, among those the intent selects.
     ///   - text: collect the page's text for `Page.text()`.
-    public func page(_ index: Int, annotations: Bool = true, text: Bool = true, cancel: CancelToken? = nil) throws -> Page {
+    ///   - intent: what the page is loaded for: it selects the annotations drawn by their flags, and the
+    ///     layer visibility of renders without `Layers`, of the page's text and of its images.
+    public func page(_ index: Int, annotations: AnnotationFilter = .all, text: Bool = true, intent: Intent = .view,
+                     cancel: CancelToken? = nil) throws -> Page {
         let d = try handle.get()
         let i = try cInt(index, "index")
         var out: OpaquePointer?
         try withCancel(cancel) { c in
             var o = lp_load_options()
             lp_load_options_init(&o)
-            o.annotations = annotations ? 1 : 0
+            o.annotations = Int32(annotations.rawValue)
             o.text = text ? 1 : 0
+            o.intent = Int32(intent.rawValue)
             o.cancel = c
             try check(lp_page_load(d, i, &o, &out))
         }
@@ -177,6 +261,28 @@ public final class Document: @unchecked Sendable {
                     box.items.append(SearchHit(page: Int(page), matchIndex: Int(index), matchCount: Int(count),
                                                snippet: snippet.map { String(cString: $0) } ?? "",
                                                matchOffset: Int(off), matchLength: Int(len)))
+                    return 0
+                }, Unmanaged.passUnretained(box).toOpaque(), c)
+            }
+            try check(status)
+        }
+        return box.items
+    }
+
+    /// Every match of `query` on pages `firstPage` through `lastPage` (nil: the last page), in page order,
+    /// without snippets (see `search` for matches with the text around them).
+    public func searchMatches(_ query: String, options: SearchOptions = SearchOptions(), firstPage: Int = 0,
+                              lastPage: Int? = nil, cancel: CancelToken? = nil) throws -> [SearchMatch] {
+        let d = try handle.get()
+        let first = try cInt(firstPage, "firstPage")
+        let last = try cInt(lastPage ?? -1, "lastPage")
+        var opts = options.c
+        let box = Collector<SearchMatch>()
+        try withCancel(cancel) { c in
+            let status = withExtendedLifetime(box) {
+                lp_document_search(d, query, &opts, first, last, { user, page, index, count in
+                    let box = Unmanaged<Collector<SearchMatch>>.fromOpaque(user!).takeUnretainedValue()
+                    box.items.append(SearchMatch(page: Int(page), characters: Int(index)..<Int(index + count)))
                     return 0
                 }, Unmanaged.passUnretained(box).toOpaque(), c)
             }
@@ -237,6 +343,15 @@ public final class Document: @unchecked Sendable {
         let image: Data? = lp_tool_result_image(out, &size, &mime).map { Data(bytes: $0, count: size) }
         return ToolResult(text: text, isError: flag(lp_tool_result_is_error(out)), image: image,
                           mime: image != nil ? mime.map { String(cString: $0) } : nil)
+    }
+}
+
+/// The read function of a document opened from a read source.
+final class ReadSource {
+    let read: (UInt64, UnsafeMutableRawBufferPointer) throws -> Int
+
+    init(_ read: @escaping (UInt64, UnsafeMutableRawBufferPointer) throws -> Int) {
+        self.read = read
     }
 }
 

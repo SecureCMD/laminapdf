@@ -834,6 +834,141 @@ else
     File.Delete(path);
 }
 
+// ---- editing
+{
+    string path = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-edit-{Environment.ProcessId}.pdf");
+    string copy = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-edit-copy-{Environment.ProcessId}.pdf");
+    byte[] original = BuildPdf();
+    File.WriteAllBytes(path, original);
+    // The pixel at page point (x, y) of page 0 (300 x 200) drawn at one pixel per unit, as R, G, B.
+    static (int R, int G, int B) PixelAt(PdfDocument doc, int x, int y)
+    {
+        using PdfPage page = doc.LoadPage(0);
+        RenderedImage img = page.Render(300);
+        int at = ((200 - 1 - y) * 300 + x) * 4;
+        return (img.Rgba[at], img.Rgba[at + 1], img.Rgba[at + 2]);
+    }
+    static IReadOnlyList<Annotation> AnnotationsOf(PdfDocument doc, int index)
+    {
+        using PdfPage page = doc.LoadPage(index);
+        using PdfAnnotations annots = page.Annotations();
+        return annots.ToList();
+    }
+    string id, pressed;
+    // On Windows the file a document is open from cannot be written by other handles: the save goes to a copy there.
+    string target = OperatingSystem.IsWindows() ? copy : path;
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        ulong gen = doc.Generation, page0 = doc.PageGeneration(0), page1 = doc.PageGeneration(1);
+        Check(!doc.IsDirty && AnnotationsOf(doc, 0).Count == 2);
+        using PdfPage before = doc.LoadPage(0);
+        Check(before.Generation == page0);
+        Check(PixelAt(doc, 100, 60) == (255, 255, 255));
+
+        id = doc.AddInk(0, [new InkStroke(new float[] { 20, 60, 100, 60, 180, 60 })],
+                        new InkStyle { Color = new RgbColor(1, 0, 0), Width = 6 });
+        Check(id.Length is > 0 and < 64, id);
+        Check(doc.IsDirty && doc.Generation != gen, $"{doc.Generation}");
+        Check(doc.PageGeneration(0) != page0 && doc.PageGeneration(1) == page1);
+        Check(before.Generation == page0);  // loaded before the edit
+        using (PdfPage after = doc.LoadPage(0)) Check(after.Generation == doc.PageGeneration(0));
+        var annots = AnnotationsOf(doc, 0);
+        Check(annots.Count == 3 && annots.Count(a => a is { Type: "Ink" } && a.Name == id) == 1,
+              string.Join(", ", annots.Select(a => $"{a.Type} {a.Name}")));
+        var red = PixelAt(doc, 100, 60);
+        Check(red.R > 200 && red.G < 80 && red.B < 80, red.ToString());
+
+        pressed = doc.AddInk(0, [new InkStroke(new float[] { 20, 90, 100, 90, 180, 90 }, new float[] { 1, 3, 1 })]);
+        Check(pressed != id && AnnotationsOf(doc, 0).Count == 4);
+        var black = PixelAt(doc, 100, 90);
+        Check(black.R < 80 && black.G < 80 && black.B < 80, black.ToString());
+
+        // arguments checked here and by the library
+        InkStroke line = new(new float[] { 10, 10, 20, 20 });
+        Throws<ArgumentException>(() => doc.AddInk(0, []));
+        Throws<ArgumentException>(() => doc.AddInk(0, [new InkStroke(new float[] { 10, 10, 20 })]));
+        Throws<ArgumentException>(() => doc.AddInk(0, [new InkStroke(ReadOnlyMemory<float>.Empty)]));
+        Throws<ArgumentException>(() => doc.AddInk(0, [new InkStroke(new float[] { 10, 10, 20, 20 }, new float[] { 1 })]));
+        Throws<ArgumentNullException>(() => doc.AddInk(0, null!));
+        Check(Throws<LaminaException>(() => doc.AddInk(5, [line]))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.AddInk(0, [line], new InkStyle { Width = 0 }))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.AddInk(0, [new InkStroke(new float[] { 0, float.NaN })]))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetInkStyle(0, "no such id", new InkStyle()))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.DeleteAnnotation(1, id))?.Status == Status.Argument);  // on another page
+        Check(AnnotationsOf(doc, 0).Count == 4);
+
+        // saved as an incremental update
+        ulong unsaved = doc.Generation;
+        doc.Save(target);
+        Check(!doc.IsDirty && doc.Generation != unsaved);
+        byte[] saved = File.ReadAllBytes(target);
+        Check(saved.Length > original.Length && saved.AsSpan(0, original.Length).SequenceEqual(original));
+        using (var reopened = PdfDocument.Open(ctx, target))
+        {
+            var again = AnnotationsOf(reopened, 0);
+            Check(again.Count == 4 && again.Any(a => a is { Type: "Ink" } && a.Name == id) && again.Any(a => a.Name == pressed));
+            Check(reopened.Revisions().Count == 2);
+        }
+
+        // restyled: a blue highlighter
+        doc.SetInkStyle(0, id, new InkStyle { Color = new RgbColor(0, 0, 1), Width = 6, Blend = InkBlend.Multiply });
+        Check(doc.IsDirty);
+        var blue = PixelAt(doc, 100, 60);
+        Check(blue.R < 80 && blue.G < 80 && blue.B > 200, blue.ToString());
+        Check(AnnotationsOf(doc, 0).Single(a => a.Name == id).Color == new RgbColor(0, 0, 1));
+
+        // deleted
+        doc.DeleteAnnotation(0, id);
+        Check(PixelAt(doc, 100, 60) == (255, 255, 255));
+        Check(AnnotationsOf(doc, 0) is { Count: 3 } left && left.All(a => a.Name != id));
+        Check(Throws<LaminaException>(() => doc.DeleteAnnotation(0, id))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetInkStyle(0, id, new InkStyle()))?.Status == Status.Argument);
+
+        doc.Save(target);
+        Check(!doc.IsDirty && File.ReadAllBytes(target).AsSpan(0, saved.Length).SequenceEqual(saved));
+        using (var reopened = PdfDocument.Open(ctx, target))
+        {
+            var again = AnnotationsOf(reopened, 0);
+            Check(again.Count == 3 && again.All(a => a.Name != id) && again.Any(a => a.Name == pressed));
+            Check(reopened.Revisions().Count == 3);
+        }
+
+        // through a descriptor: the whole file
+        if (!OperatingSystem.IsWindows())
+        {
+            doc.DeleteAnnotation(0, pressed);
+            string whole = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-edit-fd-{Environment.ProcessId}.pdf");
+            using (var handle = File.OpenHandle(whole, FileMode.Create, FileAccess.ReadWrite))
+                doc.SaveFileDescriptor(checked((int)handle.DangerousGetHandle()));
+            Check(!doc.IsDirty);
+            using (var reopened = PdfDocument.Open(ctx, whole))
+                Check(AnnotationsOf(reopened, 0).Count == 2 && reopened.Revisions().Count == 4);
+            File.Delete(whole);
+        }
+        else
+        {
+            Check(Throws<LaminaException>(() => doc.SaveFileDescriptor(0))?.Status == Status.Unsupported);
+        }
+    }
+    File.Delete(path);
+    File.Delete(copy);
+
+    // documents that take no edits
+    using (var encrypted = PdfDocument.Open(ctx, EncryptedPdf(), "secret"))
+    {
+        Check(encrypted.Info.Encrypted);
+        InkStroke line = new(new float[] { 10, 10, 20, 20 });
+        Check(Throws<LaminaException>(() => encrypted.AddInk(0, [line]))?.Status == Status.ReadOnly);
+        Check(Throws<LaminaException>(() => encrypted.DeleteAnnotation(0, "any"))?.Status == Status.ReadOnly);
+        Check(!encrypted.IsDirty);
+    }
+    byte[] broken = BuildPdf();
+    int sx = Encoding.Latin1.GetString(broken).LastIndexOf("startxref", StringComparison.Ordinal) + 10;
+    broken[sx] = (byte)'9';  // a wrong cross-reference offset: repaired on open
+    using (var repaired = PdfDocument.Open(ctx, broken))
+        Check(Throws<LaminaException>(() => repaired.AddInk(0, [new InkStroke(new float[] { 10, 10 })]))?.Status == Status.ReadOnly);
+}
+
 // ---- view
 {
     string cacheDir = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-cache-{Environment.ProcessId}");
@@ -1003,6 +1138,44 @@ static byte[] Build(IReadOnlyList<string> objects, string trailerExtra = "")
     foreach (int o in offsets) sb.Append($"{o:D10} 00000 n \n");
     sb.Append($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R {trailerExtra} >>\nstartxref\n{xref}\n%%EOF\n");
     return Encoding.Latin1.GetBytes(sb.ToString());
+}
+
+// One page encrypted with the standard security handler (RC4, 40-bit key), user password "secret".
+static byte[] EncryptedPdf()
+{
+    byte[] pad = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+                  0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A];
+    byte[] Padded(string password) => [.. Encoding.Latin1.GetBytes(password).Concat(pad).Take(32)];
+    static byte[] Md5(params byte[][] parts) => System.Security.Cryptography.MD5.HashData(parts.SelectMany(p => p).ToArray());
+    static byte[] Rc4(byte[] key, byte[] data)
+    {
+        int[] s = Enumerable.Range(0, 256).ToArray();
+        for (int i = 0, j = 0; i < 256; ++i)
+        {
+            j = (j + s[i] + key[i % key.Length]) & 0xFF;
+            (s[i], s[j]) = (s[j], s[i]);
+        }
+        var output = new byte[data.Length];
+        for (int k = 0, a = 0, b = 0; k < data.Length; ++k)
+        {
+            a = (a + 1) & 0xFF;
+            b = (b + s[a]) & 0xFF;
+            (s[a], s[b]) = (s[b], s[a]);
+            output[k] = (byte)(data[k] ^ s[(s[a] + s[b]) & 0xFF]);
+        }
+        return output;
+    }
+    const int permissions = -44;
+    byte[] id = Md5(Encoding.Latin1.GetBytes("dotnet test"));
+    byte[] o = Rc4(Md5(Padded("owner"))[..5], Padded("secret"));
+    byte[] key = Md5(Padded("secret"), o, BitConverter.GetBytes(permissions), id)[..5];
+    byte[] u = Rc4(key, pad);
+    return Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] >>",
+        $"<< /Filter /Standard /V 1 /R 2 /Length 40 /O <{Convert.ToHexString(o)}> /U <{Convert.ToHexString(u)}> /P {permissions} >>",
+    ], $"/Encrypt 4 0 R /ID [<{Convert.ToHexString(id)}> <{Convert.ToHexString(id)}>]");
 }
 
 // A row of 10 x 10 slots across a page drawn at 1 pixel per unit: 'k' where slot i is drawn dark, 'w' where it is blank.

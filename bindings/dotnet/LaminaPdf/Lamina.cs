@@ -24,6 +24,8 @@ public enum Status
     Memory = 6,
     /// <summary>The call's <see cref="CancelToken"/> was fired.</summary>
     Cancelled = 7,
+    /// <summary>The document takes no edits or saves: it is encrypted, or was repaired when opened.</summary>
+    ReadOnly = 8,
 }
 
 /// <summary>A failed call into the library.</summary>

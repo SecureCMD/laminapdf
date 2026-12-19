@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -215,6 +216,18 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Whether the file the document was opened from (by path or file handle) changed since it was opened. Dispose
     /// the document and open the file again to see the new version.</summary>
     public FileState FileState => (FileState)Native.lp_document_file_state(Handle);
+
+    /// <summary>The document's edit generation: it changes with every edit and save. Readable from any thread without
+    /// waiting for the document.</summary>
+    public ulong Generation => Native.lp_document_generation(Handle);
+
+    /// <summary>A page's edit generation: it changes with every edit of the page. A page loaded before an edit keeps
+    /// showing what it showed: load it again when its <see cref="PdfPage.Generation"/> differs. Pages beyond the page
+    /// count known when the document was opened keep generation 0 and cannot be edited.</summary>
+    public ulong PageGeneration(int index) => Native.lp_document_page_generation(Handle, index);
+
+    /// <summary>The document has edits not saved yet.</summary>
+    public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
 
     /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
     /// document's defaults; the reader's own choice wins.</summary>
@@ -777,6 +790,108 @@ public sealed class PdfDocument : IDisposable
             Native.lp_structure_close(st);
         }
     }
+
+    /// <summary>
+    /// Adds an ink annotation to a page and returns its id (its /NM, <see cref="Annotation.Name"/>). Edits are kept in
+    /// memory until <see cref="Save(string)"/>; pages show them once loaded again.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="strokes">Its lines; at least one.</param>
+    /// <param name="style">Its look; null for the defaults of <see cref="InkStyle"/>.</param>
+    /// <exception cref="ArgumentException">No strokes, a stroke without points, an odd number of coordinates, or
+    /// widths whose count is not the stroke's point count.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, a point that is not finite or a bad style (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddInk(int page, IReadOnlyList<InkStroke> strokes, InkStyle? style = null)
+    {
+        ArgumentNullException.ThrowIfNull(strokes);
+        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
+        for (int i = 0; i < strokes.Count; ++i)
+        {
+            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
+            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
+                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
+            if (k.Widths is { } w && w.Length != k.Count)
+                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
+        }
+        InkStyleNative st = (style ?? new InkStyle()).ToNative();
+        var natives = new InkStrokeNative[strokes.Count];
+        var pins = new MemoryHandle[strokes.Count * 2];
+        try
+        {
+            // pinned for the duration of the call
+            for (int i = 0; i < strokes.Count; ++i)
+            {
+                InkStroke k = strokes[i];
+                pins[2 * i] = k.Points.Pin();
+                natives[i].points = (float*)pins[2 * i].Pointer;
+                if (k.Widths is { } w)
+                {
+                    pins[2 * i + 1] = w.Pin();
+                    natives[i].widths = (float*)pins[2 * i + 1].Pointer;
+                }
+                natives[i].count = k.Count;
+            }
+            byte* id = stackalloc byte[Native.AnnotIdMax];
+            id[0] = 0;
+            fixed (InkStrokeNative* p = natives)
+                LaminaException.Check(Native.lp_document_add_ink(Handle, page, p, natives.Length, ref st, id, Native.AnnotIdMax));
+            return Native.Utf8(id);
+        }
+        finally
+        {
+            foreach (MemoryHandle h in pins) h.Dispose();
+        }
+    }
+
+    /// <summary>Draws an ink annotation again with another style; pen pressure is kept, relative to the new width.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="style">The new look.</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a bad style (<see cref="Status.Argument"/>).</exception>
+    public void SetInkStyle(int page, string id, InkStyle style)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(style);
+        InkStyleNative st = style.ToNative();
+        LaminaException.Check(Native.lp_document_set_ink_style(Handle, page, id, ref st));
+    }
+
+    /// <summary>Removes an annotation, with its popup, from a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void DeleteAnnotation(int page, string id)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LaminaException.Check(Native.lp_document_delete_annot(Handle, page, id));
+    }
+
+    /// <summary>
+    /// Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended, so
+    /// signatures stay valid. The file the document was opened from is appended to in place; any other path gets the
+    /// whole file. The document then stands for the file written.
+    /// </summary>
+    /// <exception cref="LaminaException">The file the document was opened from changed on disk, or cannot be written
+    /// (<see cref="Status.IO"/>); the document takes no saves (<see cref="Status.ReadOnly"/>).</exception>
+    public void Save(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LaminaException.Check(Native.lp_document_save(Handle, path));
+    }
+
+    /// <summary>
+    /// Saves the edits as <see cref="Save(string)"/> does, to a POSIX descriptor open for writing, which stays the
+    /// caller's. With <paramref name="append"/>, the descriptor is of the file the document was opened from, whose size
+    /// must be the document's, and the update is appended; otherwise the whole file is written from offset 0.
+    /// </summary>
+    /// <exception cref="LaminaException">The file cannot be written (<see cref="Status.IO"/>), the document takes no
+    /// saves (<see cref="Status.ReadOnly"/>), or the platform has no descriptors (<see cref="Status.Unsupported"/>,
+    /// Windows).</exception>
+    public void SaveFileDescriptor(int fd, bool append = false) =>
+        LaminaException.Check(Native.lp_document_save_fd(Handle, fd, append ? Native.SaveAppend : 0));
 
     /// <summary>
     /// Runs a tool of <see cref="Lamina.ToolsJson"/> for an AI agent. Problems with the call that the model can correct

@@ -5,7 +5,8 @@ stream, a file handle or a read callback; render them with layers, render intent
 paper tint, darker text, contrast, grey levels with dither, colour e-paper panels); read text (characters, blocks, hit
 testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named destinations, page
 labels, metadata, viewer preferences, annotations, attachments, form fields, layers, the logical structure, images, fonts,
-repair reports and chunks for indexing; tell whether a document's file changed; show documents in a scrolling, zooming
+repair reports and chunks for indexing; tell whether a document's file changed; add, restyle and delete ink
+annotations and save them as an incremental update; show documents in a scrolling, zooming
 viewer through tiled views rendered in the background, with page previews and a disk cache; and a catalogue of read-only
 tools for AI agents. The native library is included for each
 supported platform (`runtimes/<rid>/native`).

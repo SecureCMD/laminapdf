@@ -9,6 +9,10 @@
 #include <cstring>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 namespace lamina {
 
 namespace {
@@ -46,11 +50,15 @@ OPJ_BOOL seekFn(OPJ_OFF_T n, void* user) {
 void quiet(const char*, void*) {}
 
 // OpenJPEG's own code-block parallelism (one big image is otherwise decoded on one core).
+// Threads inside one decode. On phones and tablets (fast and slow cores mixed) splitting one image into
+// code-block jobs costs more than it gains: images are decoded one per thread there.
 int threads() {
-    static const int n = [] {
-        return int(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
-    }();
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    return 1;
+#else
+    static const int n = int(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
     return n;
+#endif
 }
 
 struct Codec {

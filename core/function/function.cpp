@@ -271,6 +271,11 @@ public:
         if (p == src.size()) return false;
         ++p;
         if (!block(src, p, 0) || code.size() > kMaxCode) return false;
+        // Every evaluation ends because jumps only go forward: anything else is refused.
+        for (size_t i = 0; i < code.size(); ++i)
+            if ((code[i].op == kIf || code[i].op == kIfElse || code[i].op == kJump) &&
+                (code[i].to <= i || code[i].to > code.size()))
+                return false;
         canonicalize();
         foldRuns();
         compileRegs();
@@ -1181,8 +1186,16 @@ private:
         if (depth > 32) return false;
         struct Proc { size_t begin, end; };  // compiled range of a pending {...}
         std::vector<std::vector<PsInstr>> procs;
+        // A procedure is compiled on its own, its jumps counted from its first instruction: moved by where it lands.
+        auto append = [&](const std::vector<PsInstr>& b) {
+            const uint32_t at = uint32_t(code.size());
+            for (PsInstr I : b) {
+                if (I.op == kIf || I.op == kIfElse || I.op == kJump || I.op == kRepeatEnd) I.to += at;
+                code.push_back(I);
+            }
+        };
         auto flushProcs = [&] {
-            for (auto& pr : procs) code.insert(code.end(), pr.begin(), pr.end());  // stray procedures: inline
+            for (auto& pr : procs) append(pr);  // stray procedures: inline
             procs.clear();
         };
         while (p < s.size()) {
@@ -1213,7 +1226,7 @@ private:
                 flushProcs();
                 size_t at = code.size();
                 code.push_back({kIf, 0, 0});
-                code.insert(code.end(), body.begin(), body.end());
+                append(body);
                 code[at].to = uint32_t(code.size());
                 continue;
             }
@@ -1223,11 +1236,11 @@ private:
                 flushProcs();
                 size_t at = code.size();
                 code.push_back({kIfElse, 0, 0});
-                code.insert(code.end(), t.begin(), t.end());
+                append(t);
                 size_t j = code.size();
                 code.push_back({kJump, 0, 0});
                 code[at].to = uint32_t(code.size());
-                code.insert(code.end(), f.begin(), f.end());
+                append(f);
                 code[j].to = uint32_t(code.size());
                 continue;
             }

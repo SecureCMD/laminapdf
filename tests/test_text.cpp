@@ -180,6 +180,23 @@ TEST_CASE("text: lines, blocks, spaces and quads") {
     lp_text_close(t);
 }
 
+TEST_CASE("text: narrow word gaps on tight lines") {
+    // Words 0.16 em apart and letters set close: an OCR layer. Kerning, and one narrow gap alone, are no spaces.
+    Doc d(pages({"BT /F1 12 Tf 72 700 Td [(bois) -160 (furent) -160 (etablis) -160 (sur) -160 (le) -160 (sol)] TJ ET "
+                 "BT /F1 12 Tf 72 660 Td [(W) 80 (ave) -60 (s) 70 (T) 90 (o) -50 (wer) 60 (s)] TJ ET "
+                 "BT /F1 12 Tf 72 620 Td [(Clos) -130 (eby and lonely)] TJ ET "
+                 // Gaps always after one letter (a substitute font wider than its widths), and before a comma.
+                 "BT /F1 12 Tf 72 580 Td [(M) -150 (ARKT) -150 (M) -150 (CNAM) -150 (ARA)] TJ ET "
+                 "BT /F1 12 Tf 72 540 Td [(red) -150 (green) -150 (blue) -150 (black) -150 (,)] TJ ET"},
+                "/Font << " + kHelv + " >>"));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK(all(t) == "bois furent etablis sur le sol\n\nWavesTowers\n\nCloseby and lonely\n\nMARKTMCNAMARA\n\n"
+                  "red green blue black,");
+    lp_text_close(t);
+}
+
 TEST_CASE("text: search options") {
     Doc d(pages({"BT /F1 12 Tf 72 700 Td (Caf\\351 cafe CAFE) Tj 0 -14 Td (recon-) Tj 0 -14 Td (struction catalog) Tj ET"},
                 "/Font << " + kHelv + " >>"));

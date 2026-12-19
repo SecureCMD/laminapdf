@@ -669,6 +669,45 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
+    /// <summary>Sets a form field's value by its fully qualified name and draws its widgets again; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="value">The text; a check box or radio button's state name or "Off"; a combo box or list's option
+    /// export value or display text. Null or "" clears it.</param>
+    /// <exception cref="LaminaException">No such field or a value it does not take (<see cref="Status.Argument"/>), a
+    /// push button or signature (<see cref="Status.Unsupported"/>), or no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public void SetField(string name, string? value)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        LaminaException.Check(Native.lp_document_set_field(Handle, name, value));
+    }
+
+    /// <summary>Sets the selections of a list that allows several, by its fully qualified name; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="values">The options' export values or display texts; empty clears the field.</param>
+    /// <exception cref="LaminaException">No such field or a value it does not take (<see cref="Status.Argument"/>), or
+    /// no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public unsafe void SetFieldValues(string name, IReadOnlyList<string> values)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(values);
+        var ptrs = new IntPtr[values.Count];
+        try
+        {
+            for (int i = 0; i < ptrs.Length; ++i)
+            {
+                string v = values[i] ?? throw new ArgumentException("Values must not be null.", nameof(values));
+                ptrs[i] = Marshal.StringToCoTaskMemUTF8(v);
+            }
+            fixed (IntPtr* p = ptrs)
+                LaminaException.Check(Native.lp_document_set_field_values(Handle, name, ptrs.Length > 0 ? (byte**)p : null,
+                                                                          ptrs.Length));
+        }
+        finally
+        {
+            foreach (IntPtr q in ptrs) Marshal.FreeCoTaskMem(q);
+        }
+    }
+
     /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
     public SignatureReport Signatures()
     {

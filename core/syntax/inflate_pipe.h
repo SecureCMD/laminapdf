@@ -83,12 +83,12 @@ public:
         return got;
     }
     // Opens a pipe over 's' when it is a plain Flate stream (else null).
-    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s) {
+    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false) {
         std::vector<uint8_t> dec;
         const uint8_t* data = nullptr;
         size_t len = 0;
         if (!doc.flateSource(s, dec, data, len)) return nullptr;
-        return std::make_unique<InflatePipe>(data, len, std::move(dec));
+        return std::make_unique<InflatePipe>(data, len, std::move(dec), parallel, parallel ? &doc.source() : nullptr);
     }
 
 private:

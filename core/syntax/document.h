@@ -113,6 +113,8 @@ public:
     const ByteSource& source() const { return *source_; }
     size_t objectCount() const { return xref_.size(); }
     const Obj& trailer() const { return trailer_; }
+    // Offset of the newest cross-reference section, as the file's last startxref gives it; 0 when unreadable.
+    uint64_t startXref() const { return startXref_; }
     // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.
     double version();
     // Incremental updates (7.5.6), oldest first: each cross-reference section, where its update ends and the

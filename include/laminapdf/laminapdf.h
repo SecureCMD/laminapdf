@@ -63,7 +63,7 @@ typedef enum lp_status {
     LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
     LP_ERR_MEMORY = 6,
     LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
-    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (encrypted, or damaged)              */
+    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (damaged, or not permitted)          */
 } lp_status;
 
 /* Description of the last failure on the calling thread. Valid until the next call on this thread. */
@@ -759,7 +759,10 @@ LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, siz
 
 /* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
    lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
-   creates and a save keeps. Encrypted and damaged documents take no edits (LP_ERR_READ_ONLY). */
+   creates and a save keeps. Damaged documents take no edits (LP_ERR_READ_ONLY). An encrypted document is
+   saved encrypted, with its password and permissions; opened without the owner password it takes only the
+   edits its permissions allow: annotations with "modify annotations", field values with that or "fill in
+   forms" (LP_ERR_READ_ONLY otherwise). */
 enum { LP_INK_NORMAL = 0, LP_INK_MULTIPLY = 1 };  /* blend: a pen, or a highlighter */
 enum { LP_ANNOT_ID_MAX = 64 };                    /* bytes an id needs, with its terminating zero */
 

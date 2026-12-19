@@ -29,6 +29,11 @@ public:
     static std::unique_ptr<StandardSecurity> open(const Params& params, const std::string& password);
 
     void decrypt(Method m, uint32_t num, uint32_t gen, const uint8_t* in, size_t len, std::vector<uint8_t>& out) const;
+    // The inverse, for writing objects: AES with a random initialisation vector and PKCS#5 padding.
+    void encrypt(Method m, uint32_t num, uint32_t gen, const uint8_t* in, size_t len, std::vector<uint8_t>& out) const;
+    // Opened with the owner password: the permissions (/P) do not restrict it.
+    bool owner() const { return owner_; }
+    int32_t permissions() const { return p_; }
     Method streamMethod() const { return stm_; }
     Method stringMethod() const { return str_; }
     bool encryptMetadata() const { return encryptMetadata_; }
@@ -38,6 +43,8 @@ private:
     std::vector<uint8_t> objectKey(uint32_t num, uint32_t gen, bool aes) const;
     Method stm_ = RC4, str_ = RC4;
     bool encryptMetadata_ = true;
+    bool owner_ = false;
+    int32_t p_ = -1;
     std::vector<uint8_t> key_;
     std::unique_ptr<crypto::Aes> aesFile_;  // AES-256: one key for every object, expanded once
 };

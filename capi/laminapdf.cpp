@@ -1709,9 +1709,15 @@ extern "C++" {
 namespace {
 
 // Why the document takes no edits or saves; null when it does.
-const char* notEditable(lp_document* d) {
+// Permission bits (/P) an edit needs: either one.
+constexpr uint32_t kMayAnnotate = 1u << 5, kMayFillForms = 1u << 8;
+
+const char* notEditable(lp_document* d, uint32_t needs = 0) {
     Document& doc = *d->doc;
-    if (doc.encrypted()) return "encrypted documents cannot be edited";
+    const uint32_t p = uint32_t(doc.permissions());
+    if (needs && !(p & needs))
+        return needs & kMayFillForms ? "the document's permissions do not allow filling in forms"
+                                     : "the document's permissions do not allow changing annotations";
     if (doc.repaired() || doc.repairCount(Repair::XrefDamaged) || doc.repairCount(Repair::XrefOffset) ||
         doc.repairCount(Repair::Truncated) || doc.startXref() == 0 || doc.trailer().t != ObjType::Dct)
         return "the file is damaged: an incremental update would not be valid";
@@ -1902,7 +1908,7 @@ bool validStyle(const lp_ink_style* st) {
 
 // Common checks of an edit of 'page'; on success 'pageRef' and 'dict' are the page's.
 lp_status editTarget(lp_document* d, int page, RefId& pageRef, const Dict*& dict) {
-    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    if (const char* why = notEditable(d, kMayAnnotate)) return fail(LP_ERR_READ_ONLY, why);
     if (page < 0 || size_t(page) >= d->pageGenCount || size_t(page) >= d->doc->pageCount())
         return fail(LP_ERR_ARGUMENT, "page index out of range");
     if (!d->doc->pageRef(size_t(page), pageRef)) return fail(LP_ERR_UNSUPPORTED, "the page is not an indirect object");
@@ -2589,7 +2595,7 @@ std::string utf8Prefix(std::string_view s, size_t chars) {
 
 lp_status setField(lp_document* d, const char* name, const std::vector<std::string>& in) {
     std::lock_guard<std::mutex> sk(d->saveMu);
-    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    if (const char* why = notEditable(d, kMayAnnotate | kMayFillForms)) return fail(LP_ERR_READ_ONLY, why);
     Document& doc = *d->doc;
     std::vector<FormField> form;
     {
@@ -2814,7 +2820,10 @@ lp_status buildSave(lp_document* d, std::string& update, uint64_t& xref, bool& x
         auto lk = doc.editLock();
         if (xrefStream) o.xrefStreamNum = doc.newObjectNumber();
         o.size = doc.nextSize();
-        for (uint32_t n : nums) objs.push_back({n, doc.objectGeneration(n), doc.resolve(makeRef(n, 0))});
+        for (uint32_t n : nums) {
+            const uint16_t gen = doc.objectGeneration(n);
+            objs.push_back({n, gen, doc.encryptForWrite(doc.resolve(makeRef(n, 0)), n, gen)});
+        }
     }
     std::string id;
     const std::string hex = randomHex(16);

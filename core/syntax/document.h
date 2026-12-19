@@ -103,6 +103,11 @@ public:
     // The document catalog, or null.
     const Dict* catalog();
     bool encrypted() const { return security_ != nullptr; }
+    // Encrypted and opened without the owner password: the /P permission bits that apply; otherwise -1 (all).
+    int32_t permissions() const;
+    // 'v' as written under object 'num' of an encrypted file: its strings and stream data encrypted. 'v'
+    // itself when the document is not encrypted. Under editLock().
+    Obj encryptForWrite(const Obj& v, uint32_t num, uint16_t gen);
     bool repaired() const { return repaired_; }
     // How many times each kind of damage has been found so far. Objects and streams are read as they are
     // needed, so counts grow as the document is used. Thread-safe.

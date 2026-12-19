@@ -4,6 +4,7 @@
 #include <laminapdf/laminapdf.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -97,6 +98,8 @@ struct Tile {
     size_t bytes = 0;
     bool taken = false;
     uint64_t lastWanted = 0;
+    float ms = 0;  // to render or read
+    bool fromDisk = false;
 };
 
 struct Job {
@@ -162,6 +165,11 @@ struct lp_view {
 
     int rendering = 0;
     int64_t rendered = 0, cancelled = 0, renderMicros = 0, renderCount = 0, fromDisk = 0;
+    // Diagnostics.
+    int64_t previewMicros = 0, previewCount = 0, pageLoads = 0, pageLoadMicros = 0, diskMisses = 0,
+            diskMicros = 0, screenWanted = 0, screenPresent = 0, updates = 0;
+    std::array<int32_t, 256> recent{};  // the last renders' times, microseconds
+    size_t recentCount = 0;
 
     // Disk cache: the context's, under the document's fingerprint; salts for the view's options and the
     // render parameters. Not used with a layer selection, which it cannot tell apart.
@@ -374,11 +382,19 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     } catch (const std::bad_alloc&) {
         st = LP_ERR_MEMORY;
     }
-    if (st == LP_OK && disk)
+    auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count();
+    };
+    const bool looked = st == LP_OK && disk;
+    if (looked)
         fromDisk = disk->get(v->docId, preview ? 'p' : 's', dkey, pw, ph, uint32_t(v->opt.format), tile->pixels.data());
+    bool loaded = false;
+    int64_t loadUs = 0;
     if (st == LP_OK && !fromDisk) {
         std::lock_guard<std::mutex> lk(slot->m);
         if (!slot->page && !slot->failed) {
+            const auto loadStart = std::chrono::steady_clock::now();
+            loaded = true;
             lp_load_options lo;
             lp_load_options_init(&lo);
             lo.annotations = v->opt.annotations;
@@ -387,6 +403,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
             lo.cancel = cancel;
             st = lp_page_load(v->doc, key.page, &lo, &slot->page);
             if (st != LP_OK && st != LP_ERR_CANCELLED) slot->failed = true;
+            loadUs = since(loadStart);
         }
         failed = slot->failed;
         if (failed) st = LP_OK;
@@ -425,23 +442,35 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
             st = lp_page_render(slot->page, &params, &bm);
         }
     }
-    const int64_t us =
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    const int64_t us = since(start);
+    tile->ms = float(us) / 1000.0f;
+    tile->fromDisk = fromDisk;
     bool woke = false;
     std::vector<uint8_t> keep;  // a copy for the disk cache
     {
         std::lock_guard<std::mutex> lk(v->m);
         v->inFlight.erase(key);
         --v->rendering;
+        if (looked && !fromDisk) ++v->diskMisses;
+        if (loaded) {
+            ++v->pageLoads;
+            v->pageLoadMicros += loadUs;
+        }
         if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
             ++v->cancelled;
         } else if (st == LP_OK && !v->tiles.count(key)) {
             if (fromDisk) {
                 ++v->fromDisk;
+                v->diskMicros += us;
             } else {
                 ++v->rendered;
                 v->renderMicros += us;
                 ++v->renderCount;
+                v->recent[v->recentCount++ % v->recent.size()] = int32_t(std::min<int64_t>(us, INT32_MAX));
+                if (preview) {
+                    v->previewMicros += us;
+                    ++v->previewCount;
+                }
                 // Previews are kept; sharp tiles only when the screen or the target shows them.
                 if (disk && !failed && (preview || v->screen.count(key))) {
                     try {
@@ -784,7 +813,13 @@ lp_status lp_view_update(lp_view* v, const lp_viewport* p) {
         v->haveViewport = true;
         v->level = levelFor(p->scale);
         ++v->frame;
+        ++v->updates;
         schedule(v);
+        for (const Job& j : v->queue)
+            if (j.cls == 0) {
+                ++v->screenWanted;
+                if (v->tiles.count(j.key)) ++v->screenPresent;
+            }
         governMemory(v);
     } catch (const std::bad_alloc&) {
         return fail(LP_ERR_MEMORY, "out of memory");
@@ -938,10 +973,19 @@ void lp_view_stats_init(lp_view_stats* s) {
 
 void lp_view_get_stats(lp_view* v, lp_view_stats* s) {
     if (!v || !s || s->size < sizeof(lp_view_stats)) return;
+    const uint32_t size = s->size;
+    std::memset(s, 0, sizeof *s);
+    s->size = size;
     std::lock_guard<std::mutex> lk(v->m);
     int queued = 0;
-    for (size_t i = v->head; i < v->queue.size(); ++i)
-        if (!v->tiles.count(v->queue[i].key) && !v->inFlight.count(v->queue[i].key)) ++queued;
+    const bool full = v->bytes >= v->opt.memory_budget;
+    for (size_t i = v->head; i < v->queue.size(); ++i) {
+        const Job& j = v->queue[i];
+        if (v->tiles.count(j.key) || v->inFlight.count(j.key) || !valid(v, j.key)) continue;
+        ++queued;
+        ++s->queued_by_priority[std::clamp(j.cls, 0, 3)];
+        if (full && j.cls >= 2) ++s->held_back;
+    }
     s->queued = queued;
     s->rendering = v->rendering;
     s->tiles = s->previews = 0;
@@ -952,4 +996,69 @@ void lp_view_get_stats(lp_view* v, lp_view_stats* s) {
     s->render_ms = v->renderCount ? double(v->renderMicros) / 1000.0 / double(v->renderCount) : 0;
     s->level = v->level;
     s->from_disk = v->fromDisk;
+    s->budget = v->opt.memory_budget;
+    for (auto& [k, t] : v->tiles) s->pixel_bytes += t->pixels.size();
+    for (auto& [id, px] : v->graveyard) s->pixel_bytes += px.size();
+    const size_t n = std::min(v->recentCount, v->recent.size());
+    if (n) {
+        std::vector<int32_t> r(v->recent.begin(), v->recent.begin() + long(n));
+        std::sort(r.begin(), r.end());
+        s->render_ms_p95 = r[std::min(n - 1, n * 95 / 100)] / 1000.0;
+        s->render_ms_max = r.back() / 1000.0;
+    }
+    s->preview_ms = v->previewCount ? double(v->previewMicros) / 1000.0 / double(v->previewCount) : 0;
+    s->page_loads = v->pageLoads;
+    s->page_load_ms = v->pageLoads ? double(v->pageLoadMicros) / 1000.0 / double(v->pageLoads) : 0;
+    s->screen_wanted = v->screenWanted;
+    s->screen_present = v->screenPresent;
+    s->disk_misses = v->diskMisses;
+    s->disk_read_ms = v->fromDisk ? double(v->diskMicros) / 1000.0 / double(v->fromDisk) : 0;
+    if (v->disk) {
+        s->disk_usage = v->disk->usageNow();
+        s->disk_pending = v->disk->pending();
+    }
+    s->updates = v->updates;
+}
+
+int lp_view_tile_infos(lp_view* v, lp_view_tile_info* out, int cap) {
+    if (!v) return 0;
+    std::lock_guard<std::mutex> lk(v->m);
+    int n = 0;
+    auto emit = [&](const Key& k, int state, int priority, const Tile* t) {
+        if (out && n < cap) {
+            lp_view_tile_info& o = out[n];
+            std::memset(&o, 0, sizeof o);
+            o.page = k.page;
+            o.level = k.level;
+            o.tx = k.tx;
+            o.ty = k.ty;
+            int px, py, pw, ph, fw, fh;
+            Rect where;
+            tileGeometry(v, k, &px, &py, &pw, &ph, &fw, &fh, &where);
+            o.x = t ? t->rect.x : where.x;
+            o.y = t ? t->rect.y : where.y;
+            o.width = t ? t->rect.w : where.w;
+            o.height = t ? t->rect.h : where.h;
+            o.state = state;
+            o.priority = priority;
+            o.from_disk = t && t->fromDisk;
+            o.ms = t ? t->ms : 0;
+        }
+        ++n;
+    };
+    for (auto& [k, t] : v->tiles)
+        if (t->taken) emit(k, LP_TILE_DRAWABLE, -1, t.get());
+    for (auto& [k, t] : v->tiles)
+        if (!t->taken) emit(k, LP_TILE_READY, -1, t.get());
+    for (auto& [k, f] : v->inFlight)
+        if (valid(v, k)) emit(k, LP_TILE_RENDERING, -1, nullptr);
+    const bool full = v->bytes >= v->opt.memory_budget;
+    for (int cls = 0; cls <= 3; ++cls)
+        for (size_t i = v->head; i < v->queue.size(); ++i) {
+            const Job& j = v->queue[i];
+            if (std::clamp(j.cls, 0, 3) != cls || v->tiles.count(j.key) || v->inFlight.count(j.key) || !valid(v, j.key))
+                continue;
+            emit(j.key, full && j.cls >= 2 ? LP_TILE_HELD_BACK : LP_TILE_QUEUED, cls, nullptr);
+        }
+    return n;
 }

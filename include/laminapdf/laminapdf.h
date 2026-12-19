@@ -1195,10 +1195,49 @@ typedef struct lp_view_stats {
     double render_ms;             /* average render time of a tile                                        */
     int level;                    /* the sharp level for the last viewport                                */
     int64_t from_disk;            /* tiles and previews read from the disk cache since creation           */
+    /* For a developer overlay. Counts are since creation; times in milliseconds.                          */
+    int queued_by_priority[4];    /* waiting jobs: 0 screen, 1 zoom target, 2 ahead of the motion,        */
+                                  /* 3 background previews                                                */
+    int held_back;                /* waiting jobs the memory budget holds back                            */
+    size_t budget;                /* the memory budget                                                    */
+    size_t pixel_bytes;           /* tile pixels the view itself still holds (not yet freed by the app)   */
+    double render_ms_p95, render_ms_max; /* over the last 256 renders                                     */
+    double preview_ms;            /* average render time of a preview                                     */
+    int64_t page_loads;           /* pages loaded (parsed) to render tiles                                */
+    double page_load_ms;          /* their average time                                                   */
+    int64_t screen_wanted, screen_present; /* screen tiles wanted at each update, and how many were       */
+                                  /* already there: the in-memory hit rate                                */
+    int64_t disk_misses;          /* disk cache lookups that found nothing usable                         */
+    double disk_read_ms;          /* average time of a disk cache hit                                     */
+    uint64_t disk_usage;          /* bytes the context's disk cache uses (0 without one)                  */
+    size_t disk_pending;          /* pixel bytes waiting to be written to it                              */
+    int64_t updates;              /* lp_view_update calls                                                 */
 } lp_view_stats;
 
 LP_API void lp_view_stats_init(lp_view_stats* stats);
 LP_API void lp_view_get_stats(lp_view* view, lp_view_stats* out);
+
+/* Every tile and preview the view knows of, for a developer overlay that colours them by state. */
+enum {
+    LP_TILE_DRAWABLE = 0,  /* the app has taken it                                                        */
+    LP_TILE_READY = 1,     /* finished, not taken yet                                                     */
+    LP_TILE_RENDERING = 2,
+    LP_TILE_QUEUED = 3,
+    LP_TILE_HELD_BACK = 4  /* queued, but the memory budget holds it back                                 */
+};
+
+typedef struct lp_view_tile_info {
+    int page, level, tx, ty;
+    double x, y, width, height;   /* where it goes, in layout units                                       */
+    int state;                    /* LP_TILE_*                                                            */
+    int priority;                 /* 0-3 as in lp_view_stats.queued_by_priority for queued tiles; else -1 */
+    int from_disk;                /* drawable or ready: read from the disk cache                         */
+    float ms;                     /* drawable or ready: time it took to render or read                    */
+} lp_view_tile_info;
+
+/* Writes up to cap entries to out (drawable and ready first, then rendering, then queued in priority order);
+   returns how many there are in all. */
+LP_API int lp_view_tile_infos(lp_view* view, lp_view_tile_info* out, int cap);
 
 #ifdef __cplusplus
 }

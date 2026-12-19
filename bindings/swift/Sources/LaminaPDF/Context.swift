@@ -15,16 +15,25 @@ public final class Context: @unchecked Sendable {
     ///   - threads: default threads per call; 0 is the number of cores.
     ///   - fontDirectory: a directory of substitutes for fonts that are not embedded; nil for none.
     ///   - cacheBudget: bytes of decoded images kept per document; 0 keeps all until trimmed.
-    public init(threads: Int = 0, fontDirectory: String? = nil, cacheBudget: Int = 0) throws {
+    ///   - diskCacheDirectory: a directory where views keep page images between runs, created if missing;
+    ///     nil for none. Best in a directory the system may clear and does not back up, such as the caches
+    ///     directory.
+    ///   - diskCacheLimit: bytes the disk cache may use; 0 for 1 GB. The least recently used go first.
+    public init(threads: Int = 0, fontDirectory: String? = nil, cacheBudget: Int = 0,
+                diskCacheDirectory: String? = nil, diskCacheLimit: UInt64 = 0) throws {
         var options = lp_context_options()
         lp_context_options_init(&options)
         options.threads = try cInt(threads, "threads")
         guard cacheBudget >= 0 else { throw argumentError("cacheBudget must not be negative") }
         options.cache_budget = cacheBudget
+        options.disk_cache_limit = diskCacheLimit
         var out: OpaquePointer?
-        let status: lp_status = (fontDirectory ?? "").withCString { dir in
-            if fontDirectory != nil { options.font_dir = dir }
-            return lp_context_create(&options, &out)
+        let status: lp_status = withOptionalCString(fontDirectory) { dir in
+            withOptionalCString(diskCacheDirectory) { cacheDir in
+                options.font_dir = dir
+                options.disk_cache_dir = cacheDir
+                return lp_context_create(&options, &out)
+            }
         }
         try check(status)
         handle = Handle(out!, kind: "context") { lp_context_destroy($0) }
@@ -33,6 +42,17 @@ public final class Context: @unchecked Sendable {
     /// Frees decoded images until each open document keeps at most `bytes` (for a memory warning).
     public func trim(to bytes: Int = 0) throws {
         lp_context_trim(try handle.get(), max(0, bytes))
+    }
+
+    /// Empties the disk cache, after the writes in progress. Throws `.unsupported` when the context has no
+    /// disk cache.
+    public func clearDiskCache() throws {
+        try check(lp_context_clear_disk_cache(try handle.get()))
+    }
+
+    /// Bytes the disk cache uses, after the writes in progress; 0 without a disk cache.
+    public var diskCacheUsage: UInt64 {
+        get throws { lp_context_disk_cache_usage(try handle.get()) }
     }
 
     /// Releases the context now rather than when it is deinitialised. Further calls on it throw.

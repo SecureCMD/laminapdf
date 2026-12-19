@@ -20,6 +20,87 @@ public struct DocumentInfo: Sendable, Equatable {
     public var pdfVersion: Double?
 }
 
+/// Whether the file a document was opened from changed since it was opened (`Document.fileState()`).
+public enum FileState: Int, Sendable {
+    case unchanged = 0
+    /// Its size or modification time differs, or another file now has its path.
+    case changed = 1
+    /// Nothing has its path any more.
+    case missing = 2
+    /// Opened from memory or a read function, or the file cannot be examined.
+    case unknown = 3
+}
+
+/// How the file asks its pages to be laid out at first.
+public enum PageLayout: Int, Sendable {
+    /// One page at a time.
+    case singlePage = 1
+    /// Pages in one continuous column.
+    case oneColumn = 2
+    /// Continuous, two pages side by side, odd pages on the left.
+    case twoColumnLeft = 3
+    /// Continuous, two pages side by side, odd pages on the right.
+    case twoColumnRight = 4
+    /// Two pages at a time, odd pages on the left.
+    case twoPageLeft = 5
+    /// Two pages at a time, odd pages on the right.
+    case twoPageRight = 6
+}
+
+/// Which panel the file asks to be open at first.
+public enum PageMode: Int, Sendable {
+    /// No panel open.
+    case none = 1
+    /// The outline (bookmarks) panel.
+    case outlines = 2
+    /// The page thumbnails.
+    case thumbnails = 3
+    /// Full screen.
+    case fullScreen = 4
+    /// The layers panel.
+    case layers = 5
+    /// The attachments panel.
+    case attachments = 6
+}
+
+/// How the file asks to be shown at first (`Document.viewerPreferences()`). Everything is nil or false when
+/// the file says nothing.
+public struct ViewerPreferences: Sendable, Equatable {
+    /// Pages are read right to left: spreads and page order.
+    public var rightToLeft: Bool
+    /// nil when the file does not say.
+    public var pageLayout: PageLayout?
+    /// nil when the file does not say.
+    public var pageMode: PageMode?
+    /// Show the document's title rather than the file name.
+    public var displayTitle: Bool
+    /// Size the window to the first page.
+    public var fitWindow: Bool
+    public var hideToolbar: Bool
+    public var hideMenubar: Bool
+    public var hideWindowUI: Bool
+
+    public init(rightToLeft: Bool = false, pageLayout: PageLayout? = nil, pageMode: PageMode? = nil,
+                displayTitle: Bool = false, fitWindow: Bool = false, hideToolbar: Bool = false,
+                hideMenubar: Bool = false, hideWindowUI: Bool = false) {
+        self.rightToLeft = rightToLeft
+        self.pageLayout = pageLayout
+        self.pageMode = pageMode
+        self.displayTitle = displayTitle
+        self.fitWindow = fitWindow
+        self.hideToolbar = hideToolbar
+        self.hideMenubar = hideMenubar
+        self.hideWindowUI = hideWindowUI
+    }
+
+    init(_ p: lp_viewer_prefs) {
+        self.init(rightToLeft: flag(p.right_to_left), pageLayout: PageLayout(rawValue: Int(p.page_layout)),
+                  pageMode: PageMode(rawValue: Int(p.page_mode)), displayTitle: flag(p.display_title),
+                  fitWindow: flag(p.fit_window), hideToolbar: flag(p.hide_toolbar), hideMenubar: flag(p.hide_menubar),
+                  hideWindowUI: flag(p.hide_window_ui))
+    }
+}
+
 /// The geometry of a page: its crop box (or media box) in page units of 1/72 inch, and its rotation.
 public struct PageBox: Sendable, Equatable {
     public var x0: Double, y0: Double, x1: Double, y1: Double

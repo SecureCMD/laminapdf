@@ -136,6 +136,21 @@ public final class Document: @unchecked Sendable {
         return buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
+    /// Whether the file the document was opened from (by path or descriptor) changed since it was opened.
+    /// Close the document and open the file again to see the new version.
+    public func fileState() throws -> FileState {
+        FileState(rawValue: Int(lp_document_file_state(try handle.get()).rawValue)) ?? .unknown
+    }
+
+    /// How the file asks to be shown at first (page layout, page mode and viewer preferences). An app may
+    /// use these as the document's defaults; the reader's own choice wins.
+    public func viewerPreferences() throws -> ViewerPreferences {
+        var p = lp_viewer_prefs()
+        lp_viewer_prefs_init(&p)
+        try check(lp_document_viewer_prefs(try handle.get(), &p))
+        return ViewerPreferences(p)
+    }
+
     /// The label of page `index` ("iv", "A-3", …); nil when the document defines none for it.
     public func pageLabel(_ index: Int) throws -> String? {
         let d = try handle.get()

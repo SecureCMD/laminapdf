@@ -839,11 +839,18 @@ private:
             return got > 0;
         }
         double get(int k) {  // k <= 32, normalized to [0, 1]
-            uint64_t v = 0;
-            for (int i = 0; i < k; ++i, ++bit) v = v << 1 | ((p[bit >> 3] >> (7 - (bit & 7))) & 1);
-            return k ? double(v) / double((uint64_t(1) << k) - 1) : 0.0;
+            return k ? double(raw(k)) / double((uint64_t(1) << k) - 1) : 0.0;
         }
-        uint32_t raw(int k) {
+        uint32_t raw(int k) {  // k <= 32
+            if (k <= 0) return 0;
+            const size_t at = bit >> 3;
+            if (at + 8 <= n) {  // the next 64 bits at once
+                uint64_t w = 0;
+                for (int i = 0; i < 8; ++i) w = w << 8 | p[at + size_t(i)];
+                const uint32_t v = uint32_t((w << (bit & 7)) >> (64 - k));
+                bit += size_t(k);
+                return v;
+            }
             uint32_t v = 0;
             for (int i = 0; i < k; ++i, ++bit) v = v << 1 | ((p[bit >> 3] >> (7 - (bit & 7))) & 1);
             return v;
@@ -991,7 +998,7 @@ private:
         // A Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
         std::vector<uint8_t> data;
         std::unique_ptr<InflatePipe> reader;
-        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st);
+        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         float t0 = 0, t1 = 1;

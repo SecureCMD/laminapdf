@@ -165,7 +165,6 @@ public:
     uint32_t nextSize();
     // The page object's reference; false when the page is not an indirect object of the page tree.
     bool pageRef(size_t i, RefId& out);
-    uint64_t startXref() const { return startXref_; }
 
 private:
     Document();

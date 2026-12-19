@@ -229,6 +229,30 @@ public sealed class PdfDocument : IDisposable
     /// <summary>The document has edits not saved yet.</summary>
     public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
 
+    /// <summary>Takes back the newest edit (annotations or form field values) and returns the page it changed, or null
+    /// when it changed none.</summary>
+    /// <exception cref="LaminaException">There is nothing to take back (<see cref="Status.Argument"/>).</exception>
+    public int? Undo()
+    {
+        LaminaException.Check(Native.lp_document_undo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>Makes again the edit <see cref="Undo"/> last took back and returns the page it changed, or null when it
+    /// changed none. A new edit drops the edits that could be made again.</summary>
+    /// <exception cref="LaminaException">There is nothing to make again (<see cref="Status.Argument"/>).</exception>
+    public int? Redo()
+    {
+        LaminaException.Check(Native.lp_document_redo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>The edits <see cref="Undo"/> can take back.</summary>
+    public int UndoCount => Native.lp_document_undo_count(Handle);
+
+    /// <summary>The edits <see cref="Redo"/> can make again.</summary>
+    public int RedoCount => Native.lp_document_redo_count(Handle);
+
     /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
     /// document's defaults; the reader's own choice wins.</summary>
     public ViewerPreferences ViewerPreferences

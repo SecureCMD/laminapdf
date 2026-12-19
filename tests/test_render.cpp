@@ -619,6 +619,22 @@ TEST_CASE("render: a large RGB image reduced while it is inflated matches the sa
     CHECK(B(plain.at(100, 100)) > 0x80);
 }
 
+TEST_CASE("render: overlapping transparency groups in one band each start from a clear layer") {
+    // Two groups at half alpha whose boxes overlap; the second paints only the right part of its box,
+    // so nothing of the first may show through it there.
+    const std::string grp = "/Type /XObject /Subtype /Form /Group << /S /Transparency >> ";
+    Rendered r = render(onePage("/GS0 gs /F1 Do /F2 Do", "/XObject << /F1 5 0 R /F2 6 0 R >> /ExtGState << /GS0 7 0 R >>", "",
+                                {streamObj(grp + "/BBox [10 40 30 60]", "0 0 1 rg 10 40 20 20 re f 10 40 10 20 re f"),
+                                 streamObj(grp + "/BBox [20 40 40 60]", "1 0 0 rg 30 40 10 20 re f 30 40 5 20 re f"),
+                                 "<< /Type /ExtGState /ca 0.5 >>"}));
+    CHECK(r.ok);
+    CHECK(near(r.at(5, 50), 255, 255, 255));
+    CHECK(near(r.at(15, 50), 127, 127, 255, 4));
+    CHECK(near(r.at(25, 50), 127, 127, 255, 4));
+    CHECK(near(r.at(35, 50), 255, 127, 127, 4));
+    CHECK(near(r.at(45, 50), 255, 255, 255));
+}
+
 TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
     // 400 hairlines across a 100 px page are 4 per pixel: drawn as full one-pixel lines they would paint
     // the page solid black. A single hairline keeps its full weight.

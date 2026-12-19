@@ -212,6 +212,25 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Reads the rest of the page tree, so that <see cref="PageCount"/> is final.</summary>
     public void CompletePages() => LaminaException.Check(Native.lp_document_complete_pages(Handle));
 
+    /// <summary>Whether the file the document was opened from (by path or file handle) changed since it was opened. Dispose
+    /// the document and open the file again to see the new version.</summary>
+    public FileState FileState => (FileState)Native.lp_document_file_state(Handle);
+
+    /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
+    /// document's defaults; the reader's own choice wins.</summary>
+    public ViewerPreferences ViewerPreferences
+    {
+        get
+        {
+            ViewerPrefsNative p = default;
+            Native.lp_viewer_prefs_init(ref p);
+            LaminaException.Check(Native.lp_document_viewer_prefs(Handle, ref p));
+            return new ViewerPreferences(p.right_to_left != 0, (PageLayout)p.page_layout, (PageMode)p.page_mode,
+                                         p.display_title != 0, p.fit_window != 0, p.hide_toolbar != 0, p.hide_menubar != 0,
+                                         p.hide_window_ui != 0);
+        }
+    }
+
     /// <summary>
     /// An identity of the file as 64 hexadecimal digits, for caches and remembered view state: the same for the same
     /// bytes wherever the file is; an incremental save changes it. Not a checksum of the whole file.

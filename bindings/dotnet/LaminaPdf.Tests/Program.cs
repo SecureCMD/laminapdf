@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using LaminaPdf;
 
@@ -801,6 +802,168 @@ else
     Check(first.FormFields().Single(f => f.Name == "Name").Value == "");
     Check(first.PageCount == 1);
     Check(Throws<LaminaException>(() => first.OpenRevision(1))?.Status == Status.Argument);
+}
+
+// ---- viewer preferences and file state
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /PageLayout /TwoColumnRight /PageMode /UseOutlines /ViewerPreferences << /Direction /R2L /DisplayDocTitle true /FitWindow true /HideToolbar true /HideMenubar false /HideWindowUI true >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    ]));
+    Check(doc.ViewerPreferences == new ViewerPreferences(true, PageLayout.TwoColumnRight, PageMode.Outlines, true, true, true, false, true),
+          doc.ViewerPreferences.ToString());
+    using var plain = PdfDocument.Open(ctx, BuildPdf());
+    Check(plain.ViewerPreferences == default && plain.FileState == FileState.Unknown);  // from memory
+}
+{
+    string path = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-state-{Environment.ProcessId}.pdf");
+    File.WriteAllBytes(path, BuildPdf());
+    using var doc = PdfDocument.Open(ctx, path);
+    Check(doc.FileState == FileState.Unchanged);
+    using (var f = new FileStream(path, FileMode.Append)) f.Write("% appended\n"u8);
+    Check(doc.FileState == FileState.Changed);
+    File.Delete(path);
+    Check(doc.FileState == FileState.Missing);
+    Check(doc.PageCount == 2);  // still readable
+}
+
+// ---- view
+{
+    string cacheDir = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-cache-{Environment.ProcessId}");
+    using var cached = new LaminaContext(threads: 2, diskCacheDirectory: cacheDir);
+    Check(cached.DiskCacheUsage == 0);
+    Check(ctx.DiskCacheUsage == 0 && Throws<LaminaException>(() => ctx.ClearDiskCache())?.Status == Status.Unsupported);
+
+    // three square pages: red, green, blue
+    string[] colours = ["1 0 0", "0 1 0", "0 0 1"];
+    var objects = new List<string> { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>" };
+    foreach (string c in colours)
+    {
+        objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {objects.Count + 2} 0 R >>");
+        objects.Add(Strm("", $"{c} rg 0 0 200 200 re f"));
+    }
+    byte[] file = Build(objects);
+    ViewRect[] layout = [new(0, 0, 200, 200), new(0, 210, 200, 200), new(0, 420, 200, 200)];
+    var options = new ViewOptions { Threads = 2, TileSize = 64, PreviewSize = 32, Format = PixelFormat.Rgba8 };
+    var viewport = new Viewport(0, 0, 200, 410, 1);
+
+    // Runs a view until it is complete and idle; returns the tiles the app holds and the last draw list.
+    (Dictionary<ulong, ReadyTile> Held, ViewDrawList List) Settle(PdfView view, SemaphoreSlim signal)
+    {
+        var held = new Dictionary<ulong, ReadyTile>();
+        ViewDrawList list = view.DrawList();
+        var until = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < until)
+        {
+            signal.Wait(50);
+            foreach (ReadyTile t in view.TakeReady()) held[t.Tile.Id] = t;
+            foreach (ulong id in view.TakeEvicted()) held.Remove(id);
+            view.Update(viewport);
+            list = view.DrawList();
+            if (list.IsComplete && !list.IsBusy) break;
+        }
+        return (held, list);
+    }
+
+    int wakes = 0;
+    using (var signal = new SemaphoreSlim(0))
+    {
+        var doc = PdfDocument.Open(cached, file);
+        var view = new PdfView(doc, options, () =>
+        {
+            Interlocked.Increment(ref wakes);
+            signal.Release();
+        });
+        doc.Dispose();  // the view keeps the document open
+        Check(view.Document == doc);
+        view.SetLayout(layout);
+        view.SetRender(0xFFFFFFFF, new RenderOptions());
+        view.Update(viewport);
+        var (held, list) = Settle(view, signal);
+        Check(list.IsComplete && !list.IsBusy, list.State.ToString());
+        Check(Volatile.Read(ref wakes) > 0);
+        Check(list.Items.Count > 0 && list.Items.All(d => held.ContainsKey(d.Id)));
+        Check(held.Values.All(t => t.Tile.Stride == t.Tile.PixelWidth * 4 && t.Pixels.Length == t.Tile.Stride * t.Tile.PixelHeight &&
+                                   t.Tile.Format == PixelFormat.Rgba8 && t.Tile.Id != 0));
+        Check(held.Values.Any(t => t.Tile.IsPreview) && held.Values.Any(t => !t.Tile.IsPreview));
+        // each sharp tile shows its page's colour
+        bool coloured = true;
+        foreach (ReadyTile t in held.Values.Where(t => !t.Tile.IsPreview && t.Tile.Page < 2))
+        {
+            int at = (t.Tile.PixelHeight / 2 * t.Tile.PixelWidth + t.Tile.PixelWidth / 2) * 4;
+            byte[] want = t.Tile.Page == 0 ? [255, 0, 0, 255] : [0, 255, 0, 255];
+            coloured &= t.Pixels.AsSpan(at, 4).SequenceEqual(want);
+        }
+        Check(coloured);
+        // the sharp tiles cover page 0
+        var sharp0 = held.Values.Where(t => !t.Tile.IsPreview && t.Tile.Page == 0 && t.Tile.Level == list.Items.Select(d => held[d.Id].Tile.Level).Max()).ToList();
+        Check(sharp0.Sum(t => (double)t.Tile.Width * t.Tile.Height) >= 200 * 200 - 1e-6, sharp0.Count.ToString());
+
+        ViewStats stats = view.Stats;
+        Check(stats is { Rendered: > 0, Tiles: > 0, Previews: > 0, Queued: 0, Rendering: 0, HeldBack: 0, Cancelled: >= 0 }, stats.ToString());
+        Check(stats.Budget == 256L << 20 && stats.Bytes > 0 && stats.Bytes <= stats.Budget && stats.PixelBytes == 0, stats.ToString());
+        Check(stats.Updates >= 2 && stats.QueuedByPriority.Count == 4 && stats.QueuedByPriority.All(q => q == 0));
+        Check(stats.RenderMilliseconds >= 0 && stats.RenderMillisecondsMax >= stats.RenderMillisecondsP95 && stats.PageLoads > 0);
+        Check(stats.ScreenWanted >= stats.ScreenPresent && stats.ScreenPresent > 0);
+
+        var infos = view.TileInfos();
+        Check(infos.Count == stats.Tiles + stats.Previews && infos.All(i => i.State == TileState.Drawable && i.Priority == -1));
+        Check(infos.Count == held.Count && infos.All(i => i.Width > 0 && i.Height > 0 && i.Milliseconds >= 0));
+        Check(infos.Count(i => i.Level == PdfView.PreviewLevel) == stats.Previews);
+
+        // a change of look evicts every tile
+        view.SetRender(0xFFFFFFFF, new RenderOptions { Look = Look.Night });
+        var evicted = view.TakeEvicted();
+        Check(evicted.Count == held.Count && evicted.All(held.ContainsKey));
+        var again = Settle(view, signal);
+        Check(again.List.IsComplete && again.Held.Values.All(t => !held.ContainsKey(t.Tile.Id)));
+        int spanTiles = view.TakeReady((in ViewTile _, ReadOnlySpan<byte> _) => { });
+        Check(spanTiles == 0);
+
+        Check(Throws<LaminaException>(() => view.Update(viewport with { Scale = 0 }))?.Status == Status.Argument);
+        view.Dispose();
+        view.Dispose();
+        Throws<ObjectDisposedException>(() => view.Update(viewport));
+    }
+    Check(cached.DiskCacheUsage > 0);
+
+    // a second view of the same file reads its tiles back from the disk cache
+    using (var doc = PdfDocument.Open(cached, file))
+    using (var signal = new SemaphoreSlim(0))
+    using (var view = new PdfView(doc, options, () => signal.Release()))
+    {
+        view.SetLayout(layout);
+        view.Update(viewport);
+        var (held, list) = Settle(view, signal);
+        Check(list.IsComplete && view.Stats.FromDisk > 0, view.Stats.ToString());
+        Check(view.TileInfos().Any(i => i.FromDisk) && view.Stats.DiskUsage > 0);
+        // tiles taken through a span handler
+        view.SetRender(0xFF000000);
+        int taken = 0;
+        bool sized = true;
+        var until = DateTime.UtcNow.AddSeconds(20);
+        while (taken == 0 && DateTime.UtcNow < until)
+        {
+            signal.Wait(50);
+            view.Update(viewport);
+            taken += view.TakeReady((in ViewTile t, ReadOnlySpan<byte> px) => sized &= px.Length == t.Stride * t.PixelHeight);
+        }
+        Check(taken > 0 && sized);
+        Settle(view, signal);
+        Check(view.Stats.PixelBytes == 0, view.Stats.ToString());  // every taken tile's pixels were freed
+    }
+    cached.ClearDiskCache();
+    Check(cached.DiskCacheUsage == 0);
+
+    using (var doc = PdfDocument.Open(ctx, file))
+    {
+        Check(Throws<LaminaException>(() => new PdfView(doc, new ViewOptions { TileSize = 8 }))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => new PdfView(doc, new ViewOptions { PreviewSize = -1 }))?.Status == Status.Argument);
+        using var view = new PdfView(doc);  // no wake callback, no disk cache
+        Check(view.DrawList().Items.Count == 0 && view.Stats.DiskUsage == 0 && view.TakeEvicted().Count == 0);
+    }
+    Directory.Delete(cacheDir, true);
 }
 
 // errors at open

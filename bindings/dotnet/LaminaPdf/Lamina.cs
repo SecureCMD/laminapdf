@@ -81,26 +81,41 @@ public sealed class LaminaContext : IDisposable
     /// <param name="threads">Default threads per call; 0 for the number of cores.</param>
     /// <param name="fontDirectory">A folder of fonts used for fonts the documents do not embed; null for none.</param>
     /// <param name="cacheBudget">Bytes of decoded images kept per document; 0 keeps them until trimmed.</param>
-    public LaminaContext(int threads = 0, string? fontDirectory = null, long cacheBudget = 0)
+    /// <param name="diskCacheDirectory">A folder where views (<see cref="PdfView"/>) keep page images between runs, created
+    /// if missing; null for none. Best in a folder the system may clear and does not back up.</param>
+    /// <param name="diskCacheLimit">Bytes the disk cache may use; 0 for 1 GB. The least recently used images go first.</param>
+    public LaminaContext(int threads = 0, string? fontDirectory = null, long cacheBudget = 0, string? diskCacheDirectory = null,
+                         long diskCacheLimit = 0)
     {
         ContextOptions o = default;
         Native.lp_context_options_init(ref o);
         o.threads = threads;
         o.cache_budget = (nuint)Math.Max(0, cacheBudget);
+        o.disk_cache_limit = (ulong)Math.Max(0, diskCacheLimit);
         IntPtr dir = fontDirectory is null ? IntPtr.Zero : Marshal.StringToCoTaskMemUTF8(fontDirectory);
+        IntPtr disk = diskCacheDirectory is null ? IntPtr.Zero : Marshal.StringToCoTaskMemUTF8(diskCacheDirectory);
         try
         {
             o.font_dir = dir;
+            o.disk_cache_dir = disk;
             LaminaException.Check(Native.lp_context_create(ref o, out Handle));
         }
         finally
         {
             Marshal.FreeCoTaskMem(dir);
+            Marshal.FreeCoTaskMem(disk);
         }
     }
 
     /// <summary>Releases cached decoded images until at most <paramref name="targetBytes"/> remain.</summary>
     public void Trim(long targetBytes = 0) => Native.lp_context_trim(Handle, (nuint)Math.Max(0, targetBytes));
+
+    /// <summary>Empties the disk cache, after the writes in progress.</summary>
+    /// <exception cref="LaminaException">The context has no disk cache (<see cref="Status.Unsupported"/>).</exception>
+    public void ClearDiskCache() => LaminaException.Check(Native.lp_context_clear_disk_cache(Handle));
+
+    /// <summary>Bytes the disk cache uses, after the writes in progress; 0 without a disk cache.</summary>
+    public long DiskCacheUsage => (long)Math.Min(Native.lp_context_disk_cache_usage(Handle), long.MaxValue);
 
     /// <inheritdoc/>
     public void Dispose() => Handle.Dispose();

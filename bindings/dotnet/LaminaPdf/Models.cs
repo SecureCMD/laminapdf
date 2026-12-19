@@ -837,3 +837,66 @@ public readonly record struct TextFont(string Name, FontStyle Style);
 /// <param name="Index">The first character of the match in the page's text.</param>
 /// <param name="Count">Characters in the match.</param>
 public readonly record struct TextMatch(int Page, int Index, int Count);
+
+/// <summary>Whether a document's file changed since it was opened (<see cref="PdfDocument.FileState"/>).</summary>
+public enum FileState
+{
+    /// <summary>As it was when opened.</summary>
+    Unchanged = 0,
+    /// <summary>Its size or modification time differs, or another file now has its path.</summary>
+    Changed = 1,
+    /// <summary>Nothing has its path any more.</summary>
+    Missing = 2,
+    /// <summary>Opened from memory, a stream or a read callback, or the file cannot be examined.</summary>
+    Unknown = 3,
+}
+
+/// <summary>How the file asks its pages to be laid out (<see cref="ViewerPreferences.PageLayout"/>).</summary>
+public enum PageLayout
+{
+    /// <summary>The file does not say.</summary>
+    Unset = 0,
+    /// <summary>One page at a time.</summary>
+    SinglePage = 1,
+    /// <summary>Pages in one continuous column.</summary>
+    OneColumn = 2,
+    /// <summary>Continuous, two pages side by side, odd pages on the left.</summary>
+    TwoColumnLeft = 3,
+    /// <summary>Continuous, two pages side by side, odd pages on the right.</summary>
+    TwoColumnRight = 4,
+    /// <summary>Two pages at a time, odd pages on the left.</summary>
+    TwoPageLeft = 5,
+    /// <summary>Two pages at a time, odd pages on the right.</summary>
+    TwoPageRight = 6,
+}
+
+/// <summary>What the file asks to be shown with its pages (<see cref="ViewerPreferences.PageMode"/>).</summary>
+public enum PageMode
+{
+    /// <summary>The file does not say.</summary>
+    Unset = 0,
+    /// <summary>No panel open.</summary>
+    None = 1,
+    /// <summary>The outline (bookmarks) panel open.</summary>
+    Outlines = 2,
+    /// <summary>The page thumbnails open.</summary>
+    Thumbnails = 3,
+    /// <summary>Full screen.</summary>
+    FullScreen = 4,
+    /// <summary>The layers panel open.</summary>
+    Layers = 5,
+    /// <summary>The attachments panel open.</summary>
+    Attachments = 6,
+}
+
+/// <summary>How a file asks to be shown at first (<see cref="PdfDocument.ViewerPreferences"/>).</summary>
+/// <param name="RightToLeft">Pages are read right to left: spreads and page order.</param>
+/// <param name="PageLayout">How pages are laid out.</param>
+/// <param name="PageMode">The panel shown with the pages.</param>
+/// <param name="DisplayTitle">Show the document's title rather than the file name.</param>
+/// <param name="FitWindow">Size the window to the first page.</param>
+/// <param name="HideToolbar">Hide the toolbar.</param>
+/// <param name="HideMenubar">Hide the menu bar.</param>
+/// <param name="HideWindowUI">Hide the window's controls.</param>
+public readonly record struct ViewerPreferences(bool RightToLeft, PageLayout PageLayout, PageMode PageMode, bool DisplayTitle,
+                                                bool FitWindow, bool HideToolbar, bool HideMenubar, bool HideWindowUI);

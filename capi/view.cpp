@@ -164,6 +164,9 @@ struct lp_view {
     size_t pagesKept = 8;
 
     int rendering = 0;
+    int active = 1;        // threads allowed to render
+    int prefetch = 8;      // screens ahead
+    bool background = true;
     int64_t rendered = 0, cancelled = 0, renderMicros = 0, renderCount = 0, fromDisk = 0;
     // Diagnostics.
     int64_t previewMicros = 0, previewCount = 0, pageLoads = 0, pageLoadMicros = 0, diskMisses = 0,
@@ -272,6 +275,11 @@ uint64_t diskKey(lp_view* v, const Key& k, int fullW, int fullH) {
     return h.h;
 }
 
+// Called with v->m held: queued work that waits for memory to be freed or for the motion to stop.
+bool heldBack(lp_view* v, const Job& j) {
+    return (j.cls >= 2 && v->bytes >= v->opt.memory_budget) || (j.cls == 3 && (v->vp.flags & LP_VIEWPORT_MOVING));
+}
+
 bool valid(lp_view* v, const Key& k) {
     if (k.page < 0 || k.page >= int(v->rects.size())) return false;
     const Rect& r = v->rects[size_t(k.page)];
@@ -356,11 +364,13 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     const bool preview = key.level == LP_VIEW_PREVIEW;
     DiskCache* disk = nullptr;
     uint64_t dkey = 0;
+    int active = 1;
     {
         std::lock_guard<std::mutex> lk(v->m);
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
+        active = v->active;
         box = boxOf(v, key.page);
         if (v->disk && v->diskParams && (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
             disk = v->disk;
@@ -421,7 +431,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         m[5] -= py;
         std::memcpy(params.matrix, m, sizeof m);
         // A preview is one job for a whole page: on a heavy page it would come last; it takes a few threads.
-        params.threads = preview ? std::min(4, int(v->threads.size())) : 1;
+        params.threads = preview ? std::max(1, std::min(4, active)) : 1;
         params.cancel = cancel;
         params.dither_x = px;
         params.dither_y = py;
@@ -494,16 +504,19 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     if (woke && v->opt.wake) v->opt.wake(v->opt.user);
 }
 
-void worker(lp_view* v) {
+void worker(lp_view* v, int index) {
     lp_cancel* cancel = nullptr;
     if (lp_cancel_create(&cancel) != LP_OK) return;
     std::unique_lock<std::mutex> lk(v->m);
     while (!v->stop) {
+        if (index >= v->active) {  // resting while fewer threads are wanted
+            v->cv.wait(lk);
+            continue;
+        }
         Job job;
         bool found = false;
         // Beyond the budget only what the screen and the target need is rendered: other work is passed over
         // (kept for when memory is freed), not waited for.
-        const bool full = v->bytes >= v->opt.memory_budget;
         for (size_t i = v->head; i < v->queue.size(); ++i) {
             Job& j = v->queue[i];
             if (!j.done && (v->tiles.count(j.key) || v->inFlight.count(j.key) || !valid(v, j.key))) j.done = true;
@@ -511,7 +524,7 @@ void worker(lp_view* v) {
                 if (i == v->head) ++v->head;
                 continue;
             }
-            if (full && j.cls >= 2) continue;
+            if (heldBack(v, j)) continue;
             j.done = true;
             if (i == v->head) ++v->head;
             job = j;
@@ -613,7 +626,7 @@ void schedule(lp_view* v) {
         for (int pg : target) add(Key{pg, LP_VIEW_PREVIEW, 0, 0}, 1);
         // Along the motion: the pages the next half second crosses, nearest first.
         const double reach = std::max(1.0, speed * 0.5 / std::max(std::abs(dx) * view.w + std::abs(dy) * view.h, 1e-9));
-        const int steps = int(std::min(8.0, std::ceil(reach)));
+        const int steps = int(std::min(double(v->prefetch), std::ceil(reach)));
         for (int k = 1; k <= steps; ++k) {
             const Rect a{view.x + dx * view.w * k, view.y + dy * view.h * k, view.w, view.h};
             std::vector<int> pages;
@@ -623,10 +636,10 @@ void schedule(lp_view* v) {
     }
     if (!fast) addTiles(0, visible, v->level, view);
     if (p.target_scale > 0) addTiles(1, target, levelFor(p.target_scale), t);
-    if (!fast) addTiles(2, ahead, v->level, next);
+    if (!fast && v->prefetch > 0) addTiles(2, ahead, v->level, next);
 
     // 3: previews of every page, outward from the screen, as many as a quarter of the budget holds.
-    if (previews) {
+    if (previews && v->background) {
         const int n = int(v->rects.size());
         const size_t each = size_t(v->opt.preview_size) * size_t(v->opt.preview_size) * 4;
         const size_t most = std::max<size_t>(1, v->opt.memory_budget / 4 / std::max<size_t>(each, 1));
@@ -718,7 +731,8 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
             h.add(o.preview_size);
             v->salt = h.h;
         }
-        for (int i = 0; i < threads; ++i) v->threads.emplace_back(worker, v);
+        v->active = threads;
+        for (int i = 0; i < threads; ++i) v->threads.emplace_back(worker, v, i);
     } catch (...) {
         if (v) lp_view_destroy(v);
         return fail(LP_ERR_MEMORY, "out of memory");
@@ -799,6 +813,32 @@ lp_status lp_view_set_render(lp_view* v, const lp_render_params* params) {
             evictPage(v, i);
         }
         schedule(v);
+    }
+    v->cv.notify_all();
+    return LP_OK;
+}
+
+void lp_view_tuning_init(lp_view_tuning* t) {
+    if (!t) return;
+    std::memset(t, 0, sizeof *t);
+    t->size = sizeof *t;
+    t->prefetch = 8;
+    t->background = 1;
+}
+
+lp_status lp_view_tune(lp_view* v, const lp_view_tuning* t) {
+    if (!v || !t || t->size < sizeof(lp_view_tuning)) return fail(LP_ERR_ARGUMENT, "null argument or tuning size too small");
+    if (t->threads < 0 || t->prefetch < 0 || t->prefetch > 8)
+        return fail(LP_ERR_ARGUMENT, "threads is 0 or more; prefetch is 0-8");
+    try {
+        std::lock_guard<std::mutex> lk(v->m);
+        const int all = int(v->threads.size());
+        v->active = t->threads == 0 ? all : std::min(t->threads, all);
+        v->prefetch = t->prefetch;
+        v->background = t->background != 0;
+        schedule(v);
+    } catch (const std::bad_alloc&) {
+        return fail(LP_ERR_MEMORY, "out of memory");
     }
     v->cv.notify_all();
     return LP_OK;
@@ -901,10 +941,9 @@ int lp_view_draw_list(lp_view* v, lp_view_draw* out, int cap, uint32_t* state) {
     std::lock_guard<std::mutex> lk(v->m);
     uint32_t st = 0;
     if (v->rendering > 0 || v->head < v->queue.size()) {
-        // Work the budget holds back (prefetch, background) does not count.
-        const bool full = v->bytes >= v->opt.memory_budget;
+        // Work held back (by the budget, or background work during motion) does not count.
         for (size_t i = v->head; i < v->queue.size() && !(st & LP_VIEW_BUSY); ++i)
-            if ((!full || v->queue[i].cls < 2) && !v->tiles.count(v->queue[i].key) && valid(v, v->queue[i].key))
+            if (!heldBack(v, v->queue[i]) && !v->tiles.count(v->queue[i].key) && valid(v, v->queue[i].key))
                 st |= LP_VIEW_BUSY;
         if (v->rendering > 0) st |= LP_VIEW_BUSY;
     }
@@ -991,13 +1030,12 @@ void lp_view_get_stats(lp_view* v, lp_view_stats* s) {
     s->size = size;
     std::lock_guard<std::mutex> lk(v->m);
     int queued = 0;
-    const bool full = v->bytes >= v->opt.memory_budget;
     for (size_t i = v->head; i < v->queue.size(); ++i) {
         const Job& j = v->queue[i];
         if (v->tiles.count(j.key) || v->inFlight.count(j.key) || !valid(v, j.key)) continue;
         ++queued;
         ++s->queued_by_priority[std::clamp(j.cls, 0, 3)];
-        if (full && j.cls >= 2) ++s->held_back;
+        if (heldBack(v, j)) ++s->held_back;
     }
     s->queued = queued;
     s->rendering = v->rendering;
@@ -1065,13 +1103,12 @@ int lp_view_tile_infos(lp_view* v, lp_view_tile_info* out, int cap) {
         if (!t->taken) emit(k, LP_TILE_READY, -1, t.get());
     for (auto& [k, f] : v->inFlight)
         if (valid(v, k)) emit(k, LP_TILE_RENDERING, -1, nullptr);
-    const bool full = v->bytes >= v->opt.memory_budget;
     for (int cls = 0; cls <= 3; ++cls)
         for (size_t i = v->head; i < v->queue.size(); ++i) {
             const Job& j = v->queue[i];
             if (std::clamp(j.cls, 0, 3) != cls || v->tiles.count(j.key) || v->inFlight.count(j.key) || !valid(v, j.key))
                 continue;
-            emit(j.key, full && j.cls >= 2 ? LP_TILE_HELD_BACK : LP_TILE_QUEUED, cls, nullptr);
+            emit(j.key, heldBack(v, j) ? LP_TILE_HELD_BACK : LP_TILE_QUEUED, cls, nullptr);
         }
     return n;
 }

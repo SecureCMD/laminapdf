@@ -1188,6 +1188,18 @@ enum {
    listed. */
 LP_API int lp_view_draw_list(lp_view* view, lp_view_draw* out, int cap, uint32_t* state);
 
+/* How hard the view works, changeable at any time (battery saver, heat, a busy app). */
+typedef struct lp_view_tuning {
+    uint32_t size;
+    int threads;     /* render threads at work, 1 to those created; 0 = all                                 */
+    int prefetch;    /* screens rendered ahead along the motion, 0-8; default 8 (0: none, the screen only)  */
+    int background;  /* 1 = previews of pages away from the screen while nothing else is waiting (default); */
+                     /* they wait while the viewport moves                                                  */
+} lp_view_tuning;
+
+LP_API void lp_view_tuning_init(lp_view_tuning* tuning);
+LP_API lp_status lp_view_tune(lp_view* view, const lp_view_tuning* tuning);
+
 typedef struct lp_view_stats {
     uint32_t size;
     int queued, rendering;        /* tile jobs waiting and running                                         */
@@ -1201,7 +1213,8 @@ typedef struct lp_view_stats {
     /* For a developer overlay. Counts are since creation; times in milliseconds.                          */
     int queued_by_priority[4];    /* waiting jobs: 0 screen, 1 zoom target, 2 ahead of the motion,        */
                                   /* 3 background previews                                                */
-    int held_back;                /* waiting jobs the memory budget holds back                            */
+    int held_back;                /* waiting jobs held back: by the memory budget, or background work     */
+                                  /* while the viewport moves                                             */
     size_t budget;                /* the memory budget                                                    */
     size_t pixel_bytes;           /* tile pixels the view itself still holds (not yet freed by the app)   */
     double render_ms_p95, render_ms_max; /* over the last 256 renders                                     */
@@ -1226,7 +1239,7 @@ enum {
     LP_TILE_READY = 1,     /* finished, not taken yet                                                     */
     LP_TILE_RENDERING = 2,
     LP_TILE_QUEUED = 3,
-    LP_TILE_HELD_BACK = 4  /* queued, but the memory budget holds it back                                 */
+    LP_TILE_HELD_BACK = 4  /* queued, held back by the memory budget or (background) by motion            */
 };
 
 typedef struct lp_view_tile_info {

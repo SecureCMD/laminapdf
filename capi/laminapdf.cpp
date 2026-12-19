@@ -1682,9 +1682,9 @@ std::string pdfDateNow() {
 #else
     gmtime_r(&t, &u);
 #endif
-    char b[32];
-    std::snprintf(b, sizeof b, "D:%04d%02d%02d%02d%02d%02dZ", u.tm_year + 1900, u.tm_mon + 1, u.tm_mday, u.tm_hour,
-                  u.tm_min, u.tm_sec);
+    char b[96];
+    std::snprintf(b, sizeof b, "D:%04d%02d%02d%02d%02d%02dZ", std::clamp(u.tm_year + 1900, 0, 9999), u.tm_mon + 1,
+                  u.tm_mday, u.tm_hour, u.tm_min, u.tm_sec);
     return b;
 }
 

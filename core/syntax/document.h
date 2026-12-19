@@ -149,6 +149,22 @@ public:
     const Stream* internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                const Dict* res);
 
+    // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
+    // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
+    std::unique_lock<std::recursive_mutex> editLock() { return std::unique_lock<std::recursive_mutex>(mu_); }
+    uint32_t newObjectNumber();                    // under editLock()
+    void setObject(uint32_t num, const Obj& value);  // under editLock()
+    // Objects set since the last markSaved(), ascending.
+    std::vector<uint32_t> unsavedObjects();
+    void markSaved();
+    // The generation number to write an object under: as the file gives it, 0 for new objects.
+    uint16_t objectGeneration(uint32_t num);
+    // /Size of the next cross-reference section: one more than the highest object number.
+    uint32_t nextSize();
+    // The page object's reference; false when the page is not an indirect object of the page tree.
+    bool pageRef(size_t i, RefId& out);
+    uint64_t startXref() const { return startXref_; }
+
 private:
     Document();
     bool load(std::string& err, const std::string& password);
@@ -156,7 +172,7 @@ private:
     struct XEntry {        // 16 bytes: documents may hold millions
         uint64_t off = 0;  // file offset, or the object stream's number
         uint32_t idx = 0;  // index inside the object stream
-        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream
+        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream, 3 set by an edit
     };
     struct ObjStm {
         explicit ObjStm(std::pmr::memory_resource* r) : data(r) {}
@@ -256,6 +272,10 @@ private:
     std::unordered_set<uint64_t> repairSeen_;
     bool scanned_ = false;  // scanIndex_ built (by relocateObject)
     std::vector<std::pair<uint32_t, uint64_t>> scanIndex_;  // (object number, header offset), sorted
+    std::unordered_map<uint32_t, Obj> edits_;          // values set by edits
+    std::unordered_map<uint32_t, XEntry> replaced_;    // the file's entries of objects set by edits
+    std::vector<uint32_t> unsaved_;
+    uint32_t nextNum_ = 0;
 };
 
 }  // namespace lamina

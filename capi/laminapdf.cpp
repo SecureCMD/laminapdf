@@ -166,6 +166,11 @@ struct lp_document {
     std::once_flag printOnce;
     char print[65] = {};
     FileStamp file;
+    // Edits: the document's generation, one per page (pages known at open), and whether edits are unsaved.
+    std::atomic<uint64_t> gen{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> pageGen;
+    size_t pageGenCount = 0;
+    std::atomic<bool> dirty{false};
     ~lp_document() {
 #ifndef _WIN32
         if (file.fd >= 0) close(file.fd);
@@ -177,6 +182,7 @@ struct lp_page {
     lp_document* doc = nullptr;
     int index = 0;
     int intent = LP_INTENT_VIEW;  // from the load options
+    uint64_t gen = 0;             // the page's generation when loaded
     Page page;
     PageDL pd;
     PageIndex ix;
@@ -324,6 +330,8 @@ lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const cha
     d->images = std::make_unique<ImageStore>();
     d->images->color = d->color.get();
     d->doc = std::move(doc);
+    d->pageGenCount = d->doc->pageCount();
+    d->pageGen = std::make_unique<std::atomic<uint64_t>[]>(std::max<size_t>(d->pageGenCount, 1));
     ctx->refs.fetch_add(1);
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
@@ -850,6 +858,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
     pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
+        pg->gen = lp_document_page_generation(d, index);
         pg->page = d->doc->page(size_t(index));
         pg->index = index;
         if (!pg->page.dict) return fail(LP_ERR_FORMAT, "page not found");
@@ -1601,6 +1610,17 @@ lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     return LP_OK;
     LP_GUARD_END
 }
+
+uint64_t lp_document_generation(const lp_document* d) { return d ? d->gen.load(std::memory_order_acquire) : 0; }
+
+uint64_t lp_document_page_generation(const lp_document* d, int page) {
+    if (!d || page < 0 || size_t(page) >= d->pageGenCount) return 0;
+    return d->pageGen[size_t(page)].load(std::memory_order_acquire);
+}
+
+uint64_t lp_page_generation(const lp_page* page) { return page ? page->gen : 0; }
+
+int lp_document_is_dirty(const lp_document* d) { return d && d->dirty.load(std::memory_order_acquire) ? 1 : 0; }
 
 lp_file_state lp_document_file_state(lp_document* d) {
     if (!d) return LP_FILE_UNKNOWN;

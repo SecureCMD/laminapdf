@@ -152,6 +152,14 @@ typedef enum lp_file_state {
 /* Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close
    the document and open the file again to see the new version. */
 LP_API lp_file_state lp_document_file_state(lp_document* doc);
+/* Edit generations, readable from any thread without waiting for the document: the document's changes with
+   every edit and save, a page's with every edit of that page. A page loaded before an edit of it keeps
+   showing what it showed: load it again when lp_page_generation differs from the page's generation. Pages
+   beyond the page count known at open keep generation 0 and cannot be edited. */
+LP_API uint64_t lp_document_generation(const lp_document* doc);
+LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
+/* 1 when the document has edits not saved yet. */
+LP_API int lp_document_is_dirty(const lp_document* doc);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 
@@ -279,6 +287,8 @@ typedef struct lp_load_options {
 LP_API void lp_load_options_init(lp_load_options* options);
 /* Interprets the page once. options may be NULL for the defaults. */
 LP_API lp_status lp_page_load(lp_document* doc, int index, const lp_load_options* options, lp_page** out);
+/* The page's generation when it was loaded (see lp_document_page_generation). */
+LP_API uint64_t lp_page_generation(const lp_page* page);
 LP_API void lp_page_close(lp_page* page);
 LP_API lp_status lp_page_get_box(const lp_page* page, lp_page_box* out);
 

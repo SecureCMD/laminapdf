@@ -62,7 +62,8 @@ typedef enum lp_status {
     LP_ERR_PASSWORD = 4,    /* encrypted: the password is missing or wrong                               */
     LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
     LP_ERR_MEMORY = 6,
-    LP_ERR_CANCELLED = 7    /* the call's cancel token was fired                                         */
+    LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
+    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (encrypted, or damaged)              */
 } lp_status;
 
 /* Description of the last failure on the calling thread. Valid until the next call on this thread. */
@@ -746,6 +747,45 @@ LP_API int lp_annots_quads(const lp_annots* annots, int index, lp_quad* quads, i
 /* The attached file's contents: copies up to cap bytes and returns the full size; -1 when there is no file
    or it cannot be read. */
 LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, size_t cap);
+
+/* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
+   lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
+   creates and a save keeps. Encrypted and damaged documents take no edits (LP_ERR_READ_ONLY). */
+enum { LP_INK_NORMAL = 0, LP_INK_MULTIPLY = 1 };  /* blend: a pen, or a highlighter */
+enum { LP_ANNOT_ID_MAX = 64 };                    /* bytes an id needs, with its terminating zero */
+
+typedef struct lp_ink_style {
+    uint32_t size;
+    float color[3];  /* RGB, 0..1                                                                      */
+    float width;     /* page units                                                                     */
+    float opacity;   /* 0..1                                                                           */
+    int blend;       /* LP_INK_NORMAL or LP_INK_MULTIPLY                                               */
+} lp_ink_style;
+
+typedef struct lp_ink_stroke {
+    const float* points; /* x, y pairs in page units (the space of lp_annot's rectangle)                */
+    const float* widths; /* one width per point (pen pressure), or NULL for the style's width           */
+    int count;           /* points                                                                     */
+} lp_ink_stroke;
+
+LP_API void lp_ink_style_init(lp_ink_style* style);
+/* Adds an ink annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_ink(lp_document* doc, int page, const lp_ink_stroke* strokes, int stroke_count,
+                                     const lp_ink_style* style, char* id, size_t cap);
+/* Draws an ink annotation again with another style (pressure kept, relative to the width). */
+LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const char* id, const lp_ink_style* style);
+/* Removes an annotation, with its popup, from a page. */
+LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
+
+enum { LP_SAVE_APPEND = 1 };
+/* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are
+   appended, so signatures stay valid. The file the document was opened from is appended to in place
+   (LP_ERR_IO if it changed on disk); any other path gets the whole file. The document then stands for the
+   file written. */
+LP_API lp_status lp_document_save(lp_document* doc, const char* path);
+/* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
+   size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
+LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
 
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;

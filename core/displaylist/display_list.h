@@ -48,6 +48,7 @@ enum : uint8_t {
     kGroup = 32,     // Instance: transparency group (Cmd::paint = 1 + index into PageDL::groups, 0 = none)
     kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
     kStencil = 64,  // Image: ImageMask painted with the fill paint
+    kClipJoin = 64,  // ClipPush: removed together with the clip below it (no q between them)
     kChunked = 128,  // Path/Clip (compact): geometry split into subpath groups with bboxes
     kOneBaseline = 128,  // Glyphs: every glyph on one baseline; positions stored as [y, x0, x1, ...]
 };

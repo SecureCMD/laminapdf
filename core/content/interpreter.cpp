@@ -301,6 +301,7 @@ struct GState {
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
+    int clipLevel = 0;   // clipDepth at the last q (or the start of the content)
     int smaskDepth = 0;  // clipDepth at which the active soft-mask clip was pushed (0: none)
     float tc = 0, tw = 0, th = 1, tl = 0, ts = 0, fs = 0;
     int tr = 0;
@@ -637,7 +638,8 @@ private:
             out_.st.curves += curves;
         }
         if (c.clipPending) {
-            Cmd cmd{Op::ClipPush, uint8_t(c.clipEO ? kClipEvenOdd : 0), c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
+            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0));
+            Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             dl.setBox(cmd, x0, y0, x1, y1);
             dl.cmds.push_back(cmd);
             c.gs.clipDepth++;
@@ -1575,6 +1577,7 @@ private:
                 GState g0 = inner;
                 g0.ctm = fm;
                 g0.clipDepth = 0;
+                g0.clipLevel = 0;
                 g0.smaskDepth = 0;
                 g0.ocgBase = 0;  // the Instance command carries the enclosing group
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
@@ -1596,6 +1599,7 @@ private:
             GState g0 = c.gs;
             g0.ctm = fm.mul(c.gs.ctm);
             g0.clipDepth = c.gs.clipDepth;
+            g0.clipLevel = c.gs.clipDepth;
             g0.ocgBase = xocg;
             int before = c.gs.clipDepth;
             runForm(so.s, fres, c.dl, g0, c.depth + 1, hasBB ? bb : nullptr, g0.ctm);
@@ -2206,7 +2210,10 @@ private:
             // ---- state
             case K("q"):
                 out_.st.qOps++;
-                if (c.stack.size() < 256) c.stack.push_back(g);
+                if (c.stack.size() < 256) {
+                    c.stack.push_back(g);
+                    g.clipLevel = g.clipDepth;
+                }
                 break;
             case K("Q"):
                 if (!c.stack.empty()) {

@@ -679,6 +679,38 @@ JNIEXPORT jboolean FN(documentIsDirty)(JNIEnv* env, jclass cls, jlong h) {
     return lp_document_is_dirty(PTR(lp_document, h)) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* The page the step changed, or -1. */
+JNIEXPORT jint FN(documentUndo)(JNIEnv* env, jclass cls, jlong h) {
+    int page = -1;
+    lp_status s;
+    (void)cls;
+    s = lp_document_undo(PTR(lp_document, h), &page);
+    if (s != LP_OK) throw_status(env, s);
+    return (jint)page;
+}
+
+/* The page the step changed, or -1. */
+JNIEXPORT jint FN(documentRedo)(JNIEnv* env, jclass cls, jlong h) {
+    int page = -1;
+    lp_status s;
+    (void)cls;
+    s = lp_document_redo(PTR(lp_document, h), &page);
+    if (s != LP_OK) throw_status(env, s);
+    return (jint)page;
+}
+
+JNIEXPORT jint FN(documentUndoCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_document_undo_count(PTR(lp_document, h));
+}
+
+JNIEXPORT jint FN(documentRedoCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_document_redo_count(PTR(lp_document, h));
+}
+
 /* right_to_left, page_layout, page_mode, display_title, fit_window, hide_toolbar, hide_menubar, hide_window_ui */
 JNIEXPORT void FN(documentViewerPrefs)(JNIEnv* env, jclass cls, jlong h, jintArray out) {
     lp_viewer_prefs prefs;

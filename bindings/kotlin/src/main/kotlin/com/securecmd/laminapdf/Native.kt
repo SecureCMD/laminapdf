@@ -60,6 +60,10 @@ internal object Native {
     @JvmStatic external fun documentGeneration(handle: Long): Long
     @JvmStatic external fun documentPageGeneration(handle: Long, index: Int): Long
     @JvmStatic external fun documentIsDirty(handle: Long): Boolean
+    @JvmStatic external fun documentUndo(handle: Long): Int
+    @JvmStatic external fun documentRedo(handle: Long): Int
+    @JvmStatic external fun documentUndoCount(handle: Long): Int
+    @JvmStatic external fun documentRedoCount(handle: Long): Int
     @JvmStatic external fun documentViewerPrefs(handle: Long, out: IntArray)
     @JvmStatic external fun documentFingerprint(handle: Long): ByteArray
     @JvmStatic external fun documentMetadata(handle: Long, key: ByteArray): ByteArray?

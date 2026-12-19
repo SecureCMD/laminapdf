@@ -3,6 +3,10 @@
 # liblaminapdf_jni: the JNI library of the Kotlin bindings, with the C library linked in.
 add_library(laminapdf_jni SHARED jni/laminapdf_jni.c)
 target_link_libraries(laminapdf_jni PRIVATE LaminaPDF::laminapdf)
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_link_libraries(laminapdf_jni PRIVATE Threads::Threads)
+endif()
 set_target_properties(laminapdf_jni PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
                                                C_VISIBILITY_PRESET hidden)
 if(NOT ANDROID)

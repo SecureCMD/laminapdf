@@ -13,6 +13,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #define FN(name) JNICALL Java_com_securecmd_laminapdf_Native_##name
 #define PTR(type, h) ((type*)(intptr_t)(h))
@@ -30,6 +33,11 @@ static struct {
     jmethodID tool_result;
     jmethodID reader_read;
     jmethodID reader_close;
+    jmethodID wake;
+#ifndef _WIN32
+    pthread_key_t detach_key; /* set on render threads attached by view_wake; detaches them when they end */
+    int detach_key_ok;
+#endif
 } g;
 
 static jclass global_class(JNIEnv* env, const char* name) {
@@ -50,6 +58,13 @@ static jmethodID method_of(JNIEnv* env, const char* class_name, const char* name
     return m;
 }
 
+#ifndef _WIN32
+static void detach_thread(void* value) {
+    (void)value;
+    (*g.vm)->DetachCurrentThread(g.vm);
+}
+#endif
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     JNIEnv* env = NULL;
     (void)reserved;
@@ -66,9 +81,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     g.tool_result = method_of(env, "com/securecmd/laminapdf/ToolSink", "result", "([BZ[B[B)V");
     g.reader_read = method_of(env, "com/securecmd/laminapdf/DocumentReader", "read", "(JLjava/nio/ByteBuffer;)I");
     g.reader_close = method_of(env, "com/securecmd/laminapdf/DocumentReader", "close", "()V");
+    g.wake = method_of(env, "com/securecmd/laminapdf/WakeListener", "wake", "()V");
     if (!g.exception_init || !g.packed_init || !g.search_hit || !g.chunk_found || !g.tool_result || !g.reader_read ||
-        !g.reader_close)
+        !g.reader_close || !g.wake)
         return JNI_ERR;
+#ifndef _WIN32
+    g.detach_key_ok = pthread_key_create(&g.detach_key, detach_thread) == 0;
+#endif
     return JNI_VERSION_1_6;
 }
 
@@ -331,20 +350,28 @@ JNIEXPORT jbyteArray FN(toolsJson)(JNIEnv* env, jclass cls) {
 
 /* ---- context ------------------------------------------------------------------------------------------ */
 
-JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteArray font_dir, jlong cache_budget) {
+JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteArray font_dir, jlong cache_budget,
+                                  jbyteArray disk_cache_dir, jlong disk_cache_limit) {
     lp_context_options o;
     lp_context* ctx = NULL;
     lp_status s;
     int failed = 0;
     char* dir = cstring(env, font_dir, &failed);
+    char* disk = failed ? NULL : cstring(env, disk_cache_dir, &failed);
     (void)cls;
-    if (failed) return 0;
+    if (failed) {
+        free(dir);
+        return 0;
+    }
     lp_context_options_init(&o);
     o.threads = threads;
     o.font_dir = dir;
     o.cache_budget = cache_budget > 0 ? (size_t)cache_budget : 0;
+    o.disk_cache_dir = disk;
+    o.disk_cache_limit = disk_cache_limit > 0 ? (uint64_t)disk_cache_limit : 0;
     s = lp_context_create(&o, &ctx);
     free(dir);
+    free(disk);
     if (s != LP_OK) {
         throw_status(env, s);
         return 0;
@@ -362,6 +389,19 @@ JNIEXPORT void FN(contextTrim)(JNIEnv* env, jclass cls, jlong h, jlong target) {
     (void)env;
     (void)cls;
     lp_context_trim(PTR(lp_context, h), target > 0 ? (size_t)target : 0);
+}
+
+JNIEXPORT void FN(contextClearDiskCache)(JNIEnv* env, jclass cls, jlong h) {
+    lp_status s = lp_context_clear_disk_cache(PTR(lp_context, h));
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlong FN(contextDiskCacheUsage)(JNIEnv* env, jclass cls, jlong h) {
+    const uint64_t n = lp_context_disk_cache_usage(PTR(lp_context, h));
+    (void)env;
+    (void)cls;
+    return n > (uint64_t)INT64_MAX ? (jlong)INT64_MAX : (jlong)n;
 }
 
 /* ---- cancellation ------------------------------------------------------------------------------------- */
@@ -613,6 +653,35 @@ JNIEXPORT void FN(documentInfo)(JNIEnv* env, jclass cls, jlong h, jdoubleArray o
     v[4] = info.permissions;
     v[5] = info.pdf_version;
     (*env)->SetDoubleArrayRegion(env, out, 0, 6, v);
+}
+
+JNIEXPORT jint FN(documentFileState)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_document_file_state(PTR(lp_document, h));
+}
+
+/* right_to_left, page_layout, page_mode, display_title, fit_window, hide_toolbar, hide_menubar, hide_window_ui */
+JNIEXPORT void FN(documentViewerPrefs)(JNIEnv* env, jclass cls, jlong h, jintArray out) {
+    lp_viewer_prefs prefs;
+    lp_status s;
+    jint v[8];
+    (void)cls;
+    lp_viewer_prefs_init(&prefs);
+    s = lp_document_viewer_prefs(PTR(lp_document, h), &prefs);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    v[0] = prefs.right_to_left;
+    v[1] = prefs.page_layout;
+    v[2] = prefs.page_mode;
+    v[3] = prefs.display_title;
+    v[4] = prefs.fit_window;
+    v[5] = prefs.hide_toolbar;
+    v[6] = prefs.hide_menubar;
+    v[7] = prefs.hide_window_ui;
+    (*env)->SetIntArrayRegion(env, out, 0, 8, v);
 }
 
 JNIEXPORT void FN(documentCompletePages)(JNIEnv* env, jclass cls, jlong h) {
@@ -1668,28 +1737,35 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
     return height;
 }
 
+/* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x
+   and dither_y. */
+static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
+                      jlong layers) {
+    jint v[8];
+    lp_render_params_init(p);
+    p->background = (uint32_t)background;
+    p->thin_lines = thin_lines ? 1 : 0;
+    (*env)->GetIntArrayRegion(env, look, 0, 8, v);
+    p->look = (uint32_t)v[0];
+    p->paper = (uint32_t)v[1];
+    p->text_darken = v[2];
+    p->contrast = v[3];
+    p->levels = v[4];
+    p->dither = v[5];
+    p->dither_x = v[6];
+    p->dither_y = v[7];
+    p->layers = PTR(const lp_layers, layers);
+}
+
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
                         jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
                         jlong cancel, jlong layers) {
-    jint v[8];
     lp_render_params p;
     lp_bitmap b;
-    lp_render_params_init(&p);
+    params_in(env, &p, background, thin_lines, look, layers);
     (*env)->GetDoubleArrayRegion(env, matrix, 0, 6, p.matrix);
-    p.background = (uint32_t)background;
     p.threads = threads;
-    p.thin_lines = thin_lines ? 1 : 0;
-    (*env)->GetIntArrayRegion(env, look, 0, 8, v);
-    p.look = (uint32_t)v[0];
-    p.paper = (uint32_t)v[1];
-    p.text_darken = v[2];
-    p.contrast = v[3];
-    p.levels = v[4];
-    p.dither = v[5];
-    p.dither_x = v[6];
-    p.dither_y = v[7];
     p.cancel = PTR(lp_cancel, cancel);
-    p.layers = PTR(const lp_layers, layers);
     b.pixels = pixels;
     b.width = width;
     b.height = height;
@@ -2001,4 +2077,348 @@ JNIEXPORT jboolean FN(textFindMcid)(JNIEnv* env, jclass cls, jlong h, jint mcid,
     v[1] = count;
     (*env)->SetIntArrayRegion(env, out, 0, 2, v);
     return JNI_TRUE;
+}
+
+/* ---- view --------------------------------------------------------------------------------------------- */
+
+/* A view and the listener its render threads call. */
+typedef struct view_handle {
+    lp_view* view;
+    jobject listener; /* global reference, or NULL */
+} view_handle;
+
+#define VIEW(h) (PTR(view_handle, h)->view)
+
+/* Calls the listener from a render thread. A thread that is not attached yet is attached as a daemon thread until
+   it ends (on Windows, for the call only). */
+static void view_wake(void* user) {
+    view_handle* v = (view_handle*)user;
+    JNIEnv* env = NULL;
+    int detach = 0;
+    if ((*g.vm)->GetEnv(g.vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+#ifdef __ANDROID__
+        if ((*g.vm)->AttachCurrentThreadAsDaemon(g.vm, &env, NULL) != JNI_OK) return;
+#else
+        if ((*g.vm)->AttachCurrentThreadAsDaemon(g.vm, (void**)&env, NULL) != JNI_OK) return;
+#endif
+#ifdef _WIN32
+        detach = 1;
+#else
+        detach = !g.detach_key_ok || pthread_setspecific(g.detach_key, &g) != 0;
+#endif
+    }
+    (*env)->CallVoidMethod(env, v->listener, g.wake);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); /* exceptions from the listener are ignored */
+    if (detach) (*g.vm)->DetachCurrentThread(g.vm);
+}
+
+/* settings: threads, tile_size, preview_size, format, annotations, intent, disk_cache. */
+JNIEXPORT jlong FN(viewCreate)(JNIEnv* env, jclass cls, jlong doc, jintArray settings, jlong memory_budget,
+                               jobject listener) {
+    lp_view_options o;
+    jint v[7];
+    lp_status s;
+    view_handle* vh = (view_handle*)calloc(1, sizeof *vh);
+    (void)cls;
+    if (!vh) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    if (listener) {
+        vh->listener = (*env)->NewGlobalRef(env, listener);
+        if (!vh->listener) {
+            free(vh);
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return 0;
+        }
+    }
+    (*env)->GetIntArrayRegion(env, settings, 0, 7, v);
+    lp_view_options_init(&o);
+    o.threads = v[0];
+    o.tile_size = v[1];
+    o.preview_size = v[2];
+    o.format = (lp_pixel_format)v[3];
+    o.annotations = v[4];
+    o.intent = v[5];
+    o.disk_cache = v[6];
+    o.memory_budget = memory_budget > 0 ? (size_t)memory_budget : 0;
+    if (vh->listener) {
+        o.wake = view_wake;
+        o.user = vh;
+    }
+    s = lp_view_create(PTR(lp_document, doc), &o, &vh->view);
+    if (s != LP_OK) {
+        if (vh->listener) (*env)->DeleteGlobalRef(env, vh->listener);
+        free(vh);
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(vh);
+}
+
+/* Stops the render threads, then deletes the listener's reference. */
+JNIEXPORT void FN(viewDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    view_handle* vh = PTR(view_handle, h);
+    (void)cls;
+    if (!vh) return;
+    lp_view_destroy(vh->view);
+    if (vh->listener) (*env)->DeleteGlobalRef(env, vh->listener);
+    free(vh);
+}
+
+JNIEXPORT void FN(viewSetLayout)(JNIEnv* env, jclass cls, jlong h, jdoubleArray rects) {
+    const jsize n = (*env)->GetArrayLength(env, rects);
+    double* r = (double*)malloc(n > 0 ? (size_t)n * sizeof(double) : 1);
+    lp_status s;
+    (void)cls;
+    if (!r) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return;
+    }
+    if (n > 0) (*env)->GetDoubleArrayRegion(env, rects, 0, n, r);
+    s = lp_view_set_layout(VIEW(h), r, (int)(n / 4));
+    free(r);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jboolean thin_lines,
+                                 jintArray look, jlong layers) {
+    lp_render_params p;
+    lp_status s;
+    (void)cls;
+    params_in(env, &p, background, thin_lines, look, layers);
+    s = lp_view_set_render(VIEW(h), &p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* area: x, y, width, height, scale, vx, vy, target_x, target_y, target_scale. */
+JNIEXPORT void FN(viewUpdate)(JNIEnv* env, jclass cls, jlong h, jdoubleArray area, jint flags) {
+    jdouble v[10];
+    lp_viewport vp;
+    lp_status s;
+    (void)cls;
+    (*env)->GetDoubleArrayRegion(env, area, 0, 10, v);
+    lp_viewport_init(&vp);
+    vp.x = v[0];
+    vp.y = v[1];
+    vp.width = v[2];
+    vp.height = v[3];
+    vp.scale = v[4];
+    vp.vx = v[5];
+    vp.vy = v[6];
+    vp.target_x = v[7];
+    vp.target_y = v[8];
+    vp.target_scale = v[9];
+    vp.flags = (uint32_t)flags;
+    s = lp_view_update(VIEW(h), &vp);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* Up to cap tiles: count, then per tile id, page, level, tx, ty, pixel_width, pixel_height, stride, format and
+   the pixels' address; x, y, width, height. */
+JNIEXPORT jobject FN(viewTakeReady)(JNIEnv* env, jclass cls, jlong h, jint cap) {
+    lp_view_tile local[16];
+    lp_view_tile* t = local;
+    pack p;
+    int i, n;
+    (void)cls;
+    if (cap <= 0) cap = 1;
+    if (cap > 16) {
+        t = (lp_view_tile*)malloc((size_t)cap * sizeof *t);
+        if (!t) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    n = lp_view_take_ready(VIEW(h), t, cap);
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        pack_long(&p, (int64_t)t[i].id);
+        pack_int(&p, t[i].page);
+        pack_int(&p, t[i].level);
+        pack_int(&p, t[i].tx);
+        pack_int(&p, t[i].ty);
+        pack_int(&p, t[i].pixel_width);
+        pack_int(&p, t[i].pixel_height);
+        pack_long(&p, (int64_t)t[i].stride);
+        pack_int(&p, t[i].format);
+        pack_long(&p, (int64_t)(intptr_t)t[i].pixels);
+        pack_double(&p, t[i].x);
+        pack_double(&p, t[i].y);
+        pack_double(&p, t[i].width);
+        pack_double(&p, t[i].height);
+    }
+    if (p.failed) /* the tiles cannot be handed out: their pixels are freed */
+        for (i = 0; i < n; ++i) lp_view_free_pixels(VIEW(h), t[i].id);
+    if (t != local) free(t);
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT void FN(viewFreePixels)(JNIEnv* env, jclass cls, jlong h, jlong id) {
+    (void)env;
+    (void)cls;
+    lp_view_free_pixels(VIEW(h), (uint64_t)id);
+}
+
+/* Copies height rows of width pixels from a taken tile's pixels into a direct buffer, rows dst_stride bytes
+   apart from its start. */
+JNIEXPORT void FN(viewCopyPixels)(JNIEnv* env, jclass cls, jlong pixels, jlong src_stride, jint width, jint height,
+                                  jobject buffer, jint dst_stride) {
+    uint8_t* dst = (uint8_t*)(*env)->GetDirectBufferAddress(env, buffer);
+    const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    const uint8_t* src = (const uint8_t*)(intptr_t)pixels;
+    jint y;
+    (void)cls;
+    if (!dst || !src || src_stride < (jlong)width * 4 || !bitmap_fits(width, height, dst_stride, capacity)) {
+        throw_message(env, LP_ERR_ARGUMENT, "tile size, stride or buffer capacity out of range");
+        return;
+    }
+    for (y = 0; y < height; ++y)
+        memcpy(dst + (size_t)y * (size_t)dst_stride, src + (size_t)y * (size_t)src_stride, (size_t)width * 4);
+}
+
+JNIEXPORT jlongArray FN(viewTakeEvicted)(JNIEnv* env, jclass cls, jlong h, jint cap) {
+    uint64_t local[64];
+    uint64_t* ids = local;
+    jlong out[64];
+    jlongArray a;
+    int i, n, done = 0;
+    (void)cls;
+    if (cap <= 0) cap = 1;
+    if (cap > 64) {
+        ids = (uint64_t*)malloc((size_t)cap * sizeof *ids);
+        if (!ids) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    n = lp_view_take_evicted(VIEW(h), ids, cap);
+    a = (*env)->NewLongArray(env, n);
+    while (a && done < n) {
+        const int m = n - done < 64 ? n - done : 64;
+        for (i = 0; i < m; ++i) out[i] = (jlong)ids[done + i];
+        (*env)->SetLongArrayRegion(env, a, done, m, out);
+        done += m;
+    }
+    if (ids != local) free(ids);
+    return a;
+}
+
+/* Writes up to ids.length entries (rects: x, y, width, height each) and the LP_VIEW_* state to state[0]; returns
+   the number of entries there are. */
+JNIEXPORT jint FN(viewDrawList)(JNIEnv* env, jclass cls, jlong h, jlongArray ids, jdoubleArray rects,
+                                jintArray state) {
+    const jsize cap = (*env)->GetArrayLength(env, ids);
+    lp_view_draw* d = (lp_view_draw*)malloc(cap > 0 ? (size_t)cap * sizeof *d : 1);
+    jlong* id;
+    jdouble* r;
+    uint32_t st = 0;
+    jint s;
+    int i, n;
+    (void)cls;
+    if (!d) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    n = lp_view_draw_list(VIEW(h), d, cap, &st);
+    s = (jint)st;
+    (*env)->SetIntArrayRegion(env, state, 0, 1, &s);
+    if (n > 0 && cap > 0) {
+        const int m = n < cap ? n : cap;
+        id = (*env)->GetLongArrayElements(env, ids, NULL);
+        r = id ? (*env)->GetDoubleArrayElements(env, rects, NULL) : NULL;
+        if (r) {
+            for (i = 0; i < m; ++i) {
+                id[i] = (jlong)d[i].id;
+                r[4 * i] = d[i].x;
+                r[4 * i + 1] = d[i].y;
+                r[4 * i + 2] = d[i].width;
+                r[4 * i + 3] = d[i].height;
+            }
+            (*env)->ReleaseDoubleArrayElements(env, rects, r, 0);
+        }
+        if (id) (*env)->ReleaseLongArrayElements(env, ids, id, 0);
+    }
+    free(d);
+    return n;
+}
+
+/* counts: queued, rendering, tiles, previews, bytes, rendered, cancelled, level, from_disk, queued_by_priority[4],
+   held_back, budget, pixel_bytes, page_loads, screen_wanted, screen_present, disk_misses, disk_usage,
+   disk_pending, updates. times: render_ms, render_ms_p95, render_ms_max, preview_ms, page_load_ms,
+   disk_read_ms. */
+JNIEXPORT void FN(viewStats)(JNIEnv* env, jclass cls, jlong h, jlongArray counts, jdoubleArray times) {
+    lp_view_stats st;
+    jlong c[23];
+    jdouble t[6];
+    int i;
+    (void)cls;
+    lp_view_stats_init(&st);
+    lp_view_get_stats(VIEW(h), &st);
+    c[0] = st.queued;
+    c[1] = st.rendering;
+    c[2] = st.tiles;
+    c[3] = st.previews;
+    c[4] = (jlong)st.bytes;
+    c[5] = st.rendered;
+    c[6] = st.cancelled;
+    c[7] = st.level;
+    c[8] = st.from_disk;
+    for (i = 0; i < 4; ++i) c[9 + i] = st.queued_by_priority[i];
+    c[13] = st.held_back;
+    c[14] = (jlong)st.budget;
+    c[15] = (jlong)st.pixel_bytes;
+    c[16] = st.page_loads;
+    c[17] = st.screen_wanted;
+    c[18] = st.screen_present;
+    c[19] = st.disk_misses;
+    c[20] = st.disk_usage > (uint64_t)INT64_MAX ? (jlong)INT64_MAX : (jlong)st.disk_usage;
+    c[21] = (jlong)st.disk_pending;
+    c[22] = st.updates;
+    t[0] = st.render_ms;
+    t[1] = st.render_ms_p95;
+    t[2] = st.render_ms_max;
+    t[3] = st.preview_ms;
+    t[4] = st.page_load_ms;
+    t[5] = st.disk_read_ms;
+    (*env)->SetLongArrayRegion(env, counts, 0, 23, c);
+    (*env)->SetDoubleArrayRegion(env, times, 0, 6, t);
+}
+
+/* count, then per tile page, level, tx, ty, state, priority, from_disk; x, y, width, height, ms. */
+JNIEXPORT jobject FN(viewTileInfos)(JNIEnv* env, jclass cls, jlong h) {
+    lp_view_tile_info* t = NULL;
+    pack p;
+    int i, n = 0, cap = 0;
+    (void)cls;
+    for (;;) { /* until every entry fits */
+        n = lp_view_tile_infos(VIEW(h), t, cap);
+        if (n <= cap) break;
+        free(t);
+        cap = n + 16;
+        t = (lp_view_tile_info*)malloc((size_t)cap * sizeof *t);
+        if (!t) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        pack_int(&p, t[i].page);
+        pack_int(&p, t[i].level);
+        pack_int(&p, t[i].tx);
+        pack_int(&p, t[i].ty);
+        pack_int(&p, t[i].state);
+        pack_int(&p, t[i].priority);
+        pack_int(&p, t[i].from_disk);
+        pack_double(&p, t[i].x);
+        pack_double(&p, t[i].y);
+        pack_double(&p, t[i].width);
+        pack_double(&p, t[i].height);
+        pack_double(&p, t[i].ms);
+    }
+    free(t);
+    return pack_finish(env, &p);
 }

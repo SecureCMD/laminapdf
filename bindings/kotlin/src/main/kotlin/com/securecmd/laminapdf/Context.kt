@@ -24,20 +24,41 @@ interface DocumentReader : AutoCloseable {
 }
 
 /**
- * Shared state for documents: worker threads, substitute fonts and the image cache. Documents opened in it keep
- * it alive until they are closed. Thread-safe.
+ * Shared state for documents: worker threads, substitute fonts, the image cache and the disk cache of views.
+ * Documents opened in it keep it alive until they are closed. Thread-safe.
  *
  * @param threads default threads per call; 0 = number of cores
  * @param fontDir a folder of substitutes for fonts that are not embedded; null = none
  * @param cacheBudget bytes of decoded images kept per document; 0 = keep all until [trim]
+ * @param diskCacheDir a folder where views keep page images between runs, created if missing; null = none. Best
+ *   in a folder the system may clear and does not back up (on Android, Context.getCacheDir())
+ * @param diskCacheLimit bytes the disk cache may use; 0 = 1 GB. The least recently used images go first
  */
-class Context(threads: Int = 0, fontDir: String? = null, cacheBudget: Long = 0) :
-    NativeObject(Native.contextCreate(threads, fontDir?.cString(), cacheBudget), "Context") {
+class Context(
+    threads: Int = 0,
+    fontDir: String? = null,
+    cacheBudget: Long = 0,
+    diskCacheDir: String? = null,
+    diskCacheLimit: Long = 0,
+) : NativeObject(
+    Native.contextCreate(threads, fontDir?.cString(), cacheBudget, diskCacheDir?.cString(), diskCacheLimit),
+    "Context",
+) {
 
     override fun destroy(handle: Long) = Native.contextDestroy(handle)
 
     /** Frees decoded images until each open document keeps at most targetBytes (for a memory warning). */
     fun trim(targetBytes: Long = 0) = withHandle { Native.contextTrim(it, targetBytes) }
+
+    /**
+     * Empties the disk cache, after the writes in progress. Throws [LaminaException] with [Status.UNSUPPORTED]
+     * when the context has no disk cache.
+     */
+    fun clearDiskCache() = withHandle { Native.contextClearDiskCache(it) }
+
+    /** Bytes the disk cache uses, after the writes in progress; 0 without a disk cache. */
+    val diskCacheUsage: Long
+        get() = withHandle { Native.contextDiskCacheUsage(it) }
 
     /** Opens a file. Throws [LaminaException] with [Status.PASSWORD] when the password is missing or wrong. */
     fun open(path: String, password: String? = null): Document = withHandle {

@@ -9,10 +9,11 @@ import com.securecmd.laminapdf.CancelToken
 import com.securecmd.laminapdf.ChunkMode
 import com.securecmd.laminapdf.ChunkOptions
 import com.securecmd.laminapdf.Context
-import com.securecmd.laminapdf.Document
 import com.securecmd.laminapdf.Dither
+import com.securecmd.laminapdf.Document
 import com.securecmd.laminapdf.DocumentReader
 import com.securecmd.laminapdf.FieldType
+import com.securecmd.laminapdf.FileState
 import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
@@ -23,6 +24,8 @@ import com.securecmd.laminapdf.Layers
 import com.securecmd.laminapdf.Look
 import com.securecmd.laminapdf.Page
 import com.securecmd.laminapdf.PageBox
+import com.securecmd.laminapdf.PageLayout
+import com.securecmd.laminapdf.PageMode
 import com.securecmd.laminapdf.PixelFormat
 import com.securecmd.laminapdf.Quad
 import com.securecmd.laminapdf.RenderIntent
@@ -40,6 +43,14 @@ import com.securecmd.laminapdf.StructItemKind
 import com.securecmd.laminapdf.Text
 import com.securecmd.laminapdf.TextChar
 import com.securecmd.laminapdf.TextRange
+import com.securecmd.laminapdf.TileState
+import com.securecmd.laminapdf.View
+import com.securecmd.laminapdf.ViewDrawList
+import com.securecmd.laminapdf.ViewOptions
+import com.securecmd.laminapdf.ViewTile
+import com.securecmd.laminapdf.ViewerPrefs
+import com.securecmd.laminapdf.Viewport
+import com.securecmd.laminapdf.WakeListener
 import com.securecmd.laminapdf.Xfa
 import com.securecmd.laminapdf.hit
 import java.io.ByteArrayOutputStream
@@ -50,6 +61,8 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.Deflater
 import kotlin.concurrent.thread
@@ -1379,6 +1392,239 @@ private fun testThreads(bytes: ByteArray) {
     }
 }
 
+// ---- views -------------------------------------------------------------------------------------------------
+
+// Four pages filled red, green, blue and grey.
+private fun viewPdf(): ByteArray = pages(
+    listOf("1 0 0 rg", "0 1 0 rg", "0 0 1 rg", "0.5 g").map { "$it 0 0 600 800 re f" },
+    "",
+)
+
+// The pages in one column, 20 units apart.
+private val viewColumn = DoubleArray(16) { i -> if (i % 4 == 1) (i / 4) * 820.0 else doubleArrayOf(0.0, 0.0, 600.0, 800.0)[i % 4] }
+
+// What an app does each frame: takes the ready tiles with their pixels, drops the evicted ones, reads the list.
+private class ViewApp {
+    lateinit var view: View
+    val tiles = HashMap<Long, ViewTile>()
+    val held = HashMap<Long, ByteBuffer>()
+    var drewUnknown = false
+    var badPixels = 0
+    var evicted = 0
+    val wakes = AtomicInteger()
+    private val woken = Semaphore(0)
+    val listener = WakeListener {
+        wakes.incrementAndGet()
+        woken.release()
+    }
+
+    fun pump(): ViewDrawList {
+        while (true) {
+            val ready = view.takeReady(8)
+            if (ready.isEmpty()) break
+            for (t in ready) {
+                val px = view.pixels(t)
+                if (px != null && px.capacity() == t.pixelWidth * t.pixelHeight * 4) held[t.id] = px else ++badPixels
+                tiles[t.id] = t
+            }
+        }
+        for (id in view.takeEvicted()) {
+            held.remove(id)
+            tiles.remove(id)
+            ++evicted
+        }
+        val list = view.drawList()
+        if (list.items.any { it.id !in held }) drewUnknown = true
+        return list
+    }
+
+    // Frames until nothing is waiting (or a time limit).
+    fun settle(): ViewDrawList {
+        val end = System.nanoTime() + 20_000_000_000L
+        while (true) {
+            val list = pump()
+            if (!list.busy || System.nanoTime() > end) return list
+            woken.tryAcquire(20, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    // The pixel (0xRRGGBBAA) at the centre of the topmost sharp tile of page in list; null when there is none.
+    fun centre(page: Int, list: ViewDrawList): Int? {
+        val d = list.items.lastOrNull { tiles[it.id]?.let { t -> t.page == page && !t.isPreview } == true } ?: return null
+        val t = tiles.getValue(d.id)
+        val px = held.getValue(d.id)
+        val at = ((t.pixelHeight / 2) * t.pixelWidth + t.pixelWidth / 2) * 4
+        return ((px.get(at).toInt() and 0xFF) shl 24) or ((px.get(at + 1).toInt() and 0xFF) shl 16) or
+            ((px.get(at + 2).toInt() and 0xFF) shl 8) or (px.get(at + 3).toInt() and 0xFF)
+    }
+}
+
+// An opaque grey near 50 % as 0xRRGGBBAA.
+private fun midGrey(rgba: Int?) = rgba != null && (rgba and 0xFF) == 0xFF &&
+    listOf(24, 16, 8).map { (rgba ushr it) and 0xFF }.let { c -> c.distinct().size == 1 && c[0] in 0x7E..0x81 }
+
+private val viewOptions = ViewOptions(threads = 2, tileSize = 128, memoryBudget = 64L shl 20, previewSize = 64)
+
+private fun testView(ctx: Context) {
+    val doc = ctx.open(viewPdf())
+    expectStatus(Status.ARGUMENT, "view tile size out of range") { doc.createView(ViewOptions(tileSize = 8)) }
+    val layers = doc.layers()
+    val app = ViewApp()
+    app.view = doc.createView(viewOptions, app.listener)
+    doc.close() // the view keeps the document open
+    val view = app.view
+    expectThrows<IllegalArgumentException>("layout of 3 values") { view.setLayout(DoubleArray(3)) }
+    view.setLayout(viewColumn)
+    view.setRender(RenderOptions(layers = layers))
+    layers.close() // kept open while the view uses it
+    view.update(Viewport(0.0, 0.0, 600.0, 1000.0, scale = 0.5))
+    var list = app.settle()
+    check(list.complete && !list.busy, "view settles to complete")
+    check(list.items.isNotEmpty() && !app.drewUnknown && app.badPixels == 0, "draw list of taken tiles: ${list.items.size}")
+    check(app.wakes.get() > 0, "wake listener called")
+    check(app.centre(0, list) == 0xFF0000FF.toInt(), "red first page: ${app.centre(0, list)?.let { "%08x".format(it) }}")
+    check(app.centre(1, list) == 0x00FF00FF, "green second page")
+    check(app.centre(3, list) == null, "fourth page not on screen")
+    check(app.tiles.values.any { it.isPreview && it.level == View.PREVIEW_LEVEL }, "previews taken")
+    check(app.tiles.values.all { it.format == PixelFormat.RGBA_PREMULTIPLIED && it.stride >= it.pixelWidth * 4 }, "tile format")
+
+    val stats = view.stats
+    check(stats.rendered > 0 && stats.tiles > 0 && stats.previews > 0 && stats.bytes > 0, "view stats counts: $stats")
+    check(stats.budget == 64L shl 20 && stats.pixelBytes == 0L, "view stats memory")
+    check(stats.updates == 1L && stats.queuedByPriority.size == 4 && stats.queuedByPriority.all { it >= 0 }, "view stats queue")
+    check(stats.renderMs >= 0 && stats.renderMsMax >= stats.renderMsP95 && stats.screenWanted >= stats.screenPresent, "view stats times")
+    check(stats.diskUsage == 0L && stats.fromDisk == 0L, "no disk cache")
+    val sharp = list.items.mapNotNull { app.tiles[it.id] }.filter { !it.isPreview }
+    check(sharp.any { it.level == stats.level }, "sharp tiles at the stats level ${stats.level}")
+
+    val infos = view.tileInfos()
+    check(infos.size >= stats.tiles + stats.previews && infos.any { it.state == TileState.DRAWABLE }, "tile infos: ${infos.size}")
+    check(infos.all { it.page in 0..3 && it.width > 0 && it.height > 0 && it.priority in -1..3 }, "tile info values")
+    check(infos.filter { it.state == TileState.DRAWABLE }.all { it.ms >= 0 && !it.fromDisk }, "drawable tile infos")
+
+    // Pixels: copied into a buffer of the caller, kept, then freed.
+    view.update(Viewport(0.0, 1640.0, 600.0, 1000.0, scale = 0.5, vy = 100.0, moving = true))
+    view.update(Viewport(0.0, 1640.0, 600.0, 1000.0, scale = 0.5))
+    var copied = 0
+    val end = System.nanoTime() + 20_000_000_000L
+    while (copied == 0 && System.nanoTime() < end) {
+        for (t in view.takeReady()) {
+            app.tiles[t.id] = t
+            if (copied++ > 0) {
+                view.pixels(t)?.let { app.held[t.id] = it }
+                continue
+            }
+            val stride = t.pixelWidth * 4 + 16
+            val buffer = ByteBuffer.allocateDirect(stride * t.pixelHeight)
+            expectStatus(Status.ARGUMENT, "copy into a small buffer") { view.copyPixels(t, ByteBuffer.allocateDirect(4), free = false) }
+            check(view.copyPixels(t, buffer, stride, free = false), "copy pixels, kept")
+            val again = view.pixels(t)
+            check(again != null && (0 until t.pixelHeight).all { y ->
+                (0 until t.pixelWidth * 4).all { x -> buffer.get(y * stride + x) == again.get(y * t.pixelWidth * 4 + x) }
+            }, "copied pixels agree")
+            check(!view.copyPixels(t, buffer), "pixels gone once freed")
+            check(view.pixels(t) == null, "no pixels once freed")
+            expectThrows<IllegalArgumentException>("copy into a heap buffer") {
+                view.copyPixels(t, ByteBuffer.allocate(stride * t.pixelHeight))
+            }
+            if (again != null) app.held[t.id] = again
+        }
+        Thread.sleep(5)
+    }
+    check(copied > 0, "tiles of the new viewport")
+    list = app.settle()
+    check(list.complete && midGrey(app.centre(3, list)), "grey fourth page")
+
+    // A change of how pages look evicts every tile.
+    val before = app.evicted
+    view.setRender(RenderOptions(levels = 2))
+    list = app.settle()
+    check(app.evicted > before, "tiles evicted by a render change")
+    val grey = app.centre(3, list)
+    check(list.complete && grey != null && !midGrey(grey), "two levels of grey")
+    check(!app.drewUnknown, "evicted tiles not drawn")
+
+    view.close()
+    view.close()
+    expectThrows<IllegalStateException>("view closed") { view.drawList() }
+
+    // The listener may close the view from a render thread.
+    ctx.open(viewPdf()).use { d ->
+        val closed = CountDownLatch(1)
+        lateinit var v: View
+        v = d.createView(viewOptions) {
+            v.close()
+            closed.countDown()
+        }
+        v.setLayout(viewColumn)
+        v.update(Viewport(0.0, 0.0, 600.0, 800.0))
+        check(closed.await(20, TimeUnit.SECONDS) && v.isClosed, "view closed by its listener")
+    }
+}
+
+private fun testViewerPrefs(ctx: Context, doc: Document) {
+    check(doc.viewerPrefs == ViewerPrefs(false, PageLayout.UNSET, PageMode.UNSET, false, false, false, false, false),
+        "no viewer preferences: ${doc.viewerPrefs}")
+    val bytes = pages(
+        listOf(""), "",
+        catalog = "/PageLayout /TwoPageRight /PageMode /UseOutlines /ViewerPreferences << /Direction /R2L " +
+            "/DisplayDocTitle true /FitWindow true /HideMenubar true >>",
+    )
+    ctx.open(bytes).use {
+        check(it.viewerPrefs == ViewerPrefs(true, PageLayout.TWO_PAGE_RIGHT, PageMode.OUTLINES, true, true, false, true, false),
+            "viewer preferences: ${it.viewerPrefs}")
+    }
+}
+
+private fun testFileState(ctx: Context, dir: File) {
+    val bytes = viewPdf()
+    ctx.open(bytes).use { check(it.fileState == FileState.UNKNOWN, "file state of a document in memory") }
+    val file = File(dir, "kotlin-file-state.pdf")
+    file.writeBytes(bytes)
+    ctx.open(file.path).use { doc ->
+        check(doc.fileState == FileState.UNCHANGED, "file state unchanged")
+        if (System.getProperty("os.name").orEmpty().startsWith("Windows")) return@use
+        file.appendBytes(latin1("% more\n"))
+        check(doc.fileState == FileState.CHANGED, "file state after an append: ${doc.fileState}")
+        file.delete()
+        check(doc.fileState == FileState.MISSING, "file state after deletion: ${doc.fileState}")
+    }
+    file.delete()
+}
+
+// A view settled over the first pages with the context's disk cache; returns its stats.
+private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
+    val app = ViewApp()
+    app.view = doc.createView(viewOptions, app.listener)
+    app.view.use { view ->
+        view.setLayout(viewColumn)
+        view.update(Viewport(0.0, 0.0, 600.0, 1000.0, scale = 0.5))
+        val list = app.settle()
+        check(list.complete, "disk cache view settles")
+        view.stats
+    }
+}
+
+private fun testDiskCache(dir: File) {
+    Context().use {
+        check(it.diskCacheUsage == 0L, "no disk cache usage")
+        expectStatus(Status.UNSUPPORTED, "clear without a disk cache") { it.clearDiskCache() }
+    }
+    val cache = File(dir, "kotlin-disk-cache")
+    cache.deleteRecursively()
+    val bytes = viewPdf()
+    Context(diskCacheDir = cache.path, diskCacheLimit = 64L shl 20).use { ctx ->
+        val first = diskRun(ctx, bytes)
+        check(first.fromDisk == 0L, "first run renders")
+        check(ctx.diskCacheUsage > 0, "disk cache usage after a view: ${ctx.diskCacheUsage}")
+        val second = diskRun(ctx, bytes)
+        check(second.fromDisk > 0 && second.diskUsage > 0, "second run reads the disk cache: ${second.fromDisk}")
+        ctx.clearDiskCache()
+        check(ctx.diskCacheUsage == 0L, "disk cache usage after clearing: ${ctx.diskCacheUsage}")
+    }
+    cache.deleteRecursively()
+}
+
 fun main(args: Array<String>) {
     val dir = File(if (args.isNotEmpty()) args[0] else ".")
     dir.mkdirs()
@@ -1395,6 +1641,7 @@ fun main(args: Array<String>) {
                 testPage(doc)
                 testText(doc)
                 testCancel(doc)
+                testViewerPrefs(ctx, doc)
             }
             testPasswords(ctx)
             testLinks(ctx)
@@ -1412,7 +1659,10 @@ fun main(args: Array<String>) {
             testRepairs(ctx)
             testReader(ctx)
             testFd(ctx, file)
+            testFileState(ctx, dir)
+            testView(ctx)
         }
+        testDiskCache(dir)
         testClosed(bytes)
         testThreads(bytes)
     } catch (e: Throwable) {

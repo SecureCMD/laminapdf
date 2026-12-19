@@ -34,9 +34,13 @@ internal object Native {
     @JvmStatic external fun versionString(): ByteArray
     @JvmStatic external fun toolsJson(): ByteArray
 
-    @JvmStatic external fun contextCreate(threads: Int, fontDir: ByteArray?, cacheBudget: Long): Long
+    @JvmStatic external fun contextCreate(
+        threads: Int, fontDir: ByteArray?, cacheBudget: Long, diskCacheDir: ByteArray?, diskCacheLimit: Long,
+    ): Long
     @JvmStatic external fun contextDestroy(handle: Long)
     @JvmStatic external fun contextTrim(handle: Long, targetBytes: Long)
+    @JvmStatic external fun contextClearDiskCache(handle: Long)
+    @JvmStatic external fun contextDiskCacheUsage(handle: Long): Long
 
     @JvmStatic external fun cancelCreate(): Long
     @JvmStatic external fun cancelFire(handle: Long)
@@ -52,6 +56,8 @@ internal object Native {
     @JvmStatic external fun documentClose(handle: Long)
     @JvmStatic external fun documentInfo(handle: Long, out: DoubleArray)
     @JvmStatic external fun documentCompletePages(handle: Long)
+    @JvmStatic external fun documentFileState(handle: Long): Int
+    @JvmStatic external fun documentViewerPrefs(handle: Long, out: IntArray)
     @JvmStatic external fun documentFingerprint(handle: Long): ByteArray
     @JvmStatic external fun documentMetadata(handle: Long, key: ByteArray): ByteArray?
     @JvmStatic external fun documentXmp(handle: Long): ByteArray?
@@ -115,6 +121,25 @@ internal object Native {
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
         background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
     )
+
+    @JvmStatic external fun viewCreate(
+        document: Long, settings: IntArray, memoryBudget: Long, listener: WakeListener?,
+    ): Long
+    @JvmStatic external fun viewDestroy(handle: Long)
+    @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
+    @JvmStatic external fun viewSetRender(
+        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long,
+    )
+    @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
+    @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed
+    @JvmStatic external fun viewFreePixels(handle: Long, id: Long)
+    @JvmStatic external fun viewCopyPixels(
+        pixels: Long, srcStride: Long, width: Int, height: Int, buffer: ByteBuffer, dstStride: Int,
+    )
+    @JvmStatic external fun viewTakeEvicted(handle: Long, cap: Int): LongArray
+    @JvmStatic external fun viewDrawList(handle: Long, ids: LongArray, rects: DoubleArray, state: IntArray): Int
+    @JvmStatic external fun viewStats(handle: Long, counts: LongArray, times: DoubleArray)
+    @JvmStatic external fun viewTileInfos(handle: Long): Packed
 
     @JvmStatic external fun pageText(page: Long): Long
     @JvmStatic external fun textClose(handle: Long)

@@ -351,7 +351,8 @@ typedef struct lp_render_params {
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
     /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
-    /* by images (a scan); contrast and levels act on the finished pixels, images included.                */
+    /* by images (a scan) or as night_images says; contrast and levels act on the finished pixels, images */
+    /* included.                                                                                          */
     uint32_t look;        /* LP_LOOK_* bits                                                               */
     uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
                           /* (default 0xFFFFFF: none); also applied to the background                     */
@@ -362,12 +363,20 @@ typedef struct lp_render_params {
     int dither;           /* LP_DITHER_*: how colours between levels are drawn                            */
     int dither_x, dither_y; /* where the bitmap's top-left pixel lies in the whole page image at this     */
                           /* scale: ordered dither and the colour panel's layer then line up across tiles  */
+    int night_images;     /* LP_NIGHT_IMAGES_*: which images LP_LOOK_NIGHT and paper act on                */
+    int scan_bold;        /* 0-100: on a scanned page shown inverted, dark strokes widened by up to one    */
+                          /* pixel first, so that light text on the dark page keeps its weight (default 50) */
 } lp_render_params;
 
 enum {
     LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
     LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
                              /* levels per channel                                                         */
+};
+enum {
+    LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
+    LP_NIGHT_IMAGES_INVERT = 1, /* every image inverted with the page                                         */
+    LP_NIGHT_IMAGES_KEEP = 2    /* no image inverted, scanned pages included                                  */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */

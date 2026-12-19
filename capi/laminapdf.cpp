@@ -926,6 +926,7 @@ void lp_render_params_init(lp_render_params* p) {
     p->matrix[0] = p->matrix[3] = 1;
     p->background = 0xffffffffu;
     p->paper = 0xffffffu;
+    p->scan_bold = 50;
 }
 
 void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
@@ -1002,6 +1003,9 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
     if (p->levels != 0 && (p->levels < 2 || p->levels > 256)) return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
     if (p->dither != LP_DITHER_ORDERED && p->dither != LP_DITHER_DIFFUSION) return fail(LP_ERR_ARGUMENT, "unknown dither");
+    if (p->night_images < LP_NIGHT_IMAGES_AUTO || p->night_images > LP_NIGHT_IMAGES_KEEP)
+        return fail(LP_ERR_ARGUMENT, "unknown night_images");
+    if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -1013,13 +1017,18 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     look.night = (p->look & LP_LOOK_NIGHT) != 0;
     look.paper = p->paper & 0xffffffu;
     look.textDarken = float(p->text_darken) / 100.f;
-    // On a scanned page night and paper act on the finished pixels instead.
+    // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead.
     ColorLook whole;
-    if ((look.night || (look.paper & 0xffffff) != 0xffffff) && isScan(page)) {
-        whole = look;
-        whole.textDarken = 0;
-        look.night = false;
-        look.paper = 0xffffff;
+    bool bold = false;
+    if (look.night || (look.paper & 0xffffff) != 0xffffff) {
+        const bool scan = p->night_images != LP_NIGHT_IMAGES_KEEP && isScan(page);
+        if (scan || p->night_images == LP_NIGHT_IMAGES_INVERT) {
+            whole = look;
+            whole.textDarken = 0;
+            look.night = false;
+            look.paper = 0xffffff;
+            bold = scan && whole.night && p->scan_bold > 0;
+        }
     }
     if (p->background >> 24) {
         // 0xAARRGGBB -> RGBA bytes; drawn opaque whatever its alpha, as the page is.
@@ -1067,7 +1076,33 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         ro.recolor = recolored.get();
     }
     RasterStats st;
-    {
+    if (bold) {
+        // Drawn with a pixel of margin, so that the widening sees the same neighbours in every tile.
+        const int W2 = w + 2, H2 = h + 2;
+        std::vector<uint32_t> big(size_t(W2) * size_t(H2));
+        for (int y = 0; y < H2; ++y) {
+            const uint32_t* from =
+                reinterpret_cast<const uint32_t*>(base + size_t(std::clamp(y - 1, 0, h - 1)) * dst->stride);
+            uint32_t* to = big.data() + size_t(y) * W2;
+            to[0] = from[0];
+            std::copy(from, from + w, to + 1);
+            to[W2 - 1] = from[w - 1];
+        }
+        Viewport vb = vp;
+        vb.w = W2;
+        vb.h = H2;
+        vb.m.e += 1;
+        vb.m.f += 1;
+        RasterOptions rb = ro;
+        rb.stride = W2;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
+        }
+        if (!st.cancelled)
+            widenDark(big.data(), W2, H2, W2, reinterpret_cast<uint32_t*>(base), int(dst->stride / 4),
+                      float(p->scan_bold) / 100.f);
+    } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
         rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }

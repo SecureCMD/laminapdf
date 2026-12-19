@@ -126,6 +126,9 @@ class PageImage(
  * @property dither how colours between levels are drawn
  * @property ditherX where the bitmap's top-left pixel lies in the whole page image at this scale (also
  *   [ditherY]): ordered dither and the colour panel's layer then line up across tiles
+ * @property nightImages which images [Look.NIGHT] and [paper] act on
+ * @property scanBold 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so
+ *   that light text on the dark page keeps its weight
  *
  * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
@@ -144,10 +147,25 @@ data class RenderOptions(
     val dither: Dither = Dither.ORDERED,
     val ditherX: Int = 0,
     val ditherY: Int = 0,
+    val nightImages: NightImages = NightImages.AUTO,
+    val scanBold: Int = 50,
 ) {
     internal fun lookValues() = intArrayOf(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
+        nightImages.code, scanBold,
     )
+}
+
+/** Which images night mode and the paper tint act on ([RenderOptions.nightImages]). */
+enum class NightImages(internal val code: Int) {
+    /** Scanned pages inverted whole, other images kept. */
+    AUTO(0),
+
+    /** Every image inverted with the page. */
+    INVERT(1),
+
+    /** No image inverted, scanned pages included. */
+    KEEP(2),
 }
 
 /** How a page looks ([RenderOptions.looks]). */

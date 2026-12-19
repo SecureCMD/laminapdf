@@ -260,6 +260,8 @@ void hashParams(lp_view* v) {
     h.add(p.contrast);
     h.add(p.levels);
     h.add(p.dither);
+    h.add(p.night_images);
+    h.add(p.scan_bold);
     v->paramsSalt = h.h;
     v->diskParams = p.layers == nullptr;
 }

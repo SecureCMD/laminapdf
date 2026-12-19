@@ -3,6 +3,7 @@
 // The C API: passwords, and one page rendered from many threads at once.
 #include <laminapdf/laminapdf.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -816,4 +817,56 @@ TEST_CASE("c api: viewer preferences") {
     CHECK(p.right_to_left == 0 && p.page_mode == int(LP_PAGE_MODE_THUMBNAILS));
     p.size = 4;
     CHECK(prefsOf("", &p) == LP_ERR_ARGUMENT);
+}
+
+TEST_CASE("c api: a font's glyphs added on one thread while another draws with it") {
+    // 40 pages sharing one font, each with characters the others do not use.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    const int n = 40;
+    for (int i = 0; i < n; ++i) kids += std::to_string(4 + 2 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    for (int i = 0; i < n; ++i) {
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 50] /Contents " + std::to_string(5 + 2 * i) +
+              " 0 R /Resources << /Font << /F1 3 0 R >> >> >>");
+        std::string text;
+        for (int k = 0; k < 5; ++k) {
+            char hex[8];
+            std::snprintf(hex, sizeof hex, "%02X", 0x21 + (i * 5 + k) % 222);
+            text += hex;
+        }
+        b.add(streamObj("", "BT /F1 12 Tf 10 20 Td <" + text + "> Tj ET"));
+    }
+    const std::string pdf = b.build();
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    lp_page* first = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &first) == LP_OK);
+    std::atomic<bool> done{false};
+    std::thread drawer([&] {
+        std::vector<uint32_t> px(200 * 50);
+        lp_bitmap bm{px.data(), 200, 50, 800, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.threads = 1;
+        while (!done.load()) lp_page_render(first, &rp, &bm);
+    });
+    for (int i = 1; i < n; ++i) {
+        lp_page* p = nullptr;
+        CHECK(lp_page_load(doc, i, nullptr, &p) == LP_OK);
+        lp_page_close(p);
+    }
+    done = true;
+    drawer.join();
+    lp_page_close(first);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
 }

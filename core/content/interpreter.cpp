@@ -1986,6 +1986,8 @@ private:
                             o.k = 1;
                             o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
                             arr_.push_back(o);
+                        } else if (e == '%') {  // a comment, up to the end of the line
+                            while (p < end && *p != '\n' && *p != '\r') ++p;
                         } else {
                             ++p;  // nested arrays/junk ignored
                         }

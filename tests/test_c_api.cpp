@@ -3,12 +3,18 @@
 // The C API: passwords, and one page rendered from many threads at once.
 #include <laminapdf/laminapdf.h>
 
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "check.h"
 #include "fixtures/generated.inc"
@@ -167,6 +173,64 @@ TEST_CASE("c api: document fingerprint") {
     char fp[65] = "";
     CHECK(lp_document_fingerprint(doc, fp) == LP_OK && print(a) == fp);
     CHECK(lp_document_fingerprint(doc, nullptr) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    std::remove(path.c_str());
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: whether the file changed since it was opened") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
+    const std::string pdf = b.build();
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/file-state.pdf";
+    auto save = [&](const std::string& p, const std::string& bytes) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    save(path, pdf);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    CHECK(lp_document_file_state(doc) == LP_FILE_UNCHANGED);
+    CHECK(lp_document_file_state(nullptr) == LP_FILE_UNKNOWN);
+    lp_document* mem = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &mem) == LP_OK);
+    CHECK(lp_document_file_state(mem) == LP_FILE_UNKNOWN);
+    lp_document_close(mem);
+#ifndef _WIN32
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::app);
+        f << "% more\n";
+    }
+    CHECK(lp_document_file_state(doc) == LP_FILE_CHANGED);
+    lp_document_close(doc);
+    // Another file of the same size put in its place.
+    save(path, pdf);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    save(path + ".new", pdf);
+    CHECK(std::rename((path + ".new").c_str(), path.c_str()) == 0);
+    CHECK(lp_document_file_state(doc) == LP_FILE_CHANGED);
+    std::remove(path.c_str());
+    CHECK(lp_document_file_state(doc) == LP_FILE_MISSING);
+    lp_document_close(doc);
+    // By descriptor, closed after opening.
+    save(path, pdf);
+    const int fd = open(path.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(lp_document_open_fd(ctx, fd, nullptr, &doc) == LP_OK);
+    close(fd);
+    CHECK(lp_document_file_state(doc) == LP_FILE_UNCHANGED);
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::app);
+        f << "% more\n";
+    }
+    CHECK(lp_document_file_state(doc) == LP_FILE_CHANGED);
+    std::remove(path.c_str());
+    CHECK(lp_document_file_state(doc) == LP_FILE_MISSING);
+#endif
     lp_document_close(doc);
     std::remove(path.c_str());
     lp_context_destroy(ctx);

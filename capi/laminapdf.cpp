@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,15 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "disk_cache.h"
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
@@ -79,7 +89,64 @@ struct lp_context {
     size_t budget = 0;
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
+    std::unique_ptr<lamina::capi::DiskCache> disk;
 };
+
+namespace {
+
+// What a file was when it was opened, to tell later whether it changed.
+struct FileStamp {
+    enum { None, Path, Descriptor } kind = None;
+    std::string path;
+    int fd = -1;  // a duplicate, kept for the document's life
+    uint64_t size = 0, dev = 0, ino = 0;
+    int64_t mtime = 0;
+};
+
+#ifndef _WIN32
+int64_t mtimeOf(const struct stat& st) {
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+}
+#endif
+
+// Fills size, mtime and identity from the file now; returns LP_FILE_MISSING, LP_FILE_UNKNOWN or
+// LP_FILE_UNCHANGED (read).
+int readStamp(const FileStamp& f, FileStamp& now) {
+#ifdef _WIN32
+    if (f.kind != FileStamp::Path) return LP_FILE_UNKNOWN;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(std::u8string(reinterpret_cast<const char8_t*>(f.path.data()), f.path.size()));
+    if (!fs::exists(p, ec)) return ec ? LP_FILE_UNKNOWN : LP_FILE_MISSING;
+    now.size = fs::file_size(p, ec);
+    if (ec) return LP_FILE_UNKNOWN;
+    now.mtime = int64_t(fs::last_write_time(p, ec).time_since_epoch().count());
+    if (ec) return LP_FILE_UNKNOWN;
+    return LP_FILE_UNCHANGED;
+#else
+    struct stat st;
+    if (f.kind == FileStamp::Path) {
+        if (stat(f.path.c_str(), &st) != 0)
+            return errno == ENOENT || errno == ENOTDIR ? LP_FILE_MISSING : LP_FILE_UNKNOWN;
+    } else if (f.kind == FileStamp::Descriptor) {
+        if (fstat(f.fd, &st) != 0) return LP_FILE_UNKNOWN;
+        if (st.st_nlink == 0) return LP_FILE_MISSING;
+    } else {
+        return LP_FILE_UNKNOWN;
+    }
+    now.size = uint64_t(st.st_size);
+    now.mtime = mtimeOf(st);
+    now.dev = uint64_t(st.st_dev);
+    now.ino = uint64_t(st.st_ino);
+    return LP_FILE_UNCHANGED;
+#endif
+}
+
+}  // namespace
 
 struct lp_document {
     std::atomic<int> refs{1};
@@ -98,6 +165,12 @@ struct lp_document {
     std::vector<LayoutTags> tags;  // per page, from the structure tree
     std::once_flag printOnce;
     char print[65] = {};
+    FileStamp file;
+    ~lp_document() {
+#ifndef _WIN32
+        if (file.fd >= 0) close(file.fd);
+#endif
+    }
 };
 
 struct lp_page {
@@ -377,12 +450,32 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
     c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
     if (o && o->font_dir) c->fontDir = o->font_dir;
     if (o) c->budget = o->cache_budget;
+    if (o && o->disk_cache_dir && *o->disk_cache_dir)
+        c->disk = std::make_unique<lamina::capi::DiskCache>(o->disk_cache_dir, o->disk_cache_limit);
     *out = c.release();
     return LP_OK;
     LP_GUARD_END
 }
 
 void lp_context_destroy(lp_context* ctx) { ctxRelease(ctx); }
+
+lp_status lp_context_clear_disk_cache(lp_context* ctx) {
+    if (!ctx) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (!ctx->disk) return fail(LP_ERR_UNSUPPORTED, "the context has no disk cache");
+    LP_GUARD_BEGIN
+    ctx->disk->clear();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+uint64_t lp_context_disk_cache_usage(lp_context* ctx) {
+    if (!ctx || !ctx->disk) return 0;
+    try {
+        return ctx->disk->usage();
+    } catch (...) {
+        return 0;
+    }
+}
 
 void lp_context_trim(lp_context* ctx, size_t target) {
     if (!ctx) return;
@@ -419,9 +512,15 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* p
     if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
     std::string err;
+    FileStamp stamp;
+    stamp.kind = FileStamp::Path;
+    stamp.path = path;
+    if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
     auto src = mapFile(path, err);
     if (!src) return fail(LP_ERR_IO, err.c_str());
-    return openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out);
+    if (s == LP_OK) (*out)->file = std::move(stamp);
+    return s;
     LP_GUARD_END
 }
 
@@ -435,7 +534,16 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_
 #else
     if (!src) return fail(LP_ERR_IO, err.c_str());
 #endif
-    return openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out);
+#ifndef _WIN32
+    if (s == LP_OK) {
+        FileStamp& f = (*out)->file;
+        f.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        f.kind = FileStamp::Descriptor;
+        if (f.fd < 0 || readStamp(f, f) != LP_FILE_UNCHANGED) f.kind = FileStamp::None;
+    }
+#endif
+    return s;
     LP_GUARD_END
 }
 
@@ -1494,6 +1602,20 @@ lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     LP_GUARD_END
 }
 
+lp_file_state lp_document_file_state(lp_document* d) {
+    if (!d) return LP_FILE_UNKNOWN;
+    try {
+        FileStamp now;
+        const int r = readStamp(d->file, now);
+        if (r != LP_FILE_UNCHANGED) return lp_file_state(r);
+        const FileStamp& f = d->file;
+        if (now.size != f.size || now.mtime != f.mtime || now.dev != f.dev || now.ino != f.ino) return LP_FILE_CHANGED;
+        return LP_FILE_UNCHANGED;
+    } catch (...) {
+        return LP_FILE_UNKNOWN;
+    }
+}
+
 size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
     if (cap && buf) buf[0] = 0;
     if (!d) return 0;
@@ -2291,4 +2413,6 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
 namespace lamina::capi {
 void retainDocument(lp_document* d) { d->refs.fetch_add(1); }
 void releaseDocument(lp_document* d) { docRelease(d); }
+DiskCache* diskCacheOf(lp_document* d) { return d->ctx->disk.get(); }
+const std::string& fontDirOf(lp_document* d) { return d->ctx->fontDir; }
 }  // namespace lamina::capi

@@ -23,7 +23,8 @@ struct ImageLevel {
 
 class ImageEntry {
 public:
-    int w = 0, h = 0;           // native size in samples
+    int w = 0, h = 0;           // the sample grid levels are made on: the image's, or a finer mask's
+    int nativeW = 0, nativeH = 0;  // the image's own samples
     bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
     bool unsupported = false;   // undecodable (damaged data, unknown filter)
     // Smallest cached level whose resolution is >= 'need' device px per native sample (clamped to 1),
@@ -62,6 +63,10 @@ private:
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
     ColorStore* color_ = nullptr;
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling
+    bool noMask_ = false;                       // the colour of an image drawn on its mask's grid
+    // An image with a mask finer than itself: its colour, scaled up to the mask's grid (w x h).
+    std::unique_ptr<ImageEntry> colour_;
+    bool decodeUpscaled(int denom, ImageLevel& out);
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<ImageLevel>> levels_;  // sorted by scale, descending
 };

@@ -398,7 +398,7 @@ void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t
         const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
         if (c.op == Op::Image && c.a < d.mats.size()) {
             const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
-            out.push_back({d.mats[c.a].mul(M), e ? e->w : 0, e ? e->h : 0, (c.flags & kStencil) != 0, id});
+            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id});
         } else if (c.op == Op::Instance && c.a < d.mats.size()) {
             collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
         }

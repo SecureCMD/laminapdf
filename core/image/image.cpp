@@ -364,11 +364,13 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
     std::vector<uint8_t> raw;
     // Other images are box-filtered to 1/denom while decoding; large ones row by row (never held whole).
-    const bool reduce = !jpeg_ && !jpx_ && denom > 1;
+    const bool reduce = !colour_ && !jpeg_ && !jpx_ && denom > 1;
     const bool streamed = reduce && int64_t(w) * h * cs->comps * bpc / 8 > kStreamBytes;
-    if (!streamed && !doc.decode(s_, raw, true)) return false;
+    if (!colour_ && !streamed && !doc.decode(s_, raw, true)) return false;
     std::vector<uint32_t>& px = out.px;
-    if (jpeg_) {
+    if (colour_) {
+        if (!decodeUpscaled(denom, out)) return false;
+    } else if (jpeg_) {
         jpegCS_ = d->get("ColorSpace") ? cs : nullptr;
         if (!decodeJpeg(raw, denom, 0, 0, 0, 0, out)) return false;
         out.scale = float(out.w) / float(std::max(1, w));
@@ -593,7 +595,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             }
         }
     };
-    if (!stencil) {
+    if (!stencil && !noMask_) {
         if (const Obj* sm = d->get("SMask")) {
             Obj so = doc.resolve(*sm);
             if (so.t == ObjType::Strm) applyAlpha(so.s, false);
@@ -603,6 +605,50 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
     }
     (void)boolean;
+    return true;
+}
+
+bool ImageEntry::decodeUpscaled(int denom, ImageLevel& out) {
+    out.w = (w + denom - 1) / denom;
+    out.h = (h + denom - 1) / denom;
+    out.scale = 1.f / float(denom);
+    // The colour at the coarsest level that is still at least as fine as the output (it is coarser than the
+    // mask to begin with, so mostly its full resolution).
+    ImageEntry& c = *colour_;
+    const float need = std::min(1.f, std::max(float(out.w) / float(c.w), float(out.h) / float(c.h)));
+    ImageLevel cl;
+    if (!c.decodeAt(c.denomFor(need), cl) || cl.w <= 0 || cl.h <= 0 || cl.px.size() < size_t(cl.w) * size_t(cl.h))
+        return false;
+    // Bilinear between the colour's sample centres.
+    std::vector<int> x0(size_t(out.w)), x1(size_t(out.w));
+    std::vector<uint32_t> fx(size_t(out.w));
+    for (int x = 0; x < out.w; ++x) {
+        const float sx = std::clamp((float(x) + 0.5f) * float(cl.w) / float(out.w) - 0.5f, 0.f, float(cl.w - 1));
+        x0[size_t(x)] = int(sx);
+        x1[size_t(x)] = std::min(int(sx) + 1, cl.w - 1);
+        fx[size_t(x)] = uint32_t((sx - float(int(sx))) * 256.f);
+    }
+    out.px.assign(size_t(out.w) * size_t(out.h), 0);
+    for (int y = 0; y < out.h; ++y) {
+        const float sy = std::clamp((float(y) + 0.5f) * float(cl.h) / float(out.h) - 0.5f, 0.f, float(cl.h - 1));
+        const int y0 = int(sy), y1 = std::min(y0 + 1, cl.h - 1);
+        const uint32_t fy = uint32_t((sy - float(y0)) * 256.f);
+        const uint32_t* r0 = &cl.px[size_t(y0) * cl.w];
+        const uint32_t* r1 = &cl.px[size_t(y1) * cl.w];
+        uint32_t* o = &out.px[size_t(y) * out.w];
+        for (int x = 0; x < out.w; ++x) {
+            const uint32_t a = fx[size_t(x)];
+            const uint32_t w4[4] = {(256 - a) * (256 - fy), a * (256 - fy), (256 - a) * fy, a * fy};
+            const uint32_t q[4] = {r0[x0[size_t(x)]], r0[x1[size_t(x)]], r1[x0[size_t(x)]], r1[x1[size_t(x)]]};
+            uint32_t p = 0;
+            for (int k = 0; k < 32; k += 8) {
+                uint32_t s = 0;
+                for (int i = 0; i < 4; ++i) s += (q[i] >> k & 0xff) * w4[i];
+                p |= ((s + 32768) >> 16) << k;
+            }
+            o[x] = p;
+        }
+    }
     return true;
 }
 
@@ -676,6 +722,30 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
                 e->jpegInvert_ = doc.resolve(a.a->v[0]).num() > doc.resolve(a.a->v[1]).num();
         }
     e->unsupported = e->w <= 0 || e->h <= 0;
+    e->nativeW = e->w;
+    e->nativeH = e->h;
+    // A mask finer than the image (a scan in layers: coarse colour, sharp letter shapes): levels are made on the
+    // mask's grid, the colour scaled up to it, so that the mask keeps its detail.
+    if (!e->unsupported && !e->stencil) {
+        const Obj* m = d->get("SMask");
+        if (!m) m = d->get("Mask");
+        const Obj mo = m ? doc.resolve(*m) : Obj();
+        if (mo.t == ObjType::Strm) {
+            auto mnum = [&](const char* k) { const Obj* o = mo.s->dict->get(k); return o ? doc.resolve(*o).num(0) : 0.0; };
+            const double mw = mnum("Width"), mh = mnum("Height");
+            if (mw >= e->w && mh >= e->h && (mw > e->w || mh > e->h) && mw <= double(1 << 24) && mh <= double(1 << 24)) {
+                auto c = std::make_unique<ImageEntry>();
+                c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_;
+                c->w = c->nativeW = e->w; c->h = c->nativeH = e->h;
+                c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->jpegInvert_ = e->jpegInvert_;
+                c->noMask_ = true;
+                e->colour_ = std::move(c);
+                e->w = int(mw);
+                e->h = int(mh);
+                e->jpeg_ = e->jpx_ = false;
+            }
+        }
+    }
     ImageEntry* r = e.get();
     images_.emplace(s, std::move(e));
     return r;

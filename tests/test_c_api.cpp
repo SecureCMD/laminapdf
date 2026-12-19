@@ -870,3 +870,53 @@ TEST_CASE("c api: a font's glyphs added on one thread while another draws with i
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: an image keeps the detail of a mask finer than itself") {
+    // A scan in layers: 4 x 4 dark blue colour, a 64 x 64 soft mask of stripes 4 samples wide.
+    std::string mask(64 * 64, '\0');
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) mask[size_t(y) * 64 + size_t(x)] = (x / 4) % 2 ? '\xff' : '\0';
+    std::string colour;
+    for (int i = 0; i < 16; ++i) colour += std::string("\x00\x00\x80", 3);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 64 0 0 64 0 0 cm /Im0 Do Q"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                    "/SMask 6 0 R",
+                    colour));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    mask));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    for (int scale : {1, 3}) {
+        const int n = 64 * scale;
+        const auto px = renderPart(doc, n, n, 0, n, [scale](lp_render_params& p) {
+            p.matrix[0] = scale;
+            p.matrix[3] = -scale;
+            p.matrix[5] = 64.0 * scale;
+        });
+        // Every stripe is sharp: inside one, the colour; inside the next, the white page.
+        for (int s = 0; s < 16; ++s) {
+            const uint32_t c = rgb(px[size_t(n / 2) * n + size_t((s * 4 + 2) * scale)]);
+            CHECK(c == (s % 2 ? 0x000080u : 0xffffffu));
+        }
+    }
+    // The image is still reported at its own size.
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_page_image im;
+    lp_page_image_init(&im);
+    CHECK(lp_page_image_count(page) == 1);
+    CHECK(lp_page_get_image(page, 0, &im) == LP_OK);
+    CHECK(im.width == 4 && im.height == 4);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

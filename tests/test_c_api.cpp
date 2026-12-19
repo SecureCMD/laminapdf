@@ -607,3 +607,37 @@ TEST_CASE("c api: stored thumbnails") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: viewer preferences") {
+    auto prefsOf = [](const std::string& catalogExtra, lp_viewer_prefs* out) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R " + catalogExtra + " >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
+        b.add("<< /Direction /R2L /DisplayDocTitle true /HideToolbar false /FitWindow true >>");
+        const std::string pdf = b.build();
+        lp_context* ctx = nullptr;
+        lp_context_create(nullptr, &ctx);
+        lp_document* doc = nullptr;
+        lp_status st = lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc);
+        if (st == LP_OK) st = lp_document_viewer_prefs(doc, out);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return st;
+    };
+    lp_viewer_prefs p;
+    lp_viewer_prefs_init(&p);
+    CHECK(prefsOf("/PageLayout /TwoPageRight /PageMode /UseOutlines /ViewerPreferences 4 0 R", &p) == LP_OK);
+    CHECK_EQ(p.right_to_left, 1);
+    CHECK_EQ(p.page_layout, int(LP_PAGE_LAYOUT_TWO_PAGE_RIGHT));
+    CHECK_EQ(p.page_mode, int(LP_PAGE_MODE_OUTLINES));
+    CHECK(p.display_title == 1 && p.fit_window == 1 && p.hide_toolbar == 0 && p.hide_menubar == 0);
+    lp_viewer_prefs_init(&p);
+    CHECK(prefsOf("/PageLayout /Unknown /PageMode (UseThumbs)", &p) == LP_OK);  // not a name: ignored
+    CHECK(p.right_to_left == 0 && p.page_layout == 0 && p.page_mode == 0 && p.display_title == 0);
+    lp_viewer_prefs_init(&p);
+    CHECK(prefsOf("/PageMode /UseThumbs /ViewerPreferences << /Direction /L2R >>", &p) == LP_OK);
+    CHECK(p.right_to_left == 0 && p.page_mode == int(LP_PAGE_MODE_THUMBNAILS));
+    p.size = 4;
+    CHECK(prefsOf("", &p) == LP_ERR_ARGUMENT);
+}

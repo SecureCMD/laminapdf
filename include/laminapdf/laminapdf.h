@@ -137,6 +137,42 @@ LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 
+/* How the file asks to be shown at first (/PageLayout, /PageMode, /ViewerPreferences). An app may use these as
+   the document's defaults; the reader's own choice wins. */
+typedef enum lp_page_layout {
+    LP_PAGE_LAYOUT_UNSET = 0,         /* the file does not say                                               */
+    LP_PAGE_LAYOUT_SINGLE_PAGE = 1,   /* one page at a time                                                  */
+    LP_PAGE_LAYOUT_ONE_COLUMN = 2,    /* pages in one continuous column                                      */
+    LP_PAGE_LAYOUT_TWO_COLUMN_LEFT = 3,  /* continuous, two pages side by side, odd pages on the left        */
+    LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT = 4, /* continuous, two side by side, odd pages on the right             */
+    LP_PAGE_LAYOUT_TWO_PAGE_LEFT = 5,    /* two pages at a time, odd pages on the left                       */
+    LP_PAGE_LAYOUT_TWO_PAGE_RIGHT = 6    /* two pages at a time, odd pages on the right                      */
+} lp_page_layout;
+
+typedef enum lp_page_mode {
+    LP_PAGE_MODE_UNSET = 0,           /* the file does not say (UseNone)                                     */
+    LP_PAGE_MODE_NONE = 1,            /* no panel open                                                       */
+    LP_PAGE_MODE_OUTLINES = 2,        /* the outline (bookmarks) panel open                                  */
+    LP_PAGE_MODE_THUMBNAILS = 3,      /* the page thumbnails open                                            */
+    LP_PAGE_MODE_FULL_SCREEN = 4,     /* full screen                                                         */
+    LP_PAGE_MODE_LAYERS = 5,          /* the layers panel open                                               */
+    LP_PAGE_MODE_ATTACHMENTS = 6      /* the attachments panel open                                          */
+} lp_page_mode;
+
+typedef struct lp_viewer_prefs {
+    uint32_t size;
+    int right_to_left;      /* 1: pages are read right to left (/Direction /R2L): spreads and page order    */
+    int page_layout;        /* lp_page_layout                                                               */
+    int page_mode;          /* lp_page_mode                                                                 */
+    int display_title;      /* 1: show the document's title rather than the file name (/DisplayDocTitle)    */
+    int fit_window;         /* 1: size the window to the first page (/FitWindow)                            */
+    int hide_toolbar, hide_menubar, hide_window_ui; /* /HideToolbar, /HideMenubar, /HideWindowUI            */
+} lp_viewer_prefs;
+
+LP_API void lp_viewer_prefs_init(lp_viewer_prefs* prefs);
+/* Everything 0 when the file says nothing. */
+LP_API lp_status lp_document_viewer_prefs(lp_document* doc, lp_viewer_prefs* out);
+
 typedef struct lp_page_box {
     uint32_t size;
     double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch                     */

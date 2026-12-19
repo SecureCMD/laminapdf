@@ -105,6 +105,80 @@ void Document::resetCaches() {
     objstmIndex_.clear();
 }
 
+uint32_t Document::newObjectNumber() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (nextNum_ == 0) nextNum_ = std::max<uint32_t>(uint32_t(xref_.size()), 1);
+    if (trailer_.t == ObjType::Dct)
+        if (const Obj* sz = trailer_.d->get("Size"); sz && sz->isNum() && sz->num() > nextNum_ && sz->num() < 1e9)
+            nextNum_ = uint32_t(sz->num());
+    return nextNum_++;
+}
+
+void Document::setObject(uint32_t num, const Obj& value) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (num == 0) return;
+    if (num >= xref_.size()) xref_.resize(size_t(num) + 1);
+    if (cached_.size() < xref_.size()) {
+        cached_.resize(xref_.size(), 0);
+        cache_.resize((xref_.size() + kCacheBlock - 1) / kCacheBlock);
+    }
+    XEntry& e = xref_[num];
+    if (e.type != 3) {
+        replaced_.emplace(num, e);
+        e = {0, 0, 3};
+    }
+    edits_[num] = value;
+    if (std::find(unsaved_.begin(), unsaved_.end(), num) == unsaved_.end()) unsaved_.push_back(num);
+    cacheSlot(num) = value;
+    cached_[num] = 1;
+    if (num >= nextNum_) nextNum_ = num + 1;
+}
+
+std::vector<uint32_t> Document::unsavedObjects() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::vector<uint32_t> v = unsaved_;
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void Document::markSaved() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    unsaved_.clear();
+}
+
+uint16_t Document::objectGeneration(uint32_t num) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    XEntry e = num < xref_.size() ? xref_[num] : XEntry{};
+    if (auto it = replaced_.find(num); it != replaced_.end()) e = it->second;
+    if (e.type != 1 || e.off >= size_) return 0;
+    const uint8_t* p = data_ + e.off;
+    const uint8_t* end = data_ + size_;
+    bool isInt;
+    int64_t a = 0, g = 0;
+    while (p < end && isWs(*p)) ++p;
+    parseNumber(p, end, isInt, a);
+    while (p < end && isWs(*p)) ++p;
+    parseNumber(p, end, isInt, g);
+    return a == int64_t(num) && g >= 0 && g <= 65535 ? uint16_t(g) : 0;
+}
+
+uint32_t Document::nextSize() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    uint32_t n = std::max<uint32_t>(uint32_t(xref_.size()), nextNum_);
+    if (trailer_.t == ObjType::Dct)
+        if (const Obj* sz = trailer_.d->get("Size"); sz && sz->isNum() && sz->num() > n && sz->num() < 1e9)
+            n = uint32_t(sz->num());
+    return n;
+}
+
+bool Document::pageRef(size_t i, RefId& out) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (i >= index_.size() && walk_) walkTo(i + 1);
+    if (!eager_.empty() || i >= index_.size()) return false;
+    out = index_[i].page;
+    return true;
+}
+
 bool Document::load(std::string& err, const std::string& password) {
     if (!loadXref(err) && !repair()) {
         err = "cross-reference table missing and repair failed";
@@ -767,6 +841,10 @@ Obj Document::loadObject(uint32_t num) {
         return Obj();
     }
     const XEntry& e = xref_[num];
+    if (e.type == 3) {
+        auto it = edits_.find(num);
+        return it != edits_.end() ? it->second : Obj();
+    }
     if (e.type == 1) return parseIndirectAt(e.off, num);
     if (e.type == 2) {
         if (e.off > kMaxObjects) {

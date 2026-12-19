@@ -139,6 +139,8 @@ struct lp_view {
     // Layout and drawing parameters.
     std::vector<Rect> rects;
     std::vector<uint64_t> pageGen;  // bumped when a page's tiles become stale
+    std::vector<uint64_t> editGen;  // the document's page generations last seen
+    uint64_t docGen = 0;
     lp_render_params params{};
     bool haveViewport = false;
     lp_viewport vp{};
@@ -333,6 +335,25 @@ void evictPage(lp_view* v, int page) {
         if (k.page == page) lp_cancel_fire(f.cancel);
 }
 
+// Called with v->m held: pages edited since last seen lose their tiles, their loaded page and their box.
+void followEdits(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
+    const uint64_t g = lp_document_generation(v->doc);
+    if (g == v->docGen) return;
+    v->docGen = g;
+    for (int i = 0; i < v->pageCount; ++i) {
+        const uint64_t pg = lp_document_page_generation(v->doc, i);
+        if (pg == v->editGen[size_t(i)]) continue;
+        v->editGen[size_t(i)] = pg;
+        ++v->pageGen[size_t(i)];
+        evictPage(v, i);
+        v->boxRead[size_t(i)] = 0;
+        if (auto it = v->pages.find(i); it != v->pages.end()) {
+            dropped.push_back(std::move(it->second.first));
+            v->pages.erase(it);
+        }
+    }
+}
+
 // Called with v->m held.
 std::shared_ptr<PageSlot> slotFor(lp_view* v, int page, std::vector<std::shared_ptr<PageSlot>>& dropped) {
     auto it = v->pages.find(page);
@@ -372,7 +393,8 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         params = v->params;
         active = v->active;
         box = boxOf(v, key.page);
-        if (v->disk && v->diskParams && (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
+        if (v->disk && v->diskParams && v->editGen[size_t(key.page)] == 0 &&
+            (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
             disk = v->disk;
             dkey = diskKey(v, key, fw, fh);
         }
@@ -712,6 +734,9 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
         v->boxes.resize(size_t(v->pageCount));
         v->boxRead.assign(size_t(v->pageCount), 0);
         v->pageGen.assign(size_t(v->pageCount), 0);
+        v->editGen.resize(size_t(v->pageCount));
+        for (int i = 0; i < v->pageCount; ++i) v->editGen[size_t(i)] = lp_document_page_generation(doc, i);
+        v->docGen = lp_document_generation(doc);
         v->pagesKept = std::max<size_t>(8, size_t(threads) * 2);
         lp_render_params_init(&v->params);
         hashParams(v);
@@ -856,8 +881,10 @@ lp_status lp_view_update(lp_view* v, const lp_viewport* p) {
     if (!(p->scale > 0) || !std::isfinite(p->scale) || !(p->width >= 0) || !(p->height >= 0) || !std::isfinite(p->x) ||
         !std::isfinite(p->y) || !std::isfinite(p->width) || !std::isfinite(p->height))
         return fail(LP_ERR_ARGUMENT, "viewport needs a positive scale and a finite area");
+    std::vector<std::shared_ptr<PageSlot>> dropped;  // closed outside the lock
     try {
         std::lock_guard<std::mutex> lk(v->m);
+        followEdits(v, dropped);
         v->vp = *p;
         if (!std::isfinite(v->vp.vx) || !std::isfinite(v->vp.vy)) v->vp.vx = v->vp.vy = 0;
         if (!(v->vp.target_scale > 0) || !std::isfinite(v->vp.target_scale) || !std::isfinite(v->vp.target_x) ||

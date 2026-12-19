@@ -46,6 +46,13 @@ std::string text(const Obj& o) {
     return out;
 }
 
+Obj refTo(uint32_t num, uint32_t gen) {
+    Obj r;
+    r.t = ObjType::Ref;
+    r.ref = {num, gen};
+    return r;
+}
+
 PdfBuilder twoPageDoc() {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
@@ -104,6 +111,52 @@ TEST_CASE("document: incremental update overrides older objects") {
     CHECK(d != nullptr);
     if (!d) return;
     CHECK(d->page(0).resources->get("Updated") != nullptr);
+}
+
+TEST_CASE("document: edits replace and add objects over the file") {
+    std::string err;
+    auto d = openStr(twoPageDoc().build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->unsavedObjects().empty());
+    CHECK_EQ(d->objectGeneration(5), 0);
+    CHECK_EQ(d->nextSize(), 7u);
+    RefId page0;
+    CHECK(d->pageRef(0, page0));
+    CHECK_EQ(page0.num, 3u);
+    {
+        auto lk = d->editLock();
+        // A new uncompressed content stream for page 1, and the page's dictionary pointing at it.
+        const uint32_t n = d->newObjectNumber();
+        CHECK_EQ(n, 7u);
+        static const char kData[] = "1 0 0 RG 0 0 m 50 50 l S";
+        auto* sd = new (d->arena()->allocate(sizeof(Dict), alignof(Dict))) Dict(d->arena());
+        auto* st = new (d->arena()->allocate(sizeof(Stream), alignof(Stream)))
+            Stream{sd, reinterpret_cast<const uint8_t*>(kData), sizeof kData - 1};
+        Obj so;
+        so.t = ObjType::Strm;
+        so.s = st;
+        d->setObject(n, so);
+        const Dict* old = d->dictOf(refTo(3, 0));
+        auto* pd = new (d->arena()->allocate(sizeof(Dict), alignof(Dict))) Dict(d->arena());
+        for (const auto& kv : old->v)
+            if (kv.first != "Contents") pd->v.push_back(kv);
+        pd->v.emplace_back("Contents", refTo(n, 0));
+        Obj po;
+        po.t = ObjType::Dct;
+        po.d = pd;
+        d->setObject(3, po);
+    }
+    CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == "1 0 0 RG 0 0 m 50 50 l S");
+    CHECK(d->page(0).resources != nullptr);  // inherited attributes still apply
+    CHECK(decodeStr(*d, refTo(5, 0)) == "0 0 m 10 10 l S");  // the old stream is still there
+    const std::vector<uint32_t> unsaved = d->unsavedObjects();
+    CHECK(unsaved == std::vector<uint32_t>({3, 7}));
+    CHECK_EQ(d->nextSize(), 8u);
+    CHECK_EQ(d->newObjectNumber(), 8u);
+    d->markSaved();
+    CHECK(d->unsavedObjects().empty());
+    CHECK_EQ(d->repairCount(Repair::ObjectMissing), 0u);
 }
 
 TEST_CASE("document: repair of broken cross-reference data") {

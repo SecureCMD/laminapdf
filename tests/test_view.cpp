@@ -677,3 +677,39 @@ TEST_CASE("view: tuning at run time: threads, prefetch, background work") {
     CHECK(lp_view_tune(nullptr, &t) == LP_ERR_ARGUMENT);
     lp_view_destroy(v);
 }
+
+TEST_CASE("view: an edited page is drawn again, the others are kept") {
+    Fixture f(3);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20);
+    if (!v) return;
+    const auto rects = column(3);
+    CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    uint32_t state = 0;
+    auto list = app.settle(v, &state, 2);
+    CHECK_EQ(app.colourAt(list, 100, 460), int(pageColour(1)));
+    std::set<uint64_t> page0;
+    for (const lp_view_draw& d : list)
+        if (app.held[d.id].page == 0) page0.insert(d.id);
+    CHECK(!page0.empty());
+    // A black line across page 1, 150 units from its bottom: layout y 310 + 150.
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.width = 20;
+    const float pts[] = {20, 150, 180, 150};
+    lp_ink_stroke s{pts, nullptr, 2};
+    CHECK(lp_document_add_ink(f.doc, 1, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    list = app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK_EQ(app.colourAt(list, 100, 460), 0);
+    CHECK_EQ(app.colourAt(list, 100, 400), int(pageColour(1)));
+    for (uint64_t id : page0) CHECK(!app.evicted.count(id));
+    lp_view_destroy(v);
+}

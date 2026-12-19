@@ -1118,7 +1118,8 @@ enum {
 LP_API void lp_view_options_init(lp_view_options* options);
 /* The view keeps the document open until lp_view_destroy. */
 LP_API lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_view** out);
-/* Stops the render threads (waits for them). Pixels the view handed out are freed. */
+/* Stops the render threads (waits for them), so it must not be called from the wake callback. Pixels the
+   view handed out are freed. */
 LP_API void lp_view_destroy(lp_view* view);
 
 /* Where each page lies: count rectangles of 4 doubles (x, y, width, height) in layout units, the app's own

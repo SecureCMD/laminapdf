@@ -24,7 +24,10 @@ import com.securecmd.laminapdf.InkStyle
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
 import com.securecmd.laminapdf.Layers
+import com.securecmd.laminapdf.LineEnding
 import com.securecmd.laminapdf.Look
+import com.securecmd.laminapdf.Markup
+import com.securecmd.laminapdf.MarkupKind
 import com.securecmd.laminapdf.Page
 import com.securecmd.laminapdf.PageBox
 import com.securecmd.laminapdf.PageLayout
@@ -1719,6 +1722,98 @@ private fun testEditing(ctx: Context, dir: File) {
     }
 }
 
+private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
+
+private fun testMarkup(ctx: Context) {
+    // Defaults per kind.
+    check(Markup.of(MarkupKind.HIGHLIGHT).color == Rgb(1f, 0.9f, 0.2f) && Markup.of(MarkupKind.HIGHLIGHT).width == 1f,
+        "highlight defaults")
+    check(Markup.of(MarkupKind.FREE_TEXT).width == 0f && Markup.of(MarkupKind.FREE_TEXT).color == Rgb(0f, 0f, 0f),
+        "free text defaults")
+    check(Markup.of(MarkupKind.STAMP).text == "Approved" && Markup.of(MarkupKind.STAMP).width == 2f, "stamp defaults")
+    check(Markup.of(MarkupKind.LINE).fontSize == 12f && Markup.of(MarkupKind.LINE).fill == null, "line defaults")
+    check(Markup(MarkupKind.LINE, points = floatArrayOf(1f, 2f, 3f, 4f)) ==
+        Markup(MarkupKind.LINE, points = floatArrayOf(1f, 2f, 3f, 4f)), "markup equality")
+    expectThrows<IllegalArgumentException>("points of an odd number of values") {
+        Markup(MarkupKind.LINE, points = floatArrayOf(1f))
+    }
+
+    ctx.open(pages(listOf("", ""), "")).use { doc ->
+        val quad = Quad(100.0, 600.0, 300.0, 600.0, 300.0, 620.0, 100.0, 620.0)
+        val comment = "Nota: \u00f1and\u00fa \u2713 \u65e5\u672c"
+        val hl = doc.addMarkup(0, Markup(MarkupKind.HIGHLIGHT, quads = listOf(quad), contents = comment, author = "Ana"))
+        check(hl.startsWith("lp-") && doc.isDirty, "highlight id $hl")
+        val h = annotsOf(doc, 0).singleOrNull()
+        check(h != null && h.type == "Highlight" && h.name == hl && h.contents == comment && h.author == "Ana",
+            "highlight read back: $h")
+        val q = h?.quads?.singleOrNull()
+        check(q != null && near(q.x0, 100.0) && near(q.y0, 600.0) && near(q.x2, 300.0) && near(q.y2, 620.0),
+            "highlight quad: $q")
+        val over = editPixel(doc, 0, 200, 610)
+        check((over shr 16 and 0xFF) > 200 && (over and 0xFF) < 120, "highlight drawn: ${"%08x".format(over)}")
+
+        val note = doc.addMarkup(0, Markup(MarkupKind.NOTE, points = floatArrayOf(50f, 750f), contents = "Revisar"))
+        val ft = doc.addMarkup(0, Markup(MarkupKind.FREE_TEXT, x0 = 100.0, y0 = 300.0, x1 = 400.0, y1 = 360.0,
+            text = "Hola", fill = Rgb(0.85f, 0.9f, 1f)))
+        var list = annotsOf(doc, 0)
+        check(list.firstOrNull { it.name == note }?.let { it.type == "Text" && it.contents == "Revisar" } == true,
+            "note read back: $list")
+        check(list.firstOrNull { it.name == ft }?.let { it.type == "FreeText" && it.contents == "Hola" } == true,
+            "free text read back: $list")
+
+        // Comments changed: free text shows its comment.
+        doc.setAnnotationContents(0, ft, "Adi\u00f3s")
+        doc.setAnnotationContents(0, hl, null)
+        list = annotsOf(doc, 0)
+        check(list.firstOrNull { it.name == ft }?.contents == "Adi\u00f3s", "free text contents changed: $list")
+        check(list.firstOrNull { it.name == hl }?.contents == "", "highlight contents removed: $list")
+
+        // Changed in place: same kind, same id.
+        doc.setMarkup(0, ft, Markup(MarkupKind.FREE_TEXT, x0 = 100.0, y0 = 300.0, x1 = 400.0, y1 = 360.0,
+            text = "Otra", fontSize = 18f))
+        list = annotsOf(doc, 0)
+        check(list.size == 3 && list.firstOrNull { it.name == ft }?.contents == "Otra", "free text changed: $list")
+
+        // The other kinds.
+        val others = listOf(
+            Markup(MarkupKind.UNDERLINE, quads = listOf(quad)),
+            Markup(MarkupKind.STRIKE_OUT, quads = listOf(quad)),
+            Markup(MarkupKind.SQUIGGLY, quads = listOf(quad)),
+            Markup(MarkupKind.LINE, points = floatArrayOf(100f, 200f, 300f, 200f), width = 2f,
+                lineEnd = LineEnding.CLOSED_ARROW),
+            Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0, fill = Rgb(0f, 0.8f, 0f)),
+            Markup(MarkupKind.CIRCLE, x0 = 300.0, y0 = 100.0, x1 = 400.0, y1 = 150.0),
+            Markup(MarkupKind.POLYGON, points = floatArrayOf(450f, 100f, 550f, 100f, 500f, 180f)),
+            Markup(MarkupKind.POLYLINE, points = floatArrayOf(450f, 200f, 500f, 250f, 550f, 200f),
+                lineStart = LineEnding.OPEN_ARROW),
+            Markup(MarkupKind.STAMP, x0 = 400.0, y0 = 700.0, x1 = 550.0, y1 = 760.0),
+        )
+        val ids = others.map { doc.addMarkup(1, it) }
+        check(annotsOf(doc, 1).map { it.type } ==
+            listOf("Underline", "StrikeOut", "Squiggly", "Line", "Square", "Circle", "Polygon", "PolyLine", "Stamp") &&
+            annotsOf(doc, 1).map { it.name } == ids, "every kind added: ${annotsOf(doc, 1)}")
+
+        // Bad input.
+        expectStatus(Status.ARGUMENT, "markup of another kind") {
+            doc.setMarkup(0, hl, Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0))
+        }
+        expectStatus(Status.ARGUMENT, "highlight without quads") { doc.addMarkup(0, Markup.of(MarkupKind.HIGHLIGHT)) }
+        expectStatus(Status.ARGUMENT, "markup of an unknown id") { doc.setMarkup(0, "lp-none", Markup.of(MarkupKind.NOTE)) }
+        expectStatus(Status.ARGUMENT, "contents of an unknown id") { doc.setAnnotationContents(0, "lp-none", "x") }
+        expectStatus(Status.ARGUMENT, "opacity not finite") {
+            doc.addMarkup(0, Markup(MarkupKind.HIGHLIGHT, quads = listOf(quad), opacity = Float.NaN))
+        }
+        expectThrows<IllegalArgumentException>("NUL in contents") { doc.setAnnotationContents(0, hl, "a\u0000b") }
+        check(annotsOf(doc, 0).size == 3, "bad input changes nothing")
+    }
+
+    ctx.open(encryptedPdf(), "secret").use { doc ->
+        expectStatus(Status.READ_ONLY, "markup on an encrypted document") {
+            doc.addMarkup(0, Markup(MarkupKind.NOTE, points = floatArrayOf(10f, 10f)))
+        }
+    }
+}
+
 // A view settled over the first pages with the context's disk cache; returns its stats.
 private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
     val app = ViewApp()
@@ -1788,6 +1883,7 @@ fun main(args: Array<String>) {
             testFd(ctx, file)
             testFileState(ctx, dir)
             testEditing(ctx, dir)
+            testMarkup(ctx)
             testView(ctx)
         }
         testDiskCache(dir)

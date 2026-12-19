@@ -166,6 +166,8 @@ internal unsafe struct RenderParams
     public int levels;
     public int dither;
     public int dither_x, dither_y;
+    public int night_images;
+    public int scan_bold;
 }
 
 [StructLayout(LayoutKind.Sequential)]

@@ -314,6 +314,8 @@ public sealed class PdfView : IDisposable
             p.contrast = options.Contrast;
             p.levels = options.Levels;
             p.dither = (int)options.Dither;
+            p.night_images = (int)options.NightImages;
+            p.scan_bold = options.ScanBold;
         }
         SafeHandle? layers = options?.Layers?.Handle;
         lock (gate)

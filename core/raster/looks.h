@@ -40,6 +40,11 @@ struct PanelLook {
 
     bool identity() const { return contrast <= 0 && !colorPanel && levels == 0; }
 };
+// Dark strokes widened by up to one pixel: each channel moves towards the darkest of the pixel and its four
+// neighbours by 'amount' (0..1). src is (w x h) with a pixel of margin all round; dst gets the (w-2 x h-2)
+// inside. Opaque RGBA8.
+void widenDark(const uint32_t* src, int w, int h, int srcStride, uint32_t* dst, int dstStride, float amount);
+
 // pixels: RGBA8 rows (R in the low byte), opaque.
 void applyPanel(uint32_t* pixels, int w, int h, int stride, const PanelLook& look);
 

@@ -255,7 +255,7 @@ public sealed record RenderOptions
     /// <summary>Lines thinner than a pixel drawn by their coverage instead of 1 pixel wide and opaque.</summary>
     public bool ThinLines { get; init; }
     /// <summary>How the page looks. Images keep their colours under <see cref="LaminaPdf.Look"/> and
-    /// <see cref="Paper"/>, except on a page mostly covered by images (a scan); <see cref="Contrast"/> and <see cref="Levels"/> act on the finished pixels, images
+    /// <see cref="Paper"/>, except on a page mostly covered by images (a scan) or as <see cref="NightImages"/> says; <see cref="Contrast"/> and <see cref="Levels"/> act on the finished pixels, images
     /// included.</summary>
     public Look Look { get; init; }
     /// <summary>The colour, 0xRRGGBB, that the page's white becomes, every other colour scaled with it; also applied
@@ -275,6 +275,11 @@ public sealed record RenderOptions
     public int DitherX { get; init; }
     /// <inheritdoc cref="DitherX"/>
     public int DitherY { get; init; }
+    /// <summary>Which images <see cref="LaminaPdf.Look.Night"/> and <see cref="Paper"/> act on.</summary>
+    public NightImages NightImages { get; init; }
+    /// <summary>0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so that light
+    /// text on the dark page keeps its weight.</summary>
+    public int ScanBold { get; init; } = 50;
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>
@@ -287,6 +292,17 @@ public enum Look
     Night = 1,
     /// <summary>A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.</summary>
     ColorPanel = 2,
+}
+
+/// <summary>Which images night mode and the paper tint act on (<see cref="RenderOptions.NightImages"/>).</summary>
+public enum NightImages
+{
+    /// <summary>Scanned pages inverted whole, other images kept.</summary>
+    Auto = 0,
+    /// <summary>Every image inverted with the page.</summary>
+    Invert = 1,
+    /// <summary>No image inverted, scanned pages included.</summary>
+    Keep = 2,
 }
 
 /// <summary>How colours between levels are drawn (<see cref="RenderOptions.Dither"/>).</summary>

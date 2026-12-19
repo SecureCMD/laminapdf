@@ -522,6 +522,118 @@ LookRender renderLook(const lp_page* page, const std::function<void(lp_render_pa
 
 }  // namespace
 
+namespace {
+
+// Renders page 0 of 'pdf' at one pixel per unit, w x h, columns x0 .. x0 + cols - 1 only (the rest stays 0).
+std::vector<uint32_t> renderPart(lp_document* doc, int w, int h, int x0, int cols,
+                                 const std::function<void(lp_render_params&)>& set, lp_status* st = nullptr) {
+    std::vector<uint32_t> px(size_t(w) * h);
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return px;
+    lp_bitmap b{px.data() + x0, cols, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, double(-x0), double(h)};
+    std::memcpy(rp.matrix, m, sizeof m);
+    set(rp);
+    const lp_status s = lp_page_render(page, &rp, &b);
+    if (st) *st = s;
+    lp_page_close(page);
+    return px;
+}
+
+uint32_t rgb(uint32_t abgr) { return (abgr & 0xff) << 16 | (abgr & 0xff00) | (abgr >> 16 & 0xff); }
+
+}  // namespace
+
+TEST_CASE("c api: night mode and images, scans with their strokes widened") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    // A black square drawn and a pale yellow image beside it.
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    a.add(streamObj("", "0 g 0 0 10 20 re f q 10 0 0 10 20 5 cm /Im0 Do Q"));
+    a.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    std::string("\xff\xff\xcc", 3)));
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    auto at = [](const std::vector<uint32_t>& px, int x, int y) { return rgb(px[size_t(y) * 40 + x]); };
+    for (int mode : {LP_NIGHT_IMAGES_AUTO, LP_NIGHT_IMAGES_KEEP, LP_NIGHT_IMAGES_INVERT}) {
+        const auto px = renderPart(doc, 40, 20, 0, 40, [mode](lp_render_params& p) {
+            p.look = LP_LOOK_NIGHT;
+            p.night_images = mode;
+        });
+        CHECK(at(px, 5, 10) == 0xffffff);   // the drawn square
+        CHECK(at(px, 35, 10) == 0x000000);  // the page
+        if (mode == LP_NIGHT_IMAGES_INVERT) CHECK(at(px, 25, 10) == 0x333300);  // the image too
+        else CHECK(at(px, 25, 10) == 0xffffcc);
+    }
+    lp_status st = LP_OK;
+    renderPart(doc, 40, 20, 0, 40, [](lp_render_params& p) { p.night_images = 3; }, &st);
+    CHECK(st == LP_ERR_ARGUMENT);
+    renderPart(doc, 40, 20, 0, 40, [](lp_render_params& p) { p.scan_bold = 101; }, &st);
+    CHECK(st == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+
+    // A scan: one grey image over the whole 60 x 60 page, white with dark lines one sample wide.
+    std::string img(60 * 60, '\xff');
+    for (int i = 0; i < 60; ++i) {
+        img[size_t(30) * 60 + size_t(i)] = '\x20';   // a row
+        img[size_t(i) * 60 + 17] = '\x20';           // a column
+    }
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 60 0 0 60 0 0 cm /Im0 Do Q"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 60 /Height 60 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    img));
+    const std::string scan = b.build();
+    CHECK(lp_document_open_memory(ctx, scan.data(), scan.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    auto light = [](const std::vector<uint32_t>& px) {
+        int n = 0;
+        for (uint32_t c : px) n += (c & 0xff) > 128;
+        return n;
+    };
+    auto night = [](int bold) {
+        return [bold](lp_render_params& p) {
+            p.look = LP_LOOK_NIGHT;
+            p.scan_bold = bold;
+        };
+    };
+    const auto thin = renderPart(doc, 60, 60, 0, 60, night(0));
+    CHECK(rgb(thin[size_t(5) * 60 + 5]) == 0x000000);  // the paper goes dark
+    CHECK(light(thin) == 119);                          // the lines light, one pixel wide
+    const auto half = renderPart(doc, 60, 60, 0, 60, night(50));
+    const auto full = renderPart(doc, 60, 60, 0, 60, night(100));
+    CHECK(light(full) > 5 * light(thin) / 2);  // a pixel more on each side
+    CHECK(light(half) >= light(thin));
+    CHECK((full[size_t(29) * 60 + 5] & 0xff) > (half[size_t(29) * 60 + 5] & 0xff));
+    CHECK((half[size_t(29) * 60 + 5] & 0xff) > (thin[size_t(29) * 60 + 5] & 0xff));
+    // The same in two tiles.
+    std::vector<uint32_t> tiled = renderPart(doc, 60, 60, 0, 23, night(100));
+    const auto right = renderPart(doc, 60, 60, 23, 37, night(100));
+    for (int y = 0; y < 60; ++y)
+        for (int x = 23; x < 60; ++x) tiled[size_t(y) * 60 + x] = right[size_t(y) * 60 + x];
+    CHECK(tiled == full);
+    // Kept: the scan as it is.
+    const auto kept = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) {
+        p.look = LP_LOOK_NIGHT;
+        p.night_images = LP_NIGHT_IMAGES_KEEP;
+    });
+    CHECK(rgb(kept[size_t(5) * 60 + 5]) == 0xffffff);
+    // Without night (paper only) nothing is widened.
+    const auto paper = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) { p.paper = 0xf0e0c0; });
+    CHECK(rgb(paper[size_t(29) * 60 + 5]) == 0xf0e0c0);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
 TEST_CASE("c api: night mode, paper tint, levels and dither") {
     const std::string pdf = looksPdf();
     lp_context* ctx = nullptr;

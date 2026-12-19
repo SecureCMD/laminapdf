@@ -47,7 +47,10 @@
 enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
 static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
 
-static void set_look(lp_render_params* rp, int look) {
+static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
+
+static void set_look(lp_render_params* rp, int look, int night_images) {
+    rp->night_images = night_images;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
@@ -65,6 +68,7 @@ typedef struct Job {
     int win_w, win_h;
     int thin_lines;
     int look; /* LOOK_* */
+    int night_images; /* LP_NIGHT_IMAGES_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
     uint64_t edit_gen;   /* the page's edit generation */
@@ -102,7 +106,7 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look &&
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images &&
            a->layers == b->layers && a->layers_gen == b->layers_gen && a->edit_gen == b->edit_gen;
 }
 
@@ -164,7 +168,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
-    set_look(&rp, j->look);
+    set_look(&rp, j->look, j->night_images);
     rp.dither_x = x0 - (int)SDL_floor(j->ox);
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
@@ -306,6 +310,7 @@ static struct {
     double ox, oy;  /* page's top-left corner in window pixels */
     int thin_lines;
     int look;
+    int night_images;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -400,7 +405,7 @@ static struct {
     lp_view_draw* list;
     int list_cap;
     uint32_t state;
-    int look, thin_lines; /* applied to the view */
+    int look, night_images, thin_lines; /* applied to the view */
     bool overlay;         /* D: tile states and the view's diagnostics */
     Uint32 event;         /* posted by the view when tiles are ready */
     SDL_AtomicInt posted;
@@ -421,9 +426,10 @@ static void cont_apply_render(void) {
     lp_render_params rp;
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
-    set_look(&rp, V.look);
+    set_look(&rp, V.look, V.night_images);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
+    C.night_images = V.night_images;
     C.thin_lines = V.thin_lines;
 }
 
@@ -592,7 +598,7 @@ static SDL_Texture* cont_texture(Uint64 id) {
 /* Takes the finished tiles as textures, drops evicted ones and tells the view where the window is. */
 static void cont_update(void) {
     if (!C.view) return;
-    if (C.look != V.look || C.thin_lines != V.thin_lines) {
+    if (C.look != V.look || C.night_images != V.night_images || C.thin_lines != V.thin_lines) {
         cont_drop_textures();
         cont_apply_render();
     }
@@ -830,6 +836,7 @@ static void request_render(void) {
     j.win_h = wh;
     j.thin_lines = V.thin_lines;
     j.look = V.look;
+    j.night_images = V.night_images;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
     j.edit_gen = lp_document_page_generation(V.doc, V.page);
@@ -1850,6 +1857,7 @@ static void draw(void) {
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
+            "K                   images at night: scans inverted, all inverted, kept",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -1998,6 +2006,13 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
     case SDLK_T: V.thin_lines = !V.thin_lines; break;
     case SDLK_V: V.look = (V.look + 1) % LOOK_COUNT; break;
+    case SDLK_K: {
+        V.night_images = (V.night_images + 1) % 3;
+        char m[80];
+        SDL_snprintf(m, sizeof m, "Images at night: %s", night_image_names[V.night_images]);
+        message(m);
+        break;
+    }
     case SDLK_I: V.info = !V.info; break;
     case SDLK_S: next_screenshot(); break;
     case SDLK_H: case SDLK_F1: V.help = !V.help; break;

@@ -802,6 +802,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_form_option(IntPtr form, int index, int k, out IntPtr exportValue, out IntPtr display);
     [LibraryImport(Lib)] internal static partial void lp_field_widget_init(ref FieldWidgetNative widget);
     [LibraryImport(Lib)] internal static partial Status lp_form_widget(IntPtr form, int index, int k, ref FieldWidgetNative widget);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_field(DocumentHandle doc, string name, string? value);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_field_values(DocumentHandle doc, string name, byte** values, int count);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_signatures(DocumentHandle doc, out IntPtr sigs);
     [LibraryImport(Lib)] internal static partial void lp_signatures_close(IntPtr sigs);

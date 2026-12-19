@@ -384,14 +384,16 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
         float dmin[32], dmax[32];
         for (int c = 0; c < comps && c < 32; ++c) ColorStore::defaultDecode(cs, bpc, c, dmin[c], dmax[c]);
-        bool defaultDec = true;
+        bool defaultDec = true;  // a Decode array equal to the default counts as none
         if (const Obj* dec = d->get("Decode")) {
-            defaultDec = false;
             Obj a = doc.resolve(*dec);
             if (a.t == ObjType::Arr)
                 for (int c = 0; c < comps && size_t(2 * c + 1) < a.a->v.size(); ++c) {
-                    dmin[c] = float(doc.resolve(a.a->v[2 * c]).num());
-                    dmax[c] = float(doc.resolve(a.a->v[2 * c + 1]).num());
+                    const float lo = float(doc.resolve(a.a->v[2 * c]).num());
+                    const float hi = float(doc.resolve(a.a->v[2 * c + 1]).num());
+                    if (lo != dmin[c] || hi != dmax[c]) defaultDec = false;
+                    dmin[c] = lo;
+                    dmax[c] = hi;
                 }
         }
         const bool rgb8 = bpc == 8 && defaultDec && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));

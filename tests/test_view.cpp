@@ -397,7 +397,7 @@ TEST_CASE("view: destroyed while working, and bad arguments") {
     lp_view* r = makeView(f.doc, other, 1 << 20);
     if (!r) return;
     o.tile_size = 64;
-    o.format = lp_pixel_format(99);
+    o.format = lp_pixel_format(7);  // unknown, within the type's range
     CHECK(lp_view_create(f.doc, &o, &w) == LP_ERR_ARGUMENT && w == nullptr);
     lp_render_params p;
     lp_render_params_init(&p);

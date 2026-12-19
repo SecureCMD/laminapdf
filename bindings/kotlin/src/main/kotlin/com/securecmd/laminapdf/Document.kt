@@ -662,6 +662,26 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Sets the form field [name] (fully qualified) to [value] and draws it again; null or "" clears it. Scripts are
+     * not run. Throws [LaminaException] with [Status.ARGUMENT] for an unknown field or a value it does not take.
+     */
+    fun setField(name: String, value: String?) {
+        val n = name.cString()
+        val v = value?.cString()
+        withHandle { Native.documentSetField(it, n, v) }
+    }
+
+    /**
+     * Sets the selections of the list [name] that allows several; an empty list clears it. Scripts are not run.
+     * Throws [LaminaException] with [Status.ARGUMENT] for an unknown field or a value it does not take.
+     */
+    fun setFieldValues(name: String, values: List<String>) {
+        val n = name.cString()
+        val v = Array(values.size) { values[it].cString() }
+        withHandle { Native.documentSetFieldValues(it, n, v) }
+    }
+
+    /**
      * Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended,
      * so signatures stay valid. The file the document was opened from is appended to in place ([Status.IO] if it
      * changed on disk); any other path gets the whole file. The document then stands for the file written.

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 //
-// Editing: ink and markup annotations, edit generations and incremental saves.
+// Editing: ink and markup annotations, form field values, edit generations and incremental saves.
 import CLaminaPDF
 import Foundation
 
@@ -256,6 +256,26 @@ extension Document {
     /// Removes the annotation `id` of page `page`, with its popup.
     public func deleteAnnotation(page: Int, id: String) throws {
         try check(lp_document_delete_annot(try handle.get(), try cInt(page, "page"), id))
+    }
+
+    /// Sets the value of the form field with fully qualified name `name` and draws its widgets again. A text
+    /// field takes the text; a check box or radio group the state to turn on, or "Off"; a combo box or list an
+    /// option's export value or display text. nil or "" clears it. Scripts are not run.
+    public func setField(_ name: String, to value: String?) throws {
+        let d = try handle.get()
+        try withOptionalCString(value) { v in try check(lp_document_set_field(d, name, v)) }
+    }
+
+    /// Sets the selected values of a list that allows several selections; an empty array clears it.
+    /// Scripts are not run.
+    public func setField(_ name: String, values: [String]) throws {
+        let d = try handle.get()
+        let count = try cInt(values.count, "values")
+        let copies = values.map { UnsafePointer(strdup($0)) }
+        defer { copies.forEach { free(UnsafeMutablePointer(mutating: $0)) } }
+        try copies.withUnsafeBufferPointer { p in
+            try check(lp_document_set_field_values(d, name, p.baseAddress, count))
+        }
     }
 
     /// Saves the edits as an incremental update: the file's bytes stay as they were and the edits are

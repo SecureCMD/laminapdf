@@ -1025,6 +1025,70 @@ else
         Check(Throws<LaminaException>(() => repaired.AddInk(0, [new InkStroke(new float[] { 10, 10 })]))?.Status == Status.ReadOnly);
 }
 
+// ---- form field values
+{
+    string Xobj(string data) => Strm("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", data);
+    byte[] form = Build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off /AP << /N << /Yes 10 0 R /Off 11 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) /Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] /Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] >>",
+        Xobj("0 1 0 rg 0 0 20 20 re f"),
+        Xobj(""),
+    ]);
+    string path = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-form-{Environment.ProcessId}.pdf");
+    string saved = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-form-saved-{Environment.ProcessId}.pdf");
+    File.WriteAllBytes(path, form);
+    FormField Field(PdfDocument d, string name) => d.FormFields().Single(f => f.Name == name);
+
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        Check(Field(doc, "agree").Type == FieldType.CheckBox && Field(doc, "tags").Flags.HasFlag(FieldFlags.MultiSelect));
+        doc.SetField("name", "Hola Ñu (1)");
+        Check(doc.IsDirty && Field(doc, "name").Value == "Hola Ñu (1)", Field(doc, "name").Value);
+        doc.SetField("agree", "Yes");
+        Check(Field(doc, "agree") is { Value: "Yes" } f1 && f1.Widgets[0].On, Field(doc, "agree").ToString());
+        doc.SetField("agree", null);
+        Check(Field(doc, "agree").Value == "Off");
+        doc.SetField("agree", "Yes");
+        doc.SetField("size", "Medium");  // by display text
+        Check(Field(doc, "size").Value == "m", Field(doc, "size").Value);
+        doc.SetField("size", "l");       // by export value
+        Check(Field(doc, "size").Value == "l");
+        doc.SetFieldValues("tags", ["a", "c"]);
+        Check(Field(doc, "tags").Values.SequenceEqual(["a", "c"]), string.Join(",", Field(doc, "tags").Values));
+        doc.SetFieldValues("tags", []);
+        Check(Field(doc, "tags").Values.Count == 0);
+        doc.SetFieldValues("tags", ["b", "c"]);
+
+        Check(Throws<LaminaException>(() => doc.SetField("nope", "x"))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetField("size", "XL"))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetFieldValues("nope", ["a"]))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetFieldValues("tags", ["z"]))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetField("sig", "x"))?.Status == Status.Unsupported);
+        Throws<ArgumentNullException>(() => doc.SetField(null!, "x"));
+        Throws<ArgumentException>(() => doc.SetFieldValues("tags", [null!]));
+        Check(Field(doc, "size").Value == "l" && Field(doc, "tags").Values.SequenceEqual(["b", "c"]));  // failures change nothing
+
+        doc.Save(saved);
+        Check(!doc.IsDirty);
+    }
+    using (var doc = PdfDocument.Open(ctx, saved))
+    {
+        Check(Field(doc, "name").Value == "Hola Ñu (1)");
+        Check(Field(doc, "agree").Value == "Yes");
+        Check(Field(doc, "size").Value == "l");
+        Check(Field(doc, "tags").Values.SequenceEqual(["b", "c"]));
+    }
+    File.Delete(path);
+    File.Delete(saved);
+}
+
 // ---- view
 {
     string cacheDir = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-cache-{Environment.ProcessId}");

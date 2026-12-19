@@ -524,7 +524,9 @@ private:
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
                     if (gi->alpha <= 0) return;
-                    groupLayer(sub, c.b, M2, sc2, depth, *gi);
+                    DevBox fb{0, 0, float(W_), float(Y1_)};
+                    if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
+                    groupLayer(sub, c.b, M2, sc2, depth, *gi, fb);
                     break;
                 }
                 size_t depthClips = clips_.size();
@@ -2655,12 +2657,15 @@ private:
     };
     static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
 
+    // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
         int lv = nest_++;
         if (layerBufs_.size() <= size_t(lv)) { layerBufs_.resize(size_t(lv) + 1); poolCache_.resize(size_t(lv) + 1); }
         std::vector<uint32_t>& buf = layerBufs_[size_t(lv)];
         if (buf.size() < size_t(W_) * maxH_) buf.assign(size_t(W_) * maxH_, 0);
-        else memset(buf.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
+        else
+            for (int y = std::max(Y0_, y0); y < std::min(Y1_, y1); ++y)
+                memset(buf.data() + size_t(y - Y0_) * W_ + std::max(0, x0), 0, size_t(std::max(0, std::min(W_, x1) - std::max(0, x0))) * 4);
         layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_), pendingFrom_});
         grp_ = nullptr;
         base_ = buf.data(); baseY_ = Y0_; rowStride_ = W_;
@@ -2709,12 +2714,19 @@ private:
     // Transparency group: draw into a layer, then composite it with the group's alpha and blend mode
     // through the current clip. Non-isolated groups whose content depends on the backdrop (blend modes,
     // knockout) start from a copy of it and track their own alpha, which is removed at the end (11.4.8).
-    void groupLayer(const DL& sub, uint32_t subIndex, const Mat& M2, float sc2, int depth, const GroupInfo& gi) {
+    // 'fb': device box of the group's content; the layer covers its intersection with the clip.
+    void groupLayer(const DL& sub, uint32_t subIndex, const Mat& M2, float sc2, int depth, const GroupInfo& gi, const DevBox& fb) {
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
         ensureMask(int(clips_.size()) - 1);
         const Clip cl = clips_.back();
         int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (std::isfinite(fb.x0) && std::isfinite(fb.x1) && std::isfinite(fb.y0) && std::isfinite(fb.y1)) {
+            x0 = std::max(x0, int(std::clamp(std::floor(fb.x0) - 2.f, -1.f, float(W_))));
+            x1 = std::min(x1, int(std::clamp(std::ceil(fb.x1) + 2.f, -1.f, float(W_))));
+            y0 = std::max(y0, int(std::clamp(std::floor(fb.y0) - 2.f, float(Y0_) - 1.f, float(Y1_))));
+            y1 = std::min(y1, int(std::clamp(std::ceil(fb.y1) + 2.f, float(Y0_) - 1.f, float(Y1_))));
+        }
         if (x0 >= x1 || y0 >= y1) return;
         const bool backdrop = !gi.isolated && (gi.knockout || blendInside(subIndex));
         const int lv = nest_;
@@ -2729,12 +2741,14 @@ private:
                     memcpy(L + size_t(y - Y0_) * W_ + x0, ps.base + size_t(y - ps.baseY) * ps.rowStride + x0, size_t(x1 - x0) * 4);
                 std::vector<uint8_t>& ag = agBufs_[size_t(lv)];
                 if (ag.size() < size_t(W_) * maxH_) ag.assign(size_t(W_) * maxH_, 0);
-                else memset(ag.data(), 0, size_t(W_) * H_);
+                else
+                    for (int y = y0; y < y1; ++y) memset(ag.data() + size_t(y - Y0_) * W_ + x0, 0, size_t(x1 - x0));
                 g.ag = ag.data();
                 if (gi.knockout) {
                     std::vector<uint32_t>& b0 = b0Bufs_[size_t(lv)];
                     if (b0.size() < size_t(W_) * maxH_) b0.resize(size_t(W_) * maxH_);
-                    memcpy(b0.data(), L, size_t(W_) * H_ * 4);
+                    for (int y = y0; y < y1; ++y)
+                        memcpy(b0.data() + size_t(y - Y0_) * W_ + x0, L + size_t(y - Y0_) * W_ + x0, size_t(x1 - x0) * 4);
                     g.b0 = b0.data();
                 }
             }

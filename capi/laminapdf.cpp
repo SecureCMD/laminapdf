@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <ctime>
@@ -93,6 +94,7 @@ struct lp_context {
     std::atomic<int> refs{1};
     int threads = 1;
     std::string fontDir;
+    std::string fontsId;  // the substitute fonts as found at creation: names, sizes and times
     size_t budget = 0;
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
@@ -470,6 +472,23 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
     const int cores = int(std::max(1u, std::thread::hardware_concurrency()));
     c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
     if (o && o->font_dir) c->fontDir = o->font_dir;
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::string> files;
+        const std::string dir = c->fontDir.empty() ? std::string("fonts") : c->fontDir;
+        const fs::path root(std::u8string(reinterpret_cast<const char8_t*>(dir.data()), dir.size()));
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e1, e2;
+            const auto size = it->file_size(e1);
+            const auto time = it->last_write_time(e2).time_since_epoch().count();
+            const std::u8string name = it->path().filename().u8string();
+            files.push_back(std::string(name.begin(), name.end()) + ":" + std::to_string(e1 ? 0 : static_cast<unsigned long long>(size)) + ":" +
+                            std::to_string(e2 ? 0 : static_cast<long long>(time)));
+        }
+        std::sort(files.begin(), files.end());
+        for (const std::string& f : files) c->fontsId += f + "\n";
+    }
     if (o) c->budget = o->cache_budget;
     if (o && o->disk_cache_dir && *o->disk_cache_dir)
         c->disk = std::make_unique<lamina::capi::DiskCache>(o->disk_cache_dir, o->disk_cache_limit);
@@ -3047,4 +3066,5 @@ void retainDocument(lp_document* d) { d->refs.fetch_add(1); }
 void releaseDocument(lp_document* d) { docRelease(d); }
 DiskCache* diskCacheOf(lp_document* d) { return d->ctx->disk.get(); }
 const std::string& fontDirOf(lp_document* d) { return d->ctx->fontDir; }
+const std::string& fontsIdOf(lp_document* d) { return d->ctx->fontsId; }
 }  // namespace lamina::capi

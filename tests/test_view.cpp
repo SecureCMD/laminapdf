@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
@@ -441,10 +442,12 @@ struct DiskRun {
     uint64_t usage = 0;
 };
 
-DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, uint32_t look = 0) {
+DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, uint32_t look = 0,
+                const char* fontDir = nullptr) {
     DiskRun r;
     lp_context_options co;
     lp_context_options_init(&co);
+    co.font_dir = fontDir;
     co.disk_cache_dir = dir.c_str();
     co.disk_cache_limit = limit;
     lp_context* ctx = nullptr;
@@ -519,6 +522,21 @@ TEST_CASE("view: the disk cache gives the previews and the screen back in a late
     const DiskRun again = diskRun(pdf, dir.str(), 0);
     CHECK(again.stats.from_disk >= int64_t(6 + first.sharp.size()));
     CHECK(again.sharp == first.sharp);
+}
+
+TEST_CASE("view: pages cached are not reused once the substitute fonts change") {
+    TempDir dir, fonts;
+    const std::string pdf = colouredPages(6);
+    const std::string fd = fonts.str();
+    CHECK(diskRun(pdf, dir.str(), 0, 0, fd.c_str()).stats.from_disk == 0);
+    CHECK(diskRun(pdf, dir.str(), 0, 0, fd.c_str()).stats.from_disk > 0);
+    // A font arrives in the same folder.
+    {
+        std::ofstream f(fonts.path / "LiberationSans-Regular.ttf", std::ios::binary);
+        f << "font";
+    }
+    CHECK_EQ(diskRun(pdf, dir.str(), 0, 0, fd.c_str()).stats.from_disk, 0);
+    CHECK(diskRun(pdf, dir.str(), 0, 0, fd.c_str()).stats.from_disk > 0);
 }
 
 TEST_CASE("view: the disk cache stays within its limit and can be emptied") {

@@ -28,6 +28,7 @@ void retainDocument(lp_document* d);
 void releaseDocument(lp_document* d);
 DiskCache* diskCacheOf(lp_document* d);
 const std::string& fontDirOf(lp_document* d);
+const std::string& fontsIdOf(lp_document* d);
 }  // namespace lamina::capi
 using lamina::capi::DiskCache;
 using lamina::capi::fail;
@@ -751,6 +752,7 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
             h.add(std::string("view-1"));
             h.add(std::string(lp_version_string()));
             h.add(lamina::capi::fontDirOf(doc));
+            h.add(lamina::capi::fontsIdOf(doc));
             h.add(int(o.format));
             h.add(o.annotations);
             h.add(o.intent);

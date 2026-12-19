@@ -451,10 +451,15 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     auto it = slots_.find(key);
     if (it != slots_.end()) {
         sl = it->second;
-    } else if (outlines_.size() < 65535) {
-        outlines_.emplace_back();
-        extract(gid, sx, dx, outlines_.back());
-        sl = uint16_t(outlines_.size() - 1);
+    } else if (const uint32_t n = outlineCount_.load(std::memory_order_relaxed); n < 65535) {
+        const uint32_t b = n >> kBlockBits;
+        if (!owned_[b]) {
+            owned_[b] = std::make_unique<GlyphOutline[]>(kBlock);
+            blocks_[b].store(owned_[b].get(), std::memory_order_release);
+        }
+        extract(gid, sx, dx, owned_[b][n & (kBlock - 1)]);
+        outlineCount_.store(n + 1, std::memory_order_release);
+        sl = uint16_t(n);
         slots_.emplace(key, sl);
     }
     if (code < codeSlotN_) codeSlot_[code].store(uint32_t(sl) + 1, std::memory_order_release);

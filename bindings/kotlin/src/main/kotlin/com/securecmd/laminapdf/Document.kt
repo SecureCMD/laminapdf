@@ -18,6 +18,88 @@ data class DocumentInfo(
     val pdfVersion: Double,
 )
 
+/** Whether the file a document was opened from changed since it was opened ([Document.fileState]). */
+enum class FileState {
+    UNCHANGED,
+
+    /** Its size or modification time differs, or another file now has its path. */
+    CHANGED,
+
+    /** Nothing has its path any more. */
+    MISSING,
+
+    /** Opened from memory or a reader, or the file cannot be examined. */
+    UNKNOWN,
+}
+
+/** How the file asks its pages to be laid out at first (/PageLayout). */
+enum class PageLayout {
+    /** The file does not say. */
+    UNSET,
+
+    /** One page at a time. */
+    SINGLE_PAGE,
+
+    /** Pages in one continuous column. */
+    ONE_COLUMN,
+
+    /** Continuous, two pages side by side, odd pages on the left. */
+    TWO_COLUMN_LEFT,
+
+    /** Continuous, two pages side by side, odd pages on the right. */
+    TWO_COLUMN_RIGHT,
+
+    /** Two pages at a time, odd pages on the left. */
+    TWO_PAGE_LEFT,
+
+    /** Two pages at a time, odd pages on the right. */
+    TWO_PAGE_RIGHT,
+}
+
+/** Which panel the file asks to be open at first (/PageMode). */
+enum class PageMode {
+    /** The file does not say (UseNone). */
+    UNSET,
+
+    /** No panel open. */
+    NONE,
+
+    /** The outline (bookmarks) panel. */
+    OUTLINES,
+
+    /** The page thumbnails. */
+    THUMBNAILS,
+
+    /** Full screen. */
+    FULL_SCREEN,
+
+    /** The layers panel. */
+    LAYERS,
+
+    /** The attachments panel. */
+    ATTACHMENTS,
+}
+
+/**
+ * How the file asks to be shown at first (/PageLayout, /PageMode, /ViewerPreferences). An app may use these as the
+ * document's defaults; the reader's own choice wins. Everything is unset or false when the file says nothing.
+ *
+ * @property rightToLeft pages are read right to left (/Direction /R2L): spreads and page order
+ * @property displayTitle show the document's title rather than the file name (/DisplayDocTitle)
+ * @property fitWindow size the window to the first page (/FitWindow)
+ * @property hideToolbar /HideToolbar (also [hideMenubar] and [hideWindowUi]: /HideMenubar, /HideWindowUI)
+ */
+data class ViewerPrefs(
+    val rightToLeft: Boolean,
+    val pageLayout: PageLayout,
+    val pageMode: PageMode,
+    val displayTitle: Boolean,
+    val fitWindow: Boolean,
+    val hideToolbar: Boolean,
+    val hideMenubar: Boolean,
+    val hideWindowUi: Boolean,
+)
+
 /** A size in pixels. */
 data class ImageSize(val width: Int, val height: Int)
 
@@ -207,6 +289,33 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
 
     /** Reads the rest of the page tree, so that the page count is final. */
     fun completePages() = withHandle { Native.documentCompletePages(it) }
+
+    /**
+     * Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close the
+     * document and open the file again to see the new version.
+     */
+    val fileState: FileState
+        get() = FileState.entries.getOrElse(withHandle { Native.documentFileState(it) }) { FileState.UNKNOWN }
+
+    /** How the file asks to be shown at first. */
+    val viewerPrefs: ViewerPrefs
+        get() {
+            val v = IntArray(8)
+            withHandle { Native.documentViewerPrefs(it, v) }
+            return ViewerPrefs(
+                v[0] != 0, PageLayout.entries.getOrElse(v[1]) { PageLayout.UNSET },
+                PageMode.entries.getOrElse(v[2]) { PageMode.UNSET }, v[3] != 0, v[4] != 0, v[5] != 0, v[6] != 0,
+                v[7] != 0,
+            )
+        }
+
+    /**
+     * A tiled view of the pages for a scrolling, zooming viewer (see [View]). The view keeps the document open until
+     * it is closed. [wake], when given, is called from the view's render threads when something is ready to take.
+     */
+    fun createView(options: ViewOptions = ViewOptions(), wake: WakeListener? = null): View = withHandle {
+        View.create(it, options, wake)
+    }
 
     /**
      * An identity of the file as 64 hexadecimal digits: the same for the same bytes wherever the file is; an

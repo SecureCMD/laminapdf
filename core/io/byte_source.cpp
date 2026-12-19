@@ -117,7 +117,8 @@ std::unique_ptr<ByteSource> adoptMemory(std::unique_ptr<uint8_t[]> data, size_t 
 
 #ifdef _WIN32
 std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
-    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         err = "cannot open file";

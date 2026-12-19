@@ -37,6 +37,65 @@ internal sealed class CancelHandle() : SafeHandle(IntPtr.Zero, true)
     protected override bool ReleaseHandle() { Native.lp_cancel_destroy(handle); return true; }
 }
 
+internal sealed class LinksHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_links_close(handle); return true; }
+}
+
+internal sealed class AnnotsHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_annots_close(handle); return true; }
+}
+
+internal sealed class AttachmentsHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_attachments_close(handle); return true; }
+}
+
+internal sealed class ViewHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    // The wake callback's target and the layers the view renders with, held for the native view's life.
+    internal GCHandle Wake;
+    internal SafeHandle? Layers;
+
+    public override bool IsInvalid => handle == IntPtr.Zero;
+
+    protected override bool ReleaseHandle()
+    {
+        Native.lp_view_destroy(handle);  // waits for the render threads
+        if (Wake.IsAllocated) Wake.Free();
+        Layers?.DangerousRelease();
+        Layers = null;
+        return true;
+    }
+}
+
+internal sealed class LayersHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_layers_close(handle); return true; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ReaderNative
+{
+    public uint size;
+    public ulong length;
+    public delegate* unmanaged[Cdecl]<void*, ulong, void*, nuint, nuint> read;
+    public delegate* unmanaged[Cdecl]<void*, void> close;
+    public void* user;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct RepairNative
+{
+    public int code;
+    public uint count;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct ContextOptions
 {
@@ -44,6 +103,20 @@ internal struct ContextOptions
     public int threads;
     public IntPtr font_dir;
     public nuint cache_budget;
+    public IntPtr disk_cache_dir;
+    public ulong disk_cache_limit;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewerPrefsNative
+{
+    public uint size;
+    public int right_to_left;
+    public int page_layout;
+    public int page_mode;
+    public int display_title;
+    public int fit_window;
+    public int hide_toolbar, hide_menubar, hide_window_ui;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -86,6 +159,13 @@ internal unsafe struct RenderParams
     public int thin_lines;
     public IntPtr cancel;
     public IntPtr layers;
+    public uint look;
+    public uint paper;
+    public int text_darken;
+    public int contrast;
+    public int levels;
+    public int dither;
+    public int dither_x, dither_y;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -192,6 +272,299 @@ internal struct TextBlockNative
     public int rtl;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PageImageNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public fixed double matrix[6];
+    public int width, height;
+    public int stencil;
+    public int mcid;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LinkNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public int quad_count;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LayerNative
+{
+    public uint size;
+    public IntPtr name;
+    public int visible;
+    public int locked;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LayerRowNative
+{
+    public uint size;
+    public int layer;
+    public IntPtr label;
+    public int depth;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AnnotNative
+{
+    public uint size;
+    public IntPtr type;
+    public double x0, y0, x1, y1;
+    public IntPtr contents;
+    public IntPtr author;
+    public IntPtr subject;
+    public IntPtr name;
+    public IntPtr modified;
+    public IntPtr created;
+    public IntPtr state;
+    public IntPtr state_model;
+    public int in_reply_to;
+    public int reply_is_group;
+    public int popup;
+    public int parent;
+    public uint flags;
+    public int has_color;
+    public float r, g, b;
+    public float opacity;
+    public int quad_count;
+    public int has_file;
+    public IntPtr file_name;
+    public long file_size;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AttachmentNative
+{
+    public uint size;
+    public IntPtr name;
+    public IntPtr description;
+    public IntPtr mime;
+    public IntPtr created;
+    public IntPtr modified;
+    public long file_size;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FontNative
+{
+    public uint size;
+    public IntPtr name;
+    public int subset;
+    public int type;
+    public int composite;
+    public int embedded;
+    public IntPtr substitute;
+    public int substitute_available;
+    public IntPtr encoding;
+    public int page;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FormInfoNative
+{
+    public uint size;
+    public int xfa;
+    public int needs_rendering;
+    public int has_calculations;
+    public int has_scripts;
+    public int field_count;
+    public int has_document_scripts;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FieldNative
+{
+    public uint size;
+    public IntPtr name;
+    public IntPtr label;
+    public int type;
+    public uint flags;
+    public IntPtr value;
+    public int value_count;
+    public IntPtr default_value;
+    public int option_count;
+    public int widget_count;
+    public int max_length;
+    public int is_signed;
+    public int has_calculation;
+    public int has_scripts;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FieldWidgetNative
+{
+    public uint size;
+    public int page;
+    public double x0, y0, x1, y1;
+    public IntPtr on_state;
+    public int on;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SignatureNative
+{
+    public uint size;
+    public int kind;
+    public int source;
+    public IntPtr field_name;
+    public int is_signed;
+    public IntPtr signer;
+    public IntPtr time;
+    public IntPtr reason;
+    public IntPtr location;
+    public IntPtr contact;
+    public IntPtr filter;
+    public IntPtr sub_filter;
+    public int mdp_level;
+    public int widget_count;
+    public int revision;
+    public int byte_range_ok;
+    public int covers_revision;
+    public uint changes;
+    public int verdict;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SignatureWidgetNative
+{
+    public uint size;
+    public int page;
+    public double x0, y0, x1, y1;
+    public int visible;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct RevisionNative
+{
+    public uint size;
+    public ulong length;  // aligned to 8 after size, as in C
+    public int objects;
+    public int freed;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct StructElementNative
+{
+    public uint size;
+    public IntPtr type;
+    public IntPtr role;
+    public IntPtr title;
+    public IntPtr alt;
+    public IntPtr actual_text;
+    public IntPtr expansion;
+    public IntPtr id;
+    public IntPtr lang;
+    public int parent;
+    public int depth;
+    public int page;
+    public int item_count;
+    public int has_bbox;
+    public double x0, y0, x1, y1;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct StructItemNative
+{
+    public uint size;
+    public int kind;
+    public int element;
+    public int page;
+    public int mcid;
+    public int in_form;
+    public uint @object;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ViewOptionsNative
+{
+    public uint size;
+    public int threads;
+    public int tile_size;
+    public nuint memory_budget;
+    public int preview_size;
+    public int format;
+    public int annotations;
+    public int intent;
+    public delegate* unmanaged[Cdecl]<void*, void> wake;
+    public void* user;
+    public int disk_cache;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewportNative
+{
+    public uint size;
+    public double x, y, width, height;
+    public double scale;
+    public double vx, vy;
+    public double target_x, target_y;
+    public double target_scale;
+    public uint flags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewTileNative
+{
+    public ulong id;
+    public int page, level, tx, ty;
+    public double x, y, width, height;
+    public int pixel_width, pixel_height;
+    public nuint stride;
+    public int format;
+    public IntPtr pixels;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewDrawNative
+{
+    public ulong id;
+    public double x, y, width, height;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ViewStatsNative
+{
+    public uint size;
+    public int queued, rendering;
+    public int tiles, previews;
+    public nuint bytes;
+    public long rendered;
+    public long cancelled;
+    public double render_ms;
+    public int level;
+    public long from_disk;
+    public fixed int queued_by_priority[4];
+    public int held_back;
+    public nuint budget;
+    public nuint pixel_bytes;
+    public double render_ms_p95, render_ms_max;
+    public double preview_ms;
+    public long page_loads;
+    public double page_load_ms;
+    public long screen_wanted, screen_present;
+    public long disk_misses;
+    public double disk_read_ms;
+    public ulong disk_usage;
+    public nuint disk_pending;
+    public long updates;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewTileInfoNative
+{
+    public int page, level, tx, ty;
+    public double x, y, width, height;
+    public int state;
+    public int priority;
+    public int from_disk;
+    public float ms;
+}
+
 internal static unsafe partial class Native
 {
     private const string Lib = "laminapdf";
@@ -204,6 +577,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_context_create(ref ContextOptions options, out ContextHandle ctx);
     [LibraryImport(Lib)] internal static partial void lp_context_destroy(IntPtr ctx);
     [LibraryImport(Lib)] internal static partial void lp_context_trim(ContextHandle ctx, nuint target);
+    [LibraryImport(Lib)] internal static partial Status lp_context_clear_disk_cache(ContextHandle ctx);
+    [LibraryImport(Lib)] internal static partial ulong lp_context_disk_cache_usage(ContextHandle ctx);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_open_file(ContextHandle ctx, string path, string? password, out DocumentHandle doc);
@@ -214,8 +589,13 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_document_info_init(ref DocumentInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_document_get_info(DocumentHandle doc, ref DocumentInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_document_complete_pages(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial int lp_document_file_state(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial void lp_viewer_prefs_init(ref ViewerPrefsNative prefs);
+    [LibraryImport(Lib)] internal static partial Status lp_document_viewer_prefs(DocumentHandle doc, ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_fingerprint(DocumentHandle doc, byte* out65);
     [LibraryImport(Lib)] internal static partial Status lp_document_page_box(DocumentHandle doc, int index, ref PageBoxNative box);
+    [LibraryImport(Lib)] internal static partial Status lp_document_thumbnail_size(DocumentHandle doc, int index, out int width, out int height);
+    [LibraryImport(Lib)] internal static partial Status lp_document_thumbnail(DocumentHandle doc, int index, ref BitmapNative dst);
     [LibraryImport(Lib)] internal static partial nuint lp_document_page_label(DocumentHandle doc, int index, byte* buf, nuint cap);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nuint lp_document_metadata(DocumentHandle doc, string key, byte* buf, nuint cap);
@@ -278,6 +658,130 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int lp_tool_result_is_error(IntPtr result);
     [LibraryImport(Lib)] internal static partial void* lp_tool_result_image(IntPtr result, out nuint size, out IntPtr mime);
 
+    [LibraryImport(Lib)] internal static partial void lp_reader_init(ref ReaderNative reader);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_open_reader(ContextHandle ctx, ref ReaderNative reader, string? password, out DocumentHandle doc);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_open_fd(ContextHandle ctx, int fd, string? password, out DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial void lp_page_box_init(ref PageBoxNative box);
+    [LibraryImport(Lib)] internal static partial int lp_document_repairs(DocumentHandle doc, RepairNative* repairs, int cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int lp_document_page_from_label(DocumentHandle doc, string label);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_find_dest(DocumentHandle doc, string name, ref ActionNative action);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_search(DocumentHandle doc, string query, ref SearchOptionsNative options,
+        int first, int last, delegate* unmanaged[Cdecl]<void*, int, int, int, int> found, void* user, IntPtr cancel);
+
+    [LibraryImport(Lib)] internal static partial uint lp_page_dropped(PageHandle page);
+    [LibraryImport(Lib)] internal static partial uint lp_page_problems(PageHandle page);
+    [LibraryImport(Lib)] internal static partial void lp_page_image_init(ref PageImageNative image);
+    [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
+    [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
+
+    [LibraryImport(Lib)] internal static partial Status lp_page_links(PageHandle page, out LinksHandle links);
+    [LibraryImport(Lib)] internal static partial void lp_links_close(IntPtr links);
+    [LibraryImport(Lib)] internal static partial int lp_links_count(LinksHandle links);
+    [LibraryImport(Lib)] internal static partial void lp_link_init(ref LinkNative link);
+    [LibraryImport(Lib)] internal static partial Status lp_links_get(LinksHandle links, int index, ref LinkNative link);
+    [LibraryImport(Lib)] internal static partial Status lp_links_action(LinksHandle links, int index, ref ActionNative action);
+    [LibraryImport(Lib)] internal static partial int lp_links_quads(LinksHandle links, int index, QuadNative* quads, int cap);
+    [LibraryImport(Lib)] internal static partial int lp_links_hit(LinksHandle links, double x, double y);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_layers(DocumentHandle doc, out LayersHandle layers);
+    [LibraryImport(Lib)] internal static partial void lp_layers_close(IntPtr layers);
+    [LibraryImport(Lib)] internal static partial int lp_layers_count(LayersHandle layers);
+    [LibraryImport(Lib)] internal static partial void lp_layer_init(ref LayerNative layer);
+    [LibraryImport(Lib)] internal static partial Status lp_layers_get(LayersHandle layers, int index, ref LayerNative layer);
+    [LibraryImport(Lib)] internal static partial Status lp_layers_set_visible(LayersHandle layers, int index, int visible);
+    [LibraryImport(Lib)] internal static partial void lp_layer_row_init(ref LayerRowNative row);
+    [LibraryImport(Lib)] internal static partial int lp_layers_row_count(LayersHandle layers);
+    [LibraryImport(Lib)] internal static partial Status lp_layers_get_row(LayersHandle layers, int row, ref LayerRowNative r);
+    [LibraryImport(Lib)] internal static partial int lp_layers_config_count(LayersHandle layers);
+    [LibraryImport(Lib)] internal static partial IntPtr lp_layers_config_name(LayersHandle layers, int config);
+    [LibraryImport(Lib)] internal static partial Status lp_layers_apply_config(LayersHandle layers, int config);
+    [LibraryImport(Lib)] internal static partial Status lp_layers_apply_intent(LayersHandle layers, int intent);
+
+    [LibraryImport(Lib)] internal static partial Status lp_page_annots(PageHandle page, out AnnotsHandle annots);
+    [LibraryImport(Lib)] internal static partial void lp_annots_close(IntPtr annots);
+    [LibraryImport(Lib)] internal static partial int lp_annots_count(AnnotsHandle annots);
+    [LibraryImport(Lib)] internal static partial void lp_annot_init(ref AnnotNative annot);
+    [LibraryImport(Lib)] internal static partial Status lp_annots_get(AnnotsHandle annots, int index, ref AnnotNative annot);
+    [LibraryImport(Lib)] internal static partial int lp_annots_quads(AnnotsHandle annots, int index, QuadNative* quads, int cap);
+    [LibraryImport(Lib)] internal static partial long lp_annots_file(AnnotsHandle annots, int index, byte* buf, nuint cap);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
+    [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);
+    [LibraryImport(Lib)] internal static partial int lp_attachments_count(AttachmentsHandle attachments);
+    [LibraryImport(Lib)] internal static partial void lp_attachment_init(ref AttachmentNative attachment);
+    [LibraryImport(Lib)] internal static partial Status lp_attachments_get(AttachmentsHandle attachments, int index, ref AttachmentNative attachment);
+    [LibraryImport(Lib)] internal static partial long lp_attachments_data(AttachmentsHandle attachments, int index, byte* buf, nuint cap);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_fonts(DocumentHandle doc, IntPtr cancel, out IntPtr fonts);
+    [LibraryImport(Lib)] internal static partial void lp_fonts_close(IntPtr fonts);
+    [LibraryImport(Lib)] internal static partial int lp_fonts_count(IntPtr fonts);
+    [LibraryImport(Lib)] internal static partial void lp_font_init(ref FontNative font);
+    [LibraryImport(Lib)] internal static partial Status lp_fonts_get(IntPtr fonts, int index, ref FontNative font);
+
+    [LibraryImport(Lib)] internal static partial void lp_form_info_init(ref FormInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_document_form_info(DocumentHandle doc, ref FormInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_document_form(DocumentHandle doc, out IntPtr form);
+    [LibraryImport(Lib)] internal static partial void lp_form_close(IntPtr form);
+    [LibraryImport(Lib)] internal static partial int lp_form_count(IntPtr form);
+    [LibraryImport(Lib)] internal static partial void lp_field_init(ref FieldNative field);
+    [LibraryImport(Lib)] internal static partial Status lp_form_get(IntPtr form, int index, ref FieldNative field);
+    [LibraryImport(Lib)] internal static partial IntPtr lp_form_value(IntPtr form, int index, int k);
+    [LibraryImport(Lib)] internal static partial Status lp_form_option(IntPtr form, int index, int k, out IntPtr exportValue, out IntPtr display);
+    [LibraryImport(Lib)] internal static partial void lp_field_widget_init(ref FieldWidgetNative widget);
+    [LibraryImport(Lib)] internal static partial Status lp_form_widget(IntPtr form, int index, int k, ref FieldWidgetNative widget);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_signatures(DocumentHandle doc, out IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial void lp_signatures_close(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial int lp_signatures_count(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial int lp_signatures_revision_count(IntPtr sigs);
+    [LibraryImport(Lib)] internal static partial void lp_signature_init(ref SignatureNative sig);
+    [LibraryImport(Lib)] internal static partial Status lp_signatures_get(IntPtr sigs, int index, ref SignatureNative sig);
+    [LibraryImport(Lib)] internal static partial void lp_signature_widget_init(ref SignatureWidgetNative widget);
+    [LibraryImport(Lib)] internal static partial Status lp_signatures_widget(IntPtr sigs, int index, int k, ref SignatureWidgetNative widget);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_revisions(DocumentHandle doc, out IntPtr revs);
+    [LibraryImport(Lib)] internal static partial void lp_revisions_close(IntPtr revs);
+    [LibraryImport(Lib)] internal static partial int lp_revisions_count(IntPtr revs);
+    [LibraryImport(Lib)] internal static partial void lp_revision_init(ref RevisionNative rev);
+    [LibraryImport(Lib)] internal static partial Status lp_revisions_get(IntPtr revs, int index, ref RevisionNative rev);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_open_revision(DocumentHandle doc, int index, string? password, out DocumentHandle revision);
+
+    [LibraryImport(Lib)] internal static partial Status lp_document_structure(DocumentHandle doc, out IntPtr structure);
+    [LibraryImport(Lib)] internal static partial void lp_structure_close(IntPtr structure);
+    [LibraryImport(Lib)] internal static partial int lp_structure_marked(IntPtr structure);
+    [LibraryImport(Lib)] internal static partial int lp_structure_count(IntPtr structure);
+    [LibraryImport(Lib)] internal static partial void lp_struct_element_init(ref StructElementNative element);
+    [LibraryImport(Lib)] internal static partial Status lp_structure_get(IntPtr structure, int index, ref StructElementNative element);
+    [LibraryImport(Lib)] internal static partial void lp_struct_item_init(ref StructItemNative item);
+    [LibraryImport(Lib)] internal static partial Status lp_structure_get_item(IntPtr structure, int element, int index, ref StructItemNative item);
+
+    [LibraryImport(Lib)] internal static partial int lp_text_find_mcid(TextHandle text, int mcid, int start, out int first, out int count);
+    [LibraryImport(Lib)] internal static partial IntPtr lp_text_font(TextHandle text, int font, out uint style);
+    [LibraryImport(Lib)] internal static partial int lp_text_hit(TextHandle text, double x, double y, double tolerance);
+    [LibraryImport(Lib)] internal static partial int lp_text_word(TextHandle text, int index, out int first);
+    [LibraryImport(Lib)] internal static partial int lp_text_selection(TextHandle text, int index, int count, QuadNative* quads, int cap);
+
+    [LibraryImport(Lib)] internal static partial void lp_view_options_init(ref ViewOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_view_create(DocumentHandle doc, ref ViewOptionsNative options, out ViewHandle view);
+    [LibraryImport(Lib)] internal static partial void lp_view_destroy(IntPtr view);
+    [LibraryImport(Lib)] internal static partial Status lp_view_set_layout(ViewHandle view, double* rects, int count);
+    [LibraryImport(Lib)] internal static partial Status lp_view_set_render(ViewHandle view, ref RenderParams p);
+    [LibraryImport(Lib)] internal static partial void lp_viewport_init(ref ViewportNative viewport);
+    [LibraryImport(Lib)] internal static partial Status lp_view_update(ViewHandle view, ref ViewportNative viewport);
+    [LibraryImport(Lib)] internal static partial int lp_view_take_ready(ViewHandle view, ViewTileNative* tiles, int cap);
+    [LibraryImport(Lib)] internal static partial void lp_view_free_pixels(ViewHandle view, ulong id);
+    [LibraryImport(Lib)] internal static partial int lp_view_take_evicted(ViewHandle view, ulong* ids, int cap);
+    [LibraryImport(Lib)] internal static partial int lp_view_draw_list(ViewHandle view, ViewDrawNative* draws, int cap, out uint state);
+    [LibraryImport(Lib)] internal static partial void lp_view_stats_init(ref ViewStatsNative stats);
+    [LibraryImport(Lib)] internal static partial void lp_view_get_stats(ViewHandle view, ref ViewStatsNative stats);
+    [LibraryImport(Lib)] internal static partial int lp_view_tile_infos(ViewHandle view, ViewTileInfoNative* infos, int cap);
+
     // ---- helpers
 
     internal static string? Utf8(IntPtr p) => p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
@@ -314,6 +818,34 @@ internal static unsafe partial class Native
         Probe<TextBlockNative>(&lp_text_block_init, nameof(TextBlockNative), bad);
         Probe<SearchOptionsNative>(&lp_search_options_init, nameof(SearchOptionsNative), bad);
         Probe<ChunkOptionsNative>(&lp_chunk_options_init, nameof(ChunkOptionsNative), bad);
+        Probe<ReaderNative>(&lp_reader_init, nameof(ReaderNative), bad);
+        Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
+        Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
+        Probe<LinkNative>(&lp_link_init, nameof(LinkNative), bad);
+        Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
+        Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);
+        Probe<AnnotNative>(&lp_annot_init, nameof(AnnotNative), bad);
+        Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);
+        Probe<FontNative>(&lp_font_init, nameof(FontNative), bad);
+        Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);
+        Probe<FieldNative>(&lp_field_init, nameof(FieldNative), bad);
+        Probe<FieldWidgetNative>(&lp_field_widget_init, nameof(FieldWidgetNative), bad);
+        Probe<SignatureNative>(&lp_signature_init, nameof(SignatureNative), bad);
+        Probe<SignatureWidgetNative>(&lp_signature_widget_init, nameof(SignatureWidgetNative), bad);
+        Probe<RevisionNative>(&lp_revision_init, nameof(RevisionNative), bad);
+        Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
+        Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);
+        Probe<ViewerPrefsNative>(&lp_viewer_prefs_init, nameof(ViewerPrefsNative), bad);
+        Probe<ViewOptionsNative>(&lp_view_options_init, nameof(ViewOptionsNative), bad);
+        Probe<ViewportNative>(&lp_viewport_init, nameof(ViewportNative), bad);
+        Probe<ViewStatsNative>(&lp_view_stats_init, nameof(ViewStatsNative), bad);
+        // structs without a size field: their C sizes on 64-bit platforms
+        if (IntPtr.Size == 8)
+        {
+            if (sizeof(ViewTileNative) != 88) bad.Add($"{nameof(ViewTileNative)} {sizeof(ViewTileNative)}/88");
+            if (sizeof(ViewDrawNative) != 40) bad.Add($"{nameof(ViewDrawNative)} {sizeof(ViewDrawNative)}/40");
+            if (sizeof(ViewTileInfoNative) != 64) bad.Add($"{nameof(ViewTileInfoNative)} {sizeof(ViewTileInfoNative)}/64");
+        }
         return bad;
     }
 

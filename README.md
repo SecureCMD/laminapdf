@@ -15,7 +15,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 |---|---|
 | File structure (§7.5) | Cross-reference tables and streams, hybrid files, incremental updates, object streams; repair of broken cross-references |
 | Encryption (§7.6) | Standard security handler R2–R6: RC4 40–128, AESV2, AESV3 (AES-256), crypt filters, user and owner passwords |
-| Filters (§7.4) | Flate and LZW with PNG and TIFF predictors, ASCIIHex, ASCII85, RunLength, CCITTFax (G3 1-D/2-D, G4), JBIG2 (generic, refinement, text and halftone regions), DCT, JPX |
+| Filters (§7.4) | Flate, LZW and Brotli with PNG and TIFF predictors, ASCIIHex, ASCII85, RunLength, CCITTFax (G3 1-D/2-D, G4), JBIG2 (generic, refinement, text and halftone regions), DCT, JPX |
 | Functions (§7.10) | Sampled, exponential, stitching, PostScript calculator |
 | Graphics state (§8.4) | CTM, line width, caps, joins, miter limit, dashes, rendering intent, blend mode, constant alpha, soft masks |
 | Colour (§8.6) | DeviceGray/RGB/CMYK, CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, output intents |

@@ -1,0 +1,679 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// The view: tiles for a scrolling, zooming viewer.
+#include <laminapdf/laminapdf.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "check.h"
+#include "pdf_builder.h"
+
+using namespace lamina::test;
+
+namespace {
+
+// n pages of 200 x 300 points, each filled with its own colour, with a black 20 x 20 square 40 points from the
+// top-left corner.
+std::string colouredPages(int n) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int i = 0; i < n; ++i) kids += std::to_string(3 + 2 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>");
+    for (int i = 0; i < n; ++i) {
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents " + std::to_string(4 + 2 * i) +
+              " 0 R >>");
+        const double r = (i % 3 == 0) ? 1 : 0, g = (i % 3 == 1) ? 1 : 0, bl = (i % 3 == 2) ? 1 : 0;
+        b.add(streamObj("", std::to_string(r) + " " + std::to_string(g) + " " + std::to_string(bl) +
+                                " rg 0 0 200 300 re f 0 g 40 240 20 20 re f"));
+    }
+    return b.build();
+}
+
+uint32_t pageColour(int i) {
+    return i % 3 == 0 ? 0xff0000u : i % 3 == 1 ? 0x00ff00u : 0x0000ffu;
+}
+
+// What an app does: takes tiles, keeps their pixels, drops evicted ones, draws the list.
+struct App {
+    struct Held {
+        int page, level, w, h;
+        double x, y, width, height;
+        std::vector<uint8_t> px;
+    };
+    std::mutex m;
+    std::condition_variable cv;
+    int wakes = 0;
+    std::map<uint64_t, Held> held;
+    std::set<uint64_t> evicted;
+    bool drewEvicted = false, drewMixed = false;
+
+    static void wake(void* user) {
+        App* a = static_cast<App*>(user);
+        {
+            std::lock_guard<std::mutex> lk(a->m);
+            ++a->wakes;
+        }
+        a->cv.notify_all();
+    }
+
+    void pump(lp_view* v) {
+        lp_view_tile t[16];
+        for (int n; (n = lp_view_take_ready(v, t, 16)) > 0;)
+            for (int i = 0; i < n; ++i) {
+                Held h{t[i].page, t[i].level, t[i].pixel_width, t[i].pixel_height, t[i].x, t[i].y, t[i].width,
+                       t[i].height, {}};
+                for (int y = 0; y < h.h; ++y) {
+                    const uint8_t* row = static_cast<const uint8_t*>(t[i].pixels) + size_t(y) * t[i].stride;
+                    h.px.insert(h.px.end(), row, row + size_t(h.w) * 4);
+                }
+                held[t[i].id] = std::move(h);
+                lp_view_free_pixels(v, t[i].id);
+            }
+        uint64_t ids[16];
+        for (int n; (n = lp_view_take_evicted(v, ids, 16)) > 0;)
+            for (int i = 0; i < n; ++i) {
+                held.erase(ids[i]);
+                evicted.insert(ids[i]);
+            }
+    }
+
+    // Takes until the screen is complete (or a time limit); returns the last draw list.
+    std::vector<lp_view_draw> settle(lp_view* v, uint32_t* state, int sharpLevel) {
+        std::vector<lp_view_draw> list;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        for (;;) {
+            pump(v);
+            list.resize(4096);
+            const int n = lp_view_draw_list(v, list.data(), int(list.size()), state);
+            list.resize(size_t(n));
+            // A page whose preview is not there yet may show any tiles of it (rather than nothing); the rule
+            // checked is for pages drawn over their preview.
+            std::set<int> withPreview;
+            for (const lp_view_draw& d : list) {
+                auto it = held.find(d.id);
+                if (it != held.end() && it->second.level == LP_VIEW_PREVIEW) withPreview.insert(it->second.page);
+            }
+            bool sharp = false, other = false;
+            for (const lp_view_draw& d : list) {
+                auto it = held.find(d.id);
+                if (it == held.end()) {
+                    drewEvicted = true;
+                    continue;
+                }
+                if (it->second.level == LP_VIEW_PREVIEW || !withPreview.count(it->second.page)) continue;
+                (it->second.level == sharpLevel ? sharp : other) = true;
+            }
+            if ((sharp && !(*state & LP_VIEW_COMPLETE)) || (sharp && other)) {
+                drewMixed = true;
+            }
+            if (!(*state & LP_VIEW_BUSY) || std::chrono::steady_clock::now() > end) return list;
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait_for(lk, std::chrono::milliseconds(20));
+        }
+    }
+
+    // The colour (0xRRGGBB) the draw list shows at layout point (x, y), from the topmost tile there.
+    int colourAt(const std::vector<lp_view_draw>& list, double x, double y) {
+        int c = -1;
+        for (const lp_view_draw& d : list) {
+            if (x < d.x || y < d.y || x >= d.x + d.width || y >= d.y + d.height) continue;
+            auto it = held.find(d.id);
+            if (it == held.end()) continue;
+            const Held& h = it->second;
+            const int px = std::min(h.w - 1, int((x - d.x) / d.width * h.w));
+            const int py = std::min(h.h - 1, int((y - d.y) / d.height * h.h));
+            const uint8_t* p = &h.px[(size_t(py) * h.w + px) * 4];
+            c = (p[0] << 16) | (p[1] << 8) | p[2];  // LP_RGBA8_PREMULTIPLIED, opaque
+        }
+        return c;
+    }
+};
+
+struct Fixture {
+    lp_context* ctx = nullptr;
+    lp_document* doc = nullptr;
+    std::string pdf;
+    explicit Fixture(int pages) : pdf(colouredPages(pages)) {
+        CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    }
+    ~Fixture() {
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+    }
+};
+
+// Pages one under the other, 10 units apart.
+std::vector<double> column(int n) {
+    std::vector<double> r;
+    for (int i = 0; i < n; ++i) r.insert(r.end(), {0.0, i * 310.0, 200.0, 300.0});
+    return r;
+}
+
+lp_view* makeView(lp_document* doc, App& app, size_t budget, int threads = 3) {
+    lp_view_options o;
+    lp_view_options_init(&o);
+    o.threads = threads;
+    o.tile_size = 64;
+    o.preview_size = 32;
+    o.format = LP_RGBA8_PREMULTIPLIED;
+    o.memory_budget = budget;
+    o.wake = App::wake;
+    o.user = &app;
+    lp_view* v = nullptr;
+    CHECK(lp_view_create(doc, &o, &v) == LP_OK);
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("view: the screen completes with sharp tiles in the right places") {
+    Fixture f(6);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20);
+    if (!v) return;
+    const auto rects = column(6);
+    CHECK(lp_view_set_layout(v, rects.data(), 6) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;  // the lower half of page 0, page 1, top of page 2
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.level, 2);  // 2^(2/2) = 2 pixels per unit: the first level at least as sharp as 1.5
+    uint32_t state = 0;
+    const auto list = app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(!(state & LP_VIEW_BUSY));
+    CHECK(!app.drewEvicted);
+    CHECK(!app.drewMixed);
+    // Colours where the pages are, the square on page 1 (40-60 right, 40-60 down from its top at 310).
+    CHECK_EQ(app.colourAt(list, 100, 200), int(pageColour(0)));
+    CHECK_EQ(app.colourAt(list, 100, 400), int(pageColour(1)));
+    CHECK_EQ(app.colourAt(list, 50, 360), 0);
+    CHECK_EQ(app.colourAt(list, 30, 360), int(pageColour(1)));
+    CHECK_EQ(app.colourAt(list, 100, 305), -1);  // the gap between pages: nothing drawn
+    // Every sharp tile drawn is 64 pixels or less at 2 pixels per unit, and the sharp tiles cover the screen's
+    // part of each visible page exactly once.
+    double area = 0;
+    for (const lp_view_draw& d : list) {
+        const auto& h = app.held[d.id];
+        if (h.level != 2) continue;
+        CHECK(h.w <= 64 && h.h <= 64);
+        CHECK(std::abs(d.width * 2 - h.w) < 1e-6 && std::abs(d.height * 2 - h.h) < 1e-6);
+        const double x0 = std::max(d.x, vp.x), y0 = std::max(d.y, vp.y);
+        const double x1 = std::min(d.x + d.width, vp.x + vp.width), y1 = std::min(d.y + d.height, vp.y + vp.height);
+        if (x1 > x0 && y1 > y0) area += (x1 - x0) * (y1 - y0);
+    }
+    CHECK(std::abs(area - 200 * (150 + 240)) < 1e-6);  // page 0: 150 units, page 1: 240 units (to 550)
+    lp_view_get_stats(v, &s);
+    CHECK(s.previews >= 3);  // the visible pages' previews, and others in the background
+    CHECK(s.rendered > 0 && s.render_ms > 0);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: zooming in shows the coarser level until the sharp one is complete") {
+    Fixture f(2);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 1);
+    if (!v) return;
+    const auto rects = column(2);
+    CHECK(lp_view_set_layout(v, rects.data(), 2) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 0, vp.width = 200, vp.height = 300;
+    vp.scale = 1;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    uint32_t state = 0;
+    app.settle(v, &state, 0);
+    CHECK(state & LP_VIEW_COMPLETE);
+    // Zoom in on the square: level 4 (4 pixels per unit). Right after the update nothing of level 4 is taken:
+    // the list must be the complete level 0.
+    vp.x = 30, vp.y = 30, vp.width = 50, vp.height = 50;
+    vp.scale = 4;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    std::vector<lp_view_draw> list(256);
+    const int n = lp_view_draw_list(v, list.data(), 256, &state);
+    CHECK(!(state & LP_VIEW_COMPLETE));
+    bool level0 = false;
+    for (int i = 0; i < n; ++i) level0 = level0 || app.held[list[size_t(i)].id].level == 0;
+    CHECK(level0);
+    const auto done = app.settle(v, &state, 4);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(!app.drewMixed);
+    CHECK_EQ(app.colourAt(done, 50, 50), 0);
+    CHECK_EQ(app.colourAt(done, 35, 35), int(pageColour(0)));
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: memory stays within the budget while scrolling") {
+    Fixture f(40);
+    if (!f.doc) return;
+    App app;
+    // 400 x 600 pixel pages at level 2: the screen needs about 1 MB; the budget holds about two screens.
+    const size_t budget = size_t(2) << 20;
+    lp_view* v = makeView(f.doc, app, budget);
+    if (!v) return;
+    const auto rects = column(40);
+    CHECK(lp_view_set_layout(v, rects.data(), 40) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.width = 200, vp.height = 400, vp.scale = 2;
+    size_t peak = 0;
+    for (int step = 0; step < 30; ++step) {
+        vp.y = step * 400.0;
+        vp.vy = 400;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        uint32_t state = 0;
+        const auto list = app.settle(v, &state, 2);
+        CHECK(state & LP_VIEW_COMPLETE);
+        const int page = int((vp.y + 200) / 310);
+        const double y = vp.y + 200;
+        if (y - page * 310.0 < 300) CHECK_EQ(app.colourAt(list, 100, y), int(pageColour(page)));
+        lp_view_stats s;
+        lp_view_stats_init(&s);
+        lp_view_get_stats(v, &s);
+        peak = std::max(peak, s.bytes);
+    }
+    CHECK(peak <= budget);
+    CHECK(!app.drewEvicted);
+    CHECK(!app.evicted.empty());
+    size_t heldBytes = 0;
+    for (auto& [id, h] : app.held) heldBytes += h.px.size();
+    CHECK(heldBytes <= budget);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: a new layout or new render settings drop the old tiles") {
+    Fixture f(3);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20);
+    if (!v) return;
+    auto rects = column(3);
+    CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.width = 200, vp.height = 900, vp.scale = 1;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    uint32_t state = 0;
+    app.settle(v, &state, 0);
+    std::set<uint64_t> page0;
+    for (auto& [id, h] : app.held)
+        if (h.page == 0) page0.insert(id);
+    CHECK(!page0.empty());
+    // Page 0 twice as wide: its tiles go, the others stay.
+    rects[2] = 400;
+    CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+    app.pump(v);
+    for (uint64_t id : page0) CHECK(app.evicted.count(id) == 1);
+    for (uint64_t id : page0) CHECK(app.held.count(id) == 0);  // new tiles of page 0 may already be there
+    auto list = app.settle(v, &state, 0);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK_EQ(app.colourAt(list, 300, 100), int(pageColour(0)));  // page 0 stretched to 400 units wide
+    // Night mode: every tile again, dark.
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    rp.look = LP_LOOK_NIGHT;
+    std::set<uint64_t> before;
+    for (auto& [id, h] : app.held) before.insert(id);
+    CHECK(lp_view_set_render(v, &rp) == LP_OK);
+    app.pump(v);
+    for (uint64_t id : before) CHECK(app.held.count(id) == 0);  // tiles drawn by night may already be there
+    list = app.settle(v, &state, 0);
+    CHECK(state & LP_VIEW_COMPLETE);
+    const int c = app.colourAt(list, 50, 360);  // the black square on page 1 is light at night
+    CHECK(c >= 0 && (c & 0xff) > 0x80 && ((c >> 8) & 0xff) > 0x80 && ((c >> 16) & 0xff) > 0x80);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: destroyed while working, and bad arguments") {
+    Fixture f(30);
+    if (!f.doc) return;
+    for (int round = 0; round < 5; ++round) {
+        App app;
+        lp_view* v = makeView(f.doc, app, size_t(8) << 20, 4);
+        if (!v) return;
+        const auto rects = column(30);
+        lp_view_set_layout(v, rects.data(), 30);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.width = 200, vp.height = 400, vp.scale = 3;
+        for (int i = 0; i < 20; ++i) {
+            vp.y = i * 137.0;
+            vp.scale = 1 + (i % 5);
+            vp.flags = (i % 2) ? LP_VIEWPORT_MOVING : 0;
+            vp.vy = 3000;
+            vp.target_x = 100, vp.target_y = 5000, vp.target_scale = 2;
+            lp_view_update(v, &vp);
+            app.pump(v);
+        }
+        lp_view_destroy(v);  // while tiles are being rendered
+    }
+    App app;
+    lp_view* v = makeView(f.doc, app, 1 << 20);
+    if (!v) return;
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.scale = 0;
+    CHECK(lp_view_update(v, &vp) == LP_ERR_ARGUMENT);
+    vp.scale = NAN;
+    CHECK(lp_view_update(v, &vp) == LP_ERR_ARGUMENT);
+    vp.scale = 1;
+    vp.width = INFINITY;
+    CHECK(lp_view_update(v, &vp) == LP_ERR_ARGUMENT);
+    const double bad[4] = {0, 0, NAN, -5};
+    CHECK(lp_view_set_layout(v, bad, 1) == LP_OK);  // the page is not shown
+    CHECK(lp_view_set_layout(v, nullptr, 3) == LP_ERR_ARGUMENT);
+    uint32_t state = 7;
+    CHECK_EQ(lp_view_draw_list(v, nullptr, 0, &state), 0);
+    CHECK_EQ(state, 0u);  // no viewport yet
+    vp.width = 100, vp.height = 100, vp.y = -5000;  // above every page
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    CHECK_EQ(lp_view_draw_list(v, nullptr, 0, &state), 0);
+    CHECK(state & LP_VIEW_COMPLETE);
+    lp_view_destroy(v);
+    lp_view_options o;
+    lp_view_options_init(&o);
+    o.tile_size = 3;
+    lp_view* w = nullptr;
+    CHECK(lp_view_create(f.doc, &o, &w) == LP_ERR_ARGUMENT && w == nullptr);
+    App other;
+    lp_view* r = makeView(f.doc, other, 1 << 20);
+    if (!r) return;
+    o.tile_size = 64;
+    o.format = lp_pixel_format(7);  // unknown, within the type's range
+    CHECK(lp_view_create(f.doc, &o, &w) == LP_ERR_ARGUMENT && w == nullptr);
+    lp_render_params p;
+    lp_render_params_init(&p);
+    p.levels = 1;
+    CHECK(lp_view_set_render(r, &p) == LP_ERR_ARGUMENT);
+    p.levels = 16;
+    p.contrast = 101;
+    CHECK(lp_view_set_render(r, &p) == LP_ERR_ARGUMENT);
+    p.contrast = 20;
+    CHECK(lp_view_set_render(r, &p) == LP_OK);
+    lp_view_destroy(r);
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// A fresh folder under the system's temporary folder, removed with the object.
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        std::random_device rd;
+        path = fs::temp_directory_path() / ("lp-view-disk-" + std::to_string(rd()) + std::to_string(rd()));
+        fs::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    std::string str() const { return path.string(); }
+};
+
+// One run of an app over the coloured pages with a disk cache: the screen settled, its sharp tiles' pixels by
+// tile, and the view's counts.
+struct DiskRun {
+    std::map<std::vector<int>, std::vector<uint8_t>> sharp;
+    std::vector<int> colours;
+    lp_view_stats stats{};
+    uint64_t usage = 0;
+};
+
+DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, uint32_t look = 0) {
+    DiskRun r;
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.disk_cache_dir = dir.c_str();
+    co.disk_cache_limit = limit;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return r;
+    App app;
+    lp_view* v = makeView(doc, app, size_t(64) << 20);
+    if (v) {
+        if (look) {
+            lp_render_params p;
+            lp_render_params_init(&p);
+            p.look = look;
+            CHECK(lp_view_set_render(v, &p) == LP_OK);
+        }
+        const auto rects = column(6);
+        CHECK(lp_view_set_layout(v, rects.data(), 6) == LP_OK);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;
+        vp.scale = 1.5;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        uint32_t state = 0;
+        const auto list = app.settle(v, &state, 2);
+        CHECK(state & LP_VIEW_COMPLETE);
+        for (double y : {200.0, 400.0, 360.0}) r.colours.push_back(app.colourAt(list, 100, y));
+        r.colours.push_back(app.colourAt(list, 50, 360));
+        for (const lp_view_draw& d : list) {
+            const auto& h = app.held[d.id];
+            if (h.level == 2) r.sharp[{h.page, int(d.x), int(d.y)}] = h.px;
+        }
+        lp_view_stats_init(&r.stats);
+        lp_view_get_stats(v, &r.stats);
+        lp_view_destroy(v);
+    }
+    lp_document_close(doc);
+    r.usage = lp_context_disk_cache_usage(ctx);
+    lp_context_destroy(ctx);
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("view: the disk cache gives the previews and the screen back in a later run") {
+    TempDir dir;
+    const std::string pdf = colouredPages(6);
+    const DiskRun first = diskRun(pdf, dir.str(), 0);
+    CHECK_EQ(first.stats.from_disk, 0);
+    CHECK(first.usage > 0);
+    CHECK(!first.sharp.empty());
+
+    const DiskRun second = diskRun(pdf, dir.str(), 0);
+    CHECK(second.colours == first.colours);
+    CHECK(second.sharp == first.sharp);  // the same pixels
+    // Every preview and every screen tile came from the disk.
+    CHECK(second.stats.from_disk >= int64_t(6 + first.sharp.size()));
+    CHECK(first.stats.disk_misses > 0 && first.stats.disk_read_ms == 0);
+    CHECK(second.stats.disk_read_ms > 0);
+
+    // Other render settings are other pixels: nothing is reused.
+    const DiskRun night = diskRun(pdf, dir.str(), 0, LP_LOOK_NIGHT);
+    CHECK_EQ(night.stats.from_disk, 0);
+    CHECK(night.colours != first.colours);
+
+    // Damaged entries are drawn again, and replaced.
+    for (const auto& d : fs::recursive_directory_iterator(dir.path))
+        if (d.is_regular_file() && d.path().extension() == ".lpt") fs::resize_file(d.path(), 20);
+    const DiskRun damaged = diskRun(pdf, dir.str(), 0);
+    CHECK_EQ(damaged.stats.from_disk, 0);
+    CHECK(damaged.colours == first.colours);
+    const DiskRun again = diskRun(pdf, dir.str(), 0);
+    CHECK(again.stats.from_disk >= int64_t(6 + first.sharp.size()));
+    CHECK(again.sharp == first.sharp);
+}
+
+TEST_CASE("view: the disk cache stays within its limit and can be emptied") {
+    TempDir dir;
+    const std::string pdf = colouredPages(6);
+    const DiskRun r = diskRun(pdf, dir.str(), 1500);
+    CHECK(r.usage > 0 && r.usage <= 1500);
+    lp_context_options co;
+    lp_context_options_init(&co);
+    const std::string d = dir.str();
+    co.disk_cache_dir = d.c_str();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    CHECK(lp_context_disk_cache_usage(ctx) == r.usage);  // found again on disk
+    CHECK(lp_context_clear_disk_cache(ctx) == LP_OK);
+    CHECK_EQ(lp_context_disk_cache_usage(ctx), uint64_t(0));
+    lp_context_destroy(ctx);
+    size_t files = 0;
+    for (const auto& e : fs::recursive_directory_iterator(dir.path))
+        if (e.is_regular_file()) ++files;
+    CHECK_EQ(files, size_t(0));
+    lp_context* plain = nullptr;
+    CHECK(lp_context_create(nullptr, &plain) == LP_OK);
+    CHECK(lp_context_clear_disk_cache(plain) == LP_ERR_UNSUPPORTED);
+    CHECK_EQ(lp_context_disk_cache_usage(plain), uint64_t(0));
+    lp_context_destroy(plain);
+}
+
+TEST_CASE("view: diagnostics for a developer overlay") {
+    Fixture f(40);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 2);
+    if (!v) return;
+    const auto rects = column(40);
+    CHECK(lp_view_set_layout(v, rects.data(), 40) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    // Right after the update: the work the viewport needs, in its states.
+    std::vector<lp_view_tile_info> infos(4096);
+    int n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    CHECK(n > 0 && n <= int(infos.size()));
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.queued_by_priority[0] + s.queued_by_priority[1] + s.queued_by_priority[2] + s.queued_by_priority[3],
+             s.queued);
+    CHECK_EQ(s.budget, size_t(64) << 20);
+    CHECK_EQ(s.updates, int64_t(1));
+    int prev = -1;  // queued entries come in priority order
+    for (int i = 0; i < n; ++i)
+        if (infos[size_t(i)].state == LP_TILE_QUEUED) {
+            CHECK(infos[size_t(i)].priority >= prev);
+            prev = infos[size_t(i)].priority;
+        }
+    CHECK(lp_view_tile_infos(v, nullptr, 0) > 0);  // counts only
+
+    uint32_t state = 0;
+    app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    lp_view_get_stats(v, &s);
+    int drawable = 0;
+    for (int i = 0; i < n; ++i) {
+        const lp_view_tile_info& t = infos[size_t(i)];
+        CHECK(t.state == LP_TILE_DRAWABLE);  // settled: nothing waiting
+        CHECK(t.ms > 0 && t.from_disk == 0 && t.priority == -1);
+        CHECK(t.width > 0 && t.height > 0);
+        ++drawable;
+    }
+    CHECK_EQ(drawable, s.tiles + s.previews);
+    CHECK_EQ(s.pixel_bytes, size_t(0));  // the app freed every tile's pixels
+    CHECK(s.render_ms_p95 > 0 && s.render_ms_p95 <= s.render_ms_max);
+    CHECK(s.preview_ms > 0 && s.page_loads > 0 && s.page_load_ms > 0);
+    CHECK(s.disk_misses == 0 && s.disk_usage == 0 && s.disk_pending == 0);  // no disk cache
+    // The same viewport again: every screen tile is already there.
+    const int64_t wanted = s.screen_wanted, present = s.screen_present;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_get_stats(v, &s);
+    CHECK(s.screen_wanted > wanted);
+    CHECK_EQ(s.screen_present - present, s.screen_wanted - wanted);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: tuning at run time: threads, prefetch, background work") {
+    Fixture f(40);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 3);
+    if (!v) return;
+    lp_view_tuning t;
+    lp_view_tuning_init(&t);
+    CHECK(t.threads == 0 && t.prefetch == 8 && t.background == 1);
+    t.threads = 1;
+    t.prefetch = 0;
+    t.background = 0;
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    const auto rects = column(40);
+    CHECK(lp_view_set_layout(v, rects.data(), 40) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;  // pages 0 and 1
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    // One thread at a time, and only the screen's work.
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    int most = 0;
+    uint32_t state = 0;
+    for (int i = 0; i < 200; ++i) {
+        lp_view_get_stats(v, &s);
+        most = std::max(most, s.rendering);
+        app.pump(v);
+        lp_view_draw_list(v, nullptr, 0, &state);
+        if (!(state & LP_VIEW_BUSY)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(most <= 1);
+    std::vector<lp_view_tile_info> infos(1024);
+    const int n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    for (int i = 0; i < n; ++i) CHECK(infos[size_t(i)].page <= 1);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.previews, 2);
+
+    // Background previews wait while the viewport moves, and do not keep the view busy. Moving first:
+    // background work allowed at rest would start at once.
+    vp.flags = LP_VIEWPORT_MOVING;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    t.threads = 0;
+    t.background = 1;
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    app.settle(v, &state, 2);
+    CHECK(!(state & LP_VIEW_BUSY));
+    lp_view_get_stats(v, &s);
+    CHECK(s.held_back > 0 && s.queued_by_priority[3] == s.held_back);
+    CHECK_EQ(s.previews, 2);
+    // At rest they are drawn.
+    vp.flags = 0;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    app.settle(v, &state, 2);
+    lp_view_get_stats(v, &s);
+    CHECK(s.previews > 2 && s.held_back == 0);
+
+    t.prefetch = 9;
+    CHECK(lp_view_tune(v, &t) == LP_ERR_ARGUMENT);
+    t.prefetch = 2;
+    t.threads = -1;
+    CHECK(lp_view_tune(v, &t) == LP_ERR_ARGUMENT);
+    t.threads = 99;  // more than created: all of them
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    CHECK(lp_view_tune(nullptr, &t) == LP_ERR_ARGUMENT);
+    lp_view_destroy(v);
+}

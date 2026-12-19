@@ -3,6 +3,8 @@
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,8 @@ struct RenderSetup {
     ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
     bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
     size_t compactBatch = 64;
+    double zoom = 1;               // device = fitted page scaled by this about the top-left corner
+    bool index = true;             // through a page index
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -92,6 +96,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
     Viewport vp = fitViewport(r.pd, pg.rotate, rs.width, 0);
+    vp.m = vp.m.mul(Mat{rs.zoom, 0, 0, rs.zoom, 0, 0});
     r.w = vp.w;
     r.h = vp.h;
     r.px.assign(size_t(vp.w) * vp.h, 0xffffffffu);
@@ -101,7 +106,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.simd = rs.simd;
     PageIndex ix;
     buildIndex(r.pd, ix);
-    rasterize(r.pd, vp, r.px.data(), ro, &r.st, &ix);
+    rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
     r.ok = true;
     return r;
 }
@@ -260,7 +265,8 @@ TEST_CASE("render: text with a substituted standard font") {
 }
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
-    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string res =
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
     auto inkIn = [](const Rendered& r, int x0, int y0, int x1, int y1) {
         int n = 0;
         for (int y = y0; y < y1; ++y)
@@ -304,6 +310,57 @@ TEST_CASE("render: page rotation and crop box") {
     Rendered c = render(onePage("1 0 0 rg 50 50 50 50 re f", "", "/CropBox [50 50 100 100]"));
     CHECK_EQ(c.w, 100);
     CHECK(near(c.at(50, 50), 255, 0, 0));
+}
+
+TEST_CASE("render: Brotli-compressed content") {
+    // "1 0 0 rg 10 10 30 30 re f / 0 0 1 rg 50 50 30 30 re f", quality 11 (reference encoder)
+    const uint8_t br[] = {
+        0xa1, 0x68, 0x03, 0x80, 0xe3, 0x4c, 0xb0, 0x63, 0x21, 0xe6, 0x27, 0x50, 0x40, 0x7e, 0xd9, 0x08, 0x95, 0x9e,
+        0x31, 0x35, 0x66, 0x0d, 0x02, 0x53, 0xa2, 0xb0, 0x61, 0x62, 0x66, 0xe4, 0xe4, 0x59, 0x99, 0x02, 0x38, 0xe4,
+        0xf8, 0xc0, 0x90, 0xb4, 0xa5, 0x9a, 0x43, 0x05, 0x40, 0x13, 0x5c, 0x84, 0x74, 0xb9, 0x00, 0x23, 0x26, 0xe6,
+        0xbb, 0x40, 0x53, 0xa4, 0xe6, 0x1b, 0x6c, 0xea, 0x01};
+    const std::string data(reinterpret_cast<const char*>(br), sizeof br);
+    for (const char* filter : {"/Filter /BrotliDecode", "/Filter [/Br]"}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+        b.add(streamObj(filter, data));
+        Rendered r = render(b.build());
+        CHECK(r.ok);
+        CHECK(near(r.at(25, 75), 255, 0, 0));
+        CHECK(near(r.at(65, 35), 0, 0, 255));
+        CHECK(near(r.at(90, 10), 255, 255, 255));
+    }
+}
+
+TEST_CASE("render: page boxes given by any two opposite corners") {
+    // MediaBox [0 100 200 0] is the same page as [0 0 200 100]; CropBox [100 100 50 50] as [50 50 100 100].
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [200 100 0 0] /Contents 4 0 R >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 20 100 re f"));
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK_EQ(r.w, 100);
+    CHECK_EQ(r.h, 50);
+    CHECK(near(r.at(5, 25), 255, 0, 0));
+    CHECK(near(r.at(50, 25), 255, 255, 255));
+    Rendered c = render(onePage("1 0 0 rg 50 50 50 50 re f", "", "/CropBox [100 100 50 50]"));
+    CHECK_EQ(c.w, 100);
+    CHECK(near(c.at(50, 50), 255, 0, 0));
+}
+
+TEST_CASE("render: CID widths out of range are skipped") {
+    // W entries with CIDs beyond 65535, negative or not finite: the valid ones still apply.
+    const std::string font =
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [6 0 R] >>";
+    const std::string cid = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) "
+                            "/Ordering (Identity) /Supplement 0 >> /DW 500 "
+                            "/W [9007199254740993 [100] -5 [200] 1e400 9e15 300 70000 80000 400 1 [700] 2 5 600] >>";
+    Rendered r = render(onePage("BT /F1 10 Tf 10 50 Td <00010002> Tj ET", "/Font << /F1 5 0 R >>", "", {font, cid}));
+    CHECK(r.ok);
 }
 
 TEST_CASE("render: compacted display list renders like the raw one") {
@@ -522,8 +579,8 @@ TEST_CASE("render: large Flate image is box-filtered while decoding") {
 
 TEST_CASE("render: a large RGB image reduced while it is inflated matches the same image unfiltered") {
     // 5000 x 4600 RGB noise (69 MB, streamed by rows; compressed well over the size inflated on a helper
-    // thread). The same samples stored plain with an explicit default /Decode take the general conversion
-    // path; Flate with and without a PNG predictor take the piped one. All three must agree.
+    // thread). The same samples stored plain, Flate with and without a PNG predictor (piped), and Flate as a
+    // one-filter array with the default /Decode spelled out: all must agree.
     const int W = 5000, H = 4600;
     std::string raw(size_t(W) * 3 * H, '\0');
     uint32_t seed = 7;
@@ -548,16 +605,44 @@ TEST_CASE("render: a large RGB image reduced while it is inflated matches the sa
         rs.width = 230;
         return render(onePage("q 230 0 0 211.6 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}), rs);
     };
-    Rendered plain = draw(streamObj(head + "/Decode [0 1 0 1 0 1]", raw));
+    Rendered plain = draw(streamObj(head, raw));
+    Rendered spelled = draw(streamObj(head + "/Filter [/FlateDecode] /Decode [0 1. 0 1 +0 1]", zf));
     Rendered flate = draw(streamObj(head + "/Filter /FlateDecode", zf));
     Rendered pred = draw(streamObj(head + "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /Columns 5000 >>", zp));
     CHECK(plain.ok);
     CHECK(plain.px.size() > 40000);
     CHECK(plain.px == flate.px);
     CHECK(plain.px == pred.px);
+    CHECK(plain.px == spelled.px);
     // Not a flat colour: the reduction kept the per-channel means apart.
     CHECK(G(plain.at(100, 100)) < 0x30);
     CHECK(B(plain.at(100, 100)) > 0x80);
+}
+
+TEST_CASE("render: a comment inside an operand array is skipped") {
+    const std::string line = " 0 d 4 w 0 50 m 100 50 l S";
+    Rendered plain = render(onePage("[6 3 2 3]" + line));
+    Rendered commented = render(onePage("[6 3 2 %917\n3]" + line));
+    Rendered digits = render(onePage("[6 3 2 917 3]" + line));
+    CHECK(plain.ok);
+    CHECK(plain.px == commented.px);
+    CHECK(plain.px != digits.px);
+}
+
+TEST_CASE("render: overlapping transparency groups in one band each start from a clear layer") {
+    // Two groups at half alpha whose boxes overlap; the second paints only the right part of its box,
+    // so nothing of the first may show through it there.
+    const std::string grp = "/Type /XObject /Subtype /Form /Group << /S /Transparency >> ";
+    Rendered r = render(onePage("/GS0 gs /F1 Do /F2 Do", "/XObject << /F1 5 0 R /F2 6 0 R >> /ExtGState << /GS0 7 0 R >>", "",
+                                {streamObj(grp + "/BBox [10 40 30 60]", "0 0 1 rg 10 40 20 20 re f 10 40 10 20 re f"),
+                                 streamObj(grp + "/BBox [20 40 40 60]", "1 0 0 rg 30 40 10 20 re f 30 40 5 20 re f"),
+                                 "<< /Type /ExtGState /ca 0.5 >>"}));
+    CHECK(r.ok);
+    CHECK(near(r.at(5, 50), 255, 255, 255));
+    CHECK(near(r.at(15, 50), 127, 127, 255, 4));
+    CHECK(near(r.at(25, 50), 127, 127, 255, 4));
+    CHECK(near(r.at(35, 50), 255, 127, 127, 4));
+    CHECK(near(r.at(45, 50), 255, 255, 255));
 }
 
 TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
@@ -831,4 +916,125 @@ TEST_CASE("render: a form reused at a few pixels keeps its structure") {
         CHECK(near(r.at(32, y), 128, 128, 255, 16));
         CHECK(near(r.at(33, y), 255, 255, 255, 16));
     }
+}
+
+TEST_CASE("render: thin fills along a pixel axis") {
+    // An area painted with rows of slivers a third of a pixel high, each made of two triangles: solid.
+    std::string rows = "0 0 1 rg ";
+    char buf[160];
+    for (int i = 0; i < 60; ++i) {
+        const double y = 20 + i / 3.0, t = y + 1 / 3.0;
+        std::snprintf(buf, sizeof buf, "10 %.4f m 60 %.4f l 60 %.4f l f 10 %.4f m 60 %.4f l 10 %.4f l f ", y, y, t, y,
+                      t, t);
+        rows += buf;
+    }
+    // a lone thin rectangle keeps the weight of a hairline; a speck keeps its coverage
+    rows += "10 70.2 50 0.3 re f 80 30.2 0.3 0.3 re f";
+    Rendered r = render(onePage(rows));
+    int light = 0;
+    for (int y = 61; y < 80; ++y)  // device rows of the painted area (y down)
+        for (int x = 15; x < 55; ++x) light += !near(r.at(x, y), 0, 0, 255, 8);
+    CHECK_EQ(light, 0);
+    CHECK(near(r.at(30, 29), 0, 0, 255, 8));
+    CHECK(R(r.at(80, 69)) > 200);
+    RenderSetup cover;
+    cover.thinFull = false;  // drawn by coverage
+    Rendered c = render(onePage(rows), cover);
+    CHECK(R(c.at(30, 29)) > 100);
+}
+
+TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
+    std::string ttf;
+    {
+        std::ifstream f(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
+        CHECK(f.good());
+        if (!f) return;
+        ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    // n pages, each with its own font dictionary embedding the same program.
+    const int n = 120;
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int i = 0; i < n; ++i) kids += std::to_string(5 + 3 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>");
+    b.add(streamObj("/Length1 " + std::to_string(ttf.size()), ttf));
+    b.add("<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+          "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 3 0 R >>");
+    for (int i = 0; i < n; ++i) {
+        const int page = 5 + 3 * i;
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents " + std::to_string(page + 1) +
+              " 0 R /Resources << /Font << /F1 " + std::to_string(page + 2) + " 0 R >> >> >>");
+        b.add(streamObj("", "BT /F1 40 Tf 10 30 Td (H) Tj ET"));
+        b.add("<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 32 /LastChar 126 "
+              "/Encoding /WinAnsiEncoding /FontDescriptor 4 0 R >>");
+    }
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(b.build()), err, "");
+    CHECK(doc && doc->pageCount() == n);
+    if (!doc || doc->pageCount() != n) return;
+    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    InterpOptions io;
+    io.fonts = &fonts;
+    auto load = [&](int i, PageDL& pd) { interpretPage(*doc, doc->page(i), pd, io); };
+    PageDL first;
+    load(0, first);
+    CHECK(first.fonts.size() == 1 && first.fonts[0] && first.fonts[0]->valid());
+    for (int i = 1; i < n; ++i) {
+        PageDL pd;
+        load(i, pd);
+    }
+    const size_t kept = fonts.fontCount();
+    CHECK(kept < size_t(n) / 2);  // the rest were dropped as pages were read
+    CHECK(kept >= 2);
+    fonts.trim(0);
+    CHECK(fonts.fontCount() == 1);  // the first page still holds its font
+    CHECK(first.fonts[0]->valid());
+    Viewport vp = fitViewport(first, 0, 100, 0);
+    std::vector<uint32_t> px(size_t(vp.w) * vp.h, 0xffffffffu);
+    RasterOptions ro;
+    rasterize(first, vp, px.data(), ro, nullptr);
+    int dark = 0;
+    for (uint32_t p : px) dark += (p & 0xff) < 128;
+    CHECK(dark > 50);  // the H is drawn
+    first = PageDL{};
+    fonts.trim(0);
+    CHECK(fonts.fontCount() == 0);
+}
+
+TEST_CASE("render: clips added without q are removed together, and the clip below stays whole") {
+    // Clip paths: an octagon around (cx, cy), radius rr.
+    auto octagon = [](double cx, double cy, double rr) {
+        std::string p;
+        for (int k = 0; k < 8; ++k) {
+            const double a = k * 3.14159265358979 / 4;
+            p += std::to_string(cx + rr * std::cos(a)) + " " + std::to_string(cy + rr * std::sin(a)) + (k ? " l " : " m ");
+        }
+        return p + "h ";
+    };
+    // The same clips, one after the other at one level, or each in its own q: the page must be the same.
+    std::string chained = octagon(50, 50, 48) + "W n q ", nested = octagon(50, 50, 48) + "W n q ", closes;
+    for (int k = 0; k < 60; ++k) {
+        const std::string clip = k % 5 == 4 ? std::to_string(10 + k % 7) + " 12 70 75 re W n "
+                                            : octagon(50 + 8 * std::cos(k * 0.7), 50 + 8 * std::sin(k * 0.7), 44 - k * 0.5) + "W n ";
+        const std::string fill = std::to_string((k * 37 % 100) / 100.0) + " " + std::to_string((k * 61 % 100) / 100.0) +
+                                 " 0.5 rg 0 0 100 100 re f ";
+        chained += clip + fill;
+        nested += "q " + clip + fill;
+        closes += "Q ";
+    }
+    chained += "Q 0 0 1 rg 0 0 100 100 re f";        // back to the first clip only
+    nested += closes + "Q 0 0 1 rg 0 0 100 100 re f";
+    RenderSetup rs;
+    rs.width = 200;
+    Rendered a = render(onePage(chained), rs), b = render(onePage(nested), rs);
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+    CHECK(near(a.at(100, 100), 0, 0, 255));  // the last fill, under the first clip
+    CHECK(near(a.at(2, 2), 255, 255, 255));  // outside it
+    rs.zoom = 3;  // part of the page, through the page index or not
+    Rendered c = render(onePage(chained), rs);
+    rs.index = false;
+    Rendered d = render(onePage(chained), rs);
+    CHECK(c.px == d.px);
 }

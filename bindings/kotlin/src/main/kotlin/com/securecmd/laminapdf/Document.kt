@@ -18,6 +18,100 @@ data class DocumentInfo(
     val pdfVersion: Double,
 )
 
+/** Whether the file a document was opened from changed since it was opened ([Document.fileState]). */
+enum class FileState {
+    UNCHANGED,
+
+    /** Its size or modification time differs, or another file now has its path. */
+    CHANGED,
+
+    /** Nothing has its path any more. */
+    MISSING,
+
+    /** Opened from memory or a reader, or the file cannot be examined. */
+    UNKNOWN,
+}
+
+/** How the file asks its pages to be laid out at first (/PageLayout). */
+enum class PageLayout {
+    /** The file does not say. */
+    UNSET,
+
+    /** One page at a time. */
+    SINGLE_PAGE,
+
+    /** Pages in one continuous column. */
+    ONE_COLUMN,
+
+    /** Continuous, two pages side by side, odd pages on the left. */
+    TWO_COLUMN_LEFT,
+
+    /** Continuous, two pages side by side, odd pages on the right. */
+    TWO_COLUMN_RIGHT,
+
+    /** Two pages at a time, odd pages on the left. */
+    TWO_PAGE_LEFT,
+
+    /** Two pages at a time, odd pages on the right. */
+    TWO_PAGE_RIGHT,
+}
+
+/** Which panel the file asks to be open at first (/PageMode). */
+enum class PageMode {
+    /** The file does not say (UseNone). */
+    UNSET,
+
+    /** No panel open. */
+    NONE,
+
+    /** The outline (bookmarks) panel. */
+    OUTLINES,
+
+    /** The page thumbnails. */
+    THUMBNAILS,
+
+    /** Full screen. */
+    FULL_SCREEN,
+
+    /** The layers panel. */
+    LAYERS,
+
+    /** The attachments panel. */
+    ATTACHMENTS,
+}
+
+/**
+ * How the file asks to be shown at first (/PageLayout, /PageMode, /ViewerPreferences). An app may use these as the
+ * document's defaults; the reader's own choice wins. Everything is unset or false when the file says nothing.
+ *
+ * @property rightToLeft pages are read right to left (/Direction /R2L): spreads and page order
+ * @property displayTitle show the document's title rather than the file name (/DisplayDocTitle)
+ * @property fitWindow size the window to the first page (/FitWindow)
+ * @property hideToolbar /HideToolbar (also [hideMenubar] and [hideWindowUi]: /HideMenubar, /HideWindowUI)
+ */
+data class ViewerPrefs(
+    val rightToLeft: Boolean,
+    val pageLayout: PageLayout,
+    val pageMode: PageMode,
+    val displayTitle: Boolean,
+    val fitWindow: Boolean,
+    val hideToolbar: Boolean,
+    val hideMenubar: Boolean,
+    val hideWindowUi: Boolean,
+)
+
+/** A size in pixels. */
+data class ImageSize(val width: Int, val height: Int)
+
+/**
+ * A revision of a document: the file from its start up to the end of the original or of an incremental update.
+ *
+ * @property length bytes of the file up to the end of the revision
+ * @property objects objects the revision writes
+ * @property freed objects the revision marks free
+ */
+data class Revision(val length: Long, val objects: Int, val freed: Int)
+
 /**
  * An outline (bookmark) item. Items are listed in pre-order; children follow their parent directly.
  *
@@ -27,6 +121,8 @@ data class DocumentInfo(
  * @property open shown expanded by default
  * @property page the target page in this document (from 0); null when the item goes elsewhere or nowhere
  * @property uri the target of a link to a URI; null otherwise
+ * @property color the title's colour
+ * @property action what the item does
  */
 data class OutlineItem(
     val title: String,
@@ -39,7 +135,64 @@ data class OutlineItem(
     val italic: Boolean,
     val page: Int?,
     val uri: String?,
+    val color: Rgb,
+    val action: Action,
 )
+
+/** Damage found in the file and worked around. */
+enum class RepairCode(val code: Int) {
+    /** A code this version of the bindings does not know. */
+    UNKNOWN(0),
+
+    /** The cross-reference was rebuilt by scanning the file ([DocumentInfo.repaired]). */
+    XREF_REBUILT(1),
+
+    /** A cross-reference section, or the startxref pointer to it, is unreadable. */
+    XREF_DAMAGED(2),
+
+    /** A cross-reference entry does not point to its object. */
+    XREF_OFFSET(3),
+
+    /** The end of the file is missing (no startxref or %%EOF). */
+    TRUNCATED(4),
+
+    /** No trailer: the document catalog was found by scanning. */
+    TRAILER_MISSING(5),
+
+    /** A reference to an object the file does not contain. */
+    OBJECT_MISSING(6),
+
+    /** An object whose syntax is broken (it ends before its endobj). */
+    OBJECT_DAMAGED(7),
+
+    /** A stream's /Length is wrong or missing: its end was found by scanning. */
+    STREAM_LENGTH(8),
+
+    /** An object stream that is unreadable or lacks objects it should hold. */
+    OBJECT_STREAM(9),
+
+    /** Page tree nodes unreadable or repeated, or a page count that is wrong. */
+    PAGE_TREE(10),
+
+    /** Compressed stream data damaged or cut short: decoded up to the damage. */
+    STREAM_DATA(11),
+
+    /** An unusable encryption dictionary, ignored. */
+    ENCRYPTION(12),
+
+    /** An object found more than once while scanning: the last one is used. */
+    DUPLICATE_OBJECT(13);
+
+    companion object {
+        fun of(code: Int): RepairCode = entries.firstOrNull { it.code == code } ?: UNKNOWN
+    }
+}
+
+/**
+ * A kind of damage and the number of places (objects, streams, cross-reference sections) where it was found.
+ * [rawCode] is the C API's lp_repair_code.
+ */
+data class Repair(val code: RepairCode, val count: Int, val rawCode: Int)
 
 data class SearchOptions(
     val matchCase: Boolean = false,
@@ -138,6 +291,33 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     fun completePages() = withHandle { Native.documentCompletePages(it) }
 
     /**
+     * Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close the
+     * document and open the file again to see the new version.
+     */
+    val fileState: FileState
+        get() = FileState.entries.getOrElse(withHandle { Native.documentFileState(it) }) { FileState.UNKNOWN }
+
+    /** How the file asks to be shown at first. */
+    val viewerPrefs: ViewerPrefs
+        get() {
+            val v = IntArray(8)
+            withHandle { Native.documentViewerPrefs(it, v) }
+            return ViewerPrefs(
+                v[0] != 0, PageLayout.entries.getOrElse(v[1]) { PageLayout.UNSET },
+                PageMode.entries.getOrElse(v[2]) { PageMode.UNSET }, v[3] != 0, v[4] != 0, v[5] != 0, v[6] != 0,
+                v[7] != 0,
+            )
+        }
+
+    /**
+     * A tiled view of the pages for a scrolling, zooming viewer (see [View]). The view keeps the document open until
+     * it is closed. [wake], when given, is called from the view's render threads when something is ready to take.
+     */
+    fun createView(options: ViewOptions = ViewOptions(), wake: WakeListener? = null): View = withHandle {
+        View.create(it, options, wake)
+    }
+
+    /**
      * An identity of the file as 64 hexadecimal digits: the same for the same bytes wherever the file is; an
      * incremental save changes it. It is not a checksum of the whole file.
      */
@@ -168,17 +348,118 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         return PageBox.of(v)
     }
 
-    /** The outline (bookmarks) in pre-order; empty when the document has none. */
-    fun outline(): List<OutlineItem> {
-        val items = ArrayList<OutlineItem>()
-        withHandle { h ->
-            Native.documentOutline(h) { title, depth, parent, next, childCount, open, bold, italic, kind, page, uri ->
-                val target = if (kind == ACTION_GOTO && page >= 0) page else null
-                items += OutlineItem(title.utf8(), depth, parent, next, childCount, open, bold, italic, target, uri?.utf8())
-            }
-        }
-        return items
+    /**
+     * The size in pixels of the thumbnail image the file stores for a page, without loading the page; null when
+     * the page stores none.
+     */
+    fun thumbnailSize(index: Int): ImageSize? {
+        val v = IntArray(2)
+        withHandle { Native.documentThumbnailSize(it, index, v) }
+        return if (v[0] > 0 && v[1] > 0) ImageSize(v[0], v[1]) else null
     }
+
+    /**
+     * Draws the thumbnail image the file stores for a page, scaled to fill a new [width] x [height] bitmap, on
+     * white and opaque, without loading the page; null when the page stores none. [height] defaults to the stored
+     * aspect ratio. Throws [LaminaException] with [Status.FORMAT] when the stored image cannot be read.
+     */
+    fun thumbnail(
+        index: Int,
+        width: Int,
+        height: Int? = null,
+        format: PixelFormat = PixelFormat.RGBA_PREMULTIPLIED,
+    ): Bitmap? {
+        val size = thumbnailSize(index) ?: return null
+        val h = height ?: maxOf(1L, (width.toLong() * size.height + size.width / 2) / size.width)
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        require(width > 0 && h > 0 && width.toLong() * h * 4 <= Int.MAX_VALUE) { "bad bitmap size" }
+        val pixels = ByteArray(width * h * 4)
+        withHandle { Native.documentThumbnail(it, index, pixels, width, h, width * 4, format.code) }
+        return Bitmap(width, h, width * 4, format, pixels)
+    }
+
+    /** The outline (bookmarks) in pre-order; empty when the document has none. */
+    fun outline(): List<OutlineItem> = withHandle { Native.documentOutline(it) }.list {
+        val title = string()
+        val depth = int()
+        val parent = int()
+        val next = int()
+        val childCount = int()
+        val open = bool()
+        val bold = bool()
+        val italic = bool()
+        val color = rgb()
+        val action = action()
+        val page = if (action.kind == ActionKind.GOTO) action.page else null
+        val uri = if (action.kind == ActionKind.URI) action.uri else null
+        OutlineItem(title, depth, parent, next, childCount, open, bold, italic, page, uri, color, action)
+    }
+
+    /** Resolves a named destination to an [ActionKind.GOTO] action with its page and view; null when not found. */
+    fun findDest(name: String): Action? = withHandle { Native.documentFindDest(it, name.cString()) }?.action()
+
+    /**
+     * Damage found in the file and worked around so far, in code order. Objects and streams are read as they are
+     * needed, so the list grows as the document is used. Empty for a file without damage. Per-page effects are
+     * in [Page.problems].
+     */
+    fun repairs(): List<Repair> {
+        val v = withHandle { Native.documentRepairs(it) }
+        return List(v.size / 2) { Repair(RepairCode.of(v[2 * it]), v[2 * it + 1], v[2 * it]) }
+    }
+
+    /** What the document's form needs that the engine does not do: XFA and scripts. */
+    val formInfo: FormInfo
+        get() {
+            val v = withHandle { Native.documentFormInfo(it) }
+            return FormInfo(Xfa.entries.getOrElse(v[0]) { Xfa.NONE }, v[1] != 0, v[2] != 0, v[3] != 0, v[4], v[5] != 0)
+        }
+
+    /** The interactive form fields in tree order; empty when the document has no form. */
+    fun formFields(): List<FormField> = withHandle { Native.documentForm(it) }.list { formField() }
+
+    /**
+     * The fonts the document refers to, each once, in the order first found: those named in the resources of its
+     * pages (and of what these reach), of its annotations' appearances and of the form's default resources. The
+     * resources are read, not the content: a font named there but never drawn is listed too. Reads every page's
+     * resources: run it on a worker.
+     */
+    fun fonts(cancel: CancelToken? = null): List<Font> =
+        withHandle { h -> withCancel(cancel) { c -> Native.documentFonts(h, c) } }.list { font() }
+
+    /** The files attached to the document. */
+    fun attachments(): List<Attachment> = withHandle { Native.documentAttachments(it) }.list { attachment() }
+
+    /** The contents of attachment [index] of [attachments]; null when it has none or it cannot be read. */
+    fun attachmentData(index: Int): ByteArray? = withHandle { Native.documentAttachmentData(it, index) }
+
+    /** The logical structure (tagged PDF); empty when the document is not tagged. */
+    fun structure(): Structure = withHandle { Native.documentStructure(it) }.structure()
+
+    /**
+     * The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+     * Ordered by the revision they sign; unsigned fields come last.
+     */
+    fun signatures(): SignatureReport = withHandle { Native.documentSignatures(it) }.signatureReport()
+
+    /**
+     * The document's revisions, oldest first: the original and one per incremental update. Empty when the
+     * cross-reference was rebuilt or the chain of updates cannot be followed.
+     */
+    fun revisions(): List<Revision> = withHandle { Native.documentRevisions(it) }.list {
+        Revision(long(), int(), int())
+    }
+
+    /**
+     * Opens the document as it was at revision [index] of [revisions], as a document of its own. It keeps this
+     * document's data alive, so this document may be closed first. [password] as for [Context.open].
+     */
+    fun openRevision(index: Int, password: String? = null): Document = withHandle {
+        Document(Native.documentOpenRevision(it, index, password?.cString()))
+    }
+
+    /** The document's layers with a visibility state of their own, for [RenderOptions.layers]. Close it. */
+    fun layers(): Layers = withHandle { Layers(Native.documentLayers(it)) }
 
     /**
      * Calls [onHit] for each match of [query] on pages [firstPage]..[lastPage] (inclusive; -1: the last page), in
@@ -287,13 +568,20 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     /**
      * Interprets page [index] once.
      *
-     * @param annotations draw annotation appearances
+     * @param annotations which annotation appearances are drawn
      * @param text collect the page's text for [Page.text]
+     * @param intent what the page is loaded for: it selects the annotations drawn by their flags and the initial
+     *   visibility of layers (also of renders without [RenderOptions.layers], of the page's text and of its images)
      */
-    fun loadPage(index: Int, annotations: Boolean = true, text: Boolean = true, cancel: CancelToken? = null): Page =
-        withHandle { h -> withCancel(cancel) { c -> Page(Native.pageLoad(h, index, annotations, text, c), index) } }
-
-    private companion object {
-        const val ACTION_GOTO = 1
+    fun loadPage(
+        index: Int,
+        annotations: AnnotationFilter = AnnotationFilter.ALL,
+        text: Boolean = true,
+        intent: RenderIntent = RenderIntent.VIEW,
+        cancel: CancelToken? = null,
+    ): Page = withHandle { h ->
+        withCancel(cancel) { c ->
+            Page(Native.pageLoad(h, index, annotations.ordinal, text, intent.ordinal, c), index)
+        }
     }
 }

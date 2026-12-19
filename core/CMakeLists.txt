@@ -14,6 +14,7 @@ add_library(lamina_core STATIC
   function/function.cpp
   color/cmyk.cpp
   color/color.cpp
+  font/cjk.cpp
   font/cmap.cpp
   font/font.cpp
   text/bidi.cpp
@@ -24,16 +25,18 @@ add_library(lamina_core STATIC
   nav/layers.cpp
   nav/annots.cpp
   nav/forms.cpp
+  nav/signatures.cpp
   nav/fonts.cpp
   nav/structure.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp
   displaylist/compact.cpp
-  raster/raster.cpp)
+  raster/raster.cpp
+  raster/looks.cpp)
 add_library(Lamina::core ALIAS lamina_core)
 target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib freetype Lamina::lcms2
-                                          Lamina::openjp2 Lamina::turbojpeg)
+                                          Lamina::openjp2 Lamina::brotli Lamina::turbojpeg)
 set_target_properties(lamina_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 lamina_warnings(lamina_core)

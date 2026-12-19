@@ -270,6 +270,13 @@ int main(void) {
     CHECK(is(px(&bmp, 150, 50), 255, 255, 255));
     CHECK(mem[800] == 0xab && mem[999] == 0xab && mem[99 * 1000 + 800] == 0xab);
 
+    /* night: the white page goes black, red keeps its lightness */
+    rp.look = LP_LOOK_NIGHT;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+    CHECK(is(px(&bmp, 150, 50), 0, 0, 0));
+    rp.look = 0;
+
     /* BGRA */
     bmp.format = LP_BGRA8_PREMULTIPLIED;
     CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);

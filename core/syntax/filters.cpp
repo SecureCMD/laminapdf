@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "syntax/filters.h"
 
+#include <brotli/decode.h>
+
 #include <libdeflate.h>
 #include <zlib.h>
 
@@ -115,6 +117,28 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
 bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
     if (inflateWhole(in, n, out)) return true;
     return inflateStreaming(in, n, out, damaged);
+}
+
+bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
+    BrotliDecoderState* st = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!st) return false;
+    const size_t start = out.size();
+    size_t availIn = n, pos = start;
+    const uint8_t* next = in;
+    out.resize(start + std::max<size_t>(n * 4, 4096));
+    BrotliDecoderResult r;
+    for (;;) {
+        size_t availOut = out.size() - pos;
+        uint8_t* o = out.data() + pos;
+        r = BrotliDecoderDecompressStream(st, &availIn, &next, &availOut, &o, nullptr);
+        pos = size_t(o - out.data());
+        if (r != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) break;
+        out.resize(out.size() + std::max<size_t>(out.size() - start, 4096));
+    }
+    BrotliDecoderDestroyInstance(st);
+    out.resize(pos);
+    if (r != BROTLI_DECODER_RESULT_SUCCESS && damaged) *damaged = true;
+    return r == BROTLI_DECODER_RESULT_SUCCESS || pos > start;
 }
 
 void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early) {

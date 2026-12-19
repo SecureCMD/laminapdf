@@ -255,6 +255,7 @@ bool CMap::parse(const uint8_t* p, size_t n) {
 
 size_t CMap::next(const uint8_t* p, size_t n, uint32_t& code) const {
     if (!n) return 0;
+    if (spaces_.empty() && parent_) return parent_->next(p, n, code);
     if (spaces_.empty()) {  // two bytes, as Identity
         if (n < 2) return 0;
         code = uint32_t(p[0]) << 8 | p[1];
@@ -295,6 +296,7 @@ uint32_t CMap::cid(uint32_t code, bool* found) const {
         --r;
         if (code <= r->hi) return r->cid + (code - r->lo);
     }
+    if (parent_) return parent_->cid(code, found);
     if (found) *found = false;
     return 0;
 }
@@ -318,7 +320,7 @@ int CMap::unicode(uint32_t code, char32_t* out, int cap) const {
             return put(s);
         }
     }
-    return 0;
+    return parent_ ? parent_->unicode(code, out, cap) : 0;
 }
 
 }  // namespace lamina

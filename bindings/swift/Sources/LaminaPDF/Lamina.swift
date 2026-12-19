@@ -145,3 +145,45 @@ final class Handle: @unchecked Sendable {
         if let p { release(p) }
     }
 }
+
+/// A C string as a String; "" for NULL.
+func string(_ p: UnsafePointer<CChar>?) -> String {
+    p.map { String(cString: $0) } ?? ""
+}
+
+/// A C string as a String; nil for NULL.
+func optionalString(_ p: UnsafePointer<CChar>?) -> String? {
+    p.map { String(cString: $0) }
+}
+
+/// A non-negative C int as an Int; nil for a negative one ("none").
+@inline(__always)
+func optionalIndex(_ v: Int32) -> Int? { v >= 0 ? Int(v) : nil }
+
+/// Quadrilaterals from a C function that copies up to cap of them and returns how many there are.
+func readQuads(_ fill: (UnsafeMutablePointer<lp_quad>?, Int32) -> Int32) -> [Quad] {
+    var n = fill(nil, 0)
+    while n > 0 {
+        var buf = [lp_quad](repeating: lp_quad(), count: Int(n))
+        let got = fill(&buf, n)
+        if got <= n { return buf.prefix(Int(max(got, 0))).map(Quad.init) }
+        n = got
+    }
+    return []
+}
+
+/// Bytes from a C function like lp_annots_file: called with (buffer, capacity), it copies up to capacity
+/// bytes and returns the full size, or -1 when there is nothing to read.
+func readData(_ fill: (UnsafeMutableRawPointer?, Int) -> Int64) -> Data? {
+    var need = fill(nil, 0)
+    while need >= 0 {
+        guard let size = Int(exactly: need) else { return nil }
+        if size == 0 { return Data() }
+        var data = Data(count: size)
+        let got = data.withUnsafeMutableBytes { fill($0.baseAddress, $0.count) }
+        if got < 0 { return nil }
+        if got <= need { return data.prefix(Int(got)) }
+        need = got
+    }
+    return nil
+}

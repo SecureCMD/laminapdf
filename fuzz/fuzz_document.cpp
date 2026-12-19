@@ -11,6 +11,7 @@
 #include "function/function.h"
 #include "nav/annots.h"
 #include "nav/forms.h"
+#include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/nav.h"
 #include "nav/structure.h"
@@ -50,6 +51,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     xmpMetadata(*doc);
     for (const EmbeddedFile& f : readAttachments(*doc)) readEmbeddedFile(*doc, f, out);
     readForm(*doc);
+    readSignatures(*doc);
+    if (!doc->repaired()) {  // earlier revisions, opened as a reader would
+        const auto& revs = doc->revisions();
+        for (size_t i = 0; i + 1 < revs.size() && i < 4; ++i)
+            if (auto at = Document::openMemory(data, size_t(revs[i].end), err))
+                if (at->pageCount() > 0) readAnnots(*at, at->page(0).dict);
+    }
     Layers layers(*doc);
     std::vector<uint8_t> state = layers.defaults();
     for (int i = 0; i < int(layers.configs().size()) && i < 8; ++i) layers.apply(i, state);

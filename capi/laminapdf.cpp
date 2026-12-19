@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,15 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "disk_cache.h"
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
@@ -24,10 +34,12 @@
 #include "nav/annots.h"
 #include "nav/fonts.h"
 #include "nav/forms.h"
+#include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
 #include "raster/raster.h"
+#include "raster/looks.h"
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "text/chunk.h"
@@ -77,7 +89,64 @@ struct lp_context {
     size_t budget = 0;
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
+    std::unique_ptr<lamina::capi::DiskCache> disk;
 };
+
+namespace {
+
+// What a file was when it was opened, to tell later whether it changed.
+struct FileStamp {
+    enum { None, Path, Descriptor } kind = None;
+    std::string path;
+    int fd = -1;  // a duplicate, kept for the document's life
+    uint64_t size = 0, dev = 0, ino = 0;
+    int64_t mtime = 0;
+};
+
+#ifndef _WIN32
+int64_t mtimeOf(const struct stat& st) {
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+}
+#endif
+
+// Fills size, mtime and identity from the file now; returns LP_FILE_MISSING, LP_FILE_UNKNOWN or
+// LP_FILE_UNCHANGED (read).
+int readStamp(const FileStamp& f, FileStamp& now) {
+#ifdef _WIN32
+    if (f.kind != FileStamp::Path) return LP_FILE_UNKNOWN;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(std::u8string(reinterpret_cast<const char8_t*>(f.path.data()), f.path.size()));
+    if (!fs::exists(p, ec)) return ec ? LP_FILE_UNKNOWN : LP_FILE_MISSING;
+    now.size = fs::file_size(p, ec);
+    if (ec) return LP_FILE_UNKNOWN;
+    now.mtime = int64_t(fs::last_write_time(p, ec).time_since_epoch().count());
+    if (ec) return LP_FILE_UNKNOWN;
+    return LP_FILE_UNCHANGED;
+#else
+    struct stat st;
+    if (f.kind == FileStamp::Path) {
+        if (stat(f.path.c_str(), &st) != 0)
+            return errno == ENOENT || errno == ENOTDIR ? LP_FILE_MISSING : LP_FILE_UNKNOWN;
+    } else if (f.kind == FileStamp::Descriptor) {
+        if (fstat(f.fd, &st) != 0) return LP_FILE_UNKNOWN;
+        if (st.st_nlink == 0) return LP_FILE_MISSING;
+    } else {
+        return LP_FILE_UNKNOWN;
+    }
+    now.size = uint64_t(st.st_size);
+    now.mtime = mtimeOf(st);
+    now.dev = uint64_t(st.st_dev);
+    now.ino = uint64_t(st.st_ino);
+    return LP_FILE_UNCHANGED;
+#endif
+}
+
+}  // namespace
 
 struct lp_document {
     std::atomic<int> refs{1};
@@ -96,6 +165,12 @@ struct lp_document {
     std::vector<LayoutTags> tags;  // per page, from the structure tree
     std::once_flag printOnce;
     char print[65] = {};
+    FileStamp file;
+    ~lp_document() {
+#ifndef _WIN32
+        if (file.fd >= 0) close(file.fd);
+#endif
+    }
 };
 
 struct lp_page {
@@ -118,6 +193,10 @@ struct lp_page {
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
+    mutable std::mutex lookMu;
+    mutable uint64_t lookKey = 0;
+    mutable std::shared_ptr<const Recolor> look;
 };
 
 struct lp_text {
@@ -159,6 +238,14 @@ struct lp_attachments {
 
 struct lp_form {
     std::vector<FormField> f;
+};
+
+struct lp_signatures {
+    SignatureReport r;
+};
+
+struct lp_revisions {
+    std::vector<lp_revision> r;
 };
 
 struct lp_fonts {
@@ -212,6 +299,20 @@ lp_status openStatus(const std::string& err) {
 }
 
 // Opens a document over 'src'. On failure the release callback is not called here: the caller decides.
+// The first bytes of another document's source; keeps that document alive.
+class PrefixSource final : public ByteSource {
+public:
+    PrefixSource(lp_document* d, size_t n) : d_(d), n_(n) { d_->refs.fetch_add(1); }
+    ~PrefixSource() override { docRelease(d_); }
+    const uint8_t* data() const override { return d_->doc->source().data(); }
+    size_t size() const override { return n_; }
+    void release(const uint8_t* p, size_t n) const override { d_->doc->source().release(p, n); }
+
+private:
+    lp_document* d_;
+    size_t n_;
+};
+
 lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out) {
     std::string err;
     std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "");
@@ -293,6 +394,25 @@ const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
     return p->images;
 }
 
+// A scanned page: images (not masks) cover at least half of the page. Looks then act on the whole page, images
+// included, since the page's text is in them.
+bool isScan(const lp_page* page) {
+    const double* bx = page->pd.box;
+    const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
+    if (!(area > 0)) return false;
+    double covered = 0;
+    for (const lp_page::ImageUse& u : imagesOf(page)) {
+        if (u.stencil) continue;
+        const Mat& m = u.m;  // the unit square's corners on the page
+        const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
+        const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
+        const double w = std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
+        const double h = std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
+        if (w > 0 && h > 0) covered += w * h;
+    }
+    return covered >= 0.5 * area;
+}
+
 Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
@@ -330,12 +450,32 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
     c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
     if (o && o->font_dir) c->fontDir = o->font_dir;
     if (o) c->budget = o->cache_budget;
+    if (o && o->disk_cache_dir && *o->disk_cache_dir)
+        c->disk = std::make_unique<lamina::capi::DiskCache>(o->disk_cache_dir, o->disk_cache_limit);
     *out = c.release();
     return LP_OK;
     LP_GUARD_END
 }
 
 void lp_context_destroy(lp_context* ctx) { ctxRelease(ctx); }
+
+lp_status lp_context_clear_disk_cache(lp_context* ctx) {
+    if (!ctx) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (!ctx->disk) return fail(LP_ERR_UNSUPPORTED, "the context has no disk cache");
+    LP_GUARD_BEGIN
+    ctx->disk->clear();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+uint64_t lp_context_disk_cache_usage(lp_context* ctx) {
+    if (!ctx || !ctx->disk) return 0;
+    try {
+        return ctx->disk->usage();
+    } catch (...) {
+        return 0;
+    }
+}
 
 void lp_context_trim(lp_context* ctx, size_t target) {
     if (!ctx) return;
@@ -353,6 +493,7 @@ void lp_context_trim(lp_context* ctx, size_t target) {
                 std::unique_lock<std::shared_mutex> lk(d->use);
                 d->images->trim(target);
             }
+            d->fonts->trim(target);
             docRelease(d);
         }
     } catch (...) {
@@ -371,9 +512,15 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* p
     if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
     std::string err;
+    FileStamp stamp;
+    stamp.kind = FileStamp::Path;
+    stamp.path = path;
+    if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
     auto src = mapFile(path, err);
     if (!src) return fail(LP_ERR_IO, err.c_str());
-    return openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out);
+    if (s == LP_OK) (*out)->file = std::move(stamp);
+    return s;
     LP_GUARD_END
 }
 
@@ -387,7 +534,16 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_
 #else
     if (!src) return fail(LP_ERR_IO, err.c_str());
 #endif
-    return openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out);
+#ifndef _WIN32
+    if (s == LP_OK) {
+        FileStamp& f = (*out)->file;
+        f.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        f.kind = FileStamp::Descriptor;
+        if (f.fd < 0 || readStamp(f, f) != LP_FILE_UNCHANGED) f.kind = FileStamp::None;
+    }
+#endif
+    return s;
     LP_GUARD_END
 }
 
@@ -455,6 +611,61 @@ lp_status lp_document_get_info(lp_document* d, lp_document_info* out) {
     LP_GUARD_END
 }
 
+void lp_viewer_prefs_init(lp_viewer_prefs* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+}
+
+lp_status lp_document_viewer_prefs(lp_document* d, lp_viewer_prefs* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or prefs size too small");
+    LP_GUARD_BEGIN
+    const uint32_t size = out->size;
+    std::memset(out, 0, sizeof *out);
+    out->size = size;
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    Document& doc = *d->doc;
+    const Dict* cat = doc.catalog();
+    if (!cat) return LP_OK;
+    auto name = [&](const Dict* dict, const char* key) -> std::string {
+        const Obj* o = dict ? dict->get(key) : nullptr;
+        if (!o) return {};
+        const Obj& r = doc.resolve(*o);
+        return r.t == ObjType::Name ? std::string(r.str()) : std::string();
+    };
+    static const std::pair<const char*, int> layouts[] = {
+        {"SinglePage", LP_PAGE_LAYOUT_SINGLE_PAGE},        {"OneColumn", LP_PAGE_LAYOUT_ONE_COLUMN},
+        {"TwoColumnLeft", LP_PAGE_LAYOUT_TWO_COLUMN_LEFT}, {"TwoColumnRight", LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT},
+        {"TwoPageLeft", LP_PAGE_LAYOUT_TWO_PAGE_LEFT},     {"TwoPageRight", LP_PAGE_LAYOUT_TWO_PAGE_RIGHT}};
+    static const std::pair<const char*, int> modes[] = {
+        {"UseNone", LP_PAGE_MODE_NONE},           {"UseOutlines", LP_PAGE_MODE_OUTLINES},
+        {"UseThumbs", LP_PAGE_MODE_THUMBNAILS},   {"FullScreen", LP_PAGE_MODE_FULL_SCREEN},
+        {"UseOC", LP_PAGE_MODE_LAYERS},           {"UseAttachments", LP_PAGE_MODE_ATTACHMENTS}};
+    const std::string layout = name(cat, "PageLayout"), mode = name(cat, "PageMode");
+    for (auto& [n, v] : layouts)
+        if (layout == n) out->page_layout = v;
+    for (auto& [n, v] : modes)
+        if (mode == n) out->page_mode = v;
+    const Obj* vp = cat->get("ViewerPreferences");
+    const Dict* prefs = vp ? doc.dictOf(*vp) : nullptr;
+    if (prefs) {
+        out->right_to_left = name(prefs, "Direction") == "R2L";
+        auto flag = [&](const char* key) {
+            const Obj* o = prefs->get(key);
+            if (!o) return 0;
+            const Obj& r = doc.resolve(*o);
+            return r.t == ObjType::Bool && r.b ? 1 : 0;
+        };
+        out->display_title = flag("DisplayDocTitle");
+        out->fit_window = flag("FitWindow");
+        out->hide_toolbar = flag("HideToolbar");
+        out->hide_menubar = flag("HideMenubar");
+        out->hide_window_ui = flag("HideWindowUI");
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
 lp_status lp_document_complete_pages(lp_document* d) {
     if (!d) return fail(LP_ERR_ARGUMENT, "null document");
     LP_GUARD_BEGIN
@@ -473,9 +684,104 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or box size too small");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
-    const Page p = d->doc->page(size_t(index));
-    if (!p.dict) return fail(LP_ERR_FORMAT, "page not found");
+    Page p;
+    if (!d->doc->pageBox(size_t(index), p.box, p.rotate)) return fail(LP_ERR_FORMAT, "page not found");
     boxOf(p, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- stored thumbnails ---- */
+
+namespace {
+
+// The page's /Thumb image, or null.
+const Stream* thumbOf(lp_document* d, int index) {
+    const Page p = d->doc->page(size_t(index));
+    if (!p.dict) return nullptr;
+    const Obj* t = p.dict->get("Thumb");
+    if (!t) return nullptr;
+    const Obj o = d->doc->resolve(*t);
+    return o.t == ObjType::Strm ? o.s : nullptr;
+}
+
+}  // namespace
+
+lp_status lp_document_thumbnail_size(lp_document* d, int index, int* width, int* height) {
+    if (!d || !width || !height) return fail(LP_ERR_ARGUMENT, "null argument");
+    *width = *height = 0;
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (const Stream* s = thumbOf(d, index)) {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const ImageEntry* ie = d->images->get(*d->doc, s);
+        if (ie && !ie->unsupported && !ie->stencil) {
+            *width = ie->w;
+            *height = ie->h;
+        }
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
+    if (!d || !dst || !dst->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    const Stream* s = thumbOf(d, index);
+    if (!s) return fail(LP_ERR_FORMAT, "the page has no thumbnail");
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    ImageEntry* ie = d->images->get(*d->doc, s);
+    if (!ie || ie->unsupported || ie->stencil) return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int W = dst->width, H = dst->height;
+    float need = std::max(float(W) / float(ie->w), float(H) / float(ie->h));
+    while (ie->tiledAt(ie->denomFor(need)) && need > 1.f / 64) need /= 2;
+    const ImageLevel* L = ie->level(need);
+    if (!L || L->w <= 0 || L->h <= 0 || L->px.size() < size_t(L->w) * size_t(L->h))
+        return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int lw = L->w, lh = L->h;
+    const uint32_t* src = L->px.data();
+    const bool bgra = isBgra(dst->format), up = lw <= W && lh <= H;
+    uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    for (int y = 0; y < H; ++y) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+        for (int x = 0; x < W; ++x) {
+            uint32_t sum[4] = {0, 0, 0, 0};
+            uint32_t n = 0;
+            if (up) {  // bilinear between sample centres
+                const float sx = std::clamp((float(x) + 0.5f) * float(lw) / float(W) - 0.5f, 0.f, float(lw - 1));
+                const float sy = std::clamp((float(y) + 0.5f) * float(lh) / float(H) - 0.5f, 0.f, float(lh - 1));
+                const int x0 = int(sx), y0 = int(sy), x1 = std::min(x0 + 1, lw - 1), y1 = std::min(y0 + 1, lh - 1);
+                const uint32_t fx = uint32_t((sx - float(x0)) * 256), fy = uint32_t((sy - float(y0)) * 256);
+                const uint32_t w4[4] = {(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy};
+                const uint32_t q[4] = {src[size_t(y0) * lw + x0], src[size_t(y0) * lw + x1], src[size_t(y1) * lw + x0],
+                                       src[size_t(y1) * lw + x1]};
+                for (int k = 0; k < 4; ++k)
+                    for (int c = 0; c < 4; ++c) sum[c] += (q[k] >> (8 * c) & 0xff) * w4[k];
+                n = 65536;
+            } else {  // the average of the samples under the pixel
+                const int x0 = int(int64_t(x) * lw / W), x1 = std::max(x0 + 1, int(int64_t(x + 1) * lw / W));
+                const int y0 = int(int64_t(y) * lh / H), y1 = std::max(y0 + 1, int(int64_t(y + 1) * lh / H));
+                for (int yy = y0; yy < y1; ++yy)
+                    for (int xx = x0; xx < x1; ++xx) {
+                        const uint32_t v = src[size_t(yy) * lw + xx];
+                        for (int c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xff;
+                    }
+                n = uint32_t((x1 - x0) * (y1 - y0));
+            }
+            const uint32_t a = (sum[3] + n / 2) / n;
+            uint32_t out = 0xff000000u;
+            for (int c = 0; c < 3; ++c) {  // over white
+                const uint32_t v = (sum[c] + n / 2) / n;
+                out |= ((v * a + 255 * (255 - a) + 127) / 255) << (8 * c);
+            }
+            row[x] = out;
+        }
+        if (bgra) swapRB(reinterpret_cast<uint8_t*>(row), W);
+    }
     return LP_OK;
     LP_GUARD_END
 }
@@ -597,6 +903,7 @@ void lp_render_params_init(lp_render_params* p) {
     p->size = sizeof *p;
     p->matrix[0] = p->matrix[3] = 1;
     p->background = 0xffffffffu;
+    p->paper = 0xffffffu;
 }
 
 void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
@@ -668,6 +975,11 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
         return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    if (p->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL)) return fail(LP_ERR_ARGUMENT, "unknown look");
+    if (p->text_darken < 0 || p->text_darken > 100 || p->contrast < 0 || p->contrast > 100)
+        return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
+    if (p->levels != 0 && (p->levels < 2 || p->levels > 256)) return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
+    if (p->dither != LP_DITHER_ORDERED && p->dither != LP_DITHER_DIFFUSION) return fail(LP_ERR_ARGUMENT, "unknown dither");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -675,10 +987,22 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     const bool bgra = isBgra(dst->format);
     const int w = dst->width, h = dst->height;
     uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    ColorLook look;
+    look.night = (p->look & LP_LOOK_NIGHT) != 0;
+    look.paper = p->paper & 0xffffffu;
+    look.textDarken = float(p->text_darken) / 100.f;
+    // On a scanned page night and paper act on the finished pixels instead.
+    ColorLook whole;
+    if ((look.night || (look.paper & 0xffffff) != 0xffffff) && isScan(page)) {
+        whole = look;
+        whole.textDarken = 0;
+        look.night = false;
+        look.paper = 0xffffff;
+    }
     if (p->background >> 24) {
         // 0xAARRGGBB -> RGBA bytes; drawn opaque whatever its alpha, as the page is.
-        const uint32_t bg = 0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
-                            (p->background & 0xff) << 16;
+        const uint32_t bg = look.map(0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
+                                     (p->background & 0xff) << 16);
         for (int y = 0; y < h; ++y) std::fill_n(reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride), w, bg);
     } else if (bgra) {
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
@@ -710,11 +1034,34 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             hidden);
         ro.ocgHidden = &hidden;
     }
+    std::shared_ptr<const Recolor> recolored;
+    if (!look.identity()) {
+        std::lock_guard<std::mutex> lk(page->lookMu);
+        if (!page->look || page->lookKey != look.key()) {
+            page->look = std::make_shared<const Recolor>(recolor(page->pd, look));
+            page->lookKey = look.key();
+        }
+        recolored = page->look;
+        ro.recolor = recolored.get();
+    }
     RasterStats st;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }
+    PanelLook panel;
+    panel.contrast = float(p->contrast) / 100.f;
+    panel.colorPanel = (p->look & LP_LOOK_COLOR_PANEL) != 0;
+    panel.levels = p->levels;
+    panel.diffusion = p->dither == LP_DITHER_DIFFUSION;
+    panel.originX = p->dither_x;
+    panel.originY = p->dither_y;
+    if (!st.cancelled && !whole.identity())
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+            for (int x = 0; x < w; ++x) row[x] = whole.map(row[x]);
+        }
+    if (!st.cancelled) applyPanel(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), panel);
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
     page->dropped.fetch_or(st.dropped);
@@ -1255,6 +1602,20 @@ lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     LP_GUARD_END
 }
 
+lp_file_state lp_document_file_state(lp_document* d) {
+    if (!d) return LP_FILE_UNKNOWN;
+    try {
+        FileStamp now;
+        const int r = readStamp(d->file, now);
+        if (r != LP_FILE_UNCHANGED) return lp_file_state(r);
+        const FileStamp& f = d->file;
+        if (now.size != f.size || now.mtime != f.mtime || now.dev != f.dev || now.ino != f.ino) return LP_FILE_CHANGED;
+        return LP_FILE_UNCHANGED;
+    } catch (...) {
+        return LP_FILE_UNKNOWN;
+    }
+}
+
 size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
     if (cap && buf) buf[0] = 0;
     if (!d) return 0;
@@ -1575,6 +1936,7 @@ lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
     out->has_calculations = x.hasCalculations;
     out->has_scripts = x.hasScripts;
     out->field_count = x.fieldCount;
+    out->has_document_scripts = x.hasDocumentScripts;
     return LP_OK;
     LP_GUARD_END
 }
@@ -1662,6 +2024,143 @@ lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
     return LP_OK;
 }
 
+
+// ---------------------------------------------------------------- signatures
+
+static_assert(int(LP_SIGNATURE_TIMESTAMP) == int(SignatureInfo::Timestamp) &&
+                  int(LP_SIGNATURE_FROM_PERMS) == int(SignatureInfo::Perms) &&
+                  int(LP_SIGNATURE_CHANGED_NOT_ALLOWED) == int(SignatureInfo::NotAllowed),
+              "signature enums");
+static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t(LP_SIGNATURE_CHANGED_ANNOTATIONS) == kSigChangedAnnotations &&
+                  uint32_t(LP_SIGNATURE_CHANGED_SIGNATURES) == kSigChangedSignatures && uint32_t(LP_SIGNATURE_CHANGED_DSS) == kSigChangedDss &&
+                  uint32_t(LP_SIGNATURE_CHANGED_CONTENT) == kSigChangedContent && uint32_t(LP_SIGNATURE_CHANGED_OTHER) == kSigChangedOther,
+              "signature change bits");
+
+lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto s = std::make_unique<lp_signatures>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->r = readSignatures(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_signatures_close(lp_signatures* s) { delete s; }
+
+int lp_signatures_count(const lp_signatures* s) { return s ? int(s->r.signatures.size()) : 0; }
+
+int lp_signatures_revision_count(const lp_signatures* s) { return s ? s->r.revisions : 0; }
+
+void lp_signature_init(lp_signature* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->revision = -1;
+}
+
+lp_status lp_signatures_get(const lp_signatures* s, int i, lp_signature* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or signature size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo& x = s->r.signatures[size_t(i)];
+    out->kind = lp_signature_kind(x.kind);
+    out->source = lp_signature_source(x.source);
+    out->field_name = x.field.c_str();
+    out->is_signed = x.isSigned;
+    out->signer = x.signer.c_str();
+    out->time = x.time.c_str();
+    out->reason = x.reason.c_str();
+    out->location = x.location.c_str();
+    out->contact = x.contact.c_str();
+    out->filter = x.filter.c_str();
+    out->sub_filter = x.subFilter.c_str();
+    out->mdp_level = x.mdp;
+    out->widget_count = int(x.widgets.size());
+    out->revision = x.revision;
+    out->byte_range_ok = x.byteRangeOk;
+    out->covers_revision = x.coversRevision;
+    out->changes = x.changes;
+    out->verdict = lp_signature_verdict(x.verdict);
+    return LP_OK;
+}
+
+void lp_signature_widget_init(lp_signature_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signature_widget* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = s->r.signatures[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->visible = x.visible;
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- revisions
+
+lp_status lp_document_revisions(lp_document* d, lp_revisions** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto r = std::make_unique<lp_revisions>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!d->doc->repaired())
+            for (const Document::Revision& v : d->doc->revisions()) {
+                lp_revision x;
+                lp_revision_init(&x);
+                x.length = v.end;
+                for (const Document::RevisionEntry& e : v.entries) ++(e.type == 0 ? x.freed : x.objects);
+                r->r.push_back(x);
+            }
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_revisions_close(lp_revisions* r) { delete r; }
+
+int lp_revisions_count(const lp_revisions* r) { return r ? int(r->r.size()) : 0; }
+
+void lp_revision_init(lp_revision* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+lp_status lp_revisions_get(const lp_revisions* r, int i, lp_revision* out) {
+    if (!r || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or revision size too small");
+    if (i < 0 || size_t(i) >= r->r.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_revision& x = r->r[size_t(i)];
+    out->length = x.length;
+    out->objects = x.objects;
+    out->freed = x.freed;
+    return LP_OK;
+}
+
+lp_status lp_document_open_revision(lp_document* d, int i, const char* password, lp_document** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    uint64_t end = 0;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const auto& revs = d->doc->revisions();
+        if (d->doc->repaired() || i < 0 || size_t(i) >= revs.size()) return fail(LP_ERR_ARGUMENT, "no such revision");
+        end = revs[size_t(i)].end;
+    }
+    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out);
+    LP_GUARD_END
+}
 
 // ---------------------------------------------------------------- page structure
 
@@ -1910,3 +2409,10 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
 }
 
 }  // extern "C"
+
+namespace lamina::capi {
+void retainDocument(lp_document* d) { d->refs.fetch_add(1); }
+void releaseDocument(lp_document* d) { docRelease(d); }
+DiskCache* diskCacheOf(lp_document* d) { return d->ctx->disk.get(); }
+const std::string& fontDirOf(lp_document* d) { return d->ctx->fontDir; }
+}  // namespace lamina::capi

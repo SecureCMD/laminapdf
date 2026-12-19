@@ -71,17 +71,28 @@ void compose(Bitmap& dst, const Bitmap& src, int64_t x0l, int64_t y0l, int op) {
                 if (src.get(x, y)) dst.set(x0 + x, dy, 1);
             continue;
         }
-        for (int x = sx0; x < sx1; ++x) {
-            int s = src.get(x, y), dx = x0 + x;
-            int t = dst.get(dx, dy), r;
+        // Up to 8 bits at a time, each chunk within one destination byte.
+        const uint8_t* srow = &src.d[size_t(y) * src.stride];
+        uint8_t* drow = &dst.d[size_t(dy) * dst.stride];
+        for (int sx = sx0, dx = x0 + sx0; sx < sx1;) {
+            const int off = dx & 7, take = std::min(8 - off, sx1 - sx);
+            const size_t i = size_t(sx >> 3);
+            uint32_t v = uint32_t(srow[i]) << 8 | (i + 1 < src.stride ? srow[i + 1] : 0u);
+            const uint8_t keep = uint8_t(0xff00u >> take);  // the first 'take' bits of a byte
+            const uint8_t top = uint8_t((v << (sx & 7)) >> 8) & keep;
+            const uint8_t m = uint8_t(keep >> off), sv = uint8_t(top >> off);
+            uint8_t& t = drow[dx >> 3];
+            uint8_t r;
             switch (op) {
-                case 0: r = t | s; break;
-                case 1: r = t & s; break;
-                case 2: r = t ^ s; break;
-                case 3: r = !(t ^ s); break;
-                default: r = s; break;  // REPLACE
+                case 0: r = uint8_t(t | sv); break;
+                case 1: r = uint8_t(t & sv); break;
+                case 2: r = uint8_t(t ^ sv); break;
+                case 3: r = uint8_t(~(t ^ sv)); break;
+                default: r = sv; break;  // REPLACE
             }
-            if (r != t) dst.set(dx, dy, r);
+            t = uint8_t((t & ~m) | (r & m));
+            sx += take;
+            dx += take;
         }
     }
 }
@@ -674,6 +685,7 @@ class Decoder {
 public:
     Bitmap page;
     bool havePage = false;
+    int maxW = 0, maxH = 0;  // the PDF image: the page is cut to it (0: no limit)
 
     void run(std::vector<Segment>& segs) {
         for (auto& s : segs) {
@@ -718,6 +730,7 @@ private:
     }
 
     void growPage(int h) {
+        if (maxH > 0) h = std::min(h, maxH);
         if (h <= page.h || int64_t(page.w) * h > kMaxPixels) return;
         page.d.resize(page.stride * size_t(h), defPixel_ ? 0xff : 0x00);
         page.h = h;
@@ -764,7 +777,10 @@ private:
         maxStripe_ = st & 0x7fff;
         int ph = h == 0xffffffff ? 0 : int(std::min<uint32_t>(h, 1u << 30));
         if (h == 0xffffffff) striped_ = true;
-        havePage = page.reset(int(std::min<uint32_t>(w, 1u << 30)), ph, defPixel_);
+        int pw = int(std::min<uint32_t>(w, 1u << 30));
+        if (maxW > 0) pw = std::min(pw, maxW);
+        if (maxH > 0) ph = std::min(ph, maxH);
+        havePage = page.reset(pw, ph, defPixel_);
     }
 
     // 7.4.6 generic region segment
@@ -1251,6 +1267,7 @@ bool jbig2Decode(const uint8_t* data, size_t len, const uint8_t* globals, size_t
         }
     tlBudget += 8 * int64_t(std::min(area, double(int64_t(1) << 33)));
     Decoder dec;
+    if (width > 0 && height > 0) dec.maxW = width, dec.maxH = height;
     dec.run(segs);
     Bitmap& pg = dec.page;
     if (!dec.havePage) {  // no page information segment: use the PDF dimensions

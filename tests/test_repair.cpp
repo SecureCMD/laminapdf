@@ -104,6 +104,45 @@ Report inspect(const std::string& pdf) {
     return r;
 }
 
+// Appends an incremental update holding 'objects' (number, body). Its entries point 'shift' bytes past the
+// objects. 'prev' < 0: the previous section is the file's last startxref; otherwise that offset.
+void appendUpdate(std::string& pdf, const std::vector<std::pair<int, std::string>>& objects, int size,
+                  long shift = 0, long prev = -1) {
+    if (prev < 0) {
+        const size_t sx = pdf.rfind("startxref");
+        prev = std::stol(pdf.substr(sx + 9));
+    }
+    std::vector<std::pair<int, size_t>> offs;
+    for (const auto& [num, body] : objects) {
+        offs.emplace_back(num, pdf.size());
+        pdf += std::to_string(num) + " 0 obj\n" + body + "\nendobj\n";
+    }
+    const size_t xref = pdf.size();
+    pdf += "xref\n";
+    for (const auto& [num, off] : offs) {
+        char e[48];
+        std::snprintf(e, sizeof e, "%d 1\n%010zu 00000 n \n", num, size_t(long(off) + shift));
+        pdf += e;
+    }
+    pdf += "trailer\n<< /Size " + std::to_string(size) + " /Root 1 0 R /Prev " + std::to_string(prev) +
+           " >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n";
+}
+
+int formFieldCount(const std::string& pdf) {
+    lp_context* ctx = nullptr;
+    lp_context_create(nullptr, &ctx);
+    int n = -1;
+    lp_document* d = nullptr;
+    if (lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &d) == LP_OK) {
+        lp_form* f = nullptr;
+        if (lp_document_form(d, &f) == LP_OK) n = lp_form_count(f);
+        lp_form_close(f);
+        lp_document_close(d);
+    }
+    lp_context_destroy(ctx);
+    return n;
+}
+
 }  // namespace
 
 TEST_CASE("repair report: healthy files report nothing") {
@@ -191,23 +230,23 @@ TEST_CASE("repair report: in the document_info tool") {
 
 TEST_CASE("repair report: cross-reference entries at wrong offsets, duplicate objects") {
     std::string pdf = doc().build();
-    // The font's entry points into the middle of its object: the font is lost, the page still opens.
+    // The font's entry points into the middle of its object: the font is found next to it.
     setXrefOffset(pdf, 5, pdf.find("\n5 0 obj") + 4);
     const Report a = inspect(pdf);
     CHECK(a.opened);
     CHECK_EQ(a.count(LP_REPAIR_XREF_OFFSET), 1u);
     CHECK_EQ(a.count(LP_REPAIR_XREF_REBUILT), 0u);
-    CHECK((a.problems & LP_PROBLEM_MISSING_RESOURCE) != 0);
+    CHECK_EQ(a.problems, 0u);
     // The form's entry points at another object.
     std::string other = doc().build();
     setXrefOffset(other, 6, other.find("\n5 0 obj") + 1);
     CHECK_EQ(inspect(other).count(LP_REPAIR_XREF_OFFSET), 1u);
-    // Every entry wrong: rebuilt by scanning.
+    // Every entry wrong: each object is found by scanning.
     std::string all = doc().build();
     for (int n = 1; n <= 7; ++n) setXrefOffset(all, n, 1);
     const Report b = inspect(all);
     CHECK(b.opened);
-    CHECK_EQ(b.count(LP_REPAIR_XREF_REBUILT), 1u);
+    CHECK_EQ(b.count(LP_REPAIR_XREF_REBUILT), 0u);
     CHECK(b.count(LP_REPAIR_XREF_OFFSET) >= 1u);
     CHECK_EQ(b.problems, 0u);
     // No cross-reference and an object written twice.
@@ -328,6 +367,110 @@ TEST_CASE("repair report: page tree") {
         CHECK_EQ(r.count(LP_REPAIR_PAGE_TREE), 2u);  // the cycle and the missing kid
         CHECK_EQ(r.count(LP_REPAIR_OBJECT_MISSING), 1u);
     }
+}
+
+// Objects written as given, numbered by the caller, with no cross-reference or trailer.
+std::string bareObjects(const std::vector<std::pair<int, std::string>>& objs) {
+    std::string out = "%PDF-1.7\n";
+    for (const auto& [n, body] : objs) out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+    return out;
+}
+
+TEST_CASE("repair report: pages found without a usable page tree") {
+    const std::string page = "/Type /Page /MediaBox [0 0 100 100] /Contents 9 0 R";
+    {  // the first catalog found leads nowhere; another one does
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+                                              {2, "<< /Type /Pages /Kids [] /Count 0 >>"},
+                                              {3, "<< " + page + " /Parent 4 0 R >>"},
+                                              {4, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+                                              {5, "<< /Type /Catalog /Pages 4 0 R >>"},
+                                              {9, streamObj("", "0 0 10 10 re f")}}));
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 1);
+        CHECK_EQ(r.count(LP_REPAIR_PAGE_TREE), 1u);
+    }
+    {  // no catalog leads to a page: the page objects, in file order
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+                                              {2, "(not a page tree)"},
+                                              {4, "<< " + page + " /Parent 2 0 R >>"},
+                                              {3, "<< " + page + " /Parent 2 0 R >>"},
+                                              {9, streamObj("", "0 0 10 10 re f")}}));
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 2);
+        CHECK_EQ(r.count(LP_REPAIR_PAGE_TREE), 2u);  // the unreadable tree, and the pages found without it
+    }
+    {  // nothing to recover
+        const Report r = inspect(bareObjects({{1, "<< /Type /Catalog /Pages 2 0 R >>"}, {2, "[3 0 R]"}}));
+        CHECK(!r.opened);
+    }
+}
+
+TEST_CASE("repair report: object numbers far above the file size") {
+    // A small file keeping the numbers of a large document, as extracts do; and a cross-reference
+    // subsection beyond any plausible number, which is skipped.
+    const char* bodies[] = {"<< /Type /Catalog /Pages 200002 0 R >>", "<< /Type /Pages /Kids [200003 0 R] /Count 1 >>",
+                            "<< /Type /Page /Parent 200002 0 R /MediaBox [0 0 100 100] >>"};
+    std::string pdf = "%PDF-1.7\n";
+    size_t offs[3];
+    for (int i = 0; i < 3; ++i) {
+        offs[i] = pdf.size();
+        pdf += std::to_string(200001 + i) + " 0 obj\n" + bodies[i] + "\nendobj\n";
+    }
+    const size_t xref = pdf.size();
+    pdf += "xref\n0 1\n0000000000 65535 f \n200001 3\n";
+    for (size_t o : offs) {
+        char e[24];
+        std::snprintf(e, sizeof e, "%010zu 00000 n \n", o);
+        pdf += e;
+    }
+    pdf += "40000000 1\n0000000009 00000 n \n";
+    pdf += "trailer\n<< /Size 40000001 /Root 200001 0 R >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n";
+    const Report r = inspect(pdf);
+    CHECK(r.opened);
+    CHECK_EQ(r.pages, 1);
+    CHECK_EQ(r.count(LP_REPAIR_XREF_REBUILT), 0u);
+    CHECK_EQ(r.count(LP_REPAIR_XREF_DAMAGED), 1u);
+}
+
+TEST_CASE("repair report: long chains of incremental updates") {
+    // One field added per update, as when every page of a set gets its own signature.
+    const int kUpdates = 150;
+    auto build = [&](long shiftEvery) {
+        std::string pdf = doc().build();
+        std::string fields;
+        for (int k = 0; k < kUpdates; ++k) {
+            const int num = 8 + k;
+            fields += std::to_string(num) + " 0 R ";
+            const long shift = shiftEvery && k % shiftEvery == shiftEvery - 1 ? 7 : 0;
+            appendUpdate(pdf,
+                         {{1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [" + fields + "] >> >>"},
+                          {num, "<< /FT /Tx /T (f" + std::to_string(k) + ") /V (v) >>"}},
+                         num + 1, shift);
+        }
+        return pdf;
+    };
+    const std::string chain = build(0);
+    const Report r = inspect(chain);
+    CHECK(r.opened);
+    CHECK_EQ(r.pages, 1);
+    CHECK(r.repairs.empty());
+    CHECK_EQ(formFieldCount(chain), kUpdates);
+    // Some updates written with entries a few bytes off: their objects are found next to the offsets.
+    const std::string shifted = build(10);
+    const Report s = inspect(shifted);
+    CHECK(s.opened);
+    CHECK_EQ(s.count(LP_REPAIR_XREF_REBUILT), 0u);
+    CHECK_EQ(s.count(LP_REPAIR_XREF_OFFSET), 1u);  // the newest catalog; fields are read by the form below
+    CHECK_EQ(formFieldCount(shifted), kUpdates);
+    // A section whose /Prev points to itself: the loop is cut.
+    std::string loop = doc().build();
+    const size_t at = loop.size() + std::string("8 0 obj\n<< /FT /Tx /T (a) >>\nendobj\n").size();
+    appendUpdate(loop, {{8, "<< /FT /Tx /T (a) >>"}}, 9, 0, long(at));
+    appendUpdate(loop, {{1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] >> >>"}}, 9);
+    const Report l = inspect(loop);
+    CHECK(l.opened);
+    CHECK_EQ(l.pages, 1);
+    CHECK(l.count(LP_REPAIR_XREF_DAMAGED) >= 1u);
 }
 
 TEST_CASE("repair report: pages read in part") {

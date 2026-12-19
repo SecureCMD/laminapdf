@@ -16,13 +16,6 @@ internal fun interface ChunkSink {
     ): Boolean
 }
 
-internal fun interface OutlineSink {
-    fun item(
-        title: ByteArray, depth: Int, parent: Int, next: Int, childCount: Int, open: Boolean, bold: Boolean,
-        italic: Boolean, actionKind: Int, page: Int, uri: ByteArray?,
-    )
-}
-
 internal fun interface ToolSink {
     fun result(text: ByteArray, isError: Boolean, image: ByteArray?, mime: ByteArray?)
 }
@@ -41,9 +34,13 @@ internal object Native {
     @JvmStatic external fun versionString(): ByteArray
     @JvmStatic external fun toolsJson(): ByteArray
 
-    @JvmStatic external fun contextCreate(threads: Int, fontDir: ByteArray?, cacheBudget: Long): Long
+    @JvmStatic external fun contextCreate(
+        threads: Int, fontDir: ByteArray?, cacheBudget: Long, diskCacheDir: ByteArray?, diskCacheLimit: Long,
+    ): Long
     @JvmStatic external fun contextDestroy(handle: Long)
     @JvmStatic external fun contextTrim(handle: Long, targetBytes: Long)
+    @JvmStatic external fun contextClearDiskCache(handle: Long)
+    @JvmStatic external fun contextDiskCacheUsage(handle: Long): Long
 
     @JvmStatic external fun cancelCreate(): Long
     @JvmStatic external fun cancelFire(handle: Long)
@@ -52,16 +49,38 @@ internal object Native {
 
     @JvmStatic external fun documentOpenFile(context: Long, path: ByteArray, password: ByteArray?): Long
     @JvmStatic external fun documentOpenMemory(context: Long, data: ByteArray, password: ByteArray?): Long
+    @JvmStatic external fun documentOpenFd(context: Long, fd: Int, password: ByteArray?): Long
+    @JvmStatic external fun documentOpenReader(
+        context: Long, reader: DocumentReader, length: Long, password: ByteArray?,
+    ): Long
     @JvmStatic external fun documentClose(handle: Long)
     @JvmStatic external fun documentInfo(handle: Long, out: DoubleArray)
     @JvmStatic external fun documentCompletePages(handle: Long)
+    @JvmStatic external fun documentFileState(handle: Long): Int
+    @JvmStatic external fun documentViewerPrefs(handle: Long, out: IntArray)
     @JvmStatic external fun documentFingerprint(handle: Long): ByteArray
     @JvmStatic external fun documentMetadata(handle: Long, key: ByteArray): ByteArray?
     @JvmStatic external fun documentXmp(handle: Long): ByteArray?
     @JvmStatic external fun documentPageLabel(handle: Long, index: Int): ByteArray?
     @JvmStatic external fun documentPageFromLabel(handle: Long, label: ByteArray): Int
     @JvmStatic external fun documentPageBox(handle: Long, index: Int, out: DoubleArray)
-    @JvmStatic external fun documentOutline(handle: Long, sink: OutlineSink)
+    @JvmStatic external fun documentThumbnailSize(handle: Long, index: Int, out: IntArray)
+    @JvmStatic external fun documentThumbnail(
+        handle: Long, index: Int, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int,
+    )
+    @JvmStatic external fun documentOutline(handle: Long): Packed
+    @JvmStatic external fun documentFindDest(handle: Long, name: ByteArray): Packed?
+    @JvmStatic external fun documentRepairs(handle: Long): IntArray
+    @JvmStatic external fun documentFormInfo(handle: Long): IntArray
+    @JvmStatic external fun documentForm(handle: Long): Packed
+    @JvmStatic external fun documentFonts(handle: Long, cancel: Long): Packed
+    @JvmStatic external fun documentAttachments(handle: Long): Packed
+    @JvmStatic external fun documentAttachmentData(handle: Long, index: Int): ByteArray?
+    @JvmStatic external fun documentStructure(handle: Long): Packed
+    @JvmStatic external fun documentSignatures(handle: Long): Packed
+    @JvmStatic external fun documentRevisions(handle: Long): Packed
+    @JvmStatic external fun documentOpenRevision(handle: Long, index: Int, password: ByteArray?): Long
+    @JvmStatic external fun documentLayers(handle: Long): Long
     @JvmStatic external fun documentSearch(
         handle: Long, query: ByteArray, matchCase: Boolean, matchDiacritics: Boolean, wholeWord: Boolean,
         first: Int, last: Int, context: Int, cancel: Long, sink: SearchSink,
@@ -72,10 +91,23 @@ internal object Native {
     )
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
-    @JvmStatic external fun pageLoad(document: Long, index: Int, annotations: Boolean, text: Boolean, cancel: Long): Long
+    @JvmStatic external fun layersClose(handle: Long)
+    @JvmStatic external fun layersState(handle: Long): Packed
+    @JvmStatic external fun layersSetVisible(handle: Long, index: Int, visible: Boolean)
+    @JvmStatic external fun layersApplyConfig(handle: Long, config: Int)
+    @JvmStatic external fun layersApplyIntent(handle: Long, intent: Int)
+
+    @JvmStatic external fun pageLoad(
+        document: Long, index: Int, annotations: Int, text: Boolean, intent: Int, cancel: Long,
+    ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)
     @JvmStatic external fun pageDropped(handle: Long): Int
+    @JvmStatic external fun pageProblems(handle: Long): Int
+    @JvmStatic external fun pageLinks(handle: Long): Packed
+    @JvmStatic external fun pageAnnots(handle: Long): Packed
+    @JvmStatic external fun pageAnnotFile(handle: Long, index: Int): ByteArray?
+    @JvmStatic external fun pageImages(handle: Long): Packed
     @JvmStatic external fun fitMatrix(box: DoubleArray, width: Int, zoom: Double, out: DoubleArray)
     @JvmStatic external fun fitHeight(box: DoubleArray, width: Int): Int
     @JvmStatic external fun regionMatrix(
@@ -83,12 +115,31 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, cancel: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, cancel: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
     )
+
+    @JvmStatic external fun viewCreate(
+        document: Long, settings: IntArray, memoryBudget: Long, listener: WakeListener?,
+    ): Long
+    @JvmStatic external fun viewDestroy(handle: Long)
+    @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
+    @JvmStatic external fun viewSetRender(
+        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long,
+    )
+    @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
+    @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed
+    @JvmStatic external fun viewFreePixels(handle: Long, id: Long)
+    @JvmStatic external fun viewCopyPixels(
+        pixels: Long, srcStride: Long, width: Int, height: Int, buffer: ByteBuffer, dstStride: Int,
+    )
+    @JvmStatic external fun viewTakeEvicted(handle: Long, cap: Int): LongArray
+    @JvmStatic external fun viewDrawList(handle: Long, ids: LongArray, rects: DoubleArray, state: IntArray): Int
+    @JvmStatic external fun viewStats(handle: Long, counts: LongArray, times: DoubleArray)
+    @JvmStatic external fun viewTileInfos(handle: Long): Packed
 
     @JvmStatic external fun pageText(page: Long): Long
     @JvmStatic external fun textClose(handle: Long)
@@ -102,6 +153,51 @@ internal object Native {
         handle: Long, query: ByteArray, matchCase: Boolean, matchDiacritics: Boolean, wholeWord: Boolean, start: Int,
         out: IntArray,
     ): Boolean
+    @JvmStatic external fun textChars(handle: Long, index: Int, count: Int): Packed
+    @JvmStatic external fun textBlocks(handle: Long): Packed
+    @JvmStatic external fun textFont(handle: Long, font: Int, style: IntArray): ByteArray?
+    @JvmStatic external fun textHit(handle: Long, x: Double, y: Double, tolerance: Double): Int
+    @JvmStatic external fun textWord(handle: Long, index: Int, first: IntArray): Int
+    @JvmStatic external fun textSelection(handle: Long, index: Int, count: Int): DoubleArray
+    @JvmStatic external fun textFindMcid(handle: Long, mcid: Int, start: Int, out: IntArray): Boolean
+}
+
+/**
+ * Records of a list built by the native side in one call: integers, doubles and strings (UTF-8, null where the
+ * C API gives NULL), read back in the order they were written.
+ */
+internal class Packed(
+    @JvmField val ints: IntArray,
+    @JvmField val doubles: DoubleArray,
+    @JvmField val strings: Array<ByteArray?>,
+) {
+    private var i = 0
+    private var d = 0
+    private var s = 0
+
+    fun int(): Int = ints[i++]
+    fun bool(): Boolean = ints[i++] != 0
+    fun long(): Long = (int().toLong() shl 32) or (int().toLong() and 0xFFFFFFFFL)
+    fun double(): Double = doubles[d++]
+    fun float(): Float = doubles[d++].toFloat()
+    fun string(): String = strings[s++]?.utf8() ?: ""
+    fun stringOrNull(): String? = strings[s++]?.utf8()
+    fun quad(): Quad = Quad(double(), double(), double(), double(), double(), double(), double(), double())
+    fun quads(): List<Quad> = List(int()) { quad() }
+    fun rgb(): Rgb = Rgb(float(), float(), float())
+
+    fun action(): Action {
+        val kind = ActionKind.entries.getOrElse(int()) { ActionKind.OTHER }
+        val page = int().takeIf { it >= 0 }
+        val fit = Fit.entries.getOrElse(int()) { Fit.NONE }
+        val newWindow = bool()
+        return Action(
+            kind, page, fit, double(), double(), double(), double(), double(), stringOrNull(), stringOrNull(),
+            stringOrNull(), newWindow,
+        )
+    }
+
+    inline fun <T> list(item: Packed.() -> T): List<T> = List(int()) { item() }
 }
 
 internal fun ByteArray.utf8(): String = String(this, Charsets.UTF_8)

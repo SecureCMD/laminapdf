@@ -92,6 +92,8 @@ public:
     // (pagesComplete()), it is the number of pages actually found, and page(i) beyond them is empty.
     size_t pageCount();
     Page page(size_t i);
+    // The page's box and rotation (as in page(i)) without parsing the page object. False when out of range.
+    bool pageBox(size_t i, double box[4], int& rotate);
     bool pagesComplete() const { return walk_ == nullptr; }
     // Walks the rest of the page tree (e.g. in idle time, before jumping far into a long document).
     void completePages();
@@ -113,6 +115,26 @@ public:
     const Obj& trailer() const { return trailer_; }
     // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.
     double version();
+    // Incremental updates (7.5.6), oldest first: each cross-reference section, where its update ends and the
+    // entries it holds (sorted by object number; type 0 frees the object). Sections whose update ends before
+    // that of an older one (the first-page section of a linearized file) are merged into it. Built on first
+    // use from the /Prev chain; empty when the chain cannot be read.
+    struct RevisionEntry {
+        uint32_t num = 0;
+        uint8_t type = 0;  // 0 free, 1 at a file offset, 2 inside an object stream
+        uint32_t idx = 0;  // index inside the object stream
+        uint64_t off = 0;  // file offset, or the object stream's number
+    };
+    struct Revision {
+        uint64_t xref = 0;  // offset of the (first) section
+        uint64_t eof = 0;   // just past the update's "%%EOF"; the file size when not found
+        uint64_t end = 0;   // eof and the end-of-line marker after it
+        std::vector<RevisionEntry> entries;
+    };
+    const std::vector<Revision>& revisions();
+    // Object 'num' as revision 'rev' (an index into revisions()) left it; null when it was free or not yet
+    // defined. Not cached; references inside it resolve to the current objects.
+    Obj objectAt(uint32_t num, size_t rev);
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
     // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for
@@ -146,11 +168,20 @@ private:
     };
 
     bool loadXref(std::string& err);
-    bool loadXrefAt(uint64_t off, int depth);
-    bool loadXrefTable(const uint8_t* p);
-    bool loadXrefStream(const Stream* s);
+    bool loadXrefChain(uint64_t first);
+    // One section at 'off' (a table with its trailer, or a stream); 'hybridStream': the /XRefStm of a table.
+    bool loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream = false);
+    // With 'rec', the entries are recorded there and the cross-reference table is left as it is.
+    bool loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec = nullptr);
+    bool loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec = nullptr);
+    bool revisionSection(uint64_t off, Obj& trailer, std::vector<RevisionEntry>& rec, bool hybridStream = false);
     bool repair();
+    // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
+    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
+    bool objectHeaderAt(uint64_t off, uint32_t num);
+    bool relocateObject(uint32_t num, uint64_t off, uint64_t& at);
     void loadPages();
+    bool recoverPages();
     void loadOptionalContent(const Dict* root);
     // Page index entry. 'res' is the /Resources object itself (resKind 1) or the node that holds a direct
     // /Resources dictionary (resKind 2); resKind 0: no resources.
@@ -182,6 +213,9 @@ private:
     size_t size_ = 0;
     std::pmr::monotonic_buffer_resource arena_;
     std::vector<XEntry> xref_;
+    uint64_t startXref_ = 0;  // as the file's last startxref gives it
+    bool revisionsBuilt_ = false;
+    std::vector<Revision> revisions_;
     // Loaded objects, in blocks allocated on first use: a document may number millions of objects of which a
     // viewer touches few.
     static constexpr size_t kCacheBlock = 4096;
@@ -220,6 +254,8 @@ private:
     std::atomic<uint32_t> repairs_[kRepairKinds]{};
     std::mutex repairMu_;  // guards repairSeen_ only
     std::unordered_set<uint64_t> repairSeen_;
+    bool scanned_ = false;  // scanIndex_ built (by relocateObject)
+    std::vector<std::pair<uint32_t, uint64_t>> scanIndex_;  // (object number, header offset), sorted
 };
 
 }  // namespace lamina

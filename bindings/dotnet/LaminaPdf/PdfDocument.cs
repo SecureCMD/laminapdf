@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: MIT
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace LaminaPdf;
+
+/// <summary>Reads bytes of a document: fills <paramref name="destination"/> from <paramref name="offset"/> on and returns
+/// how many bytes it read; fewer only at the end of the data, 0 on an error.</summary>
+public delegate int ReadAt(long offset, Span<byte> destination);
 
 /// <summary>
 /// An open PDF document. Thread-safe: pages can be loaded, drawn and read from several threads at once.
@@ -42,6 +48,151 @@ public sealed class PdfDocument : IDisposable
         return new PdfDocument(h);
     }
 
+    /// <summary>
+    /// Opens a document read from a seekable stream. The whole document is read when it is opened; the stream is disposed
+    /// when the document is gone, unless <paramref name="leaveOpen"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">The stream cannot be read or cannot seek.</exception>
+    /// <exception cref="LaminaException">The stream cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LaminaContext context, Stream stream, string? password = null, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!stream.CanRead || !stream.CanSeek) throw new ArgumentException("The stream must be readable and seekable.", nameof(stream));
+        long length = stream.Length;
+        int ReadStream(long offset, Span<byte> dst)
+        {
+            lock (stream)
+            {
+                stream.Position = offset;
+                int total = 0;
+                while (total < dst.Length)
+                {
+                    int n = stream.Read(dst[total..]);
+                    if (n <= 0) break;
+                    total += n;
+                }
+                return total;
+            }
+        }
+        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password);
+    }
+
+    /// <summary>Opens a document of <paramref name="length"/> bytes read through <paramref name="read"/>, which is called
+    /// while the document is opened, when it is read whole.</summary>
+    /// <exception cref="LaminaException">The data cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LaminaContext context, long length, ReadAt read, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(read);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return Open(context, new ReaderSource(read, null), length, password);
+    }
+
+    /// <summary>Opens an open file. The handle stays the caller's and may be closed after the call.</summary>
+    /// <exception cref="LaminaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LaminaContext context, SafeFileHandle file, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(file);
+        ObjectDisposedException.ThrowIf(file.IsClosed, file);
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows handles are not descriptors: the file is read through the handle instead.
+            long length = RandomAccess.GetLength(file);
+            return Open(context, new ReaderSource((offset, dst) =>
+            {
+                int total = 0;
+                while (total < dst.Length)
+                {
+                    int n = RandomAccess.Read(file, dst[total..], offset + total);
+                    if (n <= 0) break;
+                    total += n;
+                }
+                return total;
+            }, null), length, password);
+        }
+        bool added = false;
+        file.DangerousAddRef(ref added);
+        try
+        {
+            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password);
+        }
+        finally
+        {
+            if (added) file.DangerousRelease();
+        }
+    }
+
+    /// <summary>Opens a file by its POSIX descriptor, which stays the caller's and may be closed after the call.</summary>
+    /// <exception cref="LaminaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
+    /// or the platform has no descriptors (<see cref="Status.Unsupported"/>, Windows).</exception>
+    public static PdfDocument OpenFileDescriptor(LaminaContext context, int fd, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        LaminaException.Check(Native.lp_document_open_fd(context.Handle, fd, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    private sealed class ReaderSource(ReadAt read, IDisposable? owned)
+    {
+        public readonly ReadAt Read = read;
+        public readonly IDisposable? Owned = owned;
+    }
+
+    private static unsafe PdfDocument Open(LaminaContext context, ReaderSource source, long length, string? password)
+    {
+        ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
+        ReaderNative r = default;
+        Native.lp_reader_init(ref r);
+        r.length = (ulong)length;
+        r.read = &ReaderRead;
+        r.close = &ReaderClose;
+        r.user = (void*)GCHandle.ToIntPtr(GCHandle.Alloc(source));
+        // the library calls close exactly once, also when opening fails: it frees the handle
+        LaminaException.Check(Native.lp_document_open_reader(context.Handle, ref r, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe nuint ReaderRead(void* user, ulong offset, void* dst, nuint count)
+    {
+        try
+        {
+            var source = (ReaderSource)GCHandle.FromIntPtr((IntPtr)user).Target!;
+            nuint done = 0;
+            while (done < count)
+            {
+                int n = (int)Math.Min(count - done, (nuint)(1 << 30));
+                int got = source.Read(checked((long)(offset + done)), new Span<byte>((byte*)dst + done, n));
+                if (got < 0 || got > n) return 0;
+                done += (nuint)got;
+                if (got < n) break;
+            }
+            return done;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void ReaderClose(void* user)
+    {
+        try
+        {
+            GCHandle gc = GCHandle.FromIntPtr((IntPtr)user);
+            var source = (ReaderSource)gc.Target!;
+            gc.Free();
+            source.Owned?.Dispose();
+        }
+        catch
+        {
+            // nothing may cross into native code
+        }
+    }
+
     /// <summary>Facts about the document.</summary>
     public DocumentInfo Info
     {
@@ -60,6 +211,25 @@ public sealed class PdfDocument : IDisposable
 
     /// <summary>Reads the rest of the page tree, so that <see cref="PageCount"/> is final.</summary>
     public void CompletePages() => LaminaException.Check(Native.lp_document_complete_pages(Handle));
+
+    /// <summary>Whether the file the document was opened from (by path or file handle) changed since it was opened. Dispose
+    /// the document and open the file again to see the new version.</summary>
+    public FileState FileState => (FileState)Native.lp_document_file_state(Handle);
+
+    /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
+    /// document's defaults; the reader's own choice wins.</summary>
+    public ViewerPreferences ViewerPreferences
+    {
+        get
+        {
+            ViewerPrefsNative p = default;
+            Native.lp_viewer_prefs_init(ref p);
+            LaminaException.Check(Native.lp_document_viewer_prefs(Handle, ref p));
+            return new ViewerPreferences(p.right_to_left != 0, (PageLayout)p.page_layout, (PageMode)p.page_mode,
+                                         p.display_title != 0, p.fit_window != 0, p.hide_toolbar != 0, p.hide_menubar != 0,
+                                         p.hide_window_ui != 0);
+        }
+    }
 
     /// <summary>
     /// An identity of the file as 64 hexadecimal digits, for caches and remembered view state: the same for the same
@@ -97,13 +267,83 @@ public sealed class PdfDocument : IDisposable
     /// <summary>The label of a page as the document numbers it ("iii", "A-2", "7").</summary>
     public unsafe string PageLabel(int index) => Native.ReadString((b, n) => Native.lp_document_page_label(Handle, index, b, n));
 
+    /// <summary>The first page whose label is <paramref name="label"/>; null when none.</summary>
+    public int? PageFromLabel(string label)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        int i = Native.lp_document_page_from_label(Handle, label);
+        return i < 0 ? null : i;
+    }
+
+    /// <summary>A named destination: an action that goes to its page and view; null when the document has none of that name.</summary>
+    public PdfAction? FindDestination(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ActionNative a = default;
+        Native.lp_action_init(ref a);
+        Status s = Native.lp_document_find_dest(Handle, name, ref a);
+        if (s == Status.Argument) return null;
+        LaminaException.Check(s);
+        return PdfAction.From(a);
+    }
+
+    /// <summary>
+    /// The kinds of damage found in the file so far and worked around, with their counts, in code order. Parts of the file
+    /// are read as they are needed, so the report grows as pages are loaded. Empty for a file without damage.
+    /// </summary>
+    public unsafe IReadOnlyList<Repair> Repairs()
+    {
+        while (true)
+        {
+            int n = Native.lp_document_repairs(Handle, null, 0);
+            if (n <= 0) return [];
+            var buf = new RepairNative[n];
+            int again;
+            fixed (RepairNative* p = buf) again = Native.lp_document_repairs(Handle, p, n);
+            if (again > n) continue;  // more found meanwhile
+            var list = new List<Repair>(again);
+            for (int i = 0; i < again; ++i) list.Add(new Repair((RepairCode)buf[i].code, (int)Math.Min(buf[i].count, int.MaxValue)));
+            return list;
+        }
+    }
+
     /// <summary>A page's visible area and rotation, without loading the page.</summary>
     public PageBox PageBox(int index)
     {
         PageBoxNative b = default;
-        b.size = (uint)Unsafe.SizeOf<PageBoxNative>();
+        Native.lp_page_box_init(ref b);
         LaminaException.Check(Native.lp_document_page_box(Handle, index, ref b));
         return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
+    }
+
+    /// <summary>The size in pixels of the thumbnail image the file stores for a page, without loading the page;
+    /// null when the page stores none.</summary>
+    public (int Width, int Height)? ThumbnailSize(int index)
+    {
+        LaminaException.Check(Native.lp_document_thumbnail_size(Handle, index, out int w, out int h));
+        return w > 0 && h > 0 ? (w, h) : null;
+    }
+
+    /// <summary>
+    /// Draws the thumbnail image the file stores for a page, scaled to <paramref name="width"/> x
+    /// <paramref name="height"/> pixels, opaque on white, without loading the page. Without a height the thumbnail's
+    /// aspect ratio is kept. Returns null when the page stores no thumbnail.
+    /// </summary>
+    /// <exception cref="LaminaException">The thumbnail cannot be read (<see cref="Status.Format"/>), or the index is out
+    /// of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe RenderedImage? Thumbnail(int index, int width, int? height = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        if (height is { } given) ArgumentOutOfRangeException.ThrowIfLessThan(given, 1, nameof(height));
+        if (ThumbnailSize(index) is not { } size) return null;
+        int h = height ?? checked((int)Math.Max(1, Math.Round((double)width * size.Height / size.Width, MidpointRounding.AwayFromZero)));
+        byte[] px = new byte[checked(width * h * 4)];
+        fixed (byte* p = px)
+        {
+            var bm = new BitmapNative { pixels = (IntPtr)p, width = width, height = h, stride = (nuint)width * 4, format = (int)PixelFormat.Rgba8 };
+            LaminaException.Check(Native.lp_document_thumbnail(Handle, index, ref bm));
+        }
+        return new RenderedImage(width, h, px);
     }
 
     /// <summary>The outline (bookmarks) in order; a child follows its parent.</summary>
@@ -123,7 +363,16 @@ public sealed class PdfDocument : IDisposable
                 Native.lp_outline_get(toc, i, ref it);
                 Native.lp_outline_action(toc, i, ref a);
                 items.Add(new OutlineItem(Native.Utf8(it.title) ?? "", it.depth, it.parent, a.page,
-                                          a.kind == 2 ? Native.Utf8(a.uri) : null));
+                                          a.kind == (int)ActionKind.Uri ? Native.Utf8(a.uri) : null)
+                {
+                    Next = it.next,
+                    ChildCount = it.child_count,
+                    Open = it.open != 0,
+                    Bold = it.bold != 0,
+                    Italic = it.italic != 0,
+                    Color = new RgbColor(it.r, it.g, it.b),
+                    Action = PdfAction.From(a),
+                });
             }
             return items;
         }
@@ -135,15 +384,19 @@ public sealed class PdfDocument : IDisposable
 
     /// <summary>Loads a page.</summary>
     /// <param name="index">From 0.</param>
-    /// <param name="annotations">Draw the annotations' appearances.</param>
+    /// <param name="annotations">The annotations whose appearances are drawn.</param>
     /// <param name="text">Collect the page's text, for <see cref="PdfPage.Text"/>.</param>
     /// <param name="cancel">Stops the loading.</param>
-    public PdfPage LoadPage(int index, bool annotations = true, bool text = true, CancelToken? cancel = null)
+    /// <param name="intent">What the page is loaded for: it selects the annotations drawn and the visibility of layers in
+    /// renders without <see cref="RenderOptions.Layers"/>, in the page's text and in its images.</param>
+    public PdfPage LoadPage(int index, AnnotationFilter annotations = AnnotationFilter.All, bool text = true,
+                            CancelToken? cancel = null, RenderIntent intent = RenderIntent.View)
     {
         LoadOptions o = default;
         Native.lp_load_options_init(ref o);
-        o.annotations = annotations ? 1 : 0;
+        o.annotations = (int)annotations;
         o.text = text ? 1 : 0;
+        o.intent = (int)intent;
         using var c = new CancelRef(cancel);
         o.cancel = c.Pointer;
         LaminaException.Check(Native.lp_page_load(Handle, index, ref o, out PageHandle h));
@@ -266,6 +519,262 @@ public sealed class PdfDocument : IDisposable
         {
             sink.Error = e;
             return 1;
+        }
+    }
+
+    /// <summary>Finds text on pages <paramref name="first"/> to <paramref name="last"/> (-1: the last page), without
+    /// snippets; indices are those of each page's <see cref="PdfText"/>.</summary>
+    public unsafe IReadOnlyList<TextMatch> FindAll(string query, SearchOptions? options = null, int first = 0, int last = -1,
+                                                   int maxResults = int.MaxValue, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        SearchOptionsNative o = (options ?? new SearchOptions()).ToNative();
+        var sink = new MatchSink { Max = maxResults };
+        GCHandle gc = GCHandle.Alloc(sink);
+        try
+        {
+            using var c = new CancelRef(cancel);
+            Status s = Native.lp_document_search(Handle, query, ref o, first, last, &OnMatch, (void*)GCHandle.ToIntPtr(gc),
+                                                 c.Pointer);
+            if (sink.Error is not null) throw sink.Error;
+            LaminaException.Check(s);
+            return sink.Matches;
+        }
+        finally
+        {
+            gc.Free();
+        }
+    }
+
+    private sealed class MatchSink
+    {
+        public readonly List<TextMatch> Matches = [];
+        public int Max;
+        public Exception? Error;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnMatch(void* user, int page, int index, int count)
+    {
+        var sink = (MatchSink)GCHandle.FromIntPtr((IntPtr)user).Target!;
+        try
+        {
+            if (sink.Matches.Count >= sink.Max) return 1;
+            sink.Matches.Add(new TextMatch(page, index, count));
+            return 0;
+        }
+        catch (Exception e)
+        {
+            sink.Error = e;
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// The fonts the document refers to, each once, in the order first found: those named in the resources of its pages,
+    /// of what these reach, of its annotations' appearances and of the form. Reads every page's resources without loading
+    /// the pages: run it on a worker.
+    /// </summary>
+    public IReadOnlyList<DocumentFont> Fonts(CancelToken? cancel = null)
+    {
+        IntPtr list;
+        using (var c = new CancelRef(cancel))
+            LaminaException.Check(Native.lp_document_fonts(Handle, c.Pointer, out list));
+        try
+        {
+            int n = Native.lp_fonts_count(list);
+            var fonts = new List<DocumentFont>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                FontNative f = default;
+                Native.lp_font_init(ref f);
+                LaminaException.Check(Native.lp_fonts_get(list, i, ref f));
+                fonts.Add(new DocumentFont(Native.Utf8(f.name) ?? "", f.subset != 0, (FontType)f.type, f.composite != 0,
+                                           f.embedded != 0, Native.Utf8(f.substitute) ?? "", f.substitute_available != 0,
+                                           Native.Utf8(f.encoding) ?? "", f.page));
+            }
+            return fonts;
+        }
+        finally
+        {
+            Native.lp_fonts_close(list);
+        }
+    }
+
+    /// <summary>A report on the document's form (XFA) and scripts, which are not run.</summary>
+    public FormInfo FormInfo
+    {
+        get
+        {
+            FormInfoNative i = default;
+            Native.lp_form_info_init(ref i);
+            LaminaException.Check(Native.lp_document_form_info(Handle, ref i));
+            return new FormInfo((XfaForm)i.xfa, i.needs_rendering != 0, i.has_calculations != 0, i.has_scripts != 0,
+                                i.field_count, i.has_document_scripts != 0);
+        }
+    }
+
+    /// <summary>The interactive form fields, in tree order; empty when the document has no form.</summary>
+    public IReadOnlyList<FormField> FormFields()
+    {
+        LaminaException.Check(Native.lp_document_form(Handle, out IntPtr form));
+        try
+        {
+            int n = Native.lp_form_count(form);
+            var fields = new List<FormField>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                FieldNative f = default;
+                Native.lp_field_init(ref f);
+                LaminaException.Check(Native.lp_form_get(form, i, ref f));
+                var values = new List<string>(Math.Max(0, f.value_count));
+                for (int k = 0; k < f.value_count; ++k) values.Add(Native.Utf8(Native.lp_form_value(form, i, k)) ?? "");
+                var options = new List<FieldOption>(Math.Max(0, f.option_count));
+                for (int k = 0; k < f.option_count; ++k)
+                {
+                    LaminaException.Check(Native.lp_form_option(form, i, k, out IntPtr ev, out IntPtr disp));
+                    options.Add(new FieldOption(Native.Utf8(ev) ?? "", Native.Utf8(disp) ?? ""));
+                }
+                var widgets = new List<FieldWidget>(Math.Max(0, f.widget_count));
+                for (int k = 0; k < f.widget_count; ++k)
+                {
+                    FieldWidgetNative w = default;
+                    Native.lp_field_widget_init(ref w);
+                    LaminaException.Check(Native.lp_form_widget(form, i, k, ref w));
+                    widgets.Add(new FieldWidget(w.page, w.x0, w.y0, w.x1, w.y1, Native.Utf8(w.on_state) ?? "", w.on != 0));
+                }
+                fields.Add(new FormField(Native.Utf8(f.name) ?? "", Native.Utf8(f.label) ?? "", (FieldType)f.type,
+                                         (FieldFlags)f.flags, Native.Utf8(f.value) ?? "", values,
+                                         Native.Utf8(f.default_value) ?? "", options, widgets, f.max_length,
+                                         f.is_signed != 0, f.has_calculation != 0, f.has_scripts != 0));
+            }
+            return fields;
+        }
+        finally
+        {
+            Native.lp_form_close(form);
+        }
+    }
+
+    /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
+    public SignatureReport Signatures()
+    {
+        LaminaException.Check(Native.lp_document_signatures(Handle, out IntPtr sigs));
+        try
+        {
+            int n = Native.lp_signatures_count(sigs);
+            var signatures = new List<Signature>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                SignatureNative s = default;
+                Native.lp_signature_init(ref s);
+                LaminaException.Check(Native.lp_signatures_get(sigs, i, ref s));
+                var widgets = new List<SignatureWidget>(Math.Max(0, s.widget_count));
+                for (int k = 0; k < s.widget_count; ++k)
+                {
+                    SignatureWidgetNative w = default;
+                    Native.lp_signature_widget_init(ref w);
+                    LaminaException.Check(Native.lp_signatures_widget(sigs, i, k, ref w));
+                    widgets.Add(new SignatureWidget(w.page < 0 ? null : w.page, w.x0, w.y0, w.x1, w.y1, w.visible != 0));
+                }
+                signatures.Add(new Signature((SignatureKind)s.kind, (SignatureSource)s.source, Native.Utf8(s.field_name) ?? "",
+                                             s.is_signed != 0, Native.Utf8(s.signer) ?? "", Native.Utf8(s.time) ?? "",
+                                             Native.Utf8(s.reason) ?? "", Native.Utf8(s.location) ?? "",
+                                             Native.Utf8(s.contact) ?? "", Native.Utf8(s.filter) ?? "",
+                                             Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
+                                             s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
+                                             s.covers_revision != 0, (SignatureChanges)s.changes,
+                                             (SignatureVerdict)s.verdict, widgets));
+            }
+            return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
+        }
+        finally
+        {
+            Native.lp_signatures_close(sigs);
+        }
+    }
+
+    /// <summary>The document's revisions, oldest first: the original and one per incremental update. Empty when the
+    /// cross-reference was rebuilt or the chain of updates cannot be followed.</summary>
+    public IReadOnlyList<Revision> Revisions()
+    {
+        LaminaException.Check(Native.lp_document_revisions(Handle, out IntPtr revs));
+        try
+        {
+            int n = Native.lp_revisions_count(revs);
+            var revisions = new List<Revision>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                RevisionNative r = default;
+                Native.lp_revision_init(ref r);
+                LaminaException.Check(Native.lp_revisions_get(revs, i, ref r));
+                revisions.Add(new Revision(r.length, r.objects, r.freed));
+            }
+            return revisions;
+        }
+        finally
+        {
+            Native.lp_revisions_close(revs);
+        }
+    }
+
+    /// <summary>Opens the document as it was at a revision of <see cref="Revisions"/>. The result is a document of its
+    /// own: this one may be disposed first.</summary>
+    /// <param name="index">The revision, from 0.</param>
+    /// <param name="password">As for <see cref="Open(LaminaContext, string, string?)"/>.</param>
+    /// <exception cref="LaminaException">An index out of range (<see cref="Status.Argument"/>), a wrong password.</exception>
+    public PdfDocument OpenRevision(int index, string? password = null)
+    {
+        LaminaException.Check(Native.lp_document_open_revision(Handle, index, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    /// <summary>The document's layers, with a visibility state of their own, initially that of
+    /// <see cref="RenderIntent.View"/>. Pass them in <see cref="RenderOptions.Layers"/>.</summary>
+    public PdfLayers Layers()
+    {
+        LaminaException.Check(Native.lp_document_layers(Handle, out LayersHandle h));
+        return new PdfLayers(h);
+    }
+
+    /// <summary>The files attached to the document. They outlive the document.</summary>
+    public PdfAttachments Attachments()
+    {
+        LaminaException.Check(Native.lp_document_attachments(Handle, out AttachmentsHandle h));
+        return new PdfAttachments(h);
+    }
+
+    /// <summary>The logical structure (tagged PDF); no elements when the document is not tagged.</summary>
+    public DocumentStructure Structure()
+    {
+        LaminaException.Check(Native.lp_document_structure(Handle, out IntPtr st));
+        try
+        {
+            int n = Native.lp_structure_count(st);
+            var elements = new List<StructElement>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                StructElementNative e = default;
+                Native.lp_struct_element_init(ref e);
+                LaminaException.Check(Native.lp_structure_get(st, i, ref e));
+                var items = new List<StructItem>(Math.Max(0, e.item_count));
+                for (int k = 0; k < e.item_count; ++k)
+                {
+                    StructItemNative it = default;
+                    Native.lp_struct_item_init(ref it);
+                    LaminaException.Check(Native.lp_structure_get_item(st, i, k, ref it));
+                    items.Add(new StructItem((StructItemKind)it.kind, it.element, it.page, it.mcid, it.in_form != 0, it.@object));
+                }
+                elements.Add(new StructElement(Native.Utf8(e.type) ?? "", Native.Utf8(e.role) ?? "", Native.Utf8(e.title) ?? "",
+                                               Native.Utf8(e.alt) ?? "", Native.Utf8(e.actual_text) ?? "",
+                                               Native.Utf8(e.expansion) ?? "", Native.Utf8(e.id) ?? "", Native.Utf8(e.lang) ?? "",
+                                               e.parent, e.depth, e.page, e.has_bbox != 0, e.x0, e.y0, e.x1, e.y1, items));
+            }
+            return new DocumentStructure(Native.lp_structure_marked(st) != 0, elements);
+        }
+        finally
+        {
+            Native.lp_structure_close(st);
         }
     }
 

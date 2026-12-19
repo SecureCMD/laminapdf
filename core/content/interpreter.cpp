@@ -60,6 +60,7 @@ public:
     ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
         if (arr)
             for (const Obj& o : *arr) items_.push_back(&o);
+        join_ = items_.size() > 1;
     }
     ~ContentChain() { stopPipe(); }
 
@@ -105,8 +106,9 @@ public:
             return true;
         }
     }
-    // More of the current stream is still to come.
-    bool partial() const { return pipe_ != nullptr && !pipeEnd_; }
+    // More of the contents are still to come: of the current stream, or the streams after it. The streams of a
+    // page are read as one, separated by white space: a token may go on from one into the next.
+    bool partial() const { return (pipe_ != nullptr && !pipeEnd_) || (join_ && i_ < items_.size()); }
     // Moves the unread part of the window, from 'from' (<= p) on, to a new window holding at least 'want' bytes
     // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
     // by value: the lexer's position must not have its address taken, or it is kept in memory.)
@@ -134,9 +136,32 @@ public:
     bool damaged = false;  // a stream's data is damaged
 
 private:
-    // Appends pieces to b until it holds 'want' bytes or the stream ends (then with the separating space).
+    // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
+    // separating space).
     void fill(std::vector<uint8_t>& b, size_t want) {
         while (b.size() < want && partial()) {
+            if (!pipe_ || pipeEnd_) {  // the next stream
+                stopPipe();
+                Obj so = doc_.resolve(*items_[i_++]);
+                if (so.t != ObjType::Strm) {
+                    missing = true;
+                    continue;
+                }
+                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                const size_t at = b.size();
+                bool dmg = false;
+                doc_.decode(so.s, scratch_, true, &dmg);
+                damaged |= dmg;
+                if (scratch_.size() > b.size()) {  // the larger buffer goes on; the smaller one is kept for reuse
+                    scratch_.insert(scratch_.begin(), b.begin(), b.end());
+                    b.swap(scratch_);
+                } else {
+                    b.insert(b.end(), scratch_.begin(), scratch_.end());
+                }
+                b.push_back('\n');
+                bytes += b.size() - at;
+                continue;
+            }
             const size_t at = b.size();
             b.resize(want);
             const size_t got = pipe_->read(b.data() + at, want - at);
@@ -159,8 +184,9 @@ private:
     std::vector<const Obj*> items_;
     size_t i_ = 0;
     std::vector<std::vector<uint8_t>> keep_;
-    std::vector<uint8_t> spare_;
+    std::vector<uint8_t> spare_, scratch_;
     std::unique_ptr<InflatePipe> pipe_;
+    bool join_ = false;  // several streams
     bool pipeEnd_ = false;
 };
 
@@ -215,8 +241,12 @@ struct FontInfo {
     int textFont = -1;  // index in the TextSink
     // Per-page code -> slot cache (no locking, no FreeType on the hot path).
     int32_t slot8[256];
+    mutable float adv8[256];
     std::unordered_map<uint32_t, uint16_t> slotCid;
-    FontInfo() { std::fill(std::begin(slot8), std::end(slot8), -1); }
+    FontInfo() {
+        std::fill(std::begin(slot8), std::end(slot8), -1);
+        std::fill(std::begin(adv8), std::end(adv8), -1.f);
+    }
     uint16_t slot(uint32_t code, float w) {
         if (!cid && code < 256) {
             if (slot8[code] < 0) slot8[code] = prog->slotFor(code, w);
@@ -234,6 +264,15 @@ struct FontInfo {
     float missing = 0;
     float scale = 1;  // Type3 FontMatrix factor
     std::unordered_map<uint32_t, float> cidW;
+    // Vertical writing (9.7.4.3): DW2 and W2 give each CID's vertical advance w1 and position vector (vx, vy).
+    bool vertical = false;
+    float dw2vy = 880, dw2w1 = -1000;
+    struct VMetrics { float w1, vx, vy; };
+    std::unordered_map<uint32_t, VMetrics> cidW2;
+    VMetrics vmetrics(uint32_t c, float w0) const {
+        auto it = cidW2.find(c);
+        return it != cidW2.end() ? it->second : VMetrics{dw2w1, w0 * 0.5f, dw2vy};
+    }
     float width(uint32_t code) const {
         if (cid) {
             auto it = cidW.find(code);
@@ -241,6 +280,10 @@ struct FontInfo {
         }
         int i = int(code) - firstChar;
         if (i >= 0 && i < int(widths.size())) return widths[size_t(i)] * scale;
+        if (widths.empty() && prog && code < 256) {  // no Widths (standard fonts): the font program's own
+            if (adv8[code] < 0) adv8[code] = prog->advance(code);
+            if (adv8[code] > 0) return adv8[code];
+        }
         return widths.empty() ? 500 : missing * scale;
     }
 };
@@ -258,6 +301,7 @@ struct GState {
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
+    int clipLevel = 0;   // clipDepth at the last q (or the start of the content)
     int smaskDepth = 0;  // clipDepth at which the active soft-mask clip was pushed (0: none)
     float tc = 0, tw = 0, th = 1, tl = 0, ts = 0, fs = 0;
     int tr = 0;
@@ -594,7 +638,8 @@ private:
             out_.st.curves += curves;
         }
         if (c.clipPending) {
-            Cmd cmd{Op::ClipPush, uint8_t(c.clipEO ? kClipEvenOdd : 0), c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
+            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0));
+            Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             dl.setBox(cmd, x0, y0, x1, y1);
             dl.cmds.push_back(cmd);
             c.gs.clipDepth++;
@@ -794,11 +839,18 @@ private:
             return got > 0;
         }
         double get(int k) {  // k <= 32, normalized to [0, 1]
-            uint64_t v = 0;
-            for (int i = 0; i < k; ++i, ++bit) v = v << 1 | ((p[bit >> 3] >> (7 - (bit & 7))) & 1);
-            return k ? double(v) / double((uint64_t(1) << k) - 1) : 0.0;
+            return k ? double(raw(k)) / double((uint64_t(1) << k) - 1) : 0.0;
         }
-        uint32_t raw(int k) {
+        uint32_t raw(int k) {  // k <= 32
+            if (k <= 0) return 0;
+            const size_t at = bit >> 3;
+            if (at + 8 <= n) {  // the next 64 bits at once
+                uint64_t w = 0;
+                for (int i = 0; i < 8; ++i) w = w << 8 | p[at + size_t(i)];
+                const uint32_t v = uint32_t((w << (bit & 7)) >> (64 - k));
+                bit += size_t(k);
+                return v;
+            }
             uint32_t v = 0;
             for (int i = 0; i < k; ++i, ++bit) v = v << 1 | ((p[bit >> 3] >> (7 - (bit & 7))) & 1);
             return v;
@@ -897,15 +949,6 @@ private:
             f->store = color_;
             f->cs = cs;
             f->fn = std::move(fn);
-            constexpr int G = Shading::kGrid;
-            std::vector<float> at(size_t(2) * G * G);
-            for (int y = 0; y < G; ++y)
-                for (int x = 0; x < G; ++x) {
-                    at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
-                    at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
-                }
-            S.grid.resize(size_t(G) * G);
-            f->colors(at.data(), G * G, S.grid.data());
             S.func = std::move(f);
         } else if (S.type == 2 || S.type == 3) {
             int nco = S.type == 2 ? 4 : 6;
@@ -955,7 +998,7 @@ private:
         // A Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
         std::vector<uint8_t> data;
         std::unique_ptr<InflatePipe> reader;
-        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st);
+        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         float t0 = 0, t1 = 1;
@@ -1202,20 +1245,59 @@ private:
                 const Dict* d = arr.t == ObjType::Arr && !arr.a->v.empty() ? doc_.dictOf(arr.a->v[0]) : nullptr;
                 if (d) {
                     if (const Obj* dw = d->get("DW")) fi->dw = float(doc_.resolve(*dw).num(1000));
+                    Obj dw2 = d->get("DW2") ? doc_.resolve(*d->get("DW2")) : Obj();
+                    if (dw2.t == ObjType::Arr && dw2.a->v.size() >= 2) {
+                        fi->dw2vy = float(doc_.resolve(dw2.a->v[0]).num(880));
+                        fi->dw2w1 = float(doc_.resolve(dw2.a->v[1]).num(-1000));
+                    }
+                    Obj w2 = d->get("W2") ? doc_.resolve(*d->get("W2")) : Obj();
+                    if (w2.t == ObjType::Arr) {  // c [w1 vx vy ...]  or  cfirst clast w1 vx vy
+                        auto& v = w2.a->v;
+                        auto num = [&](size_t i) { return float(doc_.resolve(v[i]).num()); };
+                        for (size_t i = 0; i + 1 < v.size() && fi->cidW2.size() < 65536;) {
+                            const double c0 = doc_.resolve(v[i]).num(-1);
+                            Obj nx = doc_.resolve(v[i + 1]);
+                            if (nx.t == ObjType::Arr) {
+                                auto& a = nx.a->v;
+                                for (size_t k = 0; k + 2 < a.size() && c0 >= 0 && c0 + double(k / 3) <= 65535; k += 3)
+                                    fi->cidW2[uint32_t(c0) + uint32_t(k / 3)] = {float(doc_.resolve(a[k]).num()),
+                                                                                 float(doc_.resolve(a[k + 1]).num()),
+                                                                                 float(doc_.resolve(a[k + 2]).num())};
+                                i += 2;
+                            } else if (i + 4 < v.size()) {
+                                const double c1 = nx.num(-1);
+                                const FontInfo::VMetrics m{num(i + 2), num(i + 3), num(i + 4)};
+                                if (c0 >= 0 && c1 >= c0 && c1 <= 65535)
+                                    for (uint32_t cc = uint32_t(c0); cc <= uint32_t(c1); ++cc) fi->cidW2[cc] = m;
+                                i += 5;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     Obj w = d->get("W") ? doc_.resolve(*d->get("W")) : Obj();
                     if (w.t == ObjType::Arr) {
                         auto& v = w.a->v;
+                        // CIDs are 0..65535; other values are skipped.
+                        auto cidOf = [](double x, uint32_t& out) {
+                            if (!(x >= 0 && x <= 65535)) return false;
+                            out = uint32_t(x);
+                            return true;
+                        };
                         for (size_t i = 0; i + 1 < v.size();) {
-                            uint32_t c0 = uint32_t(doc_.resolve(v[i]).num());
+                            uint32_t c0 = 0;
+                            const bool ok0 = cidOf(doc_.resolve(v[i]).num(), c0);
                             Obj nx = doc_.resolve(v[i + 1]);
                             if (nx.t == ObjType::Arr) {
-                                for (size_t k = 0; k < nx.a->v.size(); ++k)
+                                for (size_t k = 0; ok0 && k < nx.a->v.size() && c0 + k <= 65535; ++k)
                                     fi->cidW[c0 + uint32_t(k)] = float(doc_.resolve(nx.a->v[k]).num());
                                 i += 2;
                             } else if (i + 2 < v.size()) {
-                                uint32_t c1 = uint32_t(nx.num());
+                                uint32_t c1 = 0;
+                                const bool ok1 = cidOf(nx.num(), c1);
                                 float wv = float(doc_.resolve(v[i + 2]).num());
-                                for (uint32_t cc = c0; cc <= c1 && cc - c0 < 65536; ++cc) fi->cidW[cc] = wv;
+                                if (ok0 && ok1)
+                                    for (uint32_t cc = c0; cc <= c1; ++cc) fi->cidW[cc] = wv;
                                 i += 3;
                             } else {
                                 break;
@@ -1239,10 +1321,12 @@ private:
                 }
         }
         if (opt_.fonts) {
-            fi->prog = opt_.fonts->get(doc_, fd);
+            std::shared_ptr<FontProgram> held = opt_.fonts->get(doc_, fd);
+            fi->prog = held.get();
             if (fi->prog && fi->prog->embeddedDamaged()) problem(kProblemFont);
+            fi->vertical = fi->cid && fi->prog && fi->prog->vertical();
             fi->pageIdx = uint16_t(std::min<size_t>(out_.fonts.size(), 65535));
-            out_.fonts.push_back(fi->prog);
+            out_.fonts.push_back(std::move(held));
         }
         FontInfo* r = fi.get();
         fonts_.emplace(fd, std::move(fi));
@@ -1255,6 +1339,7 @@ private:
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
+        const bool vert = g.font && g.font->vertical;
         FontProgram* prog = g.font ? g.font->prog : nullptr;
         uint32_t g0 = uint32_t(dl.glyphs.size());
         const uint32_t p0 = uint32_t(dl.glyphPos.size());
@@ -1282,9 +1367,17 @@ private:
             if (!k) break;
             i += k;
             uint32_t wkey = cid && prog ? prog->cidFor(code) : code;
-            Mat trm = base.mul(c.tm).mul(g.ctm);
-            float px = float(trm.e), py = float(trm.f);
             double w0 = (g.font ? g.font->width(wkey) : 500) / 1000.0;
+            FontInfo::VMetrics vm{0, 0, 0};
+            Mat trm = base.mul(c.tm).mul(g.ctm);
+            if (vert) {  // the glyph's vertical origin, at (vx, vy) of its horizontal one, is the current point
+                vm = g.font->vmetrics(wkey, float(w0 * 1000.0));
+                Mat b2 = base;
+                b2.e -= vm.vx / 1000.0 * g.fs * g.th;
+                b2.f -= vm.vy / 1000.0 * g.fs;
+                trm = b2.mul(c.tm).mul(g.ctm);
+            }
+            float px = float(trm.e), py = float(trm.f);
             if (text) {
                 char32_t u[8];
                 int nu = 0;
@@ -1310,8 +1403,13 @@ private:
             y0 = std::min(y0, py);
             x1 = std::max(x1, px);
             y1 = std::max(y1, py);
-            double tx = (w0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0)) * g.th;
-            c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
+            if (vert) {
+                const double ty = vm.w1 / 1000.0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0);
+                c.tm = Mat{1, 0, 0, 1, 0, ty}.mul(c.tm);
+            } else {
+                double tx = (w0 * g.fs + g.tc + (k == 1 && code == 32 ? g.tw : 0)) * g.th;
+                c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
+            }
         }
         uint32_t n = uint32_t(dl.glyphs.size()) - g0;
         if (!n) {
@@ -1486,6 +1584,7 @@ private:
                 GState g0 = inner;
                 g0.ctm = fm;
                 g0.clipDepth = 0;
+                g0.clipLevel = 0;
                 g0.smaskDepth = 0;
                 g0.ocgBase = 0;  // the Instance command carries the enclosing group
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
@@ -1507,6 +1606,7 @@ private:
             GState g0 = c.gs;
             g0.ctm = fm.mul(c.gs.ctm);
             g0.clipDepth = c.gs.clipDepth;
+            g0.clipLevel = c.gs.clipDepth;
             g0.ocgBase = xocg;
             int before = c.gs.clipDepth;
             runForm(so.s, fres, c.dl, g0, c.depth + 1, hasBB ? bb : nullptr, g0.ctm);
@@ -1886,6 +1986,8 @@ private:
                             o.k = 1;
                             o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
                             arr_.push_back(o);
+                        } else if (e == '%') {  // a comment, up to the end of the line
+                            while (p < end && *p != '\n' && *p != '\r') ++p;
                         } else {
                             ++p;  // nested arrays/junk ignored
                         }
@@ -2117,7 +2219,10 @@ private:
             // ---- state
             case K("q"):
                 out_.st.qOps++;
-                if (c.stack.size() < 256) c.stack.push_back(g);
+                if (c.stack.size() < 256) {
+                    c.stack.push_back(g);
+                    g.clipLevel = g.clipDepth;
+                }
                 break;
             case K("Q"):
                 if (!c.stack.empty()) {
@@ -2266,7 +2371,9 @@ private:
                     uint32_t a0 = ops_[0].a0, an = ops_[0].an;
                     for (uint32_t i = 0; i < an; ++i) {
                         const Operand& e = arr_[a0 + i];
-                        if (e.k == 0) {
+                        if (e.k == 0 && g.font && g.font->vertical) {
+                            c.tm = Mat{1, 0, 0, 1, 0, -e.n / 1000.0 * g.fs}.mul(c.tm);
+                        } else if (e.k == 0) {
                             double tx = -e.n / 1000.0 * g.fs * g.th;
                             c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
                         } else if (e.k == 2 || e.k == 3) {

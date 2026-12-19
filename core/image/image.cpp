@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -297,16 +298,47 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     out.w = ji.w; out.h = ji.h;
     out.scale = float(ji.w) / float(std::max(1, area ? (area[2] - area[0]) : w));
     out.px.assign(size_t(ji.w) * ji.h, 0);
-    float v[32] = {};
-    for (size_t i = 0; i < out.px.size(); ++i) {
-        const uint8_t* sp = &ji.px[i * size_t(ji.comps)];
-        for (int c = 0; c < comps; ++c) {
-            int sv = c < int(chans.size()) ? sp[chans[size_t(c)]] : 0;
-            v[c] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+    const int sc = ji.comps;
+    auto sample = [&](const uint8_t* sp, int c) { return c < int(chans.size()) ? sp[chans[size_t(c)]] : uint8_t(0); };
+    // Rows converted as 8-bit images are: a table for one component, RGB and CMYK directly, the rest by row.
+    const bool one = comps == 1;
+    const bool rgb8 = !indexed && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
+    const bool cmyk8 = !indexed && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
+    uint32_t lut[256];
+    if (one)
+        for (int k = 0; k < 256; ++k) {
+            float v = indexed ? float(k) : float(k) * (1.f / 255.f);
+            lut[k] = color_->toRGBA(cs, &v);
         }
-        uint32_t o = color_->toRGBA(cs, v);
-        if (alpha) o = (o & 0x00ffffffu) | uint32_t(sp[ji.info.alpha]) << 24;
-        out.px[i] = o;
+    const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
+    std::vector<float> fl;
+    if (!one && !rgb8 && !cmyk8) fl.resize(size_t(ji.w) * size_t(comps));
+    for (int y = 0; y < ji.h; ++y) {
+        const uint8_t* row = &ji.px[size_t(y) * size_t(ji.w) * size_t(sc)];
+        uint32_t* o = &out.px[size_t(y) * size_t(ji.w)];
+        if (one) {
+            for (int x = 0; x < ji.w; ++x) o[x] = lut[sample(row + size_t(x) * size_t(sc), 0)];
+        } else if (rgb8) {
+            for (int x = 0; x < ji.w; ++x) {
+                const uint8_t* sp = row + size_t(x) * size_t(sc);
+                o[x] = uint32_t(sample(sp, 0)) | uint32_t(sample(sp, 1)) << 8 | uint32_t(sample(sp, 2)) << 16 | 0xff000000u;
+            }
+        } else if (cmyk8) {
+            for (int x = 0; x < ji.w; ++x) {
+                const uint8_t* sp = row + size_t(x) * size_t(sc);
+                o[x] = grid->toRGBA(sample(sp, 0), sample(sp, 1), sample(sp, 2), sample(sp, 3));
+            }
+        } else {
+            for (int x = 0; x < ji.w; ++x)
+                for (int c = 0; c < comps; ++c) {
+                    const int sv = sample(row + size_t(x) * size_t(sc), c);
+                    fl[size_t(x) * size_t(comps) + size_t(c)] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+                }
+            color_->row(cs, fl.data(), ji.w, o);
+        }
+        if (alpha)
+            for (int x = 0; x < ji.w; ++x)
+                o[x] = (o[x] & 0x00ffffffu) | uint32_t(row[size_t(x) * size_t(sc) + size_t(ji.info.alpha)]) << 24;
     }
     return true;
 }
@@ -352,14 +384,16 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
         float dmin[32], dmax[32];
         for (int c = 0; c < comps && c < 32; ++c) ColorStore::defaultDecode(cs, bpc, c, dmin[c], dmax[c]);
-        bool defaultDec = true;
+        bool defaultDec = true;  // a Decode array equal to the default counts as none
         if (const Obj* dec = d->get("Decode")) {
-            defaultDec = false;
             Obj a = doc.resolve(*dec);
             if (a.t == ObjType::Arr)
                 for (int c = 0; c < comps && size_t(2 * c + 1) < a.a->v.size(); ++c) {
-                    dmin[c] = float(doc.resolve(a.a->v[2 * c]).num());
-                    dmax[c] = float(doc.resolve(a.a->v[2 * c + 1]).num());
+                    const float lo = float(doc.resolve(a.a->v[2 * c]).num());
+                    const float hi = float(doc.resolve(a.a->v[2 * c + 1]).num());
+                    if (lo != dmin[c] || hi != dmax[c]) defaultDec = false;
+                    dmin[c] = lo;
+                    dmax[c] = hi;
                 }
         }
         const bool rgb8 = bpc == 8 && defaultDec && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
@@ -442,6 +476,25 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             };
             // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
             auto accumulate = [&](const uint8_t* r) {
+                if (lutPath && bpc == 1 && !keyed) {  // two colours: count the set bits of each block
+                    uint32_t c0[4], c1[4];
+                    for (int ch = 0; ch < 4; ++ch) {
+                        c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
+                        c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+                    }
+                    uint32_t* a = sum.data();
+                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                        const int x1 = std::min(w, x0 + f);
+                        uint32_t ones = 0;
+                        int x = x0;
+                        for (; x < x1 && (x & 7); ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        for (; x + 8 <= x1; x += 8) ones += uint32_t(std::popcount(unsigned(r[x >> 3])));
+                        for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        const uint32_t zeros = uint32_t(x1 - x0) - ones;
+                        for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                    }
+                    return;
+                }
                 if (rgb8 && !keyed) {
                     uint32_t* a = sum.data();
                     for (int x0 = 0; x0 < w; x0 += f, a += 4) {

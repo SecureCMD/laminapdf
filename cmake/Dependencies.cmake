@@ -14,7 +14,7 @@ else()
   set(_lamina_sys SYSTEM)
 endif()
 
-# libdeflate (MIT): fast whole-buffer zlib decompression.
+# libdeflate (MIT): fast whole-buffer zlib compression and decompression.
 FetchContent_Declare(libdeflate
   URL https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz
   URL_HASH SHA256=a0dda1c4b804742066db07b9510876edd09cc0ca06cdc32c5dfe1b2016a26463
@@ -23,7 +23,7 @@ FetchContent_Declare(libdeflate
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
-set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_COMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_ZLIB_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_DECOMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)
@@ -76,28 +76,13 @@ target_include_directories(lamina_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/src)
 target_include_directories(lamina_lcms2 ${_lamina_sys} BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
 add_library(Lamina::lcms2 ALIAS lamina_lcms2)
 
-# OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. Only the decoder library is built, from its sources.
-FetchContent_Declare(openjpeg
-  URL https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz
-  URL_HASH SHA256=a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
-  SOURCE_SUBDIR do-not-add)
-FetchContent_MakeAvailable(openjpeg)
-set(_opj ${openjpeg_SOURCE_DIR}/src/lib/openjp2)
-set(_opj_cfg ${CMAKE_BINARY_DIR}/openjpeg-config)
-file(WRITE ${_opj_cfg}/opj_config.h
-  "#ifndef OPJ_CONFIG_H_INCLUDED\n#define OPJ_CONFIG_H_INCLUDED\n#define OPJ_VERSION_MAJOR 2\n#define OPJ_VERSION_MINOR 5\n#define OPJ_VERSION_BUILD 4\n#endif\n")
-if(WIN32)
-  file(WRITE ${_opj_cfg}/opj_config_private.h "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n")
-else()
-  file(WRITE ${_opj_cfg}/opj_config_private.h
-    "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n#define OPJ_HAVE_POSIX_MEMALIGN 1\n#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200112L\n#endif\n")
-endif()
+# OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. The decoder sources are kept in third_party/openjpeg.
+set(_opj ${PROJECT_SOURCE_DIR}/third_party/openjpeg/src)
 set(_opj_srcs thread.c bio.c cio.c dwt.c event.c ht_dec.c image.c invert.c j2k.c jp2.c mct.c mqc.c openjpeg.c
   opj_clock.c pi.c t1.c t2.c tcd.c tgt.c function_list.c opj_malloc.c sparse_array.c)
 list(TRANSFORM _opj_srcs PREPEND ${_opj}/)
 add_library(lamina_openjp2 STATIC ${_opj_srcs})
-target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj} ${_opj_cfg})
+target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj})
 find_package(Threads REQUIRED)
 if(WIN32)
   target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)
@@ -106,12 +91,18 @@ else()
 endif()
 target_link_libraries(lamina_openjp2 PUBLIC Threads::Threads)
 set_target_properties(lamina_openjp2 PROPERTIES C_STANDARD 99)
-# OpenJPEG dispatches its codecs through function pointers of a generic type, which the
-# function-type sanitizer reports; the calls are valid at the ABI level.
-if(LAMINA_SANITIZE MATCHES "undefined" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-  target_compile_options(lamina_openjp2 PRIVATE -fno-sanitize=function)
-endif()
 add_library(Lamina::openjp2 ALIAS lamina_openjp2)
+
+# Brotli (MIT): BrotliDecode streams (PDF 2.0). The decoder sources are kept in third_party/brotli.
+set(_br ${PROJECT_SOURCE_DIR}/third_party/brotli/c)
+file(GLOB _br_srcs ${_br}/common/*.c ${_br}/dec/*.c)
+add_library(lamina_brotli STATIC ${_br_srcs})
+target_include_directories(lamina_brotli ${_lamina_sys} BEFORE PUBLIC ${_br}/include)
+set_target_properties(lamina_brotli PROPERTIES C_STANDARD 99)
+if(MSVC)
+  target_compile_definitions(lamina_brotli PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_library(Lamina::brotli ALIAS lamina_brotli)
 
 # libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because
 # its build is not designed to be embedded; SIMD is used where the toolchain supports it.

@@ -13,18 +13,31 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #define FN(name) JNICALL Java_com_securecmd_laminapdf_Native_##name
 #define PTR(type, h) ((type*)(intptr_t)(h))
 #define HANDLE(p) ((jlong)(intptr_t)(p))
 
 static struct {
+    JavaVM* vm;
     jclass exception;
     jmethodID exception_init;
+    jclass packed;
+    jmethodID packed_init;
+    jclass byte_array;
     jmethodID search_hit;
     jmethodID chunk_found;
-    jmethodID outline_item;
     jmethodID tool_result;
+    jmethodID reader_read;
+    jmethodID reader_close;
+    jmethodID wake;
+#ifndef _WIN32
+    pthread_key_t detach_key; /* set on render threads attached by view_wake; detaches them when they end */
+    int detach_key_ok;
+#endif
 } g;
 
 static jclass global_class(JNIEnv* env, const char* name) {
@@ -45,18 +58,36 @@ static jmethodID method_of(JNIEnv* env, const char* class_name, const char* name
     return m;
 }
 
+#ifndef _WIN32
+static void detach_thread(void* value) {
+    (void)value;
+    (*g.vm)->DetachCurrentThread(g.vm);
+}
+#endif
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     JNIEnv* env = NULL;
     (void)reserved;
     if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    g.vm = vm;
     g.exception = global_class(env, "com/securecmd/laminapdf/LaminaException");
-    if (!g.exception) return JNI_ERR;
+    g.packed = global_class(env, "com/securecmd/laminapdf/Packed");
+    g.byte_array = global_class(env, "[B");
+    if (!g.exception || !g.packed || !g.byte_array) return JNI_ERR;
     g.exception_init = (*env)->GetMethodID(env, g.exception, "<init>", "(I[B)V");
+    g.packed_init = (*env)->GetMethodID(env, g.packed, "<init>", "([I[D[[B)V");
     g.search_hit = method_of(env, "com/securecmd/laminapdf/SearchSink", "hit", "(III[BII)Z");
     g.chunk_found = method_of(env, "com/securecmd/laminapdf/ChunkSink", "chunk", "([B[BIIIIIIZ)Z");
-    g.outline_item = method_of(env, "com/securecmd/laminapdf/OutlineSink", "item", "([BIIIIZZZII[B)V");
     g.tool_result = method_of(env, "com/securecmd/laminapdf/ToolSink", "result", "([BZ[B[B)V");
-    if (!g.exception_init || !g.search_hit || !g.chunk_found || !g.outline_item || !g.tool_result) return JNI_ERR;
+    g.reader_read = method_of(env, "com/securecmd/laminapdf/DocumentReader", "read", "(JLjava/nio/ByteBuffer;)I");
+    g.reader_close = method_of(env, "com/securecmd/laminapdf/DocumentReader", "close", "()V");
+    g.wake = method_of(env, "com/securecmd/laminapdf/WakeListener", "wake", "()V");
+    if (!g.exception_init || !g.packed_init || !g.search_hit || !g.chunk_found || !g.tool_result || !g.reader_read ||
+        !g.reader_close || !g.wake)
+        return JNI_ERR;
+#ifndef _WIN32
+    g.detach_key_ok = pthread_key_create(&g.detach_key, detach_thread) == 0;
+#endif
     return JNI_VERSION_1_6;
 }
 
@@ -148,6 +179,152 @@ static void box_in(JNIEnv* env, jdoubleArray in, lp_page_box* b) {
     b->rotate = (int)v[4];
 }
 
+/* Records of a list for com.securecmd.laminapdf.Packed: integers, doubles and strings, each in the order the
+   Kotlin side reads them back. Strings are referenced, not copied: they must stay valid until pack_finish. */
+typedef struct pack {
+    jint* ints;
+    size_t ni, ci;
+    jdouble* dbl;
+    size_t nd, cd;
+    const char** strs;
+    size_t ns, cs;
+    int failed;
+} pack;
+
+static void* grow(void* p, size_t* cap, size_t need, size_t item, int* failed) {
+    size_t n = *cap ? *cap : 16;
+    void* q;
+    if (need <= *cap) return p;
+    while (n < need) n *= 2;
+    q = realloc(p, n * item);
+    if (!q) {
+        *failed = 1;
+        return p;
+    }
+    *cap = n;
+    return q;
+}
+
+static void pack_int(pack* p, int64_t v) {
+    if (p->failed) return;
+    p->ints = (jint*)grow(p->ints, &p->ci, p->ni + 1, sizeof(jint), &p->failed);
+    if (!p->failed) p->ints[p->ni++] = (jint)v;
+}
+
+static void pack_long(pack* p, int64_t v) {
+    pack_int(p, (int32_t)(uint32_t)((uint64_t)v >> 32));
+    pack_int(p, (int32_t)(uint32_t)((uint64_t)v & 0xFFFFFFFFu));
+}
+
+static void pack_double(pack* p, double v) {
+    if (p->failed) return;
+    p->dbl = (jdouble*)grow(p->dbl, &p->cd, p->nd + 1, sizeof(jdouble), &p->failed);
+    if (!p->failed) p->dbl[p->nd++] = v;
+}
+
+/* NULL stays null. */
+static void pack_string(pack* p, const char* v) {
+    if (p->failed) return;
+    p->strs = (const char**)grow((void*)p->strs, &p->cs, p->ns + 1, sizeof(const char*), &p->failed);
+    if (!p->failed) p->strs[p->ns++] = v;
+}
+
+static void pack_quads(pack* p, const lp_quad* q, int n) {
+    int i;
+    for (i = 0; i < n; ++i) {
+        pack_double(p, q[i].x0);
+        pack_double(p, q[i].y0);
+        pack_double(p, q[i].x1);
+        pack_double(p, q[i].y1);
+        pack_double(p, q[i].x2);
+        pack_double(p, q[i].y2);
+        pack_double(p, q[i].x3);
+        pack_double(p, q[i].y3);
+    }
+}
+
+static void pack_action(pack* p, const lp_action* a) {
+    pack_int(p, a->kind);
+    pack_int(p, a->page);
+    pack_int(p, a->fit);
+    pack_int(p, a->new_window != 0);
+    pack_double(p, a->left);
+    pack_double(p, a->top);
+    pack_double(p, a->right);
+    pack_double(p, a->bottom);
+    pack_double(p, a->zoom);
+    pack_string(p, a->uri);
+    pack_string(p, a->file);
+    pack_string(p, a->name);
+}
+
+static void pack_free(pack* p) {
+    free(p->ints);
+    free(p->dbl);
+    free((void*)p->strs);
+    memset(p, 0, sizeof *p);
+}
+
+/* The Packed object, or NULL with an exception pending. Frees the pack. */
+static jobject pack_finish(JNIEnv* env, pack* p) {
+    jintArray ints = NULL;
+    jdoubleArray dbl = NULL;
+    jobjectArray strs = NULL;
+    jobject r = NULL;
+    size_t i;
+    if (p->failed || p->ni > (size_t)INT_MAX || p->nd > (size_t)INT_MAX || p->ns > (size_t)INT_MAX) {
+        pack_free(p);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    ints = (*env)->NewIntArray(env, (jsize)p->ni);
+    if (ints && p->ni) (*env)->SetIntArrayRegion(env, ints, 0, (jsize)p->ni, p->ints);
+    dbl = ints ? (*env)->NewDoubleArray(env, (jsize)p->nd) : NULL;
+    if (dbl && p->nd) (*env)->SetDoubleArrayRegion(env, dbl, 0, (jsize)p->nd, p->dbl);
+    strs = dbl ? (*env)->NewObjectArray(env, (jsize)p->ns, g.byte_array, NULL) : NULL;
+    for (i = 0; strs && i < p->ns && !(*env)->ExceptionCheck(env); ++i) {
+        jbyteArray b;
+        if (!p->strs[i]) continue;
+        b = string_of(env, p->strs[i]);
+        if (!b) break;
+        (*env)->SetObjectArrayElement(env, strs, (jsize)i, b);
+        (*env)->DeleteLocalRef(env, b);
+    }
+    if (strs && !(*env)->ExceptionCheck(env)) r = (*env)->NewObject(env, g.packed, g.packed_init, ints, dbl, strs);
+    if (ints) (*env)->DeleteLocalRef(env, ints);
+    if (dbl) (*env)->DeleteLocalRef(env, dbl);
+    if (strs) (*env)->DeleteLocalRef(env, strs);
+    pack_free(p);
+    return r;
+}
+
+/* A byte array of an attached file: fn(list, index, buf, cap) returns the full size, -1 when there is none. */
+typedef int64_t (*file_fn)(const void* list, int index, void* buf, size_t cap);
+
+static jbyteArray file_bytes(JNIEnv* env, file_fn fn, const void* list, int index) {
+    int64_t n = fn(list, index, NULL, 0), m;
+    void* buf;
+    jbyteArray a;
+    if (n < 0) return NULL;
+    if (n >= (int64_t)INT_MAX) {
+        throw_message(env, LP_ERR_MEMORY, "attached file too large");
+        return NULL;
+    }
+    buf = malloc(n > 0 ? (size_t)n : 1);
+    if (!buf) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    m = fn(list, index, buf, (size_t)n);
+    if (m < 0) {
+        free(buf);
+        return NULL;
+    }
+    a = bytes_of(env, (const char*)buf, (size_t)(m < n ? m : n));
+    free(buf);
+    return a;
+}
+
 /* ---- library ------------------------------------------------------------------------------------------ */
 
 JNIEXPORT jint FN(version)(JNIEnv* env, jclass cls) {
@@ -173,20 +350,28 @@ JNIEXPORT jbyteArray FN(toolsJson)(JNIEnv* env, jclass cls) {
 
 /* ---- context ------------------------------------------------------------------------------------------ */
 
-JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteArray font_dir, jlong cache_budget) {
+JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteArray font_dir, jlong cache_budget,
+                                  jbyteArray disk_cache_dir, jlong disk_cache_limit) {
     lp_context_options o;
     lp_context* ctx = NULL;
     lp_status s;
     int failed = 0;
     char* dir = cstring(env, font_dir, &failed);
+    char* disk = failed ? NULL : cstring(env, disk_cache_dir, &failed);
     (void)cls;
-    if (failed) return 0;
+    if (failed) {
+        free(dir);
+        return 0;
+    }
     lp_context_options_init(&o);
     o.threads = threads;
     o.font_dir = dir;
     o.cache_budget = cache_budget > 0 ? (size_t)cache_budget : 0;
+    o.disk_cache_dir = disk;
+    o.disk_cache_limit = disk_cache_limit > 0 ? (uint64_t)disk_cache_limit : 0;
     s = lp_context_create(&o, &ctx);
     free(dir);
+    free(disk);
     if (s != LP_OK) {
         throw_status(env, s);
         return 0;
@@ -204,6 +389,19 @@ JNIEXPORT void FN(contextTrim)(JNIEnv* env, jclass cls, jlong h, jlong target) {
     (void)env;
     (void)cls;
     lp_context_trim(PTR(lp_context, h), target > 0 ? (size_t)target : 0);
+}
+
+JNIEXPORT void FN(contextClearDiskCache)(JNIEnv* env, jclass cls, jlong h) {
+    lp_status s = lp_context_clear_disk_cache(PTR(lp_context, h));
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlong FN(contextDiskCacheUsage)(JNIEnv* env, jclass cls, jlong h) {
+    const uint64_t n = lp_context_disk_cache_usage(PTR(lp_context, h));
+    (void)env;
+    (void)cls;
+    return n > (uint64_t)INT64_MAX ? (jlong)INT64_MAX : (jlong)n;
 }
 
 /* ---- cancellation ------------------------------------------------------------------------------------- */
@@ -295,6 +493,142 @@ JNIEXPORT jlong FN(documentOpenMemory)(JNIEnv* env, jclass cls, jlong ctx, jbyte
     return HANDLE(doc);
 }
 
+JNIEXPORT jlong FN(documentOpenFd)(JNIEnv* env, jclass cls, jlong ctx, jint fd, jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_status s;
+    int failed = 0;
+    char* pw = cstring(env, password, &failed);
+    (void)cls;
+    if (failed) return 0;
+    s = lp_document_open_fd(PTR(lp_context, ctx), fd, pw, &doc);
+    free(pw);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
+/* A DocumentReader behind an lp_reader. While the document is being opened, 'error' points to the opening
+   call's slot for the first exception the reader throws; 'closed' records a close during that call. */
+typedef struct reader_source {
+    jobject reader; /* global reference */
+    jthrowable* error;
+    int closed;
+} reader_source;
+
+/* The calling thread's JNIEnv, attaching the thread when it is not attached; *attached is set then. */
+static JNIEnv* thread_env(int* attached) {
+    JNIEnv* env = NULL;
+    *attached = 0;
+    if ((*g.vm)->GetEnv(g.vm, (void**)&env, JNI_VERSION_1_6) == JNI_OK) return env;
+#ifdef __ANDROID__
+    if ((*g.vm)->AttachCurrentThread(g.vm, &env, NULL) != JNI_OK) return NULL;
+#else
+    if ((*g.vm)->AttachCurrentThread(g.vm, (void**)&env, NULL) != JNI_OK) return NULL;
+#endif
+    *attached = 1;
+    return env;
+}
+
+/* Clears a pending exception, keeping the first one for the opening call when there is one. */
+static void reader_exception(JNIEnv* env, reader_source* r, int keep) {
+    jthrowable t = (*env)->ExceptionOccurred(env);
+    if (!t) return;
+    (*env)->ExceptionClear(env);
+    if (keep && r->error && !*r->error) *r->error = (jthrowable)(*env)->NewGlobalRef(env, t);
+    (*env)->DeleteLocalRef(env, t);
+}
+
+static size_t reader_read(void* user, uint64_t offset, void* dst, size_t count) {
+    reader_source* r = (reader_source*)user;
+    int attached;
+    JNIEnv* env = thread_env(&attached);
+    jobject buffer;
+    jint n = 0;
+    if (!env) return 0;
+    if (count > (size_t)INT_MAX) count = (size_t)INT_MAX;
+    if (offset > (uint64_t)INT64_MAX) offset = (uint64_t)INT64_MAX;
+    buffer = (*env)->NewDirectByteBuffer(env, dst, (jlong)count);
+    if (buffer) {
+        n = (*env)->CallIntMethod(env, r->reader, g.reader_read, (jlong)offset, buffer);
+        (*env)->DeleteLocalRef(env, buffer);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        reader_exception(env, r, 1);
+        n = 0;
+    }
+    if (attached) (*g.vm)->DetachCurrentThread(g.vm);
+    return n > 0 && (size_t)n <= count ? (size_t)n : 0;
+}
+
+static void reader_close(void* user) {
+    reader_source* r = (reader_source*)user;
+    int attached;
+    JNIEnv* env = thread_env(&attached);
+    if (env) {
+        (*env)->CallVoidMethod(env, r->reader, g.reader_close);
+        reader_exception(env, r, 0); /* exceptions from close are ignored */
+        (*env)->DeleteGlobalRef(env, r->reader);
+        if (attached) (*g.vm)->DetachCurrentThread(g.vm);
+    }
+    if (r->error) {
+        r->closed = 1; /* freed by the opening call */
+        return;
+    }
+    free(r);
+}
+
+JNIEXPORT jlong FN(documentOpenReader)(JNIEnv* env, jclass cls, jlong ctx, jobject reader, jlong length,
+                                       jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_reader rd;
+    lp_status s;
+    jthrowable error = NULL;
+    int failed = 0, closed;
+    char* pw = cstring(env, password, &failed);
+    reader_source* r = failed ? NULL : (reader_source*)calloc(1, sizeof *r);
+    (void)cls;
+    if (r) r->reader = (*env)->NewGlobalRef(env, reader);
+    if (!r || !r->reader) {
+        free(pw);
+        free(r);
+        if (!failed) throw_message(env, LP_ERR_MEMORY, "out of memory");
+        error = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        (*env)->CallVoidMethod(env, reader, g.reader_close);
+        (*env)->ExceptionClear(env);
+        if (error) (*env)->Throw(env, error);
+        return 0;
+    }
+    r->error = &error;
+    lp_reader_init(&rd);
+    rd.length = length > 0 ? (uint64_t)length : 0;
+    rd.read = reader_read;
+    rd.close = reader_close;
+    rd.user = r;
+    s = lp_document_open_reader(PTR(lp_context, ctx), &rd, pw, &doc);
+    free(pw);
+    closed = r->closed;
+    if (closed) {
+        free(r);
+    } else {
+        r->error = NULL; /* closed later, when the document is gone */
+    }
+    if (error) { /* the reader's own exception explains the failure */
+        jthrowable t = (jthrowable)(*env)->NewLocalRef(env, error);
+        (*env)->DeleteGlobalRef(env, error);
+        if (s == LP_OK) lp_document_close(doc);
+        if (t) (*env)->Throw(env, t);
+        return 0;
+    }
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
 JNIEXPORT void FN(documentClose)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;
@@ -319,6 +653,35 @@ JNIEXPORT void FN(documentInfo)(JNIEnv* env, jclass cls, jlong h, jdoubleArray o
     v[4] = info.permissions;
     v[5] = info.pdf_version;
     (*env)->SetDoubleArrayRegion(env, out, 0, 6, v);
+}
+
+JNIEXPORT jint FN(documentFileState)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_document_file_state(PTR(lp_document, h));
+}
+
+/* right_to_left, page_layout, page_mode, display_title, fit_window, hide_toolbar, hide_menubar, hide_window_ui */
+JNIEXPORT void FN(documentViewerPrefs)(JNIEnv* env, jclass cls, jlong h, jintArray out) {
+    lp_viewer_prefs prefs;
+    lp_status s;
+    jint v[8];
+    (void)cls;
+    lp_viewer_prefs_init(&prefs);
+    s = lp_document_viewer_prefs(PTR(lp_document, h), &prefs);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    v[0] = prefs.right_to_left;
+    v[1] = prefs.page_layout;
+    v[2] = prefs.page_mode;
+    v[3] = prefs.display_title;
+    v[4] = prefs.fit_window;
+    v[5] = prefs.hide_toolbar;
+    v[6] = prefs.hide_menubar;
+    v[7] = prefs.hide_window_ui;
+    (*env)->SetIntArrayRegion(env, out, 0, 8, v);
 }
 
 JNIEXPORT void FN(documentCompletePages)(JNIEnv* env, jclass cls, jlong h) {
@@ -415,38 +778,593 @@ JNIEXPORT void FN(documentPageBox)(JNIEnv* env, jclass cls, jlong h, jint index,
     box_out(env, &b, out);
 }
 
-JNIEXPORT void FN(documentOutline)(JNIEnv* env, jclass cls, jlong h, jobject sink) {
-    lp_outline* o = NULL;
-    lp_status s = lp_document_outline(PTR(lp_document, h), &o);
-    int i, n;
+/* width, height; 0, 0 when the page stores no thumbnail. */
+JNIEXPORT void FN(documentThumbnailSize)(JNIEnv* env, jclass cls, jlong h, jint index, jintArray out) {
+    int w = 0, ht = 0;
+    jint v[2];
+    lp_status s;
     (void)cls;
+    s = lp_document_thumbnail_size(PTR(lp_document, h), index, &w, &ht);
     if (s != LP_OK) {
         throw_status(env, s);
         return;
     }
+    v[0] = w;
+    v[1] = ht;
+    (*env)->SetIntArrayRegion(env, out, 0, 2, v);
+}
+
+static int bitmap_fits(jint width, jint height, jint stride, jlong capacity);
+
+JNIEXPORT void FN(documentThumbnail)(JNIEnv* env, jclass cls, jlong h, jint index, jbyteArray pixels, jint width,
+                                     jint height, jint stride, jint format) {
+    jbyte* px;
+    lp_bitmap b;
+    lp_status s;
+    (void)cls;
+    if (!bitmap_fits(width, height, stride, (*env)->GetArrayLength(env, pixels))) {
+        throw_message(env, LP_ERR_ARGUMENT, "bitmap size, stride or buffer capacity out of range");
+        return;
+    }
+    px = (*env)->GetByteArrayElements(env, pixels, NULL);
+    if (!px) return;
+    b.pixels = px;
+    b.width = width;
+    b.height = height;
+    b.stride = (size_t)stride;
+    b.format = (lp_pixel_format)format;
+    s = lp_document_thumbnail(PTR(lp_document, h), index, &b);
+    (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jobject FN(documentOutline)(JNIEnv* env, jclass cls, jlong h) {
+    lp_outline* o = NULL;
+    lp_status s = lp_document_outline(PTR(lp_document, h), &o);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
     n = lp_outline_count(o);
-    for (i = 0; i < n && !(*env)->ExceptionCheck(env); ++i) {
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
         lp_outline_item it;
         lp_action a;
-        jbyteArray title, uri;
         lp_outline_item_init(&it);
         lp_action_init(&a);
         s = lp_outline_get(o, i, &it);
         if (s != LP_OK) {
+            pack_free(&p);
+            lp_outline_close(o);
             throw_status(env, s);
-            break;
+            return NULL;
         }
         if (lp_outline_action(o, i, &a) != LP_OK) lp_action_init(&a);
-        title = string_of(env, it.title ? it.title : "");
-        uri = a.kind == LP_ACTION_URI ? string_of(env, a.uri) : NULL;
-        if (!(*env)->ExceptionCheck(env))
-            (*env)->CallVoidMethod(env, sink, g.outline_item, title, (jint)it.depth, (jint)it.parent, (jint)it.next,
-                                   (jint)it.child_count, (jboolean)(it.open != 0), (jboolean)(it.bold != 0),
-                                   (jboolean)(it.italic != 0), (jint)a.kind, (jint)a.page, uri);
-        if (title) (*env)->DeleteLocalRef(env, title);
-        if (uri) (*env)->DeleteLocalRef(env, uri);
+        pack_string(&p, it.title ? it.title : "");
+        pack_int(&p, it.depth);
+        pack_int(&p, it.parent);
+        pack_int(&p, it.next);
+        pack_int(&p, it.child_count);
+        pack_int(&p, it.open != 0);
+        pack_int(&p, it.bold != 0);
+        pack_int(&p, it.italic != 0);
+        pack_double(&p, it.color[0]);
+        pack_double(&p, it.color[1]);
+        pack_double(&p, it.color[2]);
+        pack_action(&p, &a);
     }
+    r = pack_finish(env, &p);
     lp_outline_close(o);
+    return r;
+}
+
+/* The action of a named destination; NULL when the document has none of that name. */
+JNIEXPORT jobject FN(documentFindDest)(JNIEnv* env, jclass cls, jlong h, jbyteArray name) {
+    lp_action a;
+    lp_status s;
+    pack p;
+    int failed = 0;
+    char* n = cstring(env, name, &failed);
+    (void)cls;
+    if (failed) return NULL;
+    lp_action_init(&a);
+    s = lp_document_find_dest(PTR(lp_document, h), n ? n : "", &a);
+    free(n);
+    if (s == LP_ERR_ARGUMENT && h) return NULL;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_action(&p, &a);
+    return pack_finish(env, &p);
+}
+
+/* Pairs of (code, count). */
+JNIEXPORT jintArray FN(documentRepairs)(JNIEnv* env, jclass cls, jlong h) {
+    lp_document* doc = PTR(lp_document, h);
+    lp_repair* r = NULL;
+    jint* v = NULL;
+    jintArray a = NULL;
+    int n, m, i;
+    (void)cls;
+    for (;;) { /* the counts may grow while other threads use the document */
+        n = lp_document_repairs(doc, NULL, 0);
+        if (n <= 0) return (*env)->NewIntArray(env, 0);
+        r = (lp_repair*)malloc((size_t)n * sizeof *r);
+        if (!r) break;
+        m = lp_document_repairs(doc, r, n);
+        if (m <= n) {
+            n = m;
+            break;
+        }
+        free(r);
+        r = NULL;
+    }
+    v = r ? (jint*)malloc((size_t)n * 2 * sizeof *v) : NULL;
+    if (!v) {
+        free(r);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        v[2 * i] = (jint)r[i].code;
+        v[2 * i + 1] = (jint)r[i].count;
+    }
+    a = (*env)->NewIntArray(env, 2 * n);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 2 * n, v);
+    free(v);
+    free(r);
+    return a;
+}
+
+/* xfa, needs_rendering, has_calculations, has_scripts, field_count, has_document_scripts. */
+JNIEXPORT jintArray FN(documentFormInfo)(JNIEnv* env, jclass cls, jlong h) {
+    lp_form_info fi;
+    lp_status s;
+    jint v[6];
+    jintArray a;
+    (void)cls;
+    lp_form_info_init(&fi);
+    s = lp_document_form_info(PTR(lp_document, h), &fi);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = fi.xfa;
+    v[1] = fi.needs_rendering;
+    v[2] = fi.has_calculations;
+    v[3] = fi.has_scripts;
+    v[4] = fi.field_count;
+    v[5] = fi.has_document_scripts;
+    a = (*env)->NewIntArray(env, 6);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 6, v);
+    return a;
+}
+
+JNIEXPORT jobject FN(documentForm)(JNIEnv* env, jclass cls, jlong h) {
+    lp_form* f = NULL;
+    lp_status s = lp_document_form(PTR(lp_document, h), &f);
+    pack p;
+    int i, k, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_form_count(f);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_field x;
+        lp_field_init(&x);
+        s = lp_form_get(f, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.name);
+        pack_string(&p, x.label);
+        pack_int(&p, x.type);
+        pack_int(&p, (int32_t)x.flags);
+        pack_string(&p, x.value);
+        pack_string(&p, x.default_value);
+        pack_int(&p, x.max_length);
+        pack_int(&p, x.is_signed != 0);
+        pack_int(&p, x.has_calculation != 0);
+        pack_int(&p, x.has_scripts != 0);
+        pack_int(&p, x.value_count);
+        for (k = 0; k < x.value_count; ++k) pack_string(&p, lp_form_value(f, i, k));
+        pack_int(&p, x.option_count);
+        for (k = 0; k < x.option_count; ++k) {
+            const char *ev = NULL, *disp = NULL;
+            if (lp_form_option(f, i, k, &ev, &disp) != LP_OK) ev = disp = NULL;
+            pack_string(&p, ev);
+            pack_string(&p, disp);
+        }
+        pack_int(&p, x.widget_count);
+        for (k = 0; k < x.widget_count; ++k) {
+            lp_field_widget w;
+            lp_field_widget_init(&w);
+            if (lp_form_widget(f, i, k, &w) != LP_OK) {
+                lp_field_widget_init(&w);
+                w.page = -1;
+            }
+            pack_int(&p, w.page);
+            pack_int(&p, w.on != 0);
+            pack_double(&p, w.x0);
+            pack_double(&p, w.y0);
+            pack_double(&p, w.x1);
+            pack_double(&p, w.y1);
+            pack_string(&p, w.on_state);
+        }
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_form_close(f);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_form_close(f);
+    return r;
+}
+
+JNIEXPORT jobject FN(documentFonts)(JNIEnv* env, jclass cls, jlong h, jlong cancel) {
+    lp_fonts* f = NULL;
+    lp_status s = lp_document_fonts(PTR(lp_document, h), PTR(lp_cancel, cancel), &f);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_fonts_count(f);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_font x;
+        lp_font_init(&x);
+        s = lp_fonts_get(f, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.name);
+        pack_string(&p, x.substitute);
+        pack_string(&p, x.encoding);
+        pack_int(&p, x.type);
+        pack_int(&p, x.subset != 0);
+        pack_int(&p, x.composite != 0);
+        pack_int(&p, x.embedded != 0);
+        pack_int(&p, x.substitute_available != 0);
+        pack_int(&p, x.page);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_fonts_close(f);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_fonts_close(f);
+    return r;
+}
+
+JNIEXPORT jobject FN(documentAttachments)(JNIEnv* env, jclass cls, jlong h) {
+    lp_attachments* at = NULL;
+    lp_status s = lp_document_attachments(PTR(lp_document, h), &at);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_attachments_count(at);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_attachment x;
+        lp_attachment_init(&x);
+        s = lp_attachments_get(at, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.name);
+        pack_string(&p, x.description);
+        pack_string(&p, x.mime);
+        pack_string(&p, x.created);
+        pack_string(&p, x.modified);
+        pack_long(&p, x.file_size);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_attachments_close(at);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_attachments_close(at);
+    return r;
+}
+
+static int64_t attachment_file(const void* list, int index, void* buf, size_t cap) {
+    return lp_attachments_data((const lp_attachments*)list, index, buf, cap);
+}
+
+/* The contents of attachment index; NULL when there is none or it cannot be read. */
+JNIEXPORT jbyteArray FN(documentAttachmentData)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    lp_attachments* at = NULL;
+    lp_status s = lp_document_attachments(PTR(lp_document, h), &at);
+    jbyteArray r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    r = file_bytes(env, attachment_file, at, index);
+    lp_attachments_close(at);
+    return r;
+}
+
+JNIEXPORT jobject FN(documentStructure)(JNIEnv* env, jclass cls, jlong h) {
+    lp_structure* st = NULL;
+    lp_status s = lp_document_structure(PTR(lp_document, h), &st);
+    pack p;
+    int i, k, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, lp_structure_marked(st) != 0);
+    n = lp_structure_count(st);
+    pack_int(&p, n);
+    for (i = 0; i < n && s == LP_OK; ++i) {
+        lp_struct_element e;
+        lp_struct_element_init(&e);
+        s = lp_structure_get(st, i, &e);
+        if (s != LP_OK) break;
+        pack_string(&p, e.type);
+        pack_string(&p, e.role);
+        pack_string(&p, e.title);
+        pack_string(&p, e.alt);
+        pack_string(&p, e.actual_text);
+        pack_string(&p, e.expansion);
+        pack_string(&p, e.id);
+        pack_string(&p, e.lang);
+        pack_int(&p, e.parent);
+        pack_int(&p, e.depth);
+        pack_int(&p, e.page);
+        pack_int(&p, e.has_bbox != 0);
+        pack_double(&p, e.x0);
+        pack_double(&p, e.y0);
+        pack_double(&p, e.x1);
+        pack_double(&p, e.y1);
+        pack_int(&p, e.item_count);
+        for (k = 0; k < e.item_count; ++k) {
+            lp_struct_item it;
+            lp_struct_item_init(&it);
+            s = lp_structure_get_item(st, i, k, &it);
+            if (s != LP_OK) break;
+            pack_int(&p, it.kind);
+            pack_int(&p, it.element);
+            pack_int(&p, it.page);
+            pack_int(&p, it.mcid);
+            pack_int(&p, it.in_form != 0);
+            pack_long(&p, (int64_t)it.object);
+        }
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_structure_close(st);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_structure_close(st);
+    return r;
+}
+
+JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
+    lp_signatures* sg = NULL;
+    lp_status s = lp_document_signatures(PTR(lp_document, h), &sg);
+    pack p;
+    int i, k, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, lp_signatures_revision_count(sg));
+    n = lp_signatures_count(sg);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_signature x;
+        lp_signature_init(&x);
+        s = lp_signatures_get(sg, i, &x);
+        if (s != LP_OK) break;
+        pack_int(&p, x.kind);
+        pack_int(&p, x.source);
+        pack_string(&p, x.field_name);
+        pack_int(&p, x.is_signed != 0);
+        pack_string(&p, x.signer);
+        pack_string(&p, x.time);
+        pack_string(&p, x.reason);
+        pack_string(&p, x.location);
+        pack_string(&p, x.contact);
+        pack_string(&p, x.filter);
+        pack_string(&p, x.sub_filter);
+        pack_int(&p, x.mdp_level);
+        pack_int(&p, x.revision);
+        pack_int(&p, x.byte_range_ok != 0);
+        pack_int(&p, x.covers_revision != 0);
+        pack_int(&p, (int32_t)x.changes);
+        pack_int(&p, x.verdict);
+        pack_int(&p, x.widget_count);
+        for (k = 0; k < x.widget_count; ++k) {
+            lp_signature_widget w;
+            lp_signature_widget_init(&w);
+            if (lp_signatures_widget(sg, i, k, &w) != LP_OK) {
+                lp_signature_widget_init(&w);
+                w.page = -1;
+            }
+            pack_int(&p, w.page);
+            pack_int(&p, w.visible != 0);
+            pack_double(&p, w.x0);
+            pack_double(&p, w.y0);
+            pack_double(&p, w.x1);
+            pack_double(&p, w.y1);
+        }
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_signatures_close(sg);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_signatures_close(sg);
+    return r;
+}
+
+/* ---- revisions ---------------------------------------------------------------------------------------- */
+
+JNIEXPORT jobject FN(documentRevisions)(JNIEnv* env, jclass cls, jlong h) {
+    lp_revisions* rv = NULL;
+    lp_status s = lp_document_revisions(PTR(lp_document, h), &rv);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_revisions_count(rv);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_revision x;
+        lp_revision_init(&x);
+        s = lp_revisions_get(rv, i, &x);
+        if (s != LP_OK) break;
+        pack_long(&p, (int64_t)x.length);
+        pack_int(&p, x.objects);
+        pack_int(&p, x.freed);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_revisions_close(rv);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_revisions_close(rv);
+    return r;
+}
+
+JNIEXPORT jlong FN(documentOpenRevision)(JNIEnv* env, jclass cls, jlong h, jint index, jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_status s;
+    int failed = 0;
+    char* pw = cstring(env, password, &failed);
+    (void)cls;
+    if (failed) return 0;
+    s = lp_document_open_revision(PTR(lp_document, h), (int)index, pw, &doc);
+    free(pw);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
+/* ---- layers ------------------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {
+    lp_layers* l = NULL;
+    lp_status s = lp_document_layers(PTR(lp_document, h), &l);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(l);
+}
+
+JNIEXPORT void FN(layersClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_layers_close(PTR(lp_layers, h));
+}
+
+/* The layers with their current state, the panel rows and the configuration names. */
+JNIEXPORT jobject FN(layersState)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_layers* l = PTR(lp_layers, h);
+    lp_status s = LP_OK;
+    pack p;
+    int i, n;
+    (void)cls;
+    memset(&p, 0, sizeof p);
+    n = lp_layers_count(l);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_layer x;
+        lp_layer_init(&x);
+        s = lp_layers_get(l, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.name ? x.name : "");
+        pack_int(&p, x.visible != 0);
+        pack_int(&p, x.locked != 0);
+    }
+    n = s == LP_OK ? lp_layers_row_count(l) : 0;
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_layer_row row;
+        lp_layer_row_init(&row);
+        s = lp_layers_get_row(l, i, &row);
+        if (s != LP_OK) break;
+        pack_int(&p, row.layer);
+        pack_int(&p, row.depth);
+        pack_string(&p, row.label);
+    }
+    n = s == LP_OK ? lp_layers_config_count(l) : 0;
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        const char* name = lp_layers_config_name(l, i);
+        pack_string(&p, name ? name : "");
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        throw_status(env, s);
+        return NULL;
+    }
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT void FN(layersSetVisible)(JNIEnv* env, jclass cls, jlong h, jint index, jboolean visible) {
+    lp_status s = lp_layers_set_visible(PTR(lp_layers, h), index, visible ? 1 : 0);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(layersApplyConfig)(JNIEnv* env, jclass cls, jlong h, jint config) {
+    lp_status s = lp_layers_apply_config(PTR(lp_layers, h), config);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(layersApplyIntent)(JNIEnv* env, jclass cls, jlong h, jint intent) {
+    lp_status s = lp_layers_apply_intent(PTR(lp_layers, h), intent);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
 }
 
 static void search_options(lp_search_options* o, jboolean match_case, jboolean diacritics, jboolean whole_word) {
@@ -563,15 +1481,16 @@ JNIEXPORT void FN(toolCall)(JNIEnv* env, jclass cls, jlong h, jbyteArray name, j
 
 /* ---- page --------------------------------------------------------------------------------------------- */
 
-JNIEXPORT jlong FN(pageLoad)(JNIEnv* env, jclass cls, jlong doc, jint index, jboolean annotations, jboolean text,
-                             jlong cancel) {
+JNIEXPORT jlong FN(pageLoad)(JNIEnv* env, jclass cls, jlong doc, jint index, jint annotations, jboolean text,
+                             jint intent, jlong cancel) {
     lp_load_options o;
     lp_page* page = NULL;
     lp_status s;
     (void)cls;
     lp_load_options_init(&o);
-    o.annotations = annotations ? 1 : 0;
+    o.annotations = annotations;
     o.text = text ? 1 : 0;
+    o.intent = intent;
     o.cancel = PTR(lp_cancel, cancel);
     s = lp_page_load(PTR(lp_document, doc), index, &o, &page);
     if (s != LP_OK) {
@@ -606,6 +1525,190 @@ JNIEXPORT jint FN(pageDropped)(JNIEnv* env, jclass cls, jlong h) {
     return (jint)lp_page_dropped(PTR(lp_page, h));
 }
 
+JNIEXPORT jint FN(pageProblems)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_page_problems(PTR(lp_page, h));
+}
+
+/* Quadrilaterals of item index of a list: fn(list, index, quads, cap) returns how many there are. */
+typedef int (*quads_fn)(const void* list, int index, lp_quad* quads, int cap);
+
+static void pack_list_quads(pack* p, quads_fn fn, const void* list, int index) {
+    lp_quad local[4];
+    lp_quad* q = local;
+    int n = fn(list, index, local, 4), m = n;
+    if (n > 4) {
+        q = (lp_quad*)malloc((size_t)n * sizeof *q);
+        if (!q) {
+            p->failed = 1;
+            return;
+        }
+        m = fn(list, index, q, n);
+        if (m > n) m = n;
+    }
+    if (m < 0) m = 0;
+    pack_int(p, m);
+    pack_quads(p, q, m);
+    if (q != local) free(q);
+}
+
+static int link_quads(const void* list, int index, lp_quad* quads, int cap) {
+    return lp_links_quads((const lp_links*)list, index, quads, cap);
+}
+
+static int annot_quads(const void* list, int index, lp_quad* quads, int cap) {
+    return lp_annots_quads((const lp_annots*)list, index, quads, cap);
+}
+
+JNIEXPORT jobject FN(pageLinks)(JNIEnv* env, jclass cls, jlong h) {
+    lp_links* l = NULL;
+    lp_status s = lp_page_links(PTR(lp_page, h), &l);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_links_count(l);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_link k;
+        lp_action a;
+        lp_link_init(&k);
+        lp_action_init(&a);
+        s = lp_links_get(l, i, &k);
+        if (s != LP_OK) break;
+        if (lp_links_action(l, i, &a) != LP_OK) lp_action_init(&a);
+        pack_double(&p, k.x0);
+        pack_double(&p, k.y0);
+        pack_double(&p, k.x1);
+        pack_double(&p, k.y1);
+        pack_list_quads(&p, link_quads, l, i);
+        pack_action(&p, &a);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_links_close(l);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_links_close(l);
+    return r;
+}
+
+JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
+    lp_annots* a = NULL;
+    lp_status s = lp_page_annots(PTR(lp_page, h), &a);
+    pack p;
+    int i, n;
+    jobject r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    n = lp_annots_count(a);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        s = lp_annots_get(a, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.type);
+        pack_string(&p, x.contents);
+        pack_string(&p, x.author);
+        pack_string(&p, x.subject);
+        pack_string(&p, x.name);
+        pack_string(&p, x.modified);
+        pack_string(&p, x.created);
+        pack_string(&p, x.state);
+        pack_string(&p, x.state_model);
+        pack_string(&p, x.file_name);
+        pack_double(&p, x.x0);
+        pack_double(&p, x.y0);
+        pack_double(&p, x.x1);
+        pack_double(&p, x.y1);
+        pack_int(&p, x.in_reply_to);
+        pack_int(&p, x.reply_is_group != 0);
+        pack_int(&p, x.popup);
+        pack_int(&p, x.parent);
+        pack_int(&p, (int32_t)x.flags);
+        pack_int(&p, x.has_color != 0);
+        pack_double(&p, x.color[0]);
+        pack_double(&p, x.color[1]);
+        pack_double(&p, x.color[2]);
+        pack_double(&p, x.opacity);
+        pack_int(&p, x.has_file != 0);
+        pack_long(&p, x.file_size);
+        pack_list_quads(&p, annot_quads, a, i);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        lp_annots_close(a);
+        throw_status(env, s);
+        return NULL;
+    }
+    r = pack_finish(env, &p);
+    lp_annots_close(a);
+    return r;
+}
+
+static int64_t annot_file(const void* list, int index, void* buf, size_t cap) {
+    return lp_annots_file((const lp_annots*)list, index, buf, cap);
+}
+
+/* The file attached to annotation index; NULL when there is none or it cannot be read. */
+JNIEXPORT jbyteArray FN(pageAnnotFile)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    lp_annots* a = NULL;
+    lp_status s = lp_page_annots(PTR(lp_page, h), &a);
+    jbyteArray r;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    r = file_bytes(env, annot_file, a, index);
+    lp_annots_close(a);
+    return r;
+}
+
+JNIEXPORT jobject FN(pageImages)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_page* page = PTR(lp_page, h);
+    pack p;
+    int i, k, n = lp_page_image_count(page);
+    lp_status s = LP_OK;
+    (void)cls;
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_page_image im;
+        lp_page_image_init(&im);
+        s = lp_page_get_image(page, i, &im);
+        if (s != LP_OK) break;
+        pack_double(&p, im.x0);
+        pack_double(&p, im.y0);
+        pack_double(&p, im.x1);
+        pack_double(&p, im.y1);
+        for (k = 0; k < 6; ++k) pack_double(&p, im.matrix[k]);
+        pack_int(&p, im.width);
+        pack_int(&p, im.height);
+        pack_int(&p, im.stencil != 0);
+        pack_int(&p, im.mcid);
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        throw_status(env, s);
+        return NULL;
+    }
+    return pack_finish(env, &p);
+}
+
 JNIEXPORT void FN(fitMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jint width, jdouble zoom, jdoubleArray out) {
     lp_page_box b;
     double m[6];
@@ -634,15 +1737,34 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
     return height;
 }
 
+/* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x
+   and dither_y. */
+static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
+                      jlong layers) {
+    jint v[8];
+    lp_render_params_init(p);
+    p->background = (uint32_t)background;
+    p->thin_lines = thin_lines ? 1 : 0;
+    (*env)->GetIntArrayRegion(env, look, 0, 8, v);
+    p->look = (uint32_t)v[0];
+    p->paper = (uint32_t)v[1];
+    p->text_darken = v[2];
+    p->contrast = v[3];
+    p->levels = v[4];
+    p->dither = v[5];
+    p->dither_x = v[6];
+    p->dither_y = v[7];
+    p->layers = PTR(const lp_layers, layers);
+}
+
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
-                        jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jlong cancel) {
+                        jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
+                        jlong cancel, jlong layers) {
     lp_render_params p;
     lp_bitmap b;
-    lp_render_params_init(&p);
+    params_in(env, &p, background, thin_lines, look, layers);
     (*env)->GetDoubleArrayRegion(env, matrix, 0, 6, p.matrix);
-    p.background = (uint32_t)background;
     p.threads = threads;
-    p.thin_lines = thin_lines ? 1 : 0;
     p.cancel = PTR(lp_cancel, cancel);
     b.pixels = pixels;
     b.width = width;
@@ -659,7 +1781,7 @@ static int bitmap_fits(jint width, jint height, jint stride, jlong capacity) {
 
 JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixels, jint width, jint height,
                               jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                              jboolean thin_lines, jlong cancel) {
+                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
     jbyte* px;
     lp_status s;
     (void)cls;
@@ -669,14 +1791,15 @@ JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixel
     }
     px = (*env)->GetByteArrayElements(env, pixels, NULL);
     if (!px) return;
-    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, cancel);
+    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
+               layers);
     (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
     if (s != LP_OK) throw_status(env, s);
 }
 
 JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject buffer, jint width, jint height,
                                     jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                                    jboolean thin_lines, jlong cancel) {
+                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
     void* px = (*env)->GetDirectBufferAddress(env, buffer);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
     lp_status s;
@@ -685,7 +1808,8 @@ JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject bu
         throw_message(env, LP_ERR_ARGUMENT, "bitmap size, stride or buffer capacity out of range");
         return;
     }
-    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, cancel);
+    s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
+               layers);
     if (s != LP_OK) throw_status(env, s);
 }
 
@@ -807,4 +1931,494 @@ JNIEXPORT jboolean FN(textFind)(JNIEnv* env, jclass cls, jlong h, jbyteArray que
     v[1] = len;
     (*env)->SetIntArrayRegion(env, out, 0, 2, v);
     return JNI_TRUE;
+}
+
+/* Characters [index, index + count), clipped to the text. */
+JNIEXPORT jobject FN(textChars)(JNIEnv* env, jclass cls, jlong h, jint index, jint count) {
+    const lp_text* t = PTR(lp_text, h);
+    const int n = lp_text_count(t);
+    int i, end;
+    pack p;
+    (void)cls;
+    if (index < 0) {
+        count += index;
+        index = 0;
+    }
+    end = count <= 0 || index >= n ? index : (count > n - index ? n : index + count);
+    memset(&p, 0, sizeof p);
+    pack_int(&p, end - index);
+    for (i = index; i < end; ++i) {
+        lp_text_char c;
+        lp_status s;
+        lp_text_char_init(&c);
+        s = lp_text_get_char(t, i, &c);
+        if (s != LP_OK) {
+            pack_free(&p);
+            throw_status(env, s);
+            return NULL;
+        }
+        pack_int(&p, (int32_t)c.code_point);
+        pack_int(&p, c.line);
+        pack_int(&p, c.block);
+        pack_int(&p, (int32_t)c.flags);
+        pack_int(&p, c.font);
+        pack_int(&p, c.mcid);
+        pack_double(&p, c.font_size);
+        pack_quads(&p, &c.quad, 1);
+    }
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT jobject FN(textBlocks)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_text* t = PTR(lp_text, h);
+    const int n = lp_text_block_count(t);
+    int i;
+    pack p;
+    (void)cls;
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        lp_text_block b;
+        lp_status s;
+        lp_text_block_init(&b);
+        s = lp_text_get_block(t, i, &b);
+        if (s != LP_OK) {
+            pack_free(&p);
+            throw_status(env, s);
+            return NULL;
+        }
+        pack_int(&p, b.kind);
+        pack_int(&p, b.level);
+        pack_int(&p, b.first);
+        pack_int(&p, b.count);
+        pack_int(&p, b.bold != 0);
+        pack_int(&p, b.italic != 0);
+        pack_int(&p, b.table);
+        pack_int(&p, b.row);
+        pack_int(&p, b.col);
+        pack_int(&p, b.element);
+        pack_int(&p, b.rtl != 0);
+        pack_double(&p, b.x0);
+        pack_double(&p, b.y0);
+        pack_double(&p, b.x1);
+        pack_double(&p, b.y1);
+        pack_double(&p, b.font_size);
+    }
+    return pack_finish(env, &p);
+}
+
+/* The font's name, and its LP_FONT_* style in style[0]; NULL when font is out of range. */
+JNIEXPORT jbyteArray FN(textFont)(JNIEnv* env, jclass cls, jlong h, jint font, jintArray style) {
+    uint32_t st = 0;
+    const char* name = lp_text_font(PTR(lp_text, h), font, &st);
+    jint v = (jint)st;
+    (void)cls;
+    if (!name) return NULL;
+    (*env)->SetIntArrayRegion(env, style, 0, 1, &v);
+    return string_of(env, name);
+}
+
+JNIEXPORT jint FN(textHit)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble tolerance) {
+    (void)env;
+    (void)cls;
+    return lp_text_hit(PTR(lp_text, h), x, y, tolerance);
+}
+
+/* The length of the word around index; out[0] receives its first character. */
+JNIEXPORT jint FN(textWord)(JNIEnv* env, jclass cls, jlong h, jint index, jintArray out) {
+    int first = -1;
+    const int n = lp_text_word(PTR(lp_text, h), index, &first);
+    jint v = first;
+    (void)cls;
+    (*env)->SetIntArrayRegion(env, out, 0, 1, &v);
+    return n;
+}
+
+/* 8 values per quadrilateral. */
+JNIEXPORT jdoubleArray FN(textSelection)(JNIEnv* env, jclass cls, jlong h, jint index, jint count) {
+    const lp_text* t = PTR(lp_text, h);
+    lp_quad local[8];
+    lp_quad* q = local;
+    int n = lp_text_selection(t, index, count, local, 8), m = n;
+    pack p;
+    jdoubleArray a;
+    (void)cls;
+    if (n > 8) {
+        q = (lp_quad*)malloc((size_t)n * sizeof *q);
+        if (!q) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+        m = lp_text_selection(t, index, count, q, n);
+        if (m > n) m = n;
+    }
+    if (m < 0) m = 0;
+    memset(&p, 0, sizeof p);
+    pack_quads(&p, q, m);
+    if (q != local) free(q);
+    if (p.failed) {
+        pack_free(&p);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    a = (*env)->NewDoubleArray(env, (jsize)p.nd);
+    if (a && p.nd) (*env)->SetDoubleArrayRegion(env, a, 0, (jsize)p.nd, p.dbl);
+    pack_free(&p);
+    return a;
+}
+
+/* The next run of characters with marked-content id mcid at or after start, in out[0] and out[1]. */
+JNIEXPORT jboolean FN(textFindMcid)(JNIEnv* env, jclass cls, jlong h, jint mcid, jint start, jintArray out) {
+    int first = 0, count = 0;
+    jint v[2];
+    (void)cls;
+    if (!lp_text_find_mcid(PTR(lp_text, h), mcid, start, &first, &count)) return JNI_FALSE;
+    v[0] = first;
+    v[1] = count;
+    (*env)->SetIntArrayRegion(env, out, 0, 2, v);
+    return JNI_TRUE;
+}
+
+/* ---- view --------------------------------------------------------------------------------------------- */
+
+/* A view and the listener its render threads call. */
+typedef struct view_handle {
+    lp_view* view;
+    jobject listener; /* global reference, or NULL */
+} view_handle;
+
+#define VIEW(h) (PTR(view_handle, h)->view)
+
+/* Calls the listener from a render thread. A thread that is not attached yet is attached as a daemon thread until
+   it ends (on Windows, for the call only). */
+static void view_wake(void* user) {
+    view_handle* v = (view_handle*)user;
+    JNIEnv* env = NULL;
+    int detach = 0;
+    if ((*g.vm)->GetEnv(g.vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+#ifdef __ANDROID__
+        if ((*g.vm)->AttachCurrentThreadAsDaemon(g.vm, &env, NULL) != JNI_OK) return;
+#else
+        if ((*g.vm)->AttachCurrentThreadAsDaemon(g.vm, (void**)&env, NULL) != JNI_OK) return;
+#endif
+#ifdef _WIN32
+        detach = 1;
+#else
+        detach = !g.detach_key_ok || pthread_setspecific(g.detach_key, &g) != 0;
+#endif
+    }
+    (*env)->CallVoidMethod(env, v->listener, g.wake);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); /* exceptions from the listener are ignored */
+    if (detach) (*g.vm)->DetachCurrentThread(g.vm);
+}
+
+/* settings: threads, tile_size, preview_size, format, annotations, intent, disk_cache. */
+JNIEXPORT jlong FN(viewCreate)(JNIEnv* env, jclass cls, jlong doc, jintArray settings, jlong memory_budget,
+                               jobject listener) {
+    lp_view_options o;
+    jint v[7];
+    lp_status s;
+    view_handle* vh = (view_handle*)calloc(1, sizeof *vh);
+    (void)cls;
+    if (!vh) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    if (listener) {
+        vh->listener = (*env)->NewGlobalRef(env, listener);
+        if (!vh->listener) {
+            free(vh);
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return 0;
+        }
+    }
+    (*env)->GetIntArrayRegion(env, settings, 0, 7, v);
+    lp_view_options_init(&o);
+    o.threads = v[0];
+    o.tile_size = v[1];
+    o.preview_size = v[2];
+    o.format = (lp_pixel_format)v[3];
+    o.annotations = v[4];
+    o.intent = v[5];
+    o.disk_cache = v[6];
+    o.memory_budget = memory_budget > 0 ? (size_t)memory_budget : 0;
+    if (vh->listener) {
+        o.wake = view_wake;
+        o.user = vh;
+    }
+    s = lp_view_create(PTR(lp_document, doc), &o, &vh->view);
+    if (s != LP_OK) {
+        if (vh->listener) (*env)->DeleteGlobalRef(env, vh->listener);
+        free(vh);
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(vh);
+}
+
+/* Stops the render threads, then deletes the listener's reference. */
+JNIEXPORT void FN(viewDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    view_handle* vh = PTR(view_handle, h);
+    (void)cls;
+    if (!vh) return;
+    lp_view_destroy(vh->view);
+    if (vh->listener) (*env)->DeleteGlobalRef(env, vh->listener);
+    free(vh);
+}
+
+JNIEXPORT void FN(viewSetLayout)(JNIEnv* env, jclass cls, jlong h, jdoubleArray rects) {
+    const jsize n = (*env)->GetArrayLength(env, rects);
+    double* r = (double*)malloc(n > 0 ? (size_t)n * sizeof(double) : 1);
+    lp_status s;
+    (void)cls;
+    if (!r) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return;
+    }
+    if (n > 0) (*env)->GetDoubleArrayRegion(env, rects, 0, n, r);
+    s = lp_view_set_layout(VIEW(h), r, (int)(n / 4));
+    free(r);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jboolean thin_lines,
+                                 jintArray look, jlong layers) {
+    lp_render_params p;
+    lp_status s;
+    (void)cls;
+    params_in(env, &p, background, thin_lines, look, layers);
+    s = lp_view_set_render(VIEW(h), &p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* area: x, y, width, height, scale, vx, vy, target_x, target_y, target_scale. */
+JNIEXPORT void FN(viewUpdate)(JNIEnv* env, jclass cls, jlong h, jdoubleArray area, jint flags) {
+    jdouble v[10];
+    lp_viewport vp;
+    lp_status s;
+    (void)cls;
+    (*env)->GetDoubleArrayRegion(env, area, 0, 10, v);
+    lp_viewport_init(&vp);
+    vp.x = v[0];
+    vp.y = v[1];
+    vp.width = v[2];
+    vp.height = v[3];
+    vp.scale = v[4];
+    vp.vx = v[5];
+    vp.vy = v[6];
+    vp.target_x = v[7];
+    vp.target_y = v[8];
+    vp.target_scale = v[9];
+    vp.flags = (uint32_t)flags;
+    s = lp_view_update(VIEW(h), &vp);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* Up to cap tiles: count, then per tile id, page, level, tx, ty, pixel_width, pixel_height, stride, format and
+   the pixels' address; x, y, width, height. */
+JNIEXPORT jobject FN(viewTakeReady)(JNIEnv* env, jclass cls, jlong h, jint cap) {
+    lp_view_tile local[16];
+    lp_view_tile* t = local;
+    pack p;
+    int i, n;
+    (void)cls;
+    if (cap <= 0) cap = 1;
+    if (cap > 16) {
+        t = (lp_view_tile*)malloc((size_t)cap * sizeof *t);
+        if (!t) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    n = lp_view_take_ready(VIEW(h), t, cap);
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        pack_long(&p, (int64_t)t[i].id);
+        pack_int(&p, t[i].page);
+        pack_int(&p, t[i].level);
+        pack_int(&p, t[i].tx);
+        pack_int(&p, t[i].ty);
+        pack_int(&p, t[i].pixel_width);
+        pack_int(&p, t[i].pixel_height);
+        pack_long(&p, (int64_t)t[i].stride);
+        pack_int(&p, t[i].format);
+        pack_long(&p, (int64_t)(intptr_t)t[i].pixels);
+        pack_double(&p, t[i].x);
+        pack_double(&p, t[i].y);
+        pack_double(&p, t[i].width);
+        pack_double(&p, t[i].height);
+    }
+    if (p.failed) /* the tiles cannot be handed out: their pixels are freed */
+        for (i = 0; i < n; ++i) lp_view_free_pixels(VIEW(h), t[i].id);
+    if (t != local) free(t);
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT void FN(viewFreePixels)(JNIEnv* env, jclass cls, jlong h, jlong id) {
+    (void)env;
+    (void)cls;
+    lp_view_free_pixels(VIEW(h), (uint64_t)id);
+}
+
+/* Copies height rows of width pixels from a taken tile's pixels into a direct buffer, rows dst_stride bytes
+   apart from its start. */
+JNIEXPORT void FN(viewCopyPixels)(JNIEnv* env, jclass cls, jlong pixels, jlong src_stride, jint width, jint height,
+                                  jobject buffer, jint dst_stride) {
+    uint8_t* dst = (uint8_t*)(*env)->GetDirectBufferAddress(env, buffer);
+    const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    const uint8_t* src = (const uint8_t*)(intptr_t)pixels;
+    jint y;
+    (void)cls;
+    if (!dst || !src || src_stride < (jlong)width * 4 || !bitmap_fits(width, height, dst_stride, capacity)) {
+        throw_message(env, LP_ERR_ARGUMENT, "tile size, stride or buffer capacity out of range");
+        return;
+    }
+    for (y = 0; y < height; ++y)
+        memcpy(dst + (size_t)y * (size_t)dst_stride, src + (size_t)y * (size_t)src_stride, (size_t)width * 4);
+}
+
+JNIEXPORT jlongArray FN(viewTakeEvicted)(JNIEnv* env, jclass cls, jlong h, jint cap) {
+    uint64_t local[64];
+    uint64_t* ids = local;
+    jlong out[64];
+    jlongArray a;
+    int i, n, done = 0;
+    (void)cls;
+    if (cap <= 0) cap = 1;
+    if (cap > 64) {
+        ids = (uint64_t*)malloc((size_t)cap * sizeof *ids);
+        if (!ids) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    n = lp_view_take_evicted(VIEW(h), ids, cap);
+    a = (*env)->NewLongArray(env, n);
+    while (a && done < n) {
+        const int m = n - done < 64 ? n - done : 64;
+        for (i = 0; i < m; ++i) out[i] = (jlong)ids[done + i];
+        (*env)->SetLongArrayRegion(env, a, done, m, out);
+        done += m;
+    }
+    if (ids != local) free(ids);
+    return a;
+}
+
+/* Writes up to ids.length entries (rects: x, y, width, height each) and the LP_VIEW_* state to state[0]; returns
+   the number of entries there are. */
+JNIEXPORT jint FN(viewDrawList)(JNIEnv* env, jclass cls, jlong h, jlongArray ids, jdoubleArray rects,
+                                jintArray state) {
+    const jsize cap = (*env)->GetArrayLength(env, ids);
+    lp_view_draw* d = (lp_view_draw*)malloc(cap > 0 ? (size_t)cap * sizeof *d : 1);
+    jlong* id;
+    jdouble* r;
+    uint32_t st = 0;
+    jint s;
+    int i, n;
+    (void)cls;
+    if (!d) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    n = lp_view_draw_list(VIEW(h), d, cap, &st);
+    s = (jint)st;
+    (*env)->SetIntArrayRegion(env, state, 0, 1, &s);
+    if (n > 0 && cap > 0) {
+        const int m = n < cap ? n : cap;
+        id = (*env)->GetLongArrayElements(env, ids, NULL);
+        r = id ? (*env)->GetDoubleArrayElements(env, rects, NULL) : NULL;
+        if (r) {
+            for (i = 0; i < m; ++i) {
+                id[i] = (jlong)d[i].id;
+                r[4 * i] = d[i].x;
+                r[4 * i + 1] = d[i].y;
+                r[4 * i + 2] = d[i].width;
+                r[4 * i + 3] = d[i].height;
+            }
+            (*env)->ReleaseDoubleArrayElements(env, rects, r, 0);
+        }
+        if (id) (*env)->ReleaseLongArrayElements(env, ids, id, 0);
+    }
+    free(d);
+    return n;
+}
+
+/* counts: queued, rendering, tiles, previews, bytes, rendered, cancelled, level, from_disk, queued_by_priority[4],
+   held_back, budget, pixel_bytes, page_loads, screen_wanted, screen_present, disk_misses, disk_usage,
+   disk_pending, updates. times: render_ms, render_ms_p95, render_ms_max, preview_ms, page_load_ms,
+   disk_read_ms. */
+JNIEXPORT void FN(viewStats)(JNIEnv* env, jclass cls, jlong h, jlongArray counts, jdoubleArray times) {
+    lp_view_stats st;
+    jlong c[23];
+    jdouble t[6];
+    int i;
+    (void)cls;
+    lp_view_stats_init(&st);
+    lp_view_get_stats(VIEW(h), &st);
+    c[0] = st.queued;
+    c[1] = st.rendering;
+    c[2] = st.tiles;
+    c[3] = st.previews;
+    c[4] = (jlong)st.bytes;
+    c[5] = st.rendered;
+    c[6] = st.cancelled;
+    c[7] = st.level;
+    c[8] = st.from_disk;
+    for (i = 0; i < 4; ++i) c[9 + i] = st.queued_by_priority[i];
+    c[13] = st.held_back;
+    c[14] = (jlong)st.budget;
+    c[15] = (jlong)st.pixel_bytes;
+    c[16] = st.page_loads;
+    c[17] = st.screen_wanted;
+    c[18] = st.screen_present;
+    c[19] = st.disk_misses;
+    c[20] = st.disk_usage > (uint64_t)INT64_MAX ? (jlong)INT64_MAX : (jlong)st.disk_usage;
+    c[21] = (jlong)st.disk_pending;
+    c[22] = st.updates;
+    t[0] = st.render_ms;
+    t[1] = st.render_ms_p95;
+    t[2] = st.render_ms_max;
+    t[3] = st.preview_ms;
+    t[4] = st.page_load_ms;
+    t[5] = st.disk_read_ms;
+    (*env)->SetLongArrayRegion(env, counts, 0, 23, c);
+    (*env)->SetDoubleArrayRegion(env, times, 0, 6, t);
+}
+
+/* count, then per tile page, level, tx, ty, state, priority, from_disk; x, y, width, height, ms. */
+JNIEXPORT jobject FN(viewTileInfos)(JNIEnv* env, jclass cls, jlong h) {
+    lp_view_tile_info* t = NULL;
+    pack p;
+    int i, n = 0, cap = 0;
+    (void)cls;
+    for (;;) { /* until every entry fits */
+        n = lp_view_tile_infos(VIEW(h), t, cap);
+        if (n <= cap) break;
+        free(t);
+        cap = n + 16;
+        t = (lp_view_tile_info*)malloc((size_t)cap * sizeof *t);
+        if (!t) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n);
+    for (i = 0; i < n; ++i) {
+        pack_int(&p, t[i].page);
+        pack_int(&p, t[i].level);
+        pack_int(&p, t[i].tx);
+        pack_int(&p, t[i].ty);
+        pack_int(&p, t[i].state);
+        pack_int(&p, t[i].priority);
+        pack_int(&p, t[i].from_disk);
+        pack_double(&p, t[i].x);
+        pack_double(&p, t[i].y);
+        pack_double(&p, t[i].width);
+        pack_double(&p, t[i].height);
+        pack_double(&p, t[i].ms);
+    }
+    free(t);
+    return pack_finish(env, &p);
 }

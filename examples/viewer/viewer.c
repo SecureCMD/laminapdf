@@ -13,11 +13,15 @@
  *     --outline         show the outline
  *     --layers          show the layers
  *     --screenshot F    save the window as a PNG once the page is rendered, and quit
+ *     --continuous      all pages in one column (M switches)
+ *     --cache DIR       keep page images in DIR between runs
+ *     --diagnostics     continuous, with tile states and the engine's numbers shown (D)
  *
  * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
  * swipe or edge taps to turn pages, a tap shows the toolbar), links, the outline and layers. The page is rendered on a worker thread
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
- * is shown scaled. Press H for the keys.
+ * is shown scaled. In continuous mode the pages scroll in one column, drawn from the engine's tiles; D shows
+ * their states and the engine's numbers. Press H for the keys.
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -37,6 +41,20 @@
 /* ------------------------------------------------------------------------------------------------ */
 /* Render worker                                                                                     */
 
+/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel. */
+enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
+static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
+
+static void set_look(lp_render_params* rp, int look) {
+    if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
+    if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
+    if (look == LOOK_EPAPER) {
+        rp->text_darken = 60;
+        rp->contrast = 20;
+        rp->levels = 16;
+    }
+}
+
 typedef struct Job {
     unsigned doc_gen; /* which document the job belongs to */
     int page;
@@ -44,6 +62,7 @@ typedef struct Job {
     double ox, oy; /* page's top-left corner in window pixels */
     int win_w, win_h;
     int thin_lines;
+    int look; /* LOOK_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
 } Job;
@@ -80,7 +99,7 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines &&
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look &&
            a->layers == b->layers && a->layers_gen == b->layers_gen;
 }
 
@@ -141,6 +160,9 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
+    set_look(&rp, j->look);
+    rp.dither_x = x0 - (int)SDL_floor(j->ox);
+    rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
     rp.layers = j->layers;
     lp_bitmap bm = {r->pixels, r->w, r->h, (size_t)r->w * 4, LP_PIXEL_NATIVE};
@@ -279,6 +301,7 @@ static struct {
     double page_px; /* displayed page width in pixels */
     double ox, oy;  /* page's top-left corner in window pixels */
     int thin_lines;
+    int look;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -334,7 +357,369 @@ static void window_px(int* w, int* h) { SDL_GetWindowSizeInPixels(V.window, w, h
 
 static double page_h_px(void) { return V.page_px * V.page_h / V.page_w; }
 
+/* ------------------------------------------------------------------------------------------------ */
+/* Continuous mode: every page in one column, drawn from the engine's tiles (lp_view)                 */
+
+#define PAGE_GAP 8.0 /* points between pages */
+
+static float ui_scale(void);
+static void draw_text_panel(float scale, float x, float y, const char* const* lines, int n);
+static void go_to(int page, bool from_bottom);
+static void clamp_view(void);
+
+typedef struct TexEntry {
+    Uint64 id;
+    SDL_Texture* tex;
+} TexEntry;
+
+static struct {
+    bool on;
+    lp_view* view;
+    double* rects; /* x, y, width, height per page, in points */
+    int n;
+    double width, height; /* of the whole column */
+    double s;             /* window pixels per point */
+    double x, y;          /* the point at the window's top-left corner */
+    double vx, vy;        /* points per second, while moving */
+    Uint64 last_move;     /* SDL_GetTicksNS of the last movement */
+    TexEntry* tex;
+    int tex_n, tex_cap;
+    lp_view_draw* list;
+    int list_cap;
+    uint32_t state;
+    int look, thin_lines; /* applied to the view */
+    bool overlay;         /* D: tile states and the view's diagnostics */
+    Uint32 event;         /* posted by the view when tiles are ready */
+    SDL_AtomicInt posted;
+    const char* cache_dir;
+} C;
+
+static void SDLCALL cont_wake(void* user) {
+    (void)user;
+    if (SDL_GetAtomicInt(&C.posted)) return;
+    SDL_SetAtomicInt(&C.posted, 1);
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = C.event;
+    SDL_PushEvent(&e);
+}
+
+static void cont_apply_render(void) {
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    rp.thin_lines = V.thin_lines;
+    set_look(&rp, V.look);
+    lp_view_set_render(C.view, &rp);
+    C.look = V.look;
+    C.thin_lines = V.thin_lines;
+}
+
+static void cont_drop_textures(void) {
+    for (int i = 0; i < C.tex_n; ++i) SDL_DestroyTexture(C.tex[i].tex);
+    C.tex_n = 0;
+}
+
+static void cont_destroy(void) {
+    if (C.view) lp_view_destroy(C.view);
+    C.view = NULL;
+    cont_drop_textures();
+    SDL_free(C.rects);
+    C.rects = NULL;
+    C.n = 0;
+}
+
+/* The pages one under the other, centred. */
+static bool cont_create(void) {
+    cont_destroy();
+    if (!V.doc) return false;
+    C.rects = (double*)SDL_calloc((size_t)V.pages * 4, sizeof(double));
+    if (!C.rects) return false;
+    C.n = V.pages;
+    C.width = 0;
+    double y = 0;
+    for (int i = 0; i < C.n; ++i) {
+        lp_page_box b;
+        lp_page_box_init(&b);
+        if (lp_document_page_box(V.doc, i, &b) != LP_OK) b.x0 = b.y0 = 0, b.x1 = 612, b.y1 = 792;
+        const bool swap = b.rotate == 90 || b.rotate == 270;
+        const double w = SDL_fabs(b.x1 - b.x0), h = SDL_fabs(b.y1 - b.y0);
+        C.rects[4 * i + 2] = swap ? h : w;
+        C.rects[4 * i + 3] = swap ? w : h;
+        C.rects[4 * i + 1] = y;
+        y += C.rects[4 * i + 3] + PAGE_GAP;
+        C.width = SDL_max(C.width, C.rects[4 * i + 2]);
+    }
+    C.height = y - PAGE_GAP;
+    for (int i = 0; i < C.n; ++i) C.rects[4 * i] = (C.width - C.rects[4 * i + 2]) / 2;
+    lp_view_options o;
+    lp_view_options_init(&o);
+    o.wake = cont_wake;
+    if (lp_view_create(V.doc, &o, &C.view) != LP_OK) {
+        message(lp_error_message());
+        cont_destroy();
+        return false;
+    }
+    lp_view_set_layout(C.view, C.rects, C.n);
+    cont_apply_render();
+    return true;
+}
+
+static int cont_page_at(double y) {
+    int lo = 0, hi = C.n - 1;
+    while (lo < hi) { /* the last page whose top is above y */
+        const int mid = (lo + hi + 1) / 2;
+        if (C.rects[4 * mid + 1] <= y) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+static void cont_clamp(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    const double vw = ww / C.s, vh = wh / C.s;
+    C.x = vw >= C.width ? (C.width - vw) / 2 : SDL_clamp(C.x, 0, C.width - vw);
+    C.y = vh >= C.height ? (C.height - vh) / 2 : SDL_clamp(C.y, 0, C.height - vh);
+    if (C.n) V.page = cont_page_at(C.y + vh / 2);
+}
+
+static void cont_moved(double ox, double oy) {
+    const Uint64 now = SDL_GetTicksNS();
+    const double dt = (double)(now - C.last_move) / 1e9;
+    if (dt > 0 && dt < 0.2) {
+        C.vx = 0.7 * (C.x - ox) / dt + 0.3 * C.vx;
+        C.vy = 0.7 * (C.y - oy) / dt + 0.3 * C.vy;
+    } else {
+        C.vx = C.vy = 0;
+    }
+    C.last_move = now;
+}
+
+static void cont_pan(double dx, double dy) {
+    const double ox = C.x, oy = C.y;
+    C.x -= dx / C.s;
+    C.y -= dy / C.s;
+    cont_clamp();
+    cont_moved(ox, oy);
+}
+
+static void cont_zoom_at(double f, double cx, double cy) {
+    const double px = C.x + cx / C.s, py = C.y + cy / C.s;
+    C.s = SDL_clamp(C.s * f, MIN_PAGE_PX / C.width, MAX_PAGE_PX / C.width);
+    C.x = px - cx / C.s;
+    C.y = py - cy / C.s;
+    V.fit = FIT_NONE;
+    const double ox = C.x, oy = C.y;
+    cont_clamp();
+    cont_moved(ox, oy);
+}
+
+static void cont_fit(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    if (!C.n) return;
+    const double* r = &C.rects[4 * V.page]; /* the current page fits */
+    const double cy = C.y + wh / C.s / 2;
+    if (V.fit == FIT_WIDTH) C.s = ww / r[2];
+    else if (V.fit == FIT_PAGE) C.s = SDL_min(ww / r[2], wh / (r[3] + 2 * PAGE_GAP));
+    C.x = r[0] + r[2] / 2 - ww / C.s / 2;
+    C.y = cy - wh / C.s / 2;
+    cont_clamp();
+}
+
+static void cont_go_to(int page) {
+    page = SDL_clamp(page, 0, C.n - 1);
+    C.y = C.rects[4 * page + 1] - PAGE_GAP / 2;
+    cont_clamp();
+    V.page = page;
+}
+
+/* Switches between one page at a time and the continuous column, at the same page and zoom. */
+static void cont_toggle(void) {
+    if (!V.doc) {
+        C.on = !C.on;
+        return;
+    }
+    int ww, wh;
+    window_px(&ww, &wh);
+    if (!C.on) {
+        const int page = V.page;
+        const double s = V.page_px / V.page_w;
+        if (!cont_create()) return;
+        C.on = true;
+        C.s = s;
+        C.x = -V.ox / s + C.rects[4 * page];
+        C.y = C.rects[4 * page + 1] - V.oy / s;
+        cont_clamp();
+        if (V.fit != FIT_NONE) cont_fit();
+        message("Continuous: all pages in one column (M: one page)");
+    } else {
+        const double s = C.s;
+        const int page = V.page;
+        const double top = C.rects[4 * page + 1], left = C.rects[4 * page];
+        cont_destroy();
+        C.on = false;
+        go_to(page, false);
+        if (V.fit == FIT_NONE) {
+            V.page_px = s * V.page_w;
+            V.ox = (left - C.x) * s;
+            V.oy = (top - C.y) * s;
+            clamp_view();
+        }
+        message("One page at a time (M: continuous)");
+    }
+}
+
+static SDL_Texture* cont_texture(Uint64 id) {
+    for (int i = 0; i < C.tex_n; ++i)
+        if (C.tex[i].id == id) return C.tex[i].tex;
+    return NULL;
+}
+
+/* Takes the finished tiles as textures, drops evicted ones and tells the view where the window is. */
+static void cont_update(void) {
+    if (!C.view) return;
+    if (C.look != V.look || C.thin_lines != V.thin_lines) {
+        cont_drop_textures();
+        cont_apply_render();
+    }
+    int ww, wh;
+    window_px(&ww, &wh);
+    const Uint64 now = SDL_GetTicksNS();
+    const bool moving = T.n > 0 || T.flinging || (now - C.last_move) / 1000000 < 120;
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = C.x, vp.y = C.y, vp.width = ww / C.s, vp.height = wh / C.s, vp.scale = C.s;
+    if (moving) vp.vx = C.vx, vp.vy = C.vy, vp.flags = LP_VIEWPORT_MOVING;
+    lp_view_update(C.view, &vp);
+    SDL_SetAtomicInt(&C.posted, 0);
+    lp_view_tile t[32];
+    for (int n; (n = lp_view_take_ready(C.view, t, 32)) > 0;)
+        for (int i = 0; i < n; ++i) {
+            SDL_Texture* tex = SDL_CreateTexture(V.renderer, TEXTURE_FORMAT, SDL_TEXTUREACCESS_STATIC,
+                                                 t[i].pixel_width, t[i].pixel_height);
+            if (tex) {
+                SDL_UpdateTexture(tex, NULL, t[i].pixels, (int)t[i].stride);
+                if (C.tex_n == C.tex_cap) {
+                    const int cap = C.tex_cap ? C.tex_cap * 2 : 256;
+                    TexEntry* grown = (TexEntry*)SDL_realloc(C.tex, sizeof(TexEntry) * (size_t)cap);
+                    if (!grown) {
+                        SDL_DestroyTexture(tex);
+                        tex = NULL;
+                    } else {
+                        C.tex = grown, C.tex_cap = cap;
+                    }
+                }
+                if (tex) {
+                    C.tex[C.tex_n].id = t[i].id;
+                    C.tex[C.tex_n++].tex = tex;
+                }
+            }
+            lp_view_free_pixels(C.view, t[i].id);
+        }
+    Uint64 gone[64];
+    for (int n; (n = lp_view_take_evicted(C.view, gone, 64)) > 0;)
+        for (int k = 0; k < n; ++k)
+            for (int i = 0; i < C.tex_n; ++i)
+                if (C.tex[i].id == gone[k]) {
+                    SDL_DestroyTexture(C.tex[i].tex);
+                    C.tex[i] = C.tex[--C.tex_n];
+                    break;
+                }
+}
+
+static void draw_overlay(float scale);
+
+static void cont_draw(void) {
+    int ww, wh;
+    window_px(&ww, &wh);
+    const double vh = wh / C.s;
+    for (int i = cont_page_at(C.y); i < C.n && C.rects[4 * i + 1] < C.y + vh; ++i) {
+        const SDL_FRect r = {(float)((C.rects[4 * i] - C.x) * C.s), (float)((C.rects[4 * i + 1] - C.y) * C.s),
+                             (float)(C.rects[4 * i + 2] * C.s), (float)(C.rects[4 * i + 3] * C.s)};
+        SDL_SetRenderDrawColor(V.renderer, 255, 255, 255, 255);
+        SDL_RenderFillRect(V.renderer, &r);
+    }
+    for (;;) {
+        const int n = lp_view_draw_list(C.view, C.list, C.list_cap, &C.state);
+        if (n <= C.list_cap) {
+            for (int i = 0; i < n; ++i) {
+                const lp_view_draw* d = &C.list[i];
+                SDL_Texture* tex = cont_texture(d->id);
+                if (!tex) continue;
+                /* Edges rounded to whole pixels so that neighbouring tiles meet without seams. */
+                const float x0 = SDL_roundf((float)((d->x - C.x) * C.s)), y0 = SDL_roundf((float)((d->y - C.y) * C.s));
+                const float x1 = SDL_roundf((float)((d->x + d->width - C.x) * C.s));
+                const float y1 = SDL_roundf((float)((d->y + d->height - C.y) * C.s));
+                const SDL_FRect dst = {x0, y0, x1 - x0, y1 - y0};
+                SDL_RenderTexture(V.renderer, tex, NULL, &dst);
+            }
+            break;
+        }
+        lp_view_draw* grown = (lp_view_draw*)SDL_realloc(C.list, sizeof(lp_view_draw) * (size_t)n);
+        if (!grown) break;
+        C.list = grown, C.list_cap = n;
+    }
+    if (C.overlay) draw_overlay(ui_scale());
+}
+
+/* Tiles outlined by state (green drawable, yellow ready, orange rendering, blue queued, grey held back),
+   and the view's numbers. */
+static void draw_overlay(float scale) {
+    int n = lp_view_tile_infos(C.view, NULL, 0);
+    lp_view_tile_info* info = n > 0 ? (lp_view_tile_info*)SDL_malloc(sizeof *info * (size_t)n) : NULL;
+    if (info) n = SDL_min(n, lp_view_tile_infos(C.view, info, n));
+    int ww, wh;
+    window_px(&ww, &wh);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    for (int i = 0; info && i < n; ++i) {
+        const lp_view_tile_info* t = &info[i];
+        static const Uint8 colour[5][3] = {{40, 200, 80}, {230, 210, 40}, {250, 140, 30}, {60, 130, 250}, {150, 150, 150}};
+        const Uint8* c = colour[SDL_clamp(t->state, 0, 4)];
+        const SDL_FRect r = {(float)((t->x - C.x) * C.s) + 1, (float)((t->y - C.y) * C.s) + 1,
+                             (float)(t->width * C.s) - 2, (float)(t->height * C.s) - 2};
+        if (r.x > ww || r.y > wh || r.x + r.w < 0 || r.y + r.h < 0) continue;
+        SDL_SetRenderDrawColor(V.renderer, c[0], c[1], c[2], t->level == LP_VIEW_PREVIEW ? 90 : 200);
+        SDL_RenderRect(V.renderer, &r);
+        if (t->from_disk) {
+            SDL_SetRenderDrawColor(V.renderer, 200, 60, 220, 160);
+            const SDL_FRect m = {r.x + 2, r.y + 2, 6 * scale, 6 * scale};
+            SDL_RenderFillRect(V.renderer, &m);
+        }
+    }
+    SDL_free(info);
+    lp_view_stats st;
+    lp_view_stats_init(&st);
+    lp_view_get_stats(C.view, &st);
+    char l[8][96];
+    int nl = 0;
+    SDL_snprintf(l[nl++], sizeof l[0], "level %d  %s%s  updates %lld", st.level,
+                 (C.state & LP_VIEW_COMPLETE) ? "complete" : "partial", (C.state & LP_VIEW_BUSY) ? "  busy" : "",
+                 (long long)st.updates);
+    SDL_snprintf(l[nl++], sizeof l[0], "queue %d: screen %d target %d ahead %d", st.queued, st.queued_by_priority[0],
+                 st.queued_by_priority[1], st.queued_by_priority[2]);
+    SDL_snprintf(l[nl++], sizeof l[0], "  background %d held %d  rendering %d", st.queued_by_priority[3],
+                 st.held_back, st.rendering);
+    SDL_snprintf(l[nl++], sizeof l[0], "tiles %d previews %d  %.1f / %.0f MB", st.tiles, st.previews,
+                 st.bytes / 1048576.0, st.budget / 1048576.0);
+    SDL_snprintf(l[nl++], sizeof l[0], "render %.1f p95 %.1f max %.1f ms", st.render_ms, st.render_ms_p95,
+                 st.render_ms_max);
+    SDL_snprintf(l[nl++], sizeof l[0], "preview %.1f ms  page load %.1f ms", st.preview_ms, st.page_load_ms);
+    SDL_snprintf(l[nl++], sizeof l[0], "rendered %lld cancelled %lld  hits %.0f%%", (long long)st.rendered,
+                 (long long)st.cancelled, st.screen_wanted ? 100.0 * st.screen_present / st.screen_wanted : 0.0);
+    if (C.cache_dir)
+        SDL_snprintf(l[nl++], sizeof l[0], "disk %lld read (%.2f ms) %lld missed %.0f MB", (long long)st.from_disk,
+                     st.disk_read_ms, (long long)st.disk_misses, st.disk_usage / 1048576.0);
+    const char* lines[8];
+    for (int i = 0; i < nl; ++i) lines[i] = l[i];
+    draw_text_panel(scale, 8 * scale / 2, wh - (nl * (SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE + 4) + 24) * scale, lines, nl);
+}
+
 static void clamp_view(void) {
+    if (C.on) {
+        if (C.view) cont_clamp();
+        return;
+    }
     if (!V.doc || V.page_w <= 0) return;
     int ww, wh;
     window_px(&ww, &wh);
@@ -345,6 +730,10 @@ static void clamp_view(void) {
 }
 
 static void apply_fit(void) {
+    if (C.on) {
+        if (C.view) cont_fit();
+        return;
+    }
     if (!V.doc || V.page_w <= 0) return;
     int ww, wh;
     window_px(&ww, &wh);
@@ -356,6 +745,10 @@ static void apply_fit(void) {
 /* Zoom by factor f keeping the window point (cx, cy) on the same spot of the page. */
 static void zoom_at(double f, double cx, double cy) {
     if (!V.doc) return;
+    if (C.on) {
+        cont_zoom_at(f, cx, cy);
+        return;
+    }
     const double old = V.page_px;
     V.page_px = SDL_clamp(old * f, MIN_PAGE_PX, MAX_PAGE_PX);
     const double k = V.page_px / old;
@@ -372,6 +765,10 @@ static void zoom_center(double f) {
 }
 
 static void pan(double dx, double dy) {
+    if (C.on) {
+        cont_pan(dx, dy);
+        return;
+    }
     V.ox += dx;
     V.oy += dy;
     clamp_view();
@@ -379,6 +776,10 @@ static void pan(double dx, double dy) {
 
 static void go_to(int page, bool from_bottom) {
     if (!V.doc) return;
+    if (C.on && C.view) {
+        cont_go_to(page);
+        return;
+    }
     page = SDL_clamp(page, 0, V.pages - 1);
     lp_page_box box;
     lp_page_box_init(&box);
@@ -402,7 +803,7 @@ static void go_to(int page, bool from_bottom) {
 }
 
 static void request_render(void) {
-    if (!V.doc) return;
+    if (!V.doc || C.on) return;
     int ww, wh;
     window_px(&ww, &wh);
     Job j;
@@ -415,6 +816,7 @@ static void request_render(void) {
     j.win_w = ww;
     j.win_h = wh;
     j.thin_lines = V.thin_lines;
+    j.look = V.look;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
     if (V.any_requested && same_job(&j, &V.requested)) return;
@@ -448,7 +850,7 @@ static bool to_page(double wx, double wy, double* x, double* y) {
     return true;
 }
 
-static bool have_text(void) { return V.doc && V.text && V.text_page == V.page; }
+static bool have_text(void) { return V.doc && !C.on && V.text && V.text_page == V.page; }
 
 /* The character under a window point, else the nearest one within a finger's width; -1 when none. */
 static int char_at(double wx, double wy) {
@@ -616,6 +1018,7 @@ static void toc_free(void) {
 }
 
 static void close_document(void) {
+    cont_destroy();
     search_stop();
     toc_free();
     V.lay = false;
@@ -707,6 +1110,11 @@ static void open_document(const char* path, const char* password) {
     V.fit = FIT_PAGE;
     V.page_w = V.page_h = 0;
     go_to(0, false);
+    if (C.on && cont_create()) {
+        C.s = V.page_px / V.page_w;
+        cont_fit();
+        cont_go_to(0);
+    }
     message(info.repaired ? "The file was damaged and has been repaired" : "");
 }
 
@@ -851,7 +1259,7 @@ static void draw_text_panel(float scale, float x, float y, const char* const* li
 /* The link under a window point, or -1. */
 static int link_at(double wx, double wy) {
     double x, y;
-    if (!V.doc || !V.links || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return -1;
+    if (!V.doc || C.on || !V.links || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return -1;
     return lp_links_hit(V.links, x, y);
 }
 
@@ -903,7 +1311,7 @@ static void follow(const lp_action* a) {
 /* A comment under a window point: its author, text and replies go to the message line. */
 static bool show_comment_at(double wx, double wy) {
     double x, y;
-    if (!V.doc || !V.annots || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return false;
+    if (!V.doc || C.on || !V.annots || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return false;
     const int n = lp_annots_count(V.annots);
     for (int i = n - 1; i >= 0; --i) {
         lp_annot a;
@@ -1198,7 +1606,12 @@ static void draw(void) {
     window_px(&ww, &wh);
     const float scale = ui_scale();
 
-    if (V.doc) {
+    if (V.doc && C.on && C.view) {
+        cont_update();
+        cont_draw();
+        if (V.toc) draw_toc();
+        if (V.lay) draw_lay();
+    } else if (V.doc) {
         const SDL_FRect page = {(float)V.ox, (float)V.oy, (float)V.page_px, (float)page_h_px()};
         SDL_SetRenderDrawColor(V.renderer, 255, 255, 255, 255);
         SDL_RenderFillRect(V.renderer, &page);
@@ -1232,7 +1645,7 @@ static void draw(void) {
         const bool busy = W.busy || W.has_job;
         SDL_UnlockMutex(W.lock);
         /* 100 %: one point of the page is one point of the screen. */
-        const double zoom = V.page_px / V.page_w / SDL_GetWindowDisplayScale(V.window);
+        const double zoom = (C.on ? C.s : V.page_px / V.page_w) / SDL_GetWindowDisplayScale(V.window);
         char label[64] = "", shown[80] = "";
         char number[16];
         SDL_snprintf(number, sizeof number, "%d", V.page + 1);
@@ -1241,11 +1654,20 @@ static void draw(void) {
         SDL_snprintf(l0, sizeof l0, "page %d%s / %d  zoom %.0f%%  %s", V.page + 1, shown, V.pages,
                      zoom * 100, V.fit == FIT_PAGE ? "fit page" : V.fit == FIT_WIDTH ? "fit width" : "");
         lines[n++] = l0;
-        if (V.has_shown && V.shown.job.page == V.page) {
+        if (C.on) {
+            lp_view_stats st;
+            lp_view_stats_init(&st);
+            lp_view_get_stats(C.view, &st);
+            SDL_snprintf(l1, sizeof l1, "continuous  %d tiles  %.0f MB  %.1f ms/tile%s%s", st.tiles + st.previews,
+                         st.bytes / 1048576.0, st.render_ms, (C.state & LP_VIEW_BUSY) ? "  ..." : "",
+                         C.overlay ? "" : "  (D: diagnostics)");
+        } else if (V.has_shown && V.shown.job.page == V.page) {
             char load[48] = "";
             if (V.shown.load_ms > 0) SDL_snprintf(load, sizeof load, "load %.0f ms  ", V.shown.load_ms);
             SDL_snprintf(l1, sizeof l1, "%srender %.0f ms  %dx%d%s%s", load, V.shown.ms, V.shown.w,
                          V.shown.h, V.thin_lines ? "  thin lines" : "", busy ? "  ..." : "");
+            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : "  e-paper",
+                                    sizeof l1);
         }
         else
             SDL_snprintf(l1, sizeof l1, "%s", busy ? "rendering..." : "");
@@ -1275,6 +1697,8 @@ static void draw(void) {
     if (V.help) {
         static const char* const keys[] = {
             "O, Ctrl+O           open a file (or drop one on the window)",
+            "M                   continuous: all pages in one column / one page",
+            "D                   continuous: tile states and diagnostics",
             "Right, PgDn, Space  next page",
             "Left, PgUp          previous page",
             "Home, End           first, last page",
@@ -1291,6 +1715,7 @@ static void draw(void) {
             "0  W                fit page, fit width",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
+            "V                   look: normal, night, sepia, e-paper",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -1310,8 +1735,9 @@ static void draw(void) {
         SDL_LockMutex(W.lock);
         const bool idle = !W.busy && !W.has_job && !W.has_result;
         SDL_UnlockMutex(W.lock);
-        const bool ready = !V.doc || (idle && !S.thread && !V.hit_reveal && !V.select_all_pending && V.has_shown &&
-                                      same_job(&V.shown.job, &V.requested));
+        const bool ready = !V.doc || (C.on ? (C.state & LP_VIEW_COMPLETE) && !(C.state & LP_VIEW_BUSY)
+                                           : idle && !S.thread && !V.hit_reveal && !V.select_all_pending &&
+                                                 V.has_shown && same_job(&V.shown.job, &V.requested));
         if (ready) {
             SDL_Surface* shot = SDL_RenderReadPixels(V.renderer, NULL);
             if (!shot || !SDL_SavePNG(shot, V.screenshot)) SDL_Log("screenshot: %s", SDL_GetError());
@@ -1421,6 +1847,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         else return false;
         break;
     case SDLK_B: V.toolbar = !V.toolbar; break;
+    case SDLK_M: cont_toggle(); break;
+    case SDLK_D: if (C.on) C.overlay = !C.overlay; break;
     case SDLK_O: show_open_dialog(); break;
     case SDLK_RIGHT: case SDLK_PAGEDOWN: case SDLK_SPACE: go_to(V.page + 1, false); break;
     case SDLK_LEFT: case SDLK_PAGEUP: go_to(V.page - 1, false); break;
@@ -1433,6 +1861,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_0: case SDLK_KP_0: V.fit = FIT_PAGE; apply_fit(); break;
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
     case SDLK_T: V.thin_lines = !V.thin_lines; break;
+    case SDLK_V: V.look = (V.look + 1) % LOOK_COUNT; break;
     case SDLK_I: V.info = !V.info; break;
     case SDLK_S: next_screenshot(); break;
     case SDLK_H: case SDLK_F1: V.help = !V.help; break;
@@ -1483,6 +1912,10 @@ static void wheel(const SDL_MouseWheelEvent* e) {
         return;
     }
     const double step = 48 * SDL_GetWindowPixelDensity(V.window);
+    if (C.on) {
+        pan(e->x * -step, e->y * step);
+        return;
+    }
     const double before = V.oy;
     pan(e->x * -step, e->y * step);
     /* At the top or bottom edge of the page, keep scrolling to turn the page. */
@@ -1525,6 +1958,7 @@ static void pinch_begin(void) {
     T.d0 = SDL_max(1.0, SDL_sqrt((T.x[0] - T.x[1]) * (T.x[0] - T.x[1]) + (T.y[0] - T.y[1]) * (T.y[0] - T.y[1])));
     T.mx0 = (T.x[0] + T.x[1]) / 2, T.my0 = (T.y[0] + T.y[1]) / 2;
     T.px0 = V.page_px, T.ox0 = V.ox, T.oy0 = V.oy;
+    if (C.on) T.px0 = C.s, T.ox0 = C.x, T.oy0 = C.y;
 }
 
 /* Two fingers: the page point first under their midpoint follows the midpoint, scaled by their spread. */
@@ -1532,6 +1966,16 @@ static void pinch_update(void) {
     if (!V.doc) return;
     const double d = SDL_sqrt((T.x[0] - T.x[1]) * (T.x[0] - T.x[1]) + (T.y[0] - T.y[1]) * (T.y[0] - T.y[1]));
     const double mx = (T.x[0] + T.x[1]) / 2, my = (T.y[0] + T.y[1]) / 2;
+    if (C.on) { /* the point first under the midpoint follows it */
+        const double ox = C.x, oy = C.y;
+        C.s = SDL_clamp(T.px0 * d / T.d0, MIN_PAGE_PX / C.width, MAX_PAGE_PX / C.width);
+        C.x = T.ox0 + T.mx0 / T.px0 - mx / C.s;
+        C.y = T.oy0 + T.my0 / T.px0 - my / C.s;
+        V.fit = FIT_NONE;
+        cont_clamp();
+        cont_moved(ox, oy);
+        return;
+    }
     V.page_px = SDL_clamp(T.px0 * d / T.d0, MIN_PAGE_PX, MAX_PAGE_PX);
     const double k = V.page_px / T.px0;
     V.ox = mx - (T.mx0 - T.ox0) * k;
@@ -1541,6 +1985,7 @@ static void pinch_update(void) {
 }
 
 static bool page_fits_width(void) {
+    if (C.on) return false; /* no page turns: the pages scroll */
     int ww, wh;
     window_px(&ww, &wh);
     return V.page_px <= ww + 0.5;
@@ -1683,10 +2128,10 @@ static void tick(void) {
     if (T.flinging) {
         const double dt = SDL_min(0.05, (double)(now - T.fling_time) / 1e9);
         T.fling_time = now;
-        const double ox = V.ox, oy = V.oy;
+        const double ox = C.on ? C.x : V.ox, oy = C.on ? C.y : V.oy;
         pan(T.vx * dt, T.vy * dt);
-        if (V.ox == ox) T.vx = 0;
-        if (V.oy == oy) T.vy = 0;
+        if ((C.on ? C.x : V.ox) == ox) T.vx = 0;
+        if ((C.on ? C.y : V.oy) == oy) T.vy = 0;
         const double decay = SDL_exp(-3.5 * dt);
         T.vx *= decay, T.vy *= decay;
         if (SDL_sqrt(T.vx * T.vx + T.vy * T.vy) < 20) T.flinging = false;
@@ -1715,10 +2160,18 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
+        else if (!SDL_strcmp(a, "--look") && more) {
+            const char* name = argv[++i];
+            for (int k = 0; k < LOOK_COUNT; ++k)
+                if (!SDL_strcmp(name, look_names[k])) V.look = k;
+        }
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
         else if (!SDL_strcmp(a, "--outline")) show_outline = true;
         else if (!SDL_strcmp(a, "--layers")) show_layers = true;
+        else if (!SDL_strcmp(a, "--continuous")) C.on = true;
+        else if (!SDL_strcmp(a, "--diagnostics")) C.on = C.overlay = true;
+        else if (!SDL_strcmp(a, "--cache") && more) C.cache_dir = argv[++i];
         else if (a[0] == '-' && a[1] == '-') {
             SDL_Log("unknown option %s", a);
             return 2;
@@ -1742,15 +2195,19 @@ int main(int argc, char** argv) {
     }
     SDL_SetRenderVSync(V.renderer, 1);
 
-    if (lp_context_create(NULL, &V.ctx) != LP_OK) {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.disk_cache_dir = C.cache_dir;
+    if (lp_context_create(&co, &V.ctx) != LP_OK) {
         SDL_Log("LaminaPDF: %s", lp_error_message());
         return 1;
     }
     W.lock = SDL_CreateMutex();
     W.cond = SDL_CreateCondition();
-    W.event = SDL_RegisterEvents(3);
+    W.event = SDL_RegisterEvents(4);
     V.open_event = W.event + 1;
     S.event = W.event + 2;
+    C.event = W.event + 3;
     lp_cancel_create(&W.cancel);
     lp_cancel_create(&S.cancel);
     V.sel_page = V.hit_page = V.text_page = -1;
@@ -1784,6 +2241,8 @@ int main(int argc, char** argv) {
         } else if (T.tap_pending) {
             const Sint64 left = TAP_MS - (Sint64)((SDL_GetTicksNS() - T.tap_time) / 1000000);
             got = SDL_WaitEventTimeout(&e, (Sint32)SDL_max(1, left));
+        } else if (C.on && (SDL_GetTicksNS() - C.last_move) / 1000000 < 200) {
+            got = SDL_WaitEventTimeout(&e, 40); /* to tell the view when the motion has stopped */
         } else if (long_press_due()) {
             const Sint64 left = LONG_PRESS_MS - (Sint64)((SDL_GetTicksNS() - T.down_time) / 1000000);
             got = SDL_WaitEventTimeout(&e, (Sint32)SDL_max(1, left));

@@ -63,10 +63,71 @@ enum class PixelFormat(internal val code: Int) {
 }
 
 /**
+ * What a page is loaded for ([Document.loadPage]) or layers are shown for ([Layers.applyIntent]). The intent
+ * selects the annotations drawn by their flags and the initial visibility of layers: the default configuration
+ * with its automatic states for the intent's event.
+ */
+enum class RenderIntent {
+    /** Annotations without the Hidden and NoView flags; automatic layer states for the View event. */
+    VIEW,
+
+    /** Annotations with the Print flag and without Hidden; automatic layer states for the Print event. */
+    PRINT,
+
+    /** Annotations as for [PRINT]; automatic layer states for the Export event. */
+    EXPORT,
+}
+
+/** Which annotations [Document.loadPage] draws, among those the intent selects. Popups are never drawn. */
+enum class AnnotationFilter {
+    NONE,
+    ALL,
+
+    /** Only form fields (widget annotations). */
+    FORMS,
+}
+
+/**
+ * An image the page draws. An image drawn twice is listed twice.
+ *
+ * @property matrix the image's unit square to page units, [a, b, c, d, e, f]
+ * @property width samples (also [height])
+ * @property stencil a mask painted with a colour
+ * @property mcid marked-content id in the page's content ([StructItem.mcid]); -1 when none
+ */
+class PageImage(
+    val x0: Double,
+    val y0: Double,
+    val x1: Double,
+    val y1: Double,
+    val matrix: DoubleArray,
+    val width: Int,
+    val height: Int,
+    val stencil: Boolean,
+    val mcid: Int,
+) {
+    override fun toString() = "PageImage($x0, $y0, $x1, $y1, matrix=${matrix.contentToString()}, " +
+        "$width x $height, stencil=$stencil, mcid=$mcid)"
+}
+
+/**
  * @property background 0xAARRGGBB painted first (default opaque white). With alpha 0 the bitmap's current
  *   pixels are the backdrop ([Page.renderInto] only); they must then be opaque.
  * @property threads 0 = the context's default; 1 = the calling thread only
  * @property thinLines false: lines thinner than a pixel are drawn 1 px opaque; true: by coverage
+ * @property layers which layers are shown; null: those of the intent the page was loaded with
+ * @property looks how the page looks. Images keep their colours under [looks] and [paper], except on a
+ *   page mostly covered by images (a scan); [contrast] and [levels] act on the finished pixels, images included.
+ * @property paper 0xRRGGBB the page's white becomes, every other colour scaled with it (0xFFFFFF: none); also
+ *   applied to the background
+ * @property textDarken 0-100: text drawn darker (0: as the file says)
+ * @property contrast 0-100: contrast raised
+ * @property levels 0: full colour; 2-256: levels of grey (with [Look.COLOR_PANEL]: per channel, 0 meaning 16)
+ * @property dither how colours between levels are drawn
+ * @property ditherX where the bitmap's top-left pixel lies in the whole page image at this scale (also
+ *   [ditherY]): ordered dither and the colour panel's layer then line up across tiles
+ *
+ * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
 data class RenderOptions(
     val background: Int = 0xFFFFFFFF.toInt(),
@@ -74,7 +135,38 @@ data class RenderOptions(
     val thinLines: Boolean = false,
     val format: PixelFormat = PixelFormat.RGBA_PREMULTIPLIED,
     val cancel: CancelToken? = null,
-)
+    val layers: Layers? = null,
+    val looks: Set<Look> = emptySet(),
+    val paper: Int = 0xFFFFFF,
+    val textDarken: Int = 0,
+    val contrast: Int = 0,
+    val levels: Int = 0,
+    val dither: Dither = Dither.ORDERED,
+    val ditherX: Int = 0,
+    val ditherY: Int = 0,
+) {
+    internal fun lookValues() = intArrayOf(
+        looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
+    )
+}
+
+/** How a page looks ([RenderOptions.looks]). */
+enum class Look(internal val bit: Int) {
+    /** Lightness inverted, hue kept: dark page, light text. */
+    NIGHT(1),
+
+    /** A colour e-paper panel: stronger colours, colour at half resolution, [RenderOptions.levels] per channel. */
+    COLOR_PANEL(2),
+}
+
+/** How colours between [RenderOptions.levels] are drawn. */
+enum class Dither(internal val code: Int) {
+    /** A fixed pattern: the same pixels in every tile. */
+    ORDERED(0),
+
+    /** Error diffusion: smoother, for whole pages. */
+    DIFFUSION(1),
+}
 
 /** Rendered pixels: [height] rows of [stride] bytes, 4 bytes per pixel in [format]. */
 class Bitmap(val width: Int, val height: Int, val stride: Int, val format: PixelFormat, val pixels: ByteArray) {
@@ -127,9 +219,36 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             return PageBox.of(v)
         }
 
-    /** Content that limits left out while loading or rendering (the C API's LP_DROP_* bits); 0 when none. */
+    /** Content that limits left out while loading or rendering so far: DROP_* bits; 0 when none. */
     val dropped: Int
         get() = withHandle { Native.pageDropped(it) }
+
+    /**
+     * Content that damage in the file kept from being read completely, from loading and from every render so far
+     * (images are decoded when drawn): PROBLEM_* bits; 0 for a page read without errors. See also
+     * [Document.repairs].
+     */
+    val problems: Int
+        get() = withHandle { Native.pageProblems(it) }
+
+    /** The link annotations, in drawing order. See [hit] for the link at a point. */
+    fun links(): List<Link> = withHandle { Native.pageLinks(it) }.list {
+        Link(double(), double(), double(), double(), quads(), action())
+    }
+
+    /** Every annotation as data, in drawing order, whatever the page was loaded to draw. */
+    fun annotations(): List<Annotation> = withHandle { Native.pageAnnots(it) }.list { annotation() }
+
+    /**
+     * The contents of the file attached to annotation [index] of [annotations]; null when it has none or it cannot
+     * be read.
+     */
+    fun annotationFile(index: Int): ByteArray? = withHandle { Native.pageAnnotFile(it, index) }
+
+    /** The images the page draws, in drawing order. Hidden layers are left out. */
+    fun images(): List<PageImage> = withHandle { Native.pageImages(it) }.list {
+        PageImage(double(), double(), double(), double(), DoubleArray(6) { double() }, int(), int(), bool(), int())
+    }
 
     /** Renders the page fitted to [width] pixels wide (see [PageBox.fitMatrix]). */
     fun render(width: Int, zoom: Double = 1.0, options: RenderOptions = RenderOptions()): Bitmap {
@@ -153,10 +272,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         val pixels = ByteArray(width * height * 4)
         withHandle { h ->
             withCancel(options.cancel) { c ->
-                Native.pageRender(
-                    h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
-                    options.threads, options.thinLines, c,
-                )
+                withLayers(options.layers) { l ->
+                    Native.pageRender(
+                        h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
+                        options.threads, options.thinLines, options.lookValues(), c, l,
+                    )
+                }
             }
         }
         return Bitmap(width, height, width * 4, options.format, pixels)
@@ -178,10 +299,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         require(matrix.size == 6) { "matrix needs 6 values" }
         withHandle { h ->
             withCancel(options.cancel) { c ->
-                Native.pageRenderBuffer(
-                    h, buffer, width, height, stride, options.format.code, matrix, options.background,
-                    options.threads, options.thinLines, c,
-                )
+                withLayers(options.layers) { l ->
+                    Native.pageRenderBuffer(
+                        h, buffer, width, height, stride, options.format.code, matrix, options.background,
+                        options.threads, options.thinLines, options.lookValues(), c, l,
+                    )
+                }
             }
         }
     }
@@ -191,4 +314,36 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
      * [Status.UNSUPPORTED] when the page was loaded without text.
      */
     fun text(): Text = withHandle { Text(Native.pageText(it)) }
+
+    companion object {
+        // [dropped] bits: content a limit left out.
+        const val DROP_MESH_SIZE = 1
+        const val DROP_SHADING_COUNT = 2
+        const val DROP_DASH_COUNT = 4
+        const val DROP_FORM_DEPTH = 8
+        const val DROP_MASK_DEPTH = 16
+        const val DROP_PATTERN_DEPTH = 32
+        const val DROP_GROUP_DEPTH = 64
+
+        /** [problems]: unknown operators or malformed tokens in the page's content. */
+        const val PROBLEM_CONTENT_SYNTAX = 1
+
+        /**
+         * [problems]: a font, image, form, graphics state, colour space, pattern or shading the content names is
+         * missing.
+         */
+        const val PROBLEM_MISSING_RESOURCE = 2
+
+        /** [problems]: content stream data damaged or cut short. */
+        const val PROBLEM_STREAM_DATA = 4
+
+        /** [problems]: a content stream of the page is missing. */
+        const val PROBLEM_MISSING_CONTENT = 8
+
+        /** [problems]: an image that cannot be decoded. */
+        const val PROBLEM_IMAGE = 16
+
+        /** [problems]: an embedded font that cannot be read: a substitute font is used. */
+        const val PROBLEM_FONT = 32
+    }
 }

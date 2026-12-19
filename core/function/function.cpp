@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <string_view>
+#include <unordered_map>
 
 #include "syntax/lexer.h"
 
@@ -270,6 +271,7 @@ public:
         if (p == src.size()) return false;
         ++p;
         if (!block(src, p, 0) || code.size() > kMaxCode) return false;
+        canonicalize();
         foldRuns();
         compileRegs();
         return true;
@@ -284,7 +286,12 @@ public:
 
     void evalBatch(const float* in, float* out, int n) const override {
         if (!compiled) { PdfFunction::evalBatch(in, out, n); return; }
-        for (int i = 0; i < n; i += kLanes) runLanes(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kLanes, n - i));
+        if (rcode.size() >= kWideCode && n > kLanes) {
+            for (int i = 0; i < n; i += kWideLanes)
+                runLanes<kWideLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kWideLanes, n - i));
+            return;
+        }
+        for (int i = 0; i < n; i += kLanes) runLanes<kLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kLanes, n - i));
     }
 
     void runStack(const float* x, float* out) const {
@@ -371,16 +378,21 @@ public:
     // Registers 0..kHomes-1 hold stack slot i at block boundaries (if, ifelse, repeats); constants and
     // temporaries follow.
     static constexpr int kHomes = 100, kMaxRegs = 512;
-    enum ROp : uint8_t { rMov = 200, rBrz, rJump, rRepeat, rRepeatEnd };
+    enum ROp : uint8_t { rMov = 200, rBrz, rJump, rRepeat, rRepeatEnd, rLoadK, rAddK, rMulK };
     struct RInstr {
         uint8_t op;      // PsOp (arithmetic) or ROp
         uint16_t d, a, b;
         uint32_t to;     // rBrz / rJump / rRepeatEnd: target; rRepeat: count. rRepeat / rRepeatEnd: d = depth
                          // rBrz: b = 1 for ifelse (its then-part ends with the rJump at to - 1)
+                         // rLoadK: d = pool[to]; rAddK, rMulK: d = a + / * pool[to]
     };
     bool compiled = false;
     std::vector<RInstr> rcode;
     std::vector<double> consts;  // registers kHomes .. kHomes + consts.size() - 1
+    std::vector<double> pool;    // constants past those, loaded where they are used
+    std::unordered_map<uint64_t, uint32_t> constAt, poolAt;
+    static constexpr size_t kMaxConstRegs = 160;
+    static constexpr uint16_t kNoReg = 0xFFFF;
     std::vector<uint16_t> outRegs;
 
     void runRegs(const float* x, float* out) const {
@@ -397,6 +409,9 @@ public:
             const RInstr& J = *I++;
             switch (J.op) {
                 case rMov: R[J.d] = R[J.a]; break;
+                case rLoadK: R[J.d] = pool[J.to]; break;
+                case rAddK: R[J.d] = R[J.a] + pool[J.to]; break;
+                case rMulK: R[J.d] = R[J.a] * pool[J.to]; break;
                 case rBrz: if (R[J.a] == 0) I = base + J.to; break;
                 case rJump: I = base + J.to; break;
                 case rRepeat:
@@ -434,10 +449,28 @@ public:
     // kLanes points in lockstep: the same instructions, with a mask of the lanes each branch applies to.
     // Arithmetic runs on every lane (it has no side effects); only the moves into home registers, which carry
     // values past a branch or a repeat, are masked. A lane whose repeat has converged drops out of the mask.
-    static constexpr int kLanes = 16;
-    void runLanes(const float* in, float* out, int n) const {
-        constexpr int L = kLanes;
+    // Long programs run on wider batches.
+    static constexpr int kLanes = 16, kWideLanes = 64;
+    static constexpr size_t kWideCode = 4096;  // instructions
+    // Brent's cycle search over a repeat's state without its counter, one per evaluation (or lane).
+    struct CycleSearch {
+        double snap[kHomes], count = 0;
+        uint32_t since = 0, power = 1;  // passes since the snapshot; the next snapshot is taken after 'power'
+        bool snapped = false, off = false;
+    };
+    template <int L>
+    struct LaneWork {
         double R[kMaxRegs][L], seen[kHomes][L];
+        CycleSearch cs[L];
+        int32_t stopIn[L];
+        double bonus[L];
+    };
+    template <int L>
+    void runLanes(const float* in, float* out, int n) const {
+        static thread_local std::unique_ptr<LaneWork<L>> work;
+        if (!work) work = std::make_unique<LaneWork<L>>();
+        auto& R = work->R;
+        auto& seen = work->seen;
         for (int l = 0; l < L; ++l) {
             float x[16];
             clipIn(in + size_t(std::min(l, n - 1)) * size_t(nIn), x);
@@ -445,17 +478,17 @@ public:
         }
         for (size_t c = 0; c < consts.size(); ++c)
             for (int l = 0; l < L; ++l) R[kHomes + c][l] = consts[c];
-        struct Frame { uint32_t saved, elseMask, elseAt, merge, left; };
+        struct Frame { uint64_t saved, elseMask; uint32_t elseAt, merge, left; };
         Frame F[96];
         // the repeat with a counter running now (it holds no other repeat): per lane, its cycle search, and for
         // a lane that found its period, the passes it still runs before taking the skip and stopping
         int counter = -1;
-        CycleSearch cs[L];
-        int32_t stopIn[L];
-        double bonus[L];
+        auto& cs = work->cs;
+        auto& stopIn = work->stopIn;
+        auto& bonus = work->bonus;
         int fp = 0;
-        const uint32_t all = n >= 32 ? ~0u : (1u << n) - 1;
-        uint32_t M = all;
+        const uint64_t all = n >= 64 ? ~uint64_t(0) : (uint64_t(1) << n) - 1;
+        uint64_t M = all;
         const size_t N = rcode.size();
         for (size_t pc = 0;;) {
             while (fp && pc == F[fp - 1].merge) M = F[--fp].saved;
@@ -470,11 +503,19 @@ public:
                         for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l];
                     }
                     break;
+                case rAddK: { const double v = pool[J.to]; for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] + v; break; }
+                case rMulK: { const double v = pool[J.to]; for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] * v; break; }
+                case rLoadK: {
+                    const double v = pool[J.to];
+                    for (int l = 0; l < L; ++l)
+                        if (J.d >= kHomes || (M >> l & 1)) R[J.d][l] = v;
+                    break;
+                }
                 case rBrz: {
-                    uint32_t T = 0;
-                    for (int l = 0; l < L; ++l) T |= uint32_t(R[J.a][l] != 0) << l;
+                    uint64_t T = 0;
+                    for (int l = 0; l < L; ++l) T |= uint64_t(R[J.a][l] != 0) << l;
                     T &= M;
-                    const uint32_t Fm = M & ~T;
+                    const uint64_t Fm = M & ~T;
                     if (fp >= 95) return runEach(in, out, n);
                     if (!J.b) {  // if
                         if (!T) { pc = J.to; break; }
@@ -509,10 +550,10 @@ public:
                     break;
                 case rRepeatEnd: {
                     Frame& f = F[fp - 1];
-                    uint32_t moved = 0;
+                    uint64_t moved = 0;
                     for (int k = 0; k < J.d; ++k)
                         for (int l = 0; l < L; ++l) {
-                            moved |= uint32_t(R[k][l] != seen[k][l]) << l;
+                            moved |= uint64_t(R[k][l] != seen[k][l]) << l;
                             seen[k][l] = R[k][l];
                         }
                     M &= moved;  // lanes whose block changed nothing are done
@@ -520,7 +561,7 @@ public:
                         for (int l = 0; l < L; ++l) {
                             if (!(M >> l & 1)) continue;
                             if (stopIn[l] >= 0) {
-                                if (--stopIn[l] == 0) { R[counter][l] += bonus[l]; M &= ~(1u << l); }
+                                if (--stopIn[l] == 0) { R[counter][l] += bonus[l]; M &= ~(uint64_t(1) << l); }
                                 continue;
                             }
                             double h[kHomes];
@@ -531,7 +572,7 @@ public:
                             // the passes left after the skip still run; then the lane stops with the skipped ones added
                             stopIn[l] = int32_t(f.left - 1 - skip);
                             bonus[l] = add;
-                            if (stopIn[l] == 0) { R[counter][l] += add; M &= ~(1u << l); }
+                            if (stopIn[l] == 0) { R[counter][l] += add; M &= ~(uint64_t(1) << l); }
                         }
                     }
                     if (--f.left == 0 || M == 0) { M = F[--fp].saved; counter = -1; }
@@ -543,6 +584,27 @@ public:
                 case kMul: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] * R[J.b][l]; break;
                 case kLt: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] < R[J.b][l]; break;
                 case kGe: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] >= R[J.b][l]; break;
+                case kGt: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] > R[J.b][l]; break;
+                case kLe: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] <= R[J.b][l]; break;
+                case kEq: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] == R[J.b][l]; break;
+                case kNe: for (int l = 0; l < L; ++l) R[J.d][l] = R[J.a][l] != R[J.b][l]; break;
+                case kNeg: for (int l = 0; l < L; ++l) R[J.d][l] = -R[J.a][l]; break;
+                case kAbs: for (int l = 0; l < L; ++l) R[J.d][l] = std::fabs(R[J.a][l]); break;
+                case kDiv:
+                    for (int l = 0; l < L; ++l) {
+                        const double bv = R[J.b][l];
+                        R[J.d][l] = bv != 0 ? R[J.a][l] / bv : 0;
+                    }
+                    break;
+                case kMod: case kIdiv:
+                    if (J.op == kMod && J.b >= kHomes && J.b < tempBase() && modByConst<L>(R[J.a], R[J.d], consts[size_t(J.b - kHomes)]))
+                        break;
+                    for (int l = 0; l < L; ++l) {
+                        const int64_t ia = psInt(R[J.a][l]), ib = psInt(R[J.b][l]);
+                        R[J.d][l] = ib == 0 ? 0 : J.op == kMod ? double(ia % ib) : double(ia / ib);
+                    }
+                    break;
+                case kCvi: case kTruncate: for (int l = 0; l < L; ++l) R[J.d][l] = std::trunc(R[J.a][l]); break;
                 default:
                     if (psBinary(PsOp(J.op))) for (int l = 0; l < L; ++l) R[J.d][l] = psApply2(PsOp(J.op), R[J.a][l], R[J.b][l]);
                     else for (int l = 0; l < L; ++l) R[J.d][l] = psApply1(PsOp(J.op), R[J.a][l]);
@@ -554,6 +616,24 @@ public:
             clipOut(o);
         }
     }
+    // x mod c on every lane, when every x is an integer below 2^31 and c a non-zero integer; false otherwise.
+    template <int L>
+    static bool modByConst(const double* a, double* d, double c) {
+        const double m = std::fabs(c);
+        if (!(m >= 1 && m < 2147483648.0) || m != std::trunc(m)) return false;
+        bool simple = true;
+        for (int l = 0; l < L; ++l) simple &= a[l] == std::trunc(a[l]) && std::fabs(a[l]) < 2147483648.0;
+        if (!simple) return false;
+        const double inv = 1.0 / m;
+        for (int l = 0; l < L; ++l) {
+            const double x = std::fabs(a[l]);
+            double r = x - std::trunc(x * inv) * m;
+            r += r < 0 ? m : 0.0;
+            r -= r >= m ? m : 0.0;
+            d[l] = std::copysign(r, a[l]) + 0.0;  // the sign of x, as the integer operator; never -0
+        }
+        return true;
+    }
     void runEach(const float* in, float* out, int n) const {
         for (int i = 0; i < n; ++i) eval(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut));
     }
@@ -563,17 +643,26 @@ public:
     struct Comp {
         std::vector<Val> st;
         std::vector<int> refs = std::vector<int>(kMaxRegs, 0);
-        std::vector<uint16_t> freeT;
+        std::vector<uint16_t> freeT, loaded;  // loaded: temporaries holding pool constants for one instruction
         int nextT = 0;
         bool ok = true;
     };
 
+    static uint64_t bitsOf(double v) { uint64_t b; std::memcpy(&b, &v, sizeof b); return b; }
+    // The register of a constant, or kNoReg once the constant registers are taken.
     uint16_t constReg(Comp& C, double v) {
-        for (size_t i = 0; i < consts.size(); ++i)
-            if (std::memcmp(&consts[i], &v, sizeof v) == 0) return uint16_t(kHomes + i);
+        const auto it = constAt.find(bitsOf(v));
+        if (it != constAt.end()) return uint16_t(kHomes + it->second);
+        if (consts.size() >= kMaxConstRegs) return kNoReg;
         if (kHomes + int(consts.size()) >= kMaxRegs - C.nextT) { C.ok = false; return 0; }
+        constAt.emplace(bitsOf(v), uint32_t(consts.size()));
         consts.push_back(v);
         return uint16_t(kHomes + consts.size() - 1);
+    }
+    uint32_t poolIndex(double v) {
+        const auto [it, added] = poolAt.emplace(bitsOf(v), uint32_t(pool.size()));
+        if (added) pool.push_back(v);
+        return it->second;
     }
     int tempBase() const { return kHomes + int(consts.size()); }
     uint16_t newTemp(Comp& C) {
@@ -593,7 +682,20 @@ public:
         if (v.r >= kHomes && v.r < tempBase()) return;  // constant register
         if (--C.refs[v.r] == 0) C.freeT.push_back(v.r);
     }
-    uint16_t regOf(Comp& C, const Val& v) { return v.k ? constReg(C, v.c) : v.r; }
+    uint16_t regOf(Comp& C, const Val& v) {
+        if (!v.k) return v.r;
+        const uint16_t r = constReg(C, v.c);
+        if (r != kNoReg || !C.ok) return r;
+        const uint16_t t = newTemp(C);
+        rcode.push_back({rLoadK, t, 0, 0, poolIndex(v.c)});
+        C.loaded.push_back(t);
+        return t;
+    }
+    // Frees the temporaries regOf loaded pool constants into, once the instruction reading them is out.
+    void release(Comp& C) {
+        C.freeT.insert(C.freeT.end(), C.loaded.begin(), C.loaded.end());
+        C.loaded.clear();
+    }
     void push(Comp& C, Val v) { hold(C, v); C.st.push_back(v); }
     Val pop(Comp& C) { Val v = C.st.back(); C.st.pop_back(); drop(C, v); return v; }
 
@@ -613,7 +715,9 @@ public:
         for (size_t i = 0; i < n && C.ok; ++i) {
             Val v = C.st[i];
             if (!v.k && v.r == i) continue;
-            rcode.push_back({rMov, uint16_t(i), regOf(C, v), 0, 0});
+            const uint16_t k = v.k ? constReg(C, v.c) : v.r;
+            if (k == kNoReg) rcode.push_back({rLoadK, uint16_t(i), 0, 0, poolIndex(v.c)});
+            else rcode.push_back({rMov, uint16_t(i), k, 0, 0});
             drop(C, v);
             C.st[i] = Val{false, 0, uint16_t(i)};
         }
@@ -693,8 +797,10 @@ public:
                     }
                     settle(C);
                     const size_t d0 = C.st.size();
+                    const uint16_t condReg = regOf(C, cond);
                     const size_t brz = rcode.size();
-                    rcode.push_back({rBrz, 0, regOf(C, cond), uint16_t(I.op == kIfElse), 0});
+                    rcode.push_back({rBrz, 0, condReg, uint16_t(I.op == kIfElse), 0});
+                    release(C);
                     drop(C, cond);
                     if (I.op == kIf) {
                         if (!compileRange(C, pc + 1, I.to)) return false;
@@ -755,12 +861,28 @@ public:
                         }
                     } else if (psBinary(I.op)) {
                         if (depth < 2) return false;
-                        Val b = pop(C), a = pop(C);
-                        if (a.k && b.k) push(C, Val{true, psApply2(I.op, a.c, b.c), 0});
-                        else {
-                            uint16_t ra = regOf(C, a), rb = regOf(C, b);
-                            uint16_t t = newTemp(C);
+                        const Val b = C.st.back(), a = C.st[depth - 2];
+                        if (a.k && b.k) {
+                            pop(C);
+                            pop(C);
+                            push(C, Val{true, psApply2(I.op, a.c, b.c), 0});
+                        } else if ((I.op == kAdd || I.op == kMul) && (a.k || b.k) && constReg(C, a.k ? a.c : b.c) == kNoReg && C.ok) {
+                            // a constant past the registers, folded into the operation (both are symmetric)
+                            pop(C);
+                            pop(C);
+                            const Val& k = a.k ? a : b;
+                            const Val& r = a.k ? b : a;
+                            const uint16_t t = newTemp(C);
+                            rcode.push_back({uint8_t(I.op == kAdd ? rAddK : rMulK), t, r.r, 0, poolIndex(k.c)});
+                            push(C, Val{false, 0, t});
+                        } else {
+                            // operand registers first: a loaded constant must not take the other operand's
+                            const uint16_t ra = regOf(C, a), rb = regOf(C, b);
+                            pop(C);
+                            pop(C);
+                            const uint16_t t = newTemp(C);
                             rcode.push_back({uint8_t(I.op), t, ra, rb, 0});
+                            release(C);
                             push(C, Val{false, 0, t});
                         }
                     } else {
@@ -779,10 +901,11 @@ public:
         if (!compileRange(C, 0, code.size()) || int(C.st.size()) < nOut) {
             rcode.clear();
             consts.clear();
+            pool.clear();
             return;
         }
         for (int i = 0; i < nOut; ++i) outRegs.push_back(regOf(C, C.st[C.st.size() - size_t(nOut) + size_t(i)]));
-        if (!C.ok) { rcode.clear(); consts.clear(); outRegs.clear(); return; }
+        if (!C.ok) { rcode.clear(); consts.clear(); pool.clear(); outRegs.clear(); return; }
         for (size_t i = 0; i < rcode.size(); ++i)
             if (rcode[i].op == rRepeat) rcode[i].a = uint16_t(findCounter(i) + 1);
         compiled = true;
@@ -837,6 +960,14 @@ public:
                         break;
                     }
                     case rJump: break;
+                    case rLoadK: write(J.d, Free); break;
+                    case rAddK: case rMulK: {
+                        if (!readOk(J.a)) { ok = false; break; }
+                        const double v = pool[J.to];
+                        const bool step = J.op == rAddK && std::isfinite(v) && v == std::trunc(v) && std::fabs(v) < 1e9;
+                        write(J.d, st[J.a] == Free ? uint8_t(Free) : st[J.a] == Aff && step ? uint8_t(Aff) : uint8_t(Oth));
+                        break;
+                    }
                     case rMov:
                         if (!readOk(J.a)) { ok = false; break; }
                         write(J.d, st[J.a]);
@@ -866,12 +997,6 @@ public:
         return -1;
     }
 
-    // Brent's cycle search over a repeat's state without its counter, one per evaluation (or lane).
-    struct CycleSearch {
-        double snap[kHomes], count = 0;
-        uint32_t since = 0, power = 1;  // passes since the snapshot; the next snapshot is taken after 'power'
-        bool snapped = false, off = false;
-    };
     // At the end of a pass, with 'left' passes still to run after it: if the state (but the counter) is back to
     // the snapshot's, returns how many passes can be skipped and what they add to the counter. Exact: the counter
     // only adds integers, and stays below 2^53.
@@ -911,6 +1036,78 @@ private:
         if (a.op == kPush) return std::memcmp(&a.v, &b.v, sizeof a.v) == 0;
         if (a.op == kIf || a.op == kIfElse || a.op == kJump) return a.to - ia == b.to - ib;
         return true;
+    }
+
+    static bool intConst(const PsInstr& I, int& v) {
+        if (I.op != kPush || !(std::fabs(I.v) < 1e6f) || I.v != std::trunc(I.v)) return false;
+        v = int(I.v);
+        return true;
+    }
+
+    // Rewrites equivalent spellings of the same operations into one form, with the same result for every
+    // input. Never across a jump target.
+    void canonicalize() {
+        const size_t n = code.size();
+        std::vector<uint8_t> target(n + 1, 0);
+        for (const PsInstr& I : code)
+            if (I.op == kIf || I.op == kIfElse || I.op == kJump) target[std::min<size_t>(I.to, n)] = 1;
+        std::vector<PsInstr> out;
+        out.reserve(n);
+        std::vector<uint32_t> map(n + 1, 0);
+        size_t barrier = 0;
+        auto tail = [&](size_t k) -> PsInstr* { return out.size() >= barrier + k ? &out[out.size() - k] : nullptr; };
+        for (size_t i = 0; i <= n; ++i) {
+            if (target[i]) barrier = out.size();
+            map[i] = uint32_t(out.size());
+            if (i == n) break;
+            out.push_back(code[i]);
+            for (bool again = true; again;) {
+                again = false;
+                PsInstr* a = tail(2);
+                PsInstr* b = tail(1);
+                if (!a || !b) break;
+                int v1, v2;
+                if (a->op == kExch) {
+                    PsOp r = b->op;
+                    switch (b->op) {
+                        case kAdd: case kMul: case kEq: case kNe: case kAnd: case kOr: case kXor: break;
+                        case kGt: r = kLt; break;
+                        case kLt: r = kGt; break;
+                        case kGe: r = kLe; break;
+                        case kLe: r = kGe; break;
+                        case kExch: out.resize(out.size() - 2); again = true; continue;
+                        default: r = kPush;
+                    }
+                    if (r != kPush) { out.resize(out.size() - 1); out.back() = {r, 0, 0}; again = true; }
+                } else if (a->op == kPush && b->op == kNeg) {
+                    a->v = -a->v;
+                    out.pop_back();
+                    again = true;
+                } else if (a->op == kPush && b->op == kSub) {
+                    a->v = -a->v;
+                    b->op = kAdd;
+                    again = true;
+                } else if (b->op == kIndex && intConst(*a, v1) && v1 == 0) {
+                    out.pop_back();
+                    out.back() = {kDup, 0, 0};
+                    again = true;
+                } else if (b->op == kCopy && intConst(*a, v1) && v1 == 1) {
+                    out.pop_back();
+                    out.back() = {kDup, 0, 0};
+                    again = true;
+                } else if (b->op == kRoll && intConst(*a, v2)) {
+                    PsInstr* c = tail(3);
+                    if (!c || !intConst(*c, v1) || v1 <= 0) break;
+                    const int j = ((v2 % v1) + v1) % v1;
+                    if (j == 0) { out.resize(out.size() - 3); again = true; }
+                    else if (v1 == 2) { out.resize(out.size() - 2); out.back() = {kExch, 0, 0}; again = true; }
+                    else a->v = float(j);
+                }
+            }
+        }
+        for (PsInstr& I : out)
+            if (I.op == kIf || I.op == kIfElse || I.op == kJump) I.to = map[std::min<size_t>(I.to, n)];
+        code.swap(out);
     }
 
     // Folds runs of identical blocks (an unrolled loop: the language has none) into one block run up to n

@@ -77,6 +77,9 @@ typedef struct lp_context_options {
     int threads;          /* default threads per call; 0 = number of cores                                */
     const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
     size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+    const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
+                          /* missing; NULL = none. Best in a folder the system may clear and does not back up */
+    uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
 } lp_context_options;
 
 LP_API void lp_context_options_init(lp_context_options* options);
@@ -84,8 +87,13 @@ LP_API void lp_context_options_init(lp_context_options* options);
 LP_API lp_status lp_context_create(const lp_context_options* options, lp_context** out);
 /* Documents opened in the context keep it alive until they are closed. */
 LP_API void lp_context_destroy(lp_context* ctx);
-/* Frees decoded images until each open document keeps at most target_bytes (for a memory warning). */
+/* Frees decoded images, and fonts no open page uses, until each open document keeps at most target_bytes of
+   each (for a memory warning). Fonts no open page uses are also dropped on their own beyond a fixed amount. */
 LP_API void lp_context_trim(lp_context* ctx, size_t target_bytes);
+/* Empties the disk cache (LP_ERR_UNSUPPORTED without one). Waits for writes in progress. */
+LP_API lp_status lp_context_clear_disk_cache(lp_context* ctx);
+/* Bytes the disk cache uses, after the writes in progress; 0 without one. */
+LP_API uint64_t lp_context_disk_cache_usage(lp_context* ctx);
 
 /* ---- document --------------------------------------------------------------------------------------- */
 
@@ -110,7 +118,7 @@ LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* passwo
 /* data must stay valid until release(user) is called, when the document is gone; release may be NULL. */
 LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
                                          void (*release)(void* user), void* user, lp_document** out);
-/* reader->close, if set, is called exactly once: when the call fails, or when the document is gone. */
+/* reader->close, if set, is called exactly once, at the latest when the document is gone. */
 LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const char* password,
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */
@@ -133,8 +141,55 @@ LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
    changes it. It is computed from part of the file's bytes, quickly for files of any size, so it is not a
    checksum of the whole file. */
 LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
+
+typedef enum lp_file_state {
+    LP_FILE_UNCHANGED = 0,
+    LP_FILE_CHANGED = 1,  /* its size or modification time differs, or another file now has its path       */
+    LP_FILE_MISSING = 2,  /* nothing has its path any more                                                    */
+    LP_FILE_UNKNOWN = 3   /* opened from memory or a reader, or the file cannot be examined                   */
+} lp_file_state;
+
+/* Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close
+   the document and open the file again to see the new version. */
+LP_API lp_file_state lp_document_file_state(lp_document* doc);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
+
+/* How the file asks to be shown at first (/PageLayout, /PageMode, /ViewerPreferences). An app may use these as
+   the document's defaults; the reader's own choice wins. */
+typedef enum lp_page_layout {
+    LP_PAGE_LAYOUT_UNSET = 0,         /* the file does not say                                               */
+    LP_PAGE_LAYOUT_SINGLE_PAGE = 1,   /* one page at a time                                                  */
+    LP_PAGE_LAYOUT_ONE_COLUMN = 2,    /* pages in one continuous column                                      */
+    LP_PAGE_LAYOUT_TWO_COLUMN_LEFT = 3,  /* continuous, two pages side by side, odd pages on the left        */
+    LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT = 4, /* continuous, two side by side, odd pages on the right             */
+    LP_PAGE_LAYOUT_TWO_PAGE_LEFT = 5,    /* two pages at a time, odd pages on the left                       */
+    LP_PAGE_LAYOUT_TWO_PAGE_RIGHT = 6    /* two pages at a time, odd pages on the right                      */
+} lp_page_layout;
+
+typedef enum lp_page_mode {
+    LP_PAGE_MODE_UNSET = 0,           /* the file does not say (UseNone)                                     */
+    LP_PAGE_MODE_NONE = 1,            /* no panel open                                                       */
+    LP_PAGE_MODE_OUTLINES = 2,        /* the outline (bookmarks) panel open                                  */
+    LP_PAGE_MODE_THUMBNAILS = 3,      /* the page thumbnails open                                            */
+    LP_PAGE_MODE_FULL_SCREEN = 4,     /* full screen                                                         */
+    LP_PAGE_MODE_LAYERS = 5,          /* the layers panel open                                               */
+    LP_PAGE_MODE_ATTACHMENTS = 6      /* the attachments panel open                                          */
+} lp_page_mode;
+
+typedef struct lp_viewer_prefs {
+    uint32_t size;
+    int right_to_left;      /* 1: pages are read right to left (/Direction /R2L): spreads and page order    */
+    int page_layout;        /* lp_page_layout                                                               */
+    int page_mode;          /* lp_page_mode                                                                 */
+    int display_title;      /* 1: show the document's title rather than the file name (/DisplayDocTitle)    */
+    int fit_window;         /* 1: size the window to the first page (/FitWindow)                            */
+    int hide_toolbar, hide_menubar, hide_window_ui; /* /HideToolbar, /HideMenubar, /HideWindowUI            */
+} lp_viewer_prefs;
+
+LP_API void lp_viewer_prefs_init(lp_viewer_prefs* prefs);
+/* Everything 0 when the file says nothing. */
+LP_API lp_status lp_document_viewer_prefs(lp_document* doc, lp_viewer_prefs* out);
 
 typedef struct lp_page_box {
     uint32_t size;
@@ -145,6 +200,9 @@ typedef struct lp_page_box {
 LP_API void lp_page_box_init(lp_page_box* box);
 /* Page geometry without interpreting the page. index is 0-based. */
 LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
+/* The size in pixels of the thumbnail image the file stores for a page, without loading the page; 0 x 0
+   when it has none. */
+LP_API lp_status lp_document_thumbnail_size(lp_document* doc, int index, int* width, int* height);
 
 /* ---- repair report ---------------------------------------------------------------------------------- */
 
@@ -281,7 +339,29 @@ typedef struct lp_render_params {
     int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
+    /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
+    /* by images (a scan); contrast and levels act on the finished pixels, images included.                */
+    uint32_t look;        /* LP_LOOK_* bits                                                               */
+    uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
+                          /* (default 0xFFFFFF: none); also applied to the background                     */
+    int text_darken;      /* 0-100: text drawn darker (0: as the file says)                                */
+    int contrast;         /* 0-100: contrast raised                                                       */
+    int levels;           /* 0: full colour; 2-256: levels of grey (with LP_LOOK_COLOR_PANEL: per channel, */
+                          /* 0 meaning 16)                                                                */
+    int dither;           /* LP_DITHER_*: how colours between levels are drawn                            */
+    int dither_x, dither_y; /* where the bitmap's top-left pixel lies in the whole page image at this     */
+                          /* scale: ordered dither and the colour panel's layer then line up across tiles  */
 } lp_render_params;
+
+enum {
+    LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
+    LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
+                             /* levels per channel                                                         */
+};
+enum {
+    LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
+    LP_DITHER_DIFFUSION = 1  /* error diffusion: smoother, for whole pages                                  */
+};
 
 LP_API void lp_render_params_init(lp_render_params* params);
 /* The matrix that fits the page's rotated box to width_px pixels wide, magnified zoom times around the
@@ -295,6 +375,9 @@ LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+/* Draws the thumbnail image the file stores for a page (lp_document_thumbnail_size), scaled to fill dst, on
+   white, without loading the page. LP_ERR_FORMAT when the page has none or it cannot be read. */
+LP_API lp_status lp_document_thumbnail(lp_document* doc, int index, lp_bitmap* dst);
 
 /* ---- images ------------------------------------------------------------------------------------------ */
 
@@ -737,10 +820,14 @@ typedef struct lp_form_info {
     int has_calculations;  /* fields whose values a script computes (calculate actions, calculation order) */
     int has_scripts;       /* fields with keystroke, format or validate JavaScript                         */
     int field_count;       /* AcroForm fields that hold a value (not their parents)                        */
+    int has_document_scripts; /* other JavaScript: document-level scripts, the open action, document and     */
+                              /* page actions, annotation and button actions, bookmarks; with or without a   */
+                              /* form                                                                        */
 } lp_form_info;
 
 /* The engine does not run JavaScript: with has_calculations, computed values in the file may be stale; with
-   has_scripts, formatting and checks of values are not applied. */
+   has_scripts, formatting and checks of values are not applied; with has_document_scripts, what those scripts
+   do (on opening, on clicks) does not happen. */
 LP_API void lp_form_info_init(lp_form_info* info);
 LP_API lp_status lp_document_form_info(lp_document* doc, lp_form_info* out);
 
@@ -807,6 +894,105 @@ LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const cha
                                 const char** display);
 LP_API void lp_field_widget_init(lp_field_widget* widget);
 LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
+
+/* ---- signatures ------------------------------------------------------------------------------------- */
+
+/* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+   Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+   list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
+   ordered by the revision they sign; those that sign none come last. */
+typedef struct lp_signatures lp_signatures;
+
+typedef enum lp_signature_kind {
+    LP_SIGNATURE_APPROVAL = 0,
+    LP_SIGNATURE_CERTIFICATION,  /* DocMDP: limits what later revisions may change                       */
+    LP_SIGNATURE_USAGE_RIGHTS,   /* /Perms /UR3: enables features in some viewers                        */
+    LP_SIGNATURE_TIMESTAMP       /* a document time stamp                                                */
+} lp_signature_kind;
+
+typedef enum lp_signature_source {
+    LP_SIGNATURE_FROM_FIELD = 0, /* a signature field of the form                                        */
+    LP_SIGNATURE_FROM_PAGE,      /* a signature widget on a page that the form does not list             */
+    LP_SIGNATURE_FROM_PERMS      /* only in the catalog's /Perms                                          */
+} lp_signature_source;
+
+enum {                           /* what revisions after the signed one changed                           */
+    LP_SIGNATURE_CHANGED_FORM = 1,         /* field values, fields added or removed                      */
+    LP_SIGNATURE_CHANGED_ANNOTATIONS = 2,  /* annotations other than form widgets                        */
+    LP_SIGNATURE_CHANGED_SIGNATURES = 4,   /* signature fields, their values and appearances              */
+    LP_SIGNATURE_CHANGED_DSS = 8,          /* validation data (document security store)                  */
+    LP_SIGNATURE_CHANGED_CONTENT = 16,     /* page contents, resources, sizes or the page tree           */
+    LP_SIGNATURE_CHANGED_OTHER = 32
+};
+
+typedef enum lp_signature_verdict {
+    LP_SIGNATURE_UNCHANGED = 0,  /* nothing changed after it (or it signs no revision)                   */
+    LP_SIGNATURE_CHANGED_ALLOWED,/* only what its kind, or the document's certification, permits          */
+    LP_SIGNATURE_CHANGED_NOT_ALLOWED
+} lp_signature_verdict;
+
+typedef struct lp_signature {
+    uint32_t size;
+    lp_signature_kind kind;
+    lp_signature_source source;
+    const char* field_name;    /* fully qualified; "" for /Perms                                          */
+    int is_signed;             /* the field has a signature value                                         */
+    const char* signer;        /* /Name, else the common name of the signing certificate                  */
+    const char* time;          /* /M as written, else the CMS signing time as "D:YYYYMMDDHHmmSSZ"        */
+    const char* reason;
+    const char* location;
+    const char* contact;
+    const char* filter;        /* e.g. "Adobe.PPKLite"                                                    */
+    const char* sub_filter;    /* e.g. "adbe.pkcs7.detached", "ETSI.CAdES.detached"                       */
+    int mdp_level;             /* certification: 1 no changes, 2 form filling and signing, 3 also        */
+                               /* annotations; 0 otherwise                                                */
+    int widget_count;
+    int revision;              /* 0-based revision the byte range ends with; -1 when none                 */
+    int byte_range_ok;         /* two ranges from the file start around the /Contents string             */
+    int covers_revision;       /* byte_range_ok and it ends where a revision ends                          */
+    uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
+    lp_signature_verdict verdict;
+} lp_signature;
+
+typedef struct lp_signature_widget {
+    uint32_t size;
+    int page;                  /* 0-based; -1 when not found                                              */
+    double x0, y0, x1, y1;     /* page units                                                              */
+    int visible;               /* a non-empty rectangle, not hidden                                       */
+} lp_signature_widget;
+
+LP_API lp_status lp_document_signatures(lp_document* doc, lp_signatures** out);
+LP_API void lp_signatures_close(lp_signatures* sigs);
+LP_API int lp_signatures_count(const lp_signatures* sigs);
+/* Revisions of the document: 1 plus the incremental updates; 0 when they could not be read. */
+LP_API int lp_signatures_revision_count(const lp_signatures* sigs);
+LP_API void lp_signature_init(lp_signature* sig);
+LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_signature* out);
+LP_API void lp_signature_widget_init(lp_signature_widget* widget);
+LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
+
+/* ---- revisions -------------------------------------------------------------------------------------- */
+
+/* The document's revisions: the original and one per incremental update, oldest first. A revision is the file
+   from its start up to the end of an update; lp_signature.revision gives the revision a signature signs.
+   A file whose cross-reference was rebuilt, or whose chain of updates cannot be followed, has none. */
+typedef struct lp_revisions lp_revisions;
+
+typedef struct lp_revision {
+    uint32_t size;
+    uint64_t length;   /* bytes of the file up to the end of the revision                            */
+    int objects;       /* objects the revision writes                                                */
+    int freed;         /* objects the revision marks free                                            */
+} lp_revision;
+
+LP_API lp_status lp_document_revisions(lp_document* doc, lp_revisions** out);
+LP_API void lp_revisions_close(lp_revisions* revs);
+LP_API int lp_revisions_count(const lp_revisions* revs);
+LP_API void lp_revision_init(lp_revision* rev);
+LP_API lp_status lp_revisions_get(const lp_revisions* revs, int index, lp_revision* out);
+/* Opens the document as it was at revision 'index' (from lp_document_revisions): its own document, which reads
+   the bytes of 'doc' and keeps it alive until it is closed. password as for lp_document_open_file. */
+LP_API lp_status lp_document_open_revision(lp_document* doc, int index, const char* password, lp_document** out);
 
 /* ---- metadata --------------------------------------------------------------------------------------- */
 
@@ -897,6 +1083,177 @@ LP_API int lp_tool_result_is_error(const lp_tool_result* result);
 /* An image that goes with the text (region_image): its bytes and size, NULL when there is none. *mime (may
    be NULL) is set to its type, "image/png". Lives as long as the result. */
 LP_API const void* lp_tool_result_image(const lp_tool_result* result, size_t* size, const char** mime);
+
+/* ---- view ------------------------------------------------------------------------------------------- */
+
+/* Tiles for a scrolling, zooming viewer. The app lays the pages out and moves the camera; each frame it tells
+   the view what is visible, takes the tiles that are ready (to upload or keep), drops the ones the view
+   evicts, and draws the list the view gives. The view renders on its own threads, keeps a preview of every
+   page, predicts from the motion, cancels work no longer wanted and keeps memory within the budget.
+   The view's functions are called from one thread at a time (the app's drawing thread), except the wake
+   callback, which the view calls from its own threads. */
+
+typedef struct lp_view lp_view;
+
+typedef struct lp_view_options {
+    uint32_t size;
+    int threads;            /* render threads; 0 = one less than the cores (at least 1)                   */
+    int tile_size;          /* tile side in pixels; default 256                                           */
+    size_t memory_budget;   /* bytes of tile pixels the view and the app hold together; default 256 MB     */
+    int preview_size;       /* long side of each page's preview in pixels; default 256; 0 = no previews    */
+    lp_pixel_format format; /* default LP_PIXEL_NATIVE                                                    */
+    int annotations;        /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                         */
+    int intent;             /* lp_intent; default LP_INTENT_VIEW                                          */
+    void (*wake)(void* user); /* optional: something is ready to take; called from a render thread        */
+    void* user;
+    int disk_cache;         /* LP_VIEW_DISK_* bits: what is kept in the context's disk cache, if it has    */
+                            /* one, and read back from it; default both                                   */
+} lp_view_options;
+
+enum {
+    LP_VIEW_DISK_PREVIEWS = 1, /* every page's preview                                                        */
+    LP_VIEW_DISK_SCREEN = 2    /* the sharp tiles of the screen, so a document opens again where it was left  */
+};
+
+LP_API void lp_view_options_init(lp_view_options* options);
+/* The view keeps the document open until lp_view_destroy. */
+LP_API lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_view** out);
+/* Stops the render threads (waits for them), so it must not be called from the wake callback. Pixels the
+   view handed out are freed. */
+LP_API void lp_view_destroy(lp_view* view);
+
+/* Where each page lies: count rectangles of 4 doubles (x, y, width, height) in layout units, the app's own
+   space (for example points at zoom 1, y down). Page i fills rects[i] with its own rotation; pages from count
+   on are not shown. Tiles of pages whose rectangle changed size are evicted. */
+LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
+/* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
+   (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. A change
+   evicts every tile. The layers, if any, must stay open until the next lp_view_set_render or lp_view_destroy;
+   after changing their state, call lp_view_set_render again. */
+LP_API lp_status lp_view_set_render(lp_view* view, const lp_render_params* params);
+
+enum {
+    LP_VIEWPORT_MOVING = 1 /* a finger is down or the camera animates: sharp tiles wait for the target    */
+};
+
+typedef struct lp_viewport {
+    uint32_t size;
+    double x, y, width, height;   /* the visible area in layout units                                     */
+    double scale;                 /* device pixels per layout unit                                        */
+    double vx, vy;                /* motion in layout units per second                                    */
+    double target_x, target_y;    /* centre where the motion will stop (fling end, page turn)             */
+    double target_scale;          /* scale it will stop at; 0 = no target                                 */
+    uint32_t flags;               /* LP_VIEWPORT_*                                                        */
+} lp_viewport;
+
+LP_API void lp_viewport_init(lp_viewport* viewport);
+/* The visible area changed (or every frame: an unchanged viewport costs little). Reschedules the work. */
+LP_API lp_status lp_view_update(lp_view* view, const lp_viewport* viewport);
+
+enum { LP_VIEW_PREVIEW = -100 }; /* lp_view_tile.level of a page's preview                                */
+
+typedef struct lp_view_tile {
+    uint64_t id;                  /* names the tile until it is evicted; never 0                          */
+    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit                  */
+    double x, y, width, height;   /* where the tile goes, in layout units                                 */
+    int pixel_width, pixel_height;
+    size_t stride;
+    lp_pixel_format format;       /* the bytes' order: LP_PIXEL_NATIVE given as the format it stands for    */
+    const void* pixels;           /* valid until lp_view_free_pixels, or until lp_view_take_evicted gives */
+                                  /* the id                                                               */
+} lp_view_tile;
+
+/* Moves up to cap newly finished tiles into out; returns how many. Each is the app's to draw until the view
+   evicts it, and counts against the memory budget until then (the app holds a copy or the pixels). */
+LP_API int lp_view_take_ready(lp_view* view, lp_view_tile* out, int cap);
+/* The app has its own copy (a texture): the view frees the pixels. The tile stays listed for drawing. */
+LP_API void lp_view_free_pixels(lp_view* view, uint64_t id);
+/* Moves up to cap ids of tiles the app must drop (and never draw again) into out; returns how many. */
+LP_API int lp_view_take_evicted(lp_view* view, uint64_t* out, int cap);
+
+typedef struct lp_view_draw {
+    uint64_t id;
+    double x, y, width, height;   /* destination in layout units (the tile's own rectangle)              */
+} lp_view_draw;
+
+enum {
+    LP_VIEW_COMPLETE = 1, /* every visible page shows sharp tiles at the viewport's scale (also when no  */
+                          /* page is visible)                                                            */
+    LP_VIEW_BUSY = 2      /* tiles are being rendered or are queued                                       */
+};
+
+/* What to draw for the last viewport, bottom to top: previews, a coarser complete level, then the sharp level
+   once every visible tile of it has been taken (all at once, never a mix). Returns how many entries there
+   are (they are written up to cap); *state receives LP_VIEW_* bits (may be NULL). Only taken tiles are
+   listed. */
+LP_API int lp_view_draw_list(lp_view* view, lp_view_draw* out, int cap, uint32_t* state);
+
+/* How hard the view works, changeable at any time (battery saver, heat, a busy app). */
+typedef struct lp_view_tuning {
+    uint32_t size;
+    int threads;     /* render threads at work, 1 to those created; 0 = all                                 */
+    int prefetch;    /* screens rendered ahead along the motion, 0-8; default 8 (0: none, the screen only)  */
+    int background;  /* 1 = previews of pages away from the screen while nothing else is waiting (default); */
+                     /* they wait while the viewport moves                                                  */
+} lp_view_tuning;
+
+LP_API void lp_view_tuning_init(lp_view_tuning* tuning);
+LP_API lp_status lp_view_tune(lp_view* view, const lp_view_tuning* tuning);
+
+typedef struct lp_view_stats {
+    uint32_t size;
+    int queued, rendering;        /* tile jobs waiting and running                                         */
+    int tiles, previews;          /* tiles and previews the view or the app holds                         */
+    size_t bytes;                 /* their pixels, as counted against the budget                          */
+    int64_t rendered;             /* tiles and previews rendered since creation                           */
+    int64_t cancelled;            /* renders stopped because they were no longer wanted                   */
+    double render_ms;             /* average render time of a tile                                        */
+    int level;                    /* the sharp level for the last viewport                                */
+    int64_t from_disk;            /* tiles and previews read from the disk cache since creation           */
+    /* For a developer overlay. Counts are since creation; times in milliseconds.                          */
+    int queued_by_priority[4];    /* waiting jobs: 0 screen, 1 zoom target, 2 ahead of the motion,        */
+                                  /* 3 background previews                                                */
+    int held_back;                /* waiting jobs held back: by the memory budget, or background work     */
+                                  /* while the viewport moves                                             */
+    size_t budget;                /* the memory budget                                                    */
+    size_t pixel_bytes;           /* tile pixels the view itself still holds (not yet freed by the app)   */
+    double render_ms_p95, render_ms_max; /* over the last 256 renders                                     */
+    double preview_ms;            /* average render time of a preview                                     */
+    int64_t page_loads;           /* pages loaded (parsed) to render tiles                                */
+    double page_load_ms;          /* their average time                                                   */
+    int64_t screen_wanted, screen_present; /* screen tiles wanted at each update, and how many were       */
+                                  /* already there: the in-memory hit rate                                */
+    int64_t disk_misses;          /* disk cache lookups that found nothing usable                         */
+    double disk_read_ms;          /* average time of a disk cache hit                                     */
+    uint64_t disk_usage;          /* bytes the context's disk cache uses (0 without one)                  */
+    size_t disk_pending;          /* pixel bytes waiting to be written to it                              */
+    int64_t updates;              /* lp_view_update calls                                                 */
+} lp_view_stats;
+
+LP_API void lp_view_stats_init(lp_view_stats* stats);
+LP_API void lp_view_get_stats(lp_view* view, lp_view_stats* out);
+
+/* Every tile and preview the view knows of, for a developer overlay that colours them by state. */
+enum {
+    LP_TILE_DRAWABLE = 0,  /* the app has taken it                                                        */
+    LP_TILE_READY = 1,     /* finished, not taken yet                                                     */
+    LP_TILE_RENDERING = 2,
+    LP_TILE_QUEUED = 3,
+    LP_TILE_HELD_BACK = 4  /* queued, held back by the memory budget or (background) by motion            */
+};
+
+typedef struct lp_view_tile_info {
+    int page, level, tx, ty;
+    double x, y, width, height;   /* where it goes, in layout units                                       */
+    int state;                    /* LP_TILE_*                                                            */
+    int priority;                 /* 0-3 as in lp_view_stats.queued_by_priority for queued tiles; else -1 */
+    int from_disk;                /* drawable or ready: read from the disk cache                         */
+    float ms;                     /* drawable or ready: time it took to render or read                    */
+} lp_view_tile_info;
+
+/* Writes up to cap entries to out (drawable and ready first, then rendering, then queued in priority order);
+   returns how many there are in all. */
+LP_API int lp_view_tile_infos(lp_view* view, lp_view_tile_info* out, int cap);
 
 #ifdef __cplusplus
 }

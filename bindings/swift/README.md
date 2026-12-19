@@ -8,13 +8,34 @@ Swift bindings for the LaminaPDF C API, for macOS 13 and iOS 16 or later. The pa
 
 - `CLaminaPDF`: the static C library as an XCFramework (macOS arm64 and x86_64, iOS arm64, iOS simulator
   arm64 and x86_64), with the C header and a module map.
-- `LaminaPDF`: Swift classes over it: `Context`, `Document`, `Page`, `Text`, `CancelToken`, value types for
-  results, and `LaminaError` for failures.
+- `LaminaPDF`: Swift classes over it: `Context`, `Document`, `Page`, `Text`, `Layers`, `View`, `CancelToken`,
+  value types for results, and `LaminaError` for failures.
+
+The bindings cover the whole C API:
+
+- Context: threads, substitute fonts, the image cache, and a disk cache of page images with its usage and
+  clearing.
+- Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password.
+- Document: information, metadata, XMP, fingerprint, page labels and the page for a label, page boxes, stored thumbnails,
+  outline, named destinations, attachments, form fields and the form report (XFA, scripts), signatures,
+  fonts, logical structure, layers, the repair report, viewer preferences (page layout, page mode,
+  reading direction), and whether the file changed since it was opened.
+- Pages: loading for an intent (view, print, export) with an annotation filter, rendering whole or by
+  region with a layer state and a look (night, paper tint, darker text, contrast, levels of grey with
+  dither, colour panel), links with hit testing, annotations with their attached files, images, and the
+  content left out by limits or by damage.
+- Text: plain, Markdown, JSON, characters, blocks, fonts, hit testing, words, selection quads, marked
+  content, find and snippets; document search and chunks.
+- View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
+  tiles, the disk cache, statistics and per-tile state.
+- The tools for AI agents.
 
 Pages are numbered from 0, as in the C API. The tools for AI agents (`Lamina.toolsJSON()`,
 `Document.callTool`) number pages from 1 in their JSON arguments and results.
 
-Documents and pages may be used from several threads at once; a `Text` from one thread at a time. Every
+Documents and pages may be used from several threads at once; a `Text` from one thread at a time. Calls on a
+`View` are serialised; its wake callback runs on a render thread. Lists of
+links, annotations and attachments, and `Layers`, stay valid after their page or document is closed. Every
 object is released when it is deinitialised, or earlier by `close()`.
 
 ## Building the XCFramework
@@ -59,4 +80,11 @@ let image = bitmap.cgImage                          // CGImage on Apple platform
 let text = try page.text()
 print(try text.markdown())
 for hit in try document.search("valve") { print(hit.page, hit.snippet) }
+
+let links = try page.links()
+if let i = links.hit(x: 120, y: 400), let target = links[i].action?.page { print("go to", target) }
+
+let layers = try document.layers()
+try layers.setVisible(0, false)
+let withoutFirstLayer = try page.render(width: 1200, layers: layers)
 ```

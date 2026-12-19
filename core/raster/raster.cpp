@@ -16,6 +16,7 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "raster/looks.h"
 
 #include "font/font.h"
 #include "image/image.h"
@@ -63,6 +64,12 @@ struct Pt {
 
 inline Pt xf(const Mat& m, float x, float y) {
     return {float(m.a * x + m.c * y + m.e), float(m.b * x + m.d * y + m.f)};
+}
+
+// Index into a 512-entry shading LUT for t in [0,1]; any other value, NaN included, clamps.
+inline size_t lutIndex(float t) {
+    const float v = t * 511.f + 0.5f;
+    return v > 0 ? size_t(std::min(v, 511.f)) : 0;
 }
 
 struct DevBox {
@@ -210,6 +217,7 @@ inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, fl
         uint32_t m4;
         memcpy(&m4, m + x, 4);
         if (!m4) continue;
+        if (m4 == 0xffffffffu && a >= 0.9961f) { vst1q_u32(p + x, cOpaque); continue; }
         const uint32x4_t mi = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(m4))));
         const float32x4_t aa = vdivq_f32(vmulq_f32(av, vcvtq_f32_u32(mi)), k255);
         const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(aa, k256), half));
@@ -381,6 +389,8 @@ struct Clip {
     int x0, y0, x1, y1;   // scissor, device pixels (y absolute)
     int mask = -1;        // index into the band's mask pool (-1: pure rectangle, no mask)
     int soft = -1;        // soft mask: index into PageDL::softMasks
+    int chain = 0;        // first clip of the run removed together with this one
+    int from = -1;        // the mask this one's was made from
     // Lazy mask: rasterized only when something is actually drawn under it.
     bool pending = false;
     const DL* d = nullptr;
@@ -434,6 +444,12 @@ public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
         : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
+        if (opt.recolor) {
+            paints_ = &opt.recolor->paints;
+            glyphPaints_ = opt.recolor->glyphPaints.empty() ? paints_ : &opt.recolor->glyphPaints;
+            shadings_ = &opt.recolor->shadings;
+            groups_ = &opt.recolor->groups;
+        }
         nw_ = ((W + 2 + 15) / 16 + 63) / 64;
         maxH_ = std::max(4, opt.bandH);
         BandScratch& sc = BandScratch::mine();
@@ -456,6 +472,7 @@ public:
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
         clips_.push_back(Clip{0, y0, W_, y1});
+        pendingFrom_ = 1;
         rmin_ = H_; rmax_ = -1;
     }
 
@@ -472,13 +489,13 @@ private:
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-            mode_ = c.paint < pd_.paints.size() ? pd_.paints[c.paint].blend : 0;
+            mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
             updateSimple();
         }
         switch (c.op) {
             case Op::Path: {
                 if (test && validBox(d.box(c))) {
-                    const Paint& p = pd_.paints[c.paint];
+                    const Paint& p = (*paints_)[c.paint];
                     float pad = (c.flags & kStroke) ? std::max(p.width * sc, 1.f) * 0.5f + 1 : 1;
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
@@ -489,6 +506,7 @@ private:
             case Op::ClipPush: pushClip(d, c, M); break;
             case Op::ClipPop:
                 if (clips_.size() > 1) clips_.pop_back();
+                pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             case Op::Instance: {
                 if (depth > 16 || c.b >= pd_.dls.size()) return;
@@ -499,19 +517,22 @@ private:
                 Mat M2 = d.mats[c.a].mul(M);
                 float sc2 = float(M2.scale());
                 const DL& sub = pd_.dls[c.b];
-                const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
                 if (tinyInstance(c.b, M2, gi)) break;
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
                     if (gi->alpha <= 0) return;
-                    groupLayer(sub, c.b, M2, sc2, depth, *gi);
+                    DevBox fb{0, 0, float(W_), float(Y1_)};
+                    if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
+                    groupLayer(sub, c.b, M2, sc2, depth, *gi, fb);
                     break;
                 }
                 size_t depthClips = clips_.size();
                 for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
                 clips_.resize(std::max<size_t>(1, std::min(clips_.size(), depthClips)));
+                pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             }
             case Op::Glyphs: {
@@ -593,7 +614,44 @@ private:
 
     void emitFill(const DL& d, const Cmd& c, const Mat& M) {
         PathData pd = pathOf(d, c, M, 1.f);
+        if (thinFull_ && thinFill(pd, M)) return;
         emitFillRaw(pd.verbs, pd.nv, pd.pts, M);
+    }
+
+    // A fill of a few straight edges, thinner than a pixel across one of the pixel axes and a few pixels long
+    // along the other: drawn as its box, one pixel across and opaque there.
+    static constexpr uint32_t kThinFillMaxPoints = 8;
+    static constexpr float kThinFillMinLength = 4.f;  // device pixels
+    bool thinFill(const PathData& pd, const Mat& M) {
+        if (pd.nv < 3 || pd.nv > kThinFillMaxPoints + 1 || Verb(pd.verbs[0]) != Verb::Move) return false;
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        const float* p = pd.pts;
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Close) {
+                if (i + 1 != pd.nv) return false;
+                break;
+            }
+            if ((v == Verb::Move) != (i == 0) || v == Verb::Cubic) return false;
+            const Pt q = xf(M, p[0], p[1]);
+            p += 2;
+            x0 = std::min(x0, q.x), x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
+        }
+        const float thin = std::min(x1 - x0, y1 - y0), lng = std::max(x1 - x0, y1 - y0);
+        if (!(thin < vpx_) || !(lng >= kThinFillMinLength * vpx_) || !std::isfinite(x0 + x1 + y0 + y1)) return false;
+        auto snap = [&](float& a, float& b) {
+            if (b - a >= vpx_) return;
+            a = std::floor((a + b) * 0.5f / vpx_) * vpx_;  // the pixel under the middle
+            b = a + vpx_;
+        };
+        snap(x0, x1);
+        snap(y0, y1);
+        line(x0, y0, x1, y0);
+        line(x1, y0, x1, y1);
+        line(x1, y1, x0, y1);
+        line(x0, y1, x0, y0);
+        return true;
     }
 
     // ---- dense outlines -------------------------------------------------------------------------
@@ -1052,7 +1110,7 @@ private:
     }
 
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*paints_)[c.paint];
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
@@ -1138,7 +1196,7 @@ private:
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;
         if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
         const FontProgram& fp = *pd_.fonts[fi];
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*glyphPaints_)[c.paint];
         bool fill = (c.flags & kFill) && (p.fill >> 24), stroke = (c.flags & kStroke) && (p.stroke >> 24);
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
@@ -1238,9 +1296,9 @@ private:
         int x0 = std::max({0, cl.x0, ifloor(b.x0)}), x1 = std::min({W_, cl.x1, iceil(b.x1)});
         int y0 = std::max({Y0_, cl.y0, ifloor(b.y0)}), y1 = std::min({Y1_, cl.y1, iceil(b.y1)});
         if (x0 >= x1 || y0 >= y1) return;
-        const Paint& p = pd_.paints[c.paint];
+        const Paint& p = (*paints_)[c.paint];
         bool stencil = (c.flags & kStencil) != 0;
-        float galpha = c.paint < pd_.paints.size() ? (p.fill >> 24) / 255.f : 1.f;
+        float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
         if (galpha <= 0) return;
         if (grp_) grp_->q = galpha;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
@@ -1404,6 +1462,8 @@ private:
         const Clip& parent = clips_.back();
         Clip nc{parent.x0, parent.y0, parent.x1, parent.y1};
         nc.mask = parent.mask;
+        const int at = int(clips_.size());
+        nc.chain = (c.flags & kClipJoin) && !(c.flags & kSoftMask) && at > 1 && parent.soft < 0 ? parent.chain : at;
         if ((c.flags & kSoftMask) && c.paint < pd_.softMasks.size()) {
             if (validBox(d.box(c))) {
                 DevBox b = xfBox(M, d.box(c));
@@ -1414,6 +1474,7 @@ private:
                 nc.pending = true;
                 nc.soft = int(c.paint);
                 nc.d = &d; nc.c = &c; nc.M = M;
+                pendingFrom_ = std::min(pendingFrom_, at);
             }
             clips_.push_back(nc);
             return;
@@ -1433,22 +1494,37 @@ private:
             } else {
                 nc.pending = true;
                 nc.d = &d; nc.c = &c; nc.M = M;
+                pendingFrom_ = std::min(pendingFrom_, at);
             }
         }
         clips_.push_back(nc);
     }
 
+    // A mask slot for clip i made from parentMask: one of its run's that nothing reads any more, or its own.
+    int maskSlot(int i, int parentMask) const {
+        const Clip& cl = clips_[size_t(i)];
+        if (cl.soft >= 0 || cl.chain >= i || parentMask < 0) return i;
+        for (int j = i - 1; j >= cl.chain; --j) {
+            const Clip& w = clips_[size_t(j)];
+            if (w.mask != parentMask) return i;
+            if (w.d == nullptr) continue;  // a rectangle sharing it
+            return w.soft < 0 && w.from >= cl.chain && w.from != parentMask ? w.from : i;
+        }
+        return i;
+    }
+
     // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
     // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
     void ensureMask(int top) {
-        for (int i = 1; i <= top; ++i) {
+        for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
             Clip& cl = clips_[size_t(i)];
             int parentMask = clips_[size_t(i - 1)].mask;
             if (!cl.pending) {
                 if (cl.d == nullptr) cl.mask = parentMask;  // rectangle: inherit (parent may have just materialized)
                 continue;
             }
-            int slot = i;
+            const int slot = maskSlot(i, parentMask);
+            cl.from = parentMask;
             if (pool_.size() <= size_t(slot)) pool_.resize(size_t(slot) + 1);
             std::vector<uint8_t>& m = pool_[size_t(slot)];
             if (m.size() < size_t(W_) * maxH_) m.assign(size_t(W_) * maxH_, 0);
@@ -1481,12 +1557,35 @@ private:
                 const float v = std::min(1.f, cv);
                 if (!pm) { memset(o + x0, uint8_t(v * 1.f * 255.f + 0.5f), size_t(x1 - x0)); return; }
                 const uint8_t* q = pm + size_t(row) * W_;
+                if (v >= 1.f) { memcpy(o + x0, q + x0, size_t(x1 - x0)); return; }  // the same values
                 for (int x = x0; x < x1; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
             };
             sweepAll(eo, span, put);
             cl.pending = false;
             cl.mask = slot;
+            shrinkToMask(cl, m.data(), sr0, sr1);
         }
+        pendingFrom_ = std::max(pendingFrom_, top + 1);
+    }
+
+    // Narrows a clip's box to the pixels its mask leaves visible in this band.
+    void shrinkToMask(Clip& cl, const uint8_t* m, int sr0, int sr1) {
+        int r0 = -1, r1 = -1, x0 = cl.x1, x1 = cl.x0;
+        for (int r = sr0; r < sr1; ++r) {
+            const uint8_t* row = m + size_t(r) * W_;
+            int a = cl.x0, b = cl.x1;
+            while (a < b && !row[a]) ++a;
+            if (a == b) continue;
+            while (!row[b - 1]) --b;
+            if (r0 < 0) r0 = r;
+            r1 = r + 1;
+            x0 = std::min(x0, a);
+            x1 = std::max(x1, b);
+        }
+        if (r0 < 0) { cl.x1 = cl.x0; return; }
+        cl.x0 = x0; cl.x1 = x1;
+        cl.y0 = std::max(cl.y0, Y0_ + r0);
+        cl.y1 = std::min(cl.y1, Y0_ + r1);
     }
 
     // ---- accumulation -------------------------------------------------------------------------
@@ -1786,7 +1885,7 @@ private:
             constexpr int G = Shading::kGrid;
             int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
             int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
-            return s.grid[size_t(gy) * G + gx] | 0xff000000u;
+            return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
         }
         // Type 1 colours of pixels x0..x1-1 of a row at device y (pixel centres): the function is evaluated
         // for the whole run at once.
@@ -1818,7 +1917,7 @@ private:
         }
         int W = 0;
         uint32_t bg = 0;
-        uint32_t lutAt(float t) const { return S->lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))]; }
+        uint32_t lutAt(float t) const { return S->lut[lutIndex(t)]; }
         uint32_t at(float x, float y, int ix, int r) const {
             float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
             const Shading& s = *S;
@@ -1998,6 +2097,7 @@ private:
                 float sc = float(Tk.scale());
                 tb->clips_.resize(1);
                 tb->clips_[0] = Clip{0, 0, tw, th};
+                tb->pendingFrom_ = 1;
                 if (!inside) tb->pushClip(box, clipCmd, Tk);  // the view crosses the copy's edge
                 for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
             }
@@ -2023,10 +2123,10 @@ private:
         while (!todo.empty()) {
             Item& it = todo.back();
             const uint16_t r = it.ref;
-            if (owner.avg_.count(r) || r == 0 || r > pd_.shadings.size()) { todo.pop_back(); continue; }
+            if (owner.avg_.count(r) || r == 0 || r > (*shadings_).size()) { todo.pop_back(); continue; }
             if (!it.expanded) {
                 it.expanded = true;
-                tilingKids(pd_.shadings[r - 1], kids);
+                tilingKids((*shadings_)[r - 1], kids);
                 for (uint16_t k : kids) {
                     bool pending = false;  // already waiting below: a cycle
                     for (const Item& t : todo) pending |= t.ref == k;
@@ -2036,7 +2136,7 @@ private:
             }
             todo.pop_back();
             owner.avg_[r] = 0;  // transparent to a cell that reaches itself while it is drawn
-            owner.avg_[r] = drawAverage(pd_.shadings[r - 1]);
+            owner.avg_[r] = drawAverage((*shadings_)[r - 1]);
         }
         (void)S;
         return owner.avg_[ref];
@@ -2054,10 +2154,10 @@ private:
                     continue;
                 }
                 if (c.op != Op::Path && c.op != Op::Glyphs) continue;
-                if (c.paint >= pd_.paints.size()) continue;
-                const Paint& p = pd_.paints[c.paint];
+                if (c.paint >= (*paints_).size()) continue;
+                const Paint& p = (*paints_)[c.paint];
                 for (uint16_t r : {p.fillShade, p.strokeShade})
-                    if (r && r <= pd_.shadings.size() && pd_.shadings[r - 1].type == Shading::kTiling &&
+                    if (r && r <= (*shadings_).size() && (*shadings_)[r - 1].type == Shading::kTiling &&
                         std::find(out.begin(), out.end(), r) == out.end())
                         out.push_back(r);
             }
@@ -2107,9 +2207,9 @@ private:
         for (const Cmd& c : pd_.dls[dl].cmds) {
             int m;
             if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-                m = c.paint < pd_.paints.size() ? int(pd_.paints[c.paint].blend) : int(kBlendNormal);
+                m = c.paint < (*paints_).size() ? int((*paints_)[c.paint].blend) : int(kBlendNormal);
             } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
-                const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() ? &pd_.groups[c.paint - 1] : nullptr;
+                const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
                 m = depth < 8 ? instanceBlend(c.b, g, depth + 1) : -1;
             } else {
                 continue;
@@ -2310,6 +2410,7 @@ private:
                     if (rx0 >= rx1 || ry0 >= ry1) continue;
                     tb->clips_.resize(1);
                     tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
+                    tb->pendingFrom_ = 1;
                     float sc = float(Tk.scale());
                     for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
                 }
@@ -2317,8 +2418,8 @@ private:
     }
 
     const ShadeSampler* prepShade(uint16_t ref, const Mat& M) {
-        if (ref == 0 || ref > pd_.shadings.size()) return nullptr;
-        const Shading& S = pd_.shadings[ref - 1];
+        if (ref == 0 || ref > (*shadings_).size()) return nullptr;
+        const Shading& S = (*shadings_)[ref - 1];
         ShadeSampler& o = sampler_;
         o = ShadeSampler{};
         o.S = &S;
@@ -2332,7 +2433,7 @@ private:
             o.tileDev = dev;
         } else if (S.type == 1) {
             const Mat F = S.fmat.mul(dev);  // domain -> device
-            if (!invert(F, o.inv2) || !S.func || S.grid.size() != size_t(Shading::kGrid) * Shading::kGrid) return nullptr;
+            if (!invert(F, o.inv2) || !S.func) return nullptr;
             const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
             const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
             o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
@@ -2392,7 +2493,7 @@ private:
                     float px = x + 0.5f;
                     if (useT) {
                         float t = gA[0] * px + gB[0] * py + gK[0];
-                        row[x] = S.lut[size_t(std::clamp(int(t * 511.f + 0.5f), 0, 511))] | 0xff000000u;
+                        row[x] = S.lut[lutIndex(t)] | 0xff000000u;
                     } else {
                         auto ch = [&](int k) { return uint32_t(std::clamp(gA[k] * px + gB[k] * py + gK[k] + 0.5f, 0.f, 255.f)); };
                         row[x] = 0xff000000u | ch(2) << 16 | ch(1) << 8 | ch(0);
@@ -2458,8 +2559,8 @@ private:
 
     // sh: paint the shading over the current clip (and the shading's BBox).
     void shadeFill(const DL& d, const Cmd& c, const Mat& M) {
-        if (c.paint >= pd_.paints.size()) return;
-        const Paint& p = pd_.paints[c.paint];
+        if (c.paint >= (*paints_).size()) return;
+        const Paint& p = (*paints_)[c.paint];
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
         ensureMask(int(clips_.size()) - 1);
@@ -2552,21 +2653,26 @@ private:
         GroupCtx* grp;
         std::vector<Clip> clips;
         std::vector<std::vector<uint8_t>> pool;
+        int pendingFrom;
     };
     static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
 
+    // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
         int lv = nest_++;
         if (layerBufs_.size() <= size_t(lv)) { layerBufs_.resize(size_t(lv) + 1); poolCache_.resize(size_t(lv) + 1); }
         std::vector<uint32_t>& buf = layerBufs_[size_t(lv)];
         if (buf.size() < size_t(W_) * maxH_) buf.assign(size_t(W_) * maxH_, 0);
-        else memset(buf.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
-        layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_)});
+        else
+            for (int y = std::max(Y0_, y0); y < std::min(Y1_, y1); ++y)
+                memset(buf.data() + size_t(y - Y0_) * W_ + std::max(0, x0), 0, size_t(std::max(0, std::min(W_, x1) - std::max(0, x0))) * 4);
+        layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_), pendingFrom_});
         grp_ = nullptr;
         base_ = buf.data(); baseY_ = Y0_; rowStride_ = W_;
         updateSimple();
         clips_.clear();
         clips_.push_back(Clip{std::max(0, x0), std::max(Y0_, y0), std::min(W_, x1), std::min(Y1_, y1)});
+        pendingFrom_ = 1;
         pool_ = std::move(poolCache_[size_t(lv)]);
         return buf.data();
     }
@@ -2579,6 +2685,7 @@ private:
         grp_ = s.grp;
         updateSimple();
         clips_ = std::move(s.clips);
+        pendingFrom_ = s.pendingFrom;
         pool_ = std::move(s.pool);
         layerStack_.pop_back();
     }
@@ -2593,10 +2700,10 @@ private:
         bool r = false;
         if (depth < 16)
             for (const Cmd& c : pd_.dls[dl].cmds) {
-                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < pd_.paints.size() &&
-                    pd_.paints[c.paint].blend != kBlendNormal) { r = true; break; }
+                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < (*paints_).size() &&
+                    (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
                 if (c.op == Op::Instance) {
-                    if ((c.flags & kGroup) && c.paint > 0 && c.paint <= pd_.groups.size() && pd_.groups[c.paint - 1].blend != kBlendNormal) { r = true; break; }
+                    if ((c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() && (*groups_)[c.paint - 1].blend != kBlendNormal) { r = true; break; }
                     if (blendInside(c.b, depth + 1)) { r = true; break; }
                 }
             }
@@ -2607,12 +2714,19 @@ private:
     // Transparency group: draw into a layer, then composite it with the group's alpha and blend mode
     // through the current clip. Non-isolated groups whose content depends on the backdrop (blend modes,
     // knockout) start from a copy of it and track their own alpha, which is removed at the end (11.4.8).
-    void groupLayer(const DL& sub, uint32_t subIndex, const Mat& M2, float sc2, int depth, const GroupInfo& gi) {
+    // 'fb': device box of the group's content; the layer covers its intersection with the clip.
+    void groupLayer(const DL& sub, uint32_t subIndex, const Mat& M2, float sc2, int depth, const GroupInfo& gi, const DevBox& fb) {
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
         ensureMask(int(clips_.size()) - 1);
         const Clip cl = clips_.back();
         int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (std::isfinite(fb.x0) && std::isfinite(fb.x1) && std::isfinite(fb.y0) && std::isfinite(fb.y1)) {
+            x0 = std::max(x0, int(std::clamp(std::floor(fb.x0) - 2.f, -1.f, float(W_))));
+            x1 = std::min(x1, int(std::clamp(std::ceil(fb.x1) + 2.f, -1.f, float(W_))));
+            y0 = std::max(y0, int(std::clamp(std::floor(fb.y0) - 2.f, float(Y0_) - 1.f, float(Y1_))));
+            y1 = std::min(y1, int(std::clamp(std::ceil(fb.y1) + 2.f, float(Y0_) - 1.f, float(Y1_))));
+        }
         if (x0 >= x1 || y0 >= y1) return;
         const bool backdrop = !gi.isolated && (gi.knockout || blendInside(subIndex));
         const int lv = nest_;
@@ -2627,12 +2741,14 @@ private:
                     memcpy(L + size_t(y - Y0_) * W_ + x0, ps.base + size_t(y - ps.baseY) * ps.rowStride + x0, size_t(x1 - x0) * 4);
                 std::vector<uint8_t>& ag = agBufs_[size_t(lv)];
                 if (ag.size() < size_t(W_) * maxH_) ag.assign(size_t(W_) * maxH_, 0);
-                else memset(ag.data(), 0, size_t(W_) * H_);
+                else
+                    for (int y = y0; y < y1; ++y) memset(ag.data() + size_t(y - Y0_) * W_ + x0, 0, size_t(x1 - x0));
                 g.ag = ag.data();
                 if (gi.knockout) {
                     std::vector<uint32_t>& b0 = b0Bufs_[size_t(lv)];
                     if (b0.size() < size_t(W_) * maxH_) b0.resize(size_t(W_) * maxH_);
-                    memcpy(b0.data(), L, size_t(W_) * H_ * 4);
+                    for (int y = y0; y < y1; ++y)
+                        memcpy(b0.data() + size_t(y - Y0_) * W_ + x0, L + size_t(y - Y0_) * W_ + x0, size_t(x1 - x0) * 4);
                     g.b0 = b0.data();
                 }
             }
@@ -2702,7 +2818,14 @@ private:
             for (int r = sr0; r < sr1; ++r) std::fill(L + size_t(r) * W_ + sx0, L + size_t(r) * W_ + sx1, sm.backdrop | 0xff000000u);
         const DL& sub = pd_.dls[sm.dl];
         float sc = float(cl.M.scale());
-        for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+        {   // the mask is made from the page's own colours, whatever the look
+            const auto saved = std::make_tuple(paints_, glyphPaints_, shadings_, groups_);
+            paints_ = glyphPaints_ = &pd_.paints;
+            shadings_ = &pd_.shadings;
+            groups_ = &pd_.groups;
+            for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+            std::tie(paints_, glyphPaints_, shadings_, groups_) = saved;
+        }
         endLayer();
         const uint8_t* tr = sm.transfer.size() == 256 ? sm.transfer.data() : nullptr;
         for (int r = sr0; r < sr1; ++r)
@@ -2717,6 +2840,10 @@ private:
     }
 
     const PageDL& pd_;
+    const DL::Vec<Paint>* paints_ = &pd_.paints;
+    const DL::Vec<Paint>* glyphPaints_ = &pd_.paints;
+    const std::vector<Shading>* shadings_ = &pd_.shadings;
+    const std::vector<GroupInfo>* groups_ = &pd_.groups;
     int W_, S_, nw_ = 0;
     float tol_;
     bool thinFull_;
@@ -2872,6 +2999,7 @@ private:
     std::vector<std::vector<uint32_t>> layerBufs_;
     std::vector<std::vector<std::vector<uint8_t>>> poolCache_;
     std::vector<Clip> clips_;
+    int pendingFrom_ = 1;  // clips below this index have their masks
     std::vector<std::vector<uint8_t>> pool_;
     std::vector<Pt> poly_, dash_;
     std::vector<float> dashDev_;
@@ -2934,6 +3062,10 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
         float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
         int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
         int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
+        if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
+            ix.always.push_back(i);
+            continue;
+        }
         for (int y = cy0; y <= cy1; ++y)
             for (int x = cx0; x <= cx1; ++x) ix.cells[size_t(y) * ix.g + x].push_back(i);
     }
@@ -3109,6 +3241,10 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
         std::sort(jobs.begin(), jobs.end());
         jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) { return a.first == b.first; }), jobs.end());
+        // Largest first: the longest decode starts at once and the small ones fill the other threads.
+        std::stable_sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;
+        });
         std::atomic<size_t> nj{0};
         size_t total = jobs.size() + tjobs.size();
         auto dec = [&] {

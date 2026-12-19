@@ -34,32 +34,40 @@ public final class Page: @unchecked Sendable {
     ///   - zoom: magnification around the centre (values up to 1 show the whole page).
     ///   - background: 0xAARRGGBB painted first, opaque (alpha 0xFF); white by default.
     ///   - threads: 0 for the context's default; 1 for the calling thread only.
+    ///   - layers: which layers are shown; nil for the visibility of the intent the page was loaded for.
+    ///   - thinLinesByCoverage: draw lines thinner than a pixel by their coverage instead of 1 pixel opaque.
+    ///   - look: night mode, paper tint, darker text, contrast and levels of grey; the file's look by default.
     public func render(width: Int, zoom: Double = 1, background: UInt32 = 0xFFFF_FFFF, threads: Int = 0,
+                       layers: Layers? = nil, thinLinesByCoverage: Bool = false, look: RenderLook = RenderLook(),
                        cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
-        var params = renderParams(background: background, threads: try cInt(threads, "threads"))
+        var params = try renderParams(background: background, threads: try cInt(threads, "threads"),
+                                      thinLinesByCoverage: thinLinesByCoverage, look: look)
         withUnsafeMutableBytes(of: &params.matrix) { m in
             lp_fit_matrix(&b, w, zoom, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         let h = lp_fit_height(&b, w)
-        return try draw(params: &params, width: Int(w), height: Int(h), cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
     }
 
     /// Renders the region x0, y0 – x1, y1 (page units) of the page, with the page's rotation, scaled to
     /// `width` pixels wide; the height follows from the region's proportions. Throws for an empty region.
+    /// `layers`, `thinLinesByCoverage` and `look` are as for `render(width:)`.
     public func renderRegion(x0: Double, y0: Double, x1: Double, y1: Double, width: Int, background: UInt32 = 0xFFFF_FFFF,
-                             threads: Int = 0, cancel: CancelToken? = nil) throws -> Bitmap {
+                             threads: Int = 0, layers: Layers? = nil, thinLinesByCoverage: Bool = false,
+                             look: RenderLook = RenderLook(), cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
-        var params = renderParams(background: background, threads: try cInt(threads, "threads"))
+        var params = try renderParams(background: background, threads: try cInt(threads, "threads"),
+                                      thinLinesByCoverage: thinLinesByCoverage, look: look)
         let h = withUnsafeMutableBytes(of: &params.matrix) { m in
             lp_region_matrix(&b, x0, y0, x1, y1, w, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         guard h > 0 else { throw argumentError("empty region") }
-        return try draw(params: &params, width: Int(w), height: Int(h), cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
     }
 
     /// The page's text in reading order. Throws `.unsupported` when the page was loaded with `text: false`.
@@ -69,32 +77,121 @@ public final class Page: @unchecked Sendable {
         return Text(out!)
     }
 
+    /// Content a limit left out so far, from loading and from every render.
+    public var dropped: DroppedContent {
+        get throws { DroppedContent(rawValue: lp_page_dropped(try handle.get())) }
+    }
+
+    /// Content that damage in the file kept from being read completely so far, from loading and from every
+    /// render (images are decoded when drawn). Empty for a page read without errors. See also
+    /// `Document.repairs()`.
+    public var problems: PageProblems {
+        get throws { PageProblems(rawValue: lp_page_problems(try handle.get())) }
+    }
+
+    /// The images the page draws, in drawing order, each time it draws one. Hidden layers are left out.
+    public func images() throws -> [PageImage] {
+        let p = try handle.get()
+        let n = lp_page_image_count(p)
+        var out: [PageImage] = []
+        out.reserveCapacity(Int(max(n, 0)))
+        for i in 0..<max(n, 0) {
+            var im = lp_page_image()
+            lp_page_image_init(&im)
+            try check(lp_page_get_image(p, i, &im))
+            out.append(PageImage(rect: PageRect(x0: im.x0, y0: im.y0, x1: im.x1, y1: im.y1), matrix: Matrix(im.matrix),
+                                 width: Int(im.width), height: Int(im.height), stencil: flag(im.stencil),
+                                 mcid: optionalIndex(im.mcid)))
+        }
+        return out
+    }
+
+    /// The link annotations of the page, in drawing order. The list stays valid after the page is closed.
+    public func links() throws -> Links {
+        var out: OpaquePointer?
+        try check(lp_page_links(try handle.get(), &out))
+        let list = Handle(out!, kind: "links") { lp_links_close($0) }
+        let n = lp_links_count(out)
+        var items: [Link] = []
+        items.reserveCapacity(Int(max(n, 0)))
+        for i in 0..<max(n, 0) {
+            var k = lp_link()
+            lp_link_init(&k)
+            try check(lp_links_get(out, i, &k))
+            var a = lp_action()
+            lp_action_init(&a)
+            try check(lp_links_action(out, i, &a))
+            let quads = k.quad_count > 0 ? readQuads { lp_links_quads(out, i, $0, $1) } : []
+            items.append(Link(rect: PageRect(x0: k.x0, y0: k.y0, x1: k.x1, y1: k.y1), quads: quads,
+                              action: a.kind == LP_ACTION_NONE ? nil : Action(a)))
+        }
+        return Links(handle: list, items: items)
+    }
+
+    /// Every annotation of the page as data, in drawing order, whatever the annotations the page draws. The
+    /// list stays valid after the page is closed.
+    public func annotations() throws -> Annotations {
+        var out: OpaquePointer?
+        try check(lp_page_annots(try handle.get(), &out))
+        let list = Handle(out!, kind: "annotations") { lp_annots_close($0) }
+        let n = lp_annots_count(out)
+        var items: [Annotation] = []
+        items.reserveCapacity(Int(max(n, 0)))
+        for i in 0..<max(n, 0) {
+            var a = lp_annot()
+            lp_annot_init(&a)
+            try check(lp_annots_get(out, i, &a))
+            items.append(Annotation(
+                type: string(a.type), rect: PageRect(x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1),
+                contents: string(a.contents), author: string(a.author), subject: string(a.subject),
+                name: string(a.name), modified: string(a.modified), created: string(a.created),
+                state: string(a.state), stateModel: string(a.state_model),
+                inReplyTo: optionalIndex(a.in_reply_to), replyIsGroup: flag(a.reply_is_group),
+                popup: optionalIndex(a.popup), parent: optionalIndex(a.parent),
+                flags: AnnotationFlags(rawValue: a.flags), color: flag(a.has_color) ? RGBColor(a.color) : nil,
+                opacity: a.opacity,
+                quads: a.quad_count > 0 ? readQuads { lp_annots_quads(out, i, $0, $1) } : [],
+                hasFile: flag(a.has_file), fileName: string(a.file_name),
+                fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil))
+        }
+        return Annotations(handle: list, items: items)
+    }
+
     // MARK: - Private
 
-    private func renderParams(background: UInt32, threads: Int32) -> lp_render_params {
+    private func renderParams(background: UInt32, threads: Int32, thinLinesByCoverage: Bool,
+                              look: RenderLook) throws -> lp_render_params {
         var p = lp_render_params()
         lp_render_params_init(&p)
         p.background = background
         p.threads = threads
+        p.thin_lines = thinLinesByCoverage ? 1 : 0
+        try look.apply(to: &p)
         return p
     }
 
-    private func draw(params: inout lp_render_params, width: Int, height: Int, cancel: CancelToken?) throws -> Bitmap {
+    private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
+                      cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }
         let (bytes, overflow) = width.multipliedReportingOverflow(by: height)
         guard !overflow, bytes <= Int.max / 4, let cw = Int32(exactly: width), let ch = Int32(exactly: height) else {
             throw argumentError("bitmap too large")
         }
         let page = try handle.get()
+        let layerState = try layers?.handle.get()
         var pixels = Data(count: bytes * 4)
         try withCancel(cancel) { c in
             params.cancel = c
-            let status = pixels.withUnsafeMutableBytes { px -> lp_status in
-                var bm = lp_bitmap(pixels: px.baseAddress, width: cw, height: ch, stride: width * 4,
-                                   format: LP_RGBA8_PREMULTIPLIED)
-                return lp_page_render(page, &params, &bm)
+            params.layers = layerState
+            let status = withExtendedLifetime(layers) {
+                pixels.withUnsafeMutableBytes { px -> lp_status in
+                    var bm = lp_bitmap(pixels: px.baseAddress, width: cw, height: ch, stride: width * 4,
+                                       format: LP_RGBA8_PREMULTIPLIED)
+                    return lp_page_render(page, &params, &bm)
+                }
             }
             params.cancel = nil
+            params.layers = nil
             try check(status)
         }
         return Bitmap(width: width, height: height, pixels: pixels)

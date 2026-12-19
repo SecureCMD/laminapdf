@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +48,7 @@ enum : uint8_t {
     kGroup = 32,     // Instance: transparency group (Cmd::paint = 1 + index into PageDL::groups, 0 = none)
     kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
     kStencil = 64,  // Image: ImageMask painted with the fill paint
+    kClipJoin = 64,  // ClipPush: removed together with the clip below it (no q between them)
     kChunked = 128,  // Path/Clip (compact): geometry split into subpath groups with bboxes
     kOneBaseline = 128,  // Glyphs: every glyph on one baseline; positions stored as [y, x0, x1, ...]
 };
@@ -92,14 +94,31 @@ struct Shading {
         virtual void colors(const float* in, int n, uint32_t* out) const {
             for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
         }
+        // The function sampled on a kGrid x kGrid grid over the domain (cell centres), made on first use:
+        // as good as evaluating every pixel where the whole domain covers no more pixels than that.
+        const uint32_t* grid(const float* dom) const {
+            std::call_once(gridOnce_, [&] {
+                constexpr int G = kGrid;
+                std::vector<float> at(size_t(2) * G * G);
+                for (int y = 0; y < G; ++y)
+                    for (int x = 0; x < G; ++x) {
+                        at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
+                        at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
+                    }
+                grid_.resize(size_t(G) * G);
+                colors(at.data(), G * G, grid_.data());
+            });
+            return grid_.data();
+        }
+
+    private:
+        mutable std::once_flag gridOnce_;
+        mutable std::vector<uint32_t> grid_;
     };
     float domain[4] = {0, 1, 0, 1};
     Mat fmat;
     std::shared_ptr<const Func> func;
-    // The function sampled on a kGrid x kGrid grid over Domain: as good as evaluating every pixel where the
-    // whole domain covers no more pixels than that (a shading drawn small, many times over).
-    static constexpr int kGrid = 64;
-    std::vector<uint32_t> grid;
+    static constexpr int kGrid = 64;  // Func::grid
     // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
     SysVec<float> tri;       // x, y per vertex
     SysVec<uint32_t> triC;   // colour per vertex (useT = 0)
@@ -204,13 +223,16 @@ struct DL {
     void setFrame(double x0, double y0, double x1, double y1) {
         double w = std::max(x1 - x0, y1 - y0);
         if (!(w > 0) || !std::isfinite(w)) return;
-        fcx = float((x0 + x1) * 0.5); fcy = float((y0 + y1) * 0.5);
+        const float cx = float((x0 + x1) * 0.5), cy = float((y0 + y1) * 0.5);
+        if (!std::isfinite(cx) || !std::isfinite(cy)) return;
+        fcx = cx; fcy = cy;
         fs = float(std::max(w / 65000.0, 1e-7));
     }
     void setBox(Cmd& c, float x0, float y0, float x1, float y1) const {
         if (!(x0 <= x1 && y0 <= y1)) { c.bb[0] = c.bb[1] = 32767; c.bb[2] = c.bb[3] = -32768; return; }
-        auto lo = [&](float v, float cc) { return int16_t(std::clamp(std::floor((double(v) - cc) / fs) - 1, -32768.0, 32767.0)); };
-        auto hi = [&](float v, float cc) { return int16_t(std::clamp(std::ceil((double(v) - cc) / fs) + 1, -32768.0, 32767.0)); };
+        auto q = [&](double t) { return int16_t(t == t ? std::clamp(t, -32768.0, 32767.0) : 0.0); };
+        auto lo = [&](float v, float cc) { return q(std::floor((double(v) - cc) / fs) - 1); };
+        auto hi = [&](float v, float cc) { return q(std::ceil((double(v) - cc) / fs) + 1); };
         c.bb[0] = lo(x0, fcx); c.bb[1] = lo(y0, fcy); c.bb[2] = hi(x1, fcx); c.bb[3] = hi(y1, fcy);
     }
     void setBox(Cmd& c, const float b[4]) const { setBox(c, b[0], b[1], b[2], b[3]); }
@@ -312,7 +334,7 @@ struct PageDL {
                 }
             }
     }
-    std::vector<const FontProgram*> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
+    std::vector<std::shared_ptr<const FontProgram>> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore
     // Marked-content ids of the page's own content: from command index first (in dls[0]), the id (-1: none).
     std::vector<std::pair<uint32_t, int32_t>> mcidRuns;

@@ -59,6 +59,24 @@ enum TestPDF {
         "MDU0CiUlRU9GCg=="
     )!
 
+    /// The standard Helvetica font as resource /F1.
+    static let helvetica = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+
+    /// Pages of 600 x 800 with the given contents and resources; `extra` objects are numbered after the
+    /// pages' content streams (from 3 + 2 * contents.count).
+    static func pages(_ contents: [String], resources: String = "", catalog: String = "", extra: [String] = [],
+                      trailer: String = "") -> Data {
+        let n = contents.count
+        var objects = ["<< /Type /Catalog /Pages 2 0 R \(catalog) >>",
+                       "<< /Type /Pages /Kids [\((0..<n).map { "\(3 + 2 * $0) 0 R" }.joined(separator: " "))] /Count \(n) >>"]
+        for (i, c) in contents.enumerated() {
+            objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents \(4 + 2 * i) 0 R "
+                + "/Resources << \(resources) >> >>")
+            objects.append(stream("", c))
+        }
+        return build(objects + extra, trailer: trailer)
+    }
+
     static func stream(_ dict: String, _ data: String) -> String {
         "<< \(dict) /Length \(data.utf8.count) >>\nstream\n\(data)\nendstream"
     }

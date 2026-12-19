@@ -219,6 +219,10 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             return PageBox.of(v)
         }
 
+    /** The page's edit generation when it was loaded (see [Document.pageGeneration]). */
+    val generation: Long
+        get() = withHandle { Native.pageGeneration(it) }
+
     /** Content that limits left out while loading or rendering so far: DROP_* bits; 0 when none. */
     val dropped: Int
         get() = withHandle { Native.pageDropped(it) }

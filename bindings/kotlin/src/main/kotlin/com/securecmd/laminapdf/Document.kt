@@ -297,6 +297,24 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     val fileState: FileState
         get() = FileState.entries.getOrElse(withHandle { Native.documentFileState(it) }) { FileState.UNKNOWN }
 
+    /**
+     * The edit generation of the document: it changes with every edit and save. It can be read from any thread
+     * without waiting for the document.
+     */
+    val generation: Long
+        get() = withHandle { Native.documentGeneration(it) }
+
+    /**
+     * The edit generation of page [index]: it changes with every edit of that page. A [Page] loaded before an edit
+     * keeps showing what it showed: load it again when its [Page.generation] differs. Pages beyond the page count
+     * known at open keep generation 0 and cannot be edited.
+     */
+    fun pageGeneration(index: Int): Long = withHandle { Native.documentPageGeneration(it, index) }
+
+    /** The document has edits not saved yet. */
+    val isDirty: Boolean
+        get() = withHandle { Native.documentIsDirty(it) }
+
     /** How the file asks to be shown at first. */
     val viewerPrefs: ViewerPrefs
         get() {
@@ -564,6 +582,56 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         }
         return checkNotNull(result) { "no tool result" }
     }
+
+    /**
+     * Adds an ink annotation of [strokes] to [page] and returns its id ([Annotation.name]). Edits are kept in
+     * memory until saved; load the page again to see them. Throws [LaminaException] with [Status.READ_ONLY] for an
+     * encrypted or damaged document, and with [Status.ARGUMENT] for no strokes, points that are not finite or a
+     * width that is not above 0.
+     */
+    fun addInk(page: Int, strokes: List<InkStroke>, style: InkStyle = InkStyle()): String {
+        if (strokes.isEmpty()) throw LaminaException(Status.ARGUMENT, "no strokes")
+        val points = Array(strokes.size) { strokes[it].points }
+        val widths = Array(strokes.size) { strokes[it].widths }
+        val id = withHandle { Native.documentAddInk(it, page, points, widths, style.values(), style.blend.ordinal) }
+        return id.utf8()
+    }
+
+    /**
+     * Draws the ink annotation [id] of [page] again with [style]; pen pressure is kept, relative to the
+     * width. Throws [LaminaException] with [Status.ARGUMENT] when the page has no ink annotation with that id.
+     */
+    fun setInkStyle(page: Int, id: String, style: InkStyle) {
+        val i = id.cString()
+        withHandle { Native.documentSetInkStyle(it, page, i, style.values(), style.blend.ordinal) }
+    }
+
+    /**
+     * Removes the annotation [id] ([Annotation.name]), with its popup, from [page]. Throws [LaminaException]
+     * with [Status.ARGUMENT] when the page has no annotation with that id.
+     */
+    fun deleteAnnotation(page: Int, id: String) {
+        val i = id.cString()
+        withHandle { Native.documentDeleteAnnot(it, page, i) }
+    }
+
+    /**
+     * Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended,
+     * so signatures stay valid. The file the document was opened from is appended to in place ([Status.IO] if it
+     * changed on disk); any other path gets the whole file. The document then stands for the file written.
+     */
+    fun save(path: String) {
+        val p = path.cString()
+        withHandle { Native.documentSave(it, p) }
+    }
+
+    /**
+     * Saves as [save] does to a POSIX file descriptor open for writing, which stays the caller's. With [append],
+     * [fd] is the file the document was opened from (its size must still be the document's) and the update is
+     * appended; otherwise the whole file is written from offset 0. On Android, pass ParcelFileDescriptor.getFd()
+     * of a descriptor opened in "rw" mode. Throws [LaminaException] with [Status.UNSUPPORTED] on Windows.
+     */
+    fun saveFd(fd: Int, append: Boolean = false) = withHandle { Native.documentSaveFd(it, fd, append) }
 
     /**
      * Interprets page [index] once.

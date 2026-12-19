@@ -661,6 +661,24 @@ JNIEXPORT jint FN(documentFileState)(JNIEnv* env, jclass cls, jlong h) {
     return (jint)lp_document_file_state(PTR(lp_document, h));
 }
 
+JNIEXPORT jlong FN(documentGeneration)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jlong)lp_document_generation(PTR(lp_document, h));
+}
+
+JNIEXPORT jlong FN(documentPageGeneration)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    (void)env;
+    (void)cls;
+    return (jlong)lp_document_page_generation(PTR(lp_document, h), (int)index);
+}
+
+JNIEXPORT jboolean FN(documentIsDirty)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_document_is_dirty(PTR(lp_document, h)) ? JNI_TRUE : JNI_FALSE;
+}
+
 /* right_to_left, page_layout, page_mode, display_title, fit_window, hide_toolbar, hide_menubar, hide_window_ui */
 JNIEXPORT void FN(documentViewerPrefs)(JNIEnv* env, jclass cls, jlong h, jintArray out) {
     lp_viewer_prefs prefs;
@@ -1286,6 +1304,160 @@ JNIEXPORT jlong FN(documentOpenRevision)(JNIEnv* env, jclass cls, jlong h, jint 
     return HANDLE(doc);
 }
 
+/* ---- editing ------------------------------------------------------------------------------------------ */
+
+/* style: r, g, b, width, opacity. */
+static void ink_style_in(JNIEnv* env, jfloatArray style, jint blend, lp_ink_style* st) {
+    jfloat v[5];
+    (*env)->GetFloatArrayRegion(env, style, 0, 5, v);
+    lp_ink_style_init(st);
+    st->color[0] = v[0];
+    st->color[1] = v[1];
+    st->color[2] = v[2];
+    st->width = v[3];
+    st->opacity = v[4];
+    st->blend = (int)blend;
+}
+
+/* The strokes' arrays copied into one buffer, which the strokes point into. points[i] holds x, y pairs;
+   widths[i] is null or holds one width per point. Returns the buffer (free it), or NULL with an exception
+   pending. */
+static float* ink_strokes_in(JNIEnv* env, jobjectArray points, jobjectArray widths, lp_ink_stroke* strokes,
+                             jsize n) {
+    size_t total = 0, at = 0;
+    float* data;
+    jsize i;
+    for (i = 0; i < n; ++i) {
+        jfloatArray p = (jfloatArray)(*env)->GetObjectArrayElement(env, points, i);
+        jfloatArray w = p ? (jfloatArray)(*env)->GetObjectArrayElement(env, widths, i) : NULL;
+        const jsize np = p ? (*env)->GetArrayLength(env, p) : 0;
+        const jsize nw = w ? (*env)->GetArrayLength(env, w) : 0;
+        if (p) (*env)->DeleteLocalRef(env, p);
+        if (w) (*env)->DeleteLocalRef(env, w);
+        if ((*env)->ExceptionCheck(env)) return NULL;
+        if (np < 2 || np % 2 != 0 || (w && nw != np / 2)) {
+            throw_message(env, LP_ERR_ARGUMENT, "a stroke needs x, y pairs and one width per point");
+            return NULL;
+        }
+        if ((size_t)np + (size_t)nw > (size_t)INT_MAX - total) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+        total += (size_t)np + (size_t)nw;
+    }
+    data = (float*)malloc(total * sizeof(float));
+    if (!data) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        jfloatArray p = (jfloatArray)(*env)->GetObjectArrayElement(env, points, i);
+        jfloatArray w = p ? (jfloatArray)(*env)->GetObjectArrayElement(env, widths, i) : NULL;
+        const jsize np = p ? (*env)->GetArrayLength(env, p) : 0;
+        const jsize nw = w ? (*env)->GetArrayLength(env, w) : 0;
+        /* Checked again: the arrays may have been replaced since the first pass. */
+        const int ok = p && np >= 2 && np % 2 == 0 && (!w || nw == np / 2) && (size_t)np + (size_t)nw <= total - at;
+        if (ok) {
+            (*env)->GetFloatArrayRegion(env, p, 0, np, (jfloat*)(data + at));
+            strokes[i].points = data + at;
+            strokes[i].count = np / 2;
+            at += (size_t)np;
+            if (w) {
+                (*env)->GetFloatArrayRegion(env, w, 0, nw, (jfloat*)(data + at));
+                strokes[i].widths = data + at;
+                at += (size_t)nw;
+            } else {
+                strokes[i].widths = NULL;
+            }
+        }
+        if (p) (*env)->DeleteLocalRef(env, p);
+        if (w) (*env)->DeleteLocalRef(env, w);
+        if (!ok || (*env)->ExceptionCheck(env)) {
+            free(data);
+            throw_message(env, LP_ERR_ARGUMENT, "a stroke needs x, y pairs and one width per point");
+            return NULL;
+        }
+    }
+    return data;
+}
+
+JNIEXPORT jbyteArray FN(documentAddInk)(JNIEnv* env, jclass cls, jlong h, jint page, jobjectArray points,
+                                        jobjectArray widths, jfloatArray style, jint blend) {
+    const jsize n = (*env)->GetArrayLength(env, points);
+    lp_ink_stroke* strokes;
+    lp_ink_style st;
+    char id[LP_ANNOT_ID_MAX];
+    float* data;
+    lp_status s;
+    (void)cls;
+    if (n <= 0 || (*env)->GetArrayLength(env, widths) != n) {
+        throw_message(env, LP_ERR_ARGUMENT, "no strokes");
+        return NULL;
+    }
+    strokes = (lp_ink_stroke*)calloc((size_t)n, sizeof *strokes);
+    if (!strokes) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    data = ink_strokes_in(env, points, widths, strokes, n);
+    if (!data) {
+        free(strokes);
+        return NULL;
+    }
+    ink_style_in(env, style, blend, &st);
+    id[0] = 0;
+    s = lp_document_add_ink(PTR(lp_document, h), (int)page, strokes, (int)n, &st, id, sizeof id);
+    free(data);
+    free(strokes);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
+JNIEXPORT void FN(documentSetInkStyle)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                       jfloatArray style, jint blend) {
+    lp_ink_style st;
+    lp_status s;
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    (void)cls;
+    if (failed) return;
+    ink_style_in(env, style, blend, &st);
+    s = lp_document_set_ink_style(PTR(lp_document, h), (int)page, i, &st);
+    free(i);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentDeleteAnnot)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id) {
+    lp_status s;
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    (void)cls;
+    if (failed) return;
+    s = lp_document_delete_annot(PTR(lp_document, h), (int)page, i);
+    free(i);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentSave)(JNIEnv* env, jclass cls, jlong h, jbyteArray path) {
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    (void)cls;
+    if (failed) return;
+    s = lp_document_save(PTR(lp_document, h), p);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jboolean append) {
+    lp_status s = lp_document_save_fd(PTR(lp_document, h), (int)fd, append ? LP_SAVE_APPEND : 0u);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {
@@ -1517,6 +1689,12 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
         return;
     }
     box_out(env, &b, out);
+}
+
+JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jlong)lp_page_generation(PTR(lp_page, h));
 }
 
 JNIEXPORT jint FN(pageDropped)(JNIEnv* env, jclass cls, jlong h) {

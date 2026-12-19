@@ -26,6 +26,8 @@ The bindings cover the whole C API:
   content left out by limits or by damage.
 - Text: plain, Markdown, JSON, characters, blocks, fonts, hit testing, words, selection quads, marked
   content, find and snippets; document search and chunks.
+- Editing: ink annotations (pen and highlighter, pen pressure) added, restyled and removed, edit
+  generations, and incremental saves to a path or a descriptor.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.
 - The tools for AI agents.

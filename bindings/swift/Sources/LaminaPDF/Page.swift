@@ -29,6 +29,10 @@ public final class Page: @unchecked Sendable {
     /// Releases the page now rather than when it is deinitialised. Further calls on it throw.
     public func close() { handle.close() }
 
+    /// The page's edit generation when it was loaded. When `Document.pageGeneration` is higher, the page
+    /// was edited since: load it again to see the edits.
+    public var generation: UInt64 { (try? lp_page_generation(handle.get())) ?? 0 }
+
     /// Renders the whole page, rotated, `width` pixels wide; the height follows from the page's proportions.
     /// - Parameters:
     ///   - zoom: magnification around the centre (values up to 1 show the whole page).

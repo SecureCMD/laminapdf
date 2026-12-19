@@ -961,3 +961,107 @@ public sealed record InkStroke(ReadOnlyMemory<float> Points, ReadOnlyMemory<floa
     /// <summary>The number of points.</summary>
     public int Count => Points.Length / 2;
 }
+
+/// <summary>The kind of a markup annotation (<see cref="Markup"/>).</summary>
+public enum MarkupKind
+{
+    /// <summary>Highlighted text: <see cref="Markup.Quads"/>.</summary>
+    Highlight = 1,
+    /// <summary>Underlined text: <see cref="Markup.Quads"/>.</summary>
+    Underline = 2,
+    /// <summary>Struck-out text: <see cref="Markup.Quads"/>.</summary>
+    StrikeOut = 3,
+    /// <summary>Text underlined with a wavy line: <see cref="Markup.Quads"/>.</summary>
+    Squiggly = 4,
+    /// <summary>A sticky note: <see cref="Markup.Points"/> holds its icon's top-left corner.</summary>
+    Note = 5,
+    /// <summary>Text shown on the page: <see cref="Markup.X0"/>…<see cref="Markup.Y1"/>, <see cref="Markup.Text"/>,
+    /// <see cref="Markup.FontSize"/>.</summary>
+    FreeText = 6,
+    /// <summary>A line: <see cref="Markup.Points"/> holds its two ends.</summary>
+    Line = 7,
+    /// <summary>A rectangle: <see cref="Markup.X0"/>…<see cref="Markup.Y1"/>.</summary>
+    Square = 8,
+    /// <summary>The ellipse inscribed in <see cref="Markup.X0"/>…<see cref="Markup.Y1"/>.</summary>
+    Circle = 9,
+    /// <summary>A closed shape: <see cref="Markup.Points"/> holds its vertices, 3 or more.</summary>
+    Polygon = 10,
+    /// <summary>An open shape: <see cref="Markup.Points"/> holds its vertices, 2 or more.</summary>
+    PolyLine = 11,
+    /// <summary>A stamp: <see cref="Markup.X0"/>…<see cref="Markup.Y1"/> and <see cref="Markup.Text"/>.</summary>
+    Stamp = 12,
+}
+
+/// <summary>How a line or polyline ends (<see cref="Markup.LineStart"/>, <see cref="Markup.LineEnd"/>).</summary>
+public enum LineEnding
+{
+    /// <summary>Plain.</summary>
+    None = 0,
+    /// <summary>An open arrowhead.</summary>
+    OpenArrow = 1,
+    /// <summary>A closed arrowhead.</summary>
+    ClosedArrow = 2,
+    /// <summary>A circle.</summary>
+    Circle = 3,
+    /// <summary>A square.</summary>
+    Square = 4,
+}
+
+/// <summary>A markup annotation other than ink, to add or change (<see cref="PdfDocument.AddMarkup"/>,
+/// <see cref="PdfDocument.SetMarkup"/>). A new one has the defaults of its kind: its usual colour (yellow highlights and
+/// notes, red lines and shapes, black free text), opacity 1, width 1, no fill, no line endings, font size 12, stamp text
+/// "Approved".</summary>
+public sealed record Markup
+{
+    /// <summary>A markup annotation of a kind, with that kind's defaults.</summary>
+    /// <param name="kind">Its kind.</param>
+    public unsafe Markup(MarkupKind kind)
+    {
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)kind);
+        Kind = kind;
+        Color = new RgbColor(m.r, m.g, m.b);
+        Opacity = m.opacity;
+        Width = m.width;
+        Fill = m.has_fill != 0 ? new RgbColor(m.fill_r, m.fill_g, m.fill_b) : null;
+        LineStart = (LineEnding)m.line_start;
+        LineEnd = (LineEnding)m.line_end;
+        FontSize = m.font_size;
+        Text = m.text == null ? null : Native.Utf8(m.text);
+    }
+
+    /// <summary>Its kind.</summary>
+    public MarkupKind Kind { get; }
+    /// <summary>Text markup: the text's quads, as <see cref="PdfText.Selection"/> gives them.</summary>
+    public IReadOnlyList<Quad> Quads { get; init; } = [];
+    /// <summary>x, y pairs in page units: a note's corner, a line's ends, a polygon's or polyline's vertices.</summary>
+    public ReadOnlyMemory<float> Points { get; init; }
+    /// <summary>Rectangle in page units: free text, squares, circles, stamps.</summary>
+    public double X0 { get; init; }
+    /// <summary>Rectangle in page units.</summary>
+    public double Y0 { get; init; }
+    /// <summary>Rectangle in page units.</summary>
+    public double X1 { get; init; }
+    /// <summary>Rectangle in page units.</summary>
+    public double Y1 { get; init; }
+    /// <summary>The colour of the mark, the line or border, or the text.</summary>
+    public RgbColor Color { get; init; }
+    /// <summary>From 0 to 1.</summary>
+    public float Opacity { get; init; }
+    /// <summary>Width of lines and borders in page units; 0 for no border on free text and stamps.</summary>
+    public float Width { get; init; }
+    /// <summary>The fill of shapes, closed line endings and free text; null for none.</summary>
+    public RgbColor? Fill { get; init; }
+    /// <summary>How a line or polyline starts.</summary>
+    public LineEnding LineStart { get; init; }
+    /// <summary>How a line or polyline ends.</summary>
+    public LineEnding LineEnd { get; init; }
+    /// <summary>Free text: the font size in page units.</summary>
+    public float FontSize { get; init; }
+    /// <summary>Free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?').</summary>
+    public string? Text { get; init; }
+    /// <summary>The comment; null for none.</summary>
+    public string? Contents { get; init; }
+    /// <summary>Its author; null for none.</summary>
+    public string? Author { get; init; }
+}

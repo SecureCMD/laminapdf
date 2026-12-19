@@ -953,6 +953,62 @@ else
     File.Delete(path);
     File.Delete(copy);
 
+    // markup annotations
+    File.WriteAllBytes(path, original);
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        int before = AnnotationsOf(doc, 0).Count;
+        var quad = new Quad(10, 180, 90, 180, 90, 192, 10, 192);
+        const string note = "Nota: ñandú ✓";
+        var highlight = new Markup(MarkupKind.Highlight) { Quads = [quad], Contents = note, Author = "Ana" };
+        Check(highlight.Opacity == 1 && highlight.Fill is null && highlight.Color.R == 1);
+        string hid = doc.AddMarkup(0, highlight);
+        Check(hid.Length is > 0 and < 64, hid);
+        Annotation h = AnnotationsOf(doc, 0).Single(a => a.Name == hid);
+        Check(h is { Type: "Highlight", Contents: note, Author: "Ana" } && h.Quads.Count == 1, h.ToString());
+        Check(Math.Abs(h.Quads[0].X0 - 10) < 0.01 && Math.Abs(h.Quads[0].Y0 - 180) < 0.01 &&
+              Math.Abs(h.Quads[0].X2 - 90) < 0.01 && Math.Abs(h.Quads[0].Y2 - 192) < 0.01, h.Quads[0].ToString());
+
+        string nid = doc.AddMarkup(0, new Markup(MarkupKind.Note) { Points = new float[] { 10, 150 }, Contents = "Revisar" });
+        var freeText = new Markup(MarkupKind.FreeText)
+        {
+            X0 = 50, Y0 = 110, X1 = 190, Y1 = 150, Text = "Hola, mundo", Fill = new RgbColor(0.85f, 0.9f, 1),
+        };
+        Check(freeText.Width == 0 && freeText.FontSize == 12 && freeText.Color == new RgbColor(0, 0, 0));
+        Check(new Markup(MarkupKind.Stamp).Text == "Approved");
+        string fid = doc.AddMarkup(0, freeText);
+        var annots = AnnotationsOf(doc, 0);
+        Check(annots.Count == before + 3, annots.Count.ToString());
+        Check(annots.Single(a => a.Name == nid) is { Type: "Text", Contents: "Revisar" });
+        Check(annots.Single(a => a.Name == fid) is { Type: "FreeText" });
+
+        doc.SetMarkup(0, fid, freeText with { Text = "Otro texto", FontSize = 10 });
+        Check(AnnotationsOf(doc, 0).Single(a => a.Name == fid) is { Type: "FreeText" });
+        doc.SetAnnotationContents(0, fid, "Adiós");
+        Check(AnnotationsOf(doc, 0).Single(a => a.Name == fid).Contents == "Adiós");
+        doc.SetAnnotationContents(0, hid, null);
+        Check(AnnotationsOf(doc, 0).Single(a => a.Name == hid).Contents == "");
+
+        // arguments checked here and by the library
+        Check(Throws<LaminaException>(() => doc.SetMarkup(0, fid, new Markup(MarkupKind.Square) { X0 = 10, Y0 = 10, X1 = 50, Y1 = 50 }))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.AddMarkup(0, new Markup(MarkupKind.Highlight)))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.AddMarkup(0, new Markup((MarkupKind)99)))?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.SetAnnotationContents(0, "no such id", "x"))?.Status == Status.Argument);
+        Throws<ArgumentException>(() => doc.AddMarkup(0, new Markup(MarkupKind.Line) { Points = new float[] { 1, 2, 3 } }));
+        Throws<ArgumentNullException>(() => doc.AddMarkup(0, null!));
+        Check(AnnotationsOf(doc, 0).Count == before + 3);
+
+        doc.Save(target);
+        using (var reopened = PdfDocument.Open(ctx, target))
+        {
+            var again = AnnotationsOf(reopened, 0);
+            Check(again.Single(a => a.Name == hid) is { Type: "Highlight", Quads.Count: 1 } &&
+                  again.Single(a => a.Name == fid).Contents == "Adiós");
+        }
+    }
+    File.Delete(path);
+    File.Delete(copy);
+
     // documents that take no edits
     using (var encrypted = PdfDocument.Open(ctx, EncryptedPdf(), "secret"))
     {

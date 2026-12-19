@@ -1836,7 +1836,7 @@ private:
             constexpr int G = Shading::kGrid;
             int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
             int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
-            return s.grid[size_t(gy) * G + gx] | 0xff000000u;
+            return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
         }
         // Type 1 colours of pixels x0..x1-1 of a row at device y (pixel centres): the function is evaluated
         // for the whole run at once.
@@ -2382,7 +2382,7 @@ private:
             o.tileDev = dev;
         } else if (S.type == 1) {
             const Mat F = S.fmat.mul(dev);  // domain -> device
-            if (!invert(F, o.inv2) || !S.func || S.grid.size() != size_t(Shading::kGrid) * Shading::kGrid) return nullptr;
+            if (!invert(F, o.inv2) || !S.func) return nullptr;
             const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
             const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
             o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;

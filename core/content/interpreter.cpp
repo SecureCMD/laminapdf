@@ -940,15 +940,6 @@ private:
             f->store = color_;
             f->cs = cs;
             f->fn = std::move(fn);
-            constexpr int G = Shading::kGrid;
-            std::vector<float> at(size_t(2) * G * G);
-            for (int y = 0; y < G; ++y)
-                for (int x = 0; x < G; ++x) {
-                    at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
-                    at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
-                }
-            S.grid.resize(size_t(G) * G);
-            f->colors(at.data(), G * G, S.grid.data());
             S.func = std::move(f);
         } else if (S.type == 2 || S.type == 3) {
             int nco = S.type == 2 ? 4 : 6;

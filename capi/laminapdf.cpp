@@ -503,6 +503,61 @@ lp_status lp_document_get_info(lp_document* d, lp_document_info* out) {
     LP_GUARD_END
 }
 
+void lp_viewer_prefs_init(lp_viewer_prefs* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+}
+
+lp_status lp_document_viewer_prefs(lp_document* d, lp_viewer_prefs* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or prefs size too small");
+    LP_GUARD_BEGIN
+    const uint32_t size = out->size;
+    std::memset(out, 0, sizeof *out);
+    out->size = size;
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    Document& doc = *d->doc;
+    const Dict* cat = doc.catalog();
+    if (!cat) return LP_OK;
+    auto name = [&](const Dict* dict, const char* key) -> std::string {
+        const Obj* o = dict ? dict->get(key) : nullptr;
+        if (!o) return {};
+        const Obj& r = doc.resolve(*o);
+        return r.t == ObjType::Name ? std::string(r.str()) : std::string();
+    };
+    static const std::pair<const char*, int> layouts[] = {
+        {"SinglePage", LP_PAGE_LAYOUT_SINGLE_PAGE},        {"OneColumn", LP_PAGE_LAYOUT_ONE_COLUMN},
+        {"TwoColumnLeft", LP_PAGE_LAYOUT_TWO_COLUMN_LEFT}, {"TwoColumnRight", LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT},
+        {"TwoPageLeft", LP_PAGE_LAYOUT_TWO_PAGE_LEFT},     {"TwoPageRight", LP_PAGE_LAYOUT_TWO_PAGE_RIGHT}};
+    static const std::pair<const char*, int> modes[] = {
+        {"UseNone", LP_PAGE_MODE_NONE},           {"UseOutlines", LP_PAGE_MODE_OUTLINES},
+        {"UseThumbs", LP_PAGE_MODE_THUMBNAILS},   {"FullScreen", LP_PAGE_MODE_FULL_SCREEN},
+        {"UseOC", LP_PAGE_MODE_LAYERS},           {"UseAttachments", LP_PAGE_MODE_ATTACHMENTS}};
+    const std::string layout = name(cat, "PageLayout"), mode = name(cat, "PageMode");
+    for (auto& [n, v] : layouts)
+        if (layout == n) out->page_layout = v;
+    for (auto& [n, v] : modes)
+        if (mode == n) out->page_mode = v;
+    const Obj* vp = cat->get("ViewerPreferences");
+    const Dict* prefs = vp ? doc.dictOf(*vp) : nullptr;
+    if (prefs) {
+        out->right_to_left = name(prefs, "Direction") == "R2L";
+        auto flag = [&](const char* key) {
+            const Obj* o = prefs->get(key);
+            if (!o) return 0;
+            const Obj& r = doc.resolve(*o);
+            return r.t == ObjType::Bool && r.b ? 1 : 0;
+        };
+        out->display_title = flag("DisplayDocTitle");
+        out->fit_window = flag("FitWindow");
+        out->hide_toolbar = flag("HideToolbar");
+        out->hide_menubar = flag("HideMenubar");
+        out->hide_window_ui = flag("HideWindowUI");
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
 lp_status lp_document_complete_pages(lp_document* d) {
     if (!d) return fail(LP_ERR_ARGUMENT, "null document");
     LP_GUARD_BEGIN

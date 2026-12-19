@@ -21,8 +21,17 @@ struct Tok {
 class Lexer {
 public:
     Lexer(const uint8_t* p, size_t n) : p_(p), e_(p + n) {}
+    // The next token; braces and stray delimiters are skipped.
     Tok next() {
-        Tok t;
+        for (;;) {
+            Tok t;
+            if (one(t)) return t;
+        }
+    }
+
+private:
+    // Reads one token into t; false when what was read is skipped.
+    bool one(Tok& t) {
         for (;;) {
             while (p_ < e_ && isWs(*p_)) ++p_;
             if (p_ < e_ && *p_ == '%') {
@@ -31,10 +40,10 @@ public:
             }
             break;
         }
-        if (p_ >= e_) return t;
+        if (p_ >= e_) return true;
         uint8_t c = *p_;
-        if (c == '<' && p_ + 1 < e_ && p_[1] == '<') { p_ += 2; t.k = Tok::Word; t.s = "<<"; return t; }
-        if (c == '>' && p_ + 1 < e_ && p_[1] == '>') { p_ += 2; t.k = Tok::Word; t.s = ">>"; return t; }
+        if (c == '<' && p_ + 1 < e_ && p_[1] == '<') { p_ += 2; t.k = Tok::Word; t.s = "<<"; return true; }
+        if (c == '>' && p_ + 1 < e_ && p_[1] == '>') { p_ += 2; t.k = Tok::Word; t.s = ">>"; return true; }
         if (c == '<') {
             ++p_;
             t.k = Tok::Hex;
@@ -47,7 +56,7 @@ public:
             }
             if (hi >= 0) t.s.push_back(char(hi << 4));
             if (p_ < e_) ++p_;
-            return t;
+            return true;
         }
         if (c == '(') {  // literal string: kept as bytes (escapes for the common cases)
             ++p_;
@@ -70,25 +79,24 @@ public:
                 if (d == ')' && --depth == 0) break;
                 t.s.push_back(char(d));
             }
-            return t;
+            return true;
         }
-        if (c == '[') { ++p_; t.k = Tok::Open; return t; }
-        if (c == ']') { ++p_; t.k = Tok::Close; return t; }
-        if (c == '{' || c == '}') { ++p_; return next(); }
+        if (c == '[') { ++p_; t.k = Tok::Open; return true; }
+        if (c == ']') { ++p_; t.k = Tok::Close; return true; }
+        if (c == '{' || c == '}') { ++p_; return false; }
         const uint8_t* s = p_;
         if (c == '/') ++p_;
         while (p_ < e_ && !isWs(*p_) && !isDelim(*p_)) ++p_;
-        if (p_ == s) { ++p_; return next(); }  // stray delimiter
+        if (p_ == s) { ++p_; return false; }  // stray delimiter
         t.s.assign(reinterpret_cast<const char*>(s), size_t(p_ - s));
-        if (c == '/') { t.k = Tok::Name; t.s.erase(0, 1); return t; }
+        if (c == '/') { t.k = Tok::Name; t.s.erase(0, 1); return true; }
         char* endp = nullptr;
         long long v = strtoll(t.s.c_str(), &endp, 10);
-        if (endp && *endp == 0 && !t.s.empty()) { t.k = Tok::Num; t.n = v; return t; }
+        if (endp && *endp == 0 && !t.s.empty()) { t.k = Tok::Num; t.n = v; return true; }
         t.k = Tok::Word;
-        return t;
+        return true;
     }
 
-private:
     const uint8_t* p_;
     const uint8_t* e_;
     static bool isWs(uint8_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; }

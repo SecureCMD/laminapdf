@@ -32,6 +32,8 @@ public:
     void clear();
     uint64_t usage();
     void flush();  // waits until everything put so far is written
+    uint64_t usageNow() const { return usage_.load(); }  // without waiting
+    size_t pending();                                    // pixel bytes waiting to be written
 
 private:
     struct Task {

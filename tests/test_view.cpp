@@ -484,6 +484,8 @@ TEST_CASE("view: the disk cache gives the previews and the screen back in a late
     CHECK(second.sharp == first.sharp);  // the same pixels
     // Every preview and every screen tile came from the disk.
     CHECK(second.stats.from_disk >= int64_t(6 + first.sharp.size()));
+    CHECK(first.stats.disk_misses > 0 && first.stats.disk_read_ms == 0);
+    CHECK(second.stats.disk_read_ms > 0);
 
     // Other render settings are other pixels: nothing is reused.
     const DiskRun night = diskRun(pdf, dir.str(), 0, LP_LOOK_NIGHT);
@@ -525,4 +527,63 @@ TEST_CASE("view: the disk cache stays within its limit and can be emptied") {
     CHECK(lp_context_clear_disk_cache(plain) == LP_ERR_UNSUPPORTED);
     CHECK_EQ(lp_context_disk_cache_usage(plain), uint64_t(0));
     lp_context_destroy(plain);
+}
+
+TEST_CASE("view: diagnostics for a developer overlay") {
+    Fixture f(40);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 2);
+    if (!v) return;
+    const auto rects = column(40);
+    CHECK(lp_view_set_layout(v, rects.data(), 40) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    // Right after the update: the work the viewport needs, in its states.
+    std::vector<lp_view_tile_info> infos(4096);
+    int n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    CHECK(n > 0 && n <= int(infos.size()));
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.queued_by_priority[0] + s.queued_by_priority[1] + s.queued_by_priority[2] + s.queued_by_priority[3],
+             s.queued);
+    CHECK_EQ(s.budget, size_t(64) << 20);
+    CHECK_EQ(s.updates, int64_t(1));
+    int prev = -1;  // queued entries come in priority order
+    for (int i = 0; i < n; ++i)
+        if (infos[size_t(i)].state == LP_TILE_QUEUED) {
+            CHECK(infos[size_t(i)].priority >= prev);
+            prev = infos[size_t(i)].priority;
+        }
+    CHECK(lp_view_tile_infos(v, nullptr, 0) > 0);  // counts only
+
+    uint32_t state = 0;
+    app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    lp_view_get_stats(v, &s);
+    int drawable = 0;
+    for (int i = 0; i < n; ++i) {
+        const lp_view_tile_info& t = infos[size_t(i)];
+        CHECK(t.state == LP_TILE_DRAWABLE);  // settled: nothing waiting
+        CHECK(t.ms > 0 && t.from_disk == 0 && t.priority == -1);
+        CHECK(t.width > 0 && t.height > 0);
+        ++drawable;
+    }
+    CHECK_EQ(drawable, s.tiles + s.previews);
+    CHECK_EQ(s.pixel_bytes, size_t(0));  // the app freed every tile's pixels
+    CHECK(s.render_ms_p95 > 0 && s.render_ms_p95 <= s.render_ms_max);
+    CHECK(s.preview_ms > 0 && s.page_loads > 0 && s.page_load_ms > 0);
+    CHECK(s.disk_misses == 0 && s.disk_usage == 0 && s.disk_pending == 0);  // no disk cache
+    // The same viewport again: every screen tile is already there.
+    const int64_t wanted = s.screen_wanted, present = s.screen_present;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_get_stats(v, &s);
+    CHECK(s.screen_wanted > wanted);
+    CHECK_EQ(s.screen_present - present, s.screen_wanted - wanted);
+    lp_view_destroy(v);
 }

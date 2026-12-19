@@ -184,6 +184,11 @@ uint64_t DiskCache::usage() {
     return usage_.load();
 }
 
+size_t DiskCache::pending() {
+    std::lock_guard<std::mutex> lk(m_);
+    return waitingBytes_;
+}
+
 void DiskCache::flush() {
     std::unique_lock<std::mutex> lk(m_);
     idle_.wait(lk, [this] { return tasks_.empty() && !busy_; });

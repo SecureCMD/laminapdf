@@ -77,6 +77,9 @@ typedef struct lp_context_options {
     int threads;          /* default threads per call; 0 = number of cores                                */
     const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
     size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+    const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
+                          /* missing; NULL = none. Best in a folder the system may clear and does not back up */
+    uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
 } lp_context_options;
 
 LP_API void lp_context_options_init(lp_context_options* options);
@@ -87,6 +90,10 @@ LP_API void lp_context_destroy(lp_context* ctx);
 /* Frees decoded images, and fonts no open page uses, until each open document keeps at most target_bytes of
    each (for a memory warning). Fonts no open page uses are also dropped on their own beyond a fixed amount. */
 LP_API void lp_context_trim(lp_context* ctx, size_t target_bytes);
+/* Empties the disk cache (LP_ERR_UNSUPPORTED without one). Waits for writes in progress. */
+LP_API lp_status lp_context_clear_disk_cache(lp_context* ctx);
+/* Bytes the disk cache uses, after the writes in progress; 0 without one. */
+LP_API uint64_t lp_context_disk_cache_usage(lp_context* ctx);
 
 /* ---- document --------------------------------------------------------------------------------------- */
 
@@ -134,6 +141,17 @@ LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
    changes it. It is computed from part of the file's bytes, quickly for files of any size, so it is not a
    checksum of the whole file. */
 LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
+
+typedef enum lp_file_state {
+    LP_FILE_UNCHANGED = 0,
+    LP_FILE_CHANGED = 1,  /* its size or modification time differs, or another file now has its path       */
+    LP_FILE_MISSING = 2,  /* nothing has its path any more                                                    */
+    LP_FILE_UNKNOWN = 3   /* opened from memory or a reader, or the file cannot be examined                   */
+} lp_file_state;
+
+/* Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close
+   the document and open the file again to see the new version. */
+LP_API lp_file_state lp_document_file_state(lp_document* doc);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 
@@ -1088,7 +1106,14 @@ typedef struct lp_view_options {
     int intent;             /* lp_intent; default LP_INTENT_VIEW                                          */
     void (*wake)(void* user); /* optional: something is ready to take; called from a render thread        */
     void* user;
+    int disk_cache;         /* LP_VIEW_DISK_* bits: what is kept in the context's disk cache, if it has    */
+                            /* one, and read back from it; default both                                   */
 } lp_view_options;
+
+enum {
+    LP_VIEW_DISK_PREVIEWS = 1, /* every page's preview                                                        */
+    LP_VIEW_DISK_SCREEN = 2    /* the sharp tiles of the screen, so a document opens again where it was left  */
+};
 
 LP_API void lp_view_options_init(lp_view_options* options);
 /* The view keeps the document open until lp_view_destroy. */
@@ -1169,6 +1194,7 @@ typedef struct lp_view_stats {
     int64_t cancelled;            /* renders stopped because they were no longer wanted                   */
     double render_ms;             /* average render time of a tile                                        */
     int level;                    /* the sharp level for the last viewport                                */
+    int64_t from_disk;            /* tiles and previews read from the disk cache since creation           */
 } lp_view_stats;
 
 LP_API void lp_view_stats_init(lp_view_stats* stats);

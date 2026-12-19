@@ -16,13 +16,19 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <string>
 #include <vector>
+
+#include "disk_cache.h"
 
 namespace lamina::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
 void retainDocument(lp_document* d);
 void releaseDocument(lp_document* d);
+DiskCache* diskCacheOf(lp_document* d);
+const std::string& fontDirOf(lp_document* d);
 }  // namespace lamina::capi
+using lamina::capi::DiskCache;
 using lamina::capi::fail;
 
 namespace {
@@ -42,6 +48,23 @@ struct KeyHash {
         h ^= (uint64_t(uint32_t(k.level)) << 40) ^ (uint64_t(uint32_t(k.tx)) << 20) ^ uint64_t(uint32_t(k.ty));
         h *= 0xBF58476D1CE4E5B9ull;
         return size_t(h ^ (h >> 31));
+    }
+};
+
+// FNV-1a over the values that decide a tile's pixels.
+struct Hasher {
+    uint64_t h = 0xcbf29ce484222325ull;
+    void bytes(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    }
+    template <class T>
+    void add(T v) {
+        bytes(&v, sizeof v);
+    }
+    void add(const std::string& s) {
+        add(uint64_t(s.size()));
+        bytes(s.data(), s.size());
     }
 };
 
@@ -138,7 +161,14 @@ struct lp_view {
     size_t pagesKept = 8;
 
     int rendering = 0;
-    int64_t rendered = 0, cancelled = 0, renderMicros = 0, renderCount = 0;
+    int64_t rendered = 0, cancelled = 0, renderMicros = 0, renderCount = 0, fromDisk = 0;
+
+    // Disk cache: the context's, under the document's fingerprint; salts for the view's options and the
+    // render parameters. Not used with a layer selection, which it cannot tell apart.
+    DiskCache* disk = nullptr;
+    std::string docId;
+    uint64_t salt = 0, paramsSalt = 0;
+    bool diskParams = true;
 };
 
 namespace {
@@ -204,6 +234,34 @@ void tileGeometry(lp_view* v, const Key& k, int* px, int* py, int* pw, int* ph, 
     where->y = r.y + r.h * *py / g.height;
     where->w = r.w * *pw / g.width;
     where->h = r.h * *ph / g.height;
+}
+
+void hashParams(lp_view* v) {
+    const lp_render_params& p = v->params;
+    Hasher h;
+    h.add(p.background);
+    h.add(p.thin_lines);
+    h.add(p.look);
+    h.add(p.paper);
+    h.add(p.text_darken);
+    h.add(p.contrast);
+    h.add(p.levels);
+    h.add(p.dither);
+    v->paramsSalt = h.h;
+    v->diskParams = p.layers == nullptr;
+}
+
+uint64_t diskKey(lp_view* v, const Key& k, int fullW, int fullH) {
+    Hasher h;
+    h.add(v->salt);
+    h.add(v->paramsSalt);
+    h.add(k.page);
+    h.add(k.level);
+    h.add(k.tx);
+    h.add(k.ty);
+    h.add(fullW);
+    h.add(fullH);
+    return h.h;
 }
 
 bool valid(lp_view* v, const Key& k) {
@@ -287,17 +345,38 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     Rect where;
     lp_render_params params;
     lp_page_box box;
+    const bool preview = key.level == LP_VIEW_PREVIEW;
+    DiskCache* disk = nullptr;
+    uint64_t dkey = 0;
     {
         std::lock_guard<std::mutex> lk(v->m);
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
         box = boxOf(v, key.page);
+        if (v->disk && v->diskParams && (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
+            disk = v->disk;
+            dkey = diskKey(v, key, fw, fh);
+        }
     }
     dropped.clear();
     lp_status st = LP_OK;
-    bool failed = false;
-    {
+    bool failed = false, fromDisk = false;
+    auto tile = std::make_unique<Tile>();
+    tile->key = key;
+    tile->rect = where;
+    tile->pw = pw;
+    tile->ph = ph;
+    tile->bytes = size_t(pw) * size_t(ph) * 4;
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        tile->pixels.resize(tile->bytes);
+    } catch (const std::bad_alloc&) {
+        st = LP_ERR_MEMORY;
+    }
+    if (st == LP_OK && disk)
+        fromDisk = disk->get(v->docId, preview ? 'p' : 's', dkey, pw, ph, uint32_t(v->opt.format), tile->pixels.data());
+    if (st == LP_OK && !fromDisk) {
         std::lock_guard<std::mutex> lk(slot->m);
         if (!slot->page && !slot->failed) {
             lp_load_options lo;
@@ -312,21 +391,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         failed = slot->failed;
         if (failed) st = LP_OK;
     }
-    auto tile = std::make_unique<Tile>();
-    tile->key = key;
-    tile->rect = where;
-    tile->pw = pw;
-    tile->ph = ph;
-    tile->bytes = size_t(pw) * size_t(ph) * 4;
-    const auto start = std::chrono::steady_clock::now();
-    if (st == LP_OK) {
-        try {
-            tile->pixels.resize(tile->bytes);
-        } catch (const std::bad_alloc&) {
-            st = LP_ERR_MEMORY;
-        }
-    }
-    if (st == LP_OK) {
+    if (st == LP_OK && !fromDisk) {
         // The page's box fitted to the full image (fw x fh, stretched if the layout says so), shifted to the tile.
         double m[6];
         lp_fit_matrix(&box, fw, 1, m);
@@ -339,7 +404,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         m[5] -= py;
         std::memcpy(params.matrix, m, sizeof m);
         // A preview is one job for a whole page: on a heavy page it would come last; it takes a few threads.
-        params.threads = key.level == LP_VIEW_PREVIEW ? std::min(4, int(v->threads.size())) : 1;
+        params.threads = preview ? std::min(4, int(v->threads.size())) : 1;
         params.cancel = cancel;
         params.dither_x = px;
         params.dither_y = py;
@@ -363,6 +428,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     const int64_t us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     bool woke = false;
+    std::vector<uint8_t> keep;  // a copy for the disk cache
     {
         std::lock_guard<std::mutex> lk(v->m);
         v->inFlight.erase(key);
@@ -370,9 +436,20 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
             ++v->cancelled;
         } else if (st == LP_OK && !v->tiles.count(key)) {
-            ++v->rendered;
-            v->renderMicros += us;
-            ++v->renderCount;
+            if (fromDisk) {
+                ++v->fromDisk;
+            } else {
+                ++v->rendered;
+                v->renderMicros += us;
+                ++v->renderCount;
+                // Previews are kept; sharp tiles only when the screen or the target shows them.
+                if (disk && !failed && (preview || v->screen.count(key))) {
+                    try {
+                        keep = tile->pixels;
+                    } catch (const std::bad_alloc&) {
+                    }
+                }
+            }
             tile->id = v->nextId++;
             tile->lastWanted = v->screen.count(key) ? v->frame : v->frame - 1;
             v->bytes += tile->bytes;
@@ -384,6 +461,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         }
     }
     v->cv.notify_all();
+    if (!keep.empty()) disk->put(v->docId, preview ? 'p' : 's', dkey, pw, ph, uint32_t(v->opt.format), std::move(keep));
     if (woke && v->opt.wake) v->opt.wake(v->opt.user);
 }
 
@@ -556,6 +634,7 @@ void lp_view_options_init(lp_view_options* o) {
     o->format = LP_PIXEL_NATIVE;
     o->annotations = LP_ANNOTS_ALL;
     o->intent = LP_INTENT_VIEW;
+    o->disk_cache = LP_VIEW_DISK_PREVIEWS | LP_VIEW_DISK_SCREEN;
 }
 
 lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_view** out) {
@@ -587,7 +666,23 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
         v->pageGen.assign(size_t(v->pageCount), 0);
         v->pagesKept = std::max<size_t>(8, size_t(threads) * 2);
         lp_render_params_init(&v->params);
+        hashParams(v);
         lp_viewport_init(&v->vp);
+        char print[65];
+        if (o.disk_cache && lamina::capi::diskCacheOf(doc) && lp_document_fingerprint(doc, print) == LP_OK) {
+            v->disk = lamina::capi::diskCacheOf(doc);
+            v->docId = print;
+            Hasher h;
+            h.add(std::string("view-1"));
+            h.add(std::string(lp_version_string()));
+            h.add(lamina::capi::fontDirOf(doc));
+            h.add(int(o.format));
+            h.add(o.annotations);
+            h.add(o.intent);
+            h.add(o.tile_size);
+            h.add(o.preview_size);
+            v->salt = h.h;
+        }
         for (int i = 0; i < threads; ++i) v->threads.emplace_back(worker, v);
     } catch (...) {
         if (v) lp_view_destroy(v);
@@ -656,6 +751,7 @@ lp_status lp_view_set_render(lp_view* v, const lp_render_params* params) {
         std::lock_guard<std::mutex> lk(v->m);
         v->params = *params;
         v->params.cancel = nullptr;
+        hashParams(v);
         for (int i = 0; i < int(v->pageGen.size()); ++i) {
             ++v->pageGen[size_t(i)];
             evictPage(v, i);
@@ -855,4 +951,5 @@ void lp_view_get_stats(lp_view* v, lp_view_stats* s) {
     s->cancelled = v->cancelled;
     s->render_ms = v->renderCount ? double(v->renderMicros) / 1000.0 / double(v->renderCount) : 0;
     s->level = v->level;
+    s->from_disk = v->fromDisk;
 }

@@ -7,8 +7,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -391,4 +393,136 @@ TEST_CASE("view: destroyed while working, and bad arguments") {
     o.tile_size = 3;
     lp_view* w = nullptr;
     CHECK(lp_view_create(f.doc, &o, &w) == LP_ERR_ARGUMENT && w == nullptr);
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// A fresh folder under the system's temporary folder, removed with the object.
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        std::random_device rd;
+        path = fs::temp_directory_path() / ("lp-view-disk-" + std::to_string(rd()) + std::to_string(rd()));
+        fs::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    std::string str() const { return path.string(); }
+};
+
+// One run of an app over the coloured pages with a disk cache: the screen settled, its sharp tiles' pixels by
+// tile, and the view's counts.
+struct DiskRun {
+    std::map<std::vector<int>, std::vector<uint8_t>> sharp;
+    std::vector<int> colours;
+    lp_view_stats stats{};
+    uint64_t usage = 0;
+};
+
+DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, uint32_t look = 0) {
+    DiskRun r;
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.disk_cache_dir = dir.c_str();
+    co.disk_cache_limit = limit;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return r;
+    App app;
+    lp_view* v = makeView(doc, app, size_t(64) << 20);
+    if (v) {
+        if (look) {
+            lp_render_params p;
+            lp_render_params_init(&p);
+            p.look = look;
+            CHECK(lp_view_set_render(v, &p) == LP_OK);
+        }
+        const auto rects = column(6);
+        CHECK(lp_view_set_layout(v, rects.data(), 6) == LP_OK);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;
+        vp.scale = 1.5;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        uint32_t state = 0;
+        const auto list = app.settle(v, &state, 2);
+        CHECK(state & LP_VIEW_COMPLETE);
+        for (double y : {200.0, 400.0, 360.0}) r.colours.push_back(app.colourAt(list, 100, y));
+        r.colours.push_back(app.colourAt(list, 50, 360));
+        for (const lp_view_draw& d : list) {
+            const auto& h = app.held[d.id];
+            if (h.level == 2) r.sharp[{h.page, int(d.x), int(d.y)}] = h.px;
+        }
+        lp_view_stats_init(&r.stats);
+        lp_view_get_stats(v, &r.stats);
+        lp_view_destroy(v);
+    }
+    lp_document_close(doc);
+    r.usage = lp_context_disk_cache_usage(ctx);
+    lp_context_destroy(ctx);
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("view: the disk cache gives the previews and the screen back in a later run") {
+    TempDir dir;
+    const std::string pdf = colouredPages(6);
+    const DiskRun first = diskRun(pdf, dir.str(), 0);
+    CHECK_EQ(first.stats.from_disk, 0);
+    CHECK(first.usage > 0);
+    CHECK(!first.sharp.empty());
+
+    const DiskRun second = diskRun(pdf, dir.str(), 0);
+    CHECK(second.colours == first.colours);
+    CHECK(second.sharp == first.sharp);  // the same pixels
+    // Every preview and every screen tile came from the disk.
+    CHECK(second.stats.from_disk >= int64_t(6 + first.sharp.size()));
+
+    // Other render settings are other pixels: nothing is reused.
+    const DiskRun night = diskRun(pdf, dir.str(), 0, LP_LOOK_NIGHT);
+    CHECK_EQ(night.stats.from_disk, 0);
+    CHECK(night.colours != first.colours);
+
+    // Damaged entries are drawn again, and replaced.
+    for (const auto& d : fs::recursive_directory_iterator(dir.path))
+        if (d.is_regular_file() && d.path().extension() == ".lpt") fs::resize_file(d.path(), 20);
+    const DiskRun damaged = diskRun(pdf, dir.str(), 0);
+    CHECK_EQ(damaged.stats.from_disk, 0);
+    CHECK(damaged.colours == first.colours);
+    const DiskRun again = diskRun(pdf, dir.str(), 0);
+    CHECK(again.stats.from_disk >= int64_t(6 + first.sharp.size()));
+    CHECK(again.sharp == first.sharp);
+}
+
+TEST_CASE("view: the disk cache stays within its limit and can be emptied") {
+    TempDir dir;
+    const std::string pdf = colouredPages(6);
+    const DiskRun r = diskRun(pdf, dir.str(), 1500);
+    CHECK(r.usage > 0 && r.usage <= 1500);
+    lp_context_options co;
+    lp_context_options_init(&co);
+    const std::string d = dir.str();
+    co.disk_cache_dir = d.c_str();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    CHECK(lp_context_disk_cache_usage(ctx) == r.usage);  // found again on disk
+    CHECK(lp_context_clear_disk_cache(ctx) == LP_OK);
+    CHECK_EQ(lp_context_disk_cache_usage(ctx), uint64_t(0));
+    lp_context_destroy(ctx);
+    size_t files = 0;
+    for (const auto& e : fs::recursive_directory_iterator(dir.path))
+        if (e.is_regular_file()) ++files;
+    CHECK_EQ(files, size_t(0));
+    lp_context* plain = nullptr;
+    CHECK(lp_context_create(nullptr, &plain) == LP_OK);
+    CHECK(lp_context_clear_disk_cache(plain) == LP_ERR_UNSUPPORTED);
+    CHECK_EQ(lp_context_disk_cache_usage(plain), uint64_t(0));
+    lp_context_destroy(plain);
 }

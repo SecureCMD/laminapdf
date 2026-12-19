@@ -14,7 +14,7 @@ else()
   set(_lamina_sys SYSTEM)
 endif()
 
-# libdeflate (MIT): fast whole-buffer zlib decompression.
+# libdeflate (MIT): fast whole-buffer zlib compression and decompression.
 FetchContent_Declare(libdeflate
   URL https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz
   URL_HASH SHA256=a0dda1c4b804742066db07b9510876edd09cc0ca06cdc32c5dfe1b2016a26463
@@ -23,7 +23,7 @@ FetchContent_Declare(libdeflate
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
-set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_COMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_ZLIB_SUPPORT ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_DECOMPRESSION_SUPPORT ON CACHE BOOL "" FORCE)

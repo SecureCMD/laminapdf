@@ -3170,6 +3170,10 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
         std::sort(jobs.begin(), jobs.end());
         jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) { return a.first == b.first; }), jobs.end());
+        // Largest first: the longest decode starts at once and the small ones fill the other threads.
+        std::stable_sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;
+        });
         std::atomic<size_t> nj{0};
         size_t total = jobs.size() + tjobs.size();
         auto dec = [&] {

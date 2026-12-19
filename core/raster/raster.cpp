@@ -217,6 +217,7 @@ inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, fl
         uint32_t m4;
         memcpy(&m4, m + x, 4);
         if (!m4) continue;
+        if (m4 == 0xffffffffu && a >= 0.9961f) { vst1q_u32(p + x, cOpaque); continue; }
         const uint32x4_t mi = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(m4))));
         const float32x4_t aa = vdivq_f32(vmulq_f32(av, vcvtq_f32_u32(mi)), k255);
         const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(aa, k256), half));
@@ -388,6 +389,8 @@ struct Clip {
     int x0, y0, x1, y1;   // scissor, device pixels (y absolute)
     int mask = -1;        // index into the band's mask pool (-1: pure rectangle, no mask)
     int soft = -1;        // soft mask: index into PageDL::softMasks
+    int chain = 0;        // first clip of the run removed together with this one
+    int from = -1;        // the mask this one's was made from
     // Lazy mask: rasterized only when something is actually drawn under it.
     bool pending = false;
     const DL* d = nullptr;
@@ -469,6 +472,7 @@ public:
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
         clips_.push_back(Clip{0, y0, W_, y1});
+        pendingFrom_ = 1;
         rmin_ = H_; rmax_ = -1;
     }
 
@@ -502,6 +506,7 @@ private:
             case Op::ClipPush: pushClip(d, c, M); break;
             case Op::ClipPop:
                 if (clips_.size() > 1) clips_.pop_back();
+                pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             case Op::Instance: {
                 if (depth > 16 || c.b >= pd_.dls.size()) return;
@@ -525,6 +530,7 @@ private:
                 size_t depthClips = clips_.size();
                 for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
                 clips_.resize(std::max<size_t>(1, std::min(clips_.size(), depthClips)));
+                pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             }
             case Op::Glyphs: {
@@ -1454,6 +1460,8 @@ private:
         const Clip& parent = clips_.back();
         Clip nc{parent.x0, parent.y0, parent.x1, parent.y1};
         nc.mask = parent.mask;
+        const int at = int(clips_.size());
+        nc.chain = (c.flags & kClipJoin) && !(c.flags & kSoftMask) && at > 1 && parent.soft < 0 ? parent.chain : at;
         if ((c.flags & kSoftMask) && c.paint < pd_.softMasks.size()) {
             if (validBox(d.box(c))) {
                 DevBox b = xfBox(M, d.box(c));
@@ -1464,6 +1472,7 @@ private:
                 nc.pending = true;
                 nc.soft = int(c.paint);
                 nc.d = &d; nc.c = &c; nc.M = M;
+                pendingFrom_ = std::min(pendingFrom_, at);
             }
             clips_.push_back(nc);
             return;
@@ -1483,22 +1492,37 @@ private:
             } else {
                 nc.pending = true;
                 nc.d = &d; nc.c = &c; nc.M = M;
+                pendingFrom_ = std::min(pendingFrom_, at);
             }
         }
         clips_.push_back(nc);
     }
 
+    // A mask slot for clip i made from parentMask: one of its run's that nothing reads any more, or its own.
+    int maskSlot(int i, int parentMask) const {
+        const Clip& cl = clips_[size_t(i)];
+        if (cl.soft >= 0 || cl.chain >= i || parentMask < 0) return i;
+        for (int j = i - 1; j >= cl.chain; --j) {
+            const Clip& w = clips_[size_t(j)];
+            if (w.mask != parentMask) return i;
+            if (w.d == nullptr) continue;  // a rectangle sharing it
+            return w.soft < 0 && w.from >= cl.chain && w.from != parentMask ? w.from : i;
+        }
+        return i;
+    }
+
     // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
     // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
     void ensureMask(int top) {
-        for (int i = 1; i <= top; ++i) {
+        for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
             Clip& cl = clips_[size_t(i)];
             int parentMask = clips_[size_t(i - 1)].mask;
             if (!cl.pending) {
                 if (cl.d == nullptr) cl.mask = parentMask;  // rectangle: inherit (parent may have just materialized)
                 continue;
             }
-            int slot = i;
+            const int slot = maskSlot(i, parentMask);
+            cl.from = parentMask;
             if (pool_.size() <= size_t(slot)) pool_.resize(size_t(slot) + 1);
             std::vector<uint8_t>& m = pool_[size_t(slot)];
             if (m.size() < size_t(W_) * maxH_) m.assign(size_t(W_) * maxH_, 0);
@@ -1531,12 +1555,35 @@ private:
                 const float v = std::min(1.f, cv);
                 if (!pm) { memset(o + x0, uint8_t(v * 1.f * 255.f + 0.5f), size_t(x1 - x0)); return; }
                 const uint8_t* q = pm + size_t(row) * W_;
+                if (v >= 1.f) { memcpy(o + x0, q + x0, size_t(x1 - x0)); return; }  // the same values
                 for (int x = x0; x < x1; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
             };
             sweepAll(eo, span, put);
             cl.pending = false;
             cl.mask = slot;
+            shrinkToMask(cl, m.data(), sr0, sr1);
         }
+        pendingFrom_ = std::max(pendingFrom_, top + 1);
+    }
+
+    // Narrows a clip's box to the pixels its mask leaves visible in this band.
+    void shrinkToMask(Clip& cl, const uint8_t* m, int sr0, int sr1) {
+        int r0 = -1, r1 = -1, x0 = cl.x1, x1 = cl.x0;
+        for (int r = sr0; r < sr1; ++r) {
+            const uint8_t* row = m + size_t(r) * W_;
+            int a = cl.x0, b = cl.x1;
+            while (a < b && !row[a]) ++a;
+            if (a == b) continue;
+            while (!row[b - 1]) --b;
+            if (r0 < 0) r0 = r;
+            r1 = r + 1;
+            x0 = std::min(x0, a);
+            x1 = std::max(x1, b);
+        }
+        if (r0 < 0) { cl.x1 = cl.x0; return; }
+        cl.x0 = x0; cl.x1 = x1;
+        cl.y0 = std::max(cl.y0, Y0_ + r0);
+        cl.y1 = std::min(cl.y1, Y0_ + r1);
     }
 
     // ---- accumulation -------------------------------------------------------------------------
@@ -2048,6 +2095,7 @@ private:
                 float sc = float(Tk.scale());
                 tb->clips_.resize(1);
                 tb->clips_[0] = Clip{0, 0, tw, th};
+                tb->pendingFrom_ = 1;
                 if (!inside) tb->pushClip(box, clipCmd, Tk);  // the view crosses the copy's edge
                 for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
             }
@@ -2360,6 +2408,7 @@ private:
                     if (rx0 >= rx1 || ry0 >= ry1) continue;
                     tb->clips_.resize(1);
                     tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
+                    tb->pendingFrom_ = 1;
                     float sc = float(Tk.scale());
                     for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
                 }
@@ -2602,6 +2651,7 @@ private:
         GroupCtx* grp;
         std::vector<Clip> clips;
         std::vector<std::vector<uint8_t>> pool;
+        int pendingFrom;
     };
     static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
 
@@ -2611,12 +2661,13 @@ private:
         std::vector<uint32_t>& buf = layerBufs_[size_t(lv)];
         if (buf.size() < size_t(W_) * maxH_) buf.assign(size_t(W_) * maxH_, 0);
         else memset(buf.data(), 0, size_t(W_) * H_ * sizeof(uint32_t));
-        layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_)});
+        layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_), pendingFrom_});
         grp_ = nullptr;
         base_ = buf.data(); baseY_ = Y0_; rowStride_ = W_;
         updateSimple();
         clips_.clear();
         clips_.push_back(Clip{std::max(0, x0), std::max(Y0_, y0), std::min(W_, x1), std::min(Y1_, y1)});
+        pendingFrom_ = 1;
         pool_ = std::move(poolCache_[size_t(lv)]);
         return buf.data();
     }
@@ -2629,6 +2680,7 @@ private:
         grp_ = s.grp;
         updateSimple();
         clips_ = std::move(s.clips);
+        pendingFrom_ = s.pendingFrom;
         pool_ = std::move(s.pool);
         layerStack_.pop_back();
     }
@@ -2933,6 +2985,7 @@ private:
     std::vector<std::vector<uint32_t>> layerBufs_;
     std::vector<std::vector<std::vector<uint8_t>>> poolCache_;
     std::vector<Clip> clips_;
+    int pendingFrom_ = 1;  // clips below this index have their masks
     std::vector<std::vector<uint8_t>> pool_;
     std::vector<Pt> poly_, dash_;
     std::vector<float> dashDev_;
@@ -2995,6 +3048,10 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
         float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
         int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
         int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
+        if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
+            ix.always.push_back(i);
+            continue;
+        }
         for (int y = cy0; y <= cy1; ++y)
             for (int x = cx0; x <= cx1; ++x) ix.cells[size_t(y) * ix.g + x].push_back(i);
     }

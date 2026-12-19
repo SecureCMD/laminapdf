@@ -72,6 +72,8 @@ struct RenderSetup {
     ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
     bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
     size_t compactBatch = 64;
+    double zoom = 1;               // device = fitted page scaled by this about the top-left corner
+    bool index = true;             // through a page index
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -94,6 +96,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
     Viewport vp = fitViewport(r.pd, pg.rotate, rs.width, 0);
+    vp.m = vp.m.mul(Mat{rs.zoom, 0, 0, rs.zoom, 0, 0});
     r.w = vp.w;
     r.h = vp.h;
     r.px.assign(size_t(vp.w) * vp.h, 0xffffffffu);
@@ -103,7 +106,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.simd = rs.simd;
     PageIndex ix;
     buildIndex(r.pd, ix);
-    rasterize(r.pd, vp, r.px.data(), ro, &r.st, &ix);
+    rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
     r.ok = true;
     return r;
 }
@@ -969,4 +972,41 @@ TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     first = PageDL{};
     fonts.trim(0);
     CHECK(fonts.fontCount() == 0);
+}
+
+TEST_CASE("render: clips added without q are removed together, and the clip below stays whole") {
+    // Clip paths: an octagon around (cx, cy), radius rr.
+    auto octagon = [](double cx, double cy, double rr) {
+        std::string p;
+        for (int k = 0; k < 8; ++k) {
+            const double a = k * 3.14159265358979 / 4;
+            p += std::to_string(cx + rr * std::cos(a)) + " " + std::to_string(cy + rr * std::sin(a)) + (k ? " l " : " m ");
+        }
+        return p + "h ";
+    };
+    // The same clips, one after the other at one level, or each in its own q: the page must be the same.
+    std::string chained = octagon(50, 50, 48) + "W n q ", nested = octagon(50, 50, 48) + "W n q ", closes;
+    for (int k = 0; k < 60; ++k) {
+        const std::string clip = k % 5 == 4 ? std::to_string(10 + k % 7) + " 12 70 75 re W n "
+                                            : octagon(50 + 8 * std::cos(k * 0.7), 50 + 8 * std::sin(k * 0.7), 44 - k * 0.5) + "W n ";
+        const std::string fill = std::to_string((k * 37 % 100) / 100.0) + " " + std::to_string((k * 61 % 100) / 100.0) +
+                                 " 0.5 rg 0 0 100 100 re f ";
+        chained += clip + fill;
+        nested += "q " + clip + fill;
+        closes += "Q ";
+    }
+    chained += "Q 0 0 1 rg 0 0 100 100 re f";        // back to the first clip only
+    nested += closes + "Q 0 0 1 rg 0 0 100 100 re f";
+    RenderSetup rs;
+    rs.width = 200;
+    Rendered a = render(onePage(chained), rs), b = render(onePage(nested), rs);
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+    CHECK(near(a.at(100, 100), 0, 0, 255));  // the last fill, under the first clip
+    CHECK(near(a.at(2, 2), 255, 255, 255));  // outside it
+    rs.zoom = 3;  // part of the page, through the page index or not
+    Rendered c = render(onePage(chained), rs);
+    rs.index = false;
+    Rendered d = render(onePage(chained), rs);
+    CHECK(c.px == d.px);
 }

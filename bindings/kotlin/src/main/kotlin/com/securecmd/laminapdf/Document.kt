@@ -616,6 +616,52 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Adds a markup annotation to [page], with its appearance, and returns its id ([Annotation.name]). Throws
+     * [LaminaException] with [Status.READ_ONLY] for an encrypted or damaged document, and with [Status.ARGUMENT]
+     * for too few quads or points for the kind, an empty rectangle, or values that are not finite.
+     */
+    fun addMarkup(page: Int, markup: Markup): String {
+        val t = markup.text?.cString()
+        val c = markup.contents?.cString()
+        val a = markup.author?.cString()
+        val id = withHandle {
+            Native.documentAddMarkup(
+                it, page, markup.ints(), markup.quadValues(), markup.points, markup.rect(), markup.floats(), t, c, a,
+            )
+        }
+        return id.utf8()
+    }
+
+    /**
+     * Replaces the shape, style and texts of the markup annotation [id] of [page] with [markup]; its id, replies,
+     * popup and creation date are kept. Throws [LaminaException] with [Status.ARGUMENT] when the page has no
+     * annotation with that id, it is of another kind than [Markup.kind], or [markup] is not valid for the kind.
+     */
+    fun setMarkup(page: Int, id: String, markup: Markup) {
+        val i = id.cString()
+        val t = markup.text?.cString()
+        val c = markup.contents?.cString()
+        val a = markup.author?.cString()
+        withHandle {
+            Native.documentSetMarkup(
+                it, page, i, markup.ints(), markup.quadValues(), markup.points, markup.rect(), markup.floats(), t, c,
+                a,
+            )
+        }
+    }
+
+    /**
+     * Sets the comment ([Annotation.contents]) of the annotation [id] of [page], of any kind; null or "" removes
+     * it. Free text shows its comment, and is drawn again. Throws [LaminaException] with [Status.ARGUMENT] when
+     * the page has no annotation with that id.
+     */
+    fun setAnnotationContents(page: Int, id: String, contents: String?) {
+        val i = id.cString()
+        val c = contents?.cString()
+        withHandle { Native.documentSetAnnotContents(it, page, i, c) }
+    }
+
+    /**
      * Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended,
      * so signatures stay valid. The file the document was opened from is appended to in place ([Status.IO] if it
      * changed on disk); any other path gets the whole file. The document then stands for the file written.

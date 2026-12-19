@@ -1441,6 +1441,165 @@ JNIEXPORT void FN(documentDeleteAnnot)(JNIEnv* env, jclass cls, jlong h, jint pa
     if (s != LP_OK) throw_status(env, s);
 }
 
+/* A markup and the copies it points into (free with markup_free). */
+typedef struct markup_in {
+    lp_markup m;
+    lp_quad* quads;
+    float* points;
+    char* text;
+    char* contents;
+    char* author;
+} markup_in;
+
+static void markup_free(markup_in* in) {
+    free(in->quads);
+    free(in->points);
+    free(in->text);
+    free(in->contents);
+    free(in->author);
+}
+
+/* A markup from its flat form: ints (kind, has fill, line start, line end), quads (8 values each), points (x, y
+   pairs), rect (x0, y0, x1, y1), floats (colour, opacity, width, fill, font size) and UTF-8 texts or null.
+   Returns 0 with an exception pending on failure; free with markup_free either way. */
+static int markup_read(JNIEnv* env, jintArray ints, jdoubleArray quads, jfloatArray points, jdoubleArray rect,
+                       jfloatArray floats, jbyteArray text, jbyteArray contents, jbyteArray author, markup_in* in) {
+    jint iv[4];
+    jdouble rv[4];
+    jfloat fv[9];
+    jsize nq, np, i;
+    int failed = 0;
+    memset(in, 0, sizeof *in);
+    if ((*env)->GetArrayLength(env, ints) != 4 || (*env)->GetArrayLength(env, rect) != 4 ||
+        (*env)->GetArrayLength(env, floats) != 9) {
+        throw_message(env, LP_ERR_ARGUMENT, "bad markup");
+        return 0;
+    }
+    (*env)->GetIntArrayRegion(env, ints, 0, 4, iv);
+    (*env)->GetDoubleArrayRegion(env, rect, 0, 4, rv);
+    (*env)->GetFloatArrayRegion(env, floats, 0, 9, fv);
+    lp_markup_init(&in->m, (int)iv[0]);
+    in->m.has_fill = iv[1] != 0;
+    in->m.line_start = (int)iv[2];
+    in->m.line_end = (int)iv[3];
+    in->m.x0 = rv[0];
+    in->m.y0 = rv[1];
+    in->m.x1 = rv[2];
+    in->m.y1 = rv[3];
+    in->m.color[0] = fv[0];
+    in->m.color[1] = fv[1];
+    in->m.color[2] = fv[2];
+    in->m.opacity = fv[3];
+    in->m.width = fv[4];
+    in->m.fill[0] = fv[5];
+    in->m.fill[1] = fv[6];
+    in->m.fill[2] = fv[7];
+    in->m.font_size = fv[8];
+    nq = (*env)->GetArrayLength(env, quads);
+    np = (*env)->GetArrayLength(env, points);
+    if (nq % 8 != 0 || np % 2 != 0) {
+        throw_message(env, LP_ERR_ARGUMENT, "quads need 8 values each and points x, y pairs");
+        return 0;
+    }
+    if (nq > 0) {
+        in->quads = (lp_quad*)malloc((size_t)(nq / 8) * sizeof(lp_quad));
+        if (!in->quads) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return 0;
+        }
+        for (i = 0; i < nq / 8; ++i) {
+            jdouble q[8];
+            (*env)->GetDoubleArrayRegion(env, quads, i * 8, 8, q);
+            in->quads[i].x0 = q[0], in->quads[i].y0 = q[1], in->quads[i].x1 = q[2], in->quads[i].y1 = q[3];
+            in->quads[i].x2 = q[4], in->quads[i].y2 = q[5], in->quads[i].x3 = q[6], in->quads[i].y3 = q[7];
+        }
+        in->m.quads = in->quads;
+        in->m.quad_count = (int)(nq / 8);
+    }
+    if (np > 0) {
+        in->points = (float*)malloc((size_t)np * sizeof(float));
+        if (!in->points) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return 0;
+        }
+        (*env)->GetFloatArrayRegion(env, points, 0, np, (jfloat*)in->points);
+        in->m.points = in->points;
+        in->m.point_count = (int)(np / 2);
+    }
+    in->text = cstring(env, text, &failed);
+    if (!failed) in->contents = cstring(env, contents, &failed);
+    if (!failed) in->author = cstring(env, author, &failed);
+    if (failed || (*env)->ExceptionCheck(env)) return 0;
+    if (text) in->m.text = in->text;
+    in->m.contents = in->contents;
+    in->m.author = in->author;
+    return 1;
+}
+
+JNIEXPORT jbyteArray FN(documentAddMarkup)(JNIEnv* env, jclass cls, jlong h, jint page, jintArray ints,
+                                           jdoubleArray quads, jfloatArray points, jdoubleArray rect,
+                                           jfloatArray floats, jbyteArray text, jbyteArray contents,
+                                           jbyteArray author) {
+    markup_in in;
+    char id[LP_ANNOT_ID_MAX];
+    lp_status s;
+    (void)cls;
+    if (!markup_read(env, ints, quads, points, rect, floats, text, contents, author, &in)) {
+        markup_free(&in);
+        return NULL;
+    }
+    id[0] = 0;
+    s = lp_document_add_markup(PTR(lp_document, h), (int)page, &in.m, id, sizeof id);
+    markup_free(&in);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
+JNIEXPORT void FN(documentSetMarkup)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id, jintArray ints,
+                                     jdoubleArray quads, jfloatArray points, jdoubleArray rect, jfloatArray floats,
+                                     jbyteArray text, jbyteArray contents, jbyteArray author) {
+    markup_in in;
+    lp_status s;
+    int failed = 0;
+    char* i;
+    (void)cls;
+    if (!markup_read(env, ints, quads, points, rect, floats, text, contents, author, &in)) {
+        markup_free(&in);
+        return;
+    }
+    i = cstring(env, id, &failed);
+    if (failed) {
+        markup_free(&in);
+        return;
+    }
+    s = lp_document_set_markup(PTR(lp_document, h), (int)page, i, &in.m);
+    free(i);
+    markup_free(&in);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentSetAnnotContents)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                            jbyteArray contents) {
+    lp_status s;
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    char* c;
+    (void)cls;
+    if (failed) return;
+    c = cstring(env, contents, &failed);
+    if (failed) {
+        free(i);
+        return;
+    }
+    s = lp_document_set_annot_contents(PTR(lp_document, h), (int)page, i, c);
+    free(i);
+    free(c);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 JNIEXPORT void FN(documentSave)(JNIEnv* env, jclass cls, jlong h, jbyteArray path) {
     lp_status s;
     int failed = 0;

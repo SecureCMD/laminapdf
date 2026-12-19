@@ -513,6 +513,7 @@ internal unsafe struct ViewOptionsNative
     public delegate* unmanaged[Cdecl]<void*, void> wake;
     public void* user;
     public int disk_cache;
+    public int exact_scale;
 }
 
 [StructLayout(LayoutKind.Sequential)]

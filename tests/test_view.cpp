@@ -164,9 +164,10 @@ std::vector<double> column(int n) {
     return r;
 }
 
-lp_view* makeView(lp_document* doc, App& app, size_t budget, int threads = 3) {
+lp_view* makeView(lp_document* doc, App& app, size_t budget, int threads = 3, int exact = 0) {
     lp_view_options o;
     lp_view_options_init(&o);
+    o.exact_scale = exact;
     o.threads = threads;
     o.tile_size = 64;
     o.preview_size = 32;
@@ -226,6 +227,65 @@ TEST_CASE("view: the screen completes with sharp tiles in the right places") {
     lp_view_get_stats(v, &s);
     CHECK(s.previews >= 3);  // the visible pages' previews, and others in the background
     CHECK(s.rendered > 0 && s.render_ms > 0);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: at rest, the sharp tiles can be drawn at the viewport's own scale") {
+    Fixture f(2);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 2, 1);
+    if (!v) return;
+    const auto rects = column(2);
+    CHECK(lp_view_set_layout(v, rects.data(), 2) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 0, vp.width = 200, vp.height = 300;
+    vp.scale = 1.3;
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    // Moving: the steps of 2^(1/2).
+    vp.flags = LP_VIEWPORT_MOVING;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.level, 1);
+    // At rest: 1.3 itself.
+    vp.flags = 0;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_get_stats(v, &s);
+    const int exact = LP_VIEW_EXACT + int(std::lround(1.3 * 65536));
+    CHECK_EQ(s.level, exact);
+    uint32_t state = 0;
+    const auto list = app.settle(v, &state, exact);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(!app.drewMixed);
+    // Page 0 is 260 x 390 pixels in tiles of 64 that start at whole multiples of 64; the square (40-60 units
+    // from the left) covers pixels 52-77 of the first row of tiles.
+    int width = 0, sharp = 0;
+    for (const lp_view_draw& d : list) {
+        const auto& h = app.held[d.id];
+        if (h.level != exact || h.page != 0) continue;
+        ++sharp;
+        CHECK(std::abs(d.x * 1.3 - std::lround(d.x * 1.3)) < 1e-6);
+        if (d.y == 0) width += h.w;
+        if (d.y == 0 && d.x == 0) {
+            auto at = [&](int x, int y) { return h.px[(size_t(y) * h.w + size_t(x)) * 4]; };  // red byte
+            CHECK_EQ(at(51, 60), 255);  // the page, red
+            CHECK_EQ(at(52, 60), 0);    // the square
+        }
+        if (d.y == 0 && std::abs(d.x * 1.3 - 64) < 1e-6) {
+            auto at = [&](int x, int y) { return h.px[(size_t(y) * h.w + size_t(x)) * 4]; };
+            CHECK_EQ(at(77 - 64, 60), 0);
+            CHECK_EQ(at(78 - 64, 60), 255);
+        }
+    }
+    CHECK(sharp > 0);
+    CHECK_EQ(width, 260);
+    // A scale that is one of the steps keeps its level.
+    vp.scale = 2;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.level, 2);
     lp_view_destroy(v);
 }
 

@@ -147,4 +147,67 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(status { try doc.setAnnotationContents(page: 0, id: "lp-none", "x") }, .argument)
         XCTAssertEqual(try doc.page(0).annotations().count, 3)
     }
+
+    /// A page with a text field, a check box, a combo box and a list that allows several selections.
+    static let form = TestPDF.build([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R] "
+            + "/DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off "
+            + "/AP << /N << /Yes 9 0 R /Off 10 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) "
+            + "/Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] "
+            + "/Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>",
+        TestPDF.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 1 0 rg 0 0 20 20 re f"),
+        TestPDF.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", ""),
+    ])
+
+    func testFormFieldsSetAndSaved() throws {
+        let context = try Context()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lamina-form-\(UUID().uuidString).pdf")
+        try Self.form.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let doc = try Document(context: context, url: url)
+        func values(_ d: Document, _ name: String) throws -> [String]? {
+            try d.formFields().first { $0.name == name }?.values
+        }
+        func status(_ body: () throws -> Void) -> LaminaError.Status? {
+            do { try body() } catch let e as LaminaError { return e.status } catch { return nil }
+            return nil
+        }
+
+        try doc.setField("name", to: "Hola Ñu (1)")
+        XCTAssertTrue(doc.isDirty)
+        XCTAssertEqual(try values(doc, "name"), ["Hola Ñu (1)"])
+        try doc.setField("agree", to: "Yes")
+        XCTAssertEqual(try values(doc, "agree"), ["Yes"])
+        XCTAssertEqual(try doc.formFields().first { $0.name == "agree" }?.widgets.first?.on, true)
+        try doc.setField("size", to: "Medium")
+        XCTAssertEqual(try values(doc, "size"), ["m"])
+        try doc.setField("tags", values: ["a", "c"])
+        XCTAssertEqual(try values(doc, "tags"), ["a", "c"])
+
+        XCTAssertEqual(status { try doc.setField("missing", to: "x") }, .argument)
+        XCTAssertEqual(status { try doc.setField("missing", values: ["a"]) }, .argument)
+        XCTAssertEqual(status { try doc.setField("size", to: "Huge") }, .argument)
+        XCTAssertEqual(status { try doc.setField("agree", to: "Maybe") }, .argument)
+        XCTAssertEqual(try values(doc, "size"), ["m"])
+
+        try doc.save(to: url)
+        XCTAssertFalse(doc.isDirty)
+        let reopened = try Document(context: context, url: url)
+        XCTAssertEqual(try values(reopened, "name"), ["Hola Ñu (1)"])
+        XCTAssertEqual(try values(reopened, "agree"), ["Yes"])
+        XCTAssertEqual(try values(reopened, "size"), ["m"])
+        XCTAssertEqual(try values(reopened, "tags"), ["a", "c"])
+
+        try reopened.setField("name", to: nil)
+        XCTAssertEqual(try values(reopened, "name"), [])
+        try reopened.setField("tags", values: [])
+        XCTAssertEqual(try values(reopened, "tags"), [])
+    }
 }

@@ -1126,7 +1126,9 @@ LP_API void lp_view_destroy(lp_view* view);
    on are not shown. Tiles of pages whose rectangle changed size are evicted. */
 LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
 /* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
-   (matrix, threads, cancel and dither_x/y are the view's). A change evicts every tile. */
+   (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. A change
+   evicts every tile. The layers, if any, must stay open until the next lp_view_set_render or lp_view_destroy;
+   after changing their state, call lp_view_set_render again. */
 LP_API lp_status lp_view_set_render(lp_view* view, const lp_render_params* params);
 
 enum {

@@ -393,6 +393,19 @@ TEST_CASE("view: destroyed while working, and bad arguments") {
     o.tile_size = 3;
     lp_view* w = nullptr;
     CHECK(lp_view_create(f.doc, &o, &w) == LP_ERR_ARGUMENT && w == nullptr);
+    App other;
+    lp_view* r = makeView(f.doc, other, 1 << 20);
+    if (!r) return;
+    lp_render_params p;
+    lp_render_params_init(&p);
+    p.levels = 1;
+    CHECK(lp_view_set_render(r, &p) == LP_ERR_ARGUMENT);
+    p.levels = 16;
+    p.contrast = 101;
+    CHECK(lp_view_set_render(r, &p) == LP_ERR_ARGUMENT);
+    p.contrast = 20;
+    CHECK(lp_view_set_render(r, &p) == LP_OK);
+    lp_view_destroy(r);
 }
 
 namespace {

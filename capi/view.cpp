@@ -776,6 +776,13 @@ lp_status lp_view_set_layout(lp_view* v, const double* rects, int count) {
 
 lp_status lp_view_set_render(lp_view* v, const lp_render_params* params) {
     if (!v || !params || params->size < sizeof(lp_render_params)) return fail(LP_ERR_ARGUMENT, "null argument or params size too small");
+    if (params->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL)) return fail(LP_ERR_ARGUMENT, "unknown look");
+    if (params->text_darken < 0 || params->text_darken > 100 || params->contrast < 0 || params->contrast > 100)
+        return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
+    if (params->levels != 0 && (params->levels < 2 || params->levels > 256))
+        return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
+    if (params->dither != LP_DITHER_ORDERED && params->dither != LP_DITHER_DIFFUSION)
+        return fail(LP_ERR_ARGUMENT, "unknown dither");
     {
         std::lock_guard<std::mutex> lk(v->m);
         v->params = *params;

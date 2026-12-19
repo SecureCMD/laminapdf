@@ -84,6 +84,15 @@ int find(const lp_text* t, const char* q, int* count = nullptr, int start = 0, c
 
 }  // namespace
 
+TEST_CASE("text: a CMap with a very long run of braces is read") {
+    std::string src(2000000, '{');
+    src += "\n1 begincodespacerange <00> <FF> endcodespacerange\n1 begincidchar <41> 34 endcidchar\n";
+    src += std::string(2000000, '}');
+    CMap m;
+    CHECK(m.parse(reinterpret_cast<const uint8_t*>(src.data()), src.size()));
+    CHECK_EQ(m.cid(0x41), 34u);
+}
+
 TEST_CASE("cmap: codespace, CIDs and Unicode") {
     const std::string src =
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"

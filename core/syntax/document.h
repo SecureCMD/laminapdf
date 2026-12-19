@@ -92,6 +92,8 @@ public:
     // (pagesComplete()), it is the number of pages actually found, and page(i) beyond them is empty.
     size_t pageCount();
     Page page(size_t i);
+    // The page's box and rotation (as in page(i)) without parsing the page object. False when out of range.
+    bool pageBox(size_t i, double box[4], int& rotate);
     bool pagesComplete() const { return walk_ == nullptr; }
     // Walks the rest of the page tree (e.g. in idle time, before jumping far into a long document).
     void completePages();

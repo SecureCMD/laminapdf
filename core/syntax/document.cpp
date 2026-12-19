@@ -1446,6 +1446,21 @@ Page Document::page(size_t i) {
     return pg;
 }
 
+bool Document::pageBox(size_t i, double box[4], int& rotate) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (i >= index_.size() && walk_) walkTo(i + 1);
+    if (!eager_.empty()) {
+        if (i >= eager_.size()) return false;
+        memcpy(box, eager_[i].box, sizeof(eager_[i].box));
+        rotate = eager_[i].rotate;
+        return true;
+    }
+    if (i >= index_.size()) return false;
+    memcpy(box, index_[i].box, sizeof(index_[i].box));
+    rotate = index_[i].rotate;
+    return true;
+}
+
 // Iterative depth-first walk in document order. Trees may be arbitrarily deep (a degenerate tree of a million
 // levels is valid), so there is no depth limit and no recursion. Each intermediate node is expanded at most once,
 // which breaks cycles and ignores subtrees shared between parents; a leaf listed twice stays two pages.

@@ -3,6 +3,8 @@
 #include "syntax/security.h"
 
 #include <algorithm>
+#include <cstring>
+#include <random>
 
 #include "syntax/crypto.h"
 
@@ -56,7 +58,7 @@ Bytes padded(const Bytes& p) {
     return b;
 }
 
-bool openR56(const StandardSecurity::Params& prm, Bytes pw, Bytes& key) {
+bool openR56(const StandardSecurity::Params& prm, Bytes pw, Bytes& key, bool& owner) {
     if (pw.size() > 127) pw.resize(127);
     const Bytes &U = prm.u, &O = prm.o;
     if (U.size() < 48 || O.size() < 48) return false;
@@ -72,13 +74,13 @@ bool openR56(const StandardSecurity::Params& prm, Bytes pw, Bytes& key) {
         if (hashR56(prm.r, p, &U[32], nullptr, 0) == Bytes(U.begin(), U.begin() + 32)) {
             if (unwrap(hashR56(prm.r, p, &U[40], nullptr, 0), prm.ue)) return true;
         } else if (hashR56(prm.r, p, &O[32], U.data(), 48) == Bytes(O.begin(), O.begin() + 32)) {
-            if (unwrap(hashR56(prm.r, p, &O[40], U.data(), 48), prm.oe)) return true;
+            if (unwrap(hashR56(prm.r, p, &O[40], U.data(), 48), prm.oe)) return owner = true;
         }
     }
     return false;
 }
 
-bool openR24(const StandardSecurity::Params& prm, const Bytes& pw, Bytes& key) {
+bool openR24(const StandardSecurity::Params& prm, const Bytes& pw, Bytes& key, bool& owner) {
     const int n = prm.v == 1 ? 5 : std::clamp(prm.lengthBits / 8, 5, 16);
     const Bytes &U = prm.u, &O = prm.o;
     auto keyFor = [&](const Bytes& upw) {  // Algorithm 2
@@ -136,7 +138,7 @@ bool openR24(const StandardSecurity::Params& prm, const Bytes& pw, Bytes& key) {
         k = keyFor(up);
         if (userOk(k)) {
             key = k;
-            return true;
+            return owner = true;
         }
     }
     return false;
@@ -147,9 +149,12 @@ bool openR24(const StandardSecurity::Params& prm, const Bytes& pw, Bytes& key) {
 std::unique_ptr<StandardSecurity> StandardSecurity::open(const Params& prm, const std::string& password) {
     Bytes pw(password.begin(), password.end());
     Bytes key;
-    bool ok = prm.r >= 5 ? openR56(prm, pw, key) : openR24(prm, pw, key);
+    bool owner = false;
+    bool ok = prm.r >= 5 ? openR56(prm, pw, key, owner) : openR24(prm, pw, key, owner);
     if (!ok) return nullptr;
     auto s = std::make_unique<StandardSecurity>();
+    s->owner_ = owner;
+    s->p_ = prm.p;
     s->key_ = std::move(key);
     if (s->key_.size() == 32) s->aesFile_ = std::make_unique<crypto::Aes>(s->key_.data(), 32);
     s->encryptMetadata_ = prm.encryptMetadata;
@@ -198,6 +203,32 @@ void StandardSecurity::decrypt(Method m, uint32_t num, uint32_t gen, const uint8
         uint8_t p = out.back();
         if (p >= 1 && p <= 16 && p <= out.size()) out.resize(out.size() - p);
     }
+}
+
+void StandardSecurity::encrypt(Method m, uint32_t num, uint32_t gen, const uint8_t* in, size_t len,
+                               std::vector<uint8_t>& out) const {
+    if (m == None || m == RC4) {
+        decrypt(m, num, gen, in, len, out);  // the same operation
+        return;
+    }
+    Bytes k = m == AESV3 ? key_ : objectKey(num, gen, true);
+    if (k.size() != 16 && k.size() != 24 && k.size() != 32) {
+        out.clear();
+        return;
+    }
+    uint8_t iv[16];
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    for (size_t i = 0; i < 16; i += 8) {
+        const uint64_t r = rng();
+        std::memcpy(iv + i, &r, 8);
+    }
+    const size_t padded = (len / 16 + 1) * 16;
+    Bytes buf(in, in + len);
+    buf.resize(padded, uint8_t(padded - len));
+    out.resize(16 + padded);
+    std::memcpy(out.data(), iv, 16);
+    crypto::Aes aes(k.data(), int(k.size()));
+    crypto::aesCbcEncrypt(aes, iv, buf.data(), padded, out.data() + 16);
 }
 
 }  // namespace lamina

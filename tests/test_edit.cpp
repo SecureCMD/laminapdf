@@ -237,8 +237,19 @@ TEST_CASE("edit: documents that take no edits") {
     lp_ink_style_init(&st);
     lp_ink_stroke s{kLine, nullptr, 3};
     lp_document* doc = nullptr;
-    CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, "user", nullptr, nullptr, &doc) == LP_OK);
+    // Encrypted, opened with the user password, and permissions without "modify annotations" but with "fill
+    // in forms" (/P -36 in place of -4: revision 6 keys do not depend on /P).
+    std::string limited(reinterpret_cast<const char*>(kPdfAes256), sizeof kPdfAes256);
+    const size_t at = limited.find("/P -4 ");
+    CHECK(at != std::string::npos);
+    limited.replace(at, 6, "/P -36");
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "user", nullptr, nullptr, &doc) == LP_OK);
     CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_set_field(doc, "any", "x") == LP_ERR_ARGUMENT);  // allowed, but there is no form
+    lp_document_close(doc);
+    // The owner password lifts them.
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "owner", nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
     lp_document_close(doc);
     // Broken cross-reference data: repaired on open, so not edited.
     std::string pdf = twoPages(false);
@@ -861,5 +872,83 @@ TEST_CASE("edit: undo of markup and form values") {
     CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the deletion
     CHECK(Shot(doc).b(20, 40) > 200);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") {
+    struct F {
+        const unsigned char* data;
+        size_t size;
+        const char* name;
+    } files[] = {
+        {kPdfRc4_40, sizeof kPdfRc4_40, "RC4 40"},
+        {kPdfRc4_128, sizeof kPdfRc4_128, "RC4 128"},
+        {kPdfAes128, sizeof kPdfAes128, "AES 128"},
+        {kPdfAes256, sizeof kPdfAes256, "AES 256"},
+    };
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    for (const F& f : files)
+        for (const char* pw : {"user", "owner"}) {
+            const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-encrypted.pdf";
+            writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
+            lp_document* doc = nullptr;
+            CHECK(lp_document_open_file(ctx, path.c_str(), pw, &doc) == LP_OK);
+            if (!doc) continue;
+            lp_page_box box;
+            lp_page_box_init(&box);
+            CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
+            // A filled square in the middle of the page, with a comment (an encrypted string and stream).
+            lp_markup m;
+            lp_markup_init(&m, LP_MARKUP_SQUARE);
+            const double cx = (box.x0 + box.x1) / 2, cy = (box.y0 + box.y1) / 2;
+            m.x0 = cx - 20, m.y0 = cy - 20, m.x1 = cx + 20, m.y1 = cy + 20;
+            m.has_fill = 1;
+            m.fill[0] = 1, m.fill[1] = 0, m.fill[2] = 0;
+            m.contents = "Cifrado \xC3\xB1 (ok)";
+            char id[LP_ANNOT_ID_MAX];
+            CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+            CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+            lp_document_close(doc);
+            doc = nullptr;
+            // Still encrypted: no password, no document.
+            CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_ERR_PASSWORD);
+            CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+            if (!doc) continue;
+            lp_document_info info;
+            lp_document_info_init(&info);
+            CHECK(lp_document_get_info(doc, &info) == LP_OK);
+            CHECK(info.encrypted);
+            const std::vector<AnnotInfo> a = annotInfos(doc);
+            CHECK(a.size() == 1);
+            if (a.size() == 1) {
+                CHECK(a[0].type == "Square");
+                CHECK(a[0].contents == "Cifrado \xC3\xB1 (ok)");
+            }
+            // The appearance stream decrypts: the square is drawn red.
+            lp_page* page = nullptr;
+            CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+            if (page) {
+                std::vector<uint32_t> px(1);
+                lp_bitmap b{px.data(), 1, 1, 4, LP_RGBA8};
+                lp_render_params rp;
+                lp_render_params_init(&rp);
+                const double mt[6] = {1, 0, 0, -1, -cx, cy + 1};
+                std::memcpy(rp.matrix, mt, sizeof mt);
+                CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+                CHECK(reddish(px[0]));
+                lp_page_close(page);
+            }
+            // And edited again: a second save over the first.
+            CHECK(lp_document_set_annot_contents(doc, 0, id, "again") == LP_OK);
+            CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+            lp_document_close(doc);
+            CHECK(lp_document_open_file(ctx, path.c_str(), "owner", &doc) == LP_OK);
+            if (doc) {
+                const std::vector<AnnotInfo> b = annotInfos(doc);
+                CHECK(b.size() == 1 && b[0].contents == "again");
+                lp_document_close(doc);
+            }
+        }
     lp_context_destroy(ctx);
 }

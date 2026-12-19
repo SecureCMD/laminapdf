@@ -4,6 +4,7 @@
 #include "syntax/inflate_pipe.h"
 
 #include <algorithm>
+#include <functional>
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -1108,6 +1109,92 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     // Objects parsed while reading the cross-reference hold raw strings: parse them again.
     resetCaches();
     return true;
+}
+
+int32_t Document::permissions() const {
+    return security_ && !security_->owner() ? security_->permissions() : -1;
+}
+
+Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen) {
+    if (!security_ || num == encryptNum_) return v;
+    std::pmr::memory_resource* mr = &arena_;
+    auto hex = [&](const std::vector<uint8_t>& bytes) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char* h = static_cast<char*>(mr->allocate(std::max<size_t>(bytes.size() * 2, 1), 1));
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            h[2 * i] = kHex[bytes[i] >> 4];
+            h[2 * i + 1] = kHex[bytes[i] & 15];
+        }
+        Obj o;
+        o.t = ObjType::HexStr;
+        o.sv.p = h;
+        o.sv.n = uint32_t(bytes.size() * 2);
+        return o;
+    };
+    std::function<Obj(const Obj&, int)> walk = [&](const Obj& o, int depth) -> Obj {
+        if (depth > Parser::kMaxDepth) return Obj();
+        switch (o.t) {
+            case ObjType::Str:
+            case ObjType::HexStr: {
+                const std::vector<uint8_t> plain = strBytes(o);
+                std::vector<uint8_t> out;
+                security_->encrypt(security_->stringMethod(), num, gen, plain.data(), plain.size(), out);
+                return hex(out);
+            }
+            case ObjType::Arr: {
+                auto* a = new (mr->allocate(sizeof(Array), alignof(Array))) Array(mr);
+                a->v.reserve(o.a->v.size());
+                for (const Obj& e : o.a->v) a->v.push_back(walk(e, depth + 1));
+                Obj r;
+                r.t = ObjType::Arr;
+                r.a = a;
+                return r;
+            }
+            case ObjType::Dct: {
+                auto* d = new (mr->allocate(sizeof(Dict), alignof(Dict))) Dict(mr);
+                d->v.reserve(o.d->v.size());
+                for (const auto& [k, e] : o.d->v) d->v.emplace_back(k, walk(e, depth + 1));
+                Obj r;
+                r.t = ObjType::Dct;
+                r.d = d;
+                return r;
+            }
+            case ObjType::Strm: {
+                const Stream* s = o.s;
+                Obj dict;
+                dict.t = ObjType::Dct;
+                dict.d = s->dict;
+                dict = walk(dict, depth + 1);
+                // The data as it is in the file when it is this object's already.
+                if (s->num == num && s->gen == gen) {
+                    auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, s->data, s->len, num, gen};
+                    Obj r;
+                    r.t = ObjType::Strm;
+                    r.s = ns;
+                    return r;
+                }
+                std::vector<uint8_t> plain;
+                if (s->num != 0) security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
+                else plain.assign(s->data, s->data + s->len);
+                bool clear = false;  // left unencrypted: metadata when the file says so, the Identity crypt filter
+                if (const Obj* ty = s->dict->get("Type"); ty && ty->isName("Metadata") && !security_->encryptMetadata())
+                    clear = true;
+                std::vector<uint8_t> out;
+                if (clear) out = std::move(plain);
+                else security_->encrypt(security_->streamMethod(), num, gen, plain.data(), plain.size(), out);
+                auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(out.size(), 1), 1));
+                if (!out.empty()) std::memcpy(data, out.data(), out.size());
+                auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, data, out.size(), num, gen};
+                Obj r;
+                r.t = ObjType::Strm;
+                r.s = ns;
+                return r;
+            }
+            default:
+                return o;
+        }
+    };
+    return walk(v, 0);
 }
 
 // Strings are decrypted once at load and stored as hex strings in the arena.

@@ -786,6 +786,55 @@ LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const cha
 /* Removes an annotation, with its popup, from a page. */
 LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
 
+/* Markup annotations other than ink, with their appearances. */
+enum {
+    LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */
+    LP_MARKUP_UNDERLINE = 2,
+    LP_MARKUP_STRIKEOUT = 3,
+    LP_MARKUP_SQUIGGLY = 4,
+    LP_MARKUP_NOTE = 5,      /* a sticky note: points holds its icon's top-left corner                        */
+    LP_MARKUP_FREE_TEXT = 6, /* text shown on the page: rectangle, text, font_size                           */
+    LP_MARKUP_LINE = 7,      /* points: its two ends                                                         */
+    LP_MARKUP_SQUARE = 8,    /* rectangle                                                                    */
+    LP_MARKUP_CIRCLE = 9,    /* rectangle: the ellipse inscribed in it                                       */
+    LP_MARKUP_POLYGON = 10,  /* points: the vertices (3 or more)                                             */
+    LP_MARKUP_POLYLINE = 11, /* points: the vertices (2 or more)                                             */
+    LP_MARKUP_STAMP = 12     /* rectangle and text                                                           */
+};
+enum { LP_LINE_END_NONE = 0, LP_LINE_END_OPEN_ARROW, LP_LINE_END_CLOSED_ARROW, LP_LINE_END_CIRCLE, LP_LINE_END_SQUARE };
+
+typedef struct lp_markup {
+    uint32_t size;
+    int kind;                /* LP_MARKUP_*                                                                  */
+    const lp_quad* quads;    /* text markup: the text's quads, as lp_text_quads gives them                  */
+    int quad_count;
+    const float* points;     /* x, y pairs in page units                                                     */
+    int point_count;
+    double x0, y0, x1, y1;   /* the rectangle, page units                                                    */
+    float color[3];          /* RGB 0..1: the mark, the line or border, the text                             */
+    float opacity;           /* 0..1                                                                         */
+    float width;             /* lines and borders, page units (0: no border on free text and stamps)         */
+    int has_fill;            /* shapes, closed line endings, free text: filled with fill                     */
+    float fill[3];
+    int line_start, line_end; /* LP_LINE_END_*, lines and polylines                                          */
+    float font_size;         /* free text                                                                    */
+    const char* text;        /* free text and stamp: the text shown (UTF-8; drawn in Helvetica, characters   */
+                             /* outside Windows-1252 as '?')                                                 */
+    const char* contents;    /* the comment (UTF-8), or NULL                                                 */
+    const char* author;      /* or NULL                                                                      */
+} lp_markup;
+
+/* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text),
+   opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved". */
+LP_API void lp_markup_init(lp_markup* markup, int kind);
+/* Adds a markup annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_markup(lp_document* doc, int page, const lp_markup* markup, char* id, size_t cap);
+/* Replaces a markup annotation's shape, style and texts (the kind stays the same); its id, replies, popup and
+   creation date are kept. */
+LP_API lp_status lp_document_set_markup(lp_document* doc, int page, const char* id, const lp_markup* markup);
+/* Sets the comment (/Contents, UTF-8) of any annotation of the page; NULL or "" removes it. */
+LP_API lp_status lp_document_set_annot_contents(lp_document* doc, int page, const char* id, const char* contents);
+
 enum { LP_SAVE_APPEND = 1 };
 /* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are
    appended, so signatures stay valid. The file the document was opened from is appended to in place

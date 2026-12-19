@@ -210,4 +210,63 @@ final class EditingTests: XCTestCase {
         try reopened.setField("tags", values: [])
         XCTAssertEqual(try values(reopened, "tags"), [])
     }
+
+    func testUndoAndRedoOfInk() throws {
+        let context = try Context()
+        let doc = try Document(context: context, data: Self.blank)
+        func status(_ body: () throws -> Void) -> LaminaError.Status? {
+            do { try body() } catch let e as LaminaError { return e.status } catch { return nil }
+            return nil
+        }
+        XCTAssertFalse(doc.canUndo)
+        XCTAssertFalse(doc.canRedo)
+        XCTAssertEqual(status { try doc.undo() }, .argument)
+        XCTAssertEqual(status { try doc.redo() }, .argument)
+
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 50, 50, 80, 50])],
+                                style: InkStyle(red: 1, width: 6))
+        XCTAssertEqual(doc.undoCount, 1)
+        XCTAssertTrue(doc.canUndo)
+        XCTAssertEqual(try doc.undo(), 0)
+        XCTAssertEqual(try doc.page(0).annotations().count, 0)
+        XCTAssertEqual(try pixel(doc, 50, 50).g, 255)
+        XCTAssertFalse(doc.isDirty)
+        XCTAssertEqual(doc.undoCount, 0)
+        XCTAssertEqual(doc.redoCount, 1)
+
+        XCTAssertEqual(try doc.redo(), 0)
+        XCTAssertEqual(try doc.page(0).annotations().first?.name, id)
+        XCTAssertEqual(try pixel(doc, 50, 50).r, 255)
+        XCTAssertTrue(doc.isDirty)
+        XCTAssertEqual(doc.redoCount, 0)
+        XCTAssertEqual(status { try doc.redo() }, .argument)
+    }
+
+    func testUndoOfFormValueBeforeAndAfterSaving() throws {
+        let context = try Context()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lamina-undo-\(UUID().uuidString).pdf")
+        try Self.form.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let doc = try Document(context: context, url: url)
+        func values(_ d: Document, _ name: String) throws -> [String]? {
+            try d.formFields().first { $0.name == name }?.values
+        }
+
+        try doc.setField("name", to: "Hola")
+        XCTAssertEqual(try values(doc, "name"), ["Hola"])
+        XCTAssertEqual(try doc.undo(), 0)
+        XCTAssertEqual(try values(doc, "name"), [])
+        XCTAssertFalse(doc.isDirty)
+
+        try doc.redo()
+        XCTAssertEqual(try values(doc, "name"), ["Hola"])
+        try doc.save(to: url)
+        XCTAssertFalse(doc.isDirty)
+        XCTAssertEqual(doc.undoCount, 1)
+        try doc.undo()
+        XCTAssertEqual(try values(doc, "name"), [])
+        XCTAssertTrue(doc.isDirty)
+        try doc.save(to: url)
+        XCTAssertEqual(try values(Document(context: context, url: url), "name"), [])
+    }
 }

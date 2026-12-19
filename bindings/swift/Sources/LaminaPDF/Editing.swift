@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 //
-// Editing: ink and markup annotations, form field values, edit generations and incremental saves.
+// Editing: ink and markup annotations, form field values, undo and redo, edit generations and incremental saves.
 import CLaminaPDF
 import Foundation
 
@@ -196,6 +196,36 @@ extension Document {
 
     /// The document has edits not saved yet.
     public var isDirty: Bool { (try? lp_document_is_dirty(handle.get())) ?? 0 != 0 }
+
+    /// Takes back the newest edit (annotations or form field values); returns the page it changed, or nil
+    /// when it changed none. Throws `.argument` when there is nothing to take back.
+    @discardableResult
+    public func undo() throws -> Int? {
+        var page: Int32 = -1
+        try check(lp_document_undo(try handle.get(), &page))
+        return page >= 0 ? Int(page) : nil
+    }
+
+    /// Makes again the newest edit taken back; returns the page it changed, or nil when it changed none.
+    /// Throws `.argument` when there is nothing to make again. A new edit drops the steps to make again.
+    @discardableResult
+    public func redo() throws -> Int? {
+        var page: Int32 = -1
+        try check(lp_document_redo(try handle.get(), &page))
+        return page >= 0 ? Int(page) : nil
+    }
+
+    /// The edits `undo` can take back.
+    public var undoCount: Int { Int((try? lp_document_undo_count(handle.get())) ?? 0) }
+
+    /// The edits `redo` can make again.
+    public var redoCount: Int { Int((try? lp_document_redo_count(handle.get())) ?? 0) }
+
+    /// There is an edit to take back.
+    public var canUndo: Bool { undoCount > 0 }
+
+    /// There is an edit to make again.
+    public var canRedo: Bool { redoCount > 0 }
 
     /// Adds an ink annotation to page `page`; returns its id (`Annotation.name`).
     @discardableResult

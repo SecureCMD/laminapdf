@@ -3,6 +3,7 @@
 // The view: tiles for a scrolling, zooming viewer.
 #include <laminapdf/laminapdf.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
@@ -601,5 +603,76 @@ TEST_CASE("view: diagnostics for a developer overlay") {
     lp_view_get_stats(v, &s);
     CHECK(s.screen_wanted > wanted);
     CHECK_EQ(s.screen_present - present, s.screen_wanted - wanted);
+    lp_view_destroy(v);
+}
+
+TEST_CASE("view: tuning at run time: threads, prefetch, background work") {
+    Fixture f(40);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20, 3);
+    if (!v) return;
+    lp_view_tuning t;
+    lp_view_tuning_init(&t);
+    CHECK(t.threads == 0 && t.prefetch == 8 && t.background == 1);
+    t.threads = 1;
+    t.prefetch = 0;
+    t.background = 0;
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    const auto rects = column(40);
+    CHECK(lp_view_set_layout(v, rects.data(), 40) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.x = 0, vp.y = 150, vp.width = 200, vp.height = 400;  // pages 0 and 1
+    vp.scale = 1.5;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    // One thread at a time, and only the screen's work.
+    lp_view_stats s;
+    lp_view_stats_init(&s);
+    int most = 0;
+    uint32_t state = 0;
+    for (int i = 0; i < 200; ++i) {
+        lp_view_get_stats(v, &s);
+        most = std::max(most, s.rendering);
+        app.pump(v);
+        lp_view_draw_list(v, nullptr, 0, &state);
+        if (!(state & LP_VIEW_BUSY)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    app.settle(v, &state, 2);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(most <= 1);
+    std::vector<lp_view_tile_info> infos(1024);
+    const int n = lp_view_tile_infos(v, infos.data(), int(infos.size()));
+    for (int i = 0; i < n; ++i) CHECK(infos[size_t(i)].page <= 1);
+    lp_view_get_stats(v, &s);
+    CHECK_EQ(s.previews, 2);
+
+    // Background previews wait while the viewport moves, and do not keep the view busy.
+    t.threads = 0;
+    t.background = 1;
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    vp.flags = LP_VIEWPORT_MOVING;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    app.settle(v, &state, 2);
+    CHECK(!(state & LP_VIEW_BUSY));
+    lp_view_get_stats(v, &s);
+    CHECK(s.held_back > 0 && s.queued_by_priority[3] == s.held_back);
+    CHECK_EQ(s.previews, 2);
+    // At rest they are drawn.
+    vp.flags = 0;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    app.settle(v, &state, 2);
+    lp_view_get_stats(v, &s);
+    CHECK(s.previews > 2 && s.held_back == 0);
+
+    t.prefetch = 9;
+    CHECK(lp_view_tune(v, &t) == LP_ERR_ARGUMENT);
+    t.prefetch = 2;
+    t.threads = -1;
+    CHECK(lp_view_tune(v, &t) == LP_ERR_ARGUMENT);
+    t.threads = 99;  // more than created: all of them
+    CHECK(lp_view_tune(v, &t) == LP_OK);
+    CHECK(lp_view_tune(nullptr, &t) == LP_ERR_ARGUMENT);
     lp_view_destroy(v);
 }

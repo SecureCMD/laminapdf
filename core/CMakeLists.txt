@@ -29,6 +29,7 @@ add_library(lamina_core STATIC
   nav/signatures.cpp
   nav/fonts.cpp
   nav/structure.cpp
+  nav/ink.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

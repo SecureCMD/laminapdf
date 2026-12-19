@@ -95,6 +95,13 @@ struct App {
             list.resize(4096);
             const int n = lp_view_draw_list(v, list.data(), int(list.size()), state);
             list.resize(size_t(n));
+            // A page whose preview is not there yet may show any tiles of it (rather than nothing); the rule
+            // checked is for pages drawn over their preview.
+            std::set<int> withPreview;
+            for (const lp_view_draw& d : list) {
+                auto it = held.find(d.id);
+                if (it != held.end() && it->second.level == LP_VIEW_PREVIEW) withPreview.insert(it->second.page);
+            }
             bool sharp = false, other = false;
             for (const lp_view_draw& d : list) {
                 auto it = held.find(d.id);
@@ -102,7 +109,7 @@ struct App {
                     drewEvicted = true;
                     continue;
                 }
-                if (it->second.level == LP_VIEW_PREVIEW) continue;
+                if (it->second.level == LP_VIEW_PREVIEW || !withPreview.count(it->second.page)) continue;
                 (it->second.level == sharpLevel ? sharp : other) = true;
             }
             if ((sharp && !(*state & LP_VIEW_COMPLETE)) || (sharp && other)) {
@@ -313,7 +320,7 @@ TEST_CASE("view: a new layout or new render settings drop the old tiles") {
     CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
     app.pump(v);
     for (uint64_t id : page0) CHECK(app.evicted.count(id) == 1);
-    for (auto& [id, h] : app.held) CHECK(h.page != 0);
+    for (uint64_t id : page0) CHECK(app.held.count(id) == 0);  // new tiles of page 0 may already be there
     auto list = app.settle(v, &state, 0);
     CHECK(state & LP_VIEW_COMPLETE);
     CHECK_EQ(app.colourAt(list, 300, 100), int(pageColour(0)));  // page 0 stretched to 400 units wide
@@ -321,9 +328,11 @@ TEST_CASE("view: a new layout or new render settings drop the old tiles") {
     lp_render_params rp;
     lp_render_params_init(&rp);
     rp.look = LP_LOOK_NIGHT;
+    std::set<uint64_t> before;
+    for (auto& [id, h] : app.held) before.insert(id);
     CHECK(lp_view_set_render(v, &rp) == LP_OK);
     app.pump(v);
-    CHECK(app.held.empty());
+    for (uint64_t id : before) CHECK(app.held.count(id) == 0);  // tiles drawn by night may already be there
     list = app.settle(v, &state, 0);
     CHECK(state & LP_VIEW_COMPLETE);
     const int c = app.colourAt(list, 50, 360);  // the black square on page 1 is light at night

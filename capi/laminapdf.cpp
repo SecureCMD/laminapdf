@@ -40,6 +40,7 @@
 #include "nav/fonts.h"
 #include "nav/forms.h"
 #include "nav/ink.h"
+#include "nav/markup.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -2042,6 +2043,419 @@ lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
             keep.push_back(r);
         }
         setPageAnnots(doc, pref, pd, arrayNum, keep);
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+struct KindInfo {
+    int kind;
+    MarkupKind core;
+    const char* subtype;
+};
+const KindInfo kMarkupKinds[] = {
+    {LP_MARKUP_HIGHLIGHT, MarkupKind::Highlight, "Highlight"}, {LP_MARKUP_UNDERLINE, MarkupKind::Underline, "Underline"},
+    {LP_MARKUP_STRIKEOUT, MarkupKind::StrikeOut, "StrikeOut"}, {LP_MARKUP_SQUIGGLY, MarkupKind::Squiggly, "Squiggly"},
+    {LP_MARKUP_NOTE, MarkupKind::Note, "Text"},                {LP_MARKUP_FREE_TEXT, MarkupKind::FreeText, "FreeText"},
+    {LP_MARKUP_LINE, MarkupKind::Line, "Line"},                {LP_MARKUP_SQUARE, MarkupKind::Square, "Square"},
+    {LP_MARKUP_CIRCLE, MarkupKind::Circle, "Circle"},          {LP_MARKUP_POLYGON, MarkupKind::Polygon, "Polygon"},
+    {LP_MARKUP_POLYLINE, MarkupKind::PolyLine, "PolyLine"},    {LP_MARKUP_STAMP, MarkupKind::Stamp, "Stamp"}};
+
+const KindInfo* kindInfo(int kind) {
+    for (const KindInfo& k : kMarkupKinds)
+        if (k.kind == kind) return &k;
+    return nullptr;
+}
+
+const char* const kLineEnds[] = {"None", "OpenArrow", "ClosedArrow", "Circle", "Square"};
+
+// A text string: PDFDocEncoding-safe ASCII as a literal, anything else as UTF-16BE with a byte order mark.
+Obj textObj(std::string_view utf8, std::pmr::memory_resource* mr) {
+    bool ascii = true;
+    for (char c : utf8) ascii = ascii && static_cast<unsigned char>(c) < 0x80;
+    if (ascii) return makeString(utf8, mr);
+    std::string b = "\xFE\xFF";
+    for (size_t i = 0; i < utf8.size();) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        const int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        uint32_t cp = 0xFFFD;
+        if (len && i + size_t(len) <= utf8.size()) {
+            cp = len == 1 ? c : len == 2 ? c & 0x1F : len == 3 ? c & 0x0F : c & 0x07;
+            for (int k = 1; k < len; ++k) cp = cp << 6 | (static_cast<unsigned char>(utf8[i + size_t(k)]) & 0x3F);
+            i += size_t(len);
+        } else {
+            ++i;
+        }
+        auto unit = [&](uint32_t u) {
+            b += char(u >> 8);
+            b += char(u & 0xFF);
+        };
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            unit(0xD800 + (cp >> 10));
+            unit(0xDC00 + (cp & 0x3FF));
+        } else {
+            unit(cp > 0xFFFF ? 0xFFFD : cp);
+        }
+    }
+    return makeHexString(b, mr);
+}
+
+void dictErase(Dict& d, std::initializer_list<std::string_view> keys) {
+    d.v.erase(std::remove_if(d.v.begin(), d.v.end(),
+                             [&](const auto& e) { return std::find(keys.begin(), keys.end(), e.first) != keys.end(); }),
+              d.v.end());
+}
+
+// The appearance as two forms: the marks drawn opaque in a transparency group, composited with the opacity
+// and blend mode as a whole. Returns the outer form's object number. Called with the edit lock held.
+uint32_t appearanceForms(Document& doc, const std::string& content, const double* bb, float opacity, bool multiply,
+                         bool font) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto bytes = [&](const std::string& t) {
+        auto* p = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(t.size(), 1), 1));
+        std::memcpy(p, t.data(), t.size());
+        return p;
+    };
+    Dict* inner = newDict(mr);
+    dictSet(*inner, "Type", makeName("XObject", mr));
+    dictSet(*inner, "Subtype", makeName("Form", mr));
+    dictSet(*inner, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    Dict* grp = newDict(mr);
+    dictSet(*grp, "S", makeName("Transparency", mr));
+    dictSet(*inner, "Group", makeDict(grp));
+    if (font) {
+        Dict* f = newDict(mr);
+        dictSet(*f, "Type", makeName("Font", mr));
+        dictSet(*f, "Subtype", makeName("Type1", mr));
+        dictSet(*f, "BaseFont", makeName("Helvetica", mr));
+        dictSet(*f, "Encoding", makeName("WinAnsiEncoding", mr));
+        Dict* fonts = newDict(mr);
+        dictSet(*fonts, "Helv", makeDict(f));
+        Dict* res = newDict(mr);
+        dictSet(*res, "Font", makeDict(fonts));
+        dictSet(*inner, "Resources", makeDict(res));
+    }
+    const uint32_t innerNum = doc.newObjectNumber();
+    doc.setObject(innerNum, makeStream(inner, bytes(content), content.size(), mr));
+    const float a = std::isfinite(opacity) ? std::clamp(opacity, 0.f, 1.f) : 1.f;
+    Dict* gs = newDict(mr);
+    dictSet(*gs, "CA", makeReal(a));
+    dictSet(*gs, "ca", makeReal(a));
+    dictSet(*gs, "BM", makeName(multiply ? "Multiply" : "Normal", mr));
+    Dict* gsd = newDict(mr);
+    dictSet(*gsd, "G", makeDict(gs));
+    Dict* xo = newDict(mr);
+    dictSet(*xo, "I", makeRef(innerNum, 0));
+    Dict* res = newDict(mr);
+    dictSet(*res, "ExtGState", makeDict(gsd));
+    dictSet(*res, "XObject", makeDict(xo));
+    Dict* outer = newDict(mr);
+    dictSet(*outer, "Type", makeName("XObject", mr));
+    dictSet(*outer, "Subtype", makeName("Form", mr));
+    dictSet(*outer, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    dictSet(*outer, "Resources", makeDict(res));
+    static const std::string kOuter = "/G gs /I Do";
+    const uint32_t outerNum = doc.newObjectNumber();
+    doc.setObject(outerNum, makeStream(outer, bytes(kOuter), kOuter.size(), mr));
+    return outerNum;
+}
+
+bool finiteColour(const float* c) { return std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]); }
+
+// The core description of a markup; false when the C one is not valid.
+bool toSpec(const lp_markup* m, MarkupSpec& s, const KindInfo*& info) {
+    if (!m || m->size < sizeof(lp_markup) || !(info = kindInfo(m->kind))) return false;
+    if (!finiteColour(m->color) || (m->has_fill && !finiteColour(m->fill)) || !std::isfinite(m->opacity) ||
+        !std::isfinite(m->width) || m->width < 0 || !std::isfinite(m->font_size))
+        return false;
+    if (m->line_start < 0 || m->line_start > LP_LINE_END_SQUARE || m->line_end < 0 || m->line_end > LP_LINE_END_SQUARE)
+        return false;
+    s.kind = info->core;
+    if (m->quads && m->quad_count > 0) {
+        if (m->quad_count > (1 << 16)) return false;
+        for (int i = 0; i < m->quad_count; ++i) {
+            const double* q = &m->quads[i].x0;
+            // lp_quad: bottom-left, bottom-right, top-right, top-left, as the core takes them.
+            s.quads.insert(s.quads.end(), q, q + 8);
+        }
+    }
+    if (m->points && m->point_count > 0) {
+        if (m->point_count > (1 << 16)) return false;
+        s.points.assign(m->points, m->points + 2 * size_t(m->point_count));
+    }
+    s.rect[0] = std::min(m->x0, m->x1);
+    s.rect[1] = std::min(m->y0, m->y1);
+    s.rect[2] = std::max(m->x0, m->x1);
+    s.rect[3] = std::max(m->y0, m->y1);
+    std::copy(m->color, m->color + 3, s.color);
+    s.width = m->width;
+    s.hasFill = m->has_fill != 0;
+    if (s.hasFill) std::copy(m->fill, m->fill + 3, s.fill);
+    s.lineStart = LineEnd(m->line_start);
+    s.lineEnd = LineEnd(m->line_end);
+    s.fontSize = m->font_size > 0 ? m->font_size : 12;
+    if (m->text) s.text = toWinAnsi(m->text);
+    return true;
+}
+
+// The annotation's dictionary with its new appearance; 'base' (an existing one) keeps its other entries.
+// Null when the markup cannot be drawn. Called with the edit lock held.
+Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, const lp_markup& m, RefId pageRef,
+                  const Dict* base, const std::string& id) {
+    MarkupAppearance ap;
+    if (!markupAppearance(s, ap)) return nullptr;
+    std::pmr::memory_resource* mr = doc.arena();
+    const uint32_t apNum = appearanceForms(doc, ap.content, ap.bbox, m.opacity, s.kind == MarkupKind::Highlight,
+                                           ap.usesFont);
+    Dict* d = newDict(mr);
+    if (base) d->v.assign(base->v.begin(), base->v.end());
+    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE"});
+    dictSet(*d, "Type", makeName("Annot", mr));
+    dictSet(*d, "Subtype", makeName(info.subtype, mr));
+    const double* bb = ap.bbox;
+    if (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Stamp || s.kind == MarkupKind::Square ||
+        s.kind == MarkupKind::Circle)
+        dictSet(*d, "Rect", numArray({s.rect[0], s.rect[1], s.rect[2], s.rect[3]}, mr));
+    else
+        dictSet(*d, "Rect", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    switch (s.kind) {
+        case MarkupKind::Highlight:
+        case MarkupKind::Underline:
+        case MarkupKind::StrikeOut:
+        case MarkupKind::Squiggly: {
+            // Upper-left, upper-right, lower-left, lower-right: the order most readers expect.
+            Array* a = newArray(mr);
+            for (size_t i = 0; i + 8 <= s.quads.size(); i += 8)
+                for (int k : {3, 2, 0, 1}) {
+                    a->v.push_back(makeReal(s.quads[i + 2 * size_t(k)]));
+                    a->v.push_back(makeReal(s.quads[i + 2 * size_t(k) + 1]));
+                }
+            dictSet(*d, "QuadPoints", makeArray(a));
+            break;
+        }
+        case MarkupKind::Note:
+            dictSet(*d, "Name", makeName("Comment", mr));
+            if (!d->get("Open")) dictSet(*d, "Open", makeBool(false));
+            break;
+        case MarkupKind::FreeText: {
+            char da[128];
+            std::snprintf(da, sizeof da, "/Helv %g Tf %g %g %g rg", double(s.fontSize), double(s.color[0]),
+                          double(s.color[1]), double(s.color[2]));
+            dictSet(*d, "DA", makeString(da, mr));
+            break;
+        }
+        case MarkupKind::Line:
+            dictSet(*d, "L", numArray({s.points[0], s.points[1], s.points[2], s.points[3]}, mr));
+            break;
+        case MarkupKind::Polygon:
+        case MarkupKind::PolyLine: {
+            Array* a = newArray(mr);
+            for (double v : s.points) a->v.push_back(makeReal(v));
+            dictSet(*d, "Vertices", makeArray(a));
+            break;
+        }
+        case MarkupKind::Stamp: {
+            std::string name;
+            for (char c : s.text)
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) name += c;
+            dictSet(*d, "Name", makeName(name.empty() ? "Draft" : name, mr));
+            break;
+        }
+        default: break;
+    }
+    if (s.kind == MarkupKind::Line || s.kind == MarkupKind::PolyLine) {
+        Array* le = newArray(mr);
+        le->v.push_back(makeName(kLineEnds[int(s.lineStart)], mr));
+        le->v.push_back(makeName(kLineEnds[int(s.lineEnd)], mr));
+        dictSet(*d, "LE", makeArray(le));
+    }
+    if (s.hasFill) dictSet(*d, "IC", numArray({s.fill[0], s.fill[1], s.fill[2]}, mr));
+    dictSet(*d, "C", numArray({s.color[0], s.color[1], s.color[2]}, mr));
+    dictSet(*d, "CA", makeReal(std::clamp(m.opacity, 0.f, 1.f)));
+    Dict* bs = newDict(mr);
+    dictSet(*bs, "W", makeReal(s.width));
+    dictSet(*d, "BS", makeDict(bs));
+    // Free text shows its text, which is its /Contents; other kinds carry the comment.
+    if (s.kind == MarkupKind::FreeText) {
+        if (m.text && *m.text) dictSet(*d, "Contents", textObj(m.text, mr));
+        else dictErase(*d, {"Contents"});
+    } else if (m.contents) {
+        if (*m.contents) dictSet(*d, "Contents", textObj(m.contents, mr));
+        else dictErase(*d, {"Contents"});
+    }
+    if (m.author) dictSet(*d, "T", textObj(m.author, mr));
+    if (!d->get("F")) dictSet(*d, "F", makeInt(LP_ANNOT_PRINT));
+    dictSet(*d, "NM", makeString(id, mr));
+    const std::string now = pdfDateNow();
+    dictSet(*d, "M", makeString(now, mr));
+    if (!d->get("CreationDate")) dictSet(*d, "CreationDate", makeString(now, mr));
+    dictSet(*d, "P", makeRef(pageRef.num, pageRef.gen));
+    Dict* apd = newDict(mr);
+    dictSet(*apd, "N", makeRef(apNum, 0));
+    dictSet(*d, "AP", makeDict(apd));
+    return d;
+}
+
+// A free text annotation's description, read back from its dictionary (to draw it again with other text).
+void freeTextSpec(Document& doc, const Dict* ad, MarkupSpec& s, lp_markup& m) {
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    auto nums = [&](const char* k, std::vector<double>& out) {
+        out.clear();
+        const Obj* o = ad->get(k);
+        const Obj a = o ? doc.resolve(*o) : Obj();
+        if (a.t == ObjType::Arr)
+            for (const Obj& v : a.a->v) out.push_back(doc.resolve(v).num());
+    };
+    std::vector<double> v;
+    nums("Rect", v);
+    if (v.size() == 4) m.x0 = v[0], m.y0 = v[1], m.x1 = v[2], m.y1 = v[3];
+    nums("C", v);
+    if (v.size() == 3) m.color[0] = float(v[0]), m.color[1] = float(v[1]), m.color[2] = float(v[2]);
+    nums("IC", v);
+    if (v.size() == 3) m.has_fill = 1, m.fill[0] = float(v[0]), m.fill[1] = float(v[1]), m.fill[2] = float(v[2]);
+    if (const Obj* bs = ad->get("BS"); bs && doc.resolve(*bs).t == ObjType::Dct)
+        if (const Obj* w = doc.resolve(*bs).d->get("W")) m.width = float(doc.resolve(*w).num(1));
+    if (const Obj* ca = ad->get("CA")) m.opacity = float(doc.resolve(*ca).num(1));
+    if (const Obj* da = ad->get("DA")) {
+        const std::string t = stringBytes(doc.resolve(*da));
+        const size_t tf = t.find(" Tf");
+        if (tf != std::string::npos) {
+            size_t b = t.rfind(' ', tf - 1);
+            const double size = std::atof(t.c_str() + (b == std::string::npos ? 0 : b + 1));
+            if (size > 0) m.font_size = float(size);
+        }
+    }
+    (void)s;
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_markup_init(lp_markup* m, int kind) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+    m->kind = kind;
+    m->opacity = 1;
+    m->width = 1;
+    m->font_size = 12;
+    auto rgb = [&](float r, float g, float b) { m->color[0] = r, m->color[1] = g, m->color[2] = b; };
+    switch (kind) {
+        case LP_MARKUP_HIGHLIGHT: rgb(1, 0.9f, 0.2f); break;
+        case LP_MARKUP_UNDERLINE: rgb(0, 0.45f, 0.9f); break;
+        case LP_MARKUP_NOTE: rgb(1, 0.85f, 0.25f); break;
+        case LP_MARKUP_FREE_TEXT: rgb(0, 0, 0); m->width = 0; break;
+        case LP_MARKUP_STAMP: rgb(0.75f, 0.1f, 0.1f); m->width = 2; m->text = "Approved"; break;
+        default: rgb(0.85f, 0.1f, 0.1f); break;
+    }
+}
+
+lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, char* id, size_t idCap) {
+    MarkupSpec spec;
+    const KindInfo* info = nullptr;
+    if (!d || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = buildMarkup(doc, spec, *info, *m, pref, nullptr, name);
+        if (!ad) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const lp_markup* m) {
+    MarkupSpec spec;
+    const KindInfo* info = nullptr;
+    if (!d || !id || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName(info->subtype)) return fail(LP_ERR_ARGUMENT, "the annotation is of another kind");
+        Dict* nd = buildMarkup(doc, spec, *info, *m, pref, ad, id);
+        if (!nd) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
+        doc.setObject(ref.ref.num, makeDict(nd));
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* id, const char* contents) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        Dict* nd = nullptr;
+        if (sub && sub->isName("FreeText")) {
+            // Its text is what it shows: drawn again.
+            MarkupSpec spec;
+            lp_markup m;
+            freeTextSpec(doc, ad, spec, m);
+            m.text = contents ? contents : "";
+            const KindInfo* info = nullptr;
+            if (!toSpec(&m, spec, info) || !(nd = buildMarkup(doc, spec, *info, m, pref, ad, id)))
+                return fail(LP_ERR_FORMAT, "the free text annotation cannot be drawn again");
+        } else {
+            std::pmr::memory_resource* mr = doc.arena();
+            nd = newDict(mr);
+            nd->v.assign(ad->v.begin(), ad->v.end());
+            dictErase(*nd, {"RC"});  // rich text would show the old comment
+            if (contents && *contents) dictSet(*nd, "Contents", textObj(contents, mr));
+            else dictErase(*nd, {"Contents"});
+            dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+        }
+        doc.setObject(ref.ref.num, makeDict(nd));
     }
     edited(d, page);
     return LP_OK;

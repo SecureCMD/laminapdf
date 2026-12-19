@@ -870,6 +870,105 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Adds a markup annotation other than ink to a page, with its appearance, and returns its id (its /NM,
+    /// <see cref="Annotation.Name"/>). Edits are kept in memory until <see cref="Save(string)"/>.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="markup">The annotation.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, an unknown kind, or a shape the kind does not take, such as text markup without quads
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddMarkup(int page, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(markup);
+        byte[] id = new byte[Native.AnnotIdMax];
+        WithMarkup(markup, m =>
+        {
+            fixed (byte* p = id) return Native.lp_document_add_markup(Handle, page, ref *m, p, Native.AnnotIdMax);
+        });
+        fixed (byte* p = id) return Native.Utf8(p);
+    }
+
+    /// <summary>Replaces a markup annotation's shape, style and texts; its kind, id, replies, popup and creation date
+    /// stay.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="markup">Its new shape, style and texts, of the annotation's kind.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no markup
+    /// annotation of that kind with that id on the page, or a bad shape (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetMarkup(int page, string id, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(markup);
+        WithMarkup(markup, m => Native.lp_document_set_markup(Handle, page, id, ref *m));
+    }
+
+    /// <summary>Sets the comment of any annotation of a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="contents">The comment; null or "" removes it.</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void SetAnnotationContents(int page, string id, string? contents)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LaminaException.Check(Native.lp_document_set_annot_contents(Handle, page, id, contents));
+    }
+
+    private unsafe delegate Status MarkupCall(MarkupNative* markup);
+
+    // The markup as the native struct, its arrays and strings pinned for the duration of the call.
+    private static unsafe void WithMarkup(Markup markup, MarkupCall call)
+    {
+        if (markup.Points.Length % 2 != 0)
+            throw new ArgumentException("Points must be x, y pairs.", nameof(markup));
+        var quads = new QuadNative[markup.Quads?.Count ?? 0];
+        for (int i = 0; i < quads.Length; ++i)
+        {
+            Quad q = markup.Quads![i];
+            quads[i] = new QuadNative { x0 = q.X0, y0 = q.Y0, x1 = q.X1, y1 = q.Y1, x2 = q.X2, y2 = q.Y2, x3 = q.X3, y3 = q.Y3 };
+        }
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? text = Z(markup.Text), contents = Z(markup.Contents), author = Z(markup.Author);
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)markup.Kind);
+        m.quad_count = quads.Length;
+        m.point_count = markup.Points.Length / 2;
+        m.x0 = markup.X0;
+        m.y0 = markup.Y0;
+        m.x1 = markup.X1;
+        m.y1 = markup.Y1;
+        m.r = markup.Color.R;
+        m.g = markup.Color.G;
+        m.b = markup.Color.B;
+        m.opacity = markup.Opacity;
+        m.width = markup.Width;
+        m.has_fill = markup.Fill is null ? 0 : 1;
+        if (markup.Fill is { } f)
+        {
+            m.fill_r = f.R;
+            m.fill_g = f.G;
+            m.fill_b = f.B;
+        }
+        m.line_start = (int)markup.LineStart;
+        m.line_end = (int)markup.LineEnd;
+        m.font_size = markup.FontSize;
+        using MemoryHandle points = markup.Points.Pin();
+        fixed (QuadNative* q = quads)
+        fixed (byte* t = text, c = contents, a = author)
+        {
+            m.quads = quads.Length > 0 ? q : null;
+            m.points = m.point_count > 0 ? (float*)points.Pointer : null;
+            m.text = t;
+            m.contents = c;
+            m.author = a;
+            LaminaException.Check(call(&m));
+        }
+    }
+
+    /// <summary>
     /// Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended, so
     /// signatures stay valid. The file the document was opened from is appended to in place; any other path gets the
     /// whole file. The document then stands for the file written.

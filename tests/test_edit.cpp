@@ -3,6 +3,8 @@
 // Editing through the C API: ink annotations added, restyled and removed, and incremental saves.
 #include <laminapdf/laminapdf.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -285,3 +287,260 @@ TEST_CASE("edit: saved through a descriptor") {
     lp_context_destroy(ctx);
 }
 #endif
+
+namespace {
+
+// A blank 200 x 200 page.
+std::string squarePage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    return b.build();
+}
+
+// Page 0 at one pixel per unit, 200 x 200, RGBA (red in the low byte); px(x, y) at page point (x, y).
+struct Shot {
+    std::vector<uint32_t> px = std::vector<uint32_t>(200 * 200, 0);
+    explicit Shot(lp_document* doc) {
+        lp_page* page = nullptr;
+        if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return;
+        lp_bitmap b{px.data(), 200, 200, 800, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        const double m[6] = {1, 0, 0, -1, 0, 200};
+        std::memcpy(rp.matrix, m, sizeof m);
+        lp_page_render(page, &rp, &b);
+        lp_page_close(page);
+    }
+    uint32_t at(int x, int y) const { return px[size_t(199 - y) * 200 + size_t(x)]; }
+    int r(int x, int y) const { return int(at(x, y) & 0xff); }
+    int g(int x, int y) const { return int((at(x, y) >> 8) & 0xff); }
+    int b(int x, int y) const { return int((at(x, y) >> 16) & 0xff); }
+    // Pixels in [x0, x1) x [y0, y1) darker than 100 in every channel.
+    int dark(int x0, int y0, int x1, int y1) const {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) n += r(x, y) < 100 && g(x, y) < 100 && b(x, y) < 100;
+        return n;
+    }
+    // Pixels in [x0, x1) x [y0, y1) that are not white.
+    int marked(int x0, int y0, int x1, int y1) const {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) n += (at(x, y) & 0xffffff) != 0xffffff;
+        return n;
+    }
+};
+
+lp_quad box(double x0, double y0, double x1, double y1) { return {x0, y0, x1, y0, x1, y1, x0, y1}; }
+
+struct AnnotInfo {
+    std::string type, name, contents, author;
+    std::vector<lp_quad> quads;
+};
+
+std::vector<AnnotInfo> annotInfos(lp_document* doc) {
+    std::vector<AnnotInfo> out;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return out;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot an;
+            lp_annot_init(&an);
+            if (lp_annots_get(a, i, &an) != LP_OK) continue;
+            AnnotInfo x{an.type, an.name, an.contents, an.author, {}};
+            x.quads.resize(size_t(std::max(0, an.quad_count)));
+            if (!x.quads.empty()) lp_annots_quads(a, i, x.quads.data(), int(x.quads.size()));
+            out.push_back(std::move(x));
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return out;
+}
+
+void checkMarks(const Shot& s) {
+    // Highlight: yellow over white.
+    CHECK(s.r(50, 186) > 200 && s.g(50, 186) > 180 && s.b(50, 186) < 120);
+    // Strike-out through the middle, nothing above it.
+    bool struck = false;
+    for (int y = 183; y <= 187; ++y) struck = struck || (s.r(150, y) > 200 && s.g(150, y) < 170);
+    CHECK(struck);
+    CHECK(s.marked(110, 189, 190, 192) == 0);
+    // Underline near the bottom.
+    CHECK(s.b(50, 161) > 150 && s.r(50, 161) < 100);
+    CHECK(s.marked(10, 165, 90, 172) == 0);
+    // Squiggly: marks in the bottom rows only.
+    CHECK(s.marked(110, 160, 190, 164) > 40);
+    CHECK(s.marked(110, 166, 190, 172) == 0);
+    // Note: a yellow bubble.
+    CHECK(s.r(28, 146) > 200 && s.g(28, 146) > 180 && s.b(28, 146) < 120);
+    // Free text: light blue ground, dark letters at the top left.
+    CHECK(s.b(180, 115) > 230 && s.r(180, 115) > 200 && s.r(180, 115) < 240);
+    CHECK(s.dark(52, 134, 120, 149) > 30);
+    CHECK(s.dark(52, 118, 180, 132) > 30);  // wrapped to a second line
+    // Line with a closed arrow.
+    CHECK(s.r(50, 100) > 150 && s.g(50, 100) < 100);
+    CHECK(s.marked(80, 92, 92, 108) > 20);
+    // Square filled green, bordered red.
+    CHECK(s.g(150, 85) > 150 && s.r(150, 85) < 80);
+    CHECK(s.r(111, 85) > 150 && s.g(111, 85) < 100);
+    // Circle outline, empty inside.
+    CHECK(s.r(35, 41) > 150 && s.g(35, 41) < 100);
+    CHECK(s.marked(30, 60, 40, 70) == 0);
+    // Polygon filled blue.
+    CHECK(s.b(85, 48) > 150 && s.r(85, 48) < 80);
+    // Polyline through (130, 50).
+    CHECK(s.marked(128, 48, 133, 53) > 3);
+    // Stamp: red letters inside its border.
+    CHECK(s.marked(120, 12, 180, 28) > 40);
+}
+
+}  // namespace
+
+TEST_CASE("edit: markup annotations of every kind, drawn, read, changed and saved") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-markup.pdf";
+    writeFile(path, squarePage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+
+    std::vector<std::string> ids;
+    auto add = [&](lp_markup& m) {
+        char id[LP_ANNOT_ID_MAX] = {0};
+        CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+        ids.push_back(id);
+    };
+    lp_markup m;
+    lp_quad q[1];
+
+    lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+    q[0] = box(10, 180, 90, 192);
+    m.quads = q, m.quad_count = 1;
+    m.contents = "Nota: \xC3\xB1" "and\xC3\xBA \xE2\x9C\x93";
+    m.author = "Ana";
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_STRIKEOUT);
+    q[0] = box(110, 180, 190, 192);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_UNDERLINE);
+    q[0] = box(10, 160, 90, 172);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_SQUIGGLY);
+    q[0] = box(110, 160, 190, 172);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_NOTE);
+    const float notePt[2] = {10, 150};
+    m.points = notePt, m.point_count = 1;
+    m.contents = "Revisar";
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.x0 = 50, m.y0 = 110, m.x1 = 190, m.y1 = 150;
+    m.text = "Hola, mundo: texto libre que ocupa varias lineas";
+    m.has_fill = 1;
+    m.fill[0] = 0.85f, m.fill[1] = 0.9f, m.fill[2] = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    const float line[4] = {10, 100, 90, 100};
+    m.points = line, m.point_count = 2;
+    m.width = 2;
+    m.line_end = LP_LINE_END_CLOSED_ARROW;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 110, m.y0 = 70, m.x1 = 190, m.y1 = 100;
+    m.width = 2;
+    m.has_fill = 1;
+    m.fill[0] = 0, m.fill[1] = 0.8f, m.fill[2] = 0;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_CIRCLE);
+    m.x0 = 10, m.y0 = 40, m.x1 = 60, m.y1 = 90;
+    m.width = 2;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_POLYGON);
+    const float tri[6] = {70, 40, 100, 40, 85, 65};
+    m.points = tri, m.point_count = 3;
+    m.has_fill = 1;
+    m.fill[0] = 0, m.fill[1] = 0, m.fill[2] = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_POLYLINE);
+    const float zig[6] = {110, 40, 150, 60, 190, 40};
+    m.points = zig, m.point_count = 3;
+    m.width = 2;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_STAMP);
+    m.x0 = 110, m.y0 = 5, m.x1 = 190, m.y1 = 35;
+    add(m);
+    checkMarks(Shot(doc));
+
+    auto infos = annotInfos(doc);
+    CHECK_EQ(infos.size(), size_t(12));
+    static const char* const kTypes[] = {"Highlight", "StrikeOut", "Underline", "Squiggly", "Text",   "FreeText",
+                                         "Line",      "Square",    "Circle",    "Polygon",  "PolyLine", "Stamp"};
+    for (size_t i = 0; i < infos.size() && i < 12; ++i) {
+        CHECK(infos[i].type == kTypes[i]);
+        CHECK(infos[i].name == ids[i]);
+    }
+    if (infos.size() == 12) {
+        CHECK(infos[0].contents == "Nota: \xC3\xB1" "and\xC3\xBA \xE2\x9C\x93");
+        CHECK(infos[0].author == "Ana");
+        CHECK(infos[0].quads.size() == 1 && std::abs(infos[0].quads[0].x0 - 10) < 0.01 &&
+              std::abs(infos[0].quads[0].y0 - 180) < 0.01 && std::abs(infos[0].quads[0].x2 - 90) < 0.01 &&
+              std::abs(infos[0].quads[0].y2 - 192) < 0.01);
+        CHECK(infos[4].contents == "Revisar");
+        CHECK(infos[5].contents == "Hola, mundo: texto libre que ocupa varias lineas");
+    }
+
+    // Wrong uses.
+    lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_ERR_ARGUMENT);  // no quads
+    lp_markup_init(&m, 99);
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_ERR_ARGUMENT);
+    lp_markup_init(&m, LP_MARKUP_CIRCLE);
+    m.x0 = 10, m.y0 = 40, m.x1 = 60, m.y1 = 90;
+    CHECK(lp_document_set_markup(doc, 0, ids[7].c_str(), &m) == LP_ERR_ARGUMENT);  // the square is no circle
+
+    // Saved and opened again: the same marks and data.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    {
+        lp_document* again = nullptr;
+        CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &again) == LP_OK);
+        if (again) {
+            checkMarks(Shot(again));
+            auto l2 = annotInfos(again);
+            CHECK(l2.size() == 12 && l2[0].contents == infos[0].contents && l2[0].quads.size() == 1);
+            lp_document_close(again);
+        }
+    }
+
+    // Changed: the square loses its fill; the free text and a comment get new text.
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 110, m.y0 = 70, m.x1 = 190, m.y1 = 100;
+    m.width = 2;
+    CHECK(lp_document_set_markup(doc, 0, ids[7].c_str(), &m) == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, ids[5].c_str(), "Adi\xC3\xB3s") == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, ids[0].c_str(), "") == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, "lp-none", "x") == LP_ERR_ARGUMENT);
+    const Shot s2(doc);
+    CHECK(s2.marked(140, 80, 160, 90) == 0);
+    CHECK(s2.r(111, 85) > 150);
+    CHECK(s2.dark(52, 134, 120, 149) > 10);  // "Adiós", on one line
+    CHECK_EQ(s2.dark(52, 112, 188, 132), 0);
+    infos = annotInfos(doc);
+    CHECK(infos.size() == 12 && infos[7].name == ids[7] && infos[5].contents == "Adi\xC3\xB3s" &&
+          infos[0].contents.empty());
+    lp_document_close(doc);
+    std::remove(path.c_str());
+    lp_context_destroy(ctx);
+}

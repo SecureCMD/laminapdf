@@ -358,6 +358,28 @@ internal unsafe struct InkStrokeNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct MarkupNative
+{
+    public uint size;
+    public int kind;
+    public QuadNative* quads;
+    public int quad_count;
+    public float* points;
+    public int point_count;
+    public double x0, y0, x1, y1;
+    public float r, g, b;
+    public float opacity;
+    public float width;
+    public int has_fill;
+    public float fill_r, fill_g, fill_b;
+    public int line_start, line_end;
+    public float font_size;
+    public byte* text;
+    public byte* contents;
+    public byte* author;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct AttachmentNative
 {
     public uint size;
@@ -745,6 +767,13 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_set_ink_style(DocumentHandle doc, int page, string id, ref InkStyleNative style);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_delete_annot(DocumentHandle doc, int page, string id);
+    [LibraryImport(Lib)] internal static partial void lp_markup_init(ref MarkupNative markup, int kind);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_markup(DocumentHandle doc, int page, ref MarkupNative markup, byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_markup(DocumentHandle doc, int page, string id, ref MarkupNative markup);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_annot_contents(DocumentHandle doc, int page, string id, string? contents);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save(DocumentHandle doc, string path);
     [LibraryImport(Lib)] internal static partial Status lp_document_save_fd(DocumentHandle doc, int fd, uint flags);
@@ -865,6 +894,7 @@ internal static unsafe partial class Native
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);
         Probe<AnnotNative>(&lp_annot_init, nameof(AnnotNative), bad);
         Probe<InkStyleNative>(&lp_ink_style_init, nameof(InkStyleNative), bad);
+        Probe<MarkupNative>(&MarkupInit, nameof(MarkupNative), bad);
         Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);
         Probe<FontNative>(&lp_font_init, nameof(FontNative), bad);
         Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);
@@ -889,6 +919,8 @@ internal static unsafe partial class Native
         }
         return bad;
     }
+
+    private static void MarkupInit(ref MarkupNative markup) => lp_markup_init(ref markup, 1);
 
     private static void Probe<T>(delegate*<ref T, void> init, string name, List<string> bad) where T : unmanaged
     {

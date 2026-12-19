@@ -97,6 +97,15 @@ internal object Native {
     ): ByteArray
     @JvmStatic external fun documentSetInkStyle(handle: Long, page: Int, id: ByteArray, style: FloatArray, blend: Int)
     @JvmStatic external fun documentDeleteAnnot(handle: Long, page: Int, id: ByteArray)
+    @JvmStatic external fun documentAddMarkup(
+        handle: Long, page: Int, ints: IntArray, quads: DoubleArray, points: FloatArray, rect: DoubleArray,
+        floats: FloatArray, text: ByteArray?, contents: ByteArray?, author: ByteArray?,
+    ): ByteArray
+    @JvmStatic external fun documentSetMarkup(
+        handle: Long, page: Int, id: ByteArray, ints: IntArray, quads: DoubleArray, points: FloatArray,
+        rect: DoubleArray, floats: FloatArray, text: ByteArray?, contents: ByteArray?, author: ByteArray?,
+    )
+    @JvmStatic external fun documentSetAnnotContents(handle: Long, page: Int, id: ByteArray, contents: ByteArray?)
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)

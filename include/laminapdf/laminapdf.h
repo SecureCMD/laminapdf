@@ -1030,6 +1030,114 @@ LP_API int lp_tool_result_is_error(const lp_tool_result* result);
    be NULL) is set to its type, "image/png". Lives as long as the result. */
 LP_API const void* lp_tool_result_image(const lp_tool_result* result, size_t* size, const char** mime);
 
+/* ---- view ------------------------------------------------------------------------------------------- */
+
+/* Tiles for a scrolling, zooming viewer. The app lays the pages out and moves the camera; each frame it tells
+   the view what is visible, takes the tiles that are ready (to upload or keep), drops the ones the view
+   evicts, and draws the list the view gives. The view renders on its own threads, keeps a preview of every
+   page, predicts from the motion, cancels work no longer wanted and keeps memory within the budget.
+   The view's functions are called from one thread at a time (the app's drawing thread), except the wake
+   callback, which the view calls from its own threads. */
+
+typedef struct lp_view lp_view;
+
+typedef struct lp_view_options {
+    uint32_t size;
+    int threads;            /* render threads; 0 = one less than the cores (at least 1)                   */
+    int tile_size;          /* tile side in pixels; default 256                                           */
+    size_t memory_budget;   /* bytes of tile pixels the view and the app hold together; default 256 MB     */
+    int preview_size;       /* long side of each page's preview in pixels; default 256; 0 = no previews    */
+    lp_pixel_format format; /* default LP_PIXEL_NATIVE                                                    */
+    int annotations;        /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                         */
+    int intent;             /* lp_intent; default LP_INTENT_VIEW                                          */
+    void (*wake)(void* user); /* optional: something is ready to take; called from a render thread        */
+    void* user;
+} lp_view_options;
+
+LP_API void lp_view_options_init(lp_view_options* options);
+/* The view keeps the document open until lp_view_destroy. */
+LP_API lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_view** out);
+/* Stops the render threads (waits for them). Pixels the view handed out are freed. */
+LP_API void lp_view_destroy(lp_view* view);
+
+/* Where each page lies: count rectangles of 4 doubles (x, y, width, height) in layout units, the app's own
+   space (for example points at zoom 1, y down). Page i fills rects[i] with its own rotation; pages from count
+   on are not shown. Tiles of pages whose rectangle changed size are evicted. */
+LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
+/* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
+   (matrix, threads, cancel and dither_x/y are the view's). A change evicts every tile. */
+LP_API lp_status lp_view_set_render(lp_view* view, const lp_render_params* params);
+
+enum {
+    LP_VIEWPORT_MOVING = 1 /* a finger is down or the camera animates: sharp tiles wait for the target    */
+};
+
+typedef struct lp_viewport {
+    uint32_t size;
+    double x, y, width, height;   /* the visible area in layout units                                     */
+    double scale;                 /* device pixels per layout unit                                        */
+    double vx, vy;                /* motion in layout units per second                                    */
+    double target_x, target_y;    /* centre where the motion will stop (fling end, page turn)             */
+    double target_scale;          /* scale it will stop at; 0 = no target                                 */
+    uint32_t flags;               /* LP_VIEWPORT_*                                                        */
+} lp_viewport;
+
+LP_API void lp_viewport_init(lp_viewport* viewport);
+/* The visible area changed (or every frame: an unchanged viewport costs little). Reschedules the work. */
+LP_API lp_status lp_view_update(lp_view* view, const lp_viewport* viewport);
+
+enum { LP_VIEW_PREVIEW = -100 }; /* lp_view_tile.level of a page's preview                                */
+
+typedef struct lp_view_tile {
+    uint64_t id;                  /* names the tile until it is evicted; never 0                          */
+    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit                  */
+    double x, y, width, height;   /* where the tile goes, in layout units                                 */
+    int pixel_width, pixel_height;
+    size_t stride;
+    lp_pixel_format format;
+    const void* pixels;           /* valid until lp_view_free_pixels, or until lp_view_take_evicted gives */
+                                  /* the id                                                               */
+} lp_view_tile;
+
+/* Moves up to cap newly finished tiles into out; returns how many. Each is the app's to draw until the view
+   evicts it, and counts against the memory budget until then (the app holds a copy or the pixels). */
+LP_API int lp_view_take_ready(lp_view* view, lp_view_tile* out, int cap);
+/* The app has its own copy (a texture): the view frees the pixels. The tile stays listed for drawing. */
+LP_API void lp_view_free_pixels(lp_view* view, uint64_t id);
+/* Moves up to cap ids of tiles the app must drop (and never draw again) into out; returns how many. */
+LP_API int lp_view_take_evicted(lp_view* view, uint64_t* out, int cap);
+
+typedef struct lp_view_draw {
+    uint64_t id;
+    double x, y, width, height;   /* destination in layout units (the tile's own rectangle)              */
+} lp_view_draw;
+
+enum {
+    LP_VIEW_COMPLETE = 1, /* every visible page shows sharp tiles at the viewport's scale (also when no  */
+                          /* page is visible)                                                            */
+    LP_VIEW_BUSY = 2      /* tiles are being rendered or are queued                                       */
+};
+
+/* What to draw for the last viewport, bottom to top: previews, a coarser complete level, then the sharp level
+   once every visible tile of it has been taken (all at once, never a mix). Returns how many entries there
+   are (they are written up to cap); *state receives LP_VIEW_* bits (may be NULL). Only taken tiles are
+   listed. */
+LP_API int lp_view_draw_list(lp_view* view, lp_view_draw* out, int cap, uint32_t* state);
+
+typedef struct lp_view_stats {
+    uint32_t size;
+    int queued, rendering;        /* tile jobs waiting and running                                         */
+    int tiles, previews;          /* tiles and previews the view or the app holds                         */
+    size_t bytes;                 /* their pixels, as counted against the budget                          */
+    int64_t rendered;             /* tiles and previews rendered since creation                           */
+    int64_t cancelled;            /* renders stopped because they were no longer wanted                   */
+    double render_ms;             /* average render time of a tile                                        */
+    int level;                    /* the sharp level for the last viewport                                */
+} lp_view_stats;
+
+LP_API void lp_view_stats_init(lp_view_stats* stats);
+LP_API void lp_view_get_stats(lp_view* view, lp_view_stats* out);
+
 #ifdef __cplusplus
 }
 #endif

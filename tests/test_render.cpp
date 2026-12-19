@@ -619,6 +619,16 @@ TEST_CASE("render: a large RGB image reduced while it is inflated matches the sa
     CHECK(B(plain.at(100, 100)) > 0x80);
 }
 
+TEST_CASE("render: a comment inside an operand array is skipped") {
+    const std::string line = " 0 d 4 w 0 50 m 100 50 l S";
+    Rendered plain = render(onePage("[6 3 2 3]" + line));
+    Rendered commented = render(onePage("[6 3 2 %917\n3]" + line));
+    Rendered digits = render(onePage("[6 3 2 917 3]" + line));
+    CHECK(plain.ok);
+    CHECK(plain.px == commented.px);
+    CHECK(plain.px != digits.px);
+}
+
 TEST_CASE("render: overlapping transparency groups in one band each start from a clear layer") {
     // Two groups at half alpha whose boxes overlap; the second paints only the right part of its box,
     // so nothing of the first may show through it there.

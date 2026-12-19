@@ -298,16 +298,47 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     out.w = ji.w; out.h = ji.h;
     out.scale = float(ji.w) / float(std::max(1, area ? (area[2] - area[0]) : w));
     out.px.assign(size_t(ji.w) * ji.h, 0);
-    float v[32] = {};
-    for (size_t i = 0; i < out.px.size(); ++i) {
-        const uint8_t* sp = &ji.px[i * size_t(ji.comps)];
-        for (int c = 0; c < comps; ++c) {
-            int sv = c < int(chans.size()) ? sp[chans[size_t(c)]] : 0;
-            v[c] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+    const int sc = ji.comps;
+    auto sample = [&](const uint8_t* sp, int c) { return c < int(chans.size()) ? sp[chans[size_t(c)]] : uint8_t(0); };
+    // Rows converted as 8-bit images are: a table for one component, RGB and CMYK directly, the rest by row.
+    const bool one = comps == 1;
+    const bool rgb8 = !indexed && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
+    const bool cmyk8 = !indexed && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
+    uint32_t lut[256];
+    if (one)
+        for (int k = 0; k < 256; ++k) {
+            float v = indexed ? float(k) : float(k) * (1.f / 255.f);
+            lut[k] = color_->toRGBA(cs, &v);
         }
-        uint32_t o = color_->toRGBA(cs, v);
-        if (alpha) o = (o & 0x00ffffffu) | uint32_t(sp[ji.info.alpha]) << 24;
-        out.px[i] = o;
+    const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
+    std::vector<float> fl;
+    if (!one && !rgb8 && !cmyk8) fl.resize(size_t(ji.w) * size_t(comps));
+    for (int y = 0; y < ji.h; ++y) {
+        const uint8_t* row = &ji.px[size_t(y) * size_t(ji.w) * size_t(sc)];
+        uint32_t* o = &out.px[size_t(y) * size_t(ji.w)];
+        if (one) {
+            for (int x = 0; x < ji.w; ++x) o[x] = lut[sample(row + size_t(x) * size_t(sc), 0)];
+        } else if (rgb8) {
+            for (int x = 0; x < ji.w; ++x) {
+                const uint8_t* sp = row + size_t(x) * size_t(sc);
+                o[x] = uint32_t(sample(sp, 0)) | uint32_t(sample(sp, 1)) << 8 | uint32_t(sample(sp, 2)) << 16 | 0xff000000u;
+            }
+        } else if (cmyk8) {
+            for (int x = 0; x < ji.w; ++x) {
+                const uint8_t* sp = row + size_t(x) * size_t(sc);
+                o[x] = grid->toRGBA(sample(sp, 0), sample(sp, 1), sample(sp, 2), sample(sp, 3));
+            }
+        } else {
+            for (int x = 0; x < ji.w; ++x)
+                for (int c = 0; c < comps; ++c) {
+                    const int sv = sample(row + size_t(x) * size_t(sc), c);
+                    fl[size_t(x) * size_t(comps) + size_t(c)] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+                }
+            color_->row(cs, fl.data(), ji.w, o);
+        }
+        if (alpha)
+            for (int x = 0; x < ji.w; ++x)
+                o[x] = (o[x] & 0x00ffffffu) | uint32_t(row[size_t(x) * size_t(sc) + size_t(ji.info.alpha)]) << 24;
     }
     return true;
 }

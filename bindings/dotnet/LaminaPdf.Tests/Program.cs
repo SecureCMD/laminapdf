@@ -1009,6 +1009,32 @@ else
     File.Delete(path);
     File.Delete(copy);
 
+    // undo and redo
+    File.WriteAllBytes(path, original);
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        Check(doc.UndoCount == 0 && doc.RedoCount == 0);
+        Check(Throws<LaminaException>(() => doc.Undo())?.Status == Status.Argument);
+        Check(Throws<LaminaException>(() => doc.Redo())?.Status == Status.Argument);
+        int before = AnnotationsOf(doc, 1).Count;
+        string ink = doc.AddInk(1, [new InkStroke(new float[] { 20, 60, 100, 60 })]);
+        Check(doc.IsDirty && doc.UndoCount == 1 && AnnotationsOf(doc, 1).Count == before + 1);
+        Check(doc.Undo() == 1);
+        Check(!doc.IsDirty && doc.UndoCount == 0 && doc.RedoCount == 1);
+        Check(AnnotationsOf(doc, 1) is var undone && undone.Count == before && undone.All(a => a.Name != ink));
+        Check(doc.Redo() == 1);
+        Check(doc.IsDirty && doc.RedoCount == 0 && AnnotationsOf(doc, 1).Count(a => a.Name == ink) == 1);
+
+        // taken back after a save: dirty again
+        doc.Save(target);
+        Check(!doc.IsDirty && doc.UndoCount == 1);
+        Check(doc.Undo() == 1);
+        Check(doc.IsDirty && AnnotationsOf(doc, 1).All(a => a.Name != ink));
+        Check(Throws<LaminaException>(() => doc.Undo())?.Status == Status.Argument);
+    }
+    File.Delete(path);
+    File.Delete(copy);
+
     // documents that take no edits
     using (var encrypted = PdfDocument.Open(ctx, EncryptedPdf(), "secret"))
     {
@@ -1049,6 +1075,10 @@ else
     using (var doc = PdfDocument.Open(ctx, path))
     {
         Check(Field(doc, "agree").Type == FieldType.CheckBox && Field(doc, "tags").Flags.HasFlag(FieldFlags.MultiSelect));
+        doc.SetField("name", "Deshacer");
+        Check(Field(doc, "name").Value == "Deshacer" && doc.UndoCount == 1);
+        Check(doc.Undo() == 0);
+        Check(string.IsNullOrEmpty(Field(doc, "name").Value) && !doc.IsDirty && doc.RedoCount == 1);
         doc.SetField("name", "Hola Ñu (1)");
         Check(doc.IsDirty && Field(doc, "name").Value == "Hola Ñu (1)", Field(doc, "name").Value);
         doc.SetField("agree", "Yes");

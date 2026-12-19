@@ -636,6 +636,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial ulong lp_document_generation(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial ulong lp_document_page_generation(DocumentHandle doc, int page);
     [LibraryImport(Lib)] internal static partial int lp_document_is_dirty(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial Status lp_document_undo(DocumentHandle doc, out int page);
+    [LibraryImport(Lib)] internal static partial Status lp_document_redo(DocumentHandle doc, out int page);
+    [LibraryImport(Lib)] internal static partial int lp_document_undo_count(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial int lp_document_redo_count(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial void lp_viewer_prefs_init(ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_viewer_prefs(DocumentHandle doc, ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_fingerprint(DocumentHandle doc, byte* out65);

@@ -579,8 +579,8 @@ TEST_CASE("render: large Flate image is box-filtered while decoding") {
 
 TEST_CASE("render: a large RGB image reduced while it is inflated matches the same image unfiltered") {
     // 5000 x 4600 RGB noise (69 MB, streamed by rows; compressed well over the size inflated on a helper
-    // thread). The same samples stored plain with an explicit default /Decode take the general conversion
-    // path; Flate with and without a PNG predictor take the piped one. All three must agree.
+    // thread). The same samples stored plain, Flate with and without a PNG predictor (piped), and Flate as a
+    // one-filter array with the default /Decode spelled out: all must agree.
     const int W = 5000, H = 4600;
     std::string raw(size_t(W) * 3 * H, '\0');
     uint32_t seed = 7;
@@ -605,13 +605,15 @@ TEST_CASE("render: a large RGB image reduced while it is inflated matches the sa
         rs.width = 230;
         return render(onePage("q 230 0 0 211.6 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}), rs);
     };
-    Rendered plain = draw(streamObj(head + "/Decode [0 1 0 1 0 1]", raw));
+    Rendered plain = draw(streamObj(head, raw));
+    Rendered spelled = draw(streamObj(head + "/Filter [/FlateDecode] /Decode [0 1. 0 1 +0 1]", zf));
     Rendered flate = draw(streamObj(head + "/Filter /FlateDecode", zf));
     Rendered pred = draw(streamObj(head + "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /Columns 5000 >>", zp));
     CHECK(plain.ok);
     CHECK(plain.px.size() > 40000);
     CHECK(plain.px == flate.px);
     CHECK(plain.px == pred.px);
+    CHECK(plain.px == spelled.px);
     // Not a flat colour: the reduction kept the per-channel means apart.
     CHECK(G(plain.at(100, 100)) < 0x30);
     CHECK(B(plain.at(100, 100)) > 0x80);

@@ -74,9 +74,10 @@ private:
 #else
 class MappedFile final : public ByteSource {
 public:
-    MappedFile(const uint8_t* d, size_t n) : d_(d), n_(n) {}
+    MappedFile(const uint8_t* d, size_t n, int fd = -1) : d_(d), n_(n), fd_(fd) {}
     ~MappedFile() override {
         if (d_ && d_ != kEmpty) munmap(const_cast<uint8_t*>(d_), n_);
+        if (fd_ >= 0) ::close(fd_);
     }
     const uint8_t* data() const override { return d_; }
     size_t size() const override { return n_; }
@@ -85,12 +86,21 @@ public:
         static const size_t page = size_t(sysconf(_SC_PAGESIZE));
         const uintptr_t lo = (reinterpret_cast<uintptr_t>(p) + page - 1) & ~(page - 1);
         const uintptr_t hi = (reinterpret_cast<uintptr_t>(p) + n) & ~(page - 1);
-        if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);  // read-only file pages
+        if (hi <= lo) return;
+#ifdef __APPLE__
+        // The same file pages mapped again in place: the process no longer holds them.
+        if (fd_ >= 0)
+            mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd_,
+                 off_t(lo - reinterpret_cast<uintptr_t>(d_)));
+#else
+        madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);  // read-only file pages
+#endif
     }
 
 private:
     const uint8_t* d_;
     size_t n_;
+    int fd_;
 };
 #endif
 
@@ -154,7 +164,11 @@ std::unique_ptr<ByteSource> mapFd(int fd, std::string& err) {
         err = "cannot map file";
         return nullptr;
     }
+#ifdef __APPLE__
+    return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n, fcntl(fd, F_DUPFD_CLOEXEC, 0));
+#else
     return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n);
+#endif
 }
 
 std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {

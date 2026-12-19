@@ -106,6 +106,8 @@ internal object Native {
         rect: DoubleArray, floats: FloatArray, text: ByteArray?, contents: ByteArray?, author: ByteArray?,
     )
     @JvmStatic external fun documentSetAnnotContents(handle: Long, page: Int, id: ByteArray, contents: ByteArray?)
+    @JvmStatic external fun documentSetField(handle: Long, name: ByteArray, value: ByteArray?)
+    @JvmStatic external fun documentSetFieldValues(handle: Long, name: ByteArray, values: Array<ByteArray>)
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)

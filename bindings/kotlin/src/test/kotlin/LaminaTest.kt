@@ -1814,6 +1814,74 @@ private fun testMarkup(ctx: Context) {
     }
 }
 
+// A page with a text field, a check box, a combo box, a list with several selections and a signature field.
+private fun fillPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] " +
+        "/DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+    "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>", // 4
+    "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>", // 5
+    "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off " +
+        "/AP << /N << /Yes 10 0 R /Off 11 0 R >> >> >>", // 6
+    "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) " +
+        "/Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>", // 7
+    "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] " +
+        "/Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>", // 8
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] >>", // 9
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 1 0 rg 0 0 20 20 re f"), // 10
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", ""), // 11
+)
+
+private fun fieldValues(doc: Document, name: String): List<String>? = doc.formFields().firstOrNull { it.name == name }?.values
+
+private fun testFormFill(ctx: Context, dir: File) {
+    val file = File(dir, "kotlin-form-fill.pdf")
+    file.writeBytes(fillPdf())
+    ctx.open(file.path).use { doc ->
+        check(!doc.isDirty, "unfilled form")
+        doc.setField("name", "Hola \u00d1u (1)")
+        check(doc.isDirty, "dirty after setting a field")
+        check(fieldValues(doc, "name") == listOf("Hola \u00d1u (1)"), "text field set: ${fieldValues(doc, "name")}")
+        doc.setField("agree", "Yes")
+        check(fieldValues(doc, "agree") == listOf("Yes"), "check box on")
+        doc.setField("agree", null)
+        check(fieldValues(doc, "agree") == listOf("Off"), "check box off: ${fieldValues(doc, "agree")}")
+        doc.setField("agree", "Yes")
+        doc.setField("size", "Medium")
+        check(fieldValues(doc, "size") == listOf("m"), "combo box by display text: ${fieldValues(doc, "size")}")
+        doc.setField("size", "l")
+        check(fieldValues(doc, "size") == listOf("l"), "combo box by export value")
+        doc.setFieldValues("tags", listOf("a", "c"))
+        check(fieldValues(doc, "tags") == listOf("a", "c"), "list selections: ${fieldValues(doc, "tags")}")
+        doc.setFieldValues("tags", emptyList())
+        check(fieldValues(doc, "tags")?.isEmpty() == true, "list cleared")
+        doc.setFieldValues("tags", listOf("b", "c"))
+
+        // What cannot be set.
+        expectStatus(Status.ARGUMENT, "unknown field") { doc.setField("nobody", "x") }
+        expectStatus(Status.ARGUMENT, "unknown field, several values") { doc.setFieldValues("nobody", listOf("a")) }
+        expectStatus(Status.ARGUMENT, "value not among the options") { doc.setField("size", "XL") }
+        expectStatus(Status.ARGUMENT, "check box state it does not have") { doc.setField("agree", "Maybe") }
+        expectStatus(Status.ARGUMENT, "several values for a combo box") { doc.setFieldValues("size", listOf("s", "m")) }
+        expectStatus(Status.UNSUPPORTED, "signature field") { doc.setField("sig", "x") }
+        expectThrows<IllegalArgumentException>("NUL in a value") { doc.setField("name", "a\u0000b") }
+        expectThrows<IllegalArgumentException>("NUL in a list value") { doc.setFieldValues("tags", listOf("a\u0000")) }
+        check(fieldValues(doc, "size") == listOf("l") && fieldValues(doc, "tags") == listOf("b", "c"),
+            "bad input changes nothing")
+
+        doc.save(file.path)
+        check(!doc.isDirty, "clean after saving the form")
+    }
+    ctx.open(file.path).use { doc ->
+        check(fieldValues(doc, "name") == listOf("Hola \u00d1u (1)"), "text field after reopening")
+        check(fieldValues(doc, "agree") == listOf("Yes"), "check box after reopening")
+        check(fieldValues(doc, "size") == listOf("l"), "combo box after reopening")
+        check(fieldValues(doc, "tags") == listOf("b", "c"), "list after reopening: ${fieldValues(doc, "tags")}")
+    }
+    file.delete()
+}
+
 // A view settled over the first pages with the context's disk cache; returns its stats.
 private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
     val app = ViewApp()
@@ -1884,6 +1952,7 @@ fun main(args: Array<String>) {
             testFileState(ctx, dir)
             testEditing(ctx, dir)
             testMarkup(ctx)
+            testFormFill(ctx, dir)
             testView(ctx)
         }
         testDiskCache(dir)

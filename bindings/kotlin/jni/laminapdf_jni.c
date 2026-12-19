@@ -1600,6 +1600,61 @@ JNIEXPORT void FN(documentSetAnnotContents)(JNIEnv* env, jclass cls, jlong h, ji
     if (s != LP_OK) throw_status(env, s);
 }
 
+JNIEXPORT void FN(documentSetField)(JNIEnv* env, jclass cls, jlong h, jbyteArray name, jbyteArray value) {
+    lp_status s;
+    int failed = 0;
+    char* n = cstring(env, name, &failed);
+    char* v;
+    (void)cls;
+    if (failed) return;
+    v = cstring(env, value, &failed);
+    if (failed) {
+        free(n);
+        return;
+    }
+    s = lp_document_set_field(PTR(lp_document, h), n, v);
+    free(n);
+    free(v);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* values holds one UTF-8 byte array per value. */
+JNIEXPORT void FN(documentSetFieldValues)(JNIEnv* env, jclass cls, jlong h, jbyteArray name,
+                                          jobjectArray values) {
+    lp_status s = LP_OK;
+    int failed = 0;
+    char* n;
+    char** v = NULL;
+    jsize count = values ? (*env)->GetArrayLength(env, values) : 0;
+    jsize i, made = 0;
+    (void)cls;
+    n = cstring(env, name, &failed);
+    if (failed) return;
+    if (count > 0) {
+        v = (char**)calloc((size_t)count, sizeof(char*));
+        if (!v) {
+            free(n);
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return;
+        }
+    }
+    for (i = 0; i < count && !failed; ++i) {
+        jbyteArray a = (jbyteArray)(*env)->GetObjectArrayElement(env, values, i);
+        if ((*env)->ExceptionCheck(env)) {
+            failed = 1;
+            break;
+        }
+        v[i] = cstring(env, a, &failed);
+        if (a) (*env)->DeleteLocalRef(env, a);
+        if (!failed) made = i + 1;
+    }
+    if (!failed) s = lp_document_set_field_values(PTR(lp_document, h), n, (const char* const*)v, (int)count);
+    for (i = 0; i < made; ++i) free(v[i]);
+    free(v);
+    free(n);
+    if (!failed && s != LP_OK) throw_status(env, s);
+}
+
 JNIEXPORT void FN(documentSave)(JNIEnv* env, jclass cls, jlong h, jbyteArray path) {
     lp_status s;
     int failed = 0;

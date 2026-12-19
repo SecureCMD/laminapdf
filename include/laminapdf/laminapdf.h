@@ -1003,6 +1003,17 @@ LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const cha
 LP_API void lp_field_widget_init(lp_field_widget* widget);
 LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
 
+/* Sets a field's value by its fully qualified name and draws its widgets again; the document becomes dirty.
+   A text field takes the text (UTF-8; cut to its maximum length); a check box or radio group the state name of
+   the button to turn on, or "Off" (or "" or NULL) for none; a combo box or list an option's export value or
+   display text, or any text for an editable combo box; "" or NULL clears it. Scripts are not run: a value a
+   script would compute or reformat is not updated. Read-only fields can be set too. LP_ERR_ARGUMENT for an
+   unknown field or a value the field does not take, LP_ERR_UNSUPPORTED for push buttons and signatures. */
+LP_API lp_status lp_document_set_field(lp_document* doc, const char* name, const char* value);
+/* Several values: a list that allows several selections (LP_FIELD_MULTISELECT). count 0 clears the field. */
+LP_API lp_status lp_document_set_field_values(lp_document* doc, const char* name, const char* const* values,
+                                              int count);
+
 /* ---- signatures ------------------------------------------------------------------------------------- */
 
 /* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.

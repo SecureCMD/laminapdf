@@ -24,6 +24,8 @@ struct Inherited {
     uint32_t ff = 0;
     Obj v, dv;
     int maxLen = -1;
+    std::string da;
+    int q = 0;
 };
 
 void values(Document& doc, const Obj& o, std::vector<std::string>& out) {
@@ -220,9 +222,10 @@ std::vector<FormField> readForm(Document& doc) {
         return it == pageOf.end() ? -1 : it->second;
     };
 
-    auto addWidget = [&](FormField& f, const Dict* w) {
+    auto addWidget = [&](FormField& f, const Dict* w, const Obj& wref) {
         if (f.widgets.size() >= kMaxWidgets) return;
         FormField::Widget x;
+        x.ref = wref;
         if (const Obj* r = w->get("Rect")) {
             const Obj ra = doc.resolve(*r);
             if (ra.t == ObjType::Arr && ra.a->v.size() >= 4) {
@@ -258,7 +261,10 @@ std::vector<FormField> readForm(Document& doc) {
         int depth;
     };
     std::vector<Frame> stack;
-    for (size_t i = fields.a->v.size(); i-- > 0;) stack.push_back({fields.a->v[i], {}, {}, 0});
+    Inherited top;
+    if (const Obj* da = form->get("DA")) top.da = textString(doc.resolve(*da));
+    if (const Obj* q = form->get("Q")) top.q = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));
+    for (size_t i = fields.a->v.size(); i-- > 0;) stack.push_back({fields.a->v[i], {}, top, 0});
     std::unordered_set<const Dict*> seen;
     size_t visits = 0;
     while (!stack.empty() && visits++ < kMaxNodes && out.size() < kMaxFields) {
@@ -273,6 +279,8 @@ std::vector<FormField> readForm(Document& doc) {
         }
         if (const Obj* ff = n->get("Ff")) inh.ff = uint32_t(std::clamp(doc.resolve(*ff).num(), 0.0, 4294967295.0));
         if (const Obj* v = n->get("V")) inh.v = *v;
+        if (const Obj* da = n->get("DA")) inh.da = textString(doc.resolve(*da));
+        if (const Obj* q = n->get("Q")) inh.q = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));
         if (const Obj* v = n->get("DV")) inh.dv = *v;
         if (const Obj* m = n->get("MaxLen")) {
             const double v = doc.resolve(*m).num(-1);
@@ -284,7 +292,7 @@ std::vector<FormField> readForm(Document& doc) {
             name = name.empty() ? part : name + "." + part;
         }
 
-        std::vector<const Dict*> widgets;
+        std::vector<std::pair<const Dict*, Obj>> widgets;
         std::vector<Obj> children;
         if (const Obj* k = n->get("Kids")) {
             const Obj ka = doc.resolve(*k);
@@ -293,10 +301,10 @@ std::vector<FormField> readForm(Document& doc) {
                     const Dict* kd = doc.dictOf(kid);
                     if (!kd) continue;
                     if (kd->get("T")) children.push_back(kid);
-                    else if (!seen.count(kd)) widgets.push_back(kd);
+                    else if (!seen.count(kd)) widgets.emplace_back(kd, kid);
                 }
         } else {
-            widgets.push_back(n);  // a field and its widget in one dictionary
+            widgets.emplace_back(n, fr.node);  // a field and its widget in one dictionary
         }
         for (size_t i = children.size(); i-- > 0;)
             if (fr.depth < kMaxDepth) stack.push_back({children[i], name, inh, fr.depth + 1});
@@ -307,6 +315,9 @@ std::vector<FormField> readForm(Document& doc) {
         if (const Obj* tu = n->get("TU")) f.label = textString(doc.resolve(*tu));
         f.flags = inh.ff;
         f.maxLen = inh.maxLen;
+        f.ref = fr.node;
+        f.da = inh.da;
+        f.quadding = inh.q;
         if (inh.ft == "Tx") f.type = FormField::Text;
         else if (inh.ft == "Btn") f.type = inh.ff & (1u << 16) ? FormField::Push : inh.ff & (1u << 15) ? FormField::Radio : FormField::Checkbox;
         else if (inh.ft == "Ch") f.type = inh.ff & (1u << 17) ? FormField::Combo : FormField::List;
@@ -331,9 +342,9 @@ std::vector<FormField> readForm(Document& doc) {
                 }
         }
         fieldActions(doc, n, f.hasCalculation, f.hasScripts);
-        for (const Dict* w : widgets) {
+        for (const auto& [w, wref] : widgets) {
             seen.insert(w);
-            addWidget(f, w);
+            addWidget(f, w, wref);
             if (w != n) fieldActions(doc, w, f.hasCalculation, f.hasScripts);
         }
         out.push_back(std::move(f));

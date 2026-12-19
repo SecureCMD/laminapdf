@@ -55,6 +55,24 @@ internal sealed class AttachmentsHandle() : SafeHandle(IntPtr.Zero, true)
     protected override bool ReleaseHandle() { Native.lp_attachments_close(handle); return true; }
 }
 
+internal sealed class ViewHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    // The wake callback's target and the layers the view renders with, held for the native view's life.
+    internal GCHandle Wake;
+    internal SafeHandle? Layers;
+
+    public override bool IsInvalid => handle == IntPtr.Zero;
+
+    protected override bool ReleaseHandle()
+    {
+        Native.lp_view_destroy(handle);  // waits for the render threads
+        if (Wake.IsAllocated) Wake.Free();
+        Layers?.DangerousRelease();
+        Layers = null;
+        return true;
+    }
+}
+
 internal sealed class LayersHandle() : SafeHandle(IntPtr.Zero, true)
 {
     public override bool IsInvalid => handle == IntPtr.Zero;
@@ -85,6 +103,20 @@ internal struct ContextOptions
     public int threads;
     public IntPtr font_dir;
     public nuint cache_budget;
+    public IntPtr disk_cache_dir;
+    public ulong disk_cache_limit;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewerPrefsNative
+{
+    public uint size;
+    public int right_to_left;
+    public int page_layout;
+    public int page_mode;
+    public int display_title;
+    public int fit_window;
+    public int hide_toolbar, hide_menubar, hide_window_ui;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -447,6 +479,92 @@ internal struct StructItemNative
     public uint @object;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ViewOptionsNative
+{
+    public uint size;
+    public int threads;
+    public int tile_size;
+    public nuint memory_budget;
+    public int preview_size;
+    public int format;
+    public int annotations;
+    public int intent;
+    public delegate* unmanaged[Cdecl]<void*, void> wake;
+    public void* user;
+    public int disk_cache;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewportNative
+{
+    public uint size;
+    public double x, y, width, height;
+    public double scale;
+    public double vx, vy;
+    public double target_x, target_y;
+    public double target_scale;
+    public uint flags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewTileNative
+{
+    public ulong id;
+    public int page, level, tx, ty;
+    public double x, y, width, height;
+    public int pixel_width, pixel_height;
+    public nuint stride;
+    public int format;
+    public IntPtr pixels;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewDrawNative
+{
+    public ulong id;
+    public double x, y, width, height;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ViewStatsNative
+{
+    public uint size;
+    public int queued, rendering;
+    public int tiles, previews;
+    public nuint bytes;
+    public long rendered;
+    public long cancelled;
+    public double render_ms;
+    public int level;
+    public long from_disk;
+    public fixed int queued_by_priority[4];
+    public int held_back;
+    public nuint budget;
+    public nuint pixel_bytes;
+    public double render_ms_p95, render_ms_max;
+    public double preview_ms;
+    public long page_loads;
+    public double page_load_ms;
+    public long screen_wanted, screen_present;
+    public long disk_misses;
+    public double disk_read_ms;
+    public ulong disk_usage;
+    public nuint disk_pending;
+    public long updates;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ViewTileInfoNative
+{
+    public int page, level, tx, ty;
+    public double x, y, width, height;
+    public int state;
+    public int priority;
+    public int from_disk;
+    public float ms;
+}
+
 internal static unsafe partial class Native
 {
     private const string Lib = "laminapdf";
@@ -459,6 +577,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_context_create(ref ContextOptions options, out ContextHandle ctx);
     [LibraryImport(Lib)] internal static partial void lp_context_destroy(IntPtr ctx);
     [LibraryImport(Lib)] internal static partial void lp_context_trim(ContextHandle ctx, nuint target);
+    [LibraryImport(Lib)] internal static partial Status lp_context_clear_disk_cache(ContextHandle ctx);
+    [LibraryImport(Lib)] internal static partial ulong lp_context_disk_cache_usage(ContextHandle ctx);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_open_file(ContextHandle ctx, string path, string? password, out DocumentHandle doc);
@@ -469,6 +589,9 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_document_info_init(ref DocumentInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_document_get_info(DocumentHandle doc, ref DocumentInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_document_complete_pages(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial int lp_document_file_state(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial void lp_viewer_prefs_init(ref ViewerPrefsNative prefs);
+    [LibraryImport(Lib)] internal static partial Status lp_document_viewer_prefs(DocumentHandle doc, ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_fingerprint(DocumentHandle doc, byte* out65);
     [LibraryImport(Lib)] internal static partial Status lp_document_page_box(DocumentHandle doc, int index, ref PageBoxNative box);
     [LibraryImport(Lib)] internal static partial Status lp_document_thumbnail_size(DocumentHandle doc, int index, out int width, out int height);
@@ -644,6 +767,21 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int lp_text_word(TextHandle text, int index, out int first);
     [LibraryImport(Lib)] internal static partial int lp_text_selection(TextHandle text, int index, int count, QuadNative* quads, int cap);
 
+    [LibraryImport(Lib)] internal static partial void lp_view_options_init(ref ViewOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_view_create(DocumentHandle doc, ref ViewOptionsNative options, out ViewHandle view);
+    [LibraryImport(Lib)] internal static partial void lp_view_destroy(IntPtr view);
+    [LibraryImport(Lib)] internal static partial Status lp_view_set_layout(ViewHandle view, double* rects, int count);
+    [LibraryImport(Lib)] internal static partial Status lp_view_set_render(ViewHandle view, ref RenderParams p);
+    [LibraryImport(Lib)] internal static partial void lp_viewport_init(ref ViewportNative viewport);
+    [LibraryImport(Lib)] internal static partial Status lp_view_update(ViewHandle view, ref ViewportNative viewport);
+    [LibraryImport(Lib)] internal static partial int lp_view_take_ready(ViewHandle view, ViewTileNative* tiles, int cap);
+    [LibraryImport(Lib)] internal static partial void lp_view_free_pixels(ViewHandle view, ulong id);
+    [LibraryImport(Lib)] internal static partial int lp_view_take_evicted(ViewHandle view, ulong* ids, int cap);
+    [LibraryImport(Lib)] internal static partial int lp_view_draw_list(ViewHandle view, ViewDrawNative* draws, int cap, out uint state);
+    [LibraryImport(Lib)] internal static partial void lp_view_stats_init(ref ViewStatsNative stats);
+    [LibraryImport(Lib)] internal static partial void lp_view_get_stats(ViewHandle view, ref ViewStatsNative stats);
+    [LibraryImport(Lib)] internal static partial int lp_view_tile_infos(ViewHandle view, ViewTileInfoNative* infos, int cap);
+
     // ---- helpers
 
     internal static string? Utf8(IntPtr p) => p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
@@ -697,6 +835,17 @@ internal static unsafe partial class Native
         Probe<RevisionNative>(&lp_revision_init, nameof(RevisionNative), bad);
         Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
         Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);
+        Probe<ViewerPrefsNative>(&lp_viewer_prefs_init, nameof(ViewerPrefsNative), bad);
+        Probe<ViewOptionsNative>(&lp_view_options_init, nameof(ViewOptionsNative), bad);
+        Probe<ViewportNative>(&lp_viewport_init, nameof(ViewportNative), bad);
+        Probe<ViewStatsNative>(&lp_view_stats_init, nameof(ViewStatsNative), bad);
+        // structs without a size field: their C sizes on 64-bit platforms
+        if (IntPtr.Size == 8)
+        {
+            if (sizeof(ViewTileNative) != 88) bad.Add($"{nameof(ViewTileNative)} {sizeof(ViewTileNative)}/88");
+            if (sizeof(ViewDrawNative) != 40) bad.Add($"{nameof(ViewDrawNative)} {sizeof(ViewDrawNative)}/40");
+            if (sizeof(ViewTileInfoNative) != 64) bad.Add($"{nameof(ViewTileInfoNative)} {sizeof(ViewTileInfoNative)}/64");
+        }
         return bad;
     }
 

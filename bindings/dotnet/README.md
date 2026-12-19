@@ -4,8 +4,10 @@
 stream, a file handle or a read callback; render them with layers, render intents, annotation filters and looks (night,
 paper tint, darker text, contrast, grey levels with dither, colour e-paper panels); read text (characters, blocks, hit
 testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named destinations, page
-labels, metadata, annotations, attachments, form fields, layers, the logical structure, images, fonts, repair reports
-and chunks for indexing; and a catalogue of read-only tools for AI agents. The native library is included for each
+labels, metadata, viewer preferences, annotations, attachments, form fields, layers, the logical structure, images, fonts,
+repair reports and chunks for indexing; tell whether a document's file changed; show documents in a scrolling, zooming
+viewer through tiled views rendered in the background, with page previews and a disk cache; and a catalogue of read-only
+tools for AI agents. The native library is included for each
 supported platform (`runtimes/<rid>/native`).
 
 ```csharp

@@ -1157,7 +1157,7 @@ typedef struct lp_view_tile {
     double x, y, width, height;   /* where the tile goes, in layout units                                 */
     int pixel_width, pixel_height;
     size_t stride;
-    lp_pixel_format format;
+    lp_pixel_format format;       /* the bytes' order: LP_PIXEL_NATIVE given as the format it stands for    */
     const void* pixels;           /* valid until lp_view_free_pixels, or until lp_view_take_evicted gives */
                                   /* the id                                                               */
 } lp_view_tile;

@@ -676,6 +676,12 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
     if (o.tile_size < 16 || o.tile_size > 4096) return fail(LP_ERR_ARGUMENT, "tile_size out of range (16-4096)");
     if (o.preview_size < 0 || o.preview_size > 4096) return fail(LP_ERR_ARGUMENT, "preview_size out of range (0-4096)");
     if (o.memory_budget == 0) o.memory_budget = size_t(256) << 20;
+    if (o.format < LP_PIXEL_NATIVE || o.format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+#if defined(__APPLE__) || defined(_WIN32)
+    if (o.format == LP_PIXEL_NATIVE) o.format = LP_BGRA8_PREMULTIPLIED;  // tiles say what their bytes are
+#else
+    if (o.format == LP_PIXEL_NATIVE) o.format = LP_RGBA8_PREMULTIPLIED;
+#endif
     lp_document_info info;
     lp_document_info_init(&info);
     lp_status st = lp_document_get_info(doc, &info);

@@ -17,13 +17,14 @@
  *     --cache DIR       keep page images in DIR between runs
  *     --diagnostics     continuous, with tile states and the engine's numbers shown (D)
  *     --ink X1,Y1,X2,Y2...  draw a pen stroke on the page (page units) before the screenshot
+ *     --mark y|u|x      with --select-all: highlight, underline or strike out the page's text
  *
  * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
  * swipe or edge taps to turn pages, a tap shows the toolbar), links, the outline and layers. The page is rendered on a worker thread
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
  * is shown scaled. In continuous mode the pages scroll in one column, drawn from the engine's tiles; D shows
- * their states and the engine's numbers. P draws with a pen or a highlighter; Ctrl+Z takes the last stroke back
- * and Ctrl+S saves the edits to the file. Press H for the keys.
+ * their states and the engine's numbers. P draws with a pen or a highlighter; Y, U and X highlight,
+ * underline and strike out the selected text; Ctrl+Z takes the last mark back and Ctrl+S saves the edits. Press H for the keys.
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -286,6 +287,7 @@ static struct {
     int hit_page, hit_index, hit_count; /* current search match; hit_page -1: none */
     bool hit_reveal;                    /* scroll the match into view once its text is here */
     bool select_all_pending;            /* --select-all: once the text is here */
+    int mark_pending;                   /* --mark: the LP_MARKUP_* kind to apply to that selection */
     lp_links* links;                    /* links of page text_page */
     lp_annots* annots;                  /* annotations of page text_page */
     bool hand;                          /* the pointer is over a link */
@@ -901,6 +903,8 @@ static void pen_add(double wx, double wy) {
     ++V.stroke_n;
 }
 
+static void undo_push(int page, const char* id);
+
 /* Adds the stroke in V.stroke to the current page. */
 static void pen_commit(void) {
     if (!V.doc || V.stroke_n == 0) return;
@@ -914,14 +918,46 @@ static void pen_commit(void) {
         message(m);
         return;
     }
+    undo_push(V.page, id);
+}
+
+/* Remembers an added annotation for Ctrl+Z. */
+static void undo_push(int page, const char* id) {
     if (V.undo_n == (int)SDL_arraysize(V.undo_page)) {
         SDL_memmove(V.undo_page, V.undo_page + 1, sizeof V.undo_page - sizeof V.undo_page[0]);
         SDL_memmove(V.undo_id, V.undo_id + 1, sizeof V.undo_id - sizeof V.undo_id[0]);
         --V.undo_n;
     }
-    V.undo_page[V.undo_n] = V.page;
+    V.undo_page[V.undo_n] = page;
     SDL_strlcpy(V.undo_id[V.undo_n], id, sizeof V.undo_id[0]);
     ++V.undo_n;
+}
+
+static void clear_selection(void);
+
+/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE or _STRIKEOUT. */
+static void mark_selection(int kind) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    lp_quad q[256];
+    const int count = SDL_min(256, lp_text_selection(V.text, a, n, q, 256));
+    if (count <= 0) return;
+    lp_markup m;
+    lp_markup_init(&m, kind);
+    m.quads = q;
+    m.quad_count = count;
+    char id[LP_ANNOT_ID_MAX];
+    if (lp_document_add_markup(V.doc, V.page, &m, id, sizeof id) != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot mark here: %s", lp_error_message());
+        message(msg);
+        return;
+    }
+    undo_push(V.page, id);
+    clear_selection();
 }
 
 static void pen_end(void) {
@@ -1301,6 +1337,8 @@ static void take_result(void) {
         if (V.select_all_pending && V.text_page == V.page) {
             V.select_all_pending = false;
             select_all();
+            if (V.mark_pending) mark_selection(V.mark_pending);
+            V.mark_pending = 0;
         }
         reveal_hit();
     }
@@ -1849,7 +1887,8 @@ static void draw(void) {
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
             "P                   draw: pen, highlighter, off (one page mode)",
-            "Ctrl+Z, Ctrl+S      take the last stroke back, save the edits",
+            "Y  U  X             highlight, underline, strike out the selection",
+            "Ctrl+Z, Ctrl+S      take the last mark back, save the edits",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2030,6 +2069,9 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_C: toc_toggle(); break;
     case SDLK_L: lay_toggle(); break;
     case SDLK_P: if (V.doc && !C.on) pen_toggle(); break;
+    case SDLK_Y: mark_selection(LP_MARKUP_HIGHLIGHT); break;
+    case SDLK_U: mark_selection(LP_MARKUP_UNDERLINE); break;
+    case SDLK_X: mark_selection(LP_MARKUP_STRIKEOUT); break;
     default: break;
     }
     return true;
@@ -2321,6 +2363,10 @@ int main(int argc, char** argv) {
         }
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
+        else if (!SDL_strcmp(a, "--mark") && more) {
+            const char k = argv[++i][0];
+            V.mark_pending = k == 'y' ? LP_MARKUP_HIGHLIGHT : k == 'u' ? LP_MARKUP_UNDERLINE : k == 'x' ? LP_MARKUP_STRIKEOUT : 0;
+        }
         else if (!SDL_strcmp(a, "--outline")) show_outline = true;
         else if (!SDL_strcmp(a, "--layers")) show_layers = true;
         else if (!SDL_strcmp(a, "--continuous")) C.on = true;

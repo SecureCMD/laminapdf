@@ -949,9 +949,9 @@ private:
         if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
         Pt f[34];  // round: half disc beyond the end
         int segs = std::clamp(int(2.5f * std::sqrt(hw)), 2, 32);  // hw 1.5: 3, 4: 5, 16: 10
-        float a0 = std::atan2(-dx, dy);  // normal (-dy, dx) rotated: start at +normal
+        float a0 = std::atan2(-dx, dy);  // from one normal through the direction (dx, dy) to the other
         for (int k = 0; k <= segs; ++k) {
-            float t = a0 - 3.14159265f * k / segs;
+            float t = a0 + 3.14159265f * k / segs;
             f[k] = {e.x + hw * std::cos(t), e.y + hw * std::sin(t)};
         }
         polyPos(f, segs + 1);

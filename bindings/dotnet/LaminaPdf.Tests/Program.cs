@@ -819,13 +819,19 @@ else
 {
     string path = Path.Combine(Path.GetTempPath(), $"laminapdf-dotnet-state-{Environment.ProcessId}.pdf");
     File.WriteAllBytes(path, BuildPdf());
-    using var doc = PdfDocument.Open(ctx, path);
-    Check(doc.FileState == FileState.Unchanged);
-    using (var f = new FileStream(path, FileMode.Append)) f.Write("% appended\n"u8);
-    Check(doc.FileState == FileState.Changed);
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        Check(doc.FileState == FileState.Unchanged);
+        if (!OperatingSystem.IsWindows())  // an open (mapped) file cannot be written there
+        {
+            using (var f = new FileStream(path, FileMode.Append)) f.Write("% appended\n"u8);
+            Check(doc.FileState == FileState.Changed);
+            File.Delete(path);
+            Check(doc.FileState == FileState.Missing);
+            Check(doc.PageCount == 2);  // still readable
+        }
+    }
     File.Delete(path);
-    Check(doc.FileState == FileState.Missing);
-    Check(doc.PageCount == 2);  // still readable
 }
 
 // ---- view

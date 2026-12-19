@@ -684,8 +684,8 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or box size too small");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
-    const Page p = d->doc->page(size_t(index));
-    if (!p.dict) return fail(LP_ERR_FORMAT, "page not found");
+    Page p;
+    if (!d->doc->pageBox(size_t(index), p.box, p.rotate)) return fail(LP_ERR_FORMAT, "page not found");
     boxOf(p, out);
     return LP_OK;
     LP_GUARD_END

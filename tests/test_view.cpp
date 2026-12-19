@@ -648,12 +648,13 @@ TEST_CASE("view: tuning at run time: threads, prefetch, background work") {
     lp_view_get_stats(v, &s);
     CHECK_EQ(s.previews, 2);
 
-    // Background previews wait while the viewport moves, and do not keep the view busy.
+    // Background previews wait while the viewport moves, and do not keep the view busy. Moving first:
+    // background work allowed at rest would start at once.
+    vp.flags = LP_VIEWPORT_MOVING;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
     t.threads = 0;
     t.background = 1;
     CHECK(lp_view_tune(v, &t) == LP_OK);
-    vp.flags = LP_VIEWPORT_MOVING;
-    CHECK(lp_view_update(v, &vp) == LP_OK);
     app.settle(v, &state, 2);
     CHECK(!(state & LP_VIEW_BUSY));
     lp_view_get_stats(v, &s);

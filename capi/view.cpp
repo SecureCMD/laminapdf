@@ -77,12 +77,25 @@ struct Rect {
     bool intersects(const Rect& o) const { return x < o.right() && o.x < right() && y < o.bottom() && o.y < bottom(); }
 };
 
-double levelScale(int level) { return std::pow(2.0, level / 2.0); }
+double levelScale(int level) {
+    if (level >= LP_VIEW_EXACT) return double(level - LP_VIEW_EXACT) / 65536.0;
+    return std::pow(2.0, level / 2.0);
+}
 
 int levelFor(double scale) {
     if (!(scale > 0)) return 0;
     int l = int(std::ceil(2 * std::log2(scale) - 1e-9));
     return std::clamp(l, kMinLevel, kMaxLevel);
+}
+
+// The level of the scale itself, unless one of the steps already is (or the scale is outside them).
+int exactLevelFor(double scale) {
+    const int l = levelFor(scale);
+    const double q = std::round(scale * 65536.0);
+    if (std::abs(levelScale(l) - scale) <= 1e-9 * scale || scale < levelScale(kMinLevel) ||
+        scale > levelScale(kMaxLevel) || q < 1)
+        return l;
+    return LP_VIEW_EXACT + int(q);
 }
 
 // A page drawn at some pixel size, cut in tiles.
@@ -895,7 +908,7 @@ lp_status lp_view_update(lp_view* v, const lp_viewport* p) {
             !std::isfinite(v->vp.target_y))
             v->vp.target_scale = 0;
         v->haveViewport = true;
-        v->level = levelFor(p->scale);
+        v->level = v->opt.exact_scale && !(p->flags & LP_VIEWPORT_MOVING) ? exactLevelFor(p->scale) : levelFor(p->scale);
         ++v->frame;
         ++v->updates;
         schedule(v);
@@ -1002,7 +1015,8 @@ int lp_view_draw_list(lp_view* v, lp_view_draw* out, int cap, uint32_t* state) {
         std::vector<const Tile*> any;
         for (auto& [k, t] : v->tiles)
             if (k.page == pg && t->taken && k.level != LP_VIEW_PREVIEW && t->rect.intersects(view)) any.push_back(t.get());
-        std::sort(any.begin(), any.end(), [](const Tile* a, const Tile* b) { return a->key.level < b->key.level; });
+        std::sort(any.begin(), any.end(),
+                  [](const Tile* a, const Tile* b) { return levelScale(a->key.level) < levelScale(b->key.level); });
         for (const Tile* t : any) emit(*t);
     }
     // A level is complete when the app holds every tile of it the screen shows.
@@ -1034,8 +1048,9 @@ int lp_view_draw_list(lp_view* v, lp_view_draw* out, int cap, uint32_t* state) {
                 std::find(visible.begin(), visible.end(), k.page) != visible.end())
                 levels.push_back(k.level);
         std::sort(levels.begin(), levels.end(), [&](int a, int b) {
-            const int da = std::abs(a - v->level), db = std::abs(b - v->level);
-            return da != db ? da < db : a > b;
+            const double s = std::log2(levelScale(v->level));
+            const double da = std::abs(std::log2(levelScale(a)) - s), db = std::abs(std::log2(levelScale(b)) - s);
+            return da != db ? da < db : levelScale(a) > levelScale(b);
         });
         for (int l : levels) {
             shown.clear();

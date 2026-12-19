@@ -2292,11 +2292,11 @@ static void view_wake(void* user) {
     if (detach) (*g.vm)->DetachCurrentThread(g.vm);
 }
 
-/* settings: threads, tile_size, preview_size, format, annotations, intent, disk_cache. */
+/* settings: threads, tile_size, preview_size, format, annotations, intent, disk_cache, exact_scale. */
 JNIEXPORT jlong FN(viewCreate)(JNIEnv* env, jclass cls, jlong doc, jintArray settings, jlong memory_budget,
                                jobject listener) {
     lp_view_options o;
-    jint v[7];
+    jint v[8];
     lp_status s;
     view_handle* vh = (view_handle*)calloc(1, sizeof *vh);
     (void)cls;
@@ -2312,7 +2312,7 @@ JNIEXPORT jlong FN(viewCreate)(JNIEnv* env, jclass cls, jlong doc, jintArray set
             return 0;
         }
     }
-    (*env)->GetIntArrayRegion(env, settings, 0, 7, v);
+    (*env)->GetIntArrayRegion(env, settings, 0, 8, v);
     lp_view_options_init(&o);
     o.threads = v[0];
     o.tile_size = v[1];
@@ -2321,6 +2321,7 @@ JNIEXPORT jlong FN(viewCreate)(JNIEnv* env, jclass cls, jlong doc, jintArray set
     o.annotations = v[4];
     o.intent = v[5];
     o.disk_cache = v[6];
+    o.exact_scale = v[7];
     o.memory_budget = memory_budget > 0 ? (size_t)memory_budget : 0;
     if (vh->listener) {
         o.wake = view_wake;

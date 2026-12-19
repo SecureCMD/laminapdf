@@ -1167,6 +1167,8 @@ typedef struct lp_view_options {
     void* user;
     int disk_cache;         /* LP_VIEW_DISK_* bits: what is kept in the context's disk cache, if it has    */
                             /* one, and read back from it; default both                                   */
+    int exact_scale;        /* 1 = at rest, the sharp tiles are drawn at the viewport's own scale (a level */
+                            /* >= LP_VIEW_EXACT), for screens that must get them pixel for pixel; default 0 */
 } lp_view_options;
 
 enum {
@@ -1210,10 +1212,14 @@ LP_API void lp_viewport_init(lp_viewport* viewport);
 LP_API lp_status lp_view_update(lp_view* view, const lp_viewport* viewport);
 
 enum { LP_VIEW_PREVIEW = -100 }; /* lp_view_tile.level of a page's preview                                */
+/* Levels from LP_VIEW_EXACT on draw (level - LP_VIEW_EXACT) / 65536 device pixels per layout unit: the
+   viewport's scale, with lp_view_options.exact_scale. Placed with the page's origin on a whole device pixel,
+   tile (tx, ty) starts tx * tile_size, ty * tile_size pixels from it and maps 1:1 to the screen. */
+enum { LP_VIEW_EXACT = 1 << 28 };
 
 typedef struct lp_view_tile {
     uint64_t id;                  /* names the tile until it is evicted; never 0                          */
-    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit                  */
+    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit (see LP_VIEW_EXACT) */
     double x, y, width, height;   /* where the tile goes, in layout units                                 */
     int pixel_width, pixel_height;
     size_t stride;

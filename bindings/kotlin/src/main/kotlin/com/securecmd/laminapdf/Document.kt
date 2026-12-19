@@ -315,6 +315,26 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     val isDirty: Boolean
         get() = withHandle { Native.documentIsDirty(it) }
 
+    /**
+     * Takes back the newest edit (annotations or form field values) and returns the page it changed, or null when
+     * it changed none. Throws [LaminaException] with [Status.ARGUMENT] when there is nothing to take back.
+     */
+    fun undo(): Int? = withHandle { Native.documentUndo(it) }.takeIf { it >= 0 }
+
+    /**
+     * Makes again the edit [undo] took back last and returns the page it changed, or null when it changed none.
+     * Throws [LaminaException] with [Status.ARGUMENT] when there is nothing to make again.
+     */
+    fun redo(): Int? = withHandle { Native.documentRedo(it) }.takeIf { it >= 0 }
+
+    /** The edits [undo] can take back. */
+    val undoCount: Int
+        get() = withHandle { Native.documentUndoCount(it) }
+
+    /** The edits [redo] can make again. */
+    val redoCount: Int
+        get() = withHandle { Native.documentRedoCount(it) }
+
     /** How the file asks to be shown at first. */
     val viewerPrefs: ViewerPrefs
         get() {

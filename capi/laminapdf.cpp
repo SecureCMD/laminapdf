@@ -183,6 +183,12 @@ struct lp_document {
     std::unique_ptr<std::atomic<uint64_t>[]> pageGen;
     size_t pageGenCount = 0;
     std::atomic<bool> dirty{false};
+    // Edits that can be taken back, oldest first, and those taken back that can be made again (under saveMu).
+    struct Step {
+        std::vector<Document::Prior> priors;
+        std::vector<int> pages;
+    };
+    std::vector<Step> undo, redo;
     // Saves of this session: the bytes appended after the file as opened, and the newest xref section's offset.
     std::mutex saveMu;
     std::string tail;
@@ -1911,6 +1917,38 @@ lp_status editTarget(lp_document* d, int page, RefId& pageRef, const Dict*& dict
     return LP_OK;
 }
 
+constexpr size_t kMaxUndo = 10000;
+
+// One edit, made with the edit lock and saveMu held: kept for undo when committed, otherwise rolled back.
+class EditStep {
+public:
+    EditStep(lp_document* d, std::vector<int> pages) : d_(d), pages(std::move(pages)) { d->doc->beginStep(); }
+    EditStep(const EditStep&) = delete;
+    EditStep& operator=(const EditStep&) = delete;
+    void commit() { ok_ = true; }
+    ~EditStep() {
+        try {
+            std::vector<Document::Prior> priors = d_->doc->endStep();
+            if (priors.empty()) return;
+            if (!ok_) {
+                d_->doc->restore(priors);
+                return;
+            }
+            d_->redo.clear();
+            d_->undo.push_back({std::move(priors), std::move(pages)});
+            if (d_->undo.size() > kMaxUndo) d_->undo.erase(d_->undo.begin());
+        } catch (...) {
+        }
+    }
+
+private:
+    lp_document* d_;
+    bool ok_ = false;
+
+public:
+    std::vector<int> pages;
+};
+
 void edited(lp_document* d, int page) {
     d->pageGen[size_t(page)].fetch_add(1, std::memory_order_acq_rel);
     d->gen.fetch_add(1, std::memory_order_acq_rel);
@@ -1952,6 +1990,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj r;
         const Dict* found;
         do name = "lp-" + randomHex(8);
@@ -1963,6 +2002,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
         std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
         refs.push_back(makeRef(an, 0));
         setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
     }
     edited(d, page);
     if (id && idCap) {
@@ -1985,6 +2025,7 @@ lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, co
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj ref;
         const Dict* ad;
         if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
@@ -2010,6 +2051,7 @@ lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, co
         }
         if (pts.xy.empty()) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
         doc.setObject(ref.ref.num, makeDict(buildInk(doc, pts, *style, pref, ad, id)));
+        step.commit();
     }
     edited(d, page);
     return LP_OK;
@@ -2027,6 +2069,7 @@ lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj ref;
         const Dict* ad;
         if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
@@ -2044,6 +2087,7 @@ lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
             keep.push_back(r);
         }
         setPageAnnots(doc, pref, pd, arrayNum, keep);
+        step.commit();
     }
     edited(d, page);
     return LP_OK;
@@ -2370,6 +2414,7 @@ lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, c
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj r;
         const Dict* found;
         do name = "lp-" + randomHex(8);
@@ -2382,6 +2427,7 @@ lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, c
         std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
         refs.push_back(makeRef(an, 0));
         setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
     }
     edited(d, page);
     if (id && idCap) {
@@ -2406,6 +2452,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj ref;
         const Dict* ad;
         if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
@@ -2415,6 +2462,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
         Dict* nd = buildMarkup(doc, spec, *info, *m, pref, ad, id);
         if (!nd) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
         doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
     }
     edited(d, page);
     return LP_OK;
@@ -2432,6 +2480,7 @@ lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* i
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {page});
         Obj ref;
         const Dict* ad;
         if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
@@ -2457,6 +2506,7 @@ lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* i
             dictSet(*nd, "M", makeString(pdfDateNow(), mr));
         }
         doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
     }
     edited(d, page);
     return LP_OK;
@@ -2664,6 +2714,7 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        EditStep step(d, {});
         std::pmr::memory_resource* mr = doc.arena();
         const Dict* acro = nullptr;
         if (const Dict* cat = doc.catalog())
@@ -2753,6 +2804,11 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
             }
         }
         for (const auto& [num, nd] : changed) doc.setObject(num, makeDict(nd));
+        std::vector<int> ps = pages;
+        std::sort(ps.begin(), ps.end());
+        ps.erase(std::unique(ps.begin(), ps.end()), ps.end());
+        step.pages = ps;
+        step.commit();
     }
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -2992,6 +3048,61 @@ uint64_t lp_document_page_generation(const lp_document* d, int page) {
 uint64_t lp_page_generation(const lp_page* page) { return page ? page->gen : 0; }
 
 int lp_document_is_dirty(const lp_document* d) { return d && d->dirty.load(std::memory_order_acquire) ? 1 : 0; }
+
+extern "C++" {
+namespace {
+
+lp_status takeBack(lp_document* d, bool undo, int* page) {
+    if (page) *page = -1;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    auto& from = undo ? d->undo : d->redo;
+    auto& to = undo ? d->redo : d->undo;
+    if (from.empty()) return fail(LP_ERR_ARGUMENT, undo ? "nothing to undo" : "nothing to redo");
+    lp_document::Step st = std::move(from.back());
+    from.pop_back();
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        st.priors = doc.restore(st.priors);
+    }
+    for (int p : st.pages)
+        if (p >= 0 && size_t(p) < d->pageGenCount) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(!doc.unsavedObjects().empty(), std::memory_order_release);
+    if (page && !st.pages.empty()) *page = st.pages.front();
+    to.push_back(std::move(st));
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_undo(lp_document* d, int* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return takeBack(d, true, page);
+    LP_GUARD_END
+}
+
+lp_status lp_document_redo(lp_document* d, int* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return takeBack(d, false, page);
+    LP_GUARD_END
+}
+
+int lp_document_undo_count(lp_document* d) {
+    if (!d) return 0;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    return int(d->undo.size());
+}
+
+int lp_document_redo_count(lp_document* d) {
+    if (!d) return 0;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    return int(d->redo.size());
+}
 
 lp_file_state lp_document_file_state(lp_document* d) {
     if (!d) return LP_FILE_UNKNOWN;

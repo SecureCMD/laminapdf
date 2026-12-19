@@ -159,6 +159,17 @@ public:
     // Objects set since the last markSaved(), ascending.
     std::vector<uint32_t> unsavedObjects();
     void markSaved();
+    // Undo. An edit made between beginStep() and endStep() is a step: the objects it set, each with what it
+    // was before. restore() puts them back and returns what they were, which restores the step again.
+    struct Prior {
+        uint32_t num = 0;
+        uint8_t kind = 0;    // 0: an earlier edit's value; 1: the file's object; 2: no object
+        Obj value;           // kinds 0 and 1
+        uint32_t saves = 0;  // markSaved() calls before it was taken
+    };
+    void beginStep();                       // under editLock()
+    std::vector<Prior> endStep();           // under editLock()
+    std::vector<Prior> restore(const std::vector<Prior>& priors);  // under editLock()
     // The generation number to write an object under: as the file gives it, 0 for new objects.
     uint16_t objectGeneration(uint32_t num);
     // /Size of the next cross-reference section: one more than the highest object number.
@@ -277,6 +288,12 @@ private:
     std::unordered_map<uint32_t, XEntry> replaced_;    // the file's entries of objects set by edits
     std::vector<uint32_t> unsaved_;
     uint32_t nextNum_ = 0;
+    uint32_t saves_ = 0;
+    bool recording_ = false;
+    std::vector<Prior> step_;
+    std::unordered_set<uint32_t> stepNums_;
+    Prior capture(uint32_t num);
+    void put(uint32_t num, const Obj& value);
 };
 
 }  // namespace lamina

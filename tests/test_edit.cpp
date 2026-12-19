@@ -710,3 +710,156 @@ TEST_CASE("edit: form fields filled, drawn and saved") {
     }
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("edit: undo and redo of annotations and form fields, before and after saving") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo.pdf";
+    const std::string original = twoPages(false);
+    writeFile(path, original);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    int page = 7;
+    CHECK(lp_document_undo(doc, &page) == LP_ERR_ARGUMENT);
+    CHECK(page == -1);
+    CHECK(lp_document_redo(doc, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo(nullptr, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(nullptr) == 0);
+
+    // Ink on page 1: taken back, made again.
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 1;
+    st.width = 6;
+    lp_ink_stroke s{kLine, nullptr, 3};
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_undo_count(doc) == 1);
+    const uint64_t g = lp_document_page_generation(doc, 1);
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK(page == 1);
+    CHECK(lp_document_page_generation(doc, 1) > g);
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    CHECK(annots(doc, 1).empty());
+    CHECK(!lp_document_is_dirty(doc));  // back as opened
+    CHECK(lp_document_undo_count(doc) == 0);
+    CHECK(lp_document_redo_count(doc) == 1);
+    CHECK(lp_document_redo(doc, &page) == LP_OK);
+    CHECK(page == 1);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+    CHECK(annots(doc, 1).size() == 1);
+    CHECK(lp_document_is_dirty(doc));
+
+    // Restyled, then restyle taken back: red again; a failed edit leaves no step.
+    lp_ink_style blue;
+    lp_ink_style_init(&blue);
+    blue.color[2] = 1;
+    blue.width = 6;
+    CHECK(lp_document_set_ink_style(doc, 1, id, &blue) == LP_OK);
+    CHECK(bluish(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_set_ink_style(doc, 1, "lp-nobody", &blue) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(doc) == 2);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+
+    // Saved; then the ink taken back: gone from the next save.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(!lp_document_is_dirty(doc));
+    CHECK(lp_document_undo_count(doc) == 1);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_is_dirty(doc));
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(annots(doc, 1).empty());
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    // Made again (a step kept by this document only: none after reopening).
+    CHECK(lp_document_redo_count(doc) == 0);
+    lp_document_close(doc);
+
+    // Again with the history in one session: ink saved, taken back, saved, made again, saved.
+    writeFile(path, original);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    // A new edit drops what could be made again.
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_redo_count(doc) == 1);
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(lp_document_redo_count(doc) == 0);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(annots(doc, 0).empty());
+    CHECK(annots(doc, 1).size() == 1);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: undo of markup and form values") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo-form.pdf";
+    writeFile(path, formPage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_set_field(doc, "name", "first") == LP_OK);
+    CHECK(lp_document_set_field(doc, "name", "second") == LP_OK);
+    CHECK(lp_document_set_field(doc, "color", "Blue") == LP_OK);
+    CHECK(lp_document_set_field(doc, "size", "XL") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(doc) == 3);
+    int page = -1;
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK(page == 0);
+    CHECK(fieldValues(doc, "color").empty());
+    CHECK(Shot(doc).marked(80, 120, 100, 140) == 0);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name") == Values{"first"});
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name").empty());
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+    CHECK(!lp_document_is_dirty(doc));
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name") == Values{"second"});
+
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 20, m.y0 = 20, m.x1 = 60, m.y1 = 60;
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+    m.color[0] = 0, m.color[2] = 1;
+    CHECK(lp_document_set_markup(doc, 0, id, &m) == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, id, "note") == LP_OK);
+    CHECK(Shot(doc).b(20, 40) > 200);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the comment
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the colour
+    CHECK(Shot(doc).r(20, 40) > 200);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the square
+    CHECK(Shot(doc).marked(15, 15, 65, 65) == 0);
+    CHECK(lp_document_delete_annot(doc, 0, id) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_redo_count(doc) == 3);
+    for (int i = 0; i < 3; ++i) CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(Shot(doc).b(20, 40) > 200);
+    CHECK(lp_document_delete_annot(doc, 0, id) == LP_OK);
+    CHECK(Shot(doc).marked(15, 15, 65, 65) == 0);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the deletion
+    CHECK(Shot(doc).b(20, 40) > 200);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

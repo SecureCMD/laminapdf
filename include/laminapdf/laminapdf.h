@@ -161,6 +161,16 @@ LP_API uint64_t lp_document_generation(const lp_document* doc);
 LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
 /* 1 when the document has edits not saved yet. */
 LP_API int lp_document_is_dirty(const lp_document* doc);
+/* Undo and redo. Every edit (annotations added, changed or deleted; form field values) is a step that
+   lp_document_undo takes back, newest first, and lp_document_redo makes again; a new edit drops the steps
+   that could be made again. Saving keeps them: a step taken back after a save is written by the next save.
+   'page' (NULL allowed) receives the page the step changed, or -1 when it changed none (a field without
+   widgets on known pages). LP_ERR_ARGUMENT when there is nothing to take back or to make again. */
+LP_API lp_status lp_document_undo(lp_document* doc, int* page);
+LP_API lp_status lp_document_redo(lp_document* doc, int* page);
+/* The steps lp_document_undo and lp_document_redo can take. */
+LP_API int lp_document_undo_count(lp_document* doc);
+LP_API int lp_document_redo_count(lp_document* doc);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 

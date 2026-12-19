@@ -117,6 +117,11 @@ uint32_t Document::newObjectNumber() {
 void Document::setObject(uint32_t num, const Obj& value) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (num == 0) return;
+    if (recording_ && stepNums_.insert(num).second) step_.push_back(capture(num));
+    put(num, value);
+}
+
+void Document::put(uint32_t num, const Obj& value) {
     if (num >= xref_.size()) xref_.resize(size_t(num) + 1);
     if (cached_.size() < xref_.size()) {
         cached_.resize(xref_.size(), 0);
@@ -144,6 +149,67 @@ std::vector<uint32_t> Document::unsavedObjects() {
 void Document::markSaved() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     unsaved_.clear();
+    ++saves_;
+}
+
+Document::Prior Document::capture(uint32_t num) {
+    Prior p;
+    p.num = num;
+    p.saves = saves_;
+    if (auto it = edits_.find(num); it != edits_.end()) {
+        p.kind = 0;
+        p.value = it->second;
+    } else if (num < xref_.size() && (xref_[num].type == 1 || xref_[num].type == 2)) {
+        p.kind = 1;
+        p.value = resolveRef(RefId{num, 0});
+    } else {
+        p.kind = 2;
+    }
+    return p;
+}
+
+void Document::beginStep() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    recording_ = true;
+    step_.clear();
+    stepNums_.clear();
+}
+
+std::vector<Document::Prior> Document::endStep() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    recording_ = false;
+    stepNums_.clear();
+    return std::move(step_);
+}
+
+std::vector<Document::Prior> Document::restore(const std::vector<Prior>& priors) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::vector<Prior> now;
+    now.reserve(priors.size());
+    for (size_t i = priors.size(); i-- > 0;) {
+        const Prior& p = priors[i];
+        if (p.num == 0) continue;
+        now.push_back(capture(p.num));
+        if (p.kind == 0 || p.saves != saves_) {
+            // An edit's value, or the file was written since: the value goes in the next save.
+            put(p.num, p.kind == 2 ? Obj() : p.value);
+            continue;
+        }
+        // As the file has it, or had nothing: the edit is forgotten.
+        edits_.erase(p.num);
+        unsaved_.erase(std::remove(unsaved_.begin(), unsaved_.end(), p.num), unsaved_.end());
+        if (p.num < xref_.size()) {
+            auto it = replaced_.find(p.num);
+            xref_[p.num] = it != replaced_.end() ? it->second : XEntry{};
+            if (it != replaced_.end()) replaced_.erase(it);
+            if (p.num < cached_.size()) {
+                cacheSlot(p.num) = p.kind == 1 ? p.value : Obj();
+                cached_[p.num] = p.kind == 1 ? 1 : 0;
+            }
+        }
+    }
+    std::reverse(now.begin(), now.end());
+    return now;
 }
 
 uint16_t Document::objectGeneration(uint32_t num) {

@@ -24,7 +24,8 @@
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
  * is shown scaled. In continuous mode the pages scroll in one column, drawn from the engine's tiles; D shows
  * their states and the engine's numbers. P draws with a pen or a highlighter; Y, U and X highlight,
- * underline and strike out the selected text; Ctrl+Z takes the last mark back and Ctrl+S saves the edits. Press H for the keys.
+ * underline and strike out the selected text; Ctrl+Z and Ctrl+Y undo and redo, Ctrl+S saves the edits.
+ * Press H for the keys.
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -336,9 +337,6 @@ static struct {
     bool drawing;
     float* stroke;
     int stroke_n, stroke_cap; /* points */
-    int undo_n;               /* strokes added that Ctrl+Z can take back, newest last */
-    int undo_page[64];
-    char undo_id[64][LP_ANNOT_ID_MAX];
 
     const char* screenshot; /* --screenshot: save and quit when the view is rendered */
     bool quit_after_shot;
@@ -903,34 +901,18 @@ static void pen_add(double wx, double wy) {
     ++V.stroke_n;
 }
 
-static void undo_push(int page, const char* id);
-
 /* Adds the stroke in V.stroke to the current page. */
 static void pen_commit(void) {
     if (!V.doc || V.stroke_n == 0) return;
     lp_ink_style st;
     pen_style(&st);
     lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
-    char id[LP_ANNOT_ID_MAX];
-    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, id, sizeof id) != LP_OK) {
+    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
         char m[300];
         SDL_snprintf(m, sizeof m, "Cannot draw here: %s", lp_error_message());
         message(m);
         return;
     }
-    undo_push(V.page, id);
-}
-
-/* Remembers an added annotation for Ctrl+Z. */
-static void undo_push(int page, const char* id) {
-    if (V.undo_n == (int)SDL_arraysize(V.undo_page)) {
-        SDL_memmove(V.undo_page, V.undo_page + 1, sizeof V.undo_page - sizeof V.undo_page[0]);
-        SDL_memmove(V.undo_id, V.undo_id + 1, sizeof V.undo_id - sizeof V.undo_id[0]);
-        --V.undo_n;
-    }
-    V.undo_page[V.undo_n] = page;
-    SDL_strlcpy(V.undo_id[V.undo_n], id, sizeof V.undo_id[0]);
-    ++V.undo_n;
 }
 
 static void clear_selection(void);
@@ -949,14 +931,12 @@ static void mark_selection(int kind) {
     lp_markup_init(&m, kind);
     m.quads = q;
     m.quad_count = count;
-    char id[LP_ANNOT_ID_MAX];
-    if (lp_document_add_markup(V.doc, V.page, &m, id, sizeof id) != LP_OK) {
+    if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
         char msg[300];
         SDL_snprintf(msg, sizeof msg, "Cannot mark here: %s", lp_error_message());
         message(msg);
         return;
     }
-    undo_push(V.page, id);
     clear_selection();
 }
 
@@ -966,11 +946,13 @@ static void pen_end(void) {
     V.stroke_n = 0;
 }
 
-static void pen_undo(void) {
-    if (!V.doc || V.undo_n == 0) return;
-    --V.undo_n;
-    if (lp_document_delete_annot(V.doc, V.undo_page[V.undo_n], V.undo_id[V.undo_n]) != LP_OK) message(lp_error_message());
-    else if (V.undo_page[V.undo_n] != V.page) go_to(V.undo_page[V.undo_n], false);
+/* Takes the last edit back (redo: makes it again) and shows its page. */
+static void edit_undo(bool redo) {
+    if (!V.doc) return;
+    int page = -1;
+    const lp_status st = redo ? lp_document_redo(V.doc, &page) : lp_document_undo(V.doc, &page);
+    if (st != LP_OK) message(redo ? "Nothing to redo" : "Nothing to undo");
+    else if (page >= 0 && page != V.page) go_to(page, false);
 }
 
 static void pen_toggle(void) {
@@ -994,7 +976,6 @@ static void save_edits(void) {
         message(m);
         return;
     }
-    V.undo_n = 0; /* saved strokes stay */
     message("Saved");
 }
 
@@ -1203,7 +1184,7 @@ static void close_document(void) {
     V.annots = NULL;
     V.hit_page = -1;
     V.drawing = false;
-    V.stroke_n = V.undo_n = 0;
+    V.stroke_n = 0;
     clear_selection();
     lp_document* old = worker_set_document(NULL);
     lp_layers_close(V.layers); /* the worker is idle */
@@ -1888,7 +1869,7 @@ static void draw(void) {
             "Ctrl+C              copy the selection",
             "P                   draw: pen, highlighter, off (one page mode)",
             "Y  U  X             highlight, underline, strike out the selection",
-            "Ctrl+Z, Ctrl+S      take the last mark back, save the edits",
+            "Ctrl+Z, Ctrl+Y, ^S  undo, redo, save the edits",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2016,7 +1997,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     else if (cmd && k->key == SDLK_F) { if (V.doc) start_input(INPUT_FIND); }
     else if (cmd && k->key == SDLK_O) show_open_dialog();
     else if (cmd && k->key == SDLK_S) save_edits();
-    else if (cmd && k->key == SDLK_Z) pen_undo();
+    else if (cmd && k->key == SDLK_Z) edit_undo((k->mod & SDL_KMOD_SHIFT) != 0);
+    else if (cmd && k->key == SDLK_Y) edit_undo(true);
     if (cmd) return true;
     switch (k->key) {
     case SDLK_Q: return false;

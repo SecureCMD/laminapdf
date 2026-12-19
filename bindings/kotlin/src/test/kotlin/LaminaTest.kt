@@ -1882,6 +1882,45 @@ private fun testFormFill(ctx: Context, dir: File) {
     file.delete()
 }
 
+private fun testUndo(ctx: Context, dir: File) {
+    ctx.open(pages(listOf("", ""), "")).use { doc ->
+        check(doc.undoCount == 0 && doc.redoCount == 0, "no steps on a fresh document")
+        expectStatus(Status.ARGUMENT, "undo with nothing to take back") { doc.undo() }
+        expectStatus(Status.ARGUMENT, "redo with nothing to make again") { doc.redo() }
+        val id = doc.addInk(1, listOf(InkStroke(floatArrayOf(100f, 400f, 500f, 400f))), InkStyle(Rgb(1f, 0f, 0f), width = 40f))
+        check(doc.undoCount == 1, "one step after ink: ${doc.undoCount}")
+        val undone = doc.undo()
+        check(undone == 1, "undo returns the page: $undone")
+        check(annotsOf(doc, 1).isEmpty(), "ink gone after undo")
+        check(!doc.isDirty, "clean after undoing the only edit")
+        check(doc.undoCount == 0 && doc.redoCount == 1, "counts after undo")
+        val redone = doc.redo()
+        check(redone == 1, "redo returns the page: $redone")
+        check(annotsOf(doc, 1).map { it.name } == listOf(id), "ink back after redo")
+        check(doc.isDirty && doc.undoCount == 1 && doc.redoCount == 0, "state after redo")
+    }
+
+    val file = File(dir, "kotlin-undo.pdf")
+    file.writeBytes(fillPdf())
+    ctx.open(file.path).use { doc ->
+        doc.setField("name", "Hola")
+        check(fieldValues(doc, "name") == listOf("Hola"), "field set")
+        check(doc.undo() == 0, "undo of a field value returns its page")
+        check(fieldValues(doc, "name").isNullOrEmpty(), "field cleared by undo: ${fieldValues(doc, "name")}")
+        check(!doc.isDirty, "clean after undoing the field")
+        doc.redo()
+        check(fieldValues(doc, "name") == listOf("Hola"), "field set again by redo")
+
+        // Saved; undo after the save leaves edits to save again.
+        doc.save(file.path)
+        check(!doc.isDirty && doc.undoCount == 1, "clean after saving, step kept")
+        doc.undo()
+        check(doc.isDirty, "dirty after undo past a save")
+        check(fieldValues(doc, "name").isNullOrEmpty(), "field cleared after the save")
+    }
+    file.delete()
+}
+
 // A view settled over the first pages with the context's disk cache; returns its stats.
 private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
     val app = ViewApp()
@@ -1953,6 +1992,7 @@ fun main(args: Array<String>) {
             testEditing(ctx, dir)
             testMarkup(ctx)
             testFormFill(ctx, dir)
+            testUndo(ctx, dir)
             testView(ctx)
         }
         testDiskCache(dir)

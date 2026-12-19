@@ -18,6 +18,9 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.InkBlend
+import com.securecmd.laminapdf.InkStroke
+import com.securecmd.laminapdf.InkStyle
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
 import com.securecmd.laminapdf.Layers
@@ -1592,6 +1595,130 @@ private fun testFileState(ctx: Context, dir: File) {
     file.delete()
 }
 
+// The pixel at page point (x, y) of a 600 x 800 page drawn 60 pixels wide, as 0xAARRGGBB.
+private fun editPixel(doc: Document, index: Int, x: Int, y: Int): Int =
+    doc.loadPage(index).use { it.render(60).argb()[(800 - y) / 10 * 60 + x / 10] }
+
+private fun reddish(p: Int) = (p shr 16 and 0xFF) > 200 && (p shr 8 and 0xFF) < 80 && (p and 0xFF) < 80
+
+private fun bluish(p: Int) = (p shr 16 and 0xFF) < 80 && (p and 0xFF) > 200
+
+private fun white(p: Int) = p == 0xFFFFFFFF.toInt()
+
+private fun annotsOf(doc: Document, index: Int) = doc.loadPage(index).use { it.annotations() }
+
+private fun testEditing(ctx: Context, dir: File) {
+    val original = pages(listOf("", ""), "")
+    val file = File(dir, "kotlin-edit.pdf")
+    file.writeBytes(original)
+    val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
+    val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
+    val id: String
+    ctx.open(file.path).use { doc ->
+        check(!doc.isDirty && white(editPixel(doc, 0, 300, 400)), "unedited document")
+        val g0 = doc.generation
+        val pg1 = doc.pageGeneration(1)
+        val before = doc.loadPage(0)
+        val fingerprint = doc.fingerprint
+        id = doc.addInk(0, listOf(line), red)
+        check(id.startsWith("lp-") && id.length == 19, "ink id $id")
+        check(doc.isDirty, "dirty after an edit")
+        check(doc.generation > g0, "document generation after an edit")
+        check(doc.pageGeneration(0) > 0 && doc.pageGeneration(0) != before.generation, "page generation after an edit")
+        check(doc.pageGeneration(1) == pg1, "generation of another page")
+        check(before.annotations().isEmpty(), "a page loaded before the edit is unchanged")
+        before.close()
+        doc.loadPage(0).use { check(it.generation == doc.pageGeneration(0), "generation of a page loaded again") }
+        val list = annotsOf(doc, 0)
+        check(list.size == 1 && list[0].type == "Ink" && list[0].name == id && list[0].color == Rgb(1f, 0f, 0f),
+            "ink annotation $list")
+        check(reddish(editPixel(doc, 0, 300, 400)), "ink drawn")
+        check(white(editPixel(doc, 0, 300, 600)) && white(editPixel(doc, 1, 300, 400)), "ink only where drawn")
+
+        // Saved in place: the old bytes stay, the update is appended.
+        val g1 = doc.generation
+        doc.save(file.path)
+        check(!doc.isDirty && doc.generation > g1, "clean after saving")
+        check(doc.fileState == FileState.UNCHANGED, "file state after saving: ${doc.fileState}")
+        check(doc.fingerprint != fingerprint, "fingerprint after saving")
+        val after = file.readBytes()
+        check(after.size > original.size && after.copyOf(original.size).contentEquals(original), "saved in place")
+        ctx.open(file.path).use { again ->
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink annotation after reopening")
+            check(reddish(editPixel(again, 0, 300, 400)), "ink drawn after reopening")
+        }
+
+        // Restyled: the same id, blue now.
+        doc.setInkStyle(0, id, red.copy(color = Rgb(0f, 0f, 1f)))
+        check(bluish(editPixel(doc, 0, 300, 400)), "ink restyled")
+        check(annotsOf(doc, 0).map { it.name } == listOf(id), "restyled ink keeps its id")
+        expectStatus(Status.ARGUMENT, "restyle of an unknown id") { doc.setInkStyle(0, "lp-none", red) }
+
+        // Removed, and saved whole to another file.
+        doc.deleteAnnotation(0, id)
+        check(annotsOf(doc, 0).isEmpty() && white(editPixel(doc, 0, 300, 400)), "ink removed")
+        expectStatus(Status.ARGUMENT, "removal of an unknown id") { doc.deleteAnnotation(0, id) }
+        val copy = File(dir, "kotlin-edit-copy.pdf")
+        copy.delete()
+        doc.save(copy.path)
+        check(file.readBytes().contentEquals(after), "the first file is left as it was")
+        ctx.open(copy.path).use { again ->
+            check(annotsOf(again, 0).isEmpty() && white(editPixel(again, 0, 300, 400)), "removal saved")
+        }
+        copy.delete()
+
+        // Pressure and a highlighter, several strokes.
+        val pen = InkStroke(floatArrayOf(100f, 200f, 500f, 200f), floatArrayOf(10f, 60f))
+        val marker = InkStyle(Rgb(1f, 1f, 0f), width = 50f, opacity = 0.5f, blend = InkBlend.MULTIPLY)
+        val two = doc.addInk(1, listOf(pen, line), marker)
+        check(two != id && annotsOf(doc, 1).map { it.name } == listOf(two), "second ink annotation")
+        val over = editPixel(doc, 1, 300, 400)
+        check((over shr 16 and 0xFF) == 255 && (over shr 8 and 0xFF) == 255 && (over and 0xFF) in 100..150,
+            "highlighter over white: ${"%08x".format(over)}")
+
+        // Bad input.
+        expectThrows<IllegalArgumentException>("stroke of an odd number of values") { InkStroke(floatArrayOf(1f)) }
+        expectThrows<IllegalArgumentException>("stroke without points") { InkStroke(FloatArray(0)) }
+        expectThrows<IllegalArgumentException>("widths not one per point") {
+            InkStroke(floatArrayOf(1f, 2f, 3f, 4f), floatArrayOf(1f))
+        }
+        expectStatus(Status.ARGUMENT, "no strokes") { doc.addInk(0, emptyList()) }
+        expectStatus(Status.ARGUMENT, "width 0") { doc.addInk(0, listOf(line), InkStyle(width = 0f)) }
+        expectStatus(Status.ARGUMENT, "point not finite") { doc.addInk(0, listOf(InkStroke(floatArrayOf(0f, Float.NaN)))) }
+        expectStatus(Status.ARGUMENT, "page out of range") { doc.addInk(2, listOf(line)) }
+        expectStatus(Status.ARGUMENT, "bad descriptor") { doc.saveFd(-1) }
+        expectThrows<IllegalArgumentException>("NUL in an id") { doc.deleteAnnotation(0, "a\u0000b") }
+    }
+
+    // Saved through a descriptor.
+    if (!System.getProperty("os.name").orEmpty().startsWith("Windows")) {
+        file.writeBytes(original)
+        RandomAccessFile(file, "rw").use { raf ->
+            val fd = descriptorOf(raf.fd)
+            check(fd != null, "file descriptor accessible")
+            if (fd != null) {
+                ctx.openFd(fd).use { doc ->
+                    doc.addInk(0, listOf(line), red)
+                    doc.saveFd(fd, append = true)
+                    check(!doc.isDirty, "clean after saving to a descriptor")
+                }
+            }
+        }
+        val after = file.readBytes()
+        check(after.size > original.size && after.copyOf(original.size).contentEquals(original), "appended to a descriptor")
+        ctx.open(after).use { check(reddish(editPixel(it, 0, 300, 400)), "ink saved through a descriptor") }
+    }
+    file.delete()
+
+    // Encrypted documents take no edits.
+    ctx.open(encryptedPdf(), "secret").use { doc ->
+        val g = doc.generation
+        expectStatus(Status.READ_ONLY, "ink on an encrypted document") { doc.addInk(0, listOf(line)) }
+        expectStatus(Status.READ_ONLY, "removal on an encrypted document") { doc.deleteAnnotation(0, "x") }
+        check(!doc.isDirty && doc.generation == g, "encrypted document unchanged")
+    }
+}
+
 // A view settled over the first pages with the context's disk cache; returns its stats.
 private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
     val app = ViewApp()
@@ -1660,6 +1787,7 @@ fun main(args: Array<String>) {
             testReader(ctx)
             testFd(ctx, file)
             testFileState(ctx, dir)
+            testEditing(ctx, dir)
             testView(ctx)
         }
         testDiskCache(dir)

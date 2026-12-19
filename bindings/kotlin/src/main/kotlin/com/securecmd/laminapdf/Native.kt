@@ -57,6 +57,9 @@ internal object Native {
     @JvmStatic external fun documentInfo(handle: Long, out: DoubleArray)
     @JvmStatic external fun documentCompletePages(handle: Long)
     @JvmStatic external fun documentFileState(handle: Long): Int
+    @JvmStatic external fun documentGeneration(handle: Long): Long
+    @JvmStatic external fun documentPageGeneration(handle: Long, index: Int): Long
+    @JvmStatic external fun documentIsDirty(handle: Long): Boolean
     @JvmStatic external fun documentViewerPrefs(handle: Long, out: IntArray)
     @JvmStatic external fun documentFingerprint(handle: Long): ByteArray
     @JvmStatic external fun documentMetadata(handle: Long, key: ByteArray): ByteArray?
@@ -89,6 +92,13 @@ internal object Native {
         handle: Long, mode: Int, maxChars: Int, markdown: Boolean, headersFooters: Boolean, first: Int, last: Int,
         cancel: Long, sink: ChunkSink,
     )
+    @JvmStatic external fun documentAddInk(
+        handle: Long, page: Int, points: Array<FloatArray>, widths: Array<FloatArray?>, style: FloatArray, blend: Int,
+    ): ByteArray
+    @JvmStatic external fun documentSetInkStyle(handle: Long, page: Int, id: ByteArray, style: FloatArray, blend: Int)
+    @JvmStatic external fun documentDeleteAnnot(handle: Long, page: Int, id: ByteArray)
+    @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
+    @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)
@@ -102,6 +112,7 @@ internal object Native {
     ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)
+    @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int
     @JvmStatic external fun pageLinks(handle: Long): Packed

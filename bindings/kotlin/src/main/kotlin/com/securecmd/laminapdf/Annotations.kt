@@ -74,6 +74,50 @@ data class Attachment(
     val fileSize: Long,
 )
 
+/** How ink is laid over the page ([InkStyle.blend]). */
+enum class InkBlend {
+    /** Painted over: a pen. */
+    NORMAL,
+
+    /** Multiplied with what is under it: a highlighter. */
+    MULTIPLY,
+}
+
+/**
+ * The look of an ink annotation ([Document.addInk], [Document.setInkStyle]).
+ *
+ * @property color components from 0 to 1
+ * @property width the stroke width in page units, above 0
+ * @property opacity from 0 to 1
+ */
+data class InkStyle(
+    val color: Rgb = Rgb(0f, 0f, 0f),
+    val width: Float = 2f,
+    val opacity: Float = 1f,
+    val blend: InkBlend = InkBlend.NORMAL,
+) {
+    internal fun values() = floatArrayOf(color.r, color.g, color.b, width, opacity)
+}
+
+/**
+ * A stroke of an ink annotation.
+ *
+ * @property points x, y pairs in page units (the space of [Annotation.x0]); at least one point
+ * @property widths one width per point (pen pressure), or null for the style's width
+ */
+class InkStroke(val points: FloatArray, val widths: FloatArray? = null) {
+    init {
+        require(points.isNotEmpty() && points.size % 2 == 0) { "points must be x, y pairs" }
+        require(widths == null || widths.size == points.size / 2) { "one width per point" }
+    }
+
+    /** The number of points. */
+    val count: Int
+        get() = points.size / 2
+
+    override fun toString() = "InkStroke(points=${points.contentToString()}, widths=${widths?.contentToString()})"
+}
+
 internal fun Packed.annotation(): Annotation {
     val type = string()
     val contents = string()

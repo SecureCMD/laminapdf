@@ -241,3 +241,88 @@ TEST_CASE("function: PostScript repeats that cycle give the same result as runni
     }
     CHECK(bad == 0);
 }
+
+TEST_CASE("function: PostScript steps written in different but equivalent ways") {
+    // The same iteration as mandelbrot(), each copy written one of several ways: operands of add and mul
+    // swapped, comparisons mirrored, constants subtracted as negated sums, rolls by equivalent amounts,
+    // copies of the top through index and copy.
+    const char* forms[] = {
+        "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add "
+        "exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n",
+        "2 copy 0 index mul 2 1 roll dup mul exch add 4 exch gt {2 copy mul 2 exch mul 3 -2 roll 1 copy mul exch dup "
+        "mul exch sub 4 index exch add exch 3 index add 3 2 roll 1 exch add 3 1 roll} if\n",
+        "2 copy dup mul exch dup mul add 4 lt {2 copy exch mul 2 mul 3 1 roll dup mul 2 -1 roll dup mul exch sub 4 "
+        "index add exch 3 index add 3 -1 roll -1 neg add 3 -2 roll} if\n",
+        "2 copy 1 copy mul exch dup mul exch add 4.0 lt {2 copy mul 2. mul 3 7 roll dup mul exch 0 index mul exch sub "
+        "4 index add exch 3 index exch add 3 -1 roll -1 sub 3 1 roll} if\n",
+    };
+    const int n = 2000;
+    std::string s = "{ 0 0 0\n";
+    for (int i = 0; i < n; ++i) s += forms[(i * 7 + i / 3) % 4];
+    s += "pop pop 3 1 roll pop pop " + std::to_string(n) + " div }";
+    Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-2 1 -1.5 1.5] /Range [0 1]", s)}));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::vector<float> in;
+    for (int i = 0; i < 40; ++i) {
+        const double t = i / 39.0;
+        in.push_back(float(-2 + 3 * t));
+        in.push_back(float(-1.2 + 1.5 * t * t));
+    }
+    in.insert(in.end(), {-0.5f, 0.f, 0.25f, 0.5f, -0.75f, 0.1f, -1.f, 0.f, 0.3f, 0.f});
+    const int pts = int(in.size() / 2);
+    std::vector<float> batch(static_cast<size_t>(pts));
+    f->evalBatch(in.data(), batch.data(), pts);
+    int bad = 0;
+    for (int i = 0; i < pts; ++i) {
+        float one;
+        f->eval(&in[size_t(2 * i)], &one);
+        const float want = float(escapeCount(in[size_t(2 * i)], in[size_t(2 * i + 1)], n)) / n;
+        bad += !(std::fabs(one - want) < 1e-6f) || one != batch[size_t(i)];
+    }
+    CHECK(bad == 0);
+}
+
+TEST_CASE("function: PostScript with thousands of distinct constants") {
+    // Integer rounds (x, y) -> (y, (x + y*y + k) mod 4093), a different k in each: no two rounds alike.
+    const int rounds = 3000;
+    std::vector<int> keys;
+    uint32_t r = 12345;
+    for (int i = 0; i < rounds; ++i) {
+        r = r * 1103515245u + 12345u;
+        keys.push_back(int(r >> 8) % 4093);
+    }
+    std::string s = "{ cvi exch cvi exch\n";
+    for (int k : keys) s += "dup dup mul " + std::to_string(k) + " add 3 -1 roll add 4093 mod\n";
+    s += "exch 4092 div exch 4092 div 1 2 index sub }";
+    Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]", s)}));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    const int pts = 150;  // more than one batch of the widest kind
+    std::vector<float> in, batch(size_t(pts) * 3);
+    for (int i = 0; i < pts; ++i) {
+        in.push_back(float((i * 37) % 1000) + 0.5f);
+        in.push_back(float((i * 101) % 1000) + 0.25f);
+    }
+    f->evalBatch(in.data(), batch.data(), pts);
+    int bad = 0;
+    for (int i = 0; i < pts; ++i) {
+        int64_t x = int64_t(in[size_t(2 * i)]), y = int64_t(in[size_t(2 * i + 1)]);
+        for (int k : keys) {
+            const int64_t t = (x + y * y + k) % 4093;
+            x = y;
+            y = t;
+        }
+        const float want[3] = {float(double(x) / 4092), float(double(y) / 4092), float(1 - double(x) / 4092)};
+        float one[3];
+        f->eval(&in[size_t(2 * i)], one);
+        for (int c = 0; c < 3; ++c) bad += !near(one[c], want[c]) || one[c] != batch[size_t(3 * i + c)];
+    }
+    CHECK(bad == 0);
+}

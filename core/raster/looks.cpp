@@ -90,7 +90,6 @@ Recolor recolor(const PageDL& pd, const ColorLook& look) {
         if (s.type == Shading::kTiling) continue;
         s.background = look.map(s.background);
         mapAll(s.lut, look);
-        mapAll(s.grid, look);
         mapAll(s.triC, look);
         for (auto& l : s.lattice) mapAll(l.c, look);
         if (s.func) {

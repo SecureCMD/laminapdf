@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -92,14 +93,31 @@ struct Shading {
         virtual void colors(const float* in, int n, uint32_t* out) const {
             for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
         }
+        // The function sampled on a kGrid x kGrid grid over the domain (cell centres), made on first use:
+        // as good as evaluating every pixel where the whole domain covers no more pixels than that.
+        const uint32_t* grid(const float* dom) const {
+            std::call_once(gridOnce_, [&] {
+                constexpr int G = kGrid;
+                std::vector<float> at(size_t(2) * G * G);
+                for (int y = 0; y < G; ++y)
+                    for (int x = 0; x < G; ++x) {
+                        at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
+                        at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
+                    }
+                grid_.resize(size_t(G) * G);
+                colors(at.data(), G * G, grid_.data());
+            });
+            return grid_.data();
+        }
+
+    private:
+        mutable std::once_flag gridOnce_;
+        mutable std::vector<uint32_t> grid_;
     };
     float domain[4] = {0, 1, 0, 1};
     Mat fmat;
     std::shared_ptr<const Func> func;
-    // The function sampled on a kGrid x kGrid grid over Domain: as good as evaluating every pixel where the
-    // whole domain covers no more pixels than that (a shading drawn small, many times over).
-    static constexpr int kGrid = 64;
-    std::vector<uint32_t> grid;
+    static constexpr int kGrid = 64;  // Func::grid
     // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
     SysVec<float> tri;       // x, y per vertex
     SysVec<uint32_t> triC;   // colour per vertex (useT = 0)

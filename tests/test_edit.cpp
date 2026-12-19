@@ -544,3 +544,169 @@ TEST_CASE("edit: markup annotations of every kind, drawn, read, changed and save
     std::remove(path.c_str());
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A page with a text field, check boxes, a radio group, a combo box, a list, a signature, a short text field and
+// two fields of one name.
+std::string formPage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R "
+          "19 0 R 20 0 R] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>");             // 1
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");                                 // 2
+    b.add("<< /Type /Page /Parent 2 0 R "
+          "/Annots [5 0 R 6 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 19 0 R 20 0 R] >>");          // 3
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");                 // 4
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>");             // 5
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off "
+          "/AP << /N << /Yes 15 0 R /Off 16 0 R >> >> >>");                                                      // 6
+    b.add("<< /FT /Btn /Ff 49152 /T (color) /Kids [8 0 R 9 0 R] >>");                                           // 7
+    b.add("<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [50 120 70 140] /AS /Off "
+          "/AP << /N << /Red 17 0 R /Off 16 0 R >> >> >>");                                                      // 8
+    b.add("<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [80 120 100 140] /AS /Off "
+          "/AP << /N << /Blue 18 0 R /Off 16 0 R >> >> >>");                                                     // 9
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) "
+          "/Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>");                         // 10
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] "
+          "/Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>");                                                   // 11
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] >>");                             // 12
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (bare) /Rect [110 120 130 140] "
+          "/MK << /BC [0 0 0] >> >>");                                                                         // 13
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (code) /MaxLen 3 /Rect [10 40 100 70] >>");              // 14
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 1 0 rg 0 0 20 20 re f"));             // 15
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", ""));                                     // 16
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "1 0 0 rg 0 0 20 20 re f"));             // 17
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 0 1 rg 0 0 20 20 re f"));             // 18
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /Rect [110 5 150 30] >>");                         // 19
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /Rect [150 5 190 30] >>");                         // 20
+    return b.build();
+}
+
+// A field's values by name; empty when it has none or is not there.
+std::vector<std::string> fieldValues(lp_document* doc, const char* name) {
+    std::vector<std::string> out;
+    lp_form* f = nullptr;
+    if (lp_document_form(doc, &f) != LP_OK) return out;
+    for (int i = 0; i < lp_form_count(f); ++i) {
+        lp_field x;
+        lp_field_init(&x);
+        if (lp_form_get(f, i, &x) != LP_OK || std::string(x.name) != name) continue;
+        for (int k = 0; k < x.value_count; ++k) out.emplace_back(lp_form_value(f, i, k));
+    }
+    lp_form_close(f);
+    return out;
+}
+
+using Values = std::vector<std::string>;
+
+}  // namespace
+
+TEST_CASE("edit: form fields filled, drawn and saved") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-form.pdf";
+    writeFile(path, formPage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+
+    // Text: the value and its appearance.
+    CHECK(lp_document_set_field(doc, "name", "Hola \xC3\x91u (1)") == LP_OK);
+    CHECK(lp_document_is_dirty(doc));
+    CHECK(fieldValues(doc, "name") == Values{"Hola \xC3\x91u (1)"});
+    CHECK(Shot(doc).dark(10, 160, 190, 190) > 30);
+    CHECK(lp_document_set_field(doc, "code", "ABCDE") == LP_OK);
+    CHECK(fieldValues(doc, "code") == Values{"ABC"});
+
+    // A check box with its own appearances; one without any, drawn for it.
+    CHECK(lp_document_set_field(doc, "agree", "Yes") == LP_OK);
+    CHECK(fieldValues(doc, "agree") == Values{"Yes"});
+    {
+        Shot s(doc);
+        CHECK(s.g(20, 130) > 200);
+        CHECK(s.r(20, 130) < 80);
+    }
+    CHECK(lp_document_set_field(doc, "agree", "Maybe") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(doc, "agree", "Off") == LP_OK);
+    CHECK(fieldValues(doc, "agree") == Values{"Off"});
+    CHECK(Shot(doc).marked(10, 120, 30, 140) == 0);
+    CHECK(lp_document_set_field(doc, "bare", "Yes") == LP_OK);
+    const int checked = Shot(doc).dark(110, 120, 130, 140);
+    CHECK(lp_document_set_field(doc, "bare", nullptr) == LP_OK);
+    const int unchecked = Shot(doc).dark(110, 120, 130, 140);
+    CHECK(unchecked > 0);  // the border
+    CHECK(checked > unchecked + 20);
+
+    // A radio group: one button on.
+    CHECK(lp_document_set_field(doc, "color", "Blue") == LP_OK);
+    CHECK(fieldValues(doc, "color") == Values{"Blue"});
+    {
+        Shot s(doc);
+        CHECK(s.b(90, 130) > 200);
+        CHECK(s.r(90, 130) < 80);
+        CHECK(s.marked(50, 120, 70, 140) == 0);
+    }
+    CHECK(lp_document_set_field(doc, "color", "Red") == LP_OK);
+    {
+        Shot s(doc);
+        CHECK(s.r(60, 130) > 200);
+        CHECK(s.marked(80, 120, 100, 140) == 0);
+    }
+
+    // Choices: by display text or export value; a list with several.
+    CHECK(lp_document_set_field(doc, "size", "Medium") == LP_OK);
+    CHECK(fieldValues(doc, "size") == Values{"m"});
+    CHECK(Shot(doc).dark(10, 80, 100, 100) > 20);
+    CHECK(lp_document_set_field(doc, "size", "XL") == LP_ERR_ARGUMENT);
+    const char* two[] = {"a", "c"};
+    CHECK(lp_document_set_field_values(doc, "tags", two, 2) == LP_OK);
+    CHECK((fieldValues(doc, "tags") == Values{"a", "c"}));
+    {
+        Shot s(doc);
+        CHECK(s.b(185, 92) > s.r(185, 92) + 30);  // the first and third rows selected
+        CHECK(white(s.at(185, 78)));
+        CHECK(s.b(185, 64) > s.r(185, 64) + 30);
+    }
+    CHECK(lp_document_set_field_values(doc, "size", two, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field_values(doc, "tags", nullptr, 0) == LP_OK);
+    CHECK(fieldValues(doc, "tags").empty());
+    CHECK(lp_document_set_field_values(doc, "tags", two, 2) == LP_OK);
+
+    // Two fields of one name: both.
+    CHECK(lp_document_set_field(doc, "dup", "Z") == LP_OK);
+    CHECK((fieldValues(doc, "dup") == Values{"Z", "Z"}));
+    {
+        Shot s(doc);
+        CHECK(s.dark(110, 5, 150, 30) > 10);
+        CHECK(s.dark(150, 5, 190, 30) > 10);
+    }
+
+    // What cannot be set.
+    CHECK(lp_document_set_field(doc, "sig", "x") == LP_ERR_UNSUPPORTED);
+    CHECK(lp_document_set_field(doc, "nobody", "x") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(nullptr, "name", "x") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(doc, nullptr, "x") == LP_ERR_ARGUMENT);
+    const char* withNull[] = {"a", nullptr};
+    CHECK(lp_document_set_field_values(doc, "tags", withNull, 2) == LP_ERR_ARGUMENT);
+
+    // Saved and opened again.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(fieldValues(doc, "name") == Values{"Hola \xC3\x91u (1)"});
+        CHECK(fieldValues(doc, "color") == Values{"Red"});
+        CHECK(fieldValues(doc, "size") == Values{"m"});
+        CHECK((fieldValues(doc, "tags") == Values{"a", "c"}));
+        Shot s(doc);
+        CHECK(s.dark(10, 160, 190, 190) > 30);
+        CHECK(s.r(60, 130) > 200);
+        lp_document_close(doc);
+    }
+    lp_context_destroy(ctx);
+}

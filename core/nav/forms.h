@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "syntax/object.h"
+
 namespace lamina {
 
 class Document;
@@ -23,6 +25,7 @@ struct FormField {
     };
     std::vector<Option> options;
     struct Widget {
+        Obj ref;              // the widget annotation (the field's own dictionary when merged)
         int page = -1;
         double rect[4] = {0, 0, 0, 0};
         std::string onState;  // a check box or radio button's state when on
@@ -30,6 +33,9 @@ struct FormField {
     };
     std::vector<Widget> widgets;
     int maxLen = -1;
+    Obj ref;                  // the terminal field's dictionary
+    std::string da;           // default appearance (/DA), inherited, else the form's
+    int quadding = 0;         // /Q: 0 left, 1 centred, 2 right
     bool isSigned = false;
     bool hasCalculation = false;  // a calculate action (/AA /C) on the field or its widgets
     bool hasScripts = false;      // keystroke, format or validate JavaScript (/AA /K, /F, /V)

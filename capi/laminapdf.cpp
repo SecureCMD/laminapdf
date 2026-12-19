@@ -40,6 +40,7 @@
 #include "nav/fonts.h"
 #include "nav/forms.h"
 #include "nav/ink.h"
+#include "nav/fieldap.h"
 #include "nav/markup.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
@@ -2459,6 +2460,331 @@ lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* i
     }
     edited(d, page);
     return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// The widget's look: its size in its own frame, rotation, colours and border (/MK, /BS, /Border).
+FieldLook widgetLook(Document& doc, const Dict* w, const FormField& f, int& rotation) {
+    FieldLook l;
+    double r[4] = {0, 0, 0, 0};
+    if (const Obj* ro = w->get("Rect")) {
+        const Obj a = doc.resolve(*ro);
+        if (a.t == ObjType::Arr && a.a->v.size() >= 4)
+            for (size_t i = 0; i < 4; ++i) {
+                const double v = doc.resolve(a.a->v[i]).num();
+                r[i] = std::isfinite(v) ? v : 0;
+            }
+    }
+    double w0 = std::fabs(r[2] - r[0]), h0 = std::fabs(r[3] - r[1]);
+    rotation = 0;
+    auto colour = [&](const Obj& o, float* out) {
+        const Obj a = doc.resolve(o);
+        if (a.t != ObjType::Arr) return false;
+        std::vector<double> c;
+        for (const Obj& e : a.a->v) c.push_back(std::clamp(doc.resolve(e).num(), 0.0, 1.0));
+        if (c.size() == 1) out[0] = out[1] = out[2] = float(c[0]);
+        else if (c.size() == 3) for (int k = 0; k < 3; ++k) out[k] = float(c[size_t(k)]);
+        else if (c.size() == 4) for (int k = 0; k < 3; ++k) out[k] = float((1 - c[size_t(k)]) * (1 - c[3]));
+        else return false;
+        return true;
+    };
+    if (const Dict* mk = doc.dictOf(w->get("MK") ? *w->get("MK") : Obj())) {
+        if (const Obj* bg = mk->get("BG")) l.hasBackground = colour(*bg, l.background);
+        if (const Obj* bc = mk->get("BC")) l.hasBorder = colour(*bc, l.border);
+        if (const Obj* ro = mk->get("R")) rotation = ((int(doc.resolve(*ro).num()) / 90 % 4) + 4) % 4 * 90;
+    }
+    l.borderWidth = 1;
+    if (const Dict* bs = doc.dictOf(w->get("BS") ? *w->get("BS") : Obj())) {
+        if (const Obj* bw = bs->get("W")) l.borderWidth = std::clamp(doc.resolve(*bw).num(1), 0.0, 100.0);
+    } else if (const Obj* b = w->get("Border")) {
+        const Obj a = doc.resolve(*b);
+        if (a.t == ObjType::Arr && a.a->v.size() >= 3)
+            l.borderWidth = std::clamp(doc.resolve(a.a->v[2]).num(1), 0.0, 100.0);
+    }
+    if (rotation == 90 || rotation == 270) std::swap(w0, h0);
+    l.width = w0, l.height = h0;
+    std::string da = f.da;
+    if (const Obj* wda = w->get("DA")) da = textString(doc.resolve(*wda));
+    parseDefaultAppearance(da, l.font, l.fontSize, l.colour);
+    l.quadding = f.quadding;
+    if (const Obj* q = w->get("Q")) l.quadding = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));
+    l.multiline = f.flags & (1u << 12);
+    l.password = f.flags & (1u << 13);
+    l.comb = (f.flags & (1u << 24)) && f.maxLen > 0;
+    l.maxLen = f.maxLen;
+    return l;
+}
+
+// The font for a field's appearance: the form's /DR entry when it is a simple font, with its widths; otherwise
+// Helvetica, which the look then names.
+Obj fieldFont(Document& doc, const Dict* form, FieldLook& l, std::pmr::memory_resource* mr) {
+    l.widths = helveticaWidths();
+    const Dict* dr = form ? doc.dictOf(form->get("DR") ? *form->get("DR") : Obj()) : nullptr;
+    const Dict* fonts = dr ? doc.dictOf(dr->get("Font") ? *dr->get("Font") : Obj()) : nullptr;
+    const Obj* fo = fonts ? fonts->get(l.font) : nullptr;
+    const Dict* fd = fo ? doc.dictOf(*fo) : nullptr;
+    const Obj* sub = fd ? fd->get("Subtype") : nullptr;
+    if (fd && sub && (sub->isName("Type1") || sub->isName("TrueType") || sub->isName("MMType1"))) {
+        const Obj* fc = fd->get("FirstChar");
+        const Obj* wa = fd->get("Widths");
+        const Obj ws = wa ? doc.resolve(*wa) : Obj();
+        if (fc && ws.t == ObjType::Arr) {
+            const double first = doc.resolve(*fc).num(-1);
+            if (first >= 0 && first < 256)
+                for (size_t i = 0; i < ws.a->v.size() && size_t(first) + i < 256; ++i) {
+                    const double v = doc.resolve(ws.a->v[i]).num(0);
+                    if (std::isfinite(v) && v > 0 && v < 5000) l.widths[size_t(first) + i] = v / 1000;
+                }
+        }
+        return *fo;
+    }
+    l.font = "Helv";
+    Dict* f = newDict(mr);
+    dictSet(*f, "Type", makeName("Font", mr));
+    dictSet(*f, "Subtype", makeName("Type1", mr));
+    dictSet(*f, "BaseFont", makeName("Helvetica", mr));
+    dictSet(*f, "Encoding", makeName("WinAnsiEncoding", mr));
+    return makeDict(f);
+}
+
+// A form XObject with 'content', in the look's frame turned by 'rotation'. Called with the edit lock held.
+uint32_t fieldForm(Document& doc, const FieldLook& l, int rotation, const std::string& content, const Obj* font) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Dict* x = newDict(mr);
+    dictSet(*x, "Type", makeName("XObject", mr));
+    dictSet(*x, "Subtype", makeName("Form", mr));
+    dictSet(*x, "BBox", numArray({0, 0, l.width, l.height}, mr));
+    if (rotation == 90) dictSet(*x, "Matrix", numArray({0, 1, -1, 0, 0, 0}, mr));
+    else if (rotation == 180) dictSet(*x, "Matrix", numArray({-1, 0, 0, -1, 0, 0}, mr));
+    else if (rotation == 270) dictSet(*x, "Matrix", numArray({0, -1, 1, 0, 0, 0}, mr));
+    if (font) {
+        Dict* fonts = newDict(mr);
+        dictSet(*fonts, makeKey(nameString(l.font), mr), *font);
+        Dict* res = newDict(mr);
+        dictSet(*res, "Font", makeDict(fonts));
+        dictSet(*x, "Resources", makeDict(res));
+    }
+    auto* p = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(content.size(), 1), 1));
+    std::memcpy(p, content.data(), content.size());
+    const uint32_t n = doc.newObjectNumber();
+    doc.setObject(n, makeStream(x, p, content.size(), mr));
+    return n;
+}
+
+size_t utf8Length(std::string_view s) {
+    size_t n = 0;
+    for (char c : s) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+    return n;
+}
+
+std::string utf8Prefix(std::string_view s, size_t chars) {
+    size_t i = 0, n = 0;
+    for (; i < s.size(); ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80 && n++ == chars) break;
+    return std::string(s.substr(0, i));
+}
+
+lp_status setField(lp_document* d, const char* name, const std::vector<std::string>& in) {
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    Document& doc = *d->doc;
+    std::vector<FormField> form;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        form = readForm(doc);
+    }
+    // Every field of that name (a form may repeat one), each checked before any is changed.
+    struct Plan {
+        const FormField* f = nullptr;
+        std::vector<std::string> values;  // as stored
+        std::vector<bool> selected;       // the options they select
+        std::string state;                // a button's
+        bool isButton = false;
+    };
+    auto plan = [&](const FormField* f, Plan& p) -> lp_status {
+        p.f = f;
+        if (f->type == FormField::Push || f->type == FormField::Signature || f->type == FormField::Unknown)
+            return fail(LP_ERR_UNSUPPORTED, "the field holds no value that can be set");
+        if (f->ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the field is not an indirect object");
+        if (in.size() > 1 && !(f->type == FormField::List && (f->flags & LP_FIELD_MULTISELECT)))
+            return fail(LP_ERR_ARGUMENT, "only a list that allows several selections takes several values");
+
+        // The values as stored, and for choices the options they select.
+        std::vector<std::string>& values = p.values;
+        values = in;
+        std::vector<bool>& selected = p.selected;
+        selected.assign(f->options.size(), false);
+        const bool isButton = p.isButton = f->type == FormField::Checkbox || f->type == FormField::Radio;
+        std::string& state = p.state;
+        state = "Off";
+        if (isButton) {
+            if (!values.empty() && !values[0].empty() && values[0] != "Off") {
+                state = values[0];
+                bool known = false;
+                for (const auto& w : f->widgets) known = known || w.onState == state;
+                const bool bare = f->type == FormField::Checkbox && f->widgets.size() == 1 && f->widgets[0].onState.empty();
+                if (!known && !bare)
+                    return fail(LP_ERR_ARGUMENT, "no button of the field has that state");
+            }
+        } else if (f->type == FormField::Combo || f->type == FormField::List) {
+            const bool editable = f->type == FormField::Combo && (f->flags & (1u << 18));
+            for (std::string& v : values) {
+                if (v.empty() && values.size() == 1) break;
+                size_t k = 0;
+                while (k < f->options.size() && f->options[k].exportValue != v) ++k;
+                if (k == f->options.size()) {
+                    k = 0;
+                    while (k < f->options.size() && f->options[k].display != v) ++k;
+                    if (k < f->options.size()) v = f->options[k].exportValue;
+                }
+                if (k < f->options.size()) selected[k] = true;
+                else if (!editable) return fail(LP_ERR_ARGUMENT, "the value is not one of the field's options");
+            }
+            if (values.size() == 1 && values[0].empty()) values.clear();
+        } else if (f->type == FormField::Text) {
+            if (values.empty()) values.emplace_back();
+            if (f->maxLen >= 0 && utf8Length(values[0]) > size_t(f->maxLen))
+                values[0] = utf8Prefix(values[0], size_t(f->maxLen));
+            if (values[0].empty()) values.clear();
+        }
+        return LP_OK;
+    };
+    std::vector<Plan> plans;
+    for (const FormField& x : form)
+        if (x.name == name) {
+            plans.emplace_back();
+            if (lp_status st = plan(&x, plans.back()); st != LP_OK) return st;
+        }
+    if (plans.empty()) return fail(LP_ERR_ARGUMENT, "no field with that name");
+
+    std::vector<int> pages;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        std::pmr::memory_resource* mr = doc.arena();
+        const Dict* acro = nullptr;
+        if (const Dict* cat = doc.catalog())
+            if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
+        // New dictionaries by object number: the field's, and each widget's (the same one when merged).
+        std::unordered_map<uint32_t, Dict*> changed;
+        auto copyOf = [&](const Obj& ref) -> Dict* {
+            auto it = changed.find(ref.ref.num);
+            if (it != changed.end()) return it->second;
+            const Dict* old = doc.dictOf(ref);
+            if (!old) return nullptr;
+            Dict* nd = newDict(mr);
+            nd->v.assign(old->v.begin(), old->v.end());
+            changed.emplace(ref.ref.num, nd);
+            return nd;
+        };
+        for (const Plan& pl : plans) {
+            const FormField* f = pl.f;
+            const std::vector<std::string>& values = pl.values;
+            const std::vector<bool>& selected = pl.selected;
+            const std::string& state = pl.state;
+            const bool isButton = pl.isButton;
+            Dict* fd = copyOf(f->ref);
+            if (!fd) return fail(LP_ERR_FORMAT, "field not found");
+            if (isButton) dictSet(*fd, "V", makeName(state, mr));
+            else if (values.empty()) dictErase(*fd, {"V"});
+            else if (values.size() == 1) dictSet(*fd, "V", textObj(values[0], mr));
+            else {
+                Array* a = newArray(mr);
+                for (const std::string& v : values) a->v.push_back(textObj(v, mr));
+                dictSet(*fd, "V", makeArray(a));
+            }
+            if (f->type == FormField::List || f->type == FormField::Combo) {
+                Array* idx = newArray(mr);
+                for (size_t k = 0; k < selected.size(); ++k)
+                    if (selected[k]) idx->v.push_back(makeInt(int64_t(k)));
+                if (idx->v.empty() || f->type == FormField::Combo) dictErase(*fd, {"I"});
+                else dictSet(*fd, "I", makeArray(idx));
+            }
+
+            for (const auto& w : f->widgets) {
+                if (w.ref.t != ObjType::Ref) continue;
+                Dict* wd = copyOf(w.ref);
+                if (!wd) continue;
+                if (w.page >= 0) pages.push_back(w.page);
+                int rotation = 0;
+                FieldLook l = widgetLook(doc, wd, *f, rotation);
+                if (isButton) {
+                    std::string on = w.onState.empty() ? (state != "Off" ? state : "Yes") : w.onState;
+                    dictSet(*wd, "AS", makeName(state == on ? on : "Off", mr));
+                    if (!w.onState.empty()) continue;  // its appearances are there
+                    // None to show: drawn, on and off.
+                    const bool radio = f->type == FormField::Radio;
+                    l.font.clear();
+                    const uint32_t onForm =
+                        fieldForm(doc, l, rotation, buttonAppearance(l, radio, true), nullptr);
+                    const uint32_t offForm =
+                        fieldForm(doc, l, rotation, buttonAppearance(l, radio, false), nullptr);
+                    Dict* n = newDict(mr);
+                    dictSet(*n, makeKey(on, mr), makeRef(onForm, 0));
+                    dictSet(*n, "Off", makeRef(offForm, 0));
+                    Dict* ap = newDict(mr);
+                    dictSet(*ap, "N", makeDict(n));
+                    dictSet(*wd, "AP", makeDict(ap));
+                    continue;
+                }
+                const Obj font = fieldFont(doc, acro, l, mr);
+                std::string content;
+                if (f->type == FormField::List) {
+                    std::vector<std::string> shown;
+                    for (const auto& o : f->options) shown.push_back(toWinAnsi(o.display));
+                    int top = 0;
+                    if (const Obj* ti = fd->get("TI")) top = int(std::clamp(doc.resolve(*ti).num(), 0.0, 1e6));
+                    content = listAppearance(l, shown, selected, top);
+                } else {
+                    std::string text = values.empty() ? std::string() : values[0];
+                    if (f->type == FormField::Combo)
+                        for (size_t k = 0; k < selected.size(); ++k)
+                            if (selected[k]) text = f->options[k].display;
+                    content = textFieldAppearance(l, toWinAnsi(text));
+                }
+                const uint32_t apNum = fieldForm(doc, l, rotation, content, &font);
+                Dict* ap = newDict(mr);
+                dictSet(*ap, "N", makeRef(apNum, 0));
+                dictSet(*wd, "AP", makeDict(ap));
+                dictErase(*wd, {"AS"});
+            }
+        }
+        for (const auto& [num, nd] : changed) doc.setObject(num, makeDict(nd));
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    for (int p : pages)
+        if (p >= 0 && size_t(p) < d->pageGenCount) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_set_field(lp_document* d, const char* name, const char* value) {
+    if (!d || !name) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::vector<std::string> v;
+    v.emplace_back(value ? value : "");
+    return setField(d, name, v);
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_field_values(lp_document* d, const char* name, const char* const* values, int count) {
+    if (!d || !name || count < 0 || (count > 0 && !values) || count > (1 << 16))
+        return fail(LP_ERR_ARGUMENT, "null argument or bad count");
+    LP_GUARD_BEGIN
+    std::vector<std::string> v;
+    for (int i = 0; i < count; ++i) {
+        if (!values[i]) return fail(LP_ERR_ARGUMENT, "null value");
+        v.emplace_back(values[i]);
+    }
+    return setField(d, name, v);
     LP_GUARD_END
 }
 

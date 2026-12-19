@@ -2232,3 +2232,8 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
 }
 
 }  // extern "C"
+
+namespace lamina::capi {
+void retainDocument(lp_document* d) { d->refs.fetch_add(1); }
+void releaseDocument(lp_document* d) { docRelease(d); }
+}  // namespace lamina::capi

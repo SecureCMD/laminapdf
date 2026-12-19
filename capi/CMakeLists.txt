@@ -3,7 +3,7 @@
 # The public C library: liblaminapdf, static or shared (BUILD_SHARED_LIBS). Only the lp_ functions are exported.
 configure_file(${PROJECT_SOURCE_DIR}/include/laminapdf/laminapdf_version.h.in
                ${PROJECT_BINARY_DIR}/include/laminapdf/laminapdf_version.h @ONLY)
-add_library(laminapdf laminapdf.cpp tools.cpp)
+add_library(laminapdf laminapdf.cpp tools.cpp view.cpp)
 add_library(LaminaPDF::laminapdf ALIAS laminapdf)
 target_include_directories(laminapdf PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
                                             $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>)

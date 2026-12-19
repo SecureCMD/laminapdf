@@ -900,3 +900,48 @@ public enum PageMode
 /// <param name="HideWindowUI">Hide the window's controls.</param>
 public readonly record struct ViewerPreferences(bool RightToLeft, PageLayout PageLayout, PageMode PageMode, bool DisplayTitle,
                                                 bool FitWindow, bool HideToolbar, bool HideMenubar, bool HideWindowUI);
+
+/// <summary>How ink is laid over the page (<see cref="InkStyle.Blend"/>).</summary>
+public enum InkBlend
+{
+    /// <summary>Painted over the page, like a pen.</summary>
+    Normal = 0,
+    /// <summary>Multiplied with the page, like a highlighter: text under it stays readable.</summary>
+    Multiply = 1,
+}
+
+/// <summary>The look of an ink annotation (<see cref="PdfDocument.AddInk"/>). The defaults draw black, 2 units wide,
+/// opaque.</summary>
+public sealed record InkStyle
+{
+    /// <summary>Its colour.</summary>
+    public RgbColor Color { get; init; } = new(0, 0, 0);
+    /// <summary>Line width in page units; greater than 0.</summary>
+    public float Width { get; init; } = 2;
+    /// <summary>From 0 to 1.</summary>
+    public float Opacity { get; init; } = 1;
+    /// <summary>How it is laid over the page.</summary>
+    public InkBlend Blend { get; init; } = InkBlend.Normal;
+
+    internal InkStyleNative ToNative()
+    {
+        InkStyleNative s = default;
+        Native.lp_ink_style_init(ref s);
+        s.r = Color.R;
+        s.g = Color.G;
+        s.b = Color.B;
+        s.width = Width;
+        s.opacity = Opacity;
+        s.blend = (int)Blend;
+        return s;
+    }
+}
+
+/// <summary>A line of an ink annotation.</summary>
+/// <param name="Points">x, y pairs in page units (the space of <see cref="Annotation"/>'s rectangle); at least one pair.</param>
+/// <param name="Widths">One width per point (pen pressure); null for the style's width.</param>
+public sealed record InkStroke(ReadOnlyMemory<float> Points, ReadOnlyMemory<float>? Widths = null)
+{
+    /// <summary>The number of points.</summary>
+    public int Count => Points.Length / 2;
+}

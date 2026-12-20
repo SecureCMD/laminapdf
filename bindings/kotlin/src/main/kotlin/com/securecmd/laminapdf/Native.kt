@@ -128,6 +128,12 @@ internal object Native {
     ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)
+    @JvmStatic external fun pageViewportCount(handle: Long): Int
+    @JvmStatic external fun pageViewportGet(handle: Long, index: Int, box: DoubleArray, strings: Array<String?>): Int
+    @JvmStatic external fun pageViewportAt(handle: Long, x: Double, y: Double): Int
+    @JvmStatic external fun pageMeasurePoint(handle: Long, x: Double, y: Double, out: DoubleArray): Int
+    @JvmStatic external fun pageGeoToPoint(handle: Long, viewport: Int, lat: Double, lon: Double, out: DoubleArray)
+    @JvmStatic external fun pageMeasure(handle: Long, xy: DoubleArray, area: Boolean, out: DoubleArray): String
     @JvmStatic external fun pageSnap(handle: Long, x: Double, y: Double, radius: Double, kinds: Int, out: DoubleArray): Int
     @JvmStatic external fun pageObjectAt(handle: Long, x: Double, y: Double, tolerance: Double, ints: IntArray, doubles: DoubleArray, strings: Array<String?>)
     @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)

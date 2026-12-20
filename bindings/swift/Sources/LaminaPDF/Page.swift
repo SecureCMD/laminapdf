@@ -174,6 +174,67 @@ public final class Page: @unchecked Sendable {
         return p
     }
 
+    /// The page's viewports: regions with their own measurement (a scale, or a map's coordinates).
+    public func viewports() throws -> [PageViewport] {
+        let h = try handle.get()
+        let n = lp_page_viewport_count(h)
+        return try (0..<n).map { i in
+            var v = lp_page_viewport()
+            lp_page_viewport_init(&v)
+            try check(lp_page_viewport_get(h, i, &v))
+            return PageViewport(index: Int(i), name: String(cString: v.name),
+                                kind: MeasureKind(rawValue: Int(v.kind)) ?? .none,
+                                bounds: PageRect(x0: v.x0, y0: v.y0, x1: v.x1, y1: v.y1), ratio: String(cString: v.ratio),
+                                units: String(cString: v.units), lengthUnits: String(cString: v.length_units),
+                                areaUnits: String(cString: v.area_units), crs: String(cString: v.crs))
+        }
+    }
+
+    /// The index of the viewport measuring x, y (page units); where viewports overlap, the last one.
+    public func viewport(atX x: Double, y: Double) throws -> Int? {
+        let i = lp_page_viewport_at(try handle.get(), x, y)
+        return i >= 0 ? Int(i) : nil
+    }
+
+    /// What x, y (page units) is in its viewport's measurement: scaled coordinates, or latitude and longitude.
+    public func measurePoint(x: Double, y: Double) throws -> MeasurePoint {
+        var p = lp_measure_point()
+        lp_measure_point_init(&p)
+        try check(lp_page_measure_point(try handle.get(), x, y, &p))
+        return MeasurePoint(viewport: p.viewport >= 0 ? Int(p.viewport) : nil, kind: MeasureKind(rawValue: Int(p.kind)) ?? .none,
+                            x: p.x, y: p.y, latitude: p.lat, longitude: p.lon)
+    }
+
+    /// The page point at a latitude and longitude, in a map viewport.
+    public func point(latitude: Double, longitude: Double, viewport: Int) throws -> (x: Double, y: Double) {
+        var x = 0.0, y = 0.0
+        try check(lp_page_geo_to_point(try handle.get(), Int32(viewport), latitude, longitude, &x, &y))
+        return (x, y)
+    }
+
+    /// The length of the polyline through `points` (page units), in the measurement of the first point's viewport.
+    public func measureLength(_ points: [(x: Double, y: Double)]) throws -> Measurement {
+        try measure(points, area: false)
+    }
+
+    /// The area of the polygon of `points` (page units; at least 3).
+    public func measureArea(_ points: [(x: Double, y: Double)]) throws -> Measurement {
+        try measure(points, area: true)
+    }
+
+    private func measure(_ points: [(x: Double, y: Double)], area: Bool) throws -> Measurement {
+        let xy = points.flatMap { [$0.x, $0.y] }
+        var m = lp_measure()
+        lp_measure_init(&m)
+        let h = try handle.get()
+        try xy.withUnsafeBufferPointer { b in
+            try check(area ? lp_page_measure_area(h, b.baseAddress, Int32(points.count), &m)
+                           : lp_page_measure_length(h, b.baseAddress, Int32(points.count), &m))
+        }
+        return Measurement(viewport: m.viewport >= 0 ? Int(m.viewport) : nil, kind: MeasureKind(rawValue: Int(m.kind)) ?? .none,
+                           value: m.value, units: String(cString: m.units))
+    }
+
     /// The point of the page's vector paths to snap x, y (page units) to, within `radius` page units: the
     /// nearest endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a
     /// path. Only visible geometry counts. Nil when nothing is within the radius.

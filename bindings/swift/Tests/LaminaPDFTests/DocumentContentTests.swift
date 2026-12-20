@@ -1039,4 +1039,26 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertNil(try page.snap(x: 103, y: 98, radius: 6, kinds: .endpoint))
         XCTAssertNil(try page.snap(x: 300, y: 300, radius: 6))
     }
+
+    func testMeasurement() throws {
+        let vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) "
+            + "/Measure << /Type /Measure /Subtype /RL /R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] "
+            + "/A [<< /U (sq ft) /C 0.25 >>] >> >> << /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << "
+            + "/Type /Measure /Subtype /GEO /LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]"
+        let doc = try open(TestPDF.build(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \(vp) >>"]))
+        let page = try doc.page(0)
+        let vps = try page.viewports()
+        XCTAssertEqual(vps.count, 2)
+        XCTAssertEqual(vps[0].kind, .scale); XCTAssertEqual(vps[0].ratio, "1 in = 36 ft"); XCTAssertEqual(vps[1].lengthUnits, "km")
+        XCTAssertEqual(try page.viewport(atX: 400, y: 400), 1)
+        let len = try page.measureLength([(0, 0), (30, 40)])
+        XCTAssertEqual(len.kind, .scale); XCTAssertEqual(len.value, 25, accuracy: 1e-9); XCTAssertEqual(len.units, "ft")
+        XCTAssertEqual(try page.measureArea([(0, 0), (30, 0), (30, 40)]).value, 150, accuracy: 1e-9)
+        let p = try page.measurePoint(x: 450, y: 700)
+        XCTAssertEqual(p.kind, .geo); XCTAssertEqual(p.latitude, 41, accuracy: 1e-9); XCTAssertEqual(p.longitude, 2.5, accuracy: 1e-9)
+        let q = try page.point(latitude: 40.5, longitude: 2.5, viewport: 1)
+        XCTAssertEqual(q.x, 450, accuracy: 1e-9); XCTAssertEqual(q.y, 500, accuracy: 1e-9)
+        XCTAssertEqual(try page.measureLength([(300, 700), (300, 300)]).value, 111.0443, accuracy: 0.0005)
+    }
 }

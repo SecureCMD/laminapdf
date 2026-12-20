@@ -37,6 +37,68 @@ public sealed class PdfPage : IDisposable
         }
     }
 
+    /// <summary>The page's viewports: regions with their own measurement (a scale, or a map's coordinates).</summary>
+    public IReadOnlyList<PageViewport> Viewports()
+    {
+        int n = Native.lp_page_viewport_count(Handle);
+        var list = new List<PageViewport>(n);
+        for (int i = 0; i < n; ++i)
+        {
+            PageViewportNative v = default;
+            Native.lp_page_viewport_init(ref v);
+            LaminaException.Check(Native.lp_page_viewport_get(Handle, i, ref v));
+            list.Add(new PageViewport(i, Native.Utf8(v.name) ?? "", (MeasureKind)v.kind, new PageRect(v.x0, v.y0, v.x1, v.y1),
+                                      Native.Utf8(v.ratio) ?? "", Native.Utf8(v.units) ?? "", Native.Utf8(v.length_units) ?? "",
+                                      Native.Utf8(v.area_units) ?? "", Native.Utf8(v.crs) ?? ""));
+        }
+        GC.KeepAlive(this);
+        return list;
+    }
+
+    /// <summary>The index of the viewport measuring <paramref name="x"/>, <paramref name="y"/>; where viewports overlap, the last one; -1 when none.</summary>
+    public int ViewportAt(double x, double y)
+    {
+        int i = Native.lp_page_viewport_at(Handle, x, y);
+        GC.KeepAlive(this);
+        return i;
+    }
+
+    /// <summary>What <paramref name="x"/>, <paramref name="y"/> (page units) is in its viewport's measurement.</summary>
+    public MeasurePoint MeasurePoint(double x, double y)
+    {
+        MeasurePointNative p = default;
+        Native.lp_measure_point_init(ref p);
+        LaminaException.Check(Native.lp_page_measure_point(Handle, x, y, ref p));
+        GC.KeepAlive(this);
+        return new MeasurePoint(p.viewport, (MeasureKind)p.kind, p.x, p.y, p.lat, p.lon);
+    }
+
+    /// <summary>The page point at a latitude and longitude, in the map viewport <paramref name="viewport"/>.</summary>
+    public (double X, double Y) PointAt(double latitude, double longitude, int viewport)
+    {
+        LaminaException.Check(Native.lp_page_geo_to_point(Handle, viewport, latitude, longitude, out double x, out double y));
+        GC.KeepAlive(this);
+        return (x, y);
+    }
+
+    /// <summary>The length of the polyline through <paramref name="xy"/> (x0, y0, x1, y1, …; page units), in the first point's viewport.</summary>
+    public Measurement MeasureLength(params double[] xy) => Measure(xy, false);
+
+    /// <summary>The area of the polygon <paramref name="xy"/> (at least 3 points).</summary>
+    public Measurement MeasureArea(params double[] xy) => Measure(xy, true);
+
+    private Measurement Measure(double[] xy, bool area)
+    {
+        ArgumentNullException.ThrowIfNull(xy);
+        MeasureNative m = default;
+        Native.lp_measure_init(ref m);
+        LaminaException.Check(area ? Native.lp_page_measure_area(Handle, xy, xy.Length / 2, ref m)
+                                   : Native.lp_page_measure_length(Handle, xy, xy.Length / 2, ref m));
+        string units = Native.Utf8(m.units) ?? "";
+        GC.KeepAlive(this);
+        return new Measurement(m.viewport, (MeasureKind)m.kind, m.value, units);
+    }
+
     /// <summary>
     /// The point of the page's vector paths to snap <paramref name="x"/>, <paramref name="y"/> (page units) to,
     /// within <paramref name="radius"/> page units: the nearest endpoint or intersection; when there is none, the

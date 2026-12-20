@@ -24,6 +24,34 @@ public readonly record struct PageRect(double X0, double Y0, double X1, double Y
     public double Height => Y1 - Y0;
 }
 
+/// <summary>How a viewport measures.</summary>
+public enum MeasureKind
+{
+    /// <summary>No measurement: page units.</summary>
+    None = 0,
+    /// <summary>A scale (drawings, plans).</summary>
+    Scale = 1,
+    /// <summary>Geographic coordinates (maps); lengths and areas on the Earth's ellipsoid.</summary>
+    Geo = 2,
+}
+
+/// <summary>
+/// A region of a page with its own measurement (<see cref="PdfPage.Viewports"/>). <see cref="Ratio"/>: a scale as the
+/// file writes it; <see cref="Units"/>: a scale's coordinate units; <see cref="Crs"/>: a map's coordinate system (WKT
+/// or EPSG:n).
+/// </summary>
+public sealed record PageViewport(int Index, string Name, MeasureKind Kind, PageRect Bounds, string Ratio, string Units,
+                                  string LengthUnits, string AreaUnits, string Crs);
+
+/// <summary>
+/// A page point in its viewport's measurement (<see cref="PdfPage.MeasurePoint"/>): <see cref="X"/>, <see cref="Y"/>
+/// for a scale; <see cref="Latitude"/>, <see cref="Longitude"/> in degrees for a map. <see cref="Viewport"/> -1: none.
+/// </summary>
+public readonly record struct MeasurePoint(int Viewport, MeasureKind Kind, double X, double Y, double Latitude, double Longitude);
+
+/// <summary>A length or an area (<see cref="PdfPage.MeasureLength"/>, <see cref="PdfPage.MeasureArea"/>); <see cref="Viewport"/> -1: page units.</summary>
+public readonly record struct Measurement(int Viewport, MeasureKind Kind, double Value, string Units);
+
 /// <summary>The kinds of point <see cref="PdfPage.Snap"/> finds; flags, to choose the kinds allowed.</summary>
 [Flags]
 public enum SnapKinds : uint

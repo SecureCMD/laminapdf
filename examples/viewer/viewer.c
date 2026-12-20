@@ -8,6 +8,7 @@
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
  *     --fit-content     fit the page's content, without its margins (one page mode)
+ *     --measure X,Y;X,Y;…  measure mode with these points (page units), as Z and clicks do
  *     --snap X,Y        snap mode with the pointer at X,Y (page units), as A and a move of the pointer do
  *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
  *     --zoom F          magnify F times around the centre
@@ -1604,6 +1605,85 @@ static void draw_snap(void) {
     }
 }
 
+/* Measure mode (Z): clicks add points (snapped in snap mode); the message line tells the length and area,
+   in the page's scale or on the Earth for maps; Backspace takes the last point away. */
+static bool meas_on;
+static double meas_pts[2 * 256];
+static int meas_n, meas_page = -1;
+
+static void meas_point_text(double x, double y, char* out, size_t n) {
+    lp_page* pg = query_page();
+    lp_measure_point mp;
+    lp_measure_point_init(&mp);
+    out[0] = 0;
+    if (!pg || lp_page_measure_point(pg, x, y, &mp) != LP_OK) return;
+    if (mp.kind == LP_MEASURE_GEO)
+        SDL_snprintf(out, n, "%.6f%c %.6f%c", SDL_fabs(mp.lat), mp.lat >= 0 ? 'N' : 'S', SDL_fabs(mp.lon), mp.lon >= 0 ? 'E' : 'W');
+    else if (mp.kind == LP_MEASURE_SCALE) {
+        lp_page_viewport v;
+        lp_page_viewport_init(&v);
+        lp_page_viewport_get(pg, mp.viewport, &v);
+        SDL_snprintf(out, n, "%.2f, %.2f %s", mp.x, mp.y, v.units);
+    } else
+        SDL_snprintf(out, n, "%.2f, %.2f pt", x, y);
+}
+
+static void meas_show(double px, double py, bool pointer) {
+    lp_page* pg = query_page();
+    if (!pg) return;
+    char m[300], part[120];
+    meas_point_text(px, py, m, sizeof m);
+    if (!pointer && !m[0]) SDL_strlcpy(m, "measure", sizeof m);
+    if (meas_n >= 2) {
+        lp_measure me;
+        lp_measure_init(&me);
+        if (lp_page_measure_length(pg, meas_pts, meas_n, &me) == LP_OK) {
+            SDL_snprintf(part, sizeof part, "   length %.3f %s", me.value, me.units);
+            SDL_strlcat(m, part, sizeof m);
+        }
+        if (meas_n >= 3 && lp_page_measure_area(pg, meas_pts, meas_n, &me) == LP_OK) {
+            SDL_snprintf(part, sizeof part, "   area %.3f %s", me.value, me.units);
+            SDL_strlcat(m, part, sizeof m);
+        }
+    }
+    message(m);
+}
+
+/* x, y in page units */
+static void meas_add(double x, double y) {
+    if (meas_page != V.page) meas_n = 0, meas_page = V.page;
+    if (snap_on && snap_kind) x = snap_x, y = snap_y;
+    if (meas_n < 256) meas_pts[2 * meas_n] = x, meas_pts[2 * meas_n + 1] = y, ++meas_n;
+    meas_show(x, y, false);
+}
+
+static bool meas_click(double wx, double wy) {
+    double x, y;
+    if (!meas_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
+    meas_add(x, y);
+    return true;
+}
+
+static void draw_measure(void) {
+    if (!meas_on || meas_n == 0 || meas_page != V.page || !V.doc || C.on) return;
+    double m[6];
+    view_matrix(m);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(V.renderer, 0, 140, 255, 255);
+    const float d = SDL_GetWindowPixelDensity(V.window);
+    for (int i = 0; i < meas_n; ++i) {
+        float x, y;
+        to_window(m, meas_pts[2 * i], meas_pts[2 * i + 1], &x, &y);
+        const SDL_FRect q = {x - 3 * d, y - 3 * d, 6 * d, 6 * d};
+        SDL_RenderFillRect(V.renderer, &q);
+        if (i) {
+            float px, py;
+            to_window(m, meas_pts[2 * i - 2], meas_pts[2 * i - 1], &px, &py);
+            for (int w = -1; w <= 1; ++w) SDL_RenderLine(V.renderer, px + w * 0.5f * d, py, x + w * 0.5f * d, y);
+        }
+    }
+}
+
 static bool inspect_at(double wx, double wy) {
     double x, y;
     if (!inspect_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
@@ -1959,6 +2039,7 @@ static void draw(void) {
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
         draw_stroke();
+        draw_measure();
         draw_snap();
         if (V.toc) draw_toc();
         if (V.lay) draw_lay();
@@ -2053,6 +2134,7 @@ static void draw(void) {
             "E                   fit the content, without margins",
             "J                   inspect: a click tells what is drawn there",
             "A                   snap: the pointer shows endpoints, crossings, midpoints",
+            "Z                   measure: clicks add points; length and area in the page's scale",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
@@ -2229,6 +2311,16 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
     case SDLK_E: fit_content(); break;
+    case SDLK_Z:
+        meas_on = !meas_on;
+        meas_n = 0;
+        message(meas_on ? "Measure: click to add points; Backspace takes the last away (Z: off)" : "Measure off");
+        break;
+    case SDLK_BACKSPACE:
+        if (!meas_on || meas_n == 0) return false;
+        --meas_n;
+        message(meas_n ? "Point removed" : "No points");
+        break;
     case SDLK_A:
         snap_on = !snap_on;
         snap_kind = 0;
@@ -2362,7 +2454,7 @@ static void single_tap(double x, double y) {
     window_px(&ww, &wh);
     if (in_toc(x, y)) toc_click(x, y);
     else if (in_lay(x, y)) lay_click(x, y);
-    else if (inspect_at(x, y) || follow_link_at(x, y) || show_comment_at(x, y)) {}
+    else if (inspect_at(x, y) || meas_click(x, y) || follow_link_at(x, y) || show_comment_at(x, y)) {}
     else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
     else V.toolbar = !V.toolbar;
@@ -2519,6 +2611,7 @@ int main(int argc, char** argv) {
     const char* ink = NULL;
     double inspect_x = 0, inspect_y = 0;
     bool inspect_opt = false;
+    const char* measure_opt = NULL;
     double snap_opt_x = 0, snap_opt_y = 0;
     bool snap_opt = false;
     for (int i = 1; i < argc; ++i) {
@@ -2531,6 +2624,7 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
+        else if (!SDL_strcmp(a, "--measure") && more) measure_opt = argv[++i];
         else if (!SDL_strcmp(a, "--snap") && more)
             snap_opt = SDL_sscanf(argv[++i], "%lf,%lf", &snap_opt_x, &snap_opt_y) == 2;
         else if (!SDL_strcmp(a, "--inspect") && more)
@@ -2606,6 +2700,17 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
+        if (measure_opt) {
+            meas_on = true;
+            const char* q = measure_opt;
+            double mx, my;
+            int used = 0;
+            while (SDL_sscanf(q, "%lf,%lf%n", &mx, &my, &used) == 2) {
+                meas_add(mx, my);
+                q += used;
+                if (*q == ';') ++q;
+            }
+        }
         if (snap_opt) {
             double m[6];
             float wx, wy;
@@ -2720,7 +2825,7 @@ int main(int argc, char** argv) {
                     const double slop = 4 * SDL_GetWindowPixelDensity(V.window);
                     if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
                         SDL_fabs(cy - click_y) <= slop)
-                        if (!inspect_at(cx, cy) && !follow_link_at(cx, cy)) show_comment_at(cx, cy);
+                        if (!inspect_at(cx, cy) && !meas_click(cx, cy) && !follow_link_at(cx, cy)) show_comment_at(cx, cy);
                     if (V.drawing) pen_end();
                     dragging = V.selecting = click = false;
                 }
@@ -2742,6 +2847,10 @@ int main(int argc, char** argv) {
                     double cx, cy;
                     mouse_px(e.motion.x, e.motion.y, &cx, &cy);
                     snap_at(cx, cy);
+                    if (meas_on && V.doc && !C.on) {
+                        double px, py;
+                        if (to_page(cx, cy, &px, &py)) meas_show(snap_on && snap_kind ? snap_x : px, snap_on && snap_kind ? snap_y : py, true);
+                    }
                     const bool hand = !in_toc(cx, cy) && !in_lay(cx, cy) && link_at(cx, cy) >= 0;
                     if (hand != V.hand) {
                         V.hand = hand;

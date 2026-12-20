@@ -33,6 +33,7 @@ add_library(lamina_core STATIC
   nav/ink.cpp
   nav/markup.cpp
   nav/fieldap.cpp
+  nav/measure.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

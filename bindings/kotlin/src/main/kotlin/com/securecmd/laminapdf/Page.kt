@@ -11,6 +11,37 @@ import java.nio.ByteBuffer
 /** A rectangle in page units, 1/72 inch. */
 data class PageRect(val x0: Double, val y0: Double, val x1: Double, val y1: Double)
 
+/** How a viewport measures: nothing (page units), a scale, or a map's coordinates. */
+enum class MeasureKind(val code: Int) {
+    NONE(0), SCALE(1), GEO(2);
+
+    companion object {
+        fun of(code: Int) = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+/**
+ * A region of a page with its own measurement ([Page.viewports]). [ratio]: a scale as the file writes it;
+ * [units]: a scale's coordinate units; [crs]: a map's coordinate system (WKT or EPSG:n).
+ */
+data class PageViewport(
+    val index: Int,
+    val name: String,
+    val kind: MeasureKind,
+    val bounds: PageRect,
+    val ratio: String,
+    val units: String,
+    val lengthUnits: String,
+    val areaUnits: String,
+    val crs: String,
+)
+
+/** A page point in its viewport's measurement ([Page.measurePoint]): [x], [y] for a scale, degrees for a map. */
+data class MeasurePoint(val viewport: Int?, val kind: MeasureKind, val x: Double, val y: Double, val latitude: Double, val longitude: Double)
+
+/** A length or an area ([Page.measureLength], [Page.measureArea]); [viewport] null: page units. */
+data class Measurement(val viewport: Int?, val kind: MeasureKind, val value: Double, val units: String)
+
 /** A point to snap to ([Page.snap]), in page units; [distance] from the point asked about. */
 data class SnapPoint(val kind: Kind, val x: Double, val y: Double, val distance: Double) {
     enum class Kind(val code: Int) { ENDPOINT(1), INTERSECTION(2), MIDPOINT(4), ON_PATH(8) }
@@ -264,6 +295,46 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             withHandle { Native.pageBox(it, v) }
             return PageBox.of(v)
         }
+
+    /** The page's viewports: regions with their own measurement (a scale, or a map's coordinates). */
+    fun viewports(): List<PageViewport> = withHandle { h ->
+        (0 until Native.pageViewportCount(h)).map { i ->
+            val b = DoubleArray(4)
+            val str = arrayOfNulls<String>(6)
+            val k = Native.pageViewportGet(h, i, b, str)
+            PageViewport(i, str[0] ?: "", MeasureKind.of(k), PageRect(b[0], b[1], b[2], b[3]), str[1] ?: "", str[2] ?: "",
+                str[3] ?: "", str[4] ?: "", str[5] ?: "")
+        }
+    }
+
+    /** The index of the viewport measuring [x], [y] (page units); where viewports overlap, the last one. */
+    fun viewportAt(x: Double, y: Double): Int? = withHandle { Native.pageViewportAt(it, x, y) }.takeIf { it >= 0 }
+
+    /** What [x], [y] (page units) is in its viewport's measurement: scaled coordinates, or latitude and longitude. */
+    fun measurePoint(x: Double, y: Double): MeasurePoint {
+        val d = DoubleArray(5)
+        val k = withHandle { Native.pageMeasurePoint(it, x, y, d) }
+        return MeasurePoint(d[4].toInt().takeIf { it >= 0 }, MeasureKind.of(k), d[0], d[1], d[2], d[3])
+    }
+
+    /** The page point (x, y) at a latitude and longitude, in the map viewport [viewport]. */
+    fun pointAt(latitude: Double, longitude: Double, viewport: Int): Pair<Double, Double> {
+        val d = DoubleArray(2)
+        withHandle { Native.pageGeoToPoint(it, viewport, latitude, longitude, d) }
+        return d[0] to d[1]
+    }
+
+    /** The length of the polyline through [xy] (x0, y0, x1, y1, …; page units), in the first point's viewport. */
+    fun measureLength(xy: DoubleArray): Measurement = measure(xy, false)
+
+    /** The area of the polygon [xy] (at least 3 points). */
+    fun measureArea(xy: DoubleArray): Measurement = measure(xy, true)
+
+    private fun measure(xy: DoubleArray, area: Boolean): Measurement {
+        val d = DoubleArray(3)
+        val units = withHandle { Native.pageMeasure(it, xy, area, d) }
+        return Measurement(d[1].toInt().takeIf { it >= 0 }, MeasureKind.of(d[2].toInt()), d[0], units)
+    }
 
     /**
      * The point of the page's vector paths to snap [x], [y] (page units) to, within [radius] page units: the

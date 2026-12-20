@@ -331,6 +331,8 @@ public sealed class PdfView : IDisposable
             try
             {
                 p.layers = layers?.DangerousGetHandle() ?? IntPtr.Zero;
+                using var display = new SafeRef(options?.Display?.Handle);  // the view keeps its own reference
+                p.display = display.Pointer;
                 LaminaException.Check(Native.lp_view_set_render(handle, ref p));
             }
             catch

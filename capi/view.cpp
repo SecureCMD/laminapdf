@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "disk_cache.h"
+#include "display_profile.h"
 
 namespace lamina::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
@@ -156,6 +157,7 @@ struct lp_view {
     std::vector<uint64_t> editGen;  // the document's page generations last seen
     uint64_t docGen = 0;
     lp_render_params params{};
+    std::shared_ptr<lp_display_profile> display;  // params.display: the view's own reference
     bool haveViewport = false;
     lp_viewport vp{};
     int level = 0;
@@ -276,6 +278,7 @@ void hashParams(lp_view* v) {
     h.add(p.dither);
     h.add(p.night_images);
     h.add(p.scan_bold);
+    h.add(v->display && v->display->t && !v->display->t->identity() ? v->display->t->hash() : uint64_t(0));
     v->paramsSalt = h.h;
     v->diskParams = p.layers == nullptr;
 }
@@ -397,6 +400,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     int px, py, pw, ph, fw, fh;
     Rect where;
     lp_render_params params;
+    std::shared_ptr<lp_display_profile> display;
     lp_page_box box;
     const bool preview = key.level == LP_VIEW_PREVIEW;
     DiskCache* disk = nullptr;
@@ -407,6 +411,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
+        display = v->display;  // alive while this tile is drawn
         active = v->active;
         box = boxOf(v, key.page);
         if (v->disk && v->diskParams && v->editGen[size_t(key.page)] == 0 &&
@@ -854,6 +859,8 @@ lp_status lp_view_set_render(lp_view* v, const lp_render_params* params) {
         std::lock_guard<std::mutex> lk(v->m);
         v->params = *params;
         v->params.cancel = nullptr;
+        v->display = params->display ? std::make_shared<lp_display_profile>(*params->display) : nullptr;
+        v->params.display = v->display.get();
         hashParams(v);
         for (int i = 0; i < int(v->pageGen.size()); ++i) {
             ++v->pageGen[size_t(i)];

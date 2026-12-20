@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 import Foundation
+import CoreGraphics
 import XCTest
 @testable import LaminaPDF
 
@@ -1038,6 +1039,21 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertEqual(try page.snap(x: 53, y: 52, radius: 6)?.kind, .endpoint)
         XCTAssertNil(try page.snap(x: 103, y: 98, radius: 6, kinds: .endpoint))
         XCTAssertNil(try page.snap(x: 300, y: 300, radius: 6))
+    }
+
+    func testDisplayProfile() throws {
+        let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData() as Data?)
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)?.copyICCData() as Data?)
+        XCTAssertTrue(try DisplayProfile(icc: srgb).isSRGB)
+        let display = try DisplayProfile(icc: p3)
+        XCTAssertFalse(try display.isSRGB)
+        let red = try display.color(0xFF0000)
+        XCTAssertLessThan(abs(Int(red >> 16) - 0xEA), 4)
+        XCTAssertEqual(try display.color(0xFFFFFF), 0xFFFFFF)
+        let doc = try open(TestPDF.pages(["1 0 0 rg 0 0 600 800 re f"]))
+        let bm = try doc.page(0).render(width: 10, display: display)
+        XCTAssertLessThan(abs(Int(bm.pixels[0]) - Int(red >> 16)), 2)
+        XCTAssertThrowsError(try DisplayProfile(icc: Data(count: 200)))
     }
 
     func testMeasurement() throws {

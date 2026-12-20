@@ -151,12 +151,17 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
+    @JvmStatic external fun displayProfileCreate(icc: ByteArray): Long
+    @JvmStatic external fun displayProfileDestroy(handle: Long)
+    @JvmStatic external fun displayProfileName(handle: Long): String
+    @JvmStatic external fun displayProfileIsSrgb(handle: Long): Boolean
+    @JvmStatic external fun displayColor(handle: Long, rgb: Int): Int
 
     @JvmStatic external fun viewCreate(
         document: Long, settings: IntArray, memoryBudget: Long, listener: WakeListener?,
@@ -164,7 +169,7 @@ internal object Native {
     @JvmStatic external fun viewDestroy(handle: Long)
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
     @JvmStatic external fun viewSetRender(
-        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long,
+        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
     )
     @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
     @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed

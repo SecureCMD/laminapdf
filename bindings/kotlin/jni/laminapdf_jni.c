@@ -2337,7 +2337,7 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 /* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x,
    dither_y, night_images and scan_bold. */
 static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
-                      jlong layers) {
+                      jlong layers, jlong display) {
     jint v[10];
     lp_render_params_init(p);
     p->background = (uint32_t)background;
@@ -2354,14 +2354,15 @@ static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolea
     p->night_images = v[8];
     p->scan_bold = v[9];
     p->layers = PTR(const lp_layers, layers);
+    p->display = PTR(const lp_display_profile, display);
 }
 
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
                         jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
-                        jlong cancel, jlong layers) {
+                        jlong cancel, jlong layers, jlong display) {
     lp_render_params p;
     lp_bitmap b;
-    params_in(env, &p, background, thin_lines, look, layers);
+    params_in(env, &p, background, thin_lines, look, layers, display);
     (*env)->GetDoubleArrayRegion(env, matrix, 0, 6, p.matrix);
     p.threads = threads;
     p.cancel = PTR(lp_cancel, cancel);
@@ -2378,9 +2379,50 @@ static int bitmap_fits(jint width, jint height, jint stride, jlong capacity) {
            (int64_t)stride * height <= (int64_t)capacity;
 }
 
+/* ---- display profile ---------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(displayProfileCreate)(JNIEnv* env, jclass cls, jbyteArray icc) {
+    lp_display_profile* p = NULL;
+    lp_status s;
+    const jsize n = (*env)->GetArrayLength(env, icc);
+    jbyte* b = (*env)->GetByteArrayElements(env, icc, NULL);
+    (void)cls;
+    if (!b) return 0;
+    s = lp_display_profile_create(b, (size_t)n, &p);
+    (*env)->ReleaseByteArrayElements(env, icc, b, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)p;
+}
+
+JNIEXPORT void FN(displayProfileDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_display_profile_destroy(PTR(lp_display_profile, h));
+}
+
+JNIEXPORT jstring FN(displayProfileName)(JNIEnv* env, jclass cls, jlong h) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, lp_display_profile_name(PTR(const lp_display_profile, h)));
+}
+
+JNIEXPORT jboolean FN(displayProfileIsSrgb)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_display_profile_is_srgb(PTR(const lp_display_profile, h)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint FN(displayColor)(JNIEnv* env, jclass cls, jlong h, jint rgb) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_display_color(PTR(const lp_display_profile, h), (uint32_t)rgb);
+}
+
 JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixels, jint width, jint height,
                               jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
+                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers, jlong display) {
     jbyte* px;
     lp_status s;
     (void)cls;
@@ -2391,14 +2433,15 @@ JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixel
     px = (*env)->GetByteArrayElements(env, pixels, NULL);
     if (!px) return;
     s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
-               layers);
+               layers, display);
     (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
     if (s != LP_OK) throw_status(env, s);
 }
 
 JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject buffer, jint width, jint height,
                                     jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
+                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers,
+                                    jlong display) {
     void* px = (*env)->GetDirectBufferAddress(env, buffer);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
     lp_status s;
@@ -2408,7 +2451,7 @@ JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject bu
         return;
     }
     s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
-               layers);
+               layers, display);
     if (s != LP_OK) throw_status(env, s);
 }
 
@@ -2782,11 +2825,11 @@ JNIEXPORT void FN(viewSetLayout)(JNIEnv* env, jclass cls, jlong h, jdoubleArray 
 }
 
 JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jboolean thin_lines,
-                                 jintArray look, jlong layers) {
+                                 jintArray look, jlong layers, jlong display) {
     lp_render_params p;
     lp_status s;
     (void)cls;
-    params_in(env, &p, background, thin_lines, look, layers);
+    params_in(env, &p, background, thin_lines, look, layers, display);
     s = lp_view_set_render(VIEW(h), &p);
     if (s != LP_OK) throw_status(env, s);
 }

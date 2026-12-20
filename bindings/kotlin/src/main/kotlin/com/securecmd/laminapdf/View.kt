@@ -267,7 +267,9 @@ class View private constructor(handle: Long) : NativeObject(handle, "View") {
         var kept = false
         try {
             call { h ->
-                Native.viewSetRender(h, options.background, options.thinLines, options.lookValues(), l)
+                withDisplay(options.display) { d ->  // the view keeps its own reference
+                    Native.viewSetRender(h, options.background, options.thinLines, options.lookValues(), l, d)
+                }
                 if (layers != null && layersUsed.none { it === layers }) {
                     layersUsed += layers
                     kept = true

@@ -15,6 +15,7 @@ add_library(lamina_core STATIC
   codec/jbig2.cpp
   function/function.cpp
   color/cmyk.cpp
+  color/display.cpp
   color/color.cpp
   font/cjk.cpp
   font/cmap.cpp

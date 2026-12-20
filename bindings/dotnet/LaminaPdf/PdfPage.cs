@@ -274,8 +274,10 @@ public sealed class PdfPage : IDisposable
             var bm = new BitmapNative { pixels = (IntPtr)px, width = width, height = height, stride = (nuint)stride, format = (int)format };
             using var c = new CancelRef(cancel);
             using var layers = new SafeRef(options?.Layers?.Handle);
+            using var display = new SafeRef(options?.Display?.Handle);
             p.cancel = c.Pointer;
             p.layers = layers.Pointer;
+            p.display = display.Pointer;
             LaminaException.Check(Native.lp_page_render(Handle, ref p, ref bm));
         }
     }

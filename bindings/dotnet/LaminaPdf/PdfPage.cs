@@ -116,6 +116,56 @@ public sealed class PdfPage : IDisposable
     }
 
     /// <summary>
+    /// This page compared with <paramref name="other"/> (which may come from another document, such as a revision) as
+    /// drawn: both rendered at the same scale without their rotation, crop boxes aligned at the top left.
+    /// </summary>
+    /// <exception cref="LaminaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe PageDiff Diff(PdfPage other, DiffOptions? options = null, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        options ??= new DiffOptions();
+        DiffOptionsNative o = default;
+        Native.lp_diff_options_init(ref o);
+        o.resolution = options.Resolution;
+        o.threshold = options.Threshold;
+        o.antialias = options.Antialias ? 1 : 0;
+        o.merge = options.Merge;
+        o.min_pixels = options.MinPixels;
+        o.max_shift = options.MaxShift;
+        IntPtr d;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LaminaException.Check(Native.lp_page_diff(Handle, other.Handle, ref o, out d));
+        }
+        GC.KeepAlive(this);
+        GC.KeepAlive(other);
+        try
+        {
+            DiffInfoNative info = default;
+            Native.lp_diff_info_init(ref info);
+            LaminaException.Check(Native.lp_diff_get_info(d, ref info));
+            var regions = new DiffRegion[Native.lp_diff_count(d)];
+            for (int i = 0; i < regions.Length; ++i)
+            {
+                DiffRegionNative r = default;
+                Native.lp_diff_region_init(ref r);
+                LaminaException.Check(Native.lp_diff_get(d, i, ref r));
+                regions[i] = new DiffRegion(r.x0, r.y0, r.x1, r.y1, (DiffKind)r.kind, r.pixels);
+            }
+            var mask = new byte[(long)info.width * info.height];
+            fixed (byte* m = mask)
+                if (mask.Length > 0) LaminaException.Check(Native.lp_diff_mask(d, m, (nuint)info.width));
+            return new PageDiff(info.width, info.height, info.resolution, info.x0, info.y1, info.dx, info.dy, info.pixels,
+                                regions, mask);
+        }
+        finally
+        {
+            Native.lp_diff_close(d);
+        }
+    }
+
+    /// <summary>
     /// What the page shows on top at <paramref name="x"/>, <paramref name="y"/> (page units), within
     /// <paramref name="tolerance"/> page units: the last object drawn there, through forms, inside its clips; hidden
     /// layers are left out. Null when there is nothing.

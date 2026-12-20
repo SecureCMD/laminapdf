@@ -248,6 +248,47 @@ public final class Page: @unchecked Sendable {
         return SnapPoint(kind: kind, x: s.x, y: s.y, distance: s.distance)
     }
 
+    /// This page compared with `other` (which may come from another document, such as a revision) as drawn: both
+    /// rendered at the same scale without their rotation, crop boxes aligned at the top left.
+    public func diff(with other: Page, options: DiffOptions = DiffOptions(), cancel: CancelToken? = nil) throws -> PageDiff {
+        var o = lp_diff_options()
+        lp_diff_options_init(&o)
+        o.resolution = options.resolution
+        o.threshold = try cInt(options.threshold, "threshold")
+        o.antialias = options.antialias ? 1 : 0
+        o.merge = options.merge
+        o.min_pixels = try cInt(options.minPixels, "minPixels")
+        o.max_shift = options.maxShift
+        let a = try handle.get(), b = try other.handle.get()
+        var out: OpaquePointer?
+        try withExtendedLifetime(other) {
+            try withCancel(cancel) { c in
+                o.cancel = c
+                try check(lp_page_diff(a, b, &o, &out))
+            }
+        }
+        guard let d = out else { throw argumentError("no diff") }
+        defer { lp_diff_close(d) }
+        var info = lp_diff_info()
+        lp_diff_info_init(&info)
+        try check(lp_diff_get_info(d, &info))
+        let regions = try (0..<lp_diff_count(d)).map { i -> PageDiff.Region in
+            var r = lp_diff_region()
+            lp_diff_region_init(&r)
+            try check(lp_diff_get(d, i, &r))
+            return PageDiff.Region(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1,
+                                   kind: PageDiff.Kind(rawValue: UInt8(r.kind)) ?? .changed, pixels: Int(r.pixels))
+        }
+        var mask = Data(count: Int(info.width) * Int(info.height))
+        if !mask.isEmpty {
+            try mask.withUnsafeMutableBytes { m in
+                try check(lp_diff_mask(d, m.baseAddress!.assumingMemoryBound(to: UInt8.self), Int(info.width)))
+            }
+        }
+        return PageDiff(width: Int(info.width), height: Int(info.height), resolution: info.resolution, x0: info.x0,
+                        y1: info.y1, dx: info.dx, dy: info.dy, pixels: Int(info.pixels), regions: regions, mask: mask)
+    }
+
     /// What the page shows on top at x, y (page units), within `tolerance` page units: the last object drawn
     /// there, through forms, inside its clips; hidden layers are left out. Nil when there is nothing.
     public func object(atX x: Double, y: Double, tolerance: Double = 0) throws -> PageObject? {

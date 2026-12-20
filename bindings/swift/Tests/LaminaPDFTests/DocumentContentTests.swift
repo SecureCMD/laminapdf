@@ -1041,6 +1041,21 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertNil(try page.snap(x: 300, y: 300, radius: 6))
     }
 
+    func testDiff() throws {
+        let doc = try open(TestPDF.pages(["0 0 1 rg 20 20 60 40 re f", "0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f"]))
+        let a = try doc.page(0), b = try doc.page(1)
+        XCTAssertTrue(try a.diff(with: a).regions.isEmpty)
+        let d = try a.diff(with: b)
+        XCTAssertEqual(d.regions.count, 1)
+        XCTAssertEqual(d.regions.first?.kind, .added)
+        XCTAssertEqual(d.regions.first?.pixels, 3600)
+        XCTAssertEqual(d.regions.first?.x0 ?? 0, 100, accuracy: 0.75)
+        XCTAssertEqual(d.mask.count, d.width * d.height)
+        XCTAssertEqual(d.mask.filter { $0 == PageDiff.Kind.added.rawValue }.count, 3600)
+        XCTAssertEqual(try b.diff(with: a).regions.first?.kind, .removed)
+        XCTAssertThrowsError(try a.diff(with: b, options: DiffOptions(threshold: 0)))
+    }
+
     func testDisplayProfile() throws {
         let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData() as Data?)
         let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)?.copyICCData() as Data?)

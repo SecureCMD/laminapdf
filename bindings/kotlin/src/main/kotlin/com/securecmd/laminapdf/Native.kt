@@ -157,6 +157,10 @@ internal object Native {
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
         background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
+    @JvmStatic external fun pageDiff(a: Long, b: Long, doubles: DoubleArray, ints: IntArray, cancel: Long): Long
+    @JvmStatic external fun diffData(handle: Long): DoubleArray
+    @JvmStatic external fun diffMask(handle: Long, out: ByteArray)
+    @JvmStatic external fun diffClose(handle: Long)
     @JvmStatic external fun displayProfileCreate(icc: ByteArray): Long
     @JvmStatic external fun displayProfileDestroy(handle: Long)
     @JvmStatic external fun displayProfileName(handle: Long): String

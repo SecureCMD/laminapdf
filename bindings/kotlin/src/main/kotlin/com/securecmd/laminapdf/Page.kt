@@ -42,6 +42,62 @@ data class MeasurePoint(val viewport: Int?, val kind: MeasureKind, val x: Double
 /** A length or an area ([Page.measureLength], [Page.measureArea]); [viewport] null: page units. */
 data class Measurement(val viewport: Int?, val kind: MeasureKind, val value: Double, val units: String)
 
+/**
+ * How [Page.diff] compares: [resolution] pixels per page unit; [threshold] 1-255, the channel difference that
+ * counts; [antialias]: edges moved by less than a pixel and smoothing are not differences; differences about [merge]
+ * page units apart form one region; regions under [minPixels] are left out; [maxShift] page units the second page
+ * may be moved by, as a whole, to line it up.
+ */
+data class DiffOptions(
+    val resolution: Double = 2.0,
+    val threshold: Int = 32,
+    val antialias: Boolean = true,
+    val merge: Double = 6.0,
+    val minPixels: Int = 3,
+    val maxShift: Double = 0.0,
+    val cancel: CancelToken? = null,
+)
+
+/** What changed in a region ([PageDiff.regions]); also the values of [PageDiff.mask]. */
+enum class DiffKind(val code: Int) {
+    SAME(0),
+
+    /** Darker in the first page: drawn there, gone from the second. */
+    REMOVED(1),
+
+    /** Darker in the second page. */
+    ADDED(2),
+
+    /** A colour changed, or a region with both. */
+    CHANGED(3),
+    ;
+
+    internal companion object {
+        fun of(code: Int) = entries.firstOrNull { it.code == code } ?: CHANGED
+    }
+}
+
+/** A region that differs, in the first page's units; [pixels] that differ in it. */
+data class DiffRegion(val x0: Double, val y0: Double, val x1: Double, val y1: Double, val kind: DiffKind, val pixels: Int)
+
+/**
+ * Two pages compared as drawn ([Page.diff]). [mask] holds [width] x [height] [DiffKind] codes, rows top to bottom,
+ * starting at the first page's crop box corner [x0], [y1] (left, top), [resolution] pixels per page unit; the second
+ * page was moved by [dx], [dy] page units; [regions] largest first.
+ */
+class PageDiff internal constructor(
+    val width: Int,
+    val height: Int,
+    val resolution: Double,
+    val x0: Double,
+    val y1: Double,
+    val dx: Double,
+    val dy: Double,
+    val pixels: Long,
+    val regions: List<DiffRegion>,
+    val mask: ByteArray,
+)
+
 /** A point to snap to ([Page.snap]), in page units; [distance] from the point asked about. */
 data class SnapPoint(val kind: Kind, val x: Double, val y: Double, val distance: Double) {
     enum class Kind(val code: Int) { ENDPOINT(1), INTERSECTION(2), MIDPOINT(4), ON_PATH(8) }
@@ -350,6 +406,35 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         val k = withHandle { Native.pageSnap(it, x, y, radius, mask, d) }
         val kind = SnapPoint.Kind.entries.firstOrNull { it.code == k } ?: return null
         return SnapPoint(kind, d[0], d[1], d[2])
+    }
+
+    /**
+     * This page compared with [other] (which may come from another document, such as a revision) as drawn: both
+     * rendered at the same scale without their rotation, crop boxes aligned at the top left.
+     */
+    fun diff(other: Page, options: DiffOptions = DiffOptions()): PageDiff = withHandle { a ->
+        other.withHandle { b ->
+            val h = withCancel(options.cancel) { c ->
+                Native.pageDiff(
+                    a, b, doubleArrayOf(options.resolution, options.merge, options.maxShift),
+                    intArrayOf(options.threshold, if (options.antialias) 1 else 0, options.minPixels), c,
+                )
+            }
+            try {
+                val d = Native.diffData(h)
+                val w = d[0].toInt()
+                val ht = d[1].toInt()
+                val mask = ByteArray(w * ht)
+                Native.diffMask(h, mask)
+                val regions = (0 until (d.size - 8) / 6).map { i ->
+                    val o = 8 + 6 * i
+                    DiffRegion(d[o], d[o + 1], d[o + 2], d[o + 3], DiffKind.of(d[o + 4].toInt()), d[o + 5].toInt())
+                }
+                PageDiff(w, ht, d[2], d[3], d[4], d[5], d[6], d[7].toLong(), regions, mask)
+            } finally {
+                Native.diffClose(h)
+            }
+        }
     }
 
     /**

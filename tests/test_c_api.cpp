@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The C API: passwords, and one page rendered from many threads at once.
+#include <deque>
 #include <laminapdf/laminapdf.h>
 
 #include <atomic>
@@ -1221,3 +1222,142 @@ TEST_CASE("c api: measurement: scales, maps, viewports") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+// One-page documents with these contents for the visual diff test.
+static lp_document* diffDoc(lp_context* ctx, const std::string& content, const char* box = "0 0 200 200") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [") + box +
+          "] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>");
+    b.add(streamObj("", content));
+    static std::deque<std::string> kept;  // the documents read these bytes
+    const std::string& pdf = kept.emplace_back(b.build());
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    return doc;
+}
+
+struct DiffRun {
+    lp_diff_info info{};
+    std::vector<lp_diff_region> regions;
+    std::vector<uint8_t> mask;
+};
+
+static DiffRun runDiff(lp_context* ctx, const std::string& ca, const std::string& cb, const lp_diff_options* o = nullptr,
+                       const char* boxA = "0 0 200 200", const char* boxB = "0 0 200 200") {
+    lp_document* da = diffDoc(ctx, ca, boxA);
+    lp_document* db = diffDoc(ctx, cb, boxB);
+    lp_page *pa = nullptr, *pb = nullptr;
+    CHECK(lp_page_load(da, 0, nullptr, &pa) == LP_OK);
+    CHECK(lp_page_load(db, 0, nullptr, &pb) == LP_OK);
+    DiffRun r;
+    lp_diff* d = nullptr;
+    CHECK(lp_page_diff(pa, pb, o, &d) == LP_OK);
+    lp_diff_info_init(&r.info);
+    CHECK(lp_diff_get_info(d, &r.info) == LP_OK);
+    CHECK(lp_diff_count(d) == r.info.regions);
+    for (int i = 0; i < lp_diff_count(d); ++i) {
+        lp_diff_region g;
+        lp_diff_region_init(&g);
+        CHECK(lp_diff_get(d, i, &g) == LP_OK);
+        r.regions.push_back(g);
+    }
+    r.mask.resize(size_t(r.info.width) * size_t(r.info.height));
+    CHECK(lp_diff_mask(d, r.mask.data(), size_t(r.info.width)) == LP_OK);
+    int64_t marked = 0;
+    for (uint8_t k : r.mask) marked += k != LP_DIFF_SAME;
+    CHECK(marked == r.info.pixels);
+    lp_diff_close(d);
+    lp_page_close(pa);
+    lp_page_close(pb);
+    lp_document_close(da);
+    lp_document_close(db);
+    return r;
+}
+
+TEST_CASE("c api: visual diff of two pages") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
+    const std::string box = "0 0 1 rg 20 20 60 40 re f ";
+    auto near = [](double v, double want) { return std::fabs(v - want) < 0.75; };
+
+    // the same page: nothing
+    DiffRun same = runDiff(ctx, text + box, text + box);
+    CHECK(same.info.regions == 0 && same.info.pixels == 0);
+    CHECK(same.info.width == 400 && same.info.height == 400 && same.info.resolution == 2);
+
+    // a rectangle added; one gone; text changed
+    DiffRun added = runDiff(ctx, text, text + box);
+    CHECK(added.info.regions == 1);
+    if (!added.regions.empty()) {
+        const lp_diff_region& g = added.regions[0];
+        CHECK(g.kind == LP_DIFF_ADDED);
+        CHECK(near(g.x0, 20) && near(g.y0, 20) && near(g.x1, 80) && near(g.y1, 60));
+        CHECK(g.pixels == 120 * 80);
+    }
+    DiffRun removed = runDiff(ctx, text + box, text);
+    CHECK(removed.info.regions == 1 && !removed.regions.empty() && removed.regions[0].kind == LP_DIFF_REMOVED);
+    DiffRun edited = runDiff(ctx, text + box, "BT /F1 14 Tf 20 150 Td (Total: 1,750 EUR) Tj ET " + box);
+    CHECK(edited.info.regions == 1);
+    if (!edited.regions.empty()) {
+        const lp_diff_region& g = edited.regions[0];
+        CHECK(g.kind == LP_DIFF_CHANGED);
+        CHECK(g.x0 > 50 && g.x1 < 90 && g.y0 > 140 && g.y1 < 170);  // the one digit
+    }
+    // a colour changed at the same lightness
+    DiffRun recolour = runDiff(ctx, "1 0 0 rg 20 20 60 40 re f", "0 0.5 0 rg 20 20 60 40 re f");
+    CHECK(recolour.info.regions == 1 && !recolour.regions.empty() && recolour.regions[0].kind == LP_DIFF_CHANGED);
+
+    // edges moved by less than a pixel: smoothing, not a difference unless antialias is off
+    const std::string a = "0.4 w 0 g 10 10 m 190 37 l S 30.3 100.2 m 170.6 100.2 l S 60 60 37.3 21.7 re f";
+    const std::string b = "0.4 w 0 g 10 10.2 m 190 37.2 l S 30.5 100.4 m 170.8 100.4 l S 60.2 60.2 37.3 21.7 re f";
+    CHECK(runDiff(ctx, a, b).info.regions == 0);
+    lp_diff_options o;
+    lp_diff_options_init(&o);
+    o.antialias = 0;
+    CHECK(runDiff(ctx, a, b, &o).info.regions > 0);
+
+    // the whole content moved: lined up within max_shift
+    const std::string moved = "q 1 0 0 1 7 -5 cm " + text + box + " Q";
+    CHECK(runDiff(ctx, text + box, moved).info.regions == 2);
+    lp_diff_options_init(&o);
+    o.max_shift = 10;
+    DiffRun shifted = runDiff(ctx, text + box, moved, &o);
+    CHECK(shifted.info.regions == 0);
+    CHECK(near(shifted.info.dx, -7) && near(shifted.info.dy, 5));
+
+    // specks: a pixel is kept only when asked for; a dot of 2 x 2 pixels is a difference
+    lp_diff_options_init(&o);
+    o.min_pixels = 1;
+    o.antialias = 0;
+    CHECK(runDiff(ctx, "", "0 g 100 100 0.5 0.5 re f", &o).info.regions == 1);
+    CHECK(runDiff(ctx, "", "0 g 100 100 0.5 0.5 re f").info.regions == 0);
+    CHECK(runDiff(ctx, "", "0 g 100 100 1 1 re f").info.regions == 1);
+
+    // pages of different sizes: compared over both, top left aligned
+    DiffRun taller = runDiff(ctx, text, text + "0 g 20 -80 60 40 re f", nullptr, "0 0 200 200", "0 -100 200 200");
+    CHECK(taller.info.height == 600 && taller.info.regions == 1);
+    if (!taller.regions.empty()) CHECK(taller.regions[0].kind == LP_DIFF_ADDED && near(taller.regions[0].y1, -40));
+
+    // bad options
+    lp_document* d = diffDoc(ctx, text);
+    lp_page* p = nullptr;
+    CHECK(lp_page_load(d, 0, nullptr, &p) == LP_OK);
+    lp_diff* out = nullptr;
+    lp_diff_options_init(&o);
+    o.threshold = 0;
+    CHECK(lp_page_diff(p, p, &o, &out) == LP_ERR_ARGUMENT && out == nullptr);
+    lp_diff_options_init(&o);
+    o.resolution = 0;
+    CHECK(lp_page_diff(p, p, &o, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_page_diff(p, nullptr, nullptr, &out) == LP_ERR_ARGUMENT);
+    lp_page_close(p);
+    lp_document_close(d);
+    lp_context_destroy(ctx);
+}
+

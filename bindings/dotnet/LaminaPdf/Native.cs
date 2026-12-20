@@ -335,6 +335,40 @@ internal struct ObjectInfoNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct DiffOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public int threshold;
+    public int antialias;
+    public double merge;
+    public int min_pixels;
+    public double max_shift;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DiffInfoNative
+{
+    public uint size;
+    public int width, height;
+    public double resolution;
+    public double x0, y1;
+    public double dx, dy;
+    public long pixels;
+    public int regions;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DiffRegionNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public int kind;
+    public int pixels;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct ContentBoxOptionsNative
 {
     public uint size;
@@ -813,6 +847,15 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_page_snap(PageHandle page, double x, double y, double radius, uint kinds, ref SnapNative snap);
     [LibraryImport(Lib)] internal static partial Status lp_page_object_at(PageHandle page, double x, double y, double tolerance, ref ObjectInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
+    [LibraryImport(Lib)] internal static partial void lp_diff_options_init(ref DiffOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_page_diff(PageHandle a, PageHandle b, ref DiffOptionsNative options, out IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_close(IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_info_init(ref DiffInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_get_info(IntPtr diff, ref DiffInfoNative info);
+    [LibraryImport(Lib)] internal static partial int lp_diff_count(IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_region_init(ref DiffRegionNative region);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_get(IntPtr diff, int index, ref DiffRegionNative region);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_mask(IntPtr diff, byte* mask, nuint stride);
     [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
 

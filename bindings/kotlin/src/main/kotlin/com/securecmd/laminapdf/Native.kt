@@ -114,6 +114,7 @@ internal object Native {
     @JvmStatic external fun documentSetFieldValues(handle: Long, name: ByteArray, values: Array<ByteArray>)
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
+    @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)

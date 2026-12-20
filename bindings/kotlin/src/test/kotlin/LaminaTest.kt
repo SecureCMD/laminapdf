@@ -1713,13 +1713,72 @@ private fun testEditing(ctx: Context, dir: File) {
     }
     file.delete()
 
-    // Encrypted documents take no edits.
+    // An encrypted document whose permissions do not allow annotations takes none with the user password.
     ctx.open(encryptedPdf(), "secret").use { doc ->
         val g = doc.generation
-        expectStatus(Status.READ_ONLY, "ink on an encrypted document") { doc.addInk(0, listOf(line)) }
-        expectStatus(Status.READ_ONLY, "removal on an encrypted document") { doc.deleteAnnotation(0, "x") }
+        expectStatus(Status.READ_ONLY, "ink without the permission") { doc.addInk(0, listOf(line)) }
+        expectStatus(Status.READ_ONLY, "removal without the permission") { doc.deleteAnnotation(0, "x") }
         check(!doc.isDirty && doc.generation == g, "encrypted document unchanged")
     }
+    // With the owner password it does.
+    ctx.open(encryptedPdf(), "owner").use { doc ->
+        doc.addInk(0, listOf(line))
+        check(doc.isDirty && annotsOf(doc, 0).size == 1, "ink with the owner password")
+    }
+}
+
+private fun testSaveCopy(ctx: Context, dir: File) {
+    val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
+    val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
+    val file = File(dir, "kotlin-copy-src.pdf")
+    val copy = File(dir, "kotlin-copy.pdf")
+    val original = pages(listOf("", ""), "")
+    file.writeBytes(original)
+    copy.delete()
+
+    // A copy has the edits; the document still stands for its file, edits unsaved.
+    ctx.open(file.path).use { doc ->
+        val id = doc.addInk(0, listOf(line), red)
+        doc.saveCopy(copy.path)
+        check(doc.isDirty, "dirty after saving a copy")
+        check(file.readBytes().contentEquals(original), "original file untouched by a copy")
+        ctx.open(copy.path).use { again ->
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the copy")
+            check(reddish(editPixel(again, 0, 300, 400)), "ink drawn in the copy")
+        }
+        expectStatus(Status.IO, "copy to a missing directory") {
+            doc.saveCopy(File(File(dir, "no-such-dir"), "x.pdf").path)
+        }
+        expectThrows<IllegalArgumentException>("NUL in a copy path") { doc.saveCopy("a\u0000b.pdf") }
+    }
+    copy.delete()
+    file.delete()
+
+    // An encrypted copy keeps its passwords, unless decrypted.
+    val plain = File(dir, "kotlin-copy-plain.pdf")
+    plain.delete()
+    ctx.open(encryptedPdf(), "owner").use { doc ->
+        val id = doc.addInk(0, listOf(line), red)
+        doc.saveCopy(copy.path)
+        doc.saveCopy(plain.path, decrypt = true)
+        expectStatus(Status.PASSWORD, "encrypted copy without a password") { ctx.open(copy.path) }
+        ctx.open(copy.path, "secret").use { again ->
+            check(again.info.encrypted && again.info.permissions == -44, "encrypted copy info ${again.info}")
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the encrypted copy")
+            again.loadPage(0).use { page ->
+                page.text().use { check(it.string().contains("Confidential widget"), "text of the encrypted copy") }
+            }
+        }
+        ctx.open(plain.path).use { again ->
+            check(!again.info.encrypted, "decrypted copy info ${again.info}")
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the decrypted copy")
+            again.loadPage(0).use { page ->
+                page.text().use { check(it.string().contains("Confidential widget"), "text of the decrypted copy") }
+            }
+        }
+    }
+    copy.delete()
+    plain.delete()
 }
 
 private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
@@ -1990,6 +2049,7 @@ fun main(args: Array<String>) {
             testFd(ctx, file)
             testFileState(ctx, dir)
             testEditing(ctx, dir)
+            testSaveCopy(ctx, dir)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

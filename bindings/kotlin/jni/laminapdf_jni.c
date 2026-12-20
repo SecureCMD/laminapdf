@@ -1704,6 +1704,17 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
     if (s != LP_OK) throw_status(env, s);
 }
 
+JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray path, jboolean decrypt) {
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    (void)cls;
+    if (failed) return;
+    s = lp_document_save_copy(PTR(lp_document, h), p, decrypt ? LP_SAVE_DECRYPT : 0u);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

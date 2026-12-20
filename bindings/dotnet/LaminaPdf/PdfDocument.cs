@@ -1037,11 +1037,23 @@ public sealed class PdfDocument : IDisposable
     /// whole file. The document then stands for the file written.
     /// </summary>
     /// <exception cref="LaminaException">The file the document was opened from changed on disk, or cannot be written
-    /// (<see cref="Status.IO"/>); the document takes no saves (<see cref="Status.ReadOnly"/>).</exception>
+    /// (<see cref="Status.IO"/>); the document takes no saves, as when repaired on open: see <see cref="SaveCopy"/>
+    /// (<see cref="Status.ReadOnly"/>).</exception>
     public void Save(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
         LaminaException.Check(Native.lp_document_save(Handle, path));
+    }
+
+    /// <summary>
+    /// Writes the document with its edits as a new file, encrypted as it is unless <paramref name="decrypt"/>; earlier
+    /// revisions are not kept. The document still stands for its own file, with the edits unsaved there.
+    /// </summary>
+    /// <exception cref="LaminaException">The file cannot be written (<see cref="Status.IO"/>).</exception>
+    public void SaveCopy(string path, bool decrypt = false)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LaminaException.Check(Native.lp_document_save_copy(Handle, path, decrypt ? Native.SaveDecrypt : 0));
     }
 
     /// <summary>

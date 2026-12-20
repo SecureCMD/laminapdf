@@ -971,8 +971,13 @@ static void save_edits(void) {
         return;
     }
     if (lp_document_save(V.doc, V.path) != LP_OK) {
-        char m[300];
+        char m[300], copy[sizeof V.path + 16];
         SDL_snprintf(m, sizeof m, "Not saved: %s", lp_error_message());
+        /* A damaged file takes no update: the edits go to a copy next to it. */
+        const size_t n = SDL_strlen(V.path);
+        const bool pdf = n > 4 && SDL_strcasecmp(V.path + n - 4, ".pdf") == 0;
+        SDL_snprintf(copy, sizeof copy, "%.*s-copy.pdf", (int)(pdf ? n - 4 : n), V.path);
+        if (lp_document_save_copy(V.doc, copy, 0) == LP_OK) SDL_snprintf(m, sizeof m, "Saved as a copy: %s", copy);
         message(m);
         return;
     }

@@ -769,7 +769,7 @@ LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, siz
 
 /* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
    lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
-   creates and a save keeps. Damaged documents take no edits (LP_ERR_READ_ONLY). An encrypted document is
+   creates and a save keeps. A document repaired on opening takes edits but only lp_document_save_copy saves them. An encrypted document is
    saved encrypted, with its password and permissions; opened without the owner password it takes only the
    edits its permissions allow: annotations with "modify annotations", field values with that or "fill in
    forms" (LP_ERR_READ_ONLY otherwise). */
@@ -848,7 +848,7 @@ LP_API lp_status lp_document_set_markup(lp_document* doc, int page, const char* 
 /* Sets the comment (/Contents, UTF-8) of any annotation of the page; NULL or "" removes it. */
 LP_API lp_status lp_document_set_annot_contents(lp_document* doc, int page, const char* id, const char* contents);
 
-enum { LP_SAVE_APPEND = 1 };
+enum { LP_SAVE_APPEND = 1, LP_SAVE_DECRYPT = 2 };
 /* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are
    appended, so signatures stay valid. The file the document was opened from is appended to in place
    (LP_ERR_IO if it changed on disk); any other path gets the whole file. The document then stands for the
@@ -857,6 +857,12 @@ LP_API lp_status lp_document_save(lp_document* doc, const char* path);
 /* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
    size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
 LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
+   cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier
+   revisions and the signatures over them are not kept. An encrypted document stays encrypted with its
+   passwords and permissions unless 'flags' has LP_SAVE_DECRYPT. The document keeps standing for the file it
+   was opened from, with its edits unsaved there. */
+LP_API lp_status lp_document_save_copy(lp_document* doc, const char* path, uint32_t flags);
 
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;

@@ -230,7 +230,7 @@ TEST_CASE("edit: pressure, highlighter and several strokes") {
     lp_context_destroy(ctx);
 }
 
-TEST_CASE("edit: documents that take no edits") {
+TEST_CASE("edit: permissions of encrypted documents, damaged files") {
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     lp_ink_style st;
@@ -251,12 +251,14 @@ TEST_CASE("edit: documents that take no edits") {
     CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "owner", nullptr, nullptr, &doc) == LP_OK);
     CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
     lp_document_close(doc);
-    // Broken cross-reference data: repaired on open, so not edited.
+    // Broken cross-reference data: repaired on open, so edited but not appended to (saved as a copy).
     std::string pdf = twoPages(false);
     pdf.replace(pdf.find("startxref") + 10, 1, "9");
     CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
-    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_ERR_READ_ONLY);
-    CHECK(!lp_document_is_dirty(doc));
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    const std::string out = std::string(LAMINA_TEST_TMP_DIR) + "/edit-damaged.pdf";
+    CHECK(lp_document_save(doc, out.c_str()) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_is_dirty(doc));
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
@@ -950,5 +952,168 @@ TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") 
                 lp_document_close(doc);
             }
         }
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+std::string pageText(lp_document* doc, int index) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return "<no page>";
+    lp_text* t = nullptr;
+    std::string s;
+    if (lp_page_text(page, &t) == LP_OK) {
+        const size_t n = lp_text_utf8(t, 0, lp_text_count(t), nullptr, 0);
+        s.resize(n + 1);
+        lp_text_utf8(t, 0, lp_text_count(t), s.data(), s.size());
+        s.resize(n);
+        lp_text_close(t);
+    }
+    lp_page_close(page);
+    return s;
+}
+
+size_t count(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("edit: a copy written anew, from damaged, updated and encrypted documents") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy-src.pdf";
+    const std::string copy = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy.pdf";
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 1;
+    st.width = 6;
+    lp_ink_stroke s{kLine, nullptr, 3};
+
+    // Damaged: edited, not appended to, saved as a copy that opens without repairs.
+    std::string pdf = twoPages(false);
+    pdf.replace(pdf.find("startxref") + 10, 1, "9");
+    writeFile(path, pdf);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_repairs(doc, nullptr, 0) > 0);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    CHECK(lp_document_is_dirty(doc));  // the document still stands for the damaged file
+    CHECK(readFile(path) == pdf);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        CHECK(annots(doc, 0).size() == 1);
+        CHECK(reddish(pixelAt(doc, 0, 50, 50)));
+        lp_document_close(doc);
+    }
+
+    // A page tree with a page listed twice, a loop and a wrong count: the copy has a sound tree with the same pages.
+    {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R 3 0 R 2 0 R 4 0 R] /Count 7 /MediaBox [0 0 100 100] /Rotate 90 >>");
+        b.add("<< /Type /Page /Parent 2 0 R >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 80] >>");
+        writeFile(path, b.build());
+    }
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_complete_pages(doc) == LP_OK);
+    CHECK(lp_document_repairs(doc, nullptr, 0) > 0);
+    lp_document_info before;
+    lp_document_info_init(&before);
+    lp_document_get_info(doc, &before);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_complete_pages(doc) == LP_OK);
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        lp_document_info after;
+        lp_document_info_init(&after);
+        lp_document_get_info(doc, &after);
+        CHECK(after.page_count == before.page_count);
+        lp_page_box box;
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
+        CHECK(box.x1 == 100 && box.rotate == 90);  // inherited, now its own
+        CHECK(lp_document_page_box(doc, after.page_count - 1, &box) == LP_OK);
+        CHECK(box.x1 == 50 && box.y1 == 80);
+        lp_document_close(doc);
+    }
+
+    // Updated twice: the copy has one revision and the same content.
+    writeFile(path, twoPages(true));
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    lp_document_close(doc);
+    const std::string written = readFile(copy);
+    CHECK(count(written, "%%EOF") == 1);
+    CHECK(count(written, "startxref") == 1);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        CHECK(annots(doc, 0).size() == 1 && annots(doc, 1).size() == 1);
+        CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+        lp_document_close(doc);
+    }
+
+    // Encrypted: kept encrypted, or written plain on request; the page text reads the same.
+    struct F {
+        const unsigned char* data;
+        size_t size;
+    } files[] = {{kPdfRc4_40, sizeof kPdfRc4_40},
+                 {kPdfRc4_128, sizeof kPdfRc4_128},
+                 {kPdfAes128, sizeof kPdfAes128},
+                 {kPdfAes256, sizeof kPdfAes256}};
+    for (const F& f : files) {
+        writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
+        CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+        if (!doc) continue;
+        const std::string text = pageText(doc, 0);
+        CHECK(!text.empty());
+        lp_markup m;
+        lp_markup_init(&m, LP_MARKUP_NOTE);
+        const float pt[2] = {10, 10};
+        m.points = pt, m.point_count = 1;
+        m.contents = "secreto";
+        CHECK(lp_document_add_markup(doc, 0, &m, nullptr, 0) == LP_OK);
+        CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+        lp_document* again = nullptr;
+        CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &again) == LP_ERR_PASSWORD);
+        CHECK(lp_document_open_file(ctx, copy.c_str(), "owner", &again) == LP_OK);
+        if (again) {
+            CHECK(pageText(again, 0) == text);
+            const std::vector<AnnotInfo> a = annotInfos(again);
+            CHECK(a.size() == 1 && a[0].contents == "secreto");
+            lp_document_close(again);
+        }
+        CHECK(lp_document_save_copy(doc, copy.c_str(), LP_SAVE_DECRYPT) == LP_OK);
+        CHECK(readFile(copy).find("secreto") != std::string::npos);  // in the clear
+        CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &again) == LP_OK);
+        if (again) {
+            lp_document_info info;
+            lp_document_info_init(&info);
+            CHECK(lp_document_get_info(again, &info) == LP_OK);
+            CHECK(!info.encrypted);
+            CHECK(pageText(again, 0) == text);
+            CHECK(annotInfos(again).size() == 1);
+            lp_document_close(again);
+        }
+        lp_document_close(doc);
+    }
+    CHECK(lp_document_save_copy(nullptr, copy.c_str(), 0) == LP_ERR_ARGUMENT);
     lp_context_destroy(ctx);
 }

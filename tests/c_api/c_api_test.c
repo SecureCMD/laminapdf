@@ -618,6 +618,10 @@ int main(void) {
             CHECK(lp_document_set_field(doc, "none", "x") == LP_ERR_ARGUMENT); /* no form */
             CHECK(lp_document_set_field_values(doc, "none", vals, 1) == LP_ERR_ARGUMENT);
         }
+        CHECK(lp_document_undo_count(doc) == 3);
+        CHECK(lp_document_undo(doc, NULL) == LP_OK);
+        CHECK(lp_document_redo(doc, NULL) == LP_OK);
+        CHECK(lp_document_save_copy(doc, NULL, LP_SAVE_DECRYPT) == LP_ERR_ARGUMENT);
         CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK);
         CHECK(lp_page_annots(page, &annots) == LP_OK);
         CHECK(lp_annots_count(annots) >= 2);

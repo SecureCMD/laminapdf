@@ -105,9 +105,14 @@ public:
     bool encrypted() const { return security_ != nullptr; }
     // Encrypted and opened without the owner password: the /P permission bits that apply; otherwise -1 (all).
     int32_t permissions() const;
-    // 'v' as written under object 'num' of an encrypted file: its strings and stream data encrypted. 'v'
-    // itself when the document is not encrypted. Under editLock().
-    Obj encryptForWrite(const Obj& v, uint32_t num, uint16_t gen);
+    // The encryption dictionary with its entries resolved, and the trailer's /ID, as read to authenticate (raw,
+    // never decrypted); null objects when not encrypted.
+    const Obj& encryptionDict() const { return encryptDict_; }
+    const Obj& encryptionId() const { return encryptId_; }
+    // 'v' as written under object 'num' of an encrypted file: its strings and stream data encrypted; with
+    // 'encrypt' false, its stream data decrypted instead (strings are held decrypted). 'v' itself when the
+    // document is not encrypted. Under editLock().
+    Obj encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool encrypt = true);
     bool repaired() const { return repaired_; }
     // How many times each kind of damage has been found so far. Objects and streams are read as they are
     // needed, so counts grow as the document is used. Thread-safe.
@@ -272,7 +277,8 @@ private:
     Obj trailer_;
     bool repaired_ = false;
     std::unique_ptr<StandardSecurity> security_;
-    uint32_t encryptNum_ = 0;  // the encryption dictionary's object, which is never decrypted
+    uint32_t encryptNum_ = 0;
+    Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;
     std::vector<Page> eager_;  // used instead of index_ when the tree has direct (unreferenced) nodes
     std::unordered_map<uint32_t, int> pageOfRef_;      // built by pageIndex

@@ -405,6 +405,37 @@ TEST_CASE("view: a new layout or new render settings drop the old tiles") {
     lp_view_destroy(v);
 }
 
+TEST_CASE("view: pages moved while their tiles render") {
+    Fixture f(3);
+    if (!f.doc) return;
+    for (int round = 0; round < 8; ++round) {
+        App app;
+        lp_view* v = makeView(f.doc, app, size_t(64) << 20);
+        if (!v) return;
+        auto rects = column(3);
+        CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.width = 200, vp.height = 900, vp.scale = 2 + round % 3;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        // Moved at once (same size), while the first tiles are being drawn; then again.
+        for (int i = 0; i < 3; ++i) rects[size_t(4 * i)] += 37 + round;
+        CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+        for (int i = 0; i < 3; ++i) rects[size_t(4 * i + 1)] += 11;
+        CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+        uint32_t state = 0;
+        const auto list = app.settle(v, &state, 0);
+        for (const lp_view_draw& d : list) {
+            auto it = app.held.find(d.id);
+            if (it == app.held.end()) continue;
+            const double* r = &rects[size_t(4 * it->second.page)];
+            CHECK((d.x >= r[0] - 1e-6 && d.y >= r[1] - 1e-6 && d.x + d.width <= r[0] + r[2] + 1e-6 &&
+                   d.y + d.height <= r[1] + r[3] + 1e-6));
+        }
+        lp_view_destroy(v);
+    }
+}
+
 TEST_CASE("view: destroyed while working, and bad arguments") {
     Fixture f(30);
     if (!f.doc) return;

@@ -36,6 +36,7 @@ add_library(lamina_core STATIC
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp
+  content/parlex.cpp
   displaylist/compact.cpp
   raster/raster.cpp
   raster/looks.cpp)

@@ -79,6 +79,9 @@ class Context(
         Document(Native.documentOpenFd(it, fd, password?.cString()))
     }
 
+    /** A [Loader] for a file of [length] bytes that arrives in pieces. */
+    fun loader(length: Long): Loader = withHandle { Loader(Native.loaderCreate(it, length), length) }
+
     /** Opens a document from [reader], read whole into memory. The reader is closed in every case. */
     fun open(reader: DocumentReader, password: String? = null): Document {
         val h: Long

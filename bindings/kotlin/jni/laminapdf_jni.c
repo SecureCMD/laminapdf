@@ -2450,6 +2450,106 @@ static int bitmap_fits(jint width, jint height, jint stride, jlong capacity) {
            (int64_t)stride * height <= (int64_t)capacity;
 }
 
+/* ---- loading in pieces -------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(loaderCreate)(JNIEnv* env, jclass cls, jlong ctx, jlong length) {
+    lp_loader* l = NULL;
+    lp_status s;
+    (void)cls;
+    if (length < 0) {
+        throw_message(env, LP_ERR_ARGUMENT, "negative length");
+        return 0;
+    }
+    s = lp_loader_create(PTR(lp_context, ctx), (uint64_t)length, &l);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(l);
+}
+
+JNIEXPORT void FN(loaderDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_loader_destroy(PTR(lp_loader, h));
+}
+
+JNIEXPORT void FN(loaderAdd)(JNIEnv* env, jclass cls, jlong h, jlong offset, jbyteArray data, jint from, jint count) {
+    jbyte* b;
+    lp_status s;
+    (void)cls;
+    if (offset < 0 || from < 0 || count < 0 || from > (*env)->GetArrayLength(env, data) - count) {
+        throw_message(env, LP_ERR_ARGUMENT, "offset or count out of range");
+        return;
+    }
+    b = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
+    if (!b) return;
+    s = lp_loader_add(PTR(lp_loader, h), (uint64_t)offset, b + from, (size_t)count);
+    (*env)->ReleasePrimitiveArrayCritical(env, data, b, JNI_ABORT);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlongArray FN(loaderNeeded)(JNIEnv* env, jclass cls, jlong h) {
+    lp_loader* l = PTR(lp_loader, h);
+    size_t n = lp_loader_needed(l, NULL, 0), i;
+    lp_byte_range* r = (lp_byte_range*)malloc((n ? n : 1) * sizeof *r);
+    jlong* v;
+    jlongArray out;
+    (void)cls;
+    if (!r) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    n = lp_loader_needed(l, r, n);  /* fewer if bytes arrived in between */
+    v = (jlong*)malloc((n ? 2 * n : 1) * sizeof *v);
+    if (!v) {
+        free(r);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        v[2 * i] = (jlong)r[i].offset;
+        v[2 * i + 1] = (jlong)r[i].length;
+    }
+    out = (*env)->NewLongArray(env, (jsize)(2 * n));
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, (jsize)(2 * n), v);
+    free(v);
+    free(r);
+    return out;
+}
+
+JNIEXPORT jlong FN(loaderReceived)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jlong)lp_loader_received(PTR(lp_loader, h));
+}
+
+/* 0 while bytes are missing. */
+JNIEXPORT jlong FN(loaderOpen)(JNIEnv* env, jclass cls, jlong h, jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_status s;
+    int failed = 0;
+    char* pw = cstring(env, password, &failed);
+    (void)cls;
+    if (failed) return 0;
+    s = lp_loader_open(PTR(lp_loader, h), pw, &doc);
+    free(pw);
+    if (s == LP_ERR_PENDING) return 0;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
+JNIEXPORT jboolean FN(documentPageReady)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    const lp_status s = lp_document_page_ready(PTR(lp_document, h), index);
+    (void)cls;
+    if (s == LP_ERR_PENDING) return JNI_FALSE;
+    if (s != LP_OK) throw_status(env, s);
+    return s == LP_OK ? JNI_TRUE : JNI_FALSE;
+}
+
 /* ---- display profile ---------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(displayProfileCreate)(JNIEnv* env, jclass cls, jbyteArray icc) {

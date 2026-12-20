@@ -206,14 +206,15 @@ const lp_page_box& boxOf(lp_view* v, int page) {
     if (!v->boxRead[size_t(page)]) {
         lp_page_box b;
         lp_page_box_init(&b);
-        if (lp_document_page_box(v->doc, page, &b) != LP_OK) {
+        const lp_status st = lp_document_page_box(v->doc, page, &b);
+        if (st != LP_OK) {
             b.x0 = b.y0 = 0;
             b.x1 = 612;
             b.y1 = 792;
             b.rotate = 0;
         }
         v->boxes[size_t(page)] = b;
-        v->boxRead[size_t(page)] = 1;
+        v->boxRead[size_t(page)] = st != LP_ERR_PENDING;  // read again once its bytes are in
     }
     return v->boxes[size_t(page)];
 }
@@ -455,7 +456,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
             lo.text = 0;
             lo.cancel = cancel;
             st = lp_page_load(v->doc, key.page, &lo, &slot->page);
-            if (st != LP_OK && st != LP_ERR_CANCELLED) slot->failed = true;
+            if (st != LP_OK && st != LP_ERR_CANCELLED && st != LP_ERR_PENDING) slot->failed = true;
             loadUs = since(loadStart);
         }
         failed = slot->failed;
@@ -509,7 +510,9 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
             ++v->pageLoads;
             v->pageLoadMicros += loadUs;
         }
-        if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
+        if (st == LP_ERR_PENDING) {
+            // Not received yet: no tile; asked for again by the next update.
+        } else if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
             ++v->cancelled;
         } else if (st == LP_OK && !v->tiles.count(key)) {
             if (fromDisk) {

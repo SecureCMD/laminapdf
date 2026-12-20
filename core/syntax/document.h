@@ -95,6 +95,14 @@ public:
     // The page's box and rotation (as in page(i)) without parsing the page object. False when out of range.
     bool pageBox(size_t i, double box[4], int& rotate);
     bool pagesComplete() const { return walk_ == nullptr; }
+    // A document opened from a source whose bytes are still arriving (ByteSource::partial). Objects whose
+    // bytes are missing resolve to null, are not cached, and their bytes are asked for (ByteSource::want).
+    bool incomplete() const { return sparse_ && source_->partial(); }
+    // Whether page i and everything it draws with have been received; asks for what is missing. True for a
+    // complete document.
+    bool pageAvailable(size_t i);
+    // False while bytes are missing, and asks for all of them.
+    bool requireComplete();
     // Walks the rest of the page tree (e.g. in idle time, before jumping far into a long document).
     void completePages();
     // The index of the page a destination names: a page reference, a page dictionary, or (in damaged files) a
@@ -210,10 +218,18 @@ private:
     // One section at 'off' (a table with its trailer, or a stream); 'hybridStream': the /XRefStm of a table.
     bool loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream = false);
     // With 'rec', the entries are recorded there and the cross-reference table is left as it is.
-    bool loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec = nullptr);
+    bool loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec = nullptr, const uint8_t* end = nullptr);
     bool loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec = nullptr);
     bool revisionSection(uint64_t off, Obj& trailer, std::vector<RevisionEntry>& rec, bool hybridStream = false);
     bool repair();
+    // Partial sources: missing bytes asked for (counted in misses_), the whole file, the end of the bytes of
+    // the object at 'off', the objects reachable from 'from'.
+    void want(uint64_t off, uint64_t n);
+    void wantAll() { want(0, size_); }
+    bool pending(std::string& err);
+    void prefetchLinearized();
+    uint64_t objectEnd(uint64_t off);
+    void reach(const Obj& from, uint32_t page, std::unordered_set<uint32_t>& seen);
     // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
     void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
     bool objectHeaderAt(uint64_t off, uint32_t num);
@@ -251,6 +267,9 @@ private:
     void resetCaches();
 
     std::unique_ptr<ByteSource> source_;
+    bool sparse_ = false;                  // opened from a partial source
+    uint64_t misses_ = 0;                  // objects or sections found missing (under mu_, or while opening)
+    std::vector<uint64_t> bounds_;         // sorted offsets of objects and sections (partial sources)
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
     std::pmr::monotonic_buffer_resource arena_;

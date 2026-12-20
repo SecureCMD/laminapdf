@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -1361,3 +1362,287 @@ TEST_CASE("c api: visual diff of two pages") {
     lp_context_destroy(ctx);
 }
 
+
+// ---- loading in pieces
+
+namespace {
+
+// Serves a document's bytes to a loader on request, counting the requests.
+struct Remote {
+    std::string bytes;
+    lp_loader* loader = nullptr;
+    int rounds = 0;
+    // Hands in every range the loader asks for; false when it asks for nothing.
+    bool serve() {
+        const size_t n = lp_loader_needed(loader, nullptr, 0);
+        if (n == 0) return false;
+        std::vector<lp_byte_range> r(n);
+        CHECK(lp_loader_needed(loader, r.data(), n) == n);
+        for (const lp_byte_range& g : r) {
+            CHECK(g.length > 0 && g.offset + g.length <= bytes.size());
+            CHECK(lp_loader_add(loader, g.offset, bytes.data() + g.offset, size_t(g.length)) == LP_OK);
+        }
+        ++rounds;
+        return true;
+    }
+    // Calls 'step' until it stops answering LP_ERR_PENDING, serving what is asked for in between.
+    lp_status until(const std::function<lp_status()>& step) {
+        for (int k = 0; k < 64; ++k) {
+            const lp_status s = step();
+            if (s != LP_ERR_PENDING) return s;
+            if (!serve()) return LP_ERR_PENDING;  // pending with nothing asked for
+        }
+        return LP_ERR_PENDING;
+    }
+};
+
+std::vector<uint32_t> drawPage(lp_document* doc, int index) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return {};
+    const double m[6] = {0.5, 0, 0, -0.5, 0, 100};
+    std::vector<uint32_t> px = render(page, 100, 100, m, 1);
+    lp_page_close(page);
+    return px;
+}
+
+// A drawing operator list of about 'kb' kilobytes.
+std::string bulk(int kb, int seed) {
+    std::string s = "0.2 w 0 0 0.6 RG ";
+    char line[64];
+    for (int i = 0; s.size() < size_t(kb) * 1024; ++i) {
+        std::snprintf(line, sizeof line, "%d %d m %d %d l S\n", (i * 37 + seed) % 200, (i * 53) % 200,
+                      (i * 11 + seed) % 200, (i * 29 + 7) % 200);
+        s += line;
+    }
+    return s;
+}
+
+const char* const kColours[] = {"1 0 0", "0 0.6 0", "0 0 1", "1 0.5 0", "0.5 0 0.5", "0 0.5 0.5"};
+
+// Six pages, each with a coloured square and a line of text; page 5 draws 300 KB, the others 4 KB.
+std::string piecesPdf(bool compressed) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int i = 0; i < 6; ++i) kids += std::to_string(4 + 2 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count 6 /MediaBox [0 0 200 200] >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (int i = 0; i < 6; ++i) {
+        b.add("<< /Type /Page /Parent 2 0 R /Contents " + std::to_string(5 + 2 * i) +
+              " 0 R /Resources << /Font << /F1 3 0 R >> >> >>");
+        b.add(streamObj("", bulk(i == 5 ? 300 : 4, i) + kColours[i] + " rg 40 40 80 80 re f BT /F1 20 Tf 30 150 Td (Page " +
+                                std::to_string(i + 1) + ") Tj ET"));
+    }
+    return compressed ? b.buildCompressed() : b.build();
+}
+
+// A linearized file (first page, then the others; a first-page cross-reference after the linearization
+// dictionary, the main one at the end). Page 1 draws 40 KB, page 2 300 KB, page 3 4 KB.
+std::string linearizedPdf() {
+    auto pad = [](uint64_t v) {
+        char b[16];
+        std::snprintf(b, sizeof b, "%010llu", static_cast<unsigned long long>(v));
+        return std::string(b);
+    };
+    const std::string font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    auto page = [&](int contents) {
+        return "<< /Type /Page /Parent 3 0 R /Contents " + std::to_string(contents) +
+               " 0 R /Resources << /Font << /F1 10 0 R >> >> >>";
+    };
+    auto content = [&](int i, int kb) {
+        return streamObj("", bulk(kb, i) + kColours[i] + " rg 40 40 80 80 re f BT /F1 20 Tf 30 150 Td (Page " +
+                                 std::to_string(i + 1) + ") Tj ET");
+    };
+    // 1 linearization, 2 catalog, 3 pages, 4 page 1, 5 its contents, 10 font; then 6, 7 page 2; 8, 9 page 3.
+    const std::vector<std::pair<int, std::string>> first = {
+        {2, "<< /Type /Catalog /Pages 3 0 R >>"},
+        {3, "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 /MediaBox [0 0 200 200] >>"},
+        {4, page(5)}, {5, content(0, 40)}, {10, font}};
+    const std::vector<std::pair<int, std::string>> rest = {{6, page(7)}, {7, content(1, 300)}, {8, page(9)},
+                                                           {9, content(2, 4)}};
+    std::string out;
+    uint64_t L = 0, E = 0, T = 0, mainXref = 0, firstXref = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        std::map<int, uint64_t> offs;
+        out = "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n";
+        offs[1] = out.size();
+        out += "1 0 obj\n<< /Linearized 1 /L " + pad(L) + " /H [0 0] /O 4 /E " + pad(E) + " /N 3 /T " + pad(T) +
+               " >>\nendobj\n";
+        firstXref = out.size();
+        // the first-page section lists objects 1-5 and 10; its offsets come from the first pass
+        std::string x = "xref\n1 5\n";
+        char row[32];
+        static std::map<int, uint64_t> prev;
+        for (int n = 1; n <= 5; ++n) {
+            std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(prev[n]));
+            x += row;
+        }
+        std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(prev[10]));
+        x += "10 1\n" + std::string(row);
+        out += x + "trailer\n<< /Size 11 /Root 2 0 R /Prev " + pad(mainXref) + " >>\nstartxref\n0\n%%EOF\n";
+        for (const auto& [n, body] : first) {
+            offs[n] = out.size();
+            out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+        }
+        E = out.size();
+        for (const auto& [n, body] : rest) {
+            offs[n] = out.size();
+            out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+        }
+        mainXref = T = out.size();
+        out += "xref\n0 1\n0000000000 65535 f \n6 4\n";
+        for (int n = 6; n <= 9; ++n) {
+            std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(offs[n]));
+            out += row;
+        }
+        out += "trailer\n<< /Size 11 >>\nstartxref\n" + std::to_string(firstXref) + "\n%%EOF\n";
+        L = out.size();
+        prev = offs;
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("c api: loading a document in pieces") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+
+    for (bool compressed : {false, true}) {
+        Remote r;
+        r.bytes = piecesPdf(compressed);
+        lp_document* whole = nullptr;
+        CHECK(lp_document_open_memory(ctx, r.bytes.data(), r.bytes.size(), nullptr, nullptr, nullptr, &whole) == LP_OK);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_loader_open(r.loader, nullptr, &doc) == LP_ERR_PENDING);
+        CHECK(lp_loader_needed(r.loader, nullptr, 0) > 0);
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(doc != nullptr);
+        if (!doc) break;
+        lp_document_info info;
+        lp_document_info_init(&info);
+        CHECK(lp_document_get_info(doc, &info) == LP_OK);
+        CHECK(info.page_count == 6 && !info.pages_complete);
+        // a page not received yet
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 2, nullptr, &page) == LP_ERR_PENDING);
+        // page 1, then page 4: what each draws with, not the 300 KB of page 6
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 0); }) == LP_OK);
+        CHECK(drawPage(doc, 0) == drawPage(whole, 0));
+        CHECK(!drawPage(doc, 0).empty());
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 3); }) == LP_OK);
+        CHECK(drawPage(doc, 3) == drawPage(whole, 3));
+        lp_page_box box;
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(doc, 3, &box) == LP_OK && box.x1 == 200);
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        // reading beyond a page waits for the whole file
+        auto search = [&] {
+            return lp_document_search(doc, "Page", nullptr, 0, -1, [](void*, int, int, int) { return 1; }, nullptr,
+                                      nullptr);
+        };
+        CHECK(search() == LP_ERR_PENDING);
+        char print[65];
+        CHECK(lp_document_fingerprint(doc, print) == LP_ERR_PENDING);
+        CHECK(r.until(search) == LP_OK);
+        CHECK(lp_loader_received(r.loader) == r.bytes.size());
+        CHECK(lp_loader_needed(r.loader, nullptr, 0) == 0);
+        CHECK(drawPage(doc, 5) == drawPage(whole, 5));
+        CHECK(lp_document_get_info(doc, &info) == LP_OK && info.page_count == 6);
+        char a[65], b[65];
+        CHECK(lp_document_fingerprint(doc, a) == LP_OK && lp_document_fingerprint(whole, b) == LP_OK);
+        CHECK(std::strcmp(a, b) == 0);
+        // the loader may go before its documents
+        lp_loader_destroy(r.loader);
+        CHECK(drawPage(doc, 2) == drawPage(whole, 2));
+        lp_document_close(doc);
+        CHECK(lp_document_page_ready(whole, 5) == LP_OK);
+        lp_document_close(whole);
+    }
+
+    // linearized: the first page with the open, in two requests
+    {
+        Remote r;
+        r.bytes = linearizedPdf();
+        lp_document* whole = nullptr;
+        CHECK(lp_document_open_memory(ctx, r.bytes.data(), r.bytes.size(), nullptr, nullptr, nullptr, &whole) == LP_OK);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 0); }) == LP_OK);
+        CHECK(r.rounds == 2);
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        CHECK(!drawPage(doc, 0).empty() && drawPage(doc, 0) == drawPage(whole, 0));
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 2); }) == LP_OK);
+        CHECK(drawPage(doc, 2) == drawPage(whole, 2));
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        lp_document_close(doc);
+        lp_document_close(whole);
+        lp_loader_destroy(r.loader);
+    }
+
+    // a damaged cross-reference: repaired once the whole file is in
+    {
+        Remote r;
+        r.bytes = piecesPdf(false);
+        const size_t x = r.bytes.rfind("startxref\n") + 10;
+        r.bytes.replace(x, r.bytes.find('\n', x) - x, "12");
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(lp_loader_received(r.loader) == r.bytes.size());
+        lp_document_info info;
+        lp_document_info_init(&info);
+        CHECK(doc && lp_document_get_info(doc, &info) == LP_OK && info.page_count == 6);
+        CHECK(doc && lp_document_page_ready(doc, 5) == LP_OK);
+        lp_document_close(doc);
+        lp_loader_destroy(r.loader);
+    }
+
+    // pages drawn on one thread while the rest of the file arrives on another
+    {
+        Remote r;
+        r.bytes = piecesPdf(true);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 1); }) == LP_OK);
+        const std::vector<uint32_t> first = drawPage(doc, 1);
+        std::atomic<bool> same{true};
+        std::thread drawer([&] {
+            for (int k = 0; k < 20; ++k)
+                if (drawPage(doc, 1) != first) same = false;
+        });
+        for (size_t at = 0; at < r.bytes.size(); at += 4096)
+            CHECK(lp_loader_add(r.loader, at, r.bytes.data() + at, std::min<size_t>(4096, r.bytes.size() - at)) == LP_OK);
+        drawer.join();
+        CHECK(same.load());
+        CHECK(lp_document_page_ready(doc, 5) == LP_OK);
+        lp_document_close(doc);
+        lp_loader_destroy(r.loader);
+    }
+
+    // arguments; bytes received twice or out of order
+    {
+        lp_loader* l = nullptr;
+        CHECK(lp_loader_create(nullptr, 10, &l) == LP_ERR_ARGUMENT);
+        CHECK(lp_loader_create(ctx, 10, &l) == LP_OK);
+        CHECK(lp_loader_add(l, 8, "abc", 3) == LP_ERR_ARGUMENT);
+        CHECK(lp_loader_add(l, 4, "efgh", 4) == LP_OK);
+        CHECK(lp_loader_add(l, 2, "cdef", 4) == LP_OK);
+        CHECK(lp_loader_received(l) == 6);
+        CHECK(lp_loader_add(l, 0, "abcdefghij", 10) == LP_OK);
+        CHECK(lp_loader_received(l) == 10);
+        lp_document* doc = nullptr;
+        CHECK(lp_loader_open(l, nullptr, &doc) == LP_ERR_FORMAT);
+        CHECK(lp_loader_needed(l, nullptr, 0) == 0);
+        CHECK(lp_loader_needed(nullptr, nullptr, 0) == 0);
+        CHECK(lp_document_page_ready(nullptr, 0) == LP_ERR_ARGUMENT);
+        lp_loader_destroy(l);
+    }
+    lp_context_destroy(ctx);
+}

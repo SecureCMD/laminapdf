@@ -26,6 +26,8 @@ public enum Status
     Cancelled = 7,
     /// <summary>The document takes no such edit or save: its permissions do not allow it, or it was repaired when opened.</summary>
     ReadOnly = 8,
+    /// <summary>Bytes of a document opened from a <see cref="Loader"/> have not arrived yet.</summary>
+    Pending = 9,
 }
 
 /// <summary>A failed call into the library.</summary>

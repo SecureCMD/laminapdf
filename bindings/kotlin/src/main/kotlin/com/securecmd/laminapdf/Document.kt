@@ -379,6 +379,12 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     fun pageIndex(label: String): Int? =
         withHandle { Native.documentPageFromLabel(it, label.cString()) }.takeIf { it >= 0 }
 
+    /**
+     * Whether page [index] and all it draws with have arrived (always, for a document not opened from a [Loader]);
+     * when not, the missing ranges are added to [Loader.needed].
+     */
+    fun isPageReady(index: Int): Boolean = withHandle { Native.documentPageReady(it, index) }
+
     /** Page geometry without interpreting the page. */
     fun pageBox(index: Int): PageBox {
         val v = DoubleArray(5)

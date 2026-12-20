@@ -78,6 +78,9 @@ lp_status fail(lp_status s, const char* msg) { return ::fail(s, msg); }
 namespace {
 
 #define LP_GUARD_BEGIN try {
+// Functions that read beyond one page wait for the whole file of a document opened from a loader.
+#define LP_REQUIRE_WHOLE(d)                                                    \
+    if (!(d)->doc->requireComplete()) return fail(LP_ERR_PENDING, "the document has not been fully received")
 #define LP_GUARD_END                                                    \
     }                                                                   \
     catch (const std::bad_alloc&) {                                     \
@@ -328,6 +331,7 @@ void docRelease(lp_document* d) {
 lp_status openStatus(const std::string& err) {
     if (err.find("password") != std::string::npos) return LP_ERR_PASSWORD;
     if (err.find("unsupported") != std::string::npos) return LP_ERR_UNSUPPORTED;
+    if (err.find("not been received") != std::string::npos) return LP_ERR_PENDING;
     return LP_ERR_FORMAT;
 }
 
@@ -1083,6 +1087,69 @@ lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const cha
 
 void lp_document_close(lp_document* doc) { docRelease(doc); }
 
+struct lp_loader {
+    lp_context* ctx = nullptr;
+    std::shared_ptr<PartialSource> src;
+};
+
+lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out) {
+    if (!ctx || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_loader>();
+    l->src = PartialSource::create(length);
+    if (!l->src) return fail(LP_ERR_MEMORY, "document larger than memory");
+    l->ctx = ctx;
+    ctx->refs.fetch_add(1);
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_loader_destroy(lp_loader* l) {
+    if (!l) return;
+    lp_context* ctx = l->ctx;
+    delete l;
+    ctxRelease(ctx);
+}
+
+lp_status lp_loader_add(lp_loader* l, uint64_t offset, const void* data, size_t count) {
+    if (!l || (!data && count)) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (!l->src->add(offset, static_cast<const uint8_t*>(data), count))
+        return fail(LP_ERR_ARGUMENT, "bytes beyond the end of the file");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_loader_needed(lp_loader* l, lp_byte_range* out, size_t max) {
+    if (!l) return 0;
+    try {
+        const auto w = l->src->wanted();
+        for (size_t i = 0; i < w.size() && i < max && out; ++i) out[i] = {w[i].first, w[i].second};
+        return w.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+uint64_t lp_loader_received(lp_loader* l) { return l ? l->src->received() : 0; }
+
+lp_status lp_loader_open(lp_loader* l, const char* password, lp_document** out) {
+    if (!l || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return openSource(l->ctx, shareSource(l->src), password, out);
+    LP_GUARD_END
+}
+
+lp_status lp_document_page_ready(lp_document* d, int index) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    return LP_OK;
+    LP_GUARD_END
+}
+
 void lp_document_info_init(lp_document_info* i) {
     if (!i) return;
     std::memset(i, 0, sizeof *i);
@@ -1166,6 +1233,7 @@ lp_status lp_document_viewer_prefs(lp_document* d, lp_viewer_prefs* out) {
 lp_status lp_document_complete_pages(lp_document* d) {
     if (!d) return fail(LP_ERR_ARGUMENT, "null document");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     d->doc->completePages();
     return LP_OK;
     LP_GUARD_END
@@ -1182,7 +1250,9 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     Page p;
-    if (!d->doc->pageBox(size_t(index), p.box, p.rotate)) return fail(LP_ERR_FORMAT, "page not found");
+    if (!d->doc->pageBox(size_t(index), p.box, p.rotate))
+        return d->doc->incomplete() ? fail(LP_ERR_PENDING, "the page has not been received yet")
+                                    : fail(LP_ERR_FORMAT, "page not found");
     boxOf(p, out);
     return LP_OK;
     LP_GUARD_END
@@ -1209,6 +1279,7 @@ lp_status lp_document_thumbnail_size(lp_document* d, int index, int* width, int*
     *width = *height = 0;
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     if (const Stream* s = thumbOf(d, index)) {
         std::shared_lock<std::shared_mutex> lk(d->use);
         const ImageEntry* ie = d->images->get(*d->doc, s);
@@ -1228,6 +1299,7 @@ lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     const Stream* s = thumbOf(d, index);
     if (!s) return fail(LP_ERR_FORMAT, "the page has no thumbnail");
     std::shared_lock<std::shared_mutex> lk(d->use);
@@ -1343,6 +1415,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         return fail(LP_ERR_ARGUMENT, "unknown intent");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     auto pg = std::make_unique<lp_page>();
     pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
@@ -2223,6 +2296,7 @@ extern "C" {
 lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
                              lp_search_found found, void* user, lp_cancel* cancel) {
     if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
     return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage&, size_t f, size_t k) {
         return found(user, p, int(f), int(k)) != 0;
     });
@@ -2232,6 +2306,7 @@ lp_status lp_document_search_snippets(lp_document* d, const char* query, const l
                                       int last, int context, lp_search_snippet_found found, void* user,
                                       lp_cancel* cancel) {
     if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
     return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage& tp, size_t f, size_t k) {
         size_t at = 0, len = 0;
         const std::string s = tp.snippet(f, k, size_t(std::max(0, context)), at, len);
@@ -2268,6 +2343,7 @@ void lp_link_init(lp_link* l) {
 lp_status lp_document_outline(lp_document* d, lp_outline** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto o = std::make_unique<lp_outline>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -2369,6 +2445,7 @@ int lp_links_hit(const lp_links* l, double x, double y) {
 lp_status lp_document_find_dest(lp_document* d, const char* name, lp_action* out) {
     if (!d || !name || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     Action a;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -2448,6 +2525,7 @@ void fingerprintOf(uint64_t n, const std::function<void(uint64_t, uint64_t, std:
 lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> lk(d->printMu);
     if (!d->printValid) {
         std::lock_guard<std::mutex> sk(d->saveMu);
@@ -2746,6 +2824,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
                               const lp_ink_style* style, char* id, size_t idCap) {
     if (!d || !strokes || count <= 0 || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     InkPoints pts;
     for (int i = 0; i < count; ++i) {
         const lp_ink_stroke& k = strokes[i];
@@ -2792,6 +2871,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
 lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, const lp_ink_style* style) {
     if (!d || !id || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2836,6 +2916,7 @@ lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, co
 lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
     if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -3180,6 +3261,7 @@ lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, c
     const KindInfo* info = nullptr;
     if (!d || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -3219,6 +3301,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
     const KindInfo* info = nullptr;
     if (!d || !id || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -3247,6 +3330,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
 lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* id, const char* contents) {
     if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -3600,6 +3684,7 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
 lp_status lp_document_set_field(lp_document* d, const char* name, const char* value) {
     if (!d || !name) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::vector<std::string> v;
     v.emplace_back(value ? value : "");
     return setField(d, name, v);
@@ -3610,6 +3695,7 @@ lp_status lp_document_set_field_values(lp_document* d, const char* name, const c
     if (!d || !name || count < 0 || (count > 0 && !values) || count > (1 << 16))
         return fail(LP_ERR_ARGUMENT, "null argument or bad count");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::vector<std::string> v;
     for (int i = 0; i < count; ++i) {
         if (!values[i]) return fail(LP_ERR_ARGUMENT, "null value");
@@ -3709,6 +3795,7 @@ bool writeWhole(lp_document* d, int fd, const std::string& update) {
 lp_status lp_document_save(lp_document* d, const char* path) {
     if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string update;
     uint64_t xref = 0;
@@ -3790,6 +3877,7 @@ lp_status lp_document_save(lp_document* d, const char* path) {
 lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
     if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string bytes, err;
     {
@@ -3829,6 +3917,7 @@ lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
     return fail(LP_ERR_UNSUPPORTED, "file descriptors are not supported on this platform");
 #else
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string update;
     uint64_t xref = 0;
@@ -4126,6 +4215,7 @@ int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
 lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto a = std::make_unique<lp_attachments>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4174,6 +4264,7 @@ void lp_font_init(lp_font* f) {
 lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto r = std::make_unique<lp_fonts>();
     FontCollector fc(*d->doc);
     // The page count is read again on each step: it is final once the page tree walk has reached the end.
@@ -4241,6 +4332,7 @@ void lp_form_info_init(lp_form_info* f) {
 lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
     if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or form info size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     FormInfo x;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4275,6 +4367,7 @@ void lp_field_widget_init(lp_field_widget* w) {
 lp_status lp_document_form(lp_document* d, lp_form** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto f = std::make_unique<lp_form>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4354,6 +4447,7 @@ static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t
 lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_signatures>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4426,6 +4520,7 @@ lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signatur
 lp_status lp_document_revisions(lp_document* d, lp_revisions** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto r = std::make_unique<lp_revisions>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4466,6 +4561,7 @@ lp_status lp_revisions_get(const lp_revisions* r, int i, lp_revision* out) {
 lp_status lp_document_open_revision(lp_document* d, int i, const char* password, lp_document** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     uint64_t end = 0;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4594,6 +4690,7 @@ int lp_text_find_mcid(const lp_text* t, int mcid, int start, int* first, int* co
 lp_status lp_document_structure(lp_document* d, lp_structure** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_structure>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -4670,6 +4767,7 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
     if (!d || !found) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     Chunker::Options co;
     if (o) {
         co.sections = o->mode == LP_CHUNK_SECTIONS;

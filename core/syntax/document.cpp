@@ -247,6 +247,40 @@ bool Document::pageRef(size_t i, RefId& out) {
 }
 
 bool Document::load(std::string& err, const std::string& password) {
+    sparse_ = source_->partial();
+    if (sparse_) {
+        // Missing bytes are asked for; the open fails until they arrive.
+        prefetchLinearized();
+        if (!loadXref(err)) return pending(err);
+        for (const XEntry& e : xref_)
+            if (e.type == 1) bounds_.push_back(e.off);
+        bounds_.push_back(size_);
+        std::sort(bounds_.begin(), bounds_.end());
+        bounds_.erase(std::unique(bounds_.begin(), bounds_.end()), bounds_.end());
+        if (!setupEncryption(password, err)) return misses_ ? pending(err) : false;
+        loadPages();
+        if (misses_ || pageCount() == 0) return pending(err);
+        // What drawing reads from the catalog besides the page tree, and the document's information, labels and
+        // viewer preferences.
+        if (const Dict* root = catalog()) {
+            std::unordered_set<uint32_t> seen;
+            if (const Obj* info = trailer_.d->get("Info")) reach(*info, 0, seen);
+            for (const char* key : {"ViewerPreferences", "PageLabels", "Metadata"})
+                if (const Obj* v = root->get(key)) reach(*v, 0, seen);
+            for (const char* key : {"OCProperties", "OutputIntents", "AcroForm"})
+                if (const Obj* v = root->get(key)) {
+                    if (strcmp(key, "AcroForm") != 0) {
+                        reach(*v, 0, seen);
+                        continue;
+                    }
+                    if (const Dict* af = dictOf(*v))  // the fields are reached from the pages' widgets
+                        for (const auto& kv : af->v)
+                            if (kv.first != "Fields") reach(kv.second, 0, seen);
+                }
+        }
+        if (misses_) return pending(err);
+        return true;
+    }
     if (!loadXref(err) && !repair()) {
         err = "cross-reference table missing and repair failed";
         return false;
@@ -267,6 +301,119 @@ bool Document::load(std::string& err, const std::string& password) {
         return false;
     }
     return true;
+}
+
+bool Document::pending(std::string& err) {
+    if (!misses_) wantAll();
+    err = "the file has not been received yet";
+    return false;
+}
+
+void Document::want(uint64_t off, uint64_t n) {
+    ++misses_;
+    source_->want(off, n);
+}
+
+// Asks for the first part of a linearized file and its main cross-reference section.
+void Document::prefetchLinearized() {
+    const uint64_t head = std::min<uint64_t>(size_, 1024);
+    if (!source_->has(0, head)) {
+        source_->want(0, head);
+        return;
+    }
+    const uint8_t* end = data_ + head;
+    const uint8_t* p = data_;
+    for (int k = 0; k < 2 && p < end; ++k) {  // the header line and its comment line
+        while (p < end && *p != '\n' && *p != '\r') ++p;
+        while (p < end && (*p == '\n' || *p == '\r')) ++p;
+    }
+    Parser ps{p, end, &arena_};
+    while (ps.p < end && *ps.p == '%') {
+        while (ps.p < end && *ps.p != '\n' && *ps.p != '\r') ++ps.p;
+        ps.skipWs();
+    }
+    int64_t num, gen;
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return;
+    Obj o = ps.parse();
+    if (o.t != ObjType::Dct || !o.d->get("Linearized")) return;
+    auto num64 = [&](const char* k) -> uint64_t {
+        const Obj* v = o.d->get(k);
+        return v && v->isNum() && v->num() > 0 ? uint64_t(v->num()) : 0;
+    };
+    const uint64_t L = num64("L"), E = num64("E"), T = num64("T");
+    if (L != size_ || !E || E > size_) return;  // not linearized as the file is now (updated since)
+    source_->want(0, E);
+    if (T && T < size_) source_->want(T, size_ - T);
+}
+
+// Bytes of the object at 'off' run to the next object or section the cross-reference knows.
+uint64_t Document::objectEnd(uint64_t off) {
+    auto it = std::upper_bound(bounds_.begin(), bounds_.end(), off);
+    return it == bounds_.end() ? size_ : *it;
+}
+
+// Resolves every object reachable from 'from', without entering page tree nodes, pages other than object
+// 'page', or annotations of other pages. Missing objects are asked for.
+void Document::reach(const Obj& from, uint32_t page, std::unordered_set<uint32_t>& seen) {
+    auto container = [](const Obj& v) {
+        return v.t == ObjType::Ref || v.t == ObjType::Dct || v.t == ObjType::Arr;
+    };
+    std::vector<Obj> stack{from};
+    for (size_t budget = size_t(1) << 22; !stack.empty() && budget; --budget) {
+        Obj o = stack.back();
+        stack.pop_back();
+        bool isPage = false;  // object 'page' itself
+        if (o.t == ObjType::Ref) {
+            if (!seen.insert(o.ref.num).second) continue;
+            isPage = page && o.ref.num == page;
+            o = resolveRef(o.ref);  // null when missing: asked for
+        }
+        const Dict* d = o.t == ObjType::Dct ? o.d : o.t == ObjType::Strm ? o.s->dict : nullptr;
+        if (d) {
+            if (const Obj* type = d->get("Type"); type && (type->isName("Pages") || (type->isName("Page") && !isPage)))
+                continue;
+            if (const Obj* pg = d->get("P"); pg && pg->t == ObjType::Ref && pg->ref.num != page && d->get("Subtype"))
+                continue;  // an annotation of another page
+            for (const auto& kv : d->v)
+                if (container(kv.second)) stack.push_back(kv.second);
+        } else if (o.t == ObjType::Arr) {
+            for (const Obj& v : o.a->v)
+                if (container(v)) stack.push_back(v);
+        }
+    }
+}
+
+bool Document::requireComplete() {
+    if (!incomplete()) return true;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    wantAll();
+    return false;
+}
+
+bool Document::pageAvailable(size_t i) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!incomplete()) return true;
+    const uint64_t m0 = misses_;
+    const PageEntry* e = entryFor(i);
+    if (!e) {
+        if (misses_ == m0) wantAll();
+        return false;
+    }
+    const PageEntry entry = *e;
+    std::unordered_set<uint32_t> seen;
+    Obj r;
+    r.t = ObjType::Ref;
+    r.ref = entry.page;
+    reach(r, entry.page.num, seen);
+    if (entry.resKind == 1) {
+        r.ref = entry.res;
+        reach(r, entry.page.num, seen);
+    } else if (entry.resKind == 2) {  // a direct /Resources of a tree node
+        r.ref = entry.res;
+        if (const Dict* holder = dictOf(r))
+            if (const Obj* ro = holder->get("Resources")) reach(*ro, entry.page.num, seen);
+    }
+    return misses_ == m0;
 }
 
 // Last resort for a rebuilt file whose catalog leads to no page: another catalog of the file, else the page
@@ -356,6 +503,10 @@ bool Document::loadXref(std::string& err) {
         return false;
     }
     const size_t tail = std::min<size_t>(size_, 2048);
+    if (incomplete() && !source_->has(size_ - tail, tail)) {
+        want(size_ - tail, tail);
+        return false;
+    }
     const uint8_t* s = data_ + size_ - tail;
     const uint8_t* found = nullptr;
     for (const uint8_t* q = data_ + size_ - 9;; --q) {
@@ -406,25 +557,49 @@ bool Document::loadXrefChain(uint64_t first) {
         if (!prev || !prev->isNum() || prev->num() <= 0) break;
         off = uint64_t(toInt64(prev->num()));
     }
-    return true;
+    return !(incomplete() && misses_);
 }
 
 bool Document::loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream) {
     if (off >= size_) return false;
-    Parser ps{data_ + off, data_ + size_, &arena_};
+    // Partial sources: read from the bytes received after 'off'; when the section runs past them, more are
+    // asked for.
+    const uint8_t* e = data_ + size_;
+    bool cut = false;
+    if (incomplete()) {
+        const uint64_t n = source_->contiguous(off);
+        if (n == 0) {
+            want(off, 65536);
+            return false;
+        }
+        e = data_ + off + n;
+        cut = off + n < size_;
+    }
+    auto more = [&](uint64_t n) {
+        want(uint64_t(e - data_), std::max<uint64_t>(n, 65536));
+        return false;
+    };
+    Parser ps{data_ + off, e, &arena_};
     ps.skipWs();
     if (!hybridStream && ps.keyword("xref")) {
-        if (!loadXrefTable(ps.p)) return false;
-        const uint8_t* e = data_ + size_;
+        if (cut) {  // a table: its first subsection's entries are 20 bytes each
+            Parser peek = ps;
+            int64_t first, count;
+            if (peek.readInt(first) && peek.readInt(count) && count > 0 &&
+                uint64_t(count) < uint64_t(size_) / 20 && size_t(e - peek.p) < size_t(count) * 20 + 32)
+                return more(uint64_t(count) * 20 + 4096 - uint64_t(e - peek.p));
+        }
+        if (!loadXrefTable(ps.p, nullptr, e)) return cut ? more(0) : false;
         const uint8_t* t = nullptr;
         for (const uint8_t* q = ps.p; q + 7 <= e; ++q)
             if (*q == 't' && memcmp(q, "trailer", 7) == 0) {
                 t = q + 7;
                 break;
             }
-        if (!t) return false;
+        if (!t) return cut ? more(0) : false;
         Parser tp{t, e, &arena_};
         trailer = tp.parse();
+        if (cut && tp.p >= e) return more(0);
         if (trailer.t != ObjType::Dct) return false;
         // A hybrid file: the stream adds the entries of this section that the table leaves out.
         if (const Obj* xs = trailer.d->get("XRefStm"); xs && xs->isNum() && xs->num() > 0) {
@@ -435,7 +610,7 @@ bool Document::loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream) {
         return true;
     }
     int64_t num, gen;
-    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return false;
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return cut ? more(0) : false;
     Obj o = parseIndirectAt(off);
     if (o.t != ObjType::Strm) return false;
     if (!loadXrefStream(o.s)) return false;
@@ -444,9 +619,9 @@ bool Document::loadXrefSection(uint64_t off, Obj& trailer, bool hybridStream) {
     return true;
 }
 
-bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec) {
-    Parser ps{p, data_ + size_, &arena_};
-    const uint8_t* end = data_ + size_;
+bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec, const uint8_t* end) {
+    if (!end) end = data_ + size_;
+    Parser ps{p, end, &arena_};
     for (;;) {
         const uint8_t* save = ps.p;
         int64_t first, count;
@@ -808,6 +983,38 @@ bool Document::relocateObject(uint32_t num, uint64_t off, uint64_t& at) {
 }
 
 Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
+    // Partial sources: the object's bytes must all be in. Before the cross-reference is known (its own
+    // streams), the object is parsed from the bytes received after 'off', and more are asked for when it
+    // runs past them.
+    const uint8_t* end = data_ + size_;
+    bool cut = false;  // 'end' is where the received bytes stop
+    if (incomplete() && off < size_) {
+        if (!bounds_.empty()) {
+            const uint64_t e = objectEnd(off);
+            if (!source_->has(off, e - off)) {
+                want(off, e - off);
+                return Obj();
+            }
+            end = data_ + e;
+            if (expect >= 0 && (expect > int64_t(kMaxObjects) || !objectHeaderAt(off, uint32_t(expect)))) {
+                wantAll();
+                return Obj();
+            }
+        } else {
+            const uint64_t n = source_->contiguous(off);
+            cut = off + n < size_;
+            end = data_ + off + n;
+            if (n == 0) {
+                want(off, 4096);
+                return Obj();
+            }
+        }
+    }
+    auto more = [&](uint64_t upTo) {  // the object runs past the received bytes
+        const uint64_t from = uint64_t(end - data_);
+        want(from, std::max<uint64_t>(upTo > from ? upTo - from : 0, 65536));
+        return Obj();
+    };
     if (expect >= 0 && (expect > int64_t(kMaxObjects) || !objectHeaderAt(off, uint32_t(expect)))) {
         noteRepair(Repair::XrefOffset, uint64_t(expect));
         uint64_t at = 0;
@@ -815,11 +1022,12 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
         off = at;
     }
     if (off >= size_) return Obj();
-    Parser ps{data_ + off, data_ + size_, parse_};
+    Parser ps{data_ + off, end, parse_};
     int64_t num, gen;
-    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return Obj();
+    if (!ps.readInt(num) || !ps.readInt(gen) || !ps.keyword("obj")) return cut ? more(0) : Obj();
     if (num < 0 || num > int64_t(kMaxObjects) || gen < 0 || gen > 65535) return Obj();
     Obj o = ps.parse();
+    if (cut && ps.p >= end) return more(0);
     const bool dec = security_ && uint32_t(num) != encryptNum_;
     if (dec) decryptStrings(o, uint32_t(num), uint32_t(gen));
     Parser look = ps;
@@ -833,13 +1041,19 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
     size_t len = 0;
     bool lenOk = false;
     if (const Obj* l = o.d->get("Length")) {
+        const uint64_t m0 = misses_;
         Obj lv = l->t == ObjType::Ref ? resolveRef(l->ref) : *l;
+        if (misses_ != m0) return Obj();
+        if (cut && lv.isNum() && lv.num() >= 0 && lv.num() > double(ps.end - q) &&
+            lv.num() <= double(data_ + size_ - q))
+            return more(uint64_t(q - data_) + uint64_t(lv.num()) + 64);
         if (lv.isNum() && lv.num() >= 0 && lv.num() <= double(ps.end - q)) {
             len = size_t(lv.num());
             Parser chk{q + len, ps.end, parse_};
             lenOk = chk.keyword("endstream");
         }
     }
+    if (!lenOk && cut) return more(0);
     if (!lenOk) {  // wrong or missing /Length: find "endstream"
         noteRepair(Repair::StreamLength, off);
         const uint8_t* e = ps.end;
@@ -867,9 +1081,10 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
 Document::ObjStm* Document::objStm(uint32_t num) {
     if (objstmIndex_.size() <= num) objstmIndex_.resize(size_t(num) + 1, -1);
     if (objstmIndex_[num] >= 0 && objstms_[size_t(objstmIndex_[num])]) return objstms_[size_t(objstmIndex_[num])].get();
+    const uint64_t m0 = misses_;
     Obj o = resolveRef({num, 0});
     if (o.t != ObjType::Strm) {
-        noteRepair(Repair::ObjectStream, num);
+        if (misses_ == m0) noteRepair(Repair::ObjectStream, num);
         return nullptr;
     }
     std::vector<uint8_t> raw;
@@ -960,8 +1175,13 @@ Obj Document::resolveRef(RefId r) {
     cached_[r.num] = 2;
     std::pmr::memory_resource* saved = parse_;
     parse_ = &arena_;  // cached objects live as long as the document
+    const uint64_t m0 = misses_;
     Obj o = loadObject(r.num);
     parse_ = saved;
+    if (misses_ != m0) {  // bytes missing: loaded again once they arrive
+        if (r.num < cached_.size()) cached_[r.num] = 0;
+        return Obj();
+    }
     // Loading may have grown the tables (repair of object streams).
     if (cached_.size() <= r.num) {
         cached_.resize(size_t(r.num) + 1, 0);
@@ -1526,6 +1746,7 @@ void Document::loadPages() {
     const Obj* pagesObj = root->get("Pages");
     if (!pagesObj) return;
     if (pagesObj->t != ObjType::Ref) {
+        if (incomplete()) return;  // needs the whole file
         walkPagesEager(*pagesObj);
         return;
     }
@@ -1548,7 +1769,7 @@ void Document::loadPages() {
         parse_ = saved;
     }
     if (countHint_) index_.reserve(std::min<size_t>(countHint_, size_t(1) << 24));
-    walkTo(kOpenWalkPages);
+    if (!incomplete()) walkTo(kOpenWalkPages);
 }
 
 size_t Document::pageCount() {
@@ -1571,6 +1792,7 @@ const Dict* Document::catalog() {
 
 int Document::pageIndex(const Obj& target) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (incomplete()) return -1;
     completePages();
     const size_t n = pageCount();
     if (target.isNum()) {
@@ -1755,6 +1977,23 @@ bool Document::pageBox(size_t i, double box[4], int& rotate) {
 const Document::PageEntry* Document::entryFor(size_t i) {
     if (i < index_.size()) return &index_[i];
     if (!walk_) return nullptr;
+    if (incomplete()) {
+        auto it = jumped_.find(i);
+        if (it != jumped_.end()) return &it->second;
+        if (i >= countHint_) return nullptr;
+        const uint64_t m0 = misses_;
+        PageEntry e;
+        const bool found = jumpTo(i, e);
+        walk_->scratch.release();
+        walk_->sinceRelease = 0;
+        if (misses_ != m0) return nullptr;  // what the page inherits may be among what is missing
+        if (!found) {
+            wantAll();
+            return nullptr;
+        }
+        if (jumped_.size() >= 4096) jumped_.clear();
+        return &(jumped_[i] = e);
+    }
     // Very large trees only (a million pages): a page far ahead of the walk is found by the nodes' counts, so
     // that opening at it does not index every page before it. The walk still indexes them when asked to, and
     // its entries are used from then on.
@@ -1857,12 +2096,14 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
                     next = kid;
                     nextSkip = skip - total;
                     found = true;
+                    // A partial file: the kids after it are not read and the counts are not checked.
+                    if (incomplete()) break;
                 }
                 total += count;
             }
             const Obj* c = d->get("Count");
             const Obj cv = c ? scratchResolve(*c) : Obj();
-            if (!found || !cv.isNum() || cv.num() != double(total)) return false;
+            if (!found || (!incomplete() && (!cv.isNum() || cv.num() != double(total)))) return false;
             node = next;
             skip = nextSkip;
             continue;
@@ -1898,7 +2139,7 @@ void Document::walkPagesEager(const Obj& root) {
 }
 
 bool Document::walkTo(size_t until) {
-    if (!walk_) return true;
+    if (!walk_ || incomplete()) return true;  // a partial file is not walked: pages are found by /Count
     std::pmr::memory_resource* saved = parse_;
     parse_ = &walk_->scratch;
     walking_ = true;

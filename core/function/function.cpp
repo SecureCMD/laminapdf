@@ -675,6 +675,8 @@ public:
         std::vector<std::pair<uint16_t, double>> fixed;    // (slot, constant)
         std::vector<std::pair<uint16_t, uint16_t>> next;   // (state slot, slot of its value after a pass)
         std::vector<std::pair<uint16_t, uint16_t>> copies; // (to, from): 'next' as copies in a safe order
+        bool rename = false;  // 'next' as an exchange of buffers instead
+        std::vector<uint16_t> spare, need;  // the buffers of 'spare' go to 'need'
     };
     std::unordered_map<uint32_t, FastLoop> fast_;  // by the rRepeat's index
     bool straightFast_ = false;  // fast loops, and no branches or other repeats: no lane masks needed
@@ -780,7 +782,26 @@ public:
                     break;
                 }
             }
-            // The state's new values as copies in a safe order.
+            // The state's new values as an exchange of buffers when every one comes from a different slot,
+            // else as copies in a safe order.
+            {
+                std::vector<char> isIn(F.slots, 0), isFrom(F.slots, 0), isState(F.slots, 0);
+                for (const auto& st : F.state) isState[st.second] = 1;
+                bool distinct = true;
+                for (const auto& [in, from] : F.next) {
+                    isIn[in] = 1;
+                    distinct &= !isFrom[from];
+                    isFrom[from] = 1;
+                }
+                if (distinct) {
+                    for (const auto& [in, from] : F.next) {
+                        if (!isFrom[in]) F.spare.push_back(in);
+                        if (!isIn[from] && !isState[from]) F.need.push_back(from);
+                    }
+                    F.rename = F.spare.size() >= F.need.size() && F.next.size() <= 8;
+                    F.spare.resize(std::min(F.spare.size(), F.need.size()));
+                }
+            }
             std::vector<std::pair<uint16_t, uint16_t>> left = F.next;
             while (!left.empty()) {
                 size_t k = 0;
@@ -944,7 +965,17 @@ public:
                     default: break;
                 }
             }
-            for (const auto& [to, from] : F.copies) std::memcpy(P[to], P[from], L * sizeof(float));
+            if (F.rename) {
+                float* spare[8];
+                float* got[8];
+                const size_t ns = std::min<size_t>(F.spare.size(), 8), nn = std::min<size_t>(F.next.size(), 8);
+                for (size_t k = 0; k < ns; ++k) spare[k] = P[F.spare[k]];
+                for (size_t i = 0; i < nn; ++i) got[i] = P[F.next[i].second];
+                for (size_t i = 0; i < nn; ++i) P[F.next[i].first] = got[i];
+                for (size_t k = 0; k < ns; ++k) P[F.need[k]] = spare[k];
+            } else {
+                for (const auto& [to, from] : F.copies) std::memcpy(P[to], P[from], L * sizeof(float));
+            }
         }
         for (const auto& [r, sl] : F.state)
             for (int l = 0; l < L; ++l) R[r][l] = double(P[sl][l]);

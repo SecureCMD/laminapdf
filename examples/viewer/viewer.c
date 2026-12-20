@@ -8,6 +8,7 @@
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
  *     --fit-content     fit the page's content, without its margins (one page mode)
+ *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
  *     --password P      password for an encrypted document
@@ -1218,7 +1219,10 @@ static void toc_free(void) {
     V.toc_loaded = V.toc = false;
 }
 
+static void inspect_close(void);
+
 static void close_document(void) {
+    inspect_close();
     cont_destroy();
     search_stop();
     toc_free();
@@ -1514,6 +1518,64 @@ static void follow(const lp_action* a) {
 }
 
 /* A comment under a window point: its author, text and replies go to the message line. */
+/* Inspect mode (J): a click tells what the page shows under the pointer. */
+static bool inspect_on;
+static lp_page* inspect_page;
+static lp_document* inspect_doc;
+static int inspect_index = -1;
+static uint64_t inspect_gen;
+
+static void inspect_close(void) {
+    if (inspect_page) lp_page_close(inspect_page);
+    inspect_page = NULL;
+    inspect_doc = NULL;
+    inspect_index = -1;
+}
+
+static void inspect_point(double x, double y);
+
+static bool inspect_at(double wx, double wy) {
+    double x, y;
+    if (!inspect_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
+    inspect_point(x, y);
+    return true;
+}
+
+/* x, y in page units */
+static void inspect_point(double x, double y) {
+    if (!V.doc || C.on) return;
+    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
+    if (inspect_doc != V.doc || inspect_index != V.page || inspect_gen != gen) {
+        inspect_close();
+        if (lp_page_load(V.doc, V.page, NULL, &inspect_page) != LP_OK) return;
+        inspect_doc = V.doc, inspect_index = V.page, inspect_gen = gen;
+    }
+    lp_object_info o;
+    lp_object_info_init(&o);
+    const double tol = 3 * V.page_w / V.page_px; /* 3 window pixels */
+    if (lp_page_object_at(inspect_page, x, y, tol, &o) != LP_OK) return;
+    static const char* kinds[] = {"nothing", "path", "text", "image", "shading"};
+    char m[300], part[120];
+    SDL_snprintf(m, sizeof m, "%s at %.1f, %.1f", kinds[o.kind >= 0 && o.kind <= 4 ? o.kind : 0], x, y);
+    if (o.filled) {
+        SDL_snprintf(part, sizeof part, "  fill #%06X", (unsigned)(o.fill_color & 0xffffff));
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.stroked) {
+        SDL_snprintf(part, sizeof part, "  stroke #%06X %.2f pt", (unsigned)(o.stroke_color & 0xffffff), o.line_width);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.font) {
+        SDL_snprintf(part, sizeof part, "  font %s", o.font);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.layer) {
+        SDL_snprintf(part, sizeof part, "  layer %s", o.layer);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    message(m);
+}
+
 static bool show_comment_at(double wx, double wy) {
     double x, y;
     if (!V.doc || C.on || !V.annots || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return false;
@@ -1923,6 +1985,7 @@ static void draw(void) {
             "+  -                zoom in, out",
             "0  W                fit page, fit width",
             "E                   fit the content, without margins",
+            "J                   inspect: a click tells what is drawn there",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
@@ -2099,6 +2162,11 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
     case SDLK_E: fit_content(); break;
+    case SDLK_J:
+        inspect_on = !inspect_on;
+        if (!inspect_on) inspect_close();
+        message(inspect_on ? "Inspect: click to see what is drawn there (J: off)" : "Inspect off");
+        break;
     case SDLK_L: lay_toggle(); break;
     case SDLK_P: if (V.doc && !C.on) pen_toggle(); break;
     case SDLK_Y: mark_selection(LP_MARKUP_HIGHLIGHT); break;
@@ -2222,7 +2290,7 @@ static void single_tap(double x, double y) {
     window_px(&ww, &wh);
     if (in_toc(x, y)) toc_click(x, y);
     else if (in_lay(x, y)) lay_click(x, y);
-    else if (follow_link_at(x, y) || show_comment_at(x, y)) {}
+    else if (inspect_at(x, y) || follow_link_at(x, y) || show_comment_at(x, y)) {}
     else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
     else V.toolbar = !V.toolbar;
@@ -2377,6 +2445,8 @@ int main(int argc, char** argv) {
     double start_zoom = 1;
     bool fit_width = false, fit_content_opt = false, show_outline = false, show_layers = false;
     const char* ink = NULL;
+    double inspect_x = 0, inspect_y = 0;
+    bool inspect_opt = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
@@ -2387,6 +2457,8 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
+        else if (!SDL_strcmp(a, "--inspect") && more)
+            inspect_opt = SDL_sscanf(argv[++i], "%lf,%lf", &inspect_x, &inspect_y) == 2;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
         else if (!SDL_strcmp(a, "--look") && more) {
@@ -2458,6 +2530,10 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
+        if (inspect_opt) {
+            inspect_on = true;
+            inspect_point(inspect_x, inspect_y);
+        }
         if (start_zoom > 1) zoom_center(start_zoom);
         if (V.query[0]) find_next();
         if (show_outline) toc_toggle();
@@ -2560,7 +2636,7 @@ int main(int argc, char** argv) {
                     const double slop = 4 * SDL_GetWindowPixelDensity(V.window);
                     if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
                         SDL_fabs(cy - click_y) <= slop)
-                        if (!follow_link_at(cx, cy)) show_comment_at(cx, cy);
+                        if (!inspect_at(cx, cy) && !follow_link_at(cx, cy)) show_comment_at(cx, cy);
                     if (V.drawing) pen_end();
                     dragging = V.selecting = click = false;
                 }

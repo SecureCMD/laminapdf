@@ -1016,4 +1016,16 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertNil(try doc.page(1).contentBox())
         XCTAssertThrowsError(try doc.page(0).contentBox(threshold: 0))
     }
+
+    func testObjectAt() throws {
+        let doc = try open(TestPDF.pages(["1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"]))
+        let page = try doc.page(0)
+        let line = try XCTUnwrap(try page.object(atX: 120, y: 126))
+        XCTAssertEqual(line.kind, .path)
+        XCTAssertTrue(line.stroked); XCTAssertEqual(line.strokeColor, 0xFF00_00FF); XCTAssertEqual(line.lineWidth, 3, accuracy: 1e-9)
+        let square = try XCTUnwrap(try page.object(atX: 120, y: 140))
+        XCTAssertTrue(square.filled); XCTAssertEqual(square.fillColor, 0xFFFF_0000); XCTAssertNil(square.layer)
+        XCTAssertNil(try page.object(atX: 300, y: 300))
+        XCTAssertNotNil(try page.object(atX: 205, y: 125, tolerance: 6))
+    }
 }

@@ -1872,17 +1872,26 @@ private:
                 // Membership dictionary: /P AnyOn (default), AllOn, AnyOff, AllOff over /OCGs.
                 std::vector<bool> st;
                 term.groups.clear();
+                // Named by its groups' names.
+                auto member = [&](const Obj& r) {
+                    st.push_back(!doc_.ocgHidden(r.ref.num, opt_.intent));
+                    term.groups.push_back(r.ref.num);
+                    const Obj gd = doc_.resolve(r);
+                    if (gd.t != ObjType::Dct || nm.size() > 256) return;
+                    if (const Obj* n = gd.d->get("Name")) {
+                        const Obj nv = doc_.resolve(*n);
+                        std::string one;
+                        if (nv.t == ObjType::Str) decodeLiteral(nv.str(), one);
+                        if (!one.empty()) nm += (nm.empty() ? "" : ", ") + one;
+                    }
+                };
                 if (const Obj* g = o.d->get("OCGs")) {
                     Obj gv = doc_.resolve(*g);
                     if (gv.t == ObjType::Ref) {
-                        st.push_back(!doc_.ocgHidden(gv.ref.num, opt_.intent));
-                        term.groups.push_back(gv.ref.num);
+                        member(gv);
                     } else if (gv.t == ObjType::Arr) {
                         for (const Obj& e : gv.a->v)
-                            if (e.t == ObjType::Ref) {
-                                st.push_back(!doc_.ocgHidden(e.ref.num, opt_.intent));
-                                term.groups.push_back(e.ref.num);
-                            }
+                            if (e.t == ObjType::Ref) member(e);
                     }
                 }
                 std::string_view pol = "AnyOn";

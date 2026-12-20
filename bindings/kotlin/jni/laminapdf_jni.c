@@ -1948,6 +1948,36 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
     box_out(env, &b, out);
 }
 
+JNIEXPORT void FN(pageObjectAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble tolerance,
+                                jintArray ints, jdoubleArray doubles, jobjectArray strings) {
+    lp_object_info o;
+    lp_status s;
+    jint iv[6];
+    jdouble dv[5];
+    (void)cls;
+    lp_object_info_init(&o);
+    s = lp_page_object_at(PTR(lp_page, h), x, y, tolerance, &o);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    iv[0] = o.kind;
+    iv[1] = o.filled;
+    iv[2] = o.stroked;
+    iv[3] = (jint)o.fill_color;
+    iv[4] = (jint)o.stroke_color;
+    iv[5] = o.mcid;
+    dv[0] = o.line_width;
+    dv[1] = o.x0;
+    dv[2] = o.y0;
+    dv[3] = o.x1;
+    dv[4] = o.y1;
+    (*env)->SetIntArrayRegion(env, ints, 0, 6, iv);
+    (*env)->SetDoubleArrayRegion(env, doubles, 0, 5, dv);
+    (*env)->SetObjectArrayElement(env, strings, 0, o.layer ? (*env)->NewStringUTF(env, o.layer) : NULL);
+    (*env)->SetObjectArrayElement(env, strings, 1, o.font ? (*env)->NewStringUTF(env, o.font) : NULL);
+}
+
 JNIEXPORT void FN(pageContentBox)(JNIEnv* env, jclass cls, jlong h, jdouble resolution, jint threshold,
                                   jdouble min_size, jlong cancel, jdoubleArray out) {
     lp_content_box_options o;

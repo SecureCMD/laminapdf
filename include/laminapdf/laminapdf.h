@@ -426,6 +426,35 @@ LP_API void lp_page_image_init(lp_page_image* image);
 LP_API int lp_page_image_count(const lp_page* page);
 LP_API lp_status lp_page_get_image(const lp_page* page, int index, lp_page_image* out);
 
+/* ---- objects at a point ---------------------------------------------------------------------------- */
+
+typedef enum lp_object_kind {
+    LP_OBJECT_NONE = 0,
+    LP_OBJECT_PATH = 1,    /* a filled or stroked vector path                                                   */
+    LP_OBJECT_TEXT = 2,    /* a run of text                                                                     */
+    LP_OBJECT_IMAGE = 3,
+    LP_OBJECT_SHADING = 4  /* a smooth shading painted over an area                                             */
+} lp_object_kind;
+
+typedef struct lp_object_info {
+    uint32_t size;
+    int kind;               /* lp_object_kind                                                                  */
+    int filled, stroked;    /* paths and text: painted with the fill colour, with the stroke colour            */
+    uint32_t fill_color;    /* 0xAARRGGBB as drawn (A: opacity); paths and text                                */
+    uint32_t stroke_color;  /* 0xAARRGGBB as drawn; stroked paths                                              */
+    double line_width;      /* stroked paths: page units; 0 = the thinnest line the device can draw            */
+    double x0, y0, x1, y1;  /* bounding box in page units                                                      */
+    const char* layer;      /* the name of the innermost layer (optional content) the object is in; NULL when  */
+                            /* none. Valid while the page is open                                              */
+    const char* font;       /* text: the font's name; NULL otherwise. Valid while the page is open             */
+    int mcid;               /* marked-content id in the page's content (lp_struct_item), -1 when none          */
+} lp_object_info;
+
+LP_API void lp_object_info_init(lp_object_info* info);
+/* What the page shows on top at x, y (page units), within tolerance page units: the last object drawn there,
+   through forms, inside its clips; hidden layers are left out. kind is LP_OBJECT_NONE when there is nothing. */
+LP_API lp_status lp_page_object_at(const lp_page* page, double x, double y, double tolerance, lp_object_info* out);
+
 /* ---- content box ------------------------------------------------------------------------------------ */
 
 typedef struct lp_content_box_options {

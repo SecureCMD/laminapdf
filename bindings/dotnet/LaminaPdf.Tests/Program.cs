@@ -671,6 +671,21 @@ else
         Check(empty.ContentBox() is null);
 }
 
+// ---- object at a point
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var line = page.ObjectAt(120, 126);
+    Check(line is { Kind: PageObjectKind.Path, Stroked: true, StrokeColor: 0xFF0000FF } l && Math.Abs(l.LineWidth - 3) < 1e-9);
+    Check(page.ObjectAt(120, 140) is { Filled: true, FillColor: 0xFFFF0000, Layer: null });
+    Check(page.ObjectAt(300, 300) is null && page.ObjectAt(205, 125, 6) is not null);
+}
+
 // ---- stored thumbnails
 {
     using var doc = PdfDocument.Open(ctx, Build([

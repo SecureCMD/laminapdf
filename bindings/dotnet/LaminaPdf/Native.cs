@@ -275,6 +275,20 @@ internal struct TextBlockNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct ObjectInfoNative
+{
+    public uint size;
+    public int kind;
+    public int filled, stroked;
+    public uint fill_color, stroke_color;
+    public double line_width;
+    public double x0, y0, x1, y1;
+    public IntPtr layer;
+    public IntPtr font;
+    public int mcid;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct ContentBoxOptionsNative
 {
     public uint size;
@@ -738,6 +752,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial uint lp_page_problems(PageHandle page);
     [LibraryImport(Lib)] internal static partial void lp_page_image_init(ref PageImageNative image);
     [LibraryImport(Lib)] internal static partial void lp_content_box_options_init(ref ContentBoxOptionsNative options);
+    [LibraryImport(Lib)] internal static partial void lp_object_info_init(ref ObjectInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_page_object_at(PageHandle page, double x, double y, double tolerance, ref ObjectInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
     [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
@@ -913,6 +929,7 @@ internal static unsafe partial class Native
         Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
+        Probe<ObjectInfoNative>(&lp_object_info_init, nameof(ObjectInfoNative), bad);
         Probe<LinkNative>(&lp_link_init, nameof(LinkNative), bad);
         Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);

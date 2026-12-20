@@ -174,6 +174,20 @@ public final class Page: @unchecked Sendable {
         return p
     }
 
+    /// What the page shows on top at x, y (page units), within `tolerance` page units: the last object drawn
+    /// there, through forms, inside its clips; hidden layers are left out. Nil when there is nothing.
+    public func object(atX x: Double, y: Double, tolerance: Double = 0) throws -> PageObject? {
+        var o = lp_object_info()
+        lp_object_info_init(&o)
+        try check(lp_page_object_at(try handle.get(), x, y, tolerance, &o))
+        guard let kind = PageObject.Kind(rawValue: Int(o.kind)) else { return nil }
+        return PageObject(kind: kind, filled: o.filled != 0, stroked: o.stroked != 0, fillColor: o.fill_color,
+                          strokeColor: o.stroke_color, lineWidth: o.line_width,
+                          bounds: PageRect(x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1),
+                          layer: o.layer.map { String(cString: $0) }, font: o.font.map { String(cString: $0) },
+                          mcid: o.mcid >= 0 ? Int(o.mcid) : nil)
+    }
+
     /// The smallest rectangle (page units, like `box`) holding what the page draws apart from its background,
     /// the colour most common along the page's edge: white margins, white fills and a scan's paper are left out.
     /// Nil when the page shows nothing else.

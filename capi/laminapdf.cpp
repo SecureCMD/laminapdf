@@ -444,6 +444,164 @@ bool isScan(const lp_page* page) {
     return covered >= 0.5 * area;
 }
 
+// ---- what is drawn at a point
+struct ObjectHit {
+    int kind = LP_OBJECT_NONE;
+    const Cmd* cmd = nullptr;
+    const DL* dl = nullptr;
+    Mat m;              // the DL's coordinates -> page units
+    const char* layer = nullptr;
+    int32_t mcid = -1;
+};
+
+// A path's segments, curves flattened, in the DL's coordinates.
+template <class F>
+void pathSegments(const DL& d, const Cmd& c, PathScratch& ps, F&& seg) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    float sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open) seg(cx, cy, sx, sy);  // fills close their subpaths
+                sx = cx = p[0], sy = cy = p[1];
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                seg(cx, cy, p[0], p[1]);
+                cx = p[0], cy = p[1];
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const float x0 = cx, y0 = cy;
+                for (int k = 1; k <= 12; ++k) {
+                    const float t = k / 12.f, u = 1 - t;
+                    const float x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    const float y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                    seg(cx, cy, x, y);
+                    cx = x, cy = y;
+                }
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                seg(cx, cy, sx, sy);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open) seg(cx, cy, sx, sy);
+}
+
+double segDistance(double px, double py, double x0, double y0, double x1, double y1) {
+    const double dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy;
+    double t = l > 0 ? ((px - x0) * dx + (py - y0) * dy) / l : 0;
+    t = std::clamp(t, 0.0, 1.0);
+    return std::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+// Inside the path's fill (nonzero or even-odd), or within tol of its outline; strokes: within half the width
+// plus tol of the line. The path's own open subpaths are closed for the fill test, as filling does.
+bool pathHit(const DL& d, const Cmd& c, PathScratch& ps, double x, double y, double tol, bool fill, bool evenOdd,
+             double halfWidth) {
+    int wind = 0;
+    double near = 1e300;
+    // Strokes do not close open subpaths: only segments the path itself draws are measured.
+    pathSegments(d, c, ps, [&](float x0, float y0, float x1, float y1) {
+        if ((y0 <= y) != (y1 <= y)) {
+            const double xc = x0 + (y - y0) / double(y1 - y0) * (x1 - x0);
+            if (xc > x) wind += y1 > y0 ? 1 : -1;
+        }
+        near = std::min(near, segDistance(x, y, x0, y0, x1, y1));
+    });
+    if (fill && (evenOdd ? (wind & 1) != 0 : wind != 0)) return true;
+    if (fill && near <= tol) return true;
+    return halfWidth >= 0 && near <= halfWidth + tol;
+}
+
+bool invertMat(const Mat& m, Mat& out) {
+    const double det = m.a * m.d - m.b * m.c;
+    if (!(std::fabs(det) > 1e-300) || !std::isfinite(det)) return false;
+    out.a = m.d / det, out.b = -m.b / det, out.c = -m.c / det, out.d = m.a / det;
+    out.e = -(out.a * m.e + out.c * m.f), out.f = -(out.b * m.e + out.d * m.f);
+    return true;
+}
+
+void objectAt(const PageDL& pd, size_t dl, const Mat& M, double px, double py, double tol, int depth,
+              const char* layer, int32_t mcid, PathScratch& ps, ObjectHit& hit) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));  // DL units -> page units
+    if (!(k > 0)) return;
+    const double t = tol / k;
+    std::vector<bool> clips;  // whether the point is inside each clip pushed in this DL
+    auto inside = [&] { return std::find(clips.begin(), clips.end(), false) == clips.end(); };
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            bool in = true;
+            if (!(c.flags & kSoftMask)) {
+                const Box b = d.box(c);
+                in = x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t &&
+                     pathHit(d, c, ps, x, y, t, true, (c.flags & kClipEvenOdd) != 0, -1);
+            }
+            clips.push_back(in);
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (!clips.empty()) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c) || !inside()) continue;
+        const char* lay = layer;
+        if (c.ocg && c.ocg <= pd.ocgNames.size() && !pd.ocgNames[c.ocg - 1].empty()) lay = pd.ocgNames[c.ocg - 1].c_str();
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
+        const Box b = d.box(c);
+        auto inBox = [&](double pad) { return x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad; };
+        auto take = [&](int kind) { hit = {kind, &c, &d, M, lay, id}; };
+        switch (c.op) {
+            case Op::Path: {
+                if (c.paint >= pd.paints.size()) break;
+                const Paint& p = pd.paints[c.paint];
+                const bool stroke = (c.flags & kStroke) != 0;
+                const double half = stroke ? std::max<double>(p.width, 0) * 0.5 * strokeReach(p) : -1;
+                if (!inBox(t + std::max(half, 0.0))) break;
+                if (pathHit(d, c, ps, x, y, t, (c.flags & kFill) != 0, (c.flags & kEvenOdd) != 0,
+                            stroke ? std::max<double>(p.width, 0) * 0.5 : -1))
+                    take(LP_OBJECT_PATH);
+                break;
+            }
+            case Op::Glyphs:  // invisible text (a scan's recognised text) shows nothing
+                if ((c.flags & (kFill | kStroke)) && inBox(t)) take(LP_OBJECT_TEXT);
+                break;
+            case Op::Image: {
+                if (c.a >= d.mats.size()) break;
+                Mat mi;
+                if (!invertMat(d.mats[c.a], mi)) break;
+                const double u = mi.a * x + mi.c * y + mi.e, v = mi.b * x + mi.d * y + mi.f;
+                const double m = d.mats[c.a].scale(), e = m > 0 ? t / m : 0;
+                if (u >= -e && u <= 1 + e && v >= -e && v <= 1 + e) take(LP_OBJECT_IMAGE);
+                break;
+            }
+            case Op::Shading:
+                if (inBox(t)) take(LP_OBJECT_SHADING);
+                break;
+            case Op::Instance:
+                if (c.a < d.mats.size() && inBox(t))
+                    objectAt(pd, c.b, d.mats[c.a].mul(M), px, py, tol, depth + 1, lay, id, ps, hit);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
@@ -1013,6 +1171,58 @@ lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
     out->stencil = u.stencil;
     out->mcid = u.mcid;
     return LP_OK;
+}
+
+void lp_object_info_init(lp_object_info* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->mcid = -1;
+}
+
+lp_status lp_page_object_at(const lp_page* page, double x, double y, double tol, lp_object_info* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(tol >= 0) || !std::isfinite(tol))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and tolerance >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->mcid = -1;
+    LP_GUARD_BEGIN
+    const PageDL& pd = page->pd;
+    PathScratch ps;
+    ObjectHit hit;
+    objectAt(pd, 0, Mat{}, x, y, tol, 0, nullptr, -1, ps, hit);
+    if (!hit.cmd) return LP_OK;
+    const Cmd& c = *hit.cmd;
+    auto argb = [](uint32_t abgr) { return (abgr & 0xff00ff00u) | (abgr & 0xffu) << 16 | (abgr >> 16 & 0xffu); };
+    out->kind = hit.kind;
+    out->layer = hit.layer;
+    out->mcid = hit.mcid;
+    const Box b = hit.dl->box(c);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int i = 0; i < 4; ++i) {
+        const double u = b[i & 1 ? 2 : 0], v = b[i & 2 ? 3 : 1];
+        const double px = hit.m.a * u + hit.m.c * v + hit.m.e, py = hit.m.b * u + hit.m.d * v + hit.m.f;
+        x0 = std::min(x0, px), x1 = std::max(x1, px), y0 = std::min(y0, py), y1 = std::max(y1, py);
+    }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    if ((c.op == Op::Path || c.op == Op::Glyphs) && c.paint < pd.paints.size()) {
+        const Paint& p = pd.paints[c.paint];
+        out->filled = (c.flags & kFill) != 0;
+        out->stroked = (c.flags & kStroke) != 0;
+        if (out->filled) out->fill_color = argb(p.fill);
+        if (out->stroked) {
+            out->stroke_color = argb(p.stroke);
+            out->line_width = std::max<double>(p.width, 0) * hit.m.scale();
+        }
+    }
+    if (c.op == Op::Glyphs) {
+        const size_t f = c.b >> 16;
+        if (f < pd.fonts.size() && pd.fonts[f] && !pd.fonts[f]->name().empty()) out->font = pd.fonts[f]->name().c_str();
+    }
+    return LP_OK;
+    LP_GUARD_END
 }
 
 void lp_content_box_options_init(lp_content_box_options* o) {

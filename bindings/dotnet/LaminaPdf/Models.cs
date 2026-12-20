@@ -24,6 +24,27 @@ public readonly record struct PageRect(double X0, double Y0, double X1, double Y
     public double Height => Y1 - Y0;
 }
 
+/// <summary>The kinds of point <see cref="PdfPage.Snap"/> finds; flags, to choose the kinds allowed.</summary>
+[Flags]
+public enum SnapKinds : uint
+{
+    /// <summary>Nothing.</summary>
+    None = 0,
+    /// <summary>Where a segment or curve of a path starts or ends.</summary>
+    Endpoint = 1,
+    /// <summary>Where two paths, or a path and itself, cross or touch.</summary>
+    Intersection = 2,
+    /// <summary>The middle of a straight segment or of a curve.</summary>
+    Midpoint = 4,
+    /// <summary>The nearest point on a path.</summary>
+    OnPath = 8,
+    /// <summary>Every kind.</summary>
+    All = 15,
+}
+
+/// <summary>A point to snap to (<see cref="PdfPage.Snap"/>), in page units; <see cref="Distance"/> from the point asked about.</summary>
+public readonly record struct SnapPoint(SnapKinds Kind, double X, double Y, double Distance);
+
 /// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
 public enum PageObjectKind
 {

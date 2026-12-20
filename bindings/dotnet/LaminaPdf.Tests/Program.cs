@@ -671,6 +671,20 @@ else
         Check(empty.ContentBox() is null);
 }
 
+// ---- snapping
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "50 50 m 150 150 l S 50 150 m 150 50 l S"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    Check(page.Snap(103, 98, 6) is { Kind: SnapKinds.Intersection } c && Math.Abs(c.X - 100) < 1e-9 && Math.Abs(c.Y - 100) < 1e-9);
+    Check(page.Snap(53, 52, 6) is { Kind: SnapKinds.Endpoint });
+    Check(page.Snap(103, 98, 6, SnapKinds.Endpoint) is null && page.Snap(300, 300, 6) is null);
+}
+
 // ---- object at a point
 {
     using var doc = PdfDocument.Open(ctx, Build([

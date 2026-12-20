@@ -1028,4 +1028,15 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertNil(try page.object(atX: 300, y: 300))
         XCTAssertNotNil(try page.object(atX: 205, y: 125, tolerance: 6))
     }
+
+    func testSnap() throws {
+        let doc = try open(TestPDF.pages(["50 50 m 150 150 l S 50 150 m 150 50 l S"]))
+        let page = try doc.page(0)
+        let cross = try XCTUnwrap(try page.snap(x: 103, y: 98, radius: 6))
+        XCTAssertEqual(cross.kind, .intersection)
+        XCTAssertEqual(cross.x, 100, accuracy: 1e-9); XCTAssertEqual(cross.y, 100, accuracy: 1e-9)
+        XCTAssertEqual(try page.snap(x: 53, y: 52, radius: 6)?.kind, .endpoint)
+        XCTAssertNil(try page.snap(x: 103, y: 98, radius: 6, kinds: .endpoint))
+        XCTAssertNil(try page.snap(x: 300, y: 300, radius: 6))
+    }
 }

@@ -602,6 +602,189 @@ void objectAt(const PageDL& pd, size_t dl, const Mat& M, double px, double py, d
     }
 }
 
+// ---- snapping to vector geometry
+struct SnapClip {
+    const DL* d;
+    const Cmd* c;
+    Mat inv;  // page units -> the DL's coordinates
+    double t; // tolerance in the DL's units
+};
+
+struct SnapSeg {
+    double x0, y0, x1, y1;
+    uint32_t owner;  // which path: pieces of one path meeting at their ends are not intersections
+};
+
+struct Snapper {
+    double px, py, r;
+    unsigned kinds;
+    PathScratch ps;      // the path being walked
+    PathScratch clipPs;  // clip outlines, tested while a path is being walked
+    std::vector<SnapClip> clips;
+    std::vector<SnapSeg> segs;
+    std::vector<std::vector<SnapClip>> ownerClips;  // each path's clips, for its intersections
+    uint32_t owners = 0;
+    uint32_t ia = 0, ib = 0;  // the paths of an intersection being offered
+    int bestTier = 99;
+    double bestDist = 0;
+    int bestKind = 0;
+    double bx = 0, by = 0;
+
+    bool visible(double x, double y) { return visibleIn(clips, x, y); }
+    bool visibleIn(const std::vector<SnapClip>& cl, double x, double y) {
+        for (const SnapClip& k : cl) {
+            if (!k.c) continue;  // soft masks have no outline
+            const double u = k.inv.a * x + k.inv.c * y + k.inv.e, v = k.inv.b * x + k.inv.d * y + k.inv.f;
+            if (!pathHit(*k.d, *k.c, clipPs, u, v, k.t, true, (k.c->flags & kClipEvenOdd) != 0, -1)) return false;
+        }
+        return true;
+    }
+    // x, y in page units
+    void offer(int kind, double x, double y) {
+        if (!(kinds & unsigned(kind)) || !std::isfinite(x) || !std::isfinite(y)) return;
+        const double dist = std::hypot(x - px, y - py);
+        const int tier = kind == LP_SNAP_ENDPOINT || kind == LP_SNAP_INTERSECTION ? 0 : kind == LP_SNAP_MIDPOINT ? 1 : 2;
+        if (dist > r || tier > bestTier || (tier == bestTier && dist >= bestDist)) return;
+        if (kind == LP_SNAP_INTERSECTION ? !(visibleIn(ownerClips[ia], x, y) && visibleIn(ownerClips[ib], x, y))
+                                         : !visible(x, y))
+            return;
+        bestTier = tier, bestDist = dist, bestKind = kind, bx = x, by = y;
+    }
+    void walk(const PageDL& pd, size_t dl, const Mat& M, int depth);
+    void path(const DL& d, const Cmd& c, const Mat& M);
+    void intersections();
+};
+
+void Snapper::path(const DL& d, const Cmd& c, const Mat& M) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    const uint32_t owner = owners++;
+    const bool fill = (c.flags & kFill) != 0;
+    auto map = [&](double x, double y, double& ox, double& oy) {
+        ox = M.a * x + M.c * y + M.e, oy = M.b * x + M.d * y + M.f;
+    };
+    auto vertex = [&](double x, double y) {
+        double u, v;
+        map(x, y, u, v);
+        offer(LP_SNAP_ENDPOINT, u, v);
+    };
+    // a straight piece in page units; whole: a segment of the path (its midpoint counts)
+    auto piece = [&](double x0, double y0, double x1, double y1, bool whole) {
+        double a0, b0, a1, b1;
+        map(x0, y0, a0, b0);
+        map(x1, y1, a1, b1);
+        if (segDistance(px, py, a0, b0, a1, b1) > r) return;
+        if (whole) offer(LP_SNAP_MIDPOINT, (a0 + a1) / 2, (b0 + b1) / 2);
+        const double dx = a1 - a0, dy = b1 - b0, l = dx * dx + dy * dy;
+        const double t = l > 0 ? std::clamp(((px - a0) * dx + (py - b0) * dy) / l, 0.0, 1.0) : 0;
+        offer(LP_SNAP_ON_PATH, a0 + t * dx, b0 + t * dy);
+        if ((kinds & LP_SNAP_INTERSECTION) && segs.size() < 4096 && l > 0) {
+            if (ownerClips.size() <= owner) ownerClips.resize(owner + 1);
+            if (ownerClips[owner].empty() && !clips.empty()) ownerClips[owner] = clips;
+            segs.push_back({a0, b0, a1, b1, owner});
+        }
+    };
+    double sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);  // fills close it
+                sx = cx = p[0], sy = cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                piece(cx, cy, p[0], p[1], true);
+                cx = p[0], cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const double x0 = cx, y0 = cy;
+                auto at = [&](double t, double& x, double& y) {
+                    const double u = 1 - t;
+                    x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                };
+                double mx, my, u, v;
+                at(0.5, mx, my);
+                map(mx, my, u, v);
+                offer(LP_SNAP_MIDPOINT, u, v);
+                double lx = x0, ly = y0;
+                for (int k = 1; k <= 24; ++k) {
+                    double x, y;
+                    at(k / 24.0, x, y);
+                    piece(lx, ly, x, y, false);
+                    lx = x, ly = y;
+                }
+                cx = p[4], cy = p[5];
+                vertex(cx, cy);
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                if (cx != sx || cy != sy) piece(cx, cy, sx, sy, true);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);
+}
+
+void Snapper::walk(const PageDL& pd, size_t dl, const Mat& M, int depth) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));
+    if (!(k > 0)) return;
+    const double t = r / k * 1.5;  // a search box comfortably holding the radius under shear
+    const size_t base = clips.size();
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            if (!(c.flags & kSoftMask)) clips.push_back({&d, &c, inv, 1e-3 / k});
+            else clips.push_back({nullptr, nullptr, inv, 0});
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (clips.size() > base) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c)) continue;
+        const Box b = d.box(c);
+        if (!(x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t)) continue;
+        if (c.op == Op::Path) path(d, c, M);
+        else if (c.op == Op::Instance && c.a < d.mats.size()) walk(pd, c.b, d.mats[c.a].mul(M), depth + 1);
+    }
+    clips.resize(base);
+}
+
+void Snapper::intersections() {
+    for (size_t i = 0; i < segs.size(); ++i)
+        for (size_t j = i + 1; j < segs.size(); ++j) {
+            const SnapSeg &a = segs[i], &b = segs[j];
+            if (std::max(a.x0, a.x1) < std::min(b.x0, b.x1) || std::max(b.x0, b.x1) < std::min(a.x0, a.x1) ||
+                std::max(a.y0, a.y1) < std::min(b.y0, b.y1) || std::max(b.y0, b.y1) < std::min(a.y0, a.y1))
+                continue;
+            const double rx = a.x1 - a.x0, ry = a.y1 - a.y0, sx = b.x1 - b.x0, sy = b.y1 - b.y0;
+            const double den = rx * sy - ry * sx;
+            if (std::fabs(den) <= 1e-12 * (rx * rx + ry * ry + sx * sx + sy * sy)) continue;  // parallel
+            const double qx = b.x0 - a.x0, qy = b.y0 - a.y0;
+            const double ta = (qx * sy - qy * sx) / den, tb = (qx * ry - qy * rx) / den;
+            constexpr double e = 1e-9;
+            if (ta < -e || ta > 1 + e || tb < -e || tb > 1 + e) continue;
+            // pieces of one path joined end to end: a vertex or a curve's joint, not a crossing
+            if (a.owner == b.owner && (ta <= e || ta >= 1 - e) && (tb <= e || tb >= 1 - e)) continue;
+            ia = a.owner, ib = b.owner;
+            offer(LP_SNAP_INTERSECTION, a.x0 + ta * rx, a.y0 + ta * ry);
+        }
+}
+
 Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
@@ -1221,6 +1404,30 @@ lp_status lp_page_object_at(const lp_page* page, double x, double y, double tol,
         const size_t f = c.b >> 16;
         if (f < pd.fonts.size() && pd.fonts[f] && !pd.fonts[f]->name().empty()) out->font = pd.fonts[f]->name().c_str();
     }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_snap_init(lp_snap* s) {
+    if (!s) return;
+    std::memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
+}
+
+lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or snap size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(radius >= 0) || !std::isfinite(radius))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and radius >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    LP_GUARD_BEGIN
+    Snapper s;
+    s.px = x, s.py = y, s.r = radius;
+    s.kinds = kinds ? kinds : unsigned(LP_SNAP_ALL);
+    s.walk(page->pd, 0, Mat{}, 0);
+    s.intersections();
+    if (s.bestKind) out->kind = s.bestKind, out->x = s.bx, out->y = s.by, out->distance = s.bestDist;
     return LP_OK;
     LP_GUARD_END
 }

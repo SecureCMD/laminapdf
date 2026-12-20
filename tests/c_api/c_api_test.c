@@ -250,6 +250,13 @@ int main(void) {
             CHECK(lp_page_object_at(page, 150, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_NONE);
             CHECK(lp_page_object_at(NULL, 0, 0, 0, &oi) == LP_ERR_ARGUMENT);
         }
+        {   /* snapping: the red square's corner and its edge's middle */
+            lp_snap sn;
+            lp_snap_init(&sn);
+            CHECK(lp_page_snap(page, 98, 97, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_ENDPOINT && sn.x == 100 && sn.y == 100);
+            CHECK(lp_page_snap(page, 101, 52, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_MIDPOINT && sn.x == 100 && sn.y == 50);
+            CHECK(lp_page_snap(page, 150, 150, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_NONE);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];

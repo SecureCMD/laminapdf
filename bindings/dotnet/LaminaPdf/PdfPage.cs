@@ -38,6 +38,22 @@ public sealed class PdfPage : IDisposable
     }
 
     /// <summary>
+    /// The point of the page's vector paths to snap <paramref name="x"/>, <paramref name="y"/> (page units) to,
+    /// within <paramref name="radius"/> page units: the nearest endpoint or intersection; when there is none, the
+    /// nearest midpoint; then the nearest point on a path. Only visible geometry counts. Null when nothing is within
+    /// the radius.
+    /// </summary>
+    public SnapPoint? Snap(double x, double y, double radius, SnapKinds kinds = SnapKinds.All)
+    {
+        if (kinds == SnapKinds.None) return null;
+        SnapNative s = default;
+        Native.lp_snap_init(ref s);
+        LaminaException.Check(Native.lp_page_snap(Handle, x, y, radius, (uint)kinds, ref s));
+        GC.KeepAlive(this);
+        return s.kind == 0 ? null : new SnapPoint((SnapKinds)s.kind, s.x, s.y, s.distance);
+    }
+
+    /// <summary>
     /// What the page shows on top at <paramref name="x"/>, <paramref name="y"/> (page units), within
     /// <paramref name="tolerance"/> page units: the last object drawn there, through forms, inside its clips; hidden
     /// layers are left out. Null when there is nothing.

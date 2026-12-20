@@ -11,6 +11,11 @@ import java.nio.ByteBuffer
 /** A rectangle in page units, 1/72 inch. */
 data class PageRect(val x0: Double, val y0: Double, val x1: Double, val y1: Double)
 
+/** A point to snap to ([Page.snap]), in page units; [distance] from the point asked about. */
+data class SnapPoint(val kind: Kind, val x: Double, val y: Double, val distance: Double) {
+    enum class Kind(val code: Int) { ENDPOINT(1), INTERSECTION(2), MIDPOINT(4), ON_PATH(8) }
+}
+
 /**
  * What a page shows at a point ([Page.objectAt]). Colours are 0xAARRGGBB as drawn (A: opacity); [lineWidth] is in
  * page units (0: the thinnest line the device can draw); [layer] is the innermost layer the object is in; [font] the
@@ -259,6 +264,20 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             withHandle { Native.pageBox(it, v) }
             return PageBox.of(v)
         }
+
+    /**
+     * The point of the page's vector paths to snap [x], [y] (page units) to, within [radius] page units: the
+     * nearest endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a
+     * path. Only visible geometry counts; [kinds] limits the kinds allowed. Null when nothing is within the radius.
+     */
+    fun snap(x: Double, y: Double, radius: Double, kinds: Set<SnapPoint.Kind> = SnapPoint.Kind.entries.toSet()): SnapPoint? {
+        val d = DoubleArray(3)
+        val mask = kinds.fold(0) { m, k -> m or k.code }
+        if (mask == 0) return null
+        val k = withHandle { Native.pageSnap(it, x, y, radius, mask, d) }
+        val kind = SnapPoint.Kind.entries.firstOrNull { it.code == k } ?: return null
+        return SnapPoint(kind, d[0], d[1], d[2])
+    }
 
     /**
      * What the page shows on top at [x], [y] (page units), within [tolerance] page units: the last object drawn

@@ -174,6 +174,17 @@ public final class Page: @unchecked Sendable {
         return p
     }
 
+    /// The point of the page's vector paths to snap x, y (page units) to, within `radius` page units: the
+    /// nearest endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a
+    /// path. Only visible geometry counts. Nil when nothing is within the radius.
+    public func snap(x: Double, y: Double, radius: Double, kinds: SnapPoint.Kinds = .all) throws -> SnapPoint? {
+        var s = lp_snap()
+        lp_snap_init(&s)
+        try check(lp_page_snap(try handle.get(), x, y, radius, kinds.rawValue, &s))
+        guard let kind = SnapPoint.Kind(rawValue: Int(s.kind)) else { return nil }
+        return SnapPoint(kind: kind, x: s.x, y: s.y, distance: s.distance)
+    }
+
     /// What the page shows on top at x, y (page units), within `tolerance` page units: the last object drawn
     /// there, through forms, inside its clips; hidden layers are left out. Nil when there is nothing.
     public func object(atX x: Double, y: Double, tolerance: Double = 0) throws -> PageObject? {

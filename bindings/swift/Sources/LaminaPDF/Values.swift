@@ -1134,3 +1134,24 @@ public struct PageObject: Sendable, Equatable {
     /// The marked-content id in the page's content.
     public var mcid: Int?
 }
+
+/// A point to snap to (`Page.snap(x:y:radius:kinds:)`), in page units.
+public struct SnapPoint: Sendable, Equatable {
+    public enum Kind: Int, Sendable {
+        case endpoint = 1, intersection = 2, midpoint = 4, onPath = 8
+    }
+    /// The kinds of point allowed.
+    public struct Kinds: OptionSet, Sendable {
+        public let rawValue: UInt32
+        public init(rawValue: UInt32) { self.rawValue = rawValue }
+        public static let endpoint = Kinds(rawValue: 1)
+        public static let intersection = Kinds(rawValue: 2)
+        public static let midpoint = Kinds(rawValue: 4)
+        public static let onPath = Kinds(rawValue: 8)
+        public static let all: Kinds = [.endpoint, .intersection, .midpoint, .onPath]
+    }
+    public var kind: Kind
+    public var x: Double, y: Double
+    /// From the point asked about.
+    public var distance: Double
+}

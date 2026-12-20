@@ -1067,3 +1067,74 @@ TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers")
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: snapping to endpoints, intersections, midpoints and paths") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R "
+          "/Resources << /XObject << /Fm0 5 0 R >> /Properties << /Off 6 0 R >> >> >>");
+    a.add(streamObj("",
+                    // two lines crossing at 100,100
+                    "1 w 50 50 m 150 150 l S 50 150 m 150 50 l S "
+                    // a filled square 200..240 (an open subpath: the fill closes it)
+                    "200 200 m 240 200 l 240 240 l 200 240 l f "
+                    // a curve from 300,50 to 380,50 bulging up
+                    "300 50 m 300 90 380 90 380 50 c S "
+                    // a line in a hidden layer
+                    "/OC /Off BDC 20 300 m 120 300 l S EMC "
+                    // a line clipped to x < 300: its right end is cut away
+                    "q 0 0 300 400 re W n 250 350 m 350 350 l S Q "
+                    // a form scaled 2x drawing a line from 10,10 to 30,10 (page: 20,220 to 60,220)
+                    "q 2 0 0 2 0 200 cm /Fm0 Do Q"));
+    a.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", "10 10 m 30 10 l S"));
+    a.add("<< /Type /OCG /Name (Off) >>");
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_snap s;
+    lp_snap_init(&s);
+    auto snap = [&](double x, double y, double r, unsigned kinds = 0) {
+        CHECK(lp_page_snap(page, x, y, r, kinds, &s) == LP_OK);
+        return s.kind;
+    };
+    auto at = [&](double x, double y) { return std::fabs(s.x - x) < 1e-6 && std::fabs(s.y - y) < 1e-6; };
+    CHECK(snap(103, 98, 6) == LP_SNAP_INTERSECTION);
+    CHECK(at(100, 100));
+    CHECK(std::fabs(s.distance - std::hypot(3, 2)) < 1e-9);
+    CHECK(snap(53, 52, 6) == LP_SNAP_ENDPOINT);
+    CHECK(at(50, 50));
+    CHECK(snap(75, 72, 6) == LP_SNAP_ON_PATH);  // no endpoint or midpoint near: onto the line
+    CHECK(at(73.5, 73.5));
+    CHECK(snap(103, 98, 6, LP_SNAP_ENDPOINT) == LP_SNAP_NONE);  // only endpoints asked for
+    // the fill's closing edge has a midpoint; corners are endpoints
+    CHECK(snap(201, 222, 5) == LP_SNAP_MIDPOINT);
+    CHECK(at(200, 220));
+    CHECK(snap(238, 238, 5) == LP_SNAP_ENDPOINT);
+    CHECK(at(240, 240));
+    // the curve's ends and middle (t = 0.5: 340,80)
+    CHECK(snap(341, 79, 4) == LP_SNAP_MIDPOINT);
+    CHECK(at(340, 80));
+    CHECK(snap(381, 51, 4) == LP_SNAP_ENDPOINT && at(380, 50));
+    // a curve's own pieces do not make intersections
+    CHECK(snap(320, 72, 3, LP_SNAP_INTERSECTION) == LP_SNAP_NONE);
+    // the hidden layer is left out; the clipped line ends at the clip
+    CHECK(snap(21, 301, 5) == LP_SNAP_NONE);
+    CHECK(snap(249, 351, 5) == LP_SNAP_ENDPOINT);
+    CHECK(snap(349, 351, 5) == LP_SNAP_NONE);
+    CHECK(snap(301, 351, 5) == LP_SNAP_MIDPOINT && at(300, 350));  // the line's middle, on the clip's edge
+    CHECK(snap(290, 352, 5, LP_SNAP_ON_PATH) == LP_SNAP_ON_PATH && at(290, 350));
+    CHECK(snap(320, 352, 5, LP_SNAP_ON_PATH) == LP_SNAP_NONE);  // cut away
+    // inside the form, in page units
+    CHECK(snap(61, 221, 3) == LP_SNAP_ENDPOINT && at(60, 220));
+    CHECK(snap(41, 219, 3) == LP_SNAP_MIDPOINT && at(40, 220));
+    CHECK(snap(390, 390, 5) == LP_SNAP_NONE);
+    CHECK(lp_page_snap(page, 0, 0, -1, 0, &s) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

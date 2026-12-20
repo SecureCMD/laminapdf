@@ -242,6 +242,14 @@ int main(void) {
         CHECK(lp_page_image_count(page) == 0);
         lp_page_image_init(&im);
         CHECK(lp_page_get_image(page, 0, &im) == LP_ERR_ARGUMENT);
+        {   /* object at a point: the red half of page 1, nothing on the right */
+            lp_object_info oi;
+            lp_object_info_init(&oi);
+            CHECK(lp_page_object_at(page, 50, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_PATH);
+            CHECK(oi.filled && !oi.stroked && oi.fill_color == 0xffff0000u && oi.layer == NULL && oi.font == NULL);
+            CHECK(lp_page_object_at(page, 150, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_NONE);
+            CHECK(lp_page_object_at(NULL, 0, 0, 0, &oi) == LP_ERR_ARGUMENT);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];

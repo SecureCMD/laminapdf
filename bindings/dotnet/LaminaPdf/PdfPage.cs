@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace LaminaPdf;
 
@@ -34,6 +35,24 @@ public sealed class PdfPage : IDisposable
             LaminaException.Check(Native.lp_page_get_box(Handle, ref b));
             return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
         }
+    }
+
+    /// <summary>
+    /// What the page shows on top at <paramref name="x"/>, <paramref name="y"/> (page units), within
+    /// <paramref name="tolerance"/> page units: the last object drawn there, through forms, inside its clips; hidden
+    /// layers are left out. Null when there is nothing.
+    /// </summary>
+    public PageObject? ObjectAt(double x, double y, double tolerance = 0)
+    {
+        ObjectInfoNative o = default;
+        Native.lp_object_info_init(ref o);
+        LaminaException.Check(Native.lp_page_object_at(Handle, x, y, tolerance, ref o));
+        // the strings live as long as the page
+        string? layer = Native.Utf8(o.layer), font = Native.Utf8(o.font);
+        GC.KeepAlive(this);
+        if (o.kind == 0) return null;
+        return new PageObject((PageObjectKind)o.kind, o.filled != 0, o.stroked != 0, o.fill_color, o.stroke_color,
+                              o.line_width, new PageRect(o.x0, o.y0, o.x1, o.y1), layer, font, o.mcid);
     }
 
     /// <summary>

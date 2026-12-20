@@ -991,3 +991,79 @@ TEST_CASE("c api: content box: margins, white fills, tinted paper, specks") {
     lp_document_close(empty);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R 8 0 R 11 0 R] /D << /OFF [8 0 R] >> >> >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> "
+          "/XObject << /Im0 6 0 R /Fm0 9 0 R >> /Properties << /Roads 7 0 R /Hidden 8 0 R /Both 10 0 R >> >> >>");
+    a.add(streamObj("",
+                    // a red square; over it, in layer Roads, a blue line 4 units wide
+                    "1 0 0 rg 10 10 100 100 re f "
+                    "/OC /Roads BDC 0 0 1 RG 4 w 0 60 m 120 60 l S EMC "
+                    // a hidden layer's black square over everything at 200,200
+                    "/OC /Hidden BDC 0 g 190 190 30 30 re f EMC "
+                    // text, an image, invisible text over the image
+                    "BT /F1 20 Tf 200 300 Td (Label) Tj ET "
+                    "q 50 0 0 50 300 100 cm /Im0 Do Q "
+                    "BT 3 Tr /F1 10 Tf 305 120 Td (ocr) Tj ET "
+                    // a green square clipped to its left half
+                    "q 200 200 10 30 re W n 0 1 0 rg 200 200 20 30 re f Q "
+                    // a form drawing a stroked circle-ish path, scaled 2x
+                    "q 2 0 0 2 0 200 cm /Fm0 Do Q "
+                    // in a membership dictionary of two layers
+                    "/OC /Both BDC 0 0 1 rg 350 350 10 10 re f EMC"));
+    a.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    a.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    std::string("\x80", 1)));
+    a.add("<< /Type /OCG /Name (Roads) >>");
+    a.add("<< /Type /OCG /Name (Hidden) >>");
+    a.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", "0.5 G 1 w 10 10 m 40 10 l 40 40 l S"));
+    a.add("<< /Type /OCMD /OCGs [7 0 R 11 0 R] >>");
+    a.add("<< /Type /OCG /Name (Rivers) >>");
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_object_info o;
+    lp_object_info_init(&o);
+    auto at = [&](double x, double y, double tol = 0) {
+        CHECK(lp_page_object_at(page, x, y, tol, &o) == LP_OK);
+        return o.kind;
+    };
+    // the red square
+    CHECK(at(30, 30) == LP_OBJECT_PATH);
+    CHECK(o.filled && !o.stroked && o.fill_color == 0xffff0000u && o.layer == nullptr);
+    CHECK(o.x0 <= 10 && o.x0 > 9 && o.x1 >= 110 && o.x1 < 111);
+    // the blue line on top of it, in its layer; its width; within its half width but not beyond
+    CHECK(at(50, 61.5) == LP_OBJECT_PATH);
+    CHECK(o.stroked && !o.filled && o.stroke_color == 0xff0000ffu && std::fabs(o.line_width - 4) < 1e-6);
+    CHECK(o.layer && std::string(o.layer) == "Roads");
+    CHECK(at(50, 63) == LP_OBJECT_PATH && o.fill_color == 0xffff0000u);  // past the line: the square
+    CHECK(at(115, 60) == LP_OBJECT_PATH && o.stroked);                    // only the line reaches there
+    CHECK(at(125, 60) == LP_OBJECT_NONE);
+    CHECK(at(125, 60, 6) == LP_OBJECT_PATH && o.stroked);                 // within the tolerance
+    // the hidden layer is left out: the green square, clipped to its left half
+    CHECK(at(205, 210) == LP_OBJECT_PATH && o.fill_color == 0xff00ff00u);
+    CHECK(at(215, 210) == LP_OBJECT_NONE);
+    // text with its font; the image under invisible text
+    CHECK(at(210, 305) == LP_OBJECT_TEXT && o.filled && o.font && std::string(o.font).find("Helvetica") != std::string::npos);
+    CHECK(at(310, 122) == LP_OBJECT_IMAGE && o.font == nullptr);
+    CHECK(o.x0 <= 300 && o.x1 >= 350 && o.y0 <= 100 && o.y1 >= 150);
+    // inside a form scaled 2x: its stroke is 2 units wide on the page
+    CHECK(at(50, 220) == LP_OBJECT_PATH && o.stroked && std::fabs(o.line_width - 2) < 1e-6);
+    CHECK(o.stroke_color == 0xff808080u || o.stroke_color == 0xff7f7f7fu);
+    CHECK(at(355, 355) == LP_OBJECT_PATH && o.layer && std::string(o.layer) == "Roads, Rivers");
+    CHECK(at(390, 390) == LP_OBJECT_NONE && o.layer == nullptr && o.mcid == -1);
+    CHECK(lp_page_object_at(page, 0, 0, -1, &o) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

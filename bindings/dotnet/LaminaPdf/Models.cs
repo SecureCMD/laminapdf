@@ -24,6 +24,28 @@ public readonly record struct PageRect(double X0, double Y0, double X1, double Y
     public double Height => Y1 - Y0;
 }
 
+/// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
+public enum PageObjectKind
+{
+    /// <summary>A filled or stroked vector path.</summary>
+    Path = 1,
+    /// <summary>A run of text.</summary>
+    Text = 2,
+    /// <summary>An image.</summary>
+    Image = 3,
+    /// <summary>A smooth shading painted over an area.</summary>
+    Shading = 4,
+}
+
+/// <summary>
+/// What a page shows at a point (<see cref="PdfPage.ObjectAt"/>). Colours are 0xAARRGGBB as drawn (A: opacity);
+/// <see cref="LineWidth"/> is in page units (0: the thinnest line the device can draw); <see cref="Layer"/> is the
+/// innermost layer the object is in; <see cref="Font"/> the font of text; <see cref="Mcid"/> the marked-content id in
+/// the page's content, -1 when none.
+/// </summary>
+public readonly record struct PageObject(PageObjectKind Kind, bool Filled, bool Stroked, uint FillColor, uint StrokeColor,
+                                         double LineWidth, PageRect Bounds, string? Layer, string? Font, int Mcid);
+
 /// <summary>A page's visible area in page units (1/72 inch, origin at the bottom left) and its rotation.</summary>
 public readonly record struct PageBox(double X0, double Y0, double X1, double Y1, int Rotate)
 {

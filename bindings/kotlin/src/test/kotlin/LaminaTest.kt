@@ -18,6 +18,7 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.PageObject
 import com.securecmd.laminapdf.InkBlend
 import com.securecmd.laminapdf.InkStroke
 import com.securecmd.laminapdf.InkStyle
@@ -1090,6 +1091,20 @@ private fun testContentBox(ctx: Context) {
     }
 }
 
+private fun testObjectAt(ctx: Context) {
+    ctx.open(pages(listOf("1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            val line = page.objectAt(120.0, 126.0)
+            check(line != null && line.kind == PageObject.Kind.PATH && line.stroked && line.strokeColor == 0xFF0000FF.toInt() &&
+                Math.abs(line.lineWidth - 3) < 1e-9, "object at: line $line")
+            val sq = page.objectAt(120.0, 140.0)
+            check(sq != null && sq.filled && sq.fillColor == 0xFFFF0000.toInt() && sq.layer == null, "object at: square $sq")
+            check(page.objectAt(300.0, 300.0) == null, "object at: nothing")
+            check(page.objectAt(205.0, 125.0, 6.0) != null, "object at: tolerance")
+        }
+    }
+}
+
 private fun testThumbnails(ctx: Context) {
     val bytes = pdf(
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -2058,6 +2073,7 @@ fun main(args: Array<String>) {
             testStructure(ctx)
             testImages(ctx)
             testContentBox(ctx)
+            testObjectAt(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

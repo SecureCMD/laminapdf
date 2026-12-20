@@ -1113,3 +1113,24 @@ public struct Revision: Sendable, Equatable {
     /// Objects the revision marks free.
     public var freed: Int
 }
+
+/// What a page shows at a point (`Page.object(atX:y:tolerance:)`).
+public struct PageObject: Sendable, Equatable {
+    public enum Kind: Int, Sendable {
+        case path = 1, text = 2, image = 3, shading = 4
+    }
+    public var kind: Kind
+    /// Paths and text: painted with the fill colour, with the stroke colour.
+    public var filled: Bool, stroked: Bool
+    /// 0xAARRGGBB as drawn (A: opacity).
+    public var fillColor: UInt32, strokeColor: UInt32
+    /// Stroked paths: page units; 0 is the thinnest line the device can draw.
+    public var lineWidth: Double
+    public var bounds: PageRect
+    /// The innermost layer (optional content) the object is in.
+    public var layer: String?
+    /// Text: the font's name.
+    public var font: String?
+    /// The marked-content id in the page's content.
+    public var mcid: Int?
+}

@@ -11,6 +11,26 @@ import java.nio.ByteBuffer
 /** A rectangle in page units, 1/72 inch. */
 data class PageRect(val x0: Double, val y0: Double, val x1: Double, val y1: Double)
 
+/**
+ * What a page shows at a point ([Page.objectAt]). Colours are 0xAARRGGBB as drawn (A: opacity); [lineWidth] is in
+ * page units (0: the thinnest line the device can draw); [layer] is the innermost layer the object is in; [font] the
+ * font of text; [mcid] the marked-content id in the page's content.
+ */
+data class PageObject(
+    val kind: Kind,
+    val filled: Boolean,
+    val stroked: Boolean,
+    val fillColor: Int,
+    val strokeColor: Int,
+    val lineWidth: Double,
+    val bounds: PageRect,
+    val layer: String?,
+    val font: String?,
+    val mcid: Int?,
+) {
+    enum class Kind(val code: Int) { PATH(1), TEXT(2), IMAGE(3), SHADING(4) }
+}
+
 data class PageBox(val x0: Double, val y0: Double, val x1: Double, val y1: Double, val rotate: Int) {
     /** Width as displayed, with the rotation. */
     val width: Double
@@ -239,6 +259,20 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             withHandle { Native.pageBox(it, v) }
             return PageBox.of(v)
         }
+
+    /**
+     * What the page shows on top at [x], [y] (page units), within [tolerance] page units: the last object drawn
+     * there, through forms, inside its clips; hidden layers are left out. Null when there is nothing.
+     */
+    fun objectAt(x: Double, y: Double, tolerance: Double = 0.0): PageObject? {
+        val i = IntArray(6)
+        val d = DoubleArray(5)
+        val str = arrayOfNulls<String>(2)
+        withHandle { Native.pageObjectAt(it, x, y, tolerance, i, d, str) }
+        val kind = PageObject.Kind.entries.firstOrNull { it.code == i[0] } ?: return null
+        return PageObject(kind, i[1] != 0, i[2] != 0, i[3], i[4], d[0], PageRect(d[1], d[2], d[3], d[4]), str[0], str[1],
+            if (i[5] >= 0) i[5] else null)
+    }
 
     /**
      * The smallest rectangle (page units, like [box]) holding what the page draws apart from its background,

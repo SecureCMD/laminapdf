@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 //
-// Editing: ink and markup annotations, form field values, undo and redo, edit generations and incremental saves.
+// Editing: ink and markup annotations, form field values, undo and redo, edit generations, incremental saves and copies.
 import CLaminaPDF
 import Foundation
 
@@ -310,7 +310,8 @@ extension Document {
 
     /// Saves the edits as an incremental update: the file's bytes stay as they were and the edits are
     /// appended, so signatures stay valid. The file the document was opened from is appended to in place;
-    /// any other path gets the whole file. The document then stands for the file written.
+    /// any other path gets the whole file. The document then stands for the file written. A damaged
+    /// document throws `.readOnly`: save a copy instead.
     public func save(to url: URL) throws {
         try check(lp_document_save(try handle.get(), url.path))
     }
@@ -319,6 +320,12 @@ extension Document {
     /// otherwise the whole file is written from offset 0. The descriptor stays the caller's.
     public func save(fileDescriptor fd: Int32, append: Bool) throws {
         try check(lp_document_save_fd(try handle.get(), fd, append ? UInt32(LP_SAVE_APPEND) : 0))
+    }
+
+    /// Writes the document with its edits as a new file, without earlier revisions; for damaged files and clean
+    /// copies. An encrypted document stays encrypted unless `decrypt`. The document's own edits stay unsaved.
+    public func saveCopy(to url: URL, decrypt: Bool = false) throws {
+        try check(lp_document_save_copy(try handle.get(), url.path, decrypt ? UInt32(LP_SAVE_DECRYPT) : 0))
     }
 }
 

@@ -80,9 +80,40 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(status { try doc.addInk(page: 3, strokes: [InkStroke(points: [1, 2])], style: InkStyle()) },
                        .argument)
         XCTAssertEqual(status { try doc.deleteAnnotation(page: 0, id: "lp-none") }, .argument)
+    }
+
+    func testCopySavedAnew() throws {
+        let context = try Context()
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("lamina-copy-src-\(UUID().uuidString).pdf")
+        let copy = dir.appendingPathComponent("lamina-copy-\(UUID().uuidString).pdf")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: copy)
+        }
+        try Self.blank.write(to: url)
+        let doc = try Document(context: context, url: url)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 80, 50])], style: InkStyle(red: 1, width: 6))
+        try doc.saveCopy(to: copy)
+        XCTAssertTrue(doc.isDirty)
+        XCTAssertEqual(try Data(contentsOf: url), Self.blank)
+        let reopened = try Document(context: context, url: copy)
+        XCTAssertEqual(try reopened.page(0).annotations().first?.name, id)
+        XCTAssertEqual(try pixel(reopened, 50, 50).r, 255)
+
         let encrypted = try Document(context: context, data: TestPDF.encrypted, password: "user")
-        XCTAssertEqual(status { try encrypted.addInk(page: 0, strokes: [InkStroke(points: [1, 2])], style: InkStyle()) },
-                       .readOnly)
+        let note = try encrypted.addInk(page: 0, strokes: [InkStroke(points: [10, 10, 40, 10])], style: InkStyle())
+        try encrypted.saveCopy(to: copy)
+        XCTAssertThrowsError(try Document(context: context, url: copy)) { error in
+            XCTAssertEqual((error as? LaminaError)?.status, .password)
+        }
+        let locked = try Document(context: context, url: copy, password: "owner")
+        XCTAssertTrue(try locked.info().encrypted)
+        XCTAssertEqual(try locked.page(0).annotations().first?.name, note)
+        try encrypted.saveCopy(to: copy, decrypt: true)
+        let plain = try Document(context: context, url: copy)
+        XCTAssertFalse(try plain.info().encrypted)
+        XCTAssertEqual(try plain.page(0).annotations().first?.name, note)
     }
 
     func testMarkupAddedReadAndChanged() throws {

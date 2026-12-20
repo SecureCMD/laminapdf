@@ -898,8 +898,11 @@ private:
         }
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
-            float out[32] = {0};
-            fn->eval(comp, out);
+            // The shading gives one input (t), two for type 1; a function asking for more reads zeros.
+            float in[16] = {0}, out[32] = {0};
+            in[0] = comp[0];
+            if (S.type == 1) in[1] = comp[1];
+            fn->eval(in, out);
             return csToRGB(&cs, out);
         };
         double v[8];

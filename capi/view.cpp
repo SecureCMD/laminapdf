@@ -528,6 +528,11 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
                 }
             }
             tile->id = v->nextId++;
+            // The page may have moved (same size) while the tile rendered: its place is taken now.
+            {
+                int qx, qy, qw, qh, qfw, qfh;
+                tileGeometry(v, key, &qx, &qy, &qw, &qh, &qfw, &qfh, &tile->rect);
+            }
             tile->lastWanted = v->screen.count(key) ? v->frame : v->frame - 1;
             v->bytes += tile->bytes;
             v->byId[tile->id] = key;

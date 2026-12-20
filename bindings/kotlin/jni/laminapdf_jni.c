@@ -1948,6 +1948,25 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
     box_out(env, &b, out);
 }
 
+JNIEXPORT void FN(pageContentBox)(JNIEnv* env, jclass cls, jlong h, jdouble resolution, jint threshold,
+                                  jdouble min_size, jlong cancel, jdoubleArray out) {
+    lp_content_box_options o;
+    double r[4];
+    lp_status s;
+    (void)cls;
+    lp_content_box_options_init(&o);
+    o.resolution = resolution;
+    o.threshold = threshold;
+    o.min_size = min_size;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_content_box(PTR(lp_page, h), &o, r);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 4, r);
+}
+
 JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;

@@ -7,6 +7,7 @@
  *     --page N          start at page N
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
+ *     --fit-content     fit the page's content, without its margins (one page mode)
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
  *     --password P      password for an encrypted document
@@ -759,6 +760,48 @@ static void apply_fit(void) {
     if (V.fit == FIT_PAGE) V.page_px = SDL_min((double)ww, wh * V.page_w / V.page_h);
     if (V.fit == FIT_WIDTH) V.page_px = ww;
     clamp_view();
+}
+
+/* Zoom so that the page's content, without its margins, fills the window's width (one page mode). */
+static void fit_content(void) {
+    if (!V.doc) return;
+    if (C.on) {
+        message("Fit content: one page mode only (M)");
+        return;
+    }
+    lp_page* pg = NULL;
+    if (lp_page_load(V.doc, V.page, NULL, &pg) != LP_OK) return;
+    double cb[4];
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_content_box(pg, NULL, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
+        message("No content on this page");
+        lp_page_close(pg);
+        return;
+    }
+    lp_page_close(pg);
+    /* the content's corners on the page drawn 1000 px wide, rotated */
+    const int W = 1000;
+    double m[6], x0 = 1e300, y0 = 1e300, x1 = -1e300;
+    lp_fit_matrix(&b, W, 1, m);
+    for (int i = 0; i < 4; ++i) {
+        const double x = cb[i & 1 ? 2 : 0], y = cb[i & 2 ? 3 : 1];
+        const double px = m[0] * x + m[2] * y + m[4], py = m[1] * x + m[3] * y + m[5];
+        x0 = SDL_min(x0, px), x1 = SDL_max(x1, px), y0 = SDL_min(y0, py);
+    }
+    int ww, wh;
+    window_px(&ww, &wh);
+    const double pad = 8;
+    V.page_px = SDL_clamp(W * (ww - 2 * pad) / (x1 - x0), MIN_PAGE_PX, MAX_PAGE_PX);
+    const double k = V.page_px / W;
+    V.ox = pad - x0 * k;
+    V.oy = pad - y0 * k;
+    V.fit = FIT_NONE;
+    clamp_view();
+    char text[96];
+    SDL_snprintf(text, sizeof text, "Content %.0f x %.0f pt of %.0f x %.0f", cb[2] - cb[0], cb[3] - cb[1], b.x1 - b.x0,
+                 b.y1 - b.y0);
+    message(text);
 }
 
 /* Zoom by factor f keeping the window point (cx, cy) on the same spot of the page. */
@@ -1879,6 +1922,7 @@ static void draw(void) {
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
             "0  W                fit page, fit width",
+            "E                   fit the content, without margins",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
@@ -2054,6 +2098,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         break;
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
+    case SDLK_E: fit_content(); break;
     case SDLK_L: lay_toggle(); break;
     case SDLK_P: if (V.doc && !C.on) pen_toggle(); break;
     case SDLK_Y: mark_selection(LP_MARKUP_HIGHLIGHT); break;
@@ -2330,7 +2375,7 @@ int main(int argc, char** argv) {
     const char* password = NULL;
     int start_page = 1, win_w = 1000, win_h = 1200;
     double start_zoom = 1;
-    bool fit_width = false, show_outline = false, show_layers = false;
+    bool fit_width = false, fit_content_opt = false, show_outline = false, show_layers = false;
     const char* ink = NULL;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -2341,6 +2386,7 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--ink") && more) ink = argv[++i];
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
+        else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
         else if (!SDL_strcmp(a, "--look") && more) {
@@ -2411,6 +2457,7 @@ int main(int argc, char** argv) {
             apply_fit();
         }
         go_to(start_page - 1, false);
+        if (fit_content_opt) fit_content();
         if (start_zoom > 1) zoom_center(start_zoom);
         if (V.query[0]) find_next();
         if (show_outline) toc_toggle();

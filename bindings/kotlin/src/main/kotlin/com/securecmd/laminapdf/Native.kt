@@ -128,6 +128,7 @@ internal object Native {
     ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)
+    @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int

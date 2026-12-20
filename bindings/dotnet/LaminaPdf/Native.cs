@@ -275,6 +275,16 @@ internal struct TextBlockNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct ContentBoxOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public int threshold;
+    public double min_size;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct PageImageNative
 {
     public uint size;
@@ -727,6 +737,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial uint lp_page_dropped(PageHandle page);
     [LibraryImport(Lib)] internal static partial uint lp_page_problems(PageHandle page);
     [LibraryImport(Lib)] internal static partial void lp_page_image_init(ref PageImageNative image);
+    [LibraryImport(Lib)] internal static partial void lp_content_box_options_init(ref ContentBoxOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
     [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
 
@@ -900,6 +912,7 @@ internal static unsafe partial class Native
         Probe<ReaderNative>(&lp_reader_init, nameof(ReaderNative), bad);
         Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
+        Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
         Probe<LinkNative>(&lp_link_init, nameof(LinkNative), bad);
         Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);

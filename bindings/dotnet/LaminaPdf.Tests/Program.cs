@@ -650,6 +650,27 @@ else
     Check(images[1] is { X0: 400, Y0: 600, X1: 450, Y1: 625 } && images[1].Matrix.SequenceEqual([50.0, 0, 0, 25, 400, 600]));
 }
 
+// ---- content box
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 6 0 R >>",
+        Strm("", "0.9 g 0 0 600 800 re f"),
+    ]));
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        var b = page.ContentBox(resolution: 4);
+        Check(b is { } r && Math.Abs(r.X0 - 100) <= 0.25 && Math.Abs(r.Y0 - 200) <= 0.25 && Math.Abs(r.X1 - 150) <= 0.25 &&
+              Math.Abs(r.Y1 - 260) <= 0.25, $"{b}");
+        Check(Throws<LaminaException>(() => page.ContentBox(threshold: 0))?.Status == Status.Argument);
+    }
+    using (PdfPage empty = doc.LoadPage(1))
+        Check(empty.ContentBox() is null);
+}
+
 // ---- stored thumbnails
 {
     using var doc = PdfDocument.Open(ctx, Build([

@@ -174,6 +174,32 @@ public final class Page: @unchecked Sendable {
         return p
     }
 
+    /// The smallest rectangle (page units, like `box`) holding what the page draws apart from its background,
+    /// the colour most common along the page's edge: white margins, white fills and a scan's paper are left out.
+    /// Nil when the page shows nothing else.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at (1 = 72 dpi).
+    ///   - threshold: 1-255, how far from the background a colour must be to count.
+    ///   - minSize: page units: rows and columns with less content count as margin (specks on scans).
+    public func contentBox(resolution: Double = 1, threshold: Int = 24, minSize: Double = 2,
+                           cancel: CancelToken? = nil) throws -> PageRect? {
+        var o = lp_content_box_options()
+        lp_content_box_options_init(&o)
+        o.resolution = resolution
+        o.threshold = try cInt(threshold, "threshold")
+        o.min_size = minSize
+        let page = try handle.get()
+        var r = [Double](repeating: 0, count: 4)
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = r.withUnsafeMutableBufferPointer { lp_page_content_box(page, &o, $0.baseAddress!) }
+            o.cancel = nil
+            try check(status)
+        }
+        if r[0] == r[2] || r[1] == r[3] { return nil }
+        return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
+    }
+
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
                       cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }

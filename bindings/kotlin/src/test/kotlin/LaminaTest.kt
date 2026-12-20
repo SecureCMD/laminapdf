@@ -1075,6 +1075,21 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testContentBox(ctx: Context) {
+    val bytes = pages(listOf("0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f", "0.9 g 0 0 600 800 re f"), "")
+    ctx.open(bytes).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.contentBox(resolution = 4.0)
+            check(b != null && Math.abs(b.x0 - 100) <= 0.25 && Math.abs(b.y0 - 200) <= 0.25 &&
+                Math.abs(b.x1 - 150) <= 0.25 && Math.abs(b.y1 - 260) <= 0.25, "content box $b")
+            var threw = false
+            try { page.contentBox(threshold = 0) } catch (e: LaminaException) { threw = true }
+            check(threw, "content box threshold 0 throws")
+        }
+        doc.loadPage(1).use { check(it.contentBox() == null, "content box of an empty page") }
+    }
+}
+
 private fun testThumbnails(ctx: Context) {
     val bytes = pdf(
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -2042,6 +2057,7 @@ fun main(args: Array<String>) {
             testRevisions(ctx)
             testStructure(ctx)
             testImages(ctx)
+            testContentBox(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

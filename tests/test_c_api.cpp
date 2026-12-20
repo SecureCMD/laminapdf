@@ -4,6 +4,7 @@
 #include <laminapdf/laminapdf.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -918,5 +919,75 @@ TEST_CASE("c api: an image keeps the detail of a mask finer than itself") {
     CHECK(im.width == 4 && im.height == 4);
     lp_page_close(page);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: content box: margins, white fills, tinted paper, specks") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    std::vector<std::string> files;  // the bytes stay with their documents
+    files.reserve(8);
+    auto open = [&](const std::string& content, const char* extra) {
+        PdfBuilder a;
+        a.add("<< /Type /Catalog /Pages 2 0 R >>");
+        a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        a.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 320] /Contents 4 0 R ") + extra + ">>");
+        a.add(streamObj("", content));
+        files.push_back(a.build());
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, files.back().data(), files.back().size(), nullptr, nullptr, nullptr,
+                                      &doc) == LP_OK);
+        return doc;
+    };
+    auto box = [&](lp_document* doc, const lp_content_box_options* o, double out[4]) {
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        const lp_status st = lp_page_content_box(page, o, out);
+        lp_page_close(page);
+        return st;
+    };
+    auto near = [](const double b[4], double x0, double y0, double x1, double y1, double tol) {
+        return std::fabs(b[0] - x0) <= tol && std::fabs(b[1] - y0) <= tol && std::fabs(b[2] - x1) <= tol &&
+               std::fabs(b[3] - y1) <= tol;
+    };
+    const std::string ink = "0 g 50 100 70 80 re f ";
+    const std::string speck = "0 g 200 310 0.6 0.6 re f ";  // smaller than a pixel at 72 dpi
+    double b[4];
+    // Plain page, a page filled white first, a page on tinted paper; the speck in the margin is ignored.
+    for (const std::string& paper : {std::string(), std::string("1 g 10 20 200 300 re f "),
+                                     std::string("0.93 0.88 0.72 rg 10 20 200 300 re f ")}) {
+        lp_document* doc = open(paper + ink + speck, "");
+        CHECK(box(doc, nullptr, b) == LP_OK);
+        CHECK(near(b, 50, 100, 120, 180, 1));
+        lp_content_box_options o;
+        lp_content_box_options_init(&o);
+        o.resolution = 4;
+        CHECK(box(doc, &o, b) == LP_OK);
+        CHECK(near(b, 50, 100, 120, 180, 0.25));
+        o.min_size = 0.25;  // now the speck counts
+        CHECK(box(doc, &o, b) == LP_OK);
+        CHECK(near(b, 50, 100, 200.6, 310.6, 0.5));
+        lp_document_close(doc);
+    }
+    // A rotated page: the box is in the page's own units, as lp_page_box.
+    lp_document* rot = open(ink, "/Rotate 90 ");
+    CHECK(box(rot, nullptr, b) == LP_OK);
+    CHECK(near(b, 50, 100, 120, 180, 1));
+    lp_document_close(rot);
+    // Nothing but paper: all 0.
+    lp_document* empty = open("0.9 g 10 20 200 300 re f", "");
+    CHECK(box(empty, nullptr, b) == LP_OK);
+    CHECK(b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0);
+    lp_content_box_options bad;
+    lp_content_box_options_init(&bad);
+    bad.threshold = 0;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_content_box_options_init(&bad);
+    bad.resolution = 0;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_content_box_options_init(&bad);
+    bad.min_size = -1;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_document_close(empty);
     lp_context_destroy(ctx);
 }

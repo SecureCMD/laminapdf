@@ -1930,7 +1930,7 @@ constexpr size_t kMaxUndo = 10000;
 // One edit, made with the edit lock and saveMu held: kept for undo when committed, otherwise rolled back.
 class EditStep {
 public:
-    EditStep(lp_document* d, std::vector<int> pages) : d_(d), pages(std::move(pages)) { d->doc->beginStep(); }
+    EditStep(lp_document* d, std::vector<int> touched) : d_(d), pages(std::move(touched)) { d->doc->beginStep(); }
     EditStep(const EditStep&) = delete;
     EditStep& operator=(const EditStep&) = delete;
     void commit() { ok_ = true; }

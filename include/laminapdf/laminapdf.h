@@ -769,7 +769,7 @@ LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, siz
 
 /* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
    lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
-   creates and a save keeps. Damaged documents take no edits (LP_ERR_READ_ONLY). An encrypted document is
+   creates and a save keeps. A document repaired on opening takes edits but only lp_document_save_copy saves them. An encrypted document is
    saved encrypted, with its password and permissions; opened without the owner password it takes only the
    edits its permissions allow: annotations with "modify annotations", field values with that or "fill in
    forms" (LP_ERR_READ_ONLY otherwise). */

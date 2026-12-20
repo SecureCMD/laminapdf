@@ -11,6 +11,7 @@
  *     --measure X,Y;X,Y;…  measure mode with these points (page units), as Z and clicks do
  *     --snap X,Y        snap mode with the pointer at X,Y (page units), as A and a move of the pointer do
  *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
+ *     --compare FILE    mark what differs from the same page of FILE: red removed, green added, orange changed
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
  *     --icc FILE        the display's ICC profile: colours converted for it
@@ -1690,6 +1691,70 @@ static void draw_measure(void) {
     }
 }
 
+/* Compare (--compare): the page's differences from the same page of another document, drawn over it. */
+static lp_document* cmp_doc;
+static int cmp_page = -1, cmp_n;
+static uint64_t cmp_gen;
+static lp_diff_region cmp_regions[512];
+
+static void compare_update(void) {
+    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
+    if (!cmp_doc || (cmp_page == V.page && cmp_gen == gen)) return;
+    cmp_page = V.page, cmp_gen = gen, cmp_n = 0;
+    lp_page* a = query_page();
+    lp_page* b = NULL;
+    lp_diff* d = NULL;
+    char m[160];
+    if (!a || lp_page_load(cmp_doc, V.page, NULL, &b) != LP_OK) {
+        message("compare: no such page in the other document");
+        return;
+    }
+    if (lp_page_diff(a, b, NULL, &d) == LP_OK) {
+        lp_diff_info info;
+        lp_diff_info_init(&info);
+        lp_diff_get_info(d, &info);
+        cmp_n = SDL_min(lp_diff_count(d), (int)SDL_arraysize(cmp_regions));
+        for (int i = 0; i < cmp_n; ++i) {
+            lp_diff_region_init(&cmp_regions[i]);
+            lp_diff_get(d, i, &cmp_regions[i]);
+        }
+        SDL_snprintf(m, sizeof m, "compare: %d regions differ (%lld pixels)", info.regions, (long long)info.pixels);
+        message(m);
+        lp_diff_close(d);
+    } else {
+        SDL_snprintf(m, sizeof m, "compare: %s", lp_error_message());
+        message(m);
+    }
+    lp_page_close(b);
+}
+
+static void draw_compare(void) {
+    if (!cmp_doc || !V.doc || C.on) return;
+    compare_update();
+    if (cmp_page != V.page) return;
+    double m[6];
+    view_matrix(m);
+    static const Uint8 colours[4][3] = {{0, 0, 0}, {220, 30, 30}, {20, 170, 60}, {240, 140, 0}};
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    const float d = SDL_GetWindowPixelDensity(V.window);
+    for (int i = 0; i < cmp_n; ++i) {
+        const lp_diff_region* g = &cmp_regions[i];
+        float x0, y0, x1, y1;
+        to_window(m, g->x0, g->y0, &x0, &y0);
+        to_window(m, g->x1, g->y1, &x1, &y1);
+        const SDL_FRect q = {SDL_min(x0, x1) - 2 * d, SDL_min(y0, y1) - 2 * d, SDL_fabsf(x1 - x0) + 4 * d,
+                             SDL_fabsf(y1 - y0) + 4 * d};
+        const Uint8* c = colours[g->kind & 3];
+        SDL_SetRenderDrawColor(V.renderer, c[0], c[1], c[2], 50);
+        SDL_RenderFillRect(V.renderer, &q);
+        SDL_SetRenderDrawColor(V.renderer, c[0], c[1], c[2], 255);
+        for (int w = 0; w < 2; ++w) {
+            const SDL_FRect r = {q.x - (float)w, q.y - (float)w, q.w + 2 * (float)w, q.h + 2 * (float)w};
+            SDL_RenderRect(V.renderer, &r);
+        }
+    }
+}
+
 static bool inspect_at(double wx, double wy) {
     double x, y;
     if (!inspect_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
@@ -2047,6 +2112,7 @@ static void draw(void) {
         draw_stroke();
         draw_measure();
         draw_snap();
+        draw_compare();
         if (V.toc) draw_toc();
         if (V.lay) draw_lay();
     } else {
@@ -2618,6 +2684,7 @@ int main(int argc, char** argv) {
     double inspect_x = 0, inspect_y = 0;
     bool inspect_opt = false;
     const char* measure_opt = NULL;
+    const char* compare_opt = NULL;
     double snap_opt_x = 0, snap_opt_y = 0;
     bool snap_opt = false;
     for (int i = 1; i < argc; ++i) {
@@ -2631,6 +2698,7 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
         else if (!SDL_strcmp(a, "--measure") && more) measure_opt = argv[++i];
+        else if (!SDL_strcmp(a, "--compare") && more) compare_opt = argv[++i];
         else if (!SDL_strcmp(a, "--snap") && more)
             snap_opt = SDL_sscanf(argv[++i], "%lf,%lf", &snap_opt_x, &snap_opt_y) == 2;
         else if (!SDL_strcmp(a, "--inspect") && more)
@@ -2716,6 +2784,8 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
+        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, password, &cmp_doc) != LP_OK)
+            SDL_Log("--compare: %s", lp_error_message());
         if (measure_opt) {
             meas_on = true;
             const char* q = measure_opt;
@@ -2908,6 +2978,7 @@ int main(int argc, char** argv) {
     }
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);
+    lp_document_close(cmp_doc);
     lp_display_profile_destroy(display_profile); /* the view, closed with the document, kept its own reference */
     lp_context_destroy(V.ctx);
     SDL_DestroyCondition(W.cond);

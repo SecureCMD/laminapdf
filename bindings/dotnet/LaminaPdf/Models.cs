@@ -73,6 +73,46 @@ public enum SnapKinds : uint
 /// <summary>A point to snap to (<see cref="PdfPage.Snap"/>), in page units; <see cref="Distance"/> from the point asked about.</summary>
 public readonly record struct SnapPoint(SnapKinds Kind, double X, double Y, double Distance);
 
+/// <summary>How <see cref="PdfPage.Diff"/> compares.</summary>
+public sealed record DiffOptions
+{
+    /// <summary>Pixels per page unit compared.</summary>
+    public double Resolution { get; init; } = 2;
+    /// <summary>1-255: a pixel differs when a channel differs by more.</summary>
+    public int Threshold { get; init; } = 32;
+    /// <summary>Edges moved by less than a pixel and smoothing are not differences.</summary>
+    public bool Antialias { get; init; } = true;
+    /// <summary>Page units: differences about this close form one region.</summary>
+    public double Merge { get; init; } = 6;
+    /// <summary>Regions with fewer differing pixels are left out.</summary>
+    public int MinPixels { get; init; } = 3;
+    /// <summary>Page units the second page may be moved by, as a whole, to line it up with the first.</summary>
+    public double MaxShift { get; init; }
+}
+
+/// <summary>What changed in a region; also the values of <see cref="PageDiff.Mask"/>.</summary>
+public enum DiffKind
+{
+    /// <summary>No difference.</summary>
+    Same = 0,
+    /// <summary>Darker in the first page: drawn there, gone from the second.</summary>
+    Removed = 1,
+    /// <summary>Darker in the second page.</summary>
+    Added = 2,
+    /// <summary>A colour changed, or a region with both.</summary>
+    Changed = 3,
+}
+
+/// <summary>A region that differs, in the first page's units, with the pixels that differ in it.</summary>
+public readonly record struct DiffRegion(double X0, double Y0, double X1, double Y1, DiffKind Kind, int Pixels);
+
+/// <summary>Two pages compared as drawn (<see cref="PdfPage.Diff"/>). <see cref="Mask"/> holds
+/// <see cref="Width"/> x <see cref="Height"/> <see cref="DiffKind"/> values, rows top to bottom, starting at the first
+/// page's crop box corner <see cref="X0"/>, <see cref="Y1"/> (left, top); the second page was moved by
+/// <see cref="Dx"/>, <see cref="Dy"/> page units; <see cref="Regions"/> largest first.</summary>
+public sealed record PageDiff(int Width, int Height, double Resolution, double X0, double Y1, double Dx, double Dy,
+                              long Pixels, IReadOnlyList<DiffRegion> Regions, byte[] Mask);
+
 /// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
 public enum PageObjectKind
 {

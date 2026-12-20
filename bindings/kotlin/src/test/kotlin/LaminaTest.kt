@@ -18,6 +18,8 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.DiffKind
+import com.securecmd.laminapdf.DiffOptions
 import com.securecmd.laminapdf.DisplayProfile
 import com.securecmd.laminapdf.MeasureKind
 import com.securecmd.laminapdf.PageObject
@@ -1094,6 +1096,29 @@ private fun testContentBox(ctx: Context) {
     }
 }
 
+private fun testDiff(ctx: Context) {
+    ctx.open(pages(listOf("0 0 1 rg 20 20 60 40 re f", "0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f"), "")).use { doc ->
+        doc.loadPage(0).use { a ->
+            doc.loadPage(1).use { b ->
+                check(a.diff(a).regions.isEmpty(), "diff: same page")
+                val d = a.diff(b)
+                check(d.regions.size == 1 && d.regions[0].kind == DiffKind.ADDED, "diff: one region added")
+                val r = d.regions[0]
+                check(Math.abs(r.x0 - 100) < 0.75 && Math.abs(r.y1 - 130) < 0.75 && r.pixels == 60 * 60, "diff: region $r")
+                check(d.mask.size == d.width * d.height && d.mask.count { it.toInt() == 2 } == 3600, "diff: mask")
+                check(b.diff(a).regions.single().kind == DiffKind.REMOVED, "diff: removed")
+                var threw = false
+                try {
+                    a.diff(b, DiffOptions(threshold = 0))
+                } catch (e: LaminaException) {
+                    threw = true
+                }
+                check(threw, "diff: bad threshold")
+            }
+        }
+    }
+}
+
 private fun testDisplayProfile(ctx: Context) {
     val srgb = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_sRGB).data
     val linear = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_LINEAR_RGB).data
@@ -2139,6 +2164,7 @@ fun main(args: Array<String>) {
             testSnap(ctx)
             testMeasurement(ctx)
             testDisplayProfile(ctx)
+            testDiff(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

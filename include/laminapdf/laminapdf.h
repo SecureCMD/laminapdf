@@ -575,6 +575,65 @@ LP_API void lp_content_box_options_init(lp_content_box_options* options);
    fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
 LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
 
+/* ---- visual diff ------------------------------------------------------------------------------------ */
+
+/* Two pages compared as drawn: both rendered at the same scale without their rotation, crop boxes aligned at
+   the top left, and the pixels that differ grouped into regions. The pages may come from different documents,
+   for example two revisions (lp_document_open_revision). */
+typedef struct lp_diff lp_diff;
+
+typedef struct lp_diff_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit compared; default 2 (144 dpi); at most 8192 pixels a side   */
+    int threshold;      /* 1-255: a pixel differs when a channel differs by more; default 32                */
+    int antialias;      /* nonzero (default): a pixel matching one within a pixel of it in the other page is */
+                        /* not a difference (edges moved by less than a pixel, smoothing)                    */
+    double merge;       /* page units: differences about this close form one region; default 6              */
+    int min_pixels;     /* regions with fewer differing pixels are left out (specks); default 3             */
+    double max_shift;   /* page units: the second page may be moved by up to this, as a whole, to line it up */
+                        /* with the first (content shifted between versions); default 0                     */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_diff_options;
+
+LP_API void lp_diff_options_init(lp_diff_options* options);
+
+enum {
+    LP_DIFF_SAME = 0,
+    LP_DIFF_REMOVED = 1, /* darker in the first page: drawn there, gone from the second                       */
+    LP_DIFF_ADDED = 2,   /* darker in the second page                                                         */
+    LP_DIFF_CHANGED = 3  /* a colour changed, or a region with both                                           */
+};
+
+typedef struct lp_diff_info {
+    uint32_t size;
+    int width, height;  /* the mask, in pixels: both pages' extent, rows top to bottom                      */
+    double resolution;  /* pixels per page unit                                                             */
+    double x0, y1;      /* the first page's crop box corner the mask starts at (left, top), page units      */
+    double dx, dy;      /* page units the second page was moved by to line it up (see max_shift)           */
+    int64_t pixels;     /* pixels that differ                                                               */
+    int regions;        /* lp_diff_count                                                                    */
+} lp_diff_info;
+
+typedef struct lp_diff_region {
+    uint32_t size;
+    double x0, y0, x1, y1; /* in the first page's units                                                     */
+    int kind;              /* LP_DIFF_REMOVED, ADDED or CHANGED                                             */
+    int pixels;            /* pixels that differ in it                                                      */
+} lp_diff_region;
+
+/* options may be NULL. out is closed with lp_diff_close. */
+LP_API lp_status lp_page_diff(const lp_page* a, const lp_page* b, const lp_diff_options* options, lp_diff** out);
+LP_API void lp_diff_close(lp_diff* diff);
+LP_API void lp_diff_info_init(lp_diff_info* info);
+LP_API lp_status lp_diff_get_info(const lp_diff* diff, lp_diff_info* out);
+/* The regions, largest first. */
+LP_API int lp_diff_count(const lp_diff* diff);
+LP_API void lp_diff_region_init(lp_diff_region* region);
+LP_API lp_status lp_diff_get(const lp_diff* diff, int index, lp_diff_region* out);
+/* One byte per pixel, LP_DIFF_SAME, REMOVED, ADDED or CHANGED, into width x height bytes with rows 'stride'
+   bytes apart. Specks left out of the regions are LP_DIFF_SAME. */
+LP_API lp_status lp_diff_mask(const lp_diff* diff, uint8_t* out, size_t stride);
+
 /* ---- text ------------------------------------------------------------------------------------------- */
 
 typedef struct lp_text lp_text;

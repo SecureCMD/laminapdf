@@ -696,6 +696,26 @@ else
     Check(Math.Abs(page.MeasureLength(300, 700, 300, 300).Value - 111.0443) < 0.0005);
 }
 
+// ---- visual diff
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+        "<< /Length 25 >> stream\n0 0 1 rg 20 20 60 40 re f\nendstream",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>",
+        "<< /Length 48 >> stream\n0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f\nendstream",
+    ]));
+    using PdfPage a = doc.LoadPage(0), b = doc.LoadPage(1);
+    Check(a.Diff(a).Regions.Count == 0);
+    var d = a.Diff(b);
+    Check(d.Regions.Count == 1 && d.Regions[0].Kind == DiffKind.Added && d.Regions[0].Pixels == 3600);
+    Check(Math.Abs(d.Regions[0].X0 - 100) < 0.75 && d.Mask.Length == d.Width * d.Height);
+    Check(d.Mask.Count(v => v == (byte)DiffKind.Added) == 3600);
+    Check(b.Diff(a).Regions[0].Kind == DiffKind.Removed);
+    Throws<LaminaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
+}
+
 // ---- display profile
 {
     byte[] linear = Convert.FromBase64String(

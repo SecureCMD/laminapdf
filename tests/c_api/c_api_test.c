@@ -265,6 +265,24 @@ int main(void) {
             CHECK(lp_page_snap(page, 101, 52, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_MIDPOINT && sn.x == 100 && sn.y == 50);
             CHECK(lp_page_snap(page, 150, 150, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_NONE);
         }
+        {   /* visual diff: a page against itself */
+            lp_diff* df = NULL;
+            lp_diff_info di;
+            lp_diff_region dr;
+            lp_diff_options dopt;
+            unsigned char row[1];
+            lp_diff_options_init(&dopt);
+            dopt.resolution = 0.5;
+            CHECK(lp_page_diff(page, page, &dopt, &df) == LP_OK && df != NULL);
+            lp_diff_info_init(&di);
+            CHECK(lp_diff_get_info(df, &di) == LP_OK && di.regions == 0 && di.pixels == 0 && di.width > 0);
+            CHECK(lp_diff_count(df) == 0);
+            lp_diff_region_init(&dr);
+            CHECK(lp_diff_get(df, 0, &dr) == LP_ERR_ARGUMENT);
+            CHECK(lp_diff_mask(df, row, 0) == LP_ERR_ARGUMENT);
+            lp_diff_close(df);
+            CHECK(lp_page_diff(page, NULL, NULL, &df) == LP_ERR_ARGUMENT && df == NULL);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];

@@ -1200,3 +1200,67 @@ public struct Measurement: Sendable, Equatable {
     public var value: Double
     public var units: String
 }
+
+/// How `Page.diff(with:options:)` compares.
+public struct DiffOptions: Sendable, Equatable {
+    /// Pixels per page unit compared.
+    public var resolution: Double
+    /// 1-255: a pixel differs when a channel differs by more.
+    public var threshold: Int
+    /// Edges moved by less than a pixel and smoothing are not differences.
+    public var antialias: Bool
+    /// Page units: differences about this close form one region.
+    public var merge: Double
+    /// Regions with fewer differing pixels are left out.
+    public var minPixels: Int
+    /// Page units the second page may be moved by, as a whole, to line it up with the first.
+    public var maxShift: Double
+
+    public init(resolution: Double = 2, threshold: Int = 32, antialias: Bool = true, merge: Double = 6,
+                minPixels: Int = 3, maxShift: Double = 0) {
+        self.resolution = resolution
+        self.threshold = threshold
+        self.antialias = antialias
+        self.merge = merge
+        self.minPixels = minPixels
+        self.maxShift = maxShift
+    }
+}
+
+/// Two pages compared as drawn (`Page.diff(with:options:)`).
+public struct PageDiff: Sendable, Equatable {
+    /// What changed; also the values of `mask`.
+    public enum Kind: UInt8, Sendable {
+        case same = 0
+        /// Darker in the first page: drawn there, gone from the second.
+        case removed = 1
+        /// Darker in the second page.
+        case added = 2
+        /// A colour changed, or a region with both.
+        case changed = 3
+    }
+
+    /// A region that differs, in the first page's units.
+    public struct Region: Sendable, Equatable {
+        public let x0, y0, x1, y1: Double
+        public let kind: Kind
+        /// Pixels that differ in it.
+        public let pixels: Int
+    }
+
+    /// The mask's size: both pages' extent, rows top to bottom.
+    public let width, height: Int
+    /// Pixels per page unit.
+    public let resolution: Double
+    /// The first page's crop box corner (left, top) the mask starts at, page units.
+    public let x0, y1: Double
+    /// Page units the second page was moved by to line it up.
+    public let dx, dy: Double
+    /// Pixels that differ.
+    public let pixels: Int
+    /// Largest first.
+    public let regions: [Region]
+    /// width x height `Kind` raw values.
+    public let mask: Data
+}
+

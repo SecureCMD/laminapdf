@@ -2061,6 +2061,77 @@ JNIEXPORT jint FN(pageSnap)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble
     return sn.kind;
 }
 
+/* options: doubles resolution, merge, max_shift; ints threshold, antialias, min_pixels. */
+JNIEXPORT jlong FN(pageDiff)(JNIEnv* env, jclass cls, jlong a, jlong b, jdoubleArray doubles, jintArray ints,
+                             jlong cancel) {
+    lp_diff_options o;
+    lp_diff* d = NULL;
+    lp_status s;
+    jdouble dv[3];
+    jint iv[3];
+    (void)cls;
+    (*env)->GetDoubleArrayRegion(env, doubles, 0, 3, dv);
+    (*env)->GetIntArrayRegion(env, ints, 0, 3, iv);
+    lp_diff_options_init(&o);
+    o.resolution = dv[0];
+    o.merge = dv[1];
+    o.max_shift = dv[2];
+    o.threshold = iv[0];
+    o.antialias = iv[1];
+    o.min_pixels = iv[2];
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_diff(PTR(const lp_page, a), PTR(const lp_page, b), &o, &d);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)d;
+}
+
+/* width, height, resolution, x0, y1, dx, dy, pixels, then x0, y0, x1, y1, kind, pixels per region. */
+JNIEXPORT jdoubleArray FN(diffData)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_diff* d = PTR(const lp_diff, h);
+    lp_diff_info i;
+    const int n = lp_diff_count(d);
+    jdoubleArray out;
+    int k;
+    (void)cls;
+    lp_diff_info_init(&i);
+    lp_diff_get_info(d, &i);
+    out = (*env)->NewDoubleArray(env, 8 + 6 * n);
+    if (!out) return NULL;
+    {
+        const jdouble v[8] = {i.width, i.height, i.resolution, i.x0, i.y1, i.dx, i.dy, (jdouble)i.pixels};
+        (*env)->SetDoubleArrayRegion(env, out, 0, 8, v);
+    }
+    for (k = 0; k < n; ++k) {
+        lp_diff_region r;
+        jdouble v[6];
+        lp_diff_region_init(&r);
+        lp_diff_get(d, k, &r);
+        v[0] = r.x0, v[1] = r.y0, v[2] = r.x1, v[3] = r.y1, v[4] = r.kind, v[5] = r.pixels;
+        (*env)->SetDoubleArrayRegion(env, out, 8 + 6 * k, 6, v);
+    }
+    return out;
+}
+
+JNIEXPORT void FN(diffMask)(JNIEnv* env, jclass cls, jlong h, jbyteArray out) {
+    jbyte* b = (*env)->GetByteArrayElements(env, out, NULL);
+    lp_diff_info i;
+    (void)cls;
+    if (!b) return;
+    lp_diff_info_init(&i);
+    lp_diff_get_info(PTR(const lp_diff, h), &i);
+    lp_diff_mask(PTR(const lp_diff, h), (uint8_t*)b, (size_t)i.width);
+    (*env)->ReleaseByteArrayElements(env, out, b, 0);
+}
+
+JNIEXPORT void FN(diffClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_diff_close(PTR(lp_diff, h));
+}
+
 JNIEXPORT void FN(pageObjectAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble tolerance,
                                 jintArray ints, jdoubleArray doubles, jobjectArray strings) {
     lp_object_info o;

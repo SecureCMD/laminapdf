@@ -161,6 +161,13 @@ internal object Native {
     @JvmStatic external fun diffData(handle: Long): DoubleArray
     @JvmStatic external fun diffMask(handle: Long, out: ByteArray)
     @JvmStatic external fun diffClose(handle: Long)
+    @JvmStatic external fun loaderCreate(context: Long, length: Long): Long
+    @JvmStatic external fun loaderDestroy(handle: Long)
+    @JvmStatic external fun loaderAdd(handle: Long, offset: Long, data: ByteArray, from: Int, count: Int)
+    @JvmStatic external fun loaderNeeded(handle: Long): LongArray
+    @JvmStatic external fun loaderReceived(handle: Long): Long
+    @JvmStatic external fun loaderOpen(handle: Long, password: ByteArray?): Long
+    @JvmStatic external fun documentPageReady(handle: Long, index: Int): Boolean
     @JvmStatic external fun displayProfileCreate(icc: ByteArray): Long
     @JvmStatic external fun displayProfileDestroy(handle: Long)
     @JvmStatic external fun displayProfileName(handle: Long): String

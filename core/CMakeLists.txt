@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 add_library(lamina_core STATIC
   io/byte_source.cpp
+  io/partial_source.cpp
   io/system_pages.cpp
   syntax/crypto.cpp
   syntax/document.cpp

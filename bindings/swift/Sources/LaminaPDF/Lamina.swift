@@ -44,6 +44,8 @@ public struct LaminaError: Error, Sendable, CustomStringConvertible {
         case cancelled = 7
         /// The edit is not permitted by the encrypted document, or the damaged document takes no incremental save.
         case readOnly = 8
+        /// Bytes of a document opened from a `Loader` have not arrived yet.
+        case pending = 9
         /// A status this version of the bindings does not know.
         case unknown = -1
     }

@@ -61,6 +61,18 @@ internal sealed class DisplayProfileHandle() : SafeHandle(IntPtr.Zero, true)
     protected override bool ReleaseHandle() { Native.lp_display_profile_destroy(handle); return true; }
 }
 
+internal sealed class LoaderHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_loader_destroy(handle); return true; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ByteRangeNative
+{
+    public ulong offset, length;
+}
+
 internal sealed class ViewHandle() : SafeHandle(IntPtr.Zero, true)
 {
     // The wake callback's target and the layers the view renders with, held for the native view's life.
@@ -870,6 +882,14 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)] internal static partial Status lp_document_layers(DocumentHandle doc, out LayersHandle layers);
     [LibraryImport(Lib)] internal static partial void lp_layers_close(IntPtr layers);
+    [LibraryImport(Lib)] internal static partial Status lp_loader_create(ContextHandle ctx, ulong length, out LoaderHandle loader);
+    [LibraryImport(Lib)] internal static partial void lp_loader_destroy(IntPtr loader);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_loader_add(LoaderHandle loader, ulong offset, byte* data, nuint count);
+    [LibraryImport(Lib)] internal static unsafe partial nuint lp_loader_needed(LoaderHandle loader, ByteRangeNative* ranges, nuint max);
+    [LibraryImport(Lib)] internal static partial ulong lp_loader_received(LoaderHandle loader);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_loader_open(LoaderHandle loader, string? password, out DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial Status lp_document_page_ready(DocumentHandle doc, int index);
     [LibraryImport(Lib)] internal static unsafe partial Status lp_display_profile_create(byte* icc, nuint size, out DisplayProfileHandle profile);
     [LibraryImport(Lib)] internal static partial void lp_display_profile_destroy(IntPtr profile);
     [LibraryImport(Lib)] internal static partial IntPtr lp_display_profile_name(DisplayProfileHandle profile);

@@ -63,7 +63,8 @@ typedef enum lp_status {
     LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
     LP_ERR_MEMORY = 6,
     LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
-    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (damaged, or not permitted)          */
+    LP_ERR_READ_ONLY = 8,   /* the document takes no edits or saves (damaged, or not permitted)          */
+    LP_ERR_PENDING = 9      /* bytes of a document opened from a loader have not arrived yet (lp_loader) */
 } lp_status;
 
 /* Description of the last failure on the calling thread. Valid until the next call on this thread. */
@@ -124,6 +125,43 @@ LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reade
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */
 LP_API void lp_document_close(lp_document* doc);
+
+/* ---- loading in pieces ------------------------------------------------------------------------------ */
+
+/* A document whose bytes arrive in pieces, in any order: a remote file read with range requests. The app
+   fetches the byte ranges the engine asks for and hands them in; the document opens, and each page can be
+   loaded, as soon as its own bytes are in, before the rest of the file. Linearized files open with their
+   first page in one request.
+
+   Loop: lp_loader_open (or lp_document_page_ready) returns LP_ERR_PENDING; lp_loader_needed lists the
+   ranges to fetch; lp_loader_add hands them in; call again. Until the whole file is in, functions of the
+   document that read beyond one page (search, outline, forms, signatures, saving...) return LP_ERR_PENDING
+   and ask for the whole file; lp_page_load returns it for a page not ready. A view (lp_view) leaves pages
+   not ready without tiles: update it again once their bytes are in. */
+typedef struct lp_loader lp_loader;
+
+typedef struct lp_byte_range {
+    uint64_t offset;
+    uint64_t length;
+} lp_byte_range;
+
+/* length: the size of the file in bytes. */
+LP_API lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out);
+/* Documents opened from the loader keep the bytes already received. */
+LP_API void lp_loader_destroy(lp_loader* loader);
+/* Any thread. Bytes of the file at 'offset'; any already received are ignored. */
+LP_API lp_status lp_loader_add(lp_loader* loader, uint64_t offset, const void* data, size_t count);
+/* The ranges asked for and not received yet, in file order. Fills up to max (out may be NULL with max 0)
+   and returns how many there are. */
+LP_API size_t lp_loader_needed(lp_loader* loader, lp_byte_range* out, size_t max);
+/* Bytes received so far; the whole file is in when it equals the length. */
+LP_API uint64_t lp_loader_received(lp_loader* loader);
+/* Opens the document from the bytes received. LP_ERR_PENDING: more are needed (lp_loader_needed). Other
+   errors as lp_document_open_file. May be called again after LP_OK for another handle. */
+LP_API lp_status lp_loader_open(lp_loader* loader, const char* password, lp_document** out);
+/* LP_OK when page 'index' and all it draws with are in (always, for a document not opened from a loader);
+   LP_ERR_PENDING asks for the rest (lp_loader_needed). */
+LP_API lp_status lp_document_page_ready(lp_document* doc, int index);
 
 typedef struct lp_document_info {
     uint32_t size;

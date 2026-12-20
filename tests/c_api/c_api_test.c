@@ -423,6 +423,33 @@ int main(void) {
         lp_cancel_destroy(cancel);
     }
 
+    /* loading in pieces: the ranges asked for, handed in until the document and its second page are in */
+    {
+        lp_loader* ld = NULL;
+        lp_byte_range need[64];
+        int k, rounds = 0;
+        size_t n, i;
+        lp_status st;
+        doc = NULL;
+        CHECK(lp_loader_create(ctx, g_pdfLen, &ld) == LP_OK && ld != NULL);
+        for (k = 0; k < 2; ++k) {
+            for (;;) {
+                st = k == 0 ? lp_loader_open(ld, NULL, &doc) : lp_document_page_ready(doc, 1);
+                if (st != LP_ERR_PENDING) break;
+                n = lp_loader_needed(ld, need, 64);
+                if (n == 0 || n > 64 || ++rounds > 32) break;
+                for (i = 0; i < n; ++i)
+                    CHECK(lp_loader_add(ld, need[i].offset, g_pdf + need[i].offset, (size_t)need[i].length) == LP_OK);
+            }
+            CHECK(st == LP_OK);
+        }
+        CHECK(doc != NULL && rounds > 0 && lp_loader_received(ld) <= g_pdfLen);
+        CHECK(lp_loader_add(ld, g_pdfLen, "x", 1) == LP_ERR_ARGUMENT);
+        lp_loader_destroy(ld);
+        if (doc) lp_document_close(doc);
+        doc = NULL;
+    }
+
     /* render intents: defaults, and pages without annotations or layers drawn alike for every intent */
     {
         lp_load_options lo;

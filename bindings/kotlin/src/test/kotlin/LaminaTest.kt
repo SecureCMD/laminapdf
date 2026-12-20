@@ -1119,6 +1119,45 @@ private fun testDiff(ctx: Context) {
     }
 }
 
+private fun testLoader(ctx: Context) {
+    val big = StringBuilder("0 0 1 RG ")
+    var i = 0
+    while (big.length < 300_000) { big.append("${i % 600} ${(i * 7) % 800} m ${(i * 3) % 600} ${(i * 11) % 800} l S\n"); i++ }
+    val bytes = pages(listOf("1 0 0 rg 100 100 200 200 re f", "0 1 0 rg 100 100 200 200 re f", big.toString()), "")
+    ctx.open(bytes).use { whole ->
+        ctx.loader(bytes.size.toLong()).use { loader ->
+            fun serve(): Boolean {
+                val need = loader.needed
+                for (r in need) loader.add(r.offset, bytes, r.offset.toInt(), r.length.toInt())
+                return need.isNotEmpty()
+            }
+            var doc: Document? = null
+            for (k in 0 until 32) {
+                doc = loader.open()
+                if (doc != null || !serve()) break
+            }
+            check(doc != null, "loader: opened")
+            doc!!.use { d ->
+                var threw: Status? = null
+                try {
+                    d.loadPage(2).close()
+                } catch (e: LaminaException) {
+                    threw = e.status
+                }
+                check(threw == Status.PENDING, "loader: page not ready yet")
+                for (k in 0 until 32) if (d.isPageReady(1) || !serve()) break
+                check(d.isPageReady(1), "loader: page ready")
+                check(loader.received < bytes.size / 2 && !loader.isComplete, "loader: part of the file ${loader.received}")
+                val a = d.loadPage(1).use { it.render(60) }
+                val b = whole.loadPage(1).use { it.render(60) }
+                check(a.pixels.contentEquals(b.pixels), "loader: same drawing")
+                loader.add(0, bytes)
+                check(loader.isComplete && loader.needed.isEmpty() && d.isPageReady(2), "loader: complete")
+            }
+        }
+    }
+}
+
 private fun testDisplayProfile(ctx: Context) {
     val srgb = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_sRGB).data
     val linear = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_LINEAR_RGB).data
@@ -2165,6 +2204,7 @@ fun main(args: Array<String>) {
             testMeasurement(ctx)
             testDisplayProfile(ctx)
             testDiff(ctx)
+            testLoader(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

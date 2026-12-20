@@ -1056,6 +1056,36 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertThrowsError(try a.diff(with: b, options: DiffOptions(threshold: 0)))
     }
 
+    func testLoader() throws {
+        var big = "0 0 1 RG "
+        var i = 0
+        while big.utf8.count < 300_000 { big += "\(i % 600) \(i * 7 % 800) m \(i * 3 % 600) \(i * 11 % 800) l S\n"; i += 1 }
+        let bytes = TestPDF.pages(["1 0 0 rg 100 100 200 200 re f", "0 1 0 rg 100 100 200 200 re f", big])
+        let whole = try open(bytes)
+        let loader = try Loader(context: context, length: UInt64(bytes.count))
+        func serve() throws -> Bool {
+            let need = try loader.needed
+            for r in need { try loader.add(bytes.subdata(in: Int(r.lowerBound)..<Int(r.upperBound)), at: r.lowerBound) }
+            return !need.isEmpty
+        }
+        var doc: Document?
+        for _ in 0..<32 {
+            doc = try loader.open()
+            if doc != nil { break }
+            if !(try serve()) { break }
+        }
+        let d = try XCTUnwrap(doc)
+        XCTAssertThrowsError(try d.page(2)) { XCTAssertEqual(($0 as? LaminaError)?.status, .pending) }
+        for _ in 0..<32 where !(try d.isPageReady(1)) { if !(try serve()) { break } }
+        XCTAssertTrue(try d.isPageReady(1))
+        XCTAssertLessThan(try loader.received, UInt64(bytes.count / 2))
+        XCTAssertEqual(try d.page(1).render(width: 60).pixels, try whole.page(1).render(width: 60).pixels)
+        try loader.add(bytes, at: 0)
+        XCTAssertTrue(try loader.isComplete)
+        XCTAssertTrue(try loader.needed.isEmpty)
+        XCTAssertTrue(try d.isPageReady(2))
+    }
+
     func testDisplayProfile() throws {
         let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData() as Data?)
         let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)?.copyICCData() as Data?)

@@ -15,6 +15,8 @@
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
  *     --icc FILE        the display's ICC profile: colours converted for it
+ *     --ranges MS       read the file as if it were remote: only the byte ranges the engine asks for, each round
+ *                       of requests taking MS milliseconds; the requests and bytes are logged
  *     --password P      password for an encrypted document
  *     --outline         show the outline
  *     --layers          show the layers
@@ -112,6 +114,7 @@ static struct {
 
 static lp_page* worker_page;
 static lp_document* worker_page_doc;
+static bool ranges_wait(void);
 static int worker_page_index = -1;
 static bool worker_text_sent; /* the text of worker_page has reached the main thread */
 
@@ -133,6 +136,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
         lp_load_options lo;
         lp_load_options_init(&lo);
         lo.cancel = W.cancel;
+        while (lp_document_page_ready(doc, j->page) == LP_ERR_PENDING && ranges_wait()) {}
         r->status = lp_page_load(doc, j->page, &lo, &worker_page);
         if (r->status != LP_OK) {
             SDL_strlcpy(r->error, lp_error_message(), sizeof r->error);
@@ -1258,7 +1262,63 @@ static void close_document(void) {
     V.tex = NULL;
 }
 
+/* --ranges: the file served in the byte ranges the engine asks for, by a thread that stands for the network. */
+static int ranges_ms = -1;
+static lp_loader* ranges_loader;
+static void* ranges_bytes;
+static size_t ranges_size;
+static SDL_AtomicInt ranges_stop;
+static SDL_Thread* ranges_net;
+
+static int SDLCALL ranges_thread(void* unused) {
+    (void)unused;
+    int round = 0, requests = 0;
+    while (!SDL_GetAtomicInt(&ranges_stop)) {
+        lp_byte_range need[256];
+        const size_t n = lp_loader_needed(ranges_loader, need, 256);
+        if (n == 0) {
+            SDL_Delay(5);
+            continue;
+        }
+        SDL_Delay((Uint32)ranges_ms); /* one round trip for the requests sent together */
+        for (size_t i = 0; i < n && i < 256; ++i)
+            lp_loader_add(ranges_loader, need[i].offset, (const char*)ranges_bytes + need[i].offset, (size_t)need[i].length);
+        requests += (int)(n < 256 ? n : 256);
+        SDL_Log("ranges: round %d, %d requests, %.1f of %.1f KB received", ++round, requests,
+                lp_loader_received(ranges_loader) / 1024.0, ranges_size / 1024.0);
+    }
+    return 0;
+}
+
+/* Waits for what the last call asked for; false when nothing was asked for. */
+static bool ranges_wait(void) {
+    if (!ranges_loader || lp_loader_needed(ranges_loader, NULL, 0) == 0) return false;
+    while (lp_loader_needed(ranges_loader, NULL, 0) > 0) SDL_Delay(2);
+    return true;
+}
+
+static lp_status open_ranges(const char* path, const char* password, lp_document** doc) {
+    if (!ranges_loader) {
+        ranges_bytes = SDL_LoadFile(path, &ranges_size);
+        if (!ranges_bytes || lp_loader_create(V.ctx, ranges_size, &ranges_loader) != LP_OK) return LP_ERR_IO;
+        ranges_net = SDL_CreateThread(ranges_thread, "ranges", NULL);
+    }
+    const Uint64 t0 = SDL_GetTicksNS();
+    lp_status st;
+    while ((st = lp_loader_open(ranges_loader, password, doc)) == LP_ERR_PENDING && ranges_wait()) {}
+    if (st == LP_OK) {
+        while (lp_document_page_ready(*doc, 0) == LP_ERR_PENDING && ranges_wait()) {}
+        SDL_Log("ranges: open and first page in %.0f ms", (SDL_GetTicksNS() - t0) / 1e6);
+    }
+    return st;
+}
+
 static lp_status open_source(const char* path, const char* password, lp_document** doc, char* err, size_t n) {
+    if (ranges_ms >= 0) {
+        const lp_status st = open_ranges(path, password, doc);
+        SDL_strlcpy(err, lp_error_message(), n);
+        return st;
+    }
     if (SDL_strncmp(path, "content://", 10) == 0) {
         /* Android document URI: SDL opens it as a file descriptor, which the engine maps without copying. */
         SDL_IOStream* io = SDL_IOFromFile(path, "rb");
@@ -1320,7 +1380,7 @@ static void open_document(const char* path, const char* password) {
     lp_document_info info;
     lp_document_info_init(&info);
     lp_document_get_info(doc, &info);
-    if (!info.pages_complete) lp_document_complete_pages(doc);
+    if (!info.pages_complete && !ranges_loader) lp_document_complete_pages(doc);  /* --ranges: the declared count */
     lp_document_get_info(doc, &info);
     V.pages = info.page_count > 0 ? info.page_count : 1;
     V.fit = FIT_PAGE;
@@ -2699,6 +2759,10 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
         else if (!SDL_strcmp(a, "--measure") && more) measure_opt = argv[++i];
         else if (!SDL_strcmp(a, "--compare") && more) compare_opt = argv[++i];
+        else if (!SDL_strcmp(a, "--ranges") && more) {
+            ranges_ms = SDL_atoi(argv[++i]);
+            if (ranges_ms < 0) ranges_ms = 0;
+        }
         else if (!SDL_strcmp(a, "--snap") && more)
             snap_opt = SDL_sscanf(argv[++i], "%lf,%lf", &snap_opt_x, &snap_opt_y) == 2;
         else if (!SDL_strcmp(a, "--inspect") && more)
@@ -2979,6 +3043,12 @@ int main(int argc, char** argv) {
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);
     lp_document_close(cmp_doc);
+    if (ranges_net) {
+        SDL_SetAtomicInt(&ranges_stop, 1);
+        SDL_WaitThread(ranges_net, NULL);
+    }
+    lp_loader_destroy(ranges_loader);
+    SDL_free(ranges_bytes);
     lp_display_profile_destroy(display_profile); /* the view, closed with the document, kept its own reference */
     lp_context_destroy(V.ctx);
     SDL_DestroyCondition(W.cond);

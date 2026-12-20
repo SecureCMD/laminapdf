@@ -22,7 +22,7 @@ public sealed class PdfDocument : IDisposable
 {
     internal readonly DocumentHandle Handle;
 
-    private PdfDocument(DocumentHandle handle) => Handle = handle;
+    internal PdfDocument(DocumentHandle handle) => Handle = handle;
 
     /// <summary>Opens a file.</summary>
     /// <exception cref="LaminaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
@@ -342,6 +342,16 @@ public sealed class PdfDocument : IDisposable
             for (int i = 0; i < again; ++i) list.Add(new Repair((RepairCode)buf[i].code, (int)Math.Min(buf[i].count, int.MaxValue)));
             return list;
         }
+    }
+
+    /// <summary>Whether page <paramref name="index"/> and all it draws with have arrived (always, for a document not
+    /// opened from a <see cref="Loader"/>); when not, the missing ranges are added to <see cref="Loader.Needed"/>.</summary>
+    public bool IsPageReady(int index)
+    {
+        Status s = Native.lp_document_page_ready(Handle, index);
+        if (s == Status.Pending) return false;
+        LaminaException.Check(s);
+        return true;
     }
 
     /// <summary>A page's visible area and rotation, without loading the page.</summary>

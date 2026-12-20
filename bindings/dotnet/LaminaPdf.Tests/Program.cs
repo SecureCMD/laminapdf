@@ -716,6 +716,43 @@ else
     Throws<LaminaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
 }
 
+// ---- loading in pieces
+{
+    var big = new StringBuilder("0 0 1 RG ");
+    for (int i = 0; big.Length < 300_000; ++i) big.Append($"{i % 600} {i * 7 % 800} m {i * 3 % 600} {i * 11 % 800} l S\n");
+    string Page(int contents) => $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents {contents} 0 R >>";
+    string Content(string c) => $"<< /Length {c.Length} >> stream\n{c}\nendstream";
+    byte[] bytes = Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+        Page(4), Content("1 0 0 rg 100 100 200 200 re f"),
+        Page(6), Content("0 1 0 rg 100 100 200 200 re f"),
+        Page(8), Content(big.ToString()),
+    ]);
+    using var whole = PdfDocument.Open(ctx, bytes);
+    using var loader = new Loader(ctx, bytes.Length);
+    bool Serve()
+    {
+        var need = loader.Needed;
+        foreach (var r in need) loader.Add(r.Offset, bytes.AsSpan((int)r.Offset, (int)r.Length));
+        return need.Count > 0;
+    }
+    PdfDocument? doc = null;
+    for (int k = 0; k < 32 && (doc = loader.Open()) == null && Serve(); ++k) { }
+    Check(doc != null);
+    using (doc)
+    {
+        var e = Throws<LaminaException>(() => doc!.LoadPage(2));
+        Check(e?.Status == Status.Pending);
+        for (int k = 0; k < 32 && !doc!.IsPageReady(1) && Serve(); ++k) { }
+        Check(doc!.IsPageReady(1) && loader.Received < bytes.Length / 2 && !loader.IsComplete);
+        using PdfPage a = doc.LoadPage(1), b = whole.LoadPage(1);
+        Check(a.Render(60).Rgba.AsSpan().SequenceEqual(b.Render(60).Rgba));
+        loader.Add(0, bytes);
+        Check(loader.IsComplete && loader.Needed.Count == 0 && doc.IsPageReady(2));
+    }
+}
+
 // ---- display profile
 {
     byte[] linear = Convert.FromBase64String(

@@ -430,7 +430,7 @@ static void add_folder(mcp_server* s, const char* dir) {
     free(p.p);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !is_pdf_name(fd.cFileName)) continue;
         sbuf f = {0};
         sb_printf(&f, "%s\\%s", dir, fd.cFileName);
         add_file(s, f.p);

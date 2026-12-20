@@ -605,8 +605,8 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
 
     /**
      * Adds an ink annotation of [strokes] to [page] and returns its id ([Annotation.name]). Edits are kept in
-     * memory until saved; load the page again to see them. Throws [LaminaException] with [Status.READ_ONLY] for an
-     * encrypted or damaged document, and with [Status.ARGUMENT] for no strokes, points that are not finite or a
+     * memory until saved; load the page again to see them. Throws [LaminaException] with [Status.READ_ONLY] when the
+     * document's permissions do not allow annotations, and with [Status.ARGUMENT] for no strokes, points that are not finite or a
      * width that is not above 0.
      */
     fun addInk(page: Int, strokes: List<InkStroke>, style: InkStyle = InkStyle()): String {
@@ -637,8 +637,8 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
 
     /**
      * Adds a markup annotation to [page], with its appearance, and returns its id ([Annotation.name]). Throws
-     * [LaminaException] with [Status.READ_ONLY] for an encrypted or damaged document, and with [Status.ARGUMENT]
-     * for too few quads or points for the kind, an empty rectangle, or values that are not finite.
+     * [LaminaException] with [Status.READ_ONLY] when the document's permissions do not allow annotations, and with
+     * [Status.ARGUMENT] for too few quads or points for the kind, an empty rectangle, or values that are not finite.
      */
     fun addMarkup(page: Int, markup: Markup): String {
         val t = markup.text?.cString()
@@ -704,7 +704,8 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     /**
      * Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended,
      * so signatures stay valid. The file the document was opened from is appended to in place ([Status.IO] if it
-     * changed on disk); any other path gets the whole file. The document then stands for the file written.
+     * changed on disk); any other path gets the whole file. The document then stands for the file written. Throws [LaminaException]
+     * with [Status.READ_ONLY] for a damaged document: save it with [saveCopy].
      */
     fun save(path: String) {
         val p = path.cString()
@@ -718,6 +719,15 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
      * of a descriptor opened in "rw" mode. Throws [LaminaException] with [Status.UNSUPPORTED] on Windows.
      */
     fun saveFd(fd: Int, append: Boolean = false) = withHandle { Native.documentSaveFd(it, fd, append) }
+
+    /**
+     * Writes the document with its edits as a new file at [path], without earlier revisions; an encrypted document
+     * stays encrypted unless [decrypt]. The document still stands for the file it was opened from, edits unsaved.
+     */
+    fun saveCopy(path: String, decrypt: Boolean = false) {
+        val p = path.cString()
+        withHandle { Native.documentSaveCopy(it, p, decrypt) }
+    }
 
     /**
      * Interprets page [index] once.

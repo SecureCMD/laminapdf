@@ -485,12 +485,39 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
            (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
 }
 
+// File names tried for a substitute font: the Liberation file first, then the system font of that family
+// installed by Android (Roboto, NotoSerif or DroidSansMono; Droid* on old releases) when the directory
+// holds no Liberation fonts.
+static std::vector<std::string> substituteFileNames(const std::string& name) {
+    std::vector<std::string> out{name};
+    auto styleAfter = [&](std::string_view prefix, std::string& style) {
+        if (name.compare(0, prefix.size(), prefix) != 0) return false;
+        style = name.substr(prefix.size());  // Regular, Bold, Italic or BoldItalic
+        return true;
+    };
+    std::string style;
+    if (styleAfter("LiberationSans-", style)) {  // Android's sans-serif
+        out.push_back("Roboto-" + style);
+        if (style == "Regular") out.push_back("DroidSans");
+        else if (style == "Bold") out.push_back("DroidSans-Bold");
+    } else if (styleAfter("LiberationSerif-", style)) {  // Android's serif
+        out.push_back("NotoSerif-" + style);
+        out.push_back("DroidSerif-" + style);
+    } else if (styleAfter("LiberationMono-", style)) {  // Android's monospace: a single upright face
+        out.push_back("DroidSansMono");
+    }
+    return out;
+}
+
 const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std::string& name) {
     auto& buf = subst_[name];
     if (!buf) {
         buf = std::make_shared<std::vector<uint8_t>>();
-        std::ifstream in(substituteDir_ + "/" + name + ".ttf", std::ios::binary);
-        buf->assign(std::istreambuf_iterator<char>(in), {});
+        for (const std::string& file : substituteFileNames(name)) {
+            std::ifstream in(substituteDir_ + "/" + file + ".ttf", std::ios::binary);
+            buf->assign(std::istreambuf_iterator<char>(in), {});
+            if (!buf->empty()) break;
+        }
     }
     return buf;
 }

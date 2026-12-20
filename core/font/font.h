@@ -93,7 +93,8 @@ public:
 // One per document. Thread-safe.
 class FontStore {
 public:
-    // 'substituteDir': directory of the substitute fonts for non-embedded fonts.
+    // 'substituteDir': directory of the substitute fonts for non-embedded fonts; when a Liberation file is
+    // missing there, its Android system fallback is tried (Roboto, NotoSerif, DroidSansMono).
     explicit FontStore(std::string substituteDir = "fonts");
     ~FontStore();
     // The font of a font dictionary; whoever holds it keeps it in memory.

@@ -1017,7 +1017,7 @@ private:
                     return store->toRGBA(&cs, out);
                 }
                 void colors(const float* in, int n, uint32_t* out) const override {
-                    constexpr int kChunk = 64;
+                    constexpr int kChunk = 256;
                     float o[kChunk * 32];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {

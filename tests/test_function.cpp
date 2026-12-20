@@ -328,6 +328,85 @@ TEST_CASE("function: PostScript with thousands of distinct constants") {
     CHECK(bad == 0);
 }
 
+TEST_CASE("function: PostScript rounds that differ in their constants, every kind of value") {
+    // Rounds (x, y) -> (y, f(x, y, k)) with a key per round; each program is checked point by point against the
+    // same arithmetic in 64-bit integers or doubles, through single evaluation and batches of every width.
+    struct Case { const char* round; int64_t (*f)(int64_t, int64_t, int64_t); bool reals; int lo, hi; const char* pre; };
+    const Case cases[] = {
+        // negative values: mod and idiv take the dividend's sign
+        {"dup dup mul neg K sub 3 -1 roll sub 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (-(y * y) - k - x) % 4093; }, false, -1000, 1000, "cvi exch cvi exch"},
+        {"dup K mul 3 -1 roll add 7 idiv 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return ((y * k + x) / 7) % 1000; }, false, -1000, 1000, "cvi exch cvi exch"},
+        // past 2^24: computed in double precision
+        {"dup dup mul K add 3 -1 roll add 40000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 40000; }, false, 0, 1000, "cvi exch cvi exch"},
+        // reals: not integers
+        {"dup 0.5 mul K add 3 -1 roll add 97 mod\n", nullptr, true, 0, 1000, ""},
+    };
+    for (const Case& c : cases) {
+        const int rounds = 40;
+        std::vector<int> keys;
+        uint32_t r = 777;
+        for (int i = 0; i < rounds; ++i) {
+            r = r * 1103515245u + 12345u;
+            keys.push_back(int(r >> 8) % 1000);
+        }
+        std::string body;
+        for (int k : keys) {
+            std::string t = c.round;
+            t.replace(t.find('K'), 1, std::to_string(k));
+            body += t;
+        }
+        for (const bool branch : {false, true}) {
+            // inside a branch the rounds run under lane masks
+            std::string s = std::string("{ ") + c.pre + "\n" + (branch ? "1 index 0 ge { " : "") + body +
+                            (branch ? "} if " : "") + "exch 4096 div exch 4096 div 0 }";
+            Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-1000 1000 -1000 1000] /Range [-1000000 1000000 -1000000 1000000 0 1]", s)}));
+            auto f = fx.fn(4);
+            CHECK(f != nullptr);
+            if (!f) return;
+            const int pts = 300;
+            std::vector<float> in;
+            for (int i = 0; i < pts; ++i) {
+                in.push_back(float(c.lo + (i * 37) % (c.hi - c.lo)) + 0.5f);
+                in.push_back(float(c.lo + (i * 101) % (c.hi - c.lo)) + 0.25f);
+            }
+            int bad = 0;
+            for (int width : {1, 20, 64, 300}) {
+                std::vector<float> got(size_t(pts) * 3);
+                for (int i = 0; i < pts; i += width) f->evalBatch(&in[size_t(2 * i)], &got[size_t(3 * i)], std::min(width, pts - i));
+                for (int i = 0; i < pts; ++i) {
+                    double want[2];
+                    const double x0 = in[size_t(2 * i)], y0 = in[size_t(2 * i + 1)];
+                    if (branch && (c.reals ? x0 : double(int64_t(x0))) < 0) {  // the condition sees x after cvi
+                        want[0] = c.reals ? x0 : double(int64_t(x0)), want[1] = c.reals ? y0 : double(int64_t(y0));
+                    } else if (c.reals) {
+                        double x = x0, y = y0;
+                        for (int k : keys) {
+                            const double t = std::fmod(std::trunc(x + y * 0.5 + k), 97);  // PostScript mod: integers
+                            x = y;
+                            y = t;
+                        }
+                        want[0] = x, want[1] = y;
+                    } else {
+                        int64_t x = int64_t(x0), y = int64_t(y0);
+                        for (int k : keys) {
+                            const int64_t t = c.f(x, y, k);
+                            x = y;
+                            y = t;
+                        }
+                        want[0] = double(x), want[1] = double(y);
+                    }
+                    for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != float(want[k] / 4096);
+                }
+            }
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s branch %d\n", c.round, int(branch));
+        }
+    }
+}
+
 TEST_CASE("function: PostScript with if and ifelse nested inside other branches") {
     // Gradient stops picked by nested comparisons, as browsers write them.
     const std::string prog =

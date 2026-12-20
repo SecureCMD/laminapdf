@@ -181,6 +181,7 @@ private:
 enum PsOp : uint8_t {
     kPush, kIf, kIfElse, kJump,  // control: kIf/kIfElse jump when false, kJump unconditional
     kRepeat, kRepeatEnd,         // a run of identical blocks folded into one (see foldRuns)
+    kPushKey,                    // in a keyed repeat: pushes the pass's own constant (keys[to + pass])
     kAbs, kAdd, kAtan, kCeiling, kCos, kCvi, kCvr, kDiv, kExp, kFloor, kIdiv, kLn, kLog, kMod, kMul, kNeg,
     kRound, kSin, kSqrt, kSub, kTruncate, kAnd, kBitshift, kEq, kFalse, kGe, kGt, kLe, kLt, kNe, kNot, kOr,
     kTrue, kXor, kCopy, kDup, kExch, kIndex, kPop, kRoll
@@ -190,6 +191,7 @@ struct PsInstr {
     PsOp op;
     float v;      // kPush value
     uint32_t to;  // jump target; kRepeat: the number of blocks; kRepeatEnd: the first instruction of the block
+                  // kRepeat: v = 1 when keyed (blocks that differ only in some constants, see foldRuns)
 };
 
 // int32 view of a real (PostScript integers): NaN -> 0, out of range saturates.
@@ -291,7 +293,12 @@ public:
 
     void evalBatch(const float* in, float* out, int n) const override {
         if (!compiled) { PdfFunction::evalBatch(in, out, n); return; }
-        if (rcode.size() >= kWideCode && n > kLanes) {
+        if (straightFast_ && n > kWideLanes) {  // no lane masks needed
+            for (int i = 0; i < n; i += kFastLanes)
+                runLanes<kFastLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kFastLanes, n - i));
+            return;
+        }
+        if ((rcode.size() >= kWideCode || !fast_.empty()) && n > kLanes) {
             for (int i = 0; i < n; i += kWideLanes)
                 runLanes<kWideLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kWideLanes, n - i));
             return;
@@ -304,7 +311,8 @@ public:
         // hundred steps. Jumps only go forward and repeats are bounded, so every evaluation terminates.
         double st[100], seen[100];
         int sp = 0, seenSp = -1;
-        uint32_t left = 0;  // blocks still to run in the current repeat
+        uint32_t left = 0, total = 0;  // blocks still to run in the current repeat, and in all
+        bool keyed = false;
         for (int i = 0; i < nIn && sp < 100; ++i) st[sp++] = x[i];
         size_t pc = 0;
         auto need = [&](int n) { return sp >= n; };
@@ -312,16 +320,18 @@ public:
             const PsInstr& I = code[pc++];
             switch (I.op) {
                 case kPush: if (sp < 100) st[sp++] = I.v; break;
+                case kPushKey: if (sp < 100) st[sp++] = keys[I.to + (total - left)]; break;
                 case kJump: pc = I.to; break;
                 case kRepeat:
-                    left = I.to;
+                    left = total = I.to;
+                    keyed = I.v != 0;
                     seenSp = sp;
                     std::copy(st, st + sp, seen);
                     break;
                 case kRepeatEnd:
                     // A block that left the stack as it found it leaves it so every time after: the block
                     // depends on nothing else. Iterations that have converged (escaped) end here.
-                    if (--left == 0 || (sp == seenSp && std::equal(st, st + sp, seen))) break;
+                    if (--left == 0 || (!keyed && sp == seenSp && std::equal(st, st + sp, seen))) break;
                     seenSp = sp;
                     std::copy(st, st + sp, seen);
                     pc = I.to;
@@ -383,13 +393,14 @@ public:
     // Registers 0..kHomes-1 hold stack slot i at block boundaries (if, ifelse, repeats); constants and
     // temporaries follow.
     static constexpr int kHomes = 100, kMaxRegs = 512;
-    enum ROp : uint8_t { rMov = 200, rBrz, rJump, rRepeat, rRepeatEnd, rLoadK, rAddK, rMulK };
+    enum ROp : uint8_t { rMov = 200, rBrz, rJump, rRepeat, rRepeatEnd, rLoadK, rAddK, rMulK, rLoadKey, rAddKey };
     struct RInstr {
         uint8_t op;      // PsOp (arithmetic) or ROp
         uint16_t d, a, b;
         uint32_t to;     // rBrz / rJump / rRepeatEnd: target; rRepeat: count. rRepeat / rRepeatEnd: d = depth
                          // rBrz: b = 1 for ifelse (its then-part ends with the rJump at to - 1)
                          // rLoadK: d = pool[to]; rAddK, rMulK: d = a + / * pool[to]
+                         // rLoadKey: d = keys[to + pass]; rRepeat, rRepeatEnd: b = 1 when keyed
     };
     bool compiled = false;
     std::vector<RInstr> rcode;
@@ -404,7 +415,7 @@ public:
         double R[kMaxRegs], seen[kHomes];
         for (int i = 0; i < nIn; ++i) R[i] = x[i];
         std::copy(consts.begin(), consts.end(), R + kHomes);
-        uint32_t left = 0;
+        uint32_t left = 0, total = 0;
         int counter = -1;
         CycleSearch cs;
         const RInstr* const base = rcode.data();
@@ -415,17 +426,22 @@ public:
             switch (J.op) {
                 case rMov: R[J.d] = R[J.a]; break;
                 case rLoadK: R[J.d] = pool[J.to]; break;
+                case rLoadKey: R[J.d] = keys[J.to + (total - left)]; break;
                 case rAddK: R[J.d] = R[J.a] + pool[J.to]; break;
                 case rMulK: R[J.d] = R[J.a] * pool[J.to]; break;
                 case rBrz: if (R[J.a] == 0) I = base + J.to; break;
                 case rJump: I = base + J.to; break;
                 case rRepeat:
-                    left = J.to;
+                    left = total = J.to;
                     std::copy(R, R + J.d, seen);
                     counter = int(J.a) - 1;
                     cs = CycleSearch{};
                     break;
                 case rRepeatEnd: {
+                    if (J.b) {  // keyed: every pass runs
+                        if (--left != 0) I = base + J.to;
+                        break;
+                    }
                     bool same = std::equal(R, R + J.d, seen);
                     std::copy(R, R + J.d, seen);
                     if (--left != 0 && !same) {
@@ -455,7 +471,7 @@ public:
     // Arithmetic runs on every lane (it has no side effects); only the moves into home registers, which carry
     // values past a branch or a repeat, are masked. A lane whose repeat has converged drops out of the mask.
     // Long programs run on wider batches.
-    static constexpr int kLanes = 16, kWideLanes = 64;
+    static constexpr int kLanes = 16, kWideLanes = 64, kFastLanes = 256;
     static constexpr size_t kWideCode = 4096;  // instructions
     // Brent's cycle search over a repeat's state without its counter, one per evaluation (or lane).
     struct CycleSearch {
@@ -492,6 +508,7 @@ public:
         auto& stopIn = work->stopIn;
         auto& bonus = work->bonus;
         int fp = 0;
+        uint32_t pass = 0;  // of the keyed repeat running now
         const uint64_t all = n >= 64 ? ~uint64_t(0) : (uint64_t(1) << n) - 1;
         uint64_t M = all;
         const size_t N = rcode.size();
@@ -514,6 +531,11 @@ public:
                     const double v = pool[J.to];
                     for (int l = 0; l < L; ++l)
                         if (J.d >= kHomes || (M >> l & 1)) R[J.d][l] = v;
+                    break;
+                }
+                case rLoadKey: {
+                    const double v = keys[J.to + pass];
+                    for (int l = 0; l < L; ++l) R[J.d][l] = v;
                     break;
                 }
                 case rBrz: {
@@ -546,8 +568,17 @@ public:
                     break;
                 }
                 case rRepeat:
+                    if (J.b && M == all) {  // keyed: in single precision when that is exact
+                        const auto it = fast_.find(uint32_t(pc - 1));
+                        if (it != fast_.end() && runFast<L>(it->second, R)) {
+                            pc = it->second.end + 1;
+                            break;
+                        }
+                    }
                     if (fp >= 95) return runEach(in, out, n);
                     F[fp++] = {M, 0, 0, ~0u, J.to};
+                    pass = 0;
+                    if (J.b) { counter = -1; break; }  // keyed
                     for (int k = 0; k < J.d; ++k) std::copy(R[k], R[k] + L, seen[k]);
                     counter = int(J.a) - 1;
                     if (counter >= 0)
@@ -555,6 +586,12 @@ public:
                     break;
                 case rRepeatEnd: {
                     Frame& f = F[fp - 1];
+                    if (J.b) {  // keyed: every pass runs
+                        ++pass;
+                        if (--f.left == 0) M = F[--fp].saved;
+                        else pc = J.to;
+                        break;
+                    }
                     uint64_t moved = 0;
                     for (int k = 0; k < J.d; ++k)
                         for (int l = 0; l < L; ++l) {
@@ -621,6 +658,299 @@ public:
             clipOut(o);
         }
     }
+    // Keyed repeats of straight integer arithmetic, run in single precision when that gives the same result.
+    struct FInstr {
+        uint8_t op;
+        uint16_t d, a, b;
+        uint32_t to;     // rLoadKey: keys[to + pass]
+        float k, inv;    // rLoadK, rAddK, rMulK: the constant; kMod, kIdiv: |divisor| and its reciprocal
+        float klo, khi;  // rLoadKey: the range of its keys
+        bool neg;        // kIdiv: the divisor is negative
+    };
+    struct FastLoop {
+        uint32_t end = 0, count = 0;
+        std::vector<FInstr> code;
+        uint16_t slots = 0;
+        std::vector<std::pair<uint16_t, uint16_t>> state;  // (register, slot it starts each pass in)
+        std::vector<std::pair<uint16_t, double>> fixed;    // (slot, constant)
+        std::vector<std::pair<uint16_t, uint16_t>> next;   // (state slot, slot of its value after a pass)
+        std::vector<std::pair<uint16_t, uint16_t>> copies; // (to, from): 'next' as copies in a safe order
+    };
+    std::unordered_map<uint32_t, FastLoop> fast_;  // by the rRepeat's index
+    bool straightFast_ = false;  // fast loops, and no branches or other repeats: no lane masks needed
+
+    void prepareFast() {
+        const int tb = tempBase();
+        auto intK = [](double v) { return std::isfinite(v) && v == std::trunc(v) && std::fabs(v) < 16777216.0; };
+        for (uint32_t at = 0; at < rcode.size(); ++at) {
+            if (rcode[at].op != rRepeat || !rcode[at].b) continue;
+            const int depth = rcode[at].d;
+            FastLoop F;
+            F.count = rcode[at].to;
+            std::vector<int> cur(kMaxRegs, -1), stateSlot(kMaxRegs, -1);
+            bool ok = true;
+            auto use = [&](uint16_t r) -> uint16_t {
+                if (cur[r] >= 0) return uint16_t(cur[r]);
+                const uint16_t sl = F.slots++;
+                if (r < depth) {
+                    F.state.push_back({r, sl});
+                    stateSlot[r] = sl;
+                } else if (r >= kHomes && r < tb && intK(consts[size_t(r - kHomes)])) {
+                    F.fixed.push_back({sl, consts[size_t(r - kHomes)]});
+                } else {
+                    ok = false;  // a temporary from before the pass, or another register
+                }
+                cur[r] = sl;
+                return sl;
+            };
+            uint32_t pc = at + 1;
+            for (; pc < rcode.size() && ok && F.slots < 4000; ++pc) {
+                const RInstr& J = rcode[pc];
+                if (J.op == rRepeatEnd) break;
+                if (J.d >= kHomes && J.d < tb) { ok = false; break; }  // writes a constant's register
+                if (J.d < kHomes && J.d >= depth) { ok = false; break; }
+                if (J.op == rMov) {
+                    cur[J.d] = use(J.a);
+                    continue;
+                }
+                FInstr f{J.op, 0, 0, 0, J.to, 0, 0, 0, 0, false};
+                switch (J.op) {
+                    case kNeg: case kAbs: f.a = use(J.a); break;
+                    case kAdd: case kSub: case kMul: f.a = use(J.a); f.b = use(J.b); break;
+                    case rLoadK: case rAddK: case rMulK:
+                        if (J.op != rLoadK) f.a = use(J.a);
+                        ok = intK(pool[J.to]);
+                        f.k = float(pool[J.to]);
+                        break;
+                    case rLoadKey: {
+                        double lo = INFINITY, hi = -INFINITY;
+                        for (uint32_t c = 0; c < F.count && ok; ++c) {
+                            const double v = keys[J.to + c];
+                            ok = intK(v);
+                            lo = std::min(lo, v);
+                            hi = std::max(hi, v);
+                        }
+                        f.klo = float(lo);
+                        f.khi = float(hi);
+                        break;
+                    }
+                    case kMod: case kIdiv: {
+                        if (J.b < kHomes || J.b >= tb) { ok = false; break; }
+                        const double c = consts[size_t(J.b - kHomes)];
+                        ok = intK(c) && c != 0;
+                        f.a = use(J.a);
+                        f.k = float(std::fabs(c));
+                        f.inv = 1.f / f.k;
+                        f.neg = c < 0;
+                        break;
+                    }
+                    default: ok = false;
+                }
+                f.d = F.slots++;
+                cur[J.d] = f.d;
+                F.code.push_back(f);
+            }
+            if (!ok || pc >= rcode.size() || rcode[pc].op != rRepeatEnd) continue;
+            for (int r = 0; r < depth; ++r) {
+                if (cur[size_t(r)] < 0 || cur[size_t(r)] == stateSlot[size_t(r)]) continue;  // unchanged
+                if (stateSlot[size_t(r)] < 0) {  // written but never read: still state
+                    stateSlot[size_t(r)] = F.slots++;
+                    F.state.push_back({uint16_t(r), uint16_t(stateSlot[size_t(r)])});
+                }
+                F.next.push_back({uint16_t(stateSlot[size_t(r)]), uint16_t(cur[size_t(r)])});
+            }
+            std::vector<int> uses(F.slots, 0);
+            for (const FInstr& f : F.code) {
+                if (f.op == kNeg || f.op == kAbs || f.op == rAddK || f.op == rMulK || f.op == kMod || f.op == kIdiv) ++uses[f.a];
+                if (f.op == kAdd || f.op == kSub || f.op == kMul) ++uses[f.a], ++uses[f.b];
+            }
+            for (const auto& nx : F.next) ++uses[nx.second];
+            for (size_t i = 0; i < F.code.size(); ++i) {
+                const FInstr& k = F.code[i];
+                if (k.op != rLoadKey || uses[k.d] != 1) continue;
+                for (size_t j = i + 1; j < F.code.size(); ++j) {
+                    FInstr& f = F.code[j];
+                    if (f.op != kAdd || (f.a != k.d && f.b != k.d)) continue;
+                    f.op = rAddKey;
+                    f.a = f.a == k.d ? f.b : f.a;
+                    f.to = k.to;
+                    f.klo = k.klo, f.khi = k.khi;
+                    F.code.erase(F.code.begin() + std::ptrdiff_t(i));
+                    --i;
+                    break;
+                }
+            }
+            // The state's new values as copies in a safe order.
+            std::vector<std::pair<uint16_t, uint16_t>> left = F.next;
+            while (!left.empty()) {
+                size_t k = 0;
+                for (; k < left.size(); ++k) {
+                    bool needed = false;
+                    for (const auto& o : left) needed |= o.second == left[k].first && &o != &left[k];
+                    if (!needed) break;
+                }
+                if (k == left.size()) {  // a cycle
+                    const uint16_t t = F.slots++;
+                    F.copies.push_back({t, left[0].second});
+                    left[0].second = t;
+                    continue;
+                }
+                if (left[k].first != left[k].second) F.copies.push_back(left[k]);
+                left.erase(left.begin() + std::ptrdiff_t(k));
+            }
+            F.end = pc;
+            fast_.emplace(at, std::move(F));
+        }
+        straightFast_ = !fast_.empty();
+        for (const RInstr& J : rcode)
+            if (J.op == rBrz || J.op == rJump || (J.op == rRepeat && !J.b)) straightFast_ = false;
+    }
+
+    // Whether every value of the block stays an integer below 2^24 in magnitude, from the lanes' state.
+    template <int L>
+    bool provenExact(const FastLoop& F, const double (&R)[kMaxRegs][L], std::vector<uint8_t>& nonneg) const {
+        nonneg.assign(F.code.size(), 0);
+        constexpr double kMax = 16777216.0;
+        std::vector<double> lo(F.slots, 0), hi(F.slots, 0);
+        std::vector<std::pair<double, double>> st;
+        for (const auto& [r, sl] : F.state) {
+            double a = INFINITY, b = -INFINITY;
+            for (int l = 0; l < L; ++l) {
+                const double v = R[r][l];
+                if (!(std::fabs(v) < kMax) || v != std::trunc(v)) return false;
+                a = std::min(a, v);
+                b = std::max(b, v);
+            }
+            st.push_back({a, b});
+        }
+        for (const auto& [sl, v] : F.fixed) lo[sl] = hi[sl] = v;
+        for (int round = 0; round < 48; ++round) {
+            for (size_t i = 0; i < F.state.size(); ++i) lo[F.state[i].second] = st[i].first, hi[F.state[i].second] = st[i].second;
+            for (const FInstr& f : F.code) {
+                const double al = lo[f.a], ah = hi[f.a], bl = lo[f.b], bh = hi[f.b];
+                double a = 0, b = 0;
+                switch (f.op) {
+                    case rLoadK: a = b = f.k; break;
+                    case rLoadKey: a = f.klo, b = f.khi; break;
+                    case rAddKey: a = al + f.klo, b = ah + f.khi; break;
+                    case rAddK: a = al + f.k, b = ah + f.k; break;
+                    case rMulK: a = std::min(al * f.k, ah * f.k), b = std::max(al * f.k, ah * f.k); break;
+                    case kAdd: a = al + bl, b = ah + bh; break;
+                    case kSub: a = al - bh, b = ah - bl; break;
+                    case kMul: {
+                        const double p[4] = {al * bl, al * bh, ah * bl, ah * bh};
+                        a = *std::min_element(p, p + 4), b = *std::max_element(p, p + 4);
+                        break;
+                    }
+                    case kNeg: a = -ah, b = -al; break;
+                    case kAbs: a = al >= 0 ? al : ah <= 0 ? -ah : 0, b = std::max(std::fabs(al), std::fabs(ah)); break;
+                    case kMod: {
+                        if (std::max(std::fabs(al), std::fabs(ah)) + f.k >= kMax) return false;
+                        const double m = f.k - 1;
+                        a = al >= 0 ? 0 : -std::min(m, std::fabs(al));
+                        b = ah <= 0 ? 0 : std::min(m, ah);
+                        break;
+                    }
+                    case kIdiv: {
+                        if (std::max(std::fabs(al), std::fabs(ah)) + f.k >= kMax) return false;
+                        const double q0 = std::trunc(al / f.k), q1 = std::trunc(ah / f.k);
+                        a = f.neg ? -q1 : q0, b = f.neg ? -q0 : q1;
+                        break;
+                    }
+                    default: return false;
+                }
+                if (!(a > -kMax && b < kMax)) return false;
+                nonneg[size_t(&f - F.code.data())] = al >= 0;
+                lo[f.d] = a, hi[f.d] = b;
+            }
+            bool inside = true;  // the state after a pass within the state before it
+            for (const auto& [in, from] : F.next) {
+                size_t i = 0;
+                while (F.state[i].second != in) ++i;
+                if (lo[from] < st[i].first || hi[from] > st[i].second) {
+                    inside = false;
+                    st[i].first = std::min(st[i].first, lo[from]);
+                    st[i].second = std::max(st[i].second, hi[from]);
+                }
+            }
+            if (inside) return true;
+        }
+        return false;
+    }
+
+    template <int L>
+    bool runFast(const FastLoop& F, double (&R)[kMaxRegs][L]) const {
+        thread_local std::vector<uint8_t> nonneg;  // per instruction: its operand a is never negative
+        if (!provenExact<L>(F, R, nonneg)) return false;
+        thread_local std::vector<float> buf;
+        thread_local std::vector<float*> P;
+        buf.resize(size_t(F.slots) * L + 16);
+        P.resize(F.slots);
+        for (uint16_t i = 0; i < F.slots; ++i) P[i] = buf.data() + size_t(i) * L;
+        for (const auto& [r, sl] : F.state)
+            for (int l = 0; l < L; ++l) P[sl][l] = float(R[r][l]);
+        for (const auto& [sl, v] : F.fixed)
+            for (int l = 0; l < L; ++l) P[sl][l] = float(v);
+        for (uint32_t pass = 0; pass < F.count; ++pass) {
+            for (size_t i = 0; i < F.code.size(); ++i) {
+                const FInstr& f = F.code[i];
+                float* d = P[f.d];  // never an operand's slot
+                const float* a = P[f.a];
+                const float* b = P[f.b];
+                switch (f.op) {
+                    case rLoadK: for (int l = 0; l < L; ++l) d[l] = f.k; break;
+                    case rLoadKey: { const float v = float(keys[f.to + pass]); for (int l = 0; l < L; ++l) d[l] = v; break; }
+                    case rAddKey: { const float v = float(keys[f.to + pass]); for (int l = 0; l < L; ++l) d[l] = a[l] + v; break; }
+                    case rAddK: for (int l = 0; l < L; ++l) d[l] = a[l] + f.k; break;
+                    case rMulK: for (int l = 0; l < L; ++l) d[l] = a[l] * f.k; break;
+                    case kAdd: for (int l = 0; l < L; ++l) d[l] = a[l] + b[l]; break;
+                    case kSub: for (int l = 0; l < L; ++l) d[l] = a[l] - b[l]; break;
+                    case kMul: for (int l = 0; l < L; ++l) d[l] = a[l] * b[l]; break;
+                    case kNeg: for (int l = 0; l < L; ++l) d[l] = -a[l]; break;
+                    case kAbs: for (int l = 0; l < L; ++l) d[l] = std::fabs(a[l]); break;
+                    case kMod: {
+                        // The result takes the dividend's sign.
+                        const float m = f.k, inv = f.inv;
+                        if (m == 1) { for (int l = 0; l < L; ++l) d[l] = 0; break; }
+                        if (nonneg[i]) {
+                            for (int l = 0; l < L; ++l) {
+                                float r = std::fma(-m, std::trunc(a[l] * inv), a[l]);
+                                r += r < 0 ? m : 0.f;
+                                d[l] = r >= m ? r - m : r;
+                            }
+                            break;
+                        }
+                        for (int l = 0; l < L; ++l) {
+                            const float x = std::fabs(a[l]);
+                            float r = std::fma(-m, std::trunc(x * inv), x);
+                            r += r < 0 ? m : 0.f;
+                            r -= r >= m ? m : 0.f;
+                            d[l] = std::copysign(r, a[l]) + 0.f;
+                        }
+                        break;
+                    }
+                    case kIdiv: {
+                        const float m = f.k, inv = f.inv;
+                        for (int l = 0; l < L; ++l) {
+                            const float x = std::fabs(a[l]);
+                            float q = std::trunc(x * inv);
+                            const float r = std::fma(-m, q, x);
+                            q += r >= m ? 1.f : 0.f;
+                            q -= r < 0 ? 1.f : 0.f;
+                            d[l] = ((a[l] < 0) != f.neg ? -q : q) + 0.f;
+                        }
+                        break;
+                    }
+                    default: break;
+                }
+            }
+            for (const auto& [to, from] : F.copies) std::memcpy(P[to], P[from], L * sizeof(float));
+        }
+        for (const auto& [r, sl] : F.state)
+            for (int l = 0; l < L; ++l) R[r][l] = double(P[sl][l]);
+        return true;
+    }
+
     // x mod c on every lane, when every x is an integer below 2^31 and c a non-zero integer; false otherwise.
     template <int L>
     static bool modByConst(const double* a, double* d, double c) {
@@ -741,6 +1071,14 @@ public:
             const PsInstr& I = code[pc];
             const size_t depth = C.st.size();
             switch (I.op) {
+                case kPushKey: {
+                    if (depth >= 100) return false;
+                    const uint16_t t = newTemp(C);
+                    rcode.push_back({rLoadKey, t, 0, 0, I.to});
+                    push(C, Val{false, 0, t});
+                    ++pc;
+                    break;
+                }
                 case kPush: case kTrue: case kFalse:
                     if (depth >= 100) return false;
                     push(C, Val{true, I.op == kPush ? double(I.v) : I.op == kTrue ? 1.0 : 0.0, 0});
@@ -842,12 +1180,13 @@ public:
                     if (endAt >= to) return false;
                     settle(C);
                     const size_t d0 = C.st.size();
-                    rcode.push_back({rRepeat, uint16_t(d0), 0, 0, I.to});
+                    const uint16_t keyed = I.v != 0;
+                    rcode.push_back({rRepeat, uint16_t(d0), 0, keyed, I.to});
                     const size_t start = rcode.size();
                     if (!compileRange(C, pc + 1, endAt)) return false;
                     settle(C);
                     if (C.st.size() != d0) return false;
-                    rcode.push_back({rRepeatEnd, uint16_t(d0), 0, 0, uint32_t(start)});
+                    rcode.push_back({rRepeatEnd, uint16_t(d0), 0, keyed, uint32_t(start)});
                     pc = endAt + 1;
                     break;
                 }
@@ -912,7 +1251,8 @@ public:
         for (int i = 0; i < nOut; ++i) outRegs.push_back(regOf(C, C.st[C.st.size() - size_t(nOut) + size_t(i)]));
         if (!C.ok) { rcode.clear(); consts.clear(); pool.clear(); outRegs.clear(); return; }
         for (size_t i = 0; i < rcode.size(); ++i)
-            if (rcode[i].op == rRepeat) rcode[i].a = uint16_t(findCounter(i) + 1);
+            if (rcode[i].op == rRepeat) rcode[i].a = rcode[i].b ? 0 : uint16_t(findCounter(i) + 1);
+        prepareFast();
         compiled = true;
     }
 
@@ -1035,6 +1375,7 @@ public:
 private:
     static constexpr size_t kMaxCode = size_t(1) << 21;  // instructions
     std::vector<PsInstr> code;
+    std::vector<float> keys;  // keyed repeats: each varying constant's values, one per pass
 
     static bool same(const PsInstr& a, size_t ia, const PsInstr& b, size_t ib) {
         if (a.op != b.op) return false;
@@ -1117,27 +1458,57 @@ private:
 
     // Folds runs of identical blocks (an unrolled loop: the language has none) into one block run up to n
     // times, which stops early once the block leaves the stack unchanged. A block qualifies when its jumps
-    // stay inside it; periods up to kMaxPeriod instructions, at least kMinRepeats copies.
+    // stay inside it; periods up to kMaxPeriod instructions, at least kMinRepeats copies. Long runs of blocks
+    // that differ only in constants that arithmetic takes (keys) fold too: each pass pushes its own.
     void foldRuns() {
-        constexpr size_t kMaxPeriod = 256, kMinRepeats = 4;
+        constexpr size_t kMaxPeriod = 256, kMinRepeats = 4, kMinKeyed = 16, kMaxKeys = 8;
         const size_t n = code.size();
-        struct Run { size_t from, period, count; };
+        struct Run { size_t from, period, count; bool keyed; };
         std::vector<Run> runs;
+        auto shapeSame = [&](size_t a, size_t b) {
+            return (code[a].op == kPush && code[b].op == kPush) || same(code[a], a, code[b], b);
+        };
+        // A push whose value may vary between passes: one an arithmetic operator takes at once.
+        auto keyable = [&](size_t k) {
+            return code[k].op == kPush && k + 1 < n && (psBinary(code[k + 1].op) || psUnary(code[k + 1].op));
+        };
         for (size_t i = 0; i + kMinRepeats <= n;) {
             size_t bestP = 0, bestR = 0;
+            bool bestKeyed = false;
             for (size_t P = 1; P <= kMaxPeriod && i + P * kMinRepeats <= n; ++P) {
                 size_t len = 0;  // instructions from i equal to the one P after them
                 while (i + P + len < n && same(code[i + len], i + len, code[i + P + len], i + P + len)) ++len;
-                const size_t R = 1 + len / P;
-                if (R < kMinRepeats || P * R <= bestP * bestR) continue;
+                size_t R = 1 + len / P;
+                bool keyed = false;
+                if (R < kMinRepeats) {
+                    size_t slen = len;  // the same, constants aside
+                    while (i + P + slen < n && shapeSame(i + slen, i + P + slen)) ++slen;
+                    const size_t SR = 1 + slen / P;
+                    if (SR < kMinKeyed) continue;
+                    size_t nk = 0;  // the block's constants that vary, all taken by arithmetic
+                    bool ok = true;
+                    for (size_t k = 0; k < P && ok; ++k) {
+                        if (code[i + k].op != kPush) continue;
+                        bool varies = false;
+                        for (size_t r = 1; r < SR && !varies; ++r) varies = !same(code[i + k], i + k, code[i + r * P + k], i + r * P + k);
+                        if (!varies) continue;
+                        ok = ++nk <= kMaxKeys;
+                        for (size_t r = 0; r < SR && ok; ++r) ok = keyable(i + r * P + k);
+                    }
+                    if (!ok || nk == 0) continue;
+                    R = SR;
+                    keyed = true;
+                }
+                if (P * R <= bestP * bestR) continue;
                 bool inside = true;
                 for (size_t k = i; k < i + P && inside; ++k)
-                    if (code[k].op == kIf || code[k].op == kIfElse || code[k].op == kJump)
-                        inside = code[k].to > k && code[k].to <= i + P;
-                if (inside) { bestP = P; bestR = R; }
+                    if (code[k].op == kIf || code[k].op == kIfElse || code[k].op == kJump || code[k].op == kRepeat ||
+                        code[k].op == kRepeatEnd)
+                        inside = keyed ? false : code[k].to > k && code[k].to <= i + P;
+                if (inside) { bestP = P; bestR = R; bestKeyed = keyed; }
             }
             if (bestP) {
-                runs.push_back({i, bestP, bestR});
+                runs.push_back({i, bestP, bestR, bestKeyed});
                 i += bestP * bestR;
             } else {
                 ++i;
@@ -1154,10 +1525,18 @@ private:
             if (r < runs.size() && runs[r].from == i) {
                 const Run& R = runs[r++];
                 map[i] = int64_t(out.size());  // a jump to the run's start enters at kRepeat
-                out.push_back({kRepeat, 0, uint32_t(R.count)});
+                out.push_back({kRepeat, R.keyed ? 1.f : 0.f, uint32_t(R.count)});
                 const size_t start = out.size();
                 for (size_t k = 0; k < R.period; ++k) {
                     PsInstr I = code[i + k];
+                    if (R.keyed && I.op == kPush) {
+                        bool varies = false;
+                        for (size_t c = 1; c < R.count && !varies; ++c) varies = !same(I, i + k, code[i + c * R.period + k], i + c * R.period + k);
+                        if (varies) {
+                            I = {kPushKey, 0, uint32_t(keys.size())};
+                            for (size_t c = 0; c < R.count; ++c) keys.push_back(code[i + c * R.period + k].v);
+                        }
+                    }
                     if (I.op == kIf || I.op == kIfElse || I.op == kJump) I.to = uint32_t(start + (I.to - i));
                     blockCode[i + k] = 1;
                     out.push_back(I);

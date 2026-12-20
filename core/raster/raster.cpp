@@ -1891,7 +1891,7 @@ private:
         // for the whole run at once.
         void type1Row(int x0, int x1, float y, uint32_t* out) const {
             const Shading& s = *S;
-            constexpr int kChunk = 64;
+            constexpr int kChunk = 256;
             float in[2 * kChunk];
             int idx[kChunk];
             uint32_t got[kChunk];

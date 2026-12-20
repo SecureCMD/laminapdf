@@ -763,6 +763,7 @@ internal static unsafe partial class Native
 
     internal const int AnnotIdMax = 64;  // LP_ANNOT_ID_MAX
     internal const uint SaveAppend = 1;  // LP_SAVE_APPEND
+    internal const uint SaveDecrypt = 2;  // LP_SAVE_DECRYPT
     [LibraryImport(Lib)] internal static partial void lp_ink_style_init(ref InkStyleNative style);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_add_ink(DocumentHandle doc, int page, InkStrokeNative* strokes, int strokeCount,
@@ -781,6 +782,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save(DocumentHandle doc, string path);
     [LibraryImport(Lib)] internal static partial Status lp_document_save_fd(DocumentHandle doc, int fd, uint flags);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);

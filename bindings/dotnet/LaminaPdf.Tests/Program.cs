@@ -696,6 +696,27 @@ else
     Check(Math.Abs(page.MeasureLength(300, 700, 300, 300).Value - 111.0443) < 0.0005);
 }
 
+// ---- display profile
+{
+    byte[] linear = Convert.FromBase64String(
+        "AAACTGxjbXMCEAAAbW50clJHQiBYWVogB+oADAAUABIAIQA0YWNzcEFQUEwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1sY21zAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALZGVzYwAAAQgAAABwY3BydAAAAXgAAAAhd3RwdAAAAZwAAAAUY2hhZAAAAbAAAAAsclhZWgAAAdwAAAAUYlhZWgAAAfAAAAAUZ1hZWgAAAgQAAAAUclRSQwAAAhgAAAAOZ1RSQwAAAhgAAAAOYlRSQwAAAhgAAAAOY2hybQAAAigAAAAkZGVzYwAAAAAAAAAHTGluZWFyAAAAAAAAAAAHAEwAaQBuAGUAYQByAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHRleHQAAAAATm8gY29weXJpZ2h0LCB1c2UgZnJlZWx5AAAAAFhZWiAAAAAAAAD21gABAAAAANMtc2YzMgAAAAAAAQxCAAAF3v//8yUAAAeTAAD9kP//+6H///2iAAAD3AAAwG5YWVogAAAAAAAAb6AAADj1AAADkFhZWiAAAAAAAAAknwAAD4QAALbDWFlaIAAAAAAAAGKXAAC3hwAAGNljdXJ2AAAAAAAAAAEBAAAAY2hybQAAAAAAAwAAAACj1wAAVHsAAEzNAACZmgAAJmYAAA9c");
+    using var display = DisplayProfile.Create(linear);
+    uint grey = display.Color(0x808080);
+    Check(!display.IsSrgb && display.Name == "Linear" && Math.Abs((int)(grey & 0xFF) - 0x37) <= 2 && grey == (grey & 0xFF) * 0x010101u);
+    Check(display.Color(0xFFFFFF) == 0xFFFFFF);
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        "<< /Length 23 >> stream\n0.5 g 0 0 600 800 re f\nendstream",
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var buf = new byte[10 * 4];
+    page.Render(buf, 10, 1, 40, [1, 0, 0, -1, 0, 400], options: new RenderOptions { Display = display });
+    Check(Math.Abs(buf[0] - (int)(grey & 0xFF)) <= 1);
+    Throws<LaminaException>(() => DisplayProfile.Create(new byte[200]));
+}
+
 // ---- snapping
 {
     using var doc = PdfDocument.Open(ctx, Build([

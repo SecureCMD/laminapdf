@@ -41,9 +41,10 @@ public final class Page: @unchecked Sendable {
     ///   - layers: which layers are shown; nil for the visibility of the intent the page was loaded for.
     ///   - thinLinesByCoverage: draw lines thinner than a pixel by their coverage instead of 1 pixel opaque.
     ///   - look: night mode, paper tint, darker text, contrast and levels of grey; the file's look by default.
+    ///   - display: the colours converted for this display; nil for sRGB.
     public func render(width: Int, zoom: Double = 1, background: UInt32 = 0xFFFF_FFFF, threads: Int = 0,
                        layers: Layers? = nil, thinLinesByCoverage: Bool = false, look: RenderLook = RenderLook(),
-                       cancel: CancelToken? = nil) throws -> Bitmap {
+                       display: DisplayProfile? = nil, cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
@@ -53,15 +54,16 @@ public final class Page: @unchecked Sendable {
             lp_fit_matrix(&b, w, zoom, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         let h = lp_fit_height(&b, w)
-        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, display: display, cancel: cancel)
     }
 
     /// Renders the region x0, y0 – x1, y1 (page units) of the page, with the page's rotation, scaled to
     /// `width` pixels wide; the height follows from the region's proportions. Throws for an empty region.
-    /// `layers`, `thinLinesByCoverage` and `look` are as for `render(width:)`.
+    /// `layers`, `thinLinesByCoverage`, `look` and `display` are as for `render(width:)`.
     public func renderRegion(x0: Double, y0: Double, x1: Double, y1: Double, width: Int, background: UInt32 = 0xFFFF_FFFF,
                              threads: Int = 0, layers: Layers? = nil, thinLinesByCoverage: Bool = false,
-                             look: RenderLook = RenderLook(), cancel: CancelToken? = nil) throws -> Bitmap {
+                             look: RenderLook = RenderLook(), display: DisplayProfile? = nil,
+                             cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
@@ -71,7 +73,7 @@ public final class Page: @unchecked Sendable {
             lp_region_matrix(&b, x0, y0, x1, y1, w, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         guard h > 0 else { throw argumentError("empty region") }
-        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, display: display, cancel: cancel)
     }
 
     /// The page's text in reading order. Throws `.unsupported` when the page was loaded with `text: false`.
@@ -287,7 +289,7 @@ public final class Page: @unchecked Sendable {
     }
 
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
-                      cancel: CancelToken?) throws -> Bitmap {
+                      display: DisplayProfile? = nil, cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }
         let (bytes, overflow) = width.multipliedReportingOverflow(by: height)
         guard !overflow, bytes <= Int.max / 4, let cw = Int32(exactly: width), let ch = Int32(exactly: height) else {
@@ -295,11 +297,13 @@ public final class Page: @unchecked Sendable {
         }
         let page = try handle.get()
         let layerState = try layers?.handle.get()
+        let displayState = try display?.handle.get()
         var pixels = Data(count: bytes * 4)
         try withCancel(cancel) { c in
             params.cancel = c
             params.layers = layerState
-            let status = withExtendedLifetime(layers) {
+            params.display = displayState
+            let status = withExtendedLifetime((layers, display)) {
                 pixels.withUnsafeMutableBytes { px -> lp_status in
                     var bm = lp_bitmap(pixels: px.baseAddress, width: cw, height: ch, stride: width * 4,
                                        format: LP_RGBA8_PREMULTIPLIED)
@@ -308,6 +312,7 @@ public final class Page: @unchecked Sendable {
             }
             params.cancel = nil
             params.layers = nil
+            params.display = nil
             try check(status)
         }
         return Bitmap(width: width, height: height, pixels: pixels)

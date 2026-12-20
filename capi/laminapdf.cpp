@@ -47,6 +47,7 @@
 #include "nav/structure.h"
 #include "nav/nav.h"
 #include "nav/measure.h"
+#include "display_profile.h"
 #include "raster/raster.h"
 #include "raster/looks.h"
 #include "syntax/crypto.h"
@@ -1863,6 +1864,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
             for (int x = 0; x < w; ++x) row[x] = whole.map(row[x]);
         }
+    if (!st.cancelled && p->display && p->display->t)
+        p->display->t->apply(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), ro.threads);
     if (!st.cancelled) applyPanel(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), panel);
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
@@ -1873,6 +1876,51 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
     }
     if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- display profile ---- */
+
+lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out) {
+    if (!icc || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    LP_GUARD_BEGIN
+    std::string err;
+    auto t = DisplayTransform::create(static_cast<const uint8_t*>(icc), size, err);
+    if (!t) return fail(LP_ERR_ARGUMENT, err.c_str());
+    *out = new lp_display_profile{std::move(t)};
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_display_profile_destroy(lp_display_profile* p) { delete p; }
+
+const char* lp_display_profile_name(const lp_display_profile* p) { return p && p->t ? p->t->name().c_str() : ""; }
+
+int lp_display_profile_is_srgb(const lp_display_profile* p) { return p && p->t ? p->t->identity() : 1; }
+
+uint32_t lp_display_color(const lp_display_profile* p, uint32_t rgb) {
+    if (!p || !p->t) return rgb & 0xffffff;
+    uint32_t px = 0xff000000u | (rgb >> 16 & 0xff) | (rgb & 0xff00) | (rgb & 0xff) << 16;
+    p->t->apply(&px, 1, 1, 1);
+    return (px & 0xff) << 16 | (px & 0xff00) | (px >> 16 & 0xff);
+}
+
+lp_status lp_display_apply(const lp_display_profile* p, lp_bitmap* b) {
+    if (!p || !b || !b->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (b->width <= 0 || b->height <= 0 || b->stride % 4 != 0 || b->stride / 4 < size_t(b->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (b->format < LP_PIXEL_NATIVE || b->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    const bool bgra = isBgra(b->format);
+    const bool pre = b->format == LP_PIXEL_NATIVE || b->format == LP_RGBA8_PREMULTIPLIED || b->format == LP_BGRA8_PREMULTIPLIED;
+    uint8_t* base = static_cast<uint8_t*>(b->pixels);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
+    p->t->applyAny(reinterpret_cast<uint32_t*>(base), b->width, b->height, int(b->stride / 4), pre);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
     return LP_OK;
     LP_GUARD_END
 }

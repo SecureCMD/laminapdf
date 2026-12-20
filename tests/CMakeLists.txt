@@ -19,7 +19,7 @@ add_executable(lamina_tests
   test_ink.cpp
   test_edit.cpp
   test_parlex.cpp)
-target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib LaminaPDF::laminapdf)
+target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib Lamina::lcms2 LaminaPDF::laminapdf)
 target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}"
   LAMINA_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 lamina_warnings(lamina_tests)

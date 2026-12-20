@@ -360,6 +360,8 @@ public sealed record RenderOptions
     /// <summary>0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so that light
     /// text on the dark page keeps its weight.</summary>
     public int ScanBold { get; init; } = 50;
+    /// <summary>The colours converted for this display; null for sRGB.</summary>
+    public DisplayProfile? Display { get; init; }
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

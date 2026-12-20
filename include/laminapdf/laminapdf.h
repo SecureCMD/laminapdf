@@ -351,6 +351,22 @@ typedef struct lp_bitmap {
     lp_pixel_format format;
 } lp_bitmap;
 
+/* A display's colour profile: pages are drawn in sRGB and, with a profile, converted to the display's colours
+   in one step. Created from the profile the system gives for the screen (an ICC profile, RGB); the app keeps
+   showing the result as plain (SDR) content, so that on HDR or EDR screens white stays at the reference white. */
+typedef struct lp_display_profile lp_display_profile;
+
+LP_API lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out);
+LP_API void lp_display_profile_destroy(lp_display_profile* profile);
+/* The profile's description, as it names itself. Valid while the profile exists. */
+LP_API const char* lp_display_profile_name(const lp_display_profile* profile);
+/* 1 when the display is sRGB, so that nothing changes. */
+LP_API int lp_display_profile_is_srgb(const lp_display_profile* profile);
+/* One colour, 0xRRGGBB, as the display needs it: for what the app draws around pages. */
+LP_API uint32_t lp_display_color(const lp_display_profile* profile, uint32_t rgb);
+/* A bitmap the app drew itself (sRGB) converted in place. */
+LP_API lp_status lp_display_apply(const lp_display_profile* profile, lp_bitmap* bitmap);
+
 typedef struct lp_render_params {
     uint32_t size;
     double matrix[6];     /* page units -> bitmap pixels: x' = a x + c y + e, y' = b x + d y + f          */
@@ -376,6 +392,8 @@ typedef struct lp_render_params {
     int night_images;     /* LP_NIGHT_IMAGES_*: which images LP_LOOK_NIGHT and paper act on                */
     int scan_bold;        /* 0-100: on a scanned page shown inverted, dark strokes widened by up to one    */
                           /* pixel first, so that light text on the dark page keeps its weight (default 50) */
+    const lp_display_profile* display; /* optional: the colours converted for this display; NULL: sRGB.  */
+                          /* A view keeps its own reference: the profile may be destroyed after the call. */
 } lp_render_params;
 
 enum {

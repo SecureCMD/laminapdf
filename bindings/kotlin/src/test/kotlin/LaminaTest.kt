@@ -18,6 +18,7 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.DisplayProfile
 import com.securecmd.laminapdf.MeasureKind
 import com.securecmd.laminapdf.PageObject
 import com.securecmd.laminapdf.SnapPoint
@@ -1093,6 +1094,29 @@ private fun testContentBox(ctx: Context) {
     }
 }
 
+private fun testDisplayProfile(ctx: Context) {
+    val srgb = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_sRGB).data
+    val linear = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_LINEAR_RGB).data
+    DisplayProfile.create(srgb).use { p -> check(p.isSrgb && p.color(0x808080) == 0x808080, "display: sRGB unchanged") }
+    DisplayProfile.create(linear).use { p ->
+        val grey = p.color(0x808080)
+        check(!p.isSrgb && Math.abs((grey and 0xff) - 0x37) <= 2 && grey == (grey and 0xff) * 0x010101, "display: linear grey ${Integer.toHexString(grey)}")
+        ctx.open(pages(listOf("0.5 g 0 0 600 800 re f"), "")).use { doc ->
+            doc.loadPage(0).use { page ->
+                val bm = page.render(10, 1.0, RenderOptions(format = PixelFormat.RGBA, display = p))
+                check(Math.abs((bm.pixels[0].toInt() and 0xff) - (grey and 0xff)) <= 1, "display: rendered grey")
+            }
+        }
+    }
+    var threw = false
+    try {
+        DisplayProfile.create(ByteArray(200))
+    } catch (e: LaminaException) {
+        threw = true
+    }
+    check(threw, "display: not a profile")
+}
+
 private fun testMeasurement(ctx: Context) {
     val vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) /Measure << /Type /Measure /Subtype /RL " +
         "/R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] >> >> " +
@@ -2114,6 +2138,7 @@ fun main(args: Array<String>) {
             testObjectAt(ctx)
             testSnap(ctx)
             testMeasurement(ctx)
+            testDisplayProfile(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

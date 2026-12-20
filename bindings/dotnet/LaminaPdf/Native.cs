@@ -55,6 +55,12 @@ internal sealed class AttachmentsHandle() : SafeHandle(IntPtr.Zero, true)
     protected override bool ReleaseHandle() { Native.lp_attachments_close(handle); return true; }
 }
 
+internal sealed class DisplayProfileHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_display_profile_destroy(handle); return true; }
+}
+
 internal sealed class ViewHandle() : SafeHandle(IntPtr.Zero, true)
 {
     // The wake callback's target and the layers the view renders with, held for the native view's life.
@@ -168,6 +174,7 @@ internal unsafe struct RenderParams
     public int dither_x, dither_y;
     public int night_images;
     public int scan_bold;
+    public IntPtr display;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -820,6 +827,11 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)] internal static partial Status lp_document_layers(DocumentHandle doc, out LayersHandle layers);
     [LibraryImport(Lib)] internal static partial void lp_layers_close(IntPtr layers);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_display_profile_create(byte* icc, nuint size, out DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial void lp_display_profile_destroy(IntPtr profile);
+    [LibraryImport(Lib)] internal static partial IntPtr lp_display_profile_name(DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial int lp_display_profile_is_srgb(DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial uint lp_display_color(DisplayProfileHandle profile, uint rgb);
     [LibraryImport(Lib)] internal static partial int lp_layers_count(LayersHandle layers);
     [LibraryImport(Lib)] internal static partial void lp_layer_init(ref LayerNative layer);
     [LibraryImport(Lib)] internal static partial Status lp_layers_get(LayersHandle layers, int index, ref LayerNative layer);

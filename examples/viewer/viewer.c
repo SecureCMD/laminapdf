@@ -13,6 +13,7 @@
  *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
+ *     --icc FILE        the display's ICC profile: colours converted for it
  *     --password P      password for an encrypted document
  *     --outline         show the outline
  *     --layers          show the layers
@@ -92,6 +93,9 @@ typedef struct Result {
     lp_annots* annots;  /* the page's annotations, with the text */
     char error[256];
 } Result;
+
+/* The display's colour profile (--icc), set once at start and read by the render threads; NULL for sRGB. */
+static lp_display_profile* display_profile;
 
 static struct {
     SDL_Mutex* lock;
@@ -179,6 +183,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
     rp.layers = j->layers;
+    rp.display = display_profile;
     lp_bitmap bm = {r->pixels, r->w, r->h, (size_t)r->w * 4, LP_PIXEL_NATIVE};
     r->status = lp_page_render(worker_page, &rp, &bm);
     if (r->status != LP_OK) SDL_strlcpy(r->error, lp_error_message(), sizeof r->error);
@@ -430,6 +435,7 @@ static void cont_apply_render(void) {
     lp_render_params rp;
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
+    rp.display = display_profile;
     set_look(&rp, V.look, V.night_images);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
@@ -2631,6 +2637,16 @@ int main(int argc, char** argv) {
             inspect_opt = SDL_sscanf(argv[++i], "%lf,%lf", &inspect_x, &inspect_y) == 2;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
+        else if (!SDL_strcmp(a, "--icc") && more) {
+            size_t n = 0;
+            void* icc = SDL_LoadFile(argv[++i], &n);
+            if (!icc || lp_display_profile_create(icc, n, &display_profile) != LP_OK)
+                SDL_Log("--icc: %s", icc ? lp_error_message() : SDL_GetError());
+            else
+                SDL_Log("display profile: %s%s", lp_display_profile_name(display_profile),
+                        lp_display_profile_is_srgb(display_profile) ? " (sRGB)" : "");
+            SDL_free(icc);
+        }
         else if (!SDL_strcmp(a, "--look") && more) {
             const char* name = argv[++i];
             for (int k = 0; k < LOOK_COUNT; ++k)
@@ -2892,6 +2908,7 @@ int main(int argc, char** argv) {
     }
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);
+    lp_display_profile_destroy(display_profile); /* the view, closed with the document, kept its own reference */
     lp_context_destroy(V.ctx);
     SDL_DestroyCondition(W.cond);
     SDL_DestroyMutex(W.lock);

@@ -188,6 +188,7 @@ class PageImage(
  * @property nightImages which images [Look.NIGHT] and [paper] act on
  * @property scanBold 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so
  *   that light text on the dark page keeps its weight
+ * @property display the colours converted for this display ([DisplayProfile]); null: sRGB
  *
  * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
@@ -208,6 +209,7 @@ data class RenderOptions(
     val ditherY: Int = 0,
     val nightImages: NightImages = NightImages.AUTO,
     val scanBold: Int = 50,
+    val display: DisplayProfile? = null,
 ) {
     internal fun lookValues() = intArrayOf(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
@@ -440,10 +442,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         withHandle { h ->
             withCancel(options.cancel) { c ->
                 withLayers(options.layers) { l ->
-                    Native.pageRender(
-                        h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, options.lookValues(), c, l,
-                    )
+                    withDisplay(options.display) { d ->
+                        Native.pageRender(
+                            h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
+                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                        )
+                    }
                 }
             }
         }
@@ -467,10 +471,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         withHandle { h ->
             withCancel(options.cancel) { c ->
                 withLayers(options.layers) { l ->
-                    Native.pageRenderBuffer(
-                        h, buffer, width, height, stride, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, options.lookValues(), c, l,
-                    )
+                    withDisplay(options.display) { d ->
+                        Native.pageRenderBuffer(
+                            h, buffer, width, height, stride, options.format.code, matrix, options.background,
+                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                        )
+                    }
                 }
             }
         }

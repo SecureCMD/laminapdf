@@ -1674,9 +1674,10 @@ private:
             }
             Obj v = ps.parse();
             std::string_view kn = k.str();
-            if (kn == "W" || kn == "Width") w = int64_t(v.num());
-            else if (kn == "H" || kn == "Height") h = int64_t(v.num());
-            else if (kn == "BPC" || kn == "BitsPerComponent") bpc = int64_t(v.num(8));
+            auto whole = [](double x) { return int64_t(std::clamp(std::isfinite(x) ? x : 0.0, -1e15, 1e15)); };
+            if (kn == "W" || kn == "Width") w = whole(v.num());
+            else if (kn == "H" || kn == "Height") h = whole(v.num());
+            else if (kn == "BPC" || kn == "BitsPerComponent") bpc = whole(v.num(8));
             else if (kn == "F" || kn == "Filter") filtered = !v.isNull();
             else if (kn == "IM" || kn == "ImageMask") mask = v.t == ObjType::Bool && v.b;
             else if (kn == "CS" || kn == "ColorSpace") {

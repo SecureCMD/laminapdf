@@ -439,6 +439,55 @@ TEST_CASE("document: rejects what is not a PDF") {
     CHECK(err == "no pages");
 }
 
+TEST_CASE("document: cross-reference ranges that overflow") {
+    // A cross-reference stream whose /Index first + count is beyond any integer.
+    std::string body =
+        "<< /Type /XRef /Size 3 /W [1 1 1] /Index [4611686018427388160 4611686020574871296] /Root 2 0 R "
+        "/Length 12 >>\nstream\n" + std::string(12, '\0') + "\nendstream";
+    std::string pdf = "%PDF-1.5\n";
+    const size_t off = pdf.size();
+    pdf += "1 0 obj\n" + body + "\nendobj\nstartxref\n" + std::to_string(off) + "\n%%EOF\n";
+    std::string err;
+    CHECK(openStr(pdf, err) == nullptr);
+    // The same in a table.
+    std::string t = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+    const size_t x = t.size();
+    t += "xref\n9223372036854775800 20\n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n" +
+         std::to_string(x) + "\n%%EOF\n";
+    CHECK(openStr(t, err) == nullptr);
+}
+
+TEST_CASE("document: object streams that contain each other") {
+    // Object 3 is in object stream 4, and object 4 in object stream 3.
+    std::string pdf = "%PDF-1.5\n";
+    std::vector<size_t> off(7);
+    off[1] = pdf.size();
+    pdf += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    off[2] = pdf.size();
+    pdf += "2 0 obj\n<< /Type /Pages /Kids [6 0 R] /Count 1 >>\nendobj\n";
+    off[6] = pdf.size();
+    pdf += "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n";
+    off[5] = pdf.size();
+    std::string rows;
+    auto row = [&](int t, uint32_t f2, int f3) {
+        rows += char(t);
+        for (int k = 3; k >= 0; --k) rows += char((f2 >> (8 * k)) & 255);
+        rows += char(f3 >> 8), rows += char(f3 & 255);
+    };
+    row(0, 0, 0), row(1, uint32_t(off[1]), 0), row(1, uint32_t(off[2]), 0), row(2, 4, 0), row(2, 3, 0);
+    row(1, uint32_t(off[5]), 0), row(1, uint32_t(off[6]), 0);
+    pdf += "5 0 obj\n" + streamObj("/Type /XRef /Size 7 /W [1 4 2] /Root 1 0 R", rows) + "\nendobj\n";
+    pdf += "startxref\n" + std::to_string(off[5]) + "\n%%EOF\n";
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const size_t revs = d->revisions().size();
+    CHECK(revs >= 1);
+    CHECK(d->objectAt(3, revs - 1).t == ObjType::Null);
+    CHECK(d->objectAt(4, revs - 1).t == ObjType::Null);
+}
+
 TEST_CASE("document: standard security handler, all revisions") {
     const std::string content(reinterpret_cast<const char*>(kPlainContent), sizeof kPlainContent);
     struct F {

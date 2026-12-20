@@ -74,6 +74,7 @@ struct RenderSetup {
     size_t compactBatch = 64;
     double zoom = 1;               // device = fitted page scaled by this about the top-left corner
     bool index = true;             // through a page index
+    bool instanceForms = true;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -92,6 +93,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.compact = rs.compactLive;
     io.compactBatchPts = rs.compactBatch;
     io.color = &color;
+    io.instanceForms = rs.instanceForms;
     const Page pg = doc->page(0);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
@@ -133,6 +135,75 @@ TEST_CASE("render: filled rectangle") {
     CHECK(near(r.at(10, 75), 255, 0, 0, 0));
     CHECK(near(r.at(39, 75), 255, 0, 0, 0));
     CHECK(near(r.at(40, 75), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: long runs of white space in large contents") {
+    // Contents large enough to be read in pieces, mostly white space, with an operation split across it.
+    std::string block, ws;
+    uint32_t x = 12345;
+    const char kWs[] = {'\0', '\t', '\n', '\f', '\r', ' '};
+    for (size_t i = 0; i < (size_t(1) << 20); ++i) {
+        x = x * 1103515245u + 12345u;
+        block += kWs[(x >> 16) % 6];
+    }
+    for (int i = 0; i < 22; ++i) ws += block;  // repeats beyond the compressor's window
+    const std::string content = "1 0 0 rg 10 10" + ws + "30 30 re" + ws.substr(0, size_t(3) << 20) + "f";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(content)));
+    const std::string pdf = b.build();
+    CHECK(pdf.size() > (size_t(8) << 20));  // read in pieces on every system
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0));
+    CHECK(near(r.at(80, 20), 255, 255, 255));
+}
+
+namespace {
+// A page using a Type 3 font (object 5) whose glyphs a, b, c are the content streams given (objects 6, 7, 8).
+std::string type3Page(const std::string& content, const std::string& ga, const std::string& gb = "1000 0 d0",
+                      const std::string& gc = "1000 0 d0", const std::string& fontExtra = "") {
+    return onePage(content, "/Font << /F1 5 0 R >>", "",
+                   {"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                    "/CharProcs << /a 6 0 R /b 7 0 R /c 8 0 R >> /Encoding << /Differences [97 /a /b /c] >> "
+                    "/FirstChar 97 /LastChar 99 /Widths [1000 500 1000] " + fontExtra + " >>",
+                    streamObj("", ga), streamObj("", gb), streamObj("", gc)});
+}
+}  // namespace
+
+TEST_CASE("render: Type 3 glyphs") {
+    // d1: the glyph takes the text colour; its own colour operators are ignored.
+    Rendered r = render(type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 1000 1000 re f"));
+    CHECK(r.ok);
+    CHECK(near(r.at(30, 70), 0, 0, 255));
+    CHECK(near(r.at(60, 70), 255, 255, 255));  // one glyph 40 wide from x 10
+    // d0: the glyph's own colours.
+    r = render(type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 d0 1 0 0 rg 0 0 1000 1000 re f"));
+    CHECK(near(r.at(30, 70), 255, 0, 0));
+    // Advances from Widths, character and word spacing; the same glyph drawn twice in two colours.
+    r = render(type3Page("BT /F1 20 Tf 10 10 Td 1 0 0 rg (ab) Tj 0 1 0 rg (a) Tj ET",
+                         "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f", "500 0 0 0 500 500 d1 0 0 500 500 re f"));
+    CHECK(near(r.at(20, 80), 255, 0, 0));    // a at 10-30
+    CHECK(near(r.at(35, 85), 255, 0, 0));    // b at 30-40, 10 high
+    CHECK(near(r.at(35, 75), 255, 255, 255));
+    CHECK(near(r.at(50, 80), 0, 255, 0));    // the second a at 40-60
+    RenderSetup flat;  // glyphs drawn in place
+    flat.instanceForms = false;
+    r = render(type3Page("BT /F1 20 Tf 10 10 Td 1 0 0 rg (ab) Tj 0 1 0 rg (a) Tj ET",
+                         "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f", "500 0 0 0 500 500 d1 0 0 500 500 re f"), flat);
+    CHECK(near(r.at(20, 80), 255, 0, 0));
+    CHECK(near(r.at(35, 75), 255, 255, 255));
+    CHECK(near(r.at(50, 80), 0, 255, 0));
+    // A glyph that shows text in another glyph of its own font, and one that shows itself: drawn once, no loop.
+    r = render(type3Page("0 g BT /F1 40 Tf 10 10 Td (c) Tj ET", "1000 0 0 0 1000 1000 d1 0 0 500 500 re f", "1000 0 d0",
+                         "1000 0 d0 BT /F1 1000 Tf 0 0 Td (ac) Tj ET", "/Resources << /Font << /F1 5 0 R >> >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 0));
+    // Text render mode 3: nothing drawn.
+    r = render(type3Page("3 Tr BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    CHECK(near(r.at(30, 70), 255, 255, 255));
 }
 
 TEST_CASE("render: half-covered pixel is blended") {

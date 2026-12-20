@@ -630,7 +630,7 @@ bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec, 
             break;
         }
         if (first < 0 || count < 0) return false;
-        const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
+        const int64_t limit = objectLimit(size_), last = first < limit ? first + std::min(count, limit - first) : limit;  // entries kept
         if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count; ++k) {
             ps.skipWs();
@@ -653,7 +653,7 @@ bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec, 
             if (q >= end) return false;
             char kind = char(*q++);
             ps.p = q;
-            if (first + k >= last) {
+            if (k >= last - first) {
                 if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
                 continue;
             }
@@ -762,7 +762,7 @@ const std::vector<Document::Revision>& Document::revisions() {
     return revisions_;
 }
 
-Obj Document::objectAt(uint32_t num, size_t rev) {
+Obj Document::objectAt(uint32_t num, size_t rev, bool streamObj) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     const std::vector<Revision>& revs = revisions();
     if (revs.empty()) return Obj();
@@ -771,6 +771,7 @@ Obj Document::objectAt(uint32_t num, size_t rev) {
         auto it = std::lower_bound(es.begin(), es.end(), num,
                                    [](const RevisionEntry& e, uint32_t n) { return e.num < n; });
         if (it == es.end() || it->num != num) continue;
+        if (streamObj && it->type != 1) return Obj();  // object streams are not in object streams
         if (it->type == 1) {
             std::pmr::memory_resource* saved = parse_;
             parse_ = &arena_;
@@ -779,7 +780,7 @@ Obj Document::objectAt(uint32_t num, size_t rev) {
             return o;
         }
         if (it->type != 2 || it->off > kMaxObjects || it->off == num) return Obj();
-        const Obj so = objectAt(uint32_t(it->off), r);
+        const Obj so = objectAt(uint32_t(it->off), r, true);
         if (so.t != ObjType::Strm) return Obj();
         std::vector<uint8_t> raw;
         decode(so.s, raw);
@@ -834,11 +835,11 @@ bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) 
     for (size_t g = 0; g + 1 < index.size(); g += 2) {
         int64_t first = index[g], count = index[g + 1];
         if (first < 0 || count < 0) return false;
-        const int64_t limit = objectLimit(size_), last = std::min(first + count, limit);  // entries kept
+        const int64_t limit = objectLimit(size_), last = first < limit ? first + std::min(count, limit - first) : limit;  // entries kept
         if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count && pos + recLen <= data.size(); ++k) {
             uint64_t t = field(ws[0], 1), f2 = field(ws[1], 0), f3 = field(ws[2], 0);
-            if (first + k >= last) {
+            if (k >= last - first) {
                 if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
                 continue;
             }

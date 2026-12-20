@@ -86,6 +86,7 @@ public:
             b.clear();
             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
                 pipeEnd_ = false;
+                piped_ = 0;
                 fill(b, kPiece);
             } else {
                 bool dmg = false;
@@ -142,7 +143,10 @@ private:
                     missing = true;
                     continue;
                 }
-                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) {
+                    piped_ = 0;
+                    continue;
+                }
                 const size_t at = b.size();
                 bool dmg = false;
                 doc_.decode(so.s, scratch_, true, &dmg);
@@ -158,11 +162,14 @@ private:
                 continue;
             }
             const size_t at = b.size();
-            b.resize(want);
-            const size_t got = pipe_->read(b.data() + at, want - at);
+            const size_t room = std::min(want - at, kMaxDecoded - piped_);
+            b.resize(at + room);
+            const size_t got = room ? pipe_->read(b.data() + at, room) : 0;
             b.resize(at + got);
             bytes += got;
-            if (got < want - at) {  // end of the stream
+            piped_ += got;
+            if (piped_ >= kMaxDecoded) damaged = true;  // decoded size limit, as for whole streams
+            if (got < room || piped_ >= kMaxDecoded) {  // end of the stream
                 pipeEnd_ = true;
                 b.push_back('\n');
                 bytes += 1;
@@ -183,6 +190,7 @@ private:
     std::unique_ptr<InflatePipe> pipe_;
     bool join_ = false;  // several streams
     bool pipeEnd_ = false;
+    size_t piped_ = 0;  // bytes read from the pipe's stream
 };
 
 // The page contents read in parallel (ParallelLexer), seen by the interpreter's own lexer where it reads them
@@ -301,6 +309,15 @@ struct FontInfo {
     float dw = 1000;
     float missing = 0;
     float scale = 1;  // Type3 FontMatrix factor
+    // Type 3 fonts: glyphs are content streams (9.6.4).
+    struct Type3 {
+        const Dict* procs = nullptr;  // CharProcs
+        const Dict* res = nullptr;    // the font's Resources, else those of the page
+        Mat m{0.001, 0, 0, 0.001, 0, 0};
+        double box[4] = {0, 0, 0, 0};
+        bool hasBox = false;
+    };
+    std::unique_ptr<Type3> t3;
     std::unordered_map<uint32_t, float> cidW;
     // Vertical writing (9.7.4.3): DW2 and W2 give each CID's vertical advance w1 and position vector (vx, vy).
     bool vertical = false;
@@ -522,6 +539,8 @@ private:
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
+    std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
+    bool glyphRun_ = false;  // the next run is a Type 3 glyph
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
     std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
     std::vector<uint64_t> activeForms_;
@@ -560,6 +579,7 @@ private:
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
         int32_t mcid = -1;           // innermost MCID
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
+        bool glyph = false;        // a Type 3 glyph: d1 makes it uncoloured
         Mat baseCtm;               // CTM at the start of this content stream (pattern space parent)
         uint16_t ocg = 0;
         int depth = 0;
@@ -997,7 +1017,7 @@ private:
                     return store->toRGBA(&cs, out);
                 }
                 void colors(const float* in, int n, uint32_t* out) const override {
-                    constexpr int kChunk = 64;
+                    constexpr int kChunk = 256;
                     float o[kChunk * 32];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {
@@ -1018,7 +1038,7 @@ private:
             int nco = S.type == 2 ? 4 : 6;
             if (!numArray(d->get("Coords"), v, nco)) return 0;
             for (int i = 0; i < nco; ++i) S.coords[i] = float(v[i]);
-            if (S.type == 3 && (v[2] < 0 || v[5] < 0)) return 0;
+            if (S.type == 3 && v[2] < 0 && v[5] < 0) return 0;  // circles of negative radius are not drawn
             double t01[2] = {0, 1};
             numArray(d->get("Domain"), t01, 2);
             if (const Obj* e = d->get("Extend")) {
@@ -1378,11 +1398,28 @@ private:
             if (const Obj* desc = fd->get("FontDescriptor"))
                 if (const Dict* dd = doc_.dictOf(*desc))
                     if (const Obj* mw = dd->get("MissingWidth")) fi->missing = float(doc_.resolve(*mw).num());
-            if (st && st->isName("Type3"))
+            if (st && st->isName("Type3")) {
+                auto t3 = std::make_unique<FontInfo::Type3>();
                 if (const Obj* fm = fd->get("FontMatrix")) {
                     Obj m = doc_.resolve(*fm);
                     if (m.t == ObjType::Arr && !m.a->v.empty()) fi->scale = float(doc_.resolve(m.a->v[0]).num(0.001) * 1000);
+                    if (m.t == ObjType::Arr && m.a->v.size() >= 6) {
+                        double v[6];
+                        for (int i = 0; i < 6; ++i) v[i] = doc_.resolve(m.a->v[size_t(i)]).num();
+                        t3->m = {v[0], v[1], v[2], v[3], v[4], v[5]};
+                    }
                 }
+                if (const Obj* b = fd->get("FontBBox")) {
+                    Obj a = doc_.resolve(*b);
+                    if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
+                        for (int i = 0; i < 4; ++i) t3->box[i] = doc_.resolve(a.a->v[size_t(i)]).num();
+                        t3->hasBox = t3->box[2] > t3->box[0] && t3->box[3] > t3->box[1];
+                    }
+                }
+                if (const Obj* cp = fd->get("CharProcs")) t3->procs = doc_.dictOf(*cp);
+                if (const Obj* r = fd->get("Resources")) t3->res = doc_.dictOf(*r);
+                if (t3->procs) fi->t3 = std::move(t3);
+            }
         }
         if (opt_.fonts) {
             std::shared_ptr<FontProgram> held = opt_.fonts->get(doc_, fd);
@@ -1400,6 +1437,10 @@ private:
     void showText(Ctx& c, std::string_view raw, bool hex) {
         if (hex) decodeHex(raw, sbuf_);
         else decodeLiteral(raw, sbuf_);
+        if (c.gs.font && c.gs.font->t3) {
+            showType3(c);
+            return;
+        }
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
@@ -1509,6 +1550,103 @@ private:
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;
+    }
+
+    // Type 3 text: each glyph's content stream drawn as a form in glyph space.
+    void showType3(Ctx& c) {
+        const std::string s = sbuf_;  // glyphs may show text themselves
+        GState& g = c.gs;
+        FontInfo& f = *g.font;
+        FontProgram* prog = f.prog;
+        TextSink* text = opt_.text;
+        const Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
+        const float runSize = text ? float(std::hypot(base.mul(c.tm).mul(g.ctm).c, base.mul(c.tm).mul(g.ctm).d)) : 0.f;
+        const bool draw = (g.tr & 3) != 3;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const uint32_t code = uint8_t(s[i]);
+            const double w0 = f.width(code) / 1000.0;
+            const Mat trm = base.mul(c.tm).mul(g.ctm);
+            if (text) {
+                char32_t u[8];
+                int nu = prog ? prog->unicode(code, u, 8) : 0;
+                const double w = w0 > 0 ? w0 : 0.5;
+                const double xs[4] = {0, w, w, 0}, ys[4] = {-0.2, -0.2, 0.8, 0.8};
+                Quad q;
+                for (int j = 0; j < 4; ++j) {
+                    q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);
+                    q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
+                }
+                if (f.textFont < 0) f.textFont = text->font(&f, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
+                text->glyph(c.dl, q, runSize, u, nu, draw ? 0 : kTextInvisible, c.ocg, uint16_t(f.textFont),
+                            c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+            }
+            if (draw && prog) {
+                const std::string& name = prog->glyphName(code);
+                if (const Obj* proc = name.empty() ? nullptr : f.t3->procs->get(name)) type3Glyph(c, *proc, *f.t3, trm);
+            }
+            const double tx = (w0 * g.fs + g.tc + (code == 32 ? g.tw : 0)) * g.th;
+            c.tm = Mat{1, 0, 0, 1, tx, 0}.mul(c.tm);
+        }
+        sbuf_ = s;
+    }
+
+    void type3Glyph(Ctx& c, const Obj& proc, const FontInfo::Type3& t, const Mat& trm) {
+        Obj so = doc_.resolve(proc);
+        if (so.t != ObjType::Strm) return;
+        if (c.depth > 24) {
+            out_.dropped |= kDropFormDepth;
+            return;
+        }
+        const uint64_t key = proc.t == ObjType::Ref ? proc.ref.num : uint64_t(reinterpret_cast<uintptr_t>(so.s));
+        if (std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;  // a cycle
+        const Dict* res = t.res ? t.res : c.res;
+        double bb[4] = {-1e9, -1e9, 1e9, 1e9};
+        if (t.hasBox) std::copy(t.box, t.box + 4, bb);
+        activeForms_.push_back(key);
+        if (opt_.instanceForms) {
+            const Paint& gp = c.gs.paint;
+            auto ck = std::make_tuple(key, gp.fill, gp.stroke, c.gs.lineWidthUser);
+            uint32_t sub;
+            auto it = glyphCache_.find(ck);
+            if (it != glyphCache_.end()) {
+                sub = it->second;
+            } else {
+                sub = uint32_t(out_.dls.size());
+                out_.dls.emplace_back();
+                if (t.hasBox) {
+                    float tb[4];
+                    transformBox(t.m, bb[0], bb[1], bb[2], bb[3], tb);
+                    const double m = 0.05 * std::max(tb[2] - tb[0], tb[3] - tb[1]);
+                    out_.dls[sub].setFrame(tb[0] - m, tb[1] - m, tb[2] + m, tb[3] + m);
+                }
+                GState g0 = c.gs;
+                g0.ctm = t.m;
+                g0.clipDepth = 0;
+                g0.clipLevel = 0;
+                g0.smaskDepth = 0;
+                g0.ocgBase = 0;
+                glyphRun_ = true;
+                runForm(so.s, res, sub, g0, c.depth + 1, nullptr, t.m);
+                glyphCache_.emplace(ck, sub);
+            }
+            DL& dl = out_.dls[c.dl];
+            Cmd cmd{Op::Instance, 0, c.ocg, 0, matIndex(c.dl, trm), sub, 0, {}};
+            {
+                float tb[4];
+                transformBox(t.m.mul(trm), bb[0], bb[1], bb[2], bb[3], tb);
+                dl.setBox(cmd, tb);
+            }
+            dl.cmds.push_back(cmd);
+            out_.st.instances++;
+        } else {
+            GState g0 = c.gs;
+            g0.ctm = t.m.mul(trm);
+            g0.clipLevel = c.gs.clipDepth;
+            g0.ocgBase = c.ocg;
+            glyphRun_ = true;
+            runForm(so.s, res, c.dl, g0, c.depth + 1, nullptr, g0.ctm);
+        }
+        activeForms_.pop_back();
     }
 
     // ------------------------------------------------------------- xobjects
@@ -1940,7 +2078,13 @@ private:
             }
             uint8_t ch = *p;
             if (isWs(ch)) {
-                ++p;
+                do ++p;
+                while (p < end && isWs(*p));
+                if (kWindow && win) {
+                    tok = p;
+                    tokN = nops_;
+                    tokA = arr_.size();
+                }
                 continue;
             }
             if (kWindow && win) {
@@ -2273,6 +2417,8 @@ private:
              bool uncolored = false, ContentChain* chain = nullptr) {
         Ctx c;
         c.uncolored = uncolored;
+        c.glyph = glyphRun_;
+        glyphRun_ = false;
         c.dl = dl;
         c.res = res;
         c.gs = g0;
@@ -2650,6 +2796,10 @@ private:
                 }
                 break;
             }
+            case K("d1"):  // a glyph that takes the colour of the text
+                if (c.glyph) c.uncolored = true;
+                break;
+            case K("d0"): break;
             default: otherOperator(k); break;
         }
     }

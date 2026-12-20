@@ -612,7 +612,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
                         int code = 0;
                         for (auto& x : d.a->v) {
                             Obj v = doc.resolve(x);
-                            if (v.isNum()) code = int(v.num());
+                            if (v.isNum()) code = int(std::clamp(v.num(), -1.0, 256.0));
                             else if (v.t == ObjType::Name && code >= 0 && code < 256) { P.names_[code++] = std::string(v.str()); P.hasDiff_ = true; }
                         }
                     }
@@ -624,7 +624,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     const Stream* prog = nullptr;
     bool namesProgram = false;
     if (desc) {
-        if (const Obj* f = desc->get("Flags")) flags = int(doc.resolve(*f).num());
+        if (const Obj* f = desc->get("Flags")) flags = int(int64_t(std::clamp(doc.resolve(*f).num(), -2147483648.0, 4294967295.0)));
         for (const char* k : {"FontFile2", "FontFile3", "FontFile"})
             if (const Obj* ff = desc->get(k)) {
                 namesProgram = true;

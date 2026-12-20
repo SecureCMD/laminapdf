@@ -19,6 +19,7 @@ import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
 import com.securecmd.laminapdf.PageObject
+import com.securecmd.laminapdf.SnapPoint
 import com.securecmd.laminapdf.InkBlend
 import com.securecmd.laminapdf.InkStroke
 import com.securecmd.laminapdf.InkStyle
@@ -1091,6 +1092,18 @@ private fun testContentBox(ctx: Context) {
     }
 }
 
+private fun testSnap(ctx: Context) {
+    ctx.open(pages(listOf("50 50 m 150 150 l S 50 150 m 150 50 l S"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            val c = page.snap(103.0, 98.0, 6.0)
+            check(c != null && c.kind == SnapPoint.Kind.INTERSECTION && Math.abs(c.x - 100) < 1e-9 && Math.abs(c.y - 100) < 1e-9, "snap: crossing $c")
+            check(page.snap(53.0, 52.0, 6.0)?.kind == SnapPoint.Kind.ENDPOINT, "snap: endpoint")
+            check(page.snap(103.0, 98.0, 6.0, setOf(SnapPoint.Kind.ENDPOINT)) == null, "snap: kinds")
+            check(page.snap(300.0, 300.0, 6.0) == null, "snap: nothing")
+        }
+    }
+}
+
 private fun testObjectAt(ctx: Context) {
     ctx.open(pages(listOf("1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"), "")).use { doc ->
         doc.loadPage(0).use { page ->
@@ -2074,6 +2087,7 @@ fun main(args: Array<String>) {
             testImages(ctx)
             testContentBox(ctx)
             testObjectAt(ctx)
+            testSnap(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

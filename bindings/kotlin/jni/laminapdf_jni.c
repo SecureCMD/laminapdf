@@ -1948,6 +1948,25 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
     box_out(env, &b, out);
 }
 
+JNIEXPORT jint FN(pageSnap)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble radius, jint kinds,
+                           jdoubleArray out) {
+    lp_snap sn;
+    lp_status s;
+    jdouble v[3];
+    (void)cls;
+    lp_snap_init(&sn);
+    s = lp_page_snap(PTR(lp_page, h), x, y, radius, (unsigned)kinds, &sn);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    v[0] = sn.x;
+    v[1] = sn.y;
+    v[2] = sn.distance;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 3, v);
+    return sn.kind;
+}
+
 JNIEXPORT void FN(pageObjectAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble tolerance,
                                 jintArray ints, jdoubleArray doubles, jobjectArray strings) {
     lp_object_info o;

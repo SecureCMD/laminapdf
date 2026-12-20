@@ -8,6 +8,7 @@
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
  *     --fit-content     fit the page's content, without its margins (one page mode)
+ *     --snap X,Y        snap mode with the pointer at X,Y (page units), as A and a move of the pointer do
  *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
@@ -1534,6 +1535,75 @@ static void inspect_close(void) {
 
 static void inspect_point(double x, double y);
 
+/* The shown page, loaded for queries (inspect, snap). */
+static lp_page* query_page(void) {
+    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
+    if (inspect_doc != V.doc || inspect_index != V.page || inspect_gen != gen) {
+        inspect_close();
+        if (lp_page_load(V.doc, V.page, NULL, &inspect_page) != LP_OK) return NULL;
+        inspect_doc = V.doc, inspect_index = V.page, inspect_gen = gen;
+    }
+    return inspect_page;
+}
+
+/* Snap mode (A): the pointer shows the nearest point of the drawing's lines to snap to. */
+static bool snap_on;
+static int snap_kind;
+static double snap_x, snap_y;
+
+/* wx, wy in window pixels */
+static void snap_at(double wx, double wy) {
+    double x, y;
+    lp_page* pg;
+    if (!snap_on || !V.doc || C.on || !to_page(wx, wy, &x, &y) || !(pg = query_page())) return;
+    lp_snap sn;
+    lp_snap_init(&sn);
+    const double radius = 10 * V.page_w / V.page_px; /* 10 window pixels */
+    if (lp_page_snap(pg, x, y, radius, 0, &sn) != LP_OK) return;
+    if (sn.kind == snap_kind && sn.x == snap_x && sn.y == snap_y) return;
+    snap_kind = sn.kind, snap_x = sn.x, snap_y = sn.y;
+    static const char* names[] = {"", "endpoint", "intersection", "", "midpoint", "", "", "", "on the line"};
+    char m[120];
+    if (snap_kind) SDL_snprintf(m, sizeof m, "%s  %.2f, %.2f", names[snap_kind & 15], snap_x, snap_y);
+    else SDL_snprintf(m, sizeof m, "%.2f, %.2f", x, y);
+    message(m);
+}
+
+static void draw_snap(void) {
+    if (!snap_on || !snap_kind || !V.doc || C.on) return;
+    double m[6];
+    view_matrix(m);
+    float cx, cy;
+    to_window(m, snap_x, snap_y, &cx, &cy);
+    const float r = 6 * SDL_GetWindowPixelDensity(V.window);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(V.renderer, 230, 0, 120, 255);
+    for (int w = 0; w < 2; ++w) { /* two pixels thick */
+        const float o = (float)w;
+        switch (snap_kind) {
+            case LP_SNAP_ENDPOINT: {
+                const SDL_FRect q = {cx - r - o, cy - r - o, 2 * (r + o), 2 * (r + o)};
+                SDL_RenderRect(V.renderer, &q);
+                break;
+            }
+            case LP_SNAP_INTERSECTION:
+                SDL_RenderLine(V.renderer, cx - r + o, cy - r, cx + r + o, cy + r);
+                SDL_RenderLine(V.renderer, cx - r + o, cy + r, cx + r + o, cy - r);
+                break;
+            case LP_SNAP_MIDPOINT:
+                SDL_RenderLine(V.renderer, cx, cy - r - o, cx + r + o, cy);
+                SDL_RenderLine(V.renderer, cx + r + o, cy, cx, cy + r + o);
+                SDL_RenderLine(V.renderer, cx, cy + r + o, cx - r - o, cy);
+                SDL_RenderLine(V.renderer, cx - r - o, cy, cx, cy - r - o);
+                break;
+            default:
+                SDL_RenderLine(V.renderer, cx - r, cy + o, cx + r, cy + o);
+                SDL_RenderLine(V.renderer, cx + o, cy - r, cx + o, cy + r);
+                break;
+        }
+    }
+}
+
 static bool inspect_at(double wx, double wy) {
     double x, y;
     if (!inspect_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
@@ -1544,12 +1614,7 @@ static bool inspect_at(double wx, double wy) {
 /* x, y in page units */
 static void inspect_point(double x, double y) {
     if (!V.doc || C.on) return;
-    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
-    if (inspect_doc != V.doc || inspect_index != V.page || inspect_gen != gen) {
-        inspect_close();
-        if (lp_page_load(V.doc, V.page, NULL, &inspect_page) != LP_OK) return;
-        inspect_doc = V.doc, inspect_index = V.page, inspect_gen = gen;
-    }
+    if (!query_page()) return;
     lp_object_info o;
     lp_object_info_init(&o);
     const double tol = 3 * V.page_w / V.page_px; /* 3 window pixels */
@@ -1894,6 +1959,7 @@ static void draw(void) {
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
         draw_stroke();
+        draw_snap();
         if (V.toc) draw_toc();
         if (V.lay) draw_lay();
     } else {
@@ -1986,6 +2052,7 @@ static void draw(void) {
             "0  W                fit page, fit width",
             "E                   fit the content, without margins",
             "J                   inspect: a click tells what is drawn there",
+            "A                   snap: the pointer shows endpoints, crossings, midpoints",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
@@ -2162,6 +2229,11 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
     case SDLK_E: fit_content(); break;
+    case SDLK_A:
+        snap_on = !snap_on;
+        snap_kind = 0;
+        message(snap_on ? "Snap: the pointer shows endpoints, crossings and midpoints of lines (A: off)" : "Snap off");
+        break;
     case SDLK_J:
         inspect_on = !inspect_on;
         if (!inspect_on) inspect_close();
@@ -2447,6 +2519,8 @@ int main(int argc, char** argv) {
     const char* ink = NULL;
     double inspect_x = 0, inspect_y = 0;
     bool inspect_opt = false;
+    double snap_opt_x = 0, snap_opt_y = 0;
+    bool snap_opt = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
@@ -2457,6 +2531,8 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
+        else if (!SDL_strcmp(a, "--snap") && more)
+            snap_opt = SDL_sscanf(argv[++i], "%lf,%lf", &snap_opt_x, &snap_opt_y) == 2;
         else if (!SDL_strcmp(a, "--inspect") && more)
             inspect_opt = SDL_sscanf(argv[++i], "%lf,%lf", &inspect_x, &inspect_y) == 2;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
@@ -2530,6 +2606,14 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
+        if (snap_opt) {
+            double m[6];
+            float wx, wy;
+            view_matrix(m);
+            to_window(m, snap_opt_x, snap_opt_y, &wx, &wy);
+            snap_on = true;
+            snap_at(wx, wy);
+        }
         if (inspect_opt) {
             inspect_on = true;
             inspect_point(inspect_x, inspect_y);
@@ -2657,6 +2741,7 @@ int main(int argc, char** argv) {
                 } else if (e.motion.which != SDL_TOUCH_MOUSEID) {
                     double cx, cy;
                     mouse_px(e.motion.x, e.motion.y, &cx, &cy);
+                    snap_at(cx, cy);
                     const bool hand = !in_toc(cx, cy) && !in_lay(cx, cy) && link_at(cx, cy) >= 0;
                     if (hand != V.hand) {
                         V.hand = hand;

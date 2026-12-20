@@ -455,6 +455,31 @@ LP_API void lp_object_info_init(lp_object_info* info);
    through forms, inside its clips; hidden layers are left out. kind is LP_OBJECT_NONE when there is nothing. */
 LP_API lp_status lp_page_object_at(const lp_page* page, double x, double y, double tolerance, lp_object_info* out);
 
+/* ---- snapping ---------------------------------------------------------------------------------------- */
+
+typedef enum lp_snap_kind {  /* also bits of the kinds asked for */
+    LP_SNAP_NONE = 0,
+    LP_SNAP_ENDPOINT = 1,      /* where a segment or curve of a path starts or ends                                */
+    LP_SNAP_INTERSECTION = 2,  /* where two paths, or a path and itself, cross or touch                            */
+    LP_SNAP_MIDPOINT = 4,      /* the middle of a straight segment or of a curve                                   */
+    LP_SNAP_ON_PATH = 8,       /* the nearest point on a path                                                      */
+    LP_SNAP_ALL = 15
+} lp_snap_kind;
+
+typedef struct lp_snap {
+    uint32_t size;
+    int kind;         /* lp_snap_kind; LP_SNAP_NONE when nothing is within the radius                            */
+    double x, y;      /* page units                                                                              */
+    double distance;  /* from the point asked about, page units                                                 */
+} lp_snap;
+
+LP_API void lp_snap_init(lp_snap* snap);
+/* The point of the page's vector paths to snap x, y (page units) to, within radius page units: the nearest
+   endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a path. kinds:
+   the lp_snap_kind bits allowed, 0 for all. Visible geometry only: hidden layers and what clips cut away are
+   left out; forms are looked into. */
+LP_API lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out);
+
 /* ---- content box ------------------------------------------------------------------------------------ */
 
 typedef struct lp_content_box_options {

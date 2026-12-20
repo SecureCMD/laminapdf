@@ -270,6 +270,65 @@ TEST_CASE("document: very deep page tree with attributes inherited from far ance
     }
 }
 
+TEST_CASE("document: far pages of a large balanced tree, found by the nodes' counts") {
+    // 60 000 pages, 40 kids per node; page i is (100 + i % 500) wide. Inherited: MediaBox height, Rotate and
+    // Resources from an intermediate node.
+    const int n = 60000, fan = 40;
+    for (bool lie : {false, true}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");  // 1
+        b.add("");                                   // 2: the root, written last
+        std::vector<int> level;
+        for (int i = 0; i < n; ++i)
+            level.push_back(b.add("<< /Type /Page /MediaBox [0 0 " + std::to_string(100 + i % 500) + " 700] >>"));
+        std::vector<int> counts(size_t(n) + 3, 1);
+        int depth = 0;
+        while (level.size() > size_t(fan)) {
+            std::vector<int> up;
+            for (size_t i = 0; i < level.size(); i += size_t(fan)) {
+                std::string kids;
+                int count = 0;
+                for (size_t k = i; k < std::min(level.size(), i + size_t(fan)); ++k) {
+                    kids += std::to_string(level[k]) + " 0 R ";
+                    count += counts[size_t(level[k])];
+                }
+                const bool marked = depth == 1 && i == size_t(fan) * 20;  // holds pages 32 000 to 33 599
+                // a wrong count, far from the root: the jump must notice
+                const int written = lie && depth == 1 && i == size_t(fan) * 30 ? count + 1 : count;
+                up.push_back(b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(written) +
+                                   (marked ? " /Rotate 270 /Resources << /Marker 1 >>" : "") + " >>"));
+                counts.push_back(count);
+            }
+            level = up;
+            ++depth;
+        }
+        std::string kids;
+        for (int k : level) kids += std::to_string(k) + " 0 R ";
+        b.objects[1] = "<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>";
+        std::string err;
+        auto d = openStr(b.build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->pageCount(), size_t(n));
+        const size_t probes[] = {59999, 32000, 33599, 33600, 48001, 15000};
+        std::vector<Page> ahead;
+        for (size_t i : probes) ahead.push_back(d->page(i));
+        for (size_t k = 0; k < std::size(probes); ++k) CHECK_EQ(ahead[k].box[2], double(100 + probes[k] % 500));
+        CHECK(ahead[1].rotate == 270 && ahead[2].rotate == 270 && ahead[3].rotate == 0);
+        CHECK((ahead[1].resources && ahead[1].resources->get("Marker")));
+        CHECK(!ahead[3].resources);
+        // The same pages once the walk has indexed them all.
+        d->completePages();
+        for (size_t k = 0; k < std::size(probes); ++k) {
+            const Page w = d->page(probes[k]);
+            CHECK(w.dict == ahead[k].dict);
+            CHECK_EQ(w.box[2], ahead[k].box[2]);
+            CHECK_EQ(w.rotate, ahead[k].rotate);
+            CHECK(w.resources == ahead[k].resources);
+        }
+    }
+}
+
 TEST_CASE("document: page resources in all forms, and direct page tree nodes") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");                                             // 1

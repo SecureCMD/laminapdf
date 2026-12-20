@@ -240,9 +240,9 @@ uint32_t Document::nextSize() {
 
 bool Document::pageRef(size_t i, RefId& out) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (i >= index_.size() && walk_) walkTo(i + 1);
-    if (!eager_.empty() || i >= index_.size()) return false;
-    out = index_[i].page;
+    const PageEntry* e = eager_.empty() ? entryFor(i) : nullptr;
+    if (!eager_.empty() || !e) return false;
+    out = e->page;
     return true;
 }
 
@@ -1715,11 +1715,11 @@ Obj Document::scratchResolve(const Obj& o) {
 
 Page Document::page(size_t i) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (i >= index_.size() && walk_) walkTo(i + 1);
+    const PageEntry* ep = eager_.empty() ? entryFor(i) : nullptr;
     if (!eager_.empty()) return i < eager_.size() ? eager_[i] : Page();
     Page pg;
-    if (i >= index_.size()) return pg;
-    const PageEntry& e = index_[i];
+    if (!ep) return pg;
+    const PageEntry& e = *ep;
     Obj r;
     r.t = ObjType::Ref;
     r.ref = e.page;
@@ -1739,17 +1739,147 @@ Page Document::page(size_t i) {
 
 bool Document::pageBox(size_t i, double box[4], int& rotate) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (i >= index_.size() && walk_) walkTo(i + 1);
+    const PageEntry* e = eager_.empty() ? entryFor(i) : nullptr;
     if (!eager_.empty()) {
         if (i >= eager_.size()) return false;
         memcpy(box, eager_[i].box, sizeof(eager_[i].box));
         rotate = eager_[i].rotate;
         return true;
     }
-    if (i >= index_.size()) return false;
-    memcpy(box, index_[i].box, sizeof(index_[i].box));
-    rotate = index_[i].rotate;
+    if (!e) return false;
+    memcpy(box, e->box, sizeof(e->box));
+    rotate = e->rotate;
     return true;
+}
+
+const Document::PageEntry* Document::entryFor(size_t i) {
+    if (i < index_.size()) return &index_[i];
+    if (!walk_) return nullptr;
+    // Very large trees only (a million pages): a page far ahead of the walk is found by the nodes' counts, so
+    // that opening at it does not index every page before it. The walk still indexes them when asked to, and
+    // its entries are used from then on.
+    constexpr size_t kJumpMinPages = 50000, kJumpGap = 10000;
+    if (countHint_ >= kJumpMinPages && i < countHint_ && i - index_.size() >= kJumpGap) {
+        auto it = jumped_.find(i);
+        if (it != jumped_.end()) return &it->second;
+        PageEntry e;
+        const bool found = jumpTo(i, e);
+        walk_->scratch.release();  // entries hold references only
+        walk_->sinceRelease = 0;
+        if (found) {
+            if (jumped_.size() >= 256) jumped_.clear();
+            return &(jumped_[i] = e);
+        }
+    }
+    walkTo(i + 1);
+    return eager_.empty() && i < index_.size() ? &index_[i] : nullptr;
+}
+
+// Down from the root to page i by the kids' /Count, with what pages inherit (as walkRun reads it). Every node on
+// the way must be indirect, and its kids' counts must add up to its own; otherwise false (the walk is used).
+bool Document::jumpTo(size_t i, PageEntry& out) {
+    std::pmr::memory_resource* saved = parse_;
+    parse_ = &walk_->scratch;
+    walking_ = true;
+    struct Restore {
+        Document& d;
+        std::pmr::memory_resource* saved;
+        ~Restore() {
+            d.walking_ = false;
+            d.parse_ = saved;
+        }
+    } restore{*this, saved};
+    Obj node = walk_->root;
+    RefId res{0, 0};
+    uint8_t resKind = 0;
+    double m[4] = {0, 0, 612, 792};
+    int rot = 0;
+    size_t skip = i;
+    std::vector<uint32_t> path;
+    // Balanced trees are a few levels deep; a degenerate one (a chain of nodes) is left to the walk.
+    for (int depth = 0; depth < 64; ++depth) {
+        if (node.t != ObjType::Ref || std::find(path.begin(), path.end(), node.ref.num) != path.end()) return false;
+        const RefId self = node.ref;
+        path.push_back(self.num);
+        const Obj no = scratchResolve(node);
+        const Dict* d = no.t == ObjType::Dct ? no.d : nullptr;
+        if (!d) return false;
+        if (const Obj* r = d->get("Resources")) {
+            const Obj rv = r->t == ObjType::Ref ? scratchResolve(*r) : *r;
+            if (rv.t == ObjType::Dct) {
+                if (r->t == ObjType::Ref) {
+                    res = r->ref;
+                    resKind = 1;
+                } else {
+                    res = self;
+                    resKind = 2;
+                }
+            }
+        }
+        auto readBox = [&](const char* key, double* outBox) {
+            if (!d->get(key)) return;
+            const Obj a = scratchResolve(*d->get(key));
+            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
+                for (int k = 0; k < 4; ++k) {
+                    const Obj& v = a.a->v[size_t(k)];
+                    outBox[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
+                }
+                if (outBox[0] > outBox[2]) std::swap(outBox[0], outBox[2]);
+                if (outBox[1] > outBox[3]) std::swap(outBox[1], outBox[3]);
+            }
+        };
+        readBox("MediaBox", m);
+        if (d->get("Rotate")) rot = toInt(scratchResolve(*d->get("Rotate")).num());
+        const Obj* kids = d->get("Kids");
+        const Obj k = kids ? scratchResolve(*kids) : Obj();
+        const Obj* type = d->get("Type");
+        const bool typedPage = type && type->isName("Page");
+        if (k.t == ObjType::Arr && !typedPage) {
+            size_t total = 0, nextSkip = 0;
+            Obj next;
+            bool found = false;
+            for (const Obj& kid : k.a->v) {
+                if (kid.t != ObjType::Ref) return false;
+                const Obj ko = scratchResolve(kid);
+                const Dict* kd = ko.t == ObjType::Dct ? ko.d : nullptr;
+                if (!kd) return false;
+                const Obj* kt = kd->get("Type");
+                size_t count = 1;
+                if (kd->get("Kids") && !(kt && kt->isName("Page"))) {
+                    const Obj* c = kd->get("Count");
+                    const Obj cv = c ? scratchResolve(*c) : Obj();
+                    if (!cv.isNum() || !(cv.num() >= 0 && cv.num() <= 1e9)) return false;
+                    count = size_t(cv.num());
+                } else if (kt && kt->isName("Pages")) {
+                    return false;
+                }
+                if (!found && skip < total + count) {
+                    next = kid;
+                    nextSkip = skip - total;
+                    found = true;
+                }
+                total += count;
+            }
+            const Obj* c = d->get("Count");
+            const Obj cv = c ? scratchResolve(*c) : Obj();
+            if (!found || !cv.isNum() || cv.num() != double(total)) return false;
+            node = next;
+            skip = nextSkip;
+            continue;
+        }
+        const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
+        if (!isPage || skip != 0) return false;
+        double box[4];
+        memcpy(box, m, sizeof(m));
+        readBox("CropBox", box);
+        out.page = self;
+        out.res = res;
+        out.resKind = resKind;
+        out.rotate = rot;
+        memcpy(out.box, box, sizeof(box));
+        return true;
+    }
+    return false;
 }
 
 // Iterative depth-first walk in document order. Trees may be arbitrarily deep (a degenerate tree of a million

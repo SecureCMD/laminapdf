@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
 #include "function/function.h"
@@ -37,6 +38,8 @@
 namespace lamina {
 
 bool g_lexOnly = false;
+int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
+size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
 
 // The streams of a page's contents, decoded one at a time. Buffers stay alive while operands read from them
 // are still pending (the next stream may hold their operator); otherwise the last one is reused.
@@ -46,15 +49,7 @@ class ContentChain {
 public:
     static constexpr size_t kPiece = InflatePipe::kPiece;  // window step
     static constexpr size_t kMargin = size_t(1) << 18;    // bytes ahead of the reader before the window moves on
-    // Compressed size from which a stream is piped. Decoding whole (libdeflate) is about twice as fast as
-    // inflating in pieces (zlib); piping pays off when the whole decoded stream would cost more. On Apple systems
-    // that is early: the heap keeps freed large blocks, so each decoded stream of a few MB stays charged to the
-    // process. Elsewhere freed blocks go back to the system, and only very large streams are worth it.
-#ifdef __APPLE__
-    static constexpr size_t kPipeMin = size_t(1) << 20;
-#else
-    static constexpr size_t kPipeMin = size_t(8) << 20;
-#endif
+    static constexpr size_t kPipeMin = kContentPipeMin;  // compressed size from which a stream is piped
 
     template <class V>
     ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
@@ -188,6 +183,49 @@ private:
     std::unique_ptr<InflatePipe> pipe_;
     bool join_ = false;  // several streams
     bool pipeEnd_ = false;
+};
+
+// The page contents read in parallel (ParallelLexer), seen by the interpreter's own lexer where it reads them
+// itself: a window over the contents from a position, moved on as ContentChain's is.
+class ParWindow {
+public:
+    static constexpr size_t kPiece = ContentChain::kPiece;
+    static constexpr size_t kMargin = ContentChain::kMargin;
+    explicit ParWindow(ParallelLexer& pl) : pl_(pl) {}
+
+    // A window from position 'at'; false at the end of the contents.
+    bool start(uint64_t at, const uint8_t*& p, const uint8_t*& end) {
+        keep_.clear();
+        std::vector<uint8_t> b;
+        if (!pl_.copy(at, kPiece, b)) return false;
+        base_ = at;
+        keep_.push_back(std::move(b));
+        p = keep_.back().data();
+        end = p + keep_.back().size();
+        return true;
+    }
+    bool partial() const { return pl_.more(base_ + keep_.back().size()); }
+    using Window = ContentChain::Window;
+    Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want, bool pending) {
+        std::vector<uint8_t> b(from, end);
+        const size_t at = size_t(p - from);
+        const uint64_t nb = base_ + uint64_t(from - keep_.back().data());
+        if (b.size() < at + want) pl_.copy(nb + b.size(), at + want - b.size(), b);
+        if (!pending) keep_.clear();
+        pl_.release(nb);  // chunks before the window are read
+        keep_.push_back(std::move(b));
+        base_ = nb;
+        const uint8_t* nf = keep_.back().data();
+        return {nf, nf + at, nf + keep_.back().size()};
+    }
+    uint64_t at(const uint8_t* p) const { return base_ + uint64_t(p - keep_.back().data()); }
+    // Whether the workers' reading agrees at p (the interpreter can use it from there).
+    bool agrees(const uint8_t* p) { return pl_.agreesAt(at(p)); }
+
+private:
+    ParallelLexer& pl_;
+    uint64_t base_ = 0;
+    std::vector<std::vector<uint8_t>> keep_;
 };
 
 std::string droppedNames(uint32_t dropped) {
@@ -349,6 +387,28 @@ private:
             problem(kProblemMissingContent);
             return;
         }
+        // Very large contents: read ahead and split into tokens on other threads.
+        {
+            std::vector<const Stream*> streams;
+            uint64_t compressed = 0;
+            if (co.t == ObjType::Strm) {
+                streams.push_back(co.s);
+            } else {
+                for (const Obj& o : co.a->v) {
+                    Obj so = doc_.resolve(o);
+                    streams.push_back(so.t == ObjType::Strm ? so.s : nullptr);
+                }
+            }
+            for (const Stream* st : streams)
+                if (st) compressed += st->len;
+            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
+                GState g;
+                g.ctm = ctm;
+                g.fillCS = g.strokeCS = &g_gray;
+                runParallel(std::move(streams), pg.resources, g);
+                return;
+            }
+        }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
         ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
         const uint8_t* p = nullptr;
@@ -449,6 +509,8 @@ private:
     const InterpOptions& opt_;
     bool cancelled_ = false;
     uint32_t cancelTick_ = 0;
+    uint64_t parAt_ = 0;      // where the workers' reading took over from the lexer (runParallel)
+    bool parSynced_ = false;
     std::pmr::monotonic_buffer_resource tmp_;
     std::unordered_map<const Dict*, std::unique_ptr<FontInfo>> fonts_;
     std::map<std::pair<const Dict*, std::string>, std::unique_ptr<CSInfo>> cs_;
@@ -1847,8 +1909,8 @@ private:
     // The lexer over one window of contents. kWindow: the window may be followed by more of the same stream
     // (ContentChain::partial), and a token cut by its end is read again from its start once more is in. Without
     // it, the loop does no bookkeeping at all (a separate instance keeps the common case as fast as it can be).
-    template <bool kWindow>
-    void lex(Ctx& c, const uint8_t* p, const uint8_t* end, ContentChain* chain) {
+    template <bool kWindow, class Chain = ContentChain>
+    void lex(Ctx& c, const uint8_t* p, const uint8_t* end, Chain* chain) {
         // start of the token being read and the operands before it
         const uint8_t* tok = p;
         int tokN = nops_;
@@ -2050,6 +2112,13 @@ private:
             }
             nops_ = 0;
             arr_.clear();
+            if constexpr (std::is_same_v<Chain, ParWindow>) {
+                if (chain->agrees(p)) {  // the workers' reading takes over from here
+                    parAt_ = chain->at(p);
+                    parSynced_ = true;
+                    return;
+                }
+            }
             if (kWindow && win) {
                 tok = p;
                 tokN = 0;
@@ -2062,6 +2131,133 @@ private:
                 }
             }
         }
+    }
+
+    // Page contents read by ParallelLexer: its workers' groups are run where their reading agrees with the
+    // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
+    void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
+        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk);
+        ParWindow win(pl);
+        Ctx c;
+        c.uncolored = false;
+        c.dl = 0;
+        c.res = res;
+        c.gs = g0;
+        c.baseCtm = g0.ctm;
+        c.ocg = g0.ocgBase;
+        c.depth = 0;
+        nops_ = 0;
+        arr_.clear();
+        uint64_t cur = 0;
+        bool trailing = false;
+        while (!cancelled_) {
+            pl.release(cur);
+            ParallelLexer::Chunk* ch = pl.chunkAt(cur);
+            if (!ch) break;
+            const long gi = ParallelLexer::resumeAt(*ch, cur);
+            if (gi >= 0) {
+                const uint64_t chEnd = ch->start + ch->mainLen;
+                ParallelLexer::Chunk* nx = nullptr;
+                bool looked = false, moved = false;
+                size_t i = size_t(gi);
+                for (; i < ch->groups.size() && !cancelled_; ++i) {
+                    replay(c, *ch, ch->groups[i]);
+                    cur = ch->endOf(ch->groups[i]);
+                    if (cur >= chEnd && !ch->last) {  // into the next chunk: go on with its reading where it agrees
+                        if (!looked) {
+                            nx = pl.after(ch);
+                            looked = true;
+                        }
+                        if (nx && ParallelLexer::resumeAt(*nx, cur) >= 0) {
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+                if (moved || cancelled_) continue;
+                if (ch->last && ch->complete) {
+                    trailing = ch->trailing;
+                    break;
+                }
+            }
+            // The interpreter reads from cur itself.
+            const uint8_t* p = nullptr;
+            const uint8_t* end = nullptr;
+            if (!win.start(cur, p, end)) break;
+            parSynced_ = false;
+            if (win.partial()) lex<true>(c, p, end, &win);
+            else lex<false>(c, p, end, &win);
+            if (!parSynced_) break;  // the end of the contents
+            cur = parAt_;
+        }
+        if ((nops_ > 0 || !arr_.empty() || trailing) && !cancelled_) problem(kProblemSyntax);
+        nops_ = 0;
+        arr_.clear();
+        pl.finish();
+        out_.st.decodeMs += pl.ms;
+        out_.st.contentBytes += pl.bytes;
+        if (pl.missing) problem(kProblemMissingContent);
+        if (pl.damaged) problem(kProblemStreamData);
+        while (!c.stack.empty()) {
+            int d = c.stack.back().clipDepth;
+            popClips(c, d);
+            c.gs = c.stack.back();
+            c.stack.pop_back();
+        }
+        popClips(c, 0);
+    }
+
+    // One group read by a worker: its operands as the lexer would have read them, then its operator.
+    void replay(Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
+        using PL = ParallelLexer;
+        const uint8_t* base = ch.data.data();
+        auto view = [base](PL::Tok t) {
+            return std::string_view(reinterpret_cast<const char*>(base + PL::offOf(t)), PL::lenOf(t));
+        };
+        arr_.clear();
+        for (uint32_t i = 0; i < g.tn; ++i) {
+            const PL::Tok t = ch.toks[g.t0 + i];
+            Operand& o = ops_[i];
+            o.k = ch.kinds[g.t0 + i];
+            o.s = {};
+            switch (o.k) {
+                case 0:
+                    o.n = t.n;
+                    break;
+                case 4: {
+                    const uint32_t e0 = PL::offOf(t), en = PL::lenOf(t);
+                    o.a0 = uint32_t(arr_.size());
+                    o.an = en;
+                    for (uint32_t e = e0; e < e0 + en; ++e) {
+                        Operand eo{};
+                        eo.k = ch.elemKinds[e];
+                        if (eo.k == 0) eo.n = ch.elems[e].n;
+                        else eo.s = view(ch.elems[e]);
+                        arr_.push_back(eo);
+                    }
+                    break;
+                }
+                case 5: {
+                    Parser ps{base + PL::offOf(t), base + ch.data.size(), &tmp_};
+                    o.obj = ps.parse();
+                    break;
+                }
+                default:
+                    o.s = view(t);
+                    break;
+            }
+        }
+        nops_ = g.tn;
+        if (g.syntax) problem(kProblemSyntax);
+        if (g.op) {
+            if (!g_lexOnly) exec(c, g.op);
+            if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed))
+                cancelled_ = true;
+        } else {
+            longToken(view(ch.toks[g.t0 + g.tn]));
+        }
+        nops_ = 0;
+        arr_.clear();
     }
 
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,

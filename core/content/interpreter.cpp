@@ -57,7 +57,9 @@ public:
 #endif
 
     template <class V>
-    ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
+    ContentChain(Document& doc, const V* arr, const Stream* single,
+                 void (*progress)(void*, int64_t, int64_t) = nullptr, void* progressUser = nullptr)
+        : doc_(doc), single_(single), progress_(progress), progressUser_(progressUser) {
         if (arr)
             for (const Obj& o : *arr) items_.push_back(&o);
         join_ = items_.size() > 1;
@@ -89,15 +91,19 @@ public:
             std::vector<uint8_t> b;
             b.swap(spare_);
             b.clear();
+            const int64_t streamTotal = int64_t(s->len);
+            if (progress_) progress_(progressUser_, 0, streamTotal);
             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
                 pipeEnd_ = false;
                 fill(b, kPiece);
+                reportProgress();
             } else {
                 bool dmg = false;
                 doc_.decode(s, b, true, &dmg);
                 damaged |= dmg;
                 b.push_back('\n');  // streams are separated as if by white space
                 bytes += b.size();
+                if (progress_) progress_(progressUser_, streamTotal, streamTotal);
             }
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             keep_.push_back(std::move(b));
@@ -121,6 +127,7 @@ public:
         b.assign(from, end);
         const size_t at = size_t(p - from);
         fill(b, at + want);
+        reportProgress();
         if (!pending) {  // nothing points into the old windows any more
             spare_.swap(keep_.back());
             keep_.clear();
@@ -136,6 +143,13 @@ public:
     bool damaged = false;  // a stream's data is damaged
 
 private:
+    void reportProgress() {
+        if (!progress_ || !pipe_) return;
+        const size_t total = pipe_->total();
+        size_t done = std::min(pipe_->consumed(), total);
+        if (pipeEnd_) done = total;  // the stream ended: whatever it left unread is trailing bytes
+        progress_(progressUser_, int64_t(done), int64_t(total));
+    }
     // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
     // separating space).
     void fill(std::vector<uint8_t>& b, size_t want) {
@@ -147,6 +161,8 @@ private:
                     missing = true;
                     continue;
                 }
+                const int64_t streamTotal = int64_t(so.s->len);
+                if (progress_) progress_(progressUser_, 0, streamTotal);
                 if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
                 const size_t at = b.size();
                 bool dmg = false;
@@ -160,6 +176,7 @@ private:
                 }
                 b.push_back('\n');
                 bytes += b.size() - at;
+                if (progress_) progress_(progressUser_, streamTotal, streamTotal);
                 continue;
             }
             const size_t at = b.size();
@@ -171,6 +188,7 @@ private:
                 pipeEnd_ = true;
                 b.push_back('\n');
                 bytes += 1;
+                reportProgress();  // the stream ended: report it complete before the next one starts
             }
         }
     }
@@ -181,6 +199,8 @@ private:
 
     Document& doc_;
     const Stream* single_;
+    void (*progress_)(void*, int64_t, int64_t) = nullptr;
+    void* progressUser_ = nullptr;
     std::vector<const Obj*> items_;
     size_t i_ = 0;
     std::vector<std::vector<uint8_t>> keep_;
@@ -350,7 +370,8 @@ private:
             return;
         }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
-        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr,
+                           opt_.progress, opt_.progressUser);
         const uint8_t* p = nullptr;
         size_t n = 0;
         if (chain.next(p, n, false)) {
@@ -591,14 +612,98 @@ private:
         c.pts.push_back(float(m.b * x + m.d * y + m.f));
     }
 
+    // Consecutive 2-point solid strokes (m x y l x y S) with one paint are kept in one Segments command:
+    // the raster then strokes them directly, without decoding a path per stroke or compositing each one.
+    struct SegRun {
+        bool valid = false;
+        uint32_t dl = 0;
+        uint16_t ocg = 0;
+        uint32_t start = 0;  // first float of the run in DL::segs
+        uint32_t count = 0;
+        Paint paint;
+        float hw = 0;  // half stroke width plus reach, for the command box
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    } segs_;
+    static constexpr uint32_t kSegRunMax = 1024;  // keeps each command's box local
+
+    void flushSegments() {
+        SegRun& r = segs_;
+        if (!r.valid) return;
+        DL& dl = out_.dls[r.dl];
+        Cmd cmd{Op::Segments, kStroke, r.ocg, paintIndex(r.paint), r.start, r.count, 0, {}};
+        dl.setBox(cmd, r.x0 - r.hw, r.y0 - r.hw, r.x1 + r.hw, r.y1 + r.hw);
+        dl.cmds.push_back(cmd);
+        out_.st.paths += r.count;
+        out_.st.segments += r.count;
+        r.valid = false;
+    }
+
+    // A single solid stroked segment: appends it to the pending run (or starts a new one).
+    void appendSegment(Ctx& c, DL& dl) {
+        Paint p = c.gs.paint;
+        p.width = c.gs.lineWidthUser * float(c.gs.ctm.scale());
+        p.fill = 0;
+        p.dash = 0;
+        p.fillShade = 0;
+        p.strokeShade = 0;
+        const float hw = std::max(p.width, 0.f) * 0.5f * strokeReach(p);
+        const float ax = c.pts[0], ay = c.pts[1], bx = c.pts[2], by = c.pts[3];
+        const float sx0 = std::min(ax, bx), sx1 = std::max(ax, bx);
+        const float sy0 = std::min(ay, by), sy1 = std::max(ay, by);
+        SegRun& r = segs_;
+        if (r.valid) {
+            bool flush = r.dl != c.dl || r.ocg != c.ocg || !(r.paint == p) || r.count >= kSegRunMax;
+            if (!flush) {  // a segment far from the run's own box starts a new run
+                // The run's own extent (or a few stroke widths, for zero-length dots) sets the reach.
+                const double d = std::max({double(r.x1 - r.x0), double(r.y1 - r.y0), 4.0 * double(r.hw), 1e-3});
+                const double gx = std::max(0.0, std::max(double(r.x0) - sx1, double(sx0) - r.x1));
+                const double gy = std::max(0.0, std::max(double(r.y0) - sy1, double(sy0) - r.y1));
+                flush = gx > d || gy > d;
+            }
+            if (flush) flushSegments();
+        }
+        if (!r.valid) {
+            r.valid = true;
+            r.dl = c.dl;
+            r.ocg = c.ocg;
+            r.paint = p;
+            r.hw = hw;
+            r.start = uint32_t(dl.segs.size());
+            r.count = 0;
+            r.x0 = sx0; r.y0 = sy0; r.x1 = sx1; r.y1 = sy1;
+        } else {
+            r.x0 = std::min(r.x0, sx0); r.y0 = std::min(r.y0, sy0);
+            r.x1 = std::max(r.x1, sx1); r.y1 = std::max(r.y1, sy1);
+        }
+        dl.segs.push_back(ax);
+        dl.segs.push_back(ay);
+        dl.segs.push_back(bx);
+        dl.segs.push_back(by);
+        ++r.count;
+    }
+
     void emitPath(Ctx& c, uint8_t flags) {
         DL& dl = out_.dls[c.dl];
         if (c.verbs.empty() || (!(flags & (kFill | kStroke)) && !c.clipPending)) {  // "n" without clip: discard
+            flushSegments();
             c.clipPending = false;
             c.verbs.clear();
             c.pts.clear();
             return;
         }
+        // Fast path: one solid stroked segment, no clip, no dash, no pattern (m x y l x y S). Only opaque
+        // Normal strokes: grouping them into one composite is exact for what the eye sees, while
+        // semi-transparent or blended strokes would compound differently than when painted one by one.
+        if (flags == kStroke && !c.clipPending && c.verbs.size() == 2 && c.pts.size() == 4 &&
+            c.verbs[0] == uint8_t(Verb::Move) && c.verbs[1] == uint8_t(Verb::Line) &&
+            c.gs.dashUser.empty() && !c.gs.strokePattern && (c.gs.paint.stroke >> 24) == 0xff &&
+            c.gs.paint.blend == 0) {
+            appendSegment(c, dl);
+            c.verbs.clear();
+            c.pts.clear();
+            return;
+        }
+        flushSegments();
         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
         dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
         dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
@@ -652,6 +757,7 @@ private:
     }
 
     void popClips(Ctx& c, int toDepth) {
+        flushSegments();
         DL& dl = out_.dls[c.dl];
         while (c.gs.clipDepth > toDepth) {
             Cmd cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {32767, 32767, -32768, -32768}};
@@ -739,6 +845,7 @@ private:
 
     // Interprets the cells of the tiling patterns met so far, and of those they use in turn.
     void drainTiles() {
+        flushSegments();
         for (size_t i = 0; i < pendingTiles_.size(); ++i) {
             PendingTile t = std::move(pendingTiles_[i]);
             std::vector<uint64_t> forms = std::move(activeForms_);
@@ -1652,6 +1759,7 @@ private:
     }
 
     void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
+        flushSegments();
         Parser ps{p, end, &tmp_};
         const uint8_t* dictBeg = p;
         const uint8_t* dictEnd = p;
@@ -2028,6 +2136,7 @@ private:
                 uint32_t k = 0;
                 for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
                 if (k == K("BI")) {
+                    flushSegments();  // the image paints after the pending segment run
                     // the whole inline image (up to EI) must be in the window
                     while (kWindow && win && !hasEI(p, end)) {
                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
@@ -2103,6 +2212,7 @@ private:
                 end = np + nn;
             }
         }
+        flushSegments();
         if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
         // unwind
         while (!c.stack.empty()) {
@@ -2117,6 +2227,8 @@ private:
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
     LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
         out_.st.ops++;
+        // Painting order: the pending segment run goes before anything that is not its own path ops.
+        if (k != K("m") && k != K("l") && k != K("S")) flushSegments();
         GState& g = c.gs;
         if (c.uncolored)
             switch (k) {

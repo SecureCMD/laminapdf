@@ -29,6 +29,10 @@ struct InterpOptions {
     // Checked between operators: once set, interpretation stops and interpretPage returns false.
     const std::atomic<bool>* cancel = nullptr;
     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
+    // Progress of the page's content streams while they are read: bytes of the current stream consumed
+    // and its total (its compressed size, 0 when unknown).
+    void (*progress)(void* user, int64_t done, int64_t total) = nullptr;
+    void* progressUser = nullptr;
 };
 
 // Returns false when opt.cancel stopped it (the display list is then incomplete).

@@ -337,10 +337,12 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 }
 
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
-                   const std::function<bool(const uint8_t*, size_t)>& onPiece) {
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
+                   const std::function<void(size_t)>& consumed) {
     if (piece == 0) return 0;
     std::vector<uint8_t> buf(piece);
     size_t have = 0, total = 0;
+    const uint8_t* const in0 = in;
     z_stream zs{};
     if (inflateStart(zs, in, n) != Z_OK) return 0;
     for (;;) {
@@ -354,6 +356,7 @@ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
         zs.next_out = buf.data() + have;
         zs.avail_out = uInt(piece - have);
         const int ret = inflate(&zs, Z_NO_FLUSH);
+        if (consumed) consumed(size_t(zs.next_in - in0));
         have = piece - zs.avail_out;
         const bool done = ret == Z_STREAM_END || (ret != Z_OK && ret != Z_BUF_ERROR) ||
                           (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);

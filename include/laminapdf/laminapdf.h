@@ -274,6 +274,10 @@ typedef struct lp_load_options {
     int text;          /* collect the page's text for lp_page_text; default 1                              */
     int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
                        /* lp_render_params.layers, of the page's text and of its images                   */
+    /* Optional progress of the page's content streams, called on the loading thread: bytes of the current
+       stream consumed so far and its total (the compressed size, 0 when unknown). */
+    void (*progress)(void* user, int64_t stream_bytes_done, int64_t stream_bytes_total);
+    void* progress_user; /* passed to progress */
 } lp_load_options;
 
 LP_API void lp_load_options_init(lp_load_options* options);

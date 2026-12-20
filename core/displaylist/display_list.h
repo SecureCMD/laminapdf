@@ -37,7 +37,7 @@ struct Mat {
 
 enum class Verb : uint8_t { Move, Line, Cubic, Close };
 
-enum class Op : uint8_t { Path, ClipPush, ClipPop, Glyphs, Image, Shading, Instance };
+enum class Op : uint8_t { Path, Segments, ClipPush, ClipPop, Glyphs, Image, Shading, Instance };
 
 enum : uint8_t {
     kFill = 1,
@@ -185,8 +185,10 @@ struct Cmd {
     uint8_t flags;
     uint16_t ocg;     // optional content group index (0 = none)
     uint32_t paint;   // index into paints
-    uint32_t a;       // Path/Clip: first verb    | Glyphs: first glyph | Image/Instance/Shading: matrix index
-    uint32_t b;       // Path/Clip: verb count    | Glyphs: count | font<<16 | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
+    uint32_t a;       // Path/Clip: first verb    | Segments: first float in DL::segs | Glyphs: first glyph
+                      // | Image/Instance/Shading: matrix index
+    uint32_t b;       // Path/Clip: verb count    | Segments: segment count | Glyphs: count | font<<16
+                      // | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
     uint32_t c;       // Path/Clip: first point   | Glyphs: first float of the run in DL::glyphPos (see there)
     int16_t bb[4];    // bbox x0, y0, x1, y1 in the DL's box frame, rounded outwards (DL::box / DL::setBox)
 };
@@ -210,6 +212,7 @@ struct DL {
     Vec<uint8_t> verbs;
     Vec<float> pts;  // x,y pairs
     Vec<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
+    Vec<float> segs;    // Segments: x0,y0,x1,y1 per 2-point stroke, in DL units (not compacted)
     float gq = 0;               // compact quantum (DL units); 0 = raw encoding
     bool gExactF = false;       // all coordinates < 2^24 quanta: float math is exact
     int32_t gox = 0, goy = 0;   // compact origin of the DL, in quanta
@@ -253,8 +256,8 @@ struct DL {
     Vec<Mat> mats;
     // Memory in use: the vectors take system pages, where capacity beyond the size is never touched.
     size_t bytes() const {
-        return cmds.size() * sizeof(Cmd) + verbs.size() + pts.size() * 4 + geom.size() + glyphPos.size() * 4 +
-               glyphs.size() * 2 + mats.size() * sizeof(Mat);
+        return cmds.size() * sizeof(Cmd) + verbs.size() + pts.size() * 4 + geom.size() + segs.size() * 4 +
+               glyphPos.size() * 4 + glyphs.size() * 2 + mats.size() * sizeof(Mat);
     }
 };
 

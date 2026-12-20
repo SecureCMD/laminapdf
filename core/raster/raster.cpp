@@ -488,7 +488,7 @@ private:
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
-        if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+        if (c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
             mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
             updateSimple();
         }
@@ -501,6 +501,16 @@ private:
                     if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
                 }
                 path(d, c, M, sc);
+                break;
+            }
+            case Op::Segments: {
+                if (test && validBox(d.box(c))) {
+                    const Paint& p = (*paints_)[c.paint];
+                    float pad = (c.flags & kStroke) ? std::max(p.width * sc, 1.f) * 0.5f + 1 : 1;
+                    DevBox b = xfBox(M, d.box(c));
+                    if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
+                }
+                segments(d, c, M, sc);
                 break;
             }
             case Op::ClipPush: pushClip(d, c, M); break;
@@ -1168,6 +1178,65 @@ private:
             composite(false, p.stroke, alpha);
             shade_ = nullptr;
         }
+    }
+
+    // A run of solid two-point strokes with one paint (Op::Segments): stroked directly, without decoding a
+    // path or flattening a polyline, all edges of the run in one coverage pass and one composite.
+    void segments(const DL& d, const Cmd& c, const Mat& M, float sc) {
+        const Paint& p = (*paints_)[c.paint];
+        if (!(p.stroke >> 24)) return;
+        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
+        ensureMask(int(clips_.size()) - 1);
+        st.pathsDrawn++;
+        float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
+        if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
+        else if (wdev > 0.f && !thinFull_) alpha = wdev;
+        const StrokeStyle ss{p.cap, p.join, p.miter};
+        const float ext = hw * 1.4143f + 2.f;
+        const float* sg = d.segs.data() + c.a;
+        float curAlpha = -1.f;
+        for (uint32_t k = 0; k < c.b; ++k, sg += 4) {
+            Pt a = xf(M, sg[0], sg[1]), b = xf(M, sg[2], sg[3]);
+            float dx = b.x - a.x, dy = b.y - a.y;
+            // Same micro-segment rule as emitStroke: under 1/64 px only the start dot (caps) is drawn.
+            const bool dot = std::fabs(dx) + std::fabs(dy) < 1.f / 64;
+            if (dot) b = a;
+            if (std::max(a.y, b.y) + ext < Y0_ || std::min(a.y, b.y) - ext > Y1_ || std::max(a.x, b.x) + ext < 0 ||
+                std::min(a.x, b.x) - ext > W_)
+                continue;
+            float segAlpha = alpha;
+            if (wdev < 1.f && thinFull_) {  // as path(): true coverage for very long thin lines (see thinBoost)
+                const float x0 = std::min(a.x, b.x) - hw, x1 = std::max(a.x, b.x) + hw;
+                const float y0 = std::min(a.y, b.y) - hw, y1 = std::max(a.y, b.y) + hw;
+                const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f);
+                if (area >= 4096.f)
+                    segAlpha *= thinBoost(std::sqrt(dx * dx + dy * dy), DevBox{x0, y0, x1, y1}, wdev);
+            }
+            if (segAlpha != curAlpha) {
+                if (curAlpha >= 0) composite(false, p.stroke, curAlpha);
+                curAlpha = segAlpha;
+            }
+            if (dot) {  // degenerate subpath: a dot for round and square caps, nothing for butt
+                if (ss.cap == 1) disc(a, hw);
+                else if (ss.cap == 2) {
+                    Pt q[4] = {{a.x - hw, a.y - hw}, {a.x + hw, a.y - hw}, {a.x + hw, a.y + hw}, {a.x - hw, a.y + hw}};
+                    polyPos(q, 4);
+                }
+                continue;
+            }
+            Pt s0 = a, s1 = b;
+            if (ss.cap == 2 && hw > 1.f) {  // square caps lengthen the segment (as strokePoly)
+                const float L = std::sqrt(dx * dx + dy * dy);
+                s0 = {a.x - dx / L * hw, a.y - dy / L * hw};
+                s1 = {b.x + dx / L * hw, b.y + dy / L * hw};
+            }
+            quadSeg(s0, s1, hw);
+            if (ss.cap == 1 && hw > 1.f) {  // round caps
+                capAt(a, b, hw, ss.cap);
+                capAt(b, a, hw, ss.cap);
+            }
+        }
+        if (curAlpha >= 0) composite(false, p.stroke, curAlpha);
     }
 
     // Strokes thinner than a pixel are drawn one pixel wide and opaque, as other viewers do, so that fine lines
@@ -2153,7 +2222,7 @@ private:
                     if (c.b < pd_.dls.size() && std::find(dls.begin(), dls.end(), c.b) == dls.end()) dls.push_back(c.b);
                     continue;
                 }
-                if (c.op != Op::Path && c.op != Op::Glyphs) continue;
+                if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Glyphs) continue;
                 if (c.paint >= (*paints_).size()) continue;
                 const Paint& p = (*paints_)[c.paint];
                 for (uint16_t r : {p.fillShade, p.strokeShade})
@@ -2206,7 +2275,7 @@ private:
         int mode = -2;  // nothing painted yet
         for (const Cmd& c : pd_.dls[dl].cmds) {
             int m;
-            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+            if (c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
                 m = c.paint < (*paints_).size() ? int((*paints_)[c.paint].blend) : int(kBlendNormal);
             } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
                 const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
@@ -2700,8 +2769,8 @@ private:
         bool r = false;
         if (depth < 16)
             for (const Cmd& c : pd_.dls[dl].cmds) {
-                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < (*paints_).size() &&
-                    (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
+                if ((c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) &&
+                    c.paint < (*paints_).size() && (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
                 if (c.op == Op::Instance) {
                     if ((c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() && (*groups_)[c.paint - 1].blend != kBlendNormal) { r = true; break; }
                     if (blendInside(c.b, depth + 1)) { r = true; break; }
@@ -3056,10 +3125,14 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
             if (!open.empty()) { ix.popOf[open.back()] = i; open.pop_back(); }
             continue;
         }
-        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+        if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image &&
+            c.op != Op::Shading)
+            continue;
         if (!validBox(d.box(c))) { ix.always.push_back(i); continue; }
         // Strokes may extend beyond the bbox by half their width.
-        float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
+        float pad = ((c.op == Op::Path || c.op == Op::Segments) && (c.flags & kStroke))
+                        ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint])
+                        : 0.f;
         int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
         int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
         if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
@@ -3199,12 +3272,15 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
             for (auto& b : bins) b.push_back(i);
             continue;
         }
-        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+        if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image &&
+            c.op != Op::Shading)
+            continue;
         if (pd.hidden(c, opt.ocgHidden)) continue;
         int b0 = 0, b1 = nb - 1;
         if (validBox(d.box(c))) {
             float pad = 2;
-            if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
+            if ((c.op == Op::Path || c.op == Op::Segments) && (c.flags & kStroke))
+                pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
             DevBox bx = xfBox(vp.m, d.box(c));
             if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
             if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths

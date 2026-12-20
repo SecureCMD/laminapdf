@@ -40,7 +40,8 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 // whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
 // Returns the number of bytes delivered.
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
-                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
+                   const std::function<void(size_t)>& consumed = nullptr);
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // A Flate stream inflated on a helper thread while its reader uses what came before.
 #pragma once
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -28,9 +29,11 @@ public:
                 const ByteSource* source = nullptr)
         : own_(std::move(own)) {
         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
+        total_ = len;
         th_ = std::thread([this, data, len, parallel, source] {
             size_t released = 0;
-            auto consumed = [&released, data, source](size_t k) {
+            auto consumed = [this, &released, data, source](size_t k) {
+                consumed_.store(k, std::memory_order_relaxed);
                 if (!source || k <= released) return;
                 source->release(data + released, k - released);
                 released = k;
@@ -44,9 +47,10 @@ public:
                 return true;
             };
             if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
-                flateChunks(data, len, kPiece, [&push](const uint8_t* b, size_t n) {
-                    return push(std::vector<uint8_t>(b, b + n));
-                });
+                flateChunks(
+                    data, len, kPiece,
+                    [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
+                    consumed);
             std::lock_guard<std::mutex> lk(mu_);
             done_ = true;
             cv_.notify_all();
@@ -62,6 +66,9 @@ public:
     }
     InflatePipe(const InflatePipe&) = delete;
     InflatePipe& operator=(const InflatePipe&) = delete;
+    // Compressed bytes of the stream the inflater has read so far (monotonic; at most total()).
+    size_t consumed() const { return consumed_.load(std::memory_order_relaxed); }
+    size_t total() const { return total_; }
     // Up to 'cap' bytes; 0 at the end of the stream.
     size_t read(uint8_t* out, size_t cap) {
         size_t got = 0;
@@ -93,6 +100,8 @@ public:
 
 private:
     std::vector<uint8_t> own_;
+    std::atomic<size_t> consumed_{0};
+    size_t total_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::vector<uint8_t>> ready_;

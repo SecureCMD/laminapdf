@@ -862,6 +862,8 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
         io.intent = pg->intent;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
+        io.progress = o ? o->progress : nullptr;
+        io.progressUser = o ? o->progress_user : nullptr;
         if (!o || o->text) {
             pg->sink = std::make_unique<TextSink>();
             io.text = pg->sink.get();

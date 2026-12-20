@@ -671,6 +671,31 @@ else
         Check(empty.ContentBox() is null);
 }
 
+// ---- measurement
+{
+    const string vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) /Measure << /Type /Measure /Subtype /RL " +
+        "/R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] >> >> " +
+        "<< /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << /Type /Measure /Subtype /GEO " +
+        "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] " + vp + " >>",
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var vps = page.Viewports();
+    Check(vps.Count == 2 && vps[0].Kind == MeasureKind.Scale && vps[0].Ratio == "1 in = 36 ft" && vps[1].LengthUnits == "km");
+    Check(page.ViewportAt(400, 400) == 1);
+    var len = page.MeasureLength(0, 0, 30, 40);
+    Check(len.Kind == MeasureKind.Scale && Math.Abs(len.Value - 25) < 1e-9 && len.Units == "ft");
+    Check(Math.Abs(page.MeasureArea(0, 0, 30, 0, 30, 40).Value - 150) < 1e-9);
+    var p = page.MeasurePoint(450, 700);
+    Check(p.Kind == MeasureKind.Geo && Math.Abs(p.Latitude - 41) < 1e-9 && Math.Abs(p.Longitude - 2.5) < 1e-9);
+    var q = page.PointAt(40.5, 2.5, 1);
+    Check(Math.Abs(q.X - 450) < 1e-9 && Math.Abs(q.Y - 500) < 1e-9);
+    Check(Math.Abs(page.MeasureLength(300, 700, 300, 300).Value - 111.0443) < 0.0005);
+}
+
 // ---- snapping
 {
     using var doc = PdfDocument.Open(ctx, Build([

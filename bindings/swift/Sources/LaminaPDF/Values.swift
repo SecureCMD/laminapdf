@@ -1155,3 +1155,48 @@ public struct SnapPoint: Sendable, Equatable {
     /// From the point asked about.
     public var distance: Double
 }
+
+/// How a viewport measures.
+public enum MeasureKind: Int, Sendable {
+    /// No measurement: page units.
+    case none = 0
+    /// A scale (drawings, plans).
+    case scale = 1
+    /// Geographic coordinates (maps); lengths and areas on the Earth's ellipsoid.
+    case geo = 2
+}
+
+/// A region of a page with its own measurement (`Page.viewports()`).
+public struct PageViewport: Sendable, Equatable {
+    public var index: Int
+    public var name: String
+    public var kind: MeasureKind
+    public var bounds: PageRect
+    /// Scale: as the file writes it, e.g. "1 in = 10 ft".
+    public var ratio: String
+    /// Scale: the units of coordinates.
+    public var units: String
+    public var lengthUnits: String, areaUnits: String
+    /// Maps: the coordinate system, as WKT or EPSG:n.
+    public var crs: String
+}
+
+/// A page point in its viewport's measurement (`Page.measurePoint(x:y:)`).
+public struct MeasurePoint: Sendable, Equatable {
+    public var viewport: Int?
+    /// `.none` also outside the area a map is valid in.
+    public var kind: MeasureKind
+    /// Scale: coordinates in the viewport's units, from its origin.
+    public var x: Double, y: Double
+    /// Maps: degrees, north and east positive.
+    public var latitude: Double, longitude: Double
+}
+
+/// A length or an area (`Page.measureLength(_:)`, `Page.measureArea(_:)`).
+public struct Measurement: Sendable, Equatable {
+    /// The viewport whose measurement is used (the first point's); nil: page units.
+    public var viewport: Int?
+    public var kind: MeasureKind
+    public var value: Double
+    public var units: String
+}

@@ -480,6 +480,65 @@ LP_API void lp_snap_init(lp_snap* snap);
    left out; forms are looked into. */
 LP_API lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out);
 
+/* ---- measurement --------------------------------------------------------------------------------- */
+/* Viewports are regions of a page with their own measurement: a scale (drawings, plans) or geographic
+   coordinates (maps). Where viewports overlap, the last one counts. */
+
+typedef enum lp_measure_kind {
+    LP_MEASURE_NONE = 0,   /* no measurement: lengths and areas in page units                                 */
+    LP_MEASURE_SCALE = 1,  /* a scale: lengths and areas in the viewport's units                              */
+    LP_MEASURE_GEO = 2     /* geographic: latitude and longitude; lengths and areas on the Earth's ellipsoid   */
+} lp_measure_kind;
+
+typedef struct lp_page_viewport {
+    uint32_t size;
+    double x0, y0, x1, y1;       /* page units                                                                  */
+    const char* name;            /* "" when none                                                                */
+    int kind;                    /* lp_measure_kind                                                             */
+    const char* ratio;           /* scale: as the file writes it, e.g. "1 in = 10 ft"; "" otherwise             */
+    const char* units;           /* scale: the units of coordinates                                             */
+    const char* length_units;    /* scale: as the file names them; geo: m, km, ft, ft (US), mi or nmi          */
+    const char* area_units;      /* scale: as the file names them; geo: m², km², ha, ac, ft² or mi²            */
+    const char* crs;             /* geo: the coordinate system, as WKT or EPSG:n; "" when not given             */
+} lp_page_viewport;
+/* Strings are valid while the page is open. */
+
+LP_API void lp_page_viewport_init(lp_page_viewport* viewport);
+LP_API int lp_page_viewport_count(const lp_page* page);
+LP_API lp_status lp_page_viewport_get(const lp_page* page, int index, lp_page_viewport* out);
+/* The viewport measuring the point x, y (page units), or -1. */
+LP_API int lp_page_viewport_at(const lp_page* page, double x, double y);
+
+typedef struct lp_measure_point {
+    uint32_t size;
+    int viewport;    /* -1 when none                                                                            */
+    int kind;        /* lp_measure_kind; LP_MEASURE_NONE also outside the area a map is valid in               */
+    double x, y;     /* scale: coordinates in the viewport's units, from its origin                            */
+    double lat, lon; /* geo: degrees; north and east positive                                                  */
+} lp_measure_point;
+
+LP_API void lp_measure_point_init(lp_measure_point* point);
+/* What the point x, y (page units) is in its viewport's measurement. */
+LP_API lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out);
+/* The page point (page units) at latitude, longitude in a geo viewport. LP_ERR_ARGUMENT when the viewport is
+   not geographic. */
+LP_API lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y);
+
+typedef struct lp_measure {
+    uint32_t size;
+    int viewport;       /* whose measurement is used: the one of the first point; -1 when none            */
+    int kind;           /* lp_measure_kind                                                                */
+    double value;       /* the length or area in units                                                    */
+    const char* units;  /* "pt" or "pt²" without a viewport. Valid while the page is open                */
+} lp_measure;
+
+LP_API void lp_measure_init(lp_measure* measure);
+/* The length of the polyline through n points (xy: x0, y0, x1, y1, …; page units). */
+LP_API lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out);
+/* The area of the polygon of n points (at least 3). On a map, its edges are geodesics (shortest paths on the
+   ellipsoid). */
+LP_API lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out);
+
 /* ---- content box ------------------------------------------------------------------------------------ */
 
 typedef struct lp_content_box_options {

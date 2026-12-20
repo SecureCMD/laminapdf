@@ -275,6 +275,36 @@ internal struct TextBlockNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct PageViewportNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public IntPtr name;
+    public int kind;
+    public IntPtr ratio, units, length_units, area_units, crs;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct MeasurePointNative
+{
+    public uint size;
+    public int viewport;
+    public int kind;
+    public double x, y;
+    public double lat, lon;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct MeasureNative
+{
+    public uint size;
+    public int viewport;
+    public int kind;
+    public double value;
+    public IntPtr units;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct SnapNative
 {
     public uint size;
@@ -763,6 +793,16 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_content_box_options_init(ref ContentBoxOptionsNative options);
     [LibraryImport(Lib)] internal static partial void lp_object_info_init(ref ObjectInfoNative info);
     [LibraryImport(Lib)] internal static partial void lp_snap_init(ref SnapNative snap);
+    [LibraryImport(Lib)] internal static partial void lp_page_viewport_init(ref PageViewportNative v);
+    [LibraryImport(Lib)] internal static partial int lp_page_viewport_count(PageHandle page);
+    [LibraryImport(Lib)] internal static partial Status lp_page_viewport_get(PageHandle page, int index, ref PageViewportNative v);
+    [LibraryImport(Lib)] internal static partial int lp_page_viewport_at(PageHandle page, double x, double y);
+    [LibraryImport(Lib)] internal static partial void lp_measure_point_init(ref MeasurePointNative p);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_point(PageHandle page, double x, double y, ref MeasurePointNative p);
+    [LibraryImport(Lib)] internal static partial Status lp_page_geo_to_point(PageHandle page, int viewport, double lat, double lon, out double x, out double y);
+    [LibraryImport(Lib)] internal static partial void lp_measure_init(ref MeasureNative m);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_length(PageHandle page, double[] xy, int n, ref MeasureNative m);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_area(PageHandle page, double[] xy, int n, ref MeasureNative m);
     [LibraryImport(Lib)] internal static partial Status lp_page_snap(PageHandle page, double x, double y, double radius, uint kinds, ref SnapNative snap);
     [LibraryImport(Lib)] internal static partial Status lp_page_object_at(PageHandle page, double x, double y, double tolerance, ref ObjectInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
@@ -942,6 +982,9 @@ internal static unsafe partial class Native
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
         Probe<ObjectInfoNative>(&lp_object_info_init, nameof(ObjectInfoNative), bad);
         Probe<SnapNative>(&lp_snap_init, nameof(SnapNative), bad);
+        Probe<PageViewportNative>(&lp_page_viewport_init, nameof(PageViewportNative), bad);
+        Probe<MeasurePointNative>(&lp_measure_point_init, nameof(MeasurePointNative), bad);
+        Probe<MeasureNative>(&lp_measure_init, nameof(MeasureNative), bad);
         Probe<LinkNative>(&lp_link_init, nameof(LinkNative), bad);
         Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);

@@ -250,6 +250,14 @@ int main(void) {
             CHECK(lp_page_object_at(page, 150, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_NONE);
             CHECK(lp_page_object_at(NULL, 0, 0, 0, &oi) == LP_ERR_ARGUMENT);
         }
+        {   /* measurement: no viewports, so page units */
+            lp_measure me;
+            const double xy[] = {0, 0, 3, 4, 3, 0};
+            lp_measure_init(&me);
+            CHECK(lp_page_viewport_count(page) == 0 && lp_page_viewport_at(page, 10, 10) == -1);
+            CHECK(lp_page_measure_length(page, xy, 2, &me) == LP_OK && me.viewport == -1 && me.value == 5);
+            CHECK(lp_page_measure_area(page, xy, 3, &me) == LP_OK && me.value == 6);
+        }
         {   /* snapping: the red square's corner and its edge's middle */
             lp_snap sn;
             lp_snap_init(&sn);

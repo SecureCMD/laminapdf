@@ -1138,3 +1138,86 @@ TEST_CASE("c api: snapping to endpoints, intersections, midpoints and paths") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: measurement: scales, maps, viewports") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 800 800] /Contents 4 0 R /VP ["
+          // a plan at 1 pt = 0.5 ft (1 in = 36 ft), origin at 100,100; areas in square feet
+          "<< /Type /Viewport /BBox [0 0 400 400] /Name (Plan) /Measure << /Type /Measure /Subtype /RL /R (1 in = 36 ft) "
+          "/X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] /O [100 100] >> >>"
+          // a detail inside it with y at twice x's scale
+          "<< /Type /Viewport /BBox [300 300 400 400] /Name (Detail) /Measure << /Type /Measure /Subtype /RL /R (1:2) "
+          "/X [<< /U (m) /C 1 >>] /Y [<< /U (m) /C 2 >>] /CYX 1 /D [<< /U (m) /C 1 >>] /A [<< /U (m2) /C 1 >>] >> >>"
+          // a map: 1 degree square, north up, valid in its left half; lengths in km
+          "<< /Type /Viewport /BBox [400 400 800 800] /Name (Map) /Measure << /Type /Measure /Subtype /GEO "
+          "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /Bounds [0 0 0 1 0.5 1 0.5 0] "
+          "/GCS << /Type /GEOGCS /EPSG 4326 >> /PDU [/KM /SQKM /DEG] >> >>"
+          // three points: affine
+          "<< /Type /Viewport /BBox [400 0 800 400] /Name (Inset) /Measure << /Type /Measure /Subtype /GEO "
+          "/LPTS [0 0 1 0 0 1] /GPTS [10 20 10 22 12 20] >> >>"
+          "] >>");
+    a.add(streamObj("", ""));
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    CHECK(lp_page_viewport_count(page) == 4);
+    lp_page_viewport v;
+    lp_page_viewport_init(&v);
+    CHECK(lp_page_viewport_get(page, 0, &v) == LP_OK);
+    CHECK(v.kind == LP_MEASURE_SCALE && std::string(v.name) == "Plan" && std::string(v.ratio) == "1 in = 36 ft");
+    CHECK(std::string(v.units) == "ft" && std::string(v.area_units) == "sq ft" && v.x1 == 400);
+    CHECK(lp_page_viewport_get(page, 2, &v) == LP_OK);
+    CHECK(v.kind == LP_MEASURE_GEO && std::string(v.length_units) == "km" && std::string(v.area_units) == "km\xc2\xb2");
+    CHECK(std::string(v.crs) == "EPSG:4326");
+    CHECK(lp_page_viewport_get(page, 4, &v) == LP_ERR_ARGUMENT);
+    // the last viewport containing a point counts
+    CHECK(lp_page_viewport_at(page, 50, 50) == 0);
+    CHECK(lp_page_viewport_at(page, 350, 350) == 1);
+    CHECK(lp_page_viewport_at(page, 500, 500) == 2);
+    CHECK(lp_page_viewport_at(page, 900, 900) == -1);
+
+    lp_measure_point p;
+    lp_measure_point_init(&p);
+    CHECK(lp_page_measure_point(page, 140, 80, &p) == LP_OK);
+    CHECK(p.viewport == 0 && p.kind == LP_MEASURE_SCALE && p.x == 20 && p.y == -10);
+    CHECK(lp_page_measure_point(page, 310, 320, &p) == LP_OK && p.viewport == 1 && p.x == 310 && p.y == 640);
+    lp_measure m;
+    lp_measure_init(&m);
+    const double plan[] = {100, 100, 130, 140, 130, 100};
+    CHECK(lp_page_measure_length(page, plan, 2, &m) == LP_OK);
+    CHECK(m.kind == LP_MEASURE_SCALE && std::fabs(m.value - 25) < 1e-9 && std::string(m.units) == "ft");
+    CHECK(lp_page_measure_area(page, plan, 3, &m) == LP_OK && std::fabs(m.value - 150) < 1e-9);  // 600 pt² · 0.25
+    const double detail[] = {310, 310, 310, 320};  // 10 pt up: y at twice the scale
+    CHECK(lp_page_measure_length(page, detail, 2, &m) == LP_OK && std::fabs(m.value - 20) < 1e-9);
+    // the map: west half valid; north up
+    CHECK(lp_page_measure_point(page, 500, 800, &p) == LP_OK && p.kind == LP_MEASURE_GEO);
+    CHECK(std::fabs(p.lat - 41) < 1e-9 && std::fabs(p.lon - 2.25) < 1e-9);
+    CHECK(lp_page_measure_point(page, 700, 500, &p) == LP_OK && p.viewport == 2 && p.kind == LP_MEASURE_NONE);
+    double x = 0, y = 0;
+    CHECK(lp_page_geo_to_point(page, 2, 40.5, 2.75, &x, &y) == LP_OK && std::fabs(x - 700) < 1e-9 && std::fabs(y - 600) < 1e-9);
+    CHECK(lp_page_geo_to_point(page, 0, 40.5, 2.75, &x, &y) == LP_ERR_ARGUMENT);
+    // one degree of latitude along a meridian at 40-41 N on WGS 84, and the whole degree square (references:
+    // the ellipsoid's arc and area integrated numerically). Starting at 400,800: only the map holds it.
+    const double meridian[] = {400, 800, 400, 400};
+    CHECK(lp_page_measure_length(page, meridian, 2, &m) == LP_OK && m.kind == LP_MEASURE_GEO);
+    CHECK(std::fabs(m.value - 111.0443) < 0.0005);
+    CHECK(std::string(m.units) == "km");
+    const double square[] = {400, 800, 400, 400, 800, 400, 800, 800};
+    // (the polygon's edges are geodesics, not the parallels of the reference: a few parts per million less)
+    CHECK(lp_page_measure_area(page, square, 4, &m) == LP_OK && std::fabs(m.value - 9412.85) < 0.1);
+    // the inset: three points, affine
+    CHECK(lp_page_measure_point(page, 600, 200, &p) == LP_OK && std::fabs(p.lat - 11) < 1e-9 && std::fabs(p.lon - 21) < 1e-9);
+    // no viewport: page units
+    const double off[] = {900, 900, 903, 904};
+    CHECK(lp_page_measure_length(page, off, 2, &m) == LP_OK && m.viewport == -1 && m.value == 5 && std::string(m.units) == "pt");
+    CHECK(lp_page_measure_area(page, off, 2, &m) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

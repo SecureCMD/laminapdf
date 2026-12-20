@@ -18,6 +18,7 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.MeasureKind
 import com.securecmd.laminapdf.PageObject
 import com.securecmd.laminapdf.SnapPoint
 import com.securecmd.laminapdf.InkBlend
@@ -1092,6 +1093,30 @@ private fun testContentBox(ctx: Context) {
     }
 }
 
+private fun testMeasurement(ctx: Context) {
+    val vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) /Measure << /Type /Measure /Subtype /RL " +
+        "/R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] >> >> " +
+        "<< /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << /Type /Measure /Subtype /GEO " +
+        "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]"
+    val pdf = pdf("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] $vp >>")
+    ctx.open(pdf).use { doc ->
+        doc.loadPage(0).use { page ->
+            val vps = page.viewports()
+            check(vps.size == 2 && vps[0].kind == MeasureKind.SCALE && vps[0].ratio == "1 in = 36 ft" && vps[1].lengthUnits == "km", "measure: viewports $vps")
+            check(page.viewportAt(400.0, 400.0) == 1, "measure: viewport at")
+            val len = page.measureLength(doubleArrayOf(0.0, 0.0, 30.0, 40.0))
+            check(len.kind == MeasureKind.SCALE && Math.abs(len.value - 25) < 1e-9 && len.units == "ft", "measure: length $len")
+            check(Math.abs(page.measureArea(doubleArrayOf(0.0, 0.0, 30.0, 0.0, 30.0, 40.0)).value - 150) < 1e-9, "measure: area")
+            val p = page.measurePoint(450.0, 700.0)
+            check(p.kind == MeasureKind.GEO && Math.abs(p.latitude - 41) < 1e-9 && Math.abs(p.longitude - 2.5) < 1e-9, "measure: point $p")
+            val q = page.pointAt(40.5, 2.5, 1)
+            check(Math.abs(q.first - 450) < 1e-9 && Math.abs(q.second - 500) < 1e-9, "measure: geo to point $q")
+            check(Math.abs(page.measureLength(doubleArrayOf(300.0, 700.0, 300.0, 300.0)).value - 111.0443) < 0.0005, "measure: meridian")
+        }
+    }
+}
+
 private fun testSnap(ctx: Context) {
     ctx.open(pages(listOf("50 50 m 150 150 l S 50 150 m 150 50 l S"), "")).use { doc ->
         doc.loadPage(0).use { page ->
@@ -2088,6 +2113,7 @@ fun main(args: Array<String>) {
             testContentBox(ctx)
             testObjectAt(ctx)
             testSnap(ctx)
+            testMeasurement(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

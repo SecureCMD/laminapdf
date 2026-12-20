@@ -1948,6 +1948,100 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
     box_out(env, &b, out);
 }
 
+static jstring jstr(JNIEnv* env, const char* s) { return (*env)->NewStringUTF(env, s ? s : ""); }
+
+JNIEXPORT jint FN(pageViewportCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_page_viewport_count(PTR(lp_page, h));
+}
+
+JNIEXPORT jint FN(pageViewportGet)(JNIEnv* env, jclass cls, jlong h, jint i, jdoubleArray box, jobjectArray strings) {
+    lp_page_viewport v;
+    lp_status s;
+    jdouble b[4];
+    (void)cls;
+    lp_page_viewport_init(&v);
+    s = lp_page_viewport_get(PTR(lp_page, h), i, &v);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    b[0] = v.x0;
+    b[1] = v.y0;
+    b[2] = v.x1;
+    b[3] = v.y1;
+    (*env)->SetDoubleArrayRegion(env, box, 0, 4, b);
+    (*env)->SetObjectArrayElement(env, strings, 0, jstr(env, v.name));
+    (*env)->SetObjectArrayElement(env, strings, 1, jstr(env, v.ratio));
+    (*env)->SetObjectArrayElement(env, strings, 2, jstr(env, v.units));
+    (*env)->SetObjectArrayElement(env, strings, 3, jstr(env, v.length_units));
+    (*env)->SetObjectArrayElement(env, strings, 4, jstr(env, v.area_units));
+    (*env)->SetObjectArrayElement(env, strings, 5, jstr(env, v.crs));
+    return v.kind;
+}
+
+JNIEXPORT jint FN(pageViewportAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y) {
+    (void)env;
+    (void)cls;
+    return lp_page_viewport_at(PTR(lp_page, h), x, y);
+}
+
+JNIEXPORT jint FN(pageMeasurePoint)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdoubleArray out) {
+    lp_measure_point p;
+    lp_status s;
+    jdouble v[5];
+    (void)cls;
+    lp_measure_point_init(&p);
+    s = lp_page_measure_point(PTR(lp_page, h), x, y, &p);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    v[0] = p.x;
+    v[1] = p.y;
+    v[2] = p.lat;
+    v[3] = p.lon;
+    v[4] = p.viewport;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 5, v);
+    return p.kind;
+}
+
+JNIEXPORT void FN(pageGeoToPoint)(JNIEnv* env, jclass cls, jlong h, jint viewport, jdouble lat, jdouble lon,
+                                  jdoubleArray out) {
+    jdouble v[2] = {0, 0};
+    lp_status s;
+    (void)cls;
+    s = lp_page_geo_to_point(PTR(lp_page, h), viewport, lat, lon, &v[0], &v[1]);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 2, v);
+}
+
+JNIEXPORT jstring FN(pageMeasure)(JNIEnv* env, jclass cls, jlong h, jdoubleArray xy, jboolean area, jdoubleArray out) {
+    lp_measure m;
+    lp_status s;
+    jdouble v[3];
+    const jsize n = (*env)->GetArrayLength(env, xy);
+    jdouble* p = (*env)->GetDoubleArrayElements(env, xy, NULL);
+    (void)cls;
+    if (!p) return NULL;
+    lp_measure_init(&m);
+    s = area ? lp_page_measure_area(PTR(lp_page, h), p, n / 2, &m) : lp_page_measure_length(PTR(lp_page, h), p, n / 2, &m);
+    (*env)->ReleaseDoubleArrayElements(env, xy, p, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = m.value;
+    v[1] = m.viewport;
+    v[2] = m.kind;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 3, v);
+    return jstr(env, m.units);
+}
+
 JNIEXPORT jint FN(pageSnap)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble radius, jint kinds,
                            jdoubleArray out) {
     lp_snap sn;

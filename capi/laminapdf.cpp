@@ -46,6 +46,7 @@
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
+#include "nav/measure.h"
 #include "raster/raster.h"
 #include "raster/looks.h"
 #include "syntax/crypto.h"
@@ -222,6 +223,8 @@ struct lp_page {
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    mutable std::once_flag viewportsOnce;
+    mutable std::vector<MeasureViewport> viewports;
     // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
     mutable std::mutex lookMu;
     mutable uint64_t lookKey = 0;
@@ -789,6 +792,110 @@ Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
     return fitViewport(pd, b->rotate, width, zoom);
+}
+
+}  // namespace
+
+namespace {
+
+const std::vector<MeasureViewport>& pageViewports(const lp_page* pg) {
+    std::call_once(pg->viewportsOnce, [pg] {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        pg->viewports = readViewports(*pg->doc->doc, pg->page.dict);
+    });
+    return pg->viewports;
+}
+
+const char* geoLengthLabel(const std::string& u) {
+    if (u == "KM") return "km";
+    if (u == "FT") return "ft";
+    if (u == "USFT") return "ft (US)";
+    if (u == "MI") return "mi";
+    if (u == "NM") return "nmi";
+    return "m";
+}
+
+const char* geoAreaLabel(const std::string& u) {
+    if (u == "SQKM") return "km\xc2\xb2";
+    if (u == "HA") return "ha";
+    if (u == "A") return "ac";
+    if (u == "SQFT") return "ft\xc2\xb2";
+    if (u == "SQMI") return "mi\xc2\xb2";
+    return "m\xc2\xb2";
+}
+
+bool finitePoints(const double* xy, int n) {
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(xy[i])) return false;
+    return true;
+}
+
+// Page point -> latitude, longitude in a geo viewport (inside the area it is valid in).
+bool pageGeo(const MeasureViewport& v, double x, double y, double& lat, double& lon) {
+    double u, w;
+    v.unit(x, y, u, w);
+    return v.geo.inBounds(u, w) && v.geo.toGeo(u, w, lat, lon);
+}
+
+lp_status measureShape(const lp_page* page, const double* xy, int n, lp_measure* out, bool area) {
+    if (!page || !xy || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or measure size too small");
+    if (n < (area ? 3 : 1) || !finitePoints(xy, n)) return fail(LP_ERR_ARGUMENT, "too few points or a point not finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, xy[0], xy[1]);
+    const MeasureViewport* v = i >= 0 ? &vps[size_t(i)] : nullptr;
+    out->viewport = i;
+    if (v && v->kind == MeasureViewport::Geo) {
+        std::vector<double> ll(size_t(n) * 2);
+        bool ok = true;
+        for (int k = 0; k < n && ok; ++k) {
+            double u, w;
+            v->unit(xy[2 * k], xy[2 * k + 1], u, w);  // beyond the map's bounds too: a line may leave the map
+            ok = v->geo.toGeo(u, w, ll[2 * size_t(k)], ll[2 * size_t(k) + 1]);
+        }
+        if (ok) {
+            out->kind = LP_MEASURE_GEO;
+            if (area) {
+                out->value = geodesicArea(ll, v->geo.a, v->geo.f) / areaUnitSquareMetres(v->geo.areaUnit);
+                out->units = geoAreaLabel(v->geo.areaUnit);
+            } else {
+                double d = 0;
+                for (int k = 1; k < n; ++k)
+                    d += geodesicDistance(ll[2 * size_t(k - 1)], ll[2 * size_t(k - 1) + 1], ll[2 * size_t(k)],
+                                          ll[2 * size_t(k) + 1], v->geo.a, v->geo.f);
+                out->value = d / lengthUnitMetres(v->geo.lengthUnit);
+                out->units = geoLengthLabel(v->geo.lengthUnit);
+            }
+            return LP_OK;
+        }
+    }
+    // Page units, or a scale: y scaled to x's units first.
+    const double ky = v && v->kind == MeasureViewport::Scale && v->y.factor > 0 ? v->y.factor * v->cyx / v->x.factor : 1;
+    double value = 0;
+    if (area) {
+        for (int k = 0; k < n; ++k) {
+            const int j = (k + 1) % n;
+            value += xy[2 * k] * xy[2 * j + 1] * ky - xy[2 * j] * xy[2 * k + 1] * ky;
+        }
+        value = std::fabs(value) / 2;
+    } else {
+        for (int k = 1; k < n; ++k)
+            value += std::hypot(xy[2 * k] - xy[2 * k - 2], (xy[2 * k + 1] - xy[2 * k - 1]) * ky);
+    }
+    if (v && v->kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->value = value * (area ? v->area.factor : v->distance.factor);
+        out->units = area ? v->area.label.c_str() : v->distance.label.c_str();
+    } else {
+        out->value = value;
+        out->units = area ? "pt\xc2\xb2" : "pt";
+    }
+    return LP_OK;
+    LP_GUARD_END
 }
 
 }  // namespace
@@ -1430,6 +1537,120 @@ lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, u
     if (s.bestKind) out->kind = s.bestKind, out->x = s.bx, out->y = s.by, out->distance = s.bestDist;
     return LP_OK;
     LP_GUARD_END
+}
+
+void lp_page_viewport_init(lp_page_viewport* v) {
+    if (!v) return;
+    std::memset(v, 0, sizeof *v);
+    v->size = sizeof *v;
+}
+
+int lp_page_viewport_count(const lp_page* page) {
+    if (!page) return 0;
+    try {
+        return int(pageViewports(page).size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+lp_status lp_page_viewport_get(const lp_page* page, int i, lp_page_viewport* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or viewport size too small");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (i < 0 || size_t(i) >= vps.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const MeasureViewport& v = vps[size_t(i)];
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->x0 = std::min(v.bbox[0], v.bbox[2]), out->x1 = std::max(v.bbox[0], v.bbox[2]);
+    out->y0 = std::min(v.bbox[1], v.bbox[3]), out->y1 = std::max(v.bbox[1], v.bbox[3]);
+    out->name = v.name.c_str();
+    out->kind = v.kind == MeasureViewport::Scale ? LP_MEASURE_SCALE : v.kind == MeasureViewport::Geo ? LP_MEASURE_GEO : LP_MEASURE_NONE;
+    out->ratio = v.ratio.c_str();
+    out->units = "";
+    out->length_units = "";
+    out->area_units = "";
+    if (v.kind == MeasureViewport::Scale) {
+        out->units = v.x.label.c_str();
+        out->length_units = v.distance.label.c_str();
+        out->area_units = v.area.label.c_str();
+    } else if (v.kind == MeasureViewport::Geo) {
+        out->length_units = geoLengthLabel(v.geo.lengthUnit);
+        out->area_units = geoAreaLabel(v.geo.areaUnit);
+    }
+    out->crs = v.geo.crs.c_str();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_page_viewport_at(const lp_page* page, double x, double y) {
+    if (!page) return -1;
+    try {
+        return viewportAt(pageViewports(page), x, y);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void lp_measure_point_init(lp_measure_point* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    p->viewport = -1;
+}
+
+lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or point size too small");
+    if (!std::isfinite(x) || !std::isfinite(y)) return fail(LP_ERR_ARGUMENT, "x, y must be finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, x, y);
+    if (i < 0) return LP_OK;
+    out->viewport = i;
+    const MeasureViewport& v = vps[size_t(i)];
+    if (v.kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->x = (x - v.origin[0]) * v.x.factor;
+        out->y = (y - v.origin[1]) * (v.y.factor > 0 ? v.y.factor : v.x.factor);
+    } else if (v.kind == MeasureViewport::Geo && pageGeo(v, x, y, out->lat, out->lon)) {
+        out->kind = LP_MEASURE_GEO;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y) {
+    if (!page || !x || !y || !std::isfinite(lat) || !std::isfinite(lon)) return fail(LP_ERR_ARGUMENT, "null or invalid argument");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (viewport < 0 || size_t(viewport) >= vps.size() || vps[size_t(viewport)].kind != MeasureViewport::Geo)
+        return fail(LP_ERR_ARGUMENT, "not a geographic viewport");
+    const MeasureViewport& v = vps[size_t(viewport)];
+    double u, w;
+    if (!v.geo.fromGeo(lat, lon, u, w)) return fail(LP_ERR_ARGUMENT, "the point cannot be placed in this viewport");
+    v.page(u, w, *x, *y);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_measure_init(lp_measure* m) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+    m->viewport = -1;
+}
+
+lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, false);
+}
+
+lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, true);
 }
 
 void lp_content_box_options_init(lp_content_box_options* o) {

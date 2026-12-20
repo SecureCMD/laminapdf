@@ -5,6 +5,11 @@
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
 
+# The libraries are C99 or later: a lower standard left by a parent project is raised here, for them only.
+if(NOT CMAKE_C_STANDARD OR CMAKE_C_STANDARD EQUAL 90)
+  set(CMAKE_C_STANDARD 11)
+endif()
+
 # The libraries' headers come ahead of any other copy installed on the machine. On macOS an older copy in
 # /usr/local/include can be searched before -isystem directories, so there they are plain -I directories.
 if(APPLE)
@@ -187,4 +192,5 @@ FetchContent_Declare(liberation_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
+# The substitute fonts, for lp_context_options.font_dir; visible to a parent project.
 set(LAMINA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")

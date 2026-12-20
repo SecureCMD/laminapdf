@@ -4,8 +4,8 @@
 #include "syntax/inflate_pipe.h"
 
 #include <algorithm>
-#include <functional>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <string_view>
 #include <utility>
@@ -1095,36 +1095,52 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     prm.oe = bytes("OE");
     prm.ue = bytes("UE");
     prm.p = int32_t(toInt64(num("P", 0)));
+    // Kept for writing the file again, as read now (before decryption applies to what is resolved), and
+    // copied into the arena: objects parsed so far may point into object streams that are dropped below.
+    std::function<Obj(const Obj&, int)> own = [&](const Obj& in, int depth) -> Obj {
+        Obj v = in.t == ObjType::Ref ? resolve(in) : in;
+        auto copyOf = [&](std::string_view b) {
+            char* p = static_cast<char*>(arena_.allocate(b.size() + 1, 1));
+            std::memcpy(p, b.data(), b.size());
+            p[b.size()] = 0;
+            return std::string_view(p, b.size());
+        };
+        switch (v.t) {
+        case ObjType::Name:
+        case ObjType::Str:
+        case ObjType::HexStr: {
+            const std::string_view b = copyOf(v.str());
+            v.sv.p = b.data();
+            v.sv.n = decltype(v.sv.n)(b.size());
+            return v;
+        }
+        case ObjType::Arr: {
+            Array* a = new (arena_.allocate(sizeof(Array), alignof(Array))) Array(&arena_);
+            if (depth < 4)
+                for (const Obj& x : v.a->v) a->v.push_back(own(x, depth + 1));
+            v.a = a;
+            return v;
+        }
+        case ObjType::Dct: {
+            Dict* nd = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+            if (depth < 4)
+                for (const auto& [k, x] : v.d->v) nd->v.emplace_back(copyOf(k), own(x, depth + 1));
+            v.d = nd;
+            return v;
+        }
+        case ObjType::Strm:
+            return Obj();
+        default:
+            return v;
+        }
+    };
     Obj idArr;
     if (const Obj* io = trailer_.d->get("ID")) {
         Obj ia = resolve(*io);
         if (ia.t == ObjType::Arr && !ia.a->v.empty()) prm.id0 = strBytes(resolve(ia.a->v[0]));
-        if (ia.t == ObjType::Arr) {
-            Array* a = new (arena_.allocate(sizeof(Array), alignof(Array))) Array(&arena_);
-            for (const Obj& x : ia.a->v) a->v.push_back(resolve(x));
-            idArr.t = ObjType::Arr;
-            idArr.a = a;
-        }
+        if (ia.t == ObjType::Arr) idArr = own(ia, 0);
     }
-    // Kept as read now, before decryption applies to what is resolved: for writing the file again.
-    Dict* kept = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
-    for (const auto& [k, v] : d->v) {
-        Obj r = resolve(v);
-        if (r.t == ObjType::Dct) {  // /CF and its filters
-            Dict* inner = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
-            for (const auto& [k2, v2] : r.d->v) {
-                Obj r2 = resolve(v2);
-                if (r2.t == ObjType::Dct) {
-                    Dict* f = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
-                    for (const auto& [k3, v3] : r2.d->v) f->v.emplace_back(k3, resolve(v3));
-                    r2.d = f;
-                }
-                inner->v.emplace_back(k2, r2);
-            }
-            r.d = inner;
-        }
-        kept->v.emplace_back(k, r);
-    }
+    const Obj kept = own(*eo, 0);
     auto sec = StandardSecurity::open(prm, password);
     if (!sec) {
         err = "password required";
@@ -1132,8 +1148,7 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     }
     security_ = std::move(sec);
     encryptNum_ = eo->t == ObjType::Ref ? eo->ref.num : 0;
-    encryptDict_.t = ObjType::Dct;
-    encryptDict_.d = kept;
+    encryptDict_ = kept;
     encryptId_ = idArr;
     // Objects parsed while reading the cross-reference hold raw strings: parse them again.
     resetCaches();

@@ -10,6 +10,7 @@ add_library(lamina_core STATIC
   syntax/lexer.cpp
   syntax/security.cpp
   syntax/writer.cpp
+  syntax/rewrite.cpp
   codec/ccitt.cpp
   codec/jbig2.cpp
   function/function.cpp

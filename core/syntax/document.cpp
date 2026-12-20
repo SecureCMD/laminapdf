@@ -1095,9 +1095,35 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     prm.oe = bytes("OE");
     prm.ue = bytes("UE");
     prm.p = int32_t(toInt64(num("P", 0)));
+    Obj idArr;
     if (const Obj* io = trailer_.d->get("ID")) {
         Obj ia = resolve(*io);
         if (ia.t == ObjType::Arr && !ia.a->v.empty()) prm.id0 = strBytes(resolve(ia.a->v[0]));
+        if (ia.t == ObjType::Arr) {
+            Array* a = new (arena_.allocate(sizeof(Array), alignof(Array))) Array(&arena_);
+            for (const Obj& x : ia.a->v) a->v.push_back(resolve(x));
+            idArr.t = ObjType::Arr;
+            idArr.a = a;
+        }
+    }
+    // Kept as read now, before decryption applies to what is resolved: for writing the file again.
+    Dict* kept = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+    for (const auto& [k, v] : d->v) {
+        Obj r = resolve(v);
+        if (r.t == ObjType::Dct) {  // /CF and its filters
+            Dict* inner = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+            for (const auto& [k2, v2] : r.d->v) {
+                Obj r2 = resolve(v2);
+                if (r2.t == ObjType::Dct) {
+                    Dict* f = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+                    for (const auto& [k3, v3] : r2.d->v) f->v.emplace_back(k3, resolve(v3));
+                    r2.d = f;
+                }
+                inner->v.emplace_back(k2, r2);
+            }
+            r.d = inner;
+        }
+        kept->v.emplace_back(k, r);
     }
     auto sec = StandardSecurity::open(prm, password);
     if (!sec) {
@@ -1106,6 +1132,9 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     }
     security_ = std::move(sec);
     encryptNum_ = eo->t == ObjType::Ref ? eo->ref.num : 0;
+    encryptDict_.t = ObjType::Dct;
+    encryptDict_.d = kept;
+    encryptId_ = idArr;
     // Objects parsed while reading the cross-reference hold raw strings: parse them again.
     resetCaches();
     return true;
@@ -1115,8 +1144,8 @@ int32_t Document::permissions() const {
     return security_ && !security_->owner() ? security_->permissions() : -1;
 }
 
-Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen) {
-    if (!security_ || num == encryptNum_) return v;
+Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool encrypt) {
+    if (!security_) return v;  // the encryption dictionary is never passed here: it is written as it is
     std::pmr::memory_resource* mr = &arena_;
     auto hex = [&](const std::vector<uint8_t>& bytes) {
         static constexpr char kHex[] = "0123456789abcdef";
@@ -1136,6 +1165,7 @@ Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen) {
         switch (o.t) {
             case ObjType::Str:
             case ObjType::HexStr: {
+                if (!encrypt) return o;
                 const std::vector<uint8_t> plain = strBytes(o);
                 std::vector<uint8_t> out;
                 security_->encrypt(security_->stringMethod(), num, gen, plain.data(), plain.size(), out);
@@ -1165,8 +1195,23 @@ Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen) {
                 dict.t = ObjType::Dct;
                 dict.d = s->dict;
                 dict = walk(dict, depth + 1);
+                // Streams the file leaves unencrypted: metadata when it says so, the Identity crypt filter.
+                bool clear = false;
+                if (const Obj* ty = s->dict->get("Type"))
+                    clear = ty->isName("XRef") || (ty->isName("Metadata") && !security_->encryptMetadata());
+                if (const Obj* fo = s->dict->get("Filter")) {
+                    const Obj f = resolve(*fo);
+                    const Obj first = f.t == ObjType::Arr && !f.a->v.empty() ? resolve(f.a->v[0]) : f;
+                    if (first.isName("Crypt")) {
+                        const Obj* dp = s->dict->get("DecodeParms");
+                        Obj p = dp ? resolve(*dp) : Obj();
+                        if (p.t == ObjType::Arr) p = p.a->v.empty() ? Obj() : resolve(p.a->v[0]);
+                        const Obj* nm = p.t == ObjType::Dct ? p.d->get("Name") : nullptr;
+                        clear = clear || !nm || nm->isName("Identity");
+                    }
+                }
                 // The data as it is in the file when it is this object's already.
-                if (s->num == num && s->gen == gen) {
+                if (encrypt && s->num == num && s->gen == gen) {
                     auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, s->data, s->len, num, gen};
                     Obj r;
                     r.t = ObjType::Strm;
@@ -1174,17 +1219,17 @@ Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen) {
                     return r;
                 }
                 std::vector<uint8_t> plain;
-                if (s->num != 0) security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
-                else plain.assign(s->data, s->data + s->len);
-                bool clear = false;  // left unencrypted: metadata when the file says so, the Identity crypt filter
-                if (const Obj* ty = s->dict->get("Type"); ty && ty->isName("Metadata") && !security_->encryptMetadata())
-                    clear = true;
+                if (s->num != 0 && !clear)
+                    security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
+                else
+                    plain.assign(s->data, s->data + s->len);
                 std::vector<uint8_t> out;
-                if (clear) out = std::move(plain);
+                if (clear || !encrypt) out = std::move(plain);
                 else security_->encrypt(security_->streamMethod(), num, gen, plain.data(), plain.size(), out);
                 auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(out.size(), 1), 1));
                 if (!out.empty()) std::memcpy(data, out.data(), out.size());
-                auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, data, out.size(), num, gen};
+                const uint32_t sn = encrypt ? num : 0, sg = encrypt ? gen : 0;
+                auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, data, out.size(), sn, sg};
                 Obj r;
                 r.t = ObjType::Strm;
                 r.s = ns;

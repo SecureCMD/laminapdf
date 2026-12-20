@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <ctime>
@@ -20,10 +21,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#include <filesystem>
-#include <fstream>
-#else
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -41,6 +39,7 @@
 #include "nav/forms.h"
 #include "nav/ink.h"
 #include "nav/fieldap.h"
+#include "syntax/rewrite.h"
 #include "nav/markup.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
@@ -1718,15 +1717,18 @@ namespace {
 // Permission bits (/P) an edit needs: either one.
 constexpr uint32_t kMayAnnotate = 1u << 5, kMayFillForms = 1u << 8;
 
+// Why the document takes no edits that need 'needs', or (needs 0) no incremental update; null when it does.
+// A damaged file takes edits, saved as a copy (lp_document_save_copy) and not appended to.
 const char* notEditable(lp_document* d, uint32_t needs = 0) {
     Document& doc = *d->doc;
     const uint32_t p = uint32_t(doc.permissions());
     if (needs && !(p & needs))
         return needs & kMayFillForms ? "the document's permissions do not allow filling in forms"
                                      : "the document's permissions do not allow changing annotations";
+    if (needs) return nullptr;
     if (doc.repaired() || doc.repairCount(Repair::XrefDamaged) || doc.repairCount(Repair::XrefOffset) ||
         doc.repairCount(Repair::Truncated) || doc.startXref() == 0 || doc.trailer().t != ObjType::Dct)
-        return "the file is damaged: an incremental update would not be valid";
+        return "the file is damaged: an incremental update would not be valid (save a copy)";
     return nullptr;
 }
 
@@ -3013,6 +3015,41 @@ lp_status lp_document_save(lp_document* d, const char* path) {
         if (d->file.kind == FileStamp::Descriptor && d->file.fd >= 0) close(d->file.fd);
 #endif
         d->file = std::move(stamp);
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
+    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string bytes, err;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = d->doc->editLock();
+        RewriteOptions o;
+        o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
+        if (!rewriteDocument(*d->doc, o, bytes, err)) return fail(LP_ERR_FORMAT, err.c_str());
+    }
+    namespace fs = std::filesystem;
+    const fs::path target(std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
+    fs::path tmp = target;
+    tmp += ".lp-" + randomHex(4);
+    std::error_code ec;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(bytes.data(), std::streamsize(bytes.size()));
+        if (!f.flush()) {
+            f.close();
+            fs::remove(tmp, ec);
+            return fail(LP_ERR_IO, "cannot write the file");
+        }
+    }
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return fail(LP_ERR_IO, "cannot replace the file");
     }
     return LP_OK;
     LP_GUARD_END

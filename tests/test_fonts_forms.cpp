@@ -3,6 +3,8 @@
 // The C API: the document's fonts, and the form report (XFA, calculation and other scripts).
 #include <laminapdf/laminapdf.h>
 
+#include <filesystem>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -168,6 +170,44 @@ TEST_CASE("fonts: substitutes that are not available, a composite font without a
     CHECK(f[1].type == LP_FONT_TYPE_TYPE0 && f[1].composite && !f[1].embedded && f[1].encoding == "UniJIS-UCS2-H");
     CHECK(f[2].type == LP_FONT_TYPE_CID_TYPE0 && f[2].encoding == "Custom-H");
     CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));  // fixed pitch by its flags
+}
+
+TEST_CASE("fonts: Android system fonts fall back when Liberation files are missing") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("lp-font-fallback-" + std::to_string(std::random_device{}()) +
+                          std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    std::error_code ec;
+    const fs::path src = LAMINA_TEST_FONT_DIR;
+    fs::copy_file(src / "LiberationSans-Regular.ttf", dir / "Roboto-Regular.ttf", ec);
+    CHECK(!ec);
+    fs::copy_file(src / "LiberationSerif-Regular.ttf", dir / "NotoSerif-Regular.ttf", ec);
+    CHECK(!ec);
+    fs::copy_file(src / "LiberationMono-Regular.ttf", dir / "DroidSansMono.ttf", ec);
+    CHECK(!ec);
+
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+          "/Resources << /Font << /S 4 0 R /T 5 0 R /M 6 0 R >> >> >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>");
+    const std::string dirStr = dir.string();
+    {
+        Doc d(b.build(), dirStr.c_str());
+        const std::vector<FontRow> f = fontsOf(d.doc);
+        CHECK_EQ(f.size(), size_t(3));
+        if (f.size() == 3) {
+            CHECK_EQ(f[0].substitute, std::string("LiberationSans-Regular"));
+            CHECK_EQ(f[1].substitute, std::string("LiberationSerif-Regular"));
+            CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));
+            CHECK(f[0].available && f[1].available && f[2].available);
+        }
+    }
+    fs::remove_all(dir, ec);
 }
 
 TEST_CASE("fonts: many pages sharing resources, cancellation, arguments and threads") {

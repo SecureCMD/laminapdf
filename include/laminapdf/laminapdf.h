@@ -75,7 +75,8 @@ typedef struct lp_context lp_context;
 typedef struct lp_context_options {
     uint32_t size;
     int threads;          /* default threads per call; 0 = number of cores                                */
-    const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
+    const char* font_dir; /* substitutes for fonts that are not embedded: Liberation fonts, else the      */
+                          /* platform's (Android: Roboto, NotoSerif, DroidSansMono); NULL = none         */
     size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
@@ -790,10 +791,10 @@ typedef struct lp_font {
     lp_font_type type;
     int composite;            /* a Type0 font                                                                */
     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
-                              /* "" when embedded                                                            */
-    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
-                              /* text is not drawn                                                           */
+    const char* substitute;   /* not embedded: the substitute wanted, e.g. "LiberationSans-Bold"; "" when    */
+                              /* embedded                                                                    */
+    int substitute_available; /* the substitute, or its fallback, was found in the context's font_dir; when  */
+                              /* not, the font's text is not drawn                                           */
     const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
                               /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
     int page;                 /* the first page that refers to it; -1 when only the form's default resources */

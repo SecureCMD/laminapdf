@@ -1035,20 +1035,62 @@ else
     File.Delete(path);
     File.Delete(copy);
 
-    // documents that take no edits
+    // a copy saved anew: the document still stands for its own file
+    File.WriteAllBytes(path, original);
+    using (var doc = PdfDocument.Open(ctx, path))
+    {
+        int before = AnnotationsOf(doc, 0).Count;
+        string ink = doc.AddInk(0, [new InkStroke(new float[] { 20, 60, 100, 60 })]);
+        doc.SaveCopy(copy);
+        Check(doc.IsDirty);
+        Check(File.ReadAllBytes(path).SequenceEqual(original));
+        using var reopened = PdfDocument.Open(ctx, copy);
+        Check(AnnotationsOf(reopened, 0) is var a && a.Count == before + 1 && a.Count(x => x.Name == ink) == 1);
+    }
+    File.Delete(path);
+    File.Delete(copy);
+
+    // encrypted: edits within its permissions, the copy kept encrypted or written plain
     using (var encrypted = PdfDocument.Open(ctx, EncryptedPdf(), "secret"))
     {
         Check(encrypted.Info.Encrypted);
         InkStroke line = new(new float[] { 10, 10, 20, 20 });
+        // the user password allows no annotations
         Check(Throws<LaminaException>(() => encrypted.AddInk(0, [line]))?.Status == Status.ReadOnly);
         Check(Throws<LaminaException>(() => encrypted.DeleteAnnotation(0, "any"))?.Status == Status.ReadOnly);
         Check(!encrypted.IsDirty);
     }
+    using (var encrypted = PdfDocument.Open(ctx, EncryptedPdf(), "owner"))
+    {
+        string ink = encrypted.AddInk(0, [new InkStroke(new float[] { 10, 10, 20, 20 })]);
+        Check(encrypted.IsDirty);
+        encrypted.SaveCopy(copy);
+        Check(Throws<LaminaException>(() => PdfDocument.Open(ctx, copy))?.Status == Status.Password);
+        using (var reopened = PdfDocument.Open(ctx, copy, "secret"))
+            Check(reopened.Info.Encrypted && AnnotationsOf(reopened, 0).Count(a => a.Name == ink) == 1);
+        encrypted.SaveCopy(copy, decrypt: true);
+        using (var reopened = PdfDocument.Open(ctx, copy))
+            Check(!reopened.Info.Encrypted && AnnotationsOf(reopened, 0).Count(a => a.Name == ink) == 1);
+    }
+    File.Delete(copy);
+
+    // damaged: takes edits, saved only as a copy
     byte[] broken = BuildPdf();
     int sx = Encoding.Latin1.GetString(broken).LastIndexOf("startxref", StringComparison.Ordinal) + 10;
     broken[sx] = (byte)'9';  // a wrong cross-reference offset: repaired on open
-    using (var repaired = PdfDocument.Open(ctx, broken))
-        Check(Throws<LaminaException>(() => repaired.AddInk(0, [new InkStroke(new float[] { 10, 10 })]))?.Status == Status.ReadOnly);
+    File.WriteAllBytes(path, broken);
+    using (var repaired = PdfDocument.Open(ctx, path))
+    {
+        Check(repaired.Info.Repaired);
+        string ink = repaired.AddInk(0, [new InkStroke(new float[] { 10, 10, 20, 20 })]);
+        Check(Throws<LaminaException>(() => repaired.Save(path))?.Status == Status.ReadOnly);
+        repaired.SaveCopy(copy);
+        Check(repaired.IsDirty && File.ReadAllBytes(path).SequenceEqual(broken));
+        using var reopened = PdfDocument.Open(ctx, copy);
+        Check(!reopened.Info.Repaired && AnnotationsOf(reopened, 0).Count(a => a.Name == ink) == 1);
+    }
+    File.Delete(path);
+    File.Delete(copy);
 }
 
 // ---- form field values

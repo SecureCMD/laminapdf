@@ -51,6 +51,11 @@ public:
     // The font descriptor names an embedded font program that cannot be read.
     bool embeddedDamaged() const { return embeddedDamaged_; }
     const std::string& name() const { return name_; }
+    // Simple fonts: the glyph name of a code (Encoding, Differences), empty when none.
+    const std::string& glyphName(uint32_t code) const {
+        static const std::string kNone;
+        return !cid_ && code < 256 ? names_[code] : kNone;
+    }
     enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
     uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
 

@@ -242,6 +242,16 @@ int main(void) {
         CHECK(lp_page_image_count(page) == 0);
         lp_page_image_init(&im);
         CHECK(lp_page_get_image(page, 0, &im) == LP_ERR_ARGUMENT);
+        {   /* content box: the red half */
+            lp_content_box_options cb;
+            double cbox[4];
+            lp_content_box_options_init(&cb);
+            CHECK(lp_page_content_box(page, &cb, cbox) == LP_OK);
+            CHECK(cbox[0] == 0 && cbox[1] == 0 && cbox[2] == 100 && cbox[3] == 100);
+            CHECK(lp_page_content_box(page, NULL, cbox) == LP_OK && cbox[2] == 100);
+            cb.threshold = 300;
+            CHECK(lp_page_content_box(page, &cb, cbox) == LP_ERR_ARGUMENT);
+        }
         if (lp_page_text(page, &tx) == LP_OK) {
             lp_text_block_init(&blk);
             CHECK(lp_text_get_block(tx, lp_text_block_count(tx), &blk) == LP_ERR_ARGUMENT);

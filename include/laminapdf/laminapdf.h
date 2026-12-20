@@ -426,6 +426,24 @@ LP_API void lp_page_image_init(lp_page_image* image);
 LP_API int lp_page_image_count(const lp_page* page);
 LP_API lp_status lp_page_get_image(const lp_page* page, int index, lp_page_image* out);
 
+/* ---- content box ------------------------------------------------------------------------------------ */
+
+typedef struct lp_content_box_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit looked at; default 1 (72 dpi); at most 4096 pixels a side   */
+    int threshold;      /* 1-255: a pixel is content when a channel differs from the background by more;    */
+                        /* default 24                                                                       */
+    double min_size;    /* page units: rows and columns with less content count as margin (specks on scans);*/
+                        /* default 2                                                                        */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_content_box_options;
+
+LP_API void lp_content_box_options_init(lp_content_box_options* options);
+/* The smallest rectangle x0, y0, x1, y1 (page units, within the crop box, like lp_page_box) holding what the
+   page draws apart from its background, the colour most common along the page's edge: white margins, white
+   fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
+LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
+
 /* ---- text ------------------------------------------------------------------------------------------- */
 
 typedef struct lp_text lp_text;

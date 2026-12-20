@@ -36,6 +36,29 @@ public sealed class PdfPage : IDisposable
         }
     }
 
+    /// <summary>
+    /// The smallest rectangle (page units, like <see cref="Box"/>) holding what the page draws apart from its background,
+    /// the colour most common along the page's edge: white margins, white fills and a scan's paper are left out. Null
+    /// when the page shows nothing else. <paramref name="resolution"/> is in pixels per page unit (1 = 72 dpi);
+    /// <paramref name="threshold"/> (1-255) is how far from the background a colour must be to count; rows and columns
+    /// with less content than <paramref name="minSize"/> page units count as margin (specks on scans).
+    /// </summary>
+    public unsafe PageRect? ContentBox(double resolution = 1, int threshold = 24, double minSize = 2, CancelToken? cancel = null)
+    {
+        ContentBoxOptionsNative o = default;
+        Native.lp_content_box_options_init(ref o);
+        o.resolution = resolution;
+        o.threshold = threshold;
+        o.min_size = minSize;
+        double* r = stackalloc double[4];
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LaminaException.Check(Native.lp_page_content_box(Handle, ref o, r));
+        GC.KeepAlive(this);
+        if (r[0] == r[2] || r[1] == r[3]) return null;
+        return new PageRect(r[0], r[1], r[2], r[3]);
+    }
+
     /// <summary>Content that damage in the file kept from being read completely, from loading and from every render so
     /// far: the page is drawn without it.</summary>
     public PageProblems Problems => (PageProblems)Native.lp_page_problems(Handle);

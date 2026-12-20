@@ -15,6 +15,15 @@ namespace LaminaPdf;
 public readonly record struct DocumentInfo(int PageCount, bool PagesComplete, bool Encrypted, bool Repaired, int Permissions,
                                            double PdfVersion);
 
+/// <summary>A rectangle in page units (1/72 inch, origin at the bottom left).</summary>
+public readonly record struct PageRect(double X0, double Y0, double X1, double Y1)
+{
+    /// <summary>Width in page units.</summary>
+    public double Width => X1 - X0;
+    /// <summary>Height in page units.</summary>
+    public double Height => Y1 - Y0;
+}
+
 /// <summary>A page's visible area in page units (1/72 inch, origin at the bottom left) and its rotation.</summary>
 public readonly record struct PageBox(double X0, double Y0, double X1, double Y1, int Rotate)
 {

@@ -19,6 +19,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -1012,6 +1013,86 @@ lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
     out->stencil = u.stencil;
     out->mcid = u.mcid;
     return LP_OK;
+}
+
+void lp_content_box_options_init(lp_content_box_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 1;
+    o->threshold = 24;
+    o->min_size = 2;
+}
+
+lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* o, double out[4]) {
+    lp_content_box_options def;
+    lp_content_box_options_init(&def);
+    if (!o) o = &def;
+    if (!page || !out || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!(o->resolution > 0) || !std::isfinite(o->resolution)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0");
+    if (o->threshold < 1 || o->threshold > 255) return fail(LP_ERR_ARGUMENT, "threshold is 1-255");
+    if (!(o->min_size >= 0) || !std::isfinite(o->min_size)) return fail(LP_ERR_ARGUMENT, "min_size must be >= 0");
+    out[0] = out[1] = out[2] = out[3] = 0;
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return LP_ERR_ARGUMENT;
+    const double pw = b.x1 - b.x0, ph = b.y1 - b.y0;
+    if (!(pw > 0 && ph > 0)) return LP_OK;
+    double r = o->resolution;
+    constexpr double kMaxSide = 4096;
+    r = std::min(r, kMaxSide / std::max(pw, ph));
+    const int w = std::max(1, int(std::ceil(pw * r))), h = std::max(1, int(std::ceil(ph * r)));
+    LP_GUARD_BEGIN
+    std::vector<uint32_t> px(size_t(w) * size_t(h));
+    lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    // page units -> pixels, y down, without the page's rotation
+    const double m[6] = {r, 0, 0, -r, -b.x0 * r, b.y1 * r};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.cancel = o->cancel;
+    if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+    std::unordered_map<uint32_t, int> edge;
+    for (int x = 0; x < w; ++x) ++edge[px[size_t(x)]], ++edge[px[size_t(h - 1) * w + size_t(x)]];
+    for (int y = 0; y < h; ++y) ++edge[px[size_t(y) * w]], ++edge[px[size_t(y) * w + size_t(w - 1)]];
+    // The background: the colour most common along the edge; of two as common, the lighter.
+    auto light = [](uint32_t c) { return int(c & 0xff) + int(c >> 8 & 0xff) + int(c >> 16 & 0xff); };
+    uint32_t bg = 0xffffffffu;
+    int most = 0;
+    for (const auto& [c, n] : edge)
+        if (n > most || (n == most && (light(c) > light(bg) || (light(c) == light(bg) && c < bg)))) bg = c, most = n;
+    std::vector<int> rows(size_t(h), 0), cols(size_t(w), 0);
+    const int t = o->threshold;
+    const int minPx = std::max(1, int(std::ceil(o->min_size * r - 1e-9)));
+    for (int y = 0; y < h; ++y) {
+        const uint32_t* row = px.data() + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+            const uint32_t c = row[x];
+            if (c == bg) continue;
+            bool ink = false;
+            for (int k = 0; k < 24 && !ink; k += 8)
+                ink = std::abs(int(c >> k & 0xff) - int(bg >> k & 0xff)) > t;
+            if (ink) ++rows[size_t(y)], ++cols[size_t(x)];
+        }
+    }
+    auto first = [&](const std::vector<int>& v) {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    auto last = [&](const std::vector<int>& v) {
+        for (size_t i = v.size(); i-- > 0;)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    const int r0 = first(rows), r1 = last(rows), c0 = first(cols), c1 = last(cols);
+    if (r0 < 0 || c0 < 0) return LP_OK;
+    out[0] = std::max(b.x0, b.x0 + c0 / r);
+    out[2] = std::min(b.x1, b.x0 + (c1 + 1) / r);
+    out[1] = std::max(b.y0, b.y1 - (r1 + 1) / r);
+    out[3] = std::min(b.y1, b.y1 - r0 / r);
+    return LP_OK;
+    LP_GUARD_END
 }
 
 int lp_fit_height(const lp_page_box* b, int width) {

@@ -8,6 +8,9 @@ import java.nio.ByteBuffer
  * A page's crop box (or media box) in page units, 1/72 inch, and its clockwise rotation (0, 90, 180 or 270).
  * The matrices map page units to bitmap pixels: x' = a x + c y + e, y' = b x + d y + f, as [a, b, c, d, e, f].
  */
+/** A rectangle in page units, 1/72 inch. */
+data class PageRect(val x0: Double, val y0: Double, val x1: Double, val y1: Double)
+
 data class PageBox(val x0: Double, val y0: Double, val x1: Double, val y1: Double, val rotate: Int) {
     /** Width as displayed, with the rotation. */
     val width: Double
@@ -236,6 +239,24 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             withHandle { Native.pageBox(it, v) }
             return PageBox.of(v)
         }
+
+    /**
+     * The smallest rectangle (page units, like [box]) holding what the page draws apart from its background,
+     * the colour most common along the page's edge: white margins, white fills and a scan's paper are left out.
+     * Null when the page shows nothing else. [resolution] is in pixels per page unit (1 = 72 dpi); [threshold]
+     * (1-255) is how far from the background a colour must be to count; rows and columns with less content
+     * than [minSize] page units count as margin (specks on scans).
+     */
+    fun contentBox(
+        resolution: Double = 1.0,
+        threshold: Int = 24,
+        minSize: Double = 2.0,
+        cancel: CancelToken? = null,
+    ): PageRect? {
+        val v = DoubleArray(4)
+        withHandle { h -> withCancel(cancel) { c -> Native.pageContentBox(h, resolution, threshold, minSize, c, v) } }
+        return if (v[0] == v[2] || v[1] == v[3]) null else PageRect(v[0], v[1], v[2], v[3])
+    }
 
     /** The page's edit generation when it was loaded (see [Document.pageGeneration]). */
     val generation: Long

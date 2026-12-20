@@ -1006,4 +1006,14 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertLessThan(opaque.pixel(x: 200, y: y).r, 64)  // drawn 1 pixel opaque
         XCTAssertGreaterThan(coverage.pixel(x: 200, y: y).r, 200)  // drawn by its coverage
     }
+
+    func testContentBox() throws {
+        let doc = try open(TestPDF.pages(["0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f",
+                                          "0.9 g 0 0 600 800 re f"]))
+        let box = try XCTUnwrap(try doc.page(0).contentBox(resolution: 4))
+        XCTAssertEqual(box.x0, 100, accuracy: 0.25); XCTAssertEqual(box.y0, 200, accuracy: 0.25)
+        XCTAssertEqual(box.x1, 150, accuracy: 0.25); XCTAssertEqual(box.y1, 260, accuracy: 0.25)
+        XCTAssertNil(try doc.page(1).contentBox())
+        XCTAssertThrowsError(try doc.page(0).contentBox(threshold: 0))
+    }
 }

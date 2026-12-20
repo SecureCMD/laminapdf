@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "io/byte_source.h"
 
+#include <atomic>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -12,7 +14,6 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <new>
 #else
 #include <fcntl.h>

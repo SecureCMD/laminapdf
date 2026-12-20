@@ -243,6 +243,57 @@ TEST_CASE("function: PostScript repeats that cycle give the same result as runni
     CHECK(bad == 0);
 }
 
+TEST_CASE("function: PostScript escape-time loops, points that stop at very different passes") {
+    // z -> z^2 + c while |z| < 2, counted, in two runs of different blocks with code between them: some points
+    // leave at once, some cycle, some run every pass.
+    std::string s = "{ 0 0 0\n";
+    const char* step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub "
+                       "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if\n";
+    const char* trap = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub "
+                       "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if 1 index 40 mul sin 0.999 gt { 3 -1 roll 7 add 3 1 roll } if\n";
+    for (int i = 0; i < 300; ++i) s += step;
+    s += "3 -1 roll 2 div 3 1 roll\n";
+    for (int i = 0; i < 700; ++i) s += trap;
+    s += "pop pop 3 1 roll pop pop 10000 div 0 0 }";
+    Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-2 1 -1.5 1.5] /Range [0 100 0 1 0 1]", s)}));
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    const int pts = 400;
+    std::vector<float> in;
+    for (int i = 0; i < pts; ++i) {
+        in.push_back(-2.f + 3.f * float((i * 37) % 400) / 400.f + 0.003f);
+        in.push_back(-1.5f + 3.f * float((i * 101) % 400) / 400.f + 0.001f);
+    }
+    std::vector<float> got(size_t(pts) * 3);
+    f->evalBatch(in.data(), got.data(), pts);
+    int bad = 0, kinds[3] = {};
+    for (int i = 0; i < pts; ++i) {
+        const double cx = in[size_t(2 * i)], cy = in[size_t(2 * i + 1)];
+        double x = 0, y = 0, n = 0;
+        auto iterate = [&] {
+            if (x * x + y * y < 4) {
+                const double t = x * y * 2;
+                x = x * x - y * y + cx;
+                y = t + cy;
+                n += 1;
+            }
+        };
+        for (int k = 0; k < 300; ++k) iterate();
+        n /= 2;
+        for (int k = 0; k < 700; ++k) {
+            iterate();
+            if (std::sin(x * 40 * 0.017453292519943295) > double(0.999f)) n += 7;  // degrees
+        }
+        kinds[n < 20 ? 0 : n < 800 ? 1 : 2]++;
+        float one[3];
+        f->eval(&in[size_t(2 * i)], one);
+        bad += got[size_t(3 * i)] != float(n / 10000) || one[0] != got[size_t(3 * i)];
+    }
+    CHECK(bad == 0);
+    CHECK(kinds[0] > 0 && kinds[1] > 0 && kinds[2] > 0);
+}
+
 TEST_CASE("function: PostScript steps written in different but equivalent ways") {
     // The same iteration as mandelbrot(), each copy written one of several ways: operands of add and mul
     // swapped, comparisons mirrored, constants subtracted as negated sums, rolls by equivalent amounts,

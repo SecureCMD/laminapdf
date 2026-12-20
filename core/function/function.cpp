@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <string_view>
@@ -293,6 +294,10 @@ public:
 
     void evalBatch(const float* in, float* out, int n) const override {
         if (!compiled) { PdfFunction::evalBatch(in, out, n); return; }
+        if (!pools_.empty() && n > kLanes) {
+            runPooled(in, out, n);
+            return;
+        }
         if (straightFast_ && n > kWideLanes) {  // no lane masks needed
             for (int i = 0; i < n; i += kFastLanes)
                 runLanes<kFastLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kFastLanes, n - i));
@@ -491,7 +496,6 @@ public:
         static thread_local std::unique_ptr<LaneWork<L>> work;
         if (!work) work = std::make_unique<LaneWork<L>>();
         auto& R = work->R;
-        auto& seen = work->seen;
         for (int l = 0; l < L; ++l) {
             float x[16];
             clipIn(in + size_t(std::min(l, n - 1)) * size_t(nIn), x);
@@ -499,20 +503,159 @@ public:
         }
         for (size_t c = 0; c < consts.size(); ++c)
             for (int l = 0; l < L; ++l) R[kHomes + c][l] = consts[c];
+        const uint64_t all = n >= 64 ? ~uint64_t(0) : (uint64_t(1) << n) - 1;
+        if (!execLanes<L>(*work, 0, rcode.size(), all, all)) return runEach(in, out, n);
+        for (int l = 0; l < n; ++l) {
+            float* o = out + size_t(l) * size_t(nOut);
+            for (int i = 0; i < nOut; ++i) o[i] = float(R[outRegs[size_t(i)]][l]);
+            clipOut(o);
+        }
+    }
+
+    // Long repeats whose passes end at different times for different points (see pools_): the code between them
+    // runs on batches of points, each repeat on kLanes lanes that each take the next point when theirs is done.
+    // Each point runs what runLanes runs for it.
+    void runPooled(const float* in, float* out, int n) const {
+        constexpr int L = kLanes;
+        static thread_local std::unique_ptr<LaneWork<L>> work;
+        static thread_local std::vector<double> H;  // per point, the homes that carry between the parts
+        if (!work) work = std::make_unique<LaneWork<L>>();
+        auto& R = work->R;
+        int K = 0;
+        for (const Pool& P : pools_) K = std::max(K, int(rcode[P.at].d));
+        H.resize(size_t(n) * size_t(std::max(K, 1)));
+        auto home = [&](int p, int k) -> double& { return H[size_t(p) * size_t(K) + size_t(k)]; };
+        for (size_t c = 0; c < consts.size(); ++c)
+            for (int l = 0; l < L; ++l) R[kHomes + c][l] = consts[c];
+        constexpr uint64_t full = (uint64_t(1) << L) - 1;
+        for (size_t part = 0; part <= pools_.size(); ++part) {
+            // the code before the repeat (or after the last one)
+            const size_t from = part ? pools_[part - 1].end + 1 : 0;
+            const size_t to = part < pools_.size() ? pools_[part].at : rcode.size();
+            for (int i = 0; i < n; i += L) {
+                const int m = std::min(L, n - i);
+                for (int l = 0; l < L; ++l) {
+                    const int p = i + std::min(l, m - 1);
+                    if (part == 0) {
+                        float x[16];
+                        clipIn(in + size_t(p) * size_t(nIn), x);
+                        for (int k = 0; k < nIn; ++k) R[k][l] = x[k];
+                    } else {
+                        for (int k = 0; k < K; ++k) R[k][l] = home(p, k);
+                    }
+                }
+                if (!execLanes<L>(*work, from, to, full, full)) return runEach(in, out, n);
+                for (int l = 0; l < m; ++l) {
+                    if (part < pools_.size()) {
+                        for (int k = 0; k < K; ++k) home(i + l, k) = R[k][l];
+                    } else {
+                        float* o = out + size_t(i + l) * size_t(nOut);
+                        for (int k = 0; k < nOut; ++k) o[k] = float(R[outRegs[size_t(k)]][l]);
+                        clipOut(o);
+                    }
+                }
+            }
+            if (part == pools_.size()) break;
+            // the repeat
+            const RInstr& Rep = rcode[pools_[part].at];
+            const size_t at = pools_[part].at, end = pools_[part].end;
+            const int d = Rep.d;
+            auto& seen = work->seen;
+            auto& stopIn = work->stopIn;
+            auto& bonus = work->bonus;
+            const int counter = int(Rep.a) - 1;
+            // per lane, the cycle search of skipPeriods, with the snapshots across lanes
+            static thread_local uint64_t snap[kHomes][L];
+            double count[L];
+            uint32_t since[L], power[L];
+            bool snapped[L], off[L];
+            int point[L];
+            uint32_t left[L];
+            int next = 0;
+            uint64_t M = 0;
+            auto save = [&](int l) {
+                for (int k = 0; k < d; ++k) home(point[l], k) = R[k][l];
+                M &= ~(uint64_t(1) << l);
+            };
+            auto takeSnap = [&](int l) {
+                for (int k = 0; k < d; ++k) snap[k][l] = std::bit_cast<uint64_t>(R[k][l]);
+                count[l] = R[counter][l];
+                since[l] = 0;
+                snapped[l] = true;
+            };
+            for (;;) {
+                for (int l = 0; l < L && next < n; ++l) {
+                    if (M >> l & 1) continue;
+                    point[l] = next++;
+                    for (int k = 0; k < d; ++k) R[k][l] = seen[k][l] = home(point[l], k);
+                    since[l] = 0, power[l] = 1, snapped[l] = false, off[l] = false;
+                    stopIn[l] = -1;
+                    left[l] = Rep.to;
+                    M |= uint64_t(1) << l;
+                }
+                if (!M) break;
+                if (!execLanes<L>(*work, at + 1, end, M, full)) return runEach(in, out, n);
+                uint8_t moved[L] = {}, same[L];
+                std::fill(same, same + L, uint8_t(1));
+                for (int k = 0; k < d; ++k) {
+                    for (int l = 0; l < L; ++l) {
+                        moved[l] |= R[k][l] != seen[k][l];
+                        seen[k][l] = R[k][l];
+                    }
+                    if (k != counter)
+                        for (int l = 0; l < L; ++l) same[l] &= std::bit_cast<uint64_t>(R[k][l]) == snap[k][l];
+                }
+                for (int l = 0; l < L; ++l) {
+                    if (!(M >> l & 1)) continue;
+                    if (!moved[l]) { save(l); continue; }  // the block changed nothing: done
+                    if (counter >= 0 && left[l] > 1) {
+                        if (stopIn[l] >= 0) {
+                            if (--stopIn[l] == 0) { R[counter][l] += bonus[l]; save(l); continue; }
+                        } else if (!off[l]) {  // as skipPeriods
+                            bool snapNow = !snapped[l];
+                            if (snapped[l]) {
+                                ++since[l];
+                                if (same[l]) {
+                                    off[l] = true;  // one skip: what is left after it is shorter than a period
+                                    const uint32_t per = since[l], m = (left[l] - 1) / per;
+                                    const double D = R[counter][l] - count[l];
+                                    if (m != 0 && D == std::trunc(D) &&
+                                        std::fabs(R[counter][l]) + double(m) * std::fabs(D) < 9007199254740992.0) {
+                                        stopIn[l] = int32_t(left[l] - 1 - m * per);
+                                        bonus[l] = double(m) * D;
+                                        if (stopIn[l] == 0) { R[counter][l] += bonus[l]; save(l); continue; }
+                                    }
+                                } else if (since[l] >= power[l]) {
+                                    power[l] *= 2;  // a new snapshot, twice as far
+                                    snapNow = true;
+                                }
+                            }
+                            if (snapNow) takeSnap(l);
+                        }
+                    }
+                    if (--left[l] == 0) save(l);
+                }
+            }
+        }
+    }
+
+    // Runs rcode[from, to) on the lanes of M (all: the lanes in use); false if it nests too deep.
+    template <int L>
+    bool execLanes(LaneWork<L>& w, size_t from, size_t to, uint64_t M, const uint64_t all) const {
+        auto& R = w.R;
+        auto& seen = w.seen;
         struct Frame { uint64_t saved, elseMask; uint32_t elseAt, merge, left; };
         Frame F[96];
         // the repeat with a counter running now (it holds no other repeat): per lane, its cycle search, and for
         // a lane that found its period, the passes it still runs before taking the skip and stopping
         int counter = -1;
-        auto& cs = work->cs;
-        auto& stopIn = work->stopIn;
-        auto& bonus = work->bonus;
+        auto& cs = w.cs;
+        auto& stopIn = w.stopIn;
+        auto& bonus = w.bonus;
         int fp = 0;
         uint32_t pass = 0;  // of the keyed repeat running now
-        const uint64_t all = n >= 64 ? ~uint64_t(0) : (uint64_t(1) << n) - 1;
-        uint64_t M = all;
-        const size_t N = rcode.size();
-        for (size_t pc = 0;;) {
+        const size_t N = to;
+        for (size_t pc = from;;) {
             while (fp && pc == F[fp - 1].merge) M = F[--fp].saved;
             if (pc >= N) break;
             const RInstr& J = rcode[pc++];
@@ -543,7 +686,7 @@ public:
                     for (int l = 0; l < L; ++l) T |= uint64_t(R[J.a][l] != 0) << l;
                     T &= M;
                     const uint64_t Fm = M & ~T;
-                    if (fp >= 95) return runEach(in, out, n);
+                    if (fp >= 95) return false;
                     if (!J.b) {  // if
                         if (!T) { pc = J.to; break; }
                         F[fp++] = {M, 0, 0, J.to, 0};
@@ -575,7 +718,7 @@ public:
                             break;
                         }
                     }
-                    if (fp >= 95) return runEach(in, out, n);
+                    if (fp >= 95) return false;
                     F[fp++] = {M, 0, 0, ~0u, J.to};
                     pass = 0;
                     if (J.b) { counter = -1; break; }  // keyed
@@ -652,11 +795,7 @@ public:
                     else for (int l = 0; l < L; ++l) R[J.d][l] = psApply1(PsOp(J.op), R[J.a][l]);
             }
         }
-        for (int l = 0; l < n; ++l) {
-            float* o = out + size_t(l) * size_t(nOut);
-            for (int i = 0; i < nOut; ++i) o[i] = float(R[outRegs[size_t(i)]][l]);
-            clipOut(o);
-        }
+        return true;
     }
     // Keyed repeats of straight integer arithmetic, run in single precision when that gives the same result.
     struct FInstr {
@@ -679,7 +818,9 @@ public:
         std::vector<uint16_t> spare, need;  // the buffers of 'spare' go to 'need'
     };
     std::unordered_map<uint32_t, FastLoop> fast_;  // by the rRepeat's index
-    bool straightFast_ = false;  // fast loops, and no branches or other repeats: no lane masks needed
+    bool straightFast_ = false;
+    struct Pool { uint32_t at, end; };
+    std::vector<Pool> pools_;  // long repeats outside any branch or repeat: their points share the lanes (runPooled)  // fast loops, and no branches or other repeats: no lane masks needed
 
     void prepareFast() {
         const int tb = tempBase();
@@ -1284,6 +1425,20 @@ public:
         for (size_t i = 0; i < rcode.size(); ++i)
             if (rcode[i].op == rRepeat) rcode[i].a = rcode[i].b ? 0 : uint16_t(findCounter(i) + 1);
         prepareFast();
+        // The long repeats outside branches and repeats.
+        {
+            std::vector<uint32_t> ends;
+            for (uint32_t pc = 0; pc < rcode.size(); ++pc) {
+                while (!ends.empty() && pc >= ends.back()) ends.pop_back();
+                const RInstr& J = rcode[pc];
+                if (J.op == rBrz) ends.push_back(J.b ? rcode[J.to - 1].to : J.to);
+                if (J.op != rRepeat) continue;
+                uint32_t end = pc + 1;
+                while (end < rcode.size() && !(rcode[end].op == rRepeatEnd && rcode[end].to == pc + 1)) ++end;
+                if (ends.empty() && !J.b && J.to >= 64 && end < rcode.size()) pools_.push_back({pc, end});
+                ends.push_back(end + 1);
+            }
+        }
         compiled = true;
     }
 

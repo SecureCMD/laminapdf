@@ -17,6 +17,8 @@ namespace lamina {
 struct ImageLevel {
     int w = 0, h = 0;
     float scale = 1;            // relative to the native sample grid
+    int from = 1;               // the 1/denom decode this level is, or was halved from
+    bool mip = false;           // halved from that decode
     std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
     mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };
@@ -27,8 +29,9 @@ public:
     int nativeW = 0, nativeH = 0;  // the image's own samples
     bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
     bool unsupported = false;   // undecodable (damaged data, unknown filter)
-    // Smallest cached level whose resolution is >= 'need' device px per native sample (clamped to 1),
-    // decoding a finer one if required. Thread-safe; the returned level stays valid.
+    // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
+    // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
+    // decoded before. Thread-safe; the returned level stays valid.
     const ImageLevel* level(float need);
     size_t bytes() const;
 

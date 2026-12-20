@@ -691,6 +691,9 @@ TEST_CASE("render: images are cached at the needed level, evicted by budget and 
     Rendered f = render(pdf, fresh);
     CHECK(z.px == f.px);
     CHECK(near(z.at(1, 1), 0, 0, 0, 40) || near(z.at(1, 1), 255, 0, 0, 40));  // the checker is resolved again
+    // Zoomed out again, with the native samples now in the store: still what a fresh store gives.
+    Rendered o = render(pdf, small);
+    CHECK(o.px == a.px);
 }
 
 TEST_CASE("render: compacting while interpreting gives the same page") {

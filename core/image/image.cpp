@@ -211,7 +211,7 @@ void ImageEntry::addMips(size_t base) {
     const ImageLevel* src = levels_[base].get();
     while (src->w > 64 && src->h > 64) {
         auto m = std::make_unique<ImageLevel>();
-        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f;
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true;
         m->px.resize(size_t(m->w) * m->h);
         for (int y = 0; y < m->h; ++y)
             for (int x = 0; x < m->w; ++x) {
@@ -230,12 +230,7 @@ void ImageEntry::addMips(size_t base) {
         mips.push_back(std::move(m));
         src = mips.back().get();
     }
-    for (auto& m : mips) {
-        // drop mips that duplicate an existing (decoded) level of the same scale
-        bool dup = false;
-        for (auto& l : levels_) dup |= std::fabs(l->scale - m->scale) < 1e-6f;
-        if (!dup) levels_.push_back(std::move(m));
-    }
+    for (auto& m : mips) levels_.push_back(std::move(m));
     std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
 }
 
@@ -243,30 +238,31 @@ const ImageLevel* ImageEntry::level(float need) {
     if (unsupported) return nullptr;
     need = std::min(need, 1.f);
     std::lock_guard<std::mutex> lk(mu_);
-    // Smallest level with scale >= need.
-    const ImageLevel* best = nullptr;
-    for (auto& l : levels_)
-        if (l->scale >= need * 0.999f) best = l.get();
-    if (best) return touch(best);
     int denom = denomFor(need);
     while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
-    if (!levels_.empty() && !jpeg_ && !jpx_ && levels_.front()->scale >= 0.999f)
-        return touch(levels_.front().get());  // already at full resolution
+    // Only that decode and its halvings: another level of the same size would give other pixels (a scaled
+    // DCT decode is not a halved full one), and which is cached depends on what was drawn first.
+    auto pick = [&]() -> const ImageLevel* {
+        const ImageLevel* best = nullptr;
+        for (auto& l : levels_)  // the decode first (levels are sorted by scale), then its halvings
+            if (l->from == denom && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
+        return best;
+    };
+    if (const ImageLevel* l = pick()) return touch(l);
     auto lv = std::make_unique<ImageLevel>();
     if (!decodeAt(denom, *lv)) {
         unsupported = true;
         return nullptr;
     }
+    lv->from = denom;
     levels_.push_back(std::move(lv));
     std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
-    size_t idx = 0;
     for (size_t i = 0; i < levels_.size(); ++i)
-        if (std::fabs(levels_[i]->scale - 1.f / denom) < 1e-6f) idx = i;
-    addMips(idx);
-    best = nullptr;
-    for (auto& l : levels_)
-        if (l->scale >= need * 0.999f) best = l.get();
-    return touch(best ? best : levels_.front().get());
+        if (levels_[i]->from == denom && !levels_[i]->mip) {
+            addMips(i);
+            break;
+        }
+    return touch(pick());
 }
 
 
@@ -656,8 +652,17 @@ size_t ImageEntry::evict(const ImageLevel* l) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = levels_.begin(); it != levels_.end(); ++it)
         if (it->get() == l) {
-            size_t b = l->px.size() * 4;
-            levels_.erase(it);
+            size_t b = 0;
+            const int from = l->from;
+            const bool base = !l->mip;
+            // a decode goes with its halvings: they are only used with it
+            levels_.erase(std::remove_if(levels_.begin(), levels_.end(),
+                                         [&](const std::unique_ptr<ImageLevel>& x) {
+                                             const bool drop = x.get() == l || (base && x->from == from && x->mip);
+                                             if (drop) b += x->px.size() * 4;
+                                             return drop;
+                                         }),
+                          levels_.end());
             return b;
         }
     for (auto it = tiles_.begin(); it != tiles_.end(); ++it)

@@ -154,7 +154,7 @@ public:
     const std::vector<Revision>& revisions();
     // Object 'num' as revision 'rev' (an index into revisions()) left it; null when it was free or not yet
     // defined. Not cached; references inside it resolve to the current objects.
-    Obj objectAt(uint32_t num, size_t rev);
+    Obj objectAt(uint32_t num, size_t rev, bool streamObj = false);
     // Optional content default configuration (/OCProperties /D): whether an OCG starts hidden.
     bool ocgHiddenByDefault(uint32_t num) const { return ocBaseOff_ ? !ocOn_.count(num) : ocOff_.count(num) != 0; }
     // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for

@@ -135,6 +135,30 @@ TEST_CASE("render: filled rectangle") {
     CHECK(near(r.at(40, 75), 255, 255, 255, 0));
 }
 
+TEST_CASE("render: long runs of white space in large contents") {
+    // Contents large enough to be read in pieces, mostly white space, with an operation split across it.
+    std::string block, ws;
+    uint32_t x = 12345;
+    const char kWs[] = {'\0', '\t', '\n', '\f', '\r', ' '};
+    for (size_t i = 0; i < (size_t(1) << 20); ++i) {
+        x = x * 1103515245u + 12345u;
+        block += kWs[(x >> 16) % 6];
+    }
+    for (int i = 0; i < 22; ++i) ws += block;  // repeats beyond the compressor's window
+    const std::string content = "1 0 0 rg 10 10" + ws + "30 30 re" + ws.substr(0, size_t(3) << 20) + "f";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(content)));
+    const std::string pdf = b.build();
+    CHECK(pdf.size() > (size_t(8) << 20));  // read in pieces on every system
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0));
+    CHECK(near(r.at(80, 20), 255, 255, 255));
+}
+
 TEST_CASE("render: half-covered pixel is blended") {
     Rendered r = render(onePage("0 g 10.5 10 20 20 re f"));
     const uint32_t p = r.at(10, 80);

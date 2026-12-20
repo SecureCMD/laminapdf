@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <new>
 #else
 #include <fcntl.h>
@@ -92,9 +93,10 @@ public:
         if (hi <= lo) return;
 #ifdef __APPLE__
         // The same file pages mapped again in place: the process no longer holds them.
-        if (fd_ >= 0)
+        if (fd_ >= 0 && !remapFailed_.load(std::memory_order_relaxed) &&
             mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd_,
-                 off_t(lo - reinterpret_cast<uintptr_t>(d_)));
+                 off_t(lo - reinterpret_cast<uintptr_t>(d_))) == MAP_FAILED)
+            remapFailed_.store(true, std::memory_order_relaxed);  // not tried again
 #else
         madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);  // read-only file pages
 #endif
@@ -104,6 +106,7 @@ private:
     const uint8_t* d_;
     size_t n_;
     int fd_;
+    mutable std::atomic<bool> remapFailed_{false};
 };
 #endif
 

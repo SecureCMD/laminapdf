@@ -86,6 +86,7 @@ public:
             b.clear();
             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
                 pipeEnd_ = false;
+                piped_ = 0;
                 fill(b, kPiece);
             } else {
                 bool dmg = false;
@@ -142,7 +143,10 @@ private:
                     missing = true;
                     continue;
                 }
-                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) {
+                    piped_ = 0;
+                    continue;
+                }
                 const size_t at = b.size();
                 bool dmg = false;
                 doc_.decode(so.s, scratch_, true, &dmg);
@@ -158,11 +162,14 @@ private:
                 continue;
             }
             const size_t at = b.size();
-            b.resize(want);
-            const size_t got = pipe_->read(b.data() + at, want - at);
+            const size_t room = std::min(want - at, kMaxDecoded - piped_);
+            b.resize(at + room);
+            const size_t got = room ? pipe_->read(b.data() + at, room) : 0;
             b.resize(at + got);
             bytes += got;
-            if (got < want - at) {  // end of the stream
+            piped_ += got;
+            if (piped_ >= kMaxDecoded) damaged = true;  // decoded size limit, as for whole streams
+            if (got < room || piped_ >= kMaxDecoded) {  // end of the stream
                 pipeEnd_ = true;
                 b.push_back('\n');
                 bytes += 1;
@@ -183,6 +190,7 @@ private:
     std::unique_ptr<InflatePipe> pipe_;
     bool join_ = false;  // several streams
     bool pipeEnd_ = false;
+    size_t piped_ = 0;  // bytes read from the pipe's stream
 };
 
 // The page contents read in parallel (ParallelLexer), seen by the interpreter's own lexer where it reads them
@@ -1940,7 +1948,13 @@ private:
             }
             uint8_t ch = *p;
             if (isWs(ch)) {
-                ++p;
+                do ++p;
+                while (p < end && isWs(*p));
+                if (kWindow && win) {
+                    tok = p;
+                    tokN = nops_;
+                    tokA = arr_.size();
+                }
                 continue;
             }
             if (kWindow && win) {

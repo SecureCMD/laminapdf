@@ -236,6 +236,10 @@ private:
     bool walkRun(WalkState& w, bool lazy, size_t until);
     void walkPagesEager(const Obj& root);
     bool walkTo(size_t until);  // lazy walk on to 'until' pages (or the end); false once fallen back to eager
+    // The entry of page i of a lazily walked tree: walked to, or, in a very large tree far ahead of the walk,
+    // found by going down by the nodes' /Count (jumpTo). Null when there is no such page.
+    const PageEntry* entryFor(size_t i);
+    bool jumpTo(size_t i, PageEntry& out);
     void walkFinish();
     Obj scratchResolve(const Obj& o);
     Obj loadObject(uint32_t num);
@@ -271,6 +275,7 @@ private:
     bool walking_ = false;               // object streams decoded now go to walkPool_
     std::unique_ptr<WalkState> walk_;    // page tree walk in progress
     size_t countHint_ = 0;               // the page tree's /Count, while the walk is unfinished
+    std::unordered_map<size_t, PageEntry> jumped_;  // pages found by jumpTo, ahead of the walk
     std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> keptPools_;
     std::vector<std::unique_ptr<ObjStm>> objstms_;
     std::vector<int32_t> objstmIndex_;

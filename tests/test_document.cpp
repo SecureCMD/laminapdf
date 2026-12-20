@@ -46,6 +46,13 @@ std::string text(const Obj& o) {
     return out;
 }
 
+Obj refTo(uint32_t num, uint32_t gen) {
+    Obj r;
+    r.t = ObjType::Ref;
+    r.ref = {num, gen};
+    return r;
+}
+
 PdfBuilder twoPageDoc() {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
@@ -104,6 +111,52 @@ TEST_CASE("document: incremental update overrides older objects") {
     CHECK(d != nullptr);
     if (!d) return;
     CHECK(d->page(0).resources->get("Updated") != nullptr);
+}
+
+TEST_CASE("document: edits replace and add objects over the file") {
+    std::string err;
+    auto d = openStr(twoPageDoc().build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->unsavedObjects().empty());
+    CHECK_EQ(d->objectGeneration(5), 0);
+    CHECK_EQ(d->nextSize(), 7u);
+    RefId page0;
+    CHECK(d->pageRef(0, page0));
+    CHECK_EQ(page0.num, 3u);
+    {
+        auto lk = d->editLock();
+        // A new uncompressed content stream for page 1, and the page's dictionary pointing at it.
+        const uint32_t n = d->newObjectNumber();
+        CHECK_EQ(n, 7u);
+        static const char kData[] = "1 0 0 RG 0 0 m 50 50 l S";
+        auto* sd = new (d->arena()->allocate(sizeof(Dict), alignof(Dict))) Dict(d->arena());
+        auto* st = new (d->arena()->allocate(sizeof(Stream), alignof(Stream)))
+            Stream{sd, reinterpret_cast<const uint8_t*>(kData), sizeof kData - 1};
+        Obj so;
+        so.t = ObjType::Strm;
+        so.s = st;
+        d->setObject(n, so);
+        const Dict* old = d->dictOf(refTo(3, 0));
+        auto* pd = new (d->arena()->allocate(sizeof(Dict), alignof(Dict))) Dict(d->arena());
+        for (const auto& kv : old->v)
+            if (kv.first != "Contents") pd->v.push_back(kv);
+        pd->v.emplace_back("Contents", refTo(n, 0));
+        Obj po;
+        po.t = ObjType::Dct;
+        po.d = pd;
+        d->setObject(3, po);
+    }
+    CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == "1 0 0 RG 0 0 m 50 50 l S");
+    CHECK(d->page(0).resources != nullptr);  // inherited attributes still apply
+    CHECK(decodeStr(*d, refTo(5, 0)) == "0 0 m 10 10 l S");  // the old stream is still there
+    const std::vector<uint32_t> unsaved = d->unsavedObjects();
+    CHECK(unsaved == std::vector<uint32_t>({3, 7}));
+    CHECK_EQ(d->nextSize(), 8u);
+    CHECK_EQ(d->newObjectNumber(), 8u);
+    d->markSaved();
+    CHECK(d->unsavedObjects().empty());
+    CHECK_EQ(d->repairCount(Repair::ObjectMissing), 0u);
 }
 
 TEST_CASE("document: repair of broken cross-reference data") {
@@ -214,6 +267,65 @@ TEST_CASE("document: very deep page tree with attributes inherited from far ance
         CHECK_EQ(d->page(size_t(n - 1)).rotate, 180);
         CHECK_EQ(d->page(size_t(n - 2)).box[3], 60.0);
         CHECK(d->page(size_t(n)).dict == nullptr);  // out of range
+    }
+}
+
+TEST_CASE("document: far pages of a large balanced tree, found by the nodes' counts") {
+    // 60 000 pages, 40 kids per node; page i is (100 + i % 500) wide. Inherited: MediaBox height, Rotate and
+    // Resources from an intermediate node.
+    const int n = 60000, fan = 40;
+    for (bool lie : {false, true}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");  // 1
+        b.add("");                                   // 2: the root, written last
+        std::vector<int> level;
+        for (int i = 0; i < n; ++i)
+            level.push_back(b.add("<< /Type /Page /MediaBox [0 0 " + std::to_string(100 + i % 500) + " 700] >>"));
+        std::vector<int> counts(size_t(n) + 3, 1);
+        int depth = 0;
+        while (level.size() > size_t(fan)) {
+            std::vector<int> up;
+            for (size_t i = 0; i < level.size(); i += size_t(fan)) {
+                std::string kids;
+                int count = 0;
+                for (size_t k = i; k < std::min(level.size(), i + size_t(fan)); ++k) {
+                    kids += std::to_string(level[k]) + " 0 R ";
+                    count += counts[size_t(level[k])];
+                }
+                const bool marked = depth == 1 && i == size_t(fan) * 20;  // holds pages 32 000 to 33 599
+                // a wrong count, far from the root: the jump must notice
+                const int written = lie && depth == 1 && i == size_t(fan) * 30 ? count + 1 : count;
+                up.push_back(b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(written) +
+                                   (marked ? " /Rotate 270 /Resources << /Marker 1 >>" : "") + " >>"));
+                counts.push_back(count);
+            }
+            level = up;
+            ++depth;
+        }
+        std::string kids;
+        for (int k : level) kids += std::to_string(k) + " 0 R ";
+        b.objects[1] = "<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(n) + " >>";
+        std::string err;
+        auto d = openStr(b.build(), err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        CHECK_EQ(d->pageCount(), size_t(n));
+        const size_t probes[] = {59999, 32000, 33599, 33600, 48001, 15000};
+        std::vector<Page> ahead;
+        for (size_t i : probes) ahead.push_back(d->page(i));
+        for (size_t k = 0; k < std::size(probes); ++k) CHECK_EQ(ahead[k].box[2], double(100 + probes[k] % 500));
+        CHECK(ahead[1].rotate == 270 && ahead[2].rotate == 270 && ahead[3].rotate == 0);
+        CHECK((ahead[1].resources && ahead[1].resources->get("Marker")));
+        CHECK(!ahead[3].resources);
+        // The same pages once the walk has indexed them all.
+        d->completePages();
+        for (size_t k = 0; k < std::size(probes); ++k) {
+            const Page w = d->page(probes[k]);
+            CHECK(w.dict == ahead[k].dict);
+            CHECK_EQ(w.box[2], ahead[k].box[2]);
+            CHECK_EQ(w.rotate, ahead[k].rotate);
+            CHECK(w.resources == ahead[k].resources);
+        }
     }
 }
 

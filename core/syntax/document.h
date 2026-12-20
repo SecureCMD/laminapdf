@@ -103,6 +103,16 @@ public:
     // The document catalog, or null.
     const Dict* catalog();
     bool encrypted() const { return security_ != nullptr; }
+    // Encrypted and opened without the owner password: the /P permission bits that apply; otherwise -1 (all).
+    int32_t permissions() const;
+    // The encryption dictionary with its entries resolved, and the trailer's /ID, as read to authenticate (raw,
+    // never decrypted); null objects when not encrypted.
+    const Obj& encryptionDict() const { return encryptDict_; }
+    const Obj& encryptionId() const { return encryptId_; }
+    // 'v' as written under object 'num' of an encrypted file: its strings and stream data encrypted; with
+    // 'encrypt' false, its stream data decrypted instead (strings are held decrypted). 'v' itself when the
+    // document is not encrypted. Under editLock().
+    Obj encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool encrypt = true);
     bool repaired() const { return repaired_; }
     // How many times each kind of damage has been found so far. Objects and streams are read as they are
     // needed, so counts grow as the document is used. Thread-safe.
@@ -113,6 +123,8 @@ public:
     const ByteSource& source() const { return *source_; }
     size_t objectCount() const { return xref_.size(); }
     const Obj& trailer() const { return trailer_; }
+    // Offset of the newest cross-reference section, as the file's last startxref gives it; 0 when unreadable.
+    uint64_t startXref() const { return startXref_; }
     // PDF version: the later of the file header (%PDF-x.y) and the catalog's /Version; 0 when neither says.
     double version();
     // Incremental updates (7.5.6), oldest first: each cross-reference section, where its update ends and the
@@ -149,6 +161,32 @@ public:
     const Stream* internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                const Dict* res);
 
+    // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
+    // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
+    std::unique_lock<std::recursive_mutex> editLock() { return std::unique_lock<std::recursive_mutex>(mu_); }
+    uint32_t newObjectNumber();                    // under editLock()
+    void setObject(uint32_t num, const Obj& value);  // under editLock()
+    // Objects set since the last markSaved(), ascending.
+    std::vector<uint32_t> unsavedObjects();
+    void markSaved();
+    // Undo. An edit made between beginStep() and endStep() is a step: the objects it set, each with what it
+    // was before. restore() puts them back and returns what they were, which restores the step again.
+    struct Prior {
+        uint32_t num = 0;
+        uint8_t kind = 0;    // 0: an earlier edit's value; 1: the file's object; 2: no object
+        Obj value;           // kinds 0 and 1
+        uint32_t saves = 0;  // markSaved() calls before it was taken
+    };
+    void beginStep();                       // under editLock()
+    std::vector<Prior> endStep();           // under editLock()
+    std::vector<Prior> restore(const std::vector<Prior>& priors);  // under editLock()
+    // The generation number to write an object under: as the file gives it, 0 for new objects.
+    uint16_t objectGeneration(uint32_t num);
+    // /Size of the next cross-reference section: one more than the highest object number.
+    uint32_t nextSize();
+    // The page object's reference; false when the page is not an indirect object of the page tree.
+    bool pageRef(size_t i, RefId& out);
+
 private:
     Document();
     bool load(std::string& err, const std::string& password);
@@ -156,7 +194,7 @@ private:
     struct XEntry {        // 16 bytes: documents may hold millions
         uint64_t off = 0;  // file offset, or the object stream's number
         uint32_t idx = 0;  // index inside the object stream
-        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream
+        uint8_t type = 0;  // 0 free or unknown, 1 at a file offset, 2 inside an object stream, 3 set by an edit
     };
     struct ObjStm {
         explicit ObjStm(std::pmr::memory_resource* r) : data(r) {}
@@ -198,6 +236,10 @@ private:
     bool walkRun(WalkState& w, bool lazy, size_t until);
     void walkPagesEager(const Obj& root);
     bool walkTo(size_t until);  // lazy walk on to 'until' pages (or the end); false once fallen back to eager
+    // The entry of page i of a lazily walked tree: walked to, or, in a very large tree far ahead of the walk,
+    // found by going down by the nodes' /Count (jumpTo). Null when there is no such page.
+    const PageEntry* entryFor(size_t i);
+    bool jumpTo(size_t i, PageEntry& out);
     void walkFinish();
     Obj scratchResolve(const Obj& o);
     Obj loadObject(uint32_t num);
@@ -233,13 +275,15 @@ private:
     bool walking_ = false;               // object streams decoded now go to walkPool_
     std::unique_ptr<WalkState> walk_;    // page tree walk in progress
     size_t countHint_ = 0;               // the page tree's /Count, while the walk is unfinished
+    std::unordered_map<size_t, PageEntry> jumped_;  // pages found by jumpTo, ahead of the walk
     std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> keptPools_;
     std::vector<std::unique_ptr<ObjStm>> objstms_;
     std::vector<int32_t> objstmIndex_;
     Obj trailer_;
     bool repaired_ = false;
     std::unique_ptr<StandardSecurity> security_;
-    uint32_t encryptNum_ = 0;  // the encryption dictionary's object, which is never decrypted
+    uint32_t encryptNum_ = 0;
+    Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;
     std::vector<Page> eager_;  // used instead of index_ when the tree has direct (unreferenced) nodes
     std::unordered_map<uint32_t, int> pageOfRef_;      // built by pageIndex
@@ -256,6 +300,16 @@ private:
     std::unordered_set<uint64_t> repairSeen_;
     bool scanned_ = false;  // scanIndex_ built (by relocateObject)
     std::vector<std::pair<uint32_t, uint64_t>> scanIndex_;  // (object number, header offset), sorted
+    std::unordered_map<uint32_t, Obj> edits_;          // values set by edits
+    std::unordered_map<uint32_t, XEntry> replaced_;    // the file's entries of objects set by edits
+    std::vector<uint32_t> unsaved_;
+    uint32_t nextNum_ = 0;
+    uint32_t saves_ = 0;
+    bool recording_ = false;
+    std::vector<Prior> step_;
+    std::unordered_set<uint32_t> stepNums_;
+    Prior capture(uint32_t num);
+    void put(uint32_t num, const Obj& value);
 };
 
 }  // namespace lamina

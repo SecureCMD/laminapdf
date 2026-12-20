@@ -12,6 +12,7 @@ enum class Status(val code: Int, val description: String) {
     UNSUPPORTED(5, "not supported"),
     MEMORY(6, "out of memory"),
     CANCELLED(7, "cancelled"),
+    READ_ONLY(8, "the document takes no edits or saves"),
     UNKNOWN(-1, "unknown error");
 
     companion object {

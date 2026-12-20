@@ -304,8 +304,18 @@ public enum Dither: Int, Sendable {
     case diffusion = 1
 }
 
+/// Which images night mode and the paper tint act on.
+public enum NightImages: Int, Sendable {
+    /// Scanned pages inverted whole, other images kept.
+    case auto = 0
+    /// Every image inverted with the page.
+    case invert = 1
+    /// No image inverted, scanned pages included.
+    case keep = 2
+}
+
 /// How a page looks when rendered. Images keep their colours under `look` and `paper`, except on a page mostly
-/// covered by images (a scan); `contrast` and `levels` act on the finished pixels, images included. Invalid values
+/// covered by images (a scan) or as `nightImages` says; `contrast` and `levels` act on the finished pixels, images included. Invalid values
 /// make rendering throw `.argument`.
 public struct RenderLook: Sendable, Equatable {
     public var look: Look
@@ -323,9 +333,14 @@ public struct RenderLook: Sendable, Equatable {
     /// and the colour panel's layer line up across tiles.
     public var ditherX: Int
     public var ditherY: Int
+    public var nightImages: NightImages
+    /// 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so that light text
+    /// on the dark page keeps its weight.
+    public var scanBold: Int
 
     public init(look: Look = [], paper: UInt32 = 0xFF_FFFF, textDarken: Int = 0, contrast: Int = 0, levels: Int = 0,
-                dither: Dither = .ordered, ditherX: Int = 0, ditherY: Int = 0) {
+                dither: Dither = .ordered, ditherX: Int = 0, ditherY: Int = 0, nightImages: NightImages = .auto,
+                scanBold: Int = 50) {
         self.look = look
         self.paper = paper
         self.textDarken = textDarken
@@ -334,6 +349,8 @@ public struct RenderLook: Sendable, Equatable {
         self.dither = dither
         self.ditherX = ditherX
         self.ditherY = ditherY
+        self.nightImages = nightImages
+        self.scanBold = scanBold
     }
 
     func apply(to p: inout lp_render_params) throws {
@@ -345,6 +362,8 @@ public struct RenderLook: Sendable, Equatable {
         p.dither = Int32(dither.rawValue)
         p.dither_x = try cInt(ditherX, "ditherX")
         p.dither_y = try cInt(ditherY, "ditherY")
+        p.night_images = Int32(nightImages.rawValue)
+        p.scan_bold = try cInt(scanBold, "scanBold")
     }
 }
 

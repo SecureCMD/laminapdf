@@ -28,6 +28,7 @@ void retainDocument(lp_document* d);
 void releaseDocument(lp_document* d);
 DiskCache* diskCacheOf(lp_document* d);
 const std::string& fontDirOf(lp_document* d);
+const std::string& fontsIdOf(lp_document* d);
 }  // namespace lamina::capi
 using lamina::capi::DiskCache;
 using lamina::capi::fail;
@@ -76,12 +77,25 @@ struct Rect {
     bool intersects(const Rect& o) const { return x < o.right() && o.x < right() && y < o.bottom() && o.y < bottom(); }
 };
 
-double levelScale(int level) { return std::pow(2.0, level / 2.0); }
+double levelScale(int level) {
+    if (level >= LP_VIEW_EXACT) return double(level - LP_VIEW_EXACT) / 65536.0;
+    return std::pow(2.0, level / 2.0);
+}
 
 int levelFor(double scale) {
     if (!(scale > 0)) return 0;
     int l = int(std::ceil(2 * std::log2(scale) - 1e-9));
     return std::clamp(l, kMinLevel, kMaxLevel);
+}
+
+// The level of the scale itself, unless one of the steps already is (or the scale is outside them).
+int exactLevelFor(double scale) {
+    const int l = levelFor(scale);
+    const double q = std::round(scale * 65536.0);
+    if (std::abs(levelScale(l) - scale) <= 1e-9 * scale || scale < levelScale(kMinLevel) ||
+        scale > levelScale(kMaxLevel) || q < 1)
+        return l;
+    return LP_VIEW_EXACT + int(q);
 }
 
 // A page drawn at some pixel size, cut in tiles.
@@ -139,6 +153,8 @@ struct lp_view {
     // Layout and drawing parameters.
     std::vector<Rect> rects;
     std::vector<uint64_t> pageGen;  // bumped when a page's tiles become stale
+    std::vector<uint64_t> editGen;  // the document's page generations last seen
+    uint64_t docGen = 0;
     lp_render_params params{};
     bool haveViewport = false;
     lp_viewport vp{};
@@ -258,6 +274,8 @@ void hashParams(lp_view* v) {
     h.add(p.contrast);
     h.add(p.levels);
     h.add(p.dither);
+    h.add(p.night_images);
+    h.add(p.scan_bold);
     v->paramsSalt = h.h;
     v->diskParams = p.layers == nullptr;
 }
@@ -333,6 +351,25 @@ void evictPage(lp_view* v, int page) {
         if (k.page == page) lp_cancel_fire(f.cancel);
 }
 
+// Called with v->m held: pages edited since last seen lose their tiles, their loaded page and their box.
+void followEdits(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
+    const uint64_t g = lp_document_generation(v->doc);
+    if (g == v->docGen) return;
+    v->docGen = g;
+    for (int i = 0; i < v->pageCount; ++i) {
+        const uint64_t pg = lp_document_page_generation(v->doc, i);
+        if (pg == v->editGen[size_t(i)]) continue;
+        v->editGen[size_t(i)] = pg;
+        ++v->pageGen[size_t(i)];
+        evictPage(v, i);
+        v->boxRead[size_t(i)] = 0;
+        if (auto it = v->pages.find(i); it != v->pages.end()) {
+            dropped.push_back(std::move(it->second.first));
+            v->pages.erase(it);
+        }
+    }
+}
+
 // Called with v->m held.
 std::shared_ptr<PageSlot> slotFor(lp_view* v, int page, std::vector<std::shared_ptr<PageSlot>>& dropped) {
     auto it = v->pages.find(page);
@@ -372,7 +409,8 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         params = v->params;
         active = v->active;
         box = boxOf(v, key.page);
-        if (v->disk && v->diskParams && (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
+        if (v->disk && v->diskParams && v->editGen[size_t(key.page)] == 0 &&
+            (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
             disk = v->disk;
             dkey = diskKey(v, key, fw, fh);
         }
@@ -490,6 +528,11 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
                 }
             }
             tile->id = v->nextId++;
+            // The page may have moved (same size) while the tile rendered: its place is taken now.
+            {
+                int qx, qy, qw, qh, qfw, qfh;
+                tileGeometry(v, key, &qx, &qy, &qw, &qh, &qfw, &qfh, &tile->rect);
+            }
             tile->lastWanted = v->screen.count(key) ? v->frame : v->frame - 1;
             v->bytes += tile->bytes;
             v->byId[tile->id] = key;
@@ -712,6 +755,9 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
         v->boxes.resize(size_t(v->pageCount));
         v->boxRead.assign(size_t(v->pageCount), 0);
         v->pageGen.assign(size_t(v->pageCount), 0);
+        v->editGen.resize(size_t(v->pageCount));
+        for (int i = 0; i < v->pageCount; ++i) v->editGen[size_t(i)] = lp_document_page_generation(doc, i);
+        v->docGen = lp_document_generation(doc);
         v->pagesKept = std::max<size_t>(8, size_t(threads) * 2);
         lp_render_params_init(&v->params);
         hashParams(v);
@@ -724,6 +770,7 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
             h.add(std::string("view-1"));
             h.add(std::string(lp_version_string()));
             h.add(lamina::capi::fontDirOf(doc));
+            h.add(lamina::capi::fontsIdOf(doc));
             h.add(int(o.format));
             h.add(o.annotations);
             h.add(o.intent);
@@ -856,15 +903,17 @@ lp_status lp_view_update(lp_view* v, const lp_viewport* p) {
     if (!(p->scale > 0) || !std::isfinite(p->scale) || !(p->width >= 0) || !(p->height >= 0) || !std::isfinite(p->x) ||
         !std::isfinite(p->y) || !std::isfinite(p->width) || !std::isfinite(p->height))
         return fail(LP_ERR_ARGUMENT, "viewport needs a positive scale and a finite area");
+    std::vector<std::shared_ptr<PageSlot>> dropped;  // closed outside the lock
     try {
         std::lock_guard<std::mutex> lk(v->m);
+        followEdits(v, dropped);
         v->vp = *p;
         if (!std::isfinite(v->vp.vx) || !std::isfinite(v->vp.vy)) v->vp.vx = v->vp.vy = 0;
         if (!(v->vp.target_scale > 0) || !std::isfinite(v->vp.target_scale) || !std::isfinite(v->vp.target_x) ||
             !std::isfinite(v->vp.target_y))
             v->vp.target_scale = 0;
         v->haveViewport = true;
-        v->level = levelFor(p->scale);
+        v->level = v->opt.exact_scale && !(p->flags & LP_VIEWPORT_MOVING) ? exactLevelFor(p->scale) : levelFor(p->scale);
         ++v->frame;
         ++v->updates;
         schedule(v);
@@ -971,7 +1020,8 @@ int lp_view_draw_list(lp_view* v, lp_view_draw* out, int cap, uint32_t* state) {
         std::vector<const Tile*> any;
         for (auto& [k, t] : v->tiles)
             if (k.page == pg && t->taken && k.level != LP_VIEW_PREVIEW && t->rect.intersects(view)) any.push_back(t.get());
-        std::sort(any.begin(), any.end(), [](const Tile* a, const Tile* b) { return a->key.level < b->key.level; });
+        std::sort(any.begin(), any.end(),
+                  [](const Tile* a, const Tile* b) { return levelScale(a->key.level) < levelScale(b->key.level); });
         for (const Tile* t : any) emit(*t);
     }
     // A level is complete when the app holds every tile of it the screen shows.
@@ -1003,8 +1053,9 @@ int lp_view_draw_list(lp_view* v, lp_view_draw* out, int cap, uint32_t* state) {
                 std::find(visible.begin(), visible.end(), k.page) != visible.end())
                 levels.push_back(k.level);
         std::sort(levels.begin(), levels.end(), [&](int a, int b) {
-            const int da = std::abs(a - v->level), db = std::abs(b - v->level);
-            return da != db ? da < db : a > b;
+            const double s = std::log2(levelScale(v->level));
+            const double da = std::abs(std::log2(levelScale(a)) - s), db = std::abs(std::log2(levelScale(b)) - s);
+            return da != db ? da < db : levelScale(a) > levelScale(b);
         });
         for (int l : levels) {
             shown.clear();

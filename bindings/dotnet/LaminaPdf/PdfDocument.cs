@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -215,6 +216,42 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Whether the file the document was opened from (by path or file handle) changed since it was opened. Dispose
     /// the document and open the file again to see the new version.</summary>
     public FileState FileState => (FileState)Native.lp_document_file_state(Handle);
+
+    /// <summary>The document's edit generation: it changes with every edit and save. Readable from any thread without
+    /// waiting for the document.</summary>
+    public ulong Generation => Native.lp_document_generation(Handle);
+
+    /// <summary>A page's edit generation: it changes with every edit of the page. A page loaded before an edit keeps
+    /// showing what it showed: load it again when its <see cref="PdfPage.Generation"/> differs. Pages beyond the page
+    /// count known when the document was opened keep generation 0 and cannot be edited.</summary>
+    public ulong PageGeneration(int index) => Native.lp_document_page_generation(Handle, index);
+
+    /// <summary>The document has edits not saved yet.</summary>
+    public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
+
+    /// <summary>Takes back the newest edit (annotations or form field values) and returns the page it changed, or null
+    /// when it changed none.</summary>
+    /// <exception cref="LaminaException">There is nothing to take back (<see cref="Status.Argument"/>).</exception>
+    public int? Undo()
+    {
+        LaminaException.Check(Native.lp_document_undo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>Makes again the edit <see cref="Undo"/> last took back and returns the page it changed, or null when it
+    /// changed none. A new edit drops the edits that could be made again.</summary>
+    /// <exception cref="LaminaException">There is nothing to make again (<see cref="Status.Argument"/>).</exception>
+    public int? Redo()
+    {
+        LaminaException.Check(Native.lp_document_redo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>The edits <see cref="Undo"/> can take back.</summary>
+    public int UndoCount => Native.lp_document_undo_count(Handle);
+
+    /// <summary>The edits <see cref="Redo"/> can make again.</summary>
+    public int RedoCount => Native.lp_document_redo_count(Handle);
 
     /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
     /// document's defaults; the reader's own choice wins.</summary>
@@ -656,6 +693,45 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
+    /// <summary>Sets a form field's value by its fully qualified name and draws its widgets again; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="value">The text; a check box or radio button's state name or "Off"; a combo box or list's option
+    /// export value or display text. Null or "" clears it.</param>
+    /// <exception cref="LaminaException">No such field or a value it does not take (<see cref="Status.Argument"/>), a
+    /// push button or signature (<see cref="Status.Unsupported"/>), or no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public void SetField(string name, string? value)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        LaminaException.Check(Native.lp_document_set_field(Handle, name, value));
+    }
+
+    /// <summary>Sets the selections of a list that allows several, by its fully qualified name; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="values">The options' export values or display texts; empty clears the field.</param>
+    /// <exception cref="LaminaException">No such field or a value it does not take (<see cref="Status.Argument"/>), or
+    /// no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public unsafe void SetFieldValues(string name, IReadOnlyList<string> values)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(values);
+        var ptrs = new IntPtr[values.Count];
+        try
+        {
+            for (int i = 0; i < ptrs.Length; ++i)
+            {
+                string v = values[i] ?? throw new ArgumentException("Values must not be null.", nameof(values));
+                ptrs[i] = Marshal.StringToCoTaskMemUTF8(v);
+            }
+            fixed (IntPtr* p = ptrs)
+                LaminaException.Check(Native.lp_document_set_field_values(Handle, name, ptrs.Length > 0 ? (byte**)p : null,
+                                                                          ptrs.Length));
+        }
+        finally
+        {
+            foreach (IntPtr q in ptrs) Marshal.FreeCoTaskMem(q);
+        }
+    }
+
     /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
     public SignatureReport Signatures()
     {
@@ -777,6 +853,219 @@ public sealed class PdfDocument : IDisposable
             Native.lp_structure_close(st);
         }
     }
+
+    /// <summary>
+    /// Adds an ink annotation to a page and returns its id (its /NM, <see cref="Annotation.Name"/>). Edits are kept in
+    /// memory until <see cref="Save(string)"/>; pages show them once loaded again.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="strokes">Its lines; at least one.</param>
+    /// <param name="style">Its look; null for the defaults of <see cref="InkStyle"/>.</param>
+    /// <exception cref="ArgumentException">No strokes, a stroke without points, an odd number of coordinates, or
+    /// widths whose count is not the stroke's point count.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, a point that is not finite or a bad style (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddInk(int page, IReadOnlyList<InkStroke> strokes, InkStyle? style = null)
+    {
+        ArgumentNullException.ThrowIfNull(strokes);
+        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
+        for (int i = 0; i < strokes.Count; ++i)
+        {
+            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
+            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
+                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
+            if (k.Widths is { } w && w.Length != k.Count)
+                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
+        }
+        InkStyleNative st = (style ?? new InkStyle()).ToNative();
+        var natives = new InkStrokeNative[strokes.Count];
+        var pins = new MemoryHandle[strokes.Count * 2];
+        try
+        {
+            // pinned for the duration of the call
+            for (int i = 0; i < strokes.Count; ++i)
+            {
+                InkStroke k = strokes[i];
+                pins[2 * i] = k.Points.Pin();
+                natives[i].points = (float*)pins[2 * i].Pointer;
+                if (k.Widths is { } w)
+                {
+                    pins[2 * i + 1] = w.Pin();
+                    natives[i].widths = (float*)pins[2 * i + 1].Pointer;
+                }
+                natives[i].count = k.Count;
+            }
+            byte* id = stackalloc byte[Native.AnnotIdMax];
+            id[0] = 0;
+            fixed (InkStrokeNative* p = natives)
+                LaminaException.Check(Native.lp_document_add_ink(Handle, page, p, natives.Length, ref st, id, Native.AnnotIdMax));
+            return Native.Utf8(id);
+        }
+        finally
+        {
+            foreach (MemoryHandle h in pins) h.Dispose();
+        }
+    }
+
+    /// <summary>Draws an ink annotation again with another style; pen pressure is kept, relative to the new width.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="style">The new look.</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a bad style (<see cref="Status.Argument"/>).</exception>
+    public void SetInkStyle(int page, string id, InkStyle style)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(style);
+        InkStyleNative st = style.ToNative();
+        LaminaException.Check(Native.lp_document_set_ink_style(Handle, page, id, ref st));
+    }
+
+    /// <summary>Removes an annotation, with its popup, from a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void DeleteAnnotation(int page, string id)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LaminaException.Check(Native.lp_document_delete_annot(Handle, page, id));
+    }
+
+    /// <summary>
+    /// Adds a markup annotation other than ink to a page, with its appearance, and returns its id (its /NM,
+    /// <see cref="Annotation.Name"/>). Edits are kept in memory until <see cref="Save(string)"/>.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="markup">The annotation.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, an unknown kind, or a shape the kind does not take, such as text markup without quads
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddMarkup(int page, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(markup);
+        byte[] id = new byte[Native.AnnotIdMax];
+        WithMarkup(markup, m =>
+        {
+            fixed (byte* p = id) return Native.lp_document_add_markup(Handle, page, ref *m, p, Native.AnnotIdMax);
+        });
+        fixed (byte* p = id) return Native.Utf8(p);
+    }
+
+    /// <summary>Replaces a markup annotation's shape, style and texts; its kind, id, replies, popup and creation date
+    /// stay.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="markup">Its new shape, style and texts, of the annotation's kind.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no markup
+    /// annotation of that kind with that id on the page, or a bad shape (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetMarkup(int page, string id, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(markup);
+        WithMarkup(markup, m => Native.lp_document_set_markup(Handle, page, id, ref *m));
+    }
+
+    /// <summary>Sets the comment of any annotation of a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="contents">The comment; null or "" removes it.</param>
+    /// <exception cref="LaminaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void SetAnnotationContents(int page, string id, string? contents)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LaminaException.Check(Native.lp_document_set_annot_contents(Handle, page, id, contents));
+    }
+
+    private unsafe delegate Status MarkupCall(MarkupNative* markup);
+
+    // The markup as the native struct, its arrays and strings pinned for the duration of the call.
+    private static unsafe void WithMarkup(Markup markup, MarkupCall call)
+    {
+        if (markup.Points.Length % 2 != 0)
+            throw new ArgumentException("Points must be x, y pairs.", nameof(markup));
+        var quads = new QuadNative[markup.Quads?.Count ?? 0];
+        for (int i = 0; i < quads.Length; ++i)
+        {
+            Quad q = markup.Quads![i];
+            quads[i] = new QuadNative { x0 = q.X0, y0 = q.Y0, x1 = q.X1, y1 = q.Y1, x2 = q.X2, y2 = q.Y2, x3 = q.X3, y3 = q.Y3 };
+        }
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? text = Z(markup.Text), contents = Z(markup.Contents), author = Z(markup.Author);
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)markup.Kind);
+        m.quad_count = quads.Length;
+        m.point_count = markup.Points.Length / 2;
+        m.x0 = markup.X0;
+        m.y0 = markup.Y0;
+        m.x1 = markup.X1;
+        m.y1 = markup.Y1;
+        m.r = markup.Color.R;
+        m.g = markup.Color.G;
+        m.b = markup.Color.B;
+        m.opacity = markup.Opacity;
+        m.width = markup.Width;
+        m.has_fill = markup.Fill is null ? 0 : 1;
+        if (markup.Fill is { } f)
+        {
+            m.fill_r = f.R;
+            m.fill_g = f.G;
+            m.fill_b = f.B;
+        }
+        m.line_start = (int)markup.LineStart;
+        m.line_end = (int)markup.LineEnd;
+        m.font_size = markup.FontSize;
+        using MemoryHandle points = markup.Points.Pin();
+        fixed (QuadNative* q = quads)
+        fixed (byte* t = text, c = contents, a = author)
+        {
+            m.quads = quads.Length > 0 ? q : null;
+            m.points = m.point_count > 0 ? (float*)points.Pointer : null;
+            m.text = t;
+            m.contents = c;
+            m.author = a;
+            LaminaException.Check(call(&m));
+        }
+    }
+
+    /// <summary>
+    /// Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended, so
+    /// signatures stay valid. The file the document was opened from is appended to in place; any other path gets the
+    /// whole file. The document then stands for the file written.
+    /// </summary>
+    /// <exception cref="LaminaException">The file the document was opened from changed on disk, or cannot be written
+    /// (<see cref="Status.IO"/>); the document takes no saves, as when repaired on open: see <see cref="SaveCopy"/>
+    /// (<see cref="Status.ReadOnly"/>).</exception>
+    public void Save(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LaminaException.Check(Native.lp_document_save(Handle, path));
+    }
+
+    /// <summary>
+    /// Writes the document with its edits as a new file, encrypted as it is unless <paramref name="decrypt"/>; earlier
+    /// revisions are not kept. The document still stands for its own file, with the edits unsaved there.
+    /// </summary>
+    /// <exception cref="LaminaException">The file cannot be written (<see cref="Status.IO"/>).</exception>
+    public void SaveCopy(string path, bool decrypt = false)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LaminaException.Check(Native.lp_document_save_copy(Handle, path, decrypt ? Native.SaveDecrypt : 0));
+    }
+
+    /// <summary>
+    /// Saves the edits as <see cref="Save(string)"/> does, to a POSIX descriptor open for writing, which stays the
+    /// caller's. With <paramref name="append"/>, the descriptor is of the file the document was opened from, whose size
+    /// must be the document's, and the update is appended; otherwise the whole file is written from offset 0.
+    /// </summary>
+    /// <exception cref="LaminaException">The file cannot be written (<see cref="Status.IO"/>), the document takes no
+    /// saves (<see cref="Status.ReadOnly"/>), or the platform has no descriptors (<see cref="Status.Unsupported"/>,
+    /// Windows).</exception>
+    public void SaveFileDescriptor(int fd, bool append = false) =>
+        LaminaException.Check(Native.lp_document_save_fd(Handle, fd, append ? Native.SaveAppend : 0));
 
     /// <summary>
     /// Runs a tool of <see cref="Lamina.ToolsJson"/> for an AI agent. Problems with the call that the model can correct

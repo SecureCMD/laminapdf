@@ -32,6 +32,8 @@ enum class ViewDiskCache(internal val bit: Int) {
  * @property annotations which annotations are drawn, among those the intent selects
  * @property intent what the pages are shown for
  * @property diskCache what is kept in the context's disk cache
+ * @property exactScale at rest, the sharp tiles are drawn at the viewport's own scale (levels from
+ *   [View.EXACT_LEVEL] on), for screens that must get them pixel for pixel
  */
 data class ViewOptions(
     val threads: Int = 0,
@@ -42,6 +44,7 @@ data class ViewOptions(
     val annotations: AnnotationFilter = AnnotationFilter.ALL,
     val intent: RenderIntent = RenderIntent.VIEW,
     val diskCache: Set<ViewDiskCache> = setOf(ViewDiskCache.PREVIEWS, ViewDiskCache.SCREEN),
+    val exactScale: Boolean = false,
 )
 
 /**
@@ -421,6 +424,9 @@ class View private constructor(handle: Long) : NativeObject(handle, "View") {
         /** [ViewTile.level] of a page's preview. */
         const val PREVIEW_LEVEL = -100
 
+        /** Levels from this one on draw (level - EXACT_LEVEL) / 65536 device pixels per layout unit ([ViewOptions.exactScale]). */
+        const val EXACT_LEVEL = 1 shl 28
+
         private const val VIEWPORT_MOVING = 1
         private const val COMPLETE = 1
         private const val BUSY = 2
@@ -430,6 +436,7 @@ class View private constructor(handle: Long) : NativeObject(handle, "View") {
                 options.threads, options.tileSize, options.previewSize, options.format.code,
                 options.annotations.ordinal, options.intent.ordinal,
                 options.diskCache.fold(0) { bits, d -> bits or d.bit },
+                if (options.exactScale) 1 else 0,
             )
             return View(Native.viewCreate(document, settings, options.memoryBudget, wake?.let { Wake(it) }))
         }

@@ -26,7 +26,8 @@ intent and annotation filter, dropped content and page problems, images, renderi
 direct `ByteBuffer`; night, paper tint, darker text, contrast, levels of grey with dither, colour panel); page text
 (plain, Markdown, JSON, snippets, find, characters, blocks, fonts, hit testing, words, selection quads, marked
 content); tiled views for scrolling, zooming viewers (tiles copied into direct `ByteBuffer`s for texture upload,
-evictions, draw lists, a wake listener, statistics and tile states); with cancellation.
+evictions, draw lists, a wake listener, statistics and tile states); editing (ink annotations added, restyled
+and removed; markup annotations of every kind added and changed; annotation comments set; edit generations, incremental saves to a path or a file descriptor); with cancellation.
 
 ```kotlin
 import com.securecmd.laminapdf.*

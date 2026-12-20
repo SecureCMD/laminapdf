@@ -74,6 +74,194 @@ data class Attachment(
     val fileSize: Long,
 )
 
+/** How ink is laid over the page ([InkStyle.blend]). */
+enum class InkBlend {
+    /** Painted over: a pen. */
+    NORMAL,
+
+    /** Multiplied with what is under it: a highlighter. */
+    MULTIPLY,
+}
+
+/**
+ * The look of an ink annotation ([Document.addInk], [Document.setInkStyle]).
+ *
+ * @property color components from 0 to 1
+ * @property width the stroke width in page units, above 0
+ * @property opacity from 0 to 1
+ */
+data class InkStyle(
+    val color: Rgb = Rgb(0f, 0f, 0f),
+    val width: Float = 2f,
+    val opacity: Float = 1f,
+    val blend: InkBlend = InkBlend.NORMAL,
+) {
+    internal fun values() = floatArrayOf(color.r, color.g, color.b, width, opacity)
+}
+
+/**
+ * A stroke of an ink annotation.
+ *
+ * @property points x, y pairs in page units (the space of [Annotation.x0]); at least one point
+ * @property widths one width per point (pen pressure), or null for the style's width
+ */
+class InkStroke(val points: FloatArray, val widths: FloatArray? = null) {
+    init {
+        require(points.isNotEmpty() && points.size % 2 == 0) { "points must be x, y pairs" }
+        require(widths == null || widths.size == points.size / 2) { "one width per point" }
+    }
+
+    /** The number of points. */
+    val count: Int
+        get() = points.size / 2
+
+    override fun toString() = "InkStroke(points=${points.contentToString()}, widths=${widths?.contentToString()})"
+}
+
+/** The kind of a markup annotation ([Markup.kind]), with the defaults a new one of the kind takes. */
+enum class MarkupKind(
+    internal val code: Int,
+    /** The usual colour of the kind. */
+    val defaultColor: Rgb,
+    /** The usual line or border width of the kind, in page units. */
+    val defaultWidth: Float = 1f,
+) {
+    /** Text markup over [Markup.quads]. */
+    HIGHLIGHT(1, Rgb(1f, 0.9f, 0.2f)),
+
+    /** Text markup over [Markup.quads]. */
+    UNDERLINE(2, Rgb(0f, 0.45f, 0.9f)),
+
+    /** Text markup over [Markup.quads]. */
+    STRIKE_OUT(3, RED),
+
+    /** Text markup over [Markup.quads]. */
+    SQUIGGLY(4, RED),
+
+    /** A sticky note: [Markup.points] holds its icon's top-left corner. */
+    NOTE(5, Rgb(1f, 0.85f, 0.25f)),
+
+    /** Text shown on the page: the rectangle, [Markup.text] and [Markup.fontSize]. */
+    FREE_TEXT(6, Rgb(0f, 0f, 0f), 0f),
+
+    /** A line: [Markup.points] holds its two ends. */
+    LINE(7, RED),
+
+    /** A rectangle. */
+    SQUARE(8, RED),
+
+    /** The ellipse inscribed in the rectangle. */
+    CIRCLE(9, RED),
+
+    /** A closed shape: [Markup.points] holds its vertices (3 or more). */
+    POLYGON(10, RED),
+
+    /** An open shape: [Markup.points] holds its vertices (2 or more). */
+    POLYLINE(11, RED),
+
+    /** A stamp: the rectangle and [Markup.text]. */
+    STAMP(12, Rgb(0.75f, 0.1f, 0.1f), 2f),
+}
+
+private val RED get() = Rgb(0.85f, 0.1f, 0.1f)
+
+/** How a line or polyline ends ([Markup.lineStart], [Markup.lineEnd]). */
+enum class LineEnding {
+    /** A plain end. */
+    NONE,
+
+    /** An open arrowhead. */
+    OPEN_ARROW,
+
+    /** A closed arrowhead, filled with [Markup.fill] when there is one. */
+    CLOSED_ARROW,
+
+    /** A circle, filled with [Markup.fill] when there is one. */
+    CIRCLE,
+
+    /** A square, filled with [Markup.fill] when there is one. */
+    SQUARE,
+}
+
+/**
+ * A markup annotation other than ink ([Document.addMarkup], [Document.setMarkup]). What a kind uses is described
+ * by [MarkupKind]; the rest is ignored. Defaults are the kind's usual ones.
+ *
+ * @property quads text markup: the text's quadrilaterals, as the text API gives them
+ * @property points x, y pairs in page units
+ * @property x0 the rectangle in page units (also [y0], [x1], [y1])
+ * @property color the mark, the line or border, or the text; components from 0 to 1
+ * @property opacity from 0 to 1
+ * @property width lines and borders in page units (0: no border on free text and stamps)
+ * @property fill shapes, closed line endings and free text are filled with it; null for none
+ * @property lineStart lines and polylines (also [lineEnd])
+ * @property fontSize free text
+ * @property text free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?')
+ * @property contents the comment, or null
+ * @property author or null
+ */
+data class Markup(
+    val kind: MarkupKind,
+    val quads: List<Quad> = emptyList(),
+    val points: FloatArray = FloatArray(0),
+    val x0: Double = 0.0,
+    val y0: Double = 0.0,
+    val x1: Double = 0.0,
+    val y1: Double = 0.0,
+    val color: Rgb = kind.defaultColor,
+    val opacity: Float = 1f,
+    val width: Float = kind.defaultWidth,
+    val fill: Rgb? = null,
+    val lineStart: LineEnding = LineEnding.NONE,
+    val lineEnd: LineEnding = LineEnding.NONE,
+    val fontSize: Float = 12f,
+    val text: String? = if (kind == MarkupKind.STAMP) "Approved" else null,
+    val contents: String? = null,
+    val author: String? = null,
+) {
+    init {
+        require(points.size % 2 == 0) { "points must be x, y pairs" }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || other is Markup && kind == other.kind && quads == other.quads &&
+            points.contentEquals(other.points) && x0 == other.x0 && y0 == other.y0 && x1 == other.x1 &&
+            y1 == other.y1 && color == other.color && opacity == other.opacity && width == other.width &&
+            fill == other.fill && lineStart == other.lineStart && lineEnd == other.lineEnd &&
+            fontSize == other.fontSize && text == other.text && contents == other.contents && author == other.author
+
+    override fun hashCode(): Int =
+        listOf(kind, quads, points.contentHashCode(), x0, y0, x1, y1, color, opacity, width, fill, lineStart, lineEnd,
+            fontSize, text, contents, author).hashCode()
+
+    override fun toString() =
+        "Markup(kind=$kind, quads=$quads, points=${points.contentToString()}, x0=$x0, y0=$y0, x1=$x1, y1=$y1, " +
+            "color=$color, opacity=$opacity, width=$width, fill=$fill, lineStart=$lineStart, lineEnd=$lineEnd, " +
+            "fontSize=$fontSize, text=$text, contents=$contents, author=$author)"
+
+    companion object {
+        /** A markup of [kind] with the kind's defaults. */
+        fun of(kind: MarkupKind) = Markup(kind)
+    }
+
+    internal fun ints() = intArrayOf(kind.code, if (fill != null) 1 else 0, lineStart.ordinal, lineEnd.ordinal)
+
+    internal fun quadValues(): DoubleArray {
+        val v = DoubleArray(quads.size * 8)
+        quads.forEachIndexed { i, q ->
+            doubleArrayOf(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3).copyInto(v, i * 8)
+        }
+        return v
+    }
+
+    internal fun rect() = doubleArrayOf(x0, y0, x1, y1)
+
+    internal fun floats(): FloatArray {
+        val f = fill ?: Rgb(0f, 0f, 0f)
+        return floatArrayOf(color.r, color.g, color.b, opacity, width, f.r, f.g, f.b, fontSize)
+    }
+}
+
 internal fun Packed.annotation(): Annotation {
     val type = string()
     val contents = string()

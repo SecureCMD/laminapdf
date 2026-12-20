@@ -39,6 +39,9 @@ public sealed record ViewOptions
     public RenderIntent Intent { get; init; } = RenderIntent.View;
     /// <summary>What is kept in the context's disk cache, if it has one, and read back from it.</summary>
     public ViewDiskCache DiskCache { get; init; } = ViewDiskCache.Previews | ViewDiskCache.Screen;
+    /// <summary>At rest, the sharp tiles are drawn at the viewport's own scale (levels from <see cref="PdfView.ExactLevel"/> on),
+    /// for screens that must get them pixel for pixel.</summary>
+    public bool ExactScale { get; init; }
 }
 
 /// <summary>Where a page lies in the layout, in layout units: the app's own space (for example points at zoom 1, y down).</summary>
@@ -219,6 +222,8 @@ public sealed class PdfView : IDisposable
 {
     /// <summary>The <see cref="ViewTile.Level"/> of a page's preview.</summary>
     public const int PreviewLevel = -100;
+    /// <summary>Levels from this one on draw (level - ExactLevel) / 65536 device pixels per layout unit (<see cref="ViewOptions.ExactScale"/>).</summary>
+    public const int ExactLevel = 1 << 28;
 
     private readonly ViewHandle handle;
     private readonly Lock gate = new();
@@ -243,6 +248,7 @@ public sealed class PdfView : IDisposable
         o.annotations = (int)options.Annotations;
         o.intent = (int)options.Intent;
         o.disk_cache = (int)options.DiskCache;
+        o.exact_scale = options.ExactScale ? 1 : 0;
         GCHandle gc = default;
         if (wake is not null)
         {
@@ -314,6 +320,8 @@ public sealed class PdfView : IDisposable
             p.contrast = options.Contrast;
             p.levels = options.Levels;
             p.dither = (int)options.Dither;
+            p.night_images = (int)options.NightImages;
+            p.scan_bold = options.ScanBold;
         }
         SafeHandle? layers = options?.Layers?.Handle;
         lock (gate)

@@ -4,7 +4,6 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,10 +28,11 @@ public:
     // Resolves a character code to a glyph slot (outline extracted and cached on first use).
     // pdfWidth (text space units * 1000) is used to stretch substituted glyphs to the PDF metrics.
     uint16_t slotFor(uint32_t code, float pdfWidth);
-    // Read-only after interpretation of the pages that use it (no concurrent append and read).
+    // Any thread, while other threads add glyphs: a slot's outline never moves or changes once returned.
     const GlyphOutline& outline(uint16_t slot) const {
         static const GlyphOutline empty;
-        return slot < outlines_.size() ? outlines_[slot] : empty;
+        if (slot >= outlineCount_.load(std::memory_order_acquire)) return empty;
+        return blocks_[slot >> kBlockBits].load(std::memory_order_acquire)[slot & (kBlock - 1)];
     }
     bool valid() const { return face_ != nullptr; }
     // Advance width of a simple font's code in 1/1000 em, from the font program; 0 when unknown.
@@ -85,7 +85,11 @@ private:
     std::unordered_map<uint64_t, uint16_t> slots_;  // (gid, quantized x-scale and shift) -> slot
     bool vertLoaded_ = false;
     std::unordered_map<uint16_t, uint16_t> vert_;  // substitutes in vertical writing: glyph -> vertical form
-    std::deque<GlyphOutline> outlines_;
+    // Outlines in blocks that never move: slots below outlineCount_ are complete. Appended under mu_.
+    static constexpr int kBlockBits = 8, kBlock = 1 << kBlockBits;
+    std::atomic<GlyphOutline*> blocks_[65536 / kBlock] = {};
+    std::unique_ptr<GlyphOutline[]> owned_[65536 / kBlock];
+    std::atomic<uint32_t> outlineCount_{0};
 public:
     uint32_t cidFor(uint32_t code) const;  // Type0 only
 };

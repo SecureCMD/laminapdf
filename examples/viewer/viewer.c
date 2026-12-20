@@ -16,12 +16,16 @@
  *     --continuous      all pages in one column (M switches)
  *     --cache DIR       keep page images in DIR between runs
  *     --diagnostics     continuous, with tile states and the engine's numbers shown (D)
+ *     --ink X1,Y1,X2,Y2...  draw a pen stroke on the page (page units) before the screenshot
+ *     --mark y|u|x      with --select-all: highlight, underline or strike out the page's text
  *
  * One page at a time; zoom and pan with mouse, keyboard or touch (pinch, drag with inertia, double tap,
  * swipe or edge taps to turn pages, a tap shows the toolbar), links, the outline and layers. The page is rendered on a worker thread
  * into a bitmap the size of the visible part of the page, and while a render is pending the previous one
  * is shown scaled. In continuous mode the pages scroll in one column, drawn from the engine's tiles; D shows
- * their states and the engine's numbers. Press H for the keys.
+ * their states and the engine's numbers. P draws with a pen or a highlighter; Y, U and X highlight,
+ * underline and strike out the selected text; Ctrl+Z and Ctrl+Y undo and redo, Ctrl+S saves the edits.
+ * Press H for the keys.
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -45,7 +49,10 @@
 enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
 static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
 
-static void set_look(lp_render_params* rp, int look) {
+static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
+
+static void set_look(lp_render_params* rp, int look, int night_images) {
+    rp->night_images = night_images;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
@@ -63,8 +70,10 @@ typedef struct Job {
     int win_w, win_h;
     int thin_lines;
     int look; /* LOOK_* */
+    int night_images; /* LP_NIGHT_IMAGES_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
+    uint64_t edit_gen;   /* the page's edit generation */
 } Job;
 
 typedef struct Result {
@@ -99,8 +108,8 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look &&
-           a->layers == b->layers && a->layers_gen == b->layers_gen;
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images &&
+           a->layers == b->layers && a->layers_gen == b->layers_gen && a->edit_gen == b->edit_gen;
 }
 
 static void run_job(lp_document* doc, const Job* j, Result* r) {
@@ -108,7 +117,8 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     r->job = *j;
     const Uint64 t0 = SDL_GetTicksNS();
 
-    if (!worker_page || worker_page_doc != doc || worker_page_index != j->page) {
+    if (!worker_page || worker_page_doc != doc || worker_page_index != j->page ||
+        lp_page_generation(worker_page) != lp_document_page_generation(doc, j->page)) {
         lp_page_close(worker_page);
         worker_page = NULL;
         lp_load_options lo;
@@ -160,7 +170,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
-    set_look(&rp, j->look);
+    set_look(&rp, j->look, j->night_images);
     rp.dither_x = x0 - (int)SDL_floor(j->ox);
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
@@ -278,6 +288,7 @@ static struct {
     int hit_page, hit_index, hit_count; /* current search match; hit_page -1: none */
     bool hit_reveal;                    /* scroll the match into view once its text is here */
     bool select_all_pending;            /* --select-all: once the text is here */
+    int mark_pending;                   /* --mark: the LP_MARKUP_* kind to apply to that selection */
     lp_links* links;                    /* links of page text_page */
     lp_annots* annots;                  /* annotations of page text_page */
     bool hand;                          /* the pointer is over a link */
@@ -302,6 +313,7 @@ static struct {
     double ox, oy;  /* page's top-left corner in window pixels */
     int thin_lines;
     int look;
+    int night_images;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -319,6 +331,12 @@ static struct {
     Uint64 message_until;
 
     bool toolbar;
+
+    /* Drawing: 0 off, 1 pen, 2 highlighter. The stroke being drawn is in page units. */
+    int pen;
+    bool drawing;
+    float* stroke;
+    int stroke_n, stroke_cap; /* points */
 
     const char* screenshot; /* --screenshot: save and quit when the view is rendered */
     bool quit_after_shot;
@@ -387,7 +405,7 @@ static struct {
     lp_view_draw* list;
     int list_cap;
     uint32_t state;
-    int look, thin_lines; /* applied to the view */
+    int look, night_images, thin_lines; /* applied to the view */
     bool overlay;         /* D: tile states and the view's diagnostics */
     Uint32 event;         /* posted by the view when tiles are ready */
     SDL_AtomicInt posted;
@@ -408,9 +426,10 @@ static void cont_apply_render(void) {
     lp_render_params rp;
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
-    set_look(&rp, V.look);
+    set_look(&rp, V.look, V.night_images);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
+    C.night_images = V.night_images;
     C.thin_lines = V.thin_lines;
 }
 
@@ -579,7 +598,7 @@ static SDL_Texture* cont_texture(Uint64 id) {
 /* Takes the finished tiles as textures, drops evicted ones and tells the view where the window is. */
 static void cont_update(void) {
     if (!C.view) return;
-    if (C.look != V.look || C.thin_lines != V.thin_lines) {
+    if (C.look != V.look || C.night_images != V.night_images || C.thin_lines != V.thin_lines) {
         cont_drop_textures();
         cont_apply_render();
     }
@@ -817,8 +836,10 @@ static void request_render(void) {
     j.win_h = wh;
     j.thin_lines = V.thin_lines;
     j.look = V.look;
+    j.night_images = V.night_images;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
+    j.edit_gen = lp_document_page_generation(V.doc, V.page);
     if (V.any_requested && same_job(&j, &V.requested)) return;
     V.requested = j;
     V.any_requested = true;
@@ -851,6 +872,143 @@ static bool to_page(double wx, double wy, double* x, double* y) {
 }
 
 static bool have_text(void) { return V.doc && !C.on && V.text && V.text_page == V.page; }
+
+/* ------------------------------------------------------------------------------------------------ */
+/* Drawing                                                                                           */
+
+static void pen_style(lp_ink_style* st) {
+    lp_ink_style_init(st);
+    if (V.pen == 2) {
+        st->color[0] = 1, st->color[1] = 0.85f, st->color[2] = 0;
+        st->width = 14, st->opacity = 0.45f, st->blend = LP_INK_MULTIPLY;
+    } else {
+        st->color[0] = 0.1f, st->color[1] = 0.25f, st->color[2] = 0.85f;
+        st->width = 2;
+    }
+}
+
+static void pen_add(double wx, double wy) {
+    double x, y;
+    if (!to_page(wx, wy, &x, &y)) return;
+    if (V.stroke_n == V.stroke_cap) {
+        const int cap = V.stroke_cap ? V.stroke_cap * 2 : 256;
+        float* p = (float*)SDL_realloc(V.stroke, (size_t)cap * 2 * sizeof(float));
+        if (!p) return;
+        V.stroke = p, V.stroke_cap = cap;
+    }
+    V.stroke[2 * V.stroke_n] = (float)x;
+    V.stroke[2 * V.stroke_n + 1] = (float)y;
+    ++V.stroke_n;
+}
+
+/* Adds the stroke in V.stroke to the current page. */
+static void pen_commit(void) {
+    if (!V.doc || V.stroke_n == 0) return;
+    lp_ink_style st;
+    pen_style(&st);
+    lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
+    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
+        char m[300];
+        SDL_snprintf(m, sizeof m, "Cannot draw here: %s", lp_error_message());
+        message(m);
+        return;
+    }
+}
+
+static void clear_selection(void);
+
+/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE or _STRIKEOUT. */
+static void mark_selection(int kind) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    lp_quad q[256];
+    const int count = SDL_min(256, lp_text_selection(V.text, a, n, q, 256));
+    if (count <= 0) return;
+    lp_markup m;
+    lp_markup_init(&m, kind);
+    m.quads = q;
+    m.quad_count = count;
+    if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot mark here: %s", lp_error_message());
+        message(msg);
+        return;
+    }
+    clear_selection();
+}
+
+static void pen_end(void) {
+    V.drawing = false;
+    pen_commit();
+    V.stroke_n = 0;
+}
+
+/* Takes the last edit back (redo: makes it again) and shows its page. */
+static void edit_undo(bool redo) {
+    if (!V.doc) return;
+    int page = -1;
+    const lp_status st = redo ? lp_document_redo(V.doc, &page) : lp_document_undo(V.doc, &page);
+    if (st != LP_OK) message(redo ? "Nothing to redo" : "Nothing to undo");
+    else if (page >= 0 && page != V.page) go_to(page, false);
+}
+
+static void pen_toggle(void) {
+    V.pen = (V.pen + 1) % 3;
+    message(V.pen == 1 ? "Pen: drag to draw (P: highlighter)" : V.pen == 2 ? "Highlighter: drag to draw (P: off)" : "Drawing off");
+}
+
+static void save_edits(void) {
+    if (!V.doc) return;
+    if (!lp_document_is_dirty(V.doc)) {
+        message("Nothing to save");
+        return;
+    }
+    if (SDL_strncmp(V.path, "content://", 10) == 0) {
+        message("Saving is not available for this file");
+        return;
+    }
+    if (lp_document_save(V.doc, V.path) != LP_OK) {
+        char m[300], copy[sizeof V.path + 16];
+        SDL_snprintf(m, sizeof m, "Not saved: %s", lp_error_message());
+        /* A damaged file takes no update: the edits go to a copy next to it. */
+        const size_t n = SDL_strlen(V.path);
+        const bool pdf = n > 4 && SDL_strcasecmp(V.path + n - 4, ".pdf") == 0;
+        SDL_snprintf(copy, sizeof copy, "%.*s-copy.pdf", (int)(pdf ? n - 4 : n), V.path);
+        if (lp_document_save_copy(V.doc, copy, 0) == LP_OK) SDL_snprintf(m, sizeof m, "Saved as a copy: %s", copy);
+        message(m);
+        return;
+    }
+    message("Saved");
+}
+
+static void draw_stroke(void) {
+    if (!V.drawing || V.stroke_n == 0) return;
+    double m[6];
+    view_matrix(m);
+    lp_ink_style st;
+    pen_style(&st);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(V.renderer, (Uint8)(st.color[0] * 255), (Uint8)(st.color[1] * 255),
+                           (Uint8)(st.color[2] * 255), (Uint8)(st.opacity * 255));
+    /* The width in pixels, as offset copies of the polyline. */
+    const double px = SDL_max(1.0, st.width * SDL_sqrt(SDL_fabs(m[0] * m[3] - m[1] * m[2])));
+    const int n = (int)SDL_min(px, 24.0);
+    SDL_FPoint* pts = (SDL_FPoint*)SDL_malloc((size_t)V.stroke_n * sizeof(SDL_FPoint));
+    if (!pts) return;
+    for (int o = 0; o < n; ++o) {
+        const float d = (float)(o - (n - 1) / 2.0);
+        for (int i = 0; i < V.stroke_n; ++i) {
+            to_window(m, V.stroke[2 * i], V.stroke[2 * i + 1], &pts[i].x, &pts[i].y);
+            pts[i].x += d * 0.7f, pts[i].y += d * 0.7f;
+        }
+        if (V.stroke_n == 1) SDL_RenderPoint(V.renderer, pts[0].x, pts[0].y);
+        else SDL_RenderLines(V.renderer, pts, V.stroke_n);
+    }
+    SDL_free(pts);
+}
 
 /* The character under a window point, else the nearest one within a finger's width; -1 when none. */
 static int char_at(double wx, double wy) {
@@ -1030,6 +1188,8 @@ static void close_document(void) {
     lp_annots_close(V.annots);
     V.annots = NULL;
     V.hit_page = -1;
+    V.drawing = false;
+    V.stroke_n = 0;
     clear_selection();
     lp_document* old = worker_set_document(NULL);
     lp_layers_close(V.layers); /* the worker is idle */
@@ -1163,6 +1323,8 @@ static void take_result(void) {
         if (V.select_all_pending && V.text_page == V.page) {
             V.select_all_pending = false;
             select_all();
+            if (V.mark_pending) mark_selection(V.mark_pending);
+            V.mark_pending = 0;
         }
         reveal_hit();
     }
@@ -1626,6 +1788,7 @@ static void draw(void) {
         if (have_text() && V.hit_page == V.page) draw_range(V.hit_index, V.hit_count, 255, 200, 0, 110);
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
+        draw_stroke();
         if (V.toc) draw_toc();
         if (V.lay) draw_lay();
     } else {
@@ -1709,6 +1872,9 @@ static void draw(void) {
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
+            "P                   draw: pen, highlighter, off (one page mode)",
+            "Y  U  X             highlight, underline, strike out the selection",
+            "Ctrl+Z, Ctrl+Y, ^S  undo, redo, save the edits",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -1716,6 +1882,7 @@ static void draw(void) {
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
+            "K                   images at night: scans inverted, all inverted, kept",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -1834,6 +2001,9 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     else if (cmd && k->key == SDLK_A) select_all();
     else if (cmd && k->key == SDLK_F) { if (V.doc) start_input(INPUT_FIND); }
     else if (cmd && k->key == SDLK_O) show_open_dialog();
+    else if (cmd && k->key == SDLK_S) save_edits();
+    else if (cmd && k->key == SDLK_Z) edit_undo((k->mod & SDL_KMOD_SHIFT) != 0);
+    else if (cmd && k->key == SDLK_Y) edit_undo(true);
     if (cmd) return true;
     switch (k->key) {
     case SDLK_Q: return false;
@@ -1862,6 +2032,13 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
     case SDLK_T: V.thin_lines = !V.thin_lines; break;
     case SDLK_V: V.look = (V.look + 1) % LOOK_COUNT; break;
+    case SDLK_K: {
+        V.night_images = (V.night_images + 1) % 3;
+        char m[80];
+        SDL_snprintf(m, sizeof m, "Images at night: %s", night_image_names[V.night_images]);
+        message(m);
+        break;
+    }
     case SDLK_I: V.info = !V.info; break;
     case SDLK_S: next_screenshot(); break;
     case SDLK_H: case SDLK_F1: V.help = !V.help; break;
@@ -1878,6 +2055,10 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
     case SDLK_L: lay_toggle(); break;
+    case SDLK_P: if (V.doc && !C.on) pen_toggle(); break;
+    case SDLK_Y: mark_selection(LP_MARKUP_HIGHLIGHT); break;
+    case SDLK_U: mark_selection(LP_MARKUP_UNDERLINE); break;
+    case SDLK_X: mark_selection(LP_MARKUP_STRIKEOUT); break;
     default: break;
     }
     return true;
@@ -2150,12 +2331,14 @@ int main(int argc, char** argv) {
     int start_page = 1, win_w = 1000, win_h = 1200;
     double start_zoom = 1;
     bool fit_width = false, show_outline = false, show_layers = false;
+    const char* ink = NULL;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
         if (!SDL_strcmp(a, "--page") && more) start_page = SDL_atoi(argv[++i]);
         else if (!SDL_strcmp(a, "--size") && more) SDL_sscanf(argv[++i], "%dx%d", &win_w, &win_h);
         else if (!SDL_strcmp(a, "--zoom") && more) start_zoom = SDL_atof(argv[++i]);
+        else if (!SDL_strcmp(a, "--ink") && more) ink = argv[++i];
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
@@ -2167,6 +2350,10 @@ int main(int argc, char** argv) {
         }
         else if (!SDL_strcmp(a, "--find") && more) SDL_strlcpy(V.query, argv[++i], sizeof V.query);
         else if (!SDL_strcmp(a, "--select-all")) V.select_all_pending = true;
+        else if (!SDL_strcmp(a, "--mark") && more) {
+            const char k = argv[++i][0];
+            V.mark_pending = k == 'y' ? LP_MARKUP_HIGHLIGHT : k == 'u' ? LP_MARKUP_UNDERLINE : k == 'x' ? LP_MARKUP_STRIKEOUT : 0;
+        }
         else if (!SDL_strcmp(a, "--outline")) show_outline = true;
         else if (!SDL_strcmp(a, "--layers")) show_layers = true;
         else if (!SDL_strcmp(a, "--continuous")) C.on = true;
@@ -2228,6 +2415,28 @@ int main(int argc, char** argv) {
         if (V.query[0]) find_next();
         if (show_outline) toc_toggle();
         if (show_layers) lay_toggle();
+        if (ink) {
+            V.pen = 1;
+            V.stroke_n = 0;
+            for (const char* q = ink; *q;) {
+                char* end;
+                const double x = SDL_strtod(q, &end);
+                if (end == q || *end != ',') break;
+                const double y = SDL_strtod(end + 1, &end);
+                if (V.stroke_n == V.stroke_cap) {
+                    const int cap = V.stroke_cap ? V.stroke_cap * 2 : 256;
+                    float* np = (float*)SDL_realloc(V.stroke, (size_t)cap * 2 * sizeof(float));
+                    if (!np) break;
+                    V.stroke = np, V.stroke_cap = cap;
+                }
+                V.stroke[2 * V.stroke_n] = (float)x, V.stroke[2 * V.stroke_n + 1] = (float)y;
+                ++V.stroke_n;
+                q = *end == ',' ? end + 1 : end;
+            }
+            pen_commit();
+            V.stroke_n = 0;
+            request_render();
+        }
     }
 
     bool dragging = false, running = true, click = false;
@@ -2291,6 +2500,7 @@ int main(int argc, char** argv) {
                 if (b >= 0) press(b);
                 else if (in_toc(cx, cy)) toc_click(cx, cy);
                 else if (in_lay(cx, cy)) lay_click(cx, cy);
+                else if (V.pen && V.doc && !C.on) V.drawing = true, V.stroke_n = 0, pen_add(cx, cy);
                 else if (c >= 0) V.sel_page = V.page, V.sel_a = V.sel_b = c, V.selecting = true;
                 else if (e.button.clicks == 2) toggle_zoom_at(cx, cy);
                 else dragging = click = true, clear_selection();
@@ -2304,11 +2514,16 @@ int main(int argc, char** argv) {
                     if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
                         SDL_fabs(cy - click_y) <= slop)
                         if (!follow_link_at(cx, cy)) show_comment_at(cx, cy);
+                    if (V.drawing) pen_end();
                     dragging = V.selecting = click = false;
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (V.selecting && e.motion.which != SDL_TOUCH_MOUSEID) {
+                if (V.drawing) {
+                    double cx, cy;
+                    mouse_px(e.motion.x, e.motion.y, &cx, &cy);
+                    pen_add(cx, cy);
+                } else if (V.selecting && e.motion.which != SDL_TOUCH_MOUSEID) {
                     double cx, cy;
                     mouse_px(e.motion.x, e.motion.y, &cx, &cy);
                     const int c = char_at(cx, cy);

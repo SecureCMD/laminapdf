@@ -451,10 +451,15 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     auto it = slots_.find(key);
     if (it != slots_.end()) {
         sl = it->second;
-    } else if (outlines_.size() < 65535) {
-        outlines_.emplace_back();
-        extract(gid, sx, dx, outlines_.back());
-        sl = uint16_t(outlines_.size() - 1);
+    } else if (const uint32_t n = outlineCount_.load(std::memory_order_relaxed); n < 65535) {
+        const uint32_t b = n >> kBlockBits;
+        if (!owned_[b]) {
+            owned_[b] = std::make_unique<GlyphOutline[]>(kBlock);
+            blocks_[b].store(owned_[b].get(), std::memory_order_release);
+        }
+        extract(gid, sx, dx, owned_[b][n & (kBlock - 1)]);
+        outlineCount_.store(n + 1, std::memory_order_release);
+        sl = uint16_t(n);
         slots_.emplace(key, sl);
     }
     if (code < codeSlotN_) codeSlot_[code].store(uint32_t(sl) + 1, std::memory_order_release);
@@ -607,7 +612,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
                         int code = 0;
                         for (auto& x : d.a->v) {
                             Obj v = doc.resolve(x);
-                            if (v.isNum()) code = int(v.num());
+                            if (v.isNum()) code = int(std::clamp(v.num(), -1.0, 256.0));
                             else if (v.t == ObjType::Name && code >= 0 && code < 256) { P.names_[code++] = std::string(v.str()); P.hasDiff_ = true; }
                         }
                     }
@@ -619,7 +624,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     const Stream* prog = nullptr;
     bool namesProgram = false;
     if (desc) {
-        if (const Obj* f = desc->get("Flags")) flags = int(doc.resolve(*f).num());
+        if (const Obj* f = desc->get("Flags")) flags = int(int64_t(std::clamp(doc.resolve(*f).num(), -2147483648.0, 4294967295.0)));
         for (const char* k : {"FontFile2", "FontFile3", "FontFile"})
             if (const Obj* ff = desc->get(k)) {
                 namesProgram = true;

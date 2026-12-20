@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <string_view>
 #include <utility>
@@ -103,6 +104,146 @@ void Document::resetCaches() {
     cached_.clear();
     objstms_.clear();
     objstmIndex_.clear();
+}
+
+uint32_t Document::newObjectNumber() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (nextNum_ == 0) nextNum_ = std::max<uint32_t>(uint32_t(xref_.size()), 1);
+    if (trailer_.t == ObjType::Dct)
+        if (const Obj* sz = trailer_.d->get("Size"); sz && sz->isNum() && sz->num() > nextNum_ && sz->num() < 1e9)
+            nextNum_ = uint32_t(sz->num());
+    return nextNum_++;
+}
+
+void Document::setObject(uint32_t num, const Obj& value) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (num == 0) return;
+    if (recording_ && stepNums_.insert(num).second) step_.push_back(capture(num));
+    put(num, value);
+}
+
+void Document::put(uint32_t num, const Obj& value) {
+    if (num >= xref_.size()) xref_.resize(size_t(num) + 1);
+    if (cached_.size() < xref_.size()) {
+        cached_.resize(xref_.size(), 0);
+        cache_.resize((xref_.size() + kCacheBlock - 1) / kCacheBlock);
+    }
+    XEntry& e = xref_[num];
+    if (e.type != 3) {
+        replaced_.emplace(num, e);
+        e = {0, 0, 3};
+    }
+    edits_[num] = value;
+    if (std::find(unsaved_.begin(), unsaved_.end(), num) == unsaved_.end()) unsaved_.push_back(num);
+    cacheSlot(num) = value;
+    cached_[num] = 1;
+    if (num >= nextNum_) nextNum_ = num + 1;
+}
+
+std::vector<uint32_t> Document::unsavedObjects() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::vector<uint32_t> v = unsaved_;
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void Document::markSaved() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    unsaved_.clear();
+    ++saves_;
+}
+
+Document::Prior Document::capture(uint32_t num) {
+    Prior p;
+    p.num = num;
+    p.saves = saves_;
+    if (auto it = edits_.find(num); it != edits_.end()) {
+        p.kind = 0;
+        p.value = it->second;
+    } else if (num < xref_.size() && (xref_[num].type == 1 || xref_[num].type == 2)) {
+        p.kind = 1;
+        p.value = resolveRef(RefId{num, 0});
+    } else {
+        p.kind = 2;
+    }
+    return p;
+}
+
+void Document::beginStep() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    recording_ = true;
+    step_.clear();
+    stepNums_.clear();
+}
+
+std::vector<Document::Prior> Document::endStep() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    recording_ = false;
+    stepNums_.clear();
+    return std::move(step_);
+}
+
+std::vector<Document::Prior> Document::restore(const std::vector<Prior>& priors) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::vector<Prior> now;
+    now.reserve(priors.size());
+    for (size_t i = priors.size(); i-- > 0;) {
+        const Prior& p = priors[i];
+        if (p.num == 0) continue;
+        now.push_back(capture(p.num));
+        if (p.kind == 0 || p.saves != saves_) {
+            // An edit's value, or the file was written since: the value goes in the next save.
+            put(p.num, p.kind == 2 ? Obj() : p.value);
+            continue;
+        }
+        // As the file has it, or had nothing: the edit is forgotten.
+        edits_.erase(p.num);
+        unsaved_.erase(std::remove(unsaved_.begin(), unsaved_.end(), p.num), unsaved_.end());
+        if (p.num < xref_.size()) {
+            auto it = replaced_.find(p.num);
+            xref_[p.num] = it != replaced_.end() ? it->second : XEntry{};
+            if (it != replaced_.end()) replaced_.erase(it);
+            if (p.num < cached_.size()) {
+                cacheSlot(p.num) = p.kind == 1 ? p.value : Obj();
+                cached_[p.num] = p.kind == 1 ? 1 : 0;
+            }
+        }
+    }
+    std::reverse(now.begin(), now.end());
+    return now;
+}
+
+uint16_t Document::objectGeneration(uint32_t num) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    XEntry e = num < xref_.size() ? xref_[num] : XEntry{};
+    if (auto it = replaced_.find(num); it != replaced_.end()) e = it->second;
+    if (e.type != 1 || e.off >= size_) return 0;
+    const uint8_t* p = data_ + e.off;
+    const uint8_t* end = data_ + size_;
+    bool isInt;
+    int64_t a = 0, g = 0;
+    while (p < end && isWs(*p)) ++p;
+    parseNumber(p, end, isInt, a);
+    while (p < end && isWs(*p)) ++p;
+    parseNumber(p, end, isInt, g);
+    return a == int64_t(num) && g >= 0 && g <= 65535 ? uint16_t(g) : 0;
+}
+
+uint32_t Document::nextSize() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    uint32_t n = std::max<uint32_t>(uint32_t(xref_.size()), nextNum_);
+    if (trailer_.t == ObjType::Dct)
+        if (const Obj* sz = trailer_.d->get("Size"); sz && sz->isNum() && sz->num() > n && sz->num() < 1e9)
+            n = uint32_t(sz->num());
+    return n;
+}
+
+bool Document::pageRef(size_t i, RefId& out) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    const PageEntry* e = eager_.empty() ? entryFor(i) : nullptr;
+    if (!eager_.empty() || !e) return false;
+    out = e->page;
+    return true;
 }
 
 bool Document::load(std::string& err, const std::string& password) {
@@ -767,6 +908,10 @@ Obj Document::loadObject(uint32_t num) {
         return Obj();
     }
     const XEntry& e = xref_[num];
+    if (e.type == 3) {
+        auto it = edits_.find(num);
+        return it != edits_.end() ? it->second : Obj();
+    }
     if (e.type == 1) return parseIndirectAt(e.off, num);
     if (e.type == 2) {
         if (e.off > kMaxObjects) {
@@ -950,10 +1095,52 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     prm.oe = bytes("OE");
     prm.ue = bytes("UE");
     prm.p = int32_t(toInt64(num("P", 0)));
+    // Kept for writing the file again, as read now (before decryption applies to what is resolved), and
+    // copied into the arena: objects parsed so far may point into object streams that are dropped below.
+    std::function<Obj(const Obj&, int)> own = [&](const Obj& in, int depth) -> Obj {
+        Obj v = in.t == ObjType::Ref ? resolve(in) : in;
+        auto copyOf = [&](std::string_view b) {
+            char* p = static_cast<char*>(arena_.allocate(b.size() + 1, 1));
+            std::memcpy(p, b.data(), b.size());
+            p[b.size()] = 0;
+            return std::string_view(p, b.size());
+        };
+        switch (v.t) {
+        case ObjType::Name:
+        case ObjType::Str:
+        case ObjType::HexStr: {
+            const std::string_view b = copyOf(v.str());
+            v.sv.p = b.data();
+            v.sv.n = decltype(v.sv.n)(b.size());
+            return v;
+        }
+        case ObjType::Arr: {
+            Array* a = new (arena_.allocate(sizeof(Array), alignof(Array))) Array(&arena_);
+            if (depth < 4)
+                for (const Obj& x : v.a->v) a->v.push_back(own(x, depth + 1));
+            v.a = a;
+            return v;
+        }
+        case ObjType::Dct: {
+            Dict* nd = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+            if (depth < 4)
+                for (const auto& [k, x] : v.d->v) nd->v.emplace_back(copyOf(k), own(x, depth + 1));
+            v.d = nd;
+            return v;
+        }
+        case ObjType::Strm:
+            return Obj();
+        default:
+            return v;
+        }
+    };
+    Obj idArr;
     if (const Obj* io = trailer_.d->get("ID")) {
         Obj ia = resolve(*io);
         if (ia.t == ObjType::Arr && !ia.a->v.empty()) prm.id0 = strBytes(resolve(ia.a->v[0]));
+        if (ia.t == ObjType::Arr) idArr = own(ia, 0);
     }
+    const Obj kept = own(*eo, 0);
     auto sec = StandardSecurity::open(prm, password);
     if (!sec) {
         err = "password required";
@@ -961,9 +1148,113 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     }
     security_ = std::move(sec);
     encryptNum_ = eo->t == ObjType::Ref ? eo->ref.num : 0;
+    encryptDict_ = kept;
+    encryptId_ = idArr;
     // Objects parsed while reading the cross-reference hold raw strings: parse them again.
     resetCaches();
     return true;
+}
+
+int32_t Document::permissions() const {
+    return security_ && !security_->owner() ? security_->permissions() : -1;
+}
+
+Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool encrypt) {
+    if (!security_) return v;  // the encryption dictionary is never passed here: it is written as it is
+    std::pmr::memory_resource* mr = &arena_;
+    auto hex = [&](const std::vector<uint8_t>& bytes) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char* h = static_cast<char*>(mr->allocate(std::max<size_t>(bytes.size() * 2, 1), 1));
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            h[2 * i] = kHex[bytes[i] >> 4];
+            h[2 * i + 1] = kHex[bytes[i] & 15];
+        }
+        Obj o;
+        o.t = ObjType::HexStr;
+        o.sv.p = h;
+        o.sv.n = uint32_t(bytes.size() * 2);
+        return o;
+    };
+    std::function<Obj(const Obj&, int)> walk = [&](const Obj& o, int depth) -> Obj {
+        if (depth > Parser::kMaxDepth) return Obj();
+        switch (o.t) {
+            case ObjType::Str:
+            case ObjType::HexStr: {
+                if (!encrypt) return o;
+                const std::vector<uint8_t> plain = strBytes(o);
+                std::vector<uint8_t> out;
+                security_->encrypt(security_->stringMethod(), num, gen, plain.data(), plain.size(), out);
+                return hex(out);
+            }
+            case ObjType::Arr: {
+                auto* a = new (mr->allocate(sizeof(Array), alignof(Array))) Array(mr);
+                a->v.reserve(o.a->v.size());
+                for (const Obj& e : o.a->v) a->v.push_back(walk(e, depth + 1));
+                Obj r;
+                r.t = ObjType::Arr;
+                r.a = a;
+                return r;
+            }
+            case ObjType::Dct: {
+                auto* d = new (mr->allocate(sizeof(Dict), alignof(Dict))) Dict(mr);
+                d->v.reserve(o.d->v.size());
+                for (const auto& [k, e] : o.d->v) d->v.emplace_back(k, walk(e, depth + 1));
+                Obj r;
+                r.t = ObjType::Dct;
+                r.d = d;
+                return r;
+            }
+            case ObjType::Strm: {
+                const Stream* s = o.s;
+                Obj dict;
+                dict.t = ObjType::Dct;
+                dict.d = s->dict;
+                dict = walk(dict, depth + 1);
+                // Streams the file leaves unencrypted: metadata when it says so, the Identity crypt filter.
+                bool clear = false;
+                if (const Obj* ty = s->dict->get("Type"))
+                    clear = ty->isName("XRef") || (ty->isName("Metadata") && !security_->encryptMetadata());
+                if (const Obj* fo = s->dict->get("Filter")) {
+                    const Obj f = resolve(*fo);
+                    const Obj first = f.t == ObjType::Arr && !f.a->v.empty() ? resolve(f.a->v[0]) : f;
+                    if (first.isName("Crypt")) {
+                        const Obj* dp = s->dict->get("DecodeParms");
+                        Obj p = dp ? resolve(*dp) : Obj();
+                        if (p.t == ObjType::Arr) p = p.a->v.empty() ? Obj() : resolve(p.a->v[0]);
+                        const Obj* nm = p.t == ObjType::Dct ? p.d->get("Name") : nullptr;
+                        clear = clear || !nm || nm->isName("Identity");
+                    }
+                }
+                // The data as it is in the file when it is this object's already.
+                if (encrypt && s->num == num && s->gen == gen) {
+                    auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, s->data, s->len, num, gen};
+                    Obj r;
+                    r.t = ObjType::Strm;
+                    r.s = ns;
+                    return r;
+                }
+                std::vector<uint8_t> plain;
+                if (s->num != 0 && !clear)
+                    security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
+                else
+                    plain.assign(s->data, s->data + s->len);
+                std::vector<uint8_t> out;
+                if (clear || !encrypt) out = std::move(plain);
+                else security_->encrypt(security_->streamMethod(), num, gen, plain.data(), plain.size(), out);
+                auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(out.size(), 1), 1));
+                if (!out.empty()) std::memcpy(data, out.data(), out.size());
+                const uint32_t sn = encrypt ? num : 0, sg = encrypt ? gen : 0;
+                auto* ns = new (mr->allocate(sizeof(Stream), alignof(Stream))) Stream{dict.d, data, out.size(), sn, sg};
+                Obj r;
+                r.t = ObjType::Strm;
+                r.s = ns;
+                return r;
+            }
+            default:
+                return o;
+        }
+    };
+    return walk(v, 0);
 }
 
 // Strings are decrypted once at load and stored as hex strings in the arena.
@@ -1424,11 +1715,11 @@ Obj Document::scratchResolve(const Obj& o) {
 
 Page Document::page(size_t i) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (i >= index_.size() && walk_) walkTo(i + 1);
+    const PageEntry* ep = eager_.empty() ? entryFor(i) : nullptr;
     if (!eager_.empty()) return i < eager_.size() ? eager_[i] : Page();
     Page pg;
-    if (i >= index_.size()) return pg;
-    const PageEntry& e = index_[i];
+    if (!ep) return pg;
+    const PageEntry& e = *ep;
     Obj r;
     r.t = ObjType::Ref;
     r.ref = e.page;
@@ -1448,17 +1739,147 @@ Page Document::page(size_t i) {
 
 bool Document::pageBox(size_t i, double box[4], int& rotate) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (i >= index_.size() && walk_) walkTo(i + 1);
+    const PageEntry* e = eager_.empty() ? entryFor(i) : nullptr;
     if (!eager_.empty()) {
         if (i >= eager_.size()) return false;
         memcpy(box, eager_[i].box, sizeof(eager_[i].box));
         rotate = eager_[i].rotate;
         return true;
     }
-    if (i >= index_.size()) return false;
-    memcpy(box, index_[i].box, sizeof(index_[i].box));
-    rotate = index_[i].rotate;
+    if (!e) return false;
+    memcpy(box, e->box, sizeof(e->box));
+    rotate = e->rotate;
     return true;
+}
+
+const Document::PageEntry* Document::entryFor(size_t i) {
+    if (i < index_.size()) return &index_[i];
+    if (!walk_) return nullptr;
+    // Very large trees only (a million pages): a page far ahead of the walk is found by the nodes' counts, so
+    // that opening at it does not index every page before it. The walk still indexes them when asked to, and
+    // its entries are used from then on.
+    constexpr size_t kJumpMinPages = 50000, kJumpGap = 10000;
+    if (countHint_ >= kJumpMinPages && i < countHint_ && i - index_.size() >= kJumpGap) {
+        auto it = jumped_.find(i);
+        if (it != jumped_.end()) return &it->second;
+        PageEntry e;
+        const bool found = jumpTo(i, e);
+        walk_->scratch.release();  // entries hold references only
+        walk_->sinceRelease = 0;
+        if (found) {
+            if (jumped_.size() >= 256) jumped_.clear();
+            return &(jumped_[i] = e);
+        }
+    }
+    walkTo(i + 1);
+    return eager_.empty() && i < index_.size() ? &index_[i] : nullptr;
+}
+
+// Down from the root to page i by the kids' /Count, with what pages inherit (as walkRun reads it). Every node on
+// the way must be indirect, and its kids' counts must add up to its own; otherwise false (the walk is used).
+bool Document::jumpTo(size_t i, PageEntry& out) {
+    std::pmr::memory_resource* saved = parse_;
+    parse_ = &walk_->scratch;
+    walking_ = true;
+    struct Restore {
+        Document& d;
+        std::pmr::memory_resource* saved;
+        ~Restore() {
+            d.walking_ = false;
+            d.parse_ = saved;
+        }
+    } restore{*this, saved};
+    Obj node = walk_->root;
+    RefId res{0, 0};
+    uint8_t resKind = 0;
+    double m[4] = {0, 0, 612, 792};
+    int rot = 0;
+    size_t skip = i;
+    std::vector<uint32_t> path;
+    // Balanced trees are a few levels deep; a degenerate one (a chain of nodes) is left to the walk.
+    for (int depth = 0; depth < 64; ++depth) {
+        if (node.t != ObjType::Ref || std::find(path.begin(), path.end(), node.ref.num) != path.end()) return false;
+        const RefId self = node.ref;
+        path.push_back(self.num);
+        const Obj no = scratchResolve(node);
+        const Dict* d = no.t == ObjType::Dct ? no.d : nullptr;
+        if (!d) return false;
+        if (const Obj* r = d->get("Resources")) {
+            const Obj rv = r->t == ObjType::Ref ? scratchResolve(*r) : *r;
+            if (rv.t == ObjType::Dct) {
+                if (r->t == ObjType::Ref) {
+                    res = r->ref;
+                    resKind = 1;
+                } else {
+                    res = self;
+                    resKind = 2;
+                }
+            }
+        }
+        auto readBox = [&](const char* key, double* outBox) {
+            if (!d->get(key)) return;
+            const Obj a = scratchResolve(*d->get(key));
+            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
+                for (int k = 0; k < 4; ++k) {
+                    const Obj& v = a.a->v[size_t(k)];
+                    outBox[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
+                }
+                if (outBox[0] > outBox[2]) std::swap(outBox[0], outBox[2]);
+                if (outBox[1] > outBox[3]) std::swap(outBox[1], outBox[3]);
+            }
+        };
+        readBox("MediaBox", m);
+        if (d->get("Rotate")) rot = toInt(scratchResolve(*d->get("Rotate")).num());
+        const Obj* kids = d->get("Kids");
+        const Obj k = kids ? scratchResolve(*kids) : Obj();
+        const Obj* type = d->get("Type");
+        const bool typedPage = type && type->isName("Page");
+        if (k.t == ObjType::Arr && !typedPage) {
+            size_t total = 0, nextSkip = 0;
+            Obj next;
+            bool found = false;
+            for (const Obj& kid : k.a->v) {
+                if (kid.t != ObjType::Ref) return false;
+                const Obj ko = scratchResolve(kid);
+                const Dict* kd = ko.t == ObjType::Dct ? ko.d : nullptr;
+                if (!kd) return false;
+                const Obj* kt = kd->get("Type");
+                size_t count = 1;
+                if (kd->get("Kids") && !(kt && kt->isName("Page"))) {
+                    const Obj* c = kd->get("Count");
+                    const Obj cv = c ? scratchResolve(*c) : Obj();
+                    if (!cv.isNum() || !(cv.num() >= 0 && cv.num() <= 1e9)) return false;
+                    count = size_t(cv.num());
+                } else if (kt && kt->isName("Pages")) {
+                    return false;
+                }
+                if (!found && skip < total + count) {
+                    next = kid;
+                    nextSkip = skip - total;
+                    found = true;
+                }
+                total += count;
+            }
+            const Obj* c = d->get("Count");
+            const Obj cv = c ? scratchResolve(*c) : Obj();
+            if (!found || !cv.isNum() || cv.num() != double(total)) return false;
+            node = next;
+            skip = nextSkip;
+            continue;
+        }
+        const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
+        if (!isPage || skip != 0) return false;
+        double box[4];
+        memcpy(box, m, sizeof(m));
+        readBox("CropBox", box);
+        out.page = self;
+        out.res = res;
+        out.resKind = resKind;
+        out.rotate = rot;
+        memcpy(out.box, box, sizeof(box));
+        return true;
+    }
+    return false;
 }
 
 // Iterative depth-first walk in document order. Trees may be arbitrarily deep (a degenerate tree of a million

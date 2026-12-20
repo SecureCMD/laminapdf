@@ -3,6 +3,9 @@
 #include "text/text.h"
 
 #include <algorithm>
+#include <map>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <cfloat>
 #include <cmath>
@@ -129,6 +132,15 @@ namespace {
 const char* const kLatin1Base[4] = {"AAAAAA.CEEEEIIII", ".NOOOOO.OUUUUY..", "aaaaaa.ceeeeiiii", ".nooooo.ouuuuy.y"};
 const char* const kLatinABase[8] = {"AaAaAaCcCcCcCcDd", "DdEeEeEeEeEeGgGg", "GgGgHhHhIiIiIiIi", "Ii..JjKk.LlLlLlL",
                                     "lLlNnNnNn...OoOo", "Oo..RrRrRrSsSsSs", "SsTtTtTtUuUuUuUu", "UuUuWwYyYZzZzZzs"};
+
+// A space may stand between these two characters: none before a comma or a closing mark, none after an opening
+// one, none inside a run of the same mark (leaders).
+bool spaceMayFall(char32_t a, char32_t b) {
+    auto in = [](char32_t c, std::u32string_view set) { return set.find(c) != std::u32string_view::npos; };
+    if (in(b, U",.;:!?)]}\u201D\u2019\u00BB%")) return false;
+    if (in(a, U"([{\u201C\u2018\u00AB")) return false;
+    return !(a == b && !(a >= '0' && a <= '9') && !(a >= 'A' && a <= 'Z') && !(a >= 'a' && a <= 'z') && a < 0x80);
+}
 
 bool isSpace(char32_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) ||
@@ -594,6 +606,16 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     std::vector<uint32_t> gid;  // per char of chars_, on pages with right-to-left text: its glyph
     chars_.reserve(g.size() + g.size() / 4);
     size_t lastReal = SIZE_MAX;
+    // Word spaces: a gap wider than kSpace of the letter size; narrower ones down to kMaybe are spaces only on a
+    // line whose gaps fall in two clear groups (tight text, as some OCR layers set it).
+    constexpr double kSpace = 0.18, kMaybe = 0.08;
+    struct Gap {
+        uint32_t line;
+        float ratio;
+        size_t space;  // the provisional space inserted for it, else SIZE_MAX
+        char32_t before;
+    };
+    std::vector<Gap> gaps;
     for (const G& c : g) {
         V2 dir = direction(c.q);
         V2 bl = corner(c.q, 0);
@@ -614,7 +636,11 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
                         continue;  // the same glyph drawn again (fake bold, shadows)
                     cont = true;
                     double sz = std::min<double>(c.size > 0 ? c.size : h, p.size > 0 ? p.size : h);
-                    space = along > 0.18 * sz && !isSpace(c.u) && !isSpace(p.u);
+                    if (!isSpace(c.u) && !isSpace(p.u)) {
+                        space = along > (spaceMayFall(p.u, c.u) ? kMaybe : kSpace) * sz;
+                        gaps.push_back({uint32_t(ls.size() - 1), float(along / sz),
+                                        space && along <= kSpace * sz ? chars_.size() : SIZE_MAX, p.u});
+                    }
                 } else if (perp < 0.5 * H && (l.rtl || rtl)) {
                     double lo, hi;
                     extent(c.q, l.o, l.dir, lo, hi);
@@ -648,6 +674,58 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
         if (anyRtl) gid.push_back(c.glyph);
     }
     if (!ls.empty()) ls.back().b = chars_.size();
+    // Per line: keep the narrow spaces only where the gaps split into letters and words.
+    if (std::any_of(gaps.begin(), gaps.end(), [](const Gap& x) { return x.space != SIZE_MAX; })) {
+        std::vector<double> limit(ls.size(), kSpace);
+        std::vector<float> r;
+        for (size_t i = 0; i < gaps.size();) {
+            size_t j = i;
+            r.clear();
+            while (j < gaps.size() && gaps[j].line == gaps[i].line) r.push_back(gaps[j++].ratio);
+            std::sort(r.begin(), r.end());
+            // The widest step between two gaps, from tight letters to a word space no narrower than kWord; the
+            // spaces this gives are no narrower than most of the line's wide ones.
+            constexpr float kWord = 0.12f;
+            const size_t wide = size_t(std::upper_bound(r.begin(), r.end(), float(kSpace)) - r.begin());
+            size_t best = 0;
+            float step = 0;
+            for (size_t k = 1; k < wide; ++k)
+                if (r[k] >= kWord && r[k] - r[k - 1] > step) step = r[k] - r[k - 1], best = k;
+            const size_t narrow = wide - best, words = r.size() - best;
+            if (best >= 3 && r.size() >= 8 && narrow >= 2 && words <= r.size() / 2 && step >= 0.08f &&
+                r[best - 1] <= 0.35f * r[best] && (wide == r.size() || r[best] >= 0.6f * r[wide + (r.size() - wide) / 2])) {
+                // Not always after the same letter: a font drawn wider than its widths say (a substitute).
+                std::map<char32_t, size_t> after;
+                size_t most = 0;
+                for (size_t k = i; k < j; ++k)
+                    if (gaps[k].ratio >= r[best] && gaps[k].ratio <= kSpace) most = std::max(most, ++after[gaps[k].before]);
+                if (2 * most <= narrow) limit[gaps[i].line] = 0.5 * (r[best - 1] + r[best]);
+            }
+            i = j;
+        }
+        std::vector<char> drop(chars_.size(), 0);
+        bool any = false;
+        for (const Gap& x : gaps)
+            if (x.space != SIZE_MAX && x.ratio <= limit[x.line]) drop[x.space] = 1, any = true;
+        if (any) {
+            std::vector<size_t> to(chars_.size() + 1);
+            size_t n = 0;
+            for (size_t i = 0; i < chars_.size(); ++i) {
+                to[i] = n;
+                if (!drop[i]) {
+                    if (n != i) {
+                        chars_[n] = chars_[i];
+                        if (anyRtl) gid[n] = gid[i];
+                    }
+                    ++n;
+                }
+            }
+            to[chars_.size()] = n;
+            chars_.resize(n);
+            if (anyRtl) gid.resize(n);
+            for (L& l : ls) l.a = to[l.a], l.b = to[l.b];
+        }
+    }
 
     // Blocks: a line joins the previous one's block when it sits just below it and overlaps it horizontally.
     std::vector<uint32_t> block(ls.size(), 0);

@@ -1,0 +1,162 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Editing through the C API: annotations, markup, form values, undo and redo, then the incremental save and the
+// copy written anew, each opened again. The last byte of the input chooses the edits.
+#include <laminapdf/laminapdf.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+std::string tempPath() {
+    char p[] = "/tmp/lamina-fuzz-edit-XXXXXX";
+    const int fd = mkstemp(p);
+    if (fd >= 0) close(fd);
+    return p;
+}
+
+std::vector<uint8_t> readAll(const std::string& path) {
+    std::vector<uint8_t> v;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        uint8_t b[65536];
+        size_t n;
+        while ((n = std::fread(b, 1, sizeof b, f)) > 0 && v.size() < (64u << 20)) v.insert(v.end(), b, b + n);
+        std::fclose(f);
+    }
+    return v;
+}
+
+// Reads back what a saved file holds: pages, annotations, form values.
+void check(lp_context* ctx, const std::vector<uint8_t>& bytes, const char* password) {
+    lp_document* d = nullptr;
+    if (lp_document_open_memory(ctx, bytes.data(), bytes.size(), password, nullptr, nullptr, &d) != LP_OK) return;
+    lp_document_info info;
+    lp_document_info_init(&info);
+    lp_document_get_info(d, &info);
+    for (int p = 0; p < info.page_count && p < 2; ++p) {
+        lp_page* page = nullptr;
+        if (lp_page_load(d, p, nullptr, &page) != LP_OK) continue;
+        lp_annots* a = nullptr;
+        if (lp_page_annots(page, &a) == LP_OK) {
+            lp_annot an;
+            lp_annot_init(&an);
+            for (int i = 0; i < lp_annots_count(a); ++i) lp_annots_get(a, i, &an);
+            lp_annots_close(a);
+        }
+        lp_page_close(page);
+    }
+    lp_form* form = nullptr;
+    if (lp_document_form(d, &form) == LP_OK) {
+        lp_field f;
+        lp_field_init(&f);
+        for (int i = 0; i < lp_form_count(form) && i < 64; ++i) lp_form_get(form, i, &f);
+        lp_form_close(form);
+    }
+    lp_document_close(d);
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    if (size < 2) return 0;
+    const unsigned ops = data[size - 1];
+    --size;
+    static lp_context* ctx = [] {
+        lp_context* c = nullptr;
+        lp_context_create(nullptr, &c);
+        return c;
+    }();
+    static const std::string path = tempPath(), copy = path + "-copy";
+    const char* passwords[] = {nullptr, "user", "owner"};
+    const char* password = passwords[(ops >> 6) % 3];
+    lp_document* doc = nullptr;
+    if (lp_document_open_memory(ctx, data, size, password, nullptr, nullptr, &doc) != LP_OK) return 0;
+
+    lp_document_info info;
+    lp_document_info_init(&info);
+    lp_document_get_info(doc, &info);
+    const int page = info.page_count > 1 && (ops & 1) ? 1 : 0;
+    char id[LP_ANNOT_ID_MAX] = "", id2[LP_ANNOT_ID_MAX] = "";
+
+    // Ink, with pressure.
+    const float pts[] = {10, 10, 40, 60, 80, 20, -1e30f, 1e30f};
+    const float widths[] = {1, 3, 0.5f, 2};
+    lp_ink_stroke s = {pts, (ops & 2) ? widths : nullptr, (ops & 4) ? 4 : 3};
+    lp_ink_style style;
+    lp_ink_style_init(&style);
+    lp_document_add_ink(doc, page, &s, 1, &style, id, sizeof id);
+
+    // A markup of one kind, then its comment and its look changed.
+    lp_markup m;
+    lp_markup_init(&m, 1 + int(ops % 12));
+    const lp_quad q = {10, 50, 90, 50, 10, 40, 90, 40};
+    m.quads = &q;
+    m.quad_count = 1;
+    m.points = pts;
+    m.point_count = (ops & 8) ? 4 : 3;
+    m.x0 = 10, m.y0 = 10, m.x1 = 120, m.y1 = 60;
+    m.text = (ops & 16) ? "Text \xC3\xA9\xE2\x82\xAC \xF0\x9F\x98\x80 (paren) \\" : "";
+    m.contents = "comment";
+    m.has_fill = (ops >> 5) & 1;
+    m.line_start = LP_LINE_END_CLOSED_ARROW;
+    lp_document_add_markup(doc, page, &m, id2, sizeof id2);
+    if (*id2) {
+        lp_document_set_annot_contents(doc, page, id2, "changed \xC3\xBC");
+        m.width = 3;
+        lp_document_set_markup(doc, page, id2, &m);
+    }
+    if (*id) {
+        style.width = 5;
+        lp_document_set_ink_style(doc, page, id, &style);
+    }
+
+    // Every form field, up to a limit, set to a value that suits it or not.
+    lp_form* form = nullptr;
+    if (lp_document_form(doc, &form) == LP_OK) {
+        std::vector<std::string> names, values;
+        lp_field f;
+        lp_field_init(&f);
+        for (int i = 0; i < lp_form_count(form) && i < 16; ++i)
+            if (lp_form_get(form, i, &f) == LP_OK && f.name) {
+                names.push_back(f.name);
+                const char* exp = nullptr;
+                const char* disp = nullptr;
+                if (f.option_count > 0 && lp_form_option(form, i, 0, &exp, &disp) == LP_OK && exp)
+                    values.push_back(exp);
+                else
+                    values.push_back(i % 3 == 0 ? "Yes" : i % 3 == 1 ? "a longer value, on two\nlines" : "");
+            }
+        lp_form_close(form);
+        for (size_t i = 0; i < names.size(); ++i) {
+            lp_document_set_field(doc, names[i].c_str(), values[i].c_str());
+            const char* two[] = {values[i].c_str(), "Off"};
+            if (i == 0) lp_document_set_field_values(doc, names[i].c_str(), two, 2);
+        }
+    }
+    if (*id && (ops & 32)) lp_document_delete_annot(doc, page, id);
+
+    // Undo some steps, redo some.
+    const int undo = int(ops % 5);
+    for (int i = 0; i < undo; ++i) lp_document_undo(doc, nullptr);
+    for (int i = 0; i < undo / 2; ++i) lp_document_redo(doc, nullptr);
+
+    // Saved both ways and opened again.
+    if (lp_document_save_copy(doc, copy.c_str(), (ops & 64) ? LP_SAVE_DECRYPT : 0) == LP_OK)
+        check(ctx, readAll(copy), (ops & 64) ? nullptr : password);
+    if (lp_document_save(doc, path.c_str()) == LP_OK) {
+        check(ctx, readAll(path), password);
+        // Edited after the save, then undone across it.
+        char id3[LP_ANNOT_ID_MAX];
+        lp_document_add_ink(doc, page, &s, 1, &style, id3, sizeof id3);
+        while (lp_document_undo(doc, nullptr) == LP_OK) {
+        }
+        if (lp_document_save(doc, path.c_str()) == LP_OK) check(ctx, readAll(path), password);
+    }
+    lp_document_close(doc);
+    return 0;
+}

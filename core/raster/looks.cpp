@@ -105,6 +105,27 @@ Recolor recolor(const PageDL& pd, const ColorLook& look) {
     return r;
 }
 
+void widenDark(const uint32_t* src, int w, int h, int srcStride, uint32_t* dst, int dstStride, float amount) {
+    const uint32_t k = uint32_t(std::clamp(amount, 0.f, 1.f) * 256.f + 0.5f);
+    for (int y = 1; y + 1 < h; ++y) {
+        const uint32_t* up = src + size_t(y - 1) * srcStride;
+        const uint32_t* row = src + size_t(y) * srcStride;
+        const uint32_t* down = src + size_t(y + 1) * srcStride;
+        uint32_t* out = dst + size_t(y - 1) * dstStride;
+        for (int x = 1; x + 1 < w; ++x) {
+            const uint32_t c = row[x], n[4] = {up[x], down[x], row[x - 1], row[x + 1]};
+            uint32_t r = c & 0xff000000u;
+            for (int sh = 0; sh < 24; sh += 8) {
+                const uint32_t v = c >> sh & 0xff;
+                uint32_t m = v;
+                for (uint32_t q : n) m = std::min(m, q >> sh & 0xff);
+                r |= (v - (((v - m) * k + 128) >> 8)) << sh;
+            }
+            out[x - 1] = r;
+        }
+    }
+}
+
 void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
     if (look.identity() || w <= 0 || h <= 0) return;
     const float f = 1 + 1.5f * std::clamp(look.contrast, 0.f, 1.f);

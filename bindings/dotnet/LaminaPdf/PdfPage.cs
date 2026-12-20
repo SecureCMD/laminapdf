@@ -20,6 +20,10 @@ public sealed class PdfPage : IDisposable
     /// <summary>The page's index in the document, from 0.</summary>
     public int Index { get; }
 
+    /// <summary>The page's edit generation when it was loaded. When it differs from
+    /// <see cref="PdfDocument.PageGeneration"/>, the page was edited since: load it again to show the edits.</summary>
+    public ulong Generation => Native.lp_page_generation(Handle);
+
     /// <summary>The page's visible area and rotation.</summary>
     public PageBox Box
     {
@@ -142,6 +146,8 @@ public sealed class PdfPage : IDisposable
             p.dither = (int)options.Dither;
             p.dither_x = options.DitherX;
             p.dither_y = options.DitherY;
+            p.night_images = (int)options.NightImages;
+            p.scan_bold = options.ScanBold;
         }
         fixed (byte* px = rgba)
         {

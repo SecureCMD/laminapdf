@@ -1,0 +1,1119 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Editing through the C API: ink annotations added, restyled and removed, and incremental saves.
+#include <laminapdf/laminapdf.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include "check.h"
+#include "fixtures/generated.inc"
+#include "pdf_builder.h"
+
+using namespace lamina::test;
+
+namespace {
+
+std::string readFile(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+void writeFile(const std::string& p, const std::string& bytes) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// A 100 x 100 page with one blank page after it.
+std::string twoPages(bool compressed) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    return compressed ? b.buildCompressed() : b.build();
+}
+
+// Page 'index' at one pixel per unit; the pixel at page point (x, y) as RGBA (red in the low byte).
+uint32_t pixelAt(lp_document* doc, int index, int x, int y) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return 0;
+    std::vector<uint32_t> px(100 * 100);
+    lp_bitmap b{px.data(), 100, 100, 400, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 100};
+    std::memcpy(rp.matrix, m, sizeof m);
+    const lp_status st = lp_page_render(page, &rp, &b);
+    lp_page_close(page);
+    return st == LP_OK ? px[size_t(100 - 1 - y) * 100 + size_t(x)] : 0;
+}
+
+bool reddish(uint32_t p) { return (p & 0xff) > 200 && ((p >> 8) & 0xff) < 80 && ((p >> 16) & 0xff) < 80; }
+bool bluish(uint32_t p) { return (p & 0xff) < 80 && ((p >> 16) & 0xff) > 200; }
+bool white(uint32_t p) { return (p & 0xffffff) == 0xffffff; }
+
+// The annotations of a page: type and /NM.
+std::vector<std::pair<std::string, std::string>> annots(lp_document* doc, int index) {
+    std::vector<std::pair<std::string, std::string>> out;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return out;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot an;
+            lp_annot_init(&an);
+            if (lp_annots_get(a, i, &an) == LP_OK)
+                out.emplace_back(an.type ? an.type : "", an.name ? an.name : "");
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return out;
+}
+
+const float kLine[] = {20, 50, 50, 50, 80, 50};
+
+}  // namespace
+
+TEST_CASE("edit: ink added, saved in place, restyled and removed") {
+    for (bool compressed : {false, true}) {
+        const std::string original = twoPages(compressed);
+        const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-ink.pdf";
+        writeFile(path, original);
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+        if (!doc) return;
+        CHECK(!lp_document_is_dirty(doc));
+        CHECK(white(pixelAt(doc, 0, 50, 50)));
+        char fp0[65];
+        CHECK(lp_document_fingerprint(doc, fp0) == LP_OK);
+
+        lp_ink_style st;
+        lp_ink_style_init(&st);
+        st.color[0] = 1;
+        st.width = 6;
+        lp_ink_stroke s{kLine, nullptr, 3};
+        char id[LP_ANNOT_ID_MAX];
+        const uint64_t g0 = lp_document_generation(doc), pg1 = lp_document_page_generation(doc, 1);
+        CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, id, sizeof id) == LP_OK);
+        CHECK(std::strncmp(id, "lp-", 3) == 0 && std::strlen(id) == 19);
+        CHECK(lp_document_is_dirty(doc));
+        CHECK(lp_document_generation(doc) > g0);
+        CHECK(lp_document_page_generation(doc, 0) > 0);
+        CHECK_EQ(lp_document_page_generation(doc, 1), pg1);
+        CHECK(reddish(pixelAt(doc, 0, 50, 50)));
+        CHECK(white(pixelAt(doc, 0, 50, 60)));
+        CHECK(white(pixelAt(doc, 1, 50, 50)));
+        auto list = annots(doc, 0);
+        CHECK(list.size() == 1 && list[0].first == "Ink" && list[0].second == id);
+
+        // Saved in place: the old bytes stay, the update is appended.
+        CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+        CHECK(!lp_document_is_dirty(doc));
+        CHECK(lp_document_file_state(doc) == LP_FILE_UNCHANGED);
+        const std::string after = readFile(path);
+        CHECK(after.size() > original.size() && after.compare(0, original.size(), original) == 0);
+        char fp1[65];
+        CHECK(lp_document_fingerprint(doc, fp1) == LP_OK && std::strcmp(fp0, fp1) != 0);
+        {
+            lp_document* again = nullptr;
+            CHECK(lp_document_open_memory(ctx, after.data(), after.size(), nullptr, nullptr, nullptr, &again) == LP_OK);
+            char fp2[65];
+            CHECK(lp_document_fingerprint(again, fp2) == LP_OK && std::strcmp(fp1, fp2) == 0);
+            lp_document_info info;
+            lp_document_info_init(&info);
+            CHECK(lp_document_get_info(again, &info) == LP_OK && info.repaired == 0);
+            CHECK(reddish(pixelAt(again, 0, 50, 50)));
+            auto l2 = annots(again, 0);
+            CHECK(l2.size() == 1 && l2[0].second == id);
+            lp_document_close(again);
+        }
+
+        // Restyled: same id, blue now; a second update on top of the first.
+        st.color[0] = 0;
+        st.color[2] = 1;
+        CHECK(lp_document_set_ink_style(doc, 0, id, &st) == LP_OK);
+        CHECK(bluish(pixelAt(doc, 0, 50, 50)));
+        CHECK(lp_document_set_ink_style(doc, 0, "lp-none", &st) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+        const std::string after2 = readFile(path);
+        CHECK(after2.compare(0, after.size(), after) == 0);
+
+        // Removed, and saved to another file.
+        CHECK(lp_document_delete_annot(doc, 0, id) == LP_OK);
+        CHECK(white(pixelAt(doc, 0, 50, 50)));
+        CHECK(annots(doc, 0).empty());
+        const std::string other = std::string(LAMINA_TEST_TMP_DIR) + "/edit-ink-copy.pdf";
+        std::remove(other.c_str());
+        CHECK(lp_document_save(doc, other.c_str()) == LP_OK);
+        CHECK(readFile(path) == after2);  // the first file is left as it was
+        const std::string copy = readFile(other);
+        CHECK(copy.compare(0, after2.size(), after2) == 0 && copy.size() > after2.size());
+        {
+            lp_document* again = nullptr;
+            CHECK(lp_document_open_file(ctx, other.c_str(), nullptr, &again) == LP_OK);
+            CHECK(white(pixelAt(again, 0, 50, 50)));
+            CHECK(annots(again, 0).empty());
+            lp_document_close(again);
+        }
+        // Nothing to save: no bytes written.
+        CHECK(lp_document_save(doc, other.c_str()) == LP_OK);
+        CHECK(readFile(other) == copy);
+        lp_document_close(doc);
+        std::remove(path.c_str());
+        std::remove(other.c_str());
+        lp_context_destroy(ctx);
+    }
+}
+
+TEST_CASE("edit: pressure, highlighter and several strokes") {
+    const std::string pdf = twoPages(false);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    // Black underneath, then a translucent yellow multiplied over it and over white.
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.width = 10;
+    const float a[] = {10, 30, 90, 30};
+    const float w[] = {4, 16};
+    const float b[] = {10, 70, 90, 70};
+    lp_ink_stroke two[] = {{a, w, 2}, {b, nullptr, 2}};
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_ink(doc, 1, two, 2, &st, id, sizeof id) == LP_OK);
+    CHECK(pixelAt(doc, 1, 85, 30) == 0xff000000u && pixelAt(doc, 1, 85, 70) == 0xff000000u);
+    CHECK(white(pixelAt(doc, 1, 15, 37)));  // thin end of the pressure stroke
+    CHECK(pixelAt(doc, 1, 85, 36) == 0xff000000u);  // thick end
+    lp_ink_style hl;
+    lp_ink_style_init(&hl);
+    hl.color[0] = hl.color[1] = 1;
+    hl.width = 30;
+    hl.opacity = 0.5f;
+    hl.blend = LP_INK_MULTIPLY;
+    const float c[] = {50, 10, 50, 90};
+    lp_ink_stroke v{c, nullptr, 2};
+    char id2[8];  // too short: cut
+    CHECK(lp_document_add_ink(doc, 1, &v, 1, &hl, id2, sizeof id2) == LP_OK);
+    CHECK(std::strlen(id2) == 7);
+    CHECK(pixelAt(doc, 1, 50, 30) == 0xff000000u);  // multiply over black stays black
+    const uint32_t over = pixelAt(doc, 1, 50, 50);  // half yellow over white
+    CHECK((over & 0xff) == 255 && ((over >> 8) & 0xff) == 255 && ((over >> 16) & 0xff) > 100 &&
+          ((over >> 16) & 0xff) < 150);
+    CHECK(annots(doc, 1).size() == 2);
+    // Bad input.
+    CHECK(lp_document_add_ink(doc, 2, &v, 1, &hl, nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_add_ink(doc, 0, &v, 0, &hl, nullptr, 0) == LP_ERR_ARGUMENT);
+    hl.width = 0;
+    CHECK(lp_document_add_ink(doc, 0, &v, 1, &hl, nullptr, 0) == LP_ERR_ARGUMENT);
+    const float nan[] = {0, std::numeric_limits<float>::quiet_NaN()};
+    lp_ink_stroke bad{nan, nullptr, 1};
+    CHECK(lp_document_add_ink(doc, 0, &bad, 1, &st, nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_delete_annot(doc, 0, id) == LP_ERR_ARGUMENT);  // on another page
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: permissions of encrypted documents, damaged files") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    lp_ink_stroke s{kLine, nullptr, 3};
+    lp_document* doc = nullptr;
+    // Encrypted, opened with the user password, and permissions without "modify annotations" but with "fill
+    // in forms" (/P -36 in place of -4: revision 6 keys do not depend on /P).
+    std::string limited(reinterpret_cast<const char*>(kPdfAes256), sizeof kPdfAes256);
+    const size_t at = limited.find("/P -4 ");
+    CHECK(at != std::string::npos);
+    limited.replace(at, 6, "/P -36");
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "user", nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_set_field(doc, "any", "x") == LP_ERR_ARGUMENT);  // allowed, but there is no form
+    lp_document_close(doc);
+    // The owner password lifts them.
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "owner", nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    lp_document_close(doc);
+    // Broken cross-reference data: repaired on open, so edited but not appended to (saved as a copy).
+    std::string pdf = twoPages(false);
+    pdf.replace(pdf.find("startxref") + 10, 1, "9");
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    const std::string out = std::string(LAMINA_TEST_TMP_DIR) + "/edit-damaged.pdf";
+    CHECK(lp_document_save(doc, out.c_str()) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_is_dirty(doc));
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+#ifndef _WIN32
+TEST_CASE("edit: saved through a descriptor") {
+    const std::string original = twoPages(true);
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-fd.pdf";
+    writeFile(path, original);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const int fd = open(path.c_str(), O_RDWR);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_fd(ctx, fd, nullptr, &doc) == LP_OK);
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 1;
+    st.width = 6;
+    lp_ink_stroke s{kLine, nullptr, 3};
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save_fd(doc, fd, LP_SAVE_APPEND) == LP_OK);
+    const std::string after = readFile(path);
+    CHECK(after.compare(0, original.size(), original) == 0 && after.size() > original.size());
+    // The file no longer ends where the document does: refused.
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, nullptr, 0) == LP_OK);
+    writeFile(path, original);
+    CHECK(lp_document_save_fd(doc, fd, LP_SAVE_APPEND) == LP_ERR_IO);
+    // Written whole instead.
+    CHECK(lp_document_save_fd(doc, fd, 0) == LP_OK);
+    const std::string whole = readFile(path);
+    CHECK(whole.compare(0, after.size(), after) == 0);
+    lp_document* again = nullptr;
+    CHECK(lp_document_open_memory(ctx, whole.data(), whole.size(), nullptr, nullptr, nullptr, &again) == LP_OK);
+    CHECK(reddish(pixelAt(again, 0, 50, 50)) && reddish(pixelAt(again, 1, 50, 50)));
+    lp_document_close(again);
+    lp_document_close(doc);
+    close(fd);
+    std::remove(path.c_str());
+    lp_context_destroy(ctx);
+}
+#endif
+
+namespace {
+
+// A blank 200 x 200 page.
+std::string squarePage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    return b.build();
+}
+
+// Page 0 at one pixel per unit, 200 x 200, RGBA (red in the low byte); px(x, y) at page point (x, y).
+struct Shot {
+    std::vector<uint32_t> px = std::vector<uint32_t>(200 * 200, 0);
+    explicit Shot(lp_document* doc) {
+        lp_page* page = nullptr;
+        if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return;
+        lp_bitmap b{px.data(), 200, 200, 800, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        const double m[6] = {1, 0, 0, -1, 0, 200};
+        std::memcpy(rp.matrix, m, sizeof m);
+        lp_page_render(page, &rp, &b);
+        lp_page_close(page);
+    }
+    uint32_t at(int x, int y) const { return px[size_t(199 - y) * 200 + size_t(x)]; }
+    int r(int x, int y) const { return int(at(x, y) & 0xff); }
+    int g(int x, int y) const { return int((at(x, y) >> 8) & 0xff); }
+    int b(int x, int y) const { return int((at(x, y) >> 16) & 0xff); }
+    // Pixels in [x0, x1) x [y0, y1) darker than 100 in every channel.
+    int dark(int x0, int y0, int x1, int y1) const {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) n += r(x, y) < 100 && g(x, y) < 100 && b(x, y) < 100;
+        return n;
+    }
+    // Pixels in [x0, x1) x [y0, y1) that are not white.
+    int marked(int x0, int y0, int x1, int y1) const {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) n += (at(x, y) & 0xffffff) != 0xffffff;
+        return n;
+    }
+};
+
+lp_quad box(double x0, double y0, double x1, double y1) { return {x0, y0, x1, y0, x1, y1, x0, y1}; }
+
+struct AnnotInfo {
+    std::string type, name, contents, author;
+    std::vector<lp_quad> quads;
+};
+
+std::vector<AnnotInfo> annotInfos(lp_document* doc) {
+    std::vector<AnnotInfo> out;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return out;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot an;
+            lp_annot_init(&an);
+            if (lp_annots_get(a, i, &an) != LP_OK) continue;
+            AnnotInfo x{an.type, an.name, an.contents, an.author, {}};
+            x.quads.resize(size_t(std::max(0, an.quad_count)));
+            if (!x.quads.empty()) lp_annots_quads(a, i, x.quads.data(), int(x.quads.size()));
+            out.push_back(std::move(x));
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return out;
+}
+
+void checkMarks(const Shot& s) {
+    // Highlight: yellow over white.
+    CHECK(s.r(50, 186) > 200 && s.g(50, 186) > 180 && s.b(50, 186) < 120);
+    // Strike-out through the middle, nothing above it.
+    bool struck = false;
+    for (int y = 183; y <= 187; ++y) struck = struck || (s.r(150, y) > 200 && s.g(150, y) < 170);
+    CHECK(struck);
+    CHECK(s.marked(110, 189, 190, 192) == 0);
+    // Underline near the bottom.
+    CHECK(s.b(50, 161) > 150 && s.r(50, 161) < 100);
+    CHECK(s.marked(10, 165, 90, 172) == 0);
+    // Squiggly: marks in the bottom rows only.
+    CHECK(s.marked(110, 160, 190, 164) > 40);
+    CHECK(s.marked(110, 166, 190, 172) == 0);
+    // Note: a yellow bubble.
+    CHECK(s.r(28, 146) > 200 && s.g(28, 146) > 180 && s.b(28, 146) < 120);
+    // Free text: light blue ground, dark letters at the top left.
+    CHECK(s.b(180, 115) > 230 && s.r(180, 115) > 200 && s.r(180, 115) < 240);
+    CHECK(s.dark(52, 134, 120, 149) > 30);
+    CHECK(s.dark(52, 118, 180, 132) > 30);  // wrapped to a second line
+    // Line with a closed arrow.
+    CHECK(s.r(50, 100) > 150 && s.g(50, 100) < 100);
+    CHECK(s.marked(80, 92, 92, 108) > 20);
+    // Square filled green, bordered red.
+    CHECK(s.g(150, 85) > 150 && s.r(150, 85) < 80);
+    CHECK(s.r(111, 85) > 150 && s.g(111, 85) < 100);
+    // Circle outline, empty inside.
+    CHECK(s.r(35, 41) > 150 && s.g(35, 41) < 100);
+    CHECK(s.marked(30, 60, 40, 70) == 0);
+    // Polygon filled blue.
+    CHECK(s.b(85, 48) > 150 && s.r(85, 48) < 80);
+    // Polyline through (130, 50).
+    CHECK(s.marked(128, 48, 133, 53) > 3);
+    // Stamp: red letters inside its border.
+    CHECK(s.marked(120, 12, 180, 28) > 40);
+}
+
+}  // namespace
+
+TEST_CASE("edit: markup annotations of every kind, drawn, read, changed and saved") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-markup.pdf";
+    writeFile(path, squarePage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+
+    std::vector<std::string> ids;
+    auto add = [&](lp_markup& m) {
+        char id[LP_ANNOT_ID_MAX] = {0};
+        CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+        ids.push_back(id);
+    };
+    lp_markup m;
+    lp_quad q[1];
+
+    lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+    q[0] = box(10, 180, 90, 192);
+    m.quads = q, m.quad_count = 1;
+    m.contents = "Nota: \xC3\xB1" "and\xC3\xBA \xE2\x9C\x93";
+    m.author = "Ana";
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_STRIKEOUT);
+    q[0] = box(110, 180, 190, 192);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_UNDERLINE);
+    q[0] = box(10, 160, 90, 172);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_SQUIGGLY);
+    q[0] = box(110, 160, 190, 172);
+    m.quads = q, m.quad_count = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_NOTE);
+    const float notePt[2] = {10, 150};
+    m.points = notePt, m.point_count = 1;
+    m.contents = "Revisar";
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.x0 = 50, m.y0 = 110, m.x1 = 190, m.y1 = 150;
+    m.text = "Hola, mundo: texto libre que ocupa varias lineas";
+    m.has_fill = 1;
+    m.fill[0] = 0.85f, m.fill[1] = 0.9f, m.fill[2] = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    const float line[4] = {10, 100, 90, 100};
+    m.points = line, m.point_count = 2;
+    m.width = 2;
+    m.line_end = LP_LINE_END_CLOSED_ARROW;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 110, m.y0 = 70, m.x1 = 190, m.y1 = 100;
+    m.width = 2;
+    m.has_fill = 1;
+    m.fill[0] = 0, m.fill[1] = 0.8f, m.fill[2] = 0;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_CIRCLE);
+    m.x0 = 10, m.y0 = 40, m.x1 = 60, m.y1 = 90;
+    m.width = 2;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_POLYGON);
+    const float tri[6] = {70, 40, 100, 40, 85, 65};
+    m.points = tri, m.point_count = 3;
+    m.has_fill = 1;
+    m.fill[0] = 0, m.fill[1] = 0, m.fill[2] = 1;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_POLYLINE);
+    const float zig[6] = {110, 40, 150, 60, 190, 40};
+    m.points = zig, m.point_count = 3;
+    m.width = 2;
+    add(m);
+    lp_markup_init(&m, LP_MARKUP_STAMP);
+    m.x0 = 110, m.y0 = 5, m.x1 = 190, m.y1 = 35;
+    add(m);
+    checkMarks(Shot(doc));
+
+    auto infos = annotInfos(doc);
+    CHECK_EQ(infos.size(), size_t(12));
+    static const char* const kTypes[] = {"Highlight", "StrikeOut", "Underline", "Squiggly", "Text",   "FreeText",
+                                         "Line",      "Square",    "Circle",    "Polygon",  "PolyLine", "Stamp"};
+    for (size_t i = 0; i < infos.size() && i < 12; ++i) {
+        CHECK(infos[i].type == kTypes[i]);
+        CHECK(infos[i].name == ids[i]);
+    }
+    if (infos.size() == 12) {
+        CHECK(infos[0].contents == "Nota: \xC3\xB1" "and\xC3\xBA \xE2\x9C\x93");
+        CHECK(infos[0].author == "Ana");
+        CHECK(infos[0].quads.size() == 1 && std::abs(infos[0].quads[0].x0 - 10) < 0.01 &&
+              std::abs(infos[0].quads[0].y0 - 180) < 0.01 && std::abs(infos[0].quads[0].x2 - 90) < 0.01 &&
+              std::abs(infos[0].quads[0].y2 - 192) < 0.01);
+        CHECK(infos[4].contents == "Revisar");
+        CHECK(infos[5].contents == "Hola, mundo: texto libre que ocupa varias lineas");
+    }
+
+    // Wrong uses.
+    lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_ERR_ARGUMENT);  // no quads
+    lp_markup_init(&m, 99);
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_ERR_ARGUMENT);
+    lp_markup_init(&m, LP_MARKUP_CIRCLE);
+    m.x0 = 10, m.y0 = 40, m.x1 = 60, m.y1 = 90;
+    CHECK(lp_document_set_markup(doc, 0, ids[7].c_str(), &m) == LP_ERR_ARGUMENT);  // the square is no circle
+
+    // Saved and opened again: the same marks and data.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    {
+        lp_document* again = nullptr;
+        CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &again) == LP_OK);
+        if (again) {
+            checkMarks(Shot(again));
+            auto l2 = annotInfos(again);
+            CHECK(l2.size() == 12 && l2[0].contents == infos[0].contents && l2[0].quads.size() == 1);
+            lp_document_close(again);
+        }
+    }
+
+    // Changed: the square loses its fill; the free text and a comment get new text.
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 110, m.y0 = 70, m.x1 = 190, m.y1 = 100;
+    m.width = 2;
+    CHECK(lp_document_set_markup(doc, 0, ids[7].c_str(), &m) == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, ids[5].c_str(), "Adi\xC3\xB3s") == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, ids[0].c_str(), "") == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, "lp-none", "x") == LP_ERR_ARGUMENT);
+    const Shot s2(doc);
+    CHECK(s2.marked(140, 80, 160, 90) == 0);
+    CHECK(s2.r(111, 85) > 150);
+    CHECK(s2.dark(52, 134, 120, 149) > 10);  // "Adiós", on one line
+    CHECK_EQ(s2.dark(52, 112, 188, 132), 0);
+    infos = annotInfos(doc);
+    CHECK(infos.size() == 12 && infos[7].name == ids[7] && infos[5].contents == "Adi\xC3\xB3s" &&
+          infos[0].contents.empty());
+    lp_document_close(doc);
+    std::remove(path.c_str());
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+// A page with a text field, check boxes, a radio group, a combo box, a list, a signature, a short text field and
+// two fields of one name.
+std::string formPage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R "
+          "19 0 R 20 0 R] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>");             // 1
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");                                 // 2
+    b.add("<< /Type /Page /Parent 2 0 R "
+          "/Annots [5 0 R 6 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 19 0 R 20 0 R] >>");          // 3
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");                 // 4
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>");             // 5
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off "
+          "/AP << /N << /Yes 15 0 R /Off 16 0 R >> >> >>");                                                      // 6
+    b.add("<< /FT /Btn /Ff 49152 /T (color) /Kids [8 0 R 9 0 R] >>");                                           // 7
+    b.add("<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [50 120 70 140] /AS /Off "
+          "/AP << /N << /Red 17 0 R /Off 16 0 R >> >> >>");                                                      // 8
+    b.add("<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [80 120 100 140] /AS /Off "
+          "/AP << /N << /Blue 18 0 R /Off 16 0 R >> >> >>");                                                     // 9
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) "
+          "/Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>");                         // 10
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] "
+          "/Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>");                                                   // 11
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] >>");                             // 12
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (bare) /Rect [110 120 130 140] "
+          "/MK << /BC [0 0 0] >> >>");                                                                         // 13
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (code) /MaxLen 3 /Rect [10 40 100 70] >>");              // 14
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 1 0 rg 0 0 20 20 re f"));             // 15
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", ""));                                     // 16
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "1 0 0 rg 0 0 20 20 re f"));             // 17
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 0 1 rg 0 0 20 20 re f"));             // 18
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /Rect [110 5 150 30] >>");                         // 19
+    b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /Rect [150 5 190 30] >>");                         // 20
+    return b.build();
+}
+
+// A field's values by name; empty when it has none or is not there.
+std::vector<std::string> fieldValues(lp_document* doc, const char* name) {
+    std::vector<std::string> out;
+    lp_form* f = nullptr;
+    if (lp_document_form(doc, &f) != LP_OK) return out;
+    for (int i = 0; i < lp_form_count(f); ++i) {
+        lp_field x;
+        lp_field_init(&x);
+        if (lp_form_get(f, i, &x) != LP_OK || std::string(x.name) != name) continue;
+        for (int k = 0; k < x.value_count; ++k) out.emplace_back(lp_form_value(f, i, k));
+    }
+    lp_form_close(f);
+    return out;
+}
+
+using Values = std::vector<std::string>;
+
+}  // namespace
+
+TEST_CASE("edit: form fields filled, drawn and saved") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-form.pdf";
+    writeFile(path, formPage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+
+    // Text: the value and its appearance.
+    CHECK(lp_document_set_field(doc, "name", "Hola \xC3\x91u (1)") == LP_OK);
+    CHECK(lp_document_is_dirty(doc));
+    CHECK(fieldValues(doc, "name") == Values{"Hola \xC3\x91u (1)"});
+    CHECK(Shot(doc).dark(10, 160, 190, 190) > 30);
+    CHECK(lp_document_set_field(doc, "code", "ABCDE") == LP_OK);
+    CHECK(fieldValues(doc, "code") == Values{"ABC"});
+
+    // A check box with its own appearances; one without any, drawn for it.
+    CHECK(lp_document_set_field(doc, "agree", "Yes") == LP_OK);
+    CHECK(fieldValues(doc, "agree") == Values{"Yes"});
+    {
+        Shot s(doc);
+        CHECK(s.g(20, 130) > 200);
+        CHECK(s.r(20, 130) < 80);
+    }
+    CHECK(lp_document_set_field(doc, "agree", "Maybe") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(doc, "agree", "Off") == LP_OK);
+    CHECK(fieldValues(doc, "agree") == Values{"Off"});
+    CHECK(Shot(doc).marked(10, 120, 30, 140) == 0);
+    CHECK(lp_document_set_field(doc, "bare", "Yes") == LP_OK);
+    const int checked = Shot(doc).dark(110, 120, 130, 140);
+    CHECK(lp_document_set_field(doc, "bare", nullptr) == LP_OK);
+    const int unchecked = Shot(doc).dark(110, 120, 130, 140);
+    CHECK(unchecked > 0);  // the border
+    CHECK(checked > unchecked + 20);
+
+    // A radio group: one button on.
+    CHECK(lp_document_set_field(doc, "color", "Blue") == LP_OK);
+    CHECK(fieldValues(doc, "color") == Values{"Blue"});
+    {
+        Shot s(doc);
+        CHECK(s.b(90, 130) > 200);
+        CHECK(s.r(90, 130) < 80);
+        CHECK(s.marked(50, 120, 70, 140) == 0);
+    }
+    CHECK(lp_document_set_field(doc, "color", "Red") == LP_OK);
+    {
+        Shot s(doc);
+        CHECK(s.r(60, 130) > 200);
+        CHECK(s.marked(80, 120, 100, 140) == 0);
+    }
+
+    // Choices: by display text or export value; a list with several.
+    CHECK(lp_document_set_field(doc, "size", "Medium") == LP_OK);
+    CHECK(fieldValues(doc, "size") == Values{"m"});
+    CHECK(Shot(doc).dark(10, 80, 100, 100) > 20);
+    CHECK(lp_document_set_field(doc, "size", "XL") == LP_ERR_ARGUMENT);
+    const char* two[] = {"a", "c"};
+    CHECK(lp_document_set_field_values(doc, "tags", two, 2) == LP_OK);
+    CHECK((fieldValues(doc, "tags") == Values{"a", "c"}));
+    {
+        Shot s(doc);
+        CHECK(s.b(185, 92) > s.r(185, 92) + 30);  // the first and third rows selected
+        CHECK(white(s.at(185, 78)));
+        CHECK(s.b(185, 64) > s.r(185, 64) + 30);
+    }
+    CHECK(lp_document_set_field_values(doc, "size", two, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field_values(doc, "tags", nullptr, 0) == LP_OK);
+    CHECK(fieldValues(doc, "tags").empty());
+    CHECK(lp_document_set_field_values(doc, "tags", two, 2) == LP_OK);
+
+    // Two fields of one name: both.
+    CHECK(lp_document_set_field(doc, "dup", "Z") == LP_OK);
+    CHECK((fieldValues(doc, "dup") == Values{"Z", "Z"}));
+    {
+        Shot s(doc);
+        CHECK(s.dark(110, 5, 150, 30) > 10);
+        CHECK(s.dark(150, 5, 190, 30) > 10);
+    }
+
+    // What cannot be set.
+    CHECK(lp_document_set_field(doc, "sig", "x") == LP_ERR_UNSUPPORTED);
+    CHECK(lp_document_set_field(doc, "nobody", "x") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(nullptr, "name", "x") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_field(doc, nullptr, "x") == LP_ERR_ARGUMENT);
+    const char* withNull[] = {"a", nullptr};
+    CHECK(lp_document_set_field_values(doc, "tags", withNull, 2) == LP_ERR_ARGUMENT);
+
+    // Saved and opened again.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(fieldValues(doc, "name") == Values{"Hola \xC3\x91u (1)"});
+        CHECK(fieldValues(doc, "color") == Values{"Red"});
+        CHECK(fieldValues(doc, "size") == Values{"m"});
+        CHECK((fieldValues(doc, "tags") == Values{"a", "c"}));
+        Shot s(doc);
+        CHECK(s.dark(10, 160, 190, 190) > 30);
+        CHECK(s.r(60, 130) > 200);
+        lp_document_close(doc);
+    }
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: undo and redo of annotations and form fields, before and after saving") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo.pdf";
+    const std::string original = twoPages(false);
+    writeFile(path, original);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    int page = 7;
+    CHECK(lp_document_undo(doc, &page) == LP_ERR_ARGUMENT);
+    CHECK(page == -1);
+    CHECK(lp_document_redo(doc, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo(nullptr, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(nullptr) == 0);
+
+    // Ink on page 1: taken back, made again.
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 1;
+    st.width = 6;
+    lp_ink_stroke s{kLine, nullptr, 3};
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_undo_count(doc) == 1);
+    const uint64_t g = lp_document_page_generation(doc, 1);
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK(page == 1);
+    CHECK(lp_document_page_generation(doc, 1) > g);
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    CHECK(annots(doc, 1).empty());
+    CHECK(!lp_document_is_dirty(doc));  // back as opened
+    CHECK(lp_document_undo_count(doc) == 0);
+    CHECK(lp_document_redo_count(doc) == 1);
+    CHECK(lp_document_redo(doc, &page) == LP_OK);
+    CHECK(page == 1);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+    CHECK(annots(doc, 1).size() == 1);
+    CHECK(lp_document_is_dirty(doc));
+
+    // Restyled, then restyle taken back: red again; a failed edit leaves no step.
+    lp_ink_style blue;
+    lp_ink_style_init(&blue);
+    blue.color[2] = 1;
+    blue.width = 6;
+    CHECK(lp_document_set_ink_style(doc, 1, id, &blue) == LP_OK);
+    CHECK(bluish(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_set_ink_style(doc, 1, "lp-nobody", &blue) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(doc) == 2);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+
+    // Saved; then the ink taken back: gone from the next save.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(!lp_document_is_dirty(doc));
+    CHECK(lp_document_undo_count(doc) == 1);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_is_dirty(doc));
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(annots(doc, 1).empty());
+    CHECK(white(pixelAt(doc, 1, 50, 50)));
+    // Made again (a step kept by this document only: none after reopening).
+    CHECK(lp_document_redo_count(doc) == 0);
+    lp_document_close(doc);
+
+    // Again with the history in one session: ink saved, taken back, saved, made again, saved.
+    writeFile(path, original);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    // A new edit drops what could be made again.
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_redo_count(doc) == 1);
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, id, sizeof id) == LP_OK);
+    CHECK(lp_document_redo_count(doc) == 0);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(annots(doc, 0).empty());
+    CHECK(annots(doc, 1).size() == 1);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: undo of markup and form values") {
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo-form.pdf";
+    writeFile(path, formPage());
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_set_field(doc, "name", "first") == LP_OK);
+    CHECK(lp_document_set_field(doc, "name", "second") == LP_OK);
+    CHECK(lp_document_set_field(doc, "color", "Blue") == LP_OK);
+    CHECK(lp_document_set_field(doc, "size", "XL") == LP_ERR_ARGUMENT);
+    CHECK(lp_document_undo_count(doc) == 3);
+    int page = -1;
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK(page == 0);
+    CHECK(fieldValues(doc, "color").empty());
+    CHECK(Shot(doc).marked(80, 120, 100, 140) == 0);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name") == Values{"first"});
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name").empty());
+    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+    CHECK(!lp_document_is_dirty(doc));
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(fieldValues(doc, "name") == Values{"second"});
+
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 20, m.y0 = 20, m.x1 = 60, m.y1 = 60;
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+    m.color[0] = 0, m.color[2] = 1;
+    CHECK(lp_document_set_markup(doc, 0, id, &m) == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, id, "note") == LP_OK);
+    CHECK(Shot(doc).b(20, 40) > 200);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the comment
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the colour
+    CHECK(Shot(doc).r(20, 40) > 200);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the square
+    CHECK(Shot(doc).marked(15, 15, 65, 65) == 0);
+    CHECK(lp_document_delete_annot(doc, 0, id) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_redo_count(doc) == 3);
+    for (int i = 0; i < 3; ++i) CHECK(lp_document_redo(doc, nullptr) == LP_OK);
+    CHECK(Shot(doc).b(20, 40) > 200);
+    CHECK(lp_document_delete_annot(doc, 0, id) == LP_OK);
+    CHECK(Shot(doc).marked(15, 15, 65, 65) == 0);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);  // the deletion
+    CHECK(Shot(doc).b(20, 40) > 200);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") {
+    struct F {
+        const unsigned char* data;
+        size_t size;
+        const char* name;
+    } files[] = {
+        {kPdfRc4_40, sizeof kPdfRc4_40, "RC4 40"},
+        {kPdfRc4_128, sizeof kPdfRc4_128, "RC4 128"},
+        {kPdfAes128, sizeof kPdfAes128, "AES 128"},
+        {kPdfAes256, sizeof kPdfAes256, "AES 256"},
+    };
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    for (const F& f : files)
+        for (const char* pw : {"user", "owner"}) {
+            const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-encrypted.pdf";
+            writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
+            lp_document* doc = nullptr;
+            CHECK(lp_document_open_file(ctx, path.c_str(), pw, &doc) == LP_OK);
+            if (!doc) continue;
+            lp_page_box box;
+            lp_page_box_init(&box);
+            CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
+            // A filled square in the middle of the page, with a comment (an encrypted string and stream).
+            lp_markup m;
+            lp_markup_init(&m, LP_MARKUP_SQUARE);
+            const double cx = (box.x0 + box.x1) / 2, cy = (box.y0 + box.y1) / 2;
+            m.x0 = cx - 20, m.y0 = cy - 20, m.x1 = cx + 20, m.y1 = cy + 20;
+            m.has_fill = 1;
+            m.fill[0] = 1, m.fill[1] = 0, m.fill[2] = 0;
+            m.contents = "Cifrado \xC3\xB1 (ok)";
+            char id[LP_ANNOT_ID_MAX];
+            CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+            CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+            lp_document_close(doc);
+            doc = nullptr;
+            // Still encrypted: no password, no document.
+            CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_ERR_PASSWORD);
+            CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+            if (!doc) continue;
+            lp_document_info info;
+            lp_document_info_init(&info);
+            CHECK(lp_document_get_info(doc, &info) == LP_OK);
+            CHECK(info.encrypted);
+            const std::vector<AnnotInfo> a = annotInfos(doc);
+            CHECK(a.size() == 1);
+            if (a.size() == 1) {
+                CHECK(a[0].type == "Square");
+                CHECK(a[0].contents == "Cifrado \xC3\xB1 (ok)");
+            }
+            // The appearance stream decrypts: the square is drawn red.
+            lp_page* page = nullptr;
+            CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+            if (page) {
+                std::vector<uint32_t> px(1);
+                lp_bitmap b{px.data(), 1, 1, 4, LP_RGBA8};
+                lp_render_params rp;
+                lp_render_params_init(&rp);
+                const double mt[6] = {1, 0, 0, -1, -cx, cy + 1};
+                std::memcpy(rp.matrix, mt, sizeof mt);
+                CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+                CHECK(reddish(px[0]));
+                lp_page_close(page);
+            }
+            // And edited again: a second save over the first.
+            CHECK(lp_document_set_annot_contents(doc, 0, id, "again") == LP_OK);
+            CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+            lp_document_close(doc);
+            CHECK(lp_document_open_file(ctx, path.c_str(), "owner", &doc) == LP_OK);
+            if (doc) {
+                const std::vector<AnnotInfo> b = annotInfos(doc);
+                CHECK(b.size() == 1 && b[0].contents == "again");
+                lp_document_close(doc);
+            }
+        }
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+std::string pageText(lp_document* doc, int index) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return "<no page>";
+    lp_text* t = nullptr;
+    std::string s;
+    if (lp_page_text(page, &t) == LP_OK) {
+        const size_t n = lp_text_utf8(t, 0, lp_text_count(t), nullptr, 0);
+        s.resize(n + 1);
+        lp_text_utf8(t, 0, lp_text_count(t), s.data(), s.size());
+        s.resize(n);
+        lp_text_close(t);
+    }
+    lp_page_close(page);
+    return s;
+}
+
+size_t count(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("edit: a copy written anew, from damaged, updated and encrypted documents") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy-src.pdf";
+    const std::string copy = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy.pdf";
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 1;
+    st.width = 6;
+    lp_ink_stroke s{kLine, nullptr, 3};
+
+    // Damaged: edited, not appended to, saved as a copy that opens without repairs.
+    std::string pdf = twoPages(false);
+    pdf.replace(pdf.find("startxref") + 10, 1, "9");
+    writeFile(path, pdf);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_repairs(doc, nullptr, 0) > 0);
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_ERR_READ_ONLY);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    CHECK(lp_document_is_dirty(doc));  // the document still stands for the damaged file
+    CHECK(readFile(path) == pdf);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        CHECK(annots(doc, 0).size() == 1);
+        CHECK(reddish(pixelAt(doc, 0, 50, 50)));
+        lp_document_close(doc);
+    }
+
+    // A page tree with a page listed twice, a loop and a wrong count: the copy has a sound tree with the same pages.
+    {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R 3 0 R 2 0 R 4 0 R] /Count 7 /MediaBox [0 0 100 100] /Rotate 90 >>");
+        b.add("<< /Type /Page /Parent 2 0 R >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 80] >>");
+        writeFile(path, b.build());
+    }
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_complete_pages(doc) == LP_OK);
+    CHECK(lp_document_repairs(doc, nullptr, 0) > 0);
+    lp_document_info before;
+    lp_document_info_init(&before);
+    lp_document_get_info(doc, &before);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_complete_pages(doc) == LP_OK);
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        lp_document_info after;
+        lp_document_info_init(&after);
+        lp_document_get_info(doc, &after);
+        CHECK(after.page_count == before.page_count);
+        lp_page_box box;
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
+        CHECK(box.x1 == 100 && box.rotate == 90);  // inherited, now its own
+        CHECK(lp_document_page_box(doc, after.page_count - 1, &box) == LP_OK);
+        CHECK(box.x1 == 50 && box.y1 == 80);
+        lp_document_close(doc);
+    }
+
+    // Updated twice: the copy has one revision and the same content.
+    writeFile(path, twoPages(true));
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 1, &s, 1, &st, nullptr, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    lp_document_close(doc);
+    const std::string written = readFile(copy);
+    CHECK(count(written, "%%EOF") == 1);
+    CHECK(count(written, "startxref") == 1);
+    CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        CHECK(annots(doc, 0).size() == 1 && annots(doc, 1).size() == 1);
+        CHECK(reddish(pixelAt(doc, 1, 50, 50)));
+        lp_document_close(doc);
+    }
+
+    // Encrypted: kept encrypted, or written plain on request; the page text reads the same.
+    struct F {
+        const unsigned char* data;
+        size_t size;
+    } files[] = {{kPdfRc4_40, sizeof kPdfRc4_40},
+                 {kPdfRc4_128, sizeof kPdfRc4_128},
+                 {kPdfAes128, sizeof kPdfAes128},
+                 {kPdfAes256, sizeof kPdfAes256}};
+    for (const F& f : files) {
+        writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
+        CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+        if (!doc) continue;
+        const std::string text = pageText(doc, 0);
+        CHECK(!text.empty());
+        lp_markup m;
+        lp_markup_init(&m, LP_MARKUP_NOTE);
+        const float pt[2] = {10, 10};
+        m.points = pt, m.point_count = 1;
+        m.contents = "secreto";
+        CHECK(lp_document_add_markup(doc, 0, &m, nullptr, 0) == LP_OK);
+        CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+        lp_document* again = nullptr;
+        CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &again) == LP_ERR_PASSWORD);
+        CHECK(lp_document_open_file(ctx, copy.c_str(), "owner", &again) == LP_OK);
+        if (again) {
+            CHECK(pageText(again, 0) == text);
+            const std::vector<AnnotInfo> a = annotInfos(again);
+            CHECK(a.size() == 1 && a[0].contents == "secreto");
+            lp_document_close(again);
+        }
+        CHECK(lp_document_save_copy(doc, copy.c_str(), LP_SAVE_DECRYPT) == LP_OK);
+        CHECK(readFile(copy).find("secreto") != std::string::npos);  // in the clear
+        CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &again) == LP_OK);
+        if (again) {
+            lp_document_info info;
+            lp_document_info_init(&info);
+            CHECK(lp_document_get_info(again, &info) == LP_OK);
+            CHECK(!info.encrypted);
+            CHECK(pageText(again, 0) == text);
+            CHECK(annotInfos(again).size() == 1);
+            lp_document_close(again);
+        }
+        lp_document_close(doc);
+    }
+    CHECK(lp_document_save_copy(nullptr, copy.c_str(), 0) == LP_ERR_ARGUMENT);
+    lp_context_destroy(ctx);
+}

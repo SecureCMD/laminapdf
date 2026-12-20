@@ -18,10 +18,16 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.InkBlend
+import com.securecmd.laminapdf.InkStroke
+import com.securecmd.laminapdf.InkStyle
 import com.securecmd.laminapdf.LaminaException
 import com.securecmd.laminapdf.LaminaPdf
 import com.securecmd.laminapdf.Layers
+import com.securecmd.laminapdf.LineEnding
 import com.securecmd.laminapdf.Look
+import com.securecmd.laminapdf.Markup
+import com.securecmd.laminapdf.MarkupKind
 import com.securecmd.laminapdf.Page
 import com.securecmd.laminapdf.PageBox
 import com.securecmd.laminapdf.PageLayout
@@ -1592,6 +1598,388 @@ private fun testFileState(ctx: Context, dir: File) {
     file.delete()
 }
 
+// The pixel at page point (x, y) of a 600 x 800 page drawn 60 pixels wide, as 0xAARRGGBB.
+private fun editPixel(doc: Document, index: Int, x: Int, y: Int): Int =
+    doc.loadPage(index).use { it.render(60).argb()[(800 - y) / 10 * 60 + x / 10] }
+
+private fun reddish(p: Int) = (p shr 16 and 0xFF) > 200 && (p shr 8 and 0xFF) < 80 && (p and 0xFF) < 80
+
+private fun bluish(p: Int) = (p shr 16 and 0xFF) < 80 && (p and 0xFF) > 200
+
+private fun white(p: Int) = p == 0xFFFFFFFF.toInt()
+
+private fun annotsOf(doc: Document, index: Int) = doc.loadPage(index).use { it.annotations() }
+
+private fun testEditing(ctx: Context, dir: File) {
+    val original = pages(listOf("", ""), "")
+    val file = File(dir, "kotlin-edit.pdf")
+    file.writeBytes(original)
+    val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
+    val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
+    val id: String
+    ctx.open(file.path).use { doc ->
+        check(!doc.isDirty && white(editPixel(doc, 0, 300, 400)), "unedited document")
+        val g0 = doc.generation
+        val pg1 = doc.pageGeneration(1)
+        val before = doc.loadPage(0)
+        val fingerprint = doc.fingerprint
+        id = doc.addInk(0, listOf(line), red)
+        check(id.startsWith("lp-") && id.length == 19, "ink id $id")
+        check(doc.isDirty, "dirty after an edit")
+        check(doc.generation > g0, "document generation after an edit")
+        check(doc.pageGeneration(0) > 0 && doc.pageGeneration(0) != before.generation, "page generation after an edit")
+        check(doc.pageGeneration(1) == pg1, "generation of another page")
+        check(before.annotations().isEmpty(), "a page loaded before the edit is unchanged")
+        before.close()
+        doc.loadPage(0).use { check(it.generation == doc.pageGeneration(0), "generation of a page loaded again") }
+        val list = annotsOf(doc, 0)
+        check(list.size == 1 && list[0].type == "Ink" && list[0].name == id && list[0].color == Rgb(1f, 0f, 0f),
+            "ink annotation $list")
+        check(reddish(editPixel(doc, 0, 300, 400)), "ink drawn")
+        check(white(editPixel(doc, 0, 300, 600)) && white(editPixel(doc, 1, 300, 400)), "ink only where drawn")
+
+        // Saved in place: the old bytes stay, the update is appended.
+        val g1 = doc.generation
+        doc.save(file.path)
+        check(!doc.isDirty && doc.generation > g1, "clean after saving")
+        check(doc.fileState == FileState.UNCHANGED, "file state after saving: ${doc.fileState}")
+        check(doc.fingerprint != fingerprint, "fingerprint after saving")
+        val after = file.readBytes()
+        check(after.size > original.size && after.copyOf(original.size).contentEquals(original), "saved in place")
+        ctx.open(file.path).use { again ->
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink annotation after reopening")
+            check(reddish(editPixel(again, 0, 300, 400)), "ink drawn after reopening")
+        }
+
+        // Restyled: the same id, blue now.
+        doc.setInkStyle(0, id, red.copy(color = Rgb(0f, 0f, 1f)))
+        check(bluish(editPixel(doc, 0, 300, 400)), "ink restyled")
+        check(annotsOf(doc, 0).map { it.name } == listOf(id), "restyled ink keeps its id")
+        expectStatus(Status.ARGUMENT, "restyle of an unknown id") { doc.setInkStyle(0, "lp-none", red) }
+
+        // Removed, and saved whole to another file.
+        doc.deleteAnnotation(0, id)
+        check(annotsOf(doc, 0).isEmpty() && white(editPixel(doc, 0, 300, 400)), "ink removed")
+        expectStatus(Status.ARGUMENT, "removal of an unknown id") { doc.deleteAnnotation(0, id) }
+        val copy = File(dir, "kotlin-edit-copy.pdf")
+        copy.delete()
+        doc.save(copy.path)
+        check(file.readBytes().contentEquals(after), "the first file is left as it was")
+        ctx.open(copy.path).use { again ->
+            check(annotsOf(again, 0).isEmpty() && white(editPixel(again, 0, 300, 400)), "removal saved")
+        }
+        copy.delete()
+
+        // Pressure and a highlighter, several strokes.
+        val pen = InkStroke(floatArrayOf(100f, 200f, 500f, 200f), floatArrayOf(10f, 60f))
+        val marker = InkStyle(Rgb(1f, 1f, 0f), width = 50f, opacity = 0.5f, blend = InkBlend.MULTIPLY)
+        val two = doc.addInk(1, listOf(pen, line), marker)
+        check(two != id && annotsOf(doc, 1).map { it.name } == listOf(two), "second ink annotation")
+        val over = editPixel(doc, 1, 300, 400)
+        check((over shr 16 and 0xFF) == 255 && (over shr 8 and 0xFF) == 255 && (over and 0xFF) in 100..150,
+            "highlighter over white: ${"%08x".format(over)}")
+
+        // Bad input.
+        expectThrows<IllegalArgumentException>("stroke of an odd number of values") { InkStroke(floatArrayOf(1f)) }
+        expectThrows<IllegalArgumentException>("stroke without points") { InkStroke(FloatArray(0)) }
+        expectThrows<IllegalArgumentException>("widths not one per point") {
+            InkStroke(floatArrayOf(1f, 2f, 3f, 4f), floatArrayOf(1f))
+        }
+        expectStatus(Status.ARGUMENT, "no strokes") { doc.addInk(0, emptyList()) }
+        expectStatus(Status.ARGUMENT, "width 0") { doc.addInk(0, listOf(line), InkStyle(width = 0f)) }
+        expectStatus(Status.ARGUMENT, "point not finite") { doc.addInk(0, listOf(InkStroke(floatArrayOf(0f, Float.NaN)))) }
+        expectStatus(Status.ARGUMENT, "page out of range") { doc.addInk(2, listOf(line)) }
+        expectStatus(Status.ARGUMENT, "bad descriptor") { doc.saveFd(-1) }
+        expectThrows<IllegalArgumentException>("NUL in an id") { doc.deleteAnnotation(0, "a\u0000b") }
+    }
+
+    // Saved through a descriptor.
+    if (!System.getProperty("os.name").orEmpty().startsWith("Windows")) {
+        file.writeBytes(original)
+        RandomAccessFile(file, "rw").use { raf ->
+            val fd = descriptorOf(raf.fd)
+            check(fd != null, "file descriptor accessible")
+            if (fd != null) {
+                ctx.openFd(fd).use { doc ->
+                    doc.addInk(0, listOf(line), red)
+                    doc.saveFd(fd, append = true)
+                    check(!doc.isDirty, "clean after saving to a descriptor")
+                }
+            }
+        }
+        val after = file.readBytes()
+        check(after.size > original.size && after.copyOf(original.size).contentEquals(original), "appended to a descriptor")
+        ctx.open(after).use { check(reddish(editPixel(it, 0, 300, 400)), "ink saved through a descriptor") }
+    }
+    file.delete()
+
+    // An encrypted document whose permissions do not allow annotations takes none with the user password.
+    ctx.open(encryptedPdf(), "secret").use { doc ->
+        val g = doc.generation
+        expectStatus(Status.READ_ONLY, "ink without the permission") { doc.addInk(0, listOf(line)) }
+        expectStatus(Status.READ_ONLY, "removal without the permission") { doc.deleteAnnotation(0, "x") }
+        check(!doc.isDirty && doc.generation == g, "encrypted document unchanged")
+    }
+    // With the owner password it does.
+    ctx.open(encryptedPdf(), "owner").use { doc ->
+        doc.addInk(0, listOf(line))
+        check(doc.isDirty && annotsOf(doc, 0).size == 1, "ink with the owner password")
+    }
+}
+
+private fun testSaveCopy(ctx: Context, dir: File) {
+    val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
+    val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
+    val file = File(dir, "kotlin-copy-src.pdf")
+    val copy = File(dir, "kotlin-copy.pdf")
+    val original = pages(listOf("", ""), "")
+    file.writeBytes(original)
+    copy.delete()
+
+    // A copy has the edits; the document still stands for its file, edits unsaved.
+    ctx.open(file.path).use { doc ->
+        val id = doc.addInk(0, listOf(line), red)
+        doc.saveCopy(copy.path)
+        check(doc.isDirty, "dirty after saving a copy")
+        check(file.readBytes().contentEquals(original), "original file untouched by a copy")
+        ctx.open(copy.path).use { again ->
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the copy")
+            check(reddish(editPixel(again, 0, 300, 400)), "ink drawn in the copy")
+        }
+        expectStatus(Status.IO, "copy to a missing directory") {
+            doc.saveCopy(File(File(dir, "no-such-dir"), "x.pdf").path)
+        }
+        expectThrows<IllegalArgumentException>("NUL in a copy path") { doc.saveCopy("a\u0000b.pdf") }
+    }
+    copy.delete()
+    file.delete()
+
+    // An encrypted copy keeps its passwords, unless decrypted.
+    val plain = File(dir, "kotlin-copy-plain.pdf")
+    plain.delete()
+    ctx.open(encryptedPdf(), "owner").use { doc ->
+        val id = doc.addInk(0, listOf(line), red)
+        doc.saveCopy(copy.path)
+        doc.saveCopy(plain.path, decrypt = true)
+        expectStatus(Status.PASSWORD, "encrypted copy without a password") { ctx.open(copy.path) }
+        ctx.open(copy.path, "secret").use { again ->
+            check(again.info.encrypted && again.info.permissions == -44, "encrypted copy info ${again.info}")
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the encrypted copy")
+            again.loadPage(0).use { page ->
+                page.text().use { check(it.string().contains("Confidential widget"), "text of the encrypted copy") }
+            }
+        }
+        ctx.open(plain.path).use { again ->
+            check(!again.info.encrypted, "decrypted copy info ${again.info}")
+            check(annotsOf(again, 0).map { it.name } == listOf(id), "ink in the decrypted copy")
+            again.loadPage(0).use { page ->
+                page.text().use { check(it.string().contains("Confidential widget"), "text of the decrypted copy") }
+            }
+        }
+    }
+    copy.delete()
+    plain.delete()
+}
+
+private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
+
+private fun testMarkup(ctx: Context) {
+    // Defaults per kind.
+    check(Markup.of(MarkupKind.HIGHLIGHT).color == Rgb(1f, 0.9f, 0.2f) && Markup.of(MarkupKind.HIGHLIGHT).width == 1f,
+        "highlight defaults")
+    check(Markup.of(MarkupKind.FREE_TEXT).width == 0f && Markup.of(MarkupKind.FREE_TEXT).color == Rgb(0f, 0f, 0f),
+        "free text defaults")
+    check(Markup.of(MarkupKind.STAMP).text == "Approved" && Markup.of(MarkupKind.STAMP).width == 2f, "stamp defaults")
+    check(Markup.of(MarkupKind.LINE).fontSize == 12f && Markup.of(MarkupKind.LINE).fill == null, "line defaults")
+    check(Markup(MarkupKind.LINE, points = floatArrayOf(1f, 2f, 3f, 4f)) ==
+        Markup(MarkupKind.LINE, points = floatArrayOf(1f, 2f, 3f, 4f)), "markup equality")
+    expectThrows<IllegalArgumentException>("points of an odd number of values") {
+        Markup(MarkupKind.LINE, points = floatArrayOf(1f))
+    }
+
+    ctx.open(pages(listOf("", ""), "")).use { doc ->
+        val quad = Quad(100.0, 600.0, 300.0, 600.0, 300.0, 620.0, 100.0, 620.0)
+        val comment = "Nota: \u00f1and\u00fa \u2713 \u65e5\u672c"
+        val hl = doc.addMarkup(0, Markup(MarkupKind.HIGHLIGHT, quads = listOf(quad), contents = comment, author = "Ana"))
+        check(hl.startsWith("lp-") && doc.isDirty, "highlight id $hl")
+        val h = annotsOf(doc, 0).singleOrNull()
+        check(h != null && h.type == "Highlight" && h.name == hl && h.contents == comment && h.author == "Ana",
+            "highlight read back: $h")
+        val q = h?.quads?.singleOrNull()
+        check(q != null && near(q.x0, 100.0) && near(q.y0, 600.0) && near(q.x2, 300.0) && near(q.y2, 620.0),
+            "highlight quad: $q")
+        val over = editPixel(doc, 0, 200, 610)
+        check((over shr 16 and 0xFF) > 200 && (over and 0xFF) < 120, "highlight drawn: ${"%08x".format(over)}")
+
+        val note = doc.addMarkup(0, Markup(MarkupKind.NOTE, points = floatArrayOf(50f, 750f), contents = "Revisar"))
+        val ft = doc.addMarkup(0, Markup(MarkupKind.FREE_TEXT, x0 = 100.0, y0 = 300.0, x1 = 400.0, y1 = 360.0,
+            text = "Hola", fill = Rgb(0.85f, 0.9f, 1f)))
+        var list = annotsOf(doc, 0)
+        check(list.firstOrNull { it.name == note }?.let { it.type == "Text" && it.contents == "Revisar" } == true,
+            "note read back: $list")
+        check(list.firstOrNull { it.name == ft }?.let { it.type == "FreeText" && it.contents == "Hola" } == true,
+            "free text read back: $list")
+
+        // Comments changed: free text shows its comment.
+        doc.setAnnotationContents(0, ft, "Adi\u00f3s")
+        doc.setAnnotationContents(0, hl, null)
+        list = annotsOf(doc, 0)
+        check(list.firstOrNull { it.name == ft }?.contents == "Adi\u00f3s", "free text contents changed: $list")
+        check(list.firstOrNull { it.name == hl }?.contents == "", "highlight contents removed: $list")
+
+        // Changed in place: same kind, same id.
+        doc.setMarkup(0, ft, Markup(MarkupKind.FREE_TEXT, x0 = 100.0, y0 = 300.0, x1 = 400.0, y1 = 360.0,
+            text = "Otra", fontSize = 18f))
+        list = annotsOf(doc, 0)
+        check(list.size == 3 && list.firstOrNull { it.name == ft }?.contents == "Otra", "free text changed: $list")
+
+        // The other kinds.
+        val others = listOf(
+            Markup(MarkupKind.UNDERLINE, quads = listOf(quad)),
+            Markup(MarkupKind.STRIKE_OUT, quads = listOf(quad)),
+            Markup(MarkupKind.SQUIGGLY, quads = listOf(quad)),
+            Markup(MarkupKind.LINE, points = floatArrayOf(100f, 200f, 300f, 200f), width = 2f,
+                lineEnd = LineEnding.CLOSED_ARROW),
+            Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0, fill = Rgb(0f, 0.8f, 0f)),
+            Markup(MarkupKind.CIRCLE, x0 = 300.0, y0 = 100.0, x1 = 400.0, y1 = 150.0),
+            Markup(MarkupKind.POLYGON, points = floatArrayOf(450f, 100f, 550f, 100f, 500f, 180f)),
+            Markup(MarkupKind.POLYLINE, points = floatArrayOf(450f, 200f, 500f, 250f, 550f, 200f),
+                lineStart = LineEnding.OPEN_ARROW),
+            Markup(MarkupKind.STAMP, x0 = 400.0, y0 = 700.0, x1 = 550.0, y1 = 760.0),
+        )
+        val ids = others.map { doc.addMarkup(1, it) }
+        check(annotsOf(doc, 1).map { it.type } ==
+            listOf("Underline", "StrikeOut", "Squiggly", "Line", "Square", "Circle", "Polygon", "PolyLine", "Stamp") &&
+            annotsOf(doc, 1).map { it.name } == ids, "every kind added: ${annotsOf(doc, 1)}")
+
+        // Bad input.
+        expectStatus(Status.ARGUMENT, "markup of another kind") {
+            doc.setMarkup(0, hl, Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0))
+        }
+        expectStatus(Status.ARGUMENT, "highlight without quads") { doc.addMarkup(0, Markup.of(MarkupKind.HIGHLIGHT)) }
+        expectStatus(Status.ARGUMENT, "markup of an unknown id") { doc.setMarkup(0, "lp-none", Markup.of(MarkupKind.NOTE)) }
+        expectStatus(Status.ARGUMENT, "contents of an unknown id") { doc.setAnnotationContents(0, "lp-none", "x") }
+        expectStatus(Status.ARGUMENT, "opacity not finite") {
+            doc.addMarkup(0, Markup(MarkupKind.HIGHLIGHT, quads = listOf(quad), opacity = Float.NaN))
+        }
+        expectThrows<IllegalArgumentException>("NUL in contents") { doc.setAnnotationContents(0, hl, "a\u0000b") }
+        check(annotsOf(doc, 0).size == 3, "bad input changes nothing")
+    }
+
+    ctx.open(encryptedPdf(), "secret").use { doc ->
+        expectStatus(Status.READ_ONLY, "markup on an encrypted document") {
+            doc.addMarkup(0, Markup(MarkupKind.NOTE, points = floatArrayOf(10f, 10f)))
+        }
+    }
+}
+
+// A page with a text field, a check box, a combo box, a list with several selections and a signature field.
+private fun fillPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] " +
+        "/DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+    "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>", // 4
+    "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 160 190 190] /P 3 0 R >>", // 5
+    "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [10 120 30 140] /AS /Off " +
+        "/AP << /N << /Yes 10 0 R /Off 11 0 R >> >> >>", // 6
+    "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) " +
+        "/Opt [[(s) (Small)] [(m) (Medium)] [(l) (Large)]] /Rect [10 80 100 100] >>", // 7
+    "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (tags) /Opt [(a) (b) (c)] " +
+        "/Rect [110 40 190 100] /DA (/Helv 12 Tf 0 g) >>", // 8
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] >>", // 9
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", "0 1 0 rg 0 0 20 20 re f"), // 10
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", ""), // 11
+)
+
+private fun fieldValues(doc: Document, name: String): List<String>? = doc.formFields().firstOrNull { it.name == name }?.values
+
+private fun testFormFill(ctx: Context, dir: File) {
+    val file = File(dir, "kotlin-form-fill.pdf")
+    file.writeBytes(fillPdf())
+    ctx.open(file.path).use { doc ->
+        check(!doc.isDirty, "unfilled form")
+        doc.setField("name", "Hola \u00d1u (1)")
+        check(doc.isDirty, "dirty after setting a field")
+        check(fieldValues(doc, "name") == listOf("Hola \u00d1u (1)"), "text field set: ${fieldValues(doc, "name")}")
+        doc.setField("agree", "Yes")
+        check(fieldValues(doc, "agree") == listOf("Yes"), "check box on")
+        doc.setField("agree", null)
+        check(fieldValues(doc, "agree") == listOf("Off"), "check box off: ${fieldValues(doc, "agree")}")
+        doc.setField("agree", "Yes")
+        doc.setField("size", "Medium")
+        check(fieldValues(doc, "size") == listOf("m"), "combo box by display text: ${fieldValues(doc, "size")}")
+        doc.setField("size", "l")
+        check(fieldValues(doc, "size") == listOf("l"), "combo box by export value")
+        doc.setFieldValues("tags", listOf("a", "c"))
+        check(fieldValues(doc, "tags") == listOf("a", "c"), "list selections: ${fieldValues(doc, "tags")}")
+        doc.setFieldValues("tags", emptyList())
+        check(fieldValues(doc, "tags")?.isEmpty() == true, "list cleared")
+        doc.setFieldValues("tags", listOf("b", "c"))
+
+        // What cannot be set.
+        expectStatus(Status.ARGUMENT, "unknown field") { doc.setField("nobody", "x") }
+        expectStatus(Status.ARGUMENT, "unknown field, several values") { doc.setFieldValues("nobody", listOf("a")) }
+        expectStatus(Status.ARGUMENT, "value not among the options") { doc.setField("size", "XL") }
+        expectStatus(Status.ARGUMENT, "check box state it does not have") { doc.setField("agree", "Maybe") }
+        expectStatus(Status.ARGUMENT, "several values for a combo box") { doc.setFieldValues("size", listOf("s", "m")) }
+        expectStatus(Status.UNSUPPORTED, "signature field") { doc.setField("sig", "x") }
+        expectThrows<IllegalArgumentException>("NUL in a value") { doc.setField("name", "a\u0000b") }
+        expectThrows<IllegalArgumentException>("NUL in a list value") { doc.setFieldValues("tags", listOf("a\u0000")) }
+        check(fieldValues(doc, "size") == listOf("l") && fieldValues(doc, "tags") == listOf("b", "c"),
+            "bad input changes nothing")
+
+        doc.save(file.path)
+        check(!doc.isDirty, "clean after saving the form")
+    }
+    ctx.open(file.path).use { doc ->
+        check(fieldValues(doc, "name") == listOf("Hola \u00d1u (1)"), "text field after reopening")
+        check(fieldValues(doc, "agree") == listOf("Yes"), "check box after reopening")
+        check(fieldValues(doc, "size") == listOf("l"), "combo box after reopening")
+        check(fieldValues(doc, "tags") == listOf("b", "c"), "list after reopening: ${fieldValues(doc, "tags")}")
+    }
+    file.delete()
+}
+
+private fun testUndo(ctx: Context, dir: File) {
+    ctx.open(pages(listOf("", ""), "")).use { doc ->
+        check(doc.undoCount == 0 && doc.redoCount == 0, "no steps on a fresh document")
+        expectStatus(Status.ARGUMENT, "undo with nothing to take back") { doc.undo() }
+        expectStatus(Status.ARGUMENT, "redo with nothing to make again") { doc.redo() }
+        val id = doc.addInk(1, listOf(InkStroke(floatArrayOf(100f, 400f, 500f, 400f))), InkStyle(Rgb(1f, 0f, 0f), width = 40f))
+        check(doc.undoCount == 1, "one step after ink: ${doc.undoCount}")
+        val undone = doc.undo()
+        check(undone == 1, "undo returns the page: $undone")
+        check(annotsOf(doc, 1).isEmpty(), "ink gone after undo")
+        check(!doc.isDirty, "clean after undoing the only edit")
+        check(doc.undoCount == 0 && doc.redoCount == 1, "counts after undo")
+        val redone = doc.redo()
+        check(redone == 1, "redo returns the page: $redone")
+        check(annotsOf(doc, 1).map { it.name } == listOf(id), "ink back after redo")
+        check(doc.isDirty && doc.undoCount == 1 && doc.redoCount == 0, "state after redo")
+    }
+
+    val file = File(dir, "kotlin-undo.pdf")
+    file.writeBytes(fillPdf())
+    ctx.open(file.path).use { doc ->
+        doc.setField("name", "Hola")
+        check(fieldValues(doc, "name") == listOf("Hola"), "field set")
+        check(doc.undo() == 0, "undo of a field value returns its page")
+        check(fieldValues(doc, "name").isNullOrEmpty(), "field cleared by undo: ${fieldValues(doc, "name")}")
+        check(!doc.isDirty, "clean after undoing the field")
+        doc.redo()
+        check(fieldValues(doc, "name") == listOf("Hola"), "field set again by redo")
+
+        // Saved; undo after the save leaves edits to save again.
+        doc.save(file.path)
+        check(!doc.isDirty && doc.undoCount == 1, "clean after saving, step kept")
+        doc.undo()
+        check(doc.isDirty, "dirty after undo past a save")
+        check(fieldValues(doc, "name").isNullOrEmpty(), "field cleared after the save")
+    }
+    file.delete()
+}
+
 // A view settled over the first pages with the context's disk cache; returns its stats.
 private fun diskRun(ctx: Context, bytes: ByteArray) = ctx.open(bytes).use { doc ->
     val app = ViewApp()
@@ -1660,6 +2048,11 @@ fun main(args: Array<String>) {
             testReader(ctx)
             testFd(ctx, file)
             testFileState(ctx, dir)
+            testEditing(ctx, dir)
+            testSaveCopy(ctx, dir)
+            testMarkup(ctx)
+            testFormFill(ctx, dir)
+            testUndo(ctx, dir)
             testView(ctx)
         }
         testDiskCache(dir)

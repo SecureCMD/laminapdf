@@ -42,6 +42,8 @@ public struct LaminaError: Error, Sendable, CustomStringConvertible {
         case memory = 6
         /// The call's cancel token was fired.
         case cancelled = 7
+        /// The edit is not permitted by the encrypted document, or the damaged document takes no incremental save.
+        case readOnly = 8
         /// A status this version of the bindings does not know.
         case unknown = -1
     }

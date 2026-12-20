@@ -10,6 +10,9 @@
 
 namespace lamina {
 
+// The most bytes one filter produces from one stream; output beyond it is dropped and counted as damage.
+constexpr size_t kMaxDecoded = size_t(1) << 30;
+
 struct PredictorParams {
     int predictor = 1;
     int colors = 1;
@@ -20,14 +23,16 @@ struct PredictorParams {
 // zlib-wrapped deflate. Appends to 'out'. Returns false only if nothing could be decoded. 'damaged', when
 // given, is set when the data is invalid or ends before the deflate stream does (a missing or wrong
 // checksum after complete data does not count).
-bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr);
-void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int earlyChange = 1);
+bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr,
+                 size_t limit = kMaxDecoded);
+void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int earlyChange = 1, size_t limit = kMaxDecoded);
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
-void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
+void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t limit = kMaxDecoded);
 // Brotli (RFC 7932, PDF 2.0 BrotliDecode). Appends to 'out'; damaged or truncated data keeps what was decoded
 // before the damage and sets 'damaged' when given.
-bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr);
+bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr,
+                  size_t limit = kMaxDecoded);
 // TIFF predictor 2 and PNG predictors (10-15), in place.
 void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& p);
 

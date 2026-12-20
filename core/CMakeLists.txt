@@ -9,6 +9,8 @@ add_library(lamina_core STATIC
   syntax/inflate_par.cpp
   syntax/lexer.cpp
   syntax/security.cpp
+  syntax/writer.cpp
+  syntax/rewrite.cpp
   codec/ccitt.cpp
   codec/jbig2.cpp
   function/function.cpp
@@ -28,9 +30,13 @@ add_library(lamina_core STATIC
   nav/signatures.cpp
   nav/fonts.cpp
   nav/structure.cpp
+  nav/ink.cpp
+  nav/markup.cpp
+  nav/fieldap.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp
+  content/parlex.cpp
   displaylist/compact.cpp
   raster/raster.cpp
   raster/looks.cpp)

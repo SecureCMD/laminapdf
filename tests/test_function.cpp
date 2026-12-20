@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -325,4 +326,37 @@ TEST_CASE("function: PostScript with thousands of distinct constants") {
         for (int c = 0; c < 3; ++c) bad += !near(one[c], want[c]) || one[c] != batch[size_t(3 * i + c)];
     }
     CHECK(bad == 0);
+}
+
+TEST_CASE("function: PostScript with if and ifelse nested inside other branches") {
+    // Gradient stops picked by nested comparisons, as browsers write them.
+    const std::string prog =
+        "{pop dup 0 le {pop 0 0 0 0 0} if dup dup 0 gt exch 1 le and { dup .47099999 le { dup .22499999 "
+        "le { dup .081 le { 0 sub 0 exch 0 exch 0 exch .160493836 mul }{ dup .155000001 le { .081 sub 0 "
+        "exch 0 exch 0 exch .48648646 mul .013 add }{ .155000001 sub 0 exch 0 exch 0 exch .78571439 mul "
+        ".049 add } ifelse } ifelse }{ dup .35299999 le { dup .28999999 le { .22499999 sub 0 exch 0 exch "
+        "0 exch 1.09230769 mul .104 add }{ .28999999 sub 0 exch 0 exch 0 exch 1.33333361 mul .175 add } "
+        "ifelse }{ dup .412 le { .35299999 sub 0 exch 0 exch 0 exch 1.5762707 mul .259 add }{ .412 sub 0 "
+        "exch 0 exch 0 exch 1.66101718 mul .352 add } ifelse } ifelse } ifelse }{ dup .70999998 le { dup "
+        ".588 le { dup .52900004 le { .47099999 sub 0 exch 0 exch 0 exch 1.7241366 mul .45 add }{ "
+        ".52900004 sub 0 exch 0 exch 0 exch 1.66101801 mul .55 add } ifelse }{ dup .64699996 le { .588 "
+        "sub 0 exch 0 exch 0 exch 1.57627225 mul .648 add }{ .64699996 sub 0 exch 0 exch 0 exch "
+        "1.33333266 mul .741 add } ifelse } ifelse }{ dup .84500003 le { dup .77499998 le { .70999998 "
+        "sub 0 exch 0 exch 0 exch 1.09230828 mul .825 add }{ .77499998 sub 0 exch 0 exch 0 exch "
+        ".78571296 mul .896 add } ifelse }{ dup .91900003 le { .84500003 sub 0 exch 0 exch 0 exch "
+        ".48648667 mul .951 add }{ .91900003 sub 0 exch 0 exch 0 exch .16049403 mul .987 add } ifelse } "
+        "ifelse } ifelse } ifelse 0} if 0 gt {0 0 0 1} if dup abs 0.00001 lt{ pop pop pop pop 0 0 0 }{ "
+        "dup 3 1 roll div 4 1 roll dup 3 1 roll div 4 1 roll div 3 1 roll} ifelse }";
+    Fixture f(withFunctions({streamObj("/FunctionType 4 /Domain [-3.0634527 1.00797558 -2.2946429 .0029761791] "
+                                       "/Range [0 1 0 1 0 1]",
+                                       prog)}));
+    auto fn = f.fn(4);
+    CHECK(fn != nullptr);
+    if (!fn) return;
+    for (float x : {0.1f, 0.3f, 0.5f, 0.8f, 0.95f, -1.f}) {
+        const float in[2] = {x, -1.f};
+        float out[3] = {9, 9, 9};
+        fn->eval(in, out);
+        CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);
+    }
 }

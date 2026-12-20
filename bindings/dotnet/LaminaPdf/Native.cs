@@ -166,6 +166,8 @@ internal unsafe struct RenderParams
     public int levels;
     public int dither;
     public int dither_x, dither_y;
+    public int night_images;
+    public int scan_bold;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -338,6 +340,46 @@ internal struct AnnotNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct InkStyleNative
+{
+    public uint size;
+    public float r, g, b;
+    public float width;
+    public float opacity;
+    public int blend;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct InkStrokeNative
+{
+    public float* points;
+    public float* widths;
+    public int count;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct MarkupNative
+{
+    public uint size;
+    public int kind;
+    public QuadNative* quads;
+    public int quad_count;
+    public float* points;
+    public int point_count;
+    public double x0, y0, x1, y1;
+    public float r, g, b;
+    public float opacity;
+    public float width;
+    public int has_fill;
+    public float fill_r, fill_g, fill_b;
+    public int line_start, line_end;
+    public float font_size;
+    public byte* text;
+    public byte* contents;
+    public byte* author;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct AttachmentNative
 {
     public uint size;
@@ -493,6 +535,7 @@ internal unsafe struct ViewOptionsNative
     public delegate* unmanaged[Cdecl]<void*, void> wake;
     public void* user;
     public int disk_cache;
+    public int exact_scale;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -590,6 +633,13 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_document_get_info(DocumentHandle doc, ref DocumentInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_document_complete_pages(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial int lp_document_file_state(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial ulong lp_document_generation(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial ulong lp_document_page_generation(DocumentHandle doc, int page);
+    [LibraryImport(Lib)] internal static partial int lp_document_is_dirty(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial Status lp_document_undo(DocumentHandle doc, out int page);
+    [LibraryImport(Lib)] internal static partial Status lp_document_redo(DocumentHandle doc, out int page);
+    [LibraryImport(Lib)] internal static partial int lp_document_undo_count(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial int lp_document_redo_count(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial void lp_viewer_prefs_init(ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_viewer_prefs(DocumentHandle doc, ref ViewerPrefsNative prefs);
     [LibraryImport(Lib)] internal static partial Status lp_document_fingerprint(DocumentHandle doc, byte* out65);
@@ -617,6 +667,7 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_load_options_init(ref LoadOptions options);
     [LibraryImport(Lib)] internal static partial Status lp_page_load(DocumentHandle doc, int index, ref LoadOptions options, out PageHandle page);
     [LibraryImport(Lib)] internal static partial void lp_page_close(IntPtr page);
+    [LibraryImport(Lib)] internal static partial ulong lp_page_generation(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_box(PageHandle page, ref PageBoxNative box);
     [LibraryImport(Lib)] internal static partial void lp_render_params_init(ref RenderParams p);
     [LibraryImport(Lib)] internal static partial void lp_fit_matrix(ref PageBoxNative box, int width, double zoom, double* matrix);
@@ -710,6 +761,30 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int lp_annots_quads(AnnotsHandle annots, int index, QuadNative* quads, int cap);
     [LibraryImport(Lib)] internal static partial long lp_annots_file(AnnotsHandle annots, int index, byte* buf, nuint cap);
 
+    internal const int AnnotIdMax = 64;  // LP_ANNOT_ID_MAX
+    internal const uint SaveAppend = 1;  // LP_SAVE_APPEND
+    internal const uint SaveDecrypt = 2;  // LP_SAVE_DECRYPT
+    [LibraryImport(Lib)] internal static partial void lp_ink_style_init(ref InkStyleNative style);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_ink(DocumentHandle doc, int page, InkStrokeNative* strokes, int strokeCount,
+        ref InkStyleNative style, byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_ink_style(DocumentHandle doc, int page, string id, ref InkStyleNative style);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_delete_annot(DocumentHandle doc, int page, string id);
+    [LibraryImport(Lib)] internal static partial void lp_markup_init(ref MarkupNative markup, int kind);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_markup(DocumentHandle doc, int page, ref MarkupNative markup, byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_markup(DocumentHandle doc, int page, string id, ref MarkupNative markup);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_annot_contents(DocumentHandle doc, int page, string id, string? contents);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_save(DocumentHandle doc, string path);
+    [LibraryImport(Lib)] internal static partial Status lp_document_save_fd(DocumentHandle doc, int fd, uint flags);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
+
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);
     [LibraryImport(Lib)] internal static partial int lp_attachments_count(AttachmentsHandle attachments);
@@ -734,6 +809,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_form_option(IntPtr form, int index, int k, out IntPtr exportValue, out IntPtr display);
     [LibraryImport(Lib)] internal static partial void lp_field_widget_init(ref FieldWidgetNative widget);
     [LibraryImport(Lib)] internal static partial Status lp_form_widget(IntPtr form, int index, int k, ref FieldWidgetNative widget);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_field(DocumentHandle doc, string name, string? value);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_field_values(DocumentHandle doc, string name, byte** values, int count);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_signatures(DocumentHandle doc, out IntPtr sigs);
     [LibraryImport(Lib)] internal static partial void lp_signatures_close(IntPtr sigs);
@@ -825,6 +904,8 @@ internal static unsafe partial class Native
         Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);
         Probe<AnnotNative>(&lp_annot_init, nameof(AnnotNative), bad);
+        Probe<InkStyleNative>(&lp_ink_style_init, nameof(InkStyleNative), bad);
+        Probe<MarkupNative>(&MarkupInit, nameof(MarkupNative), bad);
         Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);
         Probe<FontNative>(&lp_font_init, nameof(FontNative), bad);
         Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);
@@ -845,9 +926,12 @@ internal static unsafe partial class Native
             if (sizeof(ViewTileNative) != 88) bad.Add($"{nameof(ViewTileNative)} {sizeof(ViewTileNative)}/88");
             if (sizeof(ViewDrawNative) != 40) bad.Add($"{nameof(ViewDrawNative)} {sizeof(ViewDrawNative)}/40");
             if (sizeof(ViewTileInfoNative) != 64) bad.Add($"{nameof(ViewTileInfoNative)} {sizeof(ViewTileInfoNative)}/64");
+            if (sizeof(InkStrokeNative) != 24) bad.Add($"{nameof(InkStrokeNative)} {sizeof(InkStrokeNative)}/24");
         }
         return bad;
     }
+
+    private static void MarkupInit(ref MarkupNative markup) => lp_markup_init(ref markup, 1);
 
     private static void Probe<T>(delegate*<ref T, void> init, string name, List<string> bad) where T : unmanaged
     {

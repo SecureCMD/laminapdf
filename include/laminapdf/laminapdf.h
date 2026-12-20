@@ -62,7 +62,8 @@ typedef enum lp_status {
     LP_ERR_PASSWORD = 4,    /* encrypted: the password is missing or wrong                               */
     LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
     LP_ERR_MEMORY = 6,
-    LP_ERR_CANCELLED = 7    /* the call's cancel token was fired                                         */
+    LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
+    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (damaged, or not permitted)          */
 } lp_status;
 
 /* Description of the last failure on the calling thread. Valid until the next call on this thread. */
@@ -152,6 +153,24 @@ typedef enum lp_file_state {
 /* Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close
    the document and open the file again to see the new version. */
 LP_API lp_file_state lp_document_file_state(lp_document* doc);
+/* Edit generations, readable from any thread without waiting for the document: the document's changes with
+   every edit and save, a page's with every edit of that page. A page loaded before an edit of it keeps
+   showing what it showed: load it again when lp_page_generation differs from the page's generation. Pages
+   beyond the page count known at open keep generation 0 and cannot be edited. */
+LP_API uint64_t lp_document_generation(const lp_document* doc);
+LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
+/* 1 when the document has edits not saved yet. */
+LP_API int lp_document_is_dirty(const lp_document* doc);
+/* Undo and redo. Every edit (annotations added, changed or deleted; form field values) is a step that
+   lp_document_undo takes back, newest first, and lp_document_redo makes again; a new edit drops the steps
+   that could be made again. Saving keeps them: a step taken back after a save is written by the next save.
+   'page' (NULL allowed) receives the page the step changed, or -1 when it changed none (a field without
+   widgets on known pages). LP_ERR_ARGUMENT when there is nothing to take back or to make again. */
+LP_API lp_status lp_document_undo(lp_document* doc, int* page);
+LP_API lp_status lp_document_redo(lp_document* doc, int* page);
+/* The steps lp_document_undo and lp_document_redo can take. */
+LP_API int lp_document_undo_count(lp_document* doc);
+LP_API int lp_document_redo_count(lp_document* doc);
 /* Reads the rest of the page tree, so that page_count is final. */
 LP_API lp_status lp_document_complete_pages(lp_document* doc);
 
@@ -279,6 +298,8 @@ typedef struct lp_load_options {
 LP_API void lp_load_options_init(lp_load_options* options);
 /* Interprets the page once. options may be NULL for the defaults. */
 LP_API lp_status lp_page_load(lp_document* doc, int index, const lp_load_options* options, lp_page** out);
+/* The page's generation when it was loaded (see lp_document_page_generation). */
+LP_API uint64_t lp_page_generation(const lp_page* page);
 LP_API void lp_page_close(lp_page* page);
 LP_API lp_status lp_page_get_box(const lp_page* page, lp_page_box* out);
 
@@ -340,7 +361,8 @@ typedef struct lp_render_params {
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
     /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
-    /* by images (a scan); contrast and levels act on the finished pixels, images included.                */
+    /* by images (a scan) or as night_images says; contrast and levels act on the finished pixels, images */
+    /* included.                                                                                          */
     uint32_t look;        /* LP_LOOK_* bits                                                               */
     uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
                           /* (default 0xFFFFFF: none); also applied to the background                     */
@@ -351,12 +373,20 @@ typedef struct lp_render_params {
     int dither;           /* LP_DITHER_*: how colours between levels are drawn                            */
     int dither_x, dither_y; /* where the bitmap's top-left pixel lies in the whole page image at this     */
                           /* scale: ordered dither and the colour panel's layer then line up across tiles  */
+    int night_images;     /* LP_NIGHT_IMAGES_*: which images LP_LOOK_NIGHT and paper act on                */
+    int scan_bold;        /* 0-100: on a scanned page shown inverted, dark strokes widened by up to one    */
+                          /* pixel first, so that light text on the dark page keeps its weight (default 50) */
 } lp_render_params;
 
 enum {
     LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
     LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
                              /* levels per channel                                                         */
+};
+enum {
+    LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
+    LP_NIGHT_IMAGES_INVERT = 1, /* every image inverted with the page                                         */
+    LP_NIGHT_IMAGES_KEEP = 2    /* no image inverted, scanned pages included                                  */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
@@ -737,6 +767,103 @@ LP_API int lp_annots_quads(const lp_annots* annots, int index, lp_quad* quads, i
    or it cannot be read. */
 LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, size_t cap);
 
+/* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
+   lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
+   creates and a save keeps. A document repaired on opening takes edits but only lp_document_save_copy saves them. An encrypted document is
+   saved encrypted, with its password and permissions; opened without the owner password it takes only the
+   edits its permissions allow: annotations with "modify annotations", field values with that or "fill in
+   forms" (LP_ERR_READ_ONLY otherwise). */
+enum { LP_INK_NORMAL = 0, LP_INK_MULTIPLY = 1 };  /* blend: a pen, or a highlighter */
+enum { LP_ANNOT_ID_MAX = 64 };                    /* bytes an id needs, with its terminating zero */
+
+typedef struct lp_ink_style {
+    uint32_t size;
+    float color[3];  /* RGB, 0..1                                                                      */
+    float width;     /* page units                                                                     */
+    float opacity;   /* 0..1                                                                           */
+    int blend;       /* LP_INK_NORMAL or LP_INK_MULTIPLY                                               */
+} lp_ink_style;
+
+typedef struct lp_ink_stroke {
+    const float* points; /* x, y pairs in page units (the space of lp_annot's rectangle)                */
+    const float* widths; /* one width per point (pen pressure), or NULL for the style's width           */
+    int count;           /* points                                                                     */
+} lp_ink_stroke;
+
+LP_API void lp_ink_style_init(lp_ink_style* style);
+/* Adds an ink annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_ink(lp_document* doc, int page, const lp_ink_stroke* strokes, int stroke_count,
+                                     const lp_ink_style* style, char* id, size_t cap);
+/* Draws an ink annotation again with another style (pressure kept, relative to the width). */
+LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const char* id, const lp_ink_style* style);
+/* Removes an annotation, with its popup, from a page. */
+LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
+
+/* Markup annotations other than ink, with their appearances. */
+enum {
+    LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */
+    LP_MARKUP_UNDERLINE = 2,
+    LP_MARKUP_STRIKEOUT = 3,
+    LP_MARKUP_SQUIGGLY = 4,
+    LP_MARKUP_NOTE = 5,      /* a sticky note: points holds its icon's top-left corner                        */
+    LP_MARKUP_FREE_TEXT = 6, /* text shown on the page: rectangle, text, font_size                           */
+    LP_MARKUP_LINE = 7,      /* points: its two ends                                                         */
+    LP_MARKUP_SQUARE = 8,    /* rectangle                                                                    */
+    LP_MARKUP_CIRCLE = 9,    /* rectangle: the ellipse inscribed in it                                       */
+    LP_MARKUP_POLYGON = 10,  /* points: the vertices (3 or more)                                             */
+    LP_MARKUP_POLYLINE = 11, /* points: the vertices (2 or more)                                             */
+    LP_MARKUP_STAMP = 12     /* rectangle and text                                                           */
+};
+enum { LP_LINE_END_NONE = 0, LP_LINE_END_OPEN_ARROW, LP_LINE_END_CLOSED_ARROW, LP_LINE_END_CIRCLE, LP_LINE_END_SQUARE };
+
+typedef struct lp_markup {
+    uint32_t size;
+    int kind;                /* LP_MARKUP_*                                                                  */
+    const lp_quad* quads;    /* text markup: the text's quads, as lp_text_quads gives them                  */
+    int quad_count;
+    const float* points;     /* x, y pairs in page units                                                     */
+    int point_count;
+    double x0, y0, x1, y1;   /* the rectangle, page units                                                    */
+    float color[3];          /* RGB 0..1: the mark, the line or border, the text                             */
+    float opacity;           /* 0..1                                                                         */
+    float width;             /* lines and borders, page units (0: no border on free text and stamps)         */
+    int has_fill;            /* shapes, closed line endings, free text: filled with fill                     */
+    float fill[3];
+    int line_start, line_end; /* LP_LINE_END_*, lines and polylines                                          */
+    float font_size;         /* free text                                                                    */
+    const char* text;        /* free text and stamp: the text shown (UTF-8; drawn in Helvetica, characters   */
+                             /* outside Windows-1252 as '?')                                                 */
+    const char* contents;    /* the comment (UTF-8), or NULL                                                 */
+    const char* author;      /* or NULL                                                                      */
+} lp_markup;
+
+/* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text),
+   opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved". */
+LP_API void lp_markup_init(lp_markup* markup, int kind);
+/* Adds a markup annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_markup(lp_document* doc, int page, const lp_markup* markup, char* id, size_t cap);
+/* Replaces a markup annotation's shape, style and texts (the kind stays the same); its id, replies, popup and
+   creation date are kept. */
+LP_API lp_status lp_document_set_markup(lp_document* doc, int page, const char* id, const lp_markup* markup);
+/* Sets the comment (/Contents, UTF-8) of any annotation of the page; NULL or "" removes it. */
+LP_API lp_status lp_document_set_annot_contents(lp_document* doc, int page, const char* id, const char* contents);
+
+enum { LP_SAVE_APPEND = 1, LP_SAVE_DECRYPT = 2 };
+/* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are
+   appended, so signatures stay valid. The file the document was opened from is appended to in place
+   (LP_ERR_IO if it changed on disk); any other path gets the whole file. The document then stands for the
+   file written. */
+LP_API lp_status lp_document_save(lp_document* doc, const char* path);
+/* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
+   size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
+LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
+   cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier
+   revisions and the signatures over them are not kept. An encrypted document stays encrypted with its
+   passwords and permissions unless 'flags' has LP_SAVE_DECRYPT. The document keeps standing for the file it
+   was opened from, with its edits unsaved there. */
+LP_API lp_status lp_document_save_copy(lp_document* doc, const char* path, uint32_t flags);
+
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;
 
@@ -894,6 +1021,17 @@ LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const cha
                                 const char** display);
 LP_API void lp_field_widget_init(lp_field_widget* widget);
 LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
+
+/* Sets a field's value by its fully qualified name and draws its widgets again; the document becomes dirty.
+   A text field takes the text (UTF-8; cut to its maximum length); a check box or radio group the state name of
+   the button to turn on, or "Off" (or "" or NULL) for none; a combo box or list an option's export value or
+   display text, or any text for an editable combo box; "" or NULL clears it. Scripts are not run: a value a
+   script would compute or reformat is not updated. Read-only fields can be set too. LP_ERR_ARGUMENT for an
+   unknown field or a value the field does not take, LP_ERR_UNSUPPORTED for push buttons and signatures. */
+LP_API lp_status lp_document_set_field(lp_document* doc, const char* name, const char* value);
+/* Several values: a list that allows several selections (LP_FIELD_MULTISELECT). count 0 clears the field. */
+LP_API lp_status lp_document_set_field_values(lp_document* doc, const char* name, const char* const* values,
+                                              int count);
 
 /* ---- signatures ------------------------------------------------------------------------------------- */
 
@@ -1108,6 +1246,8 @@ typedef struct lp_view_options {
     void* user;
     int disk_cache;         /* LP_VIEW_DISK_* bits: what is kept in the context's disk cache, if it has    */
                             /* one, and read back from it; default both                                   */
+    int exact_scale;        /* 1 = at rest, the sharp tiles are drawn at the viewport's own scale (a level */
+                            /* >= LP_VIEW_EXACT), for screens that must get them pixel for pixel; default 0 */
 } lp_view_options;
 
 enum {
@@ -1151,10 +1291,14 @@ LP_API void lp_viewport_init(lp_viewport* viewport);
 LP_API lp_status lp_view_update(lp_view* view, const lp_viewport* viewport);
 
 enum { LP_VIEW_PREVIEW = -100 }; /* lp_view_tile.level of a page's preview                                */
+/* Levels from LP_VIEW_EXACT on draw (level - LP_VIEW_EXACT) / 65536 device pixels per layout unit: the
+   viewport's scale, with lp_view_options.exact_scale. Placed with the page's origin on a whole device pixel,
+   tile (tx, ty) starts tx * tile_size, ty * tile_size pixels from it and maps 1:1 to the screen. */
+enum { LP_VIEW_EXACT = 1 << 28 };
 
 typedef struct lp_view_tile {
     uint64_t id;                  /* names the tile until it is evicted; never 0                          */
-    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit                  */
+    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit (see LP_VIEW_EXACT) */
     double x, y, width, height;   /* where the tile goes, in layout units                                 */
     int pixel_width, pixel_height;
     size_t stride;

@@ -20,6 +20,8 @@ import CoreGraphics
 public final class View: @unchecked Sendable {
     /// `ViewTile.level` of a page's preview.
     public static let previewLevel = Int(LP_VIEW_PREVIEW)
+    /// Levels from this one on draw (level - exactLevel) / 65536 device pixels per layout unit (`ViewOptions.exactScale`).
+    public static let exactLevel = Int(LP_VIEW_EXACT)
 
     /// The document the view shows.
     public let document: Document
@@ -46,6 +48,7 @@ public final class View: @unchecked Sendable {
         o.annotations = Int32(options.annotations.rawValue)
         o.intent = Int32(options.intent.rawValue)
         o.disk_cache = Int32(options.diskCache.rawValue)
+        o.exact_scale = options.exactScale ? 1 : 0
         let box = wake.map { Unmanaged.passRetained(WakeCallback($0)) }
         if let box {
             o.user = box.toOpaque()
@@ -288,10 +291,13 @@ public struct ViewOptions: Sendable, Equatable {
     public var annotations: AnnotationFilter
     public var intent: Intent
     public var diskCache: ViewDiskCache
+    /// At rest, the sharp tiles are drawn at the viewport's own scale (a level from `View.exactLevel` on), for
+    /// screens that must get them pixel for pixel.
+    public var exactScale: Bool
 
     public init(threads: Int = 0, tileSize: Int = 256, memoryBudget: Int = 256 << 20, previewSize: Int = 256,
                 pixelFormat: PixelFormat = .native, annotations: AnnotationFilter = .all, intent: Intent = .view,
-                diskCache: ViewDiskCache = [.previews, .screen]) {
+                diskCache: ViewDiskCache = [.previews, .screen], exactScale: Bool = false) {
         self.threads = threads
         self.tileSize = tileSize
         self.memoryBudget = memoryBudget
@@ -300,6 +306,7 @@ public struct ViewOptions: Sendable, Equatable {
         self.annotations = annotations
         self.intent = intent
         self.diskCache = diskCache
+        self.exactScale = exactScale
     }
 }
 

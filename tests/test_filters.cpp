@@ -322,3 +322,41 @@ TEST_CASE("filters: parallel inflate of truncated and damaged streams stops wher
     const std::vector<uint8_t> raw(z.begin() + 2, z.end());
     CHECK(!flateParallel(raw.data(), raw.size(), [](std::vector<uint8_t>&&) { return true; }, 4096, 4));
 }
+
+TEST_CASE("filters: decoded output stops at the limit") {
+    // Flate: a megabyte of zeros, kept to 5000 bytes.
+    const std::string zeros(1 << 20, '\0');
+    uLongf zn = compressBound(uLong(zeros.size()));
+    std::vector<uint8_t> z(zn);
+    CHECK(compress(z.data(), &zn, reinterpret_cast<const Bytef*>(zeros.data()), uLong(zeros.size())) == Z_OK);
+    z.resize(zn);
+    std::vector<uint8_t> out;
+    bool damaged = false;
+    CHECK(flateDecode(z.data(), z.size(), out, &damaged, 5000));
+    CHECK_EQ(out.size(), 5000u);
+    CHECK(damaged);
+    out.clear();
+    damaged = false;
+    CHECK(flateDecode(z.data(), z.size(), out, &damaged));
+    CHECK_EQ(out.size(), zeros.size());
+    CHECK(!damaged);
+    // Brotli
+    out.clear();
+    damaged = false;
+    CHECK(brotliDecode(kBrotliLarge, sizeof kBrotliLarge, out, &damaged, 1000));
+    CHECK_EQ(out.size(), 1000u);
+    CHECK(damaged);
+    CHECK(std::string(out.begin(), out.begin() + 10) == "00000 PDF ");
+    // RunLength: 128 copies at a time
+    std::vector<uint8_t> rl;
+    for (int i = 0; i < 1000; ++i) rl.insert(rl.end(), {129, 'a'});
+    out.clear();
+    runLengthDecode(rl.data(), rl.size(), out, 300);
+    CHECK_EQ(out.size(), 300u);
+    // LZW: a run of one byte grows a code per step
+    const uint8_t lzwRun[] = {0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01};  // "-----A---B", EOD
+    out.clear();
+    lzwDecode(lzwRun, sizeof lzwRun, out, 1, 4);
+    CHECK_EQ(out.size(), 4u);
+    CHECK(std::string(out.begin(), out.end()) == "----");
+}

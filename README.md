@@ -130,6 +130,9 @@ find_package(LaminaPDF REQUIRED)
 target_link_libraries(app PRIVATE LaminaPDF::laminapdf)
 ```
 
+As a subproject (`add_subdirectory` or `FetchContent`), the cache variable `LAMINA_SUBSTITUTE_FONT_DIR` names
+the directory of the substitute fonts, to ship with the app and pass as `lp_context_options.font_dir`.
+
 ## License
 
 [MIT](LICENSE). Copyright SECURE CODE METADYNAMICS SL. Third-party notices are in [third_party](third_party/README.md).

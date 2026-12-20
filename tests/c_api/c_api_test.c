@@ -592,6 +592,44 @@ int main(void) {
         lp_document_close(doc);
     }
 
+    /* markup annotations added in C */
+    {
+        lp_document* doc = NULL;
+        lp_page* page = NULL;
+        lp_annots* annots = NULL;
+        lp_markup m;
+        lp_quad q = {10, 10, 50, 10, 50, 20, 10, 20};
+        float pt[2] = {60, 60};
+        char id[LP_ANNOT_ID_MAX];
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
+        lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+        m.quads = &q;
+        m.quad_count = 1;
+        m.contents = "c99";
+        CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+        CHECK(strncmp(id, "lp-", 3) == 0);
+        lp_markup_init(&m, LP_MARKUP_NOTE);
+        m.points = pt;
+        m.point_count = 1;
+        CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+        CHECK(lp_document_set_annot_contents(doc, 0, id, "changed") == LP_OK);
+        {
+            const char* vals[1] = {"x"};
+            CHECK(lp_document_set_field(doc, "none", "x") == LP_ERR_ARGUMENT); /* no form */
+            CHECK(lp_document_set_field_values(doc, "none", vals, 1) == LP_ERR_ARGUMENT);
+        }
+        CHECK(lp_document_undo_count(doc) == 3);
+        CHECK(lp_document_undo(doc, NULL) == LP_OK);
+        CHECK(lp_document_redo(doc, NULL) == LP_OK);
+        CHECK(lp_document_save_copy(doc, NULL, LP_SAVE_DECRYPT) == LP_ERR_ARGUMENT);
+        CHECK(lp_page_load(doc, 0, NULL, &page) == LP_OK);
+        CHECK(lp_page_annots(page, &annots) == LP_OK);
+        CHECK(lp_annots_count(annots) >= 2);
+        lp_annots_close(annots);
+        lp_page_close(page);
+        lp_document_close(doc);
+    }
+
     /* trimming with nothing cached, and closing NULL handles, are harmless */
     lp_context_trim(ctx, 0);
     lp_document_close(NULL);

@@ -21,14 +21,14 @@ namespace lamina {
 namespace {
 
 // Fast path: whole-buffer decompression. Fails on damaged or truncated data.
-bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t limit) {
     struct Free {
         void operator()(libdeflate_decompressor* d) const { libdeflate_free_decompressor(d); }
     };
     thread_local std::unique_ptr<libdeflate_decompressor, Free> d(libdeflate_alloc_decompressor());
     if (!d) return false;
     const size_t base = out.size();
-    size_t cap = std::max<size_t>(n * 6, 4096);
+    size_t cap = std::min(limit, std::max<size_t>(n * 6, 4096));
     for (int tries = 0; tries < 8; ++tries) {
         out.resize(base + cap);
         size_t actual = 0;
@@ -37,8 +37,8 @@ bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
             out.resize(base + actual);
             return true;
         }
-        if (r != LIBDEFLATE_INSUFFICIENT_SPACE) break;
-        cap *= 4;
+        if (r != LIBDEFLATE_INSUFFICIENT_SPACE || cap >= limit) break;
+        cap = std::min(limit, cap * 4);
     }
     out.resize(base);
     return false;
@@ -71,15 +71,15 @@ bool deflateComplete(const uint8_t* in, size_t n) {
 }
 
 // Slow path: streaming inflate that keeps everything produced before an error.
-bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
+bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
     const uint8_t* const in0 = in;
     const size_t n0 = n;
     z_stream zs{};
     if (inflateInit(&zs) != Z_OK) return false;
     const size_t base = out.size();
     size_t pos = base;
-    out.resize(pos + std::max<size_t>(n * 4, 4096));
-    bool end = false, checksumOnly = false, dataError = false;
+    out.resize(pos + std::min(limit, std::max<size_t>(n * 4, 4096)));
+    bool end = false, checksumOnly = false, dataError = false, tooLong = false;
     while (n > 0 || zs.avail_in > 0) {
         if (zs.avail_in == 0) {
             uInt chunk = uInt(std::min<size_t>(n, UINT_MAX));
@@ -88,7 +88,13 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
             in += chunk;
             n -= chunk;
         }
-        if (pos == out.size()) out.resize(out.size() * 2);
+        if (pos == out.size()) {
+            if (pos - base >= limit) {
+                tooLong = true;
+                break;
+            }
+            out.resize(base + std::min(limit, 2 * (out.size() - base)));
+        }
         size_t room = std::min<size_t>(out.size() - pos, UINT_MAX);
         zs.next_out = out.data() + pos;
         zs.avail_out = uInt(room);
@@ -108,32 +114,34 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
     out.resize(pos);
     inflateEnd(&zs);
     // Not damaged when only the checksum is wrong or missing: the deflate data itself is complete.
-    if (damaged && !end && !checksumOnly && n0 > 0) *damaged = dataError || n0 < 2 || !deflateComplete(in0 + 2, n0 - 2);
+    if (damaged && tooLong) *damaged = true;
+    else if (damaged && !end && !checksumOnly && n0 > 0)
+        *damaged = dataError || n0 < 2 || !deflateComplete(in0 + 2, n0 - 2);
     return pos > base;
 }
 
 }  // namespace
 
-bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
-    if (inflateWhole(in, n, out)) return true;
-    return inflateStreaming(in, n, out, damaged);
+bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
+    if (inflateWhole(in, n, out, limit)) return true;
+    return inflateStreaming(in, n, out, damaged, limit);
 }
 
-bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged) {
+bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
     BrotliDecoderState* st = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     if (!st) return false;
     const size_t start = out.size();
     size_t availIn = n, pos = start;
     const uint8_t* next = in;
-    out.resize(start + std::max<size_t>(n * 4, 4096));
+    out.resize(start + std::min(limit, std::max<size_t>(n * 4, 4096)));
     BrotliDecoderResult r;
     for (;;) {
         size_t availOut = out.size() - pos;
         uint8_t* o = out.data() + pos;
         r = BrotliDecoderDecompressStream(st, &availIn, &next, &availOut, &o, nullptr);
         pos = size_t(o - out.data());
-        if (r != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) break;
-        out.resize(out.size() + std::max<size_t>(out.size() - start, 4096));
+        if (r != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT || pos - start >= limit) break;
+        out.resize(start + std::min(limit, 2 * (out.size() - start) + 4096));
     }
     BrotliDecoderDestroyInstance(st);
     out.resize(pos);
@@ -141,7 +149,8 @@ bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* 
     return r == BROTLI_DECODER_RESULT_SUCCESS || pos > start;
 }
 
-void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early) {
+void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early, size_t limit) {
+    const size_t base = out.size();
     std::vector<std::pair<int, uint8_t>> table;  // (prefix code, last byte)
     std::vector<uint8_t> tmp;
     auto reset = [&] {
@@ -165,6 +174,10 @@ void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early
         return tmp.back();
     };
     for (;;) {
+        if (out.size() - base >= limit) {
+            out.resize(base + limit);
+            break;
+        }
         while (nb < bits && i < n) {
             buf = (buf << 8) | in[i++];
             nb += 8;
@@ -245,9 +258,14 @@ void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
     }
 }
 
-void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+void runLengthDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t limit) {
+    const size_t base = out.size();
     size_t i = 0;
     while (i < n) {
+        if (out.size() - base >= limit) {
+            out.resize(base + limit);
+            break;
+        }
         int len = in[i++];
         if (len == 128) break;
         if (len < 128) {

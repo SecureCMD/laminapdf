@@ -297,6 +297,44 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     val fileState: FileState
         get() = FileState.entries.getOrElse(withHandle { Native.documentFileState(it) }) { FileState.UNKNOWN }
 
+    /**
+     * The edit generation of the document: it changes with every edit and save. It can be read from any thread
+     * without waiting for the document.
+     */
+    val generation: Long
+        get() = withHandle { Native.documentGeneration(it) }
+
+    /**
+     * The edit generation of page [index]: it changes with every edit of that page. A [Page] loaded before an edit
+     * keeps showing what it showed: load it again when its [Page.generation] differs. Pages beyond the page count
+     * known at open keep generation 0 and cannot be edited.
+     */
+    fun pageGeneration(index: Int): Long = withHandle { Native.documentPageGeneration(it, index) }
+
+    /** The document has edits not saved yet. */
+    val isDirty: Boolean
+        get() = withHandle { Native.documentIsDirty(it) }
+
+    /**
+     * Takes back the newest edit (annotations or form field values) and returns the page it changed, or null when
+     * it changed none. Throws [LaminaException] with [Status.ARGUMENT] when there is nothing to take back.
+     */
+    fun undo(): Int? = withHandle { Native.documentUndo(it) }.takeIf { it >= 0 }
+
+    /**
+     * Makes again the edit [undo] took back last and returns the page it changed, or null when it changed none.
+     * Throws [LaminaException] with [Status.ARGUMENT] when there is nothing to make again.
+     */
+    fun redo(): Int? = withHandle { Native.documentRedo(it) }.takeIf { it >= 0 }
+
+    /** The edits [undo] can take back. */
+    val undoCount: Int
+        get() = withHandle { Native.documentUndoCount(it) }
+
+    /** The edits [redo] can make again. */
+    val redoCount: Int
+        get() = withHandle { Native.documentRedoCount(it) }
+
     /** How the file asks to be shown at first. */
     val viewerPrefs: ViewerPrefs
         get() {
@@ -563,6 +601,132 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
             }
         }
         return checkNotNull(result) { "no tool result" }
+    }
+
+    /**
+     * Adds an ink annotation of [strokes] to [page] and returns its id ([Annotation.name]). Edits are kept in
+     * memory until saved; load the page again to see them. Throws [LaminaException] with [Status.READ_ONLY] when the
+     * document's permissions do not allow annotations, and with [Status.ARGUMENT] for no strokes, points that are not finite or a
+     * width that is not above 0.
+     */
+    fun addInk(page: Int, strokes: List<InkStroke>, style: InkStyle = InkStyle()): String {
+        if (strokes.isEmpty()) throw LaminaException(Status.ARGUMENT, "no strokes")
+        val points = Array(strokes.size) { strokes[it].points }
+        val widths = Array(strokes.size) { strokes[it].widths }
+        val id = withHandle { Native.documentAddInk(it, page, points, widths, style.values(), style.blend.ordinal) }
+        return id.utf8()
+    }
+
+    /**
+     * Draws the ink annotation [id] of [page] again with [style]; pen pressure is kept, relative to the
+     * width. Throws [LaminaException] with [Status.ARGUMENT] when the page has no ink annotation with that id.
+     */
+    fun setInkStyle(page: Int, id: String, style: InkStyle) {
+        val i = id.cString()
+        withHandle { Native.documentSetInkStyle(it, page, i, style.values(), style.blend.ordinal) }
+    }
+
+    /**
+     * Removes the annotation [id] ([Annotation.name]), with its popup, from [page]. Throws [LaminaException]
+     * with [Status.ARGUMENT] when the page has no annotation with that id.
+     */
+    fun deleteAnnotation(page: Int, id: String) {
+        val i = id.cString()
+        withHandle { Native.documentDeleteAnnot(it, page, i) }
+    }
+
+    /**
+     * Adds a markup annotation to [page], with its appearance, and returns its id ([Annotation.name]). Throws
+     * [LaminaException] with [Status.READ_ONLY] when the document's permissions do not allow annotations, and with
+     * [Status.ARGUMENT] for too few quads or points for the kind, an empty rectangle, or values that are not finite.
+     */
+    fun addMarkup(page: Int, markup: Markup): String {
+        val t = markup.text?.cString()
+        val c = markup.contents?.cString()
+        val a = markup.author?.cString()
+        val id = withHandle {
+            Native.documentAddMarkup(
+                it, page, markup.ints(), markup.quadValues(), markup.points, markup.rect(), markup.floats(), t, c, a,
+            )
+        }
+        return id.utf8()
+    }
+
+    /**
+     * Replaces the shape, style and texts of the markup annotation [id] of [page] with [markup]; its id, replies,
+     * popup and creation date are kept. Throws [LaminaException] with [Status.ARGUMENT] when the page has no
+     * annotation with that id, it is of another kind than [Markup.kind], or [markup] is not valid for the kind.
+     */
+    fun setMarkup(page: Int, id: String, markup: Markup) {
+        val i = id.cString()
+        val t = markup.text?.cString()
+        val c = markup.contents?.cString()
+        val a = markup.author?.cString()
+        withHandle {
+            Native.documentSetMarkup(
+                it, page, i, markup.ints(), markup.quadValues(), markup.points, markup.rect(), markup.floats(), t, c,
+                a,
+            )
+        }
+    }
+
+    /**
+     * Sets the comment ([Annotation.contents]) of the annotation [id] of [page], of any kind; null or "" removes
+     * it. Free text shows its comment, and is drawn again. Throws [LaminaException] with [Status.ARGUMENT] when
+     * the page has no annotation with that id.
+     */
+    fun setAnnotationContents(page: Int, id: String, contents: String?) {
+        val i = id.cString()
+        val c = contents?.cString()
+        withHandle { Native.documentSetAnnotContents(it, page, i, c) }
+    }
+
+    /**
+     * Sets the form field [name] (fully qualified) to [value] and draws it again; null or "" clears it. Scripts are
+     * not run. Throws [LaminaException] with [Status.ARGUMENT] for an unknown field or a value it does not take.
+     */
+    fun setField(name: String, value: String?) {
+        val n = name.cString()
+        val v = value?.cString()
+        withHandle { Native.documentSetField(it, n, v) }
+    }
+
+    /**
+     * Sets the selections of the list [name] that allows several; an empty list clears it. Scripts are not run.
+     * Throws [LaminaException] with [Status.ARGUMENT] for an unknown field or a value it does not take.
+     */
+    fun setFieldValues(name: String, values: List<String>) {
+        val n = name.cString()
+        val v = Array(values.size) { values[it].cString() }
+        withHandle { Native.documentSetFieldValues(it, n, v) }
+    }
+
+    /**
+     * Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended,
+     * so signatures stay valid. The file the document was opened from is appended to in place ([Status.IO] if it
+     * changed on disk); any other path gets the whole file. The document then stands for the file written. Throws [LaminaException]
+     * with [Status.READ_ONLY] for a damaged document: save it with [saveCopy].
+     */
+    fun save(path: String) {
+        val p = path.cString()
+        withHandle { Native.documentSave(it, p) }
+    }
+
+    /**
+     * Saves as [save] does to a POSIX file descriptor open for writing, which stays the caller's. With [append],
+     * [fd] is the file the document was opened from (its size must still be the document's) and the update is
+     * appended; otherwise the whole file is written from offset 0. On Android, pass ParcelFileDescriptor.getFd()
+     * of a descriptor opened in "rw" mode. Throws [LaminaException] with [Status.UNSUPPORTED] on Windows.
+     */
+    fun saveFd(fd: Int, append: Boolean = false) = withHandle { Native.documentSaveFd(it, fd, append) }
+
+    /**
+     * Writes the document with its edits as a new file at [path], without earlier revisions; an encrypted document
+     * stays encrypted unless [decrypt]. The document still stands for the file it was opened from, edits unsaved.
+     */
+    fun saveCopy(path: String, decrypt: Boolean = false) {
+        val p = path.cString()
+        withHandle { Native.documentSaveCopy(it, p, decrypt) }
     }
 
     /**

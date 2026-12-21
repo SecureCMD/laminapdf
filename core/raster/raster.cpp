@@ -270,6 +270,45 @@ inline bool blendBlockMasked(uint32_t* p, const uint8_t* m, const float* sums, b
 #endif
 }
 
+// One 16-px block of a clip mask from its running winding sums: byte = min(1, coverage) * (parent / 255) * 255
+// rounded as the scalar code rounds it (the last multiply and the + 0.5 fused), 0 where coverage is at most
+// kMinCov. q is the parent mask (nullptr: none).
+inline bool maskBlock(uint8_t* o, const uint8_t* q, const float* sums, bool eo) {
+#if defined(__aarch64__)
+    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
+    const float32x4_t minCov = vdupq_n_f32(kMinCov), k255 = vdupq_n_f32(255.f);
+    uint32x4_t out[4];
+    uint32x4_t qv[4];
+    if (q) {
+        const uint8x16_t q16 = vld1q_u8(q);
+        const uint16x8_t lo = vmovl_u8(vget_low_u8(q16)), hi = vmovl_high_u8(q16);
+        qv[0] = vmovl_u16(vget_low_u16(lo)); qv[1] = vmovl_high_u16(lo);
+        qv[2] = vmovl_u16(vget_low_u16(hi)); qv[3] = vmovl_high_u16(hi);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
+        if (eo) {
+            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
+            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
+        } else {
+            a = vminq_f32(one, a);
+        }
+        const uint32x4_t paint = vcgtq_f32(a, minCov);
+        float32x4_t y = vminq_f32(one, a);
+        y = q ? vmulq_f32(y, vdivq_f32(vcvtq_f32_u32(qv[i / 4]), k255)) : vmulq_f32(y, one);
+        const uint32x4_t u = vcvtq_u32_f32(vfmaq_f32(half, y, k255));
+        out[i / 4] = vandq_u32(u, paint);
+    }
+    const uint16x8_t lo = vcombine_u16(vmovn_u32(out[0]), vmovn_u32(out[1]));
+    const uint16x8_t hi = vcombine_u16(vmovn_u32(out[2]), vmovn_u32(out[3]));
+    vst1q_u8(o, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
+    return true;
+#else
+    (void)o; (void)q; (void)sums; (void)eo;
+    return false;
+#endif
+}
+
 // Running winding sums of one 16-px accumulator block, which it zeroes. s is the sum left of the block; returns
 // the sum at its end. The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added
 // to the carry) so the scalar and NEON versions give identical sums while the carry chain is one add per 4 px.
@@ -439,6 +478,17 @@ struct LatShare {
     std::vector<Entry> entries;
 };
 
+// A clip mask (one byte per pixel of a band) and, per row, what is known of its bytes: outside [z0, z1)
+// every byte is 0, inside [f0, f1) every byte is 255.
+struct MaskRow {
+    int z0 = 0, z1 = 0, f0 = 0, f1 = 0;
+};
+struct MaskBuf {
+    std::vector<uint8_t> px;
+    std::vector<MaskRow> rows;
+    const uint8_t* data() const { return px.data(); }
+};
+
 class Band {
 public:
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
@@ -479,7 +529,25 @@ public:
     void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
         const DL& d = pd_.dls[0];
         float sc = float(M.scale());
-        for (uint32_t i : bin) cmd(d, d.cmds[i], M, sc, 0, false);
+        for (size_t k = 0; k < bin.size(); ++k) {
+            const Cmd& c = d.cmds[bin[k]];
+            if (k + 2 < bin.size() && c.op == Op::Path && coversNext(d, d.cmds[bin[k + 1]], d.cmds[bin[k + 2]], M)) {
+                // The next clip is pushed first: where it leaves the page fully visible, the fill after it
+                // paints over everything this one paints.
+                pushClip(d, d.cmds[bin[k + 1]], M);
+                ensureMask(int(clips_.size()) - 1);
+                const Clip next = clips_.back();
+                clips_.pop_back();
+                if (next.x0 < next.x1 && next.y0 < next.y1)
+                    hide_ = Hide{true, next.x0, next.y0, next.x1, next.y1, next.mask >= 0 ? &pool_[size_t(next.mask)] : nullptr};
+                cmd(d, c, M, sc, 0, false);
+                hide_.on = false;
+                clips_.push_back(next);
+                ++k;
+                continue;
+            }
+            cmd(d, c, M, sc, 0, false);
+        }
     }
 
     RasterStats st;
@@ -1426,6 +1494,35 @@ private:
 
     // ---- clips --------------------------------------------------------------------------------
     bool rectClip(const DL& d, const Cmd& c, const Mat& M, int r[4]) {
+        float b[4];
+        if (!rectBox(d, c, M, b)) return false;
+        r[0] = int(std::lround(std::clamp(b[0], -1e6f, 1e6f))); r[1] = int(std::lround(std::clamp(b[1], -1e6f, 1e6f)));
+        r[2] = int(std::lround(std::clamp(b[2], -1e6f, 1e6f))); r[3] = int(std::lround(std::clamp(b[3], -1e6f, 1e6f)));
+        return true;
+    }
+
+    // A plain clip, then an opaque solid fill, normal blend, of a rectangle that contains the clip's box, drawn
+    // straight on the page: every pixel that clip leaves fully visible gets the fill's colour, whatever was there.
+    bool coversNext(const DL& d, const Cmd& clip, const Cmd& fill, const Mat& M) {
+        if (clip.op != Op::ClipPush || (clip.flags & kSoftMask) || fill.op != Op::Path) return false;
+        if (!simd_ || nest_ != 0 || transparent_ || grp_ || pd_.hidden(fill, opt_.ocgHidden)) return false;
+        if (!(fill.flags & kFill) || fill.paint >= (*paints_).size()) return false;
+        const Paint& p = (*paints_)[fill.paint];
+        if ((p.fill >> 24) != 255 || p.fillShade || p.blend != kBlendNormal) return false;
+        float r[4];
+        if (!rectBox(d, fill, M, r) || !(std::min(r[2] - r[0], r[3] - r[1]) >= vpx_)) return false;  // not a thin fill
+        const Clip& cur = clips_.back();  // the next clip's box lies within it
+        return r[0] <= float(cur.x0) && r[1] <= float(cur.y0) && r[2] >= float(cur.x1) && r[3] >= float(cur.y1);
+    }
+    struct Hide {
+        bool on = false;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        const MaskBuf* mb = nullptr;  // nullptr: the whole box is fully visible
+    };
+    Hide hide_;
+
+    // The device box of a path that is one axis-aligned rectangle.
+    bool rectBox(const DL& d, const Cmd& c, const Mat& M, float r[4]) {
         if (c.b < 4 || c.b > 6) return false;
         PathData pd = pathOf(d, c, M, -1.f);
         const float* p = pd.pts;
@@ -1453,8 +1550,7 @@ private:
             x0 = std::min(x0, q[i].x); x1 = std::max(x1, q[i].x);
             y0 = std::min(y0, q[i].y); y1 = std::max(y1, q[i].y);
         }
-        r[0] = int(std::lround(std::clamp(x0, -1e6f, 1e6f))); r[1] = int(std::lround(std::clamp(y0, -1e6f, 1e6f)));
-        r[2] = int(std::lround(std::clamp(x1, -1e6f, 1e6f))); r[3] = int(std::lround(std::clamp(y1, -1e6f, 1e6f)));
+        r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
         return true;
     }
 
@@ -1526,56 +1622,162 @@ private:
             const int slot = maskSlot(i, parentMask);
             cl.from = parentMask;
             if (pool_.size() <= size_t(slot)) pool_.resize(size_t(slot) + 1);
-            std::vector<uint8_t>& m = pool_[size_t(slot)];
-            if (m.size() < size_t(W_) * maxH_) m.assign(size_t(W_) * maxH_, 0);
+            MaskBuf& mb = pool_[size_t(slot)];
+            if (mb.px.size() < size_t(W_) * maxH_) {
+                mb.px.assign(size_t(W_) * maxH_, 0);
+                mb.rows.assign(size_t(maxH_), MaskRow{});
+            }
             int sx0 = cl.x0, sx1 = cl.x1, sr0 = std::max(cl.y0 - Y0_, 0), sr1 = std::min(cl.y1 - Y0_, H_);
-            for (int rr = sr0; rr < sr1; ++rr) memset(&m[size_t(rr) * W_ + sx0], 0, size_t(sx1 - sx0));
-            const uint8_t* pm = parentMask >= 0 ? pool_[size_t(parentMask)].data() : nullptr;
+            const MaskBuf* pb = parentMask >= 0 ? &pool_[size_t(parentMask)] : nullptr;
+            const uint8_t* pm = pb ? pb->px.data() : nullptr;
             st.clipsMask++;
             if (cl.soft >= 0) {
+                for (int rr = sr0; rr < sr1; ++rr) memset(&mb.px[size_t(rr) * W_ + sx0], 0, size_t(sx1 - sx0));
+                for (MaskRow& mr : mb.rows) mr = MaskRow{0, W_, 0, 0};  // written by a layer: nothing known
                 cl.pending = false;  // before rendering: the layer swaps the clip stack out
-                std::vector<uint8_t> mm = std::move(m);  // the pool moves with the layer
+                std::vector<uint8_t> mm = std::move(mb.px);  // the pool moves with the layer
                 renderSoftMask(cl, mm, pm, sr0, sr1);
-                pool_[size_t(slot)] = std::move(mm);
+                pool_[size_t(slot)].px = std::move(mm);
                 Clip& cl2 = clips_[size_t(i)];
                 cl2.mask = slot;
                 continue;
             }
             emitFill(*cl.d, *cl.c, cl.M);
             bool eo = (cl.c->flags & kClipEvenOdd) != 0;
+            uint8_t* m = mb.px.data();
+            // Rows are written in order and, within a row, left to right: the bytes between writes are
+            // cleared as the cursor passes them, and only where the row's old bytes may be non-zero.
+            int cr = -1, cx = 0, next = sr0;
+            MaskRow old{}, nr{};
+            auto clear = [&](int row, int a, int b) {
+                a = std::max(a, old.z0); b = std::min(b, old.z1);
+                if (a < b) memset(m + size_t(row) * W_ + a, 0, size_t(b - a));
+            };
+            auto endRow = [&]() {
+                if (cr < 0) return;
+                clear(cr, cx, sx1);
+                MaskRow& mr = mb.rows[size_t(cr)];
+                if (pm) {  // bytes where the parent is 0 are 0
+                    const MaskRow& pr = pb->rows[size_t(cr)];
+                    nr.z0 = std::max(nr.z0, pr.z0); nr.z1 = std::min(nr.z1, pr.z1);
+                    if (nr.z0 >= nr.z1) nr.z0 = nr.z1 = 0;
+                }
+                if (old.z0 < old.z1 && (old.z0 < sx0 || old.z1 > sx1)) {  // old bytes outside the box are kept
+                    if (nr.z0 < nr.z1) { nr.z0 = std::min(nr.z0, old.z0); nr.z1 = std::max(nr.z1, old.z1); }
+                    else { nr.z0 = old.z0; nr.z1 = old.z1; }
+                }
+                mr = nr;
+                cr = -1;
+            };
+            auto toRow = [&](int row) {  // row >= every row seen so far
+                if (row == cr) return;
+                endRow();
+                for (; next < row; ++next) {  // rows nothing touches: cleared over the box
+                    old = mb.rows[size_t(next)];
+                    clear(next, sx0, sx1);
+                    nr = MaskRow{};
+                    cr = next; cx = sx1;
+                    endRow();
+                }
+                old = mb.rows[size_t(row)];
+                nr = MaskRow{};
+                cr = row; cx = sx0; next = row + 1;
+            };
+            auto wrote = [&](int a, int b) {  // [a, b) written in row cr
+                if (nr.z0 >= nr.z1) { nr.z0 = a; nr.z1 = b; }
+                else nr.z1 = b;
+                cx = b;
+            };
+            auto full = [&](int a, int b) {  // [a, b) of row cr is 255: keep the longest such run
+                if (b - a > nr.f1 - nr.f0) { nr.f0 = a; nr.f1 = b; }
+            };
             auto put = [&](int row, int x, float cv) {
                 if (row < sr0 || row >= sr1 || x < sx0 || x >= sx1) return;
+                toRow(row);
+                clear(row, cx, x);
                 size_t k = size_t(row) * W_ + x;
                 float par = pm ? pm[k] / 255.f : 1.f;
                 m[k] = uint8_t(std::min(1.f, cv) * par * 255.f + 0.5f);
+                wrote(x, x + 1);
             };
             auto span = [&](int row, int x0, int x1, float cv) {  // same values as put() pixel by pixel
                 if (row < sr0 || row >= sr1) return;
                 x0 = std::max(x0, sx0); x1 = std::min(x1, sx1);
                 if (x0 >= x1) return;
-                uint8_t* o = &m[size_t(row) * W_];
+                toRow(row);
+                clear(row, cx, x0);
+                uint8_t* o = m + size_t(row) * W_;
                 const float v = std::min(1.f, cv);
-                if (!pm) { memset(o + x0, uint8_t(v * 1.f * 255.f + 0.5f), size_t(x1 - x0)); return; }
-                const uint8_t* q = pm + size_t(row) * W_;
-                if (v >= 1.f) { memcpy(o + x0, q + x0, size_t(x1 - x0)); return; }  // the same values
-                for (int x = x0; x < x1; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
+                wrote(x0, x1);
+                const uint8_t whole = uint8_t(v * 1.f * 255.f + 0.5f);  // the value where the parent is 255
+                if (whole < 255) {
+                    if (!pm) { memset(o + x0, whole, size_t(x1 - x0)); return; }
+                    const uint8_t* q = pm + size_t(row) * W_;
+                    for (int x = x0; x < x1; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
+                    return;
+                }
+                // 255 where the parent is 255 (or there is none); bytes already 255 are skipped
+                int f0 = x0, f1 = x1;
+                if (pm) {
+                    const MaskRow& pr = pb->rows[size_t(row)];
+                    f0 = std::max(x0, pr.f0); f1 = std::min(x1, pr.f1);
+                }
+                if (f0 >= f1) { f0 = f1 = x0; }
+                else full(f0, f1);
+                int k0 = std::max(f0, old.f0), k1 = std::min(f1, old.f1);
+                if (k0 >= k1) k0 = k1 = f0;
+                const uint8_t* q = pm ? pm + size_t(row) * W_ : nullptr;
+                auto fill = [&](int a, int b) {
+                    if (a >= b) return;
+                    if (!q) memset(o + a, 255, size_t(b - a));
+                    else if (v >= 1.f) memcpy(o + a, q + a, size_t(b - a));  // the same values
+                    else for (int x = a; x < b; ++x) o[x] = uint8_t(v * (q[x] / 255.f) * 255.f + 0.5f);
+                };
+                fill(x0, k0);
+                fill(k1, x1);
             };
-            sweepAll(eo, span, put);
+            auto block = [&](int row, int bx0, const float* sums) {
+                if (!simd_) return false;
+                const int a = std::max(bx0, sx0), b = std::min(bx0 + 16, sx1);
+                if (row < sr0 || row >= sr1 || a >= b) return true;  // put() writes nothing there
+                const size_t k = size_t(row) * W_ + size_t(bx0);
+                uint8_t tmp[16];
+                uint8_t* o = (a == bx0 && b == bx0 + 16) ? m + k : tmp;
+                if (!simd::maskBlock(o, pm ? pm + k : nullptr, sums, eo)) return false;
+                toRow(row);
+                clear(row, cx, a);
+                if (o == tmp) memcpy(m + size_t(row) * W_ + a, tmp + (a - bx0), size_t(b - a));
+                wrote(a, b);
+                return true;
+            };
+            sweepAll(eo, span, put, block, sx0, sx1);
+            endRow();
+            for (; next < sr1; ++next) {
+                old = mb.rows[size_t(next)];
+                clear(next, sx0, sx1);
+                nr = MaskRow{};
+                cr = next; cx = sx1;
+                endRow();
+            }
             cl.pending = false;
             cl.mask = slot;
-            shrinkToMask(cl, m.data(), sr0, sr1);
+            shrinkToMask(cl, mb, sr0, sr1);
         }
         pendingFrom_ = std::max(pendingFrom_, top + 1);
     }
 
     // Narrows a clip's box to the pixels its mask leaves visible in this band.
-    void shrinkToMask(Clip& cl, const uint8_t* m, int sr0, int sr1) {
+    void shrinkToMask(Clip& cl, const MaskBuf& mb, int sr0, int sr1) {
         int r0 = -1, r1 = -1, x0 = cl.x1, x1 = cl.x0;
         for (int r = sr0; r < sr1; ++r) {
-            const uint8_t* row = m + size_t(r) * W_;
-            int a = cl.x0, b = cl.x1;
+            const uint8_t* row = mb.px.data() + size_t(r) * W_;
+            const MaskRow& mr = mb.rows[size_t(r)];
+            int a = std::max(cl.x0, mr.z0), b = std::min(cl.x1, mr.z1);
+            uint64_t w;
+            while (b - a >= 8 && (memcpy(&w, row + a, 8), w == 0)) a += 8;
             while (a < b && !row[a]) ++a;
-            if (a == b) continue;
+            if (a >= b) continue;
+            while (b - a >= 8 && (memcpy(&w, row + b - 8, 8), w == 0)) b -= 8;
             while (!row[b - 1]) --b;
             if (r0 < 0) r0 = r;
             r1 = r + 1;
@@ -1706,9 +1908,11 @@ private:
     }
 
     // As above; block(row, x0, sums) may take over a whole 16-px block inside the band width: sums[i] is the
-    // running winding sum at x0 + i. Returns false to fall back to pix().
+    // running winding sum at x0 + i. Returns false to fall back to pix(), which is called only for x in
+    // [lo, hi) (pix() must ignore every other x).
     template <class SpanF, class PixF, class BlockF>
-    void sweepAll(bool eo, SpanF&& span, PixF&& pix, BlockF&& block) {
+    void sweepAll(bool eo, SpanF&& span, PixF&& pix, BlockF&& block, int lo = 0, int hi = INT_MAX) {
+        hi = std::min(hi, W_);
         float sums[16];
         for (int r = std::max(rmin_, 0); r <= std::min(rmax_, H_ - 1); ++r) {
             float* row = &acc_[size_t(r) * S_];
@@ -1728,7 +1932,7 @@ private:
                     }
                     s = simd::prefix16(row + bx0, s, sums, simd_);
                     if (!(bx1 <= W_ && block(r, bx0, sums))) {
-                        for (int i = 0; i < 16 && bx0 + i < W_; ++i) {
+                        for (int i = std::max(0, lo - bx0), e = std::min(16, hi - bx0); i < e; ++i) {
                             float cv = coverage(sums[i], eo);
                             if (cv > kMinCov) pix(r, bx0 + i, cv);
                         }
@@ -1792,26 +1996,52 @@ private:
             return;
         }
         const bool fast = simd_ && simple_;  // opaque page, Normal blend
+        auto spanAt = [&](int r, int x0, int x1, float cv) {
+            uint32_t* p = rowPtr(r);
+            float a = cv * alpha;
+            if (mk && fast && x1 > x0) {
+                const MaskRow& mr = pool_[size_t(cl.mask)].rows[size_t(r)];
+                x0 = std::max(x0, mr.z0); x1 = std::min(x1, mr.z1);  // zero outside
+                const uint8_t* m = mk + size_t(r) * W_;
+                int f0 = std::max(x0, mr.f0), f1 = std::min(x1, mr.f1);
+                if (a >= 0.9961f && f0 < f1) {  // 255 inside: what the masked blend writes there
+                    if (f0 > x0) simd::blendSpanMasked(p + x0, m + x0, f0 - x0, color, a);
+                    std::fill(p + f0, p + f1, color | 0xff000000u);
+                    if (x1 > f1) simd::blendSpanMasked(p + f1, m + f1, x1 - f1, color, a);
+                } else if (x1 > x0) {
+                    simd::blendSpanMasked(p + x0, m + x0, x1 - x0, color, a);
+                }
+            } else if (mk) {
+                const uint8_t* m = mk + size_t(r) * W_;
+                for (int x = x0; x < x1; ++x) if (m[x]) put(p[x], color, a * m[x] / 255.f);
+            } else if (a >= 0.996f && plain) {
+                uint32_t c = color | 0xff000000u;
+                for (int x = x0; x < x1; ++x) p[x] = c;
+            } else if (fast && x1 > x0) {
+                simd::blendSpanOpaque(p + x0, x1 - x0, color, a);
+            } else {
+                for (int x = x0; x < x1; ++x) put(p[x], color, a);
+            }
+        };
         sweepAll(
             eo,
             [&](int r, int x0, int x1, float cv) {
                 if (r < cy0 || r >= cy1) return;
                 x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
-                uint32_t* p = rowPtr(r);
-                float a = cv * alpha;
-                if (mk && fast && x1 > x0) {
-                    simd::blendSpanMasked(p + x0, mk + size_t(r) * W_ + x0, x1 - x0, color, a);
-                } else if (mk) {
-                    const uint8_t* m = mk + size_t(r) * W_;
-                    for (int x = x0; x < x1; ++x) if (m[x]) put(p[x], color, a * m[x] / 255.f);
-                } else if (a >= 0.996f && plain) {
-                    uint32_t c = color | 0xff000000u;
-                    for (int x = x0; x < x1; ++x) p[x] = c;
-                } else if (fast && x1 > x0) {
-                    simd::blendSpanOpaque(p + x0, x1 - x0, color, a);
-                } else {
-                    for (int x = x0; x < x1; ++x) put(p[x], color, a);
+                if (hide_.on && Y0_ + r >= hide_.y0 && Y0_ + r < hide_.y1) {  // painted over next: skipped
+                    int h0 = hide_.x0, h1 = hide_.x1;
+                    if (hide_.mb) {
+                        const MaskRow& hr = hide_.mb->rows[size_t(r)];
+                        h0 = std::max(h0, hr.f0); h1 = std::min(h1, hr.f1);
+                    }
+                    h0 = std::max(h0, x0); h1 = std::min(h1, x1);
+                    if (h0 < h1) {
+                        if (x0 < h0) spanAt(r, x0, h0, cv);
+                        if (h1 < x1) spanAt(r, h1, x1, cv);
+                        return;
+                    }
                 }
+                spanAt(r, x0, x1, cv);
             },
             [&](int r, int x, float cv) {
                 if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
@@ -1823,7 +2053,8 @@ private:
                 if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
                 if (mk) return simd::blendBlockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
                 return simd::blendBlockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
-            });
+            },
+            cx0, cx1);
     }
 
     // ---- shadings --------------------------------------------------------------------------------
@@ -2652,7 +2883,7 @@ private:
         int baseY, rowStride, mode;
         GroupCtx* grp;
         std::vector<Clip> clips;
-        std::vector<std::vector<uint8_t>> pool;
+        std::vector<MaskBuf> pool;
         int pendingFrom;
     };
     static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
@@ -2997,10 +3228,10 @@ private:
     int nest_ = 0;
     std::vector<LayerState> layerStack_;
     std::vector<std::vector<uint32_t>> layerBufs_;
-    std::vector<std::vector<std::vector<uint8_t>>> poolCache_;
+    std::vector<std::vector<MaskBuf>> poolCache_;
     std::vector<Clip> clips_;
     int pendingFrom_ = 1;  // clips below this index have their masks
-    std::vector<std::vector<uint8_t>> pool_;
+    std::vector<MaskBuf> pool_;
     std::vector<Pt> poly_, dash_;
     std::vector<float> dashDev_;
     int maxH_ = 32;

@@ -75,6 +75,7 @@ struct RenderSetup {
     double zoom = 1;               // device = fitted page scaled by this about the top-left corner
     bool index = true;             // through a page index
     bool instanceForms = true;
+    int bandH = 0;                 // 0: the default
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -106,6 +107,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
     ro.simd = rs.simd;
+    if (rs.bandH > 0) ro.bandH = rs.bandH;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -534,6 +536,52 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
         Rendered b = render(onePage(content, res), ref);
         CHECK(a.px == b.px);
     }
+}
+
+TEST_CASE("render: nested clips, each followed by a fill") {
+    // Circles that shrink and drift, each one a clip inside the previous; after most of them an opaque
+    // rectangle over the whole page, after others a partial, a translucent or a non-rectangular fill. Some
+    // clips are even-odd, some rectangles; a few q/Q pairs pop clips and push new ones over the same masks.
+    auto circle = [](double cx, double cy, double r) {
+        const double k = 0.5523 * r;
+        auto f = [](double v) { return std::to_string(v) + " "; };
+        return f(cx + r) + f(cy) + "m " + f(cx + r) + f(cy + k) + f(cx + k) + f(cy + r) + f(cx) + f(cy + r) + "c " +
+               f(cx - k) + f(cy + r) + f(cx - r) + f(cy + k) + f(cx - r) + f(cy) + "c " + f(cx - r) + f(cy - k) +
+               f(cx - k) + f(cy - r) + f(cx) + f(cy - r) + "c " + f(cx + k) + f(cy - r) + f(cx + r) + f(cy - k) +
+               f(cx + r) + f(cy) + "c h ";
+    };
+    std::string content;
+    double cx = 50, cy = 52, r = 47;
+    for (int i = 0; i < 160; ++i) {
+        if (i % 37 == 5) content += "q ";
+        if (i % 23 == 7) content += std::to_string(cx - r * 0.8) + " " + std::to_string(cy - r * 0.7) + " " +
+                                    std::to_string(r * 1.5) + " " + std::to_string(r * 1.4) + " re W n ";
+        content += circle(cx, cy, r) + (i % 11 == 3 ? circle(cx + 3, cy - 2, r * 0.5) + "W* n " : "W n ");
+        content += std::to_string((i * 37 % 100) / 100.0) + " " + std::to_string((i * 61 % 100) / 100.0) + " " +
+                   std::to_string((i * 17 % 100) / 100.0) + " rg ";
+        switch (i % 9) {
+            case 4: content += "20 30 40 25 re f "; break;
+            case 6: content += "/GS0 gs -5 -5 110 110 re f /GS1 gs "; break;
+            case 8: content += circle(cx + 5, cy, r * 0.7) + "f "; break;
+            default: content += "-5 -5 110 110 re f "; break;
+        }
+        if (i % 37 == 30) content += "Q ";
+        cx += 0.21 * ((i % 5) - 2);
+        cy += 0.17 * ((i % 3) - 1);
+        r *= 0.985;
+    }
+    const std::string res = "/ExtGState << /GS0 << /ca 0.4 >> /GS1 << /ca 1 >> >>";
+    for (int width : {100, 377, 1000})
+        for (int band : {4, 16, 64}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            vec.bandH = ref.bandH = band;
+            ref.simd = false;
+            Rendered a = render(onePage(content, res), vec);
+            Rendered b = render(onePage(content, res), ref);
+            CHECK(a.ok);
+            CHECK(a.px == b.px);
+        }
 }
 
 TEST_CASE("render: lattice mesh (type 5) at every level of detail") {

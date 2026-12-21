@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Integer loop passes (see gpu.h), specialised per loop shape with specialization constants. int32
+// arithmetic wraps; the reductions are those of function/intloop_kernels.inc.
+#version 450
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const int NI = 0;
+layout(constant_id = 1) const int NS = 0;
+layout(constant_id = 2) const int NF = 0;
+layout(constant_id = 3) const int NN = 0;
+layout(constant_id = 10) const int K0 = 0;
+layout(constant_id = 11) const int MD0 = 0;
+layout(constant_id = 12) const int C0 = 0;
+layout(constant_id = 13) const int A0 = 0;
+layout(constant_id = 14) const int B0 = 0;
+layout(constant_id = 15) const int CS0 = 0;
+layout(constant_id = 16) const int D0 = 0;
+layout(constant_id = 17) const int KEY0 = 0;
+layout(constant_id = 20) const int K1 = 0;
+layout(constant_id = 21) const int MD1 = 0;
+layout(constant_id = 22) const int C1 = 0;
+layout(constant_id = 23) const int A1 = 0;
+layout(constant_id = 24) const int B1 = 0;
+layout(constant_id = 25) const int CS1 = 0;
+layout(constant_id = 26) const int D1 = 0;
+layout(constant_id = 27) const int KEY1 = 0;
+layout(constant_id = 30) const int K2 = 0;
+layout(constant_id = 31) const int MD2 = 0;
+layout(constant_id = 32) const int C2 = 0;
+layout(constant_id = 33) const int A2 = 0;
+layout(constant_id = 34) const int B2 = 0;
+layout(constant_id = 35) const int CS2 = 0;
+layout(constant_id = 36) const int D2 = 0;
+layout(constant_id = 37) const int KEY2 = 0;
+layout(constant_id = 40) const int K3 = 0;
+layout(constant_id = 41) const int MD3 = 0;
+layout(constant_id = 42) const int C3 = 0;
+layout(constant_id = 43) const int A3 = 0;
+layout(constant_id = 44) const int B3 = 0;
+layout(constant_id = 45) const int CS3 = 0;
+layout(constant_id = 46) const int D3 = 0;
+layout(constant_id = 47) const int KEY3 = 0;
+layout(constant_id = 50) const int SS0 = 0;
+layout(constant_id = 51) const int SS1 = 0;
+layout(constant_id = 52) const int SS2 = 0;
+layout(constant_id = 53) const int SS3 = 0;
+layout(constant_id = 54) const int SS4 = 0;
+layout(constant_id = 55) const int SS5 = 0;
+layout(constant_id = 56) const int SS6 = 0;
+layout(constant_id = 57) const int SS7 = 0;
+layout(constant_id = 60) const int FS0 = 0;
+layout(constant_id = 61) const int FS1 = 0;
+layout(constant_id = 62) const int FS2 = 0;
+layout(constant_id = 63) const int FS3 = 0;
+layout(constant_id = 70) const int NT0 = 0;
+layout(constant_id = 71) const int NT1 = 0;
+layout(constant_id = 72) const int NT2 = 0;
+layout(constant_id = 73) const int NT3 = 0;
+layout(constant_id = 74) const int NT4 = 0;
+layout(constant_id = 75) const int NT5 = 0;
+layout(constant_id = 76) const int NT6 = 0;
+layout(constant_id = 77) const int NT7 = 0;
+layout(constant_id = 80) const int NFR0 = 0;
+layout(constant_id = 81) const int NFR1 = 0;
+layout(constant_id = 82) const int NFR2 = 0;
+layout(constant_id = 83) const int NFR3 = 0;
+layout(constant_id = 84) const int NFR4 = 0;
+layout(constant_id = 85) const int NFR5 = 0;
+layout(constant_id = 86) const int NFR6 = 0;
+layout(constant_id = 87) const int NFR7 = 0;
+
+struct StepU { int imm, m, magic, keyAt, add; };
+layout(push_constant) uniform Push {
+    StepU u[4];
+    int fixedv[4];
+    uint n, passes, base;
+    int pass0;  // keys of pass p: keys[keyAt + pass0 + p]
+} pc;
+layout(std430, binding = 0) buffer State { int st[]; };
+layout(std430, binding = 1) readonly buffer Keys { int keys[]; };
+
+// floor(x * k / 2^31), x, k >= 0
+int quot(int x, int k) {
+    int hi, lo;
+    imulExtended(x, k, hi, lo);
+    return int((uint(hi) << 1) | (uint(lo) >> 31));
+}
+int reduce(int x, int m, int k, int md) {
+    if (md == 3) {
+        const int sg = x >> 31;
+        const int ax = x < 0 ? -x : x;
+        int r = ax - quot(ax, k) * m;
+        r = int(min(uint(r), uint(r - m)));
+        return (r ^ sg) - sg;
+    }
+    int r = x - quot(x, k) * m;
+    if (md == 2) r = int(min(uint(r), uint(r - m)));
+    return r;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x + pc.base;
+    const uint n = pc.n;
+    if (gid >= n) return;
+    int s[16] = int[16](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    int t[8];
+    if (NS > 0) s[SS0] = st[0u * n + gid];
+    if (NS > 1) s[SS1] = st[1u * n + gid];
+    if (NS > 2) s[SS2] = st[2u * n + gid];
+    if (NS > 3) s[SS3] = st[3u * n + gid];
+    if (NS > 4) s[SS4] = st[4u * n + gid];
+    if (NS > 5) s[SS5] = st[5u * n + gid];
+    if (NS > 6) s[SS6] = st[6u * n + gid];
+    if (NS > 7) s[SS7] = st[7u * n + gid];
+    if (NF > 0) s[FS0] = pc.fixedv[0];
+    if (NF > 1) s[FS1] = pc.fixedv[1];
+    if (NF > 2) s[FS2] = pc.fixedv[2];
+    if (NF > 3) s[FS3] = pc.fixedv[3];
+    for (uint p = 0u; p < pc.passes; ++p) {
+    if (NI > 0) {
+        int x;
+        const int av = s[A0];
+        switch (K0) {
+            case 0: x = pc.u[0].imm; break;
+            case 1: x = av; break;
+            case 2: x = av * s[B0]; break;
+            case 3: x = av * av; break;
+            case 4: x = av * pc.u[0].imm; break;
+            case 5: x = av + s[B0]; break;
+            case 6: x = av - s[B0]; break;
+            case 7: x = -av; break;
+            default: x = av < 0 ? -av : av; break;
+        }
+        if (C0 != 0) x += s[CS0];
+        if (KEY0 != 0) x += keys[pc.pass0 + pc.u[0].keyAt + int(p)];
+        x += pc.u[0].add;
+        if (MD0 != 0) x = reduce(x, pc.u[0].m, pc.u[0].magic, MD0);
+        s[D0] = x;
+    }
+    if (NI > 1) {
+        int x;
+        const int av = s[A1];
+        switch (K1) {
+            case 0: x = pc.u[1].imm; break;
+            case 1: x = av; break;
+            case 2: x = av * s[B1]; break;
+            case 3: x = av * av; break;
+            case 4: x = av * pc.u[1].imm; break;
+            case 5: x = av + s[B1]; break;
+            case 6: x = av - s[B1]; break;
+            case 7: x = -av; break;
+            default: x = av < 0 ? -av : av; break;
+        }
+        if (C1 != 0) x += s[CS1];
+        if (KEY1 != 0) x += keys[pc.pass0 + pc.u[1].keyAt + int(p)];
+        x += pc.u[1].add;
+        if (MD1 != 0) x = reduce(x, pc.u[1].m, pc.u[1].magic, MD1);
+        s[D1] = x;
+    }
+    if (NI > 2) {
+        int x;
+        const int av = s[A2];
+        switch (K2) {
+            case 0: x = pc.u[2].imm; break;
+            case 1: x = av; break;
+            case 2: x = av * s[B2]; break;
+            case 3: x = av * av; break;
+            case 4: x = av * pc.u[2].imm; break;
+            case 5: x = av + s[B2]; break;
+            case 6: x = av - s[B2]; break;
+            case 7: x = -av; break;
+            default: x = av < 0 ? -av : av; break;
+        }
+        if (C2 != 0) x += s[CS2];
+        if (KEY2 != 0) x += keys[pc.pass0 + pc.u[2].keyAt + int(p)];
+        x += pc.u[2].add;
+        if (MD2 != 0) x = reduce(x, pc.u[2].m, pc.u[2].magic, MD2);
+        s[D2] = x;
+    }
+    if (NI > 3) {
+        int x;
+        const int av = s[A3];
+        switch (K3) {
+            case 0: x = pc.u[3].imm; break;
+            case 1: x = av; break;
+            case 2: x = av * s[B3]; break;
+            case 3: x = av * av; break;
+            case 4: x = av * pc.u[3].imm; break;
+            case 5: x = av + s[B3]; break;
+            case 6: x = av - s[B3]; break;
+            case 7: x = -av; break;
+            default: x = av < 0 ? -av : av; break;
+        }
+        if (C3 != 0) x += s[CS3];
+        if (KEY3 != 0) x += keys[pc.pass0 + pc.u[3].keyAt + int(p)];
+        x += pc.u[3].add;
+        if (MD3 != 0) x = reduce(x, pc.u[3].m, pc.u[3].magic, MD3);
+        s[D3] = x;
+    }
+        if (NN > 0) t[0] = s[NFR0];
+        if (NN > 1) t[1] = s[NFR1];
+        if (NN > 2) t[2] = s[NFR2];
+        if (NN > 3) t[3] = s[NFR3];
+        if (NN > 4) t[4] = s[NFR4];
+        if (NN > 5) t[5] = s[NFR5];
+        if (NN > 6) t[6] = s[NFR6];
+        if (NN > 7) t[7] = s[NFR7];
+        if (NN > 0) s[NT0] = t[0];
+        if (NN > 1) s[NT1] = t[1];
+        if (NN > 2) s[NT2] = t[2];
+        if (NN > 3) s[NT3] = t[3];
+        if (NN > 4) s[NT4] = t[4];
+        if (NN > 5) s[NT5] = t[5];
+        if (NN > 6) s[NT6] = t[6];
+        if (NN > 7) s[NT7] = t[7];
+    }
+    if (NS > 0) st[0u * n + gid] = s[SS0];
+    if (NS > 1) st[1u * n + gid] = s[SS1];
+    if (NS > 2) st[2u * n + gid] = s[SS2];
+    if (NS > 3) st[3u * n + gid] = s[SS3];
+    if (NS > 4) st[4u * n + gid] = s[SS4];
+    if (NS > 5) st[5u * n + gid] = s[SS5];
+    if (NS > 6) st[6u * n + gid] = s[SS6];
+    if (NS > 7) st[7u * n + gid] = s[SS7];
+}

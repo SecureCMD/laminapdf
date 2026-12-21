@@ -458,28 +458,24 @@ inline const char* stackHere() { return static_cast<const char*>(__builtin_frame
 // worker of every frame costs more than drawing a small page.
 
 // A type 1 shading's colours over device pixels x0..x1-1, y0..y1-1, for one shading-to-device matrix, made
-// on the GPU block by block (kRows page rows) while the bands run; a band uses a block only when it is done,
-// and otherwise takes it and computes its colours itself.
+// on the GPU block by block (kRows page rows) while the bands run. A band reaching a row uses it when its
+// block is done, and otherwise computes the row itself (taking the block from the GPU when still free).
 struct ShadePlane {
     enum : uint8_t { kFree, kGpu, kDone, kCpu };
-    static constexpr int kRows = 16;
+    static constexpr int kRows = 8;
     uint16_t ref = 0;
     Mat dev;
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     std::vector<uint32_t> px;
     std::unique_ptr<std::atomic<uint8_t>[]> block;  // state of block y / kRows - y0 / kRows
     std::atomic<uint8_t>& at(int y) const { return block[size_t(y / kRows - y0 / kRows)]; }
-    // Rows y0..y1-1 (within the plane): each block taken for the CPU when free, waited for while the GPU
-    // works on it.
-    void claim(int r0, int r1) const {
-        for (int y = r0; y < r1; y = (y / kRows + 1) * kRows)
-            for (std::atomic<uint8_t>& b = at(y);;) {
-                uint8_t s = kFree;
-                if (b.compare_exchange_strong(s, kCpu, std::memory_order_acq_rel) || s != kGpu) break;
-                std::this_thread::yield();
-            }
+    // Whether row y (within the plane) is done; its block is taken for the CPU when still free.
+    bool take(int y) const {
+        std::atomic<uint8_t>& b = at(y);
+        uint8_t s = b.load(std::memory_order_acquire);
+        if (s == kFree) b.compare_exchange_strong(s, kCpu, std::memory_order_acq_rel);
+        return s == kDone;
     }
-    bool done(int y) const { return at(y).load(std::memory_order_acquire) == kDone; }
 };
 
 struct BandScratch {
@@ -2292,7 +2288,7 @@ private:
             if (plane) {  // rows the GPU has made
                 const int iy = int(std::floor(y));
                 if (float(iy) + 0.5f == y && iy >= plane->y0 && iy < plane->y1 && x0 >= plane->x0 && x1 <= plane->x1 &&
-                    plane->done(iy)) {
+                    plane->take(iy)) {
                     memcpy(out, plane->px.data() + size_t(iy - plane->y0) * size_t(plane->x1 - plane->x0) + (x0 - plane->x0),
                            size_t(x1 - x0) * sizeof(uint32_t));
                     return;
@@ -2921,7 +2917,8 @@ public:
         }
         return out;
     }
-    // Computes the planes' free blocks on the GPU, last block first, until stop or a failure.
+    // Computes the planes' free blocks on the GPU until stop or a failure: the last block of every group of
+    // kDecideRows rows first (bands go down their group from its first row), then the one before, and so on.
     static void fillPlanes(std::vector<ShadePlane>& planes, const Shading* shadings, const std::atomic<bool>& stop) {
         for (ShadePlane& P : planes) {
             const Shading& S = shadings[P.ref - 1];
@@ -2932,8 +2929,13 @@ public:
             const size_t pw = size_t(P.x1 - P.x0);
             std::vector<float> in;
             std::vector<uint32_t> at, got;
-            constexpr int R = ShadePlane::kRows;
-            for (int b = (P.y1 - 1) / R; b >= P.y0 / R; --b) {
+            constexpr int R = ShadePlane::kRows, per = kDecideRows / R;
+            static_assert(kDecideRows % R == 0, "blocks within groups");
+            std::vector<int> order;
+            for (int j = per - 1; j >= 0; --j)
+                for (int g = (P.y1 - 1) / kDecideRows; g >= P.y0 / kDecideRows; --g)
+                    if (const int b = g * per + j; b * R < P.y1 && (b + 1) * R > P.y0) order.push_back(b);
+            for (const int b : order) {
                 if (stop.load(std::memory_order_relaxed)) return;
                 std::atomic<uint8_t>& st = P.block[size_t(b - P.y0 / R)];
                 uint8_t free = ShadePlane::kFree;
@@ -2982,7 +2984,6 @@ private:
                 for (ShadePlane& P : *planes_)
                     if (P.ref == ref && P.dev.a == dev.a && P.dev.b == dev.b && P.dev.c == dev.c && P.dev.d == dev.d &&
                         P.dev.e == dev.e && P.dev.f == dev.f && Y0_ < P.y1 && Y1_ > P.y0) {
-                        P.claim(std::max(Y0_, P.y0), std::min(Y1_, P.y1));
                         o.plane = &P;
                         break;
                     }

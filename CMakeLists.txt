@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(LaminaPDF VERSION 0.6.0 LANGUAGES C CXX)
+project(LaminaPDF VERSION 0.7.0 LANGUAGES C CXX)
 if(APPLE)
   enable_language(OBJCXX)  # the Metal backend
 endif()

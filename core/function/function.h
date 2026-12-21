@@ -22,6 +22,10 @@ public:
     virtual void evalBatch(const float* in, float* out, int n) const {
         for (int i = 0; i < n; ++i) eval(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut));
     }
+    // Rough work per point, in instructions.
+    virtual double cost() const { return 1; }
+    // evalBatch's results computed on the GPU; false (out untouched or partly written) when it cannot.
+    virtual bool evalAccel(const float* in, float* out, int n) const { return false; }
     int nIn = 1, nOut = 1;
 
 protected:

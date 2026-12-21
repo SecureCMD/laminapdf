@@ -16,6 +16,7 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "gpu/gpu.h"
 #include "raster/looks.h"
 
 #include "font/font.h"
@@ -455,6 +456,31 @@ inline const char* stackHere() { return static_cast<const char*>(__builtin_frame
 
 // Accumulator buffers kept per thread between frames: allocating and faulting in fresh ones for every band
 // worker of every frame costs more than drawing a small page.
+
+// A type 1 shading's colours over device pixels x0..x1-1, y0..y1-1, for one shading-to-device matrix, made
+// on the GPU block by block (kRows page rows) while the bands run; a band uses a block only when it is done,
+// and otherwise takes it and computes its colours itself.
+struct ShadePlane {
+    enum : uint8_t { kFree, kGpu, kDone, kCpu };
+    static constexpr int kRows = 16;
+    uint16_t ref = 0;
+    Mat dev;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    std::vector<uint32_t> px;
+    std::unique_ptr<std::atomic<uint8_t>[]> block;  // state of block y / kRows - y0 / kRows
+    std::atomic<uint8_t>& at(int y) const { return block[size_t(y / kRows - y0 / kRows)]; }
+    // Rows y0..y1-1 (within the plane): each block taken for the CPU when free, waited for while the GPU
+    // works on it.
+    void claim(int r0, int r1) const {
+        for (int y = r0; y < r1; y = (y / kRows + 1) * kRows)
+            for (std::atomic<uint8_t>& b = at(y);;) {
+                uint8_t s = kFree;
+                if (b.compare_exchange_strong(s, kCpu, std::memory_order_acq_rel) || s != kGpu) break;
+                std::this_thread::yield();
+            }
+    }
+    bool done(int y) const { return at(y).load(std::memory_order_acquire) == kDone; }
+};
 
 struct BandScratch {
     std::vector<std::vector<float>> acc;
@@ -2244,9 +2270,34 @@ private:
             int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
             return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
         }
+        // Type 1, pixel x of the row at device y (its centre): true when the colour is the function's at
+        // in[0..1], false with the colour in *out.
+        bool type1Point(int x, float y, float* in, uint32_t* out) const {
+            const Shading& s = *S;
+            const double px = x + 0.5;
+            double u = inv2.a * px + inv2.c * y + inv2.e, v = inv2.b * px + inv2.d * y + inv2.f;
+            if (s.hasBBox) {
+                float sx = float(inv.a * px + inv.c * y + inv.e), sy = float(inv.b * px + inv.d * y + inv.f);
+                if (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3]) { *out = 0; return false; }
+            }
+            if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) { *out = bg; return false; }
+            if (useGrid) { *out = gridAt(u, v); return false; }
+            in[0] = float(u);
+            in[1] = float(v);
+            return true;
+        }
         // Type 1 colours of pixels x0..x1-1 of a row at device y (pixel centres): the function is evaluated
         // for the whole run at once.
         void type1Row(int x0, int x1, float y, uint32_t* out) const {
+            if (plane) {  // rows the GPU has made
+                const int iy = int(std::floor(y));
+                if (float(iy) + 0.5f == y && iy >= plane->y0 && iy < plane->y1 && x0 >= plane->x0 && x1 <= plane->x1 &&
+                    plane->done(iy)) {
+                    memcpy(out, plane->px.data() + size_t(iy - plane->y0) * size_t(plane->x1 - plane->x0) + (x0 - plane->x0),
+                           size_t(x1 - x0) * sizeof(uint32_t));
+                    return;
+                }
+            }
             const Shading& s = *S;
             constexpr int kChunk = 256;
             float in[2 * kChunk];
@@ -2255,23 +2306,13 @@ private:
             for (int xb = x0; xb < x1; xb += kChunk) {
                 const int xe = std::min(x1, xb + kChunk);
                 int n = 0;
-                for (int x = xb; x < xe; ++x) {
-                    const double px = x + 0.5;
-                    double u = inv2.a * px + inv2.c * y + inv2.e, v = inv2.b * px + inv2.d * y + inv2.f;
-                    if (s.hasBBox) {
-                        float sx = float(inv.a * px + inv.c * y + inv.e), sy = float(inv.b * px + inv.d * y + inv.f);
-                        if (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3]) { out[x - x0] = 0; continue; }
-                    }
-                    if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) { out[x - x0] = bg; continue; }
-                    if (useGrid) { out[x - x0] = gridAt(u, v); continue; }
-                    in[2 * n] = float(u);
-                    in[2 * n + 1] = float(v);
-                    idx[n++] = x - x0;
-                }
+                for (int x = xb; x < xe; ++x)
+                    if (type1Point(x, y, in + 2 * n, out + (x - x0))) idx[n++] = x - x0;
                 if (n) s.func->colors(in, n, got);
                 for (int i = 0; i < n; ++i) out[idx[i]] = got[i] | 0xff000000u;
             }
         }
+        const ShadePlane* plane = nullptr;
         int W = 0;
         uint32_t bg = 0;
         uint32_t lutAt(float t) const { return S->lut[lutIndex(t)]; }
@@ -2817,6 +2858,110 @@ private:
         }
     }
 
+    static bool setupType1(const Shading& S, const Mat& dev, ShadeSampler& o) {
+        const Mat F = S.fmat.mul(dev);  // domain -> device
+        if (!invert(F, o.inv2) || !S.func) return false;
+        const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
+        const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
+        o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
+        return true;
+    }
+
+public:
+    // Type 1 shadings whose function is costly enough, with the part of the page their top-level uses can
+    // reach: fillPlanes makes their colours on the GPU (the same colours the bands would compute).
+    static std::vector<ShadePlane> type1Planes(const PageDL& pd, const Shading* shadings, size_t nsh, const Viewport& vp,
+                                               const std::vector<std::vector<uint32_t>>& bins, const RasterOptions& opt) {
+        std::vector<ShadePlane> out;
+        const DL& d = pd.dls[0];
+        auto shadeOf = [&](uint32_t pi) -> uint16_t {
+            if (opt.recolor) return pi < opt.recolor->paints.size() ? opt.recolor->paints[pi].fillShade : 0;
+            return pi < pd.paints.size() ? pd.paints[pi].fillShade : 0;
+        };
+        struct Want { uint16_t ref; int x0, y0, x1, y1; };
+        std::vector<Want> want;
+        for (const auto& bin : bins)
+            for (uint32_t i : bin) {
+                const Cmd& c = d.cmds[i];
+                uint16_t ref = 0;
+                if (c.op == Op::Shading || (c.op == Op::Path && (c.flags & kFill) && !(c.flags & kStroke)))
+                    ref = shadeOf(c.paint);
+                if (!ref || ref > nsh || shadings[ref - 1].type != 1 || !validBox(d.box(c))) continue;
+                const DevBox b = xfBox(vp.m, d.box(c));
+                if (!(b.x0 < b.x1 && b.y0 < b.y1)) continue;
+                Want w{ref, std::max(0, ifloor(std::max(b.x0, -1.f)) - 1), std::max(0, ifloor(std::max(b.y0, -1.f)) - 1),
+                       std::min(vp.w, iceil(std::min(b.x1, float(vp.w) + 1)) + 1),
+                       std::min(vp.h, iceil(std::min(b.y1, float(vp.h) + 1)) + 1)};
+                if (w.x0 >= w.x1 || w.y0 >= w.y1) continue;
+                bool merged = false;
+                for (Want& o : want)
+                    if (o.ref == ref) {
+                        o.x0 = std::min(o.x0, w.x0), o.y0 = std::min(o.y0, w.y0);
+                        o.x1 = std::max(o.x1, w.x1), o.y1 = std::max(o.y1, w.y1);
+                        merged = true;
+                    }
+                if (!merged) want.push_back(w);
+            }
+        for (const Want& w : want) {
+            const Shading& S = shadings[w.ref - 1];
+            ShadeSampler o;
+            o.S = &S;
+            const Mat dev = S.m.mul(vp.m);
+            if (!invert(dev, o.inv) || !setupType1(S, dev, o) || o.useGrid) continue;
+            const size_t pw = size_t(w.x1 - w.x0), ph = size_t(w.y1 - w.y0);
+            // Worth the GPU only for long functions over many pixels.
+            if (pw * ph > (size_t(1) << 24) || double(pw * ph) * S.func->cost() < 2e8 || !gpu::available()) continue;
+            ShadePlane P;
+            P.ref = w.ref, P.dev = dev, P.x0 = w.x0, P.y0 = w.y0, P.x1 = w.x1, P.y1 = w.y1;
+            P.px.resize(pw * ph);
+            const size_t nb = size_t((w.y1 - 1) / ShadePlane::kRows - w.y0 / ShadePlane::kRows + 1);
+            P.block = std::make_unique<std::atomic<uint8_t>[]>(nb);
+            for (size_t k = 0; k < nb; ++k) P.block[k].store(ShadePlane::kFree, std::memory_order_relaxed);
+            out.push_back(std::move(P));
+        }
+        return out;
+    }
+    // Computes the planes' free blocks on the GPU, last block first, until stop or a failure.
+    static void fillPlanes(std::vector<ShadePlane>& planes, const Shading* shadings, const std::atomic<bool>& stop) {
+        for (ShadePlane& P : planes) {
+            const Shading& S = shadings[P.ref - 1];
+            ShadeSampler o;
+            o.S = &S;
+            o.bg = S.hasBackground ? (S.background | 0xff000000u) : 0;
+            if (!invert(P.dev, o.inv) || !setupType1(S, P.dev, o)) continue;
+            const size_t pw = size_t(P.x1 - P.x0);
+            std::vector<float> in;
+            std::vector<uint32_t> at, got;
+            constexpr int R = ShadePlane::kRows;
+            for (int b = (P.y1 - 1) / R; b >= P.y0 / R; --b) {
+                if (stop.load(std::memory_order_relaxed)) return;
+                std::atomic<uint8_t>& st = P.block[size_t(b - P.y0 / R)];
+                uint8_t free = ShadePlane::kFree;
+                if (!st.compare_exchange_strong(free, ShadePlane::kGpu, std::memory_order_acq_rel)) continue;
+                const int r0 = std::max(P.y0, b * R), r1 = std::min(P.y1, (b + 1) * R);
+                in.clear(), at.clear();
+                for (int y = r0; y < r1; ++y)
+                    for (int x = P.x0; x < P.x1; ++x) {
+                        float uv[2];
+                        const size_t k = size_t(y - P.y0) * pw + size_t(x - P.x0);
+                        if (o.type1Point(x, float(y) + 0.5f, uv, &P.px[k])) {
+                            in.push_back(uv[0]), in.push_back(uv[1]);
+                            at.push_back(uint32_t(k));
+                        }
+                    }
+                got.resize(at.size());
+                if (!at.empty() && !S.func->colorsAccel(in.data(), int(at.size()), got.data())) {
+                    st.store(ShadePlane::kCpu, std::memory_order_release);  // the bands compute it
+                    break;                                                   // and the rest of this plane
+                }
+                for (size_t i = 0; i < at.size(); ++i) P.px[at[i]] = got[i] | 0xff000000u;
+                st.store(ShadePlane::kDone, std::memory_order_release);
+            }
+        }
+    }
+    std::vector<ShadePlane>* planes_ = nullptr;
+
+private:
     const ShadeSampler* prepShade(uint16_t ref, const Mat& M) {
         if (ref == 0 || ref > (*shadings_).size()) return nullptr;
         const Shading& S = (*shadings_)[ref - 1];
@@ -2832,11 +2977,15 @@ private:
             o.tileRef = ref;  // drawn when a pixel needs it: a fill whose box meets the band may still miss it
             o.tileDev = dev;
         } else if (S.type == 1) {
-            const Mat F = S.fmat.mul(dev);  // domain -> device
-            if (!invert(F, o.inv2) || !S.func) return nullptr;
-            const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
-            const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
-            o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
+            if (!setupType1(S, dev, o)) return nullptr;
+            if (planes_)
+                for (ShadePlane& P : *planes_)
+                    if (P.ref == ref && P.dev.a == dev.a && P.dev.b == dev.b && P.dev.c == dev.c && P.dev.d == dev.d &&
+                        P.dev.e == dev.e && P.dev.f == dev.f && Y0_ < P.y1 && Y1_ > P.y0) {
+                        P.claim(std::max(Y0_, P.y0), std::min(Y1_, P.y1));
+                        o.plane = &P;
+                        break;
+                    }
         } else if (S.type == 2) {
             o.dx = S.coords[2] - S.coords[0]; o.dy = S.coords[3] - S.coords[1];
             float l2 = o.dx * o.dx + o.dy * o.dy;
@@ -3664,6 +3813,14 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         };
         WorkerPool::get().run(std::min<int>(T, int(total)), [&](int) { dec(); });
     }
+    // Costly type 1 shadings: their colours made on the GPU from the bottom of the page up while the bands
+    // run from the top (the same colours either way).
+    const Shading* shadings = opt.recolor ? opt.recolor->shadings.data() : pd.shadings.data();
+    std::vector<ShadePlane> planes =
+        Band::type1Planes(pd, shadings, opt.recolor ? opt.recolor->shadings.size() : pd.shadings.size(), vp, bins, opt);
+    std::atomic<bool> gpuStop{false};
+    std::thread gpuThread;
+    if (!planes.empty()) gpuThread = std::thread([&] { Band::fillPlanes(planes, shadings, gpuStop); });
     auto t1 = clk::now();
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
@@ -3673,6 +3830,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         band.latShare_ = &latShare;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
+        band.planes_ = planes.empty() ? nullptr : &planes;
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;
@@ -3683,6 +3841,10 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         sts[size_t(t)] = band.st;
     };
     WorkerPool::get().run(T, work);
+    if (gpuThread.joinable()) {
+        gpuStop.store(true, std::memory_order_relaxed);
+        gpuThread.join();
+    }
     auto t2 = clk::now();
     if (st) {
         *st = {};

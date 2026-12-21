@@ -1027,6 +1027,13 @@ private:
                         for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
                     }
                 }
+                double cost() const override { return fn->cost(); }
+                bool colorsAccel(const float* in, int n, uint32_t* out) const override {
+                    std::vector<float> o(size_t(n) * size_t(fn->nOut), 0.f);
+                    if (!fn->evalAccel(in, o.data(), n)) return false;
+                    for (int j = 0; j < n; ++j) out[j] = store->toRGBA(&cs, o.data() + size_t(j) * size_t(fn->nOut));
+                    return true;
+                }
             };
             auto f = std::make_shared<Fn>();
             f->keep = ownColor_;

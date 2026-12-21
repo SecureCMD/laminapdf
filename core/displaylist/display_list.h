@@ -94,6 +94,10 @@ struct Shading {
         virtual void colors(const float* in, int n, uint32_t* out) const {
             for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
         }
+        // Rough work per point, in instructions.
+        virtual double cost() const { return 1; }
+        // colors() computed on the GPU, with exactly the same result; false when it cannot (out unspecified).
+        virtual bool colorsAccel(const float* in, int n, uint32_t* out) const { return false; }
         // The function sampled on a kGrid x kGrid grid over the domain (cell centres), made on first use:
         // as good as evaluating every pixel where the whole domain covers no more pixels than that.
         const uint32_t* grid(const float* dom) const {

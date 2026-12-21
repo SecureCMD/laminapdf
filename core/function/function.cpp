@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "function/function.h"
 #include "function/intloop.h"
+#include "gpu/gpu.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -310,6 +311,83 @@ public:
             return;
         }
         for (int i = 0; i < n; i += kLanes) runLanes<kLanes>(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut), std::min(kLanes, n - i));
+    }
+
+    double cost() const override {
+        double c = double(compiled ? rcode.size() : code.size());
+        for (const auto& [at, F] : fast_) c += double(F.count) * double(F.code.size() + 1);
+        return c;
+    }
+
+    struct FastLoop;
+    // evalAccel: the state of the program's integer loop, taken out of the lanes before it (capture) and put
+    // back after it (inject), for lanes base .. base + lanes - 1 of n.
+    struct AccelPass {
+        const FastLoop* F = nullptr;
+        int32_t* st = nullptr;
+        size_t n = 0, base = 0;
+        int lanes = 0;
+        bool inject = false, ok = true, seen = false;
+        const std::vector<int64_t>* mu = nullptr;
+    };
+    static AccelPass*& accelPass() {
+        static thread_local AccelPass* p = nullptr;
+        return p;
+    }
+
+    bool evalAccel(const float* in, float* out, int n) const override {
+        // One integer loop in a program without branches: the code before and after it runs here, the loop
+        // on the GPU (exact).
+        if (!compiled || !straightFast_ || fast_.size() != 1 || n <= 0 || !gpu::available()) return false;
+        const FastLoop& F = fast_.begin()->second;
+        if (F.icode.empty() || F.state.empty()) return false;
+        constexpr int L = kFastLanes;
+        const size_t N = size_t(n), ns = F.state.size();
+        std::vector<int32_t> st(ns * N);
+        std::vector<float> scratch(size_t(L) * size_t(nOut));
+        AccelPass h;
+        h.F = &F, h.st = st.data(), h.n = N;
+        struct Scope {
+            explicit Scope(AccelPass* p) { accelPass() = p; }
+            ~Scope() { accelPass() = nullptr; }
+        };
+        auto sweep = [&](bool inject) {
+            Scope scope(&h);
+            h.inject = inject;
+            for (size_t i = 0; i < N && h.ok; i += L) {
+                h.base = i, h.lanes = int(std::min<size_t>(L, N - i)), h.seen = false;
+                runLanes<L>(in + i * size_t(nIn), inject ? out + i * size_t(nOut) : scratch.data(), h.lanes);
+                h.ok &= h.seen;
+            }
+            return h.ok;
+        };
+        if (!sweep(false)) return false;
+        std::vector<std::pair<double, double>> spans(ns, {INFINITY, -INFINITY});
+        for (size_t k = 0; k < ns; ++k)
+            for (size_t i = 0; i < N; ++i) {
+                const double x = st[k * N + i];
+                spans[k].first = std::min(spans[k].first, x), spans[k].second = std::max(spans[k].second, x);
+            }
+        std::vector<intloop::Mod> mode;
+        std::vector<int64_t> mu;
+        if (!analyseRanges(F, spans, true, mode, mu) && !analyseRanges(F, spans, false, mode, mu)) return false;
+        gpu::IntLoop G;
+        G.passes = F.count;
+        G.keys = ikeys_.data(), G.nkeys = ikeys_.size();
+        for (size_t i = 0; i < F.icode.size(); ++i) {
+            const IInstr& I = F.icode[i];
+            gpu::IntStep s;
+            s.op = I.op, s.op.mod = mode[i];
+            s.d = I.d, s.a = I.a, s.b = I.b, s.c = I.c, s.add = I.add;
+            s.keyAt = I.key ? int32_t(I.to) : -1;
+            G.steps.push_back(s);
+        }
+        for (const auto& [r, sl] : F.state) G.state.push_back(sl);
+        for (const auto& [sl, x] : F.fixed) G.fixed.push_back({sl, int32_t(x)});
+        G.next = F.next;
+        if (!gpu::runIntLoop(G, st.data(), N)) return false;
+        h.mu = &mu;
+        return sweep(true);
     }
 
     void runStack(const float* x, float* out) const {
@@ -1085,19 +1163,26 @@ public:
     template <int L>
     bool analyseInt(const FastLoop& F, const double (&R)[kMaxRegs][L], bool lazy, std::vector<intloop::Mod>& mode,
                     std::vector<int64_t>& stateMu) const {
-        constexpr double kMax = 2147483647.0;
-        mode.assign(F.icode.size(), intloop::kNone);
-        std::vector<IRange> g(F.slots);
-        std::vector<IRange> st;
+        std::vector<std::pair<double, double>> spans;
         for (const auto& [r, sl] : F.state) {
             double a = INFINITY, b = -INFINITY;
             for (int l = 0; l < L; ++l) {
                 const double x = R[r][l];
-                if (!(std::fabs(x) <= kMax) || x != std::trunc(x)) return false;
+                if (!(std::fabs(x) <= 2147483647.0) || x != std::trunc(x)) return false;
                 a = std::min(a, x), b = std::max(b, x);
             }
-            st.push_back({a, b, a, b, 0});
+            spans.push_back({a, b});
         }
+        return this->analyseRanges(F, spans, lazy, mode, stateMu);
+    }
+    // The same from the range of each state slot (in F.state's order), integers within int32.
+    bool analyseRanges(const FastLoop& F, const std::vector<std::pair<double, double>>& spans, bool lazy,
+                       std::vector<intloop::Mod>& mode, std::vector<int64_t>& stateMu) const {
+        constexpr double kMax = 2147483647.0;
+        mode.assign(F.icode.size(), intloop::kNone);
+        std::vector<IRange> g(F.slots);
+        std::vector<IRange> st;
+        for (const auto& [a, b] : spans) st.push_back({a, b, a, b, 0});
         for (const auto& [sl, x] : F.fixed) {
             if (!(std::fabs(x) <= kMax) || x != std::trunc(x)) return false;
             g[sl] = {x, x, x, x, 0};
@@ -1350,6 +1435,28 @@ public:
     __attribute__((noinline))
 #endif
     bool runFast(const FastLoop& F, double (&R)[kMaxRegs][L]) const {
+        if (AccelPass* h = L == kFastLanes ? accelPass() : nullptr; h && h->F == &F) {  // evalAccel: state out, or back in
+            const size_t ns = F.state.size();
+            for (size_t k = 0; k < ns; ++k) {
+                const uint16_t r = F.state[k].first;
+                int32_t* v = h->st + k * h->n + h->base;
+                if (h->inject) {
+                    const int64_t mu = (*h->mu)[k];
+                    for (int l = 0; l < L; ++l) {
+                        const int32_t x = v[std::min(l, h->lanes - 1)];
+                        R[r][l] = double(mu ? int32_t(x % mu) : x);
+                    }
+                } else {
+                    for (int l = 0; l < h->lanes; ++l) {
+                        const double x = R[r][l];
+                        if (!(std::fabs(x) <= 2147483647.0) || x != std::trunc(x)) h->ok = false;
+                        v[l] = h->ok ? int32_t(x) : 0;
+                    }
+                }
+            }
+            h->seen = true;
+            return true;
+        }
         if (!F.icode.empty() && runInt<L>(F, R)) return true;
         thread_local std::vector<uint8_t> nonneg;  // per instruction: its operand a is never negative
         if (!provenExact<L>(F, R, nonneg)) return false;

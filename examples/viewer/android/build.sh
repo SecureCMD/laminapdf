@@ -16,10 +16,10 @@ BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
 JDK_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
 B="${BUILD_DIR:-$ROOT/build/android-viewer}"
-ABI=arm64-v8a
+ABI="${ABI:-arm64-v8a}"
 
 cmake -S "$ROOT" -B "$B/native" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-28 \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 \
   -DLAMINA_VIEWER=ON -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF >/dev/null
 cmake --build "$B/native" --target main --parallel >/dev/null
 
@@ -33,7 +33,7 @@ cp "$B/native/examples/viewer/libmain.so" "$(find "$B/native" -name libSDL3.so |
 SDL_JAVA="$(find "$B/native/_deps" -path '*android-project/app/src/main/java' -type d | head -1)"
 "${JDK_BIN}javac" -nowarn --release 11 -cp "$JAR" -d "$APK/classes" \
   $(find "$SDL_JAVA" "$HERE/src" -name '*.java')
-"$BT/d8" --release --min-api 28 --lib "$JAR" --output "$APK" $(find "$APK/classes" -name '*.class')
+"$BT/d8" --release --min-api 24 --lib "$JAR" --output "$APK" $(find "$APK/classes" -name '*.class')
 
 "$BT/aapt2" link --manifest "$HERE/AndroidManifest.xml" -I "$JAR" -o "$APK/base.apk"
 (cd "$APK" && zip -q base.apk classes.dex lib/$ABI/*.so)

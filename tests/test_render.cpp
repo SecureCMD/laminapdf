@@ -584,6 +584,86 @@ TEST_CASE("render: nested clips, each followed by a fill") {
         }
 }
 
+TEST_CASE("render: the picture does not depend on the band height") {
+    // Dashed curves and lines, a fill of thousands of overlapping triangles, a packed path of hairlines, a
+    // looser one in a large box, slanted edges, and curves reaching far off the page: every band height gives
+    // the same pixels.
+    uint32_t r = 12345;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return double(r >> 8) / double(1 << 24); };
+    auto f = [](double v) { return std::to_string(v) + " "; };
+    std::string content = "0.8 w [3 2] 1.5 d 0.1 0.2 0.7 RG ";
+    for (int i = 0; i < 6; ++i)
+        content += f(5 + i * 15) + "5 m " + f(40 - i * 5) + "40 " + f(i * 12) + "70 " + f(90 - i * 7) + "95 c S ";
+    content += "[0.3 0.2] 0 d 0.3 w 2 3 m 97 98 l S [] 0 d ";
+    content += "0.8 0.1 0.1 rg ";  // overlapping slivers: many crossings per pixel
+    for (int i = 0; i < 1400; ++i) {
+        const double x = 20 + rnd() * 25, y = 10 + rnd() * 30;
+        content += f(x) + f(y) + "m " + f(x + 4 * rnd()) + f(y + 6 * rnd()) + "l " + f(x + 3 * rnd()) + f(y - 2) + "l h ";
+    }
+    content += "f 0.05 w 0.1 0.5 0.1 RG ";  // packed hairlines
+    for (int i = 0; i < 2200; ++i) {
+        const double x = 55 + rnd() * 30, y = 50 + rnd() * 20;
+        content += f(x) + f(y) + "m " + f(x + 3 * rnd()) + f(y + 3 * rnd()) + "l ";
+    }
+    content += "S 0.1 w 0.5 0.3 0 RG ";  // hairlines in a large box, fewer of them
+    for (int i = 0; i < 900; ++i) {
+        const double x = 5 + rnd() * 90, y = 72 + rnd() * 25;
+        content += f(x) + f(y) + "m " + f(x + 8 * rnd() - 4) + f(y + 8 * rnd() - 4) + "l ";
+    }
+    content += "S 0 0 0.6 rg 3 60 m 30 61.3 l 27 99 l h f ";
+    // Curves with control points far off the page, some right after a closepath, filled and stroked with fine
+    // dashes and square caps.
+    content +=
+        "[0.432 0 0.572 28.25] -40.7447 d 1.4930 w 0 J 2 j 38.3378 M 0.2801 0.9840 0.1208 RG "
+        "7674360.3749 -9189057.4991 m 96.8674 75.1958 l 79.5861 32.4586 l h -6079382.2117 "
+        "-8294815.2668 -1.5453 21.4984 54.0366 4.1822 c h h -8638140.6464 7218821.5389 23.9297 "
+        "6.1305 52.7672 15.2334 c 104.6786 55.2288 l 8080914.5850 -4427708.0458 43.0838 58.1880 "
+        "6.5375 4.7958 c 38.1460 46.1531 l -4020774.6097 2642229.4189 79.0815 16.1612 48.6630 "
+        "50.1881 c 105.0107 43.2778 l 49.4628 96.4802 l 32.6482 36.9159 l 91.5470 107.4688 m "
+        "-8372541.8618 8986185.3036 100.9543 37.4139 33.3534 3.9383 c 22.4393 66.8448 l B ";
+    content +=
+        "[0.0290 4.205 33.29] -13.1247 d 2.2874 w 2 J 1 j 35.1790 M 0.3811 0.5116 0.7637 RG "
+        "45585.2672 -23674.0259 m 4.4553 102.8356 l -1.1810 8.0692 l 53.9137 66.2371 l -7.6786 "
+        "-5.4292 l -99786.4031 -52280.0315 43.8062 39.3474 101.8022 101.9079 c 22844.3925 "
+        "-28573.6196 67.1490 -3.2042 12.5534 88.9984 c 49.2667 89.9114 l -65822.9040 -6890.5133 "
+        "92.5912 31.9815 104.2525 13.3032 c 12.8383 23.8956 l 68.3024 79.9209 l h 109.4837 72.4694 l "
+        "70.7678 63.5630 l 22.8751 0.2804 l 92.9353 34.6780 l -10370.7116 -52988.3561 41.7379 "
+        "16.9036 41.4775 13.1196 c 85.3249 27.3950 l 85282.5579 83040.7714 90.1712 49.6733 51.9283 "
+        "-7.8787 c 766.7765 -31699.0104 92.4392 80.2665 84.3889 30.8969 c 55488.2647 81477.3325 "
+        "48.4588 76.0028 57.7488 17.2237 c h -65308.6987 16116.9259 93.0350 9.1907 9.8553 66.1847 c "
+        "81.6253 63.0881 l 44.3364 106.8656 l 58.0173 41.8556 l 35.7608 -9.4698 m 55.2872 79.7196 l "
+        "77452.1403 -51371.5918 65.9707 90.0079 96.6034 86.6056 c -16069.2980 84617.7909 79.1511 "
+        "41.7739 102.8211 95.8287 c 103.9287 103.6342 m 38.2636 107.0334 l 103.6448 89.0280 l s ";
+    content +=
+        "[10.30 0 37.71 0.046] 6.7568 d 0.6901 w 2 J 2 j 18.5950 M 0.9578 0.0333 0.3742 RG "
+        "37520.2706 20195.1211 m -60803.3370 57721.8515 77.4979 102.2640 5.0600 1.7536 c 1661.1539 "
+        "62597.1619 1.6518 94.6334 17.2349 73.9050 c 46.5236 3.2175 l 32.3659 94.6821 l h h h "
+        "32.8332 57.8460 m 57.5286 37.4573 l 52.3279 16.5124 m 90.9719 35.5841 l 62.4224 101.0915 l "
+        "-8.1772 10.4355 l 52294.0190 -85079.0482 51.3482 64.7016 47.1812 86.2245 c 81.1014 62.9349 "
+        "l h 88718.8296 81898.9299 99.7307 66.5989 104.2125 89.5435 c -57727.0547 -13672.5128 "
+        "108.0298 94.0178 12.0819 46.3752 c 1.8101 77.6503 l 5480.2289 -78382.9700 43.2705 68.3150 "
+        "39.6884 34.3098 c 6.8526 78.6974 l h 82.7448 49.3634 l 58.0804 73.4042 l 8.0681 55.2133 l "
+        "-90662.8536 24409.6551 75.4692 35.4475 -7.3343 26.3274 c h 63.5182 78.0819 l 59.5710 "
+        "22.7793 l h 12591.8157 -31456.8541 -3.7381 3.7514 40.1175 98.7930 c 51944.9837 19532.1517 "
+        "-2.3756 50.9450 98.3954 68.3543 c -7.8547 87.1609 l 93263.7096 56323.2240 24.5155 74.5708 "
+        "50.2873 80.5942 c 29.7332 45.5073 l 34187.2833 87939.4836 107.2691 66.5638 72.3220 72.7010 "
+        "c S ";
+    content += "[] 0 d ";
+    for (int width : {100, 377, 1000}) {
+        RenderSetup base;
+        base.width = width;
+        base.bandH = 64;
+        const Rendered ref = render(onePage(content), base);
+        CHECK(ref.ok);
+        for (int band : {4, 16, 48, 100, 4096}) {
+            RenderSetup rs = base;
+            rs.bandH = band;
+            const Rendered a = render(onePage(content), rs);
+            CHECK(a.px == ref.px);
+        }
+    }
+}
+
 TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     // A G x G lattice over the page, left half red, right half blue. At 100 px the raster uses a coarse level;
     // the page must still be covered with no gaps, and the colours stay where they are.

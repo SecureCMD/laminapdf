@@ -33,6 +33,12 @@ struct MappedFunc final : Shading::Func {
         f->colors(in, n, out);
         for (int i = 0; i < n; ++i) out[i] = look.map(out[i]);
     }
+    double cost() const override { return f->cost(); }
+    bool colorsAccel(const float* in, int n, uint32_t* out) const override {
+        if (!f->colorsAccel(in, n, out)) return false;
+        for (int i = 0; i < n; ++i) out[i] = look.map(out[i]);
+        return true;
+    }
 };
 
 template <class V>

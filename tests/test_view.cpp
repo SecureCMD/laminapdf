@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include <lcms2.h>
+
 #include "check.h"
 #include "pdf_builder.h"
 
@@ -820,5 +822,117 @@ TEST_CASE("view: an edited page is drawn again, the others are kept") {
     CHECK_EQ(app.colourAt(list, 100, 460), 0);
     CHECK_EQ(app.colourAt(list, 100, 400), int(pageColour(1)));
     for (uint64_t id : page0) CHECK(!app.evicted.count(id));
+    lp_view_destroy(v);
+}
+
+namespace {
+
+// An RGB display profile with the sRGB curve: sRGB's primaries, or Display P3's.
+std::vector<uint8_t> displayProfile(bool p3) {
+    cmsCIExyY white = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE prim = p3 ? cmsCIExyYTRIPLE{{0.680, 0.320, 1}, {0.265, 0.690, 1}, {0.150, 0.060, 1}}
+                              : cmsCIExyYTRIPLE{{0.640, 0.330, 1}, {0.300, 0.600, 1}, {0.150, 0.060, 1}};
+    const double par[5] = {2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045};
+    cmsToneCurve* c = cmsBuildParametricToneCurve(nullptr, 4, par);
+    cmsToneCurve* tc[3] = {c, c, c};
+    cmsHPROFILE p = cmsCreateRGBProfile(&white, &prim, tc);
+    cmsFreeToneCurve(c);
+    cmsUInt32Number n = 0;
+    cmsSaveProfileToMem(p, nullptr, &n);
+    std::vector<uint8_t> out(n);
+    cmsSaveProfileToMem(p, out.data(), &n);
+    cmsCloseProfile(p);
+    return out;
+}
+
+bool near(uint32_t a, uint32_t b, int tol) {
+    for (int k = 0; k < 24; k += 8)
+        if (std::abs(int(a >> k & 0xff) - int(b >> k & 0xff)) > tol) return false;
+    return true;
+}
+
+}  // namespace
+
+TEST_CASE("display profile: colours converted once for the display") {
+    lp_display_profile* bad = nullptr;
+    const char junk[200] = {1, 2, 3};
+    CHECK(lp_display_profile_create(junk, sizeof junk, &bad) == LP_ERR_ARGUMENT && bad == nullptr);
+    const std::vector<uint8_t> srgb = displayProfile(false), p3 = displayProfile(true);
+    lp_display_profile *s = nullptr, *d = nullptr;
+    CHECK(lp_display_profile_create(srgb.data(), srgb.size(), &s) == LP_OK);
+    CHECK(lp_display_profile_create(p3.data(), p3.size(), &d) == LP_OK);
+    if (!s || !d) return;
+    CHECK(lp_display_profile_is_srgb(s) == 1 && lp_display_profile_is_srgb(d) == 0);
+    CHECK(lp_display_color(s, 0xff0000) == 0xff0000u);
+    // sRGB red is less saturated on a P3 display: about (234, 51, 35); white and black stay.
+    CHECK(near(lp_display_color(d, 0xff0000), 0xea3323, 3));
+    CHECK(lp_display_color(d, 0xffffff) == 0xffffffu && lp_display_color(d, 0x000000) == 0u);
+
+    // A page drawn for the display: its red is the display's red; with the sRGB profile, unchanged.
+    Fixture f(1);
+    if (!f.doc) return;
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(f.doc, 0, nullptr, &page) == LP_OK);
+    std::vector<uint32_t> px(200 * 300);
+    lp_bitmap bm{px.data(), 200, 300, 200 * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 300;
+    auto rgbAt = [&](int x, int y) {
+        const uint32_t c = px[size_t(y) * 200 + size_t(x)];
+        return (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff);
+    };
+    CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    CHECK(rgbAt(150, 150) == 0xff0000u);
+    rp.display = s;
+    CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    CHECK(rgbAt(150, 150) == 0xff0000u);
+    rp.display = d;
+    CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    CHECK(rgbAt(150, 150) == lp_display_color(d, 0xff0000));
+    CHECK(rgbAt(50, 50) == 0u);  // the black square
+    lp_page_close(page);
+
+    // The app's own drawing: straight and premultiplied, half transparent.
+    uint32_t own[2] = {0xff0000ffu, 0x80000080u};  // RGBA bytes: opaque red; premultiplied half red
+    lp_bitmap ob{own, 2, 1, 8, LP_RGBA8_PREMULTIPLIED};
+    CHECK(lp_display_apply(d, &ob) == LP_OK);
+    const uint32_t red = lp_display_color(d, 0xff0000);
+    CHECK((own[0] & 0xff) == (red >> 16) && (own[0] >> 24) == 0xff);
+    CHECK((own[1] >> 24) == 0x80 && std::abs(int(own[1] & 0xff) - int((red >> 16) * 128 / 255)) <= 1);
+    CHECK(lp_display_apply(nullptr, &ob) == LP_ERR_ARGUMENT);
+    lp_display_profile_destroy(s);
+    lp_display_profile_destroy(d);
+}
+
+TEST_CASE("view: tiles drawn for a display profile, which the app may destroy at once") {
+    Fixture f(3);
+    if (!f.doc) return;
+    App app;
+    lp_view* v = makeView(f.doc, app, size_t(64) << 20);
+    if (!v) return;
+    auto rects = column(3);
+    CHECK(lp_view_set_layout(v, rects.data(), 3) == LP_OK);
+    lp_viewport vp;
+    lp_viewport_init(&vp);
+    vp.width = 200, vp.height = 900, vp.scale = 1;
+    CHECK(lp_view_update(v, &vp) == LP_OK);
+    uint32_t state = 0;
+    auto list = app.settle(v, &state, 0);
+    CHECK(app.colourAt(list, 100, 100) == int(pageColour(0)));
+    const std::vector<uint8_t> p3 = displayProfile(true);
+    lp_display_profile* d = nullptr;
+    CHECK(lp_display_profile_create(p3.data(), p3.size(), &d) == LP_OK);
+    if (!d) return;
+    const uint32_t red = lp_display_color(d, 0xff0000), green = lp_display_color(d, 0x00ff00);
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    rp.display = d;
+    CHECK(lp_view_set_render(v, &rp) == LP_OK);
+    lp_display_profile_destroy(d);
+    list = app.settle(v, &state, 0);
+    CHECK(state & LP_VIEW_COMPLETE);
+    CHECK(app.colourAt(list, 100, 100) == int(red));
+    CHECK(app.colourAt(list, 100, 400) == int(green));
     lp_view_destroy(v);
 }

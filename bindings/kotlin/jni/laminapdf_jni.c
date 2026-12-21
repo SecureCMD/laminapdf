@@ -1948,6 +1948,239 @@ JNIEXPORT void FN(pageBox)(JNIEnv* env, jclass cls, jlong h, jdoubleArray out) {
     box_out(env, &b, out);
 }
 
+static jstring jstr(JNIEnv* env, const char* s) { return (*env)->NewStringUTF(env, s ? s : ""); }
+
+JNIEXPORT jint FN(pageViewportCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_page_viewport_count(PTR(lp_page, h));
+}
+
+JNIEXPORT jint FN(pageViewportGet)(JNIEnv* env, jclass cls, jlong h, jint i, jdoubleArray box, jobjectArray strings) {
+    lp_page_viewport v;
+    lp_status s;
+    jdouble b[4];
+    (void)cls;
+    lp_page_viewport_init(&v);
+    s = lp_page_viewport_get(PTR(lp_page, h), i, &v);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    b[0] = v.x0;
+    b[1] = v.y0;
+    b[2] = v.x1;
+    b[3] = v.y1;
+    (*env)->SetDoubleArrayRegion(env, box, 0, 4, b);
+    (*env)->SetObjectArrayElement(env, strings, 0, jstr(env, v.name));
+    (*env)->SetObjectArrayElement(env, strings, 1, jstr(env, v.ratio));
+    (*env)->SetObjectArrayElement(env, strings, 2, jstr(env, v.units));
+    (*env)->SetObjectArrayElement(env, strings, 3, jstr(env, v.length_units));
+    (*env)->SetObjectArrayElement(env, strings, 4, jstr(env, v.area_units));
+    (*env)->SetObjectArrayElement(env, strings, 5, jstr(env, v.crs));
+    return v.kind;
+}
+
+JNIEXPORT jint FN(pageViewportAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y) {
+    (void)env;
+    (void)cls;
+    return lp_page_viewport_at(PTR(lp_page, h), x, y);
+}
+
+JNIEXPORT jint FN(pageMeasurePoint)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdoubleArray out) {
+    lp_measure_point p;
+    lp_status s;
+    jdouble v[5];
+    (void)cls;
+    lp_measure_point_init(&p);
+    s = lp_page_measure_point(PTR(lp_page, h), x, y, &p);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    v[0] = p.x;
+    v[1] = p.y;
+    v[2] = p.lat;
+    v[3] = p.lon;
+    v[4] = p.viewport;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 5, v);
+    return p.kind;
+}
+
+JNIEXPORT void FN(pageGeoToPoint)(JNIEnv* env, jclass cls, jlong h, jint viewport, jdouble lat, jdouble lon,
+                                  jdoubleArray out) {
+    jdouble v[2] = {0, 0};
+    lp_status s;
+    (void)cls;
+    s = lp_page_geo_to_point(PTR(lp_page, h), viewport, lat, lon, &v[0], &v[1]);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 2, v);
+}
+
+JNIEXPORT jstring FN(pageMeasure)(JNIEnv* env, jclass cls, jlong h, jdoubleArray xy, jboolean area, jdoubleArray out) {
+    lp_measure m;
+    lp_status s;
+    jdouble v[3];
+    const jsize n = (*env)->GetArrayLength(env, xy);
+    jdouble* p = (*env)->GetDoubleArrayElements(env, xy, NULL);
+    (void)cls;
+    if (!p) return NULL;
+    lp_measure_init(&m);
+    s = area ? lp_page_measure_area(PTR(lp_page, h), p, n / 2, &m) : lp_page_measure_length(PTR(lp_page, h), p, n / 2, &m);
+    (*env)->ReleaseDoubleArrayElements(env, xy, p, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = m.value;
+    v[1] = m.viewport;
+    v[2] = m.kind;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 3, v);
+    return jstr(env, m.units);
+}
+
+JNIEXPORT jint FN(pageSnap)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble radius, jint kinds,
+                           jdoubleArray out) {
+    lp_snap sn;
+    lp_status s;
+    jdouble v[3];
+    (void)cls;
+    lp_snap_init(&sn);
+    s = lp_page_snap(PTR(lp_page, h), x, y, radius, (unsigned)kinds, &sn);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    v[0] = sn.x;
+    v[1] = sn.y;
+    v[2] = sn.distance;
+    (*env)->SetDoubleArrayRegion(env, out, 0, 3, v);
+    return sn.kind;
+}
+
+/* options: doubles resolution, merge, max_shift; ints threshold, antialias, min_pixels. */
+JNIEXPORT jlong FN(pageDiff)(JNIEnv* env, jclass cls, jlong a, jlong b, jdoubleArray doubles, jintArray ints,
+                             jlong cancel) {
+    lp_diff_options o;
+    lp_diff* d = NULL;
+    lp_status s;
+    jdouble dv[3];
+    jint iv[3];
+    (void)cls;
+    (*env)->GetDoubleArrayRegion(env, doubles, 0, 3, dv);
+    (*env)->GetIntArrayRegion(env, ints, 0, 3, iv);
+    lp_diff_options_init(&o);
+    o.resolution = dv[0];
+    o.merge = dv[1];
+    o.max_shift = dv[2];
+    o.threshold = iv[0];
+    o.antialias = iv[1];
+    o.min_pixels = iv[2];
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_diff(PTR(const lp_page, a), PTR(const lp_page, b), &o, &d);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)d;
+}
+
+/* width, height, resolution, x0, y1, dx, dy, pixels, then x0, y0, x1, y1, kind, pixels per region. */
+JNIEXPORT jdoubleArray FN(diffData)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_diff* d = PTR(const lp_diff, h);
+    lp_diff_info i;
+    const int n = lp_diff_count(d);
+    jdoubleArray out;
+    int k;
+    (void)cls;
+    lp_diff_info_init(&i);
+    lp_diff_get_info(d, &i);
+    out = (*env)->NewDoubleArray(env, 8 + 6 * n);
+    if (!out) return NULL;
+    {
+        const jdouble v[8] = {i.width, i.height, i.resolution, i.x0, i.y1, i.dx, i.dy, (jdouble)i.pixels};
+        (*env)->SetDoubleArrayRegion(env, out, 0, 8, v);
+    }
+    for (k = 0; k < n; ++k) {
+        lp_diff_region r;
+        jdouble v[6];
+        lp_diff_region_init(&r);
+        lp_diff_get(d, k, &r);
+        v[0] = r.x0, v[1] = r.y0, v[2] = r.x1, v[3] = r.y1, v[4] = r.kind, v[5] = r.pixels;
+        (*env)->SetDoubleArrayRegion(env, out, 8 + 6 * k, 6, v);
+    }
+    return out;
+}
+
+JNIEXPORT void FN(diffMask)(JNIEnv* env, jclass cls, jlong h, jbyteArray out) {
+    jbyte* b = (*env)->GetByteArrayElements(env, out, NULL);
+    lp_diff_info i;
+    (void)cls;
+    if (!b) return;
+    lp_diff_info_init(&i);
+    lp_diff_get_info(PTR(const lp_diff, h), &i);
+    lp_diff_mask(PTR(const lp_diff, h), (uint8_t*)b, (size_t)i.width);
+    (*env)->ReleaseByteArrayElements(env, out, b, 0);
+}
+
+JNIEXPORT void FN(diffClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_diff_close(PTR(lp_diff, h));
+}
+
+JNIEXPORT void FN(pageObjectAt)(JNIEnv* env, jclass cls, jlong h, jdouble x, jdouble y, jdouble tolerance,
+                                jintArray ints, jdoubleArray doubles, jobjectArray strings) {
+    lp_object_info o;
+    lp_status s;
+    jint iv[6];
+    jdouble dv[5];
+    (void)cls;
+    lp_object_info_init(&o);
+    s = lp_page_object_at(PTR(lp_page, h), x, y, tolerance, &o);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    iv[0] = o.kind;
+    iv[1] = o.filled;
+    iv[2] = o.stroked;
+    iv[3] = (jint)o.fill_color;
+    iv[4] = (jint)o.stroke_color;
+    iv[5] = o.mcid;
+    dv[0] = o.line_width;
+    dv[1] = o.x0;
+    dv[2] = o.y0;
+    dv[3] = o.x1;
+    dv[4] = o.y1;
+    (*env)->SetIntArrayRegion(env, ints, 0, 6, iv);
+    (*env)->SetDoubleArrayRegion(env, doubles, 0, 5, dv);
+    (*env)->SetObjectArrayElement(env, strings, 0, o.layer ? (*env)->NewStringUTF(env, o.layer) : NULL);
+    (*env)->SetObjectArrayElement(env, strings, 1, o.font ? (*env)->NewStringUTF(env, o.font) : NULL);
+}
+
+JNIEXPORT void FN(pageContentBox)(JNIEnv* env, jclass cls, jlong h, jdouble resolution, jint threshold,
+                                  jdouble min_size, jlong cancel, jdoubleArray out) {
+    lp_content_box_options o;
+    double r[4];
+    lp_status s;
+    (void)cls;
+    lp_content_box_options_init(&o);
+    o.resolution = resolution;
+    o.threshold = threshold;
+    o.min_size = min_size;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_content_box(PTR(lp_page, h), &o, r);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 4, r);
+}
+
 JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;
@@ -2175,7 +2408,7 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 /* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x,
    dither_y, night_images and scan_bold. */
 static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
-                      jlong layers) {
+                      jlong layers, jlong display) {
     jint v[10];
     lp_render_params_init(p);
     p->background = (uint32_t)background;
@@ -2192,14 +2425,15 @@ static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolea
     p->night_images = v[8];
     p->scan_bold = v[9];
     p->layers = PTR(const lp_layers, layers);
+    p->display = PTR(const lp_display_profile, display);
 }
 
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
                         jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
-                        jlong cancel, jlong layers) {
+                        jlong cancel, jlong layers, jlong display) {
     lp_render_params p;
     lp_bitmap b;
-    params_in(env, &p, background, thin_lines, look, layers);
+    params_in(env, &p, background, thin_lines, look, layers, display);
     (*env)->GetDoubleArrayRegion(env, matrix, 0, 6, p.matrix);
     p.threads = threads;
     p.cancel = PTR(lp_cancel, cancel);
@@ -2216,9 +2450,150 @@ static int bitmap_fits(jint width, jint height, jint stride, jlong capacity) {
            (int64_t)stride * height <= (int64_t)capacity;
 }
 
+/* ---- loading in pieces -------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(loaderCreate)(JNIEnv* env, jclass cls, jlong ctx, jlong length) {
+    lp_loader* l = NULL;
+    lp_status s;
+    (void)cls;
+    if (length < 0) {
+        throw_message(env, LP_ERR_ARGUMENT, "negative length");
+        return 0;
+    }
+    s = lp_loader_create(PTR(lp_context, ctx), (uint64_t)length, &l);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(l);
+}
+
+JNIEXPORT void FN(loaderDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_loader_destroy(PTR(lp_loader, h));
+}
+
+JNIEXPORT void FN(loaderAdd)(JNIEnv* env, jclass cls, jlong h, jlong offset, jbyteArray data, jint from, jint count) {
+    jbyte* b;
+    lp_status s;
+    (void)cls;
+    if (offset < 0 || from < 0 || count < 0 || from > (*env)->GetArrayLength(env, data) - count) {
+        throw_message(env, LP_ERR_ARGUMENT, "offset or count out of range");
+        return;
+    }
+    b = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
+    if (!b) return;
+    s = lp_loader_add(PTR(lp_loader, h), (uint64_t)offset, b + from, (size_t)count);
+    (*env)->ReleasePrimitiveArrayCritical(env, data, b, JNI_ABORT);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlongArray FN(loaderNeeded)(JNIEnv* env, jclass cls, jlong h) {
+    lp_loader* l = PTR(lp_loader, h);
+    size_t n = lp_loader_needed(l, NULL, 0), i;
+    lp_byte_range* r = (lp_byte_range*)malloc((n ? n : 1) * sizeof *r);
+    jlong* v;
+    jlongArray out;
+    (void)cls;
+    if (!r) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    n = lp_loader_needed(l, r, n);  /* fewer if bytes arrived in between */
+    v = (jlong*)malloc((n ? 2 * n : 1) * sizeof *v);
+    if (!v) {
+        free(r);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        v[2 * i] = (jlong)r[i].offset;
+        v[2 * i + 1] = (jlong)r[i].length;
+    }
+    out = (*env)->NewLongArray(env, (jsize)(2 * n));
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, (jsize)(2 * n), v);
+    free(v);
+    free(r);
+    return out;
+}
+
+JNIEXPORT jlong FN(loaderReceived)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return (jlong)lp_loader_received(PTR(lp_loader, h));
+}
+
+/* 0 while bytes are missing. */
+JNIEXPORT jlong FN(loaderOpen)(JNIEnv* env, jclass cls, jlong h, jbyteArray password) {
+    lp_document* doc = NULL;
+    lp_status s;
+    int failed = 0;
+    char* pw = cstring(env, password, &failed);
+    (void)cls;
+    if (failed) return 0;
+    s = lp_loader_open(PTR(lp_loader, h), pw, &doc);
+    free(pw);
+    if (s == LP_ERR_PENDING) return 0;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
+
+JNIEXPORT jboolean FN(documentPageReady)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    const lp_status s = lp_document_page_ready(PTR(lp_document, h), index);
+    (void)cls;
+    if (s == LP_ERR_PENDING) return JNI_FALSE;
+    if (s != LP_OK) throw_status(env, s);
+    return s == LP_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+/* ---- display profile ---------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(displayProfileCreate)(JNIEnv* env, jclass cls, jbyteArray icc) {
+    lp_display_profile* p = NULL;
+    lp_status s;
+    const jsize n = (*env)->GetArrayLength(env, icc);
+    jbyte* b = (*env)->GetByteArrayElements(env, icc, NULL);
+    (void)cls;
+    if (!b) return 0;
+    s = lp_display_profile_create(b, (size_t)n, &p);
+    (*env)->ReleaseByteArrayElements(env, icc, b, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)p;
+}
+
+JNIEXPORT void FN(displayProfileDestroy)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_display_profile_destroy(PTR(lp_display_profile, h));
+}
+
+JNIEXPORT jstring FN(displayProfileName)(JNIEnv* env, jclass cls, jlong h) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, lp_display_profile_name(PTR(const lp_display_profile, h)));
+}
+
+JNIEXPORT jboolean FN(displayProfileIsSrgb)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_display_profile_is_srgb(PTR(const lp_display_profile, h)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint FN(displayColor)(JNIEnv* env, jclass cls, jlong h, jint rgb) {
+    (void)env;
+    (void)cls;
+    return (jint)lp_display_color(PTR(const lp_display_profile, h), (uint32_t)rgb);
+}
+
 JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixels, jint width, jint height,
                               jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
+                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers, jlong display) {
     jbyte* px;
     lp_status s;
     (void)cls;
@@ -2229,14 +2604,15 @@ JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixel
     px = (*env)->GetByteArrayElements(env, pixels, NULL);
     if (!px) return;
     s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
-               layers);
+               layers, display);
     (*env)->ReleaseByteArrayElements(env, pixels, px, 0);
     if (s != LP_OK) throw_status(env, s);
 }
 
 JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject buffer, jint width, jint height,
                                     jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers) {
+                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers,
+                                    jlong display) {
     void* px = (*env)->GetDirectBufferAddress(env, buffer);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
     lp_status s;
@@ -2246,7 +2622,7 @@ JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject bu
         return;
     }
     s = render(env, h, px, width, height, stride, format, matrix, background, threads, thin_lines, look, cancel,
-               layers);
+               layers, display);
     if (s != LP_OK) throw_status(env, s);
 }
 
@@ -2620,11 +2996,11 @@ JNIEXPORT void FN(viewSetLayout)(JNIEnv* env, jclass cls, jlong h, jdoubleArray 
 }
 
 JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jboolean thin_lines,
-                                 jintArray look, jlong layers) {
+                                 jintArray look, jlong layers, jlong display) {
     lp_render_params p;
     lp_status s;
     (void)cls;
-    params_in(env, &p, background, thin_lines, look, layers);
+    params_in(env, &p, background, thin_lines, look, layers, display);
     s = lp_view_set_render(VIEW(h), &p);
     if (s != LP_OK) throw_status(env, s);
 }

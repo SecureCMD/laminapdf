@@ -12,13 +12,15 @@ namespace lamina {
 
 namespace detail {
 // 0 regular, 1 whitespace, 2 delimiter (ISO 32000-2 7.2.3).
-constexpr uint8_t classOf(unsigned c) {
-    switch (c) {
-        case 0: case 9: case 10: case 12: case 13: case 32: return 1;
-        case '(': case ')': case '<': case '>': case '[': case ']': case '{': case '}': case '/': case '%': return 2;
-        default: return 0;
+struct ClassTable {
+    uint8_t v[256] = {};
+    constexpr ClassTable() {
+        for (unsigned c : {0u, 9u, 10u, 12u, 13u, 32u}) v[c] = 1;
+        for (unsigned char c : {'(', ')', '<', '>', '[', ']', '{', '}', '/', '%'}) v[c] = 2;
     }
-}
+};
+inline constexpr ClassTable kClass{};
+constexpr uint8_t classOf(unsigned c) { return c < 256 ? kClass.v[c] : 0; }
 }  // namespace detail
 
 constexpr bool isWs(uint8_t c) { return detail::classOf(c) == 1; }

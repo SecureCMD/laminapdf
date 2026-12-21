@@ -19,6 +19,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -45,6 +46,8 @@
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
+#include "nav/measure.h"
+#include "display_profile.h"
 #include "raster/raster.h"
 #include "raster/looks.h"
 #include "syntax/crypto.h"
@@ -75,6 +78,9 @@ lp_status fail(lp_status s, const char* msg) { return ::fail(s, msg); }
 namespace {
 
 #define LP_GUARD_BEGIN try {
+// Functions that read beyond one page wait for the whole file of a document opened from a loader.
+#define LP_REQUIRE_WHOLE(d)                                                    \
+    if (!(d)->doc->requireComplete()) return fail(LP_ERR_PENDING, "the document has not been fully received")
 #define LP_GUARD_END                                                    \
     }                                                                   \
     catch (const std::bad_alloc&) {                                     \
@@ -221,6 +227,8 @@ struct lp_page {
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    mutable std::once_flag viewportsOnce;
+    mutable std::vector<MeasureViewport> viewports;
     // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
     mutable std::mutex lookMu;
     mutable uint64_t lookKey = 0;
@@ -323,6 +331,7 @@ void docRelease(lp_document* d) {
 lp_status openStatus(const std::string& err) {
     if (err.find("password") != std::string::npos) return LP_ERR_PASSWORD;
     if (err.find("unsupported") != std::string::npos) return LP_ERR_UNSUPPORTED;
+    if (err.find("not been received") != std::string::npos) return LP_ERR_PENDING;
     return LP_ERR_FORMAT;
 }
 
@@ -443,10 +452,455 @@ bool isScan(const lp_page* page) {
     return covered >= 0.5 * area;
 }
 
+// ---- what is drawn at a point
+struct ObjectHit {
+    int kind = LP_OBJECT_NONE;
+    const Cmd* cmd = nullptr;
+    const DL* dl = nullptr;
+    Mat m;              // the DL's coordinates -> page units
+    const char* layer = nullptr;
+    int32_t mcid = -1;
+};
+
+// A path's segments, curves flattened, in the DL's coordinates.
+template <class F>
+void pathSegments(const DL& d, const Cmd& c, PathScratch& ps, F&& seg) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    float sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open) seg(cx, cy, sx, sy);  // fills close their subpaths
+                sx = cx = p[0], sy = cy = p[1];
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                seg(cx, cy, p[0], p[1]);
+                cx = p[0], cy = p[1];
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const float x0 = cx, y0 = cy;
+                for (int k = 1; k <= 12; ++k) {
+                    const float t = k / 12.f, u = 1 - t;
+                    const float x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    const float y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                    seg(cx, cy, x, y);
+                    cx = x, cy = y;
+                }
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                seg(cx, cy, sx, sy);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open) seg(cx, cy, sx, sy);
+}
+
+double segDistance(double px, double py, double x0, double y0, double x1, double y1) {
+    const double dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy;
+    double t = l > 0 ? ((px - x0) * dx + (py - y0) * dy) / l : 0;
+    t = std::clamp(t, 0.0, 1.0);
+    return std::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+// Inside the path's fill (nonzero or even-odd), or within tol of its outline; strokes: within half the width
+// plus tol of the line. The path's own open subpaths are closed for the fill test, as filling does.
+bool pathHit(const DL& d, const Cmd& c, PathScratch& ps, double x, double y, double tol, bool fill, bool evenOdd,
+             double halfWidth) {
+    int wind = 0;
+    double near = 1e300;
+    // Strokes do not close open subpaths: only segments the path itself draws are measured.
+    pathSegments(d, c, ps, [&](float x0, float y0, float x1, float y1) {
+        if ((y0 <= y) != (y1 <= y)) {
+            const double xc = x0 + (y - y0) / double(y1 - y0) * (x1 - x0);
+            if (xc > x) wind += y1 > y0 ? 1 : -1;
+        }
+        near = std::min(near, segDistance(x, y, x0, y0, x1, y1));
+    });
+    if (fill && (evenOdd ? (wind & 1) != 0 : wind != 0)) return true;
+    if (fill && near <= tol) return true;
+    return halfWidth >= 0 && near <= halfWidth + tol;
+}
+
+bool invertMat(const Mat& m, Mat& out) {
+    const double det = m.a * m.d - m.b * m.c;
+    if (!(std::fabs(det) > 1e-300) || !std::isfinite(det)) return false;
+    out.a = m.d / det, out.b = -m.b / det, out.c = -m.c / det, out.d = m.a / det;
+    out.e = -(out.a * m.e + out.c * m.f), out.f = -(out.b * m.e + out.d * m.f);
+    return true;
+}
+
+void objectAt(const PageDL& pd, size_t dl, const Mat& M, double px, double py, double tol, int depth,
+              const char* layer, int32_t mcid, PathScratch& ps, ObjectHit& hit) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));  // DL units -> page units
+    if (!(k > 0)) return;
+    const double t = tol / k;
+    std::vector<bool> clips;  // whether the point is inside each clip pushed in this DL
+    auto inside = [&] { return std::find(clips.begin(), clips.end(), false) == clips.end(); };
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            bool in = true;
+            if (!(c.flags & kSoftMask)) {
+                const Box b = d.box(c);
+                in = x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t &&
+                     pathHit(d, c, ps, x, y, t, true, (c.flags & kClipEvenOdd) != 0, -1);
+            }
+            clips.push_back(in);
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (!clips.empty()) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c) || !inside()) continue;
+        const char* lay = layer;
+        if (c.ocg && c.ocg <= pd.ocgNames.size() && !pd.ocgNames[c.ocg - 1].empty()) lay = pd.ocgNames[c.ocg - 1].c_str();
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
+        const Box b = d.box(c);
+        auto inBox = [&](double pad) { return x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad; };
+        auto take = [&](int kind) { hit = {kind, &c, &d, M, lay, id}; };
+        switch (c.op) {
+            case Op::Path: {
+                if (c.paint >= pd.paints.size()) break;
+                const Paint& p = pd.paints[c.paint];
+                const bool stroke = (c.flags & kStroke) != 0;
+                const double half = stroke ? std::max<double>(p.width, 0) * 0.5 * strokeReach(p) : -1;
+                if (!inBox(t + std::max(half, 0.0))) break;
+                if (pathHit(d, c, ps, x, y, t, (c.flags & kFill) != 0, (c.flags & kEvenOdd) != 0,
+                            stroke ? std::max<double>(p.width, 0) * 0.5 : -1))
+                    take(LP_OBJECT_PATH);
+                break;
+            }
+            case Op::Glyphs:  // invisible text (a scan's recognised text) shows nothing
+                if ((c.flags & (kFill | kStroke)) && inBox(t)) take(LP_OBJECT_TEXT);
+                break;
+            case Op::Image: {
+                if (c.a >= d.mats.size()) break;
+                Mat mi;
+                if (!invertMat(d.mats[c.a], mi)) break;
+                const double u = mi.a * x + mi.c * y + mi.e, v = mi.b * x + mi.d * y + mi.f;
+                const double m = d.mats[c.a].scale(), e = m > 0 ? t / m : 0;
+                if (u >= -e && u <= 1 + e && v >= -e && v <= 1 + e) take(LP_OBJECT_IMAGE);
+                break;
+            }
+            case Op::Shading:
+                if (inBox(t)) take(LP_OBJECT_SHADING);
+                break;
+            case Op::Instance:
+                if (c.a < d.mats.size() && inBox(t))
+                    objectAt(pd, c.b, d.mats[c.a].mul(M), px, py, tol, depth + 1, lay, id, ps, hit);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// ---- snapping to vector geometry
+struct SnapClip {
+    const DL* d;
+    const Cmd* c;
+    Mat inv;  // page units -> the DL's coordinates
+    double t; // tolerance in the DL's units
+};
+
+struct SnapSeg {
+    double x0, y0, x1, y1;
+    uint32_t owner;  // which path: pieces of one path meeting at their ends are not intersections
+};
+
+struct Snapper {
+    double px, py, r;
+    unsigned kinds;
+    PathScratch ps;      // the path being walked
+    PathScratch clipPs;  // clip outlines, tested while a path is being walked
+    std::vector<SnapClip> clips;
+    std::vector<SnapSeg> segs;
+    std::vector<std::vector<SnapClip>> ownerClips;  // each path's clips, for its intersections
+    uint32_t owners = 0;
+    uint32_t ia = 0, ib = 0;  // the paths of an intersection being offered
+    int bestTier = 99;
+    double bestDist = 0;
+    int bestKind = 0;
+    double bx = 0, by = 0;
+
+    bool visible(double x, double y) { return visibleIn(clips, x, y); }
+    bool visibleIn(const std::vector<SnapClip>& cl, double x, double y) {
+        for (const SnapClip& k : cl) {
+            if (!k.c) continue;  // soft masks have no outline
+            const double u = k.inv.a * x + k.inv.c * y + k.inv.e, v = k.inv.b * x + k.inv.d * y + k.inv.f;
+            if (!pathHit(*k.d, *k.c, clipPs, u, v, k.t, true, (k.c->flags & kClipEvenOdd) != 0, -1)) return false;
+        }
+        return true;
+    }
+    // x, y in page units
+    void offer(int kind, double x, double y) {
+        if (!(kinds & unsigned(kind)) || !std::isfinite(x) || !std::isfinite(y)) return;
+        const double dist = std::hypot(x - px, y - py);
+        const int tier = kind == LP_SNAP_ENDPOINT || kind == LP_SNAP_INTERSECTION ? 0 : kind == LP_SNAP_MIDPOINT ? 1 : 2;
+        if (dist > r || tier > bestTier || (tier == bestTier && dist >= bestDist)) return;
+        if (kind == LP_SNAP_INTERSECTION ? !(visibleIn(ownerClips[ia], x, y) && visibleIn(ownerClips[ib], x, y))
+                                         : !visible(x, y))
+            return;
+        bestTier = tier, bestDist = dist, bestKind = kind, bx = x, by = y;
+    }
+    void walk(const PageDL& pd, size_t dl, const Mat& M, int depth);
+    void path(const DL& d, const Cmd& c, const Mat& M);
+    void intersections();
+};
+
+void Snapper::path(const DL& d, const Cmd& c, const Mat& M) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    const uint32_t owner = owners++;
+    const bool fill = (c.flags & kFill) != 0;
+    auto map = [&](double x, double y, double& ox, double& oy) {
+        ox = M.a * x + M.c * y + M.e, oy = M.b * x + M.d * y + M.f;
+    };
+    auto vertex = [&](double x, double y) {
+        double u, v;
+        map(x, y, u, v);
+        offer(LP_SNAP_ENDPOINT, u, v);
+    };
+    // a straight piece in page units; whole: a segment of the path (its midpoint counts)
+    auto piece = [&](double x0, double y0, double x1, double y1, bool whole) {
+        double a0, b0, a1, b1;
+        map(x0, y0, a0, b0);
+        map(x1, y1, a1, b1);
+        if (segDistance(px, py, a0, b0, a1, b1) > r) return;
+        if (whole) offer(LP_SNAP_MIDPOINT, (a0 + a1) / 2, (b0 + b1) / 2);
+        const double dx = a1 - a0, dy = b1 - b0, l = dx * dx + dy * dy;
+        const double t = l > 0 ? std::clamp(((px - a0) * dx + (py - b0) * dy) / l, 0.0, 1.0) : 0;
+        offer(LP_SNAP_ON_PATH, a0 + t * dx, b0 + t * dy);
+        if ((kinds & LP_SNAP_INTERSECTION) && segs.size() < 4096 && l > 0) {
+            if (ownerClips.size() <= owner) ownerClips.resize(owner + 1);
+            if (ownerClips[owner].empty() && !clips.empty()) ownerClips[owner] = clips;
+            segs.push_back({a0, b0, a1, b1, owner});
+        }
+    };
+    double sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);  // fills close it
+                sx = cx = p[0], sy = cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                piece(cx, cy, p[0], p[1], true);
+                cx = p[0], cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const double x0 = cx, y0 = cy;
+                auto at = [&](double t, double& x, double& y) {
+                    const double u = 1 - t;
+                    x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                };
+                double mx, my, u, v;
+                at(0.5, mx, my);
+                map(mx, my, u, v);
+                offer(LP_SNAP_MIDPOINT, u, v);
+                double lx = x0, ly = y0;
+                for (int k = 1; k <= 24; ++k) {
+                    double x, y;
+                    at(k / 24.0, x, y);
+                    piece(lx, ly, x, y, false);
+                    lx = x, ly = y;
+                }
+                cx = p[4], cy = p[5];
+                vertex(cx, cy);
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                if (cx != sx || cy != sy) piece(cx, cy, sx, sy, true);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);
+}
+
+void Snapper::walk(const PageDL& pd, size_t dl, const Mat& M, int depth) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));
+    if (!(k > 0)) return;
+    const double t = r / k * 1.5;  // a search box comfortably holding the radius under shear
+    const size_t base = clips.size();
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            if (!(c.flags & kSoftMask)) clips.push_back({&d, &c, inv, 1e-3 / k});
+            else clips.push_back({nullptr, nullptr, inv, 0});
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (clips.size() > base) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c)) continue;
+        const Box b = d.box(c);
+        if (!(x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t)) continue;
+        if (c.op == Op::Path) path(d, c, M);
+        else if (c.op == Op::Instance && c.a < d.mats.size()) walk(pd, c.b, d.mats[c.a].mul(M), depth + 1);
+    }
+    clips.resize(base);
+}
+
+void Snapper::intersections() {
+    for (size_t i = 0; i < segs.size(); ++i)
+        for (size_t j = i + 1; j < segs.size(); ++j) {
+            const SnapSeg &a = segs[i], &b = segs[j];
+            if (std::max(a.x0, a.x1) < std::min(b.x0, b.x1) || std::max(b.x0, b.x1) < std::min(a.x0, a.x1) ||
+                std::max(a.y0, a.y1) < std::min(b.y0, b.y1) || std::max(b.y0, b.y1) < std::min(a.y0, a.y1))
+                continue;
+            const double rx = a.x1 - a.x0, ry = a.y1 - a.y0, sx = b.x1 - b.x0, sy = b.y1 - b.y0;
+            const double den = rx * sy - ry * sx;
+            if (std::fabs(den) <= 1e-12 * (rx * rx + ry * ry + sx * sx + sy * sy)) continue;  // parallel
+            const double qx = b.x0 - a.x0, qy = b.y0 - a.y0;
+            const double ta = (qx * sy - qy * sx) / den, tb = (qx * ry - qy * rx) / den;
+            constexpr double e = 1e-9;
+            if (ta < -e || ta > 1 + e || tb < -e || tb > 1 + e) continue;
+            // pieces of one path joined end to end: a vertex or a curve's joint, not a crossing
+            if (a.owner == b.owner && (ta <= e || ta >= 1 - e) && (tb <= e || tb >= 1 - e)) continue;
+            ia = a.owner, ib = b.owner;
+            offer(LP_SNAP_INTERSECTION, a.x0 + ta * rx, a.y0 + ta * ry);
+        }
+}
+
 Viewport fit(const lp_page_box* b, int width, double zoom) {
     PageDL pd;
     pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
     return fitViewport(pd, b->rotate, width, zoom);
+}
+
+}  // namespace
+
+namespace {
+
+const std::vector<MeasureViewport>& pageViewports(const lp_page* pg) {
+    std::call_once(pg->viewportsOnce, [pg] {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        pg->viewports = readViewports(*pg->doc->doc, pg->page.dict);
+    });
+    return pg->viewports;
+}
+
+const char* geoLengthLabel(const std::string& u) {
+    if (u == "KM") return "km";
+    if (u == "FT") return "ft";
+    if (u == "USFT") return "ft (US)";
+    if (u == "MI") return "mi";
+    if (u == "NM") return "nmi";
+    return "m";
+}
+
+const char* geoAreaLabel(const std::string& u) {
+    if (u == "SQKM") return "km\xc2\xb2";
+    if (u == "HA") return "ha";
+    if (u == "A") return "ac";
+    if (u == "SQFT") return "ft\xc2\xb2";
+    if (u == "SQMI") return "mi\xc2\xb2";
+    return "m\xc2\xb2";
+}
+
+bool finitePoints(const double* xy, int n) {
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(xy[i])) return false;
+    return true;
+}
+
+// Page point -> latitude, longitude in a geo viewport (inside the area it is valid in).
+bool pageGeo(const MeasureViewport& v, double x, double y, double& lat, double& lon) {
+    double u, w;
+    v.unit(x, y, u, w);
+    return v.geo.inBounds(u, w) && v.geo.toGeo(u, w, lat, lon);
+}
+
+lp_status measureShape(const lp_page* page, const double* xy, int n, lp_measure* out, bool area) {
+    if (!page || !xy || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or measure size too small");
+    if (n < (area ? 3 : 1) || !finitePoints(xy, n)) return fail(LP_ERR_ARGUMENT, "too few points or a point not finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, xy[0], xy[1]);
+    const MeasureViewport* v = i >= 0 ? &vps[size_t(i)] : nullptr;
+    out->viewport = i;
+    if (v && v->kind == MeasureViewport::Geo) {
+        std::vector<double> ll(size_t(n) * 2);
+        bool ok = true;
+        for (int k = 0; k < n && ok; ++k) {
+            double u, w;
+            v->unit(xy[2 * k], xy[2 * k + 1], u, w);  // beyond the map's bounds too: a line may leave the map
+            ok = v->geo.toGeo(u, w, ll[2 * size_t(k)], ll[2 * size_t(k) + 1]);
+        }
+        if (ok) {
+            out->kind = LP_MEASURE_GEO;
+            if (area) {
+                out->value = geodesicArea(ll, v->geo.a, v->geo.f) / areaUnitSquareMetres(v->geo.areaUnit);
+                out->units = geoAreaLabel(v->geo.areaUnit);
+            } else {
+                double d = 0;
+                for (int k = 1; k < n; ++k)
+                    d += geodesicDistance(ll[2 * size_t(k - 1)], ll[2 * size_t(k - 1) + 1], ll[2 * size_t(k)],
+                                          ll[2 * size_t(k) + 1], v->geo.a, v->geo.f);
+                out->value = d / lengthUnitMetres(v->geo.lengthUnit);
+                out->units = geoLengthLabel(v->geo.lengthUnit);
+            }
+            return LP_OK;
+        }
+    }
+    // Page units, or a scale: y scaled to x's units first.
+    const double ky = v && v->kind == MeasureViewport::Scale && v->y.factor > 0 ? v->y.factor * v->cyx / v->x.factor : 1;
+    double value = 0;
+    if (area) {
+        for (int k = 0; k < n; ++k) {
+            const int j = (k + 1) % n;
+            value += xy[2 * k] * xy[2 * j + 1] * ky - xy[2 * j] * xy[2 * k + 1] * ky;
+        }
+        value = std::fabs(value) / 2;
+    } else {
+        for (int k = 1; k < n; ++k)
+            value += std::hypot(xy[2 * k] - xy[2 * k - 2], (xy[2 * k + 1] - xy[2 * k - 1]) * ky);
+    }
+    if (v && v->kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->value = value * (area ? v->area.factor : v->distance.factor);
+        out->units = area ? v->area.label.c_str() : v->distance.label.c_str();
+    } else {
+        out->value = value;
+        out->units = area ? "pt\xc2\xb2" : "pt";
+    }
+    return LP_OK;
+    LP_GUARD_END
 }
 
 }  // namespace
@@ -633,6 +1087,69 @@ lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const cha
 
 void lp_document_close(lp_document* doc) { docRelease(doc); }
 
+struct lp_loader {
+    lp_context* ctx = nullptr;
+    std::shared_ptr<PartialSource> src;
+};
+
+lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out) {
+    if (!ctx || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_loader>();
+    l->src = PartialSource::create(length);
+    if (!l->src) return fail(LP_ERR_MEMORY, "document larger than memory");
+    l->ctx = ctx;
+    ctx->refs.fetch_add(1);
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_loader_destroy(lp_loader* l) {
+    if (!l) return;
+    lp_context* ctx = l->ctx;
+    delete l;
+    ctxRelease(ctx);
+}
+
+lp_status lp_loader_add(lp_loader* l, uint64_t offset, const void* data, size_t count) {
+    if (!l || (!data && count)) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (!l->src->add(offset, static_cast<const uint8_t*>(data), count))
+        return fail(LP_ERR_ARGUMENT, "bytes beyond the end of the file");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_loader_needed(lp_loader* l, lp_byte_range* out, size_t max) {
+    if (!l) return 0;
+    try {
+        const auto w = l->src->wanted();
+        for (size_t i = 0; i < w.size() && i < max && out; ++i) out[i] = {w[i].first, w[i].second};
+        return w.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+uint64_t lp_loader_received(lp_loader* l) { return l ? l->src->received() : 0; }
+
+lp_status lp_loader_open(lp_loader* l, const char* password, lp_document** out) {
+    if (!l || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return openSource(l->ctx, shareSource(l->src), password, out);
+    LP_GUARD_END
+}
+
+lp_status lp_document_page_ready(lp_document* d, int index) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    return LP_OK;
+    LP_GUARD_END
+}
+
 void lp_document_info_init(lp_document_info* i) {
     if (!i) return;
     std::memset(i, 0, sizeof *i);
@@ -716,6 +1233,7 @@ lp_status lp_document_viewer_prefs(lp_document* d, lp_viewer_prefs* out) {
 lp_status lp_document_complete_pages(lp_document* d) {
     if (!d) return fail(LP_ERR_ARGUMENT, "null document");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     d->doc->completePages();
     return LP_OK;
     LP_GUARD_END
@@ -732,7 +1250,9 @@ lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     Page p;
-    if (!d->doc->pageBox(size_t(index), p.box, p.rotate)) return fail(LP_ERR_FORMAT, "page not found");
+    if (!d->doc->pageBox(size_t(index), p.box, p.rotate))
+        return d->doc->incomplete() ? fail(LP_ERR_PENDING, "the page has not been received yet")
+                                    : fail(LP_ERR_FORMAT, "page not found");
     boxOf(p, out);
     return LP_OK;
     LP_GUARD_END
@@ -759,6 +1279,7 @@ lp_status lp_document_thumbnail_size(lp_document* d, int index, int* width, int*
     *width = *height = 0;
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     if (const Stream* s = thumbOf(d, index)) {
         std::shared_lock<std::shared_mutex> lk(d->use);
         const ImageEntry* ie = d->images->get(*d->doc, s);
@@ -778,6 +1299,7 @@ lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     const Stream* s = thumbOf(d, index);
     if (!s) return fail(LP_ERR_FORMAT, "the page has no thumbnail");
     std::shared_lock<std::shared_mutex> lk(d->use);
@@ -893,6 +1415,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         return fail(LP_ERR_ARGUMENT, "unknown intent");
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
     auto pg = std::make_unique<lp_page>();
     pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
@@ -1012,6 +1535,276 @@ lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
     out->stencil = u.stencil;
     out->mcid = u.mcid;
     return LP_OK;
+}
+
+void lp_object_info_init(lp_object_info* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->mcid = -1;
+}
+
+lp_status lp_page_object_at(const lp_page* page, double x, double y, double tol, lp_object_info* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(tol >= 0) || !std::isfinite(tol))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and tolerance >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->mcid = -1;
+    LP_GUARD_BEGIN
+    const PageDL& pd = page->pd;
+    PathScratch ps;
+    ObjectHit hit;
+    objectAt(pd, 0, Mat{}, x, y, tol, 0, nullptr, -1, ps, hit);
+    if (!hit.cmd) return LP_OK;
+    const Cmd& c = *hit.cmd;
+    auto argb = [](uint32_t abgr) { return (abgr & 0xff00ff00u) | (abgr & 0xffu) << 16 | (abgr >> 16 & 0xffu); };
+    out->kind = hit.kind;
+    out->layer = hit.layer;
+    out->mcid = hit.mcid;
+    const Box b = hit.dl->box(c);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int i = 0; i < 4; ++i) {
+        const double u = b[i & 1 ? 2 : 0], v = b[i & 2 ? 3 : 1];
+        const double px = hit.m.a * u + hit.m.c * v + hit.m.e, py = hit.m.b * u + hit.m.d * v + hit.m.f;
+        x0 = std::min(x0, px), x1 = std::max(x1, px), y0 = std::min(y0, py), y1 = std::max(y1, py);
+    }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    if ((c.op == Op::Path || c.op == Op::Glyphs) && c.paint < pd.paints.size()) {
+        const Paint& p = pd.paints[c.paint];
+        out->filled = (c.flags & kFill) != 0;
+        out->stroked = (c.flags & kStroke) != 0;
+        if (out->filled) out->fill_color = argb(p.fill);
+        if (out->stroked) {
+            out->stroke_color = argb(p.stroke);
+            out->line_width = std::max<double>(p.width, 0) * hit.m.scale();
+        }
+    }
+    if (c.op == Op::Glyphs) {
+        const size_t f = c.b >> 16;
+        if (f < pd.fonts.size() && pd.fonts[f] && !pd.fonts[f]->name().empty()) out->font = pd.fonts[f]->name().c_str();
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_snap_init(lp_snap* s) {
+    if (!s) return;
+    std::memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
+}
+
+lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or snap size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(radius >= 0) || !std::isfinite(radius))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and radius >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    LP_GUARD_BEGIN
+    Snapper s;
+    s.px = x, s.py = y, s.r = radius;
+    s.kinds = kinds ? kinds : unsigned(LP_SNAP_ALL);
+    s.walk(page->pd, 0, Mat{}, 0);
+    s.intersections();
+    if (s.bestKind) out->kind = s.bestKind, out->x = s.bx, out->y = s.by, out->distance = s.bestDist;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_page_viewport_init(lp_page_viewport* v) {
+    if (!v) return;
+    std::memset(v, 0, sizeof *v);
+    v->size = sizeof *v;
+}
+
+int lp_page_viewport_count(const lp_page* page) {
+    if (!page) return 0;
+    try {
+        return int(pageViewports(page).size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+lp_status lp_page_viewport_get(const lp_page* page, int i, lp_page_viewport* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or viewport size too small");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (i < 0 || size_t(i) >= vps.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const MeasureViewport& v = vps[size_t(i)];
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->x0 = std::min(v.bbox[0], v.bbox[2]), out->x1 = std::max(v.bbox[0], v.bbox[2]);
+    out->y0 = std::min(v.bbox[1], v.bbox[3]), out->y1 = std::max(v.bbox[1], v.bbox[3]);
+    out->name = v.name.c_str();
+    out->kind = v.kind == MeasureViewport::Scale ? LP_MEASURE_SCALE : v.kind == MeasureViewport::Geo ? LP_MEASURE_GEO : LP_MEASURE_NONE;
+    out->ratio = v.ratio.c_str();
+    out->units = "";
+    out->length_units = "";
+    out->area_units = "";
+    if (v.kind == MeasureViewport::Scale) {
+        out->units = v.x.label.c_str();
+        out->length_units = v.distance.label.c_str();
+        out->area_units = v.area.label.c_str();
+    } else if (v.kind == MeasureViewport::Geo) {
+        out->length_units = geoLengthLabel(v.geo.lengthUnit);
+        out->area_units = geoAreaLabel(v.geo.areaUnit);
+    }
+    out->crs = v.geo.crs.c_str();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_page_viewport_at(const lp_page* page, double x, double y) {
+    if (!page) return -1;
+    try {
+        return viewportAt(pageViewports(page), x, y);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void lp_measure_point_init(lp_measure_point* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    p->viewport = -1;
+}
+
+lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or point size too small");
+    if (!std::isfinite(x) || !std::isfinite(y)) return fail(LP_ERR_ARGUMENT, "x, y must be finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, x, y);
+    if (i < 0) return LP_OK;
+    out->viewport = i;
+    const MeasureViewport& v = vps[size_t(i)];
+    if (v.kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->x = (x - v.origin[0]) * v.x.factor;
+        out->y = (y - v.origin[1]) * (v.y.factor > 0 ? v.y.factor : v.x.factor);
+    } else if (v.kind == MeasureViewport::Geo && pageGeo(v, x, y, out->lat, out->lon)) {
+        out->kind = LP_MEASURE_GEO;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y) {
+    if (!page || !x || !y || !std::isfinite(lat) || !std::isfinite(lon)) return fail(LP_ERR_ARGUMENT, "null or invalid argument");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (viewport < 0 || size_t(viewport) >= vps.size() || vps[size_t(viewport)].kind != MeasureViewport::Geo)
+        return fail(LP_ERR_ARGUMENT, "not a geographic viewport");
+    const MeasureViewport& v = vps[size_t(viewport)];
+    double u, w;
+    if (!v.geo.fromGeo(lat, lon, u, w)) return fail(LP_ERR_ARGUMENT, "the point cannot be placed in this viewport");
+    v.page(u, w, *x, *y);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_measure_init(lp_measure* m) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+    m->viewport = -1;
+}
+
+lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, false);
+}
+
+lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, true);
+}
+
+void lp_content_box_options_init(lp_content_box_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 1;
+    o->threshold = 24;
+    o->min_size = 2;
+}
+
+lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* o, double out[4]) {
+    lp_content_box_options def;
+    lp_content_box_options_init(&def);
+    if (!o) o = &def;
+    if (!page || !out || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!(o->resolution > 0) || !std::isfinite(o->resolution)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0");
+    if (o->threshold < 1 || o->threshold > 255) return fail(LP_ERR_ARGUMENT, "threshold is 1-255");
+    if (!(o->min_size >= 0) || !std::isfinite(o->min_size)) return fail(LP_ERR_ARGUMENT, "min_size must be >= 0");
+    out[0] = out[1] = out[2] = out[3] = 0;
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return LP_ERR_ARGUMENT;
+    const double pw = b.x1 - b.x0, ph = b.y1 - b.y0;
+    if (!(pw > 0 && ph > 0)) return LP_OK;
+    double r = o->resolution;
+    constexpr double kMaxSide = 4096;
+    r = std::min(r, kMaxSide / std::max(pw, ph));
+    const int w = std::max(1, int(std::ceil(pw * r))), h = std::max(1, int(std::ceil(ph * r)));
+    LP_GUARD_BEGIN
+    std::vector<uint32_t> px(size_t(w) * size_t(h));
+    lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    // page units -> pixels, y down, without the page's rotation
+    const double m[6] = {r, 0, 0, -r, -b.x0 * r, b.y1 * r};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.cancel = o->cancel;
+    if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+    std::unordered_map<uint32_t, int> edge;
+    for (int x = 0; x < w; ++x) ++edge[px[size_t(x)]], ++edge[px[size_t(h - 1) * w + size_t(x)]];
+    for (int y = 0; y < h; ++y) ++edge[px[size_t(y) * w]], ++edge[px[size_t(y) * w + size_t(w - 1)]];
+    // The background: the colour most common along the edge; of two as common, the lighter.
+    auto light = [](uint32_t c) { return int(c & 0xff) + int(c >> 8 & 0xff) + int(c >> 16 & 0xff); };
+    uint32_t bg = 0xffffffffu;
+    int most = 0;
+    for (const auto& [c, n] : edge)
+        if (n > most || (n == most && (light(c) > light(bg) || (light(c) == light(bg) && c < bg)))) bg = c, most = n;
+    std::vector<int> rows(size_t(h), 0), cols(size_t(w), 0);
+    const int t = o->threshold;
+    const int minPx = std::max(1, int(std::ceil(o->min_size * r - 1e-9)));
+    for (int y = 0; y < h; ++y) {
+        const uint32_t* row = px.data() + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+            const uint32_t c = row[x];
+            if (c == bg) continue;
+            bool ink = false;
+            for (int k = 0; k < 24 && !ink; k += 8)
+                ink = std::abs(int(c >> k & 0xff) - int(bg >> k & 0xff)) > t;
+            if (ink) ++rows[size_t(y)], ++cols[size_t(x)];
+        }
+    }
+    auto first = [&](const std::vector<int>& v) {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    auto last = [&](const std::vector<int>& v) {
+        for (size_t i = v.size(); i-- > 0;)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    const int r0 = first(rows), r1 = last(rows), c0 = first(cols), c1 = last(cols);
+    if (r0 < 0 || c0 < 0) return LP_OK;
+    out[0] = std::max(b.x0, b.x0 + c0 / r);
+    out[2] = std::min(b.x1, b.x0 + (c1 + 1) / r);
+    out[1] = std::max(b.y0, b.y1 - (r1 + 1) / r);
+    out[3] = std::min(b.y1, b.y1 - r0 / r);
+    return LP_OK;
+    LP_GUARD_END
 }
 
 int lp_fit_height(const lp_page_box* b, int width) {
@@ -1144,6 +1937,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
             for (int x = 0; x < w; ++x) row[x] = whole.map(row[x]);
         }
+    if (!st.cancelled && p->display && p->display->t)
+        p->display->t->apply(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), ro.threads);
     if (!st.cancelled) applyPanel(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), panel);
     if (bgra)
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
@@ -1154,6 +1949,51 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
     }
     if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- display profile ---- */
+
+lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out) {
+    if (!icc || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    LP_GUARD_BEGIN
+    std::string err;
+    auto t = DisplayTransform::create(static_cast<const uint8_t*>(icc), size, err);
+    if (!t) return fail(LP_ERR_ARGUMENT, err.c_str());
+    *out = new lp_display_profile{std::move(t)};
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_display_profile_destroy(lp_display_profile* p) { delete p; }
+
+const char* lp_display_profile_name(const lp_display_profile* p) { return p && p->t ? p->t->name().c_str() : ""; }
+
+int lp_display_profile_is_srgb(const lp_display_profile* p) { return p && p->t ? p->t->identity() : 1; }
+
+uint32_t lp_display_color(const lp_display_profile* p, uint32_t rgb) {
+    if (!p || !p->t) return rgb & 0xffffff;
+    uint32_t px = 0xff000000u | (rgb >> 16 & 0xff) | (rgb & 0xff00) | (rgb & 0xff) << 16;
+    p->t->apply(&px, 1, 1, 1);
+    return (px & 0xff) << 16 | (px & 0xff00) | (px >> 16 & 0xff);
+}
+
+lp_status lp_display_apply(const lp_display_profile* p, lp_bitmap* b) {
+    if (!p || !b || !b->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (b->width <= 0 || b->height <= 0 || b->stride % 4 != 0 || b->stride / 4 < size_t(b->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (b->format < LP_PIXEL_NATIVE || b->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    const bool bgra = isBgra(b->format);
+    const bool pre = b->format == LP_PIXEL_NATIVE || b->format == LP_RGBA8_PREMULTIPLIED || b->format == LP_BGRA8_PREMULTIPLIED;
+    uint8_t* base = static_cast<uint8_t*>(b->pixels);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
+    p->t->applyAny(reinterpret_cast<uint32_t*>(base), b->width, b->height, int(b->stride / 4), pre);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
     return LP_OK;
     LP_GUARD_END
 }
@@ -1456,6 +2296,7 @@ extern "C" {
 lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
                              lp_search_found found, void* user, lp_cancel* cancel) {
     if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
     return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage&, size_t f, size_t k) {
         return found(user, p, int(f), int(k)) != 0;
     });
@@ -1465,6 +2306,7 @@ lp_status lp_document_search_snippets(lp_document* d, const char* query, const l
                                       int last, int context, lp_search_snippet_found found, void* user,
                                       lp_cancel* cancel) {
     if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
     return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage& tp, size_t f, size_t k) {
         size_t at = 0, len = 0;
         const std::string s = tp.snippet(f, k, size_t(std::max(0, context)), at, len);
@@ -1501,6 +2343,7 @@ void lp_link_init(lp_link* l) {
 lp_status lp_document_outline(lp_document* d, lp_outline** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto o = std::make_unique<lp_outline>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -1602,6 +2445,7 @@ int lp_links_hit(const lp_links* l, double x, double y) {
 lp_status lp_document_find_dest(lp_document* d, const char* name, lp_action* out) {
     if (!d || !name || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     Action a;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -1681,6 +2525,7 @@ void fingerprintOf(uint64_t n, const std::function<void(uint64_t, uint64_t, std:
 lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> lk(d->printMu);
     if (!d->printValid) {
         std::lock_guard<std::mutex> sk(d->saveMu);
@@ -1979,6 +2824,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
                               const lp_ink_style* style, char* id, size_t idCap) {
     if (!d || !strokes || count <= 0 || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     InkPoints pts;
     for (int i = 0; i < count; ++i) {
         const lp_ink_stroke& k = strokes[i];
@@ -2025,6 +2871,7 @@ lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* str
 lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, const lp_ink_style* style) {
     if (!d || !id || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2069,6 +2916,7 @@ lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, co
 lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
     if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2413,6 +3261,7 @@ lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, c
     const KindInfo* info = nullptr;
     if (!d || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2452,6 +3301,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
     const KindInfo* info = nullptr;
     if (!d || !id || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2480,6 +3330,7 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
 lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* id, const char* contents) {
     if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     RefId pref;
     const Dict* pd;
@@ -2833,6 +3684,7 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
 lp_status lp_document_set_field(lp_document* d, const char* name, const char* value) {
     if (!d || !name) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::vector<std::string> v;
     v.emplace_back(value ? value : "");
     return setField(d, name, v);
@@ -2843,6 +3695,7 @@ lp_status lp_document_set_field_values(lp_document* d, const char* name, const c
     if (!d || !name || count < 0 || (count > 0 && !values) || count > (1 << 16))
         return fail(LP_ERR_ARGUMENT, "null argument or bad count");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::vector<std::string> v;
     for (int i = 0; i < count; ++i) {
         if (!values[i]) return fail(LP_ERR_ARGUMENT, "null value");
@@ -2942,6 +3795,7 @@ bool writeWhole(lp_document* d, int fd, const std::string& update) {
 lp_status lp_document_save(lp_document* d, const char* path) {
     if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string update;
     uint64_t xref = 0;
@@ -3023,6 +3877,7 @@ lp_status lp_document_save(lp_document* d, const char* path) {
 lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
     if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string bytes, err;
     {
@@ -3062,6 +3917,7 @@ lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
     return fail(LP_ERR_UNSUPPORTED, "file descriptors are not supported on this platform");
 #else
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     std::lock_guard<std::mutex> sk(d->saveMu);
     std::string update;
     uint64_t xref = 0;
@@ -3359,6 +4215,7 @@ int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
 lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto a = std::make_unique<lp_attachments>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3407,6 +4264,7 @@ void lp_font_init(lp_font* f) {
 lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto r = std::make_unique<lp_fonts>();
     FontCollector fc(*d->doc);
     // The page count is read again on each step: it is final once the page tree walk has reached the end.
@@ -3474,6 +4332,7 @@ void lp_form_info_init(lp_form_info* f) {
 lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
     if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or form info size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     FormInfo x;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3508,6 +4367,7 @@ void lp_field_widget_init(lp_field_widget* w) {
 lp_status lp_document_form(lp_document* d, lp_form** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto f = std::make_unique<lp_form>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3587,6 +4447,7 @@ static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t
 lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_signatures>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3659,6 +4520,7 @@ lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signatur
 lp_status lp_document_revisions(lp_document* d, lp_revisions** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto r = std::make_unique<lp_revisions>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3699,6 +4561,7 @@ lp_status lp_revisions_get(const lp_revisions* r, int i, lp_revision* out) {
 lp_status lp_document_open_revision(lp_document* d, int i, const char* password, lp_document** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     uint64_t end = 0;
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3827,6 +4690,7 @@ int lp_text_find_mcid(const lp_text* t, int mcid, int start, int* first, int* co
 lp_status lp_document_structure(lp_document* d, lp_structure** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_structure>();
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
@@ -3903,6 +4767,7 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
     if (!d || !found) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
     Chunker::Options co;
     if (o) {
         co.sections = o->mode == LP_CHUNK_SECTIONS;

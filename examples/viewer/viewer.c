@@ -7,8 +7,16 @@
  *     --page N          start at page N
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
+ *     --fit-content     fit the page's content, without its margins (one page mode)
+ *     --measure X,Y;X,Y;…  measure mode with these points (page units), as Z and clicks do
+ *     --snap X,Y        snap mode with the pointer at X,Y (page units), as A and a move of the pointer do
+ *     --inspect X,Y     tell what the page draws at X,Y (page units), as a click does in inspect mode (J)
+ *     --compare FILE    mark what differs from the same page of FILE: red removed, green added, orange changed
  *     --zoom F          magnify F times around the centre
  *     --thin            thin lines by coverage
+ *     --icc FILE        the display's ICC profile: colours converted for it
+ *     --ranges MS       read the file as if it were remote: only the byte ranges the engine asks for, each round
+ *                       of requests taking MS milliseconds; the requests and bytes are logged
  *     --password P      password for an encrypted document
  *     --outline         show the outline
  *     --layers          show the layers
@@ -89,6 +97,9 @@ typedef struct Result {
     char error[256];
 } Result;
 
+/* The display's colour profile (--icc), set once at start and read by the render threads; NULL for sRGB. */
+static lp_display_profile* display_profile;
+
 static struct {
     SDL_Mutex* lock;
     SDL_Condition* cond;
@@ -103,6 +114,7 @@ static struct {
 
 static lp_page* worker_page;
 static lp_document* worker_page_doc;
+static bool ranges_wait(void);
 static int worker_page_index = -1;
 static bool worker_text_sent; /* the text of worker_page has reached the main thread */
 
@@ -124,6 +136,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
         lp_load_options lo;
         lp_load_options_init(&lo);
         lo.cancel = W.cancel;
+        while (lp_document_page_ready(doc, j->page) == LP_ERR_PENDING && ranges_wait()) {}
         r->status = lp_page_load(doc, j->page, &lo, &worker_page);
         if (r->status != LP_OK) {
             SDL_strlcpy(r->error, lp_error_message(), sizeof r->error);
@@ -175,6 +188,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
     rp.layers = j->layers;
+    rp.display = display_profile;
     lp_bitmap bm = {r->pixels, r->w, r->h, (size_t)r->w * 4, LP_PIXEL_NATIVE};
     r->status = lp_page_render(worker_page, &rp, &bm);
     if (r->status != LP_OK) SDL_strlcpy(r->error, lp_error_message(), sizeof r->error);
@@ -426,6 +440,7 @@ static void cont_apply_render(void) {
     lp_render_params rp;
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
+    rp.display = display_profile;
     set_look(&rp, V.look, V.night_images);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
@@ -759,6 +774,48 @@ static void apply_fit(void) {
     if (V.fit == FIT_PAGE) V.page_px = SDL_min((double)ww, wh * V.page_w / V.page_h);
     if (V.fit == FIT_WIDTH) V.page_px = ww;
     clamp_view();
+}
+
+/* Zoom so that the page's content, without its margins, fills the window's width (one page mode). */
+static void fit_content(void) {
+    if (!V.doc) return;
+    if (C.on) {
+        message("Fit content: one page mode only (M)");
+        return;
+    }
+    lp_page* pg = NULL;
+    if (lp_page_load(V.doc, V.page, NULL, &pg) != LP_OK) return;
+    double cb[4];
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_content_box(pg, NULL, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
+        message("No content on this page");
+        lp_page_close(pg);
+        return;
+    }
+    lp_page_close(pg);
+    /* the content's corners on the page drawn 1000 px wide, rotated */
+    const int W = 1000;
+    double m[6], x0 = 1e300, y0 = 1e300, x1 = -1e300;
+    lp_fit_matrix(&b, W, 1, m);
+    for (int i = 0; i < 4; ++i) {
+        const double x = cb[i & 1 ? 2 : 0], y = cb[i & 2 ? 3 : 1];
+        const double px = m[0] * x + m[2] * y + m[4], py = m[1] * x + m[3] * y + m[5];
+        x0 = SDL_min(x0, px), x1 = SDL_max(x1, px), y0 = SDL_min(y0, py);
+    }
+    int ww, wh;
+    window_px(&ww, &wh);
+    const double pad = 8;
+    V.page_px = SDL_clamp(W * (ww - 2 * pad) / (x1 - x0), MIN_PAGE_PX, MAX_PAGE_PX);
+    const double k = V.page_px / W;
+    V.ox = pad - x0 * k;
+    V.oy = pad - y0 * k;
+    V.fit = FIT_NONE;
+    clamp_view();
+    char text[96];
+    SDL_snprintf(text, sizeof text, "Content %.0f x %.0f pt of %.0f x %.0f", cb[2] - cb[0], cb[3] - cb[1], b.x1 - b.x0,
+                 b.y1 - b.y0);
+    message(text);
 }
 
 /* Zoom by factor f keeping the window point (cx, cy) on the same spot of the page. */
@@ -1175,7 +1232,10 @@ static void toc_free(void) {
     V.toc_loaded = V.toc = false;
 }
 
+static void inspect_close(void);
+
 static void close_document(void) {
+    inspect_close();
     cont_destroy();
     search_stop();
     toc_free();
@@ -1202,7 +1262,63 @@ static void close_document(void) {
     V.tex = NULL;
 }
 
+/* --ranges: the file served in the byte ranges the engine asks for, by a thread that stands for the network. */
+static int ranges_ms = -1;
+static lp_loader* ranges_loader;
+static void* ranges_bytes;
+static size_t ranges_size;
+static SDL_AtomicInt ranges_stop;
+static SDL_Thread* ranges_net;
+
+static int SDLCALL ranges_thread(void* unused) {
+    (void)unused;
+    int round = 0, requests = 0;
+    while (!SDL_GetAtomicInt(&ranges_stop)) {
+        lp_byte_range need[256];
+        const size_t n = lp_loader_needed(ranges_loader, need, 256);
+        if (n == 0) {
+            SDL_Delay(5);
+            continue;
+        }
+        SDL_Delay((Uint32)ranges_ms); /* one round trip for the requests sent together */
+        for (size_t i = 0; i < n && i < 256; ++i)
+            lp_loader_add(ranges_loader, need[i].offset, (const char*)ranges_bytes + need[i].offset, (size_t)need[i].length);
+        requests += (int)(n < 256 ? n : 256);
+        SDL_Log("ranges: round %d, %d requests, %.1f of %.1f KB received", ++round, requests,
+                lp_loader_received(ranges_loader) / 1024.0, ranges_size / 1024.0);
+    }
+    return 0;
+}
+
+/* Waits for what the last call asked for; false when nothing was asked for. */
+static bool ranges_wait(void) {
+    if (!ranges_loader || lp_loader_needed(ranges_loader, NULL, 0) == 0) return false;
+    while (lp_loader_needed(ranges_loader, NULL, 0) > 0) SDL_Delay(2);
+    return true;
+}
+
+static lp_status open_ranges(const char* path, const char* password, lp_document** doc) {
+    if (!ranges_loader) {
+        ranges_bytes = SDL_LoadFile(path, &ranges_size);
+        if (!ranges_bytes || lp_loader_create(V.ctx, ranges_size, &ranges_loader) != LP_OK) return LP_ERR_IO;
+        ranges_net = SDL_CreateThread(ranges_thread, "ranges", NULL);
+    }
+    const Uint64 t0 = SDL_GetTicksNS();
+    lp_status st;
+    while ((st = lp_loader_open(ranges_loader, password, doc)) == LP_ERR_PENDING && ranges_wait()) {}
+    if (st == LP_OK) {
+        while (lp_document_page_ready(*doc, 0) == LP_ERR_PENDING && ranges_wait()) {}
+        SDL_Log("ranges: open and first page in %.0f ms", (SDL_GetTicksNS() - t0) / 1e6);
+    }
+    return st;
+}
+
 static lp_status open_source(const char* path, const char* password, lp_document** doc, char* err, size_t n) {
+    if (ranges_ms >= 0) {
+        const lp_status st = open_ranges(path, password, doc);
+        SDL_strlcpy(err, lp_error_message(), n);
+        return st;
+    }
     if (SDL_strncmp(path, "content://", 10) == 0) {
         /* Android document URI: SDL opens it as a file descriptor, which the engine maps without copying. */
         SDL_IOStream* io = SDL_IOFromFile(path, "rb");
@@ -1264,7 +1380,7 @@ static void open_document(const char* path, const char* password) {
     lp_document_info info;
     lp_document_info_init(&info);
     lp_document_get_info(doc, &info);
-    if (!info.pages_complete) lp_document_complete_pages(doc);
+    if (!info.pages_complete && !ranges_loader) lp_document_complete_pages(doc);  /* --ranges: the declared count */
     lp_document_get_info(doc, &info);
     V.pages = info.page_count > 0 ? info.page_count : 1;
     V.fit = FIT_PAGE;
@@ -1471,6 +1587,271 @@ static void follow(const lp_action* a) {
 }
 
 /* A comment under a window point: its author, text and replies go to the message line. */
+/* Inspect mode (J): a click tells what the page shows under the pointer. */
+static bool inspect_on;
+static lp_page* inspect_page;
+static lp_document* inspect_doc;
+static int inspect_index = -1;
+static uint64_t inspect_gen;
+
+static void inspect_close(void) {
+    if (inspect_page) lp_page_close(inspect_page);
+    inspect_page = NULL;
+    inspect_doc = NULL;
+    inspect_index = -1;
+}
+
+static void inspect_point(double x, double y);
+
+/* The shown page, loaded for queries (inspect, snap). */
+static lp_page* query_page(void) {
+    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
+    if (inspect_doc != V.doc || inspect_index != V.page || inspect_gen != gen) {
+        inspect_close();
+        if (lp_page_load(V.doc, V.page, NULL, &inspect_page) != LP_OK) return NULL;
+        inspect_doc = V.doc, inspect_index = V.page, inspect_gen = gen;
+    }
+    return inspect_page;
+}
+
+/* Snap mode (A): the pointer shows the nearest point of the drawing's lines to snap to. */
+static bool snap_on;
+static int snap_kind;
+static double snap_x, snap_y;
+
+/* wx, wy in window pixels */
+static void snap_at(double wx, double wy) {
+    double x, y;
+    lp_page* pg;
+    if (!snap_on || !V.doc || C.on || !to_page(wx, wy, &x, &y) || !(pg = query_page())) return;
+    lp_snap sn;
+    lp_snap_init(&sn);
+    const double radius = 10 * V.page_w / V.page_px; /* 10 window pixels */
+    if (lp_page_snap(pg, x, y, radius, 0, &sn) != LP_OK) return;
+    if (sn.kind == snap_kind && sn.x == snap_x && sn.y == snap_y) return;
+    snap_kind = sn.kind, snap_x = sn.x, snap_y = sn.y;
+    static const char* names[] = {"", "endpoint", "intersection", "", "midpoint", "", "", "", "on the line"};
+    char m[120];
+    if (snap_kind) SDL_snprintf(m, sizeof m, "%s  %.2f, %.2f", names[snap_kind & 15], snap_x, snap_y);
+    else SDL_snprintf(m, sizeof m, "%.2f, %.2f", x, y);
+    message(m);
+}
+
+static void draw_snap(void) {
+    if (!snap_on || !snap_kind || !V.doc || C.on) return;
+    double m[6];
+    view_matrix(m);
+    float cx, cy;
+    to_window(m, snap_x, snap_y, &cx, &cy);
+    const float r = 6 * SDL_GetWindowPixelDensity(V.window);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(V.renderer, 230, 0, 120, 255);
+    for (int w = 0; w < 2; ++w) { /* two pixels thick */
+        const float o = (float)w;
+        switch (snap_kind) {
+            case LP_SNAP_ENDPOINT: {
+                const SDL_FRect q = {cx - r - o, cy - r - o, 2 * (r + o), 2 * (r + o)};
+                SDL_RenderRect(V.renderer, &q);
+                break;
+            }
+            case LP_SNAP_INTERSECTION:
+                SDL_RenderLine(V.renderer, cx - r + o, cy - r, cx + r + o, cy + r);
+                SDL_RenderLine(V.renderer, cx - r + o, cy + r, cx + r + o, cy - r);
+                break;
+            case LP_SNAP_MIDPOINT:
+                SDL_RenderLine(V.renderer, cx, cy - r - o, cx + r + o, cy);
+                SDL_RenderLine(V.renderer, cx + r + o, cy, cx, cy + r + o);
+                SDL_RenderLine(V.renderer, cx, cy + r + o, cx - r - o, cy);
+                SDL_RenderLine(V.renderer, cx - r - o, cy, cx, cy - r - o);
+                break;
+            default:
+                SDL_RenderLine(V.renderer, cx - r, cy + o, cx + r, cy + o);
+                SDL_RenderLine(V.renderer, cx + o, cy - r, cx + o, cy + r);
+                break;
+        }
+    }
+}
+
+/* Measure mode (Z): clicks add points (snapped in snap mode); the message line tells the length and area,
+   in the page's scale or on the Earth for maps; Backspace takes the last point away. */
+static bool meas_on;
+static double meas_pts[2 * 256];
+static int meas_n, meas_page = -1;
+
+static void meas_point_text(double x, double y, char* out, size_t n) {
+    lp_page* pg = query_page();
+    lp_measure_point mp;
+    lp_measure_point_init(&mp);
+    out[0] = 0;
+    if (!pg || lp_page_measure_point(pg, x, y, &mp) != LP_OK) return;
+    if (mp.kind == LP_MEASURE_GEO)
+        SDL_snprintf(out, n, "%.6f%c %.6f%c", SDL_fabs(mp.lat), mp.lat >= 0 ? 'N' : 'S', SDL_fabs(mp.lon), mp.lon >= 0 ? 'E' : 'W');
+    else if (mp.kind == LP_MEASURE_SCALE) {
+        lp_page_viewport v;
+        lp_page_viewport_init(&v);
+        lp_page_viewport_get(pg, mp.viewport, &v);
+        SDL_snprintf(out, n, "%.2f, %.2f %s", mp.x, mp.y, v.units);
+    } else
+        SDL_snprintf(out, n, "%.2f, %.2f pt", x, y);
+}
+
+static void meas_show(double px, double py, bool pointer) {
+    lp_page* pg = query_page();
+    if (!pg) return;
+    char m[300], part[120];
+    meas_point_text(px, py, m, sizeof m);
+    if (!pointer && !m[0]) SDL_strlcpy(m, "measure", sizeof m);
+    if (meas_n >= 2) {
+        lp_measure me;
+        lp_measure_init(&me);
+        if (lp_page_measure_length(pg, meas_pts, meas_n, &me) == LP_OK) {
+            SDL_snprintf(part, sizeof part, "   length %.3f %s", me.value, me.units);
+            SDL_strlcat(m, part, sizeof m);
+        }
+        if (meas_n >= 3 && lp_page_measure_area(pg, meas_pts, meas_n, &me) == LP_OK) {
+            SDL_snprintf(part, sizeof part, "   area %.3f %s", me.value, me.units);
+            SDL_strlcat(m, part, sizeof m);
+        }
+    }
+    message(m);
+}
+
+/* x, y in page units */
+static void meas_add(double x, double y) {
+    if (meas_page != V.page) meas_n = 0, meas_page = V.page;
+    if (snap_on && snap_kind) x = snap_x, y = snap_y;
+    if (meas_n < 256) meas_pts[2 * meas_n] = x, meas_pts[2 * meas_n + 1] = y, ++meas_n;
+    meas_show(x, y, false);
+}
+
+static bool meas_click(double wx, double wy) {
+    double x, y;
+    if (!meas_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
+    meas_add(x, y);
+    return true;
+}
+
+static void draw_measure(void) {
+    if (!meas_on || meas_n == 0 || meas_page != V.page || !V.doc || C.on) return;
+    double m[6];
+    view_matrix(m);
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(V.renderer, 0, 140, 255, 255);
+    const float d = SDL_GetWindowPixelDensity(V.window);
+    for (int i = 0; i < meas_n; ++i) {
+        float x, y;
+        to_window(m, meas_pts[2 * i], meas_pts[2 * i + 1], &x, &y);
+        const SDL_FRect q = {x - 3 * d, y - 3 * d, 6 * d, 6 * d};
+        SDL_RenderFillRect(V.renderer, &q);
+        if (i) {
+            float px, py;
+            to_window(m, meas_pts[2 * i - 2], meas_pts[2 * i - 1], &px, &py);
+            for (int w = -1; w <= 1; ++w) SDL_RenderLine(V.renderer, px + w * 0.5f * d, py, x + w * 0.5f * d, y);
+        }
+    }
+}
+
+/* Compare (--compare): the page's differences from the same page of another document, drawn over it. */
+static lp_document* cmp_doc;
+static int cmp_page = -1, cmp_n;
+static uint64_t cmp_gen;
+static lp_diff_region cmp_regions[512];
+
+static void compare_update(void) {
+    const uint64_t gen = lp_document_page_generation(V.doc, V.page);
+    if (!cmp_doc || (cmp_page == V.page && cmp_gen == gen)) return;
+    cmp_page = V.page, cmp_gen = gen, cmp_n = 0;
+    lp_page* a = query_page();
+    lp_page* b = NULL;
+    lp_diff* d = NULL;
+    char m[160];
+    if (!a || lp_page_load(cmp_doc, V.page, NULL, &b) != LP_OK) {
+        message("compare: no such page in the other document");
+        return;
+    }
+    if (lp_page_diff(a, b, NULL, &d) == LP_OK) {
+        lp_diff_info info;
+        lp_diff_info_init(&info);
+        lp_diff_get_info(d, &info);
+        cmp_n = SDL_min(lp_diff_count(d), (int)SDL_arraysize(cmp_regions));
+        for (int i = 0; i < cmp_n; ++i) {
+            lp_diff_region_init(&cmp_regions[i]);
+            lp_diff_get(d, i, &cmp_regions[i]);
+        }
+        SDL_snprintf(m, sizeof m, "compare: %d regions differ (%lld pixels)", info.regions, (long long)info.pixels);
+        message(m);
+        lp_diff_close(d);
+    } else {
+        SDL_snprintf(m, sizeof m, "compare: %s", lp_error_message());
+        message(m);
+    }
+    lp_page_close(b);
+}
+
+static void draw_compare(void) {
+    if (!cmp_doc || !V.doc || C.on) return;
+    compare_update();
+    if (cmp_page != V.page) return;
+    double m[6];
+    view_matrix(m);
+    static const Uint8 colours[4][3] = {{0, 0, 0}, {220, 30, 30}, {20, 170, 60}, {240, 140, 0}};
+    SDL_SetRenderDrawBlendMode(V.renderer, SDL_BLENDMODE_BLEND);
+    const float d = SDL_GetWindowPixelDensity(V.window);
+    for (int i = 0; i < cmp_n; ++i) {
+        const lp_diff_region* g = &cmp_regions[i];
+        float x0, y0, x1, y1;
+        to_window(m, g->x0, g->y0, &x0, &y0);
+        to_window(m, g->x1, g->y1, &x1, &y1);
+        const SDL_FRect q = {SDL_min(x0, x1) - 2 * d, SDL_min(y0, y1) - 2 * d, SDL_fabsf(x1 - x0) + 4 * d,
+                             SDL_fabsf(y1 - y0) + 4 * d};
+        const Uint8* c = colours[g->kind & 3];
+        SDL_SetRenderDrawColor(V.renderer, c[0], c[1], c[2], 50);
+        SDL_RenderFillRect(V.renderer, &q);
+        SDL_SetRenderDrawColor(V.renderer, c[0], c[1], c[2], 255);
+        for (int w = 0; w < 2; ++w) {
+            const SDL_FRect r = {q.x - (float)w, q.y - (float)w, q.w + 2 * (float)w, q.h + 2 * (float)w};
+            SDL_RenderRect(V.renderer, &r);
+        }
+    }
+}
+
+static bool inspect_at(double wx, double wy) {
+    double x, y;
+    if (!inspect_on || !V.doc || C.on || !to_page(wx, wy, &x, &y)) return false;
+    inspect_point(x, y);
+    return true;
+}
+
+/* x, y in page units */
+static void inspect_point(double x, double y) {
+    if (!V.doc || C.on) return;
+    if (!query_page()) return;
+    lp_object_info o;
+    lp_object_info_init(&o);
+    const double tol = 3 * V.page_w / V.page_px; /* 3 window pixels */
+    if (lp_page_object_at(inspect_page, x, y, tol, &o) != LP_OK) return;
+    static const char* kinds[] = {"nothing", "path", "text", "image", "shading"};
+    char m[300], part[120];
+    SDL_snprintf(m, sizeof m, "%s at %.1f, %.1f", kinds[o.kind >= 0 && o.kind <= 4 ? o.kind : 0], x, y);
+    if (o.filled) {
+        SDL_snprintf(part, sizeof part, "  fill #%06X", (unsigned)(o.fill_color & 0xffffff));
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.stroked) {
+        SDL_snprintf(part, sizeof part, "  stroke #%06X %.2f pt", (unsigned)(o.stroke_color & 0xffffff), o.line_width);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.font) {
+        SDL_snprintf(part, sizeof part, "  font %s", o.font);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    if (o.layer) {
+        SDL_snprintf(part, sizeof part, "  layer %s", o.layer);
+        SDL_strlcat(m, part, sizeof m);
+    }
+    message(m);
+}
+
 static bool show_comment_at(double wx, double wy) {
     double x, y;
     if (!V.doc || C.on || !V.annots || V.text_page != V.page || !to_page(wx, wy, &x, &y)) return false;
@@ -1789,6 +2170,9 @@ static void draw(void) {
         if (have_text() && V.sel_page == V.page)
             draw_range(SDL_min(V.sel_a, V.sel_b), SDL_abs(V.sel_b - V.sel_a) + 1, 30, 110, 255, 90);
         draw_stroke();
+        draw_measure();
+        draw_snap();
+        draw_compare();
         if (V.toc) draw_toc();
         if (V.lay) draw_lay();
     } else {
@@ -1879,6 +2263,10 @@ static void draw(void) {
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
             "0  W                fit page, fit width",
+            "E                   fit the content, without margins",
+            "J                   inspect: a click tells what is drawn there",
+            "A                   snap: the pointer shows endpoints, crossings, midpoints",
+            "Z                   measure: clicks add points; length and area in the page's scale",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
@@ -2054,6 +2442,27 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         break;
     case SDLK_G: if (V.doc) start_input(INPUT_GOTO); break;
     case SDLK_C: toc_toggle(); break;
+    case SDLK_E: fit_content(); break;
+    case SDLK_Z:
+        meas_on = !meas_on;
+        meas_n = 0;
+        message(meas_on ? "Measure: click to add points; Backspace takes the last away (Z: off)" : "Measure off");
+        break;
+    case SDLK_BACKSPACE:
+        if (!meas_on || meas_n == 0) return false;
+        --meas_n;
+        message(meas_n ? "Point removed" : "No points");
+        break;
+    case SDLK_A:
+        snap_on = !snap_on;
+        snap_kind = 0;
+        message(snap_on ? "Snap: the pointer shows endpoints, crossings and midpoints of lines (A: off)" : "Snap off");
+        break;
+    case SDLK_J:
+        inspect_on = !inspect_on;
+        if (!inspect_on) inspect_close();
+        message(inspect_on ? "Inspect: click to see what is drawn there (J: off)" : "Inspect off");
+        break;
     case SDLK_L: lay_toggle(); break;
     case SDLK_P: if (V.doc && !C.on) pen_toggle(); break;
     case SDLK_Y: mark_selection(LP_MARKUP_HIGHLIGHT); break;
@@ -2177,7 +2586,7 @@ static void single_tap(double x, double y) {
     window_px(&ww, &wh);
     if (in_toc(x, y)) toc_click(x, y);
     else if (in_lay(x, y)) lay_click(x, y);
-    else if (follow_link_at(x, y) || show_comment_at(x, y)) {}
+    else if (inspect_at(x, y) || meas_click(x, y) || follow_link_at(x, y) || show_comment_at(x, y)) {}
     else if (V.doc && page_fits_width() && x < ww * 0.2) go_to(V.page - 1, false);
     else if (V.doc && page_fits_width() && x > ww * 0.8) go_to(V.page + 1, false);
     else V.toolbar = !V.toolbar;
@@ -2330,8 +2739,14 @@ int main(int argc, char** argv) {
     const char* password = NULL;
     int start_page = 1, win_w = 1000, win_h = 1200;
     double start_zoom = 1;
-    bool fit_width = false, show_outline = false, show_layers = false;
+    bool fit_width = false, fit_content_opt = false, show_outline = false, show_layers = false;
     const char* ink = NULL;
+    double inspect_x = 0, inspect_y = 0;
+    bool inspect_opt = false;
+    const char* measure_opt = NULL;
+    const char* compare_opt = NULL;
+    double snap_opt_x = 0, snap_opt_y = 0;
+    bool snap_opt = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const bool more = i + 1 < argc;
@@ -2341,8 +2756,29 @@ int main(int argc, char** argv) {
         else if (!SDL_strcmp(a, "--ink") && more) ink = argv[++i];
         else if (!SDL_strcmp(a, "--screenshot") && more) V.screenshot = argv[++i], V.quit_after_shot = true;
         else if (!SDL_strcmp(a, "--fit-width")) fit_width = true;
+        else if (!SDL_strcmp(a, "--fit-content")) fit_content_opt = true;
+        else if (!SDL_strcmp(a, "--measure") && more) measure_opt = argv[++i];
+        else if (!SDL_strcmp(a, "--compare") && more) compare_opt = argv[++i];
+        else if (!SDL_strcmp(a, "--ranges") && more) {
+            ranges_ms = SDL_atoi(argv[++i]);
+            if (ranges_ms < 0) ranges_ms = 0;
+        }
+        else if (!SDL_strcmp(a, "--snap") && more)
+            snap_opt = SDL_sscanf(argv[++i], "%lf,%lf", &snap_opt_x, &snap_opt_y) == 2;
+        else if (!SDL_strcmp(a, "--inspect") && more)
+            inspect_opt = SDL_sscanf(argv[++i], "%lf,%lf", &inspect_x, &inspect_y) == 2;
         else if (!SDL_strcmp(a, "--password") && more) password = argv[++i];
         else if (!SDL_strcmp(a, "--thin")) V.thin_lines = 1;
+        else if (!SDL_strcmp(a, "--icc") && more) {
+            size_t n = 0;
+            void* icc = SDL_LoadFile(argv[++i], &n);
+            if (!icc || lp_display_profile_create(icc, n, &display_profile) != LP_OK)
+                SDL_Log("--icc: %s", icc ? lp_error_message() : SDL_GetError());
+            else
+                SDL_Log("display profile: %s%s", lp_display_profile_name(display_profile),
+                        lp_display_profile_is_srgb(display_profile) ? " (sRGB)" : "");
+            SDL_free(icc);
+        }
         else if (!SDL_strcmp(a, "--look") && more) {
             const char* name = argv[++i];
             for (int k = 0; k < LOOK_COUNT; ++k)
@@ -2411,6 +2847,32 @@ int main(int argc, char** argv) {
             apply_fit();
         }
         go_to(start_page - 1, false);
+        if (fit_content_opt) fit_content();
+        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, password, &cmp_doc) != LP_OK)
+            SDL_Log("--compare: %s", lp_error_message());
+        if (measure_opt) {
+            meas_on = true;
+            const char* q = measure_opt;
+            double mx, my;
+            int used = 0;
+            while (SDL_sscanf(q, "%lf,%lf%n", &mx, &my, &used) == 2) {
+                meas_add(mx, my);
+                q += used;
+                if (*q == ';') ++q;
+            }
+        }
+        if (snap_opt) {
+            double m[6];
+            float wx, wy;
+            view_matrix(m);
+            to_window(m, snap_opt_x, snap_opt_y, &wx, &wy);
+            snap_on = true;
+            snap_at(wx, wy);
+        }
+        if (inspect_opt) {
+            inspect_on = true;
+            inspect_point(inspect_x, inspect_y);
+        }
         if (start_zoom > 1) zoom_center(start_zoom);
         if (V.query[0]) find_next();
         if (show_outline) toc_toggle();
@@ -2513,7 +2975,7 @@ int main(int argc, char** argv) {
                     const double slop = 4 * SDL_GetWindowPixelDensity(V.window);
                     if (click && e.button.which != SDL_TOUCH_MOUSEID && SDL_fabs(cx - click_x) <= slop &&
                         SDL_fabs(cy - click_y) <= slop)
-                        if (!follow_link_at(cx, cy)) show_comment_at(cx, cy);
+                        if (!inspect_at(cx, cy) && !meas_click(cx, cy) && !follow_link_at(cx, cy)) show_comment_at(cx, cy);
                     if (V.drawing) pen_end();
                     dragging = V.selecting = click = false;
                 }
@@ -2534,6 +2996,11 @@ int main(int argc, char** argv) {
                 } else if (e.motion.which != SDL_TOUCH_MOUSEID) {
                     double cx, cy;
                     mouse_px(e.motion.x, e.motion.y, &cx, &cy);
+                    snap_at(cx, cy);
+                    if (meas_on && V.doc && !C.on) {
+                        double px, py;
+                        if (to_page(cx, cy, &px, &py)) meas_show(snap_on && snap_kind ? snap_x : px, snap_on && snap_kind ? snap_y : py, true);
+                    }
                     const bool hand = !in_toc(cx, cy) && !in_lay(cx, cy) && link_at(cx, cy) >= 0;
                     if (hand != V.hand) {
                         V.hand = hand;
@@ -2575,6 +3042,14 @@ int main(int argc, char** argv) {
     }
     lp_cancel_destroy(W.cancel);
     lp_cancel_destroy(S.cancel);
+    lp_document_close(cmp_doc);
+    if (ranges_net) {
+        SDL_SetAtomicInt(&ranges_stop, 1);
+        SDL_WaitThread(ranges_net, NULL);
+    }
+    lp_loader_destroy(ranges_loader);
+    SDL_free(ranges_bytes);
+    lp_display_profile_destroy(display_profile); /* the view, closed with the document, kept its own reference */
     lp_context_destroy(V.ctx);
     SDL_DestroyCondition(W.cond);
     SDL_DestroyMutex(W.lock);

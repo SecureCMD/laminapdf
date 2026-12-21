@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "io/byte_source.h"
 
+#include <atomic>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -10,6 +12,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+#include <algorithm>
+#include <new>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -89,9 +94,10 @@ public:
         if (hi <= lo) return;
 #ifdef __APPLE__
         // The same file pages mapped again in place: the process no longer holds them.
-        if (fd_ >= 0)
+        if (fd_ >= 0 && !remapFailed_.load(std::memory_order_relaxed) &&
             mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd_,
-                 off_t(lo - reinterpret_cast<uintptr_t>(d_)));
+                 off_t(lo - reinterpret_cast<uintptr_t>(d_))) == MAP_FAILED)
+            remapFailed_.store(true, std::memory_order_relaxed);  // not tried again
 #else
         madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);  // read-only file pages
 #endif
@@ -101,6 +107,7 @@ private:
     const uint8_t* d_;
     size_t n_;
     int fd_;
+    mutable std::atomic<bool> remapFailed_{false};
 };
 #endif
 
@@ -131,6 +138,26 @@ std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
         return nullptr;
     }
     if (sz.QuadPart == 0) return std::make_unique<MappedFile>(f, nullptr, kEmpty, 0);
+    // A mapped file cannot be truncated by another program while the mapping lasts (a build rewriting the
+    // document being viewed): files up to kReadWhole are read into memory and closed instead.
+    constexpr LONGLONG kReadWhole = LONGLONG(64) << 20;
+    if (sz.QuadPart <= kReadWhole) {
+        const size_t n = size_t(sz.QuadPart);
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[n]);
+        size_t got = 0;
+        while (buf && got < n) {
+            DWORD r = 0;
+            const DWORD want = DWORD(std::min<size_t>(n - got, size_t(1) << 30));
+            if (!ReadFile(f, buf.get() + got, want, &r, nullptr) || r == 0) break;
+            got += r;
+        }
+        CloseHandle(f);
+        if (!buf || got != n) {
+            err = "cannot read file";
+            return nullptr;
+        }
+        return std::make_unique<OwnedSource>(std::move(buf), n);
+    }
     HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!m) {
         CloseHandle(f);

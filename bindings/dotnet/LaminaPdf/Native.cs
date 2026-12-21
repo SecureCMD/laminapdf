@@ -55,6 +55,24 @@ internal sealed class AttachmentsHandle() : SafeHandle(IntPtr.Zero, true)
     protected override bool ReleaseHandle() { Native.lp_attachments_close(handle); return true; }
 }
 
+internal sealed class DisplayProfileHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_display_profile_destroy(handle); return true; }
+}
+
+internal sealed class LoaderHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_loader_destroy(handle); return true; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ByteRangeNative
+{
+    public ulong offset, length;
+}
+
 internal sealed class ViewHandle() : SafeHandle(IntPtr.Zero, true)
 {
     // The wake callback's target and the layers the view renders with, held for the native view's life.
@@ -168,6 +186,7 @@ internal unsafe struct RenderParams
     public int dither_x, dither_y;
     public int night_images;
     public int scan_bold;
+    public IntPtr display;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -272,6 +291,103 @@ internal struct TextBlockNative
     public int table, row, col;
     public int element;
     public int rtl;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PageViewportNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public IntPtr name;
+    public int kind;
+    public IntPtr ratio, units, length_units, area_units, crs;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct MeasurePointNative
+{
+    public uint size;
+    public int viewport;
+    public int kind;
+    public double x, y;
+    public double lat, lon;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct MeasureNative
+{
+    public uint size;
+    public int viewport;
+    public int kind;
+    public double value;
+    public IntPtr units;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SnapNative
+{
+    public uint size;
+    public int kind;
+    public double x, y;
+    public double distance;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ObjectInfoNative
+{
+    public uint size;
+    public int kind;
+    public int filled, stroked;
+    public uint fill_color, stroke_color;
+    public double line_width;
+    public double x0, y0, x1, y1;
+    public IntPtr layer;
+    public IntPtr font;
+    public int mcid;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DiffOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public int threshold;
+    public int antialias;
+    public double merge;
+    public int min_pixels;
+    public double max_shift;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DiffInfoNative
+{
+    public uint size;
+    public int width, height;
+    public double resolution;
+    public double x0, y1;
+    public double dx, dy;
+    public long pixels;
+    public int regions;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DiffRegionNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public int kind;
+    public int pixels;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ContentBoxOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public int threshold;
+    public double min_size;
+    public IntPtr cancel;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -727,6 +843,31 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial uint lp_page_dropped(PageHandle page);
     [LibraryImport(Lib)] internal static partial uint lp_page_problems(PageHandle page);
     [LibraryImport(Lib)] internal static partial void lp_page_image_init(ref PageImageNative image);
+    [LibraryImport(Lib)] internal static partial void lp_content_box_options_init(ref ContentBoxOptionsNative options);
+    [LibraryImport(Lib)] internal static partial void lp_object_info_init(ref ObjectInfoNative info);
+    [LibraryImport(Lib)] internal static partial void lp_snap_init(ref SnapNative snap);
+    [LibraryImport(Lib)] internal static partial void lp_page_viewport_init(ref PageViewportNative v);
+    [LibraryImport(Lib)] internal static partial int lp_page_viewport_count(PageHandle page);
+    [LibraryImport(Lib)] internal static partial Status lp_page_viewport_get(PageHandle page, int index, ref PageViewportNative v);
+    [LibraryImport(Lib)] internal static partial int lp_page_viewport_at(PageHandle page, double x, double y);
+    [LibraryImport(Lib)] internal static partial void lp_measure_point_init(ref MeasurePointNative p);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_point(PageHandle page, double x, double y, ref MeasurePointNative p);
+    [LibraryImport(Lib)] internal static partial Status lp_page_geo_to_point(PageHandle page, int viewport, double lat, double lon, out double x, out double y);
+    [LibraryImport(Lib)] internal static partial void lp_measure_init(ref MeasureNative m);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_length(PageHandle page, double[] xy, int n, ref MeasureNative m);
+    [LibraryImport(Lib)] internal static partial Status lp_page_measure_area(PageHandle page, double[] xy, int n, ref MeasureNative m);
+    [LibraryImport(Lib)] internal static partial Status lp_page_snap(PageHandle page, double x, double y, double radius, uint kinds, ref SnapNative snap);
+    [LibraryImport(Lib)] internal static partial Status lp_page_object_at(PageHandle page, double x, double y, double tolerance, ref ObjectInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
+    [LibraryImport(Lib)] internal static partial void lp_diff_options_init(ref DiffOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_page_diff(PageHandle a, PageHandle b, ref DiffOptionsNative options, out IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_close(IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_info_init(ref DiffInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_get_info(IntPtr diff, ref DiffInfoNative info);
+    [LibraryImport(Lib)] internal static partial int lp_diff_count(IntPtr diff);
+    [LibraryImport(Lib)] internal static partial void lp_diff_region_init(ref DiffRegionNative region);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_get(IntPtr diff, int index, ref DiffRegionNative region);
+    [LibraryImport(Lib)] internal static partial Status lp_diff_mask(IntPtr diff, byte* mask, nuint stride);
     [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
 
@@ -741,6 +882,19 @@ internal static unsafe partial class Native
 
     [LibraryImport(Lib)] internal static partial Status lp_document_layers(DocumentHandle doc, out LayersHandle layers);
     [LibraryImport(Lib)] internal static partial void lp_layers_close(IntPtr layers);
+    [LibraryImport(Lib)] internal static partial Status lp_loader_create(ContextHandle ctx, ulong length, out LoaderHandle loader);
+    [LibraryImport(Lib)] internal static partial void lp_loader_destroy(IntPtr loader);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_loader_add(LoaderHandle loader, ulong offset, byte* data, nuint count);
+    [LibraryImport(Lib)] internal static unsafe partial nuint lp_loader_needed(LoaderHandle loader, ByteRangeNative* ranges, nuint max);
+    [LibraryImport(Lib)] internal static partial ulong lp_loader_received(LoaderHandle loader);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_loader_open(LoaderHandle loader, string? password, out DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial Status lp_document_page_ready(DocumentHandle doc, int index);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_display_profile_create(byte* icc, nuint size, out DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial void lp_display_profile_destroy(IntPtr profile);
+    [LibraryImport(Lib)] internal static partial IntPtr lp_display_profile_name(DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial int lp_display_profile_is_srgb(DisplayProfileHandle profile);
+    [LibraryImport(Lib)] internal static partial uint lp_display_color(DisplayProfileHandle profile, uint rgb);
     [LibraryImport(Lib)] internal static partial int lp_layers_count(LayersHandle layers);
     [LibraryImport(Lib)] internal static partial void lp_layer_init(ref LayerNative layer);
     [LibraryImport(Lib)] internal static partial Status lp_layers_get(LayersHandle layers, int index, ref LayerNative layer);
@@ -900,6 +1054,12 @@ internal static unsafe partial class Native
         Probe<ReaderNative>(&lp_reader_init, nameof(ReaderNative), bad);
         Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
+        Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
+        Probe<ObjectInfoNative>(&lp_object_info_init, nameof(ObjectInfoNative), bad);
+        Probe<SnapNative>(&lp_snap_init, nameof(SnapNative), bad);
+        Probe<PageViewportNative>(&lp_page_viewport_init, nameof(PageViewportNative), bad);
+        Probe<MeasurePointNative>(&lp_measure_point_init, nameof(MeasurePointNative), bad);
+        Probe<MeasureNative>(&lp_measure_init, nameof(MeasureNative), bad);
         Probe<LinkNative>(&lp_link_init, nameof(LinkNative), bad);
         Probe<LayerNative>(&lp_layer_init, nameof(LayerNative), bad);
         Probe<LayerRowNative>(&lp_layer_row_init, nameof(LayerRowNative), bad);

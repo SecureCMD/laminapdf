@@ -15,6 +15,126 @@ namespace LaminaPdf;
 public readonly record struct DocumentInfo(int PageCount, bool PagesComplete, bool Encrypted, bool Repaired, int Permissions,
                                            double PdfVersion);
 
+/// <summary>A rectangle in page units (1/72 inch, origin at the bottom left).</summary>
+public readonly record struct PageRect(double X0, double Y0, double X1, double Y1)
+{
+    /// <summary>Width in page units.</summary>
+    public double Width => X1 - X0;
+    /// <summary>Height in page units.</summary>
+    public double Height => Y1 - Y0;
+}
+
+/// <summary>How a viewport measures.</summary>
+public enum MeasureKind
+{
+    /// <summary>No measurement: page units.</summary>
+    None = 0,
+    /// <summary>A scale (drawings, plans).</summary>
+    Scale = 1,
+    /// <summary>Geographic coordinates (maps); lengths and areas on the Earth's ellipsoid.</summary>
+    Geo = 2,
+}
+
+/// <summary>
+/// A region of a page with its own measurement (<see cref="PdfPage.Viewports"/>). <see cref="Ratio"/>: a scale as the
+/// file writes it; <see cref="Units"/>: a scale's coordinate units; <see cref="Crs"/>: a map's coordinate system (WKT
+/// or EPSG:n).
+/// </summary>
+public sealed record PageViewport(int Index, string Name, MeasureKind Kind, PageRect Bounds, string Ratio, string Units,
+                                  string LengthUnits, string AreaUnits, string Crs);
+
+/// <summary>
+/// A page point in its viewport's measurement (<see cref="PdfPage.MeasurePoint"/>): <see cref="X"/>, <see cref="Y"/>
+/// for a scale; <see cref="Latitude"/>, <see cref="Longitude"/> in degrees for a map. <see cref="Viewport"/> -1: none.
+/// </summary>
+public readonly record struct MeasurePoint(int Viewport, MeasureKind Kind, double X, double Y, double Latitude, double Longitude);
+
+/// <summary>A length or an area (<see cref="PdfPage.MeasureLength"/>, <see cref="PdfPage.MeasureArea"/>); <see cref="Viewport"/> -1: page units.</summary>
+public readonly record struct Measurement(int Viewport, MeasureKind Kind, double Value, string Units);
+
+/// <summary>The kinds of point <see cref="PdfPage.Snap"/> finds; flags, to choose the kinds allowed.</summary>
+[Flags]
+public enum SnapKinds : uint
+{
+    /// <summary>Nothing.</summary>
+    None = 0,
+    /// <summary>Where a segment or curve of a path starts or ends.</summary>
+    Endpoint = 1,
+    /// <summary>Where two paths, or a path and itself, cross or touch.</summary>
+    Intersection = 2,
+    /// <summary>The middle of a straight segment or of a curve.</summary>
+    Midpoint = 4,
+    /// <summary>The nearest point on a path.</summary>
+    OnPath = 8,
+    /// <summary>Every kind.</summary>
+    All = 15,
+}
+
+/// <summary>A point to snap to (<see cref="PdfPage.Snap"/>), in page units; <see cref="Distance"/> from the point asked about.</summary>
+public readonly record struct SnapPoint(SnapKinds Kind, double X, double Y, double Distance);
+
+/// <summary>How <see cref="PdfPage.Diff"/> compares.</summary>
+public sealed record DiffOptions
+{
+    /// <summary>Pixels per page unit compared.</summary>
+    public double Resolution { get; init; } = 2;
+    /// <summary>1-255: a pixel differs when a channel differs by more.</summary>
+    public int Threshold { get; init; } = 32;
+    /// <summary>Edges moved by less than a pixel and smoothing are not differences.</summary>
+    public bool Antialias { get; init; } = true;
+    /// <summary>Page units: differences about this close form one region.</summary>
+    public double Merge { get; init; } = 6;
+    /// <summary>Regions with fewer differing pixels are left out.</summary>
+    public int MinPixels { get; init; } = 3;
+    /// <summary>Page units the second page may be moved by, as a whole, to line it up with the first.</summary>
+    public double MaxShift { get; init; }
+}
+
+/// <summary>What changed in a region; also the values of <see cref="PageDiff.Mask"/>.</summary>
+public enum DiffKind
+{
+    /// <summary>No difference.</summary>
+    Same = 0,
+    /// <summary>Darker in the first page: drawn there, gone from the second.</summary>
+    Removed = 1,
+    /// <summary>Darker in the second page.</summary>
+    Added = 2,
+    /// <summary>A colour changed, or a region with both.</summary>
+    Changed = 3,
+}
+
+/// <summary>A region that differs, in the first page's units, with the pixels that differ in it.</summary>
+public readonly record struct DiffRegion(double X0, double Y0, double X1, double Y1, DiffKind Kind, int Pixels);
+
+/// <summary>Two pages compared as drawn (<see cref="PdfPage.Diff"/>). <see cref="Mask"/> holds
+/// <see cref="Width"/> x <see cref="Height"/> <see cref="DiffKind"/> values, rows top to bottom, starting at the first
+/// page's crop box corner <see cref="X0"/>, <see cref="Y1"/> (left, top); the second page was moved by
+/// <see cref="Dx"/>, <see cref="Dy"/> page units; <see cref="Regions"/> largest first.</summary>
+public sealed record PageDiff(int Width, int Height, double Resolution, double X0, double Y1, double Dx, double Dy,
+                              long Pixels, IReadOnlyList<DiffRegion> Regions, byte[] Mask);
+
+/// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
+public enum PageObjectKind
+{
+    /// <summary>A filled or stroked vector path.</summary>
+    Path = 1,
+    /// <summary>A run of text.</summary>
+    Text = 2,
+    /// <summary>An image.</summary>
+    Image = 3,
+    /// <summary>A smooth shading painted over an area.</summary>
+    Shading = 4,
+}
+
+/// <summary>
+/// What a page shows at a point (<see cref="PdfPage.ObjectAt"/>). Colours are 0xAARRGGBB as drawn (A: opacity);
+/// <see cref="LineWidth"/> is in page units (0: the thinnest line the device can draw); <see cref="Layer"/> is the
+/// innermost layer the object is in; <see cref="Font"/> the font of text; <see cref="Mcid"/> the marked-content id in
+/// the page's content, -1 when none.
+/// </summary>
+public readonly record struct PageObject(PageObjectKind Kind, bool Filled, bool Stroked, uint FillColor, uint StrokeColor,
+                                         double LineWidth, PageRect Bounds, string? Layer, string? Font, int Mcid);
+
 /// <summary>A page's visible area in page units (1/72 inch, origin at the bottom left) and its rotation.</summary>
 public readonly record struct PageBox(double X0, double Y0, double X1, double Y1, int Rotate)
 {
@@ -280,6 +400,8 @@ public sealed record RenderOptions
     /// <summary>0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so that light
     /// text on the dark page keeps its weight.</summary>
     public int ScanBold { get; init; } = 50;
+    /// <summary>The colours converted for this display; null for sRGB.</summary>
+    public DisplayProfile? Display { get; init; }
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

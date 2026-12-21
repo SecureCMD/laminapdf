@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "cpu/cpu.h"
 #include "function/function.h"
+#include "function/intloop.h"
+#include "gpu/gpu.h"
 #include "pdf_builder.h"
 
 using namespace lamina;
@@ -243,6 +247,57 @@ TEST_CASE("function: PostScript repeats that cycle give the same result as runni
     CHECK(bad == 0);
 }
 
+TEST_CASE("function: PostScript escape-time loops, points that stop at very different passes") {
+    // z -> z^2 + c while |z| < 2, counted, in two runs of different blocks with code between them: some points
+    // leave at once, some cycle, some run every pass.
+    std::string s = "{ 0 0 0\n";
+    const char* step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub "
+                       "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if\n";
+    const char* trap = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub "
+                       "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if 1 index 40 mul sin 0.999 gt { 3 -1 roll 7 add 3 1 roll } if\n";
+    for (int i = 0; i < 300; ++i) s += step;
+    s += "3 -1 roll 2 div 3 1 roll\n";
+    for (int i = 0; i < 700; ++i) s += trap;
+    s += "pop pop 3 1 roll pop pop 10000 div 0 0 }";
+    Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-2 1 -1.5 1.5] /Range [0 100 0 1 0 1]", s)}));
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    const int pts = 400;
+    std::vector<float> in;
+    for (int i = 0; i < pts; ++i) {
+        in.push_back(-2.f + 3.f * float((i * 37) % 400) / 400.f + 0.003f);
+        in.push_back(-1.5f + 3.f * float((i * 101) % 400) / 400.f + 0.001f);
+    }
+    std::vector<float> got(size_t(pts) * 3);
+    f->evalBatch(in.data(), got.data(), pts);
+    int bad = 0, kinds[3] = {};
+    for (int i = 0; i < pts; ++i) {
+        const double cx = in[size_t(2 * i)], cy = in[size_t(2 * i + 1)];
+        double x = 0, y = 0, n = 0;
+        auto iterate = [&] {
+            if (x * x + y * y < 4) {
+                const double t = x * y * 2;
+                x = x * x - y * y + cx;
+                y = t + cy;
+                n += 1;
+            }
+        };
+        for (int k = 0; k < 300; ++k) iterate();
+        n /= 2;
+        for (int k = 0; k < 700; ++k) {
+            iterate();
+            if (std::sin(x * 40 * 0.017453292519943295) > double(0.999f)) n += 7;  // degrees
+        }
+        kinds[n < 20 ? 0 : n < 800 ? 1 : 2]++;
+        float one[3];
+        f->eval(&in[size_t(2 * i)], one);
+        bad += got[size_t(3 * i)] != float(n / 10000) || one[0] != got[size_t(3 * i)];
+    }
+    CHECK(bad == 0);
+    CHECK(kinds[0] > 0 && kinds[1] > 0 && kinds[2] > 0);
+}
+
 TEST_CASE("function: PostScript steps written in different but equivalent ways") {
     // The same iteration as mandelbrot(), each copy written one of several ways: operands of add and mul
     // swapped, comparisons mirrored, constants subtracted as negated sums, rolls by equivalent amounts,
@@ -328,6 +383,85 @@ TEST_CASE("function: PostScript with thousands of distinct constants") {
     CHECK(bad == 0);
 }
 
+TEST_CASE("function: PostScript rounds that differ in their constants, every kind of value") {
+    // Rounds (x, y) -> (y, f(x, y, k)) with a key per round; each program is checked point by point against the
+    // same arithmetic in 64-bit integers or doubles, through single evaluation and batches of every width.
+    struct Case { const char* round; int64_t (*f)(int64_t, int64_t, int64_t); bool reals; int lo, hi; const char* pre; };
+    const Case cases[] = {
+        // negative values: mod and idiv take the dividend's sign
+        {"dup dup mul neg K sub 3 -1 roll sub 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (-(y * y) - k - x) % 4093; }, false, -1000, 1000, "cvi exch cvi exch"},
+        {"dup K mul 3 -1 roll add 7 idiv 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return ((y * k + x) / 7) % 1000; }, false, -1000, 1000, "cvi exch cvi exch"},
+        // past 2^24: computed in double precision
+        {"dup dup mul K add 3 -1 roll add 40000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 40000; }, false, 0, 1000, "cvi exch cvi exch"},
+        // reals: not integers
+        {"dup 0.5 mul K add 3 -1 roll add 97 mod\n", nullptr, true, 0, 1000, ""},
+    };
+    for (const Case& c : cases) {
+        const int rounds = 40;
+        std::vector<int> keys;
+        uint32_t r = 777;
+        for (int i = 0; i < rounds; ++i) {
+            r = r * 1103515245u + 12345u;
+            keys.push_back(int(r >> 8) % 1000);
+        }
+        std::string body;
+        for (int k : keys) {
+            std::string t = c.round;
+            t.replace(t.find('K'), 1, std::to_string(k));
+            body += t;
+        }
+        for (const bool branch : {false, true}) {
+            // inside a branch the rounds run under lane masks
+            std::string s = std::string("{ ") + c.pre + "\n" + (branch ? "1 index 0 ge { " : "") + body +
+                            (branch ? "} if " : "") + "exch 4096 div exch 4096 div 0 }";
+            Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-1000 1000 -1000 1000] /Range [-1000000 1000000 -1000000 1000000 0 1]", s)}));
+            auto f = fx.fn(4);
+            CHECK(f != nullptr);
+            if (!f) return;
+            const int pts = 300;
+            std::vector<float> in;
+            for (int i = 0; i < pts; ++i) {
+                in.push_back(float(c.lo + (i * 37) % (c.hi - c.lo)) + 0.5f);
+                in.push_back(float(c.lo + (i * 101) % (c.hi - c.lo)) + 0.25f);
+            }
+            int bad = 0;
+            for (int width : {1, 20, 64, 300}) {
+                std::vector<float> got(size_t(pts) * 3);
+                for (int i = 0; i < pts; i += width) f->evalBatch(&in[size_t(2 * i)], &got[size_t(3 * i)], std::min(width, pts - i));
+                for (int i = 0; i < pts; ++i) {
+                    double want[2];
+                    const double x0 = in[size_t(2 * i)], y0 = in[size_t(2 * i + 1)];
+                    if (branch && (c.reals ? x0 : double(int64_t(x0))) < 0) {  // the condition sees x after cvi
+                        want[0] = c.reals ? x0 : double(int64_t(x0)), want[1] = c.reals ? y0 : double(int64_t(y0));
+                    } else if (c.reals) {
+                        double x = x0, y = y0;
+                        for (int k : keys) {
+                            const double t = std::fmod(std::trunc(x + y * 0.5 + k), 97);  // PostScript mod: integers
+                            x = y;
+                            y = t;
+                        }
+                        want[0] = x, want[1] = y;
+                    } else {
+                        int64_t x = int64_t(x0), y = int64_t(y0);
+                        for (int k : keys) {
+                            const int64_t t = c.f(x, y, k);
+                            x = y;
+                            y = t;
+                        }
+                        want[0] = double(x), want[1] = double(y);
+                    }
+                    for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != float(want[k] / 4096);
+                }
+            }
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s branch %d\n", c.round, int(branch));
+        }
+    }
+}
+
 TEST_CASE("function: PostScript with if and ifelse nested inside other branches") {
     // Gradient stops picked by nested comparisons, as browsers write them.
     const std::string prog =
@@ -359,4 +493,192 @@ TEST_CASE("function: PostScript with if and ifelse nested inside other branches"
         fn->eval(in, out);
         CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);
     }
+}
+
+TEST_CASE("function: PostScript integer rounds give the same result at every CPU level") {
+    // Rounds (x, y) -> (g(x, y, k), f(x, y, k)), a key per round, checked against 64-bit integers with each
+    // kernel level the CPU has: values reduced late, reduced at once, signed, and the cases that must give
+    // up the late reduction (a state left unreduced, two moduli, abs).
+    struct Case {
+        const char* round;
+        int64_t (*f)(int64_t, int64_t, int64_t);
+        int64_t (*g)(int64_t, int64_t, int64_t);  // the new x (null: y)
+        int lo, hi;
+    };
+    const Case cases[] = {
+        {"dup dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, 0, 1000},
+        {"dup dup mul K add 3 -1 roll add 40000 mod\n",  // (2m)^2 would pass 2^31: reduced at once
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 40000; }, nullptr, 0, 1000},
+        {"dup K mul 3 -1 roll add 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * k) % 1000; }, nullptr, 0, 1000},
+        {"dup dup mul neg K sub 3 -1 roll sub 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (-(y * y) - k - x) % 4093; }, nullptr, -1000, 1000},
+        {"dup 5000 add exch dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; },
+         [](int64_t, int64_t y, int64_t) { return y + 5000; }, 0, 1000},
+        {"dup dup mul K add 3 -1 roll add 4093 mod 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093 % 1000; }, nullptr, 0, 1000},
+        {"dup abs dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, -1000, 1000},
+    };
+    std::vector<cpu::Level> levels;
+    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+        if (cpu::supports(l) && intloop::kernel(l)) levels.push_back(l);
+    for (const Case& c : cases) {
+        const int rounds = 60;
+        std::vector<int> keys;
+        uint32_t r = 4242;
+        for (int i = 0; i < rounds; ++i) {
+            r = r * 1103515245u + 12345u;
+            keys.push_back(int(r >> 8) % 1000);
+        }
+        std::string body;
+        for (int k : keys) {
+            std::string t = c.round;
+            t.replace(t.find('K'), 1, std::to_string(k));
+            body += t;
+        }
+        const std::string s = "{ cvi exch cvi exch\n" + body + "exch 4096 div exch 4096 div 0 }";
+        Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-1000 1000 -1000 1000] /Range [-1000000 1000000 -1000000 1000000 0 1]", s)}));
+        auto f = fx.fn(4);
+        CHECK(f != nullptr);
+        if (!f) return;
+        const int pts = 600;
+        std::vector<float> in;
+        std::vector<float> want;
+        for (int i = 0; i < pts; ++i) {
+            const float x0 = float(c.lo + (i * 37) % (c.hi - c.lo)) + 0.5f, y0 = float(c.lo + (i * 101) % (c.hi - c.lo)) + 0.25f;
+            in.push_back(x0);
+            in.push_back(y0);
+            int64_t x = int64_t(x0), y = int64_t(y0);
+            for (int k : keys) {
+                const int64_t t = c.f(x, y, k);
+                x = c.g ? c.g(x, y, k) : y;
+                y = t;
+            }
+            want.push_back(float(double(x) / 4096));
+            want.push_back(float(double(y) / 4096));
+        }
+        for (cpu::Level l : levels) {
+            cpu::setLimit(l);
+            int bad = 0;
+            for (int width : {1, 20, 64, 300, 600}) {
+                std::vector<float> got(size_t(pts) * 3);
+                for (int i = 0; i < pts; i += width) f->evalBatch(&in[size_t(2 * i)], &got[size_t(3 * i)], std::min(width, pts - i));
+                for (int i = 0; i < pts; ++i)
+                    for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != want[size_t(2 * i + k)];
+            }
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s level %d\n", c.round, int(l));
+        }
+        cpu::setLimit(cpu::kAvx2);
+        std::vector<float> got(size_t(pts) * 3);
+        if (f->evalAccel(in.data(), got.data(), pts)) {  // the rounds on the GPU
+            int bad = 0;
+            for (int i = 0; i < pts; ++i)
+                for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != want[size_t(2 * i + k)];
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s on the GPU\n", c.round);
+        }
+    }
+}
+
+TEST_CASE("intloop: every CPU level gives the portable result") {
+    // Each kind of instruction, with and without an added slot, under each reduction, on lane counts that
+    // leave tails; operands kept where the caller's proofs keep them (non-negative and below 2^31 before a
+    // reduction that needs it), anything for plain int32 arithmetic.
+    const intloop::Kernel ref = intloop::scalarKernel();
+    std::vector<intloop::Kernel> others;
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+        if (cpu::supports(l) && intloop::kernel(l)) others.push_back(intloop::kernel(l));
+    uint64_t seed = 99;
+    auto rnd = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return uint32_t(seed >> 32);
+    };
+    int bad = 0, runs = 0;
+    for (int kind = intloop::kLoad; kind <= intloop::kAbs; ++kind)
+        for (int withC = 0; withC < 2; ++withC)
+            for (int mod = intloop::kNone; mod <= intloop::kSigned; ++mod)
+                for (int trial = 0; trial < 6; ++trial) {
+                    intloop::Op o;
+                    o.kind = intloop::Kind(kind);
+                    o.mod = intloop::Mod(mod);
+                    o.c = withC && (o.kind == intloop::kMul || o.kind == intloop::kMulK || o.kind == intloop::kSqr);
+                    o.m = trial == 0 ? 2 : trial == 1 ? (1 << 30) : int32_t(2 + rnd() % 100000);
+                    o.magic = int32_t((int64_t(1) << 31) / o.m);
+                    const bool wrap = o.mod == intloop::kNone;
+                    const bool signedOk = o.mod == intloop::kSigned || wrap;
+                    // Small enough that every sum and product stays below 2^31 in magnitude.
+                    auto val = [&](int32_t lim) {
+                        if (wrap) return int32_t(rnd());
+                        const int32_t v = int32_t(rnd() % uint32_t(lim));
+                        return signedOk && (rnd() & 1) ? -v : v;
+                    };
+                    o.imm = val(20000);
+                    const int32_t s = val(100000);
+                    for (int n : {1, 7, 37, 256}) {
+                        const size_t len = static_cast<size_t>(n);
+                        std::vector<int32_t> a(len), b(len), c(len), want(len), got(len);
+                        // The value before the reduction, in 64 bits.
+                        auto pre = [&](int i) {
+                            int64_t x;
+                            const int64_t A = a[size_t(i)], B = b[size_t(i)];
+                            switch (o.kind) {
+                                case intloop::kLoad: x = o.imm; break;
+                                case intloop::kCopy: x = A; break;
+                                case intloop::kMul: x = A * B; break;
+                                case intloop::kSqr: x = A * A; break;
+                                case intloop::kMulK: x = A * o.imm; break;
+                                case intloop::kAdd: x = A + B; break;
+                                case intloop::kSub: x = A - B; break;
+                                case intloop::kNeg: x = -A; break;
+                                default: x = A < 0 ? -A : A; break;
+                            }
+                            return x + (o.c ? c[size_t(i)] : 0) + s;
+                        };
+                        for (int i = 0; i < n; ++i) {
+                            a[size_t(i)] = val(20000), b[size_t(i)] = val(20000), c[size_t(i)] = val(1000000);
+                            // Only what a caller sends: x >= 0 for the unsigned reductions, |x| < 2^31 for all.
+                            const int64_t x = pre(i);
+                            const bool ok = wrap || (x < 2147483648ll && x > -2147483648ll &&
+                                                     (o.mod == intloop::kSigned || x >= 0));
+                            if (!ok) a[size_t(i)] = b[size_t(i)] = c[size_t(i)] = 0;
+                        }
+                        ref(o)(o, want.data(), a.data(), b.data(), c.data(), s, n);
+                        for (intloop::Kernel k : others) {
+                            std::fill(got.begin(), got.end(), 0x5a5a5a5a);
+                            k(o)(o, got.data(), a.data(), b.data(), c.data(), s, n);
+                            bad += got != want;
+                            ++runs;
+                        }
+                        if (gpu::available()) {  // the same instruction as a one-pass GPU loop
+                            gpu::IntLoop G;
+                            gpu::IntStep st;
+                            st.op = o, st.a = 0, st.b = 1, st.c = 2, st.d = 3, st.keyAt = 0, st.add = 0;
+                            G.steps.push_back(st);
+                            G.passes = 1;
+                            G.keys = &s, G.nkeys = 1;
+                            G.state = {0, 1, 2, 3};
+                            std::vector<int32_t> io;
+                            for (const auto* v : {&a, &b, &c, &want}) io.insert(io.end(), v->begin(), v->end());
+                            std::fill(io.begin() + 3 * n, io.end(), 0x5a5a5a5a);
+                            if (gpu::runIntLoop(G, io.data(), len)) {
+                                bad += !std::equal(want.begin(), want.end(), io.begin() + 3 * n);
+                                ++runs;
+                            }
+                        }
+                        // The portable result itself, for the reductions: exact ones against 64-bit integers.
+                        if (o.mod == intloop::kExact || o.mod == intloop::kSigned || o.mod == intloop::kLazy)
+                            for (int i = 0; i < n; ++i) {
+                                const int64_t x = pre(i);
+                                const int64_t v = want[size_t(i)];
+                                if (o.mod == intloop::kLazy) bad += !(v >= 0 && v < 2 * int64_t(o.m) && (v - x) % o.m == 0);
+                                else bad += v != x % o.m;
+                            }
+                    }
+                }
+    CHECK(bad == 0);
+    std::printf("  intloop: %zu levels besides the portable one, %d comparisons\n", others.size(), runs);
 }

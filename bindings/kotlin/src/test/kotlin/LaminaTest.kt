@@ -18,6 +18,12 @@ import com.securecmd.laminapdf.Fit
 import com.securecmd.laminapdf.FontType
 import com.securecmd.laminapdf.FormField
 import com.securecmd.laminapdf.ImageSize
+import com.securecmd.laminapdf.DiffKind
+import com.securecmd.laminapdf.DiffOptions
+import com.securecmd.laminapdf.DisplayProfile
+import com.securecmd.laminapdf.MeasureKind
+import com.securecmd.laminapdf.PageObject
+import com.securecmd.laminapdf.SnapPoint
 import com.securecmd.laminapdf.InkBlend
 import com.securecmd.laminapdf.InkStroke
 import com.securecmd.laminapdf.InkStyle
@@ -1075,6 +1081,156 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testContentBox(ctx: Context) {
+    val bytes = pages(listOf("0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f", "0.9 g 0 0 600 800 re f"), "")
+    ctx.open(bytes).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.contentBox(resolution = 4.0)
+            check(b != null && Math.abs(b.x0 - 100) <= 0.25 && Math.abs(b.y0 - 200) <= 0.25 &&
+                Math.abs(b.x1 - 150) <= 0.25 && Math.abs(b.y1 - 260) <= 0.25, "content box $b")
+            var threw = false
+            try { page.contentBox(threshold = 0) } catch (e: LaminaException) { threw = true }
+            check(threw, "content box threshold 0 throws")
+        }
+        doc.loadPage(1).use { check(it.contentBox() == null, "content box of an empty page") }
+    }
+}
+
+private fun testDiff(ctx: Context) {
+    ctx.open(pages(listOf("0 0 1 rg 20 20 60 40 re f", "0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f"), "")).use { doc ->
+        doc.loadPage(0).use { a ->
+            doc.loadPage(1).use { b ->
+                check(a.diff(a).regions.isEmpty(), "diff: same page")
+                val d = a.diff(b)
+                check(d.regions.size == 1 && d.regions[0].kind == DiffKind.ADDED, "diff: one region added")
+                val r = d.regions[0]
+                check(Math.abs(r.x0 - 100) < 0.75 && Math.abs(r.y1 - 130) < 0.75 && r.pixels == 60 * 60, "diff: region $r")
+                check(d.mask.size == d.width * d.height && d.mask.count { it.toInt() == 2 } == 3600, "diff: mask")
+                check(b.diff(a).regions.single().kind == DiffKind.REMOVED, "diff: removed")
+                var threw = false
+                try {
+                    a.diff(b, DiffOptions(threshold = 0))
+                } catch (e: LaminaException) {
+                    threw = true
+                }
+                check(threw, "diff: bad threshold")
+            }
+        }
+    }
+}
+
+private fun testLoader(ctx: Context) {
+    val big = StringBuilder("0 0 1 RG ")
+    var i = 0
+    while (big.length < 300_000) { big.append("${i % 600} ${(i * 7) % 800} m ${(i * 3) % 600} ${(i * 11) % 800} l S\n"); i++ }
+    val bytes = pages(listOf("1 0 0 rg 100 100 200 200 re f", "0 1 0 rg 100 100 200 200 re f", big.toString()), "")
+    ctx.open(bytes).use { whole ->
+        ctx.loader(bytes.size.toLong()).use { loader ->
+            fun serve(): Boolean {
+                val need = loader.needed
+                for (r in need) loader.add(r.offset, bytes, r.offset.toInt(), r.length.toInt())
+                return need.isNotEmpty()
+            }
+            var doc: Document? = null
+            for (k in 0 until 32) {
+                doc = loader.open()
+                if (doc != null || !serve()) break
+            }
+            check(doc != null, "loader: opened")
+            doc!!.use { d ->
+                var threw: Status? = null
+                try {
+                    d.loadPage(2).close()
+                } catch (e: LaminaException) {
+                    threw = e.status
+                }
+                check(threw == Status.PENDING, "loader: page not ready yet")
+                for (k in 0 until 32) if (d.isPageReady(1) || !serve()) break
+                check(d.isPageReady(1), "loader: page ready")
+                check(loader.received < bytes.size / 2 && !loader.isComplete, "loader: part of the file ${loader.received}")
+                val a = d.loadPage(1).use { it.render(60) }
+                val b = whole.loadPage(1).use { it.render(60) }
+                check(a.pixels.contentEquals(b.pixels), "loader: same drawing")
+                loader.add(0, bytes)
+                check(loader.isComplete && loader.needed.isEmpty() && d.isPageReady(2), "loader: complete")
+            }
+        }
+    }
+}
+
+private fun testDisplayProfile(ctx: Context) {
+    val srgb = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_sRGB).data
+    val linear = java.awt.color.ICC_Profile.getInstance(java.awt.color.ColorSpace.CS_LINEAR_RGB).data
+    DisplayProfile.create(srgb).use { p -> check(p.isSrgb && p.color(0x808080) == 0x808080, "display: sRGB unchanged") }
+    DisplayProfile.create(linear).use { p ->
+        val grey = p.color(0x808080)
+        check(!p.isSrgb && Math.abs((grey and 0xff) - 0x37) <= 2 && grey == (grey and 0xff) * 0x010101, "display: linear grey ${Integer.toHexString(grey)}")
+        ctx.open(pages(listOf("0.5 g 0 0 600 800 re f"), "")).use { doc ->
+            doc.loadPage(0).use { page ->
+                val bm = page.render(10, 1.0, RenderOptions(format = PixelFormat.RGBA, display = p))
+                check(Math.abs((bm.pixels[0].toInt() and 0xff) - (grey and 0xff)) <= 1, "display: rendered grey")
+            }
+        }
+    }
+    var threw = false
+    try {
+        DisplayProfile.create(ByteArray(200))
+    } catch (e: LaminaException) {
+        threw = true
+    }
+    check(threw, "display: not a profile")
+}
+
+private fun testMeasurement(ctx: Context) {
+    val vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) /Measure << /Type /Measure /Subtype /RL " +
+        "/R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] >> >> " +
+        "<< /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << /Type /Measure /Subtype /GEO " +
+        "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]"
+    val pdf = pdf("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] $vp >>")
+    ctx.open(pdf).use { doc ->
+        doc.loadPage(0).use { page ->
+            val vps = page.viewports()
+            check(vps.size == 2 && vps[0].kind == MeasureKind.SCALE && vps[0].ratio == "1 in = 36 ft" && vps[1].lengthUnits == "km", "measure: viewports $vps")
+            check(page.viewportAt(400.0, 400.0) == 1, "measure: viewport at")
+            val len = page.measureLength(doubleArrayOf(0.0, 0.0, 30.0, 40.0))
+            check(len.kind == MeasureKind.SCALE && Math.abs(len.value - 25) < 1e-9 && len.units == "ft", "measure: length $len")
+            check(Math.abs(page.measureArea(doubleArrayOf(0.0, 0.0, 30.0, 0.0, 30.0, 40.0)).value - 150) < 1e-9, "measure: area")
+            val p = page.measurePoint(450.0, 700.0)
+            check(p.kind == MeasureKind.GEO && Math.abs(p.latitude - 41) < 1e-9 && Math.abs(p.longitude - 2.5) < 1e-9, "measure: point $p")
+            val q = page.pointAt(40.5, 2.5, 1)
+            check(Math.abs(q.first - 450) < 1e-9 && Math.abs(q.second - 500) < 1e-9, "measure: geo to point $q")
+            check(Math.abs(page.measureLength(doubleArrayOf(300.0, 700.0, 300.0, 300.0)).value - 111.0443) < 0.0005, "measure: meridian")
+        }
+    }
+}
+
+private fun testSnap(ctx: Context) {
+    ctx.open(pages(listOf("50 50 m 150 150 l S 50 150 m 150 50 l S"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            val c = page.snap(103.0, 98.0, 6.0)
+            check(c != null && c.kind == SnapPoint.Kind.INTERSECTION && Math.abs(c.x - 100) < 1e-9 && Math.abs(c.y - 100) < 1e-9, "snap: crossing $c")
+            check(page.snap(53.0, 52.0, 6.0)?.kind == SnapPoint.Kind.ENDPOINT, "snap: endpoint")
+            check(page.snap(103.0, 98.0, 6.0, setOf(SnapPoint.Kind.ENDPOINT)) == null, "snap: kinds")
+            check(page.snap(300.0, 300.0, 6.0) == null, "snap: nothing")
+        }
+    }
+}
+
+private fun testObjectAt(ctx: Context) {
+    ctx.open(pages(listOf("1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            val line = page.objectAt(120.0, 126.0)
+            check(line != null && line.kind == PageObject.Kind.PATH && line.stroked && line.strokeColor == 0xFF0000FF.toInt() &&
+                Math.abs(line.lineWidth - 3) < 1e-9, "object at: line $line")
+            val sq = page.objectAt(120.0, 140.0)
+            check(sq != null && sq.filled && sq.fillColor == 0xFFFF0000.toInt() && sq.layer == null, "object at: square $sq")
+            check(page.objectAt(300.0, 300.0) == null, "object at: nothing")
+            check(page.objectAt(205.0, 125.0, 6.0) != null, "object at: tolerance")
+        }
+    }
+}
+
 private fun testThumbnails(ctx: Context) {
     val bytes = pdf(
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -2042,6 +2198,13 @@ fun main(args: Array<String>) {
             testRevisions(ctx)
             testStructure(ctx)
             testImages(ctx)
+            testContentBox(ctx)
+            testObjectAt(ctx)
+            testSnap(ctx)
+            testMeasurement(ctx)
+            testDisplayProfile(ctx)
+            testDiff(ctx)
+            testLoader(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
             testRepairs(ctx)

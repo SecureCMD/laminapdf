@@ -41,9 +41,10 @@ public final class Page: @unchecked Sendable {
     ///   - layers: which layers are shown; nil for the visibility of the intent the page was loaded for.
     ///   - thinLinesByCoverage: draw lines thinner than a pixel by their coverage instead of 1 pixel opaque.
     ///   - look: night mode, paper tint, darker text, contrast and levels of grey; the file's look by default.
+    ///   - display: the colours converted for this display; nil for sRGB.
     public func render(width: Int, zoom: Double = 1, background: UInt32 = 0xFFFF_FFFF, threads: Int = 0,
                        layers: Layers? = nil, thinLinesByCoverage: Bool = false, look: RenderLook = RenderLook(),
-                       cancel: CancelToken? = nil) throws -> Bitmap {
+                       display: DisplayProfile? = nil, cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
@@ -53,15 +54,16 @@ public final class Page: @unchecked Sendable {
             lp_fit_matrix(&b, w, zoom, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         let h = lp_fit_height(&b, w)
-        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, display: display, cancel: cancel)
     }
 
     /// Renders the region x0, y0 – x1, y1 (page units) of the page, with the page's rotation, scaled to
     /// `width` pixels wide; the height follows from the region's proportions. Throws for an empty region.
-    /// `layers`, `thinLinesByCoverage` and `look` are as for `render(width:)`.
+    /// `layers`, `thinLinesByCoverage`, `look` and `display` are as for `render(width:)`.
     public func renderRegion(x0: Double, y0: Double, x1: Double, y1: Double, width: Int, background: UInt32 = 0xFFFF_FFFF,
                              threads: Int = 0, layers: Layers? = nil, thinLinesByCoverage: Bool = false,
-                             look: RenderLook = RenderLook(), cancel: CancelToken? = nil) throws -> Bitmap {
+                             look: RenderLook = RenderLook(), display: DisplayProfile? = nil,
+                             cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
@@ -71,7 +73,7 @@ public final class Page: @unchecked Sendable {
             lp_region_matrix(&b, x0, y0, x1, y1, w, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
         guard h > 0 else { throw argumentError("empty region") }
-        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, cancel: cancel)
+        return try draw(params: &params, width: Int(w), height: Int(h), layers: layers, display: display, cancel: cancel)
     }
 
     /// The page's text in reading order. Throws `.unsupported` when the page was loaded with `text: false`.
@@ -174,8 +176,161 @@ public final class Page: @unchecked Sendable {
         return p
     }
 
+    /// The page's viewports: regions with their own measurement (a scale, or a map's coordinates).
+    public func viewports() throws -> [PageViewport] {
+        let h = try handle.get()
+        let n = lp_page_viewport_count(h)
+        return try (0..<n).map { i in
+            var v = lp_page_viewport()
+            lp_page_viewport_init(&v)
+            try check(lp_page_viewport_get(h, i, &v))
+            return PageViewport(index: Int(i), name: String(cString: v.name),
+                                kind: MeasureKind(rawValue: Int(v.kind)) ?? .none,
+                                bounds: PageRect(x0: v.x0, y0: v.y0, x1: v.x1, y1: v.y1), ratio: String(cString: v.ratio),
+                                units: String(cString: v.units), lengthUnits: String(cString: v.length_units),
+                                areaUnits: String(cString: v.area_units), crs: String(cString: v.crs))
+        }
+    }
+
+    /// The index of the viewport measuring x, y (page units); where viewports overlap, the last one.
+    public func viewport(atX x: Double, y: Double) throws -> Int? {
+        let i = lp_page_viewport_at(try handle.get(), x, y)
+        return i >= 0 ? Int(i) : nil
+    }
+
+    /// What x, y (page units) is in its viewport's measurement: scaled coordinates, or latitude and longitude.
+    public func measurePoint(x: Double, y: Double) throws -> MeasurePoint {
+        var p = lp_measure_point()
+        lp_measure_point_init(&p)
+        try check(lp_page_measure_point(try handle.get(), x, y, &p))
+        return MeasurePoint(viewport: p.viewport >= 0 ? Int(p.viewport) : nil, kind: MeasureKind(rawValue: Int(p.kind)) ?? .none,
+                            x: p.x, y: p.y, latitude: p.lat, longitude: p.lon)
+    }
+
+    /// The page point at a latitude and longitude, in a map viewport.
+    public func point(latitude: Double, longitude: Double, viewport: Int) throws -> (x: Double, y: Double) {
+        var x = 0.0, y = 0.0
+        try check(lp_page_geo_to_point(try handle.get(), Int32(viewport), latitude, longitude, &x, &y))
+        return (x, y)
+    }
+
+    /// The length of the polyline through `points` (page units), in the measurement of the first point's viewport.
+    public func measureLength(_ points: [(x: Double, y: Double)]) throws -> Measurement {
+        try measure(points, area: false)
+    }
+
+    /// The area of the polygon of `points` (page units; at least 3).
+    public func measureArea(_ points: [(x: Double, y: Double)]) throws -> Measurement {
+        try measure(points, area: true)
+    }
+
+    private func measure(_ points: [(x: Double, y: Double)], area: Bool) throws -> Measurement {
+        let xy = points.flatMap { [$0.x, $0.y] }
+        var m = lp_measure()
+        lp_measure_init(&m)
+        let h = try handle.get()
+        try xy.withUnsafeBufferPointer { b in
+            try check(area ? lp_page_measure_area(h, b.baseAddress, Int32(points.count), &m)
+                           : lp_page_measure_length(h, b.baseAddress, Int32(points.count), &m))
+        }
+        return Measurement(viewport: m.viewport >= 0 ? Int(m.viewport) : nil, kind: MeasureKind(rawValue: Int(m.kind)) ?? .none,
+                           value: m.value, units: String(cString: m.units))
+    }
+
+    /// The point of the page's vector paths to snap x, y (page units) to, within `radius` page units: the
+    /// nearest endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a
+    /// path. Only visible geometry counts. Nil when nothing is within the radius.
+    public func snap(x: Double, y: Double, radius: Double, kinds: SnapPoint.Kinds = .all) throws -> SnapPoint? {
+        var s = lp_snap()
+        lp_snap_init(&s)
+        try check(lp_page_snap(try handle.get(), x, y, radius, kinds.rawValue, &s))
+        guard let kind = SnapPoint.Kind(rawValue: Int(s.kind)) else { return nil }
+        return SnapPoint(kind: kind, x: s.x, y: s.y, distance: s.distance)
+    }
+
+    /// This page compared with `other` (which may come from another document, such as a revision) as drawn: both
+    /// rendered at the same scale without their rotation, crop boxes aligned at the top left.
+    public func diff(with other: Page, options: DiffOptions = DiffOptions(), cancel: CancelToken? = nil) throws -> PageDiff {
+        var o = lp_diff_options()
+        lp_diff_options_init(&o)
+        o.resolution = options.resolution
+        o.threshold = try cInt(options.threshold, "threshold")
+        o.antialias = options.antialias ? 1 : 0
+        o.merge = options.merge
+        o.min_pixels = try cInt(options.minPixels, "minPixels")
+        o.max_shift = options.maxShift
+        let a = try handle.get(), b = try other.handle.get()
+        var out: OpaquePointer?
+        try withExtendedLifetime(other) {
+            try withCancel(cancel) { c in
+                o.cancel = c
+                try check(lp_page_diff(a, b, &o, &out))
+            }
+        }
+        guard let d = out else { throw argumentError("no diff") }
+        defer { lp_diff_close(d) }
+        var info = lp_diff_info()
+        lp_diff_info_init(&info)
+        try check(lp_diff_get_info(d, &info))
+        let regions = try (0..<lp_diff_count(d)).map { i -> PageDiff.Region in
+            var r = lp_diff_region()
+            lp_diff_region_init(&r)
+            try check(lp_diff_get(d, i, &r))
+            return PageDiff.Region(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1,
+                                   kind: PageDiff.Kind(rawValue: UInt8(r.kind)) ?? .changed, pixels: Int(r.pixels))
+        }
+        var mask = Data(count: Int(info.width) * Int(info.height))
+        if !mask.isEmpty {
+            try mask.withUnsafeMutableBytes { m in
+                try check(lp_diff_mask(d, m.baseAddress!.assumingMemoryBound(to: UInt8.self), Int(info.width)))
+            }
+        }
+        return PageDiff(width: Int(info.width), height: Int(info.height), resolution: info.resolution, x0: info.x0,
+                        y1: info.y1, dx: info.dx, dy: info.dy, pixels: Int(info.pixels), regions: regions, mask: mask)
+    }
+
+    /// What the page shows on top at x, y (page units), within `tolerance` page units: the last object drawn
+    /// there, through forms, inside its clips; hidden layers are left out. Nil when there is nothing.
+    public func object(atX x: Double, y: Double, tolerance: Double = 0) throws -> PageObject? {
+        var o = lp_object_info()
+        lp_object_info_init(&o)
+        try check(lp_page_object_at(try handle.get(), x, y, tolerance, &o))
+        guard let kind = PageObject.Kind(rawValue: Int(o.kind)) else { return nil }
+        return PageObject(kind: kind, filled: o.filled != 0, stroked: o.stroked != 0, fillColor: o.fill_color,
+                          strokeColor: o.stroke_color, lineWidth: o.line_width,
+                          bounds: PageRect(x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1),
+                          layer: o.layer.map { String(cString: $0) }, font: o.font.map { String(cString: $0) },
+                          mcid: o.mcid >= 0 ? Int(o.mcid) : nil)
+    }
+
+    /// The smallest rectangle (page units, like `box`) holding what the page draws apart from its background,
+    /// the colour most common along the page's edge: white margins, white fills and a scan's paper are left out.
+    /// Nil when the page shows nothing else.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at (1 = 72 dpi).
+    ///   - threshold: 1-255, how far from the background a colour must be to count.
+    ///   - minSize: page units: rows and columns with less content count as margin (specks on scans).
+    public func contentBox(resolution: Double = 1, threshold: Int = 24, minSize: Double = 2,
+                           cancel: CancelToken? = nil) throws -> PageRect? {
+        var o = lp_content_box_options()
+        lp_content_box_options_init(&o)
+        o.resolution = resolution
+        o.threshold = try cInt(threshold, "threshold")
+        o.min_size = minSize
+        let page = try handle.get()
+        var r = [Double](repeating: 0, count: 4)
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = r.withUnsafeMutableBufferPointer { lp_page_content_box(page, &o, $0.baseAddress!) }
+            o.cancel = nil
+            try check(status)
+        }
+        if r[0] == r[2] || r[1] == r[3] { return nil }
+        return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
+    }
+
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
-                      cancel: CancelToken?) throws -> Bitmap {
+                      display: DisplayProfile? = nil, cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }
         let (bytes, overflow) = width.multipliedReportingOverflow(by: height)
         guard !overflow, bytes <= Int.max / 4, let cw = Int32(exactly: width), let ch = Int32(exactly: height) else {
@@ -183,11 +338,13 @@ public final class Page: @unchecked Sendable {
         }
         let page = try handle.get()
         let layerState = try layers?.handle.get()
+        let displayState = try display?.handle.get()
         var pixels = Data(count: bytes * 4)
         try withCancel(cancel) { c in
             params.cancel = c
             params.layers = layerState
-            let status = withExtendedLifetime(layers) {
+            params.display = displayState
+            let status = withExtendedLifetime((layers, display)) {
                 pixels.withUnsafeMutableBytes { px -> lp_status in
                     var bm = lp_bitmap(pixels: px.baseAddress, width: cw, height: ch, stride: width * 4,
                                        format: LP_RGBA8_PREMULTIPLIED)
@@ -196,6 +353,7 @@ public final class Page: @unchecked Sendable {
             }
             params.cancel = nil
             params.layers = nil
+            params.display = nil
             try check(status)
         }
         return Bitmap(width: width, height: height, pixels: pixels)

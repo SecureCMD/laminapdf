@@ -74,6 +74,8 @@ struct RenderSetup {
     size_t compactBatch = 64;
     double zoom = 1;               // device = fitted page scaled by this about the top-left corner
     bool index = true;             // through a page index
+    bool instanceForms = true;
+    int bandH = 0;                 // 0: the default
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -92,6 +94,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.compact = rs.compactLive;
     io.compactBatchPts = rs.compactBatch;
     io.color = &color;
+    io.instanceForms = rs.instanceForms;
     const Page pg = doc->page(0);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
@@ -104,6 +107,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
     ro.simd = rs.simd;
+    if (rs.bandH > 0) ro.bandH = rs.bandH;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -133,6 +137,75 @@ TEST_CASE("render: filled rectangle") {
     CHECK(near(r.at(10, 75), 255, 0, 0, 0));
     CHECK(near(r.at(39, 75), 255, 0, 0, 0));
     CHECK(near(r.at(40, 75), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: long runs of white space in large contents") {
+    // Contents large enough to be read in pieces, mostly white space, with an operation split across it.
+    std::string block, ws;
+    uint32_t x = 12345;
+    const char kWs[] = {'\0', '\t', '\n', '\f', '\r', ' '};
+    for (size_t i = 0; i < (size_t(1) << 20); ++i) {
+        x = x * 1103515245u + 12345u;
+        block += kWs[(x >> 16) % 6];
+    }
+    for (int i = 0; i < 22; ++i) ws += block;  // repeats beyond the compressor's window
+    const std::string content = "1 0 0 rg 10 10" + ws + "30 30 re" + ws.substr(0, size_t(3) << 20) + "f";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(content)));
+    const std::string pdf = b.build();
+    CHECK(pdf.size() > (size_t(8) << 20));  // read in pieces on every system
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0));
+    CHECK(near(r.at(80, 20), 255, 255, 255));
+}
+
+namespace {
+// A page using a Type 3 font (object 5) whose glyphs a, b, c are the content streams given (objects 6, 7, 8).
+std::string type3Page(const std::string& content, const std::string& ga, const std::string& gb = "1000 0 d0",
+                      const std::string& gc = "1000 0 d0", const std::string& fontExtra = "") {
+    return onePage(content, "/Font << /F1 5 0 R >>", "",
+                   {"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                    "/CharProcs << /a 6 0 R /b 7 0 R /c 8 0 R >> /Encoding << /Differences [97 /a /b /c] >> "
+                    "/FirstChar 97 /LastChar 99 /Widths [1000 500 1000] " + fontExtra + " >>",
+                    streamObj("", ga), streamObj("", gb), streamObj("", gc)});
+}
+}  // namespace
+
+TEST_CASE("render: Type 3 glyphs") {
+    // d1: the glyph takes the text colour; its own colour operators are ignored.
+    Rendered r = render(type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 1000 1000 re f"));
+    CHECK(r.ok);
+    CHECK(near(r.at(30, 70), 0, 0, 255));
+    CHECK(near(r.at(60, 70), 255, 255, 255));  // one glyph 40 wide from x 10
+    // d0: the glyph's own colours.
+    r = render(type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 d0 1 0 0 rg 0 0 1000 1000 re f"));
+    CHECK(near(r.at(30, 70), 255, 0, 0));
+    // Advances from Widths, character and word spacing; the same glyph drawn twice in two colours.
+    r = render(type3Page("BT /F1 20 Tf 10 10 Td 1 0 0 rg (ab) Tj 0 1 0 rg (a) Tj ET",
+                         "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f", "500 0 0 0 500 500 d1 0 0 500 500 re f"));
+    CHECK(near(r.at(20, 80), 255, 0, 0));    // a at 10-30
+    CHECK(near(r.at(35, 85), 255, 0, 0));    // b at 30-40, 10 high
+    CHECK(near(r.at(35, 75), 255, 255, 255));
+    CHECK(near(r.at(50, 80), 0, 255, 0));    // the second a at 40-60
+    RenderSetup flat;  // glyphs drawn in place
+    flat.instanceForms = false;
+    r = render(type3Page("BT /F1 20 Tf 10 10 Td 1 0 0 rg (ab) Tj 0 1 0 rg (a) Tj ET",
+                         "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f", "500 0 0 0 500 500 d1 0 0 500 500 re f"), flat);
+    CHECK(near(r.at(20, 80), 255, 0, 0));
+    CHECK(near(r.at(35, 75), 255, 255, 255));
+    CHECK(near(r.at(50, 80), 0, 255, 0));
+    // A glyph that shows text in another glyph of its own font, and one that shows itself: drawn once, no loop.
+    r = render(type3Page("0 g BT /F1 40 Tf 10 10 Td (c) Tj ET", "1000 0 0 0 1000 1000 d1 0 0 500 500 re f", "1000 0 d0",
+                         "1000 0 d0 BT /F1 1000 Tf 0 0 Td (ac) Tj ET", "/Resources << /Font << /F1 5 0 R >> >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 0));
+    // Text render mode 3: nothing drawn.
+    r = render(type3Page("3 Tr BT /F1 40 Tf 10 10 Td (a) Tj ET", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    CHECK(near(r.at(30, 70), 255, 255, 255));
 }
 
 TEST_CASE("render: half-covered pixel is blended") {
@@ -462,6 +535,132 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
         Rendered a = render(onePage(content, res), vec);
         Rendered b = render(onePage(content, res), ref);
         CHECK(a.px == b.px);
+    }
+}
+
+TEST_CASE("render: nested clips, each followed by a fill") {
+    // Circles that shrink and drift, each one a clip inside the previous; after most of them an opaque
+    // rectangle over the whole page, after others a partial, a translucent or a non-rectangular fill. Some
+    // clips are even-odd, some rectangles; a few q/Q pairs pop clips and push new ones over the same masks.
+    auto circle = [](double cx, double cy, double r) {
+        const double k = 0.5523 * r;
+        auto f = [](double v) { return std::to_string(v) + " "; };
+        return f(cx + r) + f(cy) + "m " + f(cx + r) + f(cy + k) + f(cx + k) + f(cy + r) + f(cx) + f(cy + r) + "c " +
+               f(cx - k) + f(cy + r) + f(cx - r) + f(cy + k) + f(cx - r) + f(cy) + "c " + f(cx - r) + f(cy - k) +
+               f(cx - k) + f(cy - r) + f(cx) + f(cy - r) + "c " + f(cx + k) + f(cy - r) + f(cx + r) + f(cy - k) +
+               f(cx + r) + f(cy) + "c h ";
+    };
+    std::string content;
+    double cx = 50, cy = 52, r = 47;
+    for (int i = 0; i < 160; ++i) {
+        if (i % 37 == 5) content += "q ";
+        if (i % 23 == 7) content += std::to_string(cx - r * 0.8) + " " + std::to_string(cy - r * 0.7) + " " +
+                                    std::to_string(r * 1.5) + " " + std::to_string(r * 1.4) + " re W n ";
+        content += circle(cx, cy, r) + (i % 11 == 3 ? circle(cx + 3, cy - 2, r * 0.5) + "W* n " : "W n ");
+        content += std::to_string((i * 37 % 100) / 100.0) + " " + std::to_string((i * 61 % 100) / 100.0) + " " +
+                   std::to_string((i * 17 % 100) / 100.0) + " rg ";
+        switch (i % 9) {
+            case 4: content += "20 30 40 25 re f "; break;
+            case 6: content += "/GS0 gs -5 -5 110 110 re f /GS1 gs "; break;
+            case 8: content += circle(cx + 5, cy, r * 0.7) + "f "; break;
+            default: content += "-5 -5 110 110 re f "; break;
+        }
+        if (i % 37 == 30) content += "Q ";
+        cx += 0.21 * ((i % 5) - 2);
+        cy += 0.17 * ((i % 3) - 1);
+        r *= 0.985;
+    }
+    const std::string res = "/ExtGState << /GS0 << /ca 0.4 >> /GS1 << /ca 1 >> >>";
+    for (int width : {100, 377, 1000})
+        for (int band : {4, 16, 64}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            vec.bandH = ref.bandH = band;
+            ref.simd = false;
+            Rendered a = render(onePage(content, res), vec);
+            Rendered b = render(onePage(content, res), ref);
+            CHECK(a.ok);
+            CHECK(a.px == b.px);
+        }
+}
+
+TEST_CASE("render: the picture does not depend on the band height") {
+    // Dashed curves and lines, a fill of thousands of overlapping triangles, a packed path of hairlines, a
+    // looser one in a large box, slanted edges, and curves reaching far off the page: every band height gives
+    // the same pixels.
+    uint32_t r = 12345;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return double(r >> 8) / double(1 << 24); };
+    auto f = [](double v) { return std::to_string(v) + " "; };
+    std::string content = "0.8 w [3 2] 1.5 d 0.1 0.2 0.7 RG ";
+    for (int i = 0; i < 6; ++i)
+        content += f(5 + i * 15) + "5 m " + f(40 - i * 5) + "40 " + f(i * 12) + "70 " + f(90 - i * 7) + "95 c S ";
+    content += "[0.3 0.2] 0 d 0.3 w 2 3 m 97 98 l S [] 0 d ";
+    content += "0.8 0.1 0.1 rg ";  // overlapping slivers: many crossings per pixel
+    for (int i = 0; i < 1400; ++i) {
+        const double x = 20 + rnd() * 25, y = 10 + rnd() * 30;
+        content += f(x) + f(y) + "m " + f(x + 4 * rnd()) + f(y + 6 * rnd()) + "l " + f(x + 3 * rnd()) + f(y - 2) + "l h ";
+    }
+    content += "f 0.05 w 0.1 0.5 0.1 RG ";  // packed hairlines
+    for (int i = 0; i < 2200; ++i) {
+        const double x = 55 + rnd() * 30, y = 50 + rnd() * 20;
+        content += f(x) + f(y) + "m " + f(x + 3 * rnd()) + f(y + 3 * rnd()) + "l ";
+    }
+    content += "S 0.1 w 0.5 0.3 0 RG ";  // hairlines in a large box, fewer of them
+    for (int i = 0; i < 900; ++i) {
+        const double x = 5 + rnd() * 90, y = 72 + rnd() * 25;
+        content += f(x) + f(y) + "m " + f(x + 8 * rnd() - 4) + f(y + 8 * rnd() - 4) + "l ";
+    }
+    content += "S 0 0 0.6 rg 3 60 m 30 61.3 l 27 99 l h f ";
+    // Curves with control points far off the page, some right after a closepath, filled and stroked with fine
+    // dashes and square caps.
+    content +=
+        "[0.432 0 0.572 28.25] -40.7447 d 1.4930 w 0 J 2 j 38.3378 M 0.2801 0.9840 0.1208 RG "
+        "7674360.3749 -9189057.4991 m 96.8674 75.1958 l 79.5861 32.4586 l h -6079382.2117 "
+        "-8294815.2668 -1.5453 21.4984 54.0366 4.1822 c h h -8638140.6464 7218821.5389 23.9297 "
+        "6.1305 52.7672 15.2334 c 104.6786 55.2288 l 8080914.5850 -4427708.0458 43.0838 58.1880 "
+        "6.5375 4.7958 c 38.1460 46.1531 l -4020774.6097 2642229.4189 79.0815 16.1612 48.6630 "
+        "50.1881 c 105.0107 43.2778 l 49.4628 96.4802 l 32.6482 36.9159 l 91.5470 107.4688 m "
+        "-8372541.8618 8986185.3036 100.9543 37.4139 33.3534 3.9383 c 22.4393 66.8448 l B ";
+    content +=
+        "[0.0290 4.205 33.29] -13.1247 d 2.2874 w 2 J 1 j 35.1790 M 0.3811 0.5116 0.7637 RG "
+        "45585.2672 -23674.0259 m 4.4553 102.8356 l -1.1810 8.0692 l 53.9137 66.2371 l -7.6786 "
+        "-5.4292 l -99786.4031 -52280.0315 43.8062 39.3474 101.8022 101.9079 c 22844.3925 "
+        "-28573.6196 67.1490 -3.2042 12.5534 88.9984 c 49.2667 89.9114 l -65822.9040 -6890.5133 "
+        "92.5912 31.9815 104.2525 13.3032 c 12.8383 23.8956 l 68.3024 79.9209 l h 109.4837 72.4694 l "
+        "70.7678 63.5630 l 22.8751 0.2804 l 92.9353 34.6780 l -10370.7116 -52988.3561 41.7379 "
+        "16.9036 41.4775 13.1196 c 85.3249 27.3950 l 85282.5579 83040.7714 90.1712 49.6733 51.9283 "
+        "-7.8787 c 766.7765 -31699.0104 92.4392 80.2665 84.3889 30.8969 c 55488.2647 81477.3325 "
+        "48.4588 76.0028 57.7488 17.2237 c h -65308.6987 16116.9259 93.0350 9.1907 9.8553 66.1847 c "
+        "81.6253 63.0881 l 44.3364 106.8656 l 58.0173 41.8556 l 35.7608 -9.4698 m 55.2872 79.7196 l "
+        "77452.1403 -51371.5918 65.9707 90.0079 96.6034 86.6056 c -16069.2980 84617.7909 79.1511 "
+        "41.7739 102.8211 95.8287 c 103.9287 103.6342 m 38.2636 107.0334 l 103.6448 89.0280 l s ";
+    content +=
+        "[10.30 0 37.71 0.046] 6.7568 d 0.6901 w 2 J 2 j 18.5950 M 0.9578 0.0333 0.3742 RG "
+        "37520.2706 20195.1211 m -60803.3370 57721.8515 77.4979 102.2640 5.0600 1.7536 c 1661.1539 "
+        "62597.1619 1.6518 94.6334 17.2349 73.9050 c 46.5236 3.2175 l 32.3659 94.6821 l h h h "
+        "32.8332 57.8460 m 57.5286 37.4573 l 52.3279 16.5124 m 90.9719 35.5841 l 62.4224 101.0915 l "
+        "-8.1772 10.4355 l 52294.0190 -85079.0482 51.3482 64.7016 47.1812 86.2245 c 81.1014 62.9349 "
+        "l h 88718.8296 81898.9299 99.7307 66.5989 104.2125 89.5435 c -57727.0547 -13672.5128 "
+        "108.0298 94.0178 12.0819 46.3752 c 1.8101 77.6503 l 5480.2289 -78382.9700 43.2705 68.3150 "
+        "39.6884 34.3098 c 6.8526 78.6974 l h 82.7448 49.3634 l 58.0804 73.4042 l 8.0681 55.2133 l "
+        "-90662.8536 24409.6551 75.4692 35.4475 -7.3343 26.3274 c h 63.5182 78.0819 l 59.5710 "
+        "22.7793 l h 12591.8157 -31456.8541 -3.7381 3.7514 40.1175 98.7930 c 51944.9837 19532.1517 "
+        "-2.3756 50.9450 98.3954 68.3543 c -7.8547 87.1609 l 93263.7096 56323.2240 24.5155 74.5708 "
+        "50.2873 80.5942 c 29.7332 45.5073 l 34187.2833 87939.4836 107.2691 66.5638 72.3220 72.7010 "
+        "c S ";
+    content += "[] 0 d ";
+    for (int width : {100, 377, 1000}) {
+        RenderSetup base;
+        base.width = width;
+        base.bandH = 64;
+        const Rendered ref = render(onePage(content), base);
+        CHECK(ref.ok);
+        for (int band : {4, 16, 48, 100, 4096}) {
+            RenderSetup rs = base;
+            rs.bandH = band;
+            const Rendered a = render(onePage(content), rs);
+            CHECK(a.px == ref.px);
+        }
     }
 }
 

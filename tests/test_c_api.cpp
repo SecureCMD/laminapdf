@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The C API: passwords, and one page rendered from many threads at once.
+#include <deque>
 #include <laminapdf/laminapdf.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -918,5 +921,728 @@ TEST_CASE("c api: an image keeps the detail of a mask finer than itself") {
     CHECK(im.width == 4 && im.height == 4);
     lp_page_close(page);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: content box: margins, white fills, tinted paper, specks") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    std::vector<std::string> files;  // the bytes stay with their documents
+    files.reserve(8);
+    auto open = [&](const std::string& content, const char* extra) {
+        PdfBuilder a;
+        a.add("<< /Type /Catalog /Pages 2 0 R >>");
+        a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        a.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [10 20 210 320] /Contents 4 0 R ") + extra + ">>");
+        a.add(streamObj("", content));
+        files.push_back(a.build());
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, files.back().data(), files.back().size(), nullptr, nullptr, nullptr,
+                                      &doc) == LP_OK);
+        return doc;
+    };
+    auto box = [&](lp_document* doc, const lp_content_box_options* o, double out[4]) {
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        const lp_status st = lp_page_content_box(page, o, out);
+        lp_page_close(page);
+        return st;
+    };
+    auto near = [](const double b[4], double x0, double y0, double x1, double y1, double tol) {
+        return std::fabs(b[0] - x0) <= tol && std::fabs(b[1] - y0) <= tol && std::fabs(b[2] - x1) <= tol &&
+               std::fabs(b[3] - y1) <= tol;
+    };
+    const std::string ink = "0 g 50 100 70 80 re f ";
+    const std::string speck = "0 g 200 310 0.6 0.6 re f ";  // smaller than a pixel at 72 dpi
+    double b[4];
+    // Plain page, a page filled white first, a page on tinted paper; the speck in the margin is ignored.
+    for (const std::string& paper : {std::string(), std::string("1 g 10 20 200 300 re f "),
+                                     std::string("0.93 0.88 0.72 rg 10 20 200 300 re f ")}) {
+        lp_document* doc = open(paper + ink + speck, "");
+        CHECK(box(doc, nullptr, b) == LP_OK);
+        CHECK(near(b, 50, 100, 120, 180, 1));
+        lp_content_box_options o;
+        lp_content_box_options_init(&o);
+        o.resolution = 4;
+        CHECK(box(doc, &o, b) == LP_OK);
+        CHECK(near(b, 50, 100, 120, 180, 0.25));
+        o.min_size = 0.25;  // now the speck counts
+        CHECK(box(doc, &o, b) == LP_OK);
+        CHECK(near(b, 50, 100, 200.6, 310.6, 0.5));
+        lp_document_close(doc);
+    }
+    // A rotated page: the box is in the page's own units, as lp_page_box.
+    lp_document* rot = open(ink, "/Rotate 90 ");
+    CHECK(box(rot, nullptr, b) == LP_OK);
+    CHECK(near(b, 50, 100, 120, 180, 1));
+    lp_document_close(rot);
+    // Nothing but paper: all 0.
+    lp_document* empty = open("0.9 g 10 20 200 300 re f", "");
+    CHECK(box(empty, nullptr, b) == LP_OK);
+    CHECK(b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0);
+    lp_content_box_options bad;
+    lp_content_box_options_init(&bad);
+    bad.threshold = 0;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_content_box_options_init(&bad);
+    bad.resolution = 0;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_content_box_options_init(&bad);
+    bad.min_size = -1;
+    CHECK(box(empty, &bad, b) == LP_ERR_ARGUMENT);
+    lp_document_close(empty);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R 8 0 R 11 0 R] /D << /OFF [8 0 R] >> >> >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> "
+          "/XObject << /Im0 6 0 R /Fm0 9 0 R >> /Properties << /Roads 7 0 R /Hidden 8 0 R /Both 10 0 R >> >> >>");
+    a.add(streamObj("",
+                    // a red square; over it, in layer Roads, a blue line 4 units wide
+                    "1 0 0 rg 10 10 100 100 re f "
+                    "/OC /Roads BDC 0 0 1 RG 4 w 0 60 m 120 60 l S EMC "
+                    // a hidden layer's black square over everything at 200,200
+                    "/OC /Hidden BDC 0 g 190 190 30 30 re f EMC "
+                    // text, an image, invisible text over the image
+                    "BT /F1 20 Tf 200 300 Td (Label) Tj ET "
+                    "q 50 0 0 50 300 100 cm /Im0 Do Q "
+                    "BT 3 Tr /F1 10 Tf 305 120 Td (ocr) Tj ET "
+                    // a green square clipped to its left half
+                    "q 200 200 10 30 re W n 0 1 0 rg 200 200 20 30 re f Q "
+                    // a form drawing a stroked circle-ish path, scaled 2x
+                    "q 2 0 0 2 0 200 cm /Fm0 Do Q "
+                    // in a membership dictionary of two layers
+                    "/OC /Both BDC 0 0 1 rg 350 350 10 10 re f EMC"));
+    a.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    a.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    std::string("\x80", 1)));
+    a.add("<< /Type /OCG /Name (Roads) >>");
+    a.add("<< /Type /OCG /Name (Hidden) >>");
+    a.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", "0.5 G 1 w 10 10 m 40 10 l 40 40 l S"));
+    a.add("<< /Type /OCMD /OCGs [7 0 R 11 0 R] >>");
+    a.add("<< /Type /OCG /Name (Rivers) >>");
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_object_info o;
+    lp_object_info_init(&o);
+    auto at = [&](double x, double y, double tol = 0) {
+        CHECK(lp_page_object_at(page, x, y, tol, &o) == LP_OK);
+        return o.kind;
+    };
+    // the red square
+    CHECK(at(30, 30) == LP_OBJECT_PATH);
+    CHECK(o.filled && !o.stroked && o.fill_color == 0xffff0000u && o.layer == nullptr);
+    CHECK(o.x0 <= 10 && o.x0 > 9 && o.x1 >= 110 && o.x1 < 111);
+    // the blue line on top of it, in its layer; its width; within its half width but not beyond
+    CHECK(at(50, 61.5) == LP_OBJECT_PATH);
+    CHECK(o.stroked && !o.filled && o.stroke_color == 0xff0000ffu && std::fabs(o.line_width - 4) < 1e-6);
+    CHECK(o.layer && std::string(o.layer) == "Roads");
+    CHECK(at(50, 63) == LP_OBJECT_PATH && o.fill_color == 0xffff0000u);  // past the line: the square
+    CHECK(at(115, 60) == LP_OBJECT_PATH && o.stroked);                    // only the line reaches there
+    CHECK(at(125, 60) == LP_OBJECT_NONE);
+    CHECK(at(125, 60, 6) == LP_OBJECT_PATH && o.stroked);                 // within the tolerance
+    // the hidden layer is left out: the green square, clipped to its left half
+    CHECK(at(205, 210) == LP_OBJECT_PATH && o.fill_color == 0xff00ff00u);
+    CHECK(at(215, 210) == LP_OBJECT_NONE);
+    // text with its font; the image under invisible text
+    CHECK(at(210, 305) == LP_OBJECT_TEXT && o.filled && o.font && std::string(o.font).find("Helvetica") != std::string::npos);
+    CHECK(at(310, 122) == LP_OBJECT_IMAGE && o.font == nullptr);
+    CHECK(o.x0 <= 300 && o.x1 >= 350 && o.y0 <= 100 && o.y1 >= 150);
+    // inside a form scaled 2x: its stroke is 2 units wide on the page
+    CHECK(at(50, 220) == LP_OBJECT_PATH && o.stroked && std::fabs(o.line_width - 2) < 1e-6);
+    CHECK(o.stroke_color == 0xff808080u || o.stroke_color == 0xff7f7f7fu);
+    CHECK(at(355, 355) == LP_OBJECT_PATH && o.layer && std::string(o.layer) == "Roads, Rivers");
+    CHECK(at(390, 390) == LP_OBJECT_NONE && o.layer == nullptr && o.mcid == -1);
+    CHECK(lp_page_object_at(page, 0, 0, -1, &o) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: snapping to endpoints, intersections, midpoints and paths") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R "
+          "/Resources << /XObject << /Fm0 5 0 R >> /Properties << /Off 6 0 R >> >> >>");
+    a.add(streamObj("",
+                    // two lines crossing at 100,100
+                    "1 w 50 50 m 150 150 l S 50 150 m 150 50 l S "
+                    // a filled square 200..240 (an open subpath: the fill closes it)
+                    "200 200 m 240 200 l 240 240 l 200 240 l f "
+                    // a curve from 300,50 to 380,50 bulging up
+                    "300 50 m 300 90 380 90 380 50 c S "
+                    // a line in a hidden layer
+                    "/OC /Off BDC 20 300 m 120 300 l S EMC "
+                    // a line clipped to x < 300: its right end is cut away
+                    "q 0 0 300 400 re W n 250 350 m 350 350 l S Q "
+                    // a form scaled 2x drawing a line from 10,10 to 30,10 (page: 20,220 to 60,220)
+                    "q 2 0 0 2 0 200 cm /Fm0 Do Q"));
+    a.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", "10 10 m 30 10 l S"));
+    a.add("<< /Type /OCG /Name (Off) >>");
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    lp_snap s;
+    lp_snap_init(&s);
+    auto snap = [&](double x, double y, double r, unsigned kinds = 0) {
+        CHECK(lp_page_snap(page, x, y, r, kinds, &s) == LP_OK);
+        return s.kind;
+    };
+    auto at = [&](double x, double y) { return std::fabs(s.x - x) < 1e-6 && std::fabs(s.y - y) < 1e-6; };
+    CHECK(snap(103, 98, 6) == LP_SNAP_INTERSECTION);
+    CHECK(at(100, 100));
+    CHECK(std::fabs(s.distance - std::hypot(3, 2)) < 1e-9);
+    CHECK(snap(53, 52, 6) == LP_SNAP_ENDPOINT);
+    CHECK(at(50, 50));
+    CHECK(snap(75, 72, 6) == LP_SNAP_ON_PATH);  // no endpoint or midpoint near: onto the line
+    CHECK(at(73.5, 73.5));
+    CHECK(snap(103, 98, 6, LP_SNAP_ENDPOINT) == LP_SNAP_NONE);  // only endpoints asked for
+    // the fill's closing edge has a midpoint; corners are endpoints
+    CHECK(snap(201, 222, 5) == LP_SNAP_MIDPOINT);
+    CHECK(at(200, 220));
+    CHECK(snap(238, 238, 5) == LP_SNAP_ENDPOINT);
+    CHECK(at(240, 240));
+    // the curve's ends and middle (t = 0.5: 340,80)
+    CHECK(snap(341, 79, 4) == LP_SNAP_MIDPOINT);
+    CHECK(at(340, 80));
+    CHECK(snap(381, 51, 4) == LP_SNAP_ENDPOINT && at(380, 50));
+    // a curve's own pieces do not make intersections
+    CHECK(snap(320, 72, 3, LP_SNAP_INTERSECTION) == LP_SNAP_NONE);
+    // the hidden layer is left out; the clipped line ends at the clip
+    CHECK(snap(21, 301, 5) == LP_SNAP_NONE);
+    CHECK(snap(249, 351, 5) == LP_SNAP_ENDPOINT);
+    CHECK(snap(349, 351, 5) == LP_SNAP_NONE);
+    CHECK(snap(301, 351, 5) == LP_SNAP_MIDPOINT && at(300, 350));  // the line's middle, on the clip's edge
+    CHECK(snap(290, 352, 5, LP_SNAP_ON_PATH) == LP_SNAP_ON_PATH && at(290, 350));
+    CHECK(snap(320, 352, 5, LP_SNAP_ON_PATH) == LP_SNAP_NONE);  // cut away
+    // inside the form, in page units
+    CHECK(snap(61, 221, 3) == LP_SNAP_ENDPOINT && at(60, 220));
+    CHECK(snap(41, 219, 3) == LP_SNAP_MIDPOINT && at(40, 220));
+    CHECK(snap(390, 390, 5) == LP_SNAP_NONE);
+    CHECK(lp_page_snap(page, 0, 0, -1, 0, &s) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: measurement: scales, maps, viewports") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    PdfBuilder a;
+    a.add("<< /Type /Catalog /Pages 2 0 R >>");
+    a.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    a.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 800 800] /Contents 4 0 R /VP ["
+          // a plan at 1 pt = 0.5 ft (1 in = 36 ft), origin at 100,100; areas in square feet
+          "<< /Type /Viewport /BBox [0 0 400 400] /Name (Plan) /Measure << /Type /Measure /Subtype /RL /R (1 in = 36 ft) "
+          "/X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] /O [100 100] >> >>"
+          // a detail inside it with y at twice x's scale
+          "<< /Type /Viewport /BBox [300 300 400 400] /Name (Detail) /Measure << /Type /Measure /Subtype /RL /R (1:2) "
+          "/X [<< /U (m) /C 1 >>] /Y [<< /U (m) /C 2 >>] /CYX 1 /D [<< /U (m) /C 1 >>] /A [<< /U (m2) /C 1 >>] >> >>"
+          // a map: 1 degree square, north up, valid in its left half; lengths in km
+          "<< /Type /Viewport /BBox [400 400 800 800] /Name (Map) /Measure << /Type /Measure /Subtype /GEO "
+          "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /Bounds [0 0 0 1 0.5 1 0.5 0] "
+          "/GCS << /Type /GEOGCS /EPSG 4326 >> /PDU [/KM /SQKM /DEG] >> >>"
+          // three points: affine
+          "<< /Type /Viewport /BBox [400 0 800 400] /Name (Inset) /Measure << /Type /Measure /Subtype /GEO "
+          "/LPTS [0 0 1 0 0 1] /GPTS [10 20 10 22 12 20] >> >>"
+          "] >>");
+    a.add(streamObj("", ""));
+    const std::string pdf = a.build();
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    CHECK(lp_page_viewport_count(page) == 4);
+    lp_page_viewport v;
+    lp_page_viewport_init(&v);
+    CHECK(lp_page_viewport_get(page, 0, &v) == LP_OK);
+    CHECK(v.kind == LP_MEASURE_SCALE && std::string(v.name) == "Plan" && std::string(v.ratio) == "1 in = 36 ft");
+    CHECK(std::string(v.units) == "ft" && std::string(v.area_units) == "sq ft" && v.x1 == 400);
+    CHECK(lp_page_viewport_get(page, 2, &v) == LP_OK);
+    CHECK(v.kind == LP_MEASURE_GEO && std::string(v.length_units) == "km" && std::string(v.area_units) == "km\xc2\xb2");
+    CHECK(std::string(v.crs) == "EPSG:4326");
+    CHECK(lp_page_viewport_get(page, 4, &v) == LP_ERR_ARGUMENT);
+    // the last viewport containing a point counts
+    CHECK(lp_page_viewport_at(page, 50, 50) == 0);
+    CHECK(lp_page_viewport_at(page, 350, 350) == 1);
+    CHECK(lp_page_viewport_at(page, 500, 500) == 2);
+    CHECK(lp_page_viewport_at(page, 900, 900) == -1);
+
+    lp_measure_point p;
+    lp_measure_point_init(&p);
+    CHECK(lp_page_measure_point(page, 140, 80, &p) == LP_OK);
+    CHECK(p.viewport == 0 && p.kind == LP_MEASURE_SCALE && p.x == 20 && p.y == -10);
+    CHECK(lp_page_measure_point(page, 310, 320, &p) == LP_OK && p.viewport == 1 && p.x == 310 && p.y == 640);
+    lp_measure m;
+    lp_measure_init(&m);
+    const double plan[] = {100, 100, 130, 140, 130, 100};
+    CHECK(lp_page_measure_length(page, plan, 2, &m) == LP_OK);
+    CHECK(m.kind == LP_MEASURE_SCALE && std::fabs(m.value - 25) < 1e-9 && std::string(m.units) == "ft");
+    CHECK(lp_page_measure_area(page, plan, 3, &m) == LP_OK && std::fabs(m.value - 150) < 1e-9);  // 600 pt² · 0.25
+    const double detail[] = {310, 310, 310, 320};  // 10 pt up: y at twice the scale
+    CHECK(lp_page_measure_length(page, detail, 2, &m) == LP_OK && std::fabs(m.value - 20) < 1e-9);
+    // the map: west half valid; north up
+    CHECK(lp_page_measure_point(page, 500, 800, &p) == LP_OK && p.kind == LP_MEASURE_GEO);
+    CHECK(std::fabs(p.lat - 41) < 1e-9 && std::fabs(p.lon - 2.25) < 1e-9);
+    CHECK(lp_page_measure_point(page, 700, 500, &p) == LP_OK && p.viewport == 2 && p.kind == LP_MEASURE_NONE);
+    double x = 0, y = 0;
+    CHECK(lp_page_geo_to_point(page, 2, 40.5, 2.75, &x, &y) == LP_OK && std::fabs(x - 700) < 1e-9 && std::fabs(y - 600) < 1e-9);
+    CHECK(lp_page_geo_to_point(page, 0, 40.5, 2.75, &x, &y) == LP_ERR_ARGUMENT);
+    // one degree of latitude along a meridian at 40-41 N on WGS 84, and the whole degree square (references:
+    // the ellipsoid's arc and area integrated numerically). Starting at 400,800: only the map holds it.
+    const double meridian[] = {400, 800, 400, 400};
+    CHECK(lp_page_measure_length(page, meridian, 2, &m) == LP_OK && m.kind == LP_MEASURE_GEO);
+    CHECK(std::fabs(m.value - 111.0443) < 0.0005);
+    CHECK(std::string(m.units) == "km");
+    const double square[] = {400, 800, 400, 400, 800, 400, 800, 800};
+    // (the polygon's edges are geodesics, not the parallels of the reference: a few parts per million less)
+    CHECK(lp_page_measure_area(page, square, 4, &m) == LP_OK && std::fabs(m.value - 9412.85) < 0.1);
+    // the inset: three points, affine
+    CHECK(lp_page_measure_point(page, 600, 200, &p) == LP_OK && std::fabs(p.lat - 11) < 1e-9 && std::fabs(p.lon - 21) < 1e-9);
+    // no viewport: page units
+    const double off[] = {900, 900, 903, 904};
+    CHECK(lp_page_measure_length(page, off, 2, &m) == LP_OK && m.viewport == -1 && m.value == 5 && std::string(m.units) == "pt");
+    CHECK(lp_page_measure_area(page, off, 2, &m) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+// One-page documents with these contents for the visual diff test.
+static lp_document* diffDoc(lp_context* ctx, const std::string& content, const char* box = "0 0 200 200") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [") + box +
+          "] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>");
+    b.add(streamObj("", content));
+    static std::deque<std::string> kept;  // the documents read these bytes
+    const std::string& pdf = kept.emplace_back(b.build());
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    return doc;
+}
+
+struct DiffRun {
+    lp_diff_info info{};
+    std::vector<lp_diff_region> regions;
+    std::vector<uint8_t> mask;
+};
+
+static DiffRun runDiff(lp_context* ctx, const std::string& ca, const std::string& cb, const lp_diff_options* o = nullptr,
+                       const char* boxA = "0 0 200 200", const char* boxB = "0 0 200 200") {
+    lp_document* da = diffDoc(ctx, ca, boxA);
+    lp_document* db = diffDoc(ctx, cb, boxB);
+    lp_page *pa = nullptr, *pb = nullptr;
+    CHECK(lp_page_load(da, 0, nullptr, &pa) == LP_OK);
+    CHECK(lp_page_load(db, 0, nullptr, &pb) == LP_OK);
+    DiffRun r;
+    lp_diff* d = nullptr;
+    CHECK(lp_page_diff(pa, pb, o, &d) == LP_OK);
+    lp_diff_info_init(&r.info);
+    CHECK(lp_diff_get_info(d, &r.info) == LP_OK);
+    CHECK(lp_diff_count(d) == r.info.regions);
+    for (int i = 0; i < lp_diff_count(d); ++i) {
+        lp_diff_region g;
+        lp_diff_region_init(&g);
+        CHECK(lp_diff_get(d, i, &g) == LP_OK);
+        r.regions.push_back(g);
+    }
+    r.mask.resize(size_t(r.info.width) * size_t(r.info.height));
+    CHECK(lp_diff_mask(d, r.mask.data(), size_t(r.info.width)) == LP_OK);
+    int64_t marked = 0;
+    for (uint8_t k : r.mask) marked += k != LP_DIFF_SAME;
+    CHECK(marked == r.info.pixels);
+    lp_diff_close(d);
+    lp_page_close(pa);
+    lp_page_close(pb);
+    lp_document_close(da);
+    lp_document_close(db);
+    return r;
+}
+
+TEST_CASE("c api: visual diff of two pages") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
+    const std::string box = "0 0 1 rg 20 20 60 40 re f ";
+    auto near = [](double v, double want) { return std::fabs(v - want) < 0.75; };
+
+    // the same page: nothing
+    DiffRun same = runDiff(ctx, text + box, text + box);
+    CHECK(same.info.regions == 0 && same.info.pixels == 0);
+    CHECK(same.info.width == 400 && same.info.height == 400 && same.info.resolution == 2);
+
+    // a rectangle added; one gone; text changed
+    DiffRun added = runDiff(ctx, text, text + box);
+    CHECK(added.info.regions == 1);
+    if (!added.regions.empty()) {
+        const lp_diff_region& g = added.regions[0];
+        CHECK(g.kind == LP_DIFF_ADDED);
+        CHECK(near(g.x0, 20) && near(g.y0, 20) && near(g.x1, 80) && near(g.y1, 60));
+        CHECK(g.pixels == 120 * 80);
+    }
+    DiffRun removed = runDiff(ctx, text + box, text);
+    CHECK(removed.info.regions == 1 && !removed.regions.empty() && removed.regions[0].kind == LP_DIFF_REMOVED);
+    DiffRun edited = runDiff(ctx, text + box, "BT /F1 14 Tf 20 150 Td (Total: 1,750 EUR) Tj ET " + box);
+    CHECK(edited.info.regions == 1);
+    if (!edited.regions.empty()) {
+        const lp_diff_region& g = edited.regions[0];
+        CHECK(g.kind == LP_DIFF_CHANGED);
+        CHECK(g.x0 > 50 && g.x1 < 90 && g.y0 > 140 && g.y1 < 170);  // the one digit
+    }
+    // a colour changed at the same lightness
+    DiffRun recolour = runDiff(ctx, "1 0 0 rg 20 20 60 40 re f", "0 0.5 0 rg 20 20 60 40 re f");
+    CHECK(recolour.info.regions == 1 && !recolour.regions.empty() && recolour.regions[0].kind == LP_DIFF_CHANGED);
+
+    // edges moved by less than a pixel: smoothing, not a difference unless antialias is off
+    const std::string a = "0.4 w 0 g 10 10 m 190 37 l S 30.3 100.2 m 170.6 100.2 l S 60 60 37.3 21.7 re f";
+    const std::string b = "0.4 w 0 g 10 10.2 m 190 37.2 l S 30.5 100.4 m 170.8 100.4 l S 60.2 60.2 37.3 21.7 re f";
+    CHECK(runDiff(ctx, a, b).info.regions == 0);
+    lp_diff_options o;
+    lp_diff_options_init(&o);
+    o.antialias = 0;
+    CHECK(runDiff(ctx, a, b, &o).info.regions > 0);
+
+    // the whole content moved: lined up within max_shift
+    const std::string moved = "q 1 0 0 1 7 -5 cm " + text + box + " Q";
+    CHECK(runDiff(ctx, text + box, moved).info.regions == 2);
+    lp_diff_options_init(&o);
+    o.max_shift = 10;
+    DiffRun shifted = runDiff(ctx, text + box, moved, &o);
+    CHECK(shifted.info.regions == 0);
+    CHECK(near(shifted.info.dx, -7) && near(shifted.info.dy, 5));
+
+    // specks: a pixel is kept only when asked for; a dot of 2 x 2 pixels is a difference
+    lp_diff_options_init(&o);
+    o.min_pixels = 1;
+    o.antialias = 0;
+    CHECK(runDiff(ctx, "", "0 g 100 100 0.5 0.5 re f", &o).info.regions == 1);
+    CHECK(runDiff(ctx, "", "0 g 100 100 0.5 0.5 re f").info.regions == 0);
+    CHECK(runDiff(ctx, "", "0 g 100 100 1 1 re f").info.regions == 1);
+
+    // pages of different sizes: compared over both, top left aligned
+    DiffRun taller = runDiff(ctx, text, text + "0 g 20 -80 60 40 re f", nullptr, "0 0 200 200", "0 -100 200 200");
+    CHECK(taller.info.height == 600 && taller.info.regions == 1);
+    if (!taller.regions.empty()) CHECK(taller.regions[0].kind == LP_DIFF_ADDED && near(taller.regions[0].y1, -40));
+
+    // bad options
+    lp_document* d = diffDoc(ctx, text);
+    lp_page* p = nullptr;
+    CHECK(lp_page_load(d, 0, nullptr, &p) == LP_OK);
+    lp_diff* out = nullptr;
+    lp_diff_options_init(&o);
+    o.threshold = 0;
+    CHECK(lp_page_diff(p, p, &o, &out) == LP_ERR_ARGUMENT && out == nullptr);
+    lp_diff_options_init(&o);
+    o.resolution = 0;
+    CHECK(lp_page_diff(p, p, &o, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_page_diff(p, nullptr, nullptr, &out) == LP_ERR_ARGUMENT);
+    lp_page_close(p);
+    lp_document_close(d);
+    lp_context_destroy(ctx);
+}
+
+
+// ---- loading in pieces
+
+namespace {
+
+// Serves a document's bytes to a loader on request, counting the requests.
+struct Remote {
+    std::string bytes;
+    lp_loader* loader = nullptr;
+    int rounds = 0;
+    // Hands in every range the loader asks for; false when it asks for nothing.
+    bool serve() {
+        const size_t n = lp_loader_needed(loader, nullptr, 0);
+        if (n == 0) return false;
+        std::vector<lp_byte_range> r(n);
+        CHECK(lp_loader_needed(loader, r.data(), n) == n);
+        for (const lp_byte_range& g : r) {
+            CHECK(g.length > 0 && g.offset + g.length <= bytes.size());
+            CHECK(lp_loader_add(loader, g.offset, bytes.data() + g.offset, size_t(g.length)) == LP_OK);
+        }
+        ++rounds;
+        return true;
+    }
+    // Calls 'step' until it stops answering LP_ERR_PENDING, serving what is asked for in between.
+    lp_status until(const std::function<lp_status()>& step) {
+        for (int k = 0; k < 64; ++k) {
+            const lp_status s = step();
+            if (s != LP_ERR_PENDING) return s;
+            if (!serve()) return LP_ERR_PENDING;  // pending with nothing asked for
+        }
+        return LP_ERR_PENDING;
+    }
+};
+
+std::vector<uint32_t> drawPage(lp_document* doc, int index) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return {};
+    const double m[6] = {0.5, 0, 0, -0.5, 0, 100};
+    std::vector<uint32_t> px = render(page, 100, 100, m, 1);
+    lp_page_close(page);
+    return px;
+}
+
+// A drawing operator list of about 'kb' kilobytes.
+std::string bulk(int kb, int seed) {
+    std::string s = "0.2 w 0 0 0.6 RG ";
+    char line[64];
+    for (int i = 0; s.size() < size_t(kb) * 1024; ++i) {
+        std::snprintf(line, sizeof line, "%d %d m %d %d l S\n", (i * 37 + seed) % 200, (i * 53) % 200,
+                      (i * 11 + seed) % 200, (i * 29 + 7) % 200);
+        s += line;
+    }
+    return s;
+}
+
+const char* const kColours[] = {"1 0 0", "0 0.6 0", "0 0 1", "1 0.5 0", "0.5 0 0.5", "0 0.5 0.5"};
+
+// Six pages, each with a coloured square and a line of text; page 5 draws 300 KB, the others 4 KB.
+std::string piecesPdf(bool compressed) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (int i = 0; i < 6; ++i) kids += std::to_string(4 + 2 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count 6 /MediaBox [0 0 200 200] >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (int i = 0; i < 6; ++i) {
+        b.add("<< /Type /Page /Parent 2 0 R /Contents " + std::to_string(5 + 2 * i) +
+              " 0 R /Resources << /Font << /F1 3 0 R >> >> >>");
+        b.add(streamObj("", bulk(i == 5 ? 300 : 4, i) + kColours[i] + " rg 40 40 80 80 re f BT /F1 20 Tf 30 150 Td (Page " +
+                                std::to_string(i + 1) + ") Tj ET"));
+    }
+    return compressed ? b.buildCompressed() : b.build();
+}
+
+// A linearized file (first page, then the others; a first-page cross-reference after the linearization
+// dictionary, the main one at the end). Page 1 draws 40 KB, page 2 300 KB, page 3 4 KB.
+std::string linearizedPdf() {
+    auto pad = [](uint64_t v) {
+        char b[16];
+        std::snprintf(b, sizeof b, "%010llu", static_cast<unsigned long long>(v));
+        return std::string(b);
+    };
+    const std::string font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    auto page = [&](int contents) {
+        return "<< /Type /Page /Parent 3 0 R /Contents " + std::to_string(contents) +
+               " 0 R /Resources << /Font << /F1 10 0 R >> >> >>";
+    };
+    auto content = [&](int i, int kb) {
+        return streamObj("", bulk(kb, i) + kColours[i] + " rg 40 40 80 80 re f BT /F1 20 Tf 30 150 Td (Page " +
+                                 std::to_string(i + 1) + ") Tj ET");
+    };
+    // 1 linearization, 2 catalog, 3 pages, 4 page 1, 5 its contents, 10 font; then 6, 7 page 2; 8, 9 page 3.
+    const std::vector<std::pair<int, std::string>> first = {
+        {2, "<< /Type /Catalog /Pages 3 0 R >>"},
+        {3, "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 /MediaBox [0 0 200 200] >>"},
+        {4, page(5)}, {5, content(0, 40)}, {10, font}};
+    const std::vector<std::pair<int, std::string>> rest = {{6, page(7)}, {7, content(1, 300)}, {8, page(9)},
+                                                           {9, content(2, 4)}};
+    std::string out;
+    uint64_t L = 0, E = 0, T = 0, mainXref = 0, firstXref = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        std::map<int, uint64_t> offs;
+        out = "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n";
+        offs[1] = out.size();
+        out += "1 0 obj\n<< /Linearized 1 /L " + pad(L) + " /H [0 0] /O 4 /E " + pad(E) + " /N 3 /T " + pad(T) +
+               " >>\nendobj\n";
+        firstXref = out.size();
+        // the first-page section lists objects 1-5 and 10; its offsets come from the first pass
+        std::string x = "xref\n1 5\n";
+        char row[32];
+        static std::map<int, uint64_t> prev;
+        for (int n = 1; n <= 5; ++n) {
+            std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(prev[n]));
+            x += row;
+        }
+        std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(prev[10]));
+        x += "10 1\n" + std::string(row);
+        out += x + "trailer\n<< /Size 11 /Root 2 0 R /Prev " + pad(mainXref) + " >>\nstartxref\n0\n%%EOF\n";
+        for (const auto& [n, body] : first) {
+            offs[n] = out.size();
+            out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+        }
+        E = out.size();
+        for (const auto& [n, body] : rest) {
+            offs[n] = out.size();
+            out += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+        }
+        mainXref = T = out.size();
+        out += "xref\n0 1\n0000000000 65535 f \n6 4\n";
+        for (int n = 6; n <= 9; ++n) {
+            std::snprintf(row, sizeof row, "%010llu 00000 n \n", static_cast<unsigned long long>(offs[n]));
+            out += row;
+        }
+        out += "trailer\n<< /Size 11 >>\nstartxref\n" + std::to_string(firstXref) + "\n%%EOF\n";
+        L = out.size();
+        prev = offs;
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("c api: loading a document in pieces") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LAMINA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+
+    for (bool compressed : {false, true}) {
+        Remote r;
+        r.bytes = piecesPdf(compressed);
+        lp_document* whole = nullptr;
+        CHECK(lp_document_open_memory(ctx, r.bytes.data(), r.bytes.size(), nullptr, nullptr, nullptr, &whole) == LP_OK);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_loader_open(r.loader, nullptr, &doc) == LP_ERR_PENDING);
+        CHECK(lp_loader_needed(r.loader, nullptr, 0) > 0);
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(doc != nullptr);
+        if (!doc) break;
+        lp_document_info info;
+        lp_document_info_init(&info);
+        CHECK(lp_document_get_info(doc, &info) == LP_OK);
+        CHECK(info.page_count == 6 && !info.pages_complete);
+        // a page not received yet
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 2, nullptr, &page) == LP_ERR_PENDING);
+        // page 1, then page 4: what each draws with, not the 300 KB of page 6
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 0); }) == LP_OK);
+        CHECK(drawPage(doc, 0) == drawPage(whole, 0));
+        CHECK(!drawPage(doc, 0).empty());
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 3); }) == LP_OK);
+        CHECK(drawPage(doc, 3) == drawPage(whole, 3));
+        lp_page_box box;
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(doc, 3, &box) == LP_OK && box.x1 == 200);
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        // reading beyond a page waits for the whole file
+        auto search = [&] {
+            return lp_document_search(doc, "Page", nullptr, 0, -1, [](void*, int, int, int) { return 1; }, nullptr,
+                                      nullptr);
+        };
+        CHECK(search() == LP_ERR_PENDING);
+        char print[65];
+        CHECK(lp_document_fingerprint(doc, print) == LP_ERR_PENDING);
+        CHECK(r.until(search) == LP_OK);
+        CHECK(lp_loader_received(r.loader) == r.bytes.size());
+        CHECK(lp_loader_needed(r.loader, nullptr, 0) == 0);
+        CHECK(drawPage(doc, 5) == drawPage(whole, 5));
+        CHECK(lp_document_get_info(doc, &info) == LP_OK && info.page_count == 6);
+        char a[65], b[65];
+        CHECK(lp_document_fingerprint(doc, a) == LP_OK && lp_document_fingerprint(whole, b) == LP_OK);
+        CHECK(std::strcmp(a, b) == 0);
+        // the loader may go before its documents
+        lp_loader_destroy(r.loader);
+        CHECK(drawPage(doc, 2) == drawPage(whole, 2));
+        lp_document_close(doc);
+        CHECK(lp_document_page_ready(whole, 5) == LP_OK);
+        lp_document_close(whole);
+    }
+
+    // linearized: the first page with the open, in two requests
+    {
+        Remote r;
+        r.bytes = linearizedPdf();
+        lp_document* whole = nullptr;
+        CHECK(lp_document_open_memory(ctx, r.bytes.data(), r.bytes.size(), nullptr, nullptr, nullptr, &whole) == LP_OK);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 0); }) == LP_OK);
+        CHECK(r.rounds == 2);
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        CHECK(!drawPage(doc, 0).empty() && drawPage(doc, 0) == drawPage(whole, 0));
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 2); }) == LP_OK);
+        CHECK(drawPage(doc, 2) == drawPage(whole, 2));
+        CHECK(lp_loader_received(r.loader) < r.bytes.size() / 2);
+        lp_document_close(doc);
+        lp_document_close(whole);
+        lp_loader_destroy(r.loader);
+    }
+
+    // a damaged cross-reference: repaired once the whole file is in
+    {
+        Remote r;
+        r.bytes = piecesPdf(false);
+        const size_t x = r.bytes.rfind("startxref\n") + 10;
+        r.bytes.replace(x, r.bytes.find('\n', x) - x, "12");
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(lp_loader_received(r.loader) == r.bytes.size());
+        lp_document_info info;
+        lp_document_info_init(&info);
+        CHECK(doc && lp_document_get_info(doc, &info) == LP_OK && info.page_count == 6);
+        CHECK(doc && lp_document_page_ready(doc, 5) == LP_OK);
+        lp_document_close(doc);
+        lp_loader_destroy(r.loader);
+    }
+
+    // pages drawn on one thread while the rest of the file arrives on another
+    {
+        Remote r;
+        r.bytes = piecesPdf(true);
+        CHECK(lp_loader_create(ctx, r.bytes.size(), &r.loader) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(r.until([&] { return lp_loader_open(r.loader, nullptr, &doc); }) == LP_OK);
+        CHECK(r.until([&] { return lp_document_page_ready(doc, 1); }) == LP_OK);
+        const std::vector<uint32_t> first = drawPage(doc, 1);
+        std::atomic<bool> same{true};
+        std::thread drawer([&] {
+            for (int k = 0; k < 20; ++k)
+                if (drawPage(doc, 1) != first) same = false;
+        });
+        for (size_t at = 0; at < r.bytes.size(); at += 4096)
+            CHECK(lp_loader_add(r.loader, at, r.bytes.data() + at, std::min<size_t>(4096, r.bytes.size() - at)) == LP_OK);
+        drawer.join();
+        CHECK(same.load());
+        CHECK(lp_document_page_ready(doc, 5) == LP_OK);
+        lp_document_close(doc);
+        lp_loader_destroy(r.loader);
+    }
+
+    // arguments; bytes received twice or out of order
+    {
+        lp_loader* l = nullptr;
+        CHECK(lp_loader_create(nullptr, 10, &l) == LP_ERR_ARGUMENT);
+        CHECK(lp_loader_create(ctx, 10, &l) == LP_OK);
+        CHECK(lp_loader_add(l, 8, "abc", 3) == LP_ERR_ARGUMENT);
+        CHECK(lp_loader_add(l, 4, "efgh", 4) == LP_OK);
+        CHECK(lp_loader_add(l, 2, "cdef", 4) == LP_OK);
+        CHECK(lp_loader_received(l) == 6);
+        CHECK(lp_loader_add(l, 0, "abcdefghij", 10) == LP_OK);
+        CHECK(lp_loader_received(l) == 10);
+        lp_document* doc = nullptr;
+        CHECK(lp_loader_open(l, nullptr, &doc) == LP_ERR_FORMAT);
+        CHECK(lp_loader_needed(l, nullptr, 0) == 0);
+        CHECK(lp_loader_needed(nullptr, nullptr, 0) == 0);
+        CHECK(lp_document_page_ready(nullptr, 0) == LP_ERR_ARGUMENT);
+        lp_loader_destroy(l);
+    }
     lp_context_destroy(ctx);
 }

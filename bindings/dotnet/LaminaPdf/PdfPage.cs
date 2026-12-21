@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace LaminaPdf;
 
@@ -34,6 +35,175 @@ public sealed class PdfPage : IDisposable
             LaminaException.Check(Native.lp_page_get_box(Handle, ref b));
             return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
         }
+    }
+
+    /// <summary>The page's viewports: regions with their own measurement (a scale, or a map's coordinates).</summary>
+    public IReadOnlyList<PageViewport> Viewports()
+    {
+        int n = Native.lp_page_viewport_count(Handle);
+        var list = new List<PageViewport>(n);
+        for (int i = 0; i < n; ++i)
+        {
+            PageViewportNative v = default;
+            Native.lp_page_viewport_init(ref v);
+            LaminaException.Check(Native.lp_page_viewport_get(Handle, i, ref v));
+            list.Add(new PageViewport(i, Native.Utf8(v.name) ?? "", (MeasureKind)v.kind, new PageRect(v.x0, v.y0, v.x1, v.y1),
+                                      Native.Utf8(v.ratio) ?? "", Native.Utf8(v.units) ?? "", Native.Utf8(v.length_units) ?? "",
+                                      Native.Utf8(v.area_units) ?? "", Native.Utf8(v.crs) ?? ""));
+        }
+        GC.KeepAlive(this);
+        return list;
+    }
+
+    /// <summary>The index of the viewport measuring <paramref name="x"/>, <paramref name="y"/>; where viewports overlap, the last one; -1 when none.</summary>
+    public int ViewportAt(double x, double y)
+    {
+        int i = Native.lp_page_viewport_at(Handle, x, y);
+        GC.KeepAlive(this);
+        return i;
+    }
+
+    /// <summary>What <paramref name="x"/>, <paramref name="y"/> (page units) is in its viewport's measurement.</summary>
+    public MeasurePoint MeasurePoint(double x, double y)
+    {
+        MeasurePointNative p = default;
+        Native.lp_measure_point_init(ref p);
+        LaminaException.Check(Native.lp_page_measure_point(Handle, x, y, ref p));
+        GC.KeepAlive(this);
+        return new MeasurePoint(p.viewport, (MeasureKind)p.kind, p.x, p.y, p.lat, p.lon);
+    }
+
+    /// <summary>The page point at a latitude and longitude, in the map viewport <paramref name="viewport"/>.</summary>
+    public (double X, double Y) PointAt(double latitude, double longitude, int viewport)
+    {
+        LaminaException.Check(Native.lp_page_geo_to_point(Handle, viewport, latitude, longitude, out double x, out double y));
+        GC.KeepAlive(this);
+        return (x, y);
+    }
+
+    /// <summary>The length of the polyline through <paramref name="xy"/> (x0, y0, x1, y1, …; page units), in the first point's viewport.</summary>
+    public Measurement MeasureLength(params double[] xy) => Measure(xy, false);
+
+    /// <summary>The area of the polygon <paramref name="xy"/> (at least 3 points).</summary>
+    public Measurement MeasureArea(params double[] xy) => Measure(xy, true);
+
+    private Measurement Measure(double[] xy, bool area)
+    {
+        ArgumentNullException.ThrowIfNull(xy);
+        MeasureNative m = default;
+        Native.lp_measure_init(ref m);
+        LaminaException.Check(area ? Native.lp_page_measure_area(Handle, xy, xy.Length / 2, ref m)
+                                   : Native.lp_page_measure_length(Handle, xy, xy.Length / 2, ref m));
+        string units = Native.Utf8(m.units) ?? "";
+        GC.KeepAlive(this);
+        return new Measurement(m.viewport, (MeasureKind)m.kind, m.value, units);
+    }
+
+    /// <summary>
+    /// The point of the page's vector paths to snap <paramref name="x"/>, <paramref name="y"/> (page units) to,
+    /// within <paramref name="radius"/> page units: the nearest endpoint or intersection; when there is none, the
+    /// nearest midpoint; then the nearest point on a path. Only visible geometry counts. Null when nothing is within
+    /// the radius.
+    /// </summary>
+    public SnapPoint? Snap(double x, double y, double radius, SnapKinds kinds = SnapKinds.All)
+    {
+        if (kinds == SnapKinds.None) return null;
+        SnapNative s = default;
+        Native.lp_snap_init(ref s);
+        LaminaException.Check(Native.lp_page_snap(Handle, x, y, radius, (uint)kinds, ref s));
+        GC.KeepAlive(this);
+        return s.kind == 0 ? null : new SnapPoint((SnapKinds)s.kind, s.x, s.y, s.distance);
+    }
+
+    /// <summary>
+    /// This page compared with <paramref name="other"/> (which may come from another document, such as a revision) as
+    /// drawn: both rendered at the same scale without their rotation, crop boxes aligned at the top left.
+    /// </summary>
+    /// <exception cref="LaminaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe PageDiff Diff(PdfPage other, DiffOptions? options = null, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        options ??= new DiffOptions();
+        DiffOptionsNative o = default;
+        Native.lp_diff_options_init(ref o);
+        o.resolution = options.Resolution;
+        o.threshold = options.Threshold;
+        o.antialias = options.Antialias ? 1 : 0;
+        o.merge = options.Merge;
+        o.min_pixels = options.MinPixels;
+        o.max_shift = options.MaxShift;
+        IntPtr d;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LaminaException.Check(Native.lp_page_diff(Handle, other.Handle, ref o, out d));
+        }
+        GC.KeepAlive(this);
+        GC.KeepAlive(other);
+        try
+        {
+            DiffInfoNative info = default;
+            Native.lp_diff_info_init(ref info);
+            LaminaException.Check(Native.lp_diff_get_info(d, ref info));
+            var regions = new DiffRegion[Native.lp_diff_count(d)];
+            for (int i = 0; i < regions.Length; ++i)
+            {
+                DiffRegionNative r = default;
+                Native.lp_diff_region_init(ref r);
+                LaminaException.Check(Native.lp_diff_get(d, i, ref r));
+                regions[i] = new DiffRegion(r.x0, r.y0, r.x1, r.y1, (DiffKind)r.kind, r.pixels);
+            }
+            var mask = new byte[(long)info.width * info.height];
+            fixed (byte* m = mask)
+                if (mask.Length > 0) LaminaException.Check(Native.lp_diff_mask(d, m, (nuint)info.width));
+            return new PageDiff(info.width, info.height, info.resolution, info.x0, info.y1, info.dx, info.dy, info.pixels,
+                                regions, mask);
+        }
+        finally
+        {
+            Native.lp_diff_close(d);
+        }
+    }
+
+    /// <summary>
+    /// What the page shows on top at <paramref name="x"/>, <paramref name="y"/> (page units), within
+    /// <paramref name="tolerance"/> page units: the last object drawn there, through forms, inside its clips; hidden
+    /// layers are left out. Null when there is nothing.
+    /// </summary>
+    public PageObject? ObjectAt(double x, double y, double tolerance = 0)
+    {
+        ObjectInfoNative o = default;
+        Native.lp_object_info_init(ref o);
+        LaminaException.Check(Native.lp_page_object_at(Handle, x, y, tolerance, ref o));
+        // the strings live as long as the page
+        string? layer = Native.Utf8(o.layer), font = Native.Utf8(o.font);
+        GC.KeepAlive(this);
+        if (o.kind == 0) return null;
+        return new PageObject((PageObjectKind)o.kind, o.filled != 0, o.stroked != 0, o.fill_color, o.stroke_color,
+                              o.line_width, new PageRect(o.x0, o.y0, o.x1, o.y1), layer, font, o.mcid);
+    }
+
+    /// <summary>
+    /// The smallest rectangle (page units, like <see cref="Box"/>) holding what the page draws apart from its background,
+    /// the colour most common along the page's edge: white margins, white fills and a scan's paper are left out. Null
+    /// when the page shows nothing else. <paramref name="resolution"/> is in pixels per page unit (1 = 72 dpi);
+    /// <paramref name="threshold"/> (1-255) is how far from the background a colour must be to count; rows and columns
+    /// with less content than <paramref name="minSize"/> page units count as margin (specks on scans).
+    /// </summary>
+    public unsafe PageRect? ContentBox(double resolution = 1, int threshold = 24, double minSize = 2, CancelToken? cancel = null)
+    {
+        ContentBoxOptionsNative o = default;
+        Native.lp_content_box_options_init(ref o);
+        o.resolution = resolution;
+        o.threshold = threshold;
+        o.min_size = minSize;
+        double* r = stackalloc double[4];
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LaminaException.Check(Native.lp_page_content_box(Handle, ref o, r));
+        GC.KeepAlive(this);
+        if (r[0] == r[2] || r[1] == r[3]) return null;
+        return new PageRect(r[0], r[1], r[2], r[3]);
     }
 
     /// <summary>Content that damage in the file kept from being read completely, from loading and from every render so
@@ -154,8 +324,10 @@ public sealed class PdfPage : IDisposable
             var bm = new BitmapNative { pixels = (IntPtr)px, width = width, height = height, stride = (nuint)stride, format = (int)format };
             using var c = new CancelRef(cancel);
             using var layers = new SafeRef(options?.Layers?.Handle);
+            using var display = new SafeRef(options?.Display?.Handle);
             p.cancel = c.Pointer;
             p.layers = layers.Pointer;
+            p.display = display.Pointer;
             LaminaException.Check(Native.lp_page_render(Handle, ref p, ref bm));
         }
     }

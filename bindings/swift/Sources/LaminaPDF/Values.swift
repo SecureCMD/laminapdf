@@ -1113,3 +1113,154 @@ public struct Revision: Sendable, Equatable {
     /// Objects the revision marks free.
     public var freed: Int
 }
+
+/// What a page shows at a point (`Page.object(atX:y:tolerance:)`).
+public struct PageObject: Sendable, Equatable {
+    public enum Kind: Int, Sendable {
+        case path = 1, text = 2, image = 3, shading = 4
+    }
+    public var kind: Kind
+    /// Paths and text: painted with the fill colour, with the stroke colour.
+    public var filled: Bool, stroked: Bool
+    /// 0xAARRGGBB as drawn (A: opacity).
+    public var fillColor: UInt32, strokeColor: UInt32
+    /// Stroked paths: page units; 0 is the thinnest line the device can draw.
+    public var lineWidth: Double
+    public var bounds: PageRect
+    /// The innermost layer (optional content) the object is in.
+    public var layer: String?
+    /// Text: the font's name.
+    public var font: String?
+    /// The marked-content id in the page's content.
+    public var mcid: Int?
+}
+
+/// A point to snap to (`Page.snap(x:y:radius:kinds:)`), in page units.
+public struct SnapPoint: Sendable, Equatable {
+    public enum Kind: Int, Sendable {
+        case endpoint = 1, intersection = 2, midpoint = 4, onPath = 8
+    }
+    /// The kinds of point allowed.
+    public struct Kinds: OptionSet, Sendable {
+        public let rawValue: UInt32
+        public init(rawValue: UInt32) { self.rawValue = rawValue }
+        public static let endpoint = Kinds(rawValue: 1)
+        public static let intersection = Kinds(rawValue: 2)
+        public static let midpoint = Kinds(rawValue: 4)
+        public static let onPath = Kinds(rawValue: 8)
+        public static let all: Kinds = [.endpoint, .intersection, .midpoint, .onPath]
+    }
+    public var kind: Kind
+    public var x: Double, y: Double
+    /// From the point asked about.
+    public var distance: Double
+}
+
+/// How a viewport measures.
+public enum MeasureKind: Int, Sendable {
+    /// No measurement: page units.
+    case none = 0
+    /// A scale (drawings, plans).
+    case scale = 1
+    /// Geographic coordinates (maps); lengths and areas on the Earth's ellipsoid.
+    case geo = 2
+}
+
+/// A region of a page with its own measurement (`Page.viewports()`).
+public struct PageViewport: Sendable, Equatable {
+    public var index: Int
+    public var name: String
+    public var kind: MeasureKind
+    public var bounds: PageRect
+    /// Scale: as the file writes it, e.g. "1 in = 10 ft".
+    public var ratio: String
+    /// Scale: the units of coordinates.
+    public var units: String
+    public var lengthUnits: String, areaUnits: String
+    /// Maps: the coordinate system, as WKT or EPSG:n.
+    public var crs: String
+}
+
+/// A page point in its viewport's measurement (`Page.measurePoint(x:y:)`).
+public struct MeasurePoint: Sendable, Equatable {
+    public var viewport: Int?
+    /// `.none` also outside the area a map is valid in.
+    public var kind: MeasureKind
+    /// Scale: coordinates in the viewport's units, from its origin.
+    public var x: Double, y: Double
+    /// Maps: degrees, north and east positive.
+    public var latitude: Double, longitude: Double
+}
+
+/// A length or an area (`Page.measureLength(_:)`, `Page.measureArea(_:)`).
+public struct Measurement: Sendable, Equatable {
+    /// The viewport whose measurement is used (the first point's); nil: page units.
+    public var viewport: Int?
+    public var kind: MeasureKind
+    public var value: Double
+    public var units: String
+}
+
+/// How `Page.diff(with:options:)` compares.
+public struct DiffOptions: Sendable, Equatable {
+    /// Pixels per page unit compared.
+    public var resolution: Double
+    /// 1-255: a pixel differs when a channel differs by more.
+    public var threshold: Int
+    /// Edges moved by less than a pixel and smoothing are not differences.
+    public var antialias: Bool
+    /// Page units: differences about this close form one region.
+    public var merge: Double
+    /// Regions with fewer differing pixels are left out.
+    public var minPixels: Int
+    /// Page units the second page may be moved by, as a whole, to line it up with the first.
+    public var maxShift: Double
+
+    public init(resolution: Double = 2, threshold: Int = 32, antialias: Bool = true, merge: Double = 6,
+                minPixels: Int = 3, maxShift: Double = 0) {
+        self.resolution = resolution
+        self.threshold = threshold
+        self.antialias = antialias
+        self.merge = merge
+        self.minPixels = minPixels
+        self.maxShift = maxShift
+    }
+}
+
+/// Two pages compared as drawn (`Page.diff(with:options:)`).
+public struct PageDiff: Sendable, Equatable {
+    /// What changed; also the values of `mask`.
+    public enum Kind: UInt8, Sendable {
+        case same = 0
+        /// Darker in the first page: drawn there, gone from the second.
+        case removed = 1
+        /// Darker in the second page.
+        case added = 2
+        /// A colour changed, or a region with both.
+        case changed = 3
+    }
+
+    /// A region that differs, in the first page's units.
+    public struct Region: Sendable, Equatable {
+        public let x0, y0, x1, y1: Double
+        public let kind: Kind
+        /// Pixels that differ in it.
+        public let pixels: Int
+    }
+
+    /// The mask's size: both pages' extent, rows top to bottom.
+    public let width, height: Int
+    /// Pixels per page unit.
+    public let resolution: Double
+    /// The first page's crop box corner (left, top) the mask starts at, page units.
+    public let x0, y1: Double
+    /// Page units the second page was moved by to line it up.
+    public let dx, dy: Double
+    /// Pixels that differ.
+    public let pixels: Int
+    /// Largest first.
+    public let regions: [Region]
+    /// width x height `Kind` raw values.
+    public let mask: Data
+}
+

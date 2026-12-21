@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 import Foundation
+import CoreGraphics
 import XCTest
 @testable import LaminaPDF
 
@@ -1005,5 +1006,120 @@ final class DocumentContentTests: XCTestCase {
         let y = 789
         XCTAssertLessThan(opaque.pixel(x: 200, y: y).r, 64)  // drawn 1 pixel opaque
         XCTAssertGreaterThan(coverage.pixel(x: 200, y: y).r, 200)  // drawn by its coverage
+    }
+
+    func testContentBox() throws {
+        let doc = try open(TestPDF.pages(["0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f",
+                                          "0.9 g 0 0 600 800 re f"]))
+        let box = try XCTUnwrap(try doc.page(0).contentBox(resolution: 4))
+        XCTAssertEqual(box.x0, 100, accuracy: 0.25); XCTAssertEqual(box.y0, 200, accuracy: 0.25)
+        XCTAssertEqual(box.x1, 150, accuracy: 0.25); XCTAssertEqual(box.y1, 260, accuracy: 0.25)
+        XCTAssertNil(try doc.page(1).contentBox())
+        XCTAssertThrowsError(try doc.page(0).contentBox(threshold: 0))
+    }
+
+    func testObjectAt() throws {
+        let doc = try open(TestPDF.pages(["1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"]))
+        let page = try doc.page(0)
+        let line = try XCTUnwrap(try page.object(atX: 120, y: 126))
+        XCTAssertEqual(line.kind, .path)
+        XCTAssertTrue(line.stroked); XCTAssertEqual(line.strokeColor, 0xFF00_00FF); XCTAssertEqual(line.lineWidth, 3, accuracy: 1e-9)
+        let square = try XCTUnwrap(try page.object(atX: 120, y: 140))
+        XCTAssertTrue(square.filled); XCTAssertEqual(square.fillColor, 0xFFFF_0000); XCTAssertNil(square.layer)
+        XCTAssertNil(try page.object(atX: 300, y: 300))
+        XCTAssertNotNil(try page.object(atX: 205, y: 125, tolerance: 6))
+    }
+
+    func testSnap() throws {
+        let doc = try open(TestPDF.pages(["50 50 m 150 150 l S 50 150 m 150 50 l S"]))
+        let page = try doc.page(0)
+        let cross = try XCTUnwrap(try page.snap(x: 103, y: 98, radius: 6))
+        XCTAssertEqual(cross.kind, .intersection)
+        XCTAssertEqual(cross.x, 100, accuracy: 1e-9); XCTAssertEqual(cross.y, 100, accuracy: 1e-9)
+        XCTAssertEqual(try page.snap(x: 53, y: 52, radius: 6)?.kind, .endpoint)
+        XCTAssertNil(try page.snap(x: 103, y: 98, radius: 6, kinds: .endpoint))
+        XCTAssertNil(try page.snap(x: 300, y: 300, radius: 6))
+    }
+
+    func testDiff() throws {
+        let doc = try open(TestPDF.pages(["0 0 1 rg 20 20 60 40 re f", "0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f"]))
+        let a = try doc.page(0), b = try doc.page(1)
+        XCTAssertTrue(try a.diff(with: a).regions.isEmpty)
+        let d = try a.diff(with: b)
+        XCTAssertEqual(d.regions.count, 1)
+        XCTAssertEqual(d.regions.first?.kind, .added)
+        XCTAssertEqual(d.regions.first?.pixels, 3600)
+        XCTAssertEqual(d.regions.first?.x0 ?? 0, 100, accuracy: 0.75)
+        XCTAssertEqual(d.mask.count, d.width * d.height)
+        XCTAssertEqual(d.mask.filter { $0 == PageDiff.Kind.added.rawValue }.count, 3600)
+        XCTAssertEqual(try b.diff(with: a).regions.first?.kind, .removed)
+        XCTAssertThrowsError(try a.diff(with: b, options: DiffOptions(threshold: 0)))
+    }
+
+    func testLoader() throws {
+        var big = "0 0 1 RG "
+        var i = 0
+        while big.utf8.count < 300_000 { big += "\(i % 600) \(i * 7 % 800) m \(i * 3 % 600) \(i * 11 % 800) l S\n"; i += 1 }
+        let bytes = TestPDF.pages(["1 0 0 rg 100 100 200 200 re f", "0 1 0 rg 100 100 200 200 re f", big])
+        let whole = try open(bytes)
+        let loader = try Loader(context: context, length: UInt64(bytes.count))
+        func serve() throws -> Bool {
+            let need = try loader.needed
+            for r in need { try loader.add(bytes.subdata(in: Int(r.lowerBound)..<Int(r.upperBound)), at: r.lowerBound) }
+            return !need.isEmpty
+        }
+        var doc: Document?
+        for _ in 0..<32 {
+            doc = try loader.open()
+            if doc != nil { break }
+            if !(try serve()) { break }
+        }
+        let d = try XCTUnwrap(doc)
+        XCTAssertThrowsError(try d.page(2)) { XCTAssertEqual(($0 as? LaminaError)?.status, .pending) }
+        for _ in 0..<32 where !(try d.isPageReady(1)) { if !(try serve()) { break } }
+        XCTAssertTrue(try d.isPageReady(1))
+        XCTAssertLessThan(try loader.received, UInt64(bytes.count / 2))
+        XCTAssertEqual(try d.page(1).render(width: 60).pixels, try whole.page(1).render(width: 60).pixels)
+        try loader.add(bytes, at: 0)
+        XCTAssertTrue(try loader.isComplete)
+        XCTAssertTrue(try loader.needed.isEmpty)
+        XCTAssertTrue(try d.isPageReady(2))
+    }
+
+    func testDisplayProfile() throws {
+        let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData() as Data?)
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)?.copyICCData() as Data?)
+        XCTAssertTrue(try DisplayProfile(icc: srgb).isSRGB)
+        let display = try DisplayProfile(icc: p3)
+        XCTAssertFalse(try display.isSRGB)
+        let red = try display.color(0xFF0000)
+        XCTAssertLessThan(abs(Int(red >> 16) - 0xEA), 4)
+        XCTAssertEqual(try display.color(0xFFFFFF), 0xFFFFFF)
+        let doc = try open(TestPDF.pages(["1 0 0 rg 0 0 600 800 re f"]))
+        let bm = try doc.page(0).render(width: 10, display: display)
+        XCTAssertLessThan(abs(Int(bm.pixels[0]) - Int(red >> 16)), 2)
+        XCTAssertThrowsError(try DisplayProfile(icc: Data(count: 200)))
+    }
+
+    func testMeasurement() throws {
+        let vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) "
+            + "/Measure << /Type /Measure /Subtype /RL /R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] "
+            + "/A [<< /U (sq ft) /C 0.25 >>] >> >> << /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << "
+            + "/Type /Measure /Subtype /GEO /LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]"
+        let doc = try open(TestPDF.build(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] \(vp) >>"]))
+        let page = try doc.page(0)
+        let vps = try page.viewports()
+        XCTAssertEqual(vps.count, 2)
+        XCTAssertEqual(vps[0].kind, .scale); XCTAssertEqual(vps[0].ratio, "1 in = 36 ft"); XCTAssertEqual(vps[1].lengthUnits, "km")
+        XCTAssertEqual(try page.viewport(atX: 400, y: 400), 1)
+        let len = try page.measureLength([(0, 0), (30, 40)])
+        XCTAssertEqual(len.kind, .scale); XCTAssertEqual(len.value, 25, accuracy: 1e-9); XCTAssertEqual(len.units, "ft")
+        XCTAssertEqual(try page.measureArea([(0, 0), (30, 0), (30, 40)]).value, 150, accuracy: 1e-9)
+        let p = try page.measurePoint(x: 450, y: 700)
+        XCTAssertEqual(p.kind, .geo); XCTAssertEqual(p.latitude, 41, accuracy: 1e-9); XCTAssertEqual(p.longitude, 2.5, accuracy: 1e-9)
+        let q = try page.point(latitude: 40.5, longitude: 2.5, viewport: 1)
+        XCTAssertEqual(q.x, 450, accuracy: 1e-9); XCTAssertEqual(q.y, 500, accuracy: 1e-9)
+        XCTAssertEqual(try page.measureLength([(300, 700), (300, 300)]).value, 111.0443, accuracy: 0.0005)
     }
 }

@@ -242,6 +242,57 @@ int main(void) {
         CHECK(lp_page_image_count(page) == 0);
         lp_page_image_init(&im);
         CHECK(lp_page_get_image(page, 0, &im) == LP_ERR_ARGUMENT);
+        {   /* object at a point: the red half of page 1, nothing on the right */
+            lp_object_info oi;
+            lp_object_info_init(&oi);
+            CHECK(lp_page_object_at(page, 50, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_PATH);
+            CHECK(oi.filled && !oi.stroked && oi.fill_color == 0xffff0000u && oi.layer == NULL && oi.font == NULL);
+            CHECK(lp_page_object_at(page, 150, 50, 0, &oi) == LP_OK && oi.kind == LP_OBJECT_NONE);
+            CHECK(lp_page_object_at(NULL, 0, 0, 0, &oi) == LP_ERR_ARGUMENT);
+        }
+        {   /* measurement: no viewports, so page units */
+            lp_measure me;
+            const double xy[] = {0, 0, 3, 4, 3, 0};
+            lp_measure_init(&me);
+            CHECK(lp_page_viewport_count(page) == 0 && lp_page_viewport_at(page, 10, 10) == -1);
+            CHECK(lp_page_measure_length(page, xy, 2, &me) == LP_OK && me.viewport == -1 && me.value == 5);
+            CHECK(lp_page_measure_area(page, xy, 3, &me) == LP_OK && me.value == 6);
+        }
+        {   /* snapping: the red square's corner and its edge's middle */
+            lp_snap sn;
+            lp_snap_init(&sn);
+            CHECK(lp_page_snap(page, 98, 97, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_ENDPOINT && sn.x == 100 && sn.y == 100);
+            CHECK(lp_page_snap(page, 101, 52, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_MIDPOINT && sn.x == 100 && sn.y == 50);
+            CHECK(lp_page_snap(page, 150, 150, 5, 0, &sn) == LP_OK && sn.kind == LP_SNAP_NONE);
+        }
+        {   /* visual diff: a page against itself */
+            lp_diff* df = NULL;
+            lp_diff_info di;
+            lp_diff_region dr;
+            lp_diff_options dopt;
+            unsigned char row[1];
+            lp_diff_options_init(&dopt);
+            dopt.resolution = 0.5;
+            CHECK(lp_page_diff(page, page, &dopt, &df) == LP_OK && df != NULL);
+            lp_diff_info_init(&di);
+            CHECK(lp_diff_get_info(df, &di) == LP_OK && di.regions == 0 && di.pixels == 0 && di.width > 0);
+            CHECK(lp_diff_count(df) == 0);
+            lp_diff_region_init(&dr);
+            CHECK(lp_diff_get(df, 0, &dr) == LP_ERR_ARGUMENT);
+            CHECK(lp_diff_mask(df, row, 0) == LP_ERR_ARGUMENT);
+            lp_diff_close(df);
+            CHECK(lp_page_diff(page, NULL, NULL, &df) == LP_ERR_ARGUMENT && df == NULL);
+        }
+        {   /* content box: the red half */
+            lp_content_box_options cb;
+            double cbox[4];
+            lp_content_box_options_init(&cb);
+            CHECK(lp_page_content_box(page, &cb, cbox) == LP_OK);
+            CHECK(cbox[0] == 0 && cbox[1] == 0 && cbox[2] == 100 && cbox[3] == 100);
+            CHECK(lp_page_content_box(page, NULL, cbox) == LP_OK && cbox[2] == 100);
+            cb.threshold = 300;
+            CHECK(lp_page_content_box(page, &cb, cbox) == LP_ERR_ARGUMENT);
+        }
         if (lp_page_text(page, &tx) == LP_OK) {
             lp_text_block_init(&blk);
             CHECK(lp_text_get_block(tx, lp_text_block_count(tx), &blk) == LP_ERR_ARGUMENT);
@@ -370,6 +421,33 @@ int main(void) {
         lp_page_close(p2);
         lp_document_close(doc);
         lp_cancel_destroy(cancel);
+    }
+
+    /* loading in pieces: the ranges asked for, handed in until the document and its second page are in */
+    {
+        lp_loader* ld = NULL;
+        lp_byte_range need[64];
+        int k, rounds = 0;
+        size_t n, i;
+        lp_status st;
+        doc = NULL;
+        CHECK(lp_loader_create(ctx, g_pdfLen, &ld) == LP_OK && ld != NULL);
+        for (k = 0; k < 2; ++k) {
+            for (;;) {
+                st = k == 0 ? lp_loader_open(ld, NULL, &doc) : lp_document_page_ready(doc, 1);
+                if (st != LP_ERR_PENDING) break;
+                n = lp_loader_needed(ld, need, 64);
+                if (n == 0 || n > 64 || ++rounds > 32) break;
+                for (i = 0; i < n; ++i)
+                    CHECK(lp_loader_add(ld, need[i].offset, g_pdf + need[i].offset, (size_t)need[i].length) == LP_OK);
+            }
+            CHECK(st == LP_OK);
+        }
+        CHECK(doc != NULL && rounds > 0 && lp_loader_received(ld) <= g_pdfLen);
+        CHECK(lp_loader_add(ld, g_pdfLen, "x", 1) == LP_ERR_ARGUMENT);
+        lp_loader_destroy(ld);
+        if (doc) lp_document_close(doc);
+        doc = NULL;
     }
 
     /* render intents: defaults, and pages without annotations or layers drawn alike for every intent */

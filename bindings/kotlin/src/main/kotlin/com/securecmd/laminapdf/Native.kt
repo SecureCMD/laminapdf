@@ -128,6 +128,15 @@ internal object Native {
     ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)
+    @JvmStatic external fun pageViewportCount(handle: Long): Int
+    @JvmStatic external fun pageViewportGet(handle: Long, index: Int, box: DoubleArray, strings: Array<String?>): Int
+    @JvmStatic external fun pageViewportAt(handle: Long, x: Double, y: Double): Int
+    @JvmStatic external fun pageMeasurePoint(handle: Long, x: Double, y: Double, out: DoubleArray): Int
+    @JvmStatic external fun pageGeoToPoint(handle: Long, viewport: Int, lat: Double, lon: Double, out: DoubleArray)
+    @JvmStatic external fun pageMeasure(handle: Long, xy: DoubleArray, area: Boolean, out: DoubleArray): String
+    @JvmStatic external fun pageSnap(handle: Long, x: Double, y: Double, radius: Double, kinds: Int, out: DoubleArray): Int
+    @JvmStatic external fun pageObjectAt(handle: Long, x: Double, y: Double, tolerance: Double, ints: IntArray, doubles: DoubleArray, strings: Array<String?>)
+    @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int
@@ -142,12 +151,28 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long,
+        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
+    @JvmStatic external fun pageDiff(a: Long, b: Long, doubles: DoubleArray, ints: IntArray, cancel: Long): Long
+    @JvmStatic external fun diffData(handle: Long): DoubleArray
+    @JvmStatic external fun diffMask(handle: Long, out: ByteArray)
+    @JvmStatic external fun diffClose(handle: Long)
+    @JvmStatic external fun loaderCreate(context: Long, length: Long): Long
+    @JvmStatic external fun loaderDestroy(handle: Long)
+    @JvmStatic external fun loaderAdd(handle: Long, offset: Long, data: ByteArray, from: Int, count: Int)
+    @JvmStatic external fun loaderNeeded(handle: Long): LongArray
+    @JvmStatic external fun loaderReceived(handle: Long): Long
+    @JvmStatic external fun loaderOpen(handle: Long, password: ByteArray?): Long
+    @JvmStatic external fun documentPageReady(handle: Long, index: Int): Boolean
+    @JvmStatic external fun displayProfileCreate(icc: ByteArray): Long
+    @JvmStatic external fun displayProfileDestroy(handle: Long)
+    @JvmStatic external fun displayProfileName(handle: Long): String
+    @JvmStatic external fun displayProfileIsSrgb(handle: Long): Boolean
+    @JvmStatic external fun displayColor(handle: Long, rgb: Int): Int
 
     @JvmStatic external fun viewCreate(
         document: Long, settings: IntArray, memoryBudget: Long, listener: WakeListener?,
@@ -155,7 +180,7 @@ internal object Native {
     @JvmStatic external fun viewDestroy(handle: Long)
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
     @JvmStatic external fun viewSetRender(
-        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long,
+        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
     )
     @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
     @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed

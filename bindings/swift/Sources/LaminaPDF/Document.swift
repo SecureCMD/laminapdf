@@ -194,6 +194,15 @@ public final class Document: @unchecked Sendable {
         return []
     }
 
+    /// Whether page `index` and all it draws with have arrived (always, for a document not opened from a
+    /// `Loader`); when not, the missing ranges are added to `Loader.needed`.
+    public func isPageReady(_ index: Int) throws -> Bool {
+        let s = lp_document_page_ready(try handle.get(), Int32(index))
+        if s == LP_ERR_PENDING { return false }
+        try check(s)
+        return true
+    }
+
     /// The geometry of page `index` without interpreting the page.
     public func pageBox(_ index: Int) throws -> PageBox {
         var b = lp_page_box()

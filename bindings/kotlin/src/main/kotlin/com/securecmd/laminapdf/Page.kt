@@ -8,6 +8,121 @@ import java.nio.ByteBuffer
  * A page's crop box (or media box) in page units, 1/72 inch, and its clockwise rotation (0, 90, 180 or 270).
  * The matrices map page units to bitmap pixels: x' = a x + c y + e, y' = b x + d y + f, as [a, b, c, d, e, f].
  */
+/** A rectangle in page units, 1/72 inch. */
+data class PageRect(val x0: Double, val y0: Double, val x1: Double, val y1: Double)
+
+/** How a viewport measures: nothing (page units), a scale, or a map's coordinates. */
+enum class MeasureKind(val code: Int) {
+    NONE(0), SCALE(1), GEO(2);
+
+    companion object {
+        fun of(code: Int) = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+/**
+ * A region of a page with its own measurement ([Page.viewports]). [ratio]: a scale as the file writes it;
+ * [units]: a scale's coordinate units; [crs]: a map's coordinate system (WKT or EPSG:n).
+ */
+data class PageViewport(
+    val index: Int,
+    val name: String,
+    val kind: MeasureKind,
+    val bounds: PageRect,
+    val ratio: String,
+    val units: String,
+    val lengthUnits: String,
+    val areaUnits: String,
+    val crs: String,
+)
+
+/** A page point in its viewport's measurement ([Page.measurePoint]): [x], [y] for a scale, degrees for a map. */
+data class MeasurePoint(val viewport: Int?, val kind: MeasureKind, val x: Double, val y: Double, val latitude: Double, val longitude: Double)
+
+/** A length or an area ([Page.measureLength], [Page.measureArea]); [viewport] null: page units. */
+data class Measurement(val viewport: Int?, val kind: MeasureKind, val value: Double, val units: String)
+
+/**
+ * How [Page.diff] compares: [resolution] pixels per page unit; [threshold] 1-255, the channel difference that
+ * counts; [antialias]: edges moved by less than a pixel and smoothing are not differences; differences about [merge]
+ * page units apart form one region; regions under [minPixels] are left out; [maxShift] page units the second page
+ * may be moved by, as a whole, to line it up.
+ */
+data class DiffOptions(
+    val resolution: Double = 2.0,
+    val threshold: Int = 32,
+    val antialias: Boolean = true,
+    val merge: Double = 6.0,
+    val minPixels: Int = 3,
+    val maxShift: Double = 0.0,
+    val cancel: CancelToken? = null,
+)
+
+/** What changed in a region ([PageDiff.regions]); also the values of [PageDiff.mask]. */
+enum class DiffKind(val code: Int) {
+    SAME(0),
+
+    /** Darker in the first page: drawn there, gone from the second. */
+    REMOVED(1),
+
+    /** Darker in the second page. */
+    ADDED(2),
+
+    /** A colour changed, or a region with both. */
+    CHANGED(3),
+    ;
+
+    internal companion object {
+        fun of(code: Int) = entries.firstOrNull { it.code == code } ?: CHANGED
+    }
+}
+
+/** A region that differs, in the first page's units; [pixels] that differ in it. */
+data class DiffRegion(val x0: Double, val y0: Double, val x1: Double, val y1: Double, val kind: DiffKind, val pixels: Int)
+
+/**
+ * Two pages compared as drawn ([Page.diff]). [mask] holds [width] x [height] [DiffKind] codes, rows top to bottom,
+ * starting at the first page's crop box corner [x0], [y1] (left, top), [resolution] pixels per page unit; the second
+ * page was moved by [dx], [dy] page units; [regions] largest first.
+ */
+class PageDiff internal constructor(
+    val width: Int,
+    val height: Int,
+    val resolution: Double,
+    val x0: Double,
+    val y1: Double,
+    val dx: Double,
+    val dy: Double,
+    val pixels: Long,
+    val regions: List<DiffRegion>,
+    val mask: ByteArray,
+)
+
+/** A point to snap to ([Page.snap]), in page units; [distance] from the point asked about. */
+data class SnapPoint(val kind: Kind, val x: Double, val y: Double, val distance: Double) {
+    enum class Kind(val code: Int) { ENDPOINT(1), INTERSECTION(2), MIDPOINT(4), ON_PATH(8) }
+}
+
+/**
+ * What a page shows at a point ([Page.objectAt]). Colours are 0xAARRGGBB as drawn (A: opacity); [lineWidth] is in
+ * page units (0: the thinnest line the device can draw); [layer] is the innermost layer the object is in; [font] the
+ * font of text; [mcid] the marked-content id in the page's content.
+ */
+data class PageObject(
+    val kind: Kind,
+    val filled: Boolean,
+    val stroked: Boolean,
+    val fillColor: Int,
+    val strokeColor: Int,
+    val lineWidth: Double,
+    val bounds: PageRect,
+    val layer: String?,
+    val font: String?,
+    val mcid: Int?,
+) {
+    enum class Kind(val code: Int) { PATH(1), TEXT(2), IMAGE(3), SHADING(4) }
+}
+
 data class PageBox(val x0: Double, val y0: Double, val x1: Double, val y1: Double, val rotate: Int) {
     /** Width as displayed, with the rotation. */
     val width: Double
@@ -129,6 +244,7 @@ class PageImage(
  * @property nightImages which images [Look.NIGHT] and [paper] act on
  * @property scanBold 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so
  *   that light text on the dark page keeps its weight
+ * @property display the colours converted for this display ([DisplayProfile]); null: sRGB
  *
  * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
@@ -149,6 +265,7 @@ data class RenderOptions(
     val ditherY: Int = 0,
     val nightImages: NightImages = NightImages.AUTO,
     val scanBold: Int = 50,
+    val display: DisplayProfile? = null,
 ) {
     internal fun lookValues() = intArrayOf(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
@@ -237,6 +354,121 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
             return PageBox.of(v)
         }
 
+    /** The page's viewports: regions with their own measurement (a scale, or a map's coordinates). */
+    fun viewports(): List<PageViewport> = withHandle { h ->
+        (0 until Native.pageViewportCount(h)).map { i ->
+            val b = DoubleArray(4)
+            val str = arrayOfNulls<String>(6)
+            val k = Native.pageViewportGet(h, i, b, str)
+            PageViewport(i, str[0] ?: "", MeasureKind.of(k), PageRect(b[0], b[1], b[2], b[3]), str[1] ?: "", str[2] ?: "",
+                str[3] ?: "", str[4] ?: "", str[5] ?: "")
+        }
+    }
+
+    /** The index of the viewport measuring [x], [y] (page units); where viewports overlap, the last one. */
+    fun viewportAt(x: Double, y: Double): Int? = withHandle { Native.pageViewportAt(it, x, y) }.takeIf { it >= 0 }
+
+    /** What [x], [y] (page units) is in its viewport's measurement: scaled coordinates, or latitude and longitude. */
+    fun measurePoint(x: Double, y: Double): MeasurePoint {
+        val d = DoubleArray(5)
+        val k = withHandle { Native.pageMeasurePoint(it, x, y, d) }
+        return MeasurePoint(d[4].toInt().takeIf { it >= 0 }, MeasureKind.of(k), d[0], d[1], d[2], d[3])
+    }
+
+    /** The page point (x, y) at a latitude and longitude, in the map viewport [viewport]. */
+    fun pointAt(latitude: Double, longitude: Double, viewport: Int): Pair<Double, Double> {
+        val d = DoubleArray(2)
+        withHandle { Native.pageGeoToPoint(it, viewport, latitude, longitude, d) }
+        return d[0] to d[1]
+    }
+
+    /** The length of the polyline through [xy] (x0, y0, x1, y1, …; page units), in the first point's viewport. */
+    fun measureLength(xy: DoubleArray): Measurement = measure(xy, false)
+
+    /** The area of the polygon [xy] (at least 3 points). */
+    fun measureArea(xy: DoubleArray): Measurement = measure(xy, true)
+
+    private fun measure(xy: DoubleArray, area: Boolean): Measurement {
+        val d = DoubleArray(3)
+        val units = withHandle { Native.pageMeasure(it, xy, area, d) }
+        return Measurement(d[1].toInt().takeIf { it >= 0 }, MeasureKind.of(d[2].toInt()), d[0], units)
+    }
+
+    /**
+     * The point of the page's vector paths to snap [x], [y] (page units) to, within [radius] page units: the
+     * nearest endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a
+     * path. Only visible geometry counts; [kinds] limits the kinds allowed. Null when nothing is within the radius.
+     */
+    fun snap(x: Double, y: Double, radius: Double, kinds: Set<SnapPoint.Kind> = SnapPoint.Kind.entries.toSet()): SnapPoint? {
+        val d = DoubleArray(3)
+        val mask = kinds.fold(0) { m, k -> m or k.code }
+        if (mask == 0) return null
+        val k = withHandle { Native.pageSnap(it, x, y, radius, mask, d) }
+        val kind = SnapPoint.Kind.entries.firstOrNull { it.code == k } ?: return null
+        return SnapPoint(kind, d[0], d[1], d[2])
+    }
+
+    /**
+     * This page compared with [other] (which may come from another document, such as a revision) as drawn: both
+     * rendered at the same scale without their rotation, crop boxes aligned at the top left.
+     */
+    fun diff(other: Page, options: DiffOptions = DiffOptions()): PageDiff = withHandle { a ->
+        other.withHandle { b ->
+            val h = withCancel(options.cancel) { c ->
+                Native.pageDiff(
+                    a, b, doubleArrayOf(options.resolution, options.merge, options.maxShift),
+                    intArrayOf(options.threshold, if (options.antialias) 1 else 0, options.minPixels), c,
+                )
+            }
+            try {
+                val d = Native.diffData(h)
+                val w = d[0].toInt()
+                val ht = d[1].toInt()
+                val mask = ByteArray(w * ht)
+                Native.diffMask(h, mask)
+                val regions = (0 until (d.size - 8) / 6).map { i ->
+                    val o = 8 + 6 * i
+                    DiffRegion(d[o], d[o + 1], d[o + 2], d[o + 3], DiffKind.of(d[o + 4].toInt()), d[o + 5].toInt())
+                }
+                PageDiff(w, ht, d[2], d[3], d[4], d[5], d[6], d[7].toLong(), regions, mask)
+            } finally {
+                Native.diffClose(h)
+            }
+        }
+    }
+
+    /**
+     * What the page shows on top at [x], [y] (page units), within [tolerance] page units: the last object drawn
+     * there, through forms, inside its clips; hidden layers are left out. Null when there is nothing.
+     */
+    fun objectAt(x: Double, y: Double, tolerance: Double = 0.0): PageObject? {
+        val i = IntArray(6)
+        val d = DoubleArray(5)
+        val str = arrayOfNulls<String>(2)
+        withHandle { Native.pageObjectAt(it, x, y, tolerance, i, d, str) }
+        val kind = PageObject.Kind.entries.firstOrNull { it.code == i[0] } ?: return null
+        return PageObject(kind, i[1] != 0, i[2] != 0, i[3], i[4], d[0], PageRect(d[1], d[2], d[3], d[4]), str[0], str[1],
+            if (i[5] >= 0) i[5] else null)
+    }
+
+    /**
+     * The smallest rectangle (page units, like [box]) holding what the page draws apart from its background,
+     * the colour most common along the page's edge: white margins, white fills and a scan's paper are left out.
+     * Null when the page shows nothing else. [resolution] is in pixels per page unit (1 = 72 dpi); [threshold]
+     * (1-255) is how far from the background a colour must be to count; rows and columns with less content
+     * than [minSize] page units count as margin (specks on scans).
+     */
+    fun contentBox(
+        resolution: Double = 1.0,
+        threshold: Int = 24,
+        minSize: Double = 2.0,
+        cancel: CancelToken? = null,
+    ): PageRect? {
+        val v = DoubleArray(4)
+        withHandle { h -> withCancel(cancel) { c -> Native.pageContentBox(h, resolution, threshold, minSize, c, v) } }
+        return if (v[0] == v[2] || v[1] == v[3]) null else PageRect(v[0], v[1], v[2], v[3])
+    }
+
     /** The page's edit generation when it was loaded (see [Document.pageGeneration]). */
     val generation: Long
         get() = withHandle { Native.pageGeneration(it) }
@@ -295,10 +527,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         withHandle { h ->
             withCancel(options.cancel) { c ->
                 withLayers(options.layers) { l ->
-                    Native.pageRender(
-                        h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, options.lookValues(), c, l,
-                    )
+                    withDisplay(options.display) { d ->
+                        Native.pageRender(
+                            h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
+                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                        )
+                    }
                 }
             }
         }
@@ -322,10 +556,12 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         withHandle { h ->
             withCancel(options.cancel) { c ->
                 withLayers(options.layers) { l ->
-                    Native.pageRenderBuffer(
-                        h, buffer, width, height, stride, options.format.code, matrix, options.background,
-                        options.threads, options.thinLines, options.lookValues(), c, l,
-                    )
+                    withDisplay(options.display) { d ->
+                        Native.pageRenderBuffer(
+                            h, buffer, width, height, stride, options.format.code, matrix, options.background,
+                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                        )
+                    }
                 }
             }
         }

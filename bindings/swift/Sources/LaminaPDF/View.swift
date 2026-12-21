@@ -100,17 +100,20 @@ public final class View: @unchecked Sendable {
     ///     layers alive and reads their state as it renders; they must not be closed while it uses them.
     ///   - look: night mode, paper tint, darker text, contrast and levels of grey. `ditherX` and `ditherY` are
     ///     set by the view for each tile.
+    ///   - display: the colours converted for this display; nil for sRGB. The view keeps its own reference.
     public func setRender(background: UInt32 = 0xFFFF_FFFF, thinLinesByCoverage: Bool = false, layers: Layers? = nil,
-                          look: RenderLook = RenderLook()) throws {
+                          look: RenderLook = RenderLook(), display: DisplayProfile? = nil) throws {
         var p = lp_render_params()
         lp_render_params_init(&p)
         p.background = background
         p.thin_lines = thinLinesByCoverage ? 1 : 0
         try look.apply(to: &p)
         let layerState = try layers?.handle.get()
+        let displayState = try display?.handle.get()
         try locked { v in
             p.layers = layerState
-            try check(lp_view_set_render(v, &p))
+            p.display = displayState
+            try withExtendedLifetime(display) { try check(lp_view_set_render(v, &p)) }
             renderLayers = layers
         }
     }

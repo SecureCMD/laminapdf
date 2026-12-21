@@ -151,7 +151,12 @@ endforeach()
 if(CMAKE_SYSTEM_NAME MATCHES "iOS|tvOS|visionOS" AND NOT CMAKE_SYSTEM_PROCESSOR)
   list(APPEND _tj_args -DCMAKE_SYSTEM_PROCESSOR=aarch64)  # its SIMD selection needs it
 endif()
-if(CMAKE_OSX_ARCHITECTURES)
+# libjpeg-turbo builds one architecture at a time: several Apple architectures are built apart and joined.
+list(LENGTH CMAKE_OSX_ARCHITECTURES _tj_narch)
+set(_tj_archs "")
+if(APPLE AND _tj_narch GREATER 1)
+  set(_tj_archs ${CMAKE_OSX_ARCHITECTURES})
+elseif(CMAKE_OSX_ARCHITECTURES)
   list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
 endif()
 # A NASM assembler from the toolchain that cannot be started on this host: no SIMD code.
@@ -162,22 +167,49 @@ if(CMAKE_CROSSCOMPILING AND CMAKE_ASM_NASM_COMPILER)
     list(APPEND _tj_args -DWITH_SIMD=OFF)
   endif()
 endif()
-ExternalProject_Add(libjpeg_turbo_ext
-  URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz
-  URL_HASH SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
-  CMAKE_ARGS
-    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-    -DCMAKE_INSTALL_PREFIX=${_tj_prefix}
-    -DCMAKE_INSTALL_LIBDIR=lib
-    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-    ${_tj_args}
-    -DENABLE_SHARED=OFF
-    -DWITH_TURBOJPEG=ON
-    -DWITH_TOOLS=OFF
-    -DWITH_TESTS=OFF
-    -DREQUIRE_SIMD=OFF
-  BUILD_BYPRODUCTS ${_tj_lib})
+set(_tj_url https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz)
+set(_tj_hash SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf)
+set(_tj_common
+  -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+  -DCMAKE_INSTALL_LIBDIR=lib
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+  ${_tj_args}
+  -DENABLE_SHARED=OFF
+  -DWITH_TURBOJPEG=ON
+  -DWITH_TOOLS=OFF
+  -DWITH_TESTS=OFF
+  -DREQUIRE_SIMD=OFF)
+if(NOT _tj_archs)
+  ExternalProject_Add(libjpeg_turbo_ext
+    URL ${_tj_url}
+    URL_HASH ${_tj_hash}
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_tj_prefix} ${_tj_common}
+    BUILD_BYPRODUCTS ${_tj_lib})
+else()
+  set(_tj_parts "")
+  set(_tj_steps "")
+  list(GET _tj_archs 0 _tj_first)
+  foreach(_tj_arch IN LISTS _tj_archs)
+    set(_tj_p ${_tj_prefix}-${_tj_arch})
+    ExternalProject_Add(libjpeg_turbo_ext_${_tj_arch}
+      URL ${_tj_url}
+      URL_HASH ${_tj_hash}
+      DOWNLOAD_EXTRACT_TIMESTAMP ON
+      CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_tj_p} ${_tj_common}
+        -DCMAKE_OSX_ARCHITECTURES=${_tj_arch} -DCMAKE_SYSTEM_PROCESSOR=${_tj_arch}
+      BUILD_BYPRODUCTS ${_tj_p}/lib/libturbojpeg.a)
+    list(APPEND _tj_parts ${_tj_p}/lib/libturbojpeg.a)
+    list(APPEND _tj_steps libjpeg_turbo_ext_${_tj_arch})
+  endforeach()
+  add_custom_command(OUTPUT ${_tj_lib}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${_tj_prefix}/lib
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${_tj_prefix}-${_tj_first}/include ${_tj_prefix}/include
+    COMMAND lipo -create ${_tj_parts} -output ${_tj_lib}
+    DEPENDS ${_tj_steps} ${_tj_parts}
+    VERBATIM)
+  add_custom_target(libjpeg_turbo_ext DEPENDS ${_tj_lib})
+endif()
 file(MAKE_DIRECTORY ${_tj_prefix}/include)
 add_library(lamina_turbojpeg STATIC IMPORTED GLOBAL)
 set_target_properties(lamina_turbojpeg PROPERTIES IMPORTED_LOCATION ${_tj_lib}

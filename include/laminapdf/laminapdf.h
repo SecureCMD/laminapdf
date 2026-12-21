@@ -63,7 +63,8 @@ typedef enum lp_status {
     LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
     LP_ERR_MEMORY = 6,
     LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
-    LP_ERR_READ_ONLY = 8    /* the document takes no edits or saves (damaged, or not permitted)          */
+    LP_ERR_READ_ONLY = 8,   /* the document takes no edits or saves (damaged, or not permitted)          */
+    LP_ERR_PENDING = 9      /* bytes of a document opened from a loader have not arrived yet (lp_loader) */
 } lp_status;
 
 /* Description of the last failure on the calling thread. Valid until the next call on this thread. */
@@ -124,6 +125,43 @@ LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reade
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */
 LP_API void lp_document_close(lp_document* doc);
+
+/* ---- loading in pieces ------------------------------------------------------------------------------ */
+
+/* A document whose bytes arrive in pieces, in any order: a remote file read with range requests. The app
+   fetches the byte ranges the engine asks for and hands them in; the document opens, and each page can be
+   loaded, as soon as its own bytes are in, before the rest of the file. Linearized files open with their
+   first page in one request.
+
+   Loop: lp_loader_open (or lp_document_page_ready) returns LP_ERR_PENDING; lp_loader_needed lists the
+   ranges to fetch; lp_loader_add hands them in; call again. Until the whole file is in, functions of the
+   document that read beyond one page (search, outline, forms, signatures, saving...) return LP_ERR_PENDING
+   and ask for the whole file; lp_page_load returns it for a page not ready. A view (lp_view) leaves pages
+   not ready without tiles: update it again once their bytes are in. */
+typedef struct lp_loader lp_loader;
+
+typedef struct lp_byte_range {
+    uint64_t offset;
+    uint64_t length;
+} lp_byte_range;
+
+/* length: the size of the file in bytes. */
+LP_API lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out);
+/* Documents opened from the loader keep the bytes already received. */
+LP_API void lp_loader_destroy(lp_loader* loader);
+/* Any thread. Bytes of the file at 'offset'; any already received are ignored. */
+LP_API lp_status lp_loader_add(lp_loader* loader, uint64_t offset, const void* data, size_t count);
+/* The ranges asked for and not received yet, in file order. Fills up to max (out may be NULL with max 0)
+   and returns how many there are. */
+LP_API size_t lp_loader_needed(lp_loader* loader, lp_byte_range* out, size_t max);
+/* Bytes received so far; the whole file is in when it equals the length. */
+LP_API uint64_t lp_loader_received(lp_loader* loader);
+/* Opens the document from the bytes received. LP_ERR_PENDING: more are needed (lp_loader_needed). Other
+   errors as lp_document_open_file. May be called again after LP_OK for another handle. */
+LP_API lp_status lp_loader_open(lp_loader* loader, const char* password, lp_document** out);
+/* LP_OK when page 'index' and all it draws with are in (always, for a document not opened from a loader);
+   LP_ERR_PENDING asks for the rest (lp_loader_needed). */
+LP_API lp_status lp_document_page_ready(lp_document* doc, int index);
 
 typedef struct lp_document_info {
     uint32_t size;
@@ -351,6 +389,22 @@ typedef struct lp_bitmap {
     lp_pixel_format format;
 } lp_bitmap;
 
+/* A display's colour profile: pages are drawn in sRGB and, with a profile, converted to the display's colours
+   in one step. Created from the profile the system gives for the screen (an ICC profile, RGB); the app keeps
+   showing the result as plain (SDR) content, so that on HDR or EDR screens white stays at the reference white. */
+typedef struct lp_display_profile lp_display_profile;
+
+LP_API lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out);
+LP_API void lp_display_profile_destroy(lp_display_profile* profile);
+/* The profile's description, as it names itself. Valid while the profile exists. */
+LP_API const char* lp_display_profile_name(const lp_display_profile* profile);
+/* 1 when the display is sRGB, so that nothing changes. */
+LP_API int lp_display_profile_is_srgb(const lp_display_profile* profile);
+/* One colour, 0xRRGGBB, as the display needs it: for what the app draws around pages. */
+LP_API uint32_t lp_display_color(const lp_display_profile* profile, uint32_t rgb);
+/* A bitmap the app drew itself (sRGB) converted in place. */
+LP_API lp_status lp_display_apply(const lp_display_profile* profile, lp_bitmap* bitmap);
+
 typedef struct lp_render_params {
     uint32_t size;
     double matrix[6];     /* page units -> bitmap pixels: x' = a x + c y + e, y' = b x + d y + f          */
@@ -376,6 +430,8 @@ typedef struct lp_render_params {
     int night_images;     /* LP_NIGHT_IMAGES_*: which images LP_LOOK_NIGHT and paper act on                */
     int scan_bold;        /* 0-100: on a scanned page shown inverted, dark strokes widened by up to one    */
                           /* pixel first, so that light text on the dark page keeps its weight (default 50) */
+    const lp_display_profile* display; /* optional: the colours converted for this display; NULL: sRGB.  */
+                          /* A view keeps its own reference: the profile may be destroyed after the call. */
 } lp_render_params;
 
 enum {
@@ -425,6 +481,196 @@ typedef struct lp_page_image {
 LP_API void lp_page_image_init(lp_page_image* image);
 LP_API int lp_page_image_count(const lp_page* page);
 LP_API lp_status lp_page_get_image(const lp_page* page, int index, lp_page_image* out);
+
+/* ---- objects at a point ---------------------------------------------------------------------------- */
+
+typedef enum lp_object_kind {
+    LP_OBJECT_NONE = 0,
+    LP_OBJECT_PATH = 1,    /* a filled or stroked vector path                                                   */
+    LP_OBJECT_TEXT = 2,    /* a run of text                                                                     */
+    LP_OBJECT_IMAGE = 3,
+    LP_OBJECT_SHADING = 4  /* a smooth shading painted over an area                                             */
+} lp_object_kind;
+
+typedef struct lp_object_info {
+    uint32_t size;
+    int kind;               /* lp_object_kind                                                                  */
+    int filled, stroked;    /* paths and text: painted with the fill colour, with the stroke colour            */
+    uint32_t fill_color;    /* 0xAARRGGBB as drawn (A: opacity); paths and text                                */
+    uint32_t stroke_color;  /* 0xAARRGGBB as drawn; stroked paths                                              */
+    double line_width;      /* stroked paths: page units; 0 = the thinnest line the device can draw            */
+    double x0, y0, x1, y1;  /* bounding box in page units                                                      */
+    const char* layer;      /* the name of the innermost layer (optional content) the object is in; NULL when  */
+                            /* none. Valid while the page is open                                              */
+    const char* font;       /* text: the font's name; NULL otherwise. Valid while the page is open             */
+    int mcid;               /* marked-content id in the page's content (lp_struct_item), -1 when none          */
+} lp_object_info;
+
+LP_API void lp_object_info_init(lp_object_info* info);
+/* What the page shows on top at x, y (page units), within tolerance page units: the last object drawn there,
+   through forms, inside its clips; hidden layers are left out. kind is LP_OBJECT_NONE when there is nothing. */
+LP_API lp_status lp_page_object_at(const lp_page* page, double x, double y, double tolerance, lp_object_info* out);
+
+/* ---- snapping ---------------------------------------------------------------------------------------- */
+
+typedef enum lp_snap_kind {  /* also bits of the kinds asked for */
+    LP_SNAP_NONE = 0,
+    LP_SNAP_ENDPOINT = 1,      /* where a segment or curve of a path starts or ends                                */
+    LP_SNAP_INTERSECTION = 2,  /* where two paths, or a path and itself, cross or touch                            */
+    LP_SNAP_MIDPOINT = 4,      /* the middle of a straight segment or of a curve                                   */
+    LP_SNAP_ON_PATH = 8,       /* the nearest point on a path                                                      */
+    LP_SNAP_ALL = 15
+} lp_snap_kind;
+
+typedef struct lp_snap {
+    uint32_t size;
+    int kind;         /* lp_snap_kind; LP_SNAP_NONE when nothing is within the radius                            */
+    double x, y;      /* page units                                                                              */
+    double distance;  /* from the point asked about, page units                                                 */
+} lp_snap;
+
+LP_API void lp_snap_init(lp_snap* snap);
+/* The point of the page's vector paths to snap x, y (page units) to, within radius page units: the nearest
+   endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a path. kinds:
+   the lp_snap_kind bits allowed, 0 for all. Visible geometry only: hidden layers and what clips cut away are
+   left out; forms are looked into. */
+LP_API lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out);
+
+/* ---- measurement --------------------------------------------------------------------------------- */
+/* Viewports are regions of a page with their own measurement: a scale (drawings, plans) or geographic
+   coordinates (maps). Where viewports overlap, the last one counts. */
+
+typedef enum lp_measure_kind {
+    LP_MEASURE_NONE = 0,   /* no measurement: lengths and areas in page units                                 */
+    LP_MEASURE_SCALE = 1,  /* a scale: lengths and areas in the viewport's units                              */
+    LP_MEASURE_GEO = 2     /* geographic: latitude and longitude; lengths and areas on the Earth's ellipsoid   */
+} lp_measure_kind;
+
+typedef struct lp_page_viewport {
+    uint32_t size;
+    double x0, y0, x1, y1;       /* page units                                                                  */
+    const char* name;            /* "" when none                                                                */
+    int kind;                    /* lp_measure_kind                                                             */
+    const char* ratio;           /* scale: as the file writes it, e.g. "1 in = 10 ft"; "" otherwise             */
+    const char* units;           /* scale: the units of coordinates                                             */
+    const char* length_units;    /* scale: as the file names them; geo: m, km, ft, ft (US), mi or nmi          */
+    const char* area_units;      /* scale: as the file names them; geo: m², km², ha, ac, ft² or mi²            */
+    const char* crs;             /* geo: the coordinate system, as WKT or EPSG:n; "" when not given             */
+} lp_page_viewport;
+/* Strings are valid while the page is open. */
+
+LP_API void lp_page_viewport_init(lp_page_viewport* viewport);
+LP_API int lp_page_viewport_count(const lp_page* page);
+LP_API lp_status lp_page_viewport_get(const lp_page* page, int index, lp_page_viewport* out);
+/* The viewport measuring the point x, y (page units), or -1. */
+LP_API int lp_page_viewport_at(const lp_page* page, double x, double y);
+
+typedef struct lp_measure_point {
+    uint32_t size;
+    int viewport;    /* -1 when none                                                                            */
+    int kind;        /* lp_measure_kind; LP_MEASURE_NONE also outside the area a map is valid in               */
+    double x, y;     /* scale: coordinates in the viewport's units, from its origin                            */
+    double lat, lon; /* geo: degrees; north and east positive                                                  */
+} lp_measure_point;
+
+LP_API void lp_measure_point_init(lp_measure_point* point);
+/* What the point x, y (page units) is in its viewport's measurement. */
+LP_API lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out);
+/* The page point (page units) at latitude, longitude in a geo viewport. LP_ERR_ARGUMENT when the viewport is
+   not geographic. */
+LP_API lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y);
+
+typedef struct lp_measure {
+    uint32_t size;
+    int viewport;       /* whose measurement is used: the one of the first point; -1 when none            */
+    int kind;           /* lp_measure_kind                                                                */
+    double value;       /* the length or area in units                                                    */
+    const char* units;  /* "pt" or "pt²" without a viewport. Valid while the page is open                */
+} lp_measure;
+
+LP_API void lp_measure_init(lp_measure* measure);
+/* The length of the polyline through n points (xy: x0, y0, x1, y1, …; page units). */
+LP_API lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out);
+/* The area of the polygon of n points (at least 3). On a map, its edges are geodesics (shortest paths on the
+   ellipsoid). */
+LP_API lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out);
+
+/* ---- content box ------------------------------------------------------------------------------------ */
+
+typedef struct lp_content_box_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit looked at; default 1 (72 dpi); at most 4096 pixels a side   */
+    int threshold;      /* 1-255: a pixel is content when a channel differs from the background by more;    */
+                        /* default 24                                                                       */
+    double min_size;    /* page units: rows and columns with less content count as margin (specks on scans);*/
+                        /* default 2                                                                        */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_content_box_options;
+
+LP_API void lp_content_box_options_init(lp_content_box_options* options);
+/* The smallest rectangle x0, y0, x1, y1 (page units, within the crop box, like lp_page_box) holding what the
+   page draws apart from its background, the colour most common along the page's edge: white margins, white
+   fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
+LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
+
+/* ---- visual diff ------------------------------------------------------------------------------------ */
+
+/* Two pages compared as drawn: both rendered at the same scale without their rotation, crop boxes aligned at
+   the top left, and the pixels that differ grouped into regions. The pages may come from different documents,
+   for example two revisions (lp_document_open_revision). */
+typedef struct lp_diff lp_diff;
+
+typedef struct lp_diff_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit compared; default 2 (144 dpi); at most 8192 pixels a side   */
+    int threshold;      /* 1-255: a pixel differs when a channel differs by more; default 32                */
+    int antialias;      /* nonzero (default): a pixel matching one within a pixel of it in the other page is */
+                        /* not a difference (edges moved by less than a pixel, smoothing)                    */
+    double merge;       /* page units: differences about this close form one region; default 6              */
+    int min_pixels;     /* regions with fewer differing pixels are left out (specks); default 3             */
+    double max_shift;   /* page units: the second page may be moved by up to this, as a whole, to line it up */
+                        /* with the first (content shifted between versions); default 0                     */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_diff_options;
+
+LP_API void lp_diff_options_init(lp_diff_options* options);
+
+enum {
+    LP_DIFF_SAME = 0,
+    LP_DIFF_REMOVED = 1, /* darker in the first page: drawn there, gone from the second                       */
+    LP_DIFF_ADDED = 2,   /* darker in the second page                                                         */
+    LP_DIFF_CHANGED = 3  /* a colour changed, or a region with both                                           */
+};
+
+typedef struct lp_diff_info {
+    uint32_t size;
+    int width, height;  /* the mask, in pixels: both pages' extent, rows top to bottom                      */
+    double resolution;  /* pixels per page unit                                                             */
+    double x0, y1;      /* the first page's crop box corner the mask starts at (left, top), page units      */
+    double dx, dy;      /* page units the second page was moved by to line it up (see max_shift)           */
+    int64_t pixels;     /* pixels that differ                                                               */
+    int regions;        /* lp_diff_count                                                                    */
+} lp_diff_info;
+
+typedef struct lp_diff_region {
+    uint32_t size;
+    double x0, y0, x1, y1; /* in the first page's units                                                     */
+    int kind;              /* LP_DIFF_REMOVED, ADDED or CHANGED                                             */
+    int pixels;            /* pixels that differ in it                                                      */
+} lp_diff_region;
+
+/* options may be NULL. out is closed with lp_diff_close. */
+LP_API lp_status lp_page_diff(const lp_page* a, const lp_page* b, const lp_diff_options* options, lp_diff** out);
+LP_API void lp_diff_close(lp_diff* diff);
+LP_API void lp_diff_info_init(lp_diff_info* info);
+LP_API lp_status lp_diff_get_info(const lp_diff* diff, lp_diff_info* out);
+/* The regions, largest first. */
+LP_API int lp_diff_count(const lp_diff* diff);
+LP_API void lp_diff_region_init(lp_diff_region* region);
+LP_API lp_status lp_diff_get(const lp_diff* diff, int index, lp_diff_region* out);
+/* One byte per pixel, LP_DIFF_SAME, REMOVED, ADDED or CHANGED, into width x height bytes with rows 'stride'
+   bytes apart. Specks left out of the regions are LP_DIFF_SAME. */
+LP_API lp_status lp_diff_mask(const lp_diff* diff, uint8_t* out, size_t stride);
 
 /* ---- text ------------------------------------------------------------------------------------------- */
 

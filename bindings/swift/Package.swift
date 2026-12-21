@@ -16,7 +16,7 @@ let package = Package(
         .target(
             name: "LaminaPDF",
             dependencies: ["CLaminaPDF"],
-            linkerSettings: [.linkedLibrary("c++")]
+            linkerSettings: [.linkedLibrary("c++"), .linkedFramework("Metal"), .linkedFramework("Foundation")]
         ),
         .testTarget(name: "LaminaPDFTests", dependencies: ["LaminaPDF"]),
     ]

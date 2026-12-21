@@ -650,6 +650,159 @@ else
     Check(images[1] is { X0: 400, Y0: 600, X1: 450, Y1: 625 } && images[1].Matrix.SequenceEqual([50.0, 0, 0, 25, 400, 600]));
 }
 
+// ---- content box
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 6 0 R >>",
+        Strm("", "0.9 g 0 0 600 800 re f"),
+    ]));
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        var b = page.ContentBox(resolution: 4);
+        Check(b is { } r && Math.Abs(r.X0 - 100) <= 0.25 && Math.Abs(r.Y0 - 200) <= 0.25 && Math.Abs(r.X1 - 150) <= 0.25 &&
+              Math.Abs(r.Y1 - 260) <= 0.25, $"{b}");
+        Check(Throws<LaminaException>(() => page.ContentBox(threshold: 0))?.Status == Status.Argument);
+    }
+    using (PdfPage empty = doc.LoadPage(1))
+        Check(empty.ContentBox() is null);
+}
+
+// ---- measurement
+{
+    const string vp = "/VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (Plan) /Measure << /Type /Measure /Subtype /RL " +
+        "/R (1 in = 36 ft) /X [<< /U (ft) /C 0.5 >>] /D [<< /U (ft) /C 0.5 >>] /A [<< /U (sq ft) /C 0.25 >>] >> >> " +
+        "<< /Type /Viewport /BBox [300 300 600 700] /Name (Map) /Measure << /Type /Measure /Subtype /GEO " +
+        "/LPTS [0 1 0 0 1 0 1 1] /GPTS [41 2 40 2 40 3 41 3] /PDU [/KM /SQKM /DEG] >> >>]";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] " + vp + " >>",
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var vps = page.Viewports();
+    Check(vps.Count == 2 && vps[0].Kind == MeasureKind.Scale && vps[0].Ratio == "1 in = 36 ft" && vps[1].LengthUnits == "km");
+    Check(page.ViewportAt(400, 400) == 1);
+    var len = page.MeasureLength(0, 0, 30, 40);
+    Check(len.Kind == MeasureKind.Scale && Math.Abs(len.Value - 25) < 1e-9 && len.Units == "ft");
+    Check(Math.Abs(page.MeasureArea(0, 0, 30, 0, 30, 40).Value - 150) < 1e-9);
+    var p = page.MeasurePoint(450, 700);
+    Check(p.Kind == MeasureKind.Geo && Math.Abs(p.Latitude - 41) < 1e-9 && Math.Abs(p.Longitude - 2.5) < 1e-9);
+    var q = page.PointAt(40.5, 2.5, 1);
+    Check(Math.Abs(q.X - 450) < 1e-9 && Math.Abs(q.Y - 500) < 1e-9);
+    Check(Math.Abs(page.MeasureLength(300, 700, 300, 300).Value - 111.0443) < 0.0005);
+}
+
+// ---- visual diff
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+        "<< /Length 25 >> stream\n0 0 1 rg 20 20 60 40 re f\nendstream",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>",
+        "<< /Length 48 >> stream\n0 0 1 rg 20 20 60 40 re f 0 g 100 100 30 30 re f\nendstream",
+    ]));
+    using PdfPage a = doc.LoadPage(0), b = doc.LoadPage(1);
+    Check(a.Diff(a).Regions.Count == 0);
+    var d = a.Diff(b);
+    Check(d.Regions.Count == 1 && d.Regions[0].Kind == DiffKind.Added && d.Regions[0].Pixels == 3600);
+    Check(Math.Abs(d.Regions[0].X0 - 100) < 0.75 && d.Mask.Length == d.Width * d.Height);
+    Check(d.Mask.Count(v => v == (byte)DiffKind.Added) == 3600);
+    Check(b.Diff(a).Regions[0].Kind == DiffKind.Removed);
+    Throws<LaminaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
+}
+
+// ---- loading in pieces
+{
+    var big = new StringBuilder("0 0 1 RG ");
+    for (int i = 0; big.Length < 300_000; ++i) big.Append($"{i % 600} {i * 7 % 800} m {i * 3 % 600} {i * 11 % 800} l S\n");
+    string Page(int contents) => $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents {contents} 0 R >>";
+    string Content(string c) => $"<< /Length {c.Length} >> stream\n{c}\nendstream";
+    byte[] bytes = Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+        Page(4), Content("1 0 0 rg 100 100 200 200 re f"),
+        Page(6), Content("0 1 0 rg 100 100 200 200 re f"),
+        Page(8), Content(big.ToString()),
+    ]);
+    using var whole = PdfDocument.Open(ctx, bytes);
+    using var loader = new Loader(ctx, bytes.Length);
+    bool Serve()
+    {
+        var need = loader.Needed;
+        foreach (var r in need) loader.Add(r.Offset, bytes.AsSpan((int)r.Offset, (int)r.Length));
+        return need.Count > 0;
+    }
+    PdfDocument? doc = null;
+    for (int k = 0; k < 32 && (doc = loader.Open()) == null && Serve(); ++k) { }
+    Check(doc != null);
+    using (doc)
+    {
+        var e = Throws<LaminaException>(() => doc!.LoadPage(2));
+        Check(e?.Status == Status.Pending);
+        for (int k = 0; k < 32 && !doc!.IsPageReady(1) && Serve(); ++k) { }
+        Check(doc!.IsPageReady(1) && loader.Received < bytes.Length / 2 && !loader.IsComplete);
+        using PdfPage a = doc.LoadPage(1), b = whole.LoadPage(1);
+        Check(a.Render(60).Rgba.AsSpan().SequenceEqual(b.Render(60).Rgba));
+        loader.Add(0, bytes);
+        Check(loader.IsComplete && loader.Needed.Count == 0 && doc.IsPageReady(2));
+    }
+}
+
+// ---- display profile
+{
+    byte[] linear = Convert.FromBase64String(
+        "AAACTGxjbXMCEAAAbW50clJHQiBYWVogB+oADAAUABIAIQA0YWNzcEFQUEwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1sY21zAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALZGVzYwAAAQgAAABwY3BydAAAAXgAAAAhd3RwdAAAAZwAAAAUY2hhZAAAAbAAAAAsclhZWgAAAdwAAAAUYlhZWgAAAfAAAAAUZ1hZWgAAAgQAAAAUclRSQwAAAhgAAAAOZ1RSQwAAAhgAAAAOYlRSQwAAAhgAAAAOY2hybQAAAigAAAAkZGVzYwAAAAAAAAAHTGluZWFyAAAAAAAAAAAHAEwAaQBuAGUAYQByAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHRleHQAAAAATm8gY29weXJpZ2h0LCB1c2UgZnJlZWx5AAAAAFhZWiAAAAAAAAD21gABAAAAANMtc2YzMgAAAAAAAQxCAAAF3v//8yUAAAeTAAD9kP//+6H///2iAAAD3AAAwG5YWVogAAAAAAAAb6AAADj1AAADkFhZWiAAAAAAAAAknwAAD4QAALbDWFlaIAAAAAAAAGKXAAC3hwAAGNljdXJ2AAAAAAAAAAEBAAAAY2hybQAAAAAAAwAAAACj1wAAVHsAAEzNAACZmgAAJmYAAA9c");
+    using var display = DisplayProfile.Create(linear);
+    uint grey = display.Color(0x808080);
+    Check(!display.IsSrgb && display.Name == "Linear" && Math.Abs((int)(grey & 0xFF) - 0x37) <= 2 && grey == (grey & 0xFF) * 0x010101u);
+    Check(display.Color(0xFFFFFF) == 0xFFFFFF);
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        "<< /Length 23 >> stream\n0.5 g 0 0 600 800 re f\nendstream",
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var buf = new byte[10 * 4];
+    page.Render(buf, 10, 1, 40, [1, 0, 0, -1, 0, 400], options: new RenderOptions { Display = display });
+    Check(Math.Abs(buf[0] - (int)(grey & 0xFF)) <= 1);
+    Throws<LaminaException>(() => DisplayProfile.Create(new byte[200]));
+}
+
+// ---- snapping
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "50 50 m 150 150 l S 50 150 m 150 50 l S"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    Check(page.Snap(103, 98, 6) is { Kind: SnapKinds.Intersection } c && Math.Abs(c.X - 100) < 1e-9 && Math.Abs(c.Y - 100) < 1e-9);
+    Check(page.Snap(53, 52, 6) is { Kind: SnapKinds.Endpoint });
+    Check(page.Snap(103, 98, 6, SnapKinds.Endpoint) is null && page.Snap(300, 300, 6) is null);
+}
+
+// ---- object at a point
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>",
+        Strm("", "1 0 0 rg 100 100 50 50 re f 0 0 1 RG 3 w 0 125 m 200 125 l S"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    var line = page.ObjectAt(120, 126);
+    Check(line is { Kind: PageObjectKind.Path, Stroked: true, StrokeColor: 0xFF0000FF } l && Math.Abs(l.LineWidth - 3) < 1e-9);
+    Check(page.ObjectAt(120, 140) is { Filled: true, FillColor: 0xFFFF0000, Layer: null });
+    Check(page.ObjectAt(300, 300) is null && page.ObjectAt(205, 125, 6) is not null);
+}
+
 // ---- stored thumbnails
 {
     using var doc = PdfDocument.Open(ctx, Build([

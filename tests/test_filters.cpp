@@ -245,17 +245,24 @@ bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads) {
     return out == serial(z);
 }
 
-// Data that compresses in several ways: noise, runs, repeats near and 32 KB away.
+// Data that compresses in several ways: noise, runs, short periods, repeats near and 32 KB away.
 std::vector<uint8_t> mixed(size_t n, uint32_t seed) {
     std::vector<uint8_t> v;
     v.reserve(n);
     uint32_t r = seed;
     auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
     while (v.size() < n) {
-        switch (rnd() % 5) {
+        switch (rnd() % 6) {
             case 0: for (int i = 0, k = int(rnd() % 3000); i < k; ++i) v.push_back(uint8_t(rnd())); break;
             case 1: v.insert(v.end(), rnd() % 2000, uint8_t(rnd())); break;
             case 2: for (int i = 0, k = int(rnd() % 4000); i < k; ++i) v.push_back(uint8_t(64 + rnd() % 8)); break;
+            case 3:
+                for (int m = 0; m < 40; ++m) {  // a few bytes, then copies of them a few bytes back
+                    const size_t p = 1 + rnd() % 17, len = 3 + rnd() % 300;
+                    for (size_t i = 0; i < p; ++i) v.push_back(uint8_t(rnd()));
+                    for (size_t i = 0; i < len; ++i) v.push_back(v[v.size() - p]);
+                }
+                break;
             default: {
                 if (v.size() < 10) break;
                 const size_t back = 1 + rnd() % std::min<size_t>(v.size(), 32768), len = 3 + rnd() % 5000;

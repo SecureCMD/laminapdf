@@ -1190,6 +1190,82 @@ private:
     }
 
     // ---- text ---------------------------------------------------------------------------------
+    // Adds a cached glyph's signed-area sums at the device integer origin (ix, iy). The grid overlaps the
+    // band and the touched blocks are marked so the sweep visits them like any other accumulation.
+    void addGlyphMask(const GlyphMask& m, int ix, int iy) {
+        const int gx0 = ix + m.x0, gy0 = iy + m.y0;
+        const int r0 = std::max(gy0, Y0_), r1 = std::min(gy0 + m.h, Y1_);
+        const int x0 = std::max(gx0, 0), x1 = std::min(gx0 + m.w, W_);
+        if (r0 >= r1 || x0 >= x1) return;
+        for (int r = r0; r < r1; ++r) {
+            const float* src = &m.sums[size_t(r - gy0) * size_t(m.w)];
+            float* dst = &acc_[size_t(r - Y0_) * S_];
+            for (int x = x0; x < x1; ++x) dst[x] += src[x - gx0];
+            uint64_t* bw = &bits_[size_t(r - Y0_) * nw_];
+            for (int blk = x0 >> 4, e = (x1 - 1) >> 4; blk <= e; ++blk) bw[blk >> 6] |= 1ull << (blk & 63);
+            rmin_ = std::min(rmin_, r - Y0_);
+            rmax_ = std::max(rmax_, r - Y0_);
+        }
+    }
+    // Coverage cache lookup / miss rasterization for one solid glyph at device origin (ox, oy). The phase
+    // is quantized to 1/4 px (4x4) and the 2x2 matrix is exact; aligned phases reproduce the uncached path
+    // bit for bit. Glyphs whose grid would exceed 256 px are left to the direct path.
+    bool tryCachedGlyph(const FontProgram& fp, uint16_t slot, const GlyphOutline& g, const Mat& RM, float ox, float oy,
+                        bool useCache) {
+        const double qx = std::round(double(ox) * 4.0) / 4.0;
+        const double qy = std::round(double(oy) * 4.0) / 4.0;
+        const int ix = int(std::floor(qx)), iy = int(std::floor(qy));
+        const int phx = std::clamp(int(std::lround((qx - ix) * 4.0)), 0, 3);
+        const int phy = std::clamp(int(std::lround((qy - iy) * 4.0)), 0, 3);
+        GlyphMaskKey key;
+        key.slot = slot;
+        memcpy(&key.m[0], &RM.a, 4);
+        memcpy(&key.m[1], &RM.b, 4);
+        memcpy(&key.m[2], &RM.c, 4);
+        memcpy(&key.m[3], &RM.d, 4);
+        key.phx = uint8_t(phx);
+        key.phy = uint8_t(phy);
+        if (useCache) {
+            if (auto hit = fp.findGlyphMask(key)) {
+                st.glyphCacheHits++;
+                addGlyphMask(*hit, ix, iy);
+                return true;
+            }
+        }
+        const float fx = float(phx) * 0.25f, fy = float(phy) * 0.25f;
+        const Mat G0{RM.a, RM.b, RM.c, RM.d, fx, fy};
+        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+        for (size_t i = 0; i + 1 < g.pts.size(); i += 2) {
+            const Pt p = xf(G0, g.pts[i], g.pts[i + 1]);
+            if (!(std::isfinite(p.x) && std::isfinite(p.y))) return false;
+            minx = std::min(minx, p.x);
+            maxx = std::max(maxx, p.x);
+            miny = std::min(miny, p.y);
+            maxy = std::max(maxy, p.y);
+        }
+        if (minx > maxx) return false;
+        const int bx0 = int(std::floor(minx)) - 1, by0 = int(std::floor(miny)) - 1;
+        const int w = int(std::ceil(maxx)) + 1 - bx0, h = int(std::ceil(maxy)) + 1 - by0;
+        if (w <= 0 || h <= 0 || w > 256 || h > 256) return false;
+        RasterOptions o = opt_;
+        o.bandH = std::max(4, h);
+        Band gb(pd_, w, 0, nullptr, o);
+        gb.begin(0, h);
+        const Mat G{RM.a, RM.b, RM.c, RM.d, fx - float(bx0), fy - float(by0)};
+        gb.emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
+        auto mask = std::make_shared<GlyphMask>();
+        mask->x0 = bx0;
+        mask->y0 = by0;
+        mask->w = w;
+        mask->h = h;
+        mask->sums.resize(size_t(w) * size_t(h));
+        for (int r = 0; r < h; ++r)
+            memcpy(&mask->sums[size_t(r) * size_t(w)], &gb.acc_[size_t(r) * size_t(gb.S_)], size_t(w) * sizeof(float));
+        addGlyphMask(*mask, ix, iy);
+        if (useCache) fp.storeGlyphMask(key, mask);
+        return true;
+    }
+
     // Glyph outlines (1 em = 1 unit) are placed with the run's 2x2 matrix at each glyph origin and
     // accumulated together; the whole run is composited with one sweep.
     void glyphs(const DL& d, const Cmd& c, const Mat& M) {
@@ -1221,10 +1297,18 @@ private:
                 Pt o = xf(M, x, y);
                 float r = em * 1.5f + hw;
                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
-                const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
+                const uint16_t gid = d.glyphs[c.a + i];
+                const GlyphOutline& g = fp.outline(gid);
                 if (g.verbs.empty()) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
+                    // Solid glyphs always accumulate through the per-glyph mask (cached when enabled):
+                    // the cache on/off paths are then bit-identical at aligned subpixel phases. Glyphs
+                    // whose grid exceeds 256 px or have invalid coordinates fall back to direct drawing.
+                    if (tryCachedGlyph(fp, gid, g, RM, o.x, o.y, opt_.glyphCache)) {
+                        st.glyphsDrawn++;
+                        continue;
+                    }
                     emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
                 } else {
                     poly_.clear();
@@ -3280,7 +3364,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->dropped |= s.dropped;
             st->problems |= s.problems;
-            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->glyphCacheHits += s.glyphCacheHits; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

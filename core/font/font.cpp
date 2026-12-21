@@ -209,6 +209,41 @@ FontProgram::~FontProgram() {
     if (face_) FT_Done_Face(FT_Face(face_));
 }
 
+std::shared_ptr<const GlyphMask> FontProgram::findGlyphMask(const GlyphMaskKey& key) const {
+    std::lock_guard<std::mutex> lk(gmaskMu_);
+    auto it = gmask_.find(key);
+    if (it == gmask_.end()) return nullptr;
+    it->second.stamp = ++gmaskClock_;
+    return it->second.mask;
+}
+
+void FontProgram::storeGlyphMask(const GlyphMaskKey& key, std::shared_ptr<GlyphMask> mask) const {
+    if (!mask) return;
+    const size_t bytes = mask->sums.size() * sizeof(float) + 32;
+    if (bytes > kGlyphMaskBudget) return;
+    std::lock_guard<std::mutex> lk(gmaskMu_);
+    auto old = gmask_.find(key);
+    if (old != gmask_.end()) {
+        gmaskBytes_ -= old->second.bytes;
+        gmask_.erase(old);
+    }
+    while (gmaskBytes_ + bytes > kGlyphMaskBudget && !gmask_.empty()) {
+        auto lru = gmask_.begin();
+        for (auto it = gmask_.begin(); it != gmask_.end(); ++it)
+            if (it->second.stamp < lru->second.stamp) lru = it;
+        gmaskBytes_ -= lru->second.bytes;
+        gmask_.erase(lru);
+    }
+    gmask_[key] = GlyphMaskEntry{std::move(mask), bytes, ++gmaskClock_};
+    gmaskBytes_ += bytes;
+}
+
+void FontProgram::trimGlyphMasks() const {
+    std::lock_guard<std::mutex> lk(gmaskMu_);
+    gmask_.clear();
+    gmaskBytes_ = 0;
+}
+
 uint32_t FontProgram::cidFor(uint32_t code) const {
     if (!enc_ || !enc_->hasCid()) return code;
     return enc_->cid(code);
@@ -511,6 +546,8 @@ void FontStore::trim(size_t keepBytes) {
 }
 
 void FontStore::trimLocked(size_t keepBytes) {
+    for (auto& [key, e] : fonts_)
+        if (e.font) e.font->trimGlyphMasks();  // glyph coverage caches go first: cheap to rebuild
     std::vector<std::pair<uint64_t, const Dict*>> unused;
     size_t unusedBytes = 0;
     for (auto& [key, e] : fonts_)

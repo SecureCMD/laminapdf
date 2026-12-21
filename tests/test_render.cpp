@@ -68,6 +68,7 @@ struct RenderSetup {
     bool thinFull = true;
     int threads = 2;
     bool simd = true;
+    bool glyphCache = true;
     ColorOptions color;
     ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
     bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
@@ -104,6 +105,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
     ro.simd = rs.simd;
+    ro.glyphCache = rs.glyphCache;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -262,6 +264,22 @@ TEST_CASE("render: text with a substituted standard font") {
     int marks = 0;
     for (uint32_t p : inv.px) marks += p != 0xffffffffu;
     CHECK_EQ(marks, 0);
+}
+
+TEST_CASE("render: glyph coverage cache matches the uncached path for repeated aligned glyphs") {
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    std::string content = "BT /F1 12 Tf";
+    for (int i = 0; i < 4; ++i) content += " 1 0 0 1 " + std::to_string(5 + i * 20) + " 10 Tm (A) Tj";
+    content += " ET";
+    RenderSetup on, off;
+    off.glyphCache = false;
+    Rendered a = render(onePage(content, res), on);
+    Rendered b = render(onePage(content, res), off);
+    CHECK(a.ok && b.ok);
+    CHECK_EQ(a.st.glyphsDrawn, 4);
+    CHECK(a.st.glyphCacheHits > 0);  // the repeated aligned glyphs reuse the mask
+    CHECK_EQ(b.st.glyphCacheHits, 0);
+    CHECK(a.px == b.px);
 }
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {

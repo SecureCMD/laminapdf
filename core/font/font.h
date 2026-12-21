@@ -16,6 +16,36 @@
 
 namespace lamina {
 
+// Cached coverage of one glyph for a device 2x2 matrix and a 1/4-px subpixel phase: signed-area sums on a
+// small grid (offset x0,y0 from the glyph's integer device origin). Kept as floats so the accumulated
+// coverage is bit for bit the same as rasterizing the outline again for aligned phases.
+struct GlyphMask {
+    int x0 = 0, y0 = 0, w = 0, h = 0;
+    std::vector<float> sums;
+};
+
+struct GlyphMaskKey {
+    uint32_t slot = 0;
+    uint32_t m[4] = {0, 0, 0, 0};
+    uint8_t phx = 0, phy = 0;
+    bool operator==(const GlyphMaskKey& o) const {
+        return slot == o.slot && phx == o.phx && phy == o.phy && m[0] == o.m[0] && m[1] == o.m[1] && m[2] == o.m[2] &&
+               m[3] == o.m[3];
+    }
+};
+
+struct GlyphMaskKeyHash {
+    size_t operator()(const GlyphMaskKey& k) const noexcept {
+        uint64_t h = 0x9e3779b97f4a7c15ull ^ k.slot;
+        for (uint32_t x : k.m) {
+            h ^= x;
+            h *= 0xbf58476d1ce4e5b9ull;
+            h ^= h >> 29;
+        }
+        return size_t(h ^ (uint64_t(k.phx) << 8 | k.phy));
+    }
+};
+
 // Outline in text space, 1 unit = 1 em (glyph space already divided by unitsPerEm), y up.
 struct GlyphOutline {
     std::vector<uint8_t> verbs;  // Verb values
@@ -53,6 +83,11 @@ public:
     const std::string& name() const { return name_; }
     enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
     uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
+    // Glyph coverage cache: bounded to kGlyphMaskBudget per font (LRU) and dropped by FontStore::trim.
+    static constexpr size_t kGlyphMaskBudget = size_t(1) << 20;
+    std::shared_ptr<const GlyphMask> findGlyphMask(const GlyphMaskKey& key) const;
+    void storeGlyphMask(const GlyphMaskKey& key, std::shared_ptr<GlyphMask> mask) const;
+    void trimGlyphMasks() const;
 
 private:
     friend class FontStore;
@@ -86,6 +121,15 @@ private:
     bool vertLoaded_ = false;
     std::unordered_map<uint16_t, uint16_t> vert_;  // substitutes in vertical writing: glyph -> vertical form
     std::deque<GlyphOutline> outlines_;
+    struct GlyphMaskEntry {
+        std::shared_ptr<GlyphMask> mask;
+        size_t bytes = 0;
+        uint64_t stamp = 0;
+    };
+    mutable std::mutex gmaskMu_;
+    mutable std::unordered_map<GlyphMaskKey, GlyphMaskEntry, GlyphMaskKeyHash> gmask_;
+    mutable size_t gmaskBytes_ = 0;
+    mutable uint64_t gmaskClock_ = 0;
 public:
     uint32_t cidFor(uint32_t code) const;  // Type0 only
 };

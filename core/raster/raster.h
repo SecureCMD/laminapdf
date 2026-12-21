@@ -30,6 +30,8 @@ struct RasterOptions {
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;
+    // Reuse per-glyph coverage masks from the font cache (developer override for differential tests).
+    bool glyphCache = true;
     int stride = 0;  // pixels per row of the output (0: the viewport width)
     // Checked before each band and each image decode: once set, the call returns early, leaving the output
     // partly drawn, and reports it in RasterStats::cancelled.
@@ -44,6 +46,7 @@ struct RasterStats {
     uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
+    uint64_t glyphCacheHits = 0;  // solid glyphs served from the FontProgram coverage cache
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)

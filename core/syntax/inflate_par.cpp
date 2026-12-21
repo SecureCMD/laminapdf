@@ -15,6 +15,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -266,60 +267,72 @@ struct Decoder {
         return true;
     }
 
-    // Copies 'len' symbols from 'd' back; before the chunk start they become window markers.
-    bool copy(size_t d, size_t len) {
-        uint16_t* w = out + o;
-        if (d <= o) {
-            const uint16_t* s = w - d;
-            if (d >= 8) {
-                for (size_t k = 0; k < len; k += 8) memcpy(w + k, s + k, 16);  // out has slack for the overshoot
-            } else {
-                for (size_t k = 0; k < len; ++k) w[k] = s[k];
+    // Decodes the symbols of one Huffman block, up to its end-of-block code. The bit reader and the output
+    // position are worked on in locals (kept in registers) and stored back on the way out.
+    bool huffBlock(Bits& bits, const Table& L, const Table& D) {
+        Bits b = bits;
+        size_t at = o;
+        uint16_t* const w = out;
+        const uint32_t* const lt = L.t.data();
+        const uint32_t* const dt = D.t.data();
+        const int lb = L.bits, db = D.bits;
+        auto look = [&b](const uint32_t* t, int tb) {
+            uint32_t e = t[b.peek(tb)];
+            if (eKind(e) == kSub) {
+                b.drop(tb);
+                e = t[eVal(e) + b.peek(int(eExtra(e)))];
             }
-        } else {
-            if (known) return false;  // too far back
-            for (size_t k = 0; k < len; ++k) {
-                const ptrdiff_t at = ptrdiff_t(o + k) - ptrdiff_t(d);
-                w[k] = at < 0 ? uint16_t(256 + ptrdiff_t(kWin) + at) : out[at];
-            }
-        }
-        o += len;
-        return true;
-    }
-
-    // Decodes the symbols of one Huffman block, up to its end-of-block code.
-    bool huffBlock(Bits& b, const Table& L, const Table& D) {
+            b.drop(int(eLen(e)));
+            return e;
+        };
+        bool ok = false;
         for (;;) {
-            if (o + 258 > cap) return false;
+            if (at + 258 > cap) break;
             b.refill();  // 56+ bits: a length (15 + 5) and a distance code (15) need 35; its extra bits refill again
-            uint32_t e = lookup(L, b);
-            switch (eKind(e)) {
-                case kLit:
-                    out[o++] = uint16_t(eVal(e));
-                    if (eLen(e) <= 9) {  // short codes: a second literal while the buffer still has enough bits
-                        e = L.t[b.peek(L.bits)];
-                        if (eKind(e) == kLit) {
-                            b.drop(int(eLen(e)));
-                            out[o++] = uint16_t(eVal(e));
-                        }
+            uint32_t e = look(lt, lb);
+            const Kind k = eKind(e);
+            if (k == kLit) {
+                w[at++] = uint16_t(eVal(e));
+                if (eLen(e) <= 9) {  // short codes: a second literal while the buffer still has enough bits
+                    e = lt[b.peek(lb)];
+                    if (eKind(e) == kLit) {
+                        b.drop(int(eLen(e)));
+                        w[at++] = uint16_t(eVal(e));
                     }
-                    break;
-                case kLen: {
-                    const size_t len = eVal(e) + b.take(int(eExtra(e)));
-                    const uint32_t de = lookup(D, b);
-                    if (eKind(de) != kDist) return false;
-                    b.refill();
-                    const size_t d = eVal(de) + b.take(int(eExtra(de)));
-                    if (!copy(d, len)) return false;
-                    break;
                 }
-                case kEob:
-                    return !b.over();
-                default:
-                    return false;
+            } else if (k == kLen) {
+                const size_t len = eVal(e) + b.take(int(eExtra(e)));
+                const uint32_t de = look(dt, db);
+                if (eKind(de) != kDist) break;
+                b.refill();
+                const size_t d = eVal(de) + b.take(int(eExtra(de)));
+                uint16_t* q = w + at;
+                if (d <= at) {
+                    const uint16_t* src = q - d;
+                    if (d >= 8) {
+                        for (size_t j = 0; j < len; j += 8) memcpy(q + j, src + j, 16);  // out has slack
+                    } else {
+                        for (size_t j = 0; j < len; ++j) q[j] = src[j];
+                    }
+                } else {
+                    if (known) break;  // too far back
+                    for (size_t j = 0; j < len; ++j) {
+                        const ptrdiff_t from = ptrdiff_t(at + j) - ptrdiff_t(d);
+                        q[j] = from < 0 ? uint16_t(256 + ptrdiff_t(kWin) + from) : w[from];
+                    }
+                }
+                at += len;
+            } else if (k == kEob) {
+                ok = !b.over();
+                break;
+            } else {
+                break;
             }
-            if (b.over()) return false;
+            if (b.over()) break;
         }
+        bits = b;
+        o = at;
+        return ok;
     }
 
     bool storedBlock(Bits& b) {
@@ -384,8 +397,21 @@ inline bool maybeDynamic(const uint8_t* in, size_t n, uint64_t bit) {
     return kraft == 128;
 }
 
+// The bits, of the 64 starting at byte p, where maybeDynamic can hold (bit i: the header at p * 8 + i): BTYPE 2,
+// HLIT and HDIST at most 29. Needs 16 bytes at p.
+inline uint64_t dynamicCandidates(const uint8_t* in, size_t p) {
+    uint64_t a, b;
+    memcpy(&a, in + p, 8);
+    memcpy(&b, in + p + 8, 8);
+    auto at = [a, b](int k) { return (a >> k) | (b << (64 - k)); };  // bit i: the bit at i + k (1 <= k < 64)
+    const uint64_t btype = ~at(1) & at(2);                    // bit 1 clear, bit 2 set
+    const uint64_t hlit = at(4) & at(5) & at(6) & at(7);      // HLIT 30 or 31
+    const uint64_t hdist = at(9) & at(10) & at(11) & at(12);  // HDIST 30 or 31
+    return btype & ~hlit & ~hdist;
+}
+
 // Symbol buffers: allocated without being written, so only the part a chunk uses takes memory.
-constexpr size_t kSlack = 258 + 16;  // a copy may write past the chunk's cap (see Decoder::copy)
+constexpr size_t kSlack = 258 + 16;  // a copy may write past the chunk's cap (see Decoder::huffBlock)
 using Syms = std::unique_ptr<uint16_t[]>;
 
 struct Chunk {
@@ -500,14 +526,24 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             if (i == 0) {
                 c->ok = dec.run(in, n, 0, stopBit, false, c->end, c->final);
             } else {
-                for (uint64_t b = lo; b < stopBit && !c->ok; ++b) {
-                    if (!maybeDynamic(in, n, b)) continue;
-                    if (stop.load(std::memory_order_relaxed)) return;
+                auto tryAt = [&](uint64_t b) {  // false: stop asked
+                    if (!maybeDynamic(in, n, b)) return true;
+                    if (stop.load(std::memory_order_relaxed)) return false;
                     if (dec.run(in, n, b, stopBit, true, c->end, c->final)) {
                         c->ok = true;
                         c->start = b;
                     }
+                    return true;
+                };
+                uint64_t b = lo;  // lo is a byte boundary
+                for (; b < stopBit && !c->ok && size_t(b >> 3) + 24 <= n; b += 64) {  // every p of the 64: p + 16 <= n
+                    uint64_t m = dynamicCandidates(in, size_t(b >> 3));
+                    if (stopBit - b < 64) m &= (uint64_t(1) << (stopBit - b)) - 1;
+                    for (; m && !c->ok; m &= m - 1)
+                        if (!tryAt(b + uint64_t(std::countr_zero(m)))) return;
                 }
+                for (; b < stopBit && !c->ok; ++b)
+                    if (!tryAt(b)) return;
             }
             if (c->ok) {
                 c->sym = std::move(buf);

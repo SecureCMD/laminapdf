@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "cpu/cpu.h"
 #include "function/function.h"
+#include "function/intloop.h"
 #include "pdf_builder.h"
 
 using namespace lamina;
@@ -489,4 +492,168 @@ TEST_CASE("function: PostScript with if and ifelse nested inside other branches"
         fn->eval(in, out);
         CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0);
     }
+}
+
+TEST_CASE("function: PostScript integer rounds give the same result at every CPU level") {
+    // Rounds (x, y) -> (g(x, y, k), f(x, y, k)), a key per round, checked against 64-bit integers with each
+    // kernel level the CPU has: values reduced late, reduced at once, signed, and the cases that must give
+    // up the late reduction (a state left unreduced, two moduli, abs).
+    struct Case {
+        const char* round;
+        int64_t (*f)(int64_t, int64_t, int64_t);
+        int64_t (*g)(int64_t, int64_t, int64_t);  // the new x (null: y)
+        int lo, hi;
+    };
+    const Case cases[] = {
+        {"dup dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, 0, 1000},
+        {"dup dup mul K add 3 -1 roll add 40000 mod\n",  // (2m)^2 would pass 2^31: reduced at once
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 40000; }, nullptr, 0, 1000},
+        {"dup K mul 3 -1 roll add 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * k) % 1000; }, nullptr, 0, 1000},
+        {"dup dup mul neg K sub 3 -1 roll sub 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (-(y * y) - k - x) % 4093; }, nullptr, -1000, 1000},
+        {"dup 5000 add exch dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; },
+         [](int64_t, int64_t y, int64_t) { return y + 5000; }, 0, 1000},
+        {"dup dup mul K add 3 -1 roll add 4093 mod 1000 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093 % 1000; }, nullptr, 0, 1000},
+        {"dup abs dup mul K add 3 -1 roll add 4093 mod\n",
+         [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, -1000, 1000},
+    };
+    std::vector<cpu::Level> levels;
+    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+        if (cpu::supports(l) && intloop::kernel(l)) levels.push_back(l);
+    for (const Case& c : cases) {
+        const int rounds = 60;
+        std::vector<int> keys;
+        uint32_t r = 4242;
+        for (int i = 0; i < rounds; ++i) {
+            r = r * 1103515245u + 12345u;
+            keys.push_back(int(r >> 8) % 1000);
+        }
+        std::string body;
+        for (int k : keys) {
+            std::string t = c.round;
+            t.replace(t.find('K'), 1, std::to_string(k));
+            body += t;
+        }
+        const std::string s = "{ cvi exch cvi exch\n" + body + "exch 4096 div exch 4096 div 0 }";
+        Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [-1000 1000 -1000 1000] /Range [-1000000 1000000 -1000000 1000000 0 1]", s)}));
+        auto f = fx.fn(4);
+        CHECK(f != nullptr);
+        if (!f) return;
+        const int pts = 600;
+        std::vector<float> in;
+        std::vector<float> want;
+        for (int i = 0; i < pts; ++i) {
+            const float x0 = float(c.lo + (i * 37) % (c.hi - c.lo)) + 0.5f, y0 = float(c.lo + (i * 101) % (c.hi - c.lo)) + 0.25f;
+            in.push_back(x0);
+            in.push_back(y0);
+            int64_t x = int64_t(x0), y = int64_t(y0);
+            for (int k : keys) {
+                const int64_t t = c.f(x, y, k);
+                x = c.g ? c.g(x, y, k) : y;
+                y = t;
+            }
+            want.push_back(float(double(x) / 4096));
+            want.push_back(float(double(y) / 4096));
+        }
+        for (cpu::Level l : levels) {
+            cpu::setLimit(l);
+            int bad = 0;
+            for (int width : {1, 20, 64, 300, 600}) {
+                std::vector<float> got(size_t(pts) * 3);
+                for (int i = 0; i < pts; i += width) f->evalBatch(&in[size_t(2 * i)], &got[size_t(3 * i)], std::min(width, pts - i));
+                for (int i = 0; i < pts; ++i)
+                    for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != want[size_t(2 * i + k)];
+            }
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s level %d\n", c.round, int(l));
+        }
+        cpu::setLimit(cpu::kAvx2);
+    }
+}
+
+TEST_CASE("intloop: every CPU level gives the portable result") {
+    // Each kind of instruction, with and without an added slot, under each reduction, on lane counts that
+    // leave tails; operands kept where the caller's proofs keep them (non-negative and below 2^31 before a
+    // reduction that needs it), anything for plain int32 arithmetic.
+    const intloop::Kernel ref = intloop::scalarKernel();
+    std::vector<intloop::Kernel> others;
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+        if (cpu::supports(l) && intloop::kernel(l)) others.push_back(intloop::kernel(l));
+    uint64_t seed = 99;
+    auto rnd = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return uint32_t(seed >> 32);
+    };
+    int bad = 0, runs = 0;
+    for (int kind = intloop::kLoad; kind <= intloop::kAbs; ++kind)
+        for (int withC = 0; withC < 2; ++withC)
+            for (int mod = intloop::kNone; mod <= intloop::kSigned; ++mod)
+                for (int trial = 0; trial < 6; ++trial) {
+                    intloop::Op o;
+                    o.kind = intloop::Kind(kind);
+                    o.mod = intloop::Mod(mod);
+                    o.c = withC && (o.kind == intloop::kMul || o.kind == intloop::kMulK || o.kind == intloop::kSqr);
+                    o.m = trial == 0 ? 2 : trial == 1 ? (1 << 30) : int32_t(2 + rnd() % 100000);
+                    o.magic = int32_t((int64_t(1) << 31) / o.m);
+                    const bool wrap = o.mod == intloop::kNone;
+                    const bool signedOk = o.mod == intloop::kSigned || wrap;
+                    // Small enough that every sum and product stays below 2^31 in magnitude.
+                    auto val = [&](int32_t lim) {
+                        if (wrap) return int32_t(rnd());
+                        const int32_t v = int32_t(rnd() % uint32_t(lim));
+                        return signedOk && (rnd() & 1) ? -v : v;
+                    };
+                    o.imm = val(20000);
+                    const int32_t s = val(100000);
+                    for (int n : {1, 7, 37, 256}) {
+                        const size_t len = static_cast<size_t>(n);
+                        std::vector<int32_t> a(len), b(len), c(len), want(len), got(len);
+                        // The value before the reduction, in 64 bits.
+                        auto pre = [&](int i) {
+                            int64_t x;
+                            const int64_t A = a[size_t(i)], B = b[size_t(i)];
+                            switch (o.kind) {
+                                case intloop::kLoad: x = o.imm; break;
+                                case intloop::kCopy: x = A; break;
+                                case intloop::kMul: x = A * B; break;
+                                case intloop::kSqr: x = A * A; break;
+                                case intloop::kMulK: x = A * o.imm; break;
+                                case intloop::kAdd: x = A + B; break;
+                                case intloop::kSub: x = A - B; break;
+                                case intloop::kNeg: x = -A; break;
+                                default: x = A < 0 ? -A : A; break;
+                            }
+                            return x + (o.c ? c[size_t(i)] : 0) + s;
+                        };
+                        for (int i = 0; i < n; ++i) {
+                            a[size_t(i)] = val(20000), b[size_t(i)] = val(20000), c[size_t(i)] = val(1000000);
+                            // Only what a caller sends: x >= 0 for the unsigned reductions, |x| < 2^31 for all.
+                            const int64_t x = pre(i);
+                            const bool ok = wrap || (x < 2147483648ll && x > -2147483648ll &&
+                                                     (o.mod == intloop::kSigned || x >= 0));
+                            if (!ok) a[size_t(i)] = b[size_t(i)] = c[size_t(i)] = 0;
+                        }
+                        ref(o)(o, want.data(), a.data(), b.data(), c.data(), s, n);
+                        for (intloop::Kernel k : others) {
+                            std::fill(got.begin(), got.end(), 0x5a5a5a5a);
+                            k(o)(o, got.data(), a.data(), b.data(), c.data(), s, n);
+                            bad += got != want;
+                            ++runs;
+                        }
+                        // The portable result itself, for the reductions: exact ones against 64-bit integers.
+                        if (o.mod == intloop::kExact || o.mod == intloop::kSigned || o.mod == intloop::kLazy)
+                            for (int i = 0; i < n; ++i) {
+                                const int64_t x = pre(i);
+                                const int64_t v = want[size_t(i)];
+                                if (o.mod == intloop::kLazy) bad += !(v >= 0 && v < 2 * int64_t(o.m) && (v - x) % o.m == 0);
+                                else bad += v != x % o.m;
+                            }
+                    }
+                }
+    CHECK(bad == 0);
+    std::printf("  intloop: %zu levels besides the portable one, %d comparisons\n", others.size(), runs);
 }

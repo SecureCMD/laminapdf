@@ -10,6 +10,7 @@
 #include "cpu/cpu.h"
 #include "function/function.h"
 #include "function/intloop.h"
+#include "gpu/gpu.h"
 #include "pdf_builder.h"
 
 using namespace lamina;
@@ -572,6 +573,14 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
             if (bad) std::printf("  round: %s level %d\n", c.round, int(l));
         }
         cpu::setLimit(cpu::kAvx2);
+        std::vector<float> got(size_t(pts) * 3);
+        if (f->evalAccel(in.data(), got.data(), pts)) {  // the rounds on the GPU
+            int bad = 0;
+            for (int i = 0; i < pts; ++i)
+                for (int k = 0; k < 2; ++k) bad += got[size_t(3 * i + k)] != want[size_t(2 * i + k)];
+            CHECK(bad == 0);
+            if (bad) std::printf("  round: %s on the GPU\n", c.round);
+        }
     }
 }
 
@@ -643,6 +652,22 @@ TEST_CASE("intloop: every CPU level gives the portable result") {
                             k(o)(o, got.data(), a.data(), b.data(), c.data(), s, n);
                             bad += got != want;
                             ++runs;
+                        }
+                        if (gpu::available()) {  // the same instruction as a one-pass GPU loop
+                            gpu::IntLoop G;
+                            gpu::IntStep st;
+                            st.op = o, st.a = 0, st.b = 1, st.c = 2, st.d = 3, st.keyAt = 0, st.add = 0;
+                            G.steps.push_back(st);
+                            G.passes = 1;
+                            G.keys = &s, G.nkeys = 1;
+                            G.state = {0, 1, 2, 3};
+                            std::vector<int32_t> io;
+                            for (const auto* v : {&a, &b, &c, &want}) io.insert(io.end(), v->begin(), v->end());
+                            std::fill(io.begin() + 3 * n, io.end(), 0x5a5a5a5a);
+                            if (gpu::runIntLoop(G, io.data(), len)) {
+                                bad += !std::equal(want.begin(), want.end(), io.begin() + 3 * n);
+                                ++runs;
+                            }
                         }
                         // The portable result itself, for the reductions: exact ones against 64-bit integers.
                         if (o.mod == intloop::kExact || o.mod == intloop::kSigned || o.mod == intloop::kLazy)

@@ -47,6 +47,13 @@ add_library(lamina_core STATIC
   raster/raster.cpp
   raster/looks.cpp)
 add_library(Lamina::core ALIAS lamina_core)
+if(APPLE)
+  target_sources(lamina_core PRIVATE gpu/gpu_metal.mm)
+  set_source_files_properties(gpu/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(lamina_core PUBLIC "-framework Metal" "-framework Foundation")
+else()
+  target_sources(lamina_core PRIVATE gpu/gpu_none.cpp)
+endif()
 target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lamina_core PRIVATE libdeflate::libdeflate_static Lamina::zlib freetype Lamina::lcms2
                                           Lamina::openjp2 Lamina::brotli Lamina::turbojpeg)

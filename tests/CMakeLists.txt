@@ -32,7 +32,7 @@ target_link_libraries(lamina_c_api_test PRIVATE LaminaPDF::laminapdf)
 if(MSVC)
   target_compile_options(lamina_c_api_test PRIVATE /W4 $<$<BOOL:${LAMINA_WERROR}>:/WX>)
 else()
-  target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
+  target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
 endif()
 add_test(NAME lamina_c_api COMMAND lamina_c_api_test)
 

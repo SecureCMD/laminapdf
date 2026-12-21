@@ -2408,6 +2408,7 @@ private:
         float box[4] = {0, 0, 0, 0};
         double k = 0, ox = 0, oy = 0;  // form units -> tile px: (u - box) * k + o
         std::vector<uint32_t> px;      // premultiplied
+        std::vector<uint16_t> lit;     // (N + 1)^2 summed counts of pixels with alpha: lit[y][x] over [0, y) x [0, x)
         bool valid = false, busy = false;
     };
     // Per form and scale (eighths of an octave): the policies for thin lines depend on the size in pixels.
@@ -2485,6 +2486,13 @@ private:
             drawInstanceTile(dl, t, std::exp2(bin / 8.0));
             t.busy = false;
             t.valid = true;
+            const int n = kInstanceTile;
+            t.lit.assign(size_t(n + 1) * (n + 1), 0);
+            for (int y = 0; y < n; ++y)
+                for (int x = 0; x < n; ++x)
+                    t.lit[size_t(y + 1) * (n + 1) + x + 1] = uint16_t(
+                        (t.px[size_t(y) * n + x] >> 24 ? 1 : 0) + t.lit[size_t(y) * (n + 1) + x + 1] +
+                        t.lit[size_t(y + 1) * (n + 1) + x] - t.lit[size_t(y) * (n + 1) + x]);
         }
         const Clip& cl = clips_.back();
         const int x0 = std::max({0, cl.x0, ifloor(qx0)}), x1 = std::min({W_, cl.x1, iceil(qx1)});
@@ -2509,6 +2517,7 @@ private:
             for (int x = x0; x < x1; ++x) {
                 float m = mrow ? mrow[x] / 255.f : 1.f;
                 if (m <= 0) continue;
+                if (S > 1 && clearUnder(t, inv, b, off, S, x, y)) continue;  // every sample transparent
                 uint32_t sum[4] = {0, 0, 0, 0};
                 for (int j = 0; j < S; ++j)
                     for (int i = 0; i < S; ++i) {
@@ -2530,6 +2539,35 @@ private:
         mode_ = savedMode;
         updateSimple();
         return true;
+    }
+
+    // Whether every sample of pixel (x, y) lands on a tile pixel without alpha (or off the tile). The samples
+    // lie within the box of the four corner ones; a small margin covers rounding, and coordinates too large
+    // for that margin to hold say no.
+    static bool clearUnder(const InstanceTile& t, const Mat& inv, const float* b, const double* off, int S, int x,
+                           int y) {
+        const int N = kInstanceTile;
+        double tx0 = 1e300, tx1 = -1e300, ty0 = 1e300, ty1 = -1e300;
+        for (int j : {0, S - 1})
+            for (int i : {0, S - 1}) {
+                const double dx = x + off[i], dy = y + off[j];
+                const double u = inv.a * dx + inv.c * dy + inv.e, v = inv.b * dx + inv.d * dy + inv.f;
+                const double tx = (u - b[0]) * t.k + t.ox, ty = (v - b[1]) * t.k + t.oy;
+                tx0 = std::min(tx0, tx); tx1 = std::max(tx1, tx);
+                ty0 = std::min(ty0, ty); ty1 = std::max(ty1, ty);
+            }
+        const double mag = (std::fabs(inv.a) + std::fabs(inv.b) + std::fabs(inv.c) + std::fabs(inv.d)) * (double(x) + double(y) + 2) +
+                           std::fabs(inv.e) + std::fabs(inv.f) + std::fabs(double(b[0])) + std::fabs(double(b[1]));
+        if (!(mag * std::fabs(t.k) < 1e9) || !(std::fabs(t.ox) + std::fabs(t.oy) < 1e9)) return false;
+        if (!(tx0 == tx0 && tx1 == tx1 && ty0 == ty0 && ty1 == ty1)) return false;
+        constexpr double e = 1e-5;  // well above the rounding of values this size
+        if (tx1 + e < 0 || ty1 + e < 0 || tx0 - e >= N || ty0 - e >= N) return true;  // off the tile
+        const int c0 = std::max(0, int(std::floor(tx0 - e))), c1 = std::min(N - 1, int(std::floor(tx1 + e)));
+        const int r0 = std::max(0, int(std::floor(ty0 - e))), r1 = std::min(N - 1, int(std::floor(ty1 + e)));
+        if (c0 > c1 || r0 > r1) return true;
+        const uint16_t* L = t.lit.data();
+        const int w = N + 1;
+        return L[(r1 + 1) * w + c1 + 1] - L[r0 * w + c1 + 1] - L[(r1 + 1) * w + c0] + L[r0 * w + c0] == 0;
     }
 
     // Draws a form's content box into t at kInstanceTile px, as it would be drawn at 'scale' device pixels per

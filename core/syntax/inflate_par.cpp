@@ -25,6 +25,10 @@
 
 #include "syntax/filters.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace lamina {
 namespace {
 
@@ -267,6 +271,35 @@ struct Decoder {
         return true;
     }
 
+    // Copies len symbols from d back, 8 at a time (out has slack). Below 8 the first 8 repeat the d symbols
+    // before q; from there on the copy reads a whole number of periods back, at least 8.
+    static void copyMatch(uint16_t* q, size_t d, size_t len) {
+#if defined(__aarch64__)
+        static constexpr uint8_t kRep[8][16] = {
+            {0}, {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1}, {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
+            {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3}, {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7},
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3},
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1}};
+        static constexpr uint8_t kPeriod[8] = {0, 8, 8, 9, 8, 10, 12, 14};
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(q - d));
+        size_t r = d;
+        if (d < 8) {
+            vst1q_u8(reinterpret_cast<uint8_t*>(q), vqtbl1q_u8(v, vld1q_u8(kRep[d])));
+            r = kPeriod[d];
+        } else {
+            vst1q_u8(reinterpret_cast<uint8_t*>(q), v);
+        }
+        for (size_t j = 8; j < len; j += 8) memcpy(q + j, q + j - r, 16);
+#else
+        const uint16_t* src = q - d;
+        if (d >= 8) {
+            for (size_t j = 0; j < len; j += 8) memcpy(q + j, src + j, 16);
+        } else {
+            for (size_t j = 0; j < len; ++j) q[j] = src[j];
+        }
+#endif
+    }
+
     // Decodes the symbols of one Huffman block, up to its end-of-block code. The bit reader and the output
     // position are worked on in locals (kept in registers) and stored back on the way out.
     bool huffBlock(Bits& bits, const Table& L, const Table& D) {
@@ -308,12 +341,7 @@ struct Decoder {
                 const size_t d = eVal(de) + b.take(int(eExtra(de)));
                 uint16_t* q = w + at;
                 if (d <= at) {
-                    const uint16_t* src = q - d;
-                    if (d >= 8) {
-                        for (size_t j = 0; j < len; j += 8) memcpy(q + j, src + j, 16);  // out has slack
-                    } else {
-                        for (size_t j = 0; j < len; ++j) q[j] = src[j];
-                    }
+                    copyMatch(q, d, len);
                 } else {
                     if (known) break;  // too far back
                     for (size_t j = 0; j < len; ++j) {

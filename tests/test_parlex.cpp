@@ -4,6 +4,7 @@
 #include <laminapdf/laminapdf.h>
 
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -99,10 +100,8 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     const std::string path = "parlex-test.pdf";
     {
-        FILE* f = std::fopen(path.c_str(), "wb");
         const std::string bytes = b.build();
-        std::fwrite(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
+        std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
     }
     lp_context_options co;
     lp_context_options_init(&co);

@@ -27,6 +27,7 @@
 #include <arm_neon.h>
 #endif
 #include <climits>
+#include <limits>
 #include <map>
 #include <atomic>
 #include <chrono>
@@ -441,6 +442,8 @@ struct Clip {
 struct StrokeStyle {
     uint8_t cap = 0, join = 2;  // PDF cap (0 butt, 1 round, 2 square) / join (0 miter, 1 round, 2 bevel)
     float miter = 10;
+    // How far the outline of a stroke of half width hw reaches from its centre line (joins, caps), plus a margin.
+    float reach(float hw) const { return hw * std::max(1.4143f, join == 0 ? std::max(1.f, miter) : 1.f) + 2; }
 };
 
 // The current position in the machine stack (not a local's address, which a sanitizer may keep elsewhere).
@@ -491,6 +494,13 @@ struct MaskBuf {
 
 class Band {
 public:
+    // Decisions that depend on a path's surroundings are taken per block of kDecideRows page rows, so that
+    // every band height gives the same picture: bands never cross a block boundary.
+    static constexpr int kDecideRows = 64;
+    // The end of the band starting at row y: bandH rows, cut at the next block boundary and at h.
+    static int bandEnd(int y, int bandH, int h) {
+        return std::min({h, y + std::max(4, bandH), (y / kDecideRows + 1) * kDecideRows});
+    }
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
         : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
@@ -654,19 +664,21 @@ private:
     }
 
     // Walks a path in device space. onMove(p) starts a subpath, onLine(p) extends it, onClose() closes it.
+    // pad: how far the outline reaches from the path; curves farther than flatPad from the band become chords.
     template <class MoveF, class LineF, class CloseF>
-    void walk(const DL& d, const Cmd& c, const Mat& M, float pad, MoveF&& onMove, LineF&& onLine, CloseF&& onClose) {
+    void walk(const DL& d, const Cmd& c, const Mat& M, float pad, float flatPad, MoveF&& onMove, LineF&& onLine,
+              CloseF&& onClose) {
         PathData pd = pathOf(d, c, M, pad);
-        walkRaw(pd.verbs, pd.nv, pd.pts, M, pad, onMove, onLine, onClose);
+        walkRaw(pd.verbs, pd.nv, pd.pts, M, flatPad, onMove, onLine, onClose);
     }
 
     template <class MoveF, class LineF, class CloseF>
     void walkRaw(const uint8_t* verbs, uint32_t nv, const float* p, const Mat& M, float pad, MoveF&& onMove,
                  LineF&& onLine, CloseF&& onClose) {
-        Pt cur{0, 0};
+        Pt cur{0, 0}, start{0, 0};
         for (uint32_t i = 0; i < nv; ++i) {
             switch (Verb(verbs[i])) {
-                case Verb::Move: cur = xf(M, p[0], p[1]); onMove(cur); p += 2; break;
+                case Verb::Move: start = cur = xf(M, p[0], p[1]); onMove(cur); p += 2; break;
                 case Verb::Line: cur = xf(M, p[0], p[1]); onLine(cur); p += 2; break;
                 case Verb::Cubic: {
                     Pt a = xf(M, p[0], p[1]), b = xf(M, p[2], p[3]), e = xf(M, p[4], p[5]);
@@ -675,7 +687,7 @@ private:
                     p += 6;
                     break;
                 }
-                case Verb::Close: onClose(); break;
+                case Verb::Close: onClose(); cur = start; break;  // the next segment starts where the subpath did
             }
         }
     }
@@ -732,13 +744,14 @@ private:
     static constexpr uint32_t kDenseMinVerbs = 4096;
     static constexpr float kDenseCrossings = 4;   // edge crossings per pixel, on average, to sample the union
     static constexpr int kDenseLines = 2;
-    // An edge as the sample lines see it: s0, the first line it crosses (lines numbered from the band's top,
-    // kDenseLines per row), n of them, x on line s0 and its step per line. Edges between two lines are not kept.
+    // An edge as the sample lines see it: s0, the first line it crosses in the band (lines numbered from the
+    // band's top, kDenseLines per row), n of them; x on its first line in the band's block and the step per
+    // line, and 'skip', its lines in the block above the band. Edges between two lines are not kept.
     struct DEdge {
         float x, dx;
-        uint16_t s0, nd;  // nd: n << 1 | upward
+        uint16_t s0, nd;  // nd: skip << 9 | n << 1 | upward
     };
-    static constexpr int kDenseMaxRows = 32767 / kDenseLines;  // n and s0 fit in 15 bits
+    static constexpr int kDenseMaxRows = kDecideRows;  // a band within one block: n < 256 and skip < 128
     std::vector<DEdge> dEdges_;
     std::vector<float> dV_;
     std::vector<uint32_t> dU_, dK_, dKs_, dCnt_;
@@ -761,8 +774,9 @@ private:
 
     // Paths with at least kDenseMinVerbs verbs are measured as their outline (fill, stroke quads, joins, caps)
     // reaches lineRaw: kCount totals the crossings. Only a dense one is emitted again to keep its edges:
-    // kStore also accumulates them, kStoreOnly does not (they were accumulated by the first pass).
-    enum Capture : uint8_t { kNoCapture, kCount, kStore, kStoreOnly };
+    // kStore also accumulates them, kStoreOnly does not (they were accumulated by the first pass). kMeasure
+    // totals them without accumulating (see measure()).
+    enum Capture : uint8_t { kNoCapture, kCount, kStore, kStoreOnly, kMeasure };
     Capture capture_ = kNoCapture;
     double capLo_ = 0, capHi_ = 0, capDy_ = 0;
     void startCapture(uint32_t verbs, Capture mode = kCount) {
@@ -801,7 +815,9 @@ private:
 
     // Applies the fill rule exactly where captured pieces overlap (see above); ends the capture.
     void densify(bool eo) {
-        const bool dense = capture_ >= kStore && captureDense();
+        const bool store = capture_ == kStore || capture_ == kStoreOnly;
+        const bool dense = store && (denseKnown_ >= 0 ? denseKnown_ == 1 : captureDense());
+        denseKnown_ = -1;
         capture_ = kNoCapture;
         if (!dense) { dEdges_.clear(); return; }
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
@@ -835,9 +851,9 @@ private:
                 for (size_t i = 0; i < nlive; ++i) {
                     const DEdge e = E[i];
                     const int ds = sl - int(e.s0);
-                    if (ds >= int(e.nd >> 1)) continue;
+                    if (ds >= int((e.nd >> 1) & 0xff)) continue;
                     E[live] = e;
-                    const float x = std::clamp(e.x + float(ds) * e.dx, 0.f, xmax);
+                    const float x = std::clamp(e.x + float(ds + (e.nd >> 9)) * e.dx, 0.f, xmax);
                     const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.nd & 1);
                     keys[live++] = key;
                     for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
@@ -1084,38 +1100,78 @@ private:
         bool on = (i & 1) == 0;
         dash_.clear();
         if (on) dash_.push_back(v[0]);
-        const float m = hw * std::max(1.f, ss.miter) + 2;
-        auto seg = [&](Pt a, Pt b, bool outside) {
+        const float m = ss.reach(hw);
+        // Along a segment of length L the pattern changes at e(q, j) = rem + q * period + pre[j] (j < n): pre[j]
+        // sums the j elements after element i. Every position comes from that formula, whatever part of the
+        // segment is visible, so that each band (and band height) cuts the same dashes; dash ends are those
+        // points or the polyline's vertices, never the band's edges. A change at exactly L happens in the next
+        // segment.
+        dashPre_.resize(size_t(n));
+        float* const pre = dashPre_.data();
+        auto at = [&](int q, int j) { return rem + float(q) * period + pre[j]; };
+        auto first = [&](float x, int& q, int& j) {  // the first change at or after x
+            q = 0;
+            if (x > rem) q = int(std::clamp(std::floor((x - rem) / period) - 1.f, 0.f, 1e9f));
+            j = 0;
+            for (int g = 0; at(q, j) < x && g < 4 * n + 8; ++g) if (++j == n) { j = 0; ++q; }
+        };
+        // Every dash is stroked as its whole polyline, from its own start to its own end (a change or a vertex),
+        // however much of it is visible: cut at the band, its end segments would point a hair differently.
+        auto seg = [&](Pt a, Pt b, float c0, float c1) {  // [c0, c1]: the part that may be visible (c0 > c1: none)
             float dx = b.x - a.x, dy = b.y - a.y, L = std::sqrt(dx * dx + dy * dy);
-            if (outside) {  // advance the pattern only
-                if (L < rem) { rem -= L; }
-                else {
-                    float t = L - rem;
-                    i = (i + 1) % n; rem = len[i]; on = !on;
-                    t = std::fmod(t, period);  // whole periods keep index and parity (n is even)
-                    for (int g = 0; t >= rem && g < 4 * n; ++g) { t -= rem; i = (i + 1) % n; rem = len[i]; on = !on; }
-                    rem -= t;
-                }
-                if (!dash_.empty() && dash_.size() > 1) strokePoly(dash_, false, hw, ss);  // piece entering from the band
-                dash_.clear();
+            if (!(L > rem)) {  // no change before b: the dash or gap goes on
+                rem -= L;
                 if (on) dash_.push_back(b);
                 return;
             }
-            float t0 = 0;
-            for (int g = 0; L - t0 > rem && g < (1 << 20); ++g) {
-                t0 += rem;
-                Pt q{a.x + dx * (t0 / L), a.y + dy * (t0 / L)};
-                if (on) { dash_.push_back(q); strokePoly(dash_, false, hw, ss); dash_.clear(); }
-                else { dash_.clear(); dash_.push_back(q); }
-                on = !on;
-                i = (i + 1) % n;
-                rem = len[i];
+            pre[0] = 0;
+            for (int j = 1; j < n; ++j) pre[j] = pre[j - 1] + len[size_t((i + j) % n)];
+            const bool on0 = on;
+            auto onAfter = [&](int j) { return on0 != ((j & 1) == 0); };  // n is even: q does not matter
+            auto pt = [&](float e) { return Pt{a.x + dx * (e / L), a.y + dy * (e / L)}; };
+            auto endOpen = [&] {  // the dash open at a ends at the first change
+                if (on0 && !dash_.empty()) {
+                    dash_.push_back(pt(at(0, 0)));
+                    strokePoly(dash_, false, hw, ss);
+                }
+                dash_.clear();
+            };
+            int q = 0, j = 0;
+            if (c0 <= c1) {
+                first(c0, q, j);
+                if (q > 0 || j > 0) {  // changes before the visible part
+                    const int pq = j > 0 ? q : q - 1, pj = j > 0 ? j - 1 : n - 1;
+                    endOpen();
+                    on = onAfter(pj);
+                    if (on) dash_.push_back(pt(at(pq, pj)));
+                }
+                for (int g = 0; g < (1 << 20); ++g) {
+                    const float e = at(q, j);
+                    if (!(e < L)) break;
+                    const Pt pe = pt(e);
+                    if (on) { dash_.push_back(pe); strokePoly(dash_, false, hw, ss); dash_.clear(); }
+                    else { dash_.clear(); dash_.push_back(pe); }
+                    on = onAfter(j);
+                    if (e > c1) break;  // past the visible part
+                    if (++j == n) { j = 0; ++q; }
+                }
             }
-            rem -= L - t0;
+            int q2, j2;
+            first(L, q2, j2);  // the state at b, from the formula alone
+            const int pq2 = j2 > 0 ? q2 : q2 - 1, pj2 = j2 > 0 ? j2 - 1 : n - 1;
+            const bool skipped = c0 > c1 || (at(q, j) < L && !(q == pq2 && j == pj2));
+            if (skipped) {  // changes not drawn (unseen): the dash open at b starts at the last of them
+                if (c0 > c1) endOpen();
+                dash_.clear();
+                if (onAfter(pj2)) dash_.push_back(pt(at(pq2, pj2)));
+            }
+            on = onAfter(pj2);
+            rem = at(q2, j2) - L;
+            i = (i + 1 + pj2) % n;
             if (on) dash_.push_back(b);
         };
-        // Clip each segment to the band rectangle (Liang-Barsky): outside parts only advance the pattern,
-        // so a huge segment with a fine pattern costs dashes for the visible part only.
+        // Clip each segment to the band rectangle (Liang-Barsky), grown by the reach of joins: only changes
+        // near the visible part are drawn, so a huge segment with a fine pattern costs dashes there only.
         auto clipped = [&](Pt a, Pt b) {
             float t0 = 0, t1 = 1, dx = b.x - a.x, dy = b.y - a.y;
             auto edge = [&](float p, float q) {  // p * t <= q
@@ -1125,20 +1181,19 @@ private:
                 else { if (r < t0) return false; t1 = std::min(t1, r); }
                 return true;
             };
-            if (!edge(-dx, a.x + m) || !edge(dx, W_ + m - a.x) || !edge(-dy, a.y - (Y0_ - m)) || !edge(dy, Y1_ + m - a.y)) {
-                seg(a, b, true);  // fully outside: advance only
-                return;
-            }
-            Pt p0{a.x + dx * t0, a.y + dy * t0}, p1{a.x + dx * t1, a.y + dy * t1};
-            if (t0 > 0) seg(a, p0, true);
-            seg(p0, p1, false);
-            if (t1 < 1) seg(p1, b, true);
+            const float L = std::sqrt(dx * dx + dy * dy);
+            if (!edge(-dx, a.x + m) || !edge(dx, W_ + m - a.x) || !edge(-dy, a.y - (Y0_ - m)) || !edge(dy, Y1_ + m - a.y))
+                seg(a, b, 1.f, 0.f);  // fully outside: advance only
+            else
+                seg(a, b, t0 > 0 ? t0 * L : 0.f, t1 < 1 ? t1 * L : L);
         };
         for (size_t k = 0; k + 1 < v.size(); ++k) clipped(v[k], v[k + 1]);
         if (closed) clipped(v.back(), v[0]);
         if (on && !dash_.empty()) strokePoly(dash_, false, hw, ss);
         dash_.clear();
     }
+
+    std::vector<float> dashPre_;
 
     void emitStroke(const DL& d, const Cmd& c, const Mat& M, float hw, const StrokeStyle& ss = StrokeStyle{},
                     const std::vector<float>* dash = nullptr, float phase = 0) {
@@ -1153,8 +1208,11 @@ private:
             poly_.clear();
             seg = false;
         };
+        // A chord would change where the joins at its ends point and, under a dash pattern, the length along
+        // the path, hence where every later dash falls: dashed curves are always flattened.
+        const float reach = ss.reach(hw);
         walk(
-            d, c, M, hw,
+            d, c, M, reach, dash ? std::numeric_limits<float>::infinity() : reach,
             [&](Pt p) { flush(false); poly_.push_back(p); },
             [&](Pt p) {
                 seg = true;
@@ -1177,16 +1235,47 @@ private:
         flush(false);
     }
 
+    // Decisions that look at how a path covers its surroundings (dense outlines, thin-line opacity) are taken
+    // over blocks of kDecideRows page rows (see bandEnd), and a band smaller than its block measures over the
+    // whole block.
+    int denseKnown_ = -1;  // -1: densify decides from the capture; else the block's decision
+    int blockY0() const { return Y0_ - Y0_ % kDecideRows; }
+    int blockY1() const { return std::min(blockY0() + kDecideRows, pageH_); }
+    bool wholeBlock() const { return Y0_ == blockY0() && Y1_ == blockY1(); }
+    // Emits through 'emit' over the band's whole block, totalling crossings and stroke length without
+    // accumulating; returns whether the outline is dense there (meaningful for kDenseMinVerbs verbs or more).
+    template <class F>
+    bool measure(F&& emit) {
+        const int y0 = Y0_, y1 = Y1_, h = H_, r0 = rmin_, r1 = rmax_;
+        Y0_ = blockY0(); Y1_ = blockY1(); H_ = Y1_ - Y0_;
+        rmin_ = H_; rmax_ = -1;
+        capture_ = kMeasure;
+        dEdges_.clear();
+        capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
+        emit();
+        const bool dense = captureDense();
+        Y0_ = y0; Y1_ = y1; H_ = h; rmin_ = r0; rmax_ = r1;
+        capture_ = kNoCapture;
+        return dense;
+    }
+
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
         const Paint& p = (*paints_)[c.paint];
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
         if ((c.flags & kFill) && (p.fill >> 24)) {
-            startCapture(c.b);
-            emitFill(d, c, M);
-            if (captureDense()) {
-                startCapture(c.b, kStoreOnly);
+            if (wholeBlock() || c.b < kDenseMinVerbs) {
+                startCapture(c.b);
+                emitFill(d, c, M);
+                if (captureDense()) {
+                    startCapture(c.b, kStoreOnly);
+                    emitFill(d, c, M);
+                }
+            } else {
+                const bool dense = measure([&] { emitFill(d, c, M); });
+                startCapture(c.b, dense ? kStore : kNoCapture);
+                denseKnown_ = dense;
                 emitFill(d, c, M);
             }
             densify((c.flags & kEvenOdd) != 0);
@@ -1215,21 +1304,43 @@ private:
                     alpha *= std::clamp(onLen / period, 0.f, 1.f);
                 }
             }
-            startCapture(c.b);
-            emitStroke(d, c, M, hw, ss, dash, phase);
-            if (wdev > 0.f && wdev < 1.f && captureDense()) {
-                // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
-                // merge into a solid area.
-                discard();
-                startCapture(c.b, kStore);
-                hw = wdev * 0.5f * vpx_;
-                if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
+            const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
+            if (wholeBlock()) {
+                startCapture(c.b);
                 emitStroke(d, c, M, hw, ss, dash, phase);
-            } else if (captureDense()) {
-                startCapture(c.b, kStoreOnly);
+                if (wdev > 0.f && wdev < 1.f && captureDense()) {
+                    // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
+                    // merge into a solid area.
+                    discard();
+                    startCapture(c.b, kStore);
+                    hw = wdev * 0.5f * vpx_;
+                    if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
+                    emitStroke(d, c, M, hw, ss, dash, phase);
+                } else if (captureDense()) {
+                    startCapture(c.b, kStoreOnly);
+                    emitStroke(d, c, M, hw, ss, dash, phase);
+                } else if (thin) {
+                    alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
+                }
+            } else {  // the same decisions, measured over the block
+                const bool many = c.b >= kDenseMinVerbs && W_ < (1 << (30 - kDenseShift));
+                bool dense = false;
+                float len = 0;
+                if (many || (thin && thinArea(xfBox(M, d.box(c))) >= kThinMinArea)) {
+                    dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); }) && many;
+                    len = strokeLen_;
+                }
+                if (dense && wdev > 0.f && wdev < 1.f) {
+                    hw = wdev * 0.5f * vpx_;
+                    if (!thinFull_) alpha /= wdev;
+                    dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+                    startCapture(c.b, kStore);
+                } else {
+                    startCapture(c.b, dense ? kStore : kNoCapture);
+                    if (!dense && thin) alpha *= thinBoost(len, xfBox(M, d.box(c)), wdev);
+                }
+                denseKnown_ = dense;
                 emitStroke(d, c, M, hw, ss, dash, phase);
-            } else if (wdev < 1.f && thinFull_ && validBox(d.box(c))) {
-                alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
             }
             densify(false);
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
@@ -1243,11 +1354,15 @@ private:
     // whole area with the line colour and hide everything below; there the opacity falls back towards the
     // true coverage. 'len' is the stroked length in pixels, 'b' the path's device box.
     static constexpr float kThinSparse = 0.6f, kThinDense = 2.f, kThinMinArea = 4096.f;
-    float thinBoost(float len, const DevBox& b, float wdev) const {
-        // strokeLen_ counts the segments that reach this band: measure the area there too
+    // The box's area within the band's block, in device pixels.
+    float thinArea(const DevBox& b) const {
         const float x0 = std::max(b.x0 - 2.f, 0.f), x1 = std::min(b.x1 + 2.f, float(W_));
-        const float y0 = std::max(b.y0 - 2.f, float(Y0_)), y1 = std::min(b.y1 + 2.f, float(Y1_));
-        const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f) / (vpx_ * vpx_);  // device px
+        const float y0 = std::max(b.y0 - 2.f, float(blockY0())), y1 = std::min(b.y1 + 2.f, float(blockY1()));
+        return std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f) / (vpx_ * vpx_);
+    }
+    float thinBoost(float len, const DevBox& b, float wdev) const {
+        // len counts the segments that reach the band's block: measure the area there too
+        const float area = thinArea(b);
         if (area < kThinMinArea) return 1.f;  // symbols, hatches and stroked text keep their weight
         const float density = len / vpx_ / area;  // share of the box a 1-px line would cover
         if (density <= kThinSparse) return 1.f;
@@ -1862,15 +1977,21 @@ private:
             capDy_ += ye - ys;
             capLo_ = std::min<double>(capLo_, std::min(x0, x1));
             capHi_ = std::max<double>(capHi_, std::max(x0, x1));
-            if (capture_ >= kStore) {
-                // Line s lies at Y0_ + (s + 0.5) / kDenseLines; the edge holds for y0 <= y < y1.
+            if (capture_ == kStore || capture_ == kStoreOnly) {
+                // Page line g lies at (g + 0.5) / kDenseLines; the edge holds for y0 <= y < y1. Its lines are found
+                // from the page and its x from the first of them in the band's block, not from the band, so that
+                // every band height gives the same values.
                 const float L = float(kDenseLines);
-                const int s0 = std::max(0, int(std::ceil((y0 - float(Y0_)) * L - 0.5f)));
-                const int s1 = std::min(H_ * kDenseLines, int(std::ceil((y1 - float(Y0_)) * L - 0.5f)));
+                const auto line = [L](float y) { return int(std::clamp(std::ceil(y * L - 0.5f), -1e9f, 1e9f)); };
+                const int top = Y0_ * kDenseLines;
+                const int g0 = std::max(line(y0), blockY0() * kDenseLines);
+                const int s0 = std::max(0, g0 - top);
+                const int s1 = std::min(H_ * kDenseLines, line(y1) - top);
                 if (s1 > s0) {
                     const float dxdy = (x1 - x0) / (y1 - y0);
-                    const float yl = float(Y0_) + (float(s0) + 0.5f) / L;
-                    dEdges_.push_back({x0 + (yl - y0) * dxdy, dxdy / L, uint16_t(s0), uint16_t((s1 - s0) << 1 | (dir > 0))});
+                    const float yl = (float(g0) + 0.5f) / L;
+                    dEdges_.push_back({x0 + (yl - y0) * dxdy, dxdy / L, uint16_t(s0),
+                                       uint16_t((s0 + top - g0) << 9 | (s1 - s0) << 1 | (dir > 0))});
                 }
                 if (capture_ == kStoreOnly) return;
             }
@@ -1879,17 +2000,22 @@ private:
         int r0 = iy0 - Y0_, r1 = iy1 - 1 - Y0_;
         rmin_ = std::min(rmin_, r0);
         rmax_ = std::max(rmax_, r1);
+        if (capture_ == kMeasure) return;
         if (iy1 - iy0 == 1 && ys == y0 && ye == y1) {  // the whole edge inside one pixel row: no slope needed
             rowPiece(r0, x0, x1, (y1 - y0) * dir);
             return;
         }
-        float dxdy = (x1 - x0) / (y1 - y0);
-        float x = x0 + (ys - y0) * dxdy;
+        // x at each row boundary comes from the edge's start, not from the row before: the band's top row
+        // gets the value every other band height gives it.
+        const float dxdy = (x1 - x0) / (y1 - y0);
+        const auto xAt = [&](float y) { return y == y0 ? x0 : y == y1 ? x1 : x0 + (y - y0) * dxdy; };
+        float ya = std::max(float(iy0), y0), x = xAt(ya);
         for (int iy = iy0; iy < iy1; ++iy) {
-            float dy = std::min(float(iy + 1), ye) - std::max(float(iy), ys);
-            float xn = x + dxdy * dy;
-            rowPiece(iy - Y0_, x, xn, dy * dir);
+            const float yb = std::min(float(iy + 1), y1);
+            const float xn = xAt(yb);
+            rowPiece(iy - Y0_, x, xn, (yb - ya) * dir);
             x = xn;
+            ya = yb;
         }
     }
 
@@ -2305,6 +2431,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &owner;
         tb->stackTop_ = stackTop_;
+        tb->pageH_ = th;  // one band (at most a block's height): its own block
         tb->updateSimple();
         tb->begin(0, th);
         // The BBox of a copy as a clip path (raw geometry, in pattern space).
@@ -2590,9 +2717,10 @@ private:
         tb->updateSimple();
         const DL& sub = pd_.dls[dl];
         const float sc = float(T.scale());
-        const int BH = std::max(4, opt_.bandH);
-        for (int y0 = 0; y0 < N; y0 += BH) {
-            tb->begin(y0, std::min(N, y0 + BH));
+        tb->pageH_ = N;
+        for (int y0 = 0, y1; y0 < N; y0 = y1) {
+            y1 = bandEnd(y0, opt_.bandH, N);
+            tb->begin(y0, y1);
             for (const Cmd& cc : sub.cmds) tb->cmd(sub, cc, T, sc, 1, true);
         }
     }
@@ -2667,9 +2795,10 @@ private:
         const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
         float bw = S.bbox[2] - S.bbox[0], bh = S.bbox[3] - S.bbox[1];
         int K = int(std::min(320.0, std::ceil((bw + t.spanX) / ax) + 1)), L = int(std::min(320.0, std::ceil((bh + t.spanY) / ay) + 1));
-        const int BH = std::max(4, opt_.bandH);
-        for (int y0 = 0; y0 < t.th; y0 += BH) {
-            tb->begin(y0, std::min(t.th, y0 + BH));
+        tb->pageH_ = t.th;
+        for (int y0 = 0, y1; y0 < t.th; y0 = y1) {
+            y1 = bandEnd(y0, opt_.bandH, t.th);
+            tb->begin(y0, y1);
             for (int l = -L; l <= L; ++l)
                 for (int k = -K; k <= K; ++k) {
                     float dx = k * S.xstep, dy = l * S.ystep;
@@ -2677,7 +2806,7 @@ private:
                     if (S.bbox[3] + dy <= t.oy || S.bbox[1] + dy >= t.oy + t.spanY) continue;
                     Mat Tk = Mat{1, 0, 0, 1, dx, dy}.mul(T);
                     int rx0 = std::max(0, ifloor((S.bbox[0] + dx - t.ox) * sx)), rx1 = std::min(t.tw, iceil((S.bbox[2] + dx - t.ox) * sx));
-                    int ry0 = std::max(y0, ifloor((S.bbox[1] + dy - t.oy) * sy)), ry1 = std::min(std::min(t.th, y0 + BH), iceil((S.bbox[3] + dy - t.oy) * sy));
+                    int ry0 = std::max(y0, ifloor((S.bbox[1] + dy - t.oy) * sy)), ry1 = std::min(y1, iceil((S.bbox[3] + dy - t.oy) * sy));
                     if (rx0 >= rx1 || ry0 >= ry1) continue;
                     tb->clips_.resize(1);
                     tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
@@ -3249,6 +3378,7 @@ private:
 
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+    int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
     // thread may have little stack (512 KB on Apple platforms).
     const char* stackTop_ = nullptr;
@@ -3455,8 +3585,15 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
                const PageIndex* ix) {
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();
-    const int BH = std::max(4, opt.bandH);
-    const int nb = (vp.h + BH - 1) / BH;
+    std::vector<int> starts;  // first row of each band, then vp.h
+    for (int y = 0; y < vp.h; y = Band::bandEnd(y, opt.bandH, vp.h)) starts.push_back(y);
+    const int nb = int(starts.size());
+    starts.push_back(vp.h);
+    auto bandOf = [&](float y) {  // the band holding row floor(y), clamped to the page
+        if (!(y >= 0)) return 0;
+        const int r = y < float(vp.h) ? int(y) : vp.h - 1;
+        return int(std::upper_bound(starts.begin(), starts.end(), r) - starts.begin()) - 1;
+    };
     std::vector<std::vector<uint32_t>> bins(static_cast<size_t>(nb));
     const DL& d = pd.dls[0];
     float sc = float(vp.m.scale());
@@ -3479,10 +3616,10 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
             DevBox bx = xfBox(vp.m, d.box(c));
             if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
             if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
-            float f0 = std::floor((bx.y0 - pad) / BH), f1 = std::floor((bx.y1 + pad) / BH);
+            const float f0 = bx.y0 - pad, f1 = bx.y1 + pad;
             if (f0 == f0 && f1 == f1) {  // NaN coordinates keep every band
-                b0 = int(std::clamp(f0, 0.f, float(nb - 1)));
-                b1 = int(std::clamp(f1, 0.f, float(nb - 1)));
+                b0 = bandOf(f0);
+                b1 = bandOf(f1);
             }
         }
         for (int b = b0; b <= b1; ++b) bins[size_t(b)].push_back(i);
@@ -3535,11 +3672,12 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.latShare_ = &latShare;
         band.stackTop_ = stackHere();
+        band.pageH_ = vp.h;
         for (;;) {
             int b = next.fetch_add(1);
             if (b >= nb) break;
             if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
-            band.begin(b * BH, std::min(vp.h, (b + 1) * BH));
+            band.begin(starts[size_t(b)], starts[size_t(b) + 1]);
             band.runTop(bins[size_t(b)], vp.m);
         }
         sts[size_t(t)] = band.st;

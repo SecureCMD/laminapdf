@@ -241,7 +241,7 @@ inline bool blendBlockOpaque(uint32_t* p, const float* sums, bool eo, uint32_t c
 
 // As blendSpanOpaque under a clip mask m: pixel x gets alpha (a * m[x]) / 255, none where m[x] is 0.
 // ARMv7 has no vector float divide (vdivq_f32) and a reciprocal multiply is not bit-exact with the scalar
-// division, so the masked kernels stay scalar there (plan B: never relax the bit-exact differential test).
+// division, so the masked kernels stay scalar there.
 inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) {
     int x = 0;
 #if defined(__aarch64__)

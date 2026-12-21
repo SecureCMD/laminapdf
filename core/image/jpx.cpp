@@ -51,9 +51,8 @@ void quiet(const char*, void*) {}
 
 // OpenJPEG's own code-block parallelism (one big image is otherwise decoded on one core).
 // Threads inside one decode. On Android a scanned page is often one big image and one tile waits for the
-// whole decode: devices with at least four cores decode with two OpenJPEG workers (the SHIELD's four
-// Cortex-A15 are uniform; on mixed big.LITTLE phones the extra worker can cost a little). Smaller
-// devices and iPhones keep one worker.
+// whole decode: devices with at least four cores decode with two OpenJPEG workers. Smaller devices and
+// iPhones keep one worker.
 int threads() {
 #if defined(__ANDROID__)
     return std::thread::hardware_concurrency() >= 4 ? 2 : 1;

@@ -137,6 +137,44 @@ constexpr float kMinCov = 1.f / 256.f;  // coverage below this paints nothing
 // ---- SIMD kernels ------------------------------------------------------------------------------
 // Each kernel produces exactly what the scalar code produces (same float operations, same integer
 // rounding); the scalar path stays as the reference and is selected with RasterOptions::simd = false.
+namespace {
+// Opposite duplicate edges in dense fills: adapted from BoquitaPDF (MIT, Copyright (c) 2026 Alexander
+// (AlekJulM)), src/pgb_rast.c:688-744. Directed edges whose endpoints are bit-identical and swapped
+// contribute net zero signed area; the hash pass is linear and small next to the band sweep.
+// Thresholds follow the reference: only paths with 4096..4M edges pay for the pass.
+constexpr size_t kCancelMinEdges = size_t(4096);
+constexpr size_t kCancelMaxEdges = size_t(4) * 1000 * 1000;
+struct CancelEdge {
+    float x0, y0, x1, y1;
+};
+struct CancelKey {
+    uint32_t w[4];
+};
+// Canonical undirected key: bitwise smaller endpoint first; sign is +1 when the edge goes from the
+// smaller endpoint to the larger, -1 otherwise. Bit comparisons keep -0 and +0 (and NaN payloads) apart,
+// as in the reference (only bit-identical swapped endpoints cancel).
+inline CancelKey cancelKey(const CancelEdge& e, int32_t& sign) {
+    uint32_t a0, a1, b0, b1;
+    memcpy(&a0, &e.x0, 4), memcpy(&a1, &e.y0, 4), memcpy(&b0, &e.x1, 4), memcpy(&b1, &e.y1, 4);
+    const bool fwd = a0 < b0 || (a0 == b0 && a1 <= b1);
+    if (fwd) {
+        sign = 1;
+        return {{a0, a1, b0, b1}};
+    }
+    sign = -1;
+    return {{b0, b1, a0, a1}};
+}
+inline uint64_t cancelHash(const CancelKey& k) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (uint32_t x : k.w) {
+        h ^= x;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+} // namespace
+
 namespace simd {
 
 #if defined(__aarch64__)
@@ -844,19 +882,99 @@ private:
         }
     }
 
+    // Draws the edges of a fill with bit-identical opposite pairs removed (dense CAD/CAE outlines with
+    // covered lines). The remaining edges keep their order, so the result matches the path without the
+    // duplicates bit for bit.
+    void emitCancelled(std::vector<CancelEdge>& edges) {
+        const size_t cap = edges.size() + edges.size() / 3 + 16;
+        struct Slot {
+            CancelKey key;
+            int32_t net;
+            uint8_t used;
+        };
+        std::vector<Slot> table(cap);
+        for (const CancelEdge& e : edges) {
+            int32_t sign = 0;
+            const CancelKey key = cancelKey(e, sign);
+            size_t i = size_t(cancelHash(key) % cap);
+            for (;;) {
+                Slot& sl = table[i];
+                if (!sl.used) {
+                    sl.used = 1;
+                    sl.key = key;
+                    sl.net = sign;
+                    break;
+                }
+                if (memcmp(sl.key.w, key.w, sizeof key.w) == 0) {
+                    sl.net += sign;
+                    break;
+                }
+                i = i + 1 == cap ? 0 : i + 1;
+            }
+        }
+        for (const CancelEdge& e : edges) {
+            int32_t sign = 0;
+            const CancelKey key = cancelKey(e, sign);
+            size_t i = size_t(cancelHash(key) % cap);
+            while (table[i].used && memcmp(table[i].key.w, key.w, sizeof key.w) != 0)
+                i = i + 1 == cap ? 0 : i + 1;
+            int32_t& net = table[i].net;
+            if ((sign > 0 && net > 0) || (sign < 0 && net < 0)) {
+                net -= sign;
+                line(e.x0, e.y0, e.x1, e.y1);
+            }
+        }
+    }
+
     void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M) {
         Pt start{0, 0}, cur{0, 0};
         bool open = false;
+        bool collecting = nv >= kCancelMinEdges && nv <= kCancelMaxEdges;
+        std::vector<CancelEdge> edges;
+        auto emit = [&](Pt a, Pt b) {
+            if (!collecting) {
+                line(a.x, a.y, b.x, b.y);
+                return;
+            }
+            if (edges.size() < kCancelMaxEdges) {
+                edges.push_back({a.x, a.y, b.x, b.y});
+                return;
+            }
+            // Curves flattened past the bound: draw what was collected in order and continue directly.
+            collecting = false;
+            for (const CancelEdge& e : edges) line(e.x0, e.y0, e.x1, e.y1);
+            edges.clear();
+            line(a.x, a.y, b.x, b.y);
+        };
         auto closeSub = [&] {
-            if (open && (cur.x != start.x || cur.y != start.y)) line(cur.x, cur.y, start.x, start.y);
+            if (open && (cur.x != start.x || cur.y != start.y)) emit(cur, start);
             cur = start;
         };
         walkRaw(
             verbs, nv, pts, M, 0,
             [&](Pt p) { closeSub(); start = cur = p; open = true; },
-            [&](Pt p) { line(cur.x, cur.y, p.x, p.y); cur = p; },
+            [&](Pt p) { emit(cur, p); cur = p; },
             [&] { closeSub(); });
         closeSub();
+        if (collecting) emitCancelled(edges);
+    }
+   // Curves flattened past the bound: draw what was collected in order and continue directly.
+            collecting = false;
+            for (const CancelEdge& e : edges) line(e.x0, e.y0, e.x1, e.y1);
+            edges.clear();
+            line(a.x, a.y, b.x, b.y);
+        };
+        auto closeSub = [&] {
+            if (open && (cur.x != start.x || cur.y != start.y)) emit(cur, start);
+            cur = start;
+        };
+        walkRaw(
+            verbs, nv, pts, M, 0,
+            [&](Pt p) { closeSub(); start = cur = p; open = true; },
+            [&](Pt p) { emit(cur, p); cur = p; },
+            [&] { closeSub(); });
+        closeSub();
+        if (collecting) emitCancelled(edges);
     }
 
     void quadSeg(Pt a, Pt b, float hw) {

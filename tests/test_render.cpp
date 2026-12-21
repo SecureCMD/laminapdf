@@ -439,6 +439,36 @@ TEST_CASE("render: hostile content streams") {
     CHECK(r.ok);
 }
 
+TEST_CASE("render: opposite duplicate edges cancel without changing the pixels") {
+    // 400 squares (5600 edges) drawn with every edge doubled in the opposite direction: the pairs have
+    // zero net winding, so the bitmap must equal the same squares drawn with a single edge each. The
+    // duplicated path passes the cancellation threshold (>= 4096 edges); the plain one does not.
+    std::string base, dup;
+    for (int r = 0; r < 20; ++r)
+        for (int c = 0; c < 20; ++c) {
+            const int x = c * 5 + 1, y = r * 5 + 1, x2 = x + 2, y2 = y + 2;
+            base += std::to_string(x) + " " + std::to_string(y) + " m " + std::to_string(x2) + " " +
+                    std::to_string(y) + " l " + std::to_string(x2) + " " + std::to_string(y2) + " l " +
+                    std::to_string(x) + " " + std::to_string(y2) + " l h ";
+            // A->B, B->A, A->B, B->C, C->B, B->C, C->D, D->C, C->D, D->A, A->D, D->A, close.
+            dup += std::to_string(x) + " " + std::to_string(y) + " m " + std::to_string(x2) + " " +
+                   std::to_string(y) + " l " + std::to_string(x) + " " + std::to_string(y) + " l " +
+                   std::to_string(x2) + " " + std::to_string(y) + " l " + std::to_string(x2) + " " +
+                   std::to_string(y2) + " l " + std::to_string(x2) + " " + std::to_string(y) + " l " +
+                   std::to_string(x2) + " " + std::to_string(y2) + " l " + std::to_string(x) + " " +
+                   std::to_string(y2) + " l " + std::to_string(x2) + " " + std::to_string(y2) + " l " +
+                   std::to_string(x) + " " + std::to_string(y2) + " l " + std::to_string(x) + " " +
+                   std::to_string(y) + " l " + std::to_string(x) + " " + std::to_string(y2) + " l " +
+                   std::to_string(x) + " " + std::to_string(y) + " l h ";
+        }
+    RenderSetup setup;
+    setup.width = 200;
+    Rendered a = render(onePage("0 0 0 rg " + base + " f"), setup);
+    Rendered b = render(onePage("0 0 0 rg " + dup + " f"), setup);
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+}
+
 TEST_CASE("render: SIMD kernels match the scalar reference") {
     std::string content = "0.2 w ";
     for (int i = 0; i < 25; ++i) {

@@ -29,7 +29,7 @@ for ABI in $ABIS; do
   echo "liblaminapdf_jni.so ($ABI)"
   cmake -S "$ROOT" -B "$B/native-$ABI" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI="$ABI" \
-    -DANDROID_PLATFORM=android-28 -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF -DLAMINA_AI_TOOLS=OFF \
+    -DANDROID_PLATFORM=android-24 -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF -DLAMINA_AI_TOOLS=OFF \
     -DLAMINA_INSTALL=OFF -DLAMINA_KOTLIN=ON >/dev/null
   cmake --build "$B/native-$ABI" --target laminapdf_jni --parallel >/dev/null
   mkdir -p "$STAGE/jni/$ABI"
@@ -59,7 +59,7 @@ EXPORTED="$("$LLVM/llvm-nm" -D --defined-only "$STAGE/jni/$(echo $ABIS | cut -d'
 KOTLIN_HOME="$(cd "$(dirname "$(readlink -f "$(command -v "$KOTLINC")")")/.." && pwd)"
 STDLIB="$(ls "$KOTLIN_HOME"/lib/kotlin-stdlib.jar "$KOTLIN_HOME"/libexec/lib/kotlin-stdlib.jar 2>/dev/null | head -1)"
 rm -rf "$B/dex" && mkdir -p "$B/dex"
-"$BT/d8" --release --min-api 28 --lib "$JAR" ${STDLIB:+--classpath "$STDLIB"} --output "$B/dex" \
+"$BT/d8" --release --min-api 24 --lib "$JAR" ${STDLIB:+--classpath "$STDLIB"} --output "$B/dex" \
   "$STAGE/classes.jar"
 echo "  d8: $(ls "$B/dex")"
 
@@ -68,7 +68,7 @@ cat >"$STAGE/AndroidManifest.xml" <<EOF
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.securecmd.laminapdf"
     android:versionName="$VERSION">
-    <uses-sdk android:minSdkVersion="28" />
+    <uses-sdk android:minSdkVersion="24" />
 </manifest>
 EOF
 : >"$STAGE/R.txt"

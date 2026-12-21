@@ -2501,6 +2501,8 @@ private:
         const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
         const int N = kInstanceTile;
         const float inv2 = 1.f / float(S * S);
+        double off[8];  // the sample offsets within a pixel
+        for (int i = 0; i < S; ++i) off[i] = (i + 0.5) / S;
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
@@ -2510,7 +2512,7 @@ private:
                 uint32_t sum[4] = {0, 0, 0, 0};
                 for (int j = 0; j < S; ++j)
                     for (int i = 0; i < S; ++i) {
-                        const double dx = x + (i + 0.5) / S, dy = y + (j + 0.5) / S;
+                        const double dx = x + off[i], dy = y + off[j];
                         const double u = inv.a * dx + inv.c * dy + inv.e, v = inv.b * dx + inv.d * dy + inv.f;
                         const double tx = (u - b[0]) * t.k + t.ox, ty = (v - b[1]) * t.k + t.oy;
                         if (!(tx >= 0 && ty >= 0 && tx < N && ty < N)) continue;

@@ -15,6 +15,9 @@ add_library(lamina_core STATIC
   codec/ccitt.cpp
   codec/jbig2.cpp
   function/function.cpp
+  function/intloop.cpp
+  function/intloop_x86.cpp
+  cpu/cpu.cpp
   color/cmyk.cpp
   color/display.cpp
   color/color.cpp

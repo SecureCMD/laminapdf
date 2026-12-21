@@ -5,6 +5,7 @@
 //   lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]
+//                          [--cpu scalar|neon|sse41|avx2]
 #include <zlib.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "cpu/cpu.h"
 #include "displaylist/display_list.h"
 #include "font/font.h"
 #include "image/image.h"
@@ -82,7 +84,8 @@ int usage() {
     fprintf(stderr,
             "usage: lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]\n");
+            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]\n"
+            "                     [--cpu scalar|neon|sse41|avx2]\n");
     return 2;
 }
 
@@ -119,6 +122,12 @@ static int run(int argc, char** argv) {
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
+        if (a == "--cpu" && i + 1 < argc) {  // the highest kernel level to use
+            const std::string l = argv[++i];
+            lamina::cpu::setLimit(l == "scalar" ? lamina::cpu::kScalar : l == "neon" ? lamina::cpu::kNeon
+                                  : l == "sse41" ? lamina::cpu::kSse41 : lamina::cpu::kAvx2);
+            continue;
+        }
         if (i + 1 >= argc) return usage();
         const char* v = argv[++i];
         if (a == "--page") page = atoi(v);

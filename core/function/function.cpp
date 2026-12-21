@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "function/function.h"
+#include "function/intloop.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -797,7 +798,18 @@ public:
         }
         return true;
     }
-    // Keyed repeats of straight integer arithmetic, run in single precision when that gives the same result.
+    // An instruction of a pass in int32 (see intloop.h): d = op(a, b) [+ c] + keys[to + pass] + add, reduced.
+    // A kMod instruction starts as a kCopy with op.mod set; how it reduces is chosen per batch (runInt).
+    struct IInstr {
+        intloop::Op op;
+        uint16_t d = 0, a = 0, b = 0, c = 0;
+        bool key = false;
+        uint32_t to = 0;
+        int32_t add = 0;
+        int32_t klo = 0, khi = 0;  // the range of the keys
+    };
+    // Keyed repeats of straight integer arithmetic, run in int32 or in single precision when that gives the
+    // same result.
     struct FInstr {
         uint8_t op;
         uint16_t d, a, b;
@@ -816,8 +828,10 @@ public:
         std::vector<std::pair<uint16_t, uint16_t>> copies; // (to, from): 'next' as copies in a safe order
         bool rename = false;  // 'next' as an exchange of buffers instead
         std::vector<uint16_t> spare, need;  // the buffers of 'spare' go to 'need'
+        std::vector<IInstr> icode;  // the pass in int32 with fused instructions, when it has that form
     };
     std::unordered_map<uint32_t, FastLoop> fast_;  // by the rRepeat's index
+    std::vector<int32_t> ikeys_;  // keys as int32 (see buildInt)
     bool straightFast_ = false;
     struct Pool { uint32_t at, end; };
     std::vector<Pool> pools_;  // long repeats outside any branch or repeat: their points share the lanes (runPooled)  // fast loops, and no branches or other repeats: no lane masks needed
@@ -961,11 +975,302 @@ public:
                 left.erase(left.begin() + std::ptrdiff_t(k));
             }
             F.end = pc;
+            buildInt(F);
             fast_.emplace(at, std::move(F));
         }
         straightFast_ = !fast_.empty();
         for (const RInstr& J : rcode)
             if (J.op == rBrz || J.op == rJump || (J.op == rRepeat && !J.b)) straightFast_ = false;
+    }
+
+    // The pass of F as int32 instructions (see intloop.h); F.icode stays empty when the pass has another form.
+    void buildInt(FastLoop& F) {
+        if (ikeys_.size() != keys.size()) {  // the keys as int32 where they are integers (fast loops check)
+            ikeys_.resize(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i)
+                ikeys_[i] = std::fabs(keys[i]) < 2147483648.0 ? int32_t(keys[i]) : 0;
+        }
+        std::vector<IInstr> v;
+        for (const FInstr& f : F.code) {
+            IInstr I;
+            I.d = f.d, I.a = f.a, I.b = f.b;
+            switch (f.op) {
+                case rLoadK: I.op.kind = intloop::kLoad, I.op.imm = int32_t(f.k); break;
+                case rLoadKey: I.op.kind = intloop::kLoad, I.key = true, I.to = f.to; break;
+                case rAddKey: I.op.kind = intloop::kCopy, I.key = true, I.to = f.to; break;
+                case rAddK: I.op.kind = intloop::kCopy, I.add = int32_t(f.k); break;
+                case rMulK: I.op.kind = intloop::kMulK, I.op.imm = int32_t(f.k); break;
+                case kAdd: I.op.kind = intloop::kAdd; break;
+                case kSub: I.op.kind = intloop::kSub; break;
+                case kMul: I.op.kind = intloop::kMul; break;
+                case kNeg: I.op.kind = intloop::kNeg; break;
+                case kAbs: I.op.kind = intloop::kAbs; break;
+                case kMod:
+                    if (!(f.k >= 2 && f.k <= 1073741824.f)) return;
+                    I.op.kind = intloop::kCopy, I.op.mod = intloop::kExact;
+                    I.op.m = int32_t(f.k);
+                    I.op.magic = int32_t((int64_t(1) << 31) / I.op.m);
+                    break;
+                default: return;
+            }
+            if (I.key) I.klo = int32_t(f.klo), I.khi = int32_t(f.khi);
+            v.push_back(I);
+        }
+        auto binary = [](const IInstr& I) {
+            return I.op.kind == intloop::kMul || I.op.kind == intloop::kAdd || I.op.kind == intloop::kSub;
+        };
+        std::vector<int> uses(F.slots, 0), def(F.slots, -1);
+        for (size_t i = 0; i < v.size(); ++i) {
+            const IInstr& I = v[i];
+            if (I.op.kind != intloop::kLoad) ++uses[I.a];
+            if (binary(I)) ++uses[I.b];
+            def[I.d] = int(i);
+        }
+        for (const auto& nx : F.next) ++uses[nx.second];
+        std::vector<char> dead(v.size(), 0);
+        // The instruction that made slot t, when only X reads t and that instruction can take X's work.
+        auto producer = [&](uint16_t t) -> IInstr* {
+            if (uses[t] != 1 || def[t] < 0) return nullptr;
+            IInstr& P = v[size_t(def[t])];
+            return P.op.mod == intloop::kNone ? &P : nullptr;
+        };
+        for (size_t i = 0; i < v.size(); ++i) {
+            IInstr& X = v[i];
+            IInstr* P = nullptr;
+            if (X.op.kind == intloop::kCopy && X.op.mod == intloop::kNone) {  // + key / constant
+                P = producer(X.a);
+                if (!P || (P->key && X.key)) continue;
+                const int64_t add = int64_t(P->add) + X.add;
+                if (add != int32_t(add)) continue;
+                if (X.key) P->key = true, P->to = X.to, P->klo = X.klo, P->khi = X.khi;
+                P->add = int32_t(add);
+            } else if (X.op.kind == intloop::kAdd && !X.key && X.add == 0) {  // product + slot
+                for (int side = 0; side < 2 && !P; ++side) {
+                    const uint16_t t = side ? X.b : X.a, o = side ? X.a : X.b;
+                    IInstr* Q = producer(t);
+                    if (!Q || Q->op.c || (Q->op.kind != intloop::kMul && Q->op.kind != intloop::kMulK)) continue;
+                    if (def[o] >= 0 && def[o] >= int(Q - v.data())) continue;  // o is made after Q runs
+                    if (o == t) continue;
+                    Q->op.c = true, Q->c = o;
+                    P = Q;
+                }
+                if (!P) continue;
+            } else if (X.op.kind == intloop::kCopy && X.op.mod != intloop::kNone && !X.key && X.add == 0) {  // mod
+                P = producer(X.a);
+                if (!P) continue;
+                P->op.mod = X.op.mod, P->op.m = X.op.m, P->op.magic = X.op.magic;
+            } else {
+                continue;
+            }
+            def[X.d] = def[P->d];
+            P->d = X.d;
+            dead[i] = 1;
+        }
+        F.icode.clear();
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (dead[i]) continue;
+            if (v[i].op.kind == intloop::kMul && v[i].a == v[i].b) v[i].op.kind = intloop::kSqr;
+            F.icode.push_back(v[i]);
+        }
+    }
+
+    // Value ranges in a pass run in int32: t, the value the program computes; r, the one held in the lanes,
+    // equal to t (mu = 0) or equal to it modulo mu.
+    struct IRange {
+        double tlo = 0, thi = 0, rlo = 0, rhi = 0;
+        int64_t mu = 0;
+    };
+    // Whether the pass, from the lanes' state, keeps every value an int32; mode gets each instruction's
+    // reduction, stateMu each state slot's modulus (0: exact).
+    template <int L>
+    bool analyseInt(const FastLoop& F, const double (&R)[kMaxRegs][L], bool lazy, std::vector<intloop::Mod>& mode,
+                    std::vector<int64_t>& stateMu) const {
+        constexpr double kMax = 2147483647.0;
+        mode.assign(F.icode.size(), intloop::kNone);
+        std::vector<IRange> g(F.slots);
+        std::vector<IRange> st;
+        for (const auto& [r, sl] : F.state) {
+            double a = INFINITY, b = -INFINITY;
+            for (int l = 0; l < L; ++l) {
+                const double x = R[r][l];
+                if (!(std::fabs(x) <= kMax) || x != std::trunc(x)) return false;
+                a = std::min(a, x), b = std::max(b, x);
+            }
+            st.push_back({a, b, a, b, 0});
+        }
+        for (const auto& [sl, x] : F.fixed) {
+            if (!(std::fabs(x) <= kMax) || x != std::trunc(x)) return false;
+            g[sl] = {x, x, x, x, 0};
+        }
+        auto join = [](int64_t a, int64_t b, int64_t& out) {
+            if (a && b && a != b) return false;
+            out = a ? a : b;
+            return true;
+        };
+        auto span = [](double a, double b, double c, double d, double& lo, double& hi) {
+            lo = std::min({a, b, c, d}), hi = std::max({a, b, c, d});
+        };
+        for (int round = 0; round < 48; ++round) {
+            for (size_t i = 0; i < F.state.size(); ++i) g[F.state[i].second] = st[i];
+            for (size_t i = 0; i < F.icode.size(); ++i) {
+                const IInstr& I = F.icode[i];
+                const IRange A = g[I.a], B = g[I.b];
+                IRange x;
+                switch (I.op.kind) {
+                    case intloop::kLoad: x = {double(I.op.imm), double(I.op.imm), double(I.op.imm), double(I.op.imm), 0}; break;
+                    case intloop::kCopy: x = A; break;
+                    case intloop::kMul:
+                        if (!join(A.mu, B.mu, x.mu)) return false;
+                        span(A.tlo * B.tlo, A.tlo * B.thi, A.thi * B.tlo, A.thi * B.thi, x.tlo, x.thi);
+                        span(A.rlo * B.rlo, A.rlo * B.rhi, A.rhi * B.rlo, A.rhi * B.rhi, x.rlo, x.rhi);
+                        break;
+                    case intloop::kSqr:  // the product of a value with itself: never negative
+                        x.mu = A.mu;
+                        x.tlo = A.tlo <= 0 && A.thi >= 0 ? 0 : std::min(A.tlo * A.tlo, A.thi * A.thi);
+                        x.thi = std::max(A.tlo * A.tlo, A.thi * A.thi);
+                        x.rlo = A.rlo <= 0 && A.rhi >= 0 ? 0 : std::min(A.rlo * A.rlo, A.rhi * A.rhi);
+                        x.rhi = std::max(A.rlo * A.rlo, A.rhi * A.rhi);
+                        break;
+                    case intloop::kMulK: {
+                        const double k = I.op.imm;
+                        x.mu = A.mu;
+                        span(A.tlo * k, A.thi * k, A.tlo * k, A.thi * k, x.tlo, x.thi);
+                        span(A.rlo * k, A.rhi * k, A.rlo * k, A.rhi * k, x.rlo, x.rhi);
+                        break;
+                    }
+                    case intloop::kAdd:
+                        if (!join(A.mu, B.mu, x.mu)) return false;
+                        x.tlo = A.tlo + B.tlo, x.thi = A.thi + B.thi, x.rlo = A.rlo + B.rlo, x.rhi = A.rhi + B.rhi;
+                        break;
+                    case intloop::kSub:
+                        if (!join(A.mu, B.mu, x.mu)) return false;
+                        x.tlo = A.tlo - B.thi, x.thi = A.thi - B.tlo, x.rlo = A.rlo - B.rhi, x.rhi = A.rhi - B.rlo;
+                        break;
+                    case intloop::kNeg: x = {-A.thi, -A.tlo, -A.rhi, -A.rlo, A.mu}; break;
+                    case intloop::kAbs:
+                        if (A.mu) return false;
+                        x.tlo = A.tlo >= 0 ? A.tlo : A.thi <= 0 ? -A.thi : 0;
+                        x.thi = std::max(std::fabs(A.tlo), std::fabs(A.thi));
+                        x.rlo = x.tlo, x.rhi = x.thi;
+                        break;
+                }
+                auto inRange = [&](const IRange& q) {
+                    return q.tlo >= -kMax && q.thi <= kMax && q.rlo >= -kMax && q.rhi <= kMax;
+                };
+                if (!inRange(x)) return false;
+                if (I.op.c) {
+                    const IRange C = g[I.c];
+                    if (!join(x.mu, C.mu, x.mu)) return false;
+                    x.tlo += C.tlo, x.thi += C.thi, x.rlo += C.rlo, x.rhi += C.rhi;
+                    if (!inRange(x)) return false;
+                }
+                const double slo = (I.key ? I.klo : 0) + double(I.add), shi = (I.key ? I.khi : 0) + double(I.add);
+                x.tlo += slo, x.thi += shi, x.rlo += slo, x.rhi += shi;
+                if (!inRange(x)) return false;
+                if (I.op.mod != intloop::kNone) {
+                    const double m = I.op.m;
+                    if (x.mu && x.mu != I.op.m) return false;
+                    if (x.tlo >= 0 && x.rlo >= 0) {
+                        const double t1 = std::min(m - 1, x.thi);
+                        if (lazy) {
+                            mode[i] = intloop::kLazy;
+                            x = {0, t1, 0, std::min(2 * m - 1, x.rhi), I.op.m};
+                        } else {
+                            mode[i] = intloop::kExact;
+                            x = {0, t1, 0, t1, 0};
+                        }
+                    } else {
+                        if (x.mu) return false;  // the sign needs the true value
+                        mode[i] = intloop::kSigned;
+                        const double lo = x.tlo >= 0 ? 0 : -std::min(m - 1, -x.tlo), hi = x.thi <= 0 ? 0 : std::min(m - 1, x.thi);
+                        x = {lo, hi, lo, hi, 0};
+                    }
+                }
+                g[I.d] = x;
+            }
+            bool inside = true;  // the state after a pass within the state before it
+            for (const auto& [in, from] : F.next) {
+                size_t i = 0;
+                while (F.state[i].second != in) ++i;
+                const IRange& n = g[from];
+                IRange& s = st[i];
+                int64_t mu;
+                if (!join(s.mu, n.mu, mu)) return false;
+                if (n.tlo < s.tlo || n.thi > s.thi || n.rlo < s.rlo || n.rhi > s.rhi || mu != s.mu) {
+                    inside = false;
+                    s = {std::min(s.tlo, n.tlo), std::max(s.thi, n.thi), std::min(s.rlo, n.rlo), std::max(s.rhi, n.rhi), mu};
+                }
+            }
+            if (!inside) continue;
+            // After the loop, a state slot held modulo mu is reduced: its value must be a mod's, in [0, mu).
+            stateMu.assign(F.state.size(), 0);
+            for (size_t i = 0; i < F.state.size(); ++i) {
+                const IRange& s = st[i];
+                if (!s.mu) continue;
+                if (s.tlo < 0 || s.thi >= double(s.mu) || s.rlo < 0) return false;
+                stateMu[i] = s.mu;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    template <int L>
+#if defined(__GNUC__)
+    __attribute__((noinline))
+#endif
+    bool runInt(const FastLoop& F, double (&R)[kMaxRegs][L]) const {
+        thread_local std::vector<intloop::Mod> mode;
+        thread_local std::vector<int64_t> stateMu;
+        if (!analyseInt<L>(F, R, true, mode, stateMu) && !analyseInt<L>(F, R, false, mode, stateMu)) return false;
+        thread_local std::vector<int32_t> buf;
+        thread_local std::vector<int32_t*> P;
+        buf.resize(size_t(F.slots) * L + 16);
+        P.resize(F.slots);
+        for (uint16_t i = 0; i < F.slots; ++i) P[i] = buf.data() + size_t(i) * L;
+        for (const auto& [r, sl] : F.state)
+            for (int l = 0; l < L; ++l) P[sl][l] = int32_t(R[r][l]);
+        for (const auto& [sl, x] : F.fixed)
+            for (int l = 0; l < L; ++l) P[sl][l] = int32_t(x);
+        // Each instruction's loop for this batch.
+        struct Step {
+            intloop::Op op;
+            intloop::Loop loop;
+            const int32_t* key;  // its keys from the first pass, or null
+            int32_t add;
+            uint16_t d, a, b, c;
+        };
+        thread_local std::vector<Step> steps;
+        steps.clear();
+        const intloop::Kernel pick = intloop::best();
+        for (size_t i = 0; i < F.icode.size(); ++i) {
+            const IInstr& I = F.icode[i];
+            Step st{I.op, nullptr, I.key ? ikeys_.data() + I.to : nullptr, I.add, I.d, I.a, I.b, I.c};
+            st.op.mod = mode[i];
+            st.loop = pick(st.op);
+            steps.push_back(st);
+        }
+        for (uint32_t pass = 0; pass < F.count; ++pass) {
+            for (const Step& st : steps)
+                st.loop(st.op, P[st.d], P[st.a], P[st.b], P[st.c], (st.key ? st.key[pass] : 0) + st.add, L);
+            if (F.rename) {
+                int32_t* spare[8];
+                int32_t* got[8];
+                const size_t ns = std::min<size_t>(F.spare.size(), 8), nn = std::min<size_t>(F.next.size(), 8);
+                for (size_t k = 0; k < ns; ++k) spare[k] = P[F.spare[k]];
+                for (size_t i = 0; i < nn; ++i) got[i] = P[F.next[i].second];
+                for (size_t i = 0; i < nn; ++i) P[F.next[i].first] = got[i];
+                for (size_t k = 0; k < ns; ++k) P[F.need[k]] = spare[k];
+            } else {
+                for (const auto& [to, from] : F.copies) std::memcpy(P[to], P[from], L * sizeof(int32_t));
+            }
+        }
+        for (size_t i = 0; i < F.state.size(); ++i) {
+            const auto [r, sl] = F.state[i];
+            const int64_t mu = stateMu[i];
+            for (int l = 0; l < L; ++l) R[r][l] = double(mu ? int32_t(P[sl][l] % mu) : P[sl][l]);
+        }
+        return true;
     }
 
     // Whether every value of the block stays an integer below 2^24 in magnitude, from the lanes' state.
@@ -1041,7 +1346,11 @@ public:
     }
 
     template <int L>
+#if defined(__GNUC__)
+    __attribute__((noinline))
+#endif
     bool runFast(const FastLoop& F, double (&R)[kMaxRegs][L]) const {
+        if (!F.icode.empty() && runInt<L>(F, R)) return true;
         thread_local std::vector<uint8_t> nonneg;  // per instruction: its operand a is never negative
         if (!provenExact<L>(F, R, nonneg)) return false;
         thread_local std::vector<float> buf;

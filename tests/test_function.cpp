@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
@@ -86,6 +90,35 @@ TEST_CASE("function: PostScript calculator") {
     // Stack after: (x+y)/2 = 0.65, then x*y = 0.4 -> 0.4 > 0.5 ? no -> 0
     CHECK(near(out[0], 0.65f));
     CHECK(near(out[1], 0.f));
+}
+
+TEST_CASE("function: nested if/ifelse procedures terminate") {
+    // Minimal case of SecureCMD/laminapdf#15: a procedure containing if/ifelse (compiled on its own)
+    // was inlined without relocating its jumps; the jumps became a backward loop and parsing never
+    // ended. Parsing and evaluating run in a worker so the test fails instead of hanging forever.
+    auto fx = std::make_shared<Fixture>(withFunctions({
+        streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1]",
+                  "{ 0 1 { pop 0 1 { 1 } { 0 } ifelse } if }"),
+    }));
+    CHECK(fx->doc != nullptr);
+    if (!fx->doc) return;
+    std::atomic<bool> done{false};
+    float out = -1.f;
+    std::thread worker([fx, &done, &out] {
+        auto f = fx->fn(4);
+        if (f) {
+            const float in = 0.5f;
+            f->eval(&in, &out);
+        }
+        done = true;
+    });
+    for (int i = 0; i < 200 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (done)
+        worker.join();
+    else
+        worker.detach();  // keeps the fixture alive; a hang must not block the test runner
+    CHECK(done.load());
+    if (done) CHECK(near(out, 1.f));
 }
 
 TEST_CASE("function: sampled") {

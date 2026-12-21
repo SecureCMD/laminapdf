@@ -1181,8 +1181,16 @@ private:
         if (depth > 32) return false;
         struct Proc { size_t begin, end; };  // compiled range of a pending {...}
         std::vector<std::vector<PsInstr>> procs;
+        // Appends a procedure compiled on its own: its jumps are relative to its start and move with it.
+        auto append = [&](const std::vector<PsInstr>& body) {
+            const uint32_t at = uint32_t(code.size());
+            for (PsInstr I : body) {
+                if (I.op == kIf || I.op == kIfElse || I.op == kJump) I.to += at;
+                code.push_back(I);
+            }
+        };
         auto flushProcs = [&] {
-            for (auto& pr : procs) code.insert(code.end(), pr.begin(), pr.end());  // stray procedures: inline
+            for (auto& pr : procs) append(pr);  // stray procedures: inline
             procs.clear();
         };
         while (p < s.size()) {
@@ -1213,7 +1221,7 @@ private:
                 flushProcs();
                 size_t at = code.size();
                 code.push_back({kIf, 0, 0});
-                code.insert(code.end(), body.begin(), body.end());
+                append(body);
                 code[at].to = uint32_t(code.size());
                 continue;
             }
@@ -1223,11 +1231,11 @@ private:
                 flushProcs();
                 size_t at = code.size();
                 code.push_back({kIfElse, 0, 0});
-                code.insert(code.end(), t.begin(), t.end());
+                append(t);
                 size_t j = code.size();
                 code.push_back({kJump, 0, 0});
                 code[at].to = uint32_t(code.size());
-                code.insert(code.end(), f.begin(), f.end());
+                append(f);
                 code[j].to = uint32_t(code.size());
                 continue;
             }

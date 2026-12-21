@@ -1899,11 +1899,12 @@ private:
             bpc = 1;
         }
         const uint8_t* stop = nullptr;
-        if (!filtered && w > 0 && h > 0) {
-            size_t len = size_t(h) * size_t((w * comps * bpc + 7) / 8);
-            const uint8_t* e = q + len;
-            Parser chk{e, end, &tmp_};
-            if (e <= end && chk.keyword("EI")) stop = chk.p;
+        if (!filtered && w > 0 && h > 0 && w <= (int64_t(1) << 31) && bpc > 0 && bpc <= 32) {
+            const uint64_t row = (uint64_t(w) * uint64_t(comps) * uint64_t(bpc) + 7) / 8;
+            if (q <= end && uint64_t(h) <= uint64_t(end - q) / row) {
+                Parser chk{q + size_t(uint64_t(h) * row), end, &tmp_};
+                if (chk.keyword("EI")) stop = chk.p;
+            }
         }
         const uint8_t* dataEnd = stop ? stop - 2 : nullptr;
         if (!stop) {

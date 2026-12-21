@@ -424,6 +424,8 @@ TEST_CASE("render: hostile content streams") {
         "0 0 0 0 0 0 cm 0 g 0 0 100 100 re f",
         "BT /F9 12 Tf (no font) Tj ET /X9 Do /Sh9 sh /GS9 gs",
         "BI /W 100000 /H 100000 /CS /RGB /BPC 8 ID \x01\x02 EI",
+        "BI /W 1000000000000000 /H 1000000000000000 /CS /CMYK /BPC 1000000000000000 ID \x01\x02 EI",
+        "BI /W 4294967296 /H 4294967297 /CS /RGB /BPC 16 ID \x01\x02 EI 0 g 0 0 1 1 re f",
         "[ [ [ [ ( << >> ) ] ] 0 g",
         "10 10 m 20 20 l 30 c v y W* n f B b* S s",
         "1 0 0 rg 0 0 100 100 re f 0 w 1e-30 0 0 1e-30 0 0 cm 0 0 1 1 re S",

@@ -489,6 +489,51 @@ TEST_CASE("render: buffers reused across frames of different sizes keep the outp
     CHECK(first.px == single.px);
 }
 
+TEST_CASE("render: annotations without an appearance are drawn from their entries") {
+    const std::string annots =
+        "/Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R]";
+    const std::vector<std::string> objs = {
+        // 5: highlight, quads in the common order (upper-left, upper-right, lower-left, lower-right)
+        "<< /Type /Annot /Subtype /Highlight /Rect [10 80 40 90] /C [1 1 0] /QuadPoints [10 90 40 90 10 80 40 80] >>",
+        // 6: square, red border, no fill
+        "<< /Type /Annot /Subtype /Square /Rect [55 55 95 95] /C [1 0 0] /BS << /W 2 >> >>",
+        // 7: free text in blue Helvetica
+        "<< /Type /Annot /Subtype /FreeText /Rect [10 50 50 66] /Contents (HHHH) /DA (/Helv 12 Tf 0 0 1 rg) >>",
+        // 8: ink, blue
+        "<< /Type /Annot /Subtype /Ink /Rect [8 8 42 42] /C [0 0 1] /BS << /W 3 >> /InkList [[10 10 40 40]] >>",
+        // 9: line, green
+        "<< /Type /Annot /Subtype /Line /Rect [58 8 92 42] /C [0 1 0] /L [60 10 90 40] /BS << /W 3 >> >>",
+        // 10: hidden: not drawn
+        "<< /Type /Annot /Subtype /Square /Rect [0 0 6 6] /F 2 /C [1 0 0] /IC [1 0 0] >>",
+        // 11: a link: never drawn without an appearance
+        "<< /Type /Annot /Subtype /Link /Rect [0 94 6 100] /C [1 0 0] >>",
+        // 12: no colour: a line with nothing to draw
+        "<< /Type /Annot /Subtype /Line /Rect [0 40 10 50] /L [0 45 10 45] >>",
+    };
+    Rendered r = render(onePage("", "", annots, objs));
+    CHECK(r.ok);
+    CHECK(r.pd.st.annots >= 5);
+    // Highlight: yellow (multiplied over white).
+    const uint32_t hl = r.at(25, 15);
+    CHECK((R(hl) > 230 && G(hl) > 230 && B(hl) < 40));
+    // Square: red on its border, white inside.
+    const uint32_t sb = r.at(56, 25), si = r.at(75, 25);
+    CHECK((R(sb) > 200 && G(sb) < 60 && B(sb) < 60));
+    CHECK(si == 0xffffffffu);
+    // Free text: blue glyphs inside its rectangle.
+    int blue = 0;
+    for (int y = 34; y < 50; ++y)
+        for (int x = 10; x < 50; ++x) blue += B(r.at(x, y)) > 150 && R(r.at(x, y)) < 100;
+    CHECK(blue > 20);
+    // Ink: blue along the diagonal; line: green along its diagonal.
+    CHECK((B(r.at(25, 75)) > 150 && R(r.at(25, 75)) < 100));
+    CHECK((G(r.at(75, 75)) > 150 && R(r.at(75, 75)) < 100));
+    // Hidden square, link and the colourless line leave the page white.
+    CHECK(r.at(3, 97) == 0xffffffffu);
+    CHECK(r.at(3, 3) == 0xffffffffu);
+    CHECK(r.at(5, 55) == 0xffffffffu);
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",

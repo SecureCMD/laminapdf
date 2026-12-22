@@ -1206,6 +1206,33 @@ const Dict* Document::dictOf(const Obj& o) {
     return nullptr;
 }
 
+const Stream* Document::internSynthetic(std::string_view dictText, std::string_view data) {
+    uint64_t h = 1469598103934665603ull ^ 0x5ull;  // FNV-1a, apart from inline images by the seed and a separator
+    auto mix = [&](std::string_view v) {
+        for (unsigned char ch : v) {
+            h ^= ch;
+            h *= 1099511628211ull;
+        }
+        h ^= 0xff;
+        h *= 1099511628211ull;
+    };
+    mix("synthetic");
+    mix(dictText);
+    mix(data);
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dictText.size() + 1, 1));
+    memcpy(dcopy, dictText.data(), dictText.size());
+    Parser ps{dcopy, dcopy + dictText.size(), &arena_};
+    Obj o = ps.parse();
+    if (o.t != ObjType::Dct) return nullptr;
+    auto* bytes = static_cast<uint8_t*>(arena_.allocate(data.size() ? data.size() : 1, 1));
+    if (!data.empty()) memcpy(bytes, data.data(), data.size());
+    auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, bytes, data.size()};
+    inline_.emplace(h, st);
+    return st;
+}
+
 const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                      const Dict* res) {
     uint64_t h = 1469598103934665603ull;  // FNV-1a over dictionary, data and resources

@@ -168,6 +168,9 @@ public:
     // named colour spaces resolved through 'res', bytes copied. Identical images are interned.
     const Stream* internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                const Dict* res);
+    // A document-lifetime stream built by the engine (an appearance drawn for an annotation without one): the
+    // dictionary parsed from 'dictText', the data copied, no filters. Identical ones are interned.
+    const Stream* internSynthetic(std::string_view dictText, std::string_view data);
 
     // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
     // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.

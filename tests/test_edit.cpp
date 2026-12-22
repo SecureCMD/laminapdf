@@ -1277,3 +1277,171 @@ TEST_CASE("edit: stamps, images and stickers") {
     }
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// The annotation of the page with that id: its type and comment; "" when none.
+std::pair<std::string, std::string> annotById(lp_document* doc, int index, const char* id) {
+    std::pair<std::string, std::string> out;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return out;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot an;
+            lp_annot_init(&an);
+            if (lp_annots_get(a, i, &an) == LP_OK && an.name && std::strcmp(an.name, id) == 0)
+                out = {an.type ? an.type : "", an.contents ? an.contents : ""};
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return out;
+}
+
+// Pixels of page 'index' that are not white in columns x0..x1 of row band y0..y1.
+int darkIn(lp_document* doc, int index, int x0, int x1, int y0, int y1) {
+    int n = 0;
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) n += !white(pixelAt(doc, index, x, y));
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("edit: text boxes, typewriter, callouts, replace text") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;  // Helvetica, which the text is drawn in
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-freetext.pdf";
+    writeFile(path, twoPages(false));
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+
+    // A callout: a box, and a line with an arrow from the box to a point, through a knee.
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    CHECK(m.intent == LP_FREE_TEXT_BOX && m.align == LP_ALIGN_LEFT);
+    m.intent = LP_FREE_TEXT_CALLOUT;
+    m.x0 = 50, m.y0 = 60, m.x1 = 95, m.y1 = 90;
+    m.color[0] = 1, m.color[1] = 0, m.color[2] = 0;
+    m.width = 3;
+    m.text = "Look";
+    m.line_start = LP_LINE_END_OPEN_ARROW;
+    const float tip[] = {10, 10, 30, 40};
+    m.points = tip;
+    m.point_count = 2;
+    char cid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, cid, sizeof cid) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 0, 20, 25)));         // tip to knee
+    CHECK(reddish(pixelAt(doc, 0, 51, 50)));         // knee to the box's bottom side
+    CHECK(white(pixelAt(doc, 0, 40, 80)));
+    // Its text changed: the line stays.
+    CHECK(lp_document_set_annot_contents(doc, 0, cid, "Look here") == LP_OK);
+    CHECK(reddish(pixelAt(doc, 0, 20, 25)) && annotById(doc, 0, cid).second == "Look here");
+    // A callout needs its tip.
+    m.point_count = 0;
+    CHECK(lp_document_add_markup(doc, 0, &m, nullptr, 0) == LP_ERR_ARGUMENT);
+    m.point_count = 2, m.intent = 7;
+    CHECK(lp_document_add_markup(doc, 0, &m, nullptr, 0) == LP_ERR_ARGUMENT);
+
+    // Alignment: right, then left.
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.x0 = 5, m.y0 = 5, m.x1 = 95, m.y1 = 25;
+    m.text = "abc";
+    m.align = LP_ALIGN_RIGHT;
+    char aid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 1, &m, aid, sizeof aid) == LP_OK);
+    CHECK(darkIn(doc, 1, 70, 94, 6, 24) > 5 && darkIn(doc, 1, 6, 40, 6, 24) == 0);
+    m.align = LP_ALIGN_LEFT;
+    CHECK(lp_document_set_markup(doc, 1, aid, &m) == LP_OK);
+    CHECK(darkIn(doc, 1, 70, 94, 6, 24) == 0 && darkIn(doc, 1, 6, 40, 6, 24) > 5);
+    // Typewriter text; and a markup from an older caller (no intent, no alignment) is a box.
+    m.intent = LP_FREE_TEXT_TYPEWRITER;
+    m.y0 = 30, m.y1 = 45;
+    CHECK(lp_document_add_markup(doc, 1, &m, nullptr, 0) == LP_OK);
+    lp_markup old = m;
+    old.size = uint32_t(offsetof(lp_markup, intent));
+    old.intent = 99;
+    old.y0 = 80, old.y1 = 95;
+    CHECK(lp_document_add_markup(doc, 1, &old, nullptr, 0) == LP_OK);
+
+    // Replace text: struck out, a caret after it, the replacement as its text; one annotation to delete.
+    lp_markup_init(&m, LP_MARKUP_REPLACE);
+    const lp_quad q = {10, 50, 60, 50, 60, 62, 10, 62};
+    m.quads = &q;
+    m.quad_count = 1;
+    m.text = "new words";
+    char rid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 1, &m, rid, sizeof rid) == LP_OK);
+    CHECK(annotById(doc, 1, rid) == std::make_pair(std::string("Caret"), std::string("new words")));
+    CHECK(annots(doc, 1).size() == 5);
+    CHECK(darkIn(doc, 1, 35, 35, 51, 61) > 0 && bluish(pixelAt(doc, 1, 60, 50)) && darkIn(doc, 1, 35, 35, 63, 80) == 0);
+    // Moved: both follow.
+    const lp_quad q2 = {10, 64, 40, 64, 40, 76, 10, 76};
+    m.quads = &q2;
+    CHECK(lp_document_set_markup(doc, 1, rid, &m) == LP_OK);
+    CHECK(darkIn(doc, 1, 35, 35, 51, 61) == 0 && darkIn(doc, 1, 25, 25, 65, 75) > 0 && bluish(pixelAt(doc, 1, 40, 64)));
+    CHECK(annots(doc, 1).size() == 5);
+    CHECK(lp_document_delete_annot(doc, 1, rid) == LP_OK);
+    CHECK(annots(doc, 1).size() == 3 && darkIn(doc, 1, 25, 25, 65, 75) == 0);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(annots(doc, 1).size() == 5 && darkIn(doc, 1, 25, 25, 65, 75) > 0);
+    // Text inserted.
+    lp_markup_init(&m, LP_MARKUP_CARET);
+    m.quads = &q;
+    m.quad_count = 1;
+    m.text = "inserted";
+    char kid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, kid, sizeof kid) == LP_OK);
+    CHECK(annotById(doc, 0, kid) == std::make_pair(std::string("Caret"), std::string("inserted")));
+    CHECK(bluish(pixelAt(doc, 0, 60, 50)));
+    m.quad_count = 0;
+    CHECK(lp_document_add_markup(doc, 0, &m, nullptr, 0) == LP_ERR_ARGUMENT);
+
+    // Saved and opened again: drawn the same, in the file as other readers expect.
+    const uint32_t before0 = pixelAt(doc, 0, 20, 25), before1 = pixelAt(doc, 1, 40, 64);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    const std::string bytes = readFile(path);
+    for (const char* key : {"/IT/FreeTextCallout", "/IT/FreeTextTypeWriter", "/LE/OpenArrow", "/RT/Group"})
+        CHECK(bytes.find(key) != std::string::npos);
+    CHECK(bytes.find("/CL[") != std::string::npos && bytes.find("/Subtype/Caret") != std::string::npos);
+    doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+        CHECK(pixelAt(doc, 0, 20, 25) == before0 && pixelAt(doc, 1, 40, 64) == before1);
+        lp_document_close(doc);
+    }
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: callouts and carets without appearances are drawn") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>");
+    b.add("<< /Type /Annot /Subtype /FreeText /IT /FreeTextCallout /Rect [5 5 95 90] /RD [45 55 0 0]"
+          " /CL [10 10 30 40 72.5 60] /LE /OpenArrow /C [1 0 0] /BS << /W 3 >> /DA (/Helv 12 Tf 1 0 0 rg)"
+          " /Contents (x) >>");
+    b.add("<< /Type /Annot /Subtype /Caret /Rect [55 45 65 60] /C [0 0 1] /Contents (y) >>");
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-callout-noap.pdf";
+    writeFile(path, b.build());
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(reddish(pixelAt(doc, 0, 20, 25)));   // the callout's line
+        CHECK(reddish(pixelAt(doc, 0, 51, 50)));
+        CHECK(white(pixelAt(doc, 0, 20, 80)));     // not the whole rectangle as the box
+        CHECK(bluish(pixelAt(doc, 0, 60, 47)));    // the caret
+        CHECK(white(pixelAt(doc, 0, 56, 58)));
+        lp_document_close(doc);
+    }
+    lp_context_destroy(ctx);
+}

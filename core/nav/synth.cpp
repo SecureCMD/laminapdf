@@ -193,11 +193,41 @@ bool synthesizeAppearance(Document& doc, const Dict* ad, SynthAppearance& out) {
         // /Border), drawn in the same colour.
         if (!hasColour || (!ad->get("BS") && !ad->get("Border"))) s.width = 0;
         std::copy(text, text + 3, s.color);
+        const std::vector<double> rd = numbers(doc, ad->get("RD"), 4);
+        if (rd.size() == 4 && rd[0] >= 0 && rd[1] >= 0 && rd[2] >= 0 && rd[3] >= 0 && rd[0] + rd[2] < rect[2] - rect[0] &&
+            rd[1] + rd[3] < rect[3] - rect[1]) {
+            s.rect[0] += rd[0], s.rect[1] += rd[1], s.rect[2] -= rd[2], s.rect[3] -= rd[3];
+        }
+        if (const Obj* q = ad->get("Q")) s.align = int(std::clamp(doc.resolve(*q).num(0), 0.0, 2.0));
+        if (const Obj* it = ad->get("IT"); it && doc.resolve(*it).t == ObjType::Name) {
+            const std::string_view v = doc.resolve(*it).str();
+            if (v == "FreeTextCallout") {
+                // /CL: tip, knee, end (or tip, end); the end is placed again on the box.
+                const std::vector<double> cl = numbers(doc, ad->get("CL"), 6);
+                if (cl.size() == 4 || cl.size() == 6) {
+                    s.intent = FreeTextIntent::Callout;
+                    s.points.assign(cl.begin(), cl.end() - 2);
+                    if (const Obj* le = ad->get("LE")) s.lineStart = lineEnd(doc.resolve(*le));
+                }
+            } else if (v == "FreeTextTypeWriter") {
+                s.intent = FreeTextIntent::Typewriter;
+            }
+        }
         // Text Helvetica (WinAnsi) cannot show (another script) is left out: question marks would be wrong.
         if (const Obj* t = ad->get("Contents")) {
             const std::string u = textString(doc.resolve(*t));
             const std::string w = toWinAnsi(u);
             if (std::count(w.begin(), w.end(), '?') == std::count(u.begin(), u.end(), '?')) s.text = w;
+        }
+    } else if (k == "Caret") {
+        if (rect.size() != 4) return false;
+        if (!hasColour) c[0] = 0.1f, c[1] = 0.35f, c[2] = 0.85f;
+        std::copy(c, c + 3, s.color);
+        s.kind = MarkupKind::Caret;
+        const std::vector<double> rd = numbers(doc, ad->get("RD"), 4);
+        if (rd.size() == 4 && rd[0] >= 0 && rd[1] >= 0 && rd[2] >= 0 && rd[3] >= 0 && rd[0] + rd[2] < rect[2] - rect[0] &&
+            rd[1] + rd[3] < rect[3] - rect[1]) {
+            s.rect[0] += rd[0], s.rect[1] += rd[1], s.rect[2] -= rd[2], s.rect[3] -= rd[3];
         }
     } else if (k == "Line") {
         if (!hasColour) return false;

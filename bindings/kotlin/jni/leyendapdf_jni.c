@@ -1548,24 +1548,26 @@ static void markup_free(markup_in* in) {
    Returns 0 with an exception pending on failure; free with markup_free either way. */
 static int markup_read(JNIEnv* env, jintArray ints, jdoubleArray quads, jfloatArray points, jdoubleArray rect,
                        jfloatArray floats, jbyteArray text, jbyteArray contents, jbyteArray author, markup_in* in) {
-    jint iv[4];
+    jint iv[6];
     jdouble rv[4];
     jfloat fv[9];
     jsize nq, np, i;
     int failed = 0;
     memset(in, 0, sizeof *in);
-    if ((*env)->GetArrayLength(env, ints) != 4 || (*env)->GetArrayLength(env, rect) != 4 ||
+    if ((*env)->GetArrayLength(env, ints) != 6 || (*env)->GetArrayLength(env, rect) != 4 ||
         (*env)->GetArrayLength(env, floats) != 9) {
         throw_message(env, LP_ERR_ARGUMENT, "bad markup");
         return 0;
     }
-    (*env)->GetIntArrayRegion(env, ints, 0, 4, iv);
+    (*env)->GetIntArrayRegion(env, ints, 0, 6, iv);
     (*env)->GetDoubleArrayRegion(env, rect, 0, 4, rv);
     (*env)->GetFloatArrayRegion(env, floats, 0, 9, fv);
     lp_markup_init(&in->m, (int)iv[0]);
     in->m.has_fill = iv[1] != 0;
     in->m.line_start = (int)iv[2];
     in->m.line_end = (int)iv[3];
+    in->m.intent = (int)iv[4];
+    in->m.align = (int)iv[5];
     in->m.x0 = rv[0];
     in->m.y0 = rv[1];
     in->m.x1 = rv[2];

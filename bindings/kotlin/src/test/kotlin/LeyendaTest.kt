@@ -17,6 +17,8 @@ import com.securecmd.leyendapdf.FileState
 import com.securecmd.leyendapdf.Fit
 import com.securecmd.leyendapdf.FontType
 import com.securecmd.leyendapdf.FormField
+import com.securecmd.leyendapdf.FreeTextAlignment
+import com.securecmd.leyendapdf.FreeTextIntent
 import com.securecmd.leyendapdf.ImageSize
 import com.securecmd.leyendapdf.DiffKind
 import com.securecmd.leyendapdf.DiffOptions
@@ -886,6 +888,21 @@ private fun testPages(ctx: Context) {
         expectStatus(Status.ARGUMENT, "negative margin") { doc.setPageMargins(2, PageMargins(top = -1.0)) }
         doc.setPageMargins(2, PageMargins.ZERO)
         check(widths(doc)[2] == 100, "margins taken away")
+        // Callouts, typewriter text, replaced text.
+        val callout = Markup(
+            MarkupKind.FREE_TEXT, x0 = 50.0, y0 = 60.0, x1 = 95.0, y1 = 90.0, text = "Look",
+            points = floatArrayOf(10f, 10f), lineStart = LineEnding.OPEN_ARROW, intent = FreeTextIntent.CALLOUT,
+            alignment = FreeTextAlignment.RIGHT,
+        )
+        val steps0 = doc.undoCount
+        doc.addMarkup(0, callout)
+        doc.addMarkup(0, callout.copy(intent = FreeTextIntent.TYPEWRITER, points = FloatArray(0)))
+        expectStatus(Status.ARGUMENT, "callout without its tip") { doc.addMarkup(0, callout.copy(points = FloatArray(0))) }
+        val rid = doc.addMarkup(
+            0, Markup(MarkupKind.REPLACE, quads = listOf(Quad(10.0, 50.0, 60.0, 50.0, 60.0, 62.0, 10.0, 62.0)), text = "new"),
+        )
+        doc.deleteAnnotation(0, rid)
+        check(doc.undoCount == steps0 + 4, "free text and replace steps: ${doc.undoCount}")
         // Stamps, images and stickers.
         check(Markup.standardStamps.size == 14 && Markup.standardStamps[0] == "Approved", "standard stamps")
         val approved = Markup.stamp("NotApproved", 0.0, 0.0, 90.0, 40.0)

@@ -529,6 +529,8 @@ internal unsafe struct MarkupNative
     public byte* text;
     public byte* contents;
     public byte* author;
+    public int intent;
+    public int align;
 }
 
 [StructLayout(LayoutKind.Sequential)]

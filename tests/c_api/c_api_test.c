@@ -522,6 +522,36 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* callouts, typewriter text, replaced text */
+    {
+        lp_document* d = NULL;
+        lp_markup ft;
+        char rid[LP_ANNOT_ID_MAX];
+        const float tip[2] = {10, 10};
+        const lp_quad q = {10, 50, 60, 50, 60, 62, 10, 62};
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_markup_init(&ft, LP_MARKUP_FREE_TEXT);
+        CHECK(ft.intent == LP_FREE_TEXT_BOX && ft.align == LP_ALIGN_LEFT);
+        ft.intent = LP_FREE_TEXT_CALLOUT;
+        ft.x0 = 50, ft.y0 = 60, ft.x1 = 150, ft.y1 = 90;
+        ft.text = "Callout";
+        ft.points = tip, ft.point_count = 1;
+        ft.line_start = LP_LINE_END_CLOSED_ARROW;
+        ft.align = LP_ALIGN_CENTER;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        ft.intent = LP_FREE_TEXT_TYPEWRITER;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        ft.align = 3;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_ERR_ARGUMENT);
+        lp_markup_init(&ft, LP_MARKUP_REPLACE);
+        ft.quads = &q, ft.quad_count = 1;
+        ft.text = "replacement";
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        CHECK(lp_document_delete_annot(d, 0, rid) == LP_OK);
+        CHECK(lp_document_undo_count(d) == 4);
+        lp_document_close(d);
+    }
+
     /* margins beyond a page */
     {
         lp_document* d = NULL;

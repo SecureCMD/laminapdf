@@ -1136,7 +1136,8 @@ public enum MarkupKind
     /// <summary>A sticky note: <see cref="Markup.Points"/> holds its icon's top-left corner.</summary>
     Note = 5,
     /// <summary>Text shown on the page: <see cref="Markup.X0"/>…<see cref="Markup.Y1"/>, <see cref="Markup.Text"/>,
-    /// <see cref="Markup.FontSize"/>.</summary>
+    /// <see cref="Markup.FontSize"/>, <see cref="Markup.Intent"/>, <see cref="Markup.Alignment"/>; a callout's line:
+    /// <see cref="Markup.Points"/> (its tip, then optionally a knee) and <see cref="Markup.LineStart"/>.</summary>
     FreeText = 6,
     /// <summary>A line: <see cref="Markup.Points"/> holds its two ends.</summary>
     Line = 7,
@@ -1150,6 +1151,34 @@ public enum MarkupKind
     PolyLine = 11,
     /// <summary>A stamp: <see cref="Markup.X0"/>…<see cref="Markup.Y1"/> and <see cref="Markup.Text"/>.</summary>
     Stamp = 12,
+    /// <summary>Text inserted: a caret after the last of <see cref="Markup.Quads"/>; <see cref="Markup.Text"/> is what to
+    /// insert.</summary>
+    Caret = 13,
+    /// <summary>Text replaced: <see cref="Markup.Quads"/> struck out and a caret after them, one annotation for
+    /// <see cref="PdfDocument.DeleteAnnotation"/>; <see cref="Markup.Text"/> is the replacement.</summary>
+    Replace = 14,
+}
+
+/// <summary>What a free text annotation is (<see cref="Markup.Intent"/>).</summary>
+public enum FreeTextIntent
+{
+    /// <summary>A text box.</summary>
+    Box = 0,
+    /// <summary>Typewriter text.</summary>
+    Typewriter = 1,
+    /// <summary>A box with a line to a point.</summary>
+    Callout = 2,
+}
+
+/// <summary>How free text lines up in its box (<see cref="Markup.Alignment"/>).</summary>
+public enum FreeTextAlignment
+{
+    /// <summary>Left.</summary>
+    Left = 0,
+    /// <summary>Centred.</summary>
+    Center = 1,
+    /// <summary>Right.</summary>
+    Right = 2,
 }
 
 /// <summary>How a line or polyline ends (<see cref="Markup.LineStart"/>, <see cref="Markup.LineEnd"/>).</summary>
@@ -1188,6 +1217,8 @@ public sealed record Markup
         LineEnd = (LineEnding)m.line_end;
         FontSize = m.font_size;
         Text = m.text == null ? null : Native.Utf8(m.text);
+        Intent = (FreeTextIntent)m.intent;
+        Alignment = (FreeTextAlignment)m.align;
     }
 
     /// <summary>The standard stamp names (ISO 32000-2), "Approved" first.</summary>
@@ -1245,8 +1276,13 @@ public sealed record Markup
     public LineEnding LineEnd { get; init; }
     /// <summary>Free text: the font size in page units.</summary>
     public float FontSize { get; init; }
-    /// <summary>Free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?').</summary>
+    /// <summary>Free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?');
+    /// carets and replaced text: the text to put in.</summary>
     public string? Text { get; init; }
+    /// <summary>Free text: a box, typewriter text or a callout.</summary>
+    public FreeTextIntent Intent { get; init; }
+    /// <summary>Free text: how its lines line up.</summary>
+    public FreeTextAlignment Alignment { get; init; }
     /// <summary>The comment; null for none.</summary>
     public string? Contents { get; init; }
     /// <summary>Its author; null for none.</summary>

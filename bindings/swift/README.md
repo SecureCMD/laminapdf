@@ -29,7 +29,8 @@ The bindings cover the whole C API:
 - Editing: ink annotations (pen and highlighter, pen pressure) added, restyled and removed, pages
   arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another
   document; documents merged), margins beyond a page, standard and custom stamps, image stamps and
-  stickers, undo and redo, edit generations, and
+  stickers, text boxes, typewriter text and callouts with alignment, replaced and inserted text,
+  undo and redo, edit generations, and
   incremental saves to a path or a descriptor.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.

@@ -661,6 +661,7 @@ int main(void) {
         ob.stride = 40;
         ob.format = LP_RGBA8;
         lp_render_params_init(&orp);
+        lp_page_box_init(&obox);
         CHECK(orp.overprint == LP_OVERPRINT_AUTO);
         CHECK(lp_document_open_memory(ctx, opdf, olen, NULL, NULL, NULL, &doc) == LP_OK);
         CHECK(lp_page_load(doc, 0, NULL, &op) == LP_OK);

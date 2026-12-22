@@ -2682,9 +2682,10 @@ lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
+    // The save lock first, as a save takes it before marking the fingerprint stale.
+    std::lock_guard<std::mutex> sk(d->saveMu);
     std::lock_guard<std::mutex> lk(d->printMu);
     if (!d->printValid) {
-        std::lock_guard<std::mutex> sk(d->saveMu);
         const ByteSource& src = d->doc->source();
         const uint8_t* p = src.data();
         const uint64_t base = src.size();

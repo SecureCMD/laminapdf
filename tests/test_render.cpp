@@ -16,6 +16,7 @@
 #include "image/image.h"
 #include "pdf_builder.h"
 #include "raster/raster.h"
+#include "raster/separations.h"
 #include "syntax/document.h"
 
 #ifndef LAMINA_TEST_FONT_DIR
@@ -598,6 +599,112 @@ TEST_CASE("render: XFA documents show their static fallback") {
         CHECK(dark > 20);
         CHECK(R(r.at(50, 35)) == 255);
     }
+}
+
+namespace {
+
+// A page drawn as separations (overprint simulated), 100 x 100 px, y down.
+struct Separated {
+    std::vector<uint32_t> px = std::vector<uint32_t>(100 * 100, 0xffffffffu);
+    bool overprint = false;
+    size_t planes = 0;
+    uint32_t at(int x, int y) const { return px[size_t(y) * 100 + size_t(x)]; }
+};
+
+Separated separate(const std::string& pdf) {
+    Separated r;
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    if (!doc || doc->pageCount() == 0) return r;
+    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    io.compact = true;
+    const Page pg = doc->page(0);
+    PageDL pd;
+    if (!interpretPage(*doc, pg, pd, io)) return r;
+    r.overprint = pd.overprint;
+    Separations seps;
+    if (!buildSeparations(*doc, pg, pd, io, seps)) return r;
+    r.planes = seps.planes.size();
+    const Viewport vp = fitViewport(pd, 0, 100, 0);
+    RasterOptions ro;
+    drawSeparations(seps, color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
+    return r;
+}
+
+bool near(uint32_t a, uint32_t b, int tol = 3) {
+    for (int k = 0; k < 24; k += 8)
+        if (std::abs(int(a >> k & 0xff) - int(b >> k & 0xff)) > tol) return false;
+    return true;
+}
+
+}  // namespace
+
+TEST_CASE("render: overprint simulated with separations") {
+    // Squares of 30 units, each starting with cyan: (A) magenta overprinted in mode 0, (B) magenta in mode 1,
+    // (C) white in mode 1, (D) a spot (Gold) overprinted, (E) the spot knocking out, (F) DeviceGray black
+    // overprinted, (G) cyan through a luminosity soft mask, white on the left and black on the right.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O0 << /OP true /op true /OPM 0 >> /O1 << /OP true /op true /OPM 1 >> /N << /OP false /op false >> "
+          "/SM << /SMask << /S /Luminosity /G 6 0 R >> >> >> "
+          "/ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> >> >>");
+    b.add(streamObj("",
+                    "1 0 0 0 k 0 70 30 30 re f /O0 gs 0 1 0 0 k 0 70 30 30 re f /N gs "
+                    "1 0 0 0 k 35 70 30 30 re f /O1 gs 0 1 0 0 k 35 70 30 30 re f /N gs "
+                    "1 0 0 0 k 70 70 30 30 re f /O1 gs 0 0 0 0 k 70 70 30 30 re f /N gs "
+                    "1 0 0 0 k 0 35 30 30 re f /O0 gs /Gold cs 1 scn 0 35 30 30 re f /N gs "
+                    "1 0 0 0 k 35 35 30 30 re f /Gold cs 1 scn 35 35 30 30 re f "
+                    "1 0 0 0 k 70 35 30 30 re f /O0 gs 0 g 70 35 30 30 re f /N gs "
+                    "q /SM gs 1 0 0 0 k 0 0 30 30 re f Q"));
+    b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.3 1 0] /N 1 >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                    "1 g 0 0 15 30 re f 0 g 15 0 15 30 re f"));
+    const Separated r = separate(b.build());
+    CHECK(r.overprint);
+    CHECK(r.planes == 5);  // C, M, Y, K and Gold
+    const CmykGrid& g = CmykGrid::reference();
+    CHECK(near(r.at(15, 15), g.toRGBA(0, 255, 0, 0)));     // A: mode 0 paints every process ink: magenta
+    CHECK(near(r.at(50, 15), g.toRGBA(255, 255, 0, 0)));   // B: mode 1 keeps the cyan: blue
+    CHECK(near(r.at(85, 15), g.toRGBA(255, 0, 0, 0)));     // C: white paints nothing in mode 1
+    CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: gold over cyan
+    CHECK(near(r.at(50, 50), g.toRGBA(0, 77, 255, 0)));    // E: gold alone
+    CHECK(near(r.at(85, 50), g.toRGBA(0, 0, 0, 255)));     // F: grey paints the process inks
+    CHECK(near(r.at(7, 85), g.toRGBA(255, 0, 0, 0)));      // G: cyan where the mask is white
+    CHECK(r.at(22, 85) == 0xffffffffu);                    //    nothing where it is black
+}
+
+TEST_CASE("render: overprint simulated for images") {
+    // Cyan squares under a 1 x 1 image: (A) Gold (a spot) overprinted, (B) DeviceCMYK magenta overprinted (images
+    // paint every process ink, whatever the overprint mode), (C) an inline Gold image overprinted.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O << /OP true /op true /OPM 1 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+          "/XObject << /G 6 0 R /M 7 0 R >> >> >>");
+    b.add(streamObj("", "1 0 0 0 k 0 70 30 30 re f 35 70 30 30 re f 70 70 30 30 re f /O gs "
+                        "q 30 0 0 30 0 70 cm /G Do Q q 30 0 0 30 35 70 cm /M Do Q "
+                        "q 30 0 0 30 70 70 cm BI /W 1 /H 1 /BPC 8 /CS /Gold ID \xff EI Q"));
+    b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.3 1 0] /N 1 >>");
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                    "/ColorSpace [/Separation /Gold /DeviceCMYK 5 0 R]", std::string("\xff", 1)));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK",
+                    std::string("\x00\xff\x00\x00", 4)));
+    const Separated r = separate(b.build());
+    CHECK(r.planes == 5);
+    const CmykGrid& g = CmykGrid::reference();
+    CHECK(near(r.at(15, 15), g.toRGBA(255, 77, 255, 0)));  // A: gold over cyan
+    CHECK(near(r.at(50, 15), g.toRGBA(0, 255, 0, 0)));     // B: magenta replaces the cyan
+    CHECK(near(r.at(85, 15), g.toRGBA(255, 77, 255, 0)));  // C: the inline image, as A
 }
 
 TEST_CASE("render: hostile content streams") {

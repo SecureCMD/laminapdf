@@ -4,7 +4,7 @@
 //
 //   lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
-//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]
+//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]
 //                          [--cpu scalar|neon|sse41|avx2] [--no-gpu]
 #include <zlib.h>
 
@@ -27,6 +27,7 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "raster/raster.h"
+#include "raster/separations.h"
 #include "syntax/document.h"
 
 #ifndef LAMINA_DEFAULT_FONT_DIR
@@ -85,7 +86,7 @@ int usage() {
     fprintf(stderr,
             "usage: lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]\n"
+            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]\n"
             "                     [--cpu scalar|neon|sse41|avx2] [--no-gpu]\n");
     return 2;
 }
@@ -113,7 +114,7 @@ static int run(int argc, char** argv) {
     double zoom = 0;
     const char* out = nullptr;
     std::string password, fontDir = LAMINA_DEFAULT_FONT_DIR;
-    bool compact = true;
+    bool compact = true, overprint = false;
     RasterOptions ropt;
     ropt.threads = 4;
     ColorOptions copt;
@@ -122,6 +123,7 @@ static int run(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
+        if (a == "--overprint") { overprint = true; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
         if (a == "--no-gpu") {
             lamina::gpu::setEnabled(false);
@@ -193,10 +195,20 @@ static int run(int argc, char** argv) {
     std::vector<uint32_t> px(size_t(vp.w) * vp.h);
     std::vector<double> runs;
     RasterStats st;
+    Separations seps;
+    const bool simulate = overprint && pd.overprint;
+    if (simulate) {
+        auto ts = clk::now();
+        InterpOptions so = iopt;
+        so.compact = true;
+        buildSeparations(*doc, pg, pd, so, seps);
+        printf("separations: %zu planes (%zu spots)  interpret %.1f ms\n", seps.planes.size(), pd.spots.size(), msSince(ts));
+    }
     for (int r = 0; r < repeat; ++r) {
         std::fill(px.begin(), px.end(), 0xffffffffu);
         auto ts = clk::now();
-        rasterize(pd, vp, px.data(), ropt, &st, &index);
+        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
+        else rasterize(pd, vp, px.data(), ropt, &st, &index);
         runs.push_back(msSince(ts));
     }
     std::sort(runs.begin(), runs.end());

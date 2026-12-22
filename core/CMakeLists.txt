@@ -46,6 +46,7 @@ add_library(lamina_core STATIC
   content/parlex.cpp
   displaylist/compact.cpp
   raster/raster.cpp
+  raster/separations.cpp
   raster/looks.cpp)
 add_library(Lamina::core ALIAS lamina_core)
 if(APPLE)

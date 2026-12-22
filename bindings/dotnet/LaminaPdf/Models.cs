@@ -402,6 +402,20 @@ public sealed record RenderOptions
     public int ScanBold { get; init; } = 50;
     /// <summary>The colours converted for this display; null for sRGB.</summary>
     public DisplayProfile? Display { get; init; }
+    /// <summary>Whether inks set to overprint mix with those below them, as they do on press.</summary>
+    public Overprint Overprint { get; init; }
+}
+
+/// <summary>When overprint is simulated (<see cref="RenderOptions.Overprint"/>); pages that set no overprint look the
+/// same either way.</summary>
+public enum Overprint
+{
+    /// <summary>In PDF/X documents.</summary>
+    Auto = 0,
+    /// <summary>In every document.</summary>
+    On = 1,
+    /// <summary>Never.</summary>
+    Off = 2,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

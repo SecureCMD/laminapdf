@@ -314,6 +314,17 @@ public enum NightImages: Int, Sendable {
     case keep = 2
 }
 
+/// When overprint is simulated: inks set to overprint mixed with those below them, as on press. Pages that set
+/// no overprint look the same either way.
+public enum Overprint: Int, Sendable {
+    /// In PDF/X documents.
+    case auto = 0
+    /// In every document.
+    case on = 1
+    /// Never.
+    case off = 2
+}
+
 /// How a page looks when rendered. Images keep their colours under `look` and `paper`, except on a page mostly
 /// covered by images (a scan) or as `nightImages` says; `contrast` and `levels` act on the finished pixels, images included. Invalid values
 /// make rendering throw `.argument`.
@@ -337,10 +348,11 @@ public struct RenderLook: Sendable, Equatable {
     /// 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so that light text
     /// on the dark page keeps its weight.
     public var scanBold: Int
+    public var overprint: Overprint
 
     public init(look: Look = [], paper: UInt32 = 0xFF_FFFF, textDarken: Int = 0, contrast: Int = 0, levels: Int = 0,
                 dither: Dither = .ordered, ditherX: Int = 0, ditherY: Int = 0, nightImages: NightImages = .auto,
-                scanBold: Int = 50) {
+                scanBold: Int = 50, overprint: Overprint = .auto) {
         self.look = look
         self.paper = paper
         self.textDarken = textDarken
@@ -351,6 +363,7 @@ public struct RenderLook: Sendable, Equatable {
         self.ditherY = ditherY
         self.nightImages = nightImages
         self.scanBold = scanBold
+        self.overprint = overprint
     }
 
     func apply(to p: inout lp_render_params) throws {
@@ -364,6 +377,7 @@ public struct RenderLook: Sendable, Equatable {
         p.dither_y = try cInt(ditherY, "ditherY")
         p.night_images = Int32(nightImages.rawValue)
         p.scan_bold = try cInt(scanBold, "scanBold")
+        p.overprint = Int32(overprint.rawValue)
     }
 }
 

@@ -32,6 +32,7 @@ struct CSInfo {
     float wp[3] = {0.9505f, 1.f, 1.089f};      // Lab white point
     float range[4] = {-100, 100, -100, 100};   // Lab a*, b* range
     std::shared_ptr<IccLink> icc;       // ICC: profile -> sRGB
+    std::vector<std::string> names;     // Separation / DeviceN: colorant names
 };
 
 extern CSInfo g_gray, g_rgb, g_cmyk, g_pattern;
@@ -67,8 +68,30 @@ public:
     // ICC space whose samples need conversion (false for sRGB profiles).
     static bool needsTransform(const CSInfo* cs);
     const CmykGrid& deviceCmyk() const { return *cmyk_; }
+    const ColorOptions& options() const { return opt_; }
+
+    // ---- separations (overprint simulation)
+    // Planes: 0-3 cyan, magenta, yellow, black, then one per spot colorant in 'spots'.
+    static constexpr int kMaxPlanes = 36;
+    // Ink amounts (0..1) of colour v in cs, out[0..planes): Separation and DeviceN colorants on their own planes
+    // (process names, the spots, All on every plane); every other space as process colour (gray as black,
+    // RGB with full undercolour removal). Returns the planes the colour paints: bit p for plane p. Process
+    // colours paint the four process planes, or with 'opm1' (nonzero overprint mode, DeviceCMYK only) those
+    // with ink; None paints none. Colorants that are neither process nor in 'spots' go through the alternate.
+    uint64_t inks(const CSInfo* cs, const float* v, const std::vector<std::string>& spots, float* out, bool opm1,
+                  int depth = 0) const;
+    // A store that converts every colour to the grey of one plane: white without ink, black with full ink.
+    // 'base' is used for what must keep its colour (soft masks); it must outlive the store.
+    static std::unique_ptr<ColorStore> plane(Document& doc, ColorStore& base,
+                                             std::shared_ptr<const std::vector<std::string>> spots, int plane);
+    int planeIndex() const { return plane_; }  // -1: an ordinary store
+    ColorStore& plain() { return base_ ? *base_ : *this; }
+    const std::vector<std::string>* spots() const { return spots_.get(); }
+    // An sRGB colour as ink amounts (PDF 10.4.2.3, black generation and full undercolour removal).
+    static void rgbToCmyk(float r, float g, float b, float* cmyk);
 
 private:
+    uint32_t planeGray(const CSInfo* cs, const float* v) const;
     std::shared_ptr<IccLink> link(const Stream* s, int n);
     void tintOf(const std::pmr::vector<Obj>& v, size_t k, CSInfo& info, int depth);
 
@@ -79,6 +102,10 @@ private:
     std::map<const Stream*, std::shared_ptr<IccLink>> links_;
     std::shared_ptr<CmykGrid> ownCmyk_;
     const CmykGrid* cmyk_ = nullptr;
+    int plane_ = -1;
+    ColorStore* base_ = nullptr;
+    std::shared_ptr<const std::vector<std::string>> spots_;
+    std::shared_ptr<CmykGrid> planeGrid_;  // DeviceCMYK -> this plane's grey
 };
 
 }  // namespace lamina

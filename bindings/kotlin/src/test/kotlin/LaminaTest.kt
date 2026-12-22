@@ -22,6 +22,7 @@ import com.securecmd.laminapdf.DiffKind
 import com.securecmd.laminapdf.DiffOptions
 import com.securecmd.laminapdf.DisplayProfile
 import com.securecmd.laminapdf.MeasureKind
+import com.securecmd.laminapdf.Overprint
 import com.securecmd.laminapdf.PageObject
 import com.securecmd.laminapdf.SnapPoint
 import com.securecmd.laminapdf.InkBlend
@@ -792,6 +793,27 @@ private fun testLooks(ctx: Context) {
                 page.renderInto(buffer, 30, 10, doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 10.0),
                     options = RenderOptions(levels = 257))
             }
+        }
+    }
+}
+
+// Cyan, then magenta overprinted in mode 1: blue on press.
+private fun overprintPdf(): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 30 10] /Contents 4 0 R " +
+        "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>",
+    stream("", "1 0 0 0 k 0 0 30 10 re f /O gs 0 1 0 0 k 0 0 30 10 re f"),
+)
+
+private fun testOverprint(ctx: Context) {
+    ctx.open(overprintPdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val auto = looksRow(page, RenderOptions())[5 * 30 + 15]
+            val on = looksRow(page, RenderOptions(overprint = Overprint.ON))[5 * 30 + 15]
+            val off = looksRow(page, RenderOptions(overprint = Overprint.OFF))[5 * 30 + 15]
+            check(auto == off && (off shr 16) > 200, "not PDF/X: drawn as without simulation (%06x)".format(off))
+            check((on shr 16) < 100 && (on and 0xFF) > 100, "simulated: cyan and magenta make blue (%06x)".format(on))
         }
     }
 }
@@ -2192,6 +2214,7 @@ fun main(args: Array<String>) {
             testAnnotations(ctx)
             testLayers(ctx)
             testLooks(ctx)
+            testOverprint(ctx)
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)

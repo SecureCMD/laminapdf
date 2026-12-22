@@ -46,6 +46,7 @@
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
+#include "raster/separations.h"
 #include "nav/measure.h"
 #include "display_profile.h"
 #include "raster/raster.h"
@@ -188,6 +189,7 @@ struct lp_document {
     std::unique_ptr<std::atomic<uint64_t>[]> pageGen;
     size_t pageGenCount = 0;
     std::atomic<bool> dirty{false};
+    std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
     // Edits that can be taken back, oldest first, and those taken back that can be made again (under saveMu).
     struct Step {
         std::vector<Document::Prior> priors;
@@ -210,6 +212,7 @@ struct lp_page {
     lp_document* doc = nullptr;
     int index = 0;
     int intent = LP_INTENT_VIEW;  // from the load options
+    bool annotations = true, formsOnly = false;  // from the load options
     uint64_t gen = 0;             // the page's generation when loaded
     Page page;
     PageDL pd;
@@ -233,6 +236,9 @@ struct lp_page {
     mutable std::mutex lookMu;
     mutable uint64_t lookKey = 0;
     mutable std::shared_ptr<const Recolor> look;
+    // The page as separations, made on the first render that simulates overprint.
+    mutable std::mutex sepMu;
+    mutable std::shared_ptr<const Separations> seps;
 };
 
 struct lp_text {
@@ -1432,6 +1438,8 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.annotations = !o || o->annotations != LP_ANNOTS_NONE;
         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
         io.intent = pg->intent;
+        pg->annotations = io.annotations;
+        pg->formsOnly = io.formsOnly;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
         if (!o || o->text) {
             pg->sink = std::make_unique<TextSink>();
@@ -1476,6 +1484,7 @@ void lp_render_params_init(lp_render_params* p) {
     p->background = 0xffffffffu;
     p->paper = 0xffffffu;
     p->scan_bold = 50;
+    p->overprint = LP_OVERPRINT_AUTO;
 }
 
 void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
@@ -1825,6 +1834,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (p->night_images < LP_NIGHT_IMAGES_AUTO || p->night_images > LP_NIGHT_IMAGES_KEEP)
         return fail(LP_ERR_ARGUMENT, "unknown night_images");
     if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
+    if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -1836,9 +1846,48 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     look.night = (p->look & LP_LOOK_NIGHT) != 0;
     look.paper = p->paper & 0xffffffu;
     look.textDarken = float(p->text_darken) / 100.f;
-    // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead.
+    // Overprint simulated: the page drawn as separations (built on first use, kept with the page).
+    std::shared_ptr<const Separations> seps;
+    if (page->pd.overprint && p->overprint != LP_OVERPRINT_OFF) {
+        bool on = p->overprint == LP_OVERPRINT_ON;
+        if (!on) {
+            int x = d->pdfx.load();
+            if (x < 0) {
+                std::shared_lock<std::shared_mutex> lk(d->use);
+                x = isPdfX(*d->doc) ? 1 : 0;
+                d->pdfx.store(x);
+            }
+            on = x == 1;
+        }
+        if (on) {
+            std::lock_guard<std::mutex> lk(page->sepMu);
+            if (!page->seps) {
+                auto s = std::make_shared<Separations>();
+                InterpOptions io;
+                io.fonts = d->fonts.get();
+                io.images = d->images.get();
+                io.color = d->color.get();
+                io.compact = true;
+                io.annotations = page->annotations;
+                io.formsOnly = page->formsOnly;
+                io.intent = page->intent;
+                io.cancel = p->cancel ? &p->cancel->fired : nullptr;
+                std::shared_lock<std::shared_mutex> ul(d->use);
+                if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
+                page->seps = std::move(s);
+            }
+            seps = page->seps;
+        }
+    }
+    // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead;
+    // so do they on separations, which are drawn in their own colours.
     ColorLook whole;
     bool bold = false;
+    if (seps && !look.identity()) {
+        whole = look;
+        whole.textDarken = 0;
+        look = ColorLook{};
+    }
     if (look.night || (look.paper & 0xffffff) != 0xffffff) {
         const bool scan = p->night_images != LP_NIGHT_IMAGES_KEEP && isScan(page);
         if (scan || p->night_images == LP_NIGHT_IMAGES_INVERT) {
@@ -1916,14 +1965,16 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         rb.stride = W2;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
-            rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
+            if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vb, big.data(), rb, &st);
+            else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
         }
         if (!st.cancelled)
             widenDark(big.data(), W2, H2, W2, reinterpret_cast<uint32_t*>(base), int(dst->stride / 4),
                       float(p->scan_bold) / 100.f);
     } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
-        rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
+        if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
+        else rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }
     PanelLook panel;
     panel.contrast = float(p->contrast) / 100.f;
@@ -1947,6 +1998,9 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (d->ctx->budget) {
         std::unique_lock<std::shared_mutex> lk(d->use, std::try_to_lock);
         if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
+        if (lk.owns_lock() && seps)  // the planes' images share the budget
+            for (const auto& is : seps->images)
+                if (is->bytes() > d->ctx->budget / seps->images.size()) is->trim(d->ctx->budget / seps->images.size());
     }
     if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
     return LP_OK;

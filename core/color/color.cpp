@@ -138,6 +138,7 @@ std::shared_ptr<IccLink> ColorStore::link(const Stream* s, int n) {
 }
 
 const CSInfo* ColorStore::resolve(const Obj& def) {
+    if (base_) return base_->resolve(def);
     std::lock_guard<std::recursive_mutex> lk(mu_);
     const void* key = def.t == ObjType::Ref ? reinterpret_cast<const void*>(uintptr_t(def.ref.num) << 1 | 1)
                     : def.t == ObjType::Arr ? static_cast<const void*>(def.a)
@@ -155,6 +156,7 @@ const CSInfo* ColorStore::resolve(const Obj& def) {
 }
 
 void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
+    if (base_) return base_->describe(def0, info, depth);
     if (depth > 4) return;
     Obj def = doc_.resolve(def0);
     if (def.t == ObjType::Name) {
@@ -237,12 +239,15 @@ void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
         info = CSInfo{};
         info.kind = CSKind::Sep;
         info.comps = 1;
+        if (v.size() > 1) info.names.emplace_back(doc_.resolve(v[1]).str());
         tintOf(v, 2, info, depth);
     } else if ((fam == "DeviceN" || fam == "NChannel") && v.size() > 1) {
         Obj names = doc_.resolve(v[1]);
         info = CSInfo{};
         info.kind = CSKind::N;
         info.comps = names.t == ObjType::Arr ? std::clamp(int(names.a->v.size()), 1, 32) : 1;
+        if (names.t == ObjType::Arr)
+            for (int i = 0; i < info.comps; ++i) info.names.emplace_back(doc_.resolve(names.a->v[size_t(i)]).str());
         tintOf(v, 2, info, depth);
     } else if ((fam == "Indexed" || fam == "I") && v.size() > 3) {
         auto base = std::make_shared<CSInfo>();
@@ -288,11 +293,13 @@ bool ColorStore::needsTransform(const CSInfo* cs) {
 }
 
 const CmykGrid& ColorStore::cmykFor(const CSInfo* cs) const {
+    if (plane_ >= 0) return *planeGrid_;
     if (cs && cs->icc && cs->icc->grid) return *cs->icc->grid;
     return *cmyk_;
 }
 
 uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
+    if (plane_ >= 0 && depth == 0) return planeGray(cs, v);
     if (!cs || depth > 4) return pack(0, 0, 0);
     auto cl = [](float x) { return std::clamp(double(x), 0.0, 1.0); };
     switch (cs->kind) {
@@ -362,7 +369,7 @@ uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
 }
 
 void ColorStore::row(const CSInfo* cs, const float* v, int n, uint32_t* out) const {
-    if (cs && cs->kind == CSKind::ICC && !cs->icc->grid && !cs->icc->identity && cs->icc->t16) {
+    if (plane_ < 0 && cs && cs->kind == CSKind::ICC && !cs->icc->grid && !cs->icc->identity && cs->icc->t16) {
         const int nc = cs->icc->comps;
         uint16_t in[256 * 4];
         uint8_t rgb[256 * 3];
@@ -390,11 +397,151 @@ void ColorStore::defaultDecode(const CSInfo* cs, int bpc, int c, float& dmin, fl
 }
 
 void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
+    if (plane_ >= 0) {  // decoded RGB (or grey) samples: to sRGB, then to this plane
+        if (cs && cs->comps == 3) base_->applyIccRGBA(cs, px, n);
+        for (size_t i = 0; i < n; ++i) {
+            float k[4];
+            rgbToCmyk(float(px[i] & 0xff) / 255.f, float(px[i] >> 8 & 0xff) / 255.f, float(px[i] >> 16 & 0xff) / 255.f, k);
+            const uint32_t g = plane_ < 4 ? uint32_t(std::lround((1 - k[plane_]) * 255)) : 255u;
+            px[i] = (px[i] & 0xff000000u) | g | g << 8 | g << 16;
+        }
+        return;
+    }
     if (!cs || cs->kind != CSKind::ICC || !cs->icc->t8 || cs->icc->identity) return;
     for (size_t o = 0; o < n; o += 1u << 16) {
         size_t m = std::min<size_t>(1u << 16, n - o);
         cmsDoTransform(cs->icc->t8, px + o, px + o, cmsUInt32Number(m));
     }
+}
+
+// ---------------------------------------------------------------- separations
+
+void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) {
+    const float c = 1 - std::clamp(r, 0.f, 1.f), m = 1 - std::clamp(g, 0.f, 1.f), y = 1 - std::clamp(b, 0.f, 1.f);
+    const float k = std::min(c, std::min(m, y));
+    k4[0] = c - k;
+    k4[1] = m - k;
+    k4[2] = y - k;
+    k4[3] = k;
+}
+
+namespace {
+
+// The plane of a colorant name: process 0-3, spots from 4, kAll for All, kNone for None, -1 unknown.
+constexpr int kAll = 1000, kNone = 1001;
+int planeOf(const std::string& n, const std::vector<std::string>& spots) {
+    if (n == "Cyan") return 0;
+    if (n == "Magenta") return 1;
+    if (n == "Yellow") return 2;
+    if (n == "Black") return 3;
+    if (n == "All") return kAll;
+    if (n == "None") return kNone;
+    for (size_t i = 0; i < spots.size() && i + 4 < size_t(ColorStore::kMaxPlanes); ++i)
+        if (spots[i] == n) return int(i) + 4;
+    return -1;
+}
+
+}  // namespace
+
+uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<std::string>& spots, float* out,
+                          bool opm1, int depth) const {
+    const int planes = int(std::min<size_t>(4 + spots.size(), kMaxPlanes));
+    std::fill(out, out + planes, 0.f);
+    constexpr uint64_t kProcess = 0xf;
+    auto fromRGBA = [&](uint32_t c) {
+        rgbToCmyk(float(c & 0xff) / 255.f, float(c >> 8 & 0xff) / 255.f, float(c >> 16 & 0xff) / 255.f, out);
+        return kProcess;
+    };
+    const ColorStore& plainStore = base_ ? *base_ : *this;
+    if (!cs || depth > 4) return fromRGBA(pack(0, 0, 0));
+    auto cl = [](float x) { return std::clamp(x, 0.f, 1.f); };
+    switch (cs->kind) {
+        case CSKind::Gray: out[3] = 1 - cl(v[0]); return kProcess;
+        case CSKind::CMYK: {
+            uint64_t m = 0;
+            for (int i = 0; i < 4; ++i) {
+                out[i] = cl(v[i]);
+                if (!opm1 || out[i] > 0) m |= uint64_t(1) << i;
+            }
+            return m;
+        }
+        case CSKind::ICC:
+            if (cs->comps == 4) {
+                uint64_t m = 0;
+                for (int i = 0; i < 4; ++i) {
+                    out[i] = cl(v[i]);
+                    if (!opm1 || out[i] > 0) m |= uint64_t(1) << i;
+                }
+                return m;
+            }
+            return fromRGBA(plainStore.toRGBA(cs, v, 1));
+        case CSKind::RGB:
+        case CSKind::Lab: return fromRGBA(plainStore.toRGBA(cs, v, 1));
+        case CSKind::Pattern:
+            if (cs->alt) return inks(cs->alt.get(), v, spots, out, false, depth + 1);
+            return fromRGBA(pack(0.6, 0.6, 0.6));
+        case CSKind::Indexed: {
+            int hi = cs->baseComps > 0 ? int(cs->lookup.size()) / cs->baseComps - 1 : -1;
+            if (hi < 0 || !cs->alt) return fromRGBA(plainStore.toRGBA(cs, v, 1));
+            size_t i = size_t(std::clamp(int(std::lround(v[0])), 0, hi)) * size_t(cs->baseComps);
+            float b[32] = {};
+            int n = std::min(cs->baseComps, 32);
+            for (int k = 0; k < n; ++k) b[k] = uint8_t(cs->lookup[i + size_t(k)]) / 255.f;
+            if (cs->alt->kind == CSKind::Lab) {
+                b[0] *= 100; b[1] = cs->alt->range[0] + b[1] * (cs->alt->range[1] - cs->alt->range[0]);
+                b[2] = cs->alt->range[2] + b[2] * (cs->alt->range[3] - cs->alt->range[2]);
+            }
+            return inks(cs->alt.get(), b, spots, out, false, depth + 1) | kProcess;
+        }
+        case CSKind::Sep:
+        case CSKind::N: {
+            int pl[32];
+            bool mapped = !cs->names.empty() && int(cs->names.size()) >= cs->comps;
+            for (int i = 0; mapped && i < cs->comps; ++i) mapped = (pl[i] = planeOf(cs->names[size_t(i)], spots)) >= 0;
+            if (!mapped) {  // through the alternate space, as process colour
+                if (cs->tint && cs->alt) {
+                    float t[32];
+                    cs->tint->eval(v, t);
+                    return inks(cs->alt.get(), t, spots, out, false, depth + 1) | kProcess;
+                }
+                return fromRGBA(plainStore.toRGBA(cs, v, 1));
+            }
+            uint64_t m = 0;
+            for (int i = 0; i < cs->comps; ++i) {
+                const float t = cl(v[i]);
+                if (pl[i] == kNone) continue;
+                if (pl[i] == kAll) {
+                    for (int p = 0; p < planes; ++p) out[p] = t;
+                    m |= (planes >= 64 ? ~uint64_t(0) : (uint64_t(1) << planes) - 1);
+                    continue;
+                }
+                out[pl[i]] = t;
+                m |= uint64_t(1) << pl[i];
+            }
+            return m;
+        }
+    }
+    return fromRGBA(pack(0, 0, 0));
+}
+
+uint32_t ColorStore::planeGray(const CSInfo* cs, const float* v) const {
+    float o[kMaxPlanes];
+    inks(cs, v, *spots_, o, false);
+    const uint32_t g = uint32_t(std::lround((1 - o[plane_]) * 255));
+    return g | g << 8 | g << 16 | 0xff000000u;
+}
+
+std::unique_ptr<ColorStore> ColorStore::plane(Document& doc, ColorStore& base,
+                                              std::shared_ptr<const std::vector<std::string>> spots, int p) {
+    auto s = std::make_unique<ColorStore>(doc);  // colour kept as it is goes through the base store
+    s->plane_ = p;
+    s->base_ = &base;
+    s->spots_ = std::move(spots);
+    s->planeGrid_ = CmykGrid::fromFunction([p](const float* cmyk, uint8_t* rgb) {
+        const uint8_t g = uint8_t(std::lround((1 - (p < 4 ? std::clamp(cmyk[p], 0.f, 1.f) : 0.f)) * 255));
+        rgb[0] = rgb[1] = rgb[2] = g;
+    });
+    return s;
 }
 
 }  // namespace lamina

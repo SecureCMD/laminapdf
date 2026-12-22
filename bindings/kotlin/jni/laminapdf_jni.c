@@ -2406,14 +2406,14 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 }
 
 /* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x,
-   dither_y, night_images and scan_bold. */
+   dither_y, night_images, scan_bold and overprint. */
 static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
                       jlong layers, jlong display) {
-    jint v[10];
+    jint v[11];
     lp_render_params_init(p);
     p->background = (uint32_t)background;
     p->thin_lines = thin_lines ? 1 : 0;
-    (*env)->GetIntArrayRegion(env, look, 0, 10, v);
+    (*env)->GetIntArrayRegion(env, look, 0, 11, v);
     p->look = (uint32_t)v[0];
     p->paper = (uint32_t)v[1];
     p->text_darken = v[2];
@@ -2424,6 +2424,7 @@ static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolea
     p->dither_y = v[7];
     p->night_images = v[8];
     p->scan_bold = v[9];
+    p->overprint = v[10];
     p->layers = PTR(const lp_layers, layers);
     p->display = PTR(const lp_display_profile, display);
 }

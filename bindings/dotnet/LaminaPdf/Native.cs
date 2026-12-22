@@ -187,6 +187,7 @@ internal unsafe struct RenderParams
     public int night_images;
     public int scan_bold;
     public IntPtr display;
+    public int overprint;
 }
 
 [StructLayout(LayoutKind.Sequential)]

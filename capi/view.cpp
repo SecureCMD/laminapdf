@@ -279,6 +279,7 @@ void hashParams(lp_view* v) {
     h.add(p.dither);
     h.add(p.night_images);
     h.add(p.scan_bold);
+    h.add(p.overprint);
     h.add(v->display && v->display->t && !v->display->t->identity() ? v->display->t->hash() : uint64_t(0));
     v->paramsSalt = h.h;
     v->diskParams = p.layers == nullptr;

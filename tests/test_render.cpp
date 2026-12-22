@@ -574,6 +574,32 @@ TEST_CASE("render: form fields drawn from their values") {
     }
 }
 
+TEST_CASE("render: XFA documents show their static fallback") {
+    // The page's own content (a black bar) and an AcroForm field drawn from its value; the XFA packet is not laid
+    // out. 'only': a dynamic form that asks for XFA rendering (/NeedsRendering) and keeps the page as it is.
+    auto pdf = [](bool only) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R ") + (only ? "/NeedsRendering true " : "") +
+              "/AcroForm << /Fields [5 0 R] /XFA 6 0 R /DA (/Helv 0 Tf 0 g) >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", "0 g 5 80 90 10 re f"));
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (HHHH) /Rect [5 30 95 50] >>");
+        b.add(streamObj("", "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template/></xdp:xdp>"));
+        return b.build();
+    };
+    for (bool only : {false, true}) {
+        const Rendered r = render(pdf(only));
+        CHECK(r.ok);
+        CHECK((R(r.at(50, 15)) < 40 && G(r.at(50, 15)) < 40 && B(r.at(50, 15)) < 40));  // rows from the top
+        int dark = 0;
+        for (int y = 50; y < 70; ++y)
+            for (int x = 5; x < 95; ++x) dark += R(r.at(x, y)) < 100 && G(r.at(x, y)) < 100 && B(r.at(x, y)) < 100;
+        CHECK(dark > 20);
+        CHECK(R(r.at(50, 35)) == 255);
+    }
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",

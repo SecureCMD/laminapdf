@@ -245,6 +245,7 @@ class PageImage(
  * @property scanBold 0-100: on a scanned page shown inverted, dark strokes widened by up to one pixel first, so
  *   that light text on the dark page keeps its weight
  * @property display the colours converted for this display ([DisplayProfile]); null: sRGB
+ * @property overprint whether inks set to overprint mix with those below them, as they do on press
  *
  * Values out of range make rendering throw [LaminaException] with [Status.ARGUMENT].
  */
@@ -266,11 +267,24 @@ data class RenderOptions(
     val nightImages: NightImages = NightImages.AUTO,
     val scanBold: Int = 50,
     val display: DisplayProfile? = null,
+    val overprint: Overprint = Overprint.AUTO,
 ) {
     internal fun lookValues() = intArrayOf(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
-        nightImages.code, scanBold,
+        nightImages.code, scanBold, overprint.code,
     )
+}
+
+/** When overprint is simulated ([RenderOptions.overprint]); pages that set no overprint look the same either way. */
+enum class Overprint(internal val code: Int) {
+    /** In PDF/X documents. */
+    AUTO(0),
+
+    /** In every document. */
+    ON(1),
+
+    /** Never. */
+    OFF(2),
 }
 
 /** Which images night mode and the paper tint act on ([RenderOptions.nightImages]). */

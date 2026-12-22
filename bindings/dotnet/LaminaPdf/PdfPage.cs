@@ -318,6 +318,7 @@ public sealed class PdfPage : IDisposable
             p.dither_y = options.DitherY;
             p.night_images = (int)options.NightImages;
             p.scan_bold = options.ScanBold;
+            p.overprint = (int)options.Overprint;
         }
         fixed (byte* px = rgba)
         {

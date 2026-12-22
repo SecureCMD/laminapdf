@@ -58,9 +58,11 @@ enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
 static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
 
 static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
+static const char* const overprint_names[3] = {"automatic (PDF/X)", "on", "off"};
 
-static void set_look(lp_render_params* rp, int look, int night_images) {
+static void set_look(lp_render_params* rp, int look, int night_images, int overprint) {
     rp->night_images = night_images;
+    rp->overprint = overprint;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
@@ -79,6 +81,7 @@ typedef struct Job {
     int thin_lines;
     int look; /* LOOK_* */
     int night_images; /* LP_NIGHT_IMAGES_* */
+    int overprint;    /* LP_OVERPRINT_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
     uint64_t edit_gen;   /* the page's edit generation */
@@ -120,7 +123,7 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images &&
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images && a->overprint == b->overprint &&
            a->layers == b->layers && a->layers_gen == b->layers_gen && a->edit_gen == b->edit_gen;
 }
 
@@ -183,7 +186,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
-    set_look(&rp, j->look, j->night_images);
+    set_look(&rp, j->look, j->night_images, j->overprint);
     rp.dither_x = x0 - (int)SDL_floor(j->ox);
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
@@ -328,6 +331,7 @@ static struct {
     int thin_lines;
     int look;
     int night_images;
+    int overprint;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -419,7 +423,7 @@ static struct {
     lp_view_draw* list;
     int list_cap;
     uint32_t state;
-    int look, night_images, thin_lines; /* applied to the view */
+    int look, night_images, overprint, thin_lines; /* applied to the view */
     bool overlay;         /* D: tile states and the view's diagnostics */
     Uint32 event;         /* posted by the view when tiles are ready */
     SDL_AtomicInt posted;
@@ -441,10 +445,11 @@ static void cont_apply_render(void) {
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
     rp.display = display_profile;
-    set_look(&rp, V.look, V.night_images);
+    set_look(&rp, V.look, V.night_images, V.overprint);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
     C.night_images = V.night_images;
+    C.overprint = V.overprint;
     C.thin_lines = V.thin_lines;
 }
 
@@ -613,7 +618,7 @@ static SDL_Texture* cont_texture(Uint64 id) {
 /* Takes the finished tiles as textures, drops evicted ones and tells the view where the window is. */
 static void cont_update(void) {
     if (!C.view) return;
-    if (C.look != V.look || C.night_images != V.night_images || C.thin_lines != V.thin_lines) {
+    if (C.look != V.look || C.night_images != V.night_images || C.overprint != V.overprint || C.thin_lines != V.thin_lines) {
         cont_drop_textures();
         cont_apply_render();
     }
@@ -894,6 +899,7 @@ static void request_render(void) {
     j.thin_lines = V.thin_lines;
     j.look = V.look;
     j.night_images = V.night_images;
+    j.overprint = V.overprint;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
     j.edit_gen = lp_document_page_generation(V.doc, V.page);
@@ -2271,6 +2277,7 @@ static void draw(void) {
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
             "K                   images at night: scans inverted, all inverted, kept",
+            "Shift+V             overprint: automatic (PDF/X), on, off",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -2393,6 +2400,13 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     else if (cmd && k->key == SDLK_Z) edit_undo((k->mod & SDL_KMOD_SHIFT) != 0);
     else if (cmd && k->key == SDLK_Y) edit_undo(true);
     if (cmd) return true;
+    if ((k->mod & SDL_KMOD_SHIFT) && k->key == SDLK_V) {
+        V.overprint = (V.overprint + 1) % 3;
+        char m[80];
+        SDL_snprintf(m, sizeof m, "Overprint: %s", overprint_names[V.overprint]);
+        message(m);
+        return true;
+    }
     switch (k->key) {
     case SDLK_Q: return false;
     case SDLK_F3: case SDLK_N: find_next(); break;

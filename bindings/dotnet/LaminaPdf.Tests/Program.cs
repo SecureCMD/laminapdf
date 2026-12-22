@@ -463,6 +463,21 @@ else
     Check(Throws<LaminaException>(() => Draw(new RenderOptions { Dither = (Dither)2 }))?.Status == Status.Argument);
 }
 {
+    // overprint: cyan, then magenta overprinted in mode 1 (blue on press)
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Contents 4 0 R /Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>",
+        Strm("", "1 0 0 0 k 0 0 20 10 re f /O gs 0 1 0 0 k 0 0 20 10 re f"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    byte[] Draw(RenderOptions o) => page.Render(20, options: o).Rgba;
+    byte[] auto = Draw(new RenderOptions()), on = Draw(new RenderOptions { Overprint = Overprint.On });
+    int at = (5 * 20 + 10) * 4;
+    Check(auto[at] > 200 && on[at] < 100 && on[at + 2] > 100, $"{auto[at]} {on[at]} {on[at + 2]}");
+    Check(Throws<LaminaException>(() => Draw(new RenderOptions { Overprint = (Overprint)3 }))?.Status == Status.Argument);
+}
+{
     // A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON), D, L (locked, Print OFF); automatic states
     const string all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]";
     string content = string.Concat(new[] { "A", "B", "C", "D", "L" }.Select((n, i) => $"/OC /{n} BDC 0 g {i * 10} 0 10 10 re f EMC\n"));

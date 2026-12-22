@@ -310,6 +310,15 @@ struct PageDL {
         std::vector<uint32_t> groups;  // object numbers of the optional content groups
     };
     std::vector<std::vector<OcTerm>> ocgTerms;
+    // Overprint (11.7.4): set somewhere on the page (ExtGState OP or op true), and the spot colorants the page
+    // uses (Separation and DeviceN names other than the process ones, All and None), each with its process
+    // equivalent at 256 tints (C, M, Y, K as 0..255), from its alternate space.
+    bool overprint = false;
+    struct Spot {
+        std::string name;
+        std::vector<uint8_t> cmyk;  // 256 x 4
+    };
+    std::vector<Spot> spots;
     // With 'state' (per OCG index - 1, as from ocgState), else the default configuration.
     bool hidden(const Cmd& c, const std::vector<uint8_t>* state = nullptr) const {
         const std::vector<uint8_t>& h = state ? *state : ocgHidden;

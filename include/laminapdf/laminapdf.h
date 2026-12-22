@@ -432,6 +432,8 @@ typedef struct lp_render_params {
                           /* pixel first, so that light text on the dark page keeps its weight (default 50) */
     const lp_display_profile* display; /* optional: the colours converted for this display; NULL: sRGB.  */
                           /* A view keeps its own reference: the profile may be destroyed after the call. */
+    int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
+                          /* do on press (pages that set no overprint are drawn as usual either way)        */
 } lp_render_params;
 
 enum {
@@ -443,6 +445,11 @@ enum {
     LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
     LP_NIGHT_IMAGES_INVERT = 1, /* every image inverted with the page                                         */
     LP_NIGHT_IMAGES_KEEP = 2    /* no image inverted, scanned pages included                                  */
+};
+enum {
+    LP_OVERPRINT_AUTO = 0, /* simulated in PDF/X documents (default)                                       */
+    LP_OVERPRINT_ON = 1,   /* simulated in every document                                                  */
+    LP_OVERPRINT_OFF = 2   /* never simulated                                                              */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */

@@ -632,6 +632,61 @@ int main(void) {
         lp_document_close(doc);
     }
 
+    /* overprint: cyan, then magenta overprinted in mode 1 (blue on press); simulated in PDF/X or when asked */
+    {
+        static const char* const objs[] = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R "
+             "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>"),
+            "<< /Length 55 >>\nstream\n1 0 0 0 k 0 0 10 10 re f /O gs 0 1 0 0 k 0 0 10 10 re f\nendstream",
+        };
+        static const char* const pdfx[] = {
+            "<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX >>] >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R "
+             "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>"),
+            "<< /Length 55 >>\nstream\n1 0 0 0 k 0 0 10 10 re f /O gs 0 1 0 0 k 0 0 10 10 re f\nendstream",
+        };
+        static char opdf[2048], xopdf[2048];
+        const size_t olen = buildObjects(opdf, sizeof opdf, objs, 4);
+        const size_t xolen = buildObjects(xopdf, sizeof xopdf, pdfx, 4);
+        unsigned char opx[10 * 10 * 4];
+        lp_bitmap ob;
+        lp_render_params orp;
+        lp_page* op = NULL;
+        lp_page_box obox;
+        ob.pixels = opx;
+        ob.width = ob.height = 10;
+        ob.stride = 40;
+        ob.format = LP_RGBA8;
+        lp_render_params_init(&orp);
+        CHECK(orp.overprint == LP_OVERPRINT_AUTO);
+        CHECK(lp_document_open_memory(ctx, opdf, olen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_page_load(doc, 0, NULL, &op) == LP_OK);
+        CHECK(lp_page_get_box(op, &obox) == LP_OK);
+        lp_fit_matrix(&obox, 10, 1.0, orp.matrix);
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK); /* not PDF/X: as drawn without simulation */
+        CHECK(opx[5 * 40 + 20] > 200 && opx[5 * 40 + 22] > 100);  /* magenta */
+        orp.overprint = LP_OVERPRINT_ON;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        CHECK(opx[5 * 40 + 20] < 100 && opx[5 * 40 + 22] > 100); /* cyan and magenta: blue */
+        orp.overprint = LP_OVERPRINT_OFF;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        CHECK(opx[5 * 40 + 20] > 200);
+        orp.overprint = 3;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        lp_page_close(op);
+        lp_document_close(doc);
+        CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_page_load(doc, 0, NULL, &op) == LP_OK);
+        orp.overprint = LP_OVERPRINT_AUTO;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK); /* PDF/X: simulated */
+        CHECK(opx[5 * 40 + 20] < 100 && opx[5 * 40 + 22] > 100);
+        lp_page_close(op);
+        lp_document_close(doc);
+    }
+
     /* repair report: nothing for a sound file; a file cut before its cross-reference, with an unknown operator */
     {
         static char damaged[4096];

@@ -55,7 +55,7 @@ bindings/kotlin/build-aar.sh      # build/kotlin/laminapdf-<version>.aar
 
 The script needs the Android SDK and NDK, CMake, `kotlinc` and a JDK 17 or later (see its header for the
 variables it reads). It builds `liblaminapdf_jni.so` for `arm64-v8a`, `armeabi-v7a` and `x86_64` (minimum API
-level 28) and checks that the classes convert to DEX. The archive does not bundle the Kotlin standard library:
+level 24) and checks that the classes convert to DEX. The archive does not bundle the Kotlin standard library:
 the application provides it.
 
 ## Desktop

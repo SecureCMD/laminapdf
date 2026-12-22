@@ -3376,56 +3376,6 @@ extern "C++" {
 namespace {
 
 // The widget's look: its size in its own frame, rotation, colours and border (/MK, /BS, /Border).
-FieldLook widgetLook(Document& doc, const Dict* w, const FormField& f, int& rotation) {
-    FieldLook l;
-    double r[4] = {0, 0, 0, 0};
-    if (const Obj* ro = w->get("Rect")) {
-        const Obj a = doc.resolve(*ro);
-        if (a.t == ObjType::Arr && a.a->v.size() >= 4)
-            for (size_t i = 0; i < 4; ++i) {
-                const double v = doc.resolve(a.a->v[i]).num();
-                r[i] = std::isfinite(v) ? v : 0;
-            }
-    }
-    double w0 = std::fabs(r[2] - r[0]), h0 = std::fabs(r[3] - r[1]);
-    rotation = 0;
-    auto colour = [&](const Obj& o, float* out) {
-        const Obj a = doc.resolve(o);
-        if (a.t != ObjType::Arr) return false;
-        std::vector<double> c;
-        for (const Obj& e : a.a->v) c.push_back(std::clamp(doc.resolve(e).num(), 0.0, 1.0));
-        if (c.size() == 1) out[0] = out[1] = out[2] = float(c[0]);
-        else if (c.size() == 3) for (int k = 0; k < 3; ++k) out[k] = float(c[size_t(k)]);
-        else if (c.size() == 4) for (int k = 0; k < 3; ++k) out[k] = float((1 - c[size_t(k)]) * (1 - c[3]));
-        else return false;
-        return true;
-    };
-    if (const Dict* mk = doc.dictOf(w->get("MK") ? *w->get("MK") : Obj())) {
-        if (const Obj* bg = mk->get("BG")) l.hasBackground = colour(*bg, l.background);
-        if (const Obj* bc = mk->get("BC")) l.hasBorder = colour(*bc, l.border);
-        if (const Obj* ro = mk->get("R")) rotation = ((int(doc.resolve(*ro).num()) / 90 % 4) + 4) % 4 * 90;
-    }
-    l.borderWidth = 1;
-    if (const Dict* bs = doc.dictOf(w->get("BS") ? *w->get("BS") : Obj())) {
-        if (const Obj* bw = bs->get("W")) l.borderWidth = std::clamp(doc.resolve(*bw).num(1), 0.0, 100.0);
-    } else if (const Obj* b = w->get("Border")) {
-        const Obj a = doc.resolve(*b);
-        if (a.t == ObjType::Arr && a.a->v.size() >= 3)
-            l.borderWidth = std::clamp(doc.resolve(a.a->v[2]).num(1), 0.0, 100.0);
-    }
-    if (rotation == 90 || rotation == 270) std::swap(w0, h0);
-    l.width = w0, l.height = h0;
-    std::string da = f.da;
-    if (const Obj* wda = w->get("DA")) da = textString(doc.resolve(*wda));
-    parseDefaultAppearance(da, l.font, l.fontSize, l.colour);
-    l.quadding = f.quadding;
-    if (const Obj* q = w->get("Q")) l.quadding = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));
-    l.multiline = f.flags & (1u << 12);
-    l.password = f.flags & (1u << 13);
-    l.comb = (f.flags & (1u << 24)) && f.maxLen > 0;
-    l.maxLen = f.maxLen;
-    return l;
-}
 
 // The font for a field's appearance: the form's /DR entry when it is a simple font, with its widths; otherwise
 // Helvetica, which the look then names.

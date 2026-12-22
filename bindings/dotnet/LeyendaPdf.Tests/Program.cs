@@ -478,6 +478,44 @@ else
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Overprint = (Overprint)3 }))?.Status == Status.Argument);
 }
 {
+    // pages moved, deleted, copied, rotated and extracted; told apart by width, labelled 1 to 4
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /D >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 110 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 130 100] >>",
+    ]));
+    string Widths(PdfDocument d) => string.Join(" ", Enumerable.Range(0, d.PageCount).Select(i => (int)d.PageBox(i).Width));
+    string Labels(PdfDocument d) => string.Join(" ", Enumerable.Range(0, d.PageCount).Select(i => d.PageLabel(i)));
+    doc.MovePages([3], 1);
+    Check(Widths(doc) == "100 130 110 120", Widths(doc));
+    Check(Labels(doc) == "1 4 2 3", Labels(doc));
+    doc.DeletePages([0, 2]);
+    Check(Widths(doc) == "130 120", Widths(doc));
+    doc.DuplicatePages([1]);
+    Check(Widths(doc) == "130 120 120", Widths(doc));
+    doc.RotatePages([0], 270);
+    Check(doc.PageBox(0).Rotate == 270);
+    Check(doc.Undo() == 0 && doc.PageBox(0).Rotate == 0);
+    Check(Throws<LeyendaException>(() => doc.RotatePages([0], 45))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.DeletePages([0, 1, 2]))?.Status == Status.Argument);
+    string path = Path.Combine(Path.GetTempPath(), $"leyenda-extract-{Guid.NewGuid():N}.pdf");
+    try
+    {
+        doc.ExtractPages([2, 0], path);
+        Check(Widths(doc) == "130 120 120");
+        using var part = PdfDocument.Open(ctx, path);
+        Check(Widths(part) == "120 130", Widths(part));
+        Check(Labels(part) == "3 4", Labels(part));
+    }
+    finally
+    {
+        File.Delete(path);
+    }
+}
+{
     // progress: page contents, a reader, a repair; what the handler throws; a cancelled open
     string content = string.Concat(Enumerable.Repeat("0 0 1 1 re f\n", 20000));
     byte[] bytes = Build([

@@ -316,7 +316,7 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         get() = withHandle { Native.documentIsDirty(it) }
 
     /**
-     * Takes back the newest edit (annotations or form field values) and returns the page it changed, or null when
+     * Takes back the newest edit (annotations, form field values, pages) and returns the page it changed, or null when
      * it changed none. Throws [LeyendaException] with [Status.ARGUMENT] when there is nothing to take back.
      */
     fun undo(): Int? = withHandle { Native.documentUndo(it) }.takeIf { it >= 0 }
@@ -733,6 +733,53 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     fun saveCopy(path: String, decrypt: Boolean = false) {
         val p = path.cString()
         withHandle { Native.documentSaveCopy(it, p, decrypt) }
+    }
+
+    /**
+     * The pages become [order]: indices of the current pages in their new order. A page not listed is deleted, a
+     * page listed elsewhere moves, and a page listed again is copied there with its annotations (not form fields'
+     * widgets). Links, outline items and the open action that lead to a deleted page lose that target; page labels
+     * follow their pages. One undo step; load again the pages whose generation changed. Throws [LeyendaException]
+     * with [Status.UNSUPPORTED] when the page tree cannot be edited (save a copy and open it).
+     */
+    fun arrangePages(order: List<Int>) = withHandle { Native.documentArrangePages(it, order.toIntArray()) }
+
+    /** Deletes [pages]; at least one page must stay. */
+    fun deletePages(pages: Collection<Int>) {
+        val gone = pages.toSet()
+        arrangePages((0 until pageCountNow()).filter { it !in gone })
+    }
+
+    /** Moves [pages], in the order given, to stand before page [index] (the page count: to the end). */
+    fun movePages(pages: List<Int>, index: Int) {
+        val moved = pages.toSet()
+        val rest = (0 until pageCountNow()).filter { it !in moved }
+        val at = rest.count { it < index }
+        arrangePages(rest.subList(0, at) + pages + rest.subList(at, rest.size))
+    }
+
+    /** Copies each of [pages] to stand right after it. */
+    fun duplicatePages(pages: Collection<Int>) {
+        val copied = pages.toSet()
+        arrangePages((0 until pageCountNow()).flatMap { if (it in copied) listOf(it, it) else listOf(it) })
+    }
+
+    /** Turns [pages] by [degrees], a multiple of 90, clockwise as the page is shown. One undo step. */
+    fun rotatePages(pages: List<Int>, degrees: Int) =
+        withHandle { Native.documentRotatePages(it, pages.toIntArray(), degrees) }
+
+    /**
+     * Writes a new file at [path] of the pages listed in [order] (as for [arrangePages]), with the document's edits
+     * and without its logical structure; [decrypt] as for [saveCopy]. The document itself does not change.
+     */
+    fun extractPages(order: List<Int>, path: String, decrypt: Boolean = false) {
+        val p = path.cString()
+        withHandle { Native.documentExtractPages(it, order.toIntArray(), p, decrypt) }
+    }
+
+    private fun pageCountNow(): Int {
+        completePages()
+        return pageCount
     }
 
     /**

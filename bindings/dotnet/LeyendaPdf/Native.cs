@@ -954,6 +954,12 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_document_save_fd(DocumentHandle doc, int fd, uint flags);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_arrange_pages(DocumentHandle doc, int* order, int count);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_rotate_pages(DocumentHandle doc, int* pages, int count, int degrees);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_extract_pages(DocumentHandle doc, int* order, int count, string path, uint flags);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);

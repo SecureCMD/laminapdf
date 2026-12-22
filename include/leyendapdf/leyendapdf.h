@@ -232,16 +232,18 @@ LP_API lp_file_state lp_document_file_state(lp_document* doc);
 /* Edit generations, readable from any thread without waiting for the document: the document's changes with
    every edit and save, a page's with every edit of that page. A page loaded before an edit of it keeps
    showing what it showed: load it again when lp_page_generation differs from the page's generation. Pages
-   beyond the page count known at open keep generation 0 and cannot be edited. */
+   beyond the page count known at open keep generation 0 and cannot be edited, until pages are arranged
+   (lp_document_arrange_pages), which makes every page known. */
 LP_API uint64_t lp_document_generation(const lp_document* doc);
 LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
 /* 1 when the document has edits not saved yet. */
 LP_API int lp_document_is_dirty(const lp_document* doc);
-/* Undo and redo. Every edit (annotations added, changed or deleted; form field values) is a step that
-   lp_document_undo takes back, newest first, and lp_document_redo makes again; a new edit drops the steps
-   that could be made again. Saving keeps them: a step taken back after a save is written by the next save.
-   'page' (NULL allowed) receives the page the step changed, or -1 when it changed none (a field without
-   widgets on known pages). LP_ERR_ARGUMENT when there is nothing to take back or to make again. */
+/* Undo and redo. Every edit (annotations added, changed or deleted; form field values; pages arranged or
+   rotated) is a step that lp_document_undo takes back, newest first, and lp_document_redo makes again; a new
+   edit drops the steps that could be made again. Saving keeps them: a step taken back after a save is written
+   by the next save. 'page' (NULL allowed) receives the (first) page the step changed, or -1 when it changed
+   none (a field without widgets on known pages). LP_ERR_ARGUMENT when there is nothing to take back or to
+   make again. */
 LP_API lp_status lp_document_undo(lp_document* doc, int* page);
 LP_API lp_status lp_document_redo(lp_document* doc, int* page);
 /* The steps lp_document_undo and lp_document_redo can take. */
@@ -1140,6 +1142,23 @@ LP_API lp_status lp_document_save(lp_document* doc, const char* path);
 /* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
    size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
 LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Organising pages. The document's pages become 'order': 'count' indices of its current pages in their new
+   order. A page not listed is deleted, a page listed elsewhere is moved, and a page listed again is copied
+   there with its annotations (other than form fields' widgets). Links, outline items and the open action that
+   lead to a deleted page lose that target; page labels follow their pages. One undo step. The page count
+   changes (lp_document_get_info), and the pages whose index now shows something else get a new generation
+   (lp_document_page_generation): load them again. Needs the document's permission to assemble it or to
+   change it. LP_ERR_ARGUMENT for an index out of range; LP_ERR_UNSUPPORTED when the page tree cannot be
+   edited (a damaged tree, or pages that are not indirect objects: save a copy and open it). */
+LP_API lp_status lp_document_arrange_pages(lp_document* doc, const int* order, int count);
+/* Turns the listed pages by 'degrees', a multiple of 90 (clockwise as the page is shown). One undo step. */
+LP_API lp_status lp_document_rotate_pages(lp_document* doc, const int* pages, int count, int degrees);
+/* Writes a new file of the pages listed in 'order' (as for lp_document_arrange_pages), with the document's
+   edits, as lp_document_save_copy writes one ('flags' as there); the logical structure is left out. The
+   document itself does not change. */
+LP_API lp_status lp_document_extract_pages(lp_document* doc, const int* order, int count, const char* path,
+                                           uint32_t flags);
+
 /* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
    cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier
    revisions and the signatures over them are not kept. An encrypted document stays encrypted with its
@@ -1547,7 +1566,9 @@ LP_API void lp_view_destroy(lp_view* view);
 
 /* Where each page lies: count rectangles of 4 doubles (x, y, width, height) in layout units, the app's own
    space (for example points at zoom 1, y down). Page i fills rects[i] with its own rotation; pages from count
-   on are not shown. Tiles of pages whose rectangle changed size are evicted. */
+   on are not shown. Tiles of pages whose rectangle changed size are evicted. When the document's pages are
+   arranged (lp_document_arrange_pages), the next lp_view_update takes the new page count: lay the pages out
+   again. */
 LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
 /* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
    (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. A change

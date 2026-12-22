@@ -1846,6 +1846,16 @@ size_t Document::pageCount() {
     return index_.size();
 }
 
+void Document::reindexPages() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    jumped_.clear();
+    pageOfRef_.clear();
+    pageOfDict_.clear();
+    pageMapBuilt_ = false;
+    loadPages();
+    walkTo(SIZE_MAX);
+}
+
 void Document::completePages() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     walkTo(SIZE_MAX);

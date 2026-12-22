@@ -18,6 +18,7 @@ add_executable(leyenda_tests
   test_writer.cpp
   test_ink.cpp
   test_edit.cpp
+  test_pages.cpp
   test_parlex.cpp)
 target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf)
 target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR="${LEYENDA_SUBSTITUTE_FONT_DIR}"

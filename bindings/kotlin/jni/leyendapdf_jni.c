@@ -1767,6 +1767,50 @@ JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray
     if (s != LP_OK) throw_status(env, s);
 }
 
+/* ---- organising pages --------------------------------------------------------------------------------- */
+
+JNIEXPORT void FN(documentArrangePages)(JNIEnv* env, jclass cls, jlong h, jintArray order) {
+    const jsize n = (*env)->GetArrayLength(env, order);
+    jint* o = (*env)->GetIntArrayElements(env, order, NULL);
+    lp_status s;
+    (void)cls;
+    if (!o) return;
+    s = lp_document_arrange_pages(PTR(lp_document, h), (const int*)o, (int)n);
+    (*env)->ReleaseIntArrayElements(env, order, o, JNI_ABORT);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentRotatePages)(JNIEnv* env, jclass cls, jlong h, jintArray pages, jint degrees) {
+    const jsize n = (*env)->GetArrayLength(env, pages);
+    jint* p = (*env)->GetIntArrayElements(env, pages, NULL);
+    lp_status s;
+    (void)cls;
+    if (!p) return;
+    s = lp_document_rotate_pages(PTR(lp_document, h), (const int*)p, (int)n, degrees);
+    (*env)->ReleaseIntArrayElements(env, pages, p, JNI_ABORT);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentExtractPages)(JNIEnv* env, jclass cls, jlong h, jintArray order, jbyteArray path,
+                                        jboolean decrypt) {
+    const jsize n = (*env)->GetArrayLength(env, order);
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    jint* o;
+    lp_status s;
+    (void)cls;
+    if (failed) return;
+    o = (*env)->GetIntArrayElements(env, order, NULL);
+    if (!o) {
+        free(p);
+        return;
+    }
+    s = lp_document_extract_pages(PTR(lp_document, h), (const int*)o, (int)n, p, decrypt ? LP_SAVE_DECRYPT : 0u);
+    (*env)->ReleaseIntArrayElements(env, order, o, JNI_ABORT);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

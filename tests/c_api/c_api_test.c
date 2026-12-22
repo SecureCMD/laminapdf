@@ -439,6 +439,33 @@ int main(void) {
         lp_cancel_destroy(cancel);
     }
 
+    /* pages arranged and rotated */
+    {
+        lp_document* d = NULL;
+        lp_page_box b0, b1;
+        int order[3] = {1, 0, 1};
+        int first = 0;
+        lp_document_info pi;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_page_box_init(&b0);
+        lp_page_box_init(&b1);
+        CHECK(lp_document_page_box(d, 0, &b0) == LP_OK && lp_document_page_box(d, 1, &b1) == LP_OK);
+        CHECK(lp_document_arrange_pages(d, order, 3) == LP_OK);
+        lp_document_info_init(&pi);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 3);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 1, &box) == LP_OK && box.x1 == b0.x1 && box.rotate == b0.rotate);
+        CHECK(lp_document_page_box(d, 2, &box) == LP_OK && box.x1 == b1.x1 && box.rotate == b1.rotate);
+        CHECK(lp_document_rotate_pages(d, &first, 1, 90) == LP_OK);
+        CHECK(lp_document_page_box(d, 0, &box) == LP_OK && box.rotate == (b1.rotate + 90) % 360);
+        CHECK(lp_document_rotate_pages(d, &first, 1, 30) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_arrange_pages(d, order, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 2);
+        CHECK(lp_document_undo(d, NULL) == LP_OK && lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 2);
+        lp_document_close(d);
+    }
+
     /* progress */
     {
         lp_open_options oo;

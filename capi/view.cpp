@@ -356,11 +356,35 @@ void evictPage(lp_view* v, int page) {
         if (k.page == page) lp_cancel_fire(f.cancel);
 }
 
+// Called with v->m held: the view takes the document's page count, as pages are arranged. Pages beyond it lose
+// their tiles, their loaded page and their place in the layout.
+void followPageCount(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
+    lp_document_info info;
+    lp_document_info_init(&info);
+    if (lp_document_get_info(v->doc, &info) != LP_OK) return;
+    const int n = std::max(0, info.page_count);
+    if (n == v->pageCount) return;
+    for (int i = n; i < v->pageCount; ++i) {
+        evictPage(v, i);
+        if (auto it = v->pages.find(i); it != v->pages.end()) {
+            dropped.push_back(std::move(it->second.first));
+            v->pages.erase(it);
+        }
+    }
+    v->boxes.resize(size_t(n));
+    v->boxRead.resize(size_t(n), 0);
+    v->pageGen.resize(size_t(n), 0);
+    v->editGen.resize(size_t(n), 0);
+    if (v->rects.size() > size_t(n)) v->rects.resize(size_t(n));
+    v->pageCount = n;
+}
+
 // Called with v->m held: pages edited since last seen lose their tiles, their loaded page and their box.
 void followEdits(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
     const uint64_t g = lp_document_generation(v->doc);
     if (g == v->docGen) return;
     v->docGen = g;
+    followPageCount(v, dropped);
     for (int i = 0; i < v->pageCount; ++i) {
         const uint64_t pg = lp_document_page_generation(v->doc, i);
         if (pg == v->editGen[size_t(i)]) continue;
@@ -410,6 +434,12 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     int active = 1;
     {
         std::lock_guard<std::mutex> lk(v->m);
+        if (!valid(v, key)) {  // the page went while the job waited
+            v->inFlight.erase(key);
+            --v->rendering;
+            ++v->cancelled;
+            return;
+        }
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
@@ -513,7 +543,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         }
         if (st == LP_ERR_PENDING) {
             // Not received yet: no tile; asked for again by the next update.
-        } else if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
+        } else if (st == LP_ERR_CANCELLED || (st == LP_OK && (!valid(v, key) || gen != v->pageGen[size_t(key.page)]))) {
             ++v->cancelled;
         } else if (st == LP_OK && !v->tiles.count(key)) {
             if (fromDisk) {

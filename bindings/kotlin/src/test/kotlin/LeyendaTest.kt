@@ -820,6 +820,47 @@ private fun testOverprint(ctx: Context) {
     }
 }
 
+// ---- organising pages ---------------------------------------------------------------------------------------
+
+private fun testPages(ctx: Context) {
+    // Pages told apart by width: 100, 110, 120, 130; labelled 1 to 4.
+    val pdf = pdf(
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /D >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 110 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 130 100] >>",
+    )
+    fun widths(d: Document) = (0 until d.pageCount).map { (d.pageBox(it).x1 - d.pageBox(it).x0).toInt() }
+    fun labels(d: Document) = (0 until d.pageCount).map { d.pageLabel(it) ?: "" }
+    ctx.open(pdf).use { doc ->
+        doc.movePages(listOf(3), 1)
+        check(widths(doc) == listOf(100, 130, 110, 120), "moved: ${widths(doc)}")
+        check(labels(doc) == listOf("1", "4", "2", "3"), "labels follow: ${labels(doc)}")
+        doc.deletePages(listOf(0, 2))
+        check(widths(doc) == listOf(130, 120), "deleted: ${widths(doc)}")
+        doc.duplicatePages(listOf(1))
+        check(widths(doc) == listOf(130, 120, 120), "duplicated: ${widths(doc)}")
+        doc.rotatePages(listOf(0), 270)
+        check(doc.pageBox(0).rotate == 270, "rotated")
+        check(doc.undo() == 0 && doc.pageBox(0).rotate == 0, "rotation undone")
+        expectStatus(Status.ARGUMENT, "rotation not by quarter turns") { doc.rotatePages(listOf(0), 45) }
+        expectStatus(Status.ARGUMENT, "every page deleted") { doc.deletePages(listOf(0, 1, 2)) }
+        val out = File.createTempFile("leyenda-extract", ".pdf")
+        try {
+            doc.extractPages(listOf(2, 0), out.path)
+            check(widths(doc) == listOf(130, 120, 120), "the document stays")
+            ctx.open(out.path).use { part ->
+                check(widths(part) == listOf(120, 130), "extracted: ${widths(part)}")
+                check(labels(part) == listOf("3", "4"), "extracted labels: ${labels(part)}")
+            }
+        } finally {
+            out.delete()
+        }
+    }
+}
+
 // ---- progress -----------------------------------------------------------------------------------------------
 
 private fun progressPdf(content: String): ByteArray = pdf(
@@ -2267,6 +2308,7 @@ fun main(args: Array<String>) {
             testLooks(ctx)
             testOverprint(ctx)
             testProgress(ctx)
+            testPages(ctx)
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)

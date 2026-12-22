@@ -479,14 +479,17 @@ PageLabels::PageLabels(Document& doc) {
     for (auto& [key, val] : numberTree(doc, *pl)) {
         if (key < 0 || key > INT32_MAX) continue;
         const Dict* d = doc.dictOf(val);
-        Range r{int(key), 0, {}, 1};
+        Range r{int(key), 0, {}, 1, Obj()};
         if (d) {
             if (const Obj* s = d->get("S")) {
                 const Obj sv = doc.resolve(*s);
                 if (sv.t == ObjType::Name && sv.str().size() == 1 && std::string_view("DRrAa").find(sv.str()[0]) != std::string_view::npos)
                     r.style = sv.str()[0];
             }
-            if (const Obj* p = d->get("P")) r.prefix = textString(doc.resolve(*p));
+            if (const Obj* p = d->get("P")) {
+                r.prefixObj = doc.resolve(*p);
+                r.prefix = textString(r.prefixObj);
+            }
             if (const Obj* st = d->get("St")) {
                 const Obj sv = doc.resolve(*st);
                 if (sv.isNum() && sv.num() >= 1 && sv.num() < 1e9) r.first = int(sv.num());
@@ -499,6 +502,18 @@ PageLabels::PageLabels(Document& doc) {
     ranges_.erase(std::unique(ranges_.begin(), ranges_.end(),
                               [](const Range& a, const Range& b) { return a.start == b.start; }),
                   ranges_.end());
+}
+
+bool PageLabels::parts(int page, char& style, Obj& prefix, int64_t& number) const {
+    if (ranges_.empty() || page < 0) return false;
+    auto it = std::upper_bound(ranges_.begin(), ranges_.end(), page,
+                               [](int p, const Range& r) { return p < r.start; });
+    if (it == ranges_.begin()) return false;
+    const Range& r = *(it - 1);
+    style = r.style;
+    prefix = r.prefixObj;
+    number = int64_t(r.first) + (page - r.start);
+    return true;
 }
 
 std::string PageLabels::label(int page) const {

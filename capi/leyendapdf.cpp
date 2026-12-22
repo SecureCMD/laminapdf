@@ -286,9 +286,12 @@ struct lp_page {
         int w, h;
         bool stencil;
         int32_t mcid;
+        ImageEntry* entry;  // null when the page has no image store
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    std::once_flag scanOnce;
+    bool scan = false;  // isScan, once worked out
     mutable std::once_flag viewportsOnce;
     mutable std::vector<MeasureViewport> viewports;
     // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
@@ -486,7 +489,8 @@ void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t
         const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
         if (c.op == Op::Image && c.a < d.mats.size()) {
             const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
-            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id});
+            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id,
+                           const_cast<ImageEntry*>(e)});
         } else if (c.op == Op::Instance && c.a < d.mats.size()) {
             collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
         }
@@ -505,23 +509,60 @@ const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
     return p->images;
 }
 
-// A scanned page: images (not masks) cover at least half of the page. Looks then act on the whole page, images
-// included, since the page's text is in them.
-bool isScan(const lp_page* page) {
-    const double* bx = page->pd.box;
-    const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
-    if (!(area > 0)) return false;
-    double covered = 0;
-    for (const lp_page::ImageUse& u : imagesOf(page)) {
-        if (u.stencil) continue;
-        const Mat& m = u.m;  // the unit square's corners on the page
-        const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
-        const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
-        const double w = std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
-        const double h = std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
-        if (w > 0 && h > 0) covered += w * h;
+// A picture rather than a scanned page of text: more than a seventh of its pixels in clear colour. Scans of text
+// are paper and ink, with hardly any; photographs and illustrations have plenty. Read from a small decode.
+bool isPicture(ImageEntry* e) {
+    const ImageLevel* l = e ? e->level(0.1f) : nullptr;
+    if (!l || l->px.empty()) return false;
+    size_t n = 0, coloured = 0;
+    const size_t step = std::max<size_t>(1, l->px.size() / 65536);
+    for (size_t i = 0; i < l->px.size(); i += step) {
+        const uint32_t v = l->px[i];
+        if ((v >> 24) < 128) continue;
+        const int r = v & 255, g = v >> 8 & 255, b = v >> 16 & 255;
+        ++n;
+        if (std::max({r, g, b}) - std::min({r, g, b}) > 60) ++coloured;
     }
-    return covered >= 0.5 * area;
+    return n && coloured * 7 > n;
+}
+
+// A scanned page: images (not masks, not pictures) cover at least half of the page. Looks then act on the whole
+// page, images included, since the page's text is in them.
+bool isScan(const lp_page* cp) {
+    lp_page* page = const_cast<lp_page*>(cp);
+    std::call_once(page->scanOnce, [page] {
+        const double* bx = page->pd.box;
+        const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
+        if (!(area > 0)) return;
+        std::vector<std::pair<double, ImageEntry*>> found;
+        double all = 0;
+        for (const lp_page::ImageUse& u : imagesOf(page)) {
+            if (u.stencil) continue;
+            const Mat& m = u.m;  // the unit square's corners on the page
+            const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
+            const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
+            const double w =
+                std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
+            const double h =
+                std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
+            if (w > 0 && h > 0) found.emplace_back(w * h, u.entry), all += w * h;
+        }
+        if (all < 0.5 * area) return;
+        // Largest first: the fewest small decodes settle it.
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::shared_lock<std::shared_mutex> lk(page->doc->use);
+        double covered = 0;
+        for (const auto& [a, e] : found) {
+            if (!isPicture(e)) covered += a;
+            else all -= a;
+            if (covered >= 0.5 * area) {
+                page->scan = true;
+                return;
+            }
+            if (all < 0.5 * area) return;
+        }
+    });
+    return page->scan;
 }
 
 // ---- what is drawn at a point

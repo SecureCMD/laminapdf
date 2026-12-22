@@ -636,6 +636,35 @@ TEST_CASE("c api: night mode and images, scans with their strokes widened") {
     const auto paper = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) { p.paper = 0xf0e0c0; });
     CHECK(rgb(paper[size_t(29) * 60 + 5]) == 0xf0e0c0);
     lp_document_close(doc);
+
+    // A photograph over the whole page, white margins and all, is not a scan: it keeps its colours at night.
+    std::string photo;
+    for (int y = 0; y < 60; ++y)
+        for (int x = 0; x < 60; ++x) {
+            const bool margin = x < 5 || x >= 55 || y < 5 || y >= 55;
+            photo += margin ? std::string("\xff\xff\xff", 3) : x < 30 ? std::string("\x30\x40\xc0", 3)
+                                                                       : std::string("\xe0\x60\x90", 3);
+        }
+    PdfBuilder c;
+    c.add("<< /Type /Catalog /Pages 2 0 R >>");
+    c.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    c.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    c.add(streamObj("", "q 60 0 0 60 0 0 cm /Im0 Do Q"));
+    c.add(streamObj("/Type /XObject /Subtype /Image /Width 60 /Height 60 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    photo));
+    const std::string pic = c.build();
+    CHECK(lp_document_open_memory(ctx, pic.data(), pic.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    const auto dark = renderPart(doc, 60, 60, 0, 60, night(0));
+    CHECK(rgb(dark[size_t(30) * 60 + 15]) == 0x3040c0);
+    CHECK(rgb(dark[size_t(30) * 60 + 45]) == 0xe06090);
+    CHECK(rgb(dark[size_t(2) * 60 + 2]) == 0xffffff);
+    const auto inverted = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) {
+        p.look = LP_LOOK_NIGHT;
+        p.night_images = LP_NIGHT_IMAGES_INVERT;
+    });
+    CHECK(rgb(inverted[size_t(2) * 60 + 2]) == 0x000000);  // asked for, it is inverted all the same
+    lp_document_close(doc);
     lp_context_destroy(ctx);
 }
 

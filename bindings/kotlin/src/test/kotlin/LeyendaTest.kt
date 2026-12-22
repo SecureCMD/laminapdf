@@ -40,6 +40,7 @@ import com.securecmd.leyendapdf.PageBox
 import com.securecmd.leyendapdf.PageLayout
 import com.securecmd.leyendapdf.PageMode
 import com.securecmd.leyendapdf.PixelFormat
+import com.securecmd.leyendapdf.ProgressListener
 import com.securecmd.leyendapdf.Quad
 import com.securecmd.leyendapdf.RenderIntent
 import com.securecmd.leyendapdf.RenderOptions
@@ -51,6 +52,7 @@ import com.securecmd.leyendapdf.Signature
 import com.securecmd.leyendapdf.SignatureKind
 import com.securecmd.leyendapdf.SignatureSource
 import com.securecmd.leyendapdf.SignatureVerdict
+import com.securecmd.leyendapdf.Stage
 import com.securecmd.leyendapdf.Status
 import com.securecmd.leyendapdf.StructItemKind
 import com.securecmd.leyendapdf.Text
@@ -815,6 +817,55 @@ private fun testOverprint(ctx: Context) {
             check(auto == off && (off shr 16) > 200, "not PDF/X: drawn as without simulation (%06x)".format(off))
             check((on shr 16) < 100 && (on and 0xFF) > 100, "simulated: cyan and magenta make blue (%06x)".format(on))
         }
+    }
+}
+
+// ---- progress -----------------------------------------------------------------------------------------------
+
+private fun progressPdf(content: String): ByteArray = pdf(
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+    stream("", content),
+)
+
+private class Events : ProgressListener {
+    val all = ArrayList<Triple<Stage, Long, Long>>()
+    override fun onProgress(stage: Stage, done: Long, total: Long) {
+        all += Triple(stage, done, total)
+    }
+    fun ok(stage: Stage, total: Long): Boolean = all.isNotEmpty() && all.all { it.first == stage && it.third == total } &&
+        all.zipWithNext().all { (a, b) -> a.second <= b.second } && all.last().second == total
+}
+
+private fun testProgress(ctx: Context) {
+    val content = buildString { repeat(20000) { append("0 0 1 1 re f\n") } }
+    val bytes = progressPdf(content)
+    val opening = Events()
+    ctx.open(bytes, progress = opening).use { doc ->
+        check(opening.all.isEmpty(), "an intact file from memory: nothing to report")
+        val loading = Events()
+        doc.loadPage(0, progress = loading).close()
+        check(loading.ok(Stage.CONTENTS, content.length.toLong()), "page contents: ${loading.all}")
+    }
+    val reading = Events()
+    ctx.open(BytesReader(bytes, bytes.size), progress = reading).close()
+    check(reading.ok(Stage.READ, bytes.size.toLong()), "reader: ${reading.all}")
+    // A file whose cross-reference cannot be found: rebuilt.
+    val damaged = latin1(String(bytes, Charsets.ISO_8859_1).replace(Regex("startxref\\s+\\d+"), "startxref\n999999"))
+    val repairing = Events()
+    ctx.open(damaged, progress = repairing).close()
+    check(repairing.ok(Stage.REPAIR, damaged.size.toLong()), "repair: ${repairing.all}")
+    // What the listener throws comes out of the call.
+    try {
+        ctx.open(damaged, progress = { _, _, _ -> throw IllegalStateException("stop") }).close()
+        check(false, "listener exception: none")
+    } catch (e: IllegalStateException) {
+        check(e.message == "stop", "listener exception: ${e.message}")
+    }
+    CancelToken().use { cancel ->
+        cancel.fire()
+        expectStatus(Status.CANCELLED, "open cancelled") { ctx.open(damaged, cancel = cancel).close() }
     }
 }
 
@@ -2215,6 +2266,7 @@ fun main(args: Array<String>) {
             testLayers(ctx)
             testLooks(ctx)
             testOverprint(ctx)
+            testProgress(ctx)
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)

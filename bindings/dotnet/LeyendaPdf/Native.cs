@@ -158,13 +158,25 @@ internal struct PageBoxNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct LoadOptions
+internal unsafe struct LoadOptions
 {
     public uint size;
     public int annotations;
     public IntPtr cancel;
     public int text;
     public int intent;
+    public delegate* unmanaged[Cdecl]<void*, int, ulong, ulong, void> progress;
+    public void* progress_user;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OpenOptions
+{
+    public uint size;
+    public byte* password;
+    public IntPtr cancel;
+    public delegate* unmanaged[Cdecl]<void*, int, ulong, ulong, void> progress;
+    public void* progress_user;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -740,10 +752,12 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_context_clear_disk_cache(ContextHandle ctx);
     [LibraryImport(Lib)] internal static partial ulong lp_context_disk_cache_usage(ContextHandle ctx);
 
+    [LibraryImport(Lib)] internal static partial void lp_open_options_init(ref OpenOptions options);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial Status lp_document_open_file(ContextHandle ctx, string path, string? password, out DocumentHandle doc);
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial Status lp_document_open_memory(ContextHandle ctx, void* data, nuint length, string? password,
+    internal static partial Status lp_document_open_file(ContextHandle ctx, string path, ref OpenOptions options,
+                                                         out DocumentHandle doc);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_open_memory(ContextHandle ctx, void* data, nuint length, ref OpenOptions options,
         delegate* unmanaged[Cdecl]<void*, void> release, void* user, out DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial void lp_document_close(IntPtr doc);
     [LibraryImport(Lib)] internal static partial void lp_document_info_init(ref DocumentInfoNative info);
@@ -827,10 +841,11 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void* lp_tool_result_image(IntPtr result, out nuint size, out IntPtr mime);
 
     [LibraryImport(Lib)] internal static partial void lp_reader_init(ref ReaderNative reader);
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial Status lp_document_open_reader(ContextHandle ctx, ref ReaderNative reader, string? password, out DocumentHandle doc);
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial Status lp_document_open_fd(ContextHandle ctx, int fd, string? password, out DocumentHandle doc);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_open_reader(ContextHandle ctx, ref ReaderNative reader, ref OpenOptions options,
+                                                           out DocumentHandle doc);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_open_fd(ContextHandle ctx, int fd, ref OpenOptions options, out DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial void lp_page_box_init(ref PageBoxNative box);
     [LibraryImport(Lib)] internal static partial int lp_document_repairs(DocumentHandle doc, RepairNative* repairs, int cap);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
@@ -1047,6 +1062,7 @@ internal static unsafe partial class Native
         Probe<OutlineItemNative>(&lp_outline_item_init, nameof(OutlineItemNative), bad);
         Probe<ActionNative>(&lp_action_init, nameof(ActionNative), bad);
         Probe<LoadOptions>(&lp_load_options_init, nameof(LoadOptions), bad);
+        Probe<OpenOptions>(&lp_open_options_init, nameof(OpenOptions), bad);
         Probe<RenderParams>(&lp_render_params_init, nameof(RenderParams), bad);
         Probe<TextCharNative>(&lp_text_char_init, nameof(TextCharNative), bad);
         Probe<TextBlockNative>(&lp_text_block_init, nameof(TextBlockNative), bad);

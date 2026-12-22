@@ -54,6 +54,7 @@
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
+#include "syntax/progress.h"
 #include "syntax/writer.h"
 #include "text/chunk.h"
 #include "text/layout.h"
@@ -335,10 +336,17 @@ void docRelease(lp_document* d) {
 }
 
 lp_status openStatus(const std::string& err) {
+    if (err == "cancelled") return LP_ERR_CANCELLED;
     if (err.find("password") != std::string::npos) return LP_ERR_PASSWORD;
     if (err.find("unsupported") != std::string::npos) return LP_ERR_UNSUPPORTED;
     if (err.find("not been received") != std::string::npos) return LP_ERR_PENDING;
     return LP_ERR_FORMAT;
+}
+
+// Progress and cancellation of an open.
+Progress progressOf(const lp_open_options* o) {
+    if (!o) return Progress();
+    return Progress(o->progress, o->progress_user, o->cancel ? &o->cancel->fired : nullptr);
 }
 
 // Opens a document over 'src'. On failure the release callback is not called here: the caller decides.
@@ -356,9 +364,10 @@ private:
     size_t n_;
 };
 
-lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out) {
+lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out,
+                     Progress* progress = nullptr) {
     std::string err;
-    std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "");
+    std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "", progress);
     if (!doc) return fail(openStatus(err), err.empty() ? "cannot open document" : err.c_str());
     auto d = std::make_unique<lp_document>();
     d->ctx = ctx;
@@ -1015,9 +1024,13 @@ void lp_reader_init(lp_reader* r) {
     r->size = sizeof *r;
 }
 
-lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* password, lp_document** out) {
+lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open_options* o, lp_document** out) {
     if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
+    const char* password = o ? o->password : nullptr;
+    Progress pr = progressOf(o);
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
     std::string err;
     FileStamp stamp;
     stamp.kind = FileStamp::Path;
@@ -1025,15 +1038,19 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* p
     if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
     auto src = mapFile(path, err);
     if (!src) return fail(LP_ERR_IO, err.c_str());
-    lp_status s = openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr);
     if (s == LP_OK) (*out)->file = std::move(stamp);
     return s;
     LP_GUARD_END
 }
 
-lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_document** out) {
+lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* o, lp_document** out) {
     if (!ctx || fd < 0 || !out) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
+    const char* password = o ? o->password : nullptr;
+    Progress pr = progressOf(o);
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
     std::string err;
     auto src = mapFd(fd, err);
 #ifdef _WIN32
@@ -1041,7 +1058,7 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_
 #else
     if (!src) return fail(LP_ERR_IO, err.c_str());
 #endif
-    lp_status s = openSource(ctx, std::move(src), password, out);
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr);
 #ifndef _WIN32
     if (s == LP_OK) {
         FileStamp& f = (*out)->file;
@@ -1054,11 +1071,15 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_
     LP_GUARD_END
 }
 
-lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
+lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const lp_open_options* o,
                                   void (*release)(void*), void* user, lp_document** out) {
     if (!ctx || (!data && length) || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
     LP_GUARD_BEGIN
-    lp_status s = openSource(ctx, borrowMemory(static_cast<const uint8_t*>(data), length), password, out);
+    Progress pr = progressOf(o);
+    lp_status s = pr.cancelled() ? fail(LP_ERR_CANCELLED, "cancelled")
+                                 : openSource(ctx, borrowMemory(static_cast<const uint8_t*>(data), length),
+                                              o ? o->password : nullptr, out, &pr);
     if (s != LP_OK) {
         if (release) release(user);
         return s;
@@ -1069,10 +1090,10 @@ lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t leng
     LP_GUARD_END
 }
 
-lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const char* password, lp_document** out) {
-    if (!ctx || !sized(r) || !r->read || !out) {
+lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const lp_open_options* o, lp_document** out) {
+    if (!ctx || !sized(r) || !r->read || !out || (o && !sized(o))) {
         if (r && r->close) r->close(r->user);
-        return fail(LP_ERR_ARGUMENT, "null argument or reader size too small");
+        return fail(LP_ERR_ARGUMENT, "null argument or reader or options size too small");
     }
     struct Closer {
         const lp_reader* r;
@@ -1081,13 +1102,20 @@ lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const cha
     LP_GUARD_BEGIN
     if (r->length > uint64_t(SIZE_MAX)) return fail(LP_ERR_MEMORY, "document larger than memory");
     const size_t n = size_t(r->length);
+    Progress pr = progressOf(o);
     std::unique_ptr<uint8_t[]> buf(n ? new uint8_t[n] : nullptr);
+    constexpr size_t kAsk = size_t(4) << 20;  // bytes asked for at a time, between progress reports
     for (size_t at = 0; at < n;) {
-        const size_t got = r->read(r->user, at, buf.get() + at, n - at);
-        if (got == 0 || got > n - at) return fail(LP_ERR_IO, "reader failed");
+        if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+        pr.report(kStageRead, at, n);
+        const size_t want = pr.wanted() || (o && o->cancel) ? std::min(kAsk, n - at) : n - at;
+        const size_t got = r->read(r->user, at, buf.get() + at, want);
+        if (got == 0 || got > want) return fail(LP_ERR_IO, "reader failed");
         at += got;
     }
-    return openSource(ctx, adoptMemory(std::move(buf), n), password, out);
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+    pr.report(kStageRead, n, n, true);
+    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr);
     LP_GUARD_END
 }
 
@@ -1406,6 +1434,12 @@ void lp_cancel_destroy(lp_cancel* c) { delete c; }
 
 /* ---- page ---- */
 
+void lp_open_options_init(lp_open_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
 void lp_load_options_init(lp_load_options* o) {
     if (!o) return;
     std::memset(o, 0, sizeof *o);
@@ -1441,6 +1475,8 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         pg->annotations = io.annotations;
         pg->formsOnly = io.formsOnly;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
+        Progress pr(o ? o->progress : nullptr, o ? o->progress_user : nullptr);
+        if (pr.wanted()) io.progress = &pr;
         if (!o || o->text) {
             pg->sink = std::make_unique<TextSink>();
             io.text = pg->sink.get();

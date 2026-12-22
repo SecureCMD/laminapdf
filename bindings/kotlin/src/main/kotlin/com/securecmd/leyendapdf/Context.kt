@@ -60,14 +60,31 @@ class Context(
     val diskCacheUsage: Long
         get() = withHandle { Native.contextDiskCacheUsage(it) }
 
-    /** Opens a file. Throws [LeyendaException] with [Status.PASSWORD] when the password is missing or wrong. */
-    fun open(path: String, password: String? = null): Document = withHandle {
-        Document(Native.documentOpenFile(it, path.cString(), password?.cString()))
+    /**
+     * Opens a file. Throws [LeyendaException] with [Status.PASSWORD] when the password is missing or wrong, and with
+     * [Status.CANCELLED] when [cancel] fires. [progress] hears of [Stage.REPAIR] while a damaged file is rebuilt.
+     */
+    fun open(
+        path: String,
+        password: String? = null,
+        cancel: CancelToken? = null,
+        progress: ProgressListener? = null,
+    ): Document = withHandle { h ->
+        withCancel(cancel) { c ->
+            Document(Native.documentOpenFile(h, path.cString(), password?.cString(), c, progress.sink()))
+        }
     }
 
-    /** Opens a document from bytes; they are copied. */
-    fun open(data: ByteArray, password: String? = null): Document = withHandle {
-        Document(Native.documentOpenMemory(it, data, password?.cString()))
+    /** Opens a document from bytes; they are copied. [cancel] and [progress] as for [open]. */
+    fun open(
+        data: ByteArray,
+        password: String? = null,
+        cancel: CancelToken? = null,
+        progress: ProgressListener? = null,
+    ): Document = withHandle { h ->
+        withCancel(cancel) { c ->
+            Document(Native.documentOpenMemory(h, data, password?.cString(), c, progress.sink()))
+        }
     }
 
     /**
@@ -75,15 +92,28 @@ class Context(
      * on Android, pass ParcelFileDescriptor.getFd() and close the ParcelFileDescriptor afterwards. Throws
      * [LeyendaException] with [Status.UNSUPPORTED] on Windows.
      */
-    fun openFd(fd: Int, password: String? = null): Document = withHandle {
-        Document(Native.documentOpenFd(it, fd, password?.cString()))
+    fun openFd(
+        fd: Int,
+        password: String? = null,
+        cancel: CancelToken? = null,
+        progress: ProgressListener? = null,
+    ): Document = withHandle { h ->
+        withCancel(cancel) { c -> Document(Native.documentOpenFd(h, fd, password?.cString(), c, progress.sink())) }
     }
 
     /** A [Loader] for a file of [length] bytes that arrives in pieces. */
     fun loader(length: Long): Loader = withHandle { Loader(Native.loaderCreate(it, length), length) }
 
-    /** Opens a document from [reader], read whole into memory. The reader is closed in every case. */
-    fun open(reader: DocumentReader, password: String? = null): Document {
+    /**
+     * Opens a document from [reader], read whole into memory. The reader is closed in every case. [progress] hears of
+     * [Stage.READ] as the bytes are read, then as for [open].
+     */
+    fun open(
+        reader: DocumentReader,
+        password: String? = null,
+        cancel: CancelToken? = null,
+        progress: ProgressListener? = null,
+    ): Document {
         val h: Long
         val pw: ByteArray?
         val length: Long
@@ -99,11 +129,40 @@ class Context(
             throw e
         }
         try {
-            return Document(Native.documentOpenReader(h, reader, length, pw))
+            return withCancel(cancel) { c ->
+                Document(Native.documentOpenReader(h, reader, length, pw, c, progress.sink()))
+            }
         } finally {
             release()
         }
     }
+}
+
+/** What long work is doing, for a [ProgressListener]. */
+enum class Stage(val code: Int) {
+    /** The document's bytes read from a [DocumentReader]: bytes. */
+    READ(1),
+
+    /** A damaged document rebuilt from its objects: bytes of the file. */
+    REPAIR(2),
+
+    /** A page's contents interpreted: stored (compressed) bytes of its content streams. */
+    CONTENTS(3),
+    ;
+
+    internal companion object {
+        fun of(code: Int): Stage = entries.first { it.code == code }
+    }
+}
+
+/**
+ * Progress of an open or a page load: [done] out of [total] in the [stage]'s units. Called on the calling thread,
+ * at most about every 30 ms while a stage goes on, and once with [done] equal to [total] when it ends. It should
+ * return quickly and not use the document or page being opened or loaded. What it throws is thrown by the call
+ * when the work is over; to stop the work, fire a [CancelToken].
+ */
+fun interface ProgressListener {
+    fun onProgress(stage: Stage, done: Long, total: Long)
 }
 
 /** Stops calls that were given it, from any thread. */

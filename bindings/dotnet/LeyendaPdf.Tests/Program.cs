@@ -478,6 +478,42 @@ else
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Overprint = (Overprint)3 }))?.Status == Status.Argument);
 }
 {
+    // progress: page contents, a reader, a repair; what the handler throws; a cancelled open
+    string content = string.Concat(Enumerable.Repeat("0 0 1 1 re f\n", 20000));
+    byte[] bytes = Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        Strm("", content),
+    ]);
+    bool Ends(List<(Stage Stage, ulong Done, ulong Total)> e, Stage stage, long total) =>
+        e.Count > 0 && e.All(x => x.Stage == stage && x.Total == (ulong)total) &&
+        e.Zip(e.Skip(1)).All(x => x.First.Done <= x.Second.Done) && e[^1].Done == (ulong)total;
+    var opening = new List<(Stage, ulong, ulong)>();
+    using (var doc = PdfDocument.Open(ctx, bytes, progress: (s, d, t) => opening.Add((s, d, t))))
+    {
+        Check(opening.Count == 0, "an intact file from memory: nothing to report");
+        var loading = new List<(Stage, ulong, ulong)>();
+        using (doc.LoadPage(0, progress: (s, d, t) => loading.Add((s, d, t)))) { }
+        Check(Ends(loading, Stage.Contents, content.Length), $"{loading.Count}");
+        Check(Throws<InvalidOperationException>(() => doc.LoadPage(0, progress: (_, _, _) => throw new InvalidOperationException()))
+              is not null);
+    }
+    var reading = new List<(Stage, ulong, ulong)>();
+    using (PdfDocument.Open(ctx, new MemoryStream(bytes), progress: (s, d, t) => reading.Add((s, d, t)))) { }
+    Check(Ends(reading, Stage.Read, bytes.Length), $"{reading.Count}");
+    string text = Encoding.Latin1.GetString(bytes);
+    byte[] damaged = Encoding.Latin1.GetBytes(text[..(text.LastIndexOf("startxref\n", StringComparison.Ordinal) + 10)] + "999999\n%%EOF\n");
+    var repairing = new List<(Stage, ulong, ulong)>();
+    using (PdfDocument.Open(ctx, damaged, progress: (s, d, t) => repairing.Add((s, d, t)))) { }
+    Check(Ends(repairing, Stage.Repair, damaged.Length), $"{repairing.Count}");
+    Check(Throws<InvalidOperationException>(() => PdfDocument.Open(ctx, damaged, progress: (_, _, _) => throw new InvalidOperationException()))
+          is not null);
+    using var cancel = new CancelToken();
+    cancel.Fire();
+    Throws<OperationCanceledLeyendaException>(() => PdfDocument.Open(ctx, damaged, cancel: cancel));
+}
+{
     // A (View OFF, Print ON), B (Print OFF), C (off by default, Export ON), D, L (locked, Print OFF); automatic states
     const string all = "[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]";
     string content = string.Concat(new[] { "A", "B", "C", "D", "L" }.Select((n, i) => $"/OC /{n} BDC 0 g {i * 10} 0 10 10 re f EMC\n"));

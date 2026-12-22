@@ -33,6 +33,7 @@ static struct {
     jmethodID tool_result;
     jmethodID reader_read;
     jmethodID reader_close;
+    jmethodID progress;
     jmethodID wake;
 #ifndef _WIN32
     pthread_key_t detach_key; /* set on render threads attached by view_wake; detaches them when they end */
@@ -82,8 +83,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     g.reader_read = method_of(env, "com/securecmd/leyendapdf/DocumentReader", "read", "(JLjava/nio/ByteBuffer;)I");
     g.reader_close = method_of(env, "com/securecmd/leyendapdf/DocumentReader", "close", "()V");
     g.wake = method_of(env, "com/securecmd/leyendapdf/WakeListener", "wake", "()V");
+    g.progress = method_of(env, "com/securecmd/leyendapdf/ProgressSink", "progress", "(IJJ)V");
     if (!g.exception_init || !g.packed_init || !g.search_hit || !g.chunk_found || !g.tool_result || !g.reader_read ||
-        !g.reader_close || !g.wake)
+        !g.reader_close || !g.wake || !g.progress)
         return JNI_ERR;
 #ifndef _WIN32
     g.detach_key_ok = pthread_key_create(&g.detach_key, detach_thread) == 0;
@@ -116,6 +118,57 @@ static void throw_message(JNIEnv* env, lp_status status, const char* text) {
 
 /* Throws LeyendaException(status, lp_error_message()). */
 static void throw_status(JNIEnv* env, lp_status status) { throw_message(env, status, lp_error_message()); }
+
+/* A ProgressSink called on the calling thread. Once it throws it is not called again: the exception is kept
+   (the engine may still call other Java code) and is what the call throws when it returns. */
+typedef struct progress_sink {
+    JNIEnv* env;
+    jobject sink;
+    jthrowable error; /* local reference */
+} progress_sink;
+
+static void progress_call(void* user, int stage, uint64_t done, uint64_t total) {
+    progress_sink* p = (progress_sink*)user;
+    if (p->error || (*p->env)->ExceptionCheck(p->env)) return;
+    (*p->env)->CallVoidMethod(p->env, p->sink, g.progress, (jint)stage, (jlong)done, (jlong)total);
+    if ((*p->env)->ExceptionCheck(p->env)) {
+        p->error = (*p->env)->ExceptionOccurred(p->env);
+        (*p->env)->ExceptionClear(p->env);
+    }
+}
+
+static void progress_init(progress_sink* p, JNIEnv* env, jobject sink) {
+    p->env = env;
+    p->sink = sink;
+    p->error = NULL;
+}
+
+/* Open options with a password, a cancel token and a progress sink (each may be absent). */
+static void open_options(lp_open_options* o, const char* password, jlong cancel, progress_sink* p, JNIEnv* env,
+                         jobject sink) {
+    lp_open_options_init(o);
+    o->password = password;
+    o->cancel = PTR(lp_cancel, cancel);
+    progress_init(p, env, sink);
+    if (sink) {
+        o->progress = progress_call;
+        o->progress_user = p;
+    }
+}
+
+/* After an open: the document, or 0 with an exception thrown (the progress sink's, else the status's). */
+static jlong opened(JNIEnv* env, lp_status s, lp_document* doc, const progress_sink* p) {
+    if (p->error || (*env)->ExceptionCheck(env)) {
+        if (s == LP_OK) lp_document_close(doc);
+        if (p->error && !(*env)->ExceptionCheck(env)) (*env)->Throw(env, p->error);
+        return 0;
+    }
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return HANDLE(doc);
+}
 
 /* A NUL-terminated copy of a UTF-8 byte array; NULL for a null array. Sets *failed when out of memory. */
 static char* cstring(JNIEnv* env, jbyteArray a, int* failed) {
@@ -437,8 +490,11 @@ JNIEXPORT void FN(cancelDestroy)(JNIEnv* env, jclass cls, jlong h) {
 
 /* ---- document ----------------------------------------------------------------------------------------- */
 
-JNIEXPORT jlong FN(documentOpenFile)(JNIEnv* env, jclass cls, jlong ctx, jbyteArray path, jbyteArray password) {
+JNIEXPORT jlong FN(documentOpenFile)(JNIEnv* env, jclass cls, jlong ctx, jbyteArray path, jbyteArray password,
+                                     jlong cancel, jobject progress) {
     lp_document* doc = NULL;
+    lp_open_options o;
+    progress_sink ps;
     lp_status s;
     int failed = 0;
     char* p = cstring(env, path, &failed);
@@ -448,20 +504,20 @@ JNIEXPORT jlong FN(documentOpenFile)(JNIEnv* env, jclass cls, jlong ctx, jbyteAr
         free(p);
         return 0;
     }
-    s = lp_document_open_file(PTR(lp_context, ctx), p, pw, &doc);
+    open_options(&o, pw, cancel, &ps, env, progress);
+    s = lp_document_open_file(PTR(lp_context, ctx), p, &o, &doc);
     free(p);
     free(pw);
-    if (s != LP_OK) {
-        throw_status(env, s);
-        return 0;
-    }
-    return HANDLE(doc);
+    return opened(env, s, doc, &ps);
 }
 
 static void release_memory(void* user) { free(user); }
 
-JNIEXPORT jlong FN(documentOpenMemory)(JNIEnv* env, jclass cls, jlong ctx, jbyteArray data, jbyteArray password) {
+JNIEXPORT jlong FN(documentOpenMemory)(JNIEnv* env, jclass cls, jlong ctx, jbyteArray data, jbyteArray password,
+                                       jlong cancel, jobject progress) {
     lp_document* doc = NULL;
+    lp_open_options o;
+    progress_sink ps;
     lp_status s;
     int failed = 0;
     const jsize n = (*env)->GetArrayLength(env, data);
@@ -484,29 +540,26 @@ JNIEXPORT jlong FN(documentOpenMemory)(JNIEnv* env, jclass cls, jlong ctx, jbyte
         return 0;
     }
     /* The copy belongs to the document from here on, also when opening fails. */
-    s = lp_document_open_memory(PTR(lp_context, ctx), copy, (size_t)n, pw, release_memory, copy, &doc);
+    open_options(&o, pw, cancel, &ps, env, progress);
+    s = lp_document_open_memory(PTR(lp_context, ctx), copy, (size_t)n, &o, release_memory, copy, &doc);
     free(pw);
-    if (s != LP_OK) {
-        throw_status(env, s);
-        return 0;
-    }
-    return HANDLE(doc);
+    return opened(env, s, doc, &ps);
 }
 
-JNIEXPORT jlong FN(documentOpenFd)(JNIEnv* env, jclass cls, jlong ctx, jint fd, jbyteArray password) {
+JNIEXPORT jlong FN(documentOpenFd)(JNIEnv* env, jclass cls, jlong ctx, jint fd, jbyteArray password, jlong cancel,
+                                   jobject progress) {
     lp_document* doc = NULL;
+    lp_open_options o;
+    progress_sink ps;
     lp_status s;
     int failed = 0;
     char* pw = cstring(env, password, &failed);
     (void)cls;
     if (failed) return 0;
-    s = lp_document_open_fd(PTR(lp_context, ctx), fd, pw, &doc);
+    open_options(&o, pw, cancel, &ps, env, progress);
+    s = lp_document_open_fd(PTR(lp_context, ctx), fd, &o, &doc);
     free(pw);
-    if (s != LP_OK) {
-        throw_status(env, s);
-        return 0;
-    }
-    return HANDLE(doc);
+    return opened(env, s, doc, &ps);
 }
 
 /* A DocumentReader behind an lp_reader. While the document is being opened, 'error' points to the opening
@@ -580,8 +633,10 @@ static void reader_close(void* user) {
 }
 
 JNIEXPORT jlong FN(documentOpenReader)(JNIEnv* env, jclass cls, jlong ctx, jobject reader, jlong length,
-                                       jbyteArray password) {
+                                       jbyteArray password, jlong cancel, jobject progress) {
     lp_document* doc = NULL;
+    lp_open_options o;
+    progress_sink ps;
     lp_reader rd;
     lp_status s;
     jthrowable error = NULL;
@@ -607,7 +662,8 @@ JNIEXPORT jlong FN(documentOpenReader)(JNIEnv* env, jclass cls, jlong ctx, jobje
     rd.read = reader_read;
     rd.close = reader_close;
     rd.user = r;
-    s = lp_document_open_reader(PTR(lp_context, ctx), &rd, pw, &doc);
+    open_options(&o, pw, cancel, &ps, env, progress);
+    s = lp_document_open_reader(PTR(lp_context, ctx), &rd, &o, &doc);
     free(pw);
     closed = r->closed;
     if (closed) {
@@ -622,11 +678,7 @@ JNIEXPORT jlong FN(documentOpenReader)(JNIEnv* env, jclass cls, jlong ctx, jobje
         if (t) (*env)->Throw(env, t);
         return 0;
     }
-    if (s != LP_OK) {
-        throw_status(env, s);
-        return 0;
-    }
-    return HANDLE(doc);
+    return opened(env, s, doc, &ps);
 }
 
 JNIEXPORT void FN(documentClose)(JNIEnv* env, jclass cls, jlong h) {
@@ -1911,8 +1963,9 @@ JNIEXPORT void FN(toolCall)(JNIEnv* env, jclass cls, jlong h, jbyteArray name, j
 /* ---- page --------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(pageLoad)(JNIEnv* env, jclass cls, jlong doc, jint index, jint annotations, jboolean text,
-                             jint intent, jlong cancel) {
+                             jint intent, jlong cancel, jobject progress) {
     lp_load_options o;
+    progress_sink ps;
     lp_page* page = NULL;
     lp_status s;
     (void)cls;
@@ -1921,7 +1974,17 @@ JNIEXPORT jlong FN(pageLoad)(JNIEnv* env, jclass cls, jlong doc, jint index, jin
     o.text = text ? 1 : 0;
     o.intent = intent;
     o.cancel = PTR(lp_cancel, cancel);
+    progress_init(&ps, env, progress);
+    if (progress) {
+        o.progress = progress_call;
+        o.progress_user = &ps;
+    }
     s = lp_page_load(PTR(lp_document, doc), index, &o, &page);
+    if (ps.error) {
+        if (s == LP_OK) lp_page_close(page);
+        (*env)->Throw(env, ps.error);
+        return 0;
+    }
     if (s != LP_OK) {
         throw_status(env, s);
         return 0;

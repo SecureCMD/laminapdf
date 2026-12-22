@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 // A Flate stream inflated on a helper thread while its reader uses what came before.
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -30,23 +32,29 @@ public:
         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
         th_ = std::thread([this, data, len, parallel, source] {
             size_t released = 0;
-            auto consumed = [&released, data, source](size_t k) {
+            std::atomic<size_t> in{0};  // input read for the output so far (decoding threads may set it)
+            auto raise = [&in](size_t k) {
+                size_t v = in.load(std::memory_order_relaxed);
+                while (k > v && !in.compare_exchange_weak(v, k, std::memory_order_relaxed)) {}
+            };
+            auto consumed = [&released, &raise, data, source](size_t k) {
+                raise(k);
                 if (!source || k <= released) return;
                 source->release(data + released, k - released);
                 released = k;
             };
-            auto push = [this](std::vector<uint8_t>&& v) {
+            auto push = [this, &in](std::vector<uint8_t>&& v) {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [this] { return stop_ || ready_.size() < 2; });
                 if (stop_) return false;
-                ready_.push_back(std::move(v));
+                ready_.push_back({std::move(v), in.load(std::memory_order_relaxed)});
                 cv_.notify_all();
                 return true;
             };
             if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
-                flateChunks(data, len, kPiece, [&push](const uint8_t* b, size_t n) {
-                    return push(std::vector<uint8_t>(b, b + n));
-                });
+                flateChunks(
+                    data, len, kPiece, [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
+                    raise);
             std::lock_guard<std::mutex> lk(mu_);
             done_ = true;
             cv_.notify_all();
@@ -70,7 +78,8 @@ public:
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [this] { return !ready_.empty() || done_; });
                 if (ready_.empty()) break;
-                cur_ = std::move(ready_.front());
+                cur_ = std::move(ready_.front().data);
+                inAt_ = ready_.front().in;
                 ready_.pop_front();
                 off_ = 0;
                 cv_.notify_all();
@@ -82,6 +91,8 @@ public:
         }
         return got;
     }
+    // Input bytes read to produce the output read so far (by the reading thread).
+    size_t inputAt() const { return inAt_; }
     // Opens a pipe over 's' when it is a plain Flate stream (else null).
     static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false) {
         std::vector<uint8_t> dec;
@@ -95,9 +106,13 @@ private:
     std::vector<uint8_t> own_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<std::vector<uint8_t>> ready_;
+    struct Piece {
+        std::vector<uint8_t> data;
+        size_t in = 0;  // input read to produce it
+    };
+    std::deque<Piece> ready_;
     std::vector<uint8_t> cur_;
-    size_t off_ = 0;
+    size_t off_ = 0, inAt_ = 0;
     bool done_ = false, stop_ = false;
     std::thread th_;
 };

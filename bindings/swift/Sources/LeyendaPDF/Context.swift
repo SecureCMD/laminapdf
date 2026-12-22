@@ -88,3 +88,55 @@ func withCancel<R>(_ cancel: CancelToken?, _ body: (OpaquePointer?) throws -> R)
     let p = try cancel.handle.get()
     return try withExtendedLifetime(cancel) { try body(p) }
 }
+
+/// What long work is doing, for a `ProgressHandler`.
+public enum Stage: Int32, Sendable {
+    /// The document's bytes read from a reading source: bytes.
+    case read = 1
+    /// A damaged document rebuilt from its objects: bytes of the file.
+    case repair = 2
+    /// A page's contents interpreted: stored (compressed) bytes of its content streams.
+    case contents = 3
+}
+
+/// Progress of an open or a page load: `done` out of `total` in the stage's units. Called on the calling
+/// thread, at most about every 30 ms while a stage goes on, and once with `done == total` when it ends. It
+/// should return quickly and not use the document or page being opened or loaded; to stop the work, fire a
+/// `CancelToken`.
+public typealias ProgressHandler = (_ stage: Stage, _ done: UInt64, _ total: UInt64) -> Void
+
+private final class ProgressBox {
+    let handler: ProgressHandler
+    init(_ handler: @escaping ProgressHandler) { self.handler = handler }
+}
+
+/// Runs `body` with a C progress callback and its user pointer for `progress` (both nil without one).
+func withProgress<R>(_ progress: ProgressHandler?,
+                     _ body: (lp_progress?, UnsafeMutableRawPointer?) throws -> R) rethrows -> R {
+    guard let progress else { return try body(nil, nil) }
+    let box = ProgressBox(progress)
+    return try withExtendedLifetime(box) {
+        try body({ user, stage, done, total in
+            guard let user, let stage = Stage(rawValue: stage) else { return }
+            Unmanaged<ProgressBox>.fromOpaque(user).takeUnretainedValue().handler(stage, done, total)
+        }, Unmanaged.passUnretained(box).toOpaque())
+    }
+}
+
+/// Runs `body` with open options holding a password, a cancel token and a progress handler.
+func withOpenOptions<R>(_ password: String?, _ cancel: CancelToken?, _ progress: ProgressHandler?,
+                        _ body: (UnsafePointer<lp_open_options>) throws -> R) throws -> R {
+    try withCancel(cancel) { c in
+        try withOptionalCString(password) { pw in
+            try withProgress(progress) { fn, user in
+                var o = lp_open_options()
+                lp_open_options_init(&o)
+                o.password = pw
+                o.cancel = c
+                o.progress = fn
+                o.progress_user = user
+                return try body(&o)
+            }
+        }
+    }
+}

@@ -19,31 +19,35 @@ public final class Document: @unchecked Sendable {
     }
 
     /// Opens the file at `path`. Throws `LeyendaError` with status `.password` when the document is encrypted
-    /// and the password is missing or wrong.
-    public convenience init(context: Context, path: String, password: String? = nil) throws {
+    /// and the password is missing or wrong, and with `.cancelled` when `cancel` fires. `progress` hears of
+    /// `.repair` while a damaged file is rebuilt.
+    public convenience init(context: Context, path: String, password: String? = nil, cancel: CancelToken? = nil,
+                            progress: ProgressHandler? = nil) throws {
         let ctx = try context.handle.get()
         var out: OpaquePointer?
-        let status = withOptionalCString(password) { pw in lp_document_open_file(ctx, path, pw, &out) }
+        let status = try withOpenOptions(password, cancel, progress) { o in lp_document_open_file(ctx, path, o, &out) }
         try withExtendedLifetime(context) { try check(status) }
         self.init(out!)
     }
 
     /// Opens a local file.
-    public convenience init(context: Context, url: URL, password: String? = nil) throws {
+    public convenience init(context: Context, url: URL, password: String? = nil, cancel: CancelToken? = nil,
+                            progress: ProgressHandler? = nil) throws {
         guard url.isFileURL else { throw argumentError("not a file URL: \(url)") }
-        try self.init(context: context, path: url.path, password: password)
+        try self.init(context: context, path: url.path, password: password, cancel: cancel, progress: progress)
     }
 
-    /// Opens a document from bytes in memory; the bytes are copied.
-    public convenience init(context: Context, data: Data, password: String? = nil) throws {
+    /// Opens a document from bytes in memory; the bytes are copied. `cancel` and `progress` as for a path.
+    public convenience init(context: Context, data: Data, password: String? = nil, cancel: CancelToken? = nil,
+                            progress: ProgressHandler? = nil) throws {
         let ctx = try context.handle.get()
         let length = data.count
         guard let copy = malloc(max(length, 1)) else { throw LeyendaError(status: .memory, message: "out of memory") }
         data.copyBytes(to: copy.assumingMemoryBound(to: UInt8.self), count: length)
         var out: OpaquePointer?
         // The library frees the copy when the document is gone, or at once when the call fails.
-        let status = withOptionalCString(password) { pw in
-            lp_document_open_memory(ctx, copy, length, pw, { free($0) }, copy, &out)
+        let status = try withOpenOptions(password, cancel, progress) { o in
+            lp_document_open_memory(ctx, copy, length, o, { free($0) }, copy, &out)
         }
         try withExtendedLifetime(context) { try check(status) }
         self.init(out!)
@@ -52,20 +56,25 @@ public final class Document: @unchecked Sendable {
     /// Opens the file open as descriptor `fileDescriptor`. The descriptor stays the caller's: it is neither
     /// closed nor kept, and may be closed after the call. Throws `.unsupported` where descriptors are not
     /// available.
-    public convenience init(context: Context, fileDescriptor: Int32, password: String? = nil) throws {
+    public convenience init(context: Context, fileDescriptor: Int32, password: String? = nil,
+                            cancel: CancelToken? = nil, progress: ProgressHandler? = nil) throws {
         let ctx = try context.handle.get()
         var out: OpaquePointer?
-        let status = withOptionalCString(password) { pw in lp_document_open_fd(ctx, fileDescriptor, pw, &out) }
+        let status = try withOpenOptions(password, cancel, progress) { o in
+            lp_document_open_fd(ctx, fileDescriptor, o, &out)
+        }
         try withExtendedLifetime(context) { try check(status) }
         self.init(out!)
     }
 
     /// Opens a document of `length` bytes from a source that reads at an offset, for files that cannot be
     /// opened by path or descriptor. The whole document is read while it is opened, on the calling thread;
-    /// `read` is released once, at the latest when the document is gone.
+    /// `read` is released once, at the latest when the document is gone. `progress` hears of `.read` as the
+    /// bytes are read, then as for a path.
     /// - Parameter read: copies the bytes at `offset` into `buffer` and returns how many it copied; 0 or a
     ///   thrown error is a read failure.
-    public convenience init(context: Context, length: UInt64, password: String? = nil,
+    public convenience init(context: Context, length: UInt64, password: String? = nil, cancel: CancelToken? = nil,
+                            progress: ProgressHandler? = nil,
                             read: @escaping (_ offset: UInt64, _ buffer: UnsafeMutableRawBufferPointer) throws -> Int)
         throws {
         let ctx = try context.handle.get()
@@ -84,7 +93,9 @@ public final class Document: @unchecked Sendable {
         }
         reader.user = Unmanaged.passRetained(ReadSource(read)).toOpaque()
         var out: OpaquePointer?
-        let status = withOptionalCString(password) { pw in lp_document_open_reader(ctx, &reader, pw, &out) }
+        let status = try withOpenOptions(password, cancel, progress) { o in
+            lp_document_open_reader(ctx, &reader, o, &out)
+        }
         try withExtendedLifetime(context) { try check(status) }
         self.init(out!)
     }
@@ -280,8 +291,9 @@ public final class Document: @unchecked Sendable {
     ///   - text: collect the page's text for `Page.text()`.
     ///   - intent: what the page is loaded for: it selects the annotations drawn by their flags, and the
     ///     layer visibility of renders without `Layers`, of the page's text and of its images.
+    ///   - progress: hears of `.contents` as the page's contents are interpreted.
     public func page(_ index: Int, annotations: AnnotationFilter = .all, text: Bool = true, intent: Intent = .view,
-                     cancel: CancelToken? = nil) throws -> Page {
+                     cancel: CancelToken? = nil, progress: ProgressHandler? = nil) throws -> Page {
         let d = try handle.get()
         let i = try cInt(index, "index")
         var out: OpaquePointer?
@@ -292,7 +304,11 @@ public final class Document: @unchecked Sendable {
             o.text = text ? 1 : 0
             o.intent = Int32(intent.rawValue)
             o.cancel = c
-            try check(lp_page_load(d, i, &o, &out))
+            try withProgress(progress) { fn, user in
+                o.progress = fn
+                o.progress_user = user
+                try check(lp_page_load(d, i, &o, &out))
+            }
         }
         return try Page(out!)
     }

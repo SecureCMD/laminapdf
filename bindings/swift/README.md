@@ -15,7 +15,7 @@ The bindings cover the whole C API:
 
 - Context: threads, substitute fonts, the image cache, and a disk cache of page images with its usage and
   clearing.
-- Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password.
+- Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password, a cancel token and a progress handler.
 - Document: information, metadata, XMP, fingerprint, page labels and the page for a label, page boxes, stored thumbnails,
   outline, named destinations, attachments, form fields and the form report (XFA, scripts), signatures,
   fonts, logical structure, layers, the repair report, viewer preferences (page layout, page mode,

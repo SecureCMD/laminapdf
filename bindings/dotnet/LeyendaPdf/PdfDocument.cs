@@ -24,38 +24,44 @@ public sealed class PdfDocument : IDisposable
 
     internal PdfDocument(DocumentHandle handle) => Handle = handle;
 
-    /// <summary>Opens a file.</summary>
-    /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, string path, string? password = null)
+    /// <summary>Opens a file. <paramref name="progress"/> hears of <see cref="Stage.Repair"/> while a damaged file is
+    /// rebuilt.</summary>
+    /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
+    /// or <paramref name="cancel"/> fired.</exception>
+    public static PdfDocument Open(LeyendaContext context, string path, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(path);
-        LeyendaException.Check(Native.lp_document_open_file(context.Handle, path, password, out DocumentHandle h));
-        return new PdfDocument(h);
+        using var scope = new OpenScope(password, cancel, progress);
+        OpenOptions o = scope.Options;
+        return scope.Finish(Native.lp_document_open_file(context.Handle, path, ref o, out DocumentHandle h), h);
     }
 
-    /// <summary>Opens a document held in memory; the bytes are copied.</summary>
+    /// <summary>Opens a document held in memory; the bytes are copied. <paramref name="cancel"/> and
+    /// <paramref name="progress"/> as for a file.</summary>
     /// <exception cref="LeyendaException">Not a PDF, or it needs a password (<see cref="Status.Password"/>).</exception>
-    public static unsafe PdfDocument Open(LeyendaContext context, ReadOnlySpan<byte> data, string? password = null)
+    public static unsafe PdfDocument Open(LeyendaContext context, ReadOnlySpan<byte> data, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
+        using var scope = new OpenScope(password, cancel, progress);
+        OpenOptions o = scope.Options;
         ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
         void* copy = NativeMemory.Alloc((nuint)Math.Max(1, data.Length));
         data.CopyTo(new Span<byte>(copy, data.Length));
         // the library frees the copy when the document is gone, or at once when opening fails
-        Status s = Native.lp_document_open_memory(context.Handle, copy, (nuint)data.Length, password, &Native.FreeMemory, copy,
+        Status s = Native.lp_document_open_memory(context.Handle, copy, (nuint)data.Length, ref o, &Native.FreeMemory, copy,
                                                   out DocumentHandle h);
-        LeyendaException.Check(s);
-        return new PdfDocument(h);
+        return scope.Finish(s, h);
     }
 
     /// <summary>
     /// Opens a document read from a seekable stream. The whole document is read when it is opened; the stream is disposed
-    /// when the document is gone, unless <paramref name="leaveOpen"/>.
+    /// when the document is gone, unless <paramref name="leaveOpen"/>. <paramref name="progress"/> hears of
+    /// <see cref="Stage.Read"/> as the stream is read, then as for a file.
     /// </summary>
     /// <exception cref="ArgumentException">The stream cannot be read or cannot seek.</exception>
     /// <exception cref="LeyendaException">The stream cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, Stream stream, string? password = null, bool leaveOpen = false)
+    public static PdfDocument Open(LeyendaContext context, Stream stream, string? password = null, bool leaveOpen = false, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(stream);
@@ -76,23 +82,23 @@ public sealed class PdfDocument : IDisposable
                 return total;
             }
         }
-        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password);
+        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password, cancel, progress);
     }
 
     /// <summary>Opens a document of <paramref name="length"/> bytes read through <paramref name="read"/>, which is called
-    /// while the document is opened, when it is read whole.</summary>
+    /// while the document is opened, when it is read whole. <paramref name="progress"/> as for a stream.</summary>
     /// <exception cref="LeyendaException">The data cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, long length, ReadAt read, string? password = null)
+    public static PdfDocument Open(LeyendaContext context, long length, ReadAt read, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(read);
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return Open(context, new ReaderSource(read, null), length, password);
+        return Open(context, new ReaderSource(read, null), length, password, cancel, progress);
     }
 
     /// <summary>Opens an open file. The handle stays the caller's and may be closed after the call.</summary>
     /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, SafeFileHandle file, string? password = null)
+    public static PdfDocument Open(LeyendaContext context, SafeFileHandle file, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(file);
@@ -111,13 +117,13 @@ public sealed class PdfDocument : IDisposable
                     total += n;
                 }
                 return total;
-            }, null), length, password);
+            }, null), length, password, cancel, progress);
         }
         bool added = false;
         file.DangerousAddRef(ref added);
         try
         {
-            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password);
+            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password, cancel, progress);
         }
         finally
         {
@@ -128,11 +134,12 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Opens a file by its POSIX descriptor, which stays the caller's and may be closed after the call.</summary>
     /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
     /// or the platform has no descriptors (<see cref="Status.Unsupported"/>, Windows).</exception>
-    public static PdfDocument OpenFileDescriptor(LeyendaContext context, int fd, string? password = null)
+    public static PdfDocument OpenFileDescriptor(LeyendaContext context, int fd, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
     {
         ArgumentNullException.ThrowIfNull(context);
-        LeyendaException.Check(Native.lp_document_open_fd(context.Handle, fd, password, out DocumentHandle h));
-        return new PdfDocument(h);
+        using var scope = new OpenScope(password, cancel, progress);
+        OpenOptions o = scope.Options;
+        return scope.Finish(Native.lp_document_open_fd(context.Handle, fd, ref o, out DocumentHandle h), h);
     }
 
     private sealed class ReaderSource(ReadAt read, IDisposable? owned)
@@ -141,9 +148,12 @@ public sealed class PdfDocument : IDisposable
         public readonly IDisposable? Owned = owned;
     }
 
-    private static unsafe PdfDocument Open(LeyendaContext context, ReaderSource source, long length, string? password)
+    private static unsafe PdfDocument Open(LeyendaContext context, ReaderSource source, long length, string? password,
+                                           CancelToken? cancel, ProgressHandler? progress)
     {
         ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
+        using var scope = new OpenScope(password, cancel, progress);
+        OpenOptions o = scope.Options;
         ReaderNative r = default;
         Native.lp_reader_init(ref r);
         r.length = (ulong)length;
@@ -151,8 +161,7 @@ public sealed class PdfDocument : IDisposable
         r.close = &ReaderClose;
         r.user = (void*)GCHandle.ToIntPtr(GCHandle.Alloc(source));
         // the library calls close exactly once, also when opening fails: it frees the handle
-        LeyendaException.Check(Native.lp_document_open_reader(context.Handle, ref r, password, out DocumentHandle h));
-        return new PdfDocument(h);
+        return scope.Finish(Native.lp_document_open_reader(context.Handle, ref r, ref o, out DocumentHandle h), h);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
@@ -436,8 +445,10 @@ public sealed class PdfDocument : IDisposable
     /// <param name="cancel">Stops the loading.</param>
     /// <param name="intent">What the page is loaded for: it selects the annotations drawn and the visibility of layers in
     /// renders without <see cref="RenderOptions.Layers"/>, in the page's text and in its images.</param>
-    public PdfPage LoadPage(int index, AnnotationFilter annotations = AnnotationFilter.All, bool text = true,
-                            CancelToken? cancel = null, RenderIntent intent = RenderIntent.View)
+    /// <param name="progress">Hears of <see cref="Stage.Contents"/> as the page's contents are interpreted.</param>
+    public unsafe PdfPage LoadPage(int index, AnnotationFilter annotations = AnnotationFilter.All, bool text = true,
+                                   CancelToken? cancel = null, RenderIntent intent = RenderIntent.View,
+                                   ProgressHandler? progress = null)
     {
         LoadOptions o = default;
         Native.lp_load_options_init(ref o);
@@ -446,7 +457,16 @@ public sealed class PdfDocument : IDisposable
         o.intent = (int)intent;
         using var c = new CancelRef(cancel);
         o.cancel = c.Pointer;
-        LeyendaException.Check(Native.lp_page_load(Handle, index, ref o, out PageHandle h));
+        using var p = new ProgressRef(progress);
+        o.progress = p.Function;
+        o.progress_user = p.User;
+        Status s = Native.lp_page_load(Handle, index, ref o, out PageHandle h);
+        if (p.Failed)
+        {
+            h.Dispose();
+            p.Rethrow();
+        }
+        LeyendaException.Check(s);
         return new PdfPage(h, index);
     }
 
@@ -807,7 +827,7 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Opens the document as it was at a revision of <see cref="Revisions"/>. The result is a document of its
     /// own: this one may be disposed first.</summary>
     /// <param name="index">The revision, from 0.</param>
-    /// <param name="password">As for <see cref="Open(LeyendaContext, string, string?)"/>.</param>
+    /// <param name="password">As for <see cref="Open(LeyendaContext, string, string?, CancelToken?, ProgressHandler?)"/>.</param>
     /// <exception cref="LeyendaException">An index out of range (<see cref="Status.Argument"/>), a wrong password.</exception>
     public PdfDocument OpenRevision(int index, string? password = null)
     {

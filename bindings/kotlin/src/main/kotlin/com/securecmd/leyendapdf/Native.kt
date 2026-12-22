@@ -16,6 +16,13 @@ internal fun interface ChunkSink {
     ): Boolean
 }
 
+internal fun interface ProgressSink {
+    fun progress(stage: Int, done: Long, total: Long)
+}
+
+internal fun ProgressListener?.sink(): ProgressSink? =
+    this?.let { l -> ProgressSink { stage, done, total -> l.onProgress(Stage.of(stage), done, total) } }
+
 internal fun interface ToolSink {
     fun result(text: ByteArray, isError: Boolean, image: ByteArray?, mime: ByteArray?)
 }
@@ -47,11 +54,18 @@ internal object Native {
     @JvmStatic external fun cancelReset(handle: Long)
     @JvmStatic external fun cancelDestroy(handle: Long)
 
-    @JvmStatic external fun documentOpenFile(context: Long, path: ByteArray, password: ByteArray?): Long
-    @JvmStatic external fun documentOpenMemory(context: Long, data: ByteArray, password: ByteArray?): Long
-    @JvmStatic external fun documentOpenFd(context: Long, fd: Int, password: ByteArray?): Long
+    @JvmStatic external fun documentOpenFile(
+        context: Long, path: ByteArray, password: ByteArray?, cancel: Long, progress: ProgressSink?,
+    ): Long
+    @JvmStatic external fun documentOpenMemory(
+        context: Long, data: ByteArray, password: ByteArray?, cancel: Long, progress: ProgressSink?,
+    ): Long
+    @JvmStatic external fun documentOpenFd(
+        context: Long, fd: Int, password: ByteArray?, cancel: Long, progress: ProgressSink?,
+    ): Long
     @JvmStatic external fun documentOpenReader(
-        context: Long, reader: DocumentReader, length: Long, password: ByteArray?,
+        context: Long, reader: DocumentReader, length: Long, password: ByteArray?, cancel: Long,
+        progress: ProgressSink?,
     ): Long
     @JvmStatic external fun documentClose(handle: Long)
     @JvmStatic external fun documentInfo(handle: Long, out: DoubleArray)
@@ -125,6 +139,7 @@ internal object Native {
 
     @JvmStatic external fun pageLoad(
         document: Long, index: Int, annotations: Int, text: Boolean, intent: Int, cancel: Long,
+        progress: ProgressSink?,
     ): Long
     @JvmStatic external fun pageClose(handle: Long)
     @JvmStatic external fun pageBox(handle: Long, out: DoubleArray)

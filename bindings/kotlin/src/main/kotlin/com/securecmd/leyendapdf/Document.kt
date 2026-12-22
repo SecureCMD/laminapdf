@@ -742,6 +742,7 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
      * @param text collect the page's text for [Page.text]
      * @param intent what the page is loaded for: it selects the annotations drawn by their flags and the initial
      *   visibility of layers (also of renders without [RenderOptions.layers], of the page's text and of its images)
+     * @param progress hears of [Stage.CONTENTS] as the page's contents are interpreted
      */
     fun loadPage(
         index: Int,
@@ -749,9 +750,10 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         text: Boolean = true,
         intent: RenderIntent = RenderIntent.VIEW,
         cancel: CancelToken? = null,
+        progress: ProgressListener? = null,
     ): Page = withHandle { h ->
         withCancel(cancel) { c ->
-            Page(Native.pageLoad(h, index, annotations.ordinal, text, intent.ordinal, c), index)
+            Page(Native.pageLoad(h, index, annotations.ordinal, text, intent.ordinal, c, progress.sink()), index)
         }
     }
 }

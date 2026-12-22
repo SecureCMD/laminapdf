@@ -21,6 +21,7 @@
 #include "check.h"
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
+#include "open_options.h"
 
 using namespace leyenda::test;
 
@@ -243,12 +244,12 @@ TEST_CASE("edit: permissions of encrypted documents, damaged files") {
     const size_t at = limited.find("/P -4 ");
     CHECK(at != std::string::npos);
     limited.replace(at, 6, "/P -36");
-    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "user", nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), Password("user"), nullptr, nullptr, &doc) == LP_OK);
     CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_ERR_READ_ONLY);
     CHECK(lp_document_set_field(doc, "any", "x") == LP_ERR_ARGUMENT);  // allowed, but there is no form
     lp_document_close(doc);
     // The owner password lifts them.
-    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), "owner", nullptr, nullptr, &doc) == LP_OK);
+    CHECK(lp_document_open_memory(ctx, limited.data(), limited.size(), Password("owner"), nullptr, nullptr, &doc) == LP_OK);
     CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
     lp_document_close(doc);
     // Broken cross-reference data: repaired on open, so edited but not appended to (saved as a copy).
@@ -903,7 +904,7 @@ TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") 
             const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-encrypted.pdf";
             writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
             lp_document* doc = nullptr;
-            CHECK(lp_document_open_file(ctx, path.c_str(), pw, &doc) == LP_OK);
+            CHECK(lp_document_open_file(ctx, path.c_str(), Password(pw), &doc) == LP_OK);
             if (!doc) continue;
             lp_page_box box;
             lp_page_box_init(&box);
@@ -923,7 +924,7 @@ TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") 
             doc = nullptr;
             // Still encrypted: no password, no document.
             CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_ERR_PASSWORD);
-            CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+            CHECK(lp_document_open_file(ctx, path.c_str(), Password("user"), &doc) == LP_OK);
             if (!doc) continue;
             lp_document_info info;
             lp_document_info_init(&info);
@@ -953,7 +954,7 @@ TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") 
             CHECK(lp_document_set_annot_contents(doc, 0, id, "again") == LP_OK);
             CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
             lp_document_close(doc);
-            CHECK(lp_document_open_file(ctx, path.c_str(), "owner", &doc) == LP_OK);
+            CHECK(lp_document_open_file(ctx, path.c_str(), Password("owner"), &doc) == LP_OK);
             if (doc) {
                 const std::vector<AnnotInfo> b = annotInfos(doc);
                 CHECK(b.size() == 1 && b[0].contents == "again");
@@ -1088,7 +1089,7 @@ TEST_CASE("edit: a copy written anew, from damaged, updated and encrypted docume
                  {kPdfAes256, sizeof kPdfAes256}};
     for (const F& f : files) {
         writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
-        CHECK(lp_document_open_file(ctx, path.c_str(), "user", &doc) == LP_OK);
+        CHECK(lp_document_open_file(ctx, path.c_str(), Password("user"), &doc) == LP_OK);
         if (!doc) continue;
         const std::string text = pageText(doc, 0);
         CHECK(!text.empty());
@@ -1101,7 +1102,7 @@ TEST_CASE("edit: a copy written anew, from damaged, updated and encrypted docume
         CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
         lp_document* again = nullptr;
         CHECK(lp_document_open_file(ctx, copy.c_str(), nullptr, &again) == LP_ERR_PASSWORD);
-        CHECK(lp_document_open_file(ctx, copy.c_str(), "owner", &again) == LP_OK);
+        CHECK(lp_document_open_file(ctx, copy.c_str(), Password("owner"), &again) == LP_OK);
         if (again) {
             CHECK(pageText(again, 0) == text);
             const std::vector<AnnotInfo> a = annotInfos(again);

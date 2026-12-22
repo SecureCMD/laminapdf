@@ -34,7 +34,10 @@ std::vector<uint8_t> readAll(const std::string& path) {
 // Reads back what a saved file holds: pages, annotations, form values.
 void check(lp_context* ctx, const std::vector<uint8_t>& bytes, const char* password) {
     lp_document* d = nullptr;
-    if (lp_document_open_memory(ctx, bytes.data(), bytes.size(), password, nullptr, nullptr, &d) != LP_OK) return;
+    lp_open_options oo;
+    lp_open_options_init(&oo);
+    oo.password = password;
+    if (lp_document_open_memory(ctx, bytes.data(), bytes.size(), &oo, nullptr, nullptr, &d) != LP_OK) return;
     lp_document_info info;
     lp_document_info_init(&info);
     lp_document_get_info(d, &info);
@@ -75,7 +78,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const char* passwords[] = {nullptr, "user", "owner"};
     const char* password = passwords[(ops >> 6) % 3];
     lp_document* doc = nullptr;
-    if (lp_document_open_memory(ctx, data, size, password, nullptr, nullptr, &doc) != LP_OK) return 0;
+    lp_open_options oo;
+    lp_open_options_init(&oo);
+    oo.password = password;
+    if (lp_document_open_memory(ctx, data, size, &oo, nullptr, nullptr, &doc) != LP_OK) return 0;
 
     lp_document_info info;
     lp_document_info_init(&info);

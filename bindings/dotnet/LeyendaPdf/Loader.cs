@@ -68,7 +68,7 @@ public sealed class Loader : IDisposable
 
     /// <summary>Opens the document from the bytes received; null while more are needed (<see cref="Needed"/>).
     /// Documents keep the bytes after the loader is disposed.</summary>
-    /// <exception cref="LeyendaException">As <see cref="PdfDocument.Open(LeyendaContext, string, string?)"/>.</exception>
+    /// <exception cref="LeyendaException">As <see cref="PdfDocument.Open(LeyendaContext, string, string?, CancelToken?, ProgressHandler?)"/>.</exception>
     public PdfDocument? Open(string? password = null)
     {
         Status s = Native.lp_loader_open(Handle, password, out DocumentHandle h);

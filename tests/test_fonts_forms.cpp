@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The C API: the document's fonts, and the form report (XFA, calculation and other scripts).
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <string>
 #include <thread>
@@ -10,10 +10,10 @@
 #include "check.h"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
-#ifndef LAMINA_TEST_FONT_DIR
-#define LAMINA_TEST_FONT_DIR "fonts"
+#ifndef LEYENDA_TEST_FONT_DIR
+#define LEYENDA_TEST_FONT_DIR "fonts"
 #endif
 
 namespace {
@@ -106,7 +106,7 @@ std::string fontsPdf() {
 }  // namespace
 
 TEST_CASE("fonts: every font of the document once, with its type, embedding and encoding") {
-    Doc d(fontsPdf(), LAMINA_TEST_FONT_DIR);
+    Doc d(fontsPdf(), LEYENDA_TEST_FONT_DIR);
     CHECK(d.doc != nullptr);
     lp_status s = LP_ERR_FORMAT;
     const std::vector<FontRow> f = fontsOf(d.doc, &s);

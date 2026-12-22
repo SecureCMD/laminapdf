@@ -8,7 +8,7 @@
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < 4) return 0;

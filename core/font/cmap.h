@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 class CMap {
 public:
@@ -51,4 +51,4 @@ private:
 // UTF-16BE bytes (a ToUnicode destination) to UTF-32.
 std::u32string utf16beToUtf32(const std::string& b);
 
-}  // namespace lamina
+}  // namespace leyenda

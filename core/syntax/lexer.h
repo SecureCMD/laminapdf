@@ -8,7 +8,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace detail {
 // 0 regular, 1 whitespace, 2 delimiter (ISO 32000-2 7.2.3).
@@ -51,4 +51,4 @@ void decodeLiteral(std::string_view raw, std::string& out);
 void decodeHex(std::string_view raw, std::string& out);
 int hexValue(char c);  // -1 if not a hex digit
 
-}  // namespace lamina
+}  // namespace leyenda

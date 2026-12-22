@@ -11,7 +11,7 @@
 
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 CSInfo deviceSpace(CSKind kind, int comps) {
@@ -544,4 +544,4 @@ std::unique_ptr<ColorStore> ColorStore::plane(Document& doc, ColorStore& base,
     return s;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

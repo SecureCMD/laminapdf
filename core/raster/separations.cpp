@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace lamina {
+namespace leyenda {
 
 bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const InterpOptions& base, Separations& out) {
     auto spots = std::make_shared<std::vector<std::string>>();
@@ -103,4 +103,4 @@ bool isPdfX(Document& doc) {
     return false;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

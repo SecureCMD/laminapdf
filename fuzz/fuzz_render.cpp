@@ -23,11 +23,11 @@
 #include "raster/raster.h"
 #include "syntax/document.h"
 
-#ifndef LAMINA_FUZZ_FONT_DIR
-#define LAMINA_FUZZ_FONT_DIR "fonts"
+#ifndef LEYENDA_FUZZ_FONT_DIR
+#define LEYENDA_FUZZ_FONT_DIR "fonts"
 #endif
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 
@@ -76,7 +76,7 @@ std::string wrap(const std::string& content, const std::string& extra) {
 
 void renderPages(Document& doc, size_t maxPages, int width) {
     const std::vector<LayoutTags> tags = layoutTags(readStructure(doc), std::min(doc.pageCount(), maxPages));
-    FontStore fonts(LAMINA_FUZZ_FONT_DIR);
+    FontStore fonts(LEYENDA_FUZZ_FONT_DIR);
     ColorStore color(doc);
     ImageStore images;
     images.color = &color;

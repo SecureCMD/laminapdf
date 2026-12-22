@@ -12,7 +12,7 @@
 #include "syntax/document.h"
 #include "syntax/writer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -218,4 +218,4 @@ bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, s
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -1,9 +1,9 @@
 /* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
  * SPDX-License-Identifier: MIT
  *
- * lamina-viewer: a minimal PDF viewer built on the LaminaPDF C API and SDL3.
+ * leyenda-viewer: a minimal PDF viewer built on the LeyendaPDF C API and SDL3.
  *
- *   lamina-viewer [options] [file.pdf]
+ *   leyenda-viewer [options] [file.pdf]
  *     --page N          start at page N
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
@@ -37,7 +37,7 @@
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 /* LP_PIXEL_NATIVE is BGRA on Apple platforms and Windows and RGBA elsewhere: pick the texture to match. */
 #if defined(__APPLE__) || defined(_WIN32)
@@ -2183,9 +2183,9 @@ static void draw(void) {
         if (V.lay) draw_lay();
     } else {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
-        const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
+        const char* lines[] = {"LeyendaPDF viewer", "", "Tap Open to choose a PDF.", ""};
 #else
-        const char* lines[] = {"LaminaPDF viewer", "", "Drop a PDF here or press O.", "H shows the keys."};
+        const char* lines[] = {"LeyendaPDF viewer", "", "Drop a PDF here or press O.", "H shows the keys."};
 #endif
         draw_text_panel(scale, -1, -1, lines, 4);
     }
@@ -2351,10 +2351,10 @@ static void next_screenshot(void) {
     static char name[1100];
 #ifdef SDL_PLATFORM_ANDROID
     const char* dir = SDL_GetAndroidExternalStoragePath(); /* readable with adb, no permission needed */
-    SDL_snprintf(name, sizeof name, "%s/lamina-viewer-%d.png", dir ? dir : ".", ++V.shot_count);
+    SDL_snprintf(name, sizeof name, "%s/leyenda-viewer-%d.png", dir ? dir : ".", ++V.shot_count);
 #else
     const char* dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
-    SDL_snprintf(name, sizeof name, "%slamina-viewer-%d.png", dir ? dir : "", ++V.shot_count);
+    SDL_snprintf(name, sizeof name, "%sleyenda-viewer-%d.png", dir ? dir : "", ++V.shot_count);
 #endif
     V.screenshot = name;
 }
@@ -2824,7 +2824,7 @@ int main(int argc, char** argv) {
         V.screenshot = shot_path;
     }
 #endif
-    V.window = SDL_CreateWindow("LaminaPDF", SDL_max(200, win_w), SDL_max(200, win_h), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    V.window = SDL_CreateWindow("LeyendaPDF", SDL_max(200, win_w), SDL_max(200, win_h), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     V.renderer = V.window ? SDL_CreateRenderer(V.window, NULL) : NULL;
     if (!V.renderer) {
         SDL_Log("window: %s", SDL_GetError());
@@ -2836,7 +2836,7 @@ int main(int argc, char** argv) {
     lp_context_options_init(&co);
     co.disk_cache_dir = C.cache_dir;
     if (lp_context_create(&co, &V.ctx) != LP_OK) {
-        SDL_Log("LaminaPDF: %s", lp_error_message());
+        SDL_Log("LeyendaPDF: %s", lp_error_message());
         return 1;
     }
     W.lock = SDL_CreateMutex();

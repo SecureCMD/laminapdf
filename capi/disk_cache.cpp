@@ -14,7 +14,7 @@
 
 namespace fs = std::filesystem;
 
-namespace lamina::capi {
+namespace leyenda::capi {
 
 namespace {
 
@@ -86,7 +86,7 @@ struct DecompressorFree {
 }  // namespace
 
 DiskCache::DiskCache(const std::string& dirUtf8, uint64_t limit)
-    : root_(utf8Path(dirUtf8) / "laminapdf-1"), limit_(limit ? limit : uint64_t(1) << 30) {
+    : root_(utf8Path(dirUtf8) / "leyendapdf-1"), limit_(limit ? limit : uint64_t(1) << 30) {
     busy_ = true;  // until the folder is scanned
     thread_ = std::thread([this] { run(); });
 }
@@ -377,4 +377,4 @@ void DiskCache::evict(const std::string& screenOf) {
     }
 }
 
-}  // namespace lamina::capi
+}  // namespace leyenda::capi

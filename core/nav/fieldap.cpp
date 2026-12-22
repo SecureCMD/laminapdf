@@ -10,7 +10,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -370,4 +370,4 @@ FieldLook widgetLook(Document& doc, const Dict* w, const FormField& f, int& rota
     return l;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

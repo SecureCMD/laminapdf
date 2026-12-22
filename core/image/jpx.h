@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 struct JpxInfo {
     int w = 0, h = 0;          // full-resolution image size (reference grid)
@@ -33,4 +33,4 @@ bool jpxInfo(const uint8_t* data, size_t len, JpxInfo& out);
 // for indexed colour spaces.
 bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, bool raw, JpxImage& out);
 
-}  // namespace lamina
+}  // namespace leyenda

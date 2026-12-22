@@ -16,7 +16,7 @@
 #include "function/function.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 enum class CSKind : uint8_t { Gray, RGB, CMYK, N, Sep, Indexed, Pattern, Lab, ICC };
 
@@ -108,4 +108,4 @@ private:
     std::shared_ptr<CmykGrid> planeGrid_;  // DeviceCMYK -> this plane's grey
 };
 
-}  // namespace lamina
+}  // namespace leyenda

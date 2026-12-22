@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Tiles for a scrolling, zooming viewer (lp_view_*), on the public API.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <array>
@@ -23,16 +23,16 @@
 #include "disk_cache.h"
 #include "display_profile.h"
 
-namespace lamina::capi {
+namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
 void retainDocument(lp_document* d);
 void releaseDocument(lp_document* d);
 DiskCache* diskCacheOf(lp_document* d);
 const std::string& fontDirOf(lp_document* d);
 const std::string& fontsIdOf(lp_document* d);
-}  // namespace lamina::capi
-using lamina::capi::DiskCache;
-using lamina::capi::fail;
+}  // namespace leyenda::capi
+using leyenda::capi::DiskCache;
+using leyenda::capi::fail;
 
 namespace {
 
@@ -757,7 +757,7 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
     lp_view* v = nullptr;
     try {
         v = new lp_view;
-        lamina::capi::retainDocument(doc);
+        leyenda::capi::retainDocument(doc);
         v->doc = doc;
         v->opt = o;
         v->pageCount = std::max(0, info.page_count);
@@ -772,14 +772,14 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
         hashParams(v);
         lp_viewport_init(&v->vp);
         char print[65];
-        if (o.disk_cache && lamina::capi::diskCacheOf(doc) && lp_document_fingerprint(doc, print) == LP_OK) {
-            v->disk = lamina::capi::diskCacheOf(doc);
+        if (o.disk_cache && leyenda::capi::diskCacheOf(doc) && lp_document_fingerprint(doc, print) == LP_OK) {
+            v->disk = leyenda::capi::diskCacheOf(doc);
             v->docId = print;
             Hasher h;
             h.add(std::string("view-1"));
             h.add(std::string(lp_version_string()));
-            h.add(lamina::capi::fontDirOf(doc));
-            h.add(lamina::capi::fontsIdOf(doc));
+            h.add(leyenda::capi::fontDirOf(doc));
+            h.add(leyenda::capi::fontsIdOf(doc));
             h.add(int(o.format));
             h.add(o.annotations);
             h.add(o.intent);
@@ -808,7 +808,7 @@ void lp_view_destroy(lp_view* v) {
     for (auto& t : v->threads) t.join();
     v->pages.clear();
     v->tiles.clear();
-    if (v->doc) lamina::capi::releaseDocument(v->doc);
+    if (v->doc) leyenda::capi::releaseDocument(v->doc);
     delete v;
 }
 

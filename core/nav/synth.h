@@ -7,7 +7,7 @@
 
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct SynthAppearance {
     std::string content;  // content stream in page units
@@ -35,4 +35,4 @@ struct WidgetAppearance {
 // a widget whose field cannot be read.
 bool synthesizeWidget(Document& doc, const Dict* widget, bool needAppearances, WidgetAppearance& out);
 
-}  // namespace lamina
+}  // namespace leyenda

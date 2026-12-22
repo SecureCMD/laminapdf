@@ -8,7 +8,7 @@
 #include <cpuid.h>
 #endif
 
-namespace lamina::cpu {
+namespace leyenda::cpu {
 namespace {
 
 Features detect() {
@@ -54,4 +54,4 @@ bool supports(Level l) {
 void setLimit(Level l) { gLimit.store(int(l), std::memory_order_relaxed); }
 Level limit() { return Level(gLimit.load(std::memory_order_relaxed)); }
 
-}  // namespace lamina::cpu
+}  // namespace leyenda::cpu

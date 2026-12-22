@@ -12,7 +12,7 @@
 
 #include "displaylist/display_list.h"
 
-namespace lamina {
+namespace leyenda {
 
 // A quadrilateral in page units: bottom-left, bottom-right, top-right, top-left (relative to the text).
 struct Quad {
@@ -139,4 +139,4 @@ char32_t foldDiacritic(char32_t c);
 std::u32string utf8ToUtf32(const char* s, size_t n);
 void appendUtf8(std::string& out, char32_t c);
 
-}  // namespace lamina
+}  // namespace leyenda

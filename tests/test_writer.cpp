@@ -21,14 +21,14 @@
 #include "syntax/lexer.h"
 #include "syntax/writer.h"
 
-#ifndef LAMINA_TEST_FONT_DIR
-#define LAMINA_TEST_FONT_DIR "fonts"
+#ifndef LEYENDA_TEST_FONT_DIR
+#define LEYENDA_TEST_FONT_DIR "fonts"
 #endif
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
-using lamina::test::zlibCompress;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
+using leyenda::test::zlibCompress;
 
 namespace {
 
@@ -139,7 +139,7 @@ PdfBuilder onePageDoc() {
 uint32_t centrePixel(const std::string& pdf) {
     auto doc = openStr(pdf);
     if (!doc || doc->pageCount() == 0) return 0;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     ColorStore color(*doc, ColorOptions{});
     ImageStore images;
     images.color = &color;

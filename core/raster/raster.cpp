@@ -44,12 +44,12 @@
 #include <vector>
 
 #if defined(_MSC_VER)
-#define LAMINA_NOINLINE __declspec(noinline)
+#define LEYENDA_NOINLINE __declspec(noinline)
 #else
-#define LAMINA_NOINLINE __attribute__((noinline))
+#define LEYENDA_NOINLINE __attribute__((noinline))
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -1014,7 +1014,7 @@ private:
     }
 
     // Convex polygon with the orientation of the segment quads (positive shoelace sum), or nonzero union fails.
-    LAMINA_NOINLINE void polyPos(Pt* q, int n) {
+    LEYENDA_NOINLINE void polyPos(Pt* q, int n) {
         float area = 0, ymin = q[0].y, ymax = q[0].y;
         for (int i = 0; i < n; ++i) {
             const Pt &a = q[i], &b = q[(i + 1) % n];
@@ -1026,7 +1026,7 @@ private:
         for (int i = 0; i < n; ++i) line(q[i].x, q[i].y, q[(i + 1) % n].x, q[(i + 1) % n].y);
     }
 
-    LAMINA_NOINLINE void disc(Pt c, float r) {
+    LEYENDA_NOINLINE void disc(Pt c, float r) {
         if (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_) return;
         Pt q[64];
         int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
@@ -1037,7 +1037,7 @@ private:
         polyPos(q, n);
     }
 
-    LAMINA_NOINLINE void join(Pt p, Pt a, Pt b, float hw, const StrokeStyle& ss) {  // a -> p -> b
+    LEYENDA_NOINLINE void join(Pt p, Pt a, Pt b, float hw, const StrokeStyle& ss) {  // a -> p -> b
         float d1x = p.x - a.x, d1y = p.y - a.y, d2x = b.x - p.x, d2y = b.y - p.y;
         float l1 = std::sqrt(d1x * d1x + d1y * d1y), l2 = std::sqrt(d2x * d2x + d2y * d2y);
         if (l1 < 1e-6f || l2 < 1e-6f) return;
@@ -1083,7 +1083,7 @@ private:
         polyPos(t, 3);
     }
 
-    LAMINA_NOINLINE void capAt(Pt e, Pt from, float hw, uint8_t cap) {  // end point e of a segment coming from 'from'
+    LEYENDA_NOINLINE void capAt(Pt e, Pt from, float hw, uint8_t cap) {  // end point e of a segment coming from 'from'
         float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
         if (l < 1e-6f || cap == 0) return;
         dx /= l; dy /= l;
@@ -1142,7 +1142,7 @@ private:
 
     // Dashes along one polyline (device space; lengths already scaled). The pattern runs on across
     // vertices and restarts with each subpath; segments outside the band only advance the pattern.
-    LAMINA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
+    LEYENDA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
                   float phase) {
         const int n = int(len.size());
         float period = 0;
@@ -3202,7 +3202,7 @@ private:
         uint8_t* ag = nullptr;         // group alpha alone (non-isolated), same layout as the layer
         float q = 1.f;                 // opacity of the element being drawn (shape = coverage / q)
     };
-    LAMINA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
+    LEYENDA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
         const GroupCtx& g = *grp_;
         const size_t i = size_t(&d - base_);
         if (!g.knockout) {
@@ -3896,4 +3896,4 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     }
 }
 
-}  // namespace lamina
+}  // namespace leyenda

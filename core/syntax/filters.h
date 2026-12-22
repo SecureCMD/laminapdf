@@ -8,7 +8,7 @@
 #include <functional>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // The most bytes one filter produces from one stream; output beyond it is dropped and counted as damage.
 constexpr size_t kMaxDecoded = size_t(1) << 30;
@@ -57,4 +57,4 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
 // 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);
 
-}  // namespace lamina
+}  // namespace leyenda

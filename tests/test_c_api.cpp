@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // The C API: passwords, and one page rendered from many threads at once.
 #include <deque>
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <atomic>
 #include <cmath>
@@ -24,7 +24,7 @@
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -167,7 +167,7 @@ TEST_CASE("c api: document fingerprint") {
     }
     // a file and the same bytes in memory
     const std::string a = make(1000, 'z');
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/fingerprint.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/fingerprint.pdf";
     {
         std::ofstream f(path, std::ios::binary);
         f.write(a.data(), static_cast<std::streamsize>(a.size()));
@@ -188,7 +188,7 @@ TEST_CASE("c api: whether the file changed since it was opened") {
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
     const std::string pdf = b.build();
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/file-state.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/file-state.pdf";
     auto save = [&](const std::string& p, const std::string& bytes) {
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -845,7 +845,7 @@ TEST_CASE("c api: a font's glyphs added on one thread while another draws with i
     const std::string pdf = b.build();
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -997,7 +997,7 @@ TEST_CASE("c api: content box: margins, white fills, tinted paper, specks") {
 TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     PdfBuilder a;
@@ -1280,7 +1280,7 @@ static DiffRun runDiff(lp_context* ctx, const std::string& ca, const std::string
 TEST_CASE("c api: visual diff of two pages") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
@@ -1507,7 +1507,7 @@ std::string linearizedPdf() {
 TEST_CASE("c api: loading a document in pieces") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
 

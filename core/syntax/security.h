@@ -9,7 +9,7 @@
 
 #include "syntax/crypto.h"
 
-namespace lamina {
+namespace leyenda {
 
 class StandardSecurity {
 public:
@@ -49,4 +49,4 @@ private:
     std::unique_ptr<crypto::Aes> aesFile_;  // AES-256: one key for every object, expanded once
 };
 
-}  // namespace lamina
+}  // namespace leyenda

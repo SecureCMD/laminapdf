@@ -12,7 +12,7 @@
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -745,4 +745,4 @@ SignatureReport readSignatures(Document& doc) {
     return rep;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

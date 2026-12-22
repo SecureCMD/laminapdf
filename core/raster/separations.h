@@ -13,7 +13,7 @@
 #include "image/image.h"
 #include "raster/raster.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct Separations {
     std::shared_ptr<const std::vector<std::string>> spots;
@@ -36,4 +36,4 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
 // A PDF/X document: an output intent of subtype GTS_PDFX.
 bool isPdfX(Document& doc);
 
-}  // namespace lamina
+}  // namespace leyenda

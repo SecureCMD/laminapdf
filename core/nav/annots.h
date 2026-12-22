@@ -9,7 +9,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -46,4 +46,4 @@ std::vector<EmbeddedFile> readAttachments(Document& doc);
 // The decoded contents of an embedded file; false when it cannot be decoded.
 bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>& out);
 
-}  // namespace lamina
+}  // namespace leyenda

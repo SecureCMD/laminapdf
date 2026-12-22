@@ -19,7 +19,7 @@
 #include "io/byte_source.h"
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class StandardSecurity;
 
@@ -334,4 +334,4 @@ private:
     void put(uint32_t num, const Obj& value);
 };
 
-}  // namespace lamina
+}  // namespace leyenda

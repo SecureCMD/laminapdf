@@ -10,7 +10,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -375,4 +375,4 @@ double areaUnitSquareMetres(const std::string& u) {
     return 0;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

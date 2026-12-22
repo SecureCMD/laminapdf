@@ -10,7 +10,7 @@
 #include "check.h"
 #include "syntax/filters.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 std::vector<uint8_t> bytes(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }

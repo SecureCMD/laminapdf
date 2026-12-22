@@ -19,14 +19,14 @@
 #include "raster/separations.h"
 #include "syntax/document.h"
 
-#ifndef LAMINA_TEST_FONT_DIR
-#define LAMINA_TEST_FONT_DIR "fonts"
+#ifndef LEYENDA_TEST_FONT_DIR
+#define LEYENDA_TEST_FONT_DIR "fonts"
 #endif
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
-using lamina::test::zlibCompress;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
+using leyenda::test::zlibCompress;
 
 namespace {
 
@@ -84,7 +84,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     std::string err;
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     ColorStore color(*doc, rs.color);
     ImageStore ownImages;
     ImageStore& images = rs.images ? *rs.images : ownImages;
@@ -616,7 +616,7 @@ Separated separate(const std::string& pdf) {
     std::string err;
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     ColorStore color(*doc);
     ImageStore images;
     images.color = &color;
@@ -1368,7 +1368,7 @@ TEST_CASE("render: thin fills along a pixel axis") {
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     std::string ttf;
     {
-        std::ifstream f(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
+        std::ifstream f(LEYENDA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
         CHECK(f.good());
         if (!f) return;
         ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -1395,7 +1395,7 @@ TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     auto doc = Document::open(std::make_unique<OwnedBytes>(b.build()), err, "");
     CHECK(doc && doc->pageCount() == n);
     if (!doc || doc->pageCount() != n) return;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     InterpOptions io;
     io.fonts = &fonts;
     auto load = [&](int i, PageDL& pd) { interpretPage(*doc, doc->page(i), pd, io); };

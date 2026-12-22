@@ -11,7 +11,7 @@
 #include "syntax/lexer.h"
 #include "text/text.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -557,4 +557,4 @@ std::string xmpMetadata(Document& doc) {
     return std::string(out.begin(), out.end());
 }
 
-}  // namespace lamina
+}  // namespace leyenda

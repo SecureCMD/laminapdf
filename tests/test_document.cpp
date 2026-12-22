@@ -9,10 +9,10 @@
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
-using lamina::test::zlibCompress;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
+using leyenda::test::zlibCompress;
 
 namespace {
 

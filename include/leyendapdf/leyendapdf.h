@@ -1,0 +1,1659 @@
+/* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+ * SPDX-License-Identifier: MIT
+ *
+ * LeyendaPDF C API.
+ *
+ * Conventions
+ * - Every fallible function returns lp_status; LP_OK is 0. Results come back through out-parameters, which
+ *   are left untouched on failure. lp_error_message() describes the last failure on the calling thread.
+ * - Handles are opaque. Each *_create / *_open / *_load has a matching *_destroy / *_close; passing NULL to
+ *   those is allowed and does nothing.
+ * - Structs that start with a 'size' field are initialized with their *_init function before use, which sets
+ *   'size' and the defaults. Fields may be added at the end in later versions.
+ * - Strings are UTF-8 and NUL-terminated, file paths included, on every platform.
+ * - Functions that take (buf, cap) and return a size_t copy at most cap - 1 bytes and a terminating NUL into
+ *   buf (when cap > 0) and return the full length without the NUL: call with (NULL, 0) to size the buffer.
+ * - Lists (outline, links, annotations, attachments, form fields, structure) are copies that own their data:
+ *   they stay valid after the page or document they come from is closed. *_count gives the number of items,
+ *   *_get fills a struct whose strings live as long as the list, and a list may be read from any number of
+ *   threads at once.
+ * - Thread safety: a context and a document may be used from any number of threads at once. A loaded page
+ *   is immutable: any number of threads may render it at the same time.
+ * - Until version 1.0, anything in this API may change between releases.
+ */
+#ifndef LEYENDAPDF_H
+#define LEYENDAPDF_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "leyendapdf/leyendapdf_version.h"
+
+#if defined(_WIN32) && defined(LEYENDAPDF_SHARED)
+#if defined(LEYENDAPDF_BUILDING)
+#define LP_API __declspec(dllexport)
+#else
+#define LP_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define LP_API __attribute__((visibility("default")))
+#else
+#define LP_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- version ---------------------------------------------------------------------------------------- */
+
+/* The version of the library loaded at run time: (major << 16) | (minor << 8) | patch. Compare with
+   LEYENDAPDF_VERSION to detect a header and a library that do not match. */
+LP_API uint32_t lp_version(void);
+LP_API const char* lp_version_string(void);
+
+/* ---- status ----------------------------------------------------------------------------------------- */
+
+typedef enum lp_status {
+    LP_OK = 0,
+    LP_ERR_ARGUMENT = 1,    /* null handle, index out of range, struct 'size' too small, bad bitmap      */
+    LP_ERR_IO = 2,          /* the file cannot be opened or read                                         */
+    LP_ERR_FORMAT = 3,      /* not a PDF, or damaged beyond repair                                       */
+    LP_ERR_PASSWORD = 4,    /* encrypted: the password is missing or wrong                               */
+    LP_ERR_UNSUPPORTED = 5, /* a feature this build or platform does not provide                         */
+    LP_ERR_MEMORY = 6,
+    LP_ERR_CANCELLED = 7,   /* the call's cancel token was fired                                         */
+    LP_ERR_READ_ONLY = 8,   /* the document takes no edits or saves (damaged, or not permitted)          */
+    LP_ERR_PENDING = 9      /* bytes of a document opened from a loader have not arrived yet (lp_loader) */
+} lp_status;
+
+/* Description of the last failure on the calling thread. Valid until the next call on this thread. */
+LP_API const char* lp_error_message(void);
+
+/* ---- context ---------------------------------------------------------------------------------------- */
+
+typedef struct lp_context lp_context;
+
+typedef struct lp_context_options {
+    uint32_t size;
+    int threads;          /* default threads per call; 0 = number of cores                                */
+    const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
+    size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+    const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
+                          /* missing; NULL = none. Best in a folder the system may clear and does not back up */
+    uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
+} lp_context_options;
+
+LP_API void lp_context_options_init(lp_context_options* options);
+/* options may be NULL for the defaults. */
+LP_API lp_status lp_context_create(const lp_context_options* options, lp_context** out);
+/* Documents opened in the context keep it alive until they are closed. */
+LP_API void lp_context_destroy(lp_context* ctx);
+/* Frees decoded images, and fonts no open page uses, until each open document keeps at most target_bytes of
+   each (for a memory warning). Fonts no open page uses are also dropped on their own beyond a fixed amount. */
+LP_API void lp_context_trim(lp_context* ctx, size_t target_bytes);
+/* Empties the disk cache (LP_ERR_UNSUPPORTED without one). Waits for writes in progress. */
+LP_API lp_status lp_context_clear_disk_cache(lp_context* ctx);
+/* Bytes the disk cache uses, after the writes in progress; 0 without one. */
+LP_API uint64_t lp_context_disk_cache_usage(lp_context* ctx);
+
+/* ---- document --------------------------------------------------------------------------------------- */
+
+typedef struct lp_document lp_document;
+
+/* A source of document bytes for files that cannot be opened by path or descriptor. The whole document is
+   read into memory when it is opened. */
+typedef struct lp_reader {
+    uint32_t size;
+    uint64_t length;                                                         /* total bytes            */
+    size_t (*read)(void* user, uint64_t offset, void* dst, size_t count);   /* bytes read, 0 on error */
+    void (*close)(void* user);                                               /* may be NULL            */
+    void* user;
+} lp_reader;
+
+LP_API void lp_reader_init(lp_reader* reader);
+
+/* password may be NULL. On LP_ERR_PASSWORD no document is returned: open again with a password. */
+LP_API lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* password, lp_document** out);
+/* The descriptor stays the caller's and may be closed after the call (POSIX; LP_ERR_UNSUPPORTED on Windows). */
+LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_document** out);
+/* data must stay valid until release(user) is called, when the document is gone; release may be NULL. */
+LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
+                                         void (*release)(void* user), void* user, lp_document** out);
+/* reader->close, if set, is called exactly once, at the latest when the document is gone. */
+LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const char* password,
+                                         lp_document** out);
+/* Loaded pages keep the document alive until they are closed. */
+LP_API void lp_document_close(lp_document* doc);
+
+/* ---- loading in pieces ------------------------------------------------------------------------------ */
+
+/* A document whose bytes arrive in pieces, in any order: a remote file read with range requests. The app
+   fetches the byte ranges the engine asks for and hands them in; the document opens, and each page can be
+   loaded, as soon as its own bytes are in, before the rest of the file. Linearized files open with their
+   first page in one request.
+
+   Loop: lp_loader_open (or lp_document_page_ready) returns LP_ERR_PENDING; lp_loader_needed lists the
+   ranges to fetch; lp_loader_add hands them in; call again. Until the whole file is in, functions of the
+   document that read beyond one page (search, outline, forms, signatures, saving...) return LP_ERR_PENDING
+   and ask for the whole file; lp_page_load returns it for a page not ready. A view (lp_view) leaves pages
+   not ready without tiles: update it again once their bytes are in. */
+typedef struct lp_loader lp_loader;
+
+typedef struct lp_byte_range {
+    uint64_t offset;
+    uint64_t length;
+} lp_byte_range;
+
+/* length: the size of the file in bytes. */
+LP_API lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out);
+/* Documents opened from the loader keep the bytes already received. */
+LP_API void lp_loader_destroy(lp_loader* loader);
+/* Any thread. Bytes of the file at 'offset'; any already received are ignored. */
+LP_API lp_status lp_loader_add(lp_loader* loader, uint64_t offset, const void* data, size_t count);
+/* The ranges asked for and not received yet, in file order. Fills up to max (out may be NULL with max 0)
+   and returns how many there are. */
+LP_API size_t lp_loader_needed(lp_loader* loader, lp_byte_range* out, size_t max);
+/* Bytes received so far; the whole file is in when it equals the length. */
+LP_API uint64_t lp_loader_received(lp_loader* loader);
+/* Opens the document from the bytes received. LP_ERR_PENDING: more are needed (lp_loader_needed). Other
+   errors as lp_document_open_file. May be called again after LP_OK for another handle. */
+LP_API lp_status lp_loader_open(lp_loader* loader, const char* password, lp_document** out);
+/* LP_OK when page 'index' and all it draws with are in (always, for a document not opened from a loader);
+   LP_ERR_PENDING asks for the rest (lp_loader_needed). */
+LP_API lp_status lp_document_page_ready(lp_document* doc, int index);
+
+typedef struct lp_document_info {
+    uint32_t size;
+    int page_count;     /* as the file declares it until pages_complete; then the pages actually found  */
+    int pages_complete; /* the whole page tree has been read                                            */
+    int encrypted;
+    int repaired;       /* the cross-reference was rebuilt from a damaged file                          */
+    int32_t permissions;/* the /P permission bits of an encrypted file; -1 (all) when not encrypted      */
+    double pdf_version; /* e.g. 1.7 or 2.0; 0 when the file does not say                                */
+} lp_document_info;
+
+LP_API void lp_document_info_init(lp_document_info* info);
+LP_API lp_status lp_document_get_info(lp_document* doc, lp_document_info* out);
+/* An identity of the file as 64 hexadecimal digits and a terminating zero, for caches and remembered view
+   state: the same for the same bytes wherever the file is and whatever its name; an incremental save
+   changes it. It is computed from part of the file's bytes, quickly for files of any size, so it is not a
+   checksum of the whole file. */
+LP_API lp_status lp_document_fingerprint(lp_document* doc, char out[65]);
+
+typedef enum lp_file_state {
+    LP_FILE_UNCHANGED = 0,
+    LP_FILE_CHANGED = 1,  /* its size or modification time differs, or another file now has its path       */
+    LP_FILE_MISSING = 2,  /* nothing has its path any more                                                    */
+    LP_FILE_UNKNOWN = 3   /* opened from memory or a reader, or the file cannot be examined                   */
+} lp_file_state;
+
+/* Whether the file the document was opened from (by path or descriptor) changed since it was opened. Close
+   the document and open the file again to see the new version. */
+LP_API lp_file_state lp_document_file_state(lp_document* doc);
+/* Edit generations, readable from any thread without waiting for the document: the document's changes with
+   every edit and save, a page's with every edit of that page. A page loaded before an edit of it keeps
+   showing what it showed: load it again when lp_page_generation differs from the page's generation. Pages
+   beyond the page count known at open keep generation 0 and cannot be edited. */
+LP_API uint64_t lp_document_generation(const lp_document* doc);
+LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
+/* 1 when the document has edits not saved yet. */
+LP_API int lp_document_is_dirty(const lp_document* doc);
+/* Undo and redo. Every edit (annotations added, changed or deleted; form field values) is a step that
+   lp_document_undo takes back, newest first, and lp_document_redo makes again; a new edit drops the steps
+   that could be made again. Saving keeps them: a step taken back after a save is written by the next save.
+   'page' (NULL allowed) receives the page the step changed, or -1 when it changed none (a field without
+   widgets on known pages). LP_ERR_ARGUMENT when there is nothing to take back or to make again. */
+LP_API lp_status lp_document_undo(lp_document* doc, int* page);
+LP_API lp_status lp_document_redo(lp_document* doc, int* page);
+/* The steps lp_document_undo and lp_document_redo can take. */
+LP_API int lp_document_undo_count(lp_document* doc);
+LP_API int lp_document_redo_count(lp_document* doc);
+/* Reads the rest of the page tree, so that page_count is final. */
+LP_API lp_status lp_document_complete_pages(lp_document* doc);
+
+/* How the file asks to be shown at first (/PageLayout, /PageMode, /ViewerPreferences). An app may use these as
+   the document's defaults; the reader's own choice wins. */
+typedef enum lp_page_layout {
+    LP_PAGE_LAYOUT_UNSET = 0,         /* the file does not say                                               */
+    LP_PAGE_LAYOUT_SINGLE_PAGE = 1,   /* one page at a time                                                  */
+    LP_PAGE_LAYOUT_ONE_COLUMN = 2,    /* pages in one continuous column                                      */
+    LP_PAGE_LAYOUT_TWO_COLUMN_LEFT = 3,  /* continuous, two pages side by side, odd pages on the left        */
+    LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT = 4, /* continuous, two side by side, odd pages on the right             */
+    LP_PAGE_LAYOUT_TWO_PAGE_LEFT = 5,    /* two pages at a time, odd pages on the left                       */
+    LP_PAGE_LAYOUT_TWO_PAGE_RIGHT = 6    /* two pages at a time, odd pages on the right                      */
+} lp_page_layout;
+
+typedef enum lp_page_mode {
+    LP_PAGE_MODE_UNSET = 0,           /* the file does not say (UseNone)                                     */
+    LP_PAGE_MODE_NONE = 1,            /* no panel open                                                       */
+    LP_PAGE_MODE_OUTLINES = 2,        /* the outline (bookmarks) panel open                                  */
+    LP_PAGE_MODE_THUMBNAILS = 3,      /* the page thumbnails open                                            */
+    LP_PAGE_MODE_FULL_SCREEN = 4,     /* full screen                                                         */
+    LP_PAGE_MODE_LAYERS = 5,          /* the layers panel open                                               */
+    LP_PAGE_MODE_ATTACHMENTS = 6      /* the attachments panel open                                          */
+} lp_page_mode;
+
+typedef struct lp_viewer_prefs {
+    uint32_t size;
+    int right_to_left;      /* 1: pages are read right to left (/Direction /R2L): spreads and page order    */
+    int page_layout;        /* lp_page_layout                                                               */
+    int page_mode;          /* lp_page_mode                                                                 */
+    int display_title;      /* 1: show the document's title rather than the file name (/DisplayDocTitle)    */
+    int fit_window;         /* 1: size the window to the first page (/FitWindow)                            */
+    int hide_toolbar, hide_menubar, hide_window_ui; /* /HideToolbar, /HideMenubar, /HideWindowUI            */
+} lp_viewer_prefs;
+
+LP_API void lp_viewer_prefs_init(lp_viewer_prefs* prefs);
+/* Everything 0 when the file says nothing. */
+LP_API lp_status lp_document_viewer_prefs(lp_document* doc, lp_viewer_prefs* out);
+
+typedef struct lp_page_box {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch                     */
+    int rotate;            /* 0, 90, 180 or 270, clockwise                                              */
+} lp_page_box;
+
+LP_API void lp_page_box_init(lp_page_box* box);
+/* Page geometry without interpreting the page. index is 0-based. */
+LP_API lp_status lp_document_page_box(lp_document* doc, int index, lp_page_box* out);
+/* The size in pixels of the thumbnail image the file stores for a page, without loading the page; 0 x 0
+   when it has none. */
+LP_API lp_status lp_document_thumbnail_size(lp_document* doc, int index, int* width, int* height);
+
+/* ---- repair report ---------------------------------------------------------------------------------- */
+
+/* Damage found in the file and worked around. Each code is counted once per place where it was found (an
+   object, a stream, a cross-reference section). Objects and streams are read as they are needed, so the counts
+   grow as the document is used (pages loaded, lp_document_complete_pages): they report what has been found so
+   far. A file without damage reports nothing. Per-page effects are reported by lp_page_problems. */
+typedef enum lp_repair_code {
+    LP_REPAIR_XREF_REBUILT = 1,     /* the cross-reference was rebuilt by scanning the file (info.repaired)     */
+    LP_REPAIR_XREF_DAMAGED = 2,     /* a cross-reference section, or the startxref pointer to it, is unreadable */
+    LP_REPAIR_XREF_OFFSET = 3,      /* a cross-reference entry does not point to its object                     */
+    LP_REPAIR_TRUNCATED = 4,        /* the end of the file is missing (no startxref or %%EOF)                   */
+    LP_REPAIR_TRAILER_MISSING = 5,  /* no trailer: the document catalog was found by scanning                   */
+    LP_REPAIR_OBJECT_MISSING = 6,   /* a reference to an object the file does not contain                       */
+    LP_REPAIR_OBJECT_DAMAGED = 7,   /* an object whose syntax is broken (it ends before its endobj)             */
+    LP_REPAIR_STREAM_LENGTH = 8,    /* a stream's /Length is wrong or missing: its end was found by scanning    */
+    LP_REPAIR_OBJECT_STREAM = 9,    /* an object stream that is unreadable or lacks objects it should hold      */
+    LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
+    LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
+    LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
+    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+} lp_repair_code;
+
+typedef struct lp_repair {
+    lp_repair_code code;
+    uint32_t count;
+} lp_repair;
+
+/* Writes the codes found so far with their counts, in code order, at most cap of them into out, and returns how
+   many codes have a count (call with NULL, 0 to size the array). 0 for a NULL document. Any thread. */
+LP_API int lp_document_repairs(lp_document* doc, lp_repair* out, int cap);
+
+/* ---- cancellation ----------------------------------------------------------------------------------- */
+
+typedef struct lp_cancel lp_cancel;
+
+LP_API lp_status lp_cancel_create(lp_cancel** out);
+/* Any thread. Calls using the token return LP_ERR_CANCELLED as soon as they notice. */
+LP_API void lp_cancel_fire(lp_cancel* cancel);
+LP_API void lp_cancel_reset(lp_cancel* cancel);
+LP_API void lp_cancel_destroy(lp_cancel* cancel);
+
+/* ---- page ------------------------------------------------------------------------------------------- */
+
+typedef struct lp_page lp_page;
+
+/* What a page is loaded for. The intent selects the annotations drawn by their flags (/F) and the initial
+   visibility of layers: the default configuration with its automatic states (/AS) for the intent's event.
+   - LP_INTENT_VIEW: annotations without the Hidden and NoView flags; /AS entries for the View event.
+   - LP_INTENT_PRINT: annotations with the Print flag and without Hidden; /AS entries for the Print event.
+   - LP_INTENT_EXPORT: annotations as for LP_INTENT_PRINT; /AS entries for the Export event. */
+typedef enum lp_intent {
+    LP_INTENT_VIEW = 0,
+    LP_INTENT_PRINT = 1,
+    LP_INTENT_EXPORT = 2
+} lp_intent;
+
+/* Which annotations are drawn (lp_load_options.annotations). Popups are never drawn. */
+enum {
+    LP_ANNOTS_NONE = 0,
+    LP_ANNOTS_ALL = 1,  /* every annotation the intent selects                                             */
+    LP_ANNOTS_FORMS = 2 /* only form fields (widget annotations) the intent selects                        */
+};
+
+typedef struct lp_load_options {
+    uint32_t size;
+    int annotations;   /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                              */
+    lp_cancel* cancel; /* optional                                                                        */
+    int text;          /* collect the page's text for lp_page_text; default 1                              */
+    int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
+                       /* lp_render_params.layers, of the page's text and of its images                   */
+} lp_load_options;
+
+LP_API void lp_load_options_init(lp_load_options* options);
+/* Interprets the page once. options may be NULL for the defaults. */
+LP_API lp_status lp_page_load(lp_document* doc, int index, const lp_load_options* options, lp_page** out);
+/* The page's generation when it was loaded (see lp_document_page_generation). */
+LP_API uint64_t lp_page_generation(const lp_page* page);
+LP_API void lp_page_close(lp_page* page);
+LP_API lp_status lp_page_get_box(const lp_page* page, lp_page_box* out);
+
+/* Content a limit left out while loading or rendering: the page is still drawn without it. */
+enum {
+    LP_DROP_MESH_SIZE = 1,
+    LP_DROP_SHADING_COUNT = 2,
+    LP_DROP_DASH_COUNT = 4,
+    LP_DROP_FORM_DEPTH = 8,
+    LP_DROP_MASK_DEPTH = 16,
+    LP_DROP_PATTERN_DEPTH = 32,
+    LP_DROP_GROUP_DEPTH = 64
+};
+/* LP_DROP_* bits for the page so far, from loading and from every render. */
+LP_API uint32_t lp_page_dropped(const lp_page* page);
+
+/* Content that damage in the file kept from being read completely: the page is drawn without it (only partly
+   readable). Unlike LP_DROP_*, these come from errors in the file, not from limits. See also lp_document_repairs. */
+enum {
+    LP_PROBLEM_CONTENT_SYNTAX = 1,   /* unknown operators or malformed tokens in the page's content            */
+    LP_PROBLEM_MISSING_RESOURCE = 2, /* a font, image, form, graphics state, colour space, pattern or shading  */
+                                     /* the content names is missing                                           */
+    LP_PROBLEM_STREAM_DATA = 4,      /* content stream data damaged or cut short                               */
+    LP_PROBLEM_MISSING_CONTENT = 8,  /* a content stream of the page is missing                                */
+    LP_PROBLEM_IMAGE = 16,           /* an image that cannot be decoded                                        */
+    LP_PROBLEM_FONT = 32             /* an embedded font that cannot be read: a substitute font is used        */
+};
+/* LP_PROBLEM_* bits for the page so far, from loading and from every render (images are decoded when drawn).
+   0 for a page read without errors. */
+LP_API uint32_t lp_page_problems(const lp_page* page);
+
+/* ---- render ----------------------------------------------------------------------------------------- */
+
+typedef struct lp_layers lp_layers; /* see "layers" below */
+
+typedef enum lp_pixel_format {
+    LP_PIXEL_NATIVE = 0,      /* LP_BGRA8_PREMULTIPLIED on Apple platforms and Windows, else LP_RGBA8_PREMULTIPLIED */
+    LP_RGBA8_PREMULTIPLIED = 1,
+    LP_BGRA8_PREMULTIPLIED = 2,
+    LP_RGBA8 = 3,             /* straight alpha                                                           */
+    LP_BGRA8 = 4              /* straight alpha                                                           */
+} lp_pixel_format;
+
+/* Memory owned by the caller: height rows of stride bytes, 4 bytes per pixel. stride is a multiple of 4. */
+typedef struct lp_bitmap {
+    void* pixels;
+    int width, height;
+    size_t stride;
+    lp_pixel_format format;
+} lp_bitmap;
+
+/* A display's colour profile: pages are drawn in sRGB and, with a profile, converted to the display's colours
+   in one step. Created from the profile the system gives for the screen (an ICC profile, RGB); the app keeps
+   showing the result as plain (SDR) content, so that on HDR or EDR screens white stays at the reference white. */
+typedef struct lp_display_profile lp_display_profile;
+
+LP_API lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out);
+LP_API void lp_display_profile_destroy(lp_display_profile* profile);
+/* The profile's description, as it names itself. Valid while the profile exists. */
+LP_API const char* lp_display_profile_name(const lp_display_profile* profile);
+/* 1 when the display is sRGB, so that nothing changes. */
+LP_API int lp_display_profile_is_srgb(const lp_display_profile* profile);
+/* One colour, 0xRRGGBB, as the display needs it: for what the app draws around pages. */
+LP_API uint32_t lp_display_color(const lp_display_profile* profile, uint32_t rgb);
+/* A bitmap the app drew itself (sRGB) converted in place. */
+LP_API lp_status lp_display_apply(const lp_display_profile* profile, lp_bitmap* bitmap);
+
+typedef struct lp_render_params {
+    uint32_t size;
+    double matrix[6];     /* page units -> bitmap pixels: x' = a x + c y + e, y' = b x + d y + f          */
+    uint32_t background;  /* 0xAARRGGBB painted first (default opaque white). With alpha 0 the bitmap's  */
+                          /* current pixels are the backdrop; they must then be opaque.                   */
+    int threads;          /* 0 = the context's default; 1 = the calling thread only                       */
+    int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
+    lp_cancel* cancel;    /* optional                                                                     */
+    const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
+    /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
+    /* by images (a scan) or as night_images says; contrast and levels act on the finished pixels, images */
+    /* included.                                                                                          */
+    uint32_t look;        /* LP_LOOK_* bits                                                               */
+    uint32_t paper;       /* 0xRRGGBB the page's white becomes, every other colour scaled with it          */
+                          /* (default 0xFFFFFF: none); also applied to the background                     */
+    int text_darken;      /* 0-100: text drawn darker (0: as the file says)                                */
+    int contrast;         /* 0-100: contrast raised                                                       */
+    int levels;           /* 0: full colour; 2-256: levels of grey (with LP_LOOK_COLOR_PANEL: per channel, */
+                          /* 0 meaning 16)                                                                */
+    int dither;           /* LP_DITHER_*: how colours between levels are drawn                            */
+    int dither_x, dither_y; /* where the bitmap's top-left pixel lies in the whole page image at this     */
+                          /* scale: ordered dither and the colour panel's layer then line up across tiles  */
+    int night_images;     /* LP_NIGHT_IMAGES_*: which images LP_LOOK_NIGHT and paper act on                */
+    int scan_bold;        /* 0-100: on a scanned page shown inverted, dark strokes widened by up to one    */
+                          /* pixel first, so that light text on the dark page keeps its weight (default 50) */
+    const lp_display_profile* display; /* optional: the colours converted for this display; NULL: sRGB.  */
+                          /* A view keeps its own reference: the profile may be destroyed after the call. */
+    int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
+                          /* do on press (pages that set no overprint are drawn as usual either way)        */
+} lp_render_params;
+
+enum {
+    LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
+    LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
+                             /* levels per channel                                                         */
+};
+enum {
+    LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
+    LP_NIGHT_IMAGES_INVERT = 1, /* every image inverted with the page                                         */
+    LP_NIGHT_IMAGES_KEEP = 2    /* no image inverted, scanned pages included                                  */
+};
+enum {
+    LP_OVERPRINT_AUTO = 0, /* simulated in PDF/X documents (default)                                       */
+    LP_OVERPRINT_ON = 1,   /* simulated in every document                                                  */
+    LP_OVERPRINT_OFF = 2   /* never simulated                                                              */
+};
+enum {
+    LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
+    LP_DITHER_DIFFUSION = 1  /* error diffusion: smoother, for whole pages                                  */
+};
+
+LP_API void lp_render_params_init(lp_render_params* params);
+/* The matrix that fits the page's rotated box to width_px pixels wide, magnified zoom times around the
+   centre (zoom <= 1: no magnification). The bitmap height for it is lp_fit_height(box, width_px). */
+LP_API void lp_fit_matrix(const lp_page_box* box, int width_px, double zoom, double out_matrix[6]);
+LP_API int lp_fit_height(const lp_page_box* box, int width_px);
+/* The matrix that draws the region x0,y0-x1,y1 (page units) of a page width_px pixels wide, with the page's
+   rotation. Returns the bitmap height for it; 0 for an empty region. */
+LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double x1, double y1, int width_px,
+                            double out_matrix[6]);
+/* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
+   bitmap is partly drawn. */
+LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+/* Draws the thumbnail image the file stores for a page (lp_document_thumbnail_size), scaled to fill dst, on
+   white, without loading the page. LP_ERR_FORMAT when the page has none or it cannot be read. */
+LP_API lp_status lp_document_thumbnail(lp_document* doc, int index, lp_bitmap* dst);
+
+/* ---- images ------------------------------------------------------------------------------------------ */
+
+/* The images the page draws, in drawing order, each time it draws one (an image drawn twice is listed twice).
+   Hidden layers are left out. */
+typedef struct lp_page_image {
+    uint32_t size;
+    double x0, y0, x1, y1;  /* bounding box in page units                                                */
+    double matrix[6];       /* the image's unit square -> page units                                     */
+    int width, height;      /* samples                                                                   */
+    int stencil;            /* a mask painted with a colour                                               */
+    int mcid;               /* marked-content id in the page's content (lp_struct_item), -1 when none     */
+} lp_page_image;
+
+LP_API void lp_page_image_init(lp_page_image* image);
+LP_API int lp_page_image_count(const lp_page* page);
+LP_API lp_status lp_page_get_image(const lp_page* page, int index, lp_page_image* out);
+
+/* ---- objects at a point ---------------------------------------------------------------------------- */
+
+typedef enum lp_object_kind {
+    LP_OBJECT_NONE = 0,
+    LP_OBJECT_PATH = 1,    /* a filled or stroked vector path                                                   */
+    LP_OBJECT_TEXT = 2,    /* a run of text                                                                     */
+    LP_OBJECT_IMAGE = 3,
+    LP_OBJECT_SHADING = 4  /* a smooth shading painted over an area                                             */
+} lp_object_kind;
+
+typedef struct lp_object_info {
+    uint32_t size;
+    int kind;               /* lp_object_kind                                                                  */
+    int filled, stroked;    /* paths and text: painted with the fill colour, with the stroke colour            */
+    uint32_t fill_color;    /* 0xAARRGGBB as drawn (A: opacity); paths and text                                */
+    uint32_t stroke_color;  /* 0xAARRGGBB as drawn; stroked paths                                              */
+    double line_width;      /* stroked paths: page units; 0 = the thinnest line the device can draw            */
+    double x0, y0, x1, y1;  /* bounding box in page units                                                      */
+    const char* layer;      /* the name of the innermost layer (optional content) the object is in; NULL when  */
+                            /* none. Valid while the page is open                                              */
+    const char* font;       /* text: the font's name; NULL otherwise. Valid while the page is open             */
+    int mcid;               /* marked-content id in the page's content (lp_struct_item), -1 when none          */
+} lp_object_info;
+
+LP_API void lp_object_info_init(lp_object_info* info);
+/* What the page shows on top at x, y (page units), within tolerance page units: the last object drawn there,
+   through forms, inside its clips; hidden layers are left out. kind is LP_OBJECT_NONE when there is nothing. */
+LP_API lp_status lp_page_object_at(const lp_page* page, double x, double y, double tolerance, lp_object_info* out);
+
+/* ---- snapping ---------------------------------------------------------------------------------------- */
+
+typedef enum lp_snap_kind {  /* also bits of the kinds asked for */
+    LP_SNAP_NONE = 0,
+    LP_SNAP_ENDPOINT = 1,      /* where a segment or curve of a path starts or ends                                */
+    LP_SNAP_INTERSECTION = 2,  /* where two paths, or a path and itself, cross or touch                            */
+    LP_SNAP_MIDPOINT = 4,      /* the middle of a straight segment or of a curve                                   */
+    LP_SNAP_ON_PATH = 8,       /* the nearest point on a path                                                      */
+    LP_SNAP_ALL = 15
+} lp_snap_kind;
+
+typedef struct lp_snap {
+    uint32_t size;
+    int kind;         /* lp_snap_kind; LP_SNAP_NONE when nothing is within the radius                            */
+    double x, y;      /* page units                                                                              */
+    double distance;  /* from the point asked about, page units                                                 */
+} lp_snap;
+
+LP_API void lp_snap_init(lp_snap* snap);
+/* The point of the page's vector paths to snap x, y (page units) to, within radius page units: the nearest
+   endpoint or intersection; when there is none, the nearest midpoint; then the nearest point on a path. kinds:
+   the lp_snap_kind bits allowed, 0 for all. Visible geometry only: hidden layers and what clips cut away are
+   left out; forms are looked into. */
+LP_API lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out);
+
+/* ---- measurement --------------------------------------------------------------------------------- */
+/* Viewports are regions of a page with their own measurement: a scale (drawings, plans) or geographic
+   coordinates (maps). Where viewports overlap, the last one counts. */
+
+typedef enum lp_measure_kind {
+    LP_MEASURE_NONE = 0,   /* no measurement: lengths and areas in page units                                 */
+    LP_MEASURE_SCALE = 1,  /* a scale: lengths and areas in the viewport's units                              */
+    LP_MEASURE_GEO = 2     /* geographic: latitude and longitude; lengths and areas on the Earth's ellipsoid   */
+} lp_measure_kind;
+
+typedef struct lp_page_viewport {
+    uint32_t size;
+    double x0, y0, x1, y1;       /* page units                                                                  */
+    const char* name;            /* "" when none                                                                */
+    int kind;                    /* lp_measure_kind                                                             */
+    const char* ratio;           /* scale: as the file writes it, e.g. "1 in = 10 ft"; "" otherwise             */
+    const char* units;           /* scale: the units of coordinates                                             */
+    const char* length_units;    /* scale: as the file names them; geo: m, km, ft, ft (US), mi or nmi          */
+    const char* area_units;      /* scale: as the file names them; geo: m², km², ha, ac, ft² or mi²            */
+    const char* crs;             /* geo: the coordinate system, as WKT or EPSG:n; "" when not given             */
+} lp_page_viewport;
+/* Strings are valid while the page is open. */
+
+LP_API void lp_page_viewport_init(lp_page_viewport* viewport);
+LP_API int lp_page_viewport_count(const lp_page* page);
+LP_API lp_status lp_page_viewport_get(const lp_page* page, int index, lp_page_viewport* out);
+/* The viewport measuring the point x, y (page units), or -1. */
+LP_API int lp_page_viewport_at(const lp_page* page, double x, double y);
+
+typedef struct lp_measure_point {
+    uint32_t size;
+    int viewport;    /* -1 when none                                                                            */
+    int kind;        /* lp_measure_kind; LP_MEASURE_NONE also outside the area a map is valid in               */
+    double x, y;     /* scale: coordinates in the viewport's units, from its origin                            */
+    double lat, lon; /* geo: degrees; north and east positive                                                  */
+} lp_measure_point;
+
+LP_API void lp_measure_point_init(lp_measure_point* point);
+/* What the point x, y (page units) is in its viewport's measurement. */
+LP_API lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out);
+/* The page point (page units) at latitude, longitude in a geo viewport. LP_ERR_ARGUMENT when the viewport is
+   not geographic. */
+LP_API lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y);
+
+typedef struct lp_measure {
+    uint32_t size;
+    int viewport;       /* whose measurement is used: the one of the first point; -1 when none            */
+    int kind;           /* lp_measure_kind                                                                */
+    double value;       /* the length or area in units                                                    */
+    const char* units;  /* "pt" or "pt²" without a viewport. Valid while the page is open                */
+} lp_measure;
+
+LP_API void lp_measure_init(lp_measure* measure);
+/* The length of the polyline through n points (xy: x0, y0, x1, y1, …; page units). */
+LP_API lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out);
+/* The area of the polygon of n points (at least 3). On a map, its edges are geodesics (shortest paths on the
+   ellipsoid). */
+LP_API lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out);
+
+/* ---- content box ------------------------------------------------------------------------------------ */
+
+typedef struct lp_content_box_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit looked at; default 1 (72 dpi); at most 4096 pixels a side   */
+    int threshold;      /* 1-255: a pixel is content when a channel differs from the background by more;    */
+                        /* default 24                                                                       */
+    double min_size;    /* page units: rows and columns with less content count as margin (specks on scans);*/
+                        /* default 2                                                                        */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_content_box_options;
+
+LP_API void lp_content_box_options_init(lp_content_box_options* options);
+/* The smallest rectangle x0, y0, x1, y1 (page units, within the crop box, like lp_page_box) holding what the
+   page draws apart from its background, the colour most common along the page's edge: white margins, white
+   fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
+LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
+
+/* ---- visual diff ------------------------------------------------------------------------------------ */
+
+/* Two pages compared as drawn: both rendered at the same scale without their rotation, crop boxes aligned at
+   the top left, and the pixels that differ grouped into regions. The pages may come from different documents,
+   for example two revisions (lp_document_open_revision). */
+typedef struct lp_diff lp_diff;
+
+typedef struct lp_diff_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit compared; default 2 (144 dpi); at most 8192 pixels a side   */
+    int threshold;      /* 1-255: a pixel differs when a channel differs by more; default 32                */
+    int antialias;      /* nonzero (default): a pixel matching one within a pixel of it in the other page is */
+                        /* not a difference (edges moved by less than a pixel, smoothing)                    */
+    double merge;       /* page units: differences about this close form one region; default 6              */
+    int min_pixels;     /* regions with fewer differing pixels are left out (specks); default 3             */
+    double max_shift;   /* page units: the second page may be moved by up to this, as a whole, to line it up */
+                        /* with the first (content shifted between versions); default 0                     */
+    lp_cancel* cancel;  /* optional                                                                         */
+} lp_diff_options;
+
+LP_API void lp_diff_options_init(lp_diff_options* options);
+
+enum {
+    LP_DIFF_SAME = 0,
+    LP_DIFF_REMOVED = 1, /* darker in the first page: drawn there, gone from the second                       */
+    LP_DIFF_ADDED = 2,   /* darker in the second page                                                         */
+    LP_DIFF_CHANGED = 3  /* a colour changed, or a region with both                                           */
+};
+
+typedef struct lp_diff_info {
+    uint32_t size;
+    int width, height;  /* the mask, in pixels: both pages' extent, rows top to bottom                      */
+    double resolution;  /* pixels per page unit                                                             */
+    double x0, y1;      /* the first page's crop box corner the mask starts at (left, top), page units      */
+    double dx, dy;      /* page units the second page was moved by to line it up (see max_shift)           */
+    int64_t pixels;     /* pixels that differ                                                               */
+    int regions;        /* lp_diff_count                                                                    */
+} lp_diff_info;
+
+typedef struct lp_diff_region {
+    uint32_t size;
+    double x0, y0, x1, y1; /* in the first page's units                                                     */
+    int kind;              /* LP_DIFF_REMOVED, ADDED or CHANGED                                             */
+    int pixels;            /* pixels that differ in it                                                      */
+} lp_diff_region;
+
+/* options may be NULL. out is closed with lp_diff_close. */
+LP_API lp_status lp_page_diff(const lp_page* a, const lp_page* b, const lp_diff_options* options, lp_diff** out);
+LP_API void lp_diff_close(lp_diff* diff);
+LP_API void lp_diff_info_init(lp_diff_info* info);
+LP_API lp_status lp_diff_get_info(const lp_diff* diff, lp_diff_info* out);
+/* The regions, largest first. */
+LP_API int lp_diff_count(const lp_diff* diff);
+LP_API void lp_diff_region_init(lp_diff_region* region);
+LP_API lp_status lp_diff_get(const lp_diff* diff, int index, lp_diff_region* out);
+/* One byte per pixel, LP_DIFF_SAME, REMOVED, ADDED or CHANGED, into width x height bytes with rows 'stride'
+   bytes apart. Specks left out of the regions are LP_DIFF_SAME. */
+LP_API lp_status lp_diff_mask(const lp_diff* diff, uint8_t* out, size_t stride);
+
+/* ---- text ------------------------------------------------------------------------------------------- */
+
+typedef struct lp_text lp_text;
+
+/* bottom-left, bottom-right, top-right, top-left of the text (rotated with it), in page units */
+typedef struct lp_quad {
+    double x0, y0, x1, y1, x2, y2, x3, y3;
+} lp_quad;
+
+enum {
+    LP_CHAR_INVISIBLE = 1, /* not painted (render mode 3, an OCR layer for example)                         */
+    LP_CHAR_SYNTHETIC = 2  /* a space or line break between words, lines and blocks that the page lacks     */
+};
+
+typedef struct lp_text_char {
+    uint32_t size;
+    uint32_t code_point;
+    lp_quad quad;          /* a point for line breaks                                                    */
+    double font_size;      /* in page units                                                              */
+    int line;
+    int block;             /* the block (lp_text_get_block) it belongs to; -1 for a break between blocks  */
+    uint32_t flags;        /* LP_CHAR_*                                                                  */
+    int font;              /* index for lp_text_font; 0 when unknown                                     */
+    int mcid;              /* marked-content id in the page's content (lp_struct_item), -1 when none     */
+} lp_text_char;
+
+/* The page's text in reading order: lines joined by "\n", blocks separated by an empty line. The text
+   lives on after the page is closed, and keeps the document open until it is closed. LP_ERR_UNSUPPORTED
+   when the page was loaded with text = 0. Right-to-left text (Arabic, Hebrew) is in logical order, the
+   order it is read and typed in, whatever order the page draws it in; presentation forms are replaced by
+   the letters they show. On pages that are mostly right-to-left, columns are read from the right. */
+LP_API lp_status lp_page_text(lp_page* page, lp_text** out);
+LP_API void lp_text_close(lp_text* text);
+/* Characters (code points), synthetic ones included: indices below run over 0 .. count - 1. */
+LP_API int lp_text_count(const lp_text* text);
+LP_API void lp_text_char_init(lp_text_char* ch);
+LP_API lp_status lp_text_get_char(const lp_text* text, int index, lp_text_char* out);
+/* The next run of characters with marked-content id mcid at or after start, in *first and *count. Returns 0
+   when there is none. */
+LP_API int lp_text_find_mcid(const lp_text* text, int mcid, int start, int* first, int* count);
+/* UTF-8 of count characters from index, NUL-terminated in buf when cap > 0 (cut at a character boundary).
+   Returns the bytes the whole range needs, without the NUL. */
+LP_API size_t lp_text_utf8(const lp_text* text, int index, int count, char* buf, size_t cap);
+
+enum { LP_FONT_BOLD = 1, LP_FONT_ITALIC = 2, LP_FONT_MONO = 4, LP_FONT_SERIF = 8 };
+/* The name of a font of the page ("" when unknown) and its LP_FONT_* style in *style (may be NULL). The
+   name lives as long as the text. NULL when font is out of range. */
+LP_API const char* lp_text_font(const lp_text* text, int font, uint32_t* style);
+
+/* Blocks: the page text as typed units in reading order; in tagged documents their kinds come from the
+   structure tree. Character ranges are stable references: for the same file and library version, (page,
+   first, count) names the same text, to cite or highlight it. */
+typedef enum lp_block_kind {
+    LP_BLOCK_PARAGRAPH = 0,
+    LP_BLOCK_HEADING,
+    LP_BLOCK_LIST_ITEM,
+    LP_BLOCK_CAPTION,       /* "Figure 3 …", "Table 2 …"                                               */
+    LP_BLOCK_HEADER,        /* running header at the top of the page                                    */
+    LP_BLOCK_FOOTER,        /* running footer, page number                                              */
+    LP_BLOCK_TABLE_CELL     /* a cell's text; a cell may have several blocks (wrapped lines)            */
+} lp_block_kind;
+
+typedef struct lp_text_block {
+    uint32_t size;
+    lp_block_kind kind;
+    int level;              /* headings: 1 (largest) to 6                                               */
+    int first, count;       /* characters                                                               */
+    double x0, y0, x1, y1;  /* page units                                                               */
+    double font_size;       /* the most common in the block                                             */
+    int bold, italic;       /* most of its characters                                                   */
+    int table, row, col;    /* table cells: the page's table, row and column from 0; -1 otherwise       */
+    int element;            /* tagged documents: the structure element (lp_structure_get), -1 when none */
+    int rtl;                /* most of its lines run right to left (Arabic, Hebrew)                      */
+} lp_text_block;
+
+LP_API int lp_text_block_count(const lp_text* text);
+LP_API void lp_text_block_init(lp_text_block* block);
+LP_API lp_status lp_text_get_block(const lp_text* text, int index, lp_text_block* out);
+/* A range as plain text: lines joined with spaces, words broken at a line end joined. Like lp_text_utf8. */
+LP_API size_t lp_text_plain(const lp_text* text, int index, int count, char* buf, size_t cap);
+
+enum { LP_MARKDOWN_HEADERS_FOOTERS = 1 };
+/* The page as Markdown (headings, lists, bold and italic). Like lp_text_utf8. */
+LP_API size_t lp_text_markdown(const lp_text* text, uint32_t flags, char* buf, size_t cap);
+/* The page as JSON: {"page", "width", "height", "rotate", "body_font_size", "blocks": [{"kind", "level",
+   "first", "count", "bbox", "font_size", "bold", "italic", "rtl", "text"}]}. Like lp_text_utf8. */
+LP_API size_t lp_text_json(const lp_text* text, char* buf, size_t cap);
+/* The character at page point (x, y), else the nearest within tolerance page units; -1 when none. */
+LP_API int lp_text_hit(const lp_text* text, double x, double y, double tolerance);
+/* The word around index: its first character and length (0 when index is not in a word). */
+LP_API int lp_text_word(const lp_text* text, int index, int* first);
+/* Quads covering characters [index, index + count), one per line, or one per piece of a line where
+   right-to-left and left-to-right text mix. Returns how many there are; writes up to cap of them. */
+LP_API int lp_text_selection(const lp_text* text, int index, int count, lp_quad* quads, int cap);
+
+typedef struct lp_search_options {
+    uint32_t size;
+    int match_case;       /* default 0                                                                  */
+    int match_diacritics; /* default 0: "e" also finds "é"                                              */
+    int whole_word;       /* default 0                                                                  */
+} lp_search_options;
+
+LP_API void lp_search_options_init(lp_search_options* options);
+/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space and a
+   hyphen that breaks a word across lines is skipped. Returns 1 and the match, or 0. options may be NULL. */
+LP_API int lp_text_find(const lp_text* text, const char* query, const lp_search_options* options, int start,
+                        int* match_index, int* match_count);
+/* The text around characters [index, index + count) on one line: about context characters on each side,
+   cut at words and marked "…" where cut. *match_offset and *match_length (may be NULL) locate the range in
+   it, in bytes. Like lp_text_utf8. */
+LP_API size_t lp_text_snippet(const lp_text* text, int index, int count, int context, char* buf, size_t cap,
+                              int* match_offset, int* match_length);
+/* Called for each match, in page order. Indices are those of lp_page_text for that page. Nonzero stops. */
+typedef int (*lp_search_found)(void* user, int page, int match_index, int match_count);
+/* Searches pages first .. last (inclusive; last < 0 means the last page). LP_ERR_CANCELLED when cancel
+   fired. Thread-safe like lp_page_load: run it on a worker. */
+LP_API lp_status lp_document_search(lp_document* doc, const char* query, const lp_search_options* options,
+                                    int first, int last, lp_search_found found, void* user, lp_cancel* cancel);
+/* Chunks: the text of pages first..last (last < 0: to the end) in pieces for indexing, in reading order. */
+enum {
+    LP_CHUNK_BLOCKS = 0,     /* one per block (lp_text_get_block); a table is one                          */
+    LP_CHUNK_SECTIONS = 1    /* one per section: from a heading to the next, across pages                  */
+};
+typedef struct lp_chunk_options {
+    uint32_t size;
+    int mode;                /* LP_CHUNK_*                                                                 */
+    int max_chars;           /* 0: no limit. Sections are cut between blocks, longer blocks between words   */
+    int markdown;            /* the text as Markdown                                                       */
+    int headers_footers;     /* include running headers and footers                                        */
+} lp_chunk_options;
+
+typedef struct lp_chunk {
+    uint32_t size;
+    const char* text;
+    const char* headings;    /* the headings it is under, outermost first, joined with " > "               */
+    int kind;                /* LP_CHUNK_BLOCKS: the lp_block_kind; LP_CHUNK_SECTIONS: -1                   */
+    int level;               /* the heading level of a heading block or of the section's heading; 0 none   */
+    int first_page, first_char;  /* where it starts: lp_page_text indices                                  */
+    int last_page, end_char;     /* where it ends: one past its last character on last_page                */
+    int continued;           /* a later piece of a section or block cut at max_chars; a block's pieces all  */
+                             /* refer to the whole block                                                    */
+} lp_chunk;
+
+LP_API void lp_chunk_options_init(lp_chunk_options* options);
+/* The chunk and its strings are valid during the call only. Nonzero stops. */
+typedef int (*lp_chunk_found)(void* user, const lp_chunk* chunk);
+LP_API lp_status lp_document_chunks(lp_document* doc, const lp_chunk_options* options, int first, int last,
+                                    lp_chunk_found found, void* user, lp_cancel* cancel);
+
+/* Like lp_document_search, with a snippet of each match (lp_text_snippet with context characters); the
+   snippet is valid during the call only. */
+typedef int (*lp_search_snippet_found)(void* user, int page, int match_index, int match_count, const char* snippet,
+                                       int match_offset, int match_length);
+LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query, const lp_search_options* options,
+                                             int first, int last, int context, lp_search_snippet_found found,
+                                             void* user, lp_cancel* cancel);
+
+/* ---- navigation ------------------------------------------------------------------------------------- */
+
+typedef enum lp_fit {
+    LP_FIT_NONE = 0, /* no view given: show the page                                                       */
+    LP_FIT_XYZ,      /* left, top, zoom                                                                     */
+    LP_FIT_PAGE,     /* the whole page                                                                      */
+    LP_FIT_H,        /* the page width, top at 'top'                                                        */
+    LP_FIT_V,        /* the page height, left at 'left'                                                     */
+    LP_FIT_RECT,     /* the rectangle left, bottom, right, top                                              */
+    LP_FIT_BOX,      /* the bounding box of the page content                                                */
+    LP_FIT_BOX_H,
+    LP_FIT_BOX_V
+} lp_fit;
+
+typedef enum lp_action_kind {
+    LP_ACTION_NONE = 0,
+    LP_ACTION_GOTO,       /* a page of this document                                                       */
+    LP_ACTION_URI,        /* uri                                                                            */
+    LP_ACTION_REMOTE,     /* a page (page, or the named destination 'name') of another document, 'file'     */
+    LP_ACTION_LAUNCH,     /* open 'file'                                                                    */
+    LP_ACTION_NAMED,      /* 'name': NextPage, PrevPage, FirstPage, LastPage, …                             */
+    LP_ACTION_JAVASCRIPT, /* a script; not run by the engine                                                */
+    LP_ACTION_OTHER       /* 'name' is the action type                                                     */
+} lp_action_kind;
+
+/* Strings belong to the object the action came from and live as long as it; NULL when absent. */
+typedef struct lp_action {
+    uint32_t size;
+    lp_action_kind kind;
+    int page;       /* 0-based; -1 when unknown                                                           */
+    lp_fit fit;
+    double left, top, right, bottom, zoom; /* page units; NaN when the view leaves them unchanged          */
+    const char* uri;
+    const char* file;
+    const char* name;
+    int new_window;
+} lp_action;
+
+LP_API void lp_action_init(lp_action* action);
+
+/* The outline (bookmarks), in pre-order. Empty when the document has none. */
+typedef struct lp_outline lp_outline;
+
+typedef struct lp_outline_item {
+    uint32_t size;
+    const char* title;  /* lives as long as the outline                                                    */
+    int depth;          /* 0 at the top level                                                              */
+    int parent;         /* index of the parent item, -1 at the top level                                   */
+    int next;           /* index of the next sibling, -1 for the last                                      */
+    int child_count;    /* children follow their parent directly                                           */
+    int open;           /* shown expanded by default                                                       */
+    int bold, italic;
+    float color[3];     /* RGB, 0..1                                                                       */
+} lp_outline_item;
+
+LP_API lp_status lp_document_outline(lp_document* doc, lp_outline** out);
+LP_API void lp_outline_close(lp_outline* outline);
+LP_API int lp_outline_count(const lp_outline* outline);
+LP_API void lp_outline_item_init(lp_outline_item* item);
+LP_API lp_status lp_outline_get(const lp_outline* outline, int index, lp_outline_item* out);
+LP_API lp_status lp_outline_action(const lp_outline* outline, int index, lp_action* out);
+
+/* The link annotations of a page, in drawing order. */
+typedef struct lp_links lp_links;
+
+typedef struct lp_link {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the active rectangle, page units                                            */
+    int quad_count;        /* quadrilaterals that refine the area, from lp_link_quads                      */
+} lp_link;
+
+LP_API lp_status lp_page_links(const lp_page* page, lp_links** out);
+LP_API void lp_links_close(lp_links* links);
+LP_API int lp_links_count(const lp_links* links);
+LP_API void lp_link_init(lp_link* link);
+LP_API lp_status lp_links_get(const lp_links* links, int index, lp_link* out);
+LP_API lp_status lp_links_action(const lp_links* links, int index, lp_action* out);
+/* Copies up to cap quadrilaterals of a link; returns how many it has. */
+LP_API int lp_links_quads(const lp_links* links, int index, lp_quad* quads, int cap);
+/* The topmost link containing the point (page units), or -1. */
+LP_API int lp_links_hit(const lp_links* links, double x, double y);
+
+/* Resolves a named destination: LP_ACTION_GOTO with its page and view. LP_ERR_ARGUMENT when not found. */
+LP_API lp_status lp_document_find_dest(lp_document* doc, const char* name, lp_action* out);
+
+/* The label of a page ("iv", "A-3", …) into buf, NUL-terminated and truncated to cap. Returns the bytes
+   the label needs without the NUL; 0 when the document defines no label for the page. */
+LP_API size_t lp_document_page_label(lp_document* doc, int index, char* buf, size_t cap);
+/* The first page whose label is 'label', or -1. */
+LP_API int lp_document_page_from_label(lp_document* doc, const char* label);
+
+/* ---- layers (optional content) ---------------------------------------------------------------------- */
+
+/* The document's layers with a visibility state of their own, initially that of LP_INTENT_VIEW. Pass
+   it in lp_render_params to render with that state; the pages need not be loaded again. A layers object
+   may be changed while pages render with it: each render uses the state it finds when it starts. */
+LP_API lp_status lp_document_layers(lp_document* doc, lp_layers** out);
+LP_API void lp_layers_close(lp_layers* layers);
+LP_API int lp_layers_count(const lp_layers* layers);
+
+typedef struct lp_layer {
+    uint32_t size;
+    const char* name;  /* lives as long as the layers object                                             */
+    int visible;       /* in this object's current state                                                 */
+    int locked;        /* the document asks viewers not to let the user change it                        */
+} lp_layer;
+
+LP_API void lp_layer_init(lp_layer* layer);
+LP_API lp_status lp_layers_get(const lp_layers* layers, int index, lp_layer* out);
+/* Turning a layer on turns off the others of its radio-button groups. */
+LP_API lp_status lp_layers_set_visible(lp_layers* layers, int index, int visible);
+
+/* The layer panel as the document presents it: layers and labels, nested. */
+typedef struct lp_layer_row {
+    uint32_t size;
+    int layer;         /* layer index, or -1 for a label                                                 */
+    const char* label; /* for a label; NULL for a layer                                                  */
+    int depth;
+} lp_layer_row;
+
+LP_API void lp_layer_row_init(lp_layer_row* row);
+LP_API int lp_layers_row_count(const lp_layers* layers);
+LP_API lp_status lp_layers_get_row(const lp_layers* layers, int row, lp_layer_row* out);
+
+/* Alternate configurations the document defines (e.g. "Print", "Night"). */
+LP_API int lp_layers_config_count(const lp_layers* layers);
+LP_API const char* lp_layers_config_name(const lp_layers* layers, int config);
+/* Sets the state to a configuration, with its automatic states for the object's intent; -1: the default one. */
+LP_API lp_status lp_layers_apply_config(lp_layers* layers, int config);
+/* Sets the object's intent (lp_intent; initially LP_INTENT_VIEW) and the state to the default configuration
+   with the automatic states for the intent's event. Layers may be changed afterwards as before. */
+LP_API lp_status lp_layers_apply_intent(lp_layers* layers, int intent);
+
+/* ---- annotations and attachments ------------------------------------------------------------------- */
+
+/* Every annotation of a page as data, in drawing order. Strings live as long as the annots object; empty
+   strings are "" (never NULL). */
+typedef struct lp_annots lp_annots;
+
+enum {
+    LP_ANNOT_HIDDEN = 2,    /* annotation flags (/F) of interest to a reader                             */
+    LP_ANNOT_PRINT = 4,
+    LP_ANNOT_NO_VIEW = 32,
+    LP_ANNOT_READ_ONLY = 64,
+    LP_ANNOT_LOCKED = 128
+};
+
+typedef struct lp_annot {
+    uint32_t size;
+    const char* type;      /* "Text", "Highlight", "Underline", "StrikeOut", "FreeText", "Ink", "Popup",  */
+                           /* "FileAttachment", "Link", "Widget", …                                       */
+    double x0, y0, x1, y1; /* page units                                                                  */
+    const char* contents;  /* the comment text                                                            */
+    const char* author;
+    const char* subject;
+    const char* name;      /* unique name within the page (/NM)                                           */
+    const char* modified;  /* dates as written: "D:20240131120000+01'00'"                                 */
+    const char* created;
+    const char* state;     /* a review state set by a reply: "Accepted", "Rejected", "Completed", …       */
+    const char* state_model; /* "Review" or "Marked"                                                     */
+    int in_reply_to;       /* index of the annotation this one replies to; -1 when none                   */
+    int reply_is_group;    /* grouped with in_reply_to rather than replying to it                         */
+    int popup;             /* index of its popup annotation; -1 when none                                 */
+    int parent;            /* for a popup: index of the annotation it shows; -1 otherwise                 */
+    uint32_t flags;        /* LP_ANNOT_*                                                                  */
+    int has_color;
+    float color[3];        /* RGB, 0..1                                                                   */
+    float opacity;
+    int quad_count;        /* text markup quadrilaterals, from lp_annots_quads                            */
+    int has_file;          /* a file attachment: file_name, file_size and lp_annots_file                  */
+    const char* file_name;
+    int64_t file_size;     /* as declared; -1 when not given                                              */
+} lp_annot;
+
+LP_API lp_status lp_page_annots(const lp_page* page, lp_annots** out);
+LP_API void lp_annots_close(lp_annots* annots);
+LP_API int lp_annots_count(const lp_annots* annots);
+LP_API void lp_annot_init(lp_annot* annot);
+LP_API lp_status lp_annots_get(const lp_annots* annots, int index, lp_annot* out);
+LP_API int lp_annots_quads(const lp_annots* annots, int index, lp_quad* quads, int cap);
+/* The attached file's contents: copies up to cap bytes and returns the full size; -1 when there is no file
+   or it cannot be read. */
+LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, size_t cap);
+
+/* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
+   lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
+   creates and a save keeps. A document repaired on opening takes edits but only lp_document_save_copy saves them. An encrypted document is
+   saved encrypted, with its password and permissions; opened without the owner password it takes only the
+   edits its permissions allow: annotations with "modify annotations", field values with that or "fill in
+   forms" (LP_ERR_READ_ONLY otherwise). */
+enum { LP_INK_NORMAL = 0, LP_INK_MULTIPLY = 1 };  /* blend: a pen, or a highlighter */
+enum { LP_ANNOT_ID_MAX = 64 };                    /* bytes an id needs, with its terminating zero */
+
+typedef struct lp_ink_style {
+    uint32_t size;
+    float color[3];  /* RGB, 0..1                                                                      */
+    float width;     /* page units                                                                     */
+    float opacity;   /* 0..1                                                                           */
+    int blend;       /* LP_INK_NORMAL or LP_INK_MULTIPLY                                               */
+} lp_ink_style;
+
+typedef struct lp_ink_stroke {
+    const float* points; /* x, y pairs in page units (the space of lp_annot's rectangle)                */
+    const float* widths; /* one width per point (pen pressure), or NULL for the style's width           */
+    int count;           /* points                                                                     */
+} lp_ink_stroke;
+
+LP_API void lp_ink_style_init(lp_ink_style* style);
+/* Adds an ink annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_ink(lp_document* doc, int page, const lp_ink_stroke* strokes, int stroke_count,
+                                     const lp_ink_style* style, char* id, size_t cap);
+/* Draws an ink annotation again with another style (pressure kept, relative to the width). */
+LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const char* id, const lp_ink_style* style);
+/* Removes an annotation, with its popup, from a page. */
+LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
+
+/* Markup annotations other than ink, with their appearances. */
+enum {
+    LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */
+    LP_MARKUP_UNDERLINE = 2,
+    LP_MARKUP_STRIKEOUT = 3,
+    LP_MARKUP_SQUIGGLY = 4,
+    LP_MARKUP_NOTE = 5,      /* a sticky note: points holds its icon's top-left corner                        */
+    LP_MARKUP_FREE_TEXT = 6, /* text shown on the page: rectangle, text, font_size                           */
+    LP_MARKUP_LINE = 7,      /* points: its two ends                                                         */
+    LP_MARKUP_SQUARE = 8,    /* rectangle                                                                    */
+    LP_MARKUP_CIRCLE = 9,    /* rectangle: the ellipse inscribed in it                                       */
+    LP_MARKUP_POLYGON = 10,  /* points: the vertices (3 or more)                                             */
+    LP_MARKUP_POLYLINE = 11, /* points: the vertices (2 or more)                                             */
+    LP_MARKUP_STAMP = 12     /* rectangle and text                                                           */
+};
+enum { LP_LINE_END_NONE = 0, LP_LINE_END_OPEN_ARROW, LP_LINE_END_CLOSED_ARROW, LP_LINE_END_CIRCLE, LP_LINE_END_SQUARE };
+
+typedef struct lp_markup {
+    uint32_t size;
+    int kind;                /* LP_MARKUP_*                                                                  */
+    const lp_quad* quads;    /* text markup: the text's quads, as lp_text_quads gives them                  */
+    int quad_count;
+    const float* points;     /* x, y pairs in page units                                                     */
+    int point_count;
+    double x0, y0, x1, y1;   /* the rectangle, page units                                                    */
+    float color[3];          /* RGB 0..1: the mark, the line or border, the text                             */
+    float opacity;           /* 0..1                                                                         */
+    float width;             /* lines and borders, page units (0: no border on free text and stamps)         */
+    int has_fill;            /* shapes, closed line endings, free text: filled with fill                     */
+    float fill[3];
+    int line_start, line_end; /* LP_LINE_END_*, lines and polylines                                          */
+    float font_size;         /* free text                                                                    */
+    const char* text;        /* free text and stamp: the text shown (UTF-8; drawn in Helvetica, characters   */
+                             /* outside Windows-1252 as '?')                                                 */
+    const char* contents;    /* the comment (UTF-8), or NULL                                                 */
+    const char* author;      /* or NULL                                                                      */
+} lp_markup;
+
+/* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text),
+   opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved". */
+LP_API void lp_markup_init(lp_markup* markup, int kind);
+/* Adds a markup annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
+LP_API lp_status lp_document_add_markup(lp_document* doc, int page, const lp_markup* markup, char* id, size_t cap);
+/* Replaces a markup annotation's shape, style and texts (the kind stays the same); its id, replies, popup and
+   creation date are kept. */
+LP_API lp_status lp_document_set_markup(lp_document* doc, int page, const char* id, const lp_markup* markup);
+/* Sets the comment (/Contents, UTF-8) of any annotation of the page; NULL or "" removes it. */
+LP_API lp_status lp_document_set_annot_contents(lp_document* doc, int page, const char* id, const char* contents);
+
+enum { LP_SAVE_APPEND = 1, LP_SAVE_DECRYPT = 2 };
+/* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are
+   appended, so signatures stay valid. The file the document was opened from is appended to in place
+   (LP_ERR_IO if it changed on disk); any other path gets the whole file. The document then stands for the
+   file written. */
+LP_API lp_status lp_document_save(lp_document* doc, const char* path);
+/* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
+   size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
+LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
+   cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier
+   revisions and the signatures over them are not kept. An encrypted document stays encrypted with its
+   passwords and permissions unless 'flags' has LP_SAVE_DECRYPT. The document keeps standing for the file it
+   was opened from, with its edits unsaved there. */
+LP_API lp_status lp_document_save_copy(lp_document* doc, const char* path, uint32_t flags);
+
+/* Files attached to the document itself. */
+typedef struct lp_attachments lp_attachments;
+
+typedef struct lp_attachment {
+    uint32_t size;
+    const char* name;
+    const char* description;
+    const char* mime;      /* e.g. "application/pdf"; "" when not given                                  */
+    const char* created;
+    const char* modified;
+    int64_t file_size;     /* as declared; -1 when not given                                              */
+} lp_attachment;
+
+LP_API lp_status lp_document_attachments(lp_document* doc, lp_attachments** out);
+LP_API void lp_attachments_close(lp_attachments* attachments);
+LP_API int lp_attachments_count(const lp_attachments* attachments);
+LP_API void lp_attachment_init(lp_attachment* attachment);
+LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index, lp_attachment* out);
+/* Like lp_annots_file. */
+LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
+
+/* ---- fonts ------------------------------------------------------------------------------------------ */
+
+/* The fonts the document refers to, each font object once, in the order first found: those named in the
+   resources of its pages, of the form XObjects, patterns, soft masks and Type3 fonts these reach, of its
+   annotations' appearance streams, and of the form's default resources. The resources are read, not the
+   content: a font named there but never drawn is listed too. Strings live as long as the list; empty strings
+   are "" (never NULL). */
+typedef struct lp_fonts lp_fonts;
+
+typedef enum lp_font_type {
+    LP_FONT_TYPE_UNKNOWN = 0, /* no /Subtype, or one not listed here                                         */
+    LP_FONT_TYPE_TYPE1,       /* Type 1, compact (CFF) Type 1 included                                       */
+    LP_FONT_TYPE_MMTYPE1,     /* multiple master                                                             */
+    LP_FONT_TYPE_TRUETYPE,
+    LP_FONT_TYPE_TYPE3,       /* glyphs drawn by content streams                                             */
+    LP_FONT_TYPE_TYPE0,       /* composite, with a missing or unknown descendant font                       */
+    LP_FONT_TYPE_CID_TYPE0,   /* composite, CFF-based (CIDFontType0)                                         */
+    LP_FONT_TYPE_CID_TYPE2,   /* composite, TrueType-based (CIDFontType2)                                    */
+    LP_FONT_TYPE_OPENTYPE     /* embedded as an OpenType program (FontFile3 /OpenType), simple or composite  */
+} lp_font_type;
+
+typedef struct lp_font {
+    uint32_t size;
+    const char* name;         /* /BaseFont without the subset prefix; "" when the font names none          */
+    int subset;               /* the name has a subset prefix ("ABCDEF+"): only the glyphs used are embedded */
+    lp_font_type type;
+    int composite;            /* a Type0 font                                                                */
+    int embedded;             /* the font program is in the file; always for Type3 fonts                     */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+                              /* "" when embedded                                                            */
+    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
+                              /* text is not drawn                                                           */
+    const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
+                              /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
+    int page;                 /* the first page that refers to it; -1 when only the form's default resources */
+} lp_font;
+
+/* Reads the resources of every page, without loading the pages: run it on a worker. LP_ERR_CANCELLED when
+   cancel (may be NULL) fired. */
+LP_API lp_status lp_document_fonts(lp_document* doc, lp_cancel* cancel, lp_fonts** out);
+LP_API void lp_fonts_close(lp_fonts* fonts);
+LP_API int lp_fonts_count(const lp_fonts* fonts);
+LP_API void lp_font_init(lp_font* font);
+LP_API lp_status lp_fonts_get(const lp_fonts* fonts, int index, lp_font* out);
+
+/* ---- form report: XFA and scripts ------------------------------------------------------------------- */
+
+enum {
+    LP_XFA_NONE = 0,    /* no XFA form                                                                    */
+    LP_XFA_HYBRID = 1,  /* XFA together with AcroForm fields and pages that show them: the document is     */
+                        /* shown and filled through its AcroForm fields                                    */
+    LP_XFA_ONLY = 2     /* dynamic XFA (/NeedsRendering) or XFA without AcroForm fields: the pages hold     */
+                        /* only what a reader without XFA shows, often a "please wait" message             */
+};
+
+typedef struct lp_form_info {
+    uint32_t size;
+    int xfa;               /* LP_XFA_*                                                                    */
+    int needs_rendering;   /* the document asks to be drawn from its XFA form                             */
+    int has_calculations;  /* fields whose values a script computes (calculate actions, calculation order) */
+    int has_scripts;       /* fields with keystroke, format or validate JavaScript                         */
+    int field_count;       /* AcroForm fields that hold a value (not their parents)                        */
+    int has_document_scripts; /* other JavaScript: document-level scripts, the open action, document and     */
+                              /* page actions, annotation and button actions, bookmarks; with or without a   */
+                              /* form                                                                        */
+} lp_form_info;
+
+/* The engine does not run JavaScript: with has_calculations, computed values in the file may be stale; with
+   has_scripts, formatting and checks of values are not applied; with has_document_scripts, what those scripts
+   do (on opening, on clicks) does not happen. */
+LP_API void lp_form_info_init(lp_form_info* info);
+LP_API lp_status lp_document_form_info(lp_document* doc, lp_form_info* out);
+
+/* ---- form fields ------------------------------------------------------------------------------------ */
+
+/* The document's interactive form fields as data, in tree order. Strings live as long as the form object;
+   empty strings are "" (never NULL). */
+typedef struct lp_form lp_form;
+
+typedef enum lp_field_type {
+    LP_FIELD_UNKNOWN = 0,
+    LP_FIELD_TEXT,
+    LP_FIELD_CHECKBOX,
+    LP_FIELD_RADIO,
+    LP_FIELD_BUTTON,    /* a push button                                                                 */
+    LP_FIELD_COMBO,
+    LP_FIELD_LIST,
+    LP_FIELD_SIGNATURE
+} lp_field_type;
+
+enum {                  /* some of the field flags (/Ff)                                                 */
+    LP_FIELD_READ_ONLY = 1,
+    LP_FIELD_REQUIRED = 2,
+    LP_FIELD_NO_EXPORT = 4,
+    LP_FIELD_MULTILINE = 1 << 12,
+    LP_FIELD_PASSWORD = 1 << 13,
+    LP_FIELD_MULTISELECT = 1 << 21
+};
+
+typedef struct lp_field {
+    uint32_t size;
+    const char* name;          /* fully qualified, e.g. "applicant.address.city"                          */
+    const char* label;         /* the name shown to users (/TU); "" when not given                        */
+    lp_field_type type;
+    uint32_t flags;
+    const char* value;         /* the first value; "" when none. A check box or radio group: the state    */
+                               /* name of the button that is on ("Off" when none)                         */
+    int value_count;           /* several for a list with more than one selection                        */
+    const char* default_value;
+    int option_count;          /* choices of a combo box or list                                          */
+    int widget_count;          /* places the field appears                                                */
+    int max_length;            /* text fields; -1 when not limited                                        */
+    int is_signed;             /* a signature field with a signature                                      */
+    int has_calculation;       /* a script computes its value (calculate action); not run by the engine   */
+    int has_scripts;           /* keystroke, format or validate JavaScript; not run by the engine         */
+} lp_field;
+
+typedef struct lp_field_widget {
+    uint32_t size;
+    int page;                  /* 0-based; -1 when not found                                              */
+    double x0, y0, x1, y1;     /* page units                                                              */
+    const char* on_state;      /* a check box or radio button: its state name when on                     */
+    int on;                    /* it is on                                                                */
+} lp_field_widget;
+
+LP_API lp_status lp_document_form(lp_document* doc, lp_form** out);
+LP_API void lp_form_close(lp_form* form);
+LP_API int lp_form_count(const lp_form* form);
+LP_API void lp_field_init(lp_field* field);
+LP_API lp_status lp_form_get(const lp_form* form, int index, lp_field* out);
+/* The k-th value of a field; NULL when out of range. */
+LP_API const char* lp_form_value(const lp_form* form, int index, int k);
+LP_API lp_status lp_form_option(const lp_form* form, int index, int k, const char** export_value,
+                                const char** display);
+LP_API void lp_field_widget_init(lp_field_widget* widget);
+LP_API lp_status lp_form_widget(const lp_form* form, int index, int k, lp_field_widget* out);
+
+/* Sets a field's value by its fully qualified name and draws its widgets again; the document becomes dirty.
+   A text field takes the text (UTF-8; cut to its maximum length); a check box or radio group the state name of
+   the button to turn on, or "Off" (or "" or NULL) for none; a combo box or list an option's export value or
+   display text, or any text for an editable combo box; "" or NULL clears it. Scripts are not run: a value a
+   script would compute or reformat is not updated. Read-only fields can be set too. LP_ERR_ARGUMENT for an
+   unknown field or a value the field does not take, LP_ERR_UNSUPPORTED for push buttons and signatures. */
+LP_API lp_status lp_document_set_field(lp_document* doc, const char* name, const char* value);
+/* Several values: a list that allows several selections (LP_FIELD_MULTISELECT). count 0 clears the field. */
+LP_API lp_status lp_document_set_field_values(lp_document* doc, const char* name, const char* const* values,
+                                              int count);
+
+/* ---- signatures ------------------------------------------------------------------------------------- */
+
+/* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
+   Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+   list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
+   ordered by the revision they sign; those that sign none come last. */
+typedef struct lp_signatures lp_signatures;
+
+typedef enum lp_signature_kind {
+    LP_SIGNATURE_APPROVAL = 0,
+    LP_SIGNATURE_CERTIFICATION,  /* DocMDP: limits what later revisions may change                       */
+    LP_SIGNATURE_USAGE_RIGHTS,   /* /Perms /UR3: enables features in some viewers                        */
+    LP_SIGNATURE_TIMESTAMP       /* a document time stamp                                                */
+} lp_signature_kind;
+
+typedef enum lp_signature_source {
+    LP_SIGNATURE_FROM_FIELD = 0, /* a signature field of the form                                        */
+    LP_SIGNATURE_FROM_PAGE,      /* a signature widget on a page that the form does not list             */
+    LP_SIGNATURE_FROM_PERMS      /* only in the catalog's /Perms                                          */
+} lp_signature_source;
+
+enum {                           /* what revisions after the signed one changed                           */
+    LP_SIGNATURE_CHANGED_FORM = 1,         /* field values, fields added or removed                      */
+    LP_SIGNATURE_CHANGED_ANNOTATIONS = 2,  /* annotations other than form widgets                        */
+    LP_SIGNATURE_CHANGED_SIGNATURES = 4,   /* signature fields, their values and appearances              */
+    LP_SIGNATURE_CHANGED_DSS = 8,          /* validation data (document security store)                  */
+    LP_SIGNATURE_CHANGED_CONTENT = 16,     /* page contents, resources, sizes or the page tree           */
+    LP_SIGNATURE_CHANGED_OTHER = 32
+};
+
+typedef enum lp_signature_verdict {
+    LP_SIGNATURE_UNCHANGED = 0,  /* nothing changed after it (or it signs no revision)                   */
+    LP_SIGNATURE_CHANGED_ALLOWED,/* only what its kind, or the document's certification, permits          */
+    LP_SIGNATURE_CHANGED_NOT_ALLOWED
+} lp_signature_verdict;
+
+typedef struct lp_signature {
+    uint32_t size;
+    lp_signature_kind kind;
+    lp_signature_source source;
+    const char* field_name;    /* fully qualified; "" for /Perms                                          */
+    int is_signed;             /* the field has a signature value                                         */
+    const char* signer;        /* /Name, else the common name of the signing certificate                  */
+    const char* time;          /* /M as written, else the CMS signing time as "D:YYYYMMDDHHmmSSZ"        */
+    const char* reason;
+    const char* location;
+    const char* contact;
+    const char* filter;        /* e.g. "Adobe.PPKLite"                                                    */
+    const char* sub_filter;    /* e.g. "adbe.pkcs7.detached", "ETSI.CAdES.detached"                       */
+    int mdp_level;             /* certification: 1 no changes, 2 form filling and signing, 3 also        */
+                               /* annotations; 0 otherwise                                                */
+    int widget_count;
+    int revision;              /* 0-based revision the byte range ends with; -1 when none                 */
+    int byte_range_ok;         /* two ranges from the file start around the /Contents string             */
+    int covers_revision;       /* byte_range_ok and it ends where a revision ends                          */
+    uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
+    lp_signature_verdict verdict;
+} lp_signature;
+
+typedef struct lp_signature_widget {
+    uint32_t size;
+    int page;                  /* 0-based; -1 when not found                                              */
+    double x0, y0, x1, y1;     /* page units                                                              */
+    int visible;               /* a non-empty rectangle, not hidden                                       */
+} lp_signature_widget;
+
+LP_API lp_status lp_document_signatures(lp_document* doc, lp_signatures** out);
+LP_API void lp_signatures_close(lp_signatures* sigs);
+LP_API int lp_signatures_count(const lp_signatures* sigs);
+/* Revisions of the document: 1 plus the incremental updates; 0 when they could not be read. */
+LP_API int lp_signatures_revision_count(const lp_signatures* sigs);
+LP_API void lp_signature_init(lp_signature* sig);
+LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_signature* out);
+LP_API void lp_signature_widget_init(lp_signature_widget* widget);
+LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
+
+/* ---- revisions -------------------------------------------------------------------------------------- */
+
+/* The document's revisions: the original and one per incremental update, oldest first. A revision is the file
+   from its start up to the end of an update; lp_signature.revision gives the revision a signature signs.
+   A file whose cross-reference was rebuilt, or whose chain of updates cannot be followed, has none. */
+typedef struct lp_revisions lp_revisions;
+
+typedef struct lp_revision {
+    uint32_t size;
+    uint64_t length;   /* bytes of the file up to the end of the revision                            */
+    int objects;       /* objects the revision writes                                                */
+    int freed;         /* objects the revision marks free                                            */
+} lp_revision;
+
+LP_API lp_status lp_document_revisions(lp_document* doc, lp_revisions** out);
+LP_API void lp_revisions_close(lp_revisions* revs);
+LP_API int lp_revisions_count(const lp_revisions* revs);
+LP_API void lp_revision_init(lp_revision* rev);
+LP_API lp_status lp_revisions_get(const lp_revisions* revs, int index, lp_revision* out);
+/* Opens the document as it was at revision 'index' (from lp_document_revisions): its own document, which reads
+   the bytes of 'doc' and keeps it alive until it is closed. password as for lp_document_open_file. */
+LP_API lp_status lp_document_open_revision(lp_document* doc, int index, const char* password, lp_document** out);
+
+/* ---- metadata --------------------------------------------------------------------------------------- */
+
+/* A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+   "CreationDate", "ModDate", or any other key) into buf, like lp_document_page_label. Dates are returned as
+   written, e.g. "D:20240131120000+01'00'". */
+LP_API size_t lp_document_metadata(lp_document* doc, const char* key, char* buf, size_t cap);
+/* The XMP metadata packet of the document, like lp_document_page_label; 0 when there is none. */
+LP_API size_t lp_document_xmp(lp_document* doc, char* buf, size_t cap);
+
+/* ---- logical structure (tagged PDF) ------------------------------------------------------------------ */
+
+typedef struct lp_structure lp_structure;
+
+/* The structure tree; empty (count 0) when the document is not tagged. */
+LP_API lp_status lp_document_structure(lp_document* doc, lp_structure** out);
+LP_API void lp_structure_close(lp_structure* structure);
+/* Nonzero when the document says it is tagged (/MarkInfo /Marked). */
+LP_API int lp_structure_marked(const lp_structure* structure);
+LP_API int lp_structure_count(const lp_structure* structure);
+
+/* Elements in depth-first order. Strings live as long as the structure; "" when absent. */
+typedef struct lp_struct_element {
+    uint32_t size;
+    const char* type;        /* as in the file ("H1", "P", "Figure", or a custom type)                      */
+    const char* role;        /* the standard type it maps to; "" when none                                  */
+    const char* title;
+    const char* alt;         /* alternate description (figures, formulas)                                   */
+    const char* actual_text; /* replacement text                                                            */
+    const char* expansion;   /* of an abbreviation                                                          */
+    const char* id;
+    const char* lang;        /* own or inherited                                                            */
+    int parent;              /* -1 at the top                                                               */
+    int depth;
+    int page;                /* -1 when not known                                                           */
+    int item_count;
+    int has_bbox;
+    double x0, y0, x1, y1;   /* layout bounding box, when has_bbox                                          */
+} lp_struct_element;
+
+LP_API void lp_struct_element_init(lp_struct_element* element);
+LP_API lp_status lp_structure_get(const lp_structure* structure, int index, lp_struct_element* out);
+
+typedef enum lp_struct_item_kind {
+    LP_STRUCT_ELEMENT = 0,   /* a child element                                                             */
+    LP_STRUCT_CONTENT,       /* marked content: the characters (lp_text_char.mcid) and images of a page     */
+    LP_STRUCT_OBJECT         /* an object, such as an annotation                                            */
+} lp_struct_item_kind;
+
+/* An element's children in order. */
+typedef struct lp_struct_item {
+    uint32_t size;
+    lp_struct_item_kind kind;
+    int element;             /* LP_STRUCT_ELEMENT                                                           */
+    int page;                /* LP_STRUCT_CONTENT, LP_STRUCT_OBJECT; -1 when not known                      */
+    int mcid;                /* LP_STRUCT_CONTENT                                                           */
+    int in_form;             /* LP_STRUCT_CONTENT inside a form XObject: not matched by page text           */
+    uint32_t object;         /* LP_STRUCT_OBJECT: object number                                             */
+} lp_struct_item;
+
+LP_API void lp_struct_item_init(lp_struct_item* item);
+LP_API lp_status lp_structure_get_item(const lp_structure* structure, int element, int index, lp_struct_item* out);
+
+/* ---- tools for AI agents ---------------------------------------------------------------------------- */
+
+/* A catalogue of read-only tools over one document, for an AI agent: an application lists them to its model
+   and runs the calls the model makes. Tools: document_info, outline, page_text, search, page_layout,
+   region_image, annotations, chunks. Pages are numbered from 1 in arguments and results.
+
+   The catalogue as a JSON array of {"name", "description", "inputSchema", "annotations"} (the shape of a
+   Model Context Protocol tool). Like lp_text_utf8. */
+LP_API size_t lp_tools_json(char* buf, size_t cap);
+
+typedef struct lp_tool_result lp_tool_result;
+
+/* Runs the tool 'name' with 'arguments', a JSON object (NULL or "" for none; unknown members are ignored).
+   LP_OK gives a result, also when the tool reports a problem to the model (lp_tool_result_is_error);
+   other statuses are failures of the call: unknown tool or arguments that are not a JSON object
+   (LP_ERR_ARGUMENT), LP_ERR_CANCELLED, LP_ERR_MEMORY. Calls on the same document may run on several threads
+   at once. */
+LP_API lp_status lp_tool_call(lp_document* doc, const char* name, const char* arguments, lp_cancel* cancel,
+                              lp_tool_result** out);
+LP_API void lp_tool_result_close(lp_tool_result* result);
+/* The result for the model: JSON, Markdown or a message (UTF-8). Lives as long as the result. */
+LP_API const char* lp_tool_result_text(const lp_tool_result* result);
+/* 1 when the text tells the model what was wrong with its call (page out of range, missing argument, …). */
+LP_API int lp_tool_result_is_error(const lp_tool_result* result);
+/* An image that goes with the text (region_image): its bytes and size, NULL when there is none. *mime (may
+   be NULL) is set to its type, "image/png". Lives as long as the result. */
+LP_API const void* lp_tool_result_image(const lp_tool_result* result, size_t* size, const char** mime);
+
+/* ---- view ------------------------------------------------------------------------------------------- */
+
+/* Tiles for a scrolling, zooming viewer. The app lays the pages out and moves the camera; each frame it tells
+   the view what is visible, takes the tiles that are ready (to upload or keep), drops the ones the view
+   evicts, and draws the list the view gives. The view renders on its own threads, keeps a preview of every
+   page, predicts from the motion, cancels work no longer wanted and keeps memory within the budget.
+   The view's functions are called from one thread at a time (the app's drawing thread), except the wake
+   callback, which the view calls from its own threads. */
+
+typedef struct lp_view lp_view;
+
+typedef struct lp_view_options {
+    uint32_t size;
+    int threads;            /* render threads; 0 = one less than the cores (at least 1)                   */
+    int tile_size;          /* tile side in pixels; default 256                                           */
+    size_t memory_budget;   /* bytes of tile pixels the view and the app hold together; default 256 MB     */
+    int preview_size;       /* long side of each page's preview in pixels; default 256; 0 = no previews    */
+    lp_pixel_format format; /* default LP_PIXEL_NATIVE                                                    */
+    int annotations;        /* LP_ANNOTS_*; default LP_ANNOTS_ALL                                         */
+    int intent;             /* lp_intent; default LP_INTENT_VIEW                                          */
+    void (*wake)(void* user); /* optional: something is ready to take; called from a render thread        */
+    void* user;
+    int disk_cache;         /* LP_VIEW_DISK_* bits: what is kept in the context's disk cache, if it has    */
+                            /* one, and read back from it; default both                                   */
+    int exact_scale;        /* 1 = at rest, the sharp tiles are drawn at the viewport's own scale (a level */
+                            /* >= LP_VIEW_EXACT), for screens that must get them pixel for pixel; default 0 */
+} lp_view_options;
+
+enum {
+    LP_VIEW_DISK_PREVIEWS = 1, /* every page's preview                                                        */
+    LP_VIEW_DISK_SCREEN = 2    /* the sharp tiles of the screen, so a document opens again where it was left  */
+};
+
+LP_API void lp_view_options_init(lp_view_options* options);
+/* The view keeps the document open until lp_view_destroy. */
+LP_API lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_view** out);
+/* Stops the render threads (waits for them), so it must not be called from the wake callback. Pixels the
+   view handed out are freed. */
+LP_API void lp_view_destroy(lp_view* view);
+
+/* Where each page lies: count rectangles of 4 doubles (x, y, width, height) in layout units, the app's own
+   space (for example points at zoom 1, y down). Page i fills rects[i] with its own rotation; pages from count
+   on are not shown. Tiles of pages whose rectangle changed size are evicted. */
+LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
+/* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
+   (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. A change
+   evicts every tile. The layers, if any, must stay open until the next lp_view_set_render or lp_view_destroy;
+   after changing their state, call lp_view_set_render again. */
+LP_API lp_status lp_view_set_render(lp_view* view, const lp_render_params* params);
+
+enum {
+    LP_VIEWPORT_MOVING = 1 /* a finger is down or the camera animates: sharp tiles wait for the target    */
+};
+
+typedef struct lp_viewport {
+    uint32_t size;
+    double x, y, width, height;   /* the visible area in layout units                                     */
+    double scale;                 /* device pixels per layout unit                                        */
+    double vx, vy;                /* motion in layout units per second                                    */
+    double target_x, target_y;    /* centre where the motion will stop (fling end, page turn)             */
+    double target_scale;          /* scale it will stop at; 0 = no target                                 */
+    uint32_t flags;               /* LP_VIEWPORT_*                                                        */
+} lp_viewport;
+
+LP_API void lp_viewport_init(lp_viewport* viewport);
+/* The visible area changed (or every frame: an unchanged viewport costs little). Reschedules the work. */
+LP_API lp_status lp_view_update(lp_view* view, const lp_viewport* viewport);
+
+enum { LP_VIEW_PREVIEW = -100 }; /* lp_view_tile.level of a page's preview                                */
+/* Levels from LP_VIEW_EXACT on draw (level - LP_VIEW_EXACT) / 65536 device pixels per layout unit: the
+   viewport's scale, with lp_view_options.exact_scale. Placed with the page's origin on a whole device pixel,
+   tile (tx, ty) starts tx * tile_size, ty * tile_size pixels from it and maps 1:1 to the screen. */
+enum { LP_VIEW_EXACT = 1 << 28 };
+
+typedef struct lp_view_tile {
+    uint64_t id;                  /* names the tile until it is evicted; never 0                          */
+    int page, level, tx, ty;      /* level n draws 2^(n/2) device pixels per layout unit (see LP_VIEW_EXACT) */
+    double x, y, width, height;   /* where the tile goes, in layout units                                 */
+    int pixel_width, pixel_height;
+    size_t stride;
+    lp_pixel_format format;       /* the bytes' order: LP_PIXEL_NATIVE given as the format it stands for    */
+    const void* pixels;           /* valid until lp_view_free_pixels, or until lp_view_take_evicted gives */
+                                  /* the id                                                               */
+} lp_view_tile;
+
+/* Moves up to cap newly finished tiles into out; returns how many. Each is the app's to draw until the view
+   evicts it, and counts against the memory budget until then (the app holds a copy or the pixels). */
+LP_API int lp_view_take_ready(lp_view* view, lp_view_tile* out, int cap);
+/* The app has its own copy (a texture): the view frees the pixels. The tile stays listed for drawing. */
+LP_API void lp_view_free_pixels(lp_view* view, uint64_t id);
+/* Moves up to cap ids of tiles the app must drop (and never draw again) into out; returns how many. */
+LP_API int lp_view_take_evicted(lp_view* view, uint64_t* out, int cap);
+
+typedef struct lp_view_draw {
+    uint64_t id;
+    double x, y, width, height;   /* destination in layout units (the tile's own rectangle)              */
+} lp_view_draw;
+
+enum {
+    LP_VIEW_COMPLETE = 1, /* every visible page shows sharp tiles at the viewport's scale (also when no  */
+                          /* page is visible)                                                            */
+    LP_VIEW_BUSY = 2      /* tiles are being rendered or are queued                                       */
+};
+
+/* What to draw for the last viewport, bottom to top: previews, a coarser complete level, then the sharp level
+   once every visible tile of it has been taken (all at once, never a mix). Returns how many entries there
+   are (they are written up to cap); *state receives LP_VIEW_* bits (may be NULL). Only taken tiles are
+   listed. */
+LP_API int lp_view_draw_list(lp_view* view, lp_view_draw* out, int cap, uint32_t* state);
+
+/* How hard the view works, changeable at any time (battery saver, heat, a busy app). */
+typedef struct lp_view_tuning {
+    uint32_t size;
+    int threads;     /* render threads at work, 1 to those created; 0 = all                                 */
+    int prefetch;    /* screens rendered ahead along the motion, 0-8; default 8 (0: none, the screen only)  */
+    int background;  /* 1 = previews of pages away from the screen while nothing else is waiting (default); */
+                     /* they wait while the viewport moves                                                  */
+} lp_view_tuning;
+
+LP_API void lp_view_tuning_init(lp_view_tuning* tuning);
+LP_API lp_status lp_view_tune(lp_view* view, const lp_view_tuning* tuning);
+
+typedef struct lp_view_stats {
+    uint32_t size;
+    int queued, rendering;        /* tile jobs waiting and running                                         */
+    int tiles, previews;          /* tiles and previews the view or the app holds                         */
+    size_t bytes;                 /* their pixels, as counted against the budget                          */
+    int64_t rendered;             /* tiles and previews rendered since creation                           */
+    int64_t cancelled;            /* renders stopped because they were no longer wanted                   */
+    double render_ms;             /* average render time of a tile                                        */
+    int level;                    /* the sharp level for the last viewport                                */
+    int64_t from_disk;            /* tiles and previews read from the disk cache since creation           */
+    /* For a developer overlay. Counts are since creation; times in milliseconds.                          */
+    int queued_by_priority[4];    /* waiting jobs: 0 screen, 1 zoom target, 2 ahead of the motion,        */
+                                  /* 3 background previews                                                */
+    int held_back;                /* waiting jobs held back: by the memory budget, or background work     */
+                                  /* while the viewport moves                                             */
+    size_t budget;                /* the memory budget                                                    */
+    size_t pixel_bytes;           /* tile pixels the view itself still holds (not yet freed by the app)   */
+    double render_ms_p95, render_ms_max; /* over the last 256 renders                                     */
+    double preview_ms;            /* average render time of a preview                                     */
+    int64_t page_loads;           /* pages loaded (parsed) to render tiles                                */
+    double page_load_ms;          /* their average time                                                   */
+    int64_t screen_wanted, screen_present; /* screen tiles wanted at each update, and how many were       */
+                                  /* already there: the in-memory hit rate                                */
+    int64_t disk_misses;          /* disk cache lookups that found nothing usable                         */
+    double disk_read_ms;          /* average time of a disk cache hit                                     */
+    uint64_t disk_usage;          /* bytes the context's disk cache uses (0 without one)                  */
+    size_t disk_pending;          /* pixel bytes waiting to be written to it                              */
+    int64_t updates;              /* lp_view_update calls                                                 */
+} lp_view_stats;
+
+LP_API void lp_view_stats_init(lp_view_stats* stats);
+LP_API void lp_view_get_stats(lp_view* view, lp_view_stats* out);
+
+/* Every tile and preview the view knows of, for a developer overlay that colours them by state. */
+enum {
+    LP_TILE_DRAWABLE = 0,  /* the app has taken it                                                        */
+    LP_TILE_READY = 1,     /* finished, not taken yet                                                     */
+    LP_TILE_RENDERING = 2,
+    LP_TILE_QUEUED = 3,
+    LP_TILE_HELD_BACK = 4  /* queued, held back by the memory budget or (background) by motion            */
+};
+
+typedef struct lp_view_tile_info {
+    int page, level, tx, ty;
+    double x, y, width, height;   /* where it goes, in layout units                                       */
+    int state;                    /* LP_TILE_*                                                            */
+    int priority;                 /* 0-3 as in lp_view_stats.queued_by_priority for queued tiles; else -1 */
+    int from_disk;                /* drawable or ready: read from the disk cache                         */
+    float ms;                     /* drawable or ready: time it took to render or read                    */
+} lp_view_tile_info;
+
+/* Writes up to cap entries to out (drawable and ready first, then rendering, then queued in priority order);
+   returns how many there are in all. */
+LP_API int lp_view_tile_infos(lp_view* view, lp_view_tile_info* out, int cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LEYENDAPDF_H */

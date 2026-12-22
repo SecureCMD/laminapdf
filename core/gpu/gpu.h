@@ -9,7 +9,7 @@
 
 #include "function/intloop.h"
 
-namespace lamina::gpu {
+namespace leyenda::gpu {
 
 // One instruction of an integer loop pass (intloop.h), its operands as slot numbers.
 struct IntStep {
@@ -36,4 +36,4 @@ void setEnabled(bool on);
 // replaced by the values after the last pass. False when the GPU cannot run it; st is unchanged then.
 bool runIntLoop(const IntLoop& loop, int32_t* st, size_t n);
 
-}  // namespace lamina::gpu
+}  // namespace leyenda::gpu

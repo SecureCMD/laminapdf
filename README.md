@@ -1,4 +1,4 @@
-# LaminaPDF
+# LeyendaPDF
 
 A PDF rendering engine and reader for documents that break ordinary viewers: architectural and engineering
 sheets with millions of path segments, multi-gigabyte scanned maps, deep transparency stacks, and content
@@ -17,7 +17,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Encryption (§7.6) | Standard security handler R2–R6: RC4 40–128, AESV2, AESV3 (AES-256), crypt filters, user and owner passwords |
 | Filters (§7.4) | Flate, LZW and Brotli with PNG and TIFF predictors, ASCIIHex, ASCII85, RunLength, CCITTFax (G3 1-D/2-D, G4), JBIG2 (generic, refinement, text and halftone regions), DCT, JPX |
 | Functions (§7.10) | Sampled, exponential, stitching, PostScript calculator |
-| Graphics state (§8.4) | CTM, line width, caps, joins, miter limit, dashes, rendering intent, blend mode, constant alpha, soft masks |
+| Graphics state (§8.4) | CTM, line width, caps, joins, miter limit, dashes, rendering intent, blend mode, constant alpha, soft masks, overprint (simulated, automatic for PDF/X) |
 | Colour (§8.6) | DeviceGray/RGB/CMYK, CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, output intents |
 | Patterns and shadings (§8.7) | Tiling patterns (coloured and uncoloured, nested at any depth); shading types 1–7 as fills, patterns and `sh` |
 | Images (§8.9) | 1–16 bits per component, `/Decode`, stencil and colour-key masks, `/SMask`, `/SMaskInData`, inline images |
@@ -38,9 +38,9 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 
 ## Using the library
 
-The public interface is a C API, [`include/laminapdf/laminapdf.h`](include/laminapdf/laminapdf.h), built as
-`liblaminapdf` (static, or shared with `-DBUILD_SHARED_LIBS=ON`) and linked as the CMake target
-`LaminaPDF::laminapdf`.
+The public interface is a C API, [`include/leyendapdf/leyendapdf.h`](include/leyendapdf/leyendapdf.h), built as
+`libleyendapdf` (static, or shared with `-DBUILD_SHARED_LIBS=ON`) and linked as the CMake target
+`LeyendaPDF::leyendapdf`.
 
 ```c
 lp_context* ctx;   lp_context_create(NULL, &ctx);
@@ -69,18 +69,18 @@ The API is not stable before version 1.0.
 
 ### Bindings
 
-- .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LaminaPdf` NuGet package.
+- .NET 10: [`bindings/dotnet`](bindings/dotnet/README.md), the `LeyendaPdf` NuGet package.
 - Swift (macOS, iOS): [`bindings/swift`](bindings/swift/README.md), a Swift package with an XCFramework.
 - Kotlin (Android AAR, desktop JVMs): [`bindings/kotlin`](bindings/kotlin/README.md).
 
 ### Example viewer
 
 [`examples/viewer`](examples/viewer/viewer.c) is a minimal viewer written against the C API with SDL3: open a
-file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline, show and hide layers, read comments. Build it with `-DLAMINA_VIEWER=ON` (SDL3 is used if installed,
+file, move between pages, zoom and pan, find, select and copy text, follow links, browse the outline, show and hide layers, read comments. Build it with `-DLEYENDA_VIEWER=ON` (SDL3 is used if installed,
 otherwise fetched).
 
 ```sh
-lamina-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--layers] [--screenshot out.png] file.pdf
+leyenda-viewer [--page N] [--zoom F] [--fit-width] [--find TEXT] [--outline] [--layers] [--screenshot out.png] file.pdf
 ```
 
 It responds to touch (pinch, drag, double tap, swipe, press and hold to select) as well as mouse and keyboard.
@@ -88,13 +88,13 @@ It responds to touch (pinch, drag, double tap, swipe, press and hold to select) 
 
 ### MCP server for AI assistants
 
-[`examples/ai-tools`](examples/ai-tools/mcp.c) builds `lamina-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
+[`examples/ai-tools`](examples/ai-tools/mcp.c) builds `leyenda-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
 server over stdio that gives an AI assistant read-only access to the PDF files named on its command line (files, or
 folders of them), with the library's tools for AI agents (`lp_tools_json`, `lp_tool_call`) and `list_documents`.
 In a client's configuration:
 
 ```json
-{ "mcpServers": { "pdf": { "command": "/path/to/lamina-mcp", "args": ["/path/to/documents"] } } }
+{ "mcpServers": { "pdf": { "command": "/path/to/leyenda-mcp", "args": ["/path/to/documents"] } } }
 ```
 
 ## Building
@@ -105,32 +105,32 @@ configure time from pinned releases verified by SHA-256 (see [third_party](third
 ```sh
 cmake --preset release && cmake --build --preset release
 ctest --test-dir build/release
-build/release/tools/render-cli/lamina-render file.pdf --page 1 --width 2000 --threads 8 --out page.png
+build/release/tools/render-cli/leyenda-render file.pdf --page 1 --width 2000 --threads 8 --out page.png
 ```
 
 | Option | Default | |
 |---|---|---|
-| `LAMINA_TESTS` | top-level | Unit tests |
-| `LAMINA_TOOLS` | top-level | `lamina-render` |
-| `LAMINA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
-| `LAMINA_VIEWER` | `OFF` | Example viewer (SDL3) |
-| `LAMINA_AI_TOOLS` | top-level | `lamina-mcp` |
-| `LAMINA_KOTLIN` | `OFF` | `liblaminapdf_jni` for the Kotlin bindings (needs a JDK) |
-| `LAMINA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
-| `LAMINA_WERROR` | `ON` | Warnings as errors |
-| `LAMINA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
-| `LAMINA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
-| `BUILD_SHARED_LIBS` | `OFF` | `liblaminapdf` as a shared library |
+| `LEYENDA_TESTS` | top-level | Unit tests |
+| `LEYENDA_TOOLS` | top-level | `leyenda-render` |
+| `LEYENDA_FUZZ` | `OFF` | libFuzzer targets (Clang) |
+| `LEYENDA_VIEWER` | `OFF` | Example viewer (SDL3) |
+| `LEYENDA_AI_TOOLS` | top-level | `leyenda-mcp` |
+| `LEYENDA_KOTLIN` | `OFF` | `libleyendapdf_jni` for the Kotlin bindings (needs a JDK) |
+| `LEYENDA_SANITIZE` | empty | e.g. `address,undefined`; also the `asan` preset |
+| `LEYENDA_WERROR` | `ON` | Warnings as errors |
+| `LEYENDA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
+| `LEYENDA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
+| `BUILD_SHARED_LIBS` | `OFF` | `libleyendapdf` as a shared library |
 
-`cmake --install build/release --prefix /opt/laminapdf` installs the header, the library (a static build gives
+`cmake --install build/release --prefix /opt/leyendapdf` installs the header, the library (a static build gives
 one archive with everything it uses), a CMake package and a pkg-config file:
 
 ```cmake
-find_package(LaminaPDF REQUIRED)
-target_link_libraries(app PRIVATE LaminaPDF::laminapdf)
+find_package(LeyendaPDF REQUIRED)
+target_link_libraries(app PRIVATE LeyendaPDF::leyendapdf)
 ```
 
-As a subproject (`add_subdirectory` or `FetchContent`), the cache variable `LAMINA_SUBSTITUTE_FONT_DIR` names
+As a subproject (`add_subdirectory` or `FetchContent`), the cache variable `LEYENDA_SUBSTITUTE_FONT_DIR` names
 the directory of the substitute fonts, to ship with the app and pass as `lp_context_options.font_dir`.
 
 ## License

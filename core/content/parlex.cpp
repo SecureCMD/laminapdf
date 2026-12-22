@@ -10,7 +10,7 @@
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -446,4 +446,4 @@ void ParallelLexer::release(uint64_t at) {
     if (freed) cv_.notify_all();
 }
 
-}  // namespace lamina
+}  // namespace leyenda

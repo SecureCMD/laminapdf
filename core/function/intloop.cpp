@@ -7,7 +7,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace lamina::intloop {
+namespace leyenda::intloop {
 namespace {
 #include "function/intloop_kernels.inc"
 
@@ -58,4 +58,4 @@ Kernel best() {
     return k ? k : scalarKernel();
 }
 
-}  // namespace lamina::intloop
+}  // namespace leyenda::intloop

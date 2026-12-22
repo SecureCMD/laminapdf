@@ -17,7 +17,7 @@
 #include "nav/structure.h"
 #include "syntax/document.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     std::string err;

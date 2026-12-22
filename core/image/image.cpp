@@ -16,7 +16,7 @@
 #include <cstring>
 #include <string>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 std::atomic<uint64_t> g_useClock{0};
@@ -763,4 +763,4 @@ size_t ImageStore::bytes() const {
     return b;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

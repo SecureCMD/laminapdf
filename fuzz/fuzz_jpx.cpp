@@ -6,7 +6,7 @@
 
 #include "image/jpx.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < 1) return 0;

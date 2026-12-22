@@ -7,7 +7,7 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 
-namespace lamina::intloop {
+namespace leyenda::intloop {
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("sse4.1"))), apply_to = function)
@@ -93,5 +93,5 @@ Loop selectAvx2(const Op& o) { return select<Avx2>(o); }
 Kernel sse41Kernel() { return &selectSse41; }
 Kernel avx2Kernel() { return &avx2_build::selectAvx2; }
 
-}  // namespace lamina::intloop
+}  // namespace leyenda::intloop
 #endif

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Editing through the C API: ink annotations added, restyled and removed, and incremental saves.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +22,7 @@
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -91,7 +91,7 @@ const float kLine[] = {20, 50, 50, 50, 80, 50};
 TEST_CASE("edit: ink added, saved in place, restyled and removed") {
     for (bool compressed : {false, true}) {
         const std::string original = twoPages(compressed);
-        const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-ink.pdf";
+        const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-ink.pdf";
         writeFile(path, original);
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
@@ -158,7 +158,7 @@ TEST_CASE("edit: ink added, saved in place, restyled and removed") {
         CHECK(lp_document_delete_annot(doc, 0, id) == LP_OK);
         CHECK(white(pixelAt(doc, 0, 50, 50)));
         CHECK(annots(doc, 0).empty());
-        const std::string other = std::string(LAMINA_TEST_TMP_DIR) + "/edit-ink-copy.pdf";
+        const std::string other = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-ink-copy.pdf";
         std::remove(other.c_str());
         CHECK(lp_document_save(doc, other.c_str()) == LP_OK);
         CHECK(readFile(path) == after2);  // the first file is left as it was
@@ -256,7 +256,7 @@ TEST_CASE("edit: permissions of encrypted documents, damaged files") {
     pdf.replace(pdf.find("startxref") + 10, 1, "9");
     CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
     CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, nullptr, 0) == LP_OK);
-    const std::string out = std::string(LAMINA_TEST_TMP_DIR) + "/edit-damaged.pdf";
+    const std::string out = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-damaged.pdf";
     CHECK(lp_document_save(doc, out.c_str()) == LP_ERR_READ_ONLY);
     CHECK(lp_document_is_dirty(doc));
     lp_document_close(doc);
@@ -266,7 +266,7 @@ TEST_CASE("edit: permissions of encrypted documents, damaged files") {
 #ifndef _WIN32
 TEST_CASE("edit: saved through a descriptor") {
     const std::string original = twoPages(true);
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-fd.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-fd.pdf";
     writeFile(path, original);
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
@@ -414,11 +414,11 @@ void checkMarks(const Shot& s) {
 }  // namespace
 
 TEST_CASE("edit: markup annotations of every kind, drawn, read, changed and saved") {
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-markup.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-markup.pdf";
     writeFile(path, squarePage());
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -623,11 +623,11 @@ bool unfilledForm(lp_document* doc) {
 }  // namespace
 
 TEST_CASE("edit: form fields filled, drawn and saved") {
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-form.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-form.pdf";
     writeFile(path, formPage());
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -733,7 +733,7 @@ TEST_CASE("edit: form fields filled, drawn and saved") {
 }
 
 TEST_CASE("edit: undo and redo of annotations and form fields, before and after saving") {
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-undo.pdf";
     const std::string original = twoPages(false);
     writeFile(path, original);
     lp_context* ctx = nullptr;
@@ -829,11 +829,11 @@ TEST_CASE("edit: undo and redo of annotations and form fields, before and after 
 }
 
 TEST_CASE("edit: undo of markup and form values") {
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-undo-form.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-undo-form.pdf";
     writeFile(path, formPage());
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -900,7 +900,7 @@ TEST_CASE("edit: encrypted documents edited and saved encrypted, every method") 
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     for (const F& f : files)
         for (const char* pw : {"user", "owner"}) {
-            const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-encrypted.pdf";
+            const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-encrypted.pdf";
             writeFile(path, std::string(reinterpret_cast<const char*>(f.data), f.size));
             lp_document* doc = nullptr;
             CHECK(lp_document_open_file(ctx, path.c_str(), pw, &doc) == LP_OK);
@@ -992,8 +992,8 @@ size_t count(const std::string& s, const std::string& what) {
 TEST_CASE("edit: a copy written anew, from damaged, updated and encrypted documents") {
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy-src.pdf";
-    const std::string copy = std::string(LAMINA_TEST_TMP_DIR) + "/edit-copy.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-copy-src.pdf";
+    const std::string copy = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-copy.pdf";
     lp_ink_style st;
     lp_ink_style_init(&st);
     st.color[0] = 1;

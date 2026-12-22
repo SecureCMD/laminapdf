@@ -13,7 +13,7 @@
 #include "font/cmap.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 // Outline in text space, 1 unit = 1 em (glyph space already divided by unitsPerEm), y up.
 struct GlyphOutline {
@@ -136,4 +136,4 @@ private:
     std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> subst_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -9,10 +9,10 @@
 #include <vector>
 
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-#define LAMINA_AES_ARM 1
+#define LEYENDA_AES_ARM 1
 #endif
 
-namespace lamina::crypto {
+namespace leyenda::crypto {
 
 void md5(const uint8_t* data, size_t len, uint8_t out[16]);
 void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
@@ -35,7 +35,7 @@ private:
     uint32_t rk_[60];
     int rounds_;
     bool hw_ = false;
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_ARM)
     alignas(16) uint8_t ek_[15][16];  // hardware path: round keys as bytes, and the inverse-cipher keys
     alignas(16) uint8_t dk_[15][16];
 #endif
@@ -49,4 +49,4 @@ void setAesHardware(bool enabled);
 void aesCbcEncrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out);
 void aesCbcDecrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out);
 
-}  // namespace lamina::crypto
+}  // namespace leyenda::crypto

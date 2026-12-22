@@ -9,7 +9,7 @@
 
 #include "font/font.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -866,4 +866,4 @@ std::string Layout::json(int pageIndex) const {
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

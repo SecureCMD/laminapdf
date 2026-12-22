@@ -11,7 +11,7 @@
 
 #include "font/cmap.h"
 
-namespace lamina {
+namespace leyenda {
 
 enum class Collection : uint8_t { None, GB1, CNS1, Japan1, Korea1 };
 
@@ -33,4 +33,4 @@ struct FontFile {
 // serif: a Mincho / Song / Ming / Myeongjo style rather than a Gothic / Hei / Gothic one.
 std::vector<FontFile> cjkFontCandidates(Collection c, bool serif, const std::string& fontDir);
 
-}  // namespace lamina
+}  // namespace leyenda

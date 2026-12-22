@@ -8,7 +8,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -177,4 +177,4 @@ void Layers::set(int layer, bool on, std::vector<uint8_t>& state) const {
     state[size_t(layer)] = on;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

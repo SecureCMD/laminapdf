@@ -10,7 +10,7 @@
 #include "image/jpx.h"
 #include "fixtures/generated.inc"
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 
@@ -144,8 +144,8 @@ const uint8_t kJp2PaletteOfSecond[] = {
 }  // namespace
 
 TEST_CASE("jpx: a palette is applied to the component its mapping names") {
-    lamina::JpxImage im;
-    CHECK(lamina::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, false, im));
+    leyenda::JpxImage im;
+    CHECK(leyenda::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, false, im));
     CHECK_EQ(im.w, 8);
     CHECK_EQ(im.comps, 3);
     if (im.px.size() < 3) return;

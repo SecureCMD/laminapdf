@@ -18,7 +18,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -132,4 +132,4 @@ private:
     std::vector<std::thread> workers_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

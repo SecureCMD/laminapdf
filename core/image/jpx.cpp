@@ -13,7 +13,7 @@
 #include <TargetConditionals.h>
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -217,4 +217,4 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

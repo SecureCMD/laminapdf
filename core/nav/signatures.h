@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -52,4 +52,4 @@ struct SignatureReport {
 
 SignatureReport readSignatures(Document& doc);
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -3,10 +3,10 @@
 // Builds without a GPU backend.
 #include "gpu/gpu.h"
 
-namespace lamina::gpu {
+namespace leyenda::gpu {
 
 bool available() { return false; }
 void setEnabled(bool) {}
 bool runIntLoop(const IntLoop&, int32_t*, size_t) { return false; }
 
-}  // namespace lamina::gpu
+}  // namespace leyenda::gpu

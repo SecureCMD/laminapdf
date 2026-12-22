@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 enum class MarkupKind { Highlight, Underline, StrikeOut, Squiggly, Note, FreeText, Line, Square, Circle, Polygon, PolyLine, Stamp };
 
@@ -45,4 +45,4 @@ double helveticaWidth(std::string_view winAnsi);
 // Text wrapped to lines no wider than 'width' at 'size' (words longer than a line are cut).
 std::vector<std::string> wrapHelvetica(std::string_view winAnsi, double size, double width);
 
-}  // namespace lamina
+}  // namespace leyenda

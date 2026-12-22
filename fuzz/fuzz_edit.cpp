@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Editing through the C API: annotations, markup, form values, undo and redo, then the incremental save and the
 // copy written anew, each opened again. The last byte of the input chooses the edits.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -14,7 +14,7 @@
 namespace {
 
 std::string tempPath() {
-    char p[] = "/tmp/lamina-fuzz-edit-XXXXXX";
+    char p[] = "/tmp/leyenda-fuzz-edit-XXXXXX";
     const int fd = mkstemp(p);
     if (fd >= 0) close(fd);
     return p;

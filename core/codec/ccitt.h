@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 struct CcittParams {
     int k = 0;                  // < 0: pure 2D (G4); 0: 1D (MH); > 0: mixed 1D/2D (G3 2D)
@@ -26,4 +26,4 @@ struct CcittParams {
 bool ccittDecode(const uint8_t* data, size_t len, const CcittParams& p, std::vector<uint8_t>& out, int* rowsOut = nullptr,
                  size_t* bytesUsed = nullptr);
 
-}  // namespace lamina
+}  // namespace leyenda

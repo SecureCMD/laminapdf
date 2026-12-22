@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
 #
-# Builds lamina-viewer.apk (arm64-v8a, debug-signed) without Gradle.
+# Builds leyenda-viewer.apk (arm64-v8a, debug-signed) without Gradle.
 # Needs the Android SDK (a build-tools and a platform), the NDK, CMake and a JDK 17 or later.
 #   ANDROID_HOME   SDK location (default: ~/Library/Android/sdk)
 #   JAVA_HOME      JDK location (default: javac from the PATH)
@@ -20,7 +20,7 @@ ABI="${ABI:-arm64-v8a}"
 
 cmake -S "$ROOT" -B "$B/native" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 \
-  -DLAMINA_VIEWER=ON -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF >/dev/null
+  -DLEYENDA_VIEWER=ON -DLEYENDA_TESTS=OFF -DLEYENDA_TOOLS=OFF >/dev/null
 cmake --build "$B/native" --target main --parallel >/dev/null
 
 STRIP="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/llvm-strip"
@@ -41,7 +41,7 @@ SDL_JAVA="$(find "$B/native/_deps" -path '*android-project/app/src/main/java' -t
 
 KS="$B/debug.keystore"
 [ -f "$KS" ] || "${JDK_BIN}keytool" -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug \
-  -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=lamina-viewer debug" >/dev/null 2>&1
+  -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=leyenda-viewer debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
-  --out "$B/lamina-viewer.apk" "$APK/aligned.apk"
-echo "$B/lamina-viewer.apk"
+  --out "$B/leyenda-viewer.apk" "$APK/aligned.apk"
+echo "$B/leyenda-viewer.apk"

@@ -14,7 +14,7 @@
 
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -2306,4 +2306,4 @@ std::unique_ptr<PdfFunction> PdfFunction::parse(Document& doc, const Obj& o0, in
     return nullptr;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

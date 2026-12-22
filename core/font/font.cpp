@@ -18,7 +18,7 @@
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -767,4 +767,4 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     return fp;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

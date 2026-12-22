@@ -10,7 +10,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 struct Page;
@@ -53,4 +53,4 @@ private:
 // One font dictionary as data.
 FontInfo readFont(Document& doc, const Dict* fd);
 
-}  // namespace lamina
+}  // namespace leyenda

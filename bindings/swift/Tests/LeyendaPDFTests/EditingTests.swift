@@ -282,6 +282,29 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try labels(part), ["3", "4"])
     }
 
+    func testPagesInsertedAndDocumentsMerged() throws {
+        let context = try Context()
+        let doc = try Document(context: context, data: Self.blank)
+        func widths(_ d: Document) throws -> [Int] { try (0..<d.pageCount).map { Int(try d.pageBox($0).width) } }
+        try doc.insertBlankPages(at: 0, count: 2, width: 200, height: 300, template: .grid, spacing: 10)
+        try doc.insertBlankPages(at: 3)
+        XCTAssertEqual(try widths(doc), [200, 200, 100, 595])
+        let grid = try doc.page(0).render(width: 100)  // half scale: the grid line at y = 150 on row 74 or 75
+        XCTAssertTrue([74, 75].contains { grid.pixel(x: 23, y: $0).g < 255 })
+        XCTAssertEqual(grid.pixel(x: 23, y: 72).g, 255)
+        var other: Document? = try Document(context: context, data: Self.blank)
+        try doc.insertPages(from: other!, pages: [0, 0], at: 1)
+        try doc.append(other!)
+        other = nil
+        XCTAssertEqual(try widths(doc), [200, 100, 100, 200, 100, 595, 100])
+        XCTAssertEqual(doc.undoCount, 4)
+        XCTAssertThrowsError(try doc.insertBlankPages(at: 99))
+        XCTAssertThrowsError(try doc.insertBlankPages(at: 0, width: 1))
+        XCTAssertThrowsError(try doc.insertPages(from: doc, at: 0))
+        _ = try doc.undo()
+        XCTAssertEqual(try widths(doc), [200, 100, 100, 200, 100, 595])
+    }
+
     func testUndoAndRedoOfInk() throws {
         let context = try Context()
         let doc = try Document(context: context, data: Self.blank)

@@ -1056,7 +1056,8 @@ static void edit_undo(bool redo) {
     if (page >= 0 && page < V.pages) go_to(page, false);
 }
 
-enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIER, PAGE_LATER, PAGE_EXTRACT };
+enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIER, PAGE_LATER, PAGE_EXTRACT,
+       PAGE_NEW_BLANK, PAGE_NEW_LINED, PAGE_NEW_GRID, PAGE_NEW_DOTTED };
 
 /* An operation on the shown page; the page shown after it is the one operated on. */
 static void page_op(int op) {
@@ -1069,6 +1070,26 @@ static void page_op(int op) {
     switch (op) {
     case PAGE_ROTATE_CW:
     case PAGE_ROTATE_CCW: st = lp_document_rotate_pages(V.doc, &p, 1, op == PAGE_ROTATE_CW ? 90 : -90); break;
+    case PAGE_NEW_BLANK:
+    case PAGE_NEW_LINED:
+    case PAGE_NEW_GRID:
+    case PAGE_NEW_DOTTED: {
+        /* After the shown page, of its size. */
+        lp_page_box b;
+        lp_page_box_init(&b);
+        lp_new_page np;
+        lp_new_page_init(&np);
+        if (lp_document_page_box(V.doc, p, &b) == LP_OK) {
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            np.width = SDL_fabs(swap ? b.y1 - b.y0 : b.x1 - b.x0);
+            np.height = SDL_fabs(swap ? b.x1 - b.x0 : b.y1 - b.y0);
+        }
+        np.template_kind = op == PAGE_NEW_LINED ? LP_PAGE_LINED : op == PAGE_NEW_GRID ? LP_PAGE_GRID
+                         : op == PAGE_NEW_DOTTED ? LP_PAGE_DOTTED : LP_PAGE_BLANK;
+        st = lp_document_insert_blank_pages(V.doc, p + 1, 1, &np);
+        show = p + 1;
+        break;
+    }
     case PAGE_EXTRACT: {
         char out[sizeof V.path + 32];
         const char* dot = SDL_strrchr(V.path, '.');
@@ -2364,6 +2385,7 @@ static void draw(void) {
             "Shift+D, Shift+Del  duplicate, delete the page",
             "[  ]                move the page earlier, later",
             "Shift+X             save the page as a file next to this one",
+            "Shift+N U G O       new page after this one: blank, lined, grid, dotted",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2507,6 +2529,10 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_D: op = PAGE_DUPLICATE; break;
         case SDLK_DELETE: case SDLK_BACKSPACE: op = PAGE_DELETE; break;
         case SDLK_X: op = PAGE_EXTRACT; break;
+        case SDLK_N: op = PAGE_NEW_BLANK; break;
+        case SDLK_U: op = PAGE_NEW_LINED; break;
+        case SDLK_G: op = PAGE_NEW_GRID; break;
+        case SDLK_O: op = PAGE_NEW_DOTTED; break;
         default: break;
         }
         if (op >= 0) {

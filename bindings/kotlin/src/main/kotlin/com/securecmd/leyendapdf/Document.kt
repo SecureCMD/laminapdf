@@ -32,6 +32,20 @@ enum class FileState {
     UNKNOWN,
 }
 
+/** What a new page shows ([Document.insertBlankPages]). */
+enum class PageTemplate {
+    BLANK,
+
+    /** Lines across, from two rules below the top. */
+    LINED,
+
+    /** A square grid, centred. */
+    GRID,
+
+    /** Dots on a square grid, centred. */
+    DOTTED,
+}
+
 /** How the file asks its pages to be laid out at first (/PageLayout). */
 enum class PageLayout {
     /** The file does not say. */
@@ -776,6 +790,34 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         val p = path.cString()
         withHandle { Native.documentExtractPages(it, order.toIntArray(), p, decrypt) }
     }
+
+    /**
+     * Inserts [count] new pages before page [index] (the page count: after the last), [width] x [height] points
+     * (A4 by default), blank or ruled; [spacing] between rules, grid lines or dots in points (0: 24 for rules,
+     * 5 mm otherwise). Page labels continue the numbering of the page before them. One undo step.
+     */
+    fun insertBlankPages(
+        index: Int,
+        count: Int = 1,
+        width: Double = 595.2756,
+        height: Double = 841.8898,
+        template: PageTemplate = PageTemplate.BLANK,
+        spacing: Double = 0.0,
+    ) = withHandle { Native.documentInsertBlankPages(it, index, count, width, height, template.ordinal, spacing) }
+
+    /**
+     * Inserts copies of pages of [other] (indices in that order; null: all of them) before page [index] (the page
+     * count: to merge the documents). The copies take what they use, their annotations other than form fields'
+     * widgets and their layers; links lead to the copies of the pages they led to, and are left out when that page
+     * is not copied. [other] is only read and may be closed after. One undo step. Throws [LeyendaException] with
+     * [Status.READ_ONLY] when the other document's permissions do not allow copying its content.
+     */
+    fun insertPages(other: Document, index: Int, pages: List<Int>? = null) = withHandle { h ->
+        other.withHandle { s -> Native.documentInsertPages(h, index, s, pages?.toIntArray()) }
+    }
+
+    /** Every page of [other] copied after the last page, as [insertPages]. */
+    fun append(other: Document) = insertPages(other, pageCountNow())
 
     private fun pageCountNow(): Int {
         completePages()

@@ -180,6 +180,15 @@ internal unsafe struct OpenOptions
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct NewPage
+{
+    public uint size;
+    public double width, height;
+    public int template_kind;
+    public double spacing;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct RenderParams
 {
     public uint size;
@@ -960,6 +969,11 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_rotate_pages(DocumentHandle doc, int* pages, int count, int degrees);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_extract_pages(DocumentHandle doc, int* order, int count, string path, uint flags);
+    [LibraryImport(Lib)] internal static partial void lp_new_page_init(ref NewPage page);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_insert_blank_pages(DocumentHandle doc, int at, int count, ref NewPage page);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_insert_pages(DocumentHandle doc, int at, DocumentHandle src, int* pages, int count);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);

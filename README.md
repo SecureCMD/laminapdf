@@ -35,7 +35,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Metadata (§14.3) | Document information dictionary, XMP packet |
 | Forms (§12.7) | Fields as data: names, types, flags, values, options, widgets and their pages; XFA (hybrid or XFA-only), calculation and other scripts reported (no filling yet) |
 | Embedded files (§7.11.4) | Document attachments with names, descriptions, dates and contents |
-| Page tree (§7.7.3) | Pages deleted, moved, copied, rotated and extracted to a new file; links, outline, open action and page labels kept consistent; undo and incremental saves |
+| Page tree (§7.7.3) | Pages deleted, moved, copied, rotated and extracted to a new file; blank, lined, grid and dotted pages inserted; pages inserted from another document (with their resources, annotations and layers) and documents merged; links, outline, open action and page labels kept consistent; undo and incremental saves |
 
 ## Using the library
 

@@ -514,6 +514,26 @@ else
     {
         File.Delete(path);
     }
+    // inserted: blank and ruled pages, pages of another document, a merge
+    doc.InsertBlankPages(0, 2, 200, 300, PageTemplate.Lined, 20);
+    doc.InsertBlankPages(5);
+    Check(Widths(doc) == "200 200 130 120 120 595", Widths(doc));
+    using (var other = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    ])))
+    {
+        doc.InsertPages(other, 1, [0, 0]);
+        doc.Append(other);
+    }
+    Check(Widths(doc) == "200 100 100 200 130 120 120 595 100", Widths(doc));
+    Check(Throws<LeyendaException>(() => doc.InsertBlankPages(99))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.InsertPages(doc, 0))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.InsertBlankPages(0, 1, 1, 1))?.Status == Status.Argument);
+    doc.Undo();
+    doc.Undo();
+    Check(Widths(doc) == "200 200 130 120 120 595", Widths(doc));
 }
 {
     // progress: page contents, a reader, a repair; what the handler throws; a cancelled open

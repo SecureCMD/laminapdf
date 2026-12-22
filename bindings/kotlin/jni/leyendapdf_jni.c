@@ -1811,6 +1811,36 @@ JNIEXPORT void FN(documentExtractPages)(JNIEnv* env, jclass cls, jlong h, jintAr
     if (s != LP_OK) throw_status(env, s);
 }
 
+JNIEXPORT void FN(documentInsertBlankPages)(JNIEnv* env, jclass cls, jlong h, jint at, jint count, jdouble width,
+                                            jdouble height, jint kind, jdouble spacing) {
+    lp_new_page p;
+    lp_status s;
+    (void)cls;
+    lp_new_page_init(&p);
+    p.width = width;
+    p.height = height;
+    p.template_kind = kind;
+    p.spacing = spacing;
+    s = lp_document_insert_blank_pages(PTR(lp_document, h), at, count, &p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* pages NULL: all of them. */
+JNIEXPORT void FN(documentInsertPages)(JNIEnv* env, jclass cls, jlong h, jint at, jlong src, jintArray pages) {
+    jint* p = NULL;
+    jsize n = 0;
+    lp_status s;
+    (void)cls;
+    if (pages) {
+        n = (*env)->GetArrayLength(env, pages);
+        p = (*env)->GetIntArrayElements(env, pages, NULL);
+        if (!p) return;
+    }
+    s = lp_document_insert_pages(PTR(lp_document, h), at, PTR(lp_document, src), (const int*)p, (int)n);
+    if (p) (*env)->ReleaseIntArrayElements(env, pages, p, JNI_ABORT);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

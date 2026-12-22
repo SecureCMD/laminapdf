@@ -132,6 +132,10 @@ internal object Native {
     @JvmStatic external fun documentArrangePages(handle: Long, order: IntArray)
     @JvmStatic external fun documentRotatePages(handle: Long, pages: IntArray, degrees: Int)
     @JvmStatic external fun documentExtractPages(handle: Long, order: IntArray, path: ByteArray, decrypt: Boolean)
+    @JvmStatic external fun documentInsertBlankPages(
+        handle: Long, at: Int, count: Int, width: Double, height: Double, kind: Int, spacing: Double,
+    )
+    @JvmStatic external fun documentInsertPages(handle: Long, at: Int, src: Long, pages: IntArray?)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)

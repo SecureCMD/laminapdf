@@ -159,6 +159,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (ops & 128) lp_document_extract_pages(doc, &first, 1, copy.c_str(), 0);
     }
 
+    // A ruled page inserted; the pages of the same bytes, opened again, inserted too.
+    lp_new_page np;
+    lp_new_page_init(&np);
+    np.width = 100 + (ops & 63), np.height = 150;
+    np.template_kind = int(ops % 4);
+    lp_document_insert_blank_pages(doc, 0, 1, &np);
+    lp_document* other = nullptr;
+    if (info.page_count > 0 && info.page_count < 16 &&
+        lp_document_open_memory(ctx, data, size, &oo, nullptr, nullptr, &other) == LP_OK) {
+        lp_document_insert_pages(doc, 1, other, nullptr, 0);
+        lp_document_close(other);
+    }
+
     // Undo some steps, redo some.
     const int undo = int(ops % 5);
     for (int i = 0; i < undo; ++i) lp_document_undo(doc, nullptr);

@@ -39,6 +39,7 @@ import com.securecmd.leyendapdf.Page
 import com.securecmd.leyendapdf.PageBox
 import com.securecmd.leyendapdf.PageLayout
 import com.securecmd.leyendapdf.PageMode
+import com.securecmd.leyendapdf.PageTemplate
 import com.securecmd.leyendapdf.PixelFormat
 import com.securecmd.leyendapdf.ProgressListener
 import com.securecmd.leyendapdf.Quad
@@ -858,6 +859,24 @@ private fun testPages(ctx: Context) {
         } finally {
             out.delete()
         }
+    }
+    // Inserted: blank and ruled pages, pages of another document, a merge.
+    ctx.open(pdf).use { doc ->
+        doc.insertBlankPages(0, 2, 200.0, 300.0, PageTemplate.DOTTED, 10.0)
+        doc.insertBlankPages(6)
+        check(widths(doc) == listOf(200, 200, 100, 110, 120, 130, 595), "inserted: ${widths(doc)}")
+        check(labels(doc) == listOf("1", "2", "1", "2", "3", "4", "5"), "labels: ${labels(doc)}")
+        ctx.open(pdf).use { other ->
+            doc.insertPages(other, 1, listOf(3, 3))
+            doc.append(other)
+        }
+        check(widths(doc) == listOf(200, 130, 130, 200, 100, 110, 120, 130, 595, 100, 110, 120, 130), "merged: ${widths(doc)}")
+        check(doc.undoCount == 4, "four steps")
+        expectStatus(Status.ARGUMENT, "inserted out of range") { doc.insertBlankPages(99) }
+        expectStatus(Status.ARGUMENT, "inserted from itself") { doc.insertPages(doc, 0) }
+        doc.undo()
+        doc.undo()
+        check(widths(doc) == listOf(200, 200, 100, 110, 120, 130, 595), "undone: ${widths(doc)}")
     }
 }
 

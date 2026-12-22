@@ -49,7 +49,8 @@ outlive the page or document they come from; dispose them when done.
 Documents are thread-safe: pages can be loaded, drawn and read from several threads at once. Failures throw
 `LeyendaException` with a `Status`; a fired `CancelToken` makes a call throw `OperationCanceledLeyendaException`.
 Opening a document and loading a page take an optional `ProgressHandler`.
-Pages are arranged, deleted, moved, duplicated, rotated and extracted to a new file, with undo and redo.
+Pages are arranged, deleted, moved, duplicated, rotated, extracted to a new file and inserted (blank, ruled, or from
+another document; documents merged), with undo and redo.
 
 ## Building
 

@@ -466,6 +466,37 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* pages inserted: blank, ruled, from another document */
+    {
+        lp_document* d = NULL;
+        lp_document* other = NULL;
+        lp_new_page np;
+        lp_document_info pi;
+        int second = 1;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &other) == LP_OK);
+        lp_new_page_init(&np);
+        CHECK(np.size == sizeof np && np.template_kind == LP_PAGE_BLANK && np.width > 595 && np.width < 596);
+        CHECK(lp_document_insert_blank_pages(d, 0, 1, NULL) == LP_OK);
+        np.width = 200, np.height = 300, np.template_kind = LP_PAGE_GRID;
+        CHECK(lp_document_insert_blank_pages(d, 3, 2, &np) == LP_OK);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 4, &box) == LP_OK && box.x1 == 200 && box.y1 == 300 && box.rotate == 0);
+        CHECK(lp_document_insert_pages(d, 1, other, &second, 1) == LP_OK);
+        CHECK(lp_document_insert_pages(d, 6, other, NULL, 0) == LP_OK);
+        lp_document_info_init(&pi);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 8);
+        np.template_kind = 9;
+        CHECK(lp_document_insert_blank_pages(d, 0, 1, &np) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_insert_pages(d, 9, other, NULL, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_insert_pages(d, 0, d, NULL, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 4);
+        lp_document_close(other);
+        CHECK(lp_document_undo(d, NULL) == LP_OK && lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 5);
+        lp_document_close(d);
+    }
+
     /* progress */
     {
         lp_open_options oo;

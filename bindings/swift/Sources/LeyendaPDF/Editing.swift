@@ -380,10 +380,62 @@ extension Document {
         })
     }
 
+    /// Inserts `count` new pages before page `index` (the page count: after the last), `width` x `height`
+    /// points (A4 by default), blank or ruled; `spacing` between rules, grid lines or dots in points (nil: 24 for
+    /// rules, 5 mm otherwise). Page labels continue the numbering of the page before them. One undo step.
+    public func insertBlankPages(at index: Int, count: Int = 1, width: Double = 595.2756, height: Double = 841.8898,
+                                 template: PageTemplate = .blank, spacing: Double? = nil) throws {
+        let h = try handle.get()
+        var p = lp_new_page()
+        lp_new_page_init(&p)
+        p.width = width
+        p.height = height
+        p.template_kind = template.rawValue
+        p.spacing = spacing ?? 0
+        try check(lp_document_insert_blank_pages(h, try cInt(index, "page"), try cInt(count, "count"), &p))
+    }
+
+    /// Inserts copies of pages of `other` (indices in that order; nil: all of them) before page `index` (the page
+    /// count: to merge the documents). The copies take what they use, their annotations other than form fields'
+    /// widgets and their layers; links lead to the copies of the pages they led to, and are left out when that
+    /// page is not copied. `other` is only read and may be closed after. One undo step. Throws `.readOnly` when
+    /// the other document's permissions do not allow copying its content.
+    public func insertPages(from other: Document, pages: [Int]? = nil, at index: Int) throws {
+        let h = try handle.get()
+        let src = try other.handle.get()
+        let at = try cInt(index, "page")
+        try withExtendedLifetime(other) {
+            if let pages {
+                let p = try pages.map { try cInt($0, "page") }
+                try check(p.withUnsafeBufferPointer {
+                    lp_document_insert_pages(h, at, src, $0.baseAddress, Int32($0.count))
+                })
+            } else {
+                try check(lp_document_insert_pages(h, at, src, nil, 0))
+            }
+        }
+    }
+
+    /// Every page of `other` copied after the last page, as `insertPages(from:at:)`.
+    public func append(_ other: Document) throws {
+        try insertPages(from: other, at: pageCountNow())
+    }
+
     private func pageCountNow() throws -> Int {
         try completePages()
         return try info().pageCount
     }
+}
+
+/// What a new page shows.
+public enum PageTemplate: Int32, Sendable {
+    case blank = 0
+    /// Lines across, from two rules below the top.
+    case lined = 1
+    /// A square grid, centred.
+    case grid = 2
+    /// Dots on a square grid, centred.
+    case dotted = 3
 }
 
 /// Calls `body` with C strokes over `xy` and `widths`, kept alive for the call.

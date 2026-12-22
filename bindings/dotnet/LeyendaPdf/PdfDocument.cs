@@ -1192,6 +1192,25 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Every page of <paramref name="other"/> copied after the last page, as <see cref="InsertPages"/>.</summary>
     public void Append(PdfDocument other) => InsertPages(other, PageCountNow());
 
+    /// <summary>Margins beyond page <paramref name="index"/>, to write beside it, in points as the page is shown (after its
+    /// rotation), measured from its original size. The page grows; its content stays; the trim box stays the original
+    /// page. <see cref="PageMargins.Zero"/> gives the page its original size back. One undo step; lay the pages out
+    /// again.</summary>
+    /// <exception cref="LeyendaException">A signed document (<see cref="Status.ReadOnly"/>): save a copy and open it.</exception>
+    public unsafe void SetPageMargins(int index, PageMargins margins)
+    {
+        double* m = stackalloc double[4] { margins.Left, margins.Top, margins.Right, margins.Bottom };
+        LeyendaException.Check(Native.lp_document_set_page_margins(Handle, index, m));
+    }
+
+    /// <summary>The margins set on page <paramref name="index"/>; <see cref="PageMargins.Zero"/> when none.</summary>
+    public unsafe PageMargins GetPageMargins(int index)
+    {
+        double* m = stackalloc double[4];
+        LeyendaException.Check(Native.lp_document_page_margins(Handle, index, m));
+        return new PageMargins(m[0], m[1], m[2], m[3]);
+    }
+
     private int PageCountNow()
     {
         CompletePages();

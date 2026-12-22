@@ -282,6 +282,20 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try labels(part), ["3", "4"])
     }
 
+    func testMarginsBeyondThePage() throws {
+        let context = try Context()
+        let doc = try Document(context: context, data: Self.blank)
+        XCTAssertEqual(try doc.pageMargins(0), .zero)
+        try doc.setPageMargins(0, PageMargins(right: 50))
+        XCTAssertEqual(try doc.pageBox(0).width, 150)
+        XCTAssertEqual(try doc.pageMargins(0), PageMargins(right: 50))
+        XCTAssertThrowsError(try doc.setPageMargins(0, PageMargins(left: -1)))
+        XCTAssertThrowsError(try doc.setPageMargins(3, .zero))
+        try doc.setPageMargins(0, .zero)
+        XCTAssertEqual(try doc.pageBox(0).width, 100)
+        XCTAssertEqual(doc.undoCount, 2)
+    }
+
     func testPagesInsertedAndDocumentsMerged() throws {
         let context = try Context()
         let doc = try Document(context: context, data: Self.blank)

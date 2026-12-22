@@ -497,6 +497,28 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* margins beyond a page */
+    {
+        lp_document* d = NULL;
+        double mg[4] = {10, 0, 20, 5}, got[4] = {0, 0, 0, 0};
+        lp_page_box b0;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_page_box_init(&b0);
+        CHECK(lp_document_page_box(d, 0, &b0) == LP_OK);
+        CHECK(lp_document_set_page_margins(d, 0, mg) == LP_OK);
+        CHECK(lp_document_page_margins(d, 0, got) == LP_OK);
+        CHECK(got[0] == 10 && got[1] == 0 && got[2] == 20 && got[3] == 5);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 0, &box) == LP_OK);
+        CHECK(box.x1 - box.x0 == b0.x1 - b0.x0 + 30 || box.y1 - box.y0 == b0.y1 - b0.y0 + 30);
+        mg[0] = -1;
+        CHECK(lp_document_set_page_margins(d, 0, mg) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_page_margins(d, 99, got) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_page_margins(d, 0, got) == LP_OK && got[0] == 0 && got[2] == 0);
+        lp_document_close(d);
+    }
+
     /* progress */
     {
         lp_open_options oo;

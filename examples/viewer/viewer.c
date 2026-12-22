@@ -1057,7 +1057,7 @@ static void edit_undo(bool redo) {
 }
 
 enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIER, PAGE_LATER, PAGE_EXTRACT,
-       PAGE_NEW_BLANK, PAGE_NEW_LINED, PAGE_NEW_GRID, PAGE_NEW_DOTTED };
+       PAGE_NEW_BLANK, PAGE_NEW_LINED, PAGE_NEW_GRID, PAGE_NEW_DOTTED, PAGE_MARGIN };
 
 /* An operation on the shown page; the page shown after it is the one operated on. */
 static void page_op(int op) {
@@ -1088,6 +1088,22 @@ static void page_op(int op) {
                          : op == PAGE_NEW_DOTTED ? LP_PAGE_DOTTED : LP_PAGE_BLANK;
         st = lp_document_insert_blank_pages(V.doc, p + 1, 1, &np);
         show = p + 1;
+        break;
+    }
+    case PAGE_MARGIN: {
+        /* A margin on the right as shown, a third of the page wide, to write beside it; again: none. */
+        double m[4] = {0, 0, 0, 0};
+        lp_document_page_margins(V.doc, p, m);
+        const bool has = m[0] > 0 || m[1] > 0 || m[2] > 0 || m[3] > 0;
+        lp_page_box b;
+        lp_page_box_init(&b);
+        if (!has && lp_document_page_box(V.doc, p, &b) == LP_OK) {
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            m[2] = SDL_floor(SDL_fabs(swap ? b.y1 - b.y0 : b.x1 - b.x0) / 3);
+        }
+        if (has) m[0] = m[1] = m[2] = m[3] = 0;
+        st = lp_document_set_page_margins(V.doc, p, m);
+        if (st == LP_OK) message(has ? "Margin removed" : "Margin added on the right");
         break;
     }
     case PAGE_EXTRACT: {
@@ -2386,6 +2402,7 @@ static void draw(void) {
             "[  ]                move the page earlier, later",
             "Shift+X             save the page as a file next to this one",
             "Shift+N U G O       new page after this one: blank, lined, grid, dotted",
+            "Shift+M             a margin to write beside the page / none",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2533,6 +2550,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_U: op = PAGE_NEW_LINED; break;
         case SDLK_G: op = PAGE_NEW_GRID; break;
         case SDLK_O: op = PAGE_NEW_DOTTED; break;
+        case SDLK_M: op = PAGE_MARGIN; break;
         default: break;
         }
         if (op >= 0) {

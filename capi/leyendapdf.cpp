@@ -48,6 +48,7 @@
 #include "nav/nav.h"
 #include "raster/separations.h"
 #include "nav/measure.h"
+#include "nav/pages.h"
 #include "display_profile.h"
 #include "raster/raster.h"
 #include "raster/looks.h"
@@ -177,24 +178,31 @@ struct lp_document {
     std::shared_mutex use;
     void (*release)(void*) = nullptr;
     void* releaseUser = nullptr;
-    std::once_flag labelsOnce;
-    std::unique_ptr<PageLabels> labels;
-    std::once_flag tagsOnce;
-    std::vector<LayoutTags> tags;  // per page, from the structure tree
+    // Page labels and the structure tree's tags per page, built on first use and again after the pages change
+    // (under cacheMu). Replaced ones stay alive with the document: what was handed out may still be in use.
+    std::mutex cacheMu;
+    std::shared_ptr<const PageLabels> labels;
+    std::shared_ptr<const std::vector<LayoutTags>> tags;
+    std::vector<std::shared_ptr<const void>> retired;
     std::mutex printMu;
     bool printValid = false;
     char print[65] = {};
     FileStamp file;
-    // Edits: the document's generation, one per page (pages known at open), and whether edits are unsaved.
+    // Edits: the document's generation, one per page, and whether edits are unsaved. The page generations cover
+    // the pages known at open, and all pages once pages were rearranged. Their array grows by being replaced:
+    // the new one is published before the count, and old ones stay alive (read without a lock).
     std::atomic<uint64_t> gen{0};
-    std::unique_ptr<std::atomic<uint64_t>[]> pageGen;
-    size_t pageGenCount = 0;
+    std::atomic<std::atomic<uint64_t>*> pageGen{nullptr};
+    std::atomic<size_t> pageGenCount{0};
+    size_t pageGenCap = 0;  // under saveMu, after open
+    std::vector<std::unique_ptr<std::atomic<uint64_t>[]>> pageGenArrays;
     std::atomic<bool> dirty{false};
     std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
     // Edits that can be taken back, oldest first, and those taken back that can be made again (under saveMu).
     struct Step {
         std::vector<Document::Prior> priors;
         std::vector<int> pages;
+        bool tree = false;  // the pages were rearranged or rotated: indexed again when taken back
     };
     std::vector<Step> undo, redo;
     // Saves of this session: the bytes appended after the file as opened, and the newest xref section's offset.
@@ -208,6 +216,54 @@ struct lp_document {
 #endif
     }
 };
+
+namespace {
+
+// Page i's generation; null beyond the pages it covers.
+std::atomic<uint64_t>* genOf(const lp_document* d, int i) {
+    if (i < 0 || size_t(i) >= d->pageGenCount.load(std::memory_order_acquire)) return nullptr;
+    return d->pageGen.load(std::memory_order_acquire) + i;
+}
+
+// The page generations cover 'n' pages. Pages that newly get one after open start at 1 at least, so that
+// they are not taken for what the index showed at open. Under saveMu, or while the document opens.
+void setPageCount(lp_document* d, size_t n, bool atOpen = false) {
+    if (n > d->pageGenCap) {
+        const size_t cap = std::max(n, d->pageGenCap * 2);
+        auto grown = std::make_unique<std::atomic<uint64_t>[]>(std::max<size_t>(cap, 1));
+        const size_t had = d->pageGenCount.load();
+        std::atomic<uint64_t>* old = d->pageGen.load();
+        for (size_t i = 0; i < had; ++i) grown[i].store(old[i].load());
+        d->pageGen.store(grown.get(), std::memory_order_release);
+        d->pageGenArrays.push_back(std::move(grown));
+        d->pageGenCap = cap;
+    }
+    std::atomic<uint64_t>* g = d->pageGen.load();
+    if (!atOpen)
+        for (size_t i = d->pageGenCount.load(); i < n; ++i) g[i].store(std::max<uint64_t>(g[i].load(), 1));
+    d->pageGenCount.store(n, std::memory_order_release);
+}
+
+// The object numbers of the pages in order (0 for a page that is not an indirect object).
+std::vector<uint32_t> pageNumbers(Document& doc) {
+    std::vector<uint32_t> out(doc.pageCount(), 0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        RefId r;
+        if (doc.pageRef(i, r)) out[i] = r.num;
+    }
+    return out;
+}
+
+// After the pages were rearranged: labels and tags are built again when next asked for.
+void pagesChanged(lp_document* d) {
+    std::lock_guard<std::mutex> ck(d->cacheMu);
+    if (d->labels) d->retired.push_back(std::move(d->labels));
+    if (d->tags) d->retired.push_back(std::move(d->tags));
+    d->labels.reset();
+    d->tags.reset();
+}
+
+}  // namespace
 
 struct lp_page {
     lp_document* doc = nullptr;
@@ -376,8 +432,7 @@ lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const cha
     d->images = std::make_unique<ImageStore>();
     d->images->color = d->color.get();
     d->doc = std::move(doc);
-    d->pageGenCount = d->doc->pageCount();
-    d->pageGen = std::make_unique<std::atomic<uint64_t>[]>(std::max<size_t>(d->pageGenCount, 1));
+    setPageCount(d.get(), d->doc->pageCount(), true);
     ctx->refs.fetch_add(1);
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
@@ -2096,16 +2151,24 @@ namespace {
 
 // The structure tree's tags of a page; null when untagged.
 const LayoutTags* tagsOf(lp_document* d, int page) {
-    std::call_once(d->tagsOnce, [d] {
-        try {
-            std::shared_lock<std::shared_mutex> lk(d->use);
-            const Structure s = readStructure(*d->doc);
-            if (!s.elements.empty()) d->tags = layoutTags(s, d->doc->pageCount());
-        } catch (...) {
-            d->tags.clear();
+    std::shared_ptr<const std::vector<LayoutTags>> tags;
+    {
+        std::lock_guard<std::mutex> ck(d->cacheMu);
+        if (!d->tags) {
+            auto built = std::make_shared<std::vector<LayoutTags>>();
+            try {
+                std::shared_lock<std::shared_mutex> lk(d->use);
+                const Structure s = readStructure(*d->doc);
+                if (!s.elements.empty()) *built = layoutTags(s, d->doc->pageCount());
+            } catch (...) {
+                built->clear();
+            }
+            d->tags = std::move(built);
         }
-    });
-    return page >= 0 && size_t(page) < d->tags.size() && !d->tags[size_t(page)].empty() ? &d->tags[size_t(page)] : nullptr;
+        tags = d->tags;
+    }
+    // Alive as long as the document: a replaced vector is kept in 'retired'.
+    return page >= 0 && size_t(page) < tags->size() && !(*tags)[size_t(page)].empty() ? &(*tags)[size_t(page)] : nullptr;
 }
 
 // The page's layout, built on first use; null when it cannot be built.
@@ -2206,11 +2269,12 @@ int64_t fileData(lp_document* d, const EmbeddedFile& f, void* buf, size_t cap) {
 }
 
 const PageLabels* labelsOf(lp_document* d) {
-    std::call_once(d->labelsOnce, [d] {
+    std::lock_guard<std::mutex> ck(d->cacheMu);
+    if (!d->labels) {
         std::shared_lock<std::shared_mutex> lk(d->use);
-        d->labels = std::make_unique<PageLabels>(*d->doc);
-    });
-    return d->labels.get();
+        d->labels = std::make_shared<PageLabels>(*d->doc);
+    }
+    return d->labels.get();  // alive as long as the document: a replaced one is kept in 'retired'
 }
 
 SearchOptions searchOptions(const lp_search_options* o) {
@@ -2852,7 +2916,7 @@ bool validStyle(const lp_ink_style* st) {
 // Common checks of an edit of 'page'; on success 'pageRef' and 'dict' are the page's.
 lp_status editTarget(lp_document* d, int page, RefId& pageRef, const Dict*& dict) {
     if (const char* why = notEditable(d, kMayAnnotate)) return fail(LP_ERR_READ_ONLY, why);
-    if (page < 0 || size_t(page) >= d->pageGenCount || size_t(page) >= d->doc->pageCount())
+    if (page < 0 || size_t(page) >= d->pageGenCount.load() || size_t(page) >= d->doc->pageCount())
         return fail(LP_ERR_ARGUMENT, "page index out of range");
     if (!d->doc->pageRef(size_t(page), pageRef)) return fail(LP_ERR_UNSUPPORTED, "the page is not an indirect object");
     dict = d->doc->dictOf(makeRef(pageRef.num, pageRef.gen));
@@ -2878,7 +2942,7 @@ public:
                 return;
             }
             d_->redo.clear();
-            d_->undo.push_back({std::move(priors), std::move(pages)});
+            d_->undo.push_back({std::move(priors), std::move(pages), tree});
             if (d_->undo.size() > kMaxUndo) d_->undo.erase(d_->undo.begin());
         } catch (...) {
         }
@@ -2890,10 +2954,11 @@ private:
 
 public:
     std::vector<int> pages;
+    bool tree = false;  // see lp_document::Step
 };
 
 void edited(lp_document* d, int page) {
-    d->pageGen[size_t(page)].fetch_add(1, std::memory_order_acq_rel);
+    if (std::atomic<uint64_t>* g = genOf(d, page)) g->fetch_add(1, std::memory_order_acq_rel);
     d->gen.fetch_add(1, std::memory_order_acq_rel);
     d->dirty.store(true, std::memory_order_release);
 }
@@ -3712,7 +3777,7 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (int p : pages)
-        if (p >= 0 && size_t(p) < d->pageGenCount) edited(d, p);
+        if (p >= 0) edited(d, p);
     d->gen.fetch_add(1, std::memory_order_acq_rel);
     d->dirty.store(true, std::memory_order_release);
     return LP_OK;
@@ -3914,19 +3979,11 @@ lp_status lp_document_save(lp_document* d, const char* path) {
     LP_GUARD_END
 }
 
-lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
-    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
-    LP_GUARD_BEGIN
-    LP_REQUIRE_WHOLE(d);
-    std::lock_guard<std::mutex> sk(d->saveMu);
-    std::string bytes, err;
-    {
-        std::unique_lock<std::shared_mutex> use(d->use);
-        auto lk = d->doc->editLock();
-        RewriteOptions o;
-        o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
-        if (!rewriteDocument(*d->doc, o, bytes, err)) return fail(LP_ERR_FORMAT, err.c_str());
-    }
+extern "C++" {
+namespace {
+
+// Writes 'bytes' to a file at 'path', replacing it only once the whole file is written.
+lp_status writeNewFile(const char* path, const std::string& bytes) {
     namespace fs = std::filesystem;
     const fs::path target(std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
     fs::path tmp = target;
@@ -3947,6 +4004,164 @@ lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags
         return fail(LP_ERR_IO, "cannot replace the file");
     }
     return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
+    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string bytes, err;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = d->doc->editLock();
+        RewriteOptions o;
+        o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
+        if (!rewriteDocument(*d->doc, o, bytes, err)) return fail(LP_ERR_FORMAT, err.c_str());
+    }
+    return writeNewFile(path, bytes);
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+constexpr uint32_t kMayModify = 1u << 3, kMayAssemble = 1u << 10;
+
+// Common checks of a page operation; 'pages' gets the indices, each checked to be a page of the document.
+lp_status pagesTarget(lp_document* d, const int* list, int count, std::vector<int>& pages) {
+    const uint32_t p = uint32_t(d->doc->permissions());
+    if (!(p & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its pages");
+    d->doc->completePages();
+    const size_t n = d->doc->pageCount();
+    pages.assign(list, list + count);
+    for (int i : pages)
+        if (i < 0 || size_t(i) >= n) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    return LP_OK;
+}
+
+// After pages were rearranged or rotated: the pages that changed get new generations.
+void pagesEdited(lp_document* d, const std::vector<int>& changed) {
+    pagesChanged(d);
+    for (int p : changed) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_arrange_pages(lp_document* d, const int* order, int count) {
+    if (!d || !order || count <= 0) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);  // edits and saves one at a time
+    std::vector<int> ord;
+    if (lp_status st = pagesTarget(d, order, count, ord); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    ArrangeResult res;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = arrangePages(doc, ord, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();  // the step was rolled back
+        setPageCount(d, doc.pageCount());
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    if (!res.changed.empty()) pagesEdited(d, res.changed);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_rotate_pages(lp_document* d, const int* pages, int count, int degrees) {
+    if (!d || !pages || count <= 0) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    if (degrees % 90 != 0) return fail(LP_ERR_ARGUMENT, "the rotation is not a multiple of 90 degrees");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> list;
+    if (lp_status st = pagesTarget(d, pages, count, list); st != LP_OK) return st;
+    if (degrees % 360 == 0) return LP_OK;
+    Document& doc = *d->doc;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = rotatePages(doc, list, degrees, err);
+            if (ok) {
+                std::sort(list.begin(), list.end());
+                list.erase(std::unique(list.begin(), list.end()), list.end());
+                step.pages = list;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    pagesEdited(d, list);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_extract_pages(lp_document* d, const int* order, int count, const char* path, uint32_t flags) {
+    if (!d || !order || count <= 0 || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> ord;
+    if (lp_status st = pagesTarget(d, order, count, ord); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string bytes, err;
+    bool ok = false;
+    {
+        // The pages are rearranged for the copy, and the document put back as it was.
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        const std::vector<uint32_t> before = pageNumbers(doc);
+        doc.beginStep();
+        ArrangeResult res;
+        ok = arrangePages(doc, ord, res, err);
+        if (ok) {
+            RewriteOptions o;
+            o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
+            std::vector<char> kept(before.size(), 0);
+            for (int i : ord) kept[size_t(i)] = 1;
+            for (size_t i = 0; i < before.size(); ++i)
+                if (!kept[i] && before[i]) o.dropped.insert(before[i]);
+            // The logical structure leads to every page: the copy has none.
+            const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+            if (const Dict* cat = doc.catalog(); cat && cat->get("StructTreeRoot") && rootRef &&
+                                                rootRef->t == ObjType::Ref) {
+                Dict* c = newDict(doc.arena());
+                for (const auto& kv : cat->v)
+                    if (kv.first != "StructTreeRoot") c->v.push_back(kv);
+                doc.setObject(rootRef->ref.num, makeDict(c));
+            }
+            ok = rewriteDocument(doc, o, bytes, err);
+        }
+        doc.restore(doc.endStep());
+        doc.reindexPages();
+    }
+    if (!ok) return fail(err == "the document has no catalog" ? LP_ERR_FORMAT : LP_ERR_UNSUPPORTED, err.c_str());
+    return writeNewFile(path, bytes);
     LP_GUARD_END
 }
 
@@ -3983,8 +4198,9 @@ lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
 uint64_t lp_document_generation(const lp_document* d) { return d ? d->gen.load(std::memory_order_acquire) : 0; }
 
 uint64_t lp_document_page_generation(const lp_document* d, int page) {
-    if (!d || page < 0 || size_t(page) >= d->pageGenCount) return 0;
-    return d->pageGen[size_t(page)].load(std::memory_order_acquire);
+    if (!d || page < 0) return 0;
+    const std::atomic<uint64_t>* g = genOf(d, page);
+    return g ? g->load(std::memory_order_acquire) : 0;
 }
 
 uint64_t lp_page_generation(const lp_page* page) { return page ? page->gen : 0; }
@@ -4003,16 +4219,29 @@ lp_status takeBack(lp_document* d, bool undo, int* page) {
     lp_document::Step st = std::move(from.back());
     from.pop_back();
     Document& doc = *d->doc;
+    std::vector<int> touched = st.pages;
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
+        std::vector<uint32_t> before;
+        if (st.tree) before = pageNumbers(doc);
         st.priors = doc.restore(st.priors);
+        if (st.tree) {
+            doc.reindexPages();
+            const std::vector<uint32_t> after = pageNumbers(doc);
+            for (size_t i = 0; i < after.size(); ++i)
+                if (i >= before.size() || before[i] != after[i]) touched.push_back(int(i));
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            setPageCount(d, after.size());
+        }
     }
-    for (int p : st.pages)
-        if (p >= 0 && size_t(p) < d->pageGenCount) edited(d, p);
+    if (st.tree) pagesChanged(d);
+    for (int p : touched)
+        if (p >= 0) edited(d, p);
     d->gen.fetch_add(1, std::memory_order_acq_rel);
     d->dirty.store(!doc.unsavedObjects().empty(), std::memory_order_release);
-    if (page && !st.pages.empty()) *page = st.pages.front();
+    if (page && !touched.empty()) *page = touched.front();
     to.push_back(std::move(st));
     return LP_OK;
 }

@@ -238,7 +238,7 @@ public sealed class PdfDocument : IDisposable
     /// <summary>The document has edits not saved yet.</summary>
     public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
 
-    /// <summary>Takes back the newest edit (annotations or form field values) and returns the page it changed, or null
+    /// <summary>Takes back the newest edit (annotations, form field values, pages) and returns the page it changed, or null
     /// when it changed none.</summary>
     /// <exception cref="LeyendaException">There is nothing to take back (<see cref="Status.Argument"/>).</exception>
     public int? Undo()
@@ -1084,6 +1084,80 @@ public sealed class PdfDocument : IDisposable
     {
         ArgumentNullException.ThrowIfNull(path);
         LeyendaException.Check(Native.lp_document_save_copy(Handle, path, decrypt ? Native.SaveDecrypt : 0));
+    }
+
+    /// <summary>
+    /// The pages become <paramref name="order"/>: indices of the current pages in their new order. A page not listed
+    /// is deleted, a page listed elsewhere moves, and a page listed again is copied there with its annotations (not
+    /// form fields' widgets). Links, outline items and the open action that lead to a deleted page lose that target;
+    /// page labels follow their pages. One undo step; load again the pages whose generation changed.
+    /// </summary>
+    /// <exception cref="LeyendaException">An index out of range (<see cref="Status.Argument"/>), or a page tree that
+    /// cannot be edited (<see cref="Status.Unsupported"/>: save a copy and open it).</exception>
+    public unsafe void ArrangePages(ReadOnlySpan<int> order)
+    {
+        fixed (int* o = order) LeyendaException.Check(Native.lp_document_arrange_pages(Handle, o, order.Length));
+    }
+
+    /// <summary>Deletes <paramref name="pages"/>; at least one page must stay.</summary>
+    public void DeletePages(IEnumerable<int> pages)
+    {
+        var gone = new HashSet<int>(pages);
+        var order = new List<int>();
+        for (int i = 0, n = PageCountNow(); i < n; ++i)
+            if (!gone.Contains(i)) order.Add(i);
+        ArrangePages(CollectionsMarshal.AsSpan(order));
+    }
+
+    /// <summary>Moves <paramref name="pages"/>, in the order given, to stand before page <paramref name="index"/> (the
+    /// page count: to the end).</summary>
+    public void MovePages(IReadOnlyList<int> pages, int index)
+    {
+        var moved = new HashSet<int>(pages);
+        var rest = new List<int>();
+        for (int i = 0, n = PageCountNow(); i < n; ++i)
+            if (!moved.Contains(i)) rest.Add(i);
+        int at = rest.FindAll(i => i < index).Count;
+        var order = new List<int>(rest.GetRange(0, at));
+        order.AddRange(pages);
+        order.AddRange(rest.GetRange(at, rest.Count - at));
+        ArrangePages(CollectionsMarshal.AsSpan(order));
+    }
+
+    /// <summary>Copies each of <paramref name="pages"/> to stand right after it.</summary>
+    public void DuplicatePages(IEnumerable<int> pages)
+    {
+        var copied = new HashSet<int>(pages);
+        var order = new List<int>();
+        for (int i = 0, n = PageCountNow(); i < n; ++i)
+        {
+            order.Add(i);
+            if (copied.Contains(i)) order.Add(i);
+        }
+        ArrangePages(CollectionsMarshal.AsSpan(order));
+    }
+
+    /// <summary>Turns <paramref name="pages"/> by <paramref name="degrees"/>, a multiple of 90, clockwise as the page is
+    /// shown. One undo step.</summary>
+    public unsafe void RotatePages(ReadOnlySpan<int> pages, int degrees)
+    {
+        fixed (int* p = pages) LeyendaException.Check(Native.lp_document_rotate_pages(Handle, p, pages.Length, degrees));
+    }
+
+    /// <summary>Writes a new file of the pages listed in <paramref name="order"/> (as for <see cref="ArrangePages"/>), with
+    /// the document's edits and without its logical structure; <paramref name="decrypt"/> as for <see cref="SaveCopy"/>.
+    /// The document itself does not change.</summary>
+    public unsafe void ExtractPages(ReadOnlySpan<int> order, string path, bool decrypt = false)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        fixed (int* o = order)
+            LeyendaException.Check(Native.lp_document_extract_pages(Handle, o, order.Length, path, decrypt ? Native.SaveDecrypt : 0));
+    }
+
+    private int PageCountNow()
+    {
+        CompletePages();
+        return PageCount;
     }
 
     /// <summary>

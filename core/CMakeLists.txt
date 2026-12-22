@@ -29,6 +29,7 @@ add_library(leyenda_core STATIC
   text/layout.cpp
   text/chunk.cpp
   nav/nav.cpp
+  nav/pages.cpp
   nav/layers.cpp
   nav/annots.cpp
   nav/forms.cpp

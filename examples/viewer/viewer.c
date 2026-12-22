@@ -1009,13 +1009,105 @@ static void pen_end(void) {
     V.stroke_n = 0;
 }
 
+static void toc_free(void);
+static void toc_toggle(void);
+
+/* After pages were arranged or rotated (or that was undone): the page count, the continuous layout and the
+   outline follow; the search starts again. */
+static void pages_refresh(void) {
+    lp_document_info info;
+    lp_document_info_init(&info);
+    if (lp_document_get_info(V.doc, &info) != LP_OK) return;
+    const int n = info.page_count > 0 ? info.page_count : 1;
+    bool same = n == V.pages;
+    if (C.view) {
+        same = same && C.n == n;
+        for (int i = 0; same && i < n; ++i) {
+            lp_page_box b;
+            lp_page_box_init(&b);
+            if (lp_document_page_box(V.doc, i, &b) != LP_OK) continue;
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            const double w = SDL_fabs(b.x1 - b.x0), h = SDL_fabs(b.y1 - b.y0);
+            same = C.rects[4 * i + 2] == (swap ? h : w) && C.rects[4 * i + 3] == (swap ? w : h);
+        }
+    }
+    if (same) return;
+    V.pages = n;
+    V.hit_page = -1;
+    if (V.toc_loaded) {
+        const bool shown = V.toc;
+        toc_free();
+        if (shown) toc_toggle();
+    }
+    if (C.view) cont_create();
+    V.page = SDL_clamp(V.page, 0, V.pages - 1);
+}
+
 /* Takes the last edit back (redo: makes it again) and shows its page. */
 static void edit_undo(bool redo) {
     if (!V.doc) return;
     int page = -1;
     const lp_status st = redo ? lp_document_redo(V.doc, &page) : lp_document_undo(V.doc, &page);
-    if (st != LP_OK) message(redo ? "Nothing to redo" : "Nothing to undo");
-    else if (page >= 0 && page != V.page) go_to(page, false);
+    if (st != LP_OK) {
+        message(redo ? "Nothing to redo" : "Nothing to undo");
+        return;
+    }
+    pages_refresh();
+    if (page >= 0 && page < V.pages) go_to(page, false);
+}
+
+enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIER, PAGE_LATER, PAGE_EXTRACT };
+
+/* An operation on the shown page; the page shown after it is the one operated on. */
+static void page_op(int op) {
+    if (!V.doc) return;
+    const int p = V.page, n = V.pages;
+    int* order = (int*)SDL_malloc(sizeof(int) * (size_t)(n + 1));
+    if (!order) return;
+    int count = 0, show = p;
+    lp_status st = LP_OK;
+    switch (op) {
+    case PAGE_ROTATE_CW:
+    case PAGE_ROTATE_CCW: st = lp_document_rotate_pages(V.doc, &p, 1, op == PAGE_ROTATE_CW ? 90 : -90); break;
+    case PAGE_EXTRACT: {
+        char out[sizeof V.path + 32];
+        const char* dot = SDL_strrchr(V.path, '.');
+        const size_t stem = dot ? (size_t)(dot - V.path) : SDL_strlen(V.path);
+        SDL_snprintf(out, sizeof out, "%.*s-page-%d.pdf", (int)stem, V.path, p + 1);
+        st = lp_document_extract_pages(V.doc, &p, 1, out, 0);
+        if (st == LP_OK) {
+            char m[sizeof out + 16];
+            SDL_snprintf(m, sizeof m, "Saved %s", out);
+            message(m);
+        }
+        break;
+    }
+    default:
+        for (int i = 0; i < n; ++i) {
+            if (op == PAGE_DELETE && i == p) continue;
+            if (op == PAGE_EARLIER && i == p - 1) order[count++] = p;
+            if ((op == PAGE_EARLIER || op == PAGE_LATER) && i == p) continue;
+            order[count++] = i;
+            if (op == PAGE_DUPLICATE && i == p) order[count++] = p;
+            if (op == PAGE_LATER && i == p + 1) order[count++] = p;
+        }
+        if (op == PAGE_LATER && p + 1 >= n) order[count++] = p;  /* already last */
+        if (op == PAGE_EARLIER) show = SDL_max(p - 1, 0);
+        if (op == PAGE_LATER) show = SDL_min(p + 1, n - 1);
+        if (op == PAGE_DELETE) show = SDL_min(p, n - 2);
+        if (op == PAGE_DUPLICATE) show = p + 1;
+        st = count > 0 ? lp_document_arrange_pages(V.doc, order, count) : LP_ERR_ARGUMENT;
+        break;
+    }
+    SDL_free(order);
+    if (st != LP_OK) {
+        char m[300];
+        SDL_snprintf(m, sizeof m, "Not done: %s", op == PAGE_DELETE && n == 1 ? "a document needs a page" : lp_error_message());
+        message(m);
+        return;
+    }
+    pages_refresh();
+    go_to(SDL_clamp(show, 0, V.pages - 1), false);
 }
 
 static void pen_toggle(void) {
@@ -2268,6 +2360,10 @@ static void draw(void) {
             "P                   draw: pen, highlighter, off (one page mode)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Ctrl+Z, Ctrl+Y, ^S  undo, redo, save the edits",
+            "Shift+R, Shift+L    turn the page right, left",
+            "Shift+D, Shift+Del  duplicate, delete the page",
+            "[  ]                move the page earlier, later",
+            "Shift+X             save the page as a file next to this one",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2403,6 +2499,25 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     else if (cmd && k->key == SDLK_Z) edit_undo((k->mod & SDL_KMOD_SHIFT) != 0);
     else if (cmd && k->key == SDLK_Y) edit_undo(true);
     if (cmd) return true;
+    if (k->mod & SDL_KMOD_SHIFT) {
+        int op = -1;
+        switch (k->key) {
+        case SDLK_R: op = PAGE_ROTATE_CW; break;
+        case SDLK_L: op = PAGE_ROTATE_CCW; break;
+        case SDLK_D: op = PAGE_DUPLICATE; break;
+        case SDLK_DELETE: case SDLK_BACKSPACE: op = PAGE_DELETE; break;
+        case SDLK_X: op = PAGE_EXTRACT; break;
+        default: break;
+        }
+        if (op >= 0) {
+            page_op(op);
+            return true;
+        }
+    }
+    if (k->key == SDLK_LEFTBRACKET || k->key == SDLK_RIGHTBRACKET) {
+        page_op(k->key == SDLK_LEFTBRACKET ? PAGE_EARLIER : PAGE_LATER);
+        return true;
+    }
     if ((k->mod & SDL_KMOD_SHIFT) && k->key == SDLK_V) {
         V.overprint = (V.overprint + 1) % 3;
         char m[80];

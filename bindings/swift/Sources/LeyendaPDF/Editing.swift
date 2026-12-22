@@ -197,7 +197,7 @@ extension Document {
     /// The document has edits not saved yet.
     public var isDirty: Bool { (try? lp_document_is_dirty(handle.get())) ?? 0 != 0 }
 
-    /// Takes back the newest edit (annotations or form field values); returns the page it changed, or nil
+    /// Takes back the newest edit (annotations, form field values, pages); returns the page it changed, or nil
     /// when it changed none. Throws `.argument` when there is nothing to take back.
     @discardableResult
     public func undo() throws -> Int? {
@@ -326,6 +326,63 @@ extension Document {
     /// copies. An encrypted document stays encrypted unless `decrypt`. The document's own edits stay unsaved.
     public func saveCopy(to url: URL, decrypt: Bool = false) throws {
         try check(lp_document_save_copy(try handle.get(), url.path, decrypt ? UInt32(LP_SAVE_DECRYPT) : 0))
+    }
+
+    // MARK: - Organising pages
+
+    /// The pages become `order`: indices of the current pages in their new order. A page not listed is deleted,
+    /// a page listed elsewhere moves, and a page listed again is copied there with its annotations (not form
+    /// fields' widgets). Links, outline items and the open action that lead to a deleted page lose that target;
+    /// page labels follow their pages. One undo step; load again the pages whose generation changed. Throws
+    /// `.unsupported` when the page tree cannot be edited (save a copy and open it).
+    public func arrangePages(_ order: [Int]) throws {
+        let h = try handle.get()
+        let o = try order.map { try cInt($0, "page") }
+        try check(o.withUnsafeBufferPointer { lp_document_arrange_pages(h, $0.baseAddress, Int32($0.count)) })
+    }
+
+    /// Deletes `pages`; at least one page must stay.
+    public func deletePages(_ pages: [Int]) throws {
+        let gone = Set(pages)
+        try arrangePages((0..<pageCountNow()).filter { !gone.contains($0) })
+    }
+
+    /// Moves `pages`, in the order given, to stand before page `index` (the page count: to the end).
+    public func movePages(_ pages: [Int], to index: Int) throws {
+        let moved = Set(pages)
+        let rest = try (0..<pageCountNow()).filter { !moved.contains($0) }
+        let at = rest.filter { $0 < index }.count
+        try arrangePages(Array(rest[..<at]) + pages + Array(rest[at...]))
+    }
+
+    /// Copies each of `pages` to stand right after it.
+    public func duplicatePages(_ pages: [Int]) throws {
+        let copied = Set(pages)
+        try arrangePages((0..<pageCountNow()).flatMap { copied.contains($0) ? [$0, $0] : [$0] })
+    }
+
+    /// Turns `pages` by `degrees`, a multiple of 90, clockwise as the page is shown. One undo step.
+    public func rotatePages(_ pages: [Int], by degrees: Int) throws {
+        let h = try handle.get()
+        let p = try pages.map { try cInt($0, "page") }
+        let d = try cInt(degrees, "degrees")
+        try check(p.withUnsafeBufferPointer { lp_document_rotate_pages(h, $0.baseAddress, Int32($0.count), d) })
+    }
+
+    /// Writes a new file of the pages listed in `order` (as for `arrangePages`), with the document's edits and
+    /// without its logical structure; `decrypt` as for `saveCopy`. The document itself does not change.
+    public func extractPages(_ order: [Int], to url: URL, decrypt: Bool = false) throws {
+        let h = try handle.get()
+        let o = try order.map { try cInt($0, "page") }
+        let flags = decrypt ? UInt32(LP_SAVE_DECRYPT) : 0
+        try check(o.withUnsafeBufferPointer {
+            lp_document_extract_pages(h, $0.baseAddress, Int32($0.count), url.path, flags)
+        })
+    }
+
+    private func pageCountNow() throws -> Int {
+        try completePages()
+        return try info().pageCount
     }
 }
 

@@ -200,6 +200,8 @@ public:
     uint32_t nextSize();
     // The page object's reference; false when the page is not an indirect object of the page tree.
     bool pageRef(size_t i, RefId& out);
+    // Indexes the pages again, walking the whole tree, after an edit changed it. Under editLock().
+    void reindexPages();
 
 private:
     Document();

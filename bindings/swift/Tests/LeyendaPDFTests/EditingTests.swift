@@ -242,6 +242,46 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try values(reopened, "tags"), [])
     }
 
+    func testPagesArrangedRotatedAndExtracted() throws {
+        let context = try Context()
+        // Pages told apart by width: 100, 110, 120, 130; labelled 1 to 4.
+        let pdf = TestPDF.build([
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /D >>] >> >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 110 100] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 100] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 130 100] >>",
+        ])
+        let doc = try Document(context: context, data: pdf)
+        func widths(_ d: Document) throws -> [Int] { try (0..<d.pageCount).map { Int(try d.pageBox($0).width) } }
+        func labels(_ d: Document) throws -> [String] { try (0..<d.pageCount).map { try d.pageLabel($0) ?? "" } }
+
+        try doc.movePages([3], to: 1)
+        XCTAssertEqual(try widths(doc), [100, 130, 110, 120])
+        XCTAssertEqual(try labels(doc), ["1", "4", "2", "3"])
+        try doc.deletePages([0, 2])
+        XCTAssertEqual(try widths(doc), [130, 120])
+        try doc.duplicatePages([1])
+        XCTAssertEqual(try widths(doc), [130, 120, 120])
+        try doc.rotatePages([0], by: 270)
+        XCTAssertEqual(try doc.pageBox(0).rotate, 270)
+        XCTAssertEqual(doc.undoCount, 4)
+        XCTAssertEqual(try doc.undo(), 0)
+        XCTAssertEqual(try doc.pageBox(0).rotate, 0)
+        XCTAssertThrowsError(try doc.rotatePages([0], by: 45))
+        XCTAssertThrowsError(try doc.deletePages([0, 1, 2]))
+        XCTAssertThrowsError(try doc.arrangePages([9]))
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-extract-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try doc.extractPages([2, 0], to: url)
+        XCTAssertEqual(try widths(doc), [130, 120, 120])
+        let part = try Document(context: context, url: url)
+        XCTAssertEqual(try widths(part), [120, 130])
+        XCTAssertEqual(try labels(part), ["3", "4"])
+    }
+
     func testUndoAndRedoOfInk() throws {
         let context = try Context()
         let doc = try Document(context: context, data: Self.blank)

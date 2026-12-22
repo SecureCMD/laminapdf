@@ -146,6 +146,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     if (*id && (ops & 32)) lp_document_delete_annot(doc, page, id);
 
+    // Pages rearranged (moved, copied, one deleted) and rotated; a page extracted.
+    lp_document_get_info(doc, &info);
+    if (info.page_count > 0 && info.page_count < 64) {
+        std::vector<int> order;
+        for (int i = info.page_count - 1; i >= 0; --i)
+            if (i != int(ops >> 3) % info.page_count || info.page_count == 1) order.push_back(i);
+        order.push_back(0);
+        lp_document_arrange_pages(doc, order.data(), int(order.size()));
+        const int first = 0;
+        lp_document_rotate_pages(doc, &first, 1, (ops & 2) ? 90 : -270);
+        if (ops & 128) lp_document_extract_pages(doc, &first, 1, copy.c_str(), 0);
+    }
+
     // Undo some steps, redo some.
     const int undo = int(ops % 5);
     for (int i = 0; i < undo; ++i) lp_document_undo(doc, nullptr);

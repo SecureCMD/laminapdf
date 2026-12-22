@@ -888,8 +888,10 @@ private:
     }
     void inkAlpha(GState& g) const {
         if (plane_ < 0) return;
-        g.paint.fill = withAlpha(g.paint.fill, skips(g.fillInks[g.opm ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
-        g.paint.stroke = withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
+        // The nonzero rule of overprint mode 1 only applies while overprinting: knocked-out 0 0 0 0 paints white.
+        g.paint.fill = withAlpha(g.paint.fill, skips(g.fillInks[g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
+        g.paint.stroke =
+            withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
     }
     // The planes of the colour just set (lastInks_) become the fill's or the stroke's.
     void setInks(GState& g, bool fill) {

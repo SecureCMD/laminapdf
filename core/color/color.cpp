@@ -491,7 +491,7 @@ uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<st
                 b[0] *= 100; b[1] = cs->alt->range[0] + b[1] * (cs->alt->range[1] - cs->alt->range[0]);
                 b[2] = cs->alt->range[2] + b[2] * (cs->alt->range[3] - cs->alt->range[2]);
             }
-            return inks(cs->alt.get(), b, spots, out, false, depth + 1) | kProcess;
+            return inks(cs->alt.get(), b, spots, out, false, depth + 1);
         }
         case CSKind::Sep:
         case CSKind::N: {

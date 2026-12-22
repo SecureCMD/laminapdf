@@ -24,6 +24,17 @@ public readonly record struct PageRect(double X0, double Y0, double X1, double Y
     public double Height => Y1 - Y0;
 }
 
+/// <summary>Margins beyond a page, in points, as the page is shown (<see cref="PdfDocument.SetPageMargins"/>).</summary>
+/// <param name="Left">Left margin.</param>
+/// <param name="Top">Top margin.</param>
+/// <param name="Right">Right margin.</param>
+/// <param name="Bottom">Bottom margin.</param>
+public readonly record struct PageMargins(double Left = 0, double Top = 0, double Right = 0, double Bottom = 0)
+{
+    /// <summary>No margins: the page as it was.</summary>
+    public static PageMargins Zero => default;
+}
+
 /// <summary>What a new page shows (<see cref="PdfDocument.InsertBlankPages"/>).</summary>
 public enum PageTemplate
 {

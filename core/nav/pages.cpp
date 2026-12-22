@@ -1007,6 +1007,178 @@ bool insertPages(Document& doc, int at, Document& src, const std::vector<int>& p
     return arrange(doc, t, insertion(n, size_t(at), fresh.size()), fresh, result, err);
 }
 
+namespace {
+
+constexpr const char* kPiece = "LeyendaPDF";  // our entry in /PieceInfo (14.5)
+
+bool readBox(Document& doc, const Obj* v, double b[4]) {
+    const Obj a = v ? doc.resolve(*v) : Obj();
+    if (a.t != ObjType::Arr || a.a->v.size() != 4) return false;
+    for (size_t i = 0; i < 4; ++i) {
+        const Obj e = doc.resolve(a.a->v[i]);
+        if (!e.isNum()) return false;
+        b[i] = e.num();
+    }
+    if (b[0] > b[2]) std::swap(b[0], b[2]);
+    if (b[1] > b[3]) std::swap(b[1], b[3]);
+    return true;
+}
+
+Obj boxObj(const double b[4], std::pmr::memory_resource* mr) {
+    Array* a = newArray(mr);
+    for (int i = 0; i < 4; ++i) {
+        const double v = std::round(b[i] * 1000) / 1000;
+        a->v.push_back(v == std::floor(v) && std::fabs(v) < 1e9 ? makeInt(int64_t(v)) : makeReal(v));
+    }
+    return makeArray(a);
+}
+
+// Our private dictionary in the page's /PieceInfo, or null.
+const Dict* privateData(Document& doc, const Dict* page) {
+    const Dict* pi = page->get("PieceInfo") ? doc.dictOf(*page->get("PieceInfo")) : nullptr;
+    const Dict* ours = pi && pi->get(kPiece) ? doc.dictOf(*pi->get(kPiece)) : nullptr;
+    return ours && ours->get("Private") ? doc.dictOf(*ours->get("Private")) : nullptr;
+}
+
+// Margins (shown left, top, right, bottom) as growth of the unrotated box: x0, y0, x1, y1 outwards.
+void toBoxSides(const double m[4], int rotate, double g[4]) {
+    const double l = m[0], t = m[1], r = m[2], b = m[3];
+    switch (((rotate % 360) + 360) % 360) {
+        case 90: g[0] = t, g[1] = l, g[2] = b, g[3] = r; break;   // shown top is the box's left
+        case 180: g[0] = r, g[1] = t, g[2] = l, g[3] = b; break;
+        case 270: g[0] = b, g[1] = r, g[2] = t, g[3] = l; break;  // shown top is the box's right
+        default: g[0] = l, g[1] = b, g[2] = r, g[3] = t; break;
+    }
+}
+
+}  // namespace
+
+bool pageMargins(Document& doc, int page, double margins[4]) {
+    for (int i = 0; i < 4; ++i) margins[i] = 0;
+    RefId r;
+    doc.completePages();
+    if (page < 0 || size_t(page) >= doc.pageCount() || !doc.pageRef(size_t(page), r)) return false;
+    const Dict* d = doc.dictOf(makeRef(r.num, r.gen));
+    const Dict* priv = d ? privateData(doc, d) : nullptr;
+    double orig[4], now[4], box[4];
+    int rotate = 0;
+    if (!priv || !readBox(doc, priv->get("Crop"), orig)) return true;
+    doc.pageBox(size_t(page), box, rotate);
+    now[0] = std::min(box[0], box[2]), now[1] = std::min(box[1], box[3]);
+    now[2] = std::max(box[0], box[2]), now[3] = std::max(box[1], box[3]);
+    const double g[4] = {orig[0] - now[0], orig[1] - now[1], now[2] - orig[2], now[3] - orig[3]};
+    // Back from box sides to the sides as shown: the inverse of toBoxSides.
+    switch (((rotate % 360) + 360) % 360) {
+        case 90: margins[0] = g[1], margins[1] = g[0], margins[2] = g[3], margins[3] = g[2]; break;
+        case 180: margins[0] = g[2], margins[1] = g[1], margins[2] = g[0], margins[3] = g[3]; break;
+        case 270: margins[0] = g[3], margins[1] = g[2], margins[2] = g[1], margins[3] = g[0]; break;
+        default: margins[0] = g[0], margins[1] = g[3], margins[2] = g[2], margins[3] = g[1]; break;
+    }
+    for (int i = 0; i < 4; ++i) margins[i] = std::max(0.0, std::round(margins[i] * 1000) / 1000);
+    return true;
+}
+
+bool setPageMargins(Document& doc, int page, const double margins[4], const std::string& date, std::string& err) {
+    doc.completePages();
+    RefId r;
+    if (page < 0 || size_t(page) >= doc.pageCount()) {
+        err = "page index out of range";
+        return false;
+    }
+    for (int i = 0; i < 4; ++i)
+        if (!(margins[i] >= 0 && margins[i] <= 14400)) {
+            err = "a margin is out of range";
+            return false;
+        }
+    if (!doc.pageRef(size_t(page), r)) {
+        err = "the page is not an indirect object";
+        return false;
+    }
+    const Dict* d = doc.dictOf(makeRef(r.num, r.gen));
+    if (!d) {
+        err = "the page is not an indirect object";
+        return false;
+    }
+    std::pmr::memory_resource* mr = doc.arena();
+    PageEdits edits(doc);
+    Dict& pd = edits.page(r);
+
+    // The page as it was before any margins: from our private data, else as it is now.
+    const Dict* priv = privateData(doc, d);
+    double media[4], crop[4];
+    const Obj* ownMedia = nullptr;
+    const Obj* ownCrop = nullptr;
+    const Obj* ownTrim = nullptr;
+    if (priv) {
+        ownMedia = priv->get("MediaBox"), ownCrop = priv->get("CropBox"), ownTrim = priv->get("TrimBox");
+        if (!readBox(doc, priv->get("Media"), media) || !readBox(doc, priv->get("Crop"), crop)) priv = nullptr;
+    }
+    if (!priv) {
+        ownMedia = d->get("MediaBox"), ownCrop = d->get("CropBox"), ownTrim = d->get("TrimBox");
+        if (!readBox(doc, inheritedFrom(doc, d, "MediaBox"), media)) media[0] = media[1] = 0, media[2] = 612, media[3] = 792;
+        int rotate = 0;
+        double box[4];
+        doc.pageBox(size_t(page), box, rotate);  // the crop box within the media box
+        crop[0] = std::min(box[0], box[2]), crop[1] = std::min(box[1], box[3]);
+        crop[2] = std::max(box[0], box[2]), crop[3] = std::max(box[1], box[3]);
+    }
+    int rotate = 0;
+    {
+        double box[4];
+        doc.pageBox(size_t(page), box, rotate);
+    }
+    double g[4];
+    toBoxSides(margins, rotate, g);
+    const bool none = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0;
+    const double nc[4] = {crop[0] - g[0], crop[1] - g[1], crop[2] + g[2], crop[3] + g[3]};
+    if (nc[2] - nc[0] > 14400 || nc[3] - nc[1] > 14400) {
+        err = "the page would be larger than 14400 points";
+        return false;
+    }
+
+    auto restore = [&](const char* key, const Obj* v) {
+        if (v) dictSet(pd, key, *v);
+        else erase(pd, key);
+    };
+    // /PieceInfo without our entry; none when it is left empty.
+    Dict* pieces = nullptr;
+    if (const Dict* pi = d->get("PieceInfo") ? doc.dictOf(*d->get("PieceInfo")) : nullptr) {
+        pieces = newDict(mr);
+        for (const auto& kv : pi->v)
+            if (kv.first != kPiece) pieces->v.push_back(kv);
+    }
+    if (none) {
+        if (!privateData(doc, d)) return true;  // no margins, none asked
+        restore("MediaBox", ownMedia);
+        restore("CropBox", ownCrop);
+        restore("TrimBox", ownTrim);
+        if (pieces && !pieces->v.empty()) dictSet(pd, "PieceInfo", makeDict(pieces));
+        else erase(pd, "PieceInfo");
+    } else {
+        const double nm[4] = {std::min(media[0], nc[0]), std::min(media[1], nc[1]), std::max(media[2], nc[2]),
+                              std::max(media[3], nc[3])};
+        dictSet(pd, "MediaBox", boxObj(nm, mr));
+        dictSet(pd, "CropBox", boxObj(nc, mr));
+        if (!ownTrim) dictSet(pd, "TrimBox", boxObj(crop, mr));  // the trim box defaults to the crop box
+        Dict* p = newDict(mr);
+        dictSet(*p, "Media", boxObj(media, mr));
+        dictSet(*p, "Crop", boxObj(crop, mr));
+        if (ownMedia) dictSet(*p, "MediaBox", *ownMedia);
+        if (ownCrop) dictSet(*p, "CropBox", *ownCrop);
+        if (ownTrim) dictSet(*p, "TrimBox", *ownTrim);
+        Dict* ours = newDict(mr);
+        dictSet(*ours, "LastModified", makeString(date, mr));
+        dictSet(*ours, "Private", makeDict(p));
+        if (!pieces) pieces = newDict(mr);
+        dictSet(*pieces, kPiece, makeDict(ours));
+        dictSet(pd, "PieceInfo", makeDict(pieces));
+        dictSet(pd, "LastModified", makeString(date, mr));  // required with /PieceInfo
+    }
+    edits.publish();
+    doc.reindexPages();
+    return true;
+}
+
 bool rotatePages(Document& doc, const std::vector<int>& pages, int degrees, std::string& err) {
     if (degrees % 90 != 0) {
         err = "the rotation is not a multiple of 90 degrees";

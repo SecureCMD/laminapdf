@@ -974,6 +974,10 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_insert_blank_pages(DocumentHandle doc, int at, int count, ref NewPage page);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_insert_pages(DocumentHandle doc, int at, DocumentHandle src, int* pages, int count);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_set_page_margins(DocumentHandle doc, int page, double* margins);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_page_margins(DocumentHandle doc, int page, double* margins);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);

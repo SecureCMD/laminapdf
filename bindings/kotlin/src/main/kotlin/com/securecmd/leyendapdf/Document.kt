@@ -46,6 +46,13 @@ enum class PageTemplate {
     DOTTED,
 }
 
+/** Margins beyond a page, in points, as the page is shown ([Document.setPageMargins]). */
+data class PageMargins(val left: Double = 0.0, val top: Double = 0.0, val right: Double = 0.0, val bottom: Double = 0.0) {
+    companion object {
+        val ZERO = PageMargins()
+    }
+}
+
 /** How the file asks its pages to be laid out at first (/PageLayout). */
 enum class PageLayout {
     /** The file does not say. */
@@ -818,6 +825,23 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
 
     /** Every page of [other] copied after the last page, as [insertPages]. */
     fun append(other: Document) = insertPages(other, pageCountNow())
+
+    /**
+     * Margins beyond page [index], to write beside it, in points as the page is shown (after its rotation), measured
+     * from its original size. The page grows; its content stays; the trim box stays the original page.
+     * [PageMargins.ZERO] gives the page its original size back. Throws [LeyendaException] with [Status.READ_ONLY] on
+     * a signed document: save a copy and open it. One undo step; lay the pages out again.
+     */
+    fun setPageMargins(index: Int, margins: PageMargins) = withHandle {
+        Native.documentSetPageMargins(it, index, doubleArrayOf(margins.left, margins.top, margins.right, margins.bottom))
+    }
+
+    /** The margins set on page [index]; [PageMargins.ZERO] when none. */
+    fun pageMargins(index: Int): PageMargins {
+        val m = DoubleArray(4)
+        withHandle { Native.documentPageMargins(it, index, m) }
+        return PageMargins(m[0], m[1], m[2], m[3])
+    }
 
     private fun pageCountNow(): Int {
         completePages()

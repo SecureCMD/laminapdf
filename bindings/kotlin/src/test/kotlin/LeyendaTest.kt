@@ -38,6 +38,7 @@ import com.securecmd.leyendapdf.MarkupKind
 import com.securecmd.leyendapdf.Page
 import com.securecmd.leyendapdf.PageBox
 import com.securecmd.leyendapdf.PageLayout
+import com.securecmd.leyendapdf.PageMargins
 import com.securecmd.leyendapdf.PageMode
 import com.securecmd.leyendapdf.PageTemplate
 import com.securecmd.leyendapdf.PixelFormat
@@ -877,6 +878,13 @@ private fun testPages(ctx: Context) {
         doc.undo()
         doc.undo()
         check(widths(doc) == listOf(200, 200, 100, 110, 120, 130, 595), "undone: ${widths(doc)}")
+        // Margins beyond a page.
+        check(doc.pageMargins(2) == PageMargins.ZERO, "no margins")
+        doc.setPageMargins(2, PageMargins(left = 20.0))
+        check(widths(doc)[2] == 120 && doc.pageMargins(2) == PageMargins(left = 20.0), "margins: ${widths(doc)}")
+        expectStatus(Status.ARGUMENT, "negative margin") { doc.setPageMargins(2, PageMargins(top = -1.0)) }
+        doc.setPageMargins(2, PageMargins.ZERO)
+        check(widths(doc)[2] == 100, "margins taken away")
     }
 }
 

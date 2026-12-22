@@ -136,6 +136,8 @@ internal object Native {
         handle: Long, at: Int, count: Int, width: Double, height: Double, kind: Int, spacing: Double,
     )
     @JvmStatic external fun documentInsertPages(handle: Long, at: Int, src: Long, pages: IntArray?)
+    @JvmStatic external fun documentSetPageMargins(handle: Long, page: Int, margins: DoubleArray)
+    @JvmStatic external fun documentPageMargins(handle: Long, page: Int, out: DoubleArray)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)

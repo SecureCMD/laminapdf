@@ -44,6 +44,17 @@ bool insertBlankPages(Document& doc, int at, int count, const NewPage& page, Arr
 bool insertPages(Document& doc, int at, Document& src, const std::vector<int>& pages, ArrangeResult& result,
                  std::string& err);
 
+// Margins beyond page 'page', in points, as the page is shown (after its /Rotate): left, top, right, bottom,
+// each 0 or more, measured from the page's original crop box. The crop box (and the media box, as far as it
+// must) grow; the content stays; the original boxes are kept in the page's /PieceInfo, and a trim box is
+// written when the page had none, so that the trim box stays the original page. All zero gives the page its
+// original boxes back. 'date' is the /LastModified written (a PDF date). Under the edit lock; the pages are
+// indexed again after. False with 'err', changing nothing, when the page is not an indirect object or the size
+// would pass 14400 points.
+bool setPageMargins(Document& doc, int page, const double margins[4], const std::string& date, std::string& err);
+// The margins set on page 'page' (as setPageMargins takes them); zeros when none.
+bool pageMargins(Document& doc, int page, double margins[4]);
+
 // Adds 'degrees' (a multiple of 90) to the rotation of each listed page. Under the edit lock; the pages are
 // indexed again after. False with 'err', changing nothing, when a page is not an indirect object.
 bool rotatePages(Document& doc, const std::vector<int>& pages, int degrees, std::string& err);

@@ -28,7 +28,7 @@ The bindings cover the whole C API:
   content, find and snippets; document search and chunks.
 - Editing: ink annotations (pen and highlighter, pen pressure) added, restyled and removed, pages
   arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another
-  document; documents merged), undo and redo, edit generations, and
+  document; documents merged), margins beyond a page, undo and redo, edit generations, and
   incremental saves to a path or a descriptor.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.

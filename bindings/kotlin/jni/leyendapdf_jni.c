@@ -1841,6 +1841,32 @@ JNIEXPORT void FN(documentInsertPages)(JNIEnv* env, jclass cls, jlong h, jint at
     if (s != LP_OK) throw_status(env, s);
 }
 
+/* margins: left, top, right, bottom */
+JNIEXPORT void FN(documentSetPageMargins)(JNIEnv* env, jclass cls, jlong h, jint page, jdoubleArray margins) {
+    double m[4] = {0, 0, 0, 0};
+    lp_status s;
+    (void)cls;
+    if ((*env)->GetArrayLength(env, margins) != 4) {
+        throw_status(env, LP_ERR_ARGUMENT);
+        return;
+    }
+    (*env)->GetDoubleArrayRegion(env, margins, 0, 4, m);
+    s = lp_document_set_page_margins(PTR(lp_document, h), page, m);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentPageMargins)(JNIEnv* env, jclass cls, jlong h, jint page, jdoubleArray out) {
+    double m[4] = {0, 0, 0, 0};
+    lp_status s;
+    (void)cls;
+    s = lp_document_page_margins(PTR(lp_document, h), page, m);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 4, m);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

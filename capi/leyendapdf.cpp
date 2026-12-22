@@ -4283,6 +4283,57 @@ lp_status lp_document_insert_pages(lp_document* d, int at, lp_document* src, con
     LP_GUARD_END
 }
 
+lp_status lp_document_set_page_margins(lp_document* d, int page, const double margins[4]) {
+    if (!d || !margins) return fail(LP_ERR_ARGUMENT, "null argument");
+    for (int i = 0; i < 4; ++i)
+        if (!(margins[i] >= 0 && margins[i] <= 14400)) return fail(LP_ERR_ARGUMENT, "a margin is out of range");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> list;
+    if (lp_status st = pagesTarget(d, &page, 1, list); st != LP_OK) return st;
+    // A signed revision would no longer show what was signed.
+    for (const SignatureInfo& s : readSignatures(*d->doc).signatures)
+        if (s.isSigned && s.coversRevision)
+            return fail(LP_ERR_READ_ONLY, "the document is signed: save a copy and open it to change page sizes");
+    Document& doc = *d->doc;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = setPageMargins(doc, page, margins, pdfDateNow(), err);
+            if (ok) {
+                step.pages = list;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();
+    }
+    if (!ok) return fail(err.find("range") != std::string::npos || err.find("larger") != std::string::npos
+                             ? LP_ERR_ARGUMENT
+                             : LP_ERR_UNSUPPORTED,
+                         err.c_str());
+    pagesEdited(d, list);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_page_margins(lp_document* d, int page, double out[4]) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    d->doc->completePages();
+    if (page < 0 || size_t(page) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    pageMargins(*d->doc, page, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
 lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
     if (!d || fd < 0) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
 #ifdef _WIN32

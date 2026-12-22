@@ -1184,6 +1184,15 @@ LP_API lp_status lp_document_insert_blank_pages(lp_document* doc, int at, int co
    after; its permissions must allow copying content (LP_ERR_READ_ONLY otherwise). Encrypted content is
    encrypted as 'doc' is when saved. One undo step, as lp_document_arrange_pages. */
 LP_API lp_status lp_document_insert_pages(lp_document* doc, int at, lp_document* src, const int* pages, int count);
+/* Margins beyond a page, to write beside it: 'margins' in points as the page is shown (after its rotation): left,
+   top, right, bottom, each 0 to 14400, measured from the page's original size. The page grows (its crop box,
+   and its media box as far as needed); the content stays where it is; the original boxes are kept in the page
+   (/PieceInfo), and the trim box stays the original page. All zeros give the page its original size back.
+   Refused with LP_ERR_READ_ONLY on a signed document, whose signed revision would no longer show what was
+   signed: save a copy (lp_document_save_copy) and open it. One undo step; lay the pages out again. */
+LP_API lp_status lp_document_set_page_margins(lp_document* doc, int page, const double margins[4]);
+/* The margins set on a page with lp_document_set_page_margins; zeros when none. */
+LP_API lp_status lp_document_page_margins(lp_document* doc, int page, double margins[4]);
 
 /* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
    cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier

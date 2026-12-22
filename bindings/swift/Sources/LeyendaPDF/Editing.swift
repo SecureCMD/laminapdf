@@ -421,6 +421,26 @@ extension Document {
         try insertPages(from: other, at: pageCountNow())
     }
 
+    /// Margins beyond page `index`, to write beside it, in points as the page is shown (after its rotation),
+    /// measured from its original size. The page grows; its content stays; the trim box stays the original page.
+    /// `.zero` gives the page its original size back. Throws `.readOnly` on a signed document: save a copy and
+    /// open it. One undo step; lay the pages out again.
+    public func setPageMargins(_ index: Int, _ margins: PageMargins) throws {
+        let h = try handle.get()
+        let m = [margins.left, margins.top, margins.right, margins.bottom]
+        let page = try cInt(index, "page")
+        try check(m.withUnsafeBufferPointer { lp_document_set_page_margins(h, page, $0.baseAddress) })
+    }
+
+    /// The margins set on page `index`; `.zero` when none.
+    public func pageMargins(_ index: Int) throws -> PageMargins {
+        let h = try handle.get()
+        var m = [0.0, 0.0, 0.0, 0.0]
+        let page = try cInt(index, "page")
+        try check(m.withUnsafeMutableBufferPointer { lp_document_page_margins(h, page, $0.baseAddress) })
+        return PageMargins(left: m[0], top: m[1], right: m[2], bottom: m[3])
+    }
+
     private func pageCountNow() throws -> Int {
         try completePages()
         return try info().pageCount
@@ -462,4 +482,13 @@ private func withOptionalBuffer<R>(_ a: [Float]?, _ body: (UnsafePointer<Float>?
 
 private extension Quad {
     var c: lp_quad { lp_quad(x0: x0, y0: y0, x1: x1, y1: y1, x2: x2, y2: y2, x3: x3, y3: y3) }
+}
+
+/// Margins beyond a page, in points, as the page is shown.
+public struct PageMargins: Sendable, Equatable {
+    public var left, top, right, bottom: Double
+    public static let zero = PageMargins(left: 0, top: 0, right: 0, bottom: 0)
+    public init(left: Double = 0, top: Double = 0, right: Double = 0, bottom: Double = 0) {
+        self.left = left; self.top = top; self.right = right; self.bottom = bottom
+    }
 }

@@ -237,7 +237,128 @@ std::string twoWide() {
     return b.build();
 }
 
+// A one-page document whose signature field is signed by an update that ends the file (the byte range covers
+// the file up to there).
+std::string signedPdf() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [6 0 R] >>");
+    b.add(streamObj("", "0 0 m 100 100 l S"));
+    b.add("<< /Fields [6 0 R] >>");
+    b.add("<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>");
+    std::string pdf = b.build();
+    const long prev = std::stol(pdf.substr(pdf.rfind("startxref") + 9));
+    const size_t o6 = pdf.size();
+    pdf += "6 0 obj\n<< /FT /Sig /T (Author) /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R /V 7 0 R >>\nendobj\n";
+    const size_t o7 = pdf.size();
+    pdf += "7 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached "
+           "/ByteRange [0000000000 0000000000 0000000000 0000000000] /Contents <00000000> >>\nendobj\n";
+    const size_t xref = pdf.size();
+    char e[160];
+    std::snprintf(e, sizeof e, "xref\n6 2\n%010zu 00000 n \n%010zu 00000 n \n", o6, o7);
+    pdf += e;
+    pdf += "trailer\n<< /Size 8 /Root 1 0 R /Prev " + std::to_string(prev) + " >>\nstartxref\n" +
+           std::to_string(xref) + "\n%%EOF\n";
+    const size_t br = pdf.find("/ByteRange [0000000000");
+    const size_t c0 = pdf.find("/Contents <", br) + 10, c1 = pdf.find('>', c0) + 1;
+    char r[64];
+    std::snprintf(r, sizeof r, "[%010zu %010zu %010zu %010zu]", size_t(0), c0, c1, pdf.size() - c1);
+    pdf.replace(br + 11, 45, r);
+    return pdf;
+}
+
+std::vector<double> margins(lp_document* doc, int i) {
+    double m[4] = {-1, -1, -1, -1};
+    lp_document_page_margins(doc, i, m);
+    return {m[0], m[1], m[2], m[3]};
+}
+
+lp_status setMargins(lp_document* doc, int i, double l, double t, double r, double b) {
+    const double m[4] = {l, t, r, b};
+    return lp_document_set_page_margins(doc, i, m);
+}
+
 }  // namespace
+
+TEST_CASE("pages: margins beyond the page") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string pdf = fourPages(), path = tmp("pages-margins.pdf");
+    writeFile(path, pdf);
+    lp_document* doc = openFile(ctx, path);
+    CHECK(doc != nullptr);
+    if (!doc) return;
+    lp_page_box box;
+    lp_page_box_init(&box);
+    CHECK(margins(doc, 3) == std::vector<double>({0, 0, 0, 0}));
+
+    // Page d (130 x 100, not turned): 10 left, 20 top, 30 right, 40 bottom; its content stays where it was.
+    CHECK(setMargins(doc, 3, 10, 20, 30, 40) == LP_OK);
+    CHECK(lp_document_page_box(doc, 3, &box) == LP_OK);
+    CHECK(box.x0 == -10 && box.y0 == -40 && box.x1 == 160 && box.y1 == 120);
+    CHECK(margins(doc, 3) == std::vector<double>({10, 20, 30, 40}));
+    CHECK(bluish(pixelAt(doc, 3, 5, 5)) && white(pixelAt(doc, 3, 15, 5)));
+    // Set again: from the original page, not added up.
+    CHECK(setMargins(doc, 3, 5, 0, 0, 0) == LP_OK);
+    CHECK(lp_document_page_box(doc, 3, &box) == LP_OK);
+    CHECK(box.x0 == -5 && box.y0 == 0 && box.x1 == 130 && box.y1 == 100);
+    CHECK(margins(doc, 3) == std::vector<double>({5, 0, 0, 0}));
+
+    // Page c is turned 90 degrees (by its node): the margin on top as shown widens its box on the left.
+    CHECK(setMargins(doc, 2, 0, 15, 0, 0) == LP_OK);
+    CHECK(lp_document_page_box(doc, 2, &box) == LP_OK);
+    CHECK(box.x0 == -15 && box.y0 == 0 && box.x1 == 120 && box.y1 == 100 && box.rotate == 90);
+    CHECK(margins(doc, 2) == std::vector<double>({0, 15, 0, 0}));
+    CHECK(setMargins(doc, 2, 7, 0, 0, 0) == LP_OK);  // left as shown: the box's bottom
+    CHECK(lp_document_page_box(doc, 2, &box) == LP_OK && box.x0 == 0 && box.y0 == -7);
+    CHECK(margins(doc, 2) == std::vector<double>({7, 0, 0, 0}));
+
+    // Arguments.
+    CHECK(setMargins(doc, 9, 1, 1, 1, 1) == LP_ERR_ARGUMENT);
+    CHECK(setMargins(doc, 0, -1, 0, 0, 0) == LP_ERR_ARGUMENT);
+    CHECK(setMargins(doc, 0, 14400, 0, 0, 0) == LP_ERR_ARGUMENT);  // wider than 14400
+    CHECK(lp_document_undo_count(doc) == 4);
+
+    // Saved and opened again: the margins and the trim box (the original page) are in the file.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    doc = openFile(ctx, path);
+    CHECK(doc != nullptr);
+    if (!doc) return;
+    CHECK(lp_document_repairs(doc, nullptr, 0) == 0);
+    CHECK(margins(doc, 3) == std::vector<double>({5, 0, 0, 0}));
+    CHECK(margins(doc, 2) == std::vector<double>({7, 0, 0, 0}));
+    const std::string bytes = readFile(path);
+    CHECK(bytes.find("/TrimBox[0 0 130 100]") != std::string::npos);
+    CHECK(bytes.find("/PieceInfo") != std::string::npos);
+
+    // Back to the original page: the boxes as they were, the private data gone.
+    CHECK(setMargins(doc, 3, 0, 0, 0, 0) == LP_OK);
+    CHECK(lp_document_page_box(doc, 3, &box) == LP_OK);
+    CHECK(box.x0 == 0 && box.y0 == 0 && box.x1 == 130 && box.y1 == 100);
+    CHECK(margins(doc, 3) == std::vector<double>({0, 0, 0, 0}));
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(margins(doc, 3) == std::vector<double>({5, 0, 0, 0}));
+    lp_document_close(doc);
+
+    // A signed document takes no margins; a copy of it does.
+    const std::string sig = signedPdf();
+    CHECK(lp_document_open_memory(ctx, sig.data(), sig.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK(setMargins(doc, 0, 10, 0, 0, 0) == LP_ERR_READ_ONLY);
+    CHECK(std::string(lp_error_message()).find("signed") != std::string::npos);
+    const std::string copy = tmp("pages-margins-copy.pdf");
+    CHECK(lp_document_save_copy(doc, copy.c_str(), 0) == LP_OK);
+    lp_document_close(doc);
+    doc = openFile(ctx, copy);
+    CHECK(doc != nullptr);
+    if (doc) {
+        CHECK(setMargins(doc, 0, 10, 0, 0, 0) == LP_OK);
+        lp_document_close(doc);
+    }
+    lp_context_destroy(ctx);
+}
 
 TEST_CASE("pages: blank and ruled pages inserted") {
     lp_context* ctx = nullptr;

@@ -159,6 +159,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (ops & 128) lp_document_extract_pages(doc, &first, 1, copy.c_str(), 0);
     }
 
+    // Margins beyond the first page, then fewer.
+    const double mg[4] = {double(ops & 15), 3, 40, 0.5};
+    if (lp_document_set_page_margins(doc, 0, mg) == LP_OK) {
+        const double less[4] = {0, 0, double(ops & 7), 0};
+        lp_document_set_page_margins(doc, 0, less);
+    }
+
     // A ruled page inserted; the pages of the same bytes, opened again, inserted too.
     lp_new_page np;
     lp_new_page_init(&np);

@@ -534,6 +534,14 @@ else
     doc.Undo();
     doc.Undo();
     Check(Widths(doc) == "200 200 130 120 120 595", Widths(doc));
+    // margins beyond a page
+    Check(doc.GetPageMargins(2) == PageMargins.Zero);
+    doc.SetPageMargins(2, new PageMargins(Right: 15));
+    Check(Widths(doc) == "200 200 145 120 120 595", Widths(doc));
+    Check(doc.GetPageMargins(2) == new PageMargins(Right: 15));
+    Check(Throws<LeyendaException>(() => doc.SetPageMargins(2, new PageMargins(Left: -1)))?.Status == Status.Argument);
+    doc.SetPageMargins(2, PageMargins.Zero);
+    Check(Widths(doc) == "200 200 130 120 120 595", Widths(doc));
 }
 {
     // progress: page contents, a reader, a repair; what the handler throws; a cancelled open

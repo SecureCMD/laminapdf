@@ -282,6 +282,36 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try labels(part), ["3", "4"])
     }
 
+    func testStampsImagesAndStickers() throws {
+        XCTAssertEqual(Markup.standardStamps.count, 14)
+        XCTAssertEqual(Markup.standardStamps.first, "Approved")
+        var stamp = Markup.stamp("NotApproved")
+        XCTAssertEqual(stamp.text, "Not Approved")
+        XCTAssertGreaterThan(stamp.color.red, 0.5)
+        XCTAssertEqual(Markup.stamp("Revisado").text, "Revisado")
+        let context = try Context()
+        let doc = try Document(context: context, data: Self.blank)
+        stamp.rect = PageRect(x0: 5, y0: 30, x1: 95, y1: 70)
+        stamp.text = "Not Approved\nJ. Doe"
+        let sid = try doc.addMarkup(page: 0, stamp)
+        try doc.setAnnotationRect(page: 0, id: sid, PageRect(x0: 0, y0: 0, x1: 50, y1: 20))
+        // A sticker: opaque red on the left half, transparent on the right.
+        var px = Data(count: 4 * 4 * 4)
+        for y in 0..<4 { for x in 0..<2 { px[(y * 4 + x) * 4] = 255; px[(y * 4 + x) * 4 + 3] = 255 } }
+        let kid = try doc.addImageStamp(page: 0, rect: PageRect(x0: 0, y0: 50, x1: 100, y1: 100),
+                                        image: .rgba(px, width: 4, height: 4, stride: 16), contents: "Sticker")
+        let bmp = try doc.page(0).render(width: 100)
+        XCTAssertEqual(bmp.pixel(x: 25, y: 25).r, 255)
+        XCTAssertEqual(bmp.pixel(x: 25, y: 25).g, 0)
+        XCTAssertEqual(bmp.pixel(x: 75, y: 25).g, 255)
+        XCTAssertNotEqual(kid, sid)
+        XCTAssertThrowsError(try doc.addImageStamp(page: 0, rect: PageRect(x0: 0, y0: 0, x1: 1, y1: 1),
+                                                   image: .jpeg(Data([0xFF, 0xD8, 0, 0]))))
+        XCTAssertThrowsError(try doc.addImageStamp(page: 0, rect: PageRect(x0: 0, y0: 0, x1: 1, y1: 1),
+                                                   image: .rgba(px, width: 4, height: 5, stride: 16)))
+        XCTAssertEqual(doc.undoCount, 3)
+    }
+
     func testMarginsBeyondThePage() throws {
         let context = try Context()
         let doc = try Document(context: context, data: Self.blank)

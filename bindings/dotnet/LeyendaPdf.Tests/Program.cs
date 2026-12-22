@@ -541,6 +541,22 @@ else
     Check(doc.GetPageMargins(2) == new PageMargins(Right: 15));
     Check(Throws<LeyendaException>(() => doc.SetPageMargins(2, new PageMargins(Left: -1)))?.Status == Status.Argument);
     doc.SetPageMargins(2, PageMargins.Zero);
+    // Stamps, images and stickers.
+    Check(Markup.StandardStamps.Count == 14 && Markup.StandardStamps[0] == "Approved");
+    Markup stamp = Markup.Stamp("NotApproved") with { X0 = 0, Y0 = 0, X1 = 90, Y1 = 40 };
+    Check(stamp.Text == "Not Approved" && stamp.Color.R > 0.5f && stamp.Kind == MarkupKind.Stamp);
+    Check(Markup.Stamp("Revisado").Text == "Revisado");
+    int steps = doc.UndoCount;
+    string sid = doc.AddMarkup(0, stamp with { Text = "Not Approved\nJ. Doe" });
+    doc.SetAnnotationRect(0, sid, 10, 10, 60, 30);
+    byte[] px = new byte[2 * 2 * 4];
+    for (int i = 0; i < px.Length; i += 4) { px[i] = 255; px[i + 3] = (byte)(i < 8 ? 255 : 0); }
+    string kid = doc.AddImageStamp(0, 0, 0, 20, 20, new StampImage.Rgba(px, 2, 2, 8), contents: "Sticker");
+    Check(kid != sid && doc.UndoCount == steps + 3);
+    Check(Throws<LeyendaException>(() => doc.AddImageStamp(0, 0, 0, 20, 20, new StampImage.Rgba(px, 2, 3, 8)))?.Status
+        == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.AddImageStamp(0, 0, 0, 20, 20, new StampImage.Jpeg(new byte[] { 0xFF, 0xD8, 0, 0 })))
+        ?.Status == Status.Argument);
     Check(Widths(doc) == "200 200 130 120 120 595", Widths(doc));
 }
 {

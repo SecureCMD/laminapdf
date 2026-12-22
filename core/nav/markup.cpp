@@ -363,11 +363,14 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
             if (!m.text.empty() && room > 0) {
                 double size = std::clamp(double(std::isfinite(m.fontSize) ? m.fontSize : 12), 1.0, 1000.0);
                 std::vector<std::string> lines;
+                std::string second;  // a stamp's second line (who, when): smaller, under the first
                 if (stamp) {
                     // One line, as large as the box allows.
-                    lines.push_back(m.text.substr(0, m.text.find('\n')));
+                    const size_t nl = m.text.find('\n');
+                    lines.push_back(m.text.substr(0, nl));
+                    if (nl != std::string::npos) second = m.text.substr(nl + 1, m.text.find('\n', nl + 1) - nl - 1);
                     const double tw = std::max(helveticaWidth(lines[0]), 0.1);
-                    size = std::min(0.85 * room / tw, 0.75 * (y1 - y0 - 2 * pad));
+                    size = std::min(0.85 * room / tw, 0.75 * (y1 - y0 - 2 * pad) * (second.empty() ? 1 : 0.62));
                 } else {
                     lines = wrapHelvetica(m.text, size, room);
                 }
@@ -376,8 +379,19 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
                     o.num(x0), o.num(y0), o.num(x1 - x0), o.num(y1 - y0);
                     o.s += "re W n\n";
                     o.rgb(m.color, false);
-                    const double top = stamp ? (y0 + y1) / 2 + size * 0.45 + size * 0.1 : y1 - pad;
-                    text(o, lines, x0 + pad, top, size, size * 1.17, room, stamp);
+                    if (stamp && !second.empty()) {
+                        const double size2 =
+                            std::min(0.85 * room / std::max(helveticaWidth(second), 0.1), 0.42 * size);
+                        // Capitals 0.72 of the size high, 0.35 of the first size between the lines.
+                        const double block = 0.72 * size + 0.35 * size + 0.72 * size2;
+                        const double base1 = (y0 + y1) / 2 + block / 2 - 0.72 * size;
+                        const double base2 = base1 - 0.35 * size - 0.72 * size2;
+                        text(o, lines, x0 + pad, base1 + 0.9 * size, size, size, room, true);
+                        text(o, {second}, x0 + pad, base2 + 0.9 * size2, size2, size2, room, true);
+                    } else {
+                        const double top = stamp ? (y0 + y1) / 2 + size * 0.45 + size * 0.1 : y1 - pad;
+                        text(o, lines, x0 + pad, top, size, size * 1.17, room, stamp);
+                    }
                     o.s += "Q\n";
                     ap.usesFont = true;
                 }

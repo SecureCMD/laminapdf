@@ -1867,6 +1867,101 @@ JNIEXPORT void FN(documentPageMargins)(JNIEnv* env, jclass cls, jlong h, jint pa
     (*env)->SetDoubleArrayRegion(env, out, 0, 4, m);
 }
 
+JNIEXPORT jbyteArray FN(standardStamp)(JNIEnv* env, jclass cls, jint index) {
+    (void)cls;
+    return string_of(env, lp_standard_stamp((int)index));
+}
+
+/* A stamp's label for a name, its colour written to 'rgb'; NULL for a name that is not standard. */
+JNIEXPORT jbyteArray FN(stampLabel)(JNIEnv* env, jclass cls, jbyteArray name, jfloatArray rgb) {
+    lp_markup m;
+    int failed = 0, standard;
+    char* n;
+    (void)cls;
+    n = cstring(env, name, &failed);
+    if (failed) return NULL;
+    standard = lp_markup_init_stamp(&m, n);
+    if (standard) (*env)->SetFloatArrayRegion(env, rgb, 0, 3, m.color);
+    free(n);
+    return standard ? string_of(env, m.text) : NULL;
+}
+
+/* rect: x0 y0 x1 y1; dims: width, height, stride (RGBA). */
+JNIEXPORT jbyteArray FN(documentAddImageStamp)(JNIEnv* env, jclass cls, jlong h, jint page, jdoubleArray rect,
+                                               jbyteArray rgba, jintArray dims, jbyteArray jpeg, jfloat opacity,
+                                               jbyteArray name, jbyteArray contents, jbyteArray author) {
+    lp_image_stamp st;
+    double r[4] = {0, 0, 0, 0};
+    jint dm[3] = {0, 0, 0};
+    char id[LP_ANNOT_ID_MAX];
+    char *nm = NULL, *ct = NULL, *au = NULL;
+    jbyte* px = NULL;
+    jbyteArray data = jpeg ? jpeg : rgba;
+    int failed = 0;
+    lp_status s = LP_ERR_ARGUMENT;
+    (void)cls;
+    if (!data || (*env)->GetArrayLength(env, rect) != 4 || (*env)->GetArrayLength(env, dims) != 3) {
+        throw_status(env, LP_ERR_ARGUMENT);
+        return NULL;
+    }
+    (*env)->GetDoubleArrayRegion(env, rect, 0, 4, r);
+    (*env)->GetIntArrayRegion(env, dims, 0, 3, dm);
+    lp_image_stamp_init(&st);
+    st.x0 = r[0], st.y0 = r[1], st.x1 = r[2], st.y1 = r[3];
+    st.opacity = opacity;
+    nm = cstring(env, name, &failed);
+    if (!failed) ct = cstring(env, contents, &failed);
+    if (!failed) au = cstring(env, author, &failed);
+    if (!failed) {
+        const jsize len = (*env)->GetArrayLength(env, data);
+        st.name = nm, st.contents = ct, st.author = au;
+        if (!jpeg && (dm[0] < 1 || dm[1] < 1 || dm[2] < 0 ||
+                      (jlong)dm[2] * (dm[1] - 1) + (jlong)dm[0] * 4 > (jlong)len)) {
+            throw_message(env, LP_ERR_ARGUMENT, "the pixels are fewer than width, height and stride say");
+            failed = 1;
+        } else {
+            px = (*env)->GetByteArrayElements(env, data, NULL);
+            if (!px) failed = 1;
+        }
+        if (!failed) {
+            if (jpeg) {
+                st.jpeg = px, st.jpeg_size = (size_t)len;
+            } else {
+                st.rgba = (const uint8_t*)px, st.width = dm[0], st.height = dm[1], st.stride = (size_t)dm[2];
+            }
+            id[0] = 0;
+            s = lp_document_add_image_stamp(PTR(lp_document, h), (int)page, &st, id, sizeof id);
+            (*env)->ReleaseByteArrayElements(env, data, px, JNI_ABORT);
+        }
+    }
+    free(nm), free(ct), free(au);
+    if (failed) return NULL;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
+JNIEXPORT void FN(documentSetAnnotRect)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                        jdoubleArray rect) {
+    double r[4] = {0, 0, 0, 0};
+    int failed = 0;
+    char* i;
+    lp_status s;
+    (void)cls;
+    if ((*env)->GetArrayLength(env, rect) != 4) {
+        throw_status(env, LP_ERR_ARGUMENT);
+        return;
+    }
+    (*env)->GetDoubleArrayRegion(env, rect, 0, 4, r);
+    i = cstring(env, id, &failed);
+    if (failed) return;
+    s = lp_document_set_annot_rect(PTR(lp_document, h), (int)page, i, r[0], r[1], r[2], r[3]);
+    free(i);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- layers ------------------------------------------------------------------------------------------- */
 
 JNIEXPORT jlong FN(documentLayers)(JNIEnv* env, jclass cls, jlong h) {

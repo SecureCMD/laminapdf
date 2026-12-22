@@ -121,6 +121,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         lp_document_set_ink_style(doc, page, id, &style);
     }
 
+    // Stamps: a standard one with a second line, an image (the input taken as a JPEG, or pixels), moved.
+    lp_markup_init_stamp(&m, lp_standard_stamp(int(ops % 15)) ? lp_standard_stamp(int(ops % 15)) : "Custom");
+    m.x0 = 5, m.y0 = 5, m.x1 = (ops & 64) ? 5 : 200, m.y1 = 80;
+    m.text = (ops & 16) ? "Approved\nsecond \xC3\xA9 (line)" : m.text;
+    char sid[LP_ANNOT_ID_MAX] = "";
+    lp_document_add_markup(doc, page, &m, sid, sizeof sid);
+    lp_image_stamp img;
+    lp_image_stamp_init(&img);
+    img.x0 = 0, img.y0 = 0, img.x1 = 50, img.y1 = 50;
+    img.opacity = (ops & 128) ? 0.5f : 1;
+    if (ops & 32) {
+        img.jpeg = data, img.jpeg_size = size;
+    } else {
+        img.rgba = data, img.width = int(size / 16 > 0 ? 4 : 1), img.height = int(size / 16 > 0 ? size / 16 : 1);
+        img.stride = 16;
+    }
+    char iid[LP_ANNOT_ID_MAX] = "";
+    if (img.jpeg || size >= 16) lp_document_add_image_stamp(doc, page, &img, iid, sizeof iid);
+    if (*iid) lp_document_set_annot_rect(doc, page, iid, 10, 10, 30, 90);
+    if (*sid) lp_document_set_annot_rect(doc, page, sid, 0, 0, 1e-3, 1e-3);
+    if (*id2) lp_document_set_annot_rect(doc, page, id2, 0, 0, 10, 10);
+
     // Every form field, up to a limit, set to a value that suits it or not.
     lp_form* form = nullptr;
     if (lp_document_form(doc, &form) == LP_OK) {

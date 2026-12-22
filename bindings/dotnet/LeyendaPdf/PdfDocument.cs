@@ -983,6 +983,77 @@ public sealed class PdfDocument : IDisposable
         fixed (byte* p = id) return Native.Utf8(p);
     }
 
+    /// <summary>Adds a stamp showing an image stretched over a rectangle of a page and returns its id.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="x0">The rectangle, page units.</param>
+    /// <param name="y0">The rectangle, page units.</param>
+    /// <param name="x1">The rectangle, page units.</param>
+    /// <param name="y1">The rectangle, page units.</param>
+    /// <param name="image">The picture.</param>
+    /// <param name="opacity">From 0 to 1.</param>
+    /// <param name="name">Its /Name, letters and digits; null for "Image".</param>
+    /// <param name="contents">The comment, or null.</param>
+    /// <param name="author">Or null.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), an empty
+    /// rectangle, too few pixels or not a JPEG (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddImageStamp(int page, double x0, double y0, double x1, double y1, StampImage image,
+        float opacity = 1, string? name = null, string? contents = null, string? author = null)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? n = Z(name), c = Z(contents), a = Z(author);
+        ImageStampNative st = default;
+        Native.lp_image_stamp_init(ref st);
+        st.x0 = x0;
+        st.y0 = y0;
+        st.x1 = x1;
+        st.y1 = y1;
+        st.opacity = opacity;
+        ReadOnlyMemory<byte> data;
+        if (image is StampImage.Rgba rgba)
+        {
+            if (rgba.Width < 1 || rgba.Height < 1 || rgba.Stride < 0 ||
+                (long)rgba.Stride * (rgba.Height - 1) + (long)rgba.Width * 4 > rgba.Pixels.Length)
+                throw new LeyendaException(Status.Argument, "the pixels are fewer than width, height and stride say");
+            data = rgba.Pixels;
+            st.width = rgba.Width;
+            st.height = rgba.Height;
+            st.stride = (nuint)rgba.Stride;
+        }
+        else
+        {
+            data = ((StampImage.Jpeg)image).Bytes;
+            st.jpeg_size = (nuint)data.Length;
+        }
+        byte[] id = new byte[Native.AnnotIdMax];
+        using MemoryHandle pin = data.Pin();
+        fixed (byte* pn = n, pc = c, pa = a, pid = id)
+        {
+            if (image is StampImage.Rgba) st.rgba = (byte*)pin.Pointer;
+            else st.jpeg = pin.Pointer;
+            st.name = pn;
+            st.contents = pc;
+            st.author = pa;
+            LeyendaException.Check(Native.lp_document_add_image_stamp(Handle, page, ref st, pid, Native.AnnotIdMax));
+            return Native.Utf8(pid);
+        }
+    }
+
+    /// <summary>Moves and resizes a stamp (text or image): its appearance is stretched to the new rectangle.</summary>
+    /// <param name="page">The stamp's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="x0">The rectangle, page units.</param>
+    /// <param name="y0">The rectangle, page units.</param>
+    /// <param name="x1">The rectangle, page units.</param>
+    /// <param name="y1">The rectangle, page units.</param>
+    /// <exception cref="LeyendaException">No annotation with that id, an empty rectangle (<see cref="Status.Argument"/>);
+    /// not a stamp (<see cref="Status.Unsupported"/>; use <see cref="SetMarkup"/>).</exception>
+    public void SetAnnotationRect(int page, string id, double x0, double y0, double x1, double y1)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LeyendaException.Check(Native.lp_document_set_annot_rect(Handle, page, id, x0, y0, x1, y1));
+    }
+
     /// <summary>Replaces a markup annotation's shape, style and texts; its kind, id, replies, popup and creation date
     /// stay.</summary>
     /// <param name="page">The annotation's page, from 0.</param>

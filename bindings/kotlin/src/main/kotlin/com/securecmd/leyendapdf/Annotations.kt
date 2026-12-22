@@ -242,6 +242,24 @@ data class Markup(
     companion object {
         /** A markup of [kind] with the kind's defaults. */
         fun of(kind: MarkupKind) = Markup(kind)
+
+        /** The standard stamp names (ISO 32000-2), "Approved" first. */
+        val standardStamps: List<String> by lazy {
+            generateSequence(0) { it + 1 }.map { Native.standardStamp(it) }.takeWhile { it != null }
+                .map { it!!.utf8() }.toList()
+        }
+
+        /**
+         * A stamp for a standard name (or its label, "Not Approved"), with its label and usual colour; for any other
+         * name a stamp showing that text. A second line of [text] (who, when) shows smaller under the first.
+         */
+        fun stamp(name: String, x0: Double = 0.0, y0: Double = 0.0, x1: Double = 0.0, y1: Double = 0.0): Markup {
+            val rgb = FloatArray(3)
+            val label = Native.stampLabel(name.cString(), rgb)?.utf8()
+            return if (label == null) Markup(MarkupKind.STAMP, x0 = x0, y0 = y0, x1 = x1, y1 = y1, text = name)
+            else Markup(MarkupKind.STAMP, x0 = x0, y0 = y0, x1 = x1, y1 = y1, text = label,
+                color = Rgb(rgb[0], rgb[1], rgb[2]))
+        }
     }
 
     internal fun ints() = intArrayOf(kind.code, if (fill != null) 1 else 0, lineStart.ordinal, lineEnd.ordinal)
@@ -296,3 +314,12 @@ internal fun Packed.annotation(): Annotation {
 
 internal fun Packed.attachment(): Attachment =
     Attachment(string(), string(), string(), string(), string(), long())
+
+/** The picture of an image stamp. */
+sealed class StampImage {
+    /** R G B A bytes (straight alpha), rows [stride] bytes apart; transparent pixels show the page (stickers). */
+    class Rgba(val pixels: ByteArray, val width: Int, val height: Int, val stride: Int = width * 4) : StampImage()
+
+    /** A JPEG file, kept as it is. */
+    class Jpeg(val bytes: ByteArray) : StampImage()
+}

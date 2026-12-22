@@ -1190,6 +1190,33 @@ public sealed record Markup
         Text = m.text == null ? null : Native.Utf8(m.text);
     }
 
+    /// <summary>The standard stamp names (ISO 32000-2), "Approved" first.</summary>
+    public static unsafe IReadOnlyList<string> StandardStamps
+    {
+        get
+        {
+            var names = new List<string>();
+            for (byte* n; (n = Native.lp_standard_stamp(names.Count)) != null;) names.Add(Native.Utf8(n));
+            return names;
+        }
+    }
+
+    /// <summary>A stamp for a standard name (or its label, "Not Approved"), with its label and usual colour; for any
+    /// other name a stamp showing that text. A second line of <see cref="Text"/> (who, when) shows smaller under the
+    /// first.</summary>
+    /// <param name="name">A standard name or label, or the text to show.</param>
+    public static unsafe Markup Stamp(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        byte[] z = System.Text.Encoding.UTF8.GetBytes(name + "\0");
+        MarkupNative m = default;
+        fixed (byte* p = z)
+        {
+            Native.lp_markup_init_stamp(ref m, p);
+            return new Markup(MarkupKind.Stamp) { Text = Native.Utf8(m.text), Color = new RgbColor(m.r, m.g, m.b) };
+        }
+    }
+
     /// <summary>Its kind.</summary>
     public MarkupKind Kind { get; }
     /// <summary>Text markup: the text's quads, as <see cref="PdfText.Selection"/> gives them.</summary>
@@ -1224,4 +1251,21 @@ public sealed record Markup
     public string? Contents { get; init; }
     /// <summary>Its author; null for none.</summary>
     public string? Author { get; init; }
+}
+
+/// <summary>The picture of an image stamp (<see cref="PdfDocument.AddImageStamp"/>).</summary>
+public abstract record StampImage
+{
+    private StampImage() { }
+
+    /// <summary>R G B A bytes (straight alpha); transparent pixels show the page (stickers).</summary>
+    /// <param name="Pixels">The pixels, rows <paramref name="Stride"/> bytes apart.</param>
+    /// <param name="Width">Pixels across, 1 to 16384.</param>
+    /// <param name="Height">Pixels down, 1 to 16384.</param>
+    /// <param name="Stride">Bytes from one row to the next, 4 × <paramref name="Width"/> or more.</param>
+    public sealed record Rgba(ReadOnlyMemory<byte> Pixels, int Width, int Height, int Stride) : StampImage;
+
+    /// <summary>A JPEG file (grey, RGB or CMYK), kept as it is.</summary>
+    /// <param name="Bytes">The file.</param>
+    public sealed record Jpeg(ReadOnlyMemory<byte> Bytes) : StampImage;
 }

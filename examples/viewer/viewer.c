@@ -1060,6 +1060,48 @@ enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIE
        PAGE_NEW_BLANK, PAGE_NEW_LINED, PAGE_NEW_GRID, PAGE_NEW_DOTTED, PAGE_MARGIN };
 
 /* An operation on the shown page; the page shown after it is the one operated on. */
+/* A stamp in the middle of the current page: the next standard one, or a sticker (a round badge, its corners
+   transparent). */
+static void add_stamp(bool sticker) {
+    static int next = 0;
+    if (!V.doc) return;
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_document_page_box(V.doc, V.page, &b) != LP_OK) return;
+    const double cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+    lp_status st;
+    if (sticker) {
+        enum { N = 64 };
+        static uint8_t px[N * N * 4];
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                const double dx = x + 0.5 - N / 2.0, dy = y + 0.5 - N / 2.0, r = SDL_sqrt(dx * dx + dy * dy);
+                uint8_t* p = px + 4 * (y * N + x);
+                const bool ring = r > N / 2.0 - 6;
+                p[0] = ring ? 200 : 255, p[1] = ring ? 120 : 200, p[2] = ring ? 0 : 40;
+                p[3] = (uint8_t)SDL_clamp((N / 2.0 - r) * 255, 0, 255);
+            }
+        lp_image_stamp is;
+        lp_image_stamp_init(&is);
+        is.rgba = px, is.width = N, is.height = N, is.stride = N * 4;
+        is.x0 = cx - 30, is.y0 = cy - 30, is.x1 = cx + 30, is.y1 = cy + 30;
+        is.name = "Sticker";
+        st = lp_document_add_image_stamp(V.doc, V.page, &is, NULL, 0);
+    } else {
+        const char* name = lp_standard_stamp(next++);
+        if (!name) next = 1, name = lp_standard_stamp(0);
+        lp_markup m;
+        lp_markup_init_stamp(&m, name);
+        m.x0 = cx - 90, m.y0 = cy - 25, m.x1 = cx + 90, m.y1 = cy + 25;
+        st = lp_document_add_markup(V.doc, V.page, &m, NULL, 0);
+    }
+    if (st != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot stamp here: %s", lp_error_message());
+        message(msg);
+    }
+}
+
 static void page_op(int op) {
     if (!V.doc) return;
     const int p = V.page, n = V.pages;
@@ -2403,6 +2445,8 @@ static void draw(void) {
             "Shift+X             save the page as a file next to this one",
             "Shift+N U G O       new page after this one: blank, lined, grid, dotted",
             "Shift+M             a margin to write beside the page / none",
+            "Shift+S             a stamp on the page (each time the next standard one)",
+            "Shift+K             a sticker on the page",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2551,6 +2595,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_G: op = PAGE_NEW_GRID; break;
         case SDLK_O: op = PAGE_NEW_DOTTED; break;
         case SDLK_M: op = PAGE_MARGIN; break;
+        case SDLK_S: add_stamp(false); return true;
+        case SDLK_K: add_stamp(true); return true;
         default: break;
         }
         if (op >= 0) {

@@ -1125,6 +1125,40 @@ typedef struct lp_markup {
 /* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text),
    opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved". */
 LP_API void lp_markup_init(lp_markup* markup, int kind);
+/* Stamps. A stamp shows its text's first line as large as its rectangle allows and a second line, if any (who,
+   when), smaller under it; its /Name is the first line without spaces, so "Not Approved" makes the standard
+   /NotApproved. lp_standard_stamp gives the standard names (ISO 32000-2) in order, NULL after the last.
+   lp_markup_init_stamp initialises a stamp markup for a standard name (or its label, "Not Approved"): its label
+   and usual colour (green, red or blue), returning 1; for any other name the stamp shows that text, returning
+   0. The text pointer is the library's or 'name': keep 'name' alive while the markup is used. */
+LP_API const char* lp_standard_stamp(int index);
+LP_API int lp_markup_init_stamp(lp_markup* markup, const char* name);
+
+/* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
+   RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they
+   are. */
+typedef struct lp_image_stamp {
+    uint32_t size;
+    double x0, y0, x1, y1;   /* where it shows, page units                                                   */
+    const uint8_t* rgba;     /* width x height pixels, R G B A bytes, rows 'stride' bytes apart; or NULL      */
+    int width, height;       /* 1 to 16384                                                                   */
+    size_t stride;
+    const void* jpeg;        /* or a JPEG file (grey, RGB or CMYK), at most 64 MiB; used when not NULL        */
+    size_t jpeg_size;
+    float opacity;           /* 0..1, default 1                                                              */
+    const char* name;        /* its /Name, letters and digits; NULL: "Image"                                  */
+    const char* contents;    /* the comment (UTF-8), or NULL                                                 */
+    const char* author;      /* or NULL                                                                      */
+} lp_image_stamp;
+
+LP_API void lp_image_stamp_init(lp_image_stamp* stamp);
+LP_API lp_status lp_document_add_image_stamp(lp_document* doc, int page, const lp_image_stamp* stamp, char* id,
+                                             size_t cap);
+/* Moves and resizes a stamp (text or image): its appearance is stretched to the new rectangle. Other kinds give
+   LP_ERR_UNSUPPORTED (use lp_document_set_markup). One undo step. */
+LP_API lp_status lp_document_set_annot_rect(lp_document* doc, int page, const char* id, double x0, double y0,
+                                            double x1, double y1);
+
 /* Adds a markup annotation to a page; its id is written to 'id' (cap bytes, LP_ANNOT_ID_MAX suffice). */
 LP_API lp_status lp_document_add_markup(lp_document* doc, int page, const lp_markup* markup, char* id, size_t cap);
 /* Replaces a markup annotation's shape, style and texts (the kind stays the same); its id, replies, popup and

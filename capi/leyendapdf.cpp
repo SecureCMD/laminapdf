@@ -3,6 +3,8 @@
 // The C API over the engine. No exception crosses it: every entry point catches and maps to lp_status.
 #include "leyendapdf/leyendapdf.h"
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -3316,8 +3318,8 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
             break;
         }
         case MarkupKind::Stamp: {
-            std::string name;
-            for (char c : s.text)
+            std::string name;  // from the first line: "Not Approved" is /NotApproved
+            for (char c : s.text.substr(0, s.text.find('\n')))
                 if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) name += c;
             dictSet(*d, "Name", makeName(name.empty() ? "Draft" : name, mr));
             break;
@@ -3409,6 +3411,55 @@ void lp_markup_init(lp_markup* m, int kind) {
         case LP_MARKUP_STAMP: rgb(0.75f, 0.1f, 0.1f); m->width = 2; m->text = "Approved"; break;
         default: rgb(0.85f, 0.1f, 0.1f); break;
     }
+}
+
+extern "C++" {
+namespace {
+
+// The standard stamps (ISO 32000-2 Table 184): the name, the label shown, the colour.
+struct StandardStamp {
+    const char* name;
+    const char* label;
+    float rgb[3];
+};
+constexpr float kGreen[3] = {0.1f, 0.5f, 0.15f}, kRed[3] = {0.75f, 0.1f, 0.1f}, kBlue[3] = {0.1f, 0.25f, 0.65f};
+#define LP_STAMP(n, l, c) {n, l, {c[0], c[1], c[2]}}
+const StandardStamp kStandardStamps[] = {
+    LP_STAMP("Approved", "Approved", kGreen),
+    LP_STAMP("Experimental", "Experimental", kBlue),
+    LP_STAMP("NotApproved", "Not Approved", kRed),
+    LP_STAMP("AsIs", "As Is", kBlue),
+    LP_STAMP("Expired", "Expired", kRed),
+    LP_STAMP("NotForPublicRelease", "Not For Public Release", kRed),
+    LP_STAMP("Confidential", "Confidential", kRed),
+    LP_STAMP("Final", "Final", kGreen),
+    LP_STAMP("Sold", "Sold", kGreen),
+    LP_STAMP("Departmental", "Departmental", kBlue),
+    LP_STAMP("ForComment", "For Comment", kBlue),
+    LP_STAMP("TopSecret", "Top Secret", kRed),
+    LP_STAMP("Draft", "Draft", kBlue),
+    LP_STAMP("ForPublicRelease", "For Public Release", kGreen),
+};
+#undef LP_STAMP
+
+}  // namespace
+}  // extern "C++"
+
+const char* lp_standard_stamp(int i) {
+    return i >= 0 && size_t(i) < std::size(kStandardStamps) ? kStandardStamps[i].name : nullptr;
+}
+
+int lp_markup_init_stamp(lp_markup* m, const char* name) {
+    lp_markup_init(m, LP_MARKUP_STAMP);
+    if (!m || !name) return 0;
+    for (const StandardStamp& st : kStandardStamps)
+        if (std::strcmp(st.name, name) == 0 || std::strcmp(st.label, name) == 0) {
+            m->text = st.label;
+            std::copy(st.rgb, st.rgb + 3, m->color);
+            return 1;
+        }
+    m->text = name;
+    return 0;
 }
 
 lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, char* id, size_t idCap) {
@@ -4330,6 +4381,220 @@ lp_status lp_document_page_margins(lp_document* d, int page, double out[4]) {
     d->doc->completePages();
     if (page < 0 || size_t(page) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     pageMargins(*d->doc, page, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_image_stamp_init(lp_image_stamp* st) {
+    if (!st) return;
+    std::memset(st, 0, sizeof *st);
+    st->size = sizeof *st;
+    st->opacity = 1;
+}
+
+extern "C++" {
+namespace {
+
+// The image XObject of an image stamp: a JPEG kept as it is, or RGBA pixels as Flate RGB with a soft mask when
+// any pixel is not opaque. Null object (and 'err') when the image will not do.
+Obj stampImage(Document& doc, const lp_image_stamp& st, const char*& err) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto copy = [&](const void* p, size_t n) {
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(n, 1), 1));
+        if (n) std::memcpy(b, p, n);
+        return b;
+    };
+    auto flate = [&](const std::vector<uint8_t>& raw, Dict* d) {
+        uLongf zn = compressBound(uLong(raw.size()));
+        std::vector<uint8_t> z(zn);
+        if (compress2(z.data(), &zn, raw.data(), uLong(raw.size()), 6) != Z_OK) return Obj();
+        dictSet(*d, "Filter", makeName("FlateDecode", mr));
+        return makeStream(d, copy(z.data(), zn), zn, mr);
+    };
+    Dict* im = newDict(mr);
+    dictSet(*im, "Type", makeName("XObject", mr));
+    dictSet(*im, "Subtype", makeName("Image", mr));
+    dictSet(*im, "BitsPerComponent", makeInt(8));
+    if (st.jpeg) {
+        int w = 0, h = 0, comps = 0;
+        bool inverted = false;
+        if (st.jpeg_size > (size_t(64) << 20) ||
+            !jpegInfo(static_cast<const uint8_t*>(st.jpeg), st.jpeg_size, w, h, comps, inverted)) {
+            err = "not a JPEG that decodes (or larger than 64 MiB)";
+            return Obj();
+        }
+        dictSet(*im, "Width", makeInt(w));
+        dictSet(*im, "Height", makeInt(h));
+        dictSet(*im, "ColorSpace", makeName(comps == 1 ? "DeviceGray" : comps == 4 ? "DeviceCMYK" : "DeviceRGB", mr));
+        if (inverted) dictSet(*im, "Decode", numArray({1, 0, 1, 0, 1, 0, 1, 0}, mr));
+        dictSet(*im, "Filter", makeName("DCTDecode", mr));
+        return makeStream(im, copy(st.jpeg, st.jpeg_size), st.jpeg_size, mr);
+    }
+    const int w = st.width, h = st.height;
+    if (!st.rgba || w < 1 || h < 1 || w > 16384 || h > 16384 || st.stride < size_t(w) * 4) {
+        err = "no image: rgba with width and height 1 to 16384 and stride of 4 bytes a pixel or more, or jpeg";
+        return Obj();
+    }
+    std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3), alpha(size_t(w) * size_t(h));
+    bool opaque = true;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = st.rgba + size_t(y) * st.stride;
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * size_t(w) + size_t(x);
+            std::memcpy(&rgb[i * 3], row + size_t(x) * 4, 3);
+            alpha[i] = row[size_t(x) * 4 + 3];
+            opaque = opaque && alpha[i] == 255;
+        }
+    }
+    dictSet(*im, "Width", makeInt(w));
+    dictSet(*im, "Height", makeInt(h));
+    dictSet(*im, "ColorSpace", makeName("DeviceRGB", mr));
+    if (!opaque) {
+        Dict* sm = newDict(mr);
+        dictSet(*sm, "Type", makeName("XObject", mr));
+        dictSet(*sm, "Subtype", makeName("Image", mr));
+        dictSet(*sm, "Width", makeInt(w));
+        dictSet(*sm, "Height", makeInt(h));
+        dictSet(*sm, "ColorSpace", makeName("DeviceGray", mr));
+        dictSet(*sm, "BitsPerComponent", makeInt(8));
+        const Obj mask = flate(alpha, sm);
+        if (mask.t == ObjType::Null) return Obj();
+        const uint32_t mn = doc.newObjectNumber();
+        doc.setObject(mn, mask);
+        dictSet(*im, "SMask", makeRef(mn, 0));
+    }
+    return flate(rgb, im);
+}
+
+bool okRect(double x0, double y0, double x1, double y1) {
+    return std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1) && x1 - x0 > 0 &&
+           y1 - y0 > 0 && x1 - x0 <= 14400 && y1 - y0 <= 14400;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_add_image_stamp(lp_document* d, int page, const lp_image_stamp* st, char* id, size_t idCap) {
+    if (!d || !st || st->size < sizeof(lp_image_stamp)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised stamp");
+    if (!okRect(st->x0, st->y0, st->x1, st->y1))
+        return fail(LP_ERR_ARGUMENT, "the rectangle is empty, reversed or larger than 14400 units");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st2 = editTarget(d, page, pref, pd); st2 != LP_OK) return st2;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        std::pmr::memory_resource* mr = doc.arena();
+        const char* err = "the image could not be stored";
+        const Obj image = stampImage(doc, *st, err);
+        if (image.t == ObjType::Null) return fail(LP_ERR_ARGUMENT, err);
+        const uint32_t imNum = doc.newObjectNumber();
+        doc.setObject(imNum, image);
+        // The appearance: the image on the unit square, which the annotation's rectangle maps it to (12.5.5).
+        const float a = std::isfinite(st->opacity) ? std::clamp(st->opacity, 0.f, 1.f) : 1.f;
+        std::string content = "q\n";
+        Dict* res = newDict(mr);
+        Dict* xo = newDict(mr);
+        dictSet(*xo, "Im", makeRef(imNum, 0));
+        dictSet(*res, "XObject", makeDict(xo));
+        if (a < 1) {
+            Dict* gs = newDict(mr);
+            dictSet(*gs, "CA", makeReal(a));
+            dictSet(*gs, "ca", makeReal(a));
+            Dict* gsd = newDict(mr);
+            dictSet(*gsd, "G", makeDict(gs));
+            dictSet(*res, "ExtGState", makeDict(gsd));
+            content += "/G gs\n";
+        }
+        content += "/Im Do\nQ\n";
+        Dict* form = newDict(mr);
+        dictSet(*form, "Type", makeName("XObject", mr));
+        dictSet(*form, "Subtype", makeName("Form", mr));
+        dictSet(*form, "BBox", numArray({0, 0, 1, 1}, mr));
+        dictSet(*form, "Resources", makeDict(res));
+        auto* cb = static_cast<uint8_t*>(mr->allocate(content.size(), 1));
+        std::memcpy(cb, content.data(), content.size());
+        const uint32_t apNum = doc.newObjectNumber();
+        doc.setObject(apNum, makeStream(form, cb, content.size(), mr));
+
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = newDict(mr);
+        dictSet(*ad, "Type", makeName("Annot", mr));
+        dictSet(*ad, "Subtype", makeName("Stamp", mr));
+        dictSet(*ad, "Rect", numArray({st->x0, st->y0, st->x1, st->y1}, mr));
+        std::string nm;
+        for (const char* c = st->name ? st->name : "Image"; *c; ++c)
+            if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9')) nm += *c;
+        dictSet(*ad, "Name", makeName(nm.empty() ? "Image" : nm, mr));
+        dictSet(*ad, "CA", makeReal(a));
+        dictSet(*ad, "F", makeInt(LP_ANNOT_PRINT));
+        if (st->contents && *st->contents) dictSet(*ad, "Contents", textObj(st->contents, mr));
+        if (st->author && *st->author) dictSet(*ad, "T", textObj(st->author, mr));
+        dictSet(*ad, "NM", makeString(name, mr));
+        const std::string now = pdfDateNow();
+        dictSet(*ad, "M", makeString(now, mr));
+        dictSet(*ad, "CreationDate", makeString(now, mr));
+        dictSet(*ad, "P", makeRef(pref.num, pref.gen));
+        Dict* apd = newDict(mr);
+        dictSet(*apd, "N", makeRef(apNum, 0));
+        dictSet(*ad, "AP", makeDict(apd));
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_rect(lp_document* d, int page, const char* id, double x0, double y0, double x1,
+                                     double y1) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (!okRect(x0, y0, x1, y1)) return fail(LP_ERR_ARGUMENT, "the rectangle is empty, reversed or larger than 14400 units");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName("Stamp")) return fail(LP_ERR_UNSUPPORTED, "only stamps are moved and resized this way");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        std::pmr::memory_resource* mr = doc.arena();
+        Dict* nd = newDict(mr);
+        nd->v.assign(ad->v.begin(), ad->v.end());
+        dictSet(*nd, "Rect", numArray({x0, y0, x1, y1}, mr));
+        dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
     return LP_OK;
     LP_GUARD_END
 }

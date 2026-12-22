@@ -30,7 +30,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Figures | Images drawn on a page with their placement and pixel size; any region rendered alone |
 | Tools for AI agents | A catalogue of read-only tools over a document (JSON Schemas, calls in JSON): information, outline, page text, search, page layout, region images, annotations, chunks; document fingerprint |
 | Transparency (§11) | Isolated and knockout groups, luminosity and alpha soft masks, all 16 blend modes |
-| Annotations (§12.5) | Appearance streams; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
+| Annotations (§12.5) | Appearance streams; standard and custom stamps, image stamps and stickers (RGBA or JPEG) added, moved and resized; as data: comments, reply threads, review states, popups, markup quadrilaterals, file attachments |
 | Navigation (§12.3) | Outline, link annotations, explicit and named destinations, actions (GoTo, URI, GoToR, Launch, Named), page labels |
 | Metadata (§14.3) | Document information dictionary, XMP packet |
 | Forms (§12.7) | Fields as data: names, types, flags, values, options, widgets and their pages; XFA (hybrid or XFA-only), calculation and other scripts reported (no filling yet) |

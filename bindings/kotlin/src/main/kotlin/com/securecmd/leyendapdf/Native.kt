@@ -138,6 +138,13 @@ internal object Native {
     @JvmStatic external fun documentInsertPages(handle: Long, at: Int, src: Long, pages: IntArray?)
     @JvmStatic external fun documentSetPageMargins(handle: Long, page: Int, margins: DoubleArray)
     @JvmStatic external fun documentPageMargins(handle: Long, page: Int, out: DoubleArray)
+    @JvmStatic external fun standardStamp(index: Int): ByteArray?
+    @JvmStatic external fun stampLabel(name: ByteArray, rgb: FloatArray): ByteArray?
+    @JvmStatic external fun documentAddImageStamp(
+        handle: Long, page: Int, rect: DoubleArray, rgba: ByteArray?, dims: IntArray, jpeg: ByteArray?,
+        opacity: Float, name: ByteArray?, contents: ByteArray?, author: ByteArray?,
+    ): ByteArray
+    @JvmStatic external fun documentSetAnnotRect(handle: Long, page: Int, id: ByteArray, rect: DoubleArray)
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)

@@ -49,6 +49,7 @@ import com.securecmd.leyendapdf.RenderOptions
 import com.securecmd.leyendapdf.RepairCode
 import com.securecmd.leyendapdf.Revision
 import com.securecmd.leyendapdf.Rgb
+import com.securecmd.leyendapdf.StampImage
 import com.securecmd.leyendapdf.SearchOptions
 import com.securecmd.leyendapdf.Signature
 import com.securecmd.leyendapdf.SignatureKind
@@ -885,6 +886,23 @@ private fun testPages(ctx: Context) {
         expectStatus(Status.ARGUMENT, "negative margin") { doc.setPageMargins(2, PageMargins(top = -1.0)) }
         doc.setPageMargins(2, PageMargins.ZERO)
         check(widths(doc)[2] == 100, "margins taken away")
+        // Stamps, images and stickers.
+        check(Markup.standardStamps.size == 14 && Markup.standardStamps[0] == "Approved", "standard stamps")
+        val approved = Markup.stamp("NotApproved", 0.0, 0.0, 90.0, 40.0)
+        check(approved.text == "Not Approved" && approved.color.r > 0.5f, "standard stamp: $approved")
+        check(Markup.stamp("Revisado").text == "Revisado", "custom stamp")
+        val before = doc.undoCount
+        val sid = doc.addMarkup(0, approved.copy(text = "Not Approved\nJ. Doe"))
+        doc.setAnnotationRect(0, sid, 10.0, 10.0, 60.0, 30.0)
+        val px = ByteArray(2 * 2 * 4) { if (it % 4 == 3 || it % 4 == 0) 0xFF.toByte() else 0 }
+        val kid = doc.addImageStamp(0, 0.0, 0.0, 20.0, 20.0, StampImage.Rgba(px, 2, 2), contents = "Sticker")
+        check(kid != sid && doc.undoCount == before + 3, "image stamp: ${doc.undoCount}")
+        expectStatus(Status.ARGUMENT, "few pixels") {
+            doc.addImageStamp(0, 0.0, 0.0, 20.0, 20.0, StampImage.Rgba(px, 2, 3))
+        }
+        expectStatus(Status.ARGUMENT, "not a JPEG") {
+            doc.addImageStamp(0, 0.0, 0.0, 20.0, 20.0, StampImage.Jpeg(byteArrayOf(-1, -40, 0, 0)))
+        }
     }
 }
 

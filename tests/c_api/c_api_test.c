@@ -497,6 +497,31 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* stamps and images */
+    {
+        lp_document* d = NULL;
+        lp_markup sm;
+        lp_image_stamp is;
+        unsigned char rgba[2 * 2 * 4];
+        char sid[LP_ANNOT_ID_MAX];
+        memset(rgba, 255, sizeof rgba);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_standard_stamp(2) != NULL && strcmp(lp_standard_stamp(2), "NotApproved") == 0);
+        CHECK(lp_standard_stamp(14) == NULL && lp_standard_stamp(-1) == NULL);
+        CHECK(lp_markup_init_stamp(&sm, "Draft") == 1 && sm.kind == LP_MARKUP_STAMP);
+        sm.x0 = 10, sm.y0 = 10, sm.x1 = 110, sm.y1 = 50;
+        CHECK(lp_document_add_markup(d, 0, &sm, sid, sizeof sid) == LP_OK);
+        CHECK(lp_document_set_annot_rect(d, 0, sid, 20, 20, 220, 100) == LP_OK);
+        lp_image_stamp_init(&is);
+        is.rgba = rgba, is.width = 2, is.height = 2, is.stride = 8;
+        is.x0 = 10, is.y0 = 10, is.x1 = 30, is.y1 = 30;
+        CHECK(lp_document_add_image_stamp(d, 0, &is, sid, sizeof sid) == LP_OK);
+        is.stride = 4;
+        CHECK(lp_document_add_image_stamp(d, 0, &is, sid, sizeof sid) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 3);
+        lp_document_close(d);
+    }
+
     /* margins beyond a page */
     {
         lp_document* d = NULL;

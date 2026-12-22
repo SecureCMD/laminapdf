@@ -23,6 +23,7 @@
 #include "color/color.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "nav/synth.h"
 #include "syntax/filters.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
@@ -463,7 +464,10 @@ private:
             if (opt_.formsOnly && !sub.isName("Widget")) continue;
             const Dict* ap = ad->get("AP") ? doc_.dictOf(*ad->get("AP")) : nullptr;
             const Obj* n = ap ? ap->get("N") : nullptr;
-            if (!n) continue;  // no appearance (generating one per subtype is a later step)
+            if (!n) {
+                synthesized(pg, ad, ctm);
+                continue;
+            }
             Obj no = doc_.resolve(*n);
             uint64_t key = n->t == ObjType::Ref ? n->ref.num : 0;
             if (no.t == ObjType::Dct) {  // appearance states: pick /AS
@@ -505,6 +509,38 @@ private:
             out_.st.annots++;
             formXObject(c, key, no, sd, ocg);
         }
+    }
+
+    // An annotation without an appearance, drawn from its own entries (12.5.5): the content is in page units,
+    // so it is placed with the page CTM alone. Opacity and the highlight's multiply apply to the whole mark,
+    // as a transparency group.
+    void synthesized(const Page& pg, const Dict* ad, const Mat& ctm) {
+        if (opt_.formsOnly) return;
+        SynthAppearance sa;
+        if (!synthesizeAppearance(doc_, ad, sa)) return;
+        char dict[512];
+        std::snprintf(dict, sizeof dict,
+                      "<< /Type /XObject /Subtype /Form /BBox [%.4f %.4f %.4f %.4f] /Group << /S /Transparency >>%s >>",
+                      sa.bbox[0], sa.bbox[1], sa.bbox[2], sa.bbox[3],
+                      sa.usesFont ? " /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+                                    " /Encoding /WinAnsiEncoding >> >> >>"
+                                  : "");
+        const Stream* s = doc_.internSynthetic(dict, sa.content);
+        if (!s) return;
+        Obj so;
+        so.t = ObjType::Strm;
+        so.s = s;
+        Ctx c;
+        c.dl = 0;
+        c.res = pg.resources;
+        c.gs.ctm = ctm;
+        c.gs.fillCS = c.gs.strokeCS = &g_gray;
+        c.gs.fillAlpha = c.gs.strokeAlpha = sa.opacity;
+        if (sa.multiply) c.gs.paint.blend = kBlendMultiply;
+        uint16_t ocg = 0;
+        if (const Obj* oc = ad->get("OC")) ocg = ocgForEntry(*oc);
+        out_.st.annots++;
+        formXObject(c, uint64_t(reinterpret_cast<uintptr_t>(s)), so, s->dict, ocg);
     }
 
     bool numArray(const Obj* o, double* v, int n) {

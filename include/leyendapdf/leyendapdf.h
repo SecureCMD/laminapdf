@@ -233,7 +233,7 @@ LP_API lp_file_state lp_document_file_state(lp_document* doc);
    every edit and save, a page's with every edit of that page. A page loaded before an edit of it keeps
    showing what it showed: load it again when lp_page_generation differs from the page's generation. Pages
    beyond the page count known at open keep generation 0 and cannot be edited, until pages are arranged
-   (lp_document_arrange_pages), which makes every page known. */
+   (lp_document_arrange_pages) or inserted, which makes every page known. */
 LP_API uint64_t lp_document_generation(const lp_document* doc);
 LP_API uint64_t lp_document_page_generation(const lp_document* doc, int page);
 /* 1 when the document has edits not saved yet. */
@@ -1158,6 +1158,32 @@ LP_API lp_status lp_document_rotate_pages(lp_document* doc, const int* pages, in
    document itself does not change. */
 LP_API lp_status lp_document_extract_pages(lp_document* doc, const int* order, int count, const char* path,
                                            uint32_t flags);
+
+typedef enum lp_page_template {
+    LP_PAGE_BLANK = 0,
+    LP_PAGE_LINED = 1,  /* lines across, from two rules below the top                                         */
+    LP_PAGE_GRID = 2,   /* a square grid, centred                                                             */
+    LP_PAGE_DOTTED = 3  /* dots on a square grid, centred                                                     */
+} lp_page_template;
+
+typedef struct lp_new_page {
+    uint32_t size;
+    double width, height;    /* points; 3 to 14400. Default A4: 595.2756 x 841.8898                          */
+    int template_kind;       /* lp_page_template; default LP_PAGE_BLANK                                       */
+    double spacing;          /* points between rules, grid lines or dots; 0 (default): 24 for rules, 5 mm else */
+} lp_new_page;
+
+LP_API void lp_new_page_init(lp_new_page* page);
+/* Inserts 'count' new pages before page 'at' (the page count: after the last); 'page' NULL for blank A4.
+   Page labels continue the numbering of the page before them. One undo step, as lp_document_arrange_pages. */
+LP_API lp_status lp_document_insert_blank_pages(lp_document* doc, int at, int count, const lp_new_page* page);
+/* Inserts copies of pages of another open document before page 'at' (the page count: to merge the documents):
+   the 'count' indices listed in 'pages' in that order, or with 'pages' NULL all of them. The copies take what
+   they use and their annotations, not form fields' widgets; their links lead to the copies of the pages they
+   led to, and are left out when that page is not copied. 'src' is only read (with its edits) and may be closed
+   after; its permissions must allow copying content (LP_ERR_READ_ONLY otherwise). Encrypted content is
+   encrypted as 'doc' is when saved. One undo step, as lp_document_arrange_pages. */
+LP_API lp_status lp_document_insert_pages(lp_document* doc, int at, lp_document* src, const int* pages, int count);
 
 /* Writes the document with its edits as a new file: only the objects it uses, renumbered, with a new
    cross-reference table. For damaged files, which take no incremental update, and for a clean copy; earlier

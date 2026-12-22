@@ -4165,6 +4165,124 @@ lp_status lp_document_extract_pages(lp_document* d, const int* order, int count,
     LP_GUARD_END
 }
 
+void lp_new_page_init(lp_new_page* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    const NewPage def;
+    p->width = def.width;
+    p->height = def.height;
+    p->template_kind = LP_PAGE_BLANK;
+}
+
+extern "C++" {
+namespace {
+
+// A page insertion under the locks of 'd' (and of 'src', taken together so that two documents inserting
+// into each other wait rather than deadlock): one undo step.
+template <class F>
+lp_status insertStep(lp_document* d, lp_document* src, F&& insert) {
+    const uint32_t p = uint32_t(d->doc->permissions());
+    if (!(p & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its pages");
+    d->doc->completePages();
+    Document& doc = *d->doc;
+    ArrangeResult res;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use, std::defer_lock);
+        std::unique_lock<std::recursive_mutex> lk(doc.editMutex(), std::defer_lock);
+        if (src) {
+            std::shared_lock<std::shared_mutex> suse(src->use, std::defer_lock);
+            std::unique_lock<std::recursive_mutex> slk(src->doc->editMutex(), std::defer_lock);
+            std::lock(use, lk, suse, slk);
+            EditStep step(d, {});
+            ok = insert(doc, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        } else {
+            std::lock(use, lk);
+            EditStep step(d, {});
+            ok = insert(doc, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();  // the step was rolled back
+        setPageCount(d, doc.pageCount());
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    if (!res.changed.empty()) pagesEdited(d, res.changed);
+    return LP_OK;
+}
+
+lp_status insertAt(lp_document* d, int at) {
+    d->doc->completePages();
+    return at < 0 || size_t(at) > d->doc->pageCount() ? fail(LP_ERR_ARGUMENT, "page index out of range") : LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_insert_blank_pages(lp_document* d, int at, int count, const lp_new_page* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (page && page->size < offsetof(lp_new_page, spacing) + sizeof page->spacing)
+        return fail(LP_ERR_ARGUMENT, "lp_new_page not initialised (call lp_new_page_init)");
+    NewPage np;
+    if (page) {
+        if (page->template_kind < LP_PAGE_BLANK || page->template_kind > LP_PAGE_DOTTED)
+            return fail(LP_ERR_ARGUMENT, "unknown page template");
+        np.width = page->width;
+        np.height = page->height;
+        np.kind = PageTemplate(page->template_kind);
+        np.spacing = page->spacing;
+    }
+    if (count < 1 || count > 10000) return fail(LP_ERR_ARGUMENT, "the number of pages is out of range");
+    if (!(np.width >= 3 && np.width <= 14400 && np.height >= 3 && np.height <= 14400))
+        return fail(LP_ERR_ARGUMENT, "the page size is out of range");
+    if (np.kind != PageTemplate::Blank && np.spacing != 0 &&
+        !(np.spacing >= 2 && np.spacing <= std::min(np.width, np.height)))
+        return fail(LP_ERR_ARGUMENT, "the spacing is out of range");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    if (lp_status st = insertAt(d, at); st != LP_OK) return st;
+    return insertStep(d, nullptr, [&](Document& doc, ArrangeResult& res, std::string& err) {
+        return insertBlankPages(doc, at, count, np, res, err);
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_insert_pages(lp_document* d, int at, lp_document* src, const int* pages, int count) {
+    if (!d || !src || (pages && count <= 0)) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    if (src == d) return fail(LP_ERR_ARGUMENT, "to copy pages of the document itself, arrange them");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    LP_REQUIRE_WHOLE(src);
+    constexpr uint32_t kMayCopy = 1u << 4;
+    if (!(uint32_t(src->doc->permissions()) & kMayCopy))
+        return fail(LP_ERR_READ_ONLY, "the other document's permissions do not allow copying its content");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    src->doc->completePages();
+    std::vector<int> list;
+    if (pages) list.assign(pages, pages + count);
+    else
+        for (size_t i = 0; i < src->doc->pageCount(); ++i) list.push_back(int(i));
+    for (int i : list)
+        if (i < 0 || size_t(i) >= src->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (lp_status st = insertAt(d, at); st != LP_OK) return st;
+    return insertStep(d, src, [&](Document& doc, ArrangeResult& res, std::string& err) {
+        return insertPages(doc, at, *src->doc, list, res, err);
+    });
+    LP_GUARD_END
+}
+
 lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
     if (!d || fd < 0) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
 #ifdef _WIN32

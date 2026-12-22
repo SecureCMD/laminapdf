@@ -178,6 +178,7 @@ public:
     // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
     // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
     std::unique_lock<std::recursive_mutex> editLock() { return std::unique_lock<std::recursive_mutex>(mu_); }
+    std::recursive_mutex& editMutex() { return mu_; }  // to lock two documents together (std::lock)
     uint32_t newObjectNumber();                    // under editLock()
     void setObject(uint32_t num, const Obj& value);  // under editLock()
     // Objects set since the last markSaved(), ascending.

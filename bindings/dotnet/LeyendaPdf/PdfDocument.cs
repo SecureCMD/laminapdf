@@ -1154,6 +1154,44 @@ public sealed class PdfDocument : IDisposable
             LeyendaException.Check(Native.lp_document_extract_pages(Handle, o, order.Length, path, decrypt ? Native.SaveDecrypt : 0));
     }
 
+    /// <summary>Inserts <paramref name="count"/> new pages before page <paramref name="index"/> (the page count: after the
+    /// last), <paramref name="width"/> x <paramref name="height"/> points (A4 by default), blank or ruled;
+    /// <paramref name="spacing"/> between rules, grid lines or dots in points (0: 24 for rules, 5 mm otherwise). Page
+    /// labels continue the numbering of the page before them. One undo step.</summary>
+    public void InsertBlankPages(int index, int count = 1, double width = 595.2756, double height = 841.8898,
+                                 PageTemplate template = PageTemplate.Blank, double spacing = 0)
+    {
+        var p = new NewPage();
+        Native.lp_new_page_init(ref p);
+        p.width = width;
+        p.height = height;
+        p.template_kind = (int)template;
+        p.spacing = spacing;
+        LeyendaException.Check(Native.lp_document_insert_blank_pages(Handle, index, count, ref p));
+    }
+
+    /// <summary>Inserts copies of pages of <paramref name="other"/> (indices in that order; null: all of them) before page
+    /// <paramref name="index"/> (the page count: to merge the documents). The copies take what they use, their
+    /// annotations other than form fields' widgets and their layers; links lead to the copies of the pages they led to,
+    /// and are left out when that page is not copied. <paramref name="other"/> is only read and may be disposed of
+    /// after. One undo step.</summary>
+    /// <exception cref="LeyendaException">The other document's permissions do not allow copying its content
+    /// (<see cref="Status.ReadOnly"/>).</exception>
+    public unsafe void InsertPages(PdfDocument other, int index, int[]? pages = null)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        if (pages is null)
+        {
+            LeyendaException.Check(Native.lp_document_insert_pages(Handle, index, other.Handle, null, 0));
+            return;
+        }
+        fixed (int* p = pages)
+            LeyendaException.Check(Native.lp_document_insert_pages(Handle, index, other.Handle, p, pages.Length));
+    }
+
+    /// <summary>Every page of <paramref name="other"/> copied after the last page, as <see cref="InsertPages"/>.</summary>
+    public void Append(PdfDocument other) => InsertPages(other, PageCountNow());
+
     private int PageCountNow()
     {
         CompletePages();

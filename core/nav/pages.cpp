@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT
 #include "nav/pages.h"
 
+#include <zlib.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -244,7 +250,9 @@ void dropDeadOutline(Document& doc, const std::vector<char>& deleted) {
 }
 
 // /PageLabels for the pages in their new order, each keeping its label.
-Obj relabel(Document& doc, const std::vector<int>& order) {
+// Page labels for the pages in 'order'; indices from 'n' on are new pages, which continue the numbering of the
+// page before them (decimal from 1 at the start).
+Obj relabel(Document& doc, const std::vector<int>& order, size_t n) {
     PageLabels labels(doc);
     if (labels.empty()) return Obj();
     std::pmr::memory_resource* mr = doc.arena();
@@ -256,18 +264,25 @@ Obj relabel(Document& doc, const std::vector<int>& order) {
     for (size_t k = 0; k < order.size(); ++k) {
         char s = 0;
         Obj p;
-        int64_t n = 0;
-        const bool has = labels.parts(order[k], s, p, n);
-        const bool same = k > 0 && has == had && s == style && sameObj(p, prefix) && (s == 0 || n == number + 1);
+        int64_t v = 0;
+        bool has;
+        if (size_t(order[k]) < n) {
+            has = labels.parts(order[k], s, p, v);
+        } else if (k > 0) {
+            has = had, s = style, p = prefix, v = number + 1;
+        } else {
+            has = true, s = 'D', v = 1;
+        }
+        const bool same = k > 0 && has == had && s == style && sameObj(p, prefix) && (s == 0 || v == number + 1);
         style = s;
         prefix = p;
-        number = n;
+        number = v;
         had = has;
         if (same) continue;
         Dict* r = newDict(mr);
         if (has && s) dictSet(*r, "S", makeName(std::string_view(&s, 1), mr));
         if (has && p.t != ObjType::Null) dictSet(*r, "P", p);
-        if (has && s && n != 1 && n > 0) dictSet(*r, "St", makeInt(n));
+        if (has && s && v != 1 && v > 0) dictSet(*r, "St", makeInt(v));
         nums->v.push_back(makeInt(int64_t(k)));
         nums->v.push_back(makeDict(r));
     }
@@ -306,17 +321,25 @@ void materialize(Document& doc, Dict& page, const Tree& t, uint32_t from, uint32
 
 }  // namespace
 
-bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& result, std::string& err) {
+namespace {
+
+// A new page to place: its object number and its dictionary (without /Parent), set when it is placed.
+struct Fresh {
+    uint32_t num;
+    Dict* dict;
+};
+
+// arrangePages, where indices from the page count on stand for 'fresh' pages. 'tree' is read already.
+bool arrange(Document& doc, Tree& t, const std::vector<int>& order, const std::vector<Fresh>& fresh,
+             ArrangeResult& result, std::string& err) {
     result.changed.clear();
-    Tree t;
-    if (!readTree(doc, t, err)) return false;
     const size_t n = t.pages.size();
     if (order.empty()) {
         err = "a document needs a page";
         return false;
     }
     for (int i : order)
-        if (i < 0 || size_t(i) >= n) {
+        if (i < 0 || size_t(i) >= n + fresh.size()) {
             err = "page index out of range";
             return false;
         }
@@ -326,9 +349,10 @@ bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& r
 
     std::pmr::memory_resource* mr = doc.arena();
     // Which places keep a page itself (its first place) and which get a copy; which pages are deleted.
-    std::vector<char> deleted(n, 1), copy(order.size(), 0);
+    std::vector<char> deleted(n, 1), copy(order.size(), 0), isNew(order.size(), 0);
     for (size_t k = 0; k < order.size(); ++k) {
-        if (deleted[size_t(order[k])]) deleted[size_t(order[k])] = 0;
+        if (size_t(order[k]) >= n) isNew[k] = 1;
+        else if (deleted[size_t(order[k])]) deleted[size_t(order[k])] = 0;
         else copy[k] = 1;
     }
     const bool deletes = std::find(deleted.begin(), deleted.end(), 1) != deleted.end();
@@ -351,21 +375,27 @@ bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& r
                 dropOpen = d.page >= 0 && size_t(d.page) < n && deleted[size_t(d.page)];
             }
     }
-    const Obj labels = relabel(doc, order);
+    const Obj labels = relabel(doc, order, n);
 
     // The page at each new place: the page itself or a new copy.
     std::vector<RefId> placed(order.size());
     for (size_t k = 0; k < order.size(); ++k)
-        placed[k] = copy[k] ? RefId{doc.newObjectNumber(), 0} : t.pages[size_t(order[k])];
+        placed[k] = isNew[k] ? RefId{fresh[size_t(order[k]) - n].num, 0}
+                    : copy[k] ? RefId{doc.newObjectNumber(), 0}
+                              : t.pages[size_t(order[k])];
     // The pages that keep their place among themselves stay in their nodes; the others are taken out and put
     // back after the page before them.
     std::vector<int> firsts;
     std::vector<size_t> firstAt;
     for (size_t k = 0; k < order.size(); ++k)
-        if (!copy[k]) {
+        if (!copy[k] && !isNew[k]) {
             firsts.push_back(order[k]);
             firstAt.push_back(k);
         }
+    if (firsts.empty()) {
+        err = "a document keeps one of its pages";
+        return false;
+    }
     std::vector<char> stays(order.size(), 0);
     for (size_t i : longestIncreasing(firsts)) stays[firstAt[i]] = 1;
     const std::unordered_map<uint32_t, uint32_t> oldParent = t.parentOf;
@@ -380,7 +410,7 @@ bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& r
     for (size_t i = 0; i < n; ++i)
         if (deleted[i]) takeOut(t.pages[i]);
     for (size_t k = 0; k < order.size(); ++k)
-        if (!copy[k] && !stays[k]) takeOut(placed[k]);
+        if (!copy[k] && !isNew[k] && !stays[k]) takeOut(placed[k]);
     size_t firstStay = 0;
     while (!stays[firstStay]) ++firstStay;
     for (size_t k = 0; k < order.size(); ++k) {
@@ -439,6 +469,13 @@ bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& r
     for (size_t k = 0; k < order.size(); ++k) {
         const RefId r = placed[k];
         const uint32_t parent = t.parentOf.at(r.num);
+        if (isNew[k]) {
+            Dict* d = fresh[size_t(order[k]) - n].dict;
+            materialize(doc, *d, t, 0, parent);
+            dictSet(*d, "Parent", makeRef(t.nodes[parent].ref.num, t.nodes[parent].ref.gen));
+            edits.add(r.num, d);
+            continue;
+        }
         const RefId src = t.pages[size_t(order[k])];
         const uint32_t from = oldParent.at(src.num);
         if (copy[k]) {
@@ -479,6 +516,495 @@ bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& r
         if (k >= n || placed[k].num != t.pages[k].num || relinked.count(placed[k].num))
             result.changed.push_back(int(k));
     return true;
+}
+
+// The order that puts 'count' new pages at 'at'.
+std::vector<int> insertion(size_t n, size_t at, size_t count) {
+    std::vector<int> order;
+    order.reserve(n + count);
+    for (size_t i = 0; i < at; ++i) order.push_back(int(i));
+    for (size_t j = 0; j < count; ++j) order.push_back(int(n + j));
+    for (size_t i = at; i < n; ++i) order.push_back(int(i));
+    return order;
+}
+
+// ---- templates
+
+void num(std::string& out, double v) {
+    char b[32];
+    const long long c = std::llround(v * 100);  // hundredths of a point, written without the locale
+    std::snprintf(b, sizeof b, "%s%lld.%02lld ", c < 0 ? "-" : "", std::llabs(c) / 100, std::llabs(c) % 100);
+    out += b;
+}
+
+// The content of a ruled page: lines across, a square grid, or dots on a square grid, in light ink.
+std::string templateContent(PageTemplate kind, double w, double h, double sp) {
+    std::string c = "q\n";
+    // The grid is centred on the page; lines across start two rules below the top.
+    const double ox = std::fmod(w, sp) / 2, oy = std::fmod(h, sp) / 2;
+    if (kind == PageTemplate::Lined) {
+        c += "0.69 0.77 0.87 RG 0.5 w\n";
+        for (double y = h - 2 * sp; y >= sp * 0.99; y -= sp) {
+            num(c, 0), num(c, y), c += "m ", num(c, w), num(c, y), c += "l\n";
+        }
+        c += "S\n";
+    } else if (kind == PageTemplate::Grid) {
+        c += "0.78 0.83 0.9 RG 0.4 w\n";
+        for (double x = ox; x <= w; x += sp) num(c, x), num(c, 0), c += "m ", num(c, x), num(c, h), c += "l\n";
+        for (double y = oy; y <= h; y += sp) num(c, 0), num(c, y), c += "m ", num(c, w), num(c, y), c += "l\n";
+        c += "S\n";
+    } else if (kind == PageTemplate::Dotted) {
+        // Round caps on lines of no length draw dots (8.5.3.2).
+        c += "0.55 0.6 0.67 RG 1.4 w 1 J\n";
+        for (double y = oy + (oy < sp / 2 ? sp : 0); y <= h - sp / 2; y += sp)
+            for (double x = ox + (ox < sp / 2 ? sp : 0); x <= w - sp / 2; x += sp)
+                num(c, x), num(c, y), c += "m ", num(c, x), num(c, y), c += "l\n";
+        c += "S\n";
+    }
+    c += "Q\n";
+    return c;
+}
+
+// A FlateDecode stream of 'data' in the document's arena.
+Obj flateStream(Document& doc, const std::string& data) {
+    std::pmr::memory_resource* mr = doc.arena();
+    uLongf zn = compressBound(uLong(data.size()));
+    auto* z = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(zn, 1), 1));
+    Dict* d = newDict(mr);
+    if (compress2(z, &zn, reinterpret_cast<const Bytef*>(data.data()), uLong(data.size()), 9) == Z_OK) {
+        dictSet(*d, "Filter", makeName("FlateDecode", mr));
+        return makeStream(d, z, zn, mr);
+    }
+    auto* raw = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(data.size(), 1), 1));
+    std::memcpy(raw, data.data(), data.size());
+    return makeStream(d, raw, data.size(), mr);
+}
+
+// ---- pages from another document
+
+Obj destArray(const Dest& d, RefId page, std::pmr::memory_resource* mr) {
+    Array* a = newArray(mr);
+    a->v.push_back(makeRef(page.num, page.gen));
+    auto n = [&](double v) { a->v.push_back(v == v ? makeReal(v) : Obj()); };
+    switch (d.fit) {
+        case Fit::Page: a->v.push_back(makeName("Fit", mr)); break;
+        case Fit::H: a->v.push_back(makeName("FitH", mr)), n(d.top); break;
+        case Fit::V: a->v.push_back(makeName("FitV", mr)), n(d.left); break;
+        case Fit::R: a->v.push_back(makeName("FitR", mr)), n(d.left), n(d.bottom), n(d.right), n(d.top); break;
+        case Fit::B: a->v.push_back(makeName("FitB", mr)); break;
+        case Fit::BH: a->v.push_back(makeName("FitBH", mr)), n(d.top); break;
+        case Fit::BV: a->v.push_back(makeName("FitBV", mr)), n(d.left); break;
+        default: a->v.push_back(makeName("XYZ", mr)), n(d.left), n(d.top), n(d.zoom); break;
+    }
+    return makeArray(a);
+}
+
+// Objects of 'src' copied into 'dst' under new numbers: bytes copied, strings as they are (held decrypted),
+// stream data decrypted. References to pages lead to their copies, or to null when not copied; page tree
+// nodes are not followed.
+class Importer {
+public:
+    Importer(Document& dst, Document& src) : dst_(dst), src_(src), mr_(dst.arena()) {}
+
+    std::unordered_map<uint32_t, RefId> pages;  // source page -> its copy
+    std::unordered_set<uint32_t> annots;        // source annotations that are copied
+
+    // A reference to the copy of source object 'r', made later by run().
+    Obj ref(RefId r) {
+        auto p = pages.find(r.num);
+        if (p != pages.end()) return makeRef(p->second.num, p->second.gen);
+        auto it = renum_.find(r.num);
+        if (it != renum_.end()) return makeRef(it->second, 0);
+        const Dict* d = src_.dictOf(makeRef(r.num, r.gen));
+        if (d) {
+            const Obj* type = d->get("Type");
+            if (type && (type->isName("Page") || type->isName("Pages"))) return Obj();
+            if (d->get("Kids") && d->get("Count")) return Obj();  // a page tree node without /Type
+            if (d->get("Subtype") && src_.resolve(makeRef(r.num, r.gen)).t == ObjType::Dct &&
+                (d->get("Rect") && d->get("P")) && !annots.count(r.num))
+                return Obj();  // another page's annotation
+        }
+        const uint32_t num = dst_.newObjectNumber();
+        renum_.emplace(r.num, num);
+        queue_.push_back({r, num});
+        return makeRef(num, 0);
+    }
+
+    Obj copy(const Obj& v, int depth = 0) {
+        if (depth > kMaxDepth * 4) return Obj();
+        switch (v.t) {
+            case ObjType::Ref: return ref(v.ref);
+            case ObjType::Name:
+            case ObjType::Str:
+            case ObjType::HexStr: {
+                Obj o = v;
+                o.sv = bytes(v.sv.p, v.sv.n);
+                return o;
+            }
+            case ObjType::Arr: {
+                Array* a = newArray(mr_);
+                a->v.reserve(v.a->v.size());
+                for (const Obj& e : v.a->v) a->v.push_back(copy(e, depth + 1));
+                return makeArray(a);
+            }
+            case ObjType::Dct: return makeDict(copyDict(v.d, depth));
+            case ObjType::Strm: {
+                const Obj plain = src_.encryptForWrite(v, 0, 0, false);  // data decrypted
+                Dict* d = copyDict(plain.s->dict, depth);
+                dropCrypt(*d);
+                StrRef data = bytes(reinterpret_cast<const char*>(plain.s->data), plain.s->len);
+                return makeStream(d, reinterpret_cast<const uint8_t*>(data.p), data.n, mr_);
+            }
+            default: return v;
+        }
+    }
+
+    Dict* copyDict(const Dict* d, int depth) {
+        Dict* c = newDict(mr_);
+        c->v.reserve(d->v.size());
+        for (const auto& [k, e] : d->v) {
+            const StrRef key = bytes(k.data(), uint32_t(k.size()));
+            c->v.emplace_back(std::string_view(key.p, key.n), copy(e, depth + 1));
+        }
+        return c;
+    }
+
+    // A number for the copy of 'r' that the caller makes itself.
+    uint32_t claim(RefId r) {
+        auto it = renum_.find(r.num);
+        if (it != renum_.end()) return it->second;
+        const uint32_t num = dst_.newObjectNumber();
+        renum_.emplace(r.num, num);
+        return num;
+    }
+
+    // The number of the copy of source object 'num', if it was copied.
+    bool copied(uint32_t num, uint32_t& out) const {
+        auto it = renum_.find(num);
+        if (it == renum_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    // A dictionary key (or name), its bytes as they are.
+    std::string_view key(std::string_view k) {
+        const StrRef b = bytes(k.data(), uint32_t(k.size()));
+        return {b.p, b.n};
+    }
+
+    // The objects referred to so far, copied (and those they refer to).
+    void run() {
+        while (!queue_.empty()) {
+            const auto [r, num] = queue_.front();
+            queue_.pop_front();
+            dst_.setObject(num, copy(src_.resolve(makeRef(r.num, r.gen))));
+        }
+    }
+
+private:
+    StrRef bytes(const char* p, uint32_t n) {
+        char* b = static_cast<char*>(mr_->allocate(std::max<size_t>(n, 1), 1));
+        if (n) std::memcpy(b, p, n);
+        return {b, n};
+    }
+    // A stream's data is decrypted: a Crypt filter first in its chain goes.
+    void dropCrypt(Dict& d) {
+        const Obj* f = d.get("Filter");
+        if (!f) return;
+        if (f->isName("Crypt")) {
+            erase(d, "Filter");
+            erase(d, "DecodeParms");
+            return;
+        }
+        if (f->t != ObjType::Arr || f->a->v.empty() || !f->a->v[0].isName("Crypt")) return;
+        Array* a = newArray(mr_);
+        a->v.assign(f->a->v.begin() + 1, f->a->v.end());
+        dictSet(d, "Filter", makeArray(a));
+        if (const Obj* p = d.get("DecodeParms"); p && p->t == ObjType::Arr && !p->a->v.empty()) {
+            Array* b = newArray(mr_);
+            b->v.assign(p->a->v.begin() + 1, p->a->v.end());
+            dictSet(d, "DecodeParms", makeArray(b));
+        }
+    }
+
+    Document& dst_;
+    Document& src_;
+    std::pmr::memory_resource* mr_;
+    std::unordered_map<uint32_t, uint32_t> renum_;
+    std::deque<std::pair<RefId, uint32_t>> queue_;
+};
+
+// An /Order array of 'src' with only the groups that were copied, as copies; labels of emptied sub-lists go.
+Obj filterOrder(const Obj& order, Document& src, const Importer& im, std::pmr::memory_resource* mr, int depth) {
+    const Obj o = src.resolve(order);
+    if (o.t != ObjType::Arr || depth > kMaxDepth) return Obj();
+    Array* a = newArray(mr);
+    bool groups = false;
+    for (const Obj& e : o.a->v) {
+        uint32_t num;
+        if (e.t == ObjType::Ref && src.resolve(e).t == ObjType::Dct) {
+            if (im.copied(e.ref.num, num)) a->v.push_back(makeRef(num, 0)), groups = true;
+        } else if (e.t == ObjType::Ref || e.t == ObjType::Arr) {
+            const Obj sub = filterOrder(e, src, im, mr, depth + 1);
+            if (sub.t == ObjType::Arr) a->v.push_back(sub), groups = true;
+        } else if (e.t == ObjType::Str || e.t == ObjType::HexStr) {
+            Obj c = e;
+            char* b = static_cast<char*>(mr->allocate(std::max<size_t>(e.sv.n, 1), 1));
+            if (e.sv.n) std::memcpy(b, e.sv.p, e.sv.n);
+            c.sv = {b, e.sv.n};
+            a->v.push_back(c);
+        }
+    }
+    return groups ? makeArray(a) : Obj();
+}
+
+// The optional content groups that came with copied pages join the document's: listed, ordered after its own,
+// and off when they were off by default in the other document.
+void mergeLayers(Document& doc, Document& src, const Importer& im) {
+    const Dict* scat = src.catalog();
+    const Dict* socp = scat && scat->get("OCProperties") ? src.dictOf(*scat->get("OCProperties")) : nullptr;
+    const Obj* sgroups = socp ? socp->get("OCGs") : nullptr;
+    const Obj sg = sgroups ? src.resolve(*sgroups) : Obj();
+    if (sg.t != ObjType::Arr) return;
+    std::pmr::memory_resource* mr = doc.arena();
+    const Dict* sd = socp->get("D") ? src.dictOf(*socp->get("D")) : nullptr;
+    auto listed = [&](const Dict* d, const char* key, uint32_t num) {
+        const Obj* v = d ? d->get(key) : nullptr;
+        const Obj a = v ? src.resolve(*v) : Obj();
+        if (a.t == ObjType::Arr)
+            for (const Obj& e : a.a->v)
+                if (e.t == ObjType::Ref && e.ref.num == num) return true;
+        return false;
+    };
+    const Obj* sbase = sd ? sd->get("BaseState") : nullptr;
+    const bool srcBaseOff = sbase && src.resolve(*sbase).isName("OFF");
+    std::vector<Obj> groups, off, on;
+    for (const Obj& e : sg.a->v) {
+        uint32_t num;
+        if (e.t != ObjType::Ref || !im.copied(e.ref.num, num)) continue;
+        groups.push_back(makeRef(num, 0));
+        const bool hidden = srcBaseOff ? !listed(sd, "ON", e.ref.num) : listed(sd, "OFF", e.ref.num);
+        (hidden ? off : on).push_back(makeRef(num, 0));
+    }
+    if (groups.empty()) return;
+
+    const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+    const Dict* cat = doc.catalog();
+    if (!rootRef || rootRef->t != ObjType::Ref || !cat) return;
+    const Obj* ocpv = cat->get("OCProperties");
+    const Dict* ocp = ocpv ? doc.dictOf(*ocpv) : nullptr;
+    Dict* nocp = ocp ? copyOf(doc, ocp) : newDict(mr);
+    auto append = [&](Dict& d, const char* key, const std::vector<Obj>& add) {
+        Array* a = newArray(mr);
+        if (const Obj* v = d.get(key)) {
+            const Obj old = doc.resolve(*v);
+            if (old.t == ObjType::Arr) a->v.assign(old.a->v.begin(), old.a->v.end());
+        }
+        a->v.insert(a->v.end(), add.begin(), add.end());
+        dictSet(d, key, makeArray(a));
+    };
+    append(*nocp, "OCGs", groups);
+    const Obj* dv = nocp->get("D");
+    const Dict* dd = dv ? doc.dictOf(*dv) : nullptr;
+    Dict* nd = dd ? copyOf(doc, dd) : newDict(mr);
+    const Obj* base = nd->get("BaseState");
+    const bool baseOff = base && doc.resolve(*base).isName("OFF");
+    if (baseOff && !on.empty()) append(*nd, "ON", on);
+    if (!baseOff && !off.empty()) append(*nd, "OFF", off);
+    if (!dd || nd->get("Order")) {  // a configuration without /Order lists no layers: it stays so
+        const Obj* so = sd ? sd->get("Order") : nullptr;
+        const Obj order = so ? filterOrder(*so, src, im, mr, 0) : Obj();
+        std::vector<Obj> add = groups;
+        if (order.t == ObjType::Arr) add.assign(order.a->v.begin(), order.a->v.end());
+        append(*nd, "Order", add);
+    }
+    // The configuration and the properties are written where they are: in place, or as their own objects.
+    if (dv && dv->t == ObjType::Ref) doc.setObject(dv->ref.num, makeDict(nd));
+    else dictSet(*nocp, "D", makeDict(nd));
+    if (ocpv && ocpv->t == ObjType::Ref) {
+        doc.setObject(ocpv->ref.num, makeDict(nocp));
+    } else {
+        Dict* c = copyOf(doc, cat);
+        dictSet(*c, "OCProperties", makeDict(nocp));
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+}
+
+// What source page 'i' (reference 'r') inherits, read up its /Parent chain.
+const Obj* inheritedFrom(Document& src, const Dict* page, const char* key) {
+    const Dict* d = page;
+    for (int depth = 0; d && depth <= kMaxDepth; ++depth) {
+        if (const Obj* v = d->get(key)) return v;
+        const Obj* parent = d->get("Parent");
+        d = parent ? src.dictOf(*parent) : nullptr;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& result, std::string& err) {
+    Tree t;
+    if (!readTree(doc, t, err)) return false;
+    return arrange(doc, t, order, {}, result, err);
+}
+
+bool insertBlankPages(Document& doc, int at, int count, const NewPage& page, ArrangeResult& result,
+                      std::string& err) {
+    Tree t;
+    if (!readTree(doc, t, err)) return false;
+    const size_t n = t.pages.size();
+    const double w = page.width, h = page.height;
+    if (at < 0 || size_t(at) > n || count < 1 || count > 10000) {
+        err = at < 0 || size_t(at) > n ? "page index out of range" : "the number of pages is out of range";
+        return false;
+    }
+    if (!(w >= 3 && w <= 14400 && h >= 3 && h <= 14400)) {  // the limits of Annex C
+        err = "the page size is out of range";
+        return false;
+    }
+    double sp = page.spacing;
+    if (sp <= 0) sp = page.kind == PageTemplate::Lined ? 24 : 14.1732;  // 24 pt rules, a 5 mm grid
+    if (page.kind != PageTemplate::Blank && !(sp >= 2 && sp <= std::min(w, h))) {
+        err = "the spacing is out of range";
+        return false;
+    }
+    std::pmr::memory_resource* mr = doc.arena();
+    Obj content;
+    if (page.kind != PageTemplate::Blank) {
+        content = makeRef(doc.newObjectNumber(), 0);  // one content stream for all of them
+        doc.setObject(content.ref.num, flateStream(doc, templateContent(page.kind, w, h, sp)));
+    }
+    std::vector<Fresh> fresh;
+    for (int j = 0; j < count; ++j) {
+        Dict* d = newDict(mr);
+        dictSet(*d, "Type", makeName("Page", mr));
+        Array* box = newArray(mr);
+        for (double v : {0.0, 0.0, w, h}) box->v.push_back(v == std::floor(v) ? makeInt(int64_t(v)) : makeReal(v));
+        dictSet(*d, "MediaBox", makeArray(box));
+        dictSet(*d, "Resources", makeDict(newDict(mr)));
+        if (content.t == ObjType::Ref) dictSet(*d, "Contents", content);
+        fresh.push_back({doc.newObjectNumber(), d});
+    }
+    return arrange(doc, t, insertion(n, size_t(at), fresh.size()), fresh, result, err);
+}
+
+bool insertPages(Document& doc, int at, Document& src, const std::vector<int>& pages, ArrangeResult& result,
+                 std::string& err) {
+    if (&src == &doc) {
+        err = "the pages come from the document itself";
+        return false;
+    }
+    Tree t;
+    if (!readTree(doc, t, err)) return false;
+    const size_t n = t.pages.size();
+    if (at < 0 || size_t(at) > n) {
+        err = "page index out of range";
+        return false;
+    }
+    src.completePages();
+    const size_t sn = src.pageCount();
+    if (pages.empty()) {
+        err = "no pages to insert";
+        return false;
+    }
+    std::vector<RefId> refs;
+    std::vector<const Dict*> dicts;
+    for (int i : pages) {
+        RefId r;
+        const Dict* d = nullptr;
+        if (i < 0 || size_t(i) >= sn) {
+            err = "page index out of range";
+            return false;
+        }
+        if (!src.pageRef(size_t(i), r) || !(d = src.dictOf(makeRef(r.num, r.gen)))) {
+            err = "a page of the other document is not an indirect object";
+            return false;
+        }
+        refs.push_back(r);
+        dicts.push_back(d);
+    }
+
+    Importer im(doc, src);
+    std::vector<Fresh> fresh;
+    // Each listed page gets a copy (a page listed twice, two); links and popups lead to the first copy.
+    for (size_t j = 0; j < refs.size(); ++j) {
+        fresh.push_back({doc.newObjectNumber(), nullptr});
+        im.pages.emplace(refs[j].num, RefId{fresh.back().num, 0});
+    }
+    // The annotations copied: not widgets, and links only within the pages copied.
+    std::pmr::memory_resource* mr = doc.arena();
+    std::vector<std::vector<std::pair<Obj, Obj>>> keptAnnots(refs.size());  // source annotation, its /Dest
+    for (size_t j = 0; j < refs.size(); ++j) {
+        if (im.pages.at(refs[j].num).num != fresh[j].num) continue;  // a page listed again: no annotations
+        const Obj* a = dicts[j]->get("Annots");
+        const Obj av = a ? src.resolve(*a) : Obj();
+        if (av.t != ObjType::Arr) continue;
+        for (const Obj& e : av.a->v) {
+            const Dict* d = src.dictOf(e);
+            if (!d || isSubtype(d, "Widget")) continue;
+            Obj dest;
+            if (isSubtype(d, "Link")) {
+                const Action act = parseTarget(src, d);
+                if (act.kind == ActionKind::GoTo) {
+                    RefId target{0, 0};
+                    if (act.dest.page < 0 || !src.pageRef(size_t(act.dest.page), target)) continue;
+                    auto it = im.pages.find(target.num);
+                    if (it == im.pages.end()) continue;
+                    dest = destArray(act.dest, it->second, mr);
+                }
+            }
+            if (e.t == ObjType::Ref && !im.annots.insert(e.ref.num).second) continue;  // listed twice
+            keptAnnots[j].push_back({e, dest});
+        }
+    }
+    // Their numbers first, so that popups and replies among them lead to their copies.
+    for (const auto& kept : keptAnnots)
+        for (const auto& [e, dest] : kept)
+            if (e.t == ObjType::Ref) im.claim(e.ref);
+    for (size_t j = 0; j < refs.size(); ++j) {
+        const Dict* sd = dicts[j];
+        Dict* d = newDict(mr);
+        for (const auto& [k, v] : sd->v) {
+            if (k == "Parent" || k == "Annots" || k == "StructParents" || k == "B" || k == "Thumb") continue;
+            d->v.emplace_back(im.key(k), im.copy(v));
+        }
+        for (const char* key : kInherited)
+            if (!d->get(key))
+                if (const Obj* v = inheritedFrom(src, sd, key)) dictSet(*d, key, im.copy(*v));
+        if (!d->get("Resources")) dictSet(*d, "Resources", makeDict(newDict(mr)));
+        // The other document's output intents go with its pages (a page's own apply to it, 14.11.5).
+        if (const Dict* scat = src.catalog(); scat && !d->get("OutputIntents"))
+            if (const Obj* oi = scat->get("OutputIntents")) dictSet(*d, "OutputIntents", im.copy(*oi));
+        if (!d->get("MediaBox")) {  // a damaged page: Letter (as the reader takes it)
+            Array* box = newArray(mr);
+            for (int v : {0, 0, 612, 792}) box->v.push_back(makeInt(v));
+            dictSet(*d, "MediaBox", makeArray(box));
+        }
+        Array* annots = newArray(mr);
+        for (const auto& [e, dest] : keptAnnots[j]) {
+            const Dict* ad = src.dictOf(e);
+            Dict* c = newDict(mr);
+            for (const auto& [k, v] : ad->v) {
+                if (k == "StructParent") continue;
+                if (dest.t != ObjType::Null && (k == "Dest" || k == "A")) continue;
+                c->v.emplace_back(im.key(k), k == "P" ? makeRef(fresh[j].num, 0) : im.copy(v));
+            }
+            if (dest.t != ObjType::Null) dictSet(*c, "Dest", dest);
+            if (e.t == ObjType::Ref) {
+                const uint32_t num = im.claim(e.ref);
+                doc.setObject(num, makeDict(c));
+                annots->v.push_back(makeRef(num, 0));
+            } else {
+                annots->v.push_back(makeDict(c));
+            }
+        }
+        if (!annots->v.empty()) dictSet(*d, "Annots", makeArray(annots));
+        fresh[j].dict = d;
+    }
+    im.run();
+    mergeLayers(doc, src, im);
+    return arrange(doc, t, insertion(n, size_t(at), fresh.size()), fresh, result, err);
 }
 
 bool rotatePages(Document& doc, const std::vector<int>& pages, int degrees, std::string& err) {

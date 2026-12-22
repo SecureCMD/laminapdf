@@ -24,6 +24,26 @@ struct ArrangeResult {
 // object.
 bool arrangePages(Document& doc, const std::vector<int>& order, ArrangeResult& result, std::string& err);
 
+enum class PageTemplate { Blank, Lined, Grid, Dotted };
+
+struct NewPage {
+    double width = 595.2756, height = 841.8898;  // A4
+    PageTemplate kind = PageTemplate::Blank;
+    double spacing = 0;  // between rules, grid lines or dots, in points; 0: 24 for rules, 5 mm otherwise
+};
+
+// Inserts 'count' new pages before page 'at' (the page count: after the last), blank or ruled; one content
+// stream serves them all. Page labels continue the numbering of the page before them. As arrangePages.
+bool insertBlankPages(Document& doc, int at, int count, const NewPage& page, ArrangeResult& result,
+                      std::string& err);
+
+// Inserts copies of pages of 'src' (indices, in order) before page 'at' of 'doc', with what they use: objects
+// copied (stream data decrypted, to be encrypted as 'doc' is when written), and their annotations other than
+// widgets; links lead to the copies of the pages they led to, and are left out when that page is not copied.
+// The other document is only read; its edits are copied too. Under both edit locks. As arrangePages.
+bool insertPages(Document& doc, int at, Document& src, const std::vector<int>& pages, ArrangeResult& result,
+                 std::string& err);
+
 // Adds 'degrees' (a multiple of 90) to the rotation of each listed page. Under the edit lock; the pages are
 // indexed again after. False with 'err', changing nothing, when a page is not an indirect object.
 bool rotatePages(Document& doc, const std::vector<int>& pages, int degrees, std::string& err);

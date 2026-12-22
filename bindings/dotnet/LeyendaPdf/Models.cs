@@ -24,6 +24,19 @@ public readonly record struct PageRect(double X0, double Y0, double X1, double Y
     public double Height => Y1 - Y0;
 }
 
+/// <summary>What a new page shows (<see cref="PdfDocument.InsertBlankPages"/>).</summary>
+public enum PageTemplate
+{
+    /// <summary>Nothing.</summary>
+    Blank = 0,
+    /// <summary>Lines across, from two rules below the top.</summary>
+    Lined = 1,
+    /// <summary>A square grid, centred.</summary>
+    Grid = 2,
+    /// <summary>Dots on a square grid, centred.</summary>
+    Dotted = 3,
+}
+
 /// <summary>How a viewport measures.</summary>
 public enum MeasureKind
 {

@@ -462,6 +462,27 @@ private:
             const Obj sub = st ? doc_.resolve(*st) : Obj();
             if (sub.isName("Popup")) continue;
             if (opt_.formsOnly && !sub.isName("Widget")) continue;
+            if (sub.isName("Widget")) {
+                // Fields drawn from their values: widgets without an appearance, or all text and choice
+                // fields when the form asks for it (12.7.4.3, /NeedAppearances).
+                WidgetAppearance wa;
+                if (synthesizeWidget(doc_, ad, needAppearances(), wa)) {
+                    char dict[160];
+                    std::snprintf(dict, sizeof dict,
+                                  "<< /Type /XObject /Subtype /Form /BBox [0 0 %.4f %.4f] /Matrix [%g %g %g %g 0 0]",
+                                  wa.width, wa.height, wa.matrix[0], wa.matrix[1], wa.matrix[2], wa.matrix[3]);
+                    std::string d = dict;
+                    if (!wa.fontResource.empty()) d += " /Resources << /Font << " + wa.fontResource + " >> >>";
+                    d += " >>";
+                    if (const Stream* s = doc_.internSynthetic(d, wa.content)) {
+                        Obj so;
+                        so.t = ObjType::Strm;
+                        so.s = s;
+                        placeAppearance(pg, ad, ctm, uint64_t(reinterpret_cast<uintptr_t>(s)), so);
+                    }
+                    continue;
+                }
+            }
             const Dict* ap = ad->get("AP") ? doc_.dictOf(*ad->get("AP")) : nullptr;
             const Obj* n = ap ? ap->get("N") : nullptr;
             if (!n) {
@@ -481,13 +502,36 @@ private:
             }
             if (no.t != ObjType::Strm) continue;
             if (!key) key = uint64_t(reinterpret_cast<uintptr_t>(no.s));
+            placeAppearance(pg, ad, ctm, key, no);
+        }
+    }
+
+    // /NeedAppearances of the document's form, read once.
+    bool needAppearances() {
+        if (needAp_ < 0) {
+            needAp_ = 0;
+            if (const Dict* cat = doc_.catalog())
+                if (const Obj* af = cat->get("AcroForm"))
+                    if (const Dict* acro = doc_.dictOf(*af))
+                        if (const Obj* na = acro->get("NeedAppearances")) {
+                            const Obj b = doc_.resolve(*na);
+                            needAp_ = b.t == ObjType::Bool && b.b ? 1 : 0;
+                        }
+        }
+        return needAp_ == 1;
+    }
+
+    // An appearance stream 'no' placed on the annotation's Rect: its BBox, transformed by its Matrix, is
+    // mapped onto the Rect (matrix A), then the page CTM.
+    void placeAppearance(const Page& pg, const Dict* ad, const Mat& ctm, uint64_t key, const Obj& no) {
+        {
             const Dict* sd = no.s->dict;
             double rect[4];
-            if (!numArray(ad->get("Rect"), rect, 4)) continue;
+            if (!numArray(ad->get("Rect"), rect, 4)) return;
             if (rect[0] > rect[2]) std::swap(rect[0], rect[2]);
             if (rect[1] > rect[3]) std::swap(rect[1], rect[3]);
             double bb[4], m6[6] = {1, 0, 0, 1, 0, 0};
-            if (!numArray(sd->get("BBox"), bb, 4)) continue;
+            if (!numArray(sd->get("BBox"), bb, 4)) return;
             numArray(sd->get("Matrix"), m6, 6);
             Mat fm{m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]};
             float tb[4];
@@ -575,6 +619,7 @@ private:
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
+    int needAp_ = -1;  // the form's /NeedAppearances: -1 not read yet
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;

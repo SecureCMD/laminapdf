@@ -612,6 +612,14 @@ std::vector<std::string> fieldValues(lp_document* doc, const char* name) {
 
 using Values = std::vector<std::string>;
 
+// The form page before any value is set: blank, except the fields drawn without appearances of their own,
+// the list (its options) and the bare check box (its border).
+bool unfilledForm(lp_document* doc) {
+    const Shot s(doc);
+    const int list = s.marked(110, 40, 190, 100), bare = s.marked(110, 120, 130, 140);
+    return list > 0 && bare > 0 && s.marked(0, 0, 200, 200) == list + bare;
+}
+
 }  // namespace
 
 TEST_CASE("edit: form fields filled, drawn and saved") {
@@ -625,7 +633,7 @@ TEST_CASE("edit: form fields filled, drawn and saved") {
     lp_document* doc = nullptr;
     CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
     if (!doc) return;
-    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+    CHECK(unfilledForm(doc));
 
     // Text: the value and its appearance.
     CHECK(lp_document_set_field(doc, "name", "Hola \xC3\x91u (1)") == LP_OK);
@@ -845,7 +853,7 @@ TEST_CASE("edit: undo of markup and form values") {
     CHECK(fieldValues(doc, "name") == Values{"first"});
     CHECK(lp_document_undo(doc, nullptr) == LP_OK);
     CHECK(fieldValues(doc, "name").empty());
-    CHECK(Shot(doc).marked(0, 0, 200, 200) == 0);
+    CHECK(unfilledForm(doc));
     CHECK(!lp_document_is_dirty(doc));
     CHECK(lp_document_redo(doc, nullptr) == LP_OK);
     CHECK(lp_document_redo(doc, nullptr) == LP_OK);

@@ -534,6 +534,46 @@ TEST_CASE("render: annotations without an appearance are drawn from their entrie
     CHECK(r.at(5, 55) == 0xffffffffu);
 }
 
+TEST_CASE("render: form fields drawn from their values") {
+    // Page objects: 5 a text field whose appearance is stale (a red box), 6 a text field without one, 7 a combo
+    // box without one, 8 the stale appearance, 9 Helvetica in the form's resources.
+    auto pdf = [](bool need) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R] ") +
+              "/DR << /Font << /Helv 9 0 R >> >> /DA (/Helv 0 Tf 0 g)" + (need ? " /NeedAppearances true" : "") +
+              " >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (HHHH) /Rect [5 75 95 95] /AP << /N 8 0 R >> >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (HHHH) /Rect [5 45 95 65] >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (c) /V (m) /Opt [[(s) (Small)] [(m) (HHHH)]] "
+              "/Rect [5 15 95 35] >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 90 20]", "1 0 0 rg 0 0 90 20 re f"));
+        b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+        return b.build();
+    };
+    auto dark = [](const Rendered& r, int y0, int y1) {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = 5; x < 95; ++x) n += R(r.at(x, y)) < 100 && G(r.at(x, y)) < 100 && B(r.at(x, y)) < 100;
+        return n;
+    };
+    const Rendered keep = render(pdf(false)), redraw = render(pdf(true));
+    CHECK(keep.ok);
+    CHECK(redraw.ok);
+    // Without /NeedAppearances the field's own appearance is drawn; with it, the value is.
+    CHECK((R(keep.at(50, 15)) > 200 && G(keep.at(50, 15)) < 60));
+    CHECK(dark(keep, 5, 25) == 0);
+    CHECK(redraw.at(50, 15) != keep.at(50, 15));
+    CHECK(dark(redraw, 5, 25) > 20);
+    // Fields without an appearance show their values either way: the text, and the combo's display text.
+    for (const Rendered* r : {&keep, &redraw}) {
+        CHECK(dark(*r, 35, 55) > 20);
+        CHECK(dark(*r, 65, 85) > 20);
+    }
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",

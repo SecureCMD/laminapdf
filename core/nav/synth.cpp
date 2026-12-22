@@ -6,6 +6,8 @@
 #include <cmath>
 #include <vector>
 
+#include "nav/fieldap.h"
+#include "nav/forms.h"
 #include "nav/ink.h"
 #include "nav/markup.h"
 #include "nav/nav.h"
@@ -250,6 +252,176 @@ bool synthesizeAppearance(Document& doc, const Dict* ad, SynthAppearance& out) {
     out.content = std::move(ap.content);
     std::copy(ap.bbox, ap.bbox + 4, out.bbox);
     out.usesFont = ap.usesFont;
+    return true;
+}
+
+
+namespace {
+
+// The value of a field entry as text: a text string, a name, or the first of an array.
+std::string valueText(Document& doc, const Obj& v) {
+    const Obj o = doc.resolve(v);
+    if (o.t == ObjType::Str) return textString(o);
+    if (o.t == ObjType::Name) return nameString(o.str());
+    if (o.t == ObjType::Arr && !o.a->v.empty()) return valueText(doc, o.a->v[0]);
+    return {};
+}
+
+}  // namespace
+
+bool synthesizeWidget(Document& doc, const Dict* w, bool needAppearances, WidgetAppearance& out) {
+    // The field's inheritable entries, from the widget up its /Parent chain (12.7.4.1).
+    const Obj* ft = nullptr;
+    const Obj *ff = nullptr, *v = nullptr, *da = nullptr, *q = nullptr, *opt = nullptr, *maxLen = nullptr,
+              *idx = nullptr, *ti = nullptr;
+    const Dict* d = w;
+    for (int depth = 0; d && depth < 32; ++depth) {
+        if (!ft) ft = d->get("FT");
+        if (!ff) ff = d->get("Ff");
+        if (!v) v = d->get("V");
+        if (!da) da = d->get("DA");
+        if (!q) q = d->get("Q");
+        if (!opt) opt = d->get("Opt");
+        if (!maxLen) maxLen = d->get("MaxLen");
+        if (!idx) idx = d->get("I");
+        if (!ti) ti = d->get("TI");
+        const Obj* p = d->get("Parent");
+        d = p ? doc.dictOf(*p) : nullptr;
+    }
+    if (!ft) return false;
+    const Obj ftn = doc.resolve(*ft);
+    const Dict* ap = w->get("AP") ? doc.dictOf(*w->get("AP")) : nullptr;
+    const bool hasAp = ap && ap->get("N");
+    if (hasAp && !needAppearances) return false;
+
+    const Dict* acro = nullptr;
+    if (const Dict* cat = doc.catalog())
+        if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
+    FormField f;
+    f.flags = ff ? uint32_t(std::max(0.0, doc.resolve(*ff).num())) : 0;
+    if (da) f.da = textString(doc.resolve(*da));
+    else if (acro && acro->get("DA")) f.da = textString(doc.resolve(*acro->get("DA")));
+    if (q) f.quadding = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));
+    if (maxLen) f.maxLen = int(std::clamp(doc.resolve(*maxLen).num(-1), -1.0, 1e6));
+    if (ftn.isName("Tx")) f.type = FormField::Text;
+    else if (ftn.isName("Ch")) f.type = (f.flags & (1u << 17)) ? FormField::Combo : FormField::List;
+    else if (ftn.isName("Btn"))
+        f.type = (f.flags & (1u << 16)) ? FormField::Push : (f.flags & (1u << 15)) ? FormField::Radio : FormField::Checkbox;
+    else return false;  // signatures and unknown kinds
+    if (f.type == FormField::Push) return false;
+    // Buttons keep their own appearances: their states are drawn there, /NeedAppearances or not.
+    if ((f.type == FormField::Checkbox || f.type == FormField::Radio) && hasAp) return false;
+
+    int rotation = 0;
+    FieldLook l = widgetLook(doc, w, f, rotation);
+    if (!(l.width > 0 && l.height > 0) || l.width > 1e5 || l.height > 1e5) return false;
+    out.width = l.width;
+    out.height = l.height;
+    if (rotation == 90) out.matrix[0] = 0, out.matrix[1] = 1, out.matrix[2] = -1, out.matrix[3] = 0;
+    else if (rotation == 180) out.matrix[0] = -1, out.matrix[3] = -1;
+    else if (rotation == 270) out.matrix[0] = 0, out.matrix[1] = -1, out.matrix[2] = 1, out.matrix[3] = 0;
+
+    if (f.type == FormField::Checkbox || f.type == FormField::Radio) {
+        std::string state = v ? valueText(doc, *v) : std::string();
+        if (const Obj* as = w->get("AS")) {
+            const Obj a = doc.resolve(*as);
+            if (a.t == ObjType::Name) state = nameString(a.str());
+        }
+        out.content = buttonAppearance(l, f.type == FormField::Radio, !state.empty() && state != "Off");
+        return true;
+    }
+
+    // The font: the form's /DR entry of that name when it is an indirect simple font, else Helvetica.
+    l.widths = helveticaWidths();
+    const Dict* dr = acro ? doc.dictOf(acro->get("DR") ? *acro->get("DR") : Obj()) : nullptr;
+    const Dict* fonts = dr ? doc.dictOf(dr->get("Font") ? *dr->get("Font") : Obj()) : nullptr;
+    const Obj* fo = fonts ? fonts->get(l.font) : nullptr;
+    const Dict* fd = fo ? doc.dictOf(*fo) : nullptr;
+    const Obj* sub = fd ? fd->get("Subtype") : nullptr;
+    bool own = false;
+    if (fo && fo->t == ObjType::Ref && fd && sub && (sub->isName("Type1") || sub->isName("TrueType") || sub->isName("MMType1"))) {
+        const Obj* fc = fd->get("FirstChar");
+        const Obj ws = fd->get("Widths") ? doc.resolve(*fd->get("Widths")) : Obj();
+        if (fc && ws.t == ObjType::Arr) {
+            const double first = doc.resolve(*fc).num(-1);
+            if (first >= 0 && first < 256)
+                for (size_t i = 0; i < ws.a->v.size() && size_t(first) + i < 256; ++i) {
+                    const double x = doc.resolve(ws.a->v[i]).num(0);
+                    if (std::isfinite(x) && x > 0 && x < 5000) l.widths[size_t(first) + i] = x / 1000;
+                }
+        }
+        // Names with delimiters cannot be written back as they are: Helvetica then.
+        own = !l.font.empty() && l.font.find_first_of(" /()<>[]{}%#") == std::string::npos;
+        if (own) out.fontResource = "/" + l.font + " " + std::to_string(fo->ref.num) + " " + std::to_string(fo->ref.gen) + " R";
+    }
+    if (!own) {
+        l.font = "Helv";
+        l.widths = helveticaWidths();
+        out.fontResource = "/Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    }
+
+    // Options: [export display] pairs or plain strings.
+    std::vector<FormField::Option> options;
+    if (opt) {
+        const Obj a = doc.resolve(*opt);
+        if (a.t == ObjType::Arr)
+            for (size_t i = 0; i < a.a->v.size() && i < 100000; ++i) {
+                const Obj e = doc.resolve(a.a->v[i]);
+                FormField::Option o;
+                if (e.t == ObjType::Arr && e.a->v.size() >= 2) {
+                    o.exportValue = valueText(doc, e.a->v[0]);
+                    o.display = valueText(doc, e.a->v[1]);
+                } else {
+                    o.exportValue = o.display = valueText(doc, e);
+                }
+                options.push_back(std::move(o));
+            }
+    }
+    std::vector<std::string> values;
+    if (v) {
+        const Obj a = doc.resolve(*v);
+        if (a.t == ObjType::Arr)
+            for (size_t i = 0; i < a.a->v.size() && i < 100000; ++i) values.push_back(valueText(doc, a.a->v[i]));
+        else values.push_back(valueText(doc, a));
+    }
+    // Selected options: /I (indices) when it agrees with /V, as it tells apart options sharing an export
+    // value; otherwise each value selects the first option it names that is not selected yet.
+    std::vector<bool> selected(options.size(), false);
+    if (idx) {
+        const Obj a = doc.resolve(*idx);
+        if (a.t == ObjType::Arr)
+            for (const Obj& e : a.a->v) {
+                const double k = doc.resolve(e).num(-1);
+                if (k >= 0 && k < double(selected.size()) &&
+                    std::find(values.begin(), values.end(), options[size_t(k)].exportValue) != values.end())
+                    selected[size_t(k)] = true;
+            }
+    }
+    if (std::find(selected.begin(), selected.end(), true) == selected.end())
+        for (const std::string& s : values)
+            for (size_t k = 0; k < options.size(); ++k)
+                if (!selected[k] && options[k].exportValue == s) {
+                    selected[k] = true;
+                    break;
+                }
+    if (f.type == FormField::List) {
+        std::vector<std::string> shown;
+        for (const auto& o : options) shown.push_back(toWinAnsi(o.display));
+        const int top = ti ? int(std::clamp(doc.resolve(*ti).num(), 0.0, 1e6)) : 0;
+        out.content = listAppearance(l, shown, selected, top);
+        return true;
+    }
+    std::string text = values.empty() ? std::string() : values[0];
+    if (f.type == FormField::Combo)
+        for (size_t k = 0; k < options.size(); ++k)
+            if (selected[k]) {
+                text = options[k].display;
+                break;
+            }
+    // Text the font's encoding cannot show is left out rather than shown as question marks.
+    std::string bytes = toWinAnsi(text);
+    if (std::count(bytes.begin(), bytes.end(), '?') != std::count(text.begin(), text.end(), '?')) bytes.clear();
+    out.content = textFieldAppearance(l, bytes);
     return true;
 }
 

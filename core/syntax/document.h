@@ -21,6 +21,8 @@
 
 namespace leyenda {
 
+class Progress;
+
 class StandardSecurity;
 
 // What a page is drawn for: selects annotations by their flags and optional content by its usage.
@@ -53,9 +55,10 @@ struct Page {
 class Document {
 public:
     // Opens a document from 'source'. 'password' is the user or owner password of an encrypted file (the
-    // empty password is always tried). Returns null and sets 'err' on failure.
+    // empty password is always tried). Returns null and sets 'err' on failure ("cancelled" when 'progress'
+    // was cancelled). 'progress', when given, reports kStageRepair while a damaged file is rebuilt.
     static std::unique_ptr<Document> open(std::unique_ptr<ByteSource> source, std::string& err,
-                                          const std::string& password = "");
+                                          const std::string& password = "", Progress* progress = nullptr);
     static std::unique_ptr<Document> openFile(const std::string& path, std::string& err,
                                               const std::string& password = "");
     // 'data' must outlive the document.
@@ -201,6 +204,12 @@ public:
 private:
     Document();
     bool load(std::string& err, const std::string& password);
+    // While the document opens: progress and cancellation (null after), and whether it was cancelled.
+    Progress* progress_ = nullptr;
+    bool stopped_ = false;
+    // Repair's progress, at 'done' of its stretch of the bytes of the file [from, from + span) out of 'of'
+    // (false: cancelled).
+    bool repairProgress(uint64_t done, uint64_t of, uint64_t from, uint64_t span);
 
     struct XEntry {        // 16 bytes: documents may hold millions
         uint64_t off = 0;  // file offset, or the object stream's number
@@ -234,7 +243,8 @@ private:
     uint64_t objectEnd(uint64_t off);
     void reach(const Obj& from, uint32_t page, std::unordered_set<uint32_t>& seen);
     // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
-    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
+    // 'span': repair's progress over [0, span) of the file's bytes as the scan goes (0: none).
+    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found, uint64_t span = 0);
     bool objectHeaderAt(uint64_t off, uint32_t num);
     bool relocateObject(uint32_t num, uint64_t off, uint64_t& at);
     void loadPages();

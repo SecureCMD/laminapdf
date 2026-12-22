@@ -126,6 +126,22 @@ static size_t readMem(void* user, uint64_t offset, void* dst, size_t n) {
     memcpy(dst, g_pdf + offset, n);
     return n;
 }
+/* Progress events: the count, the last one, and whether one went back or changed stage or total. */
+static int g_events = 0, g_stage = 0, g_backwards = 0;
+static uint64_t g_done = 0, g_total = 0;
+static void onProgress(void* user, int stage, uint64_t done, uint64_t total) {
+    (void)user;
+    if (g_events && (stage != g_stage || total != g_total || done < g_done)) g_backwards = 1;
+    ++g_events;
+    g_stage = stage;
+    g_done = done;
+    g_total = total;
+}
+static void resetProgress(void) {
+    g_events = g_stage = g_backwards = 0;
+    g_done = g_total = 0;
+}
+
 static size_t readFail(void* user, uint64_t offset, void* dst, size_t n) {
     (void)user, (void)offset, (void)dst, (void)n;
     return 0;
@@ -421,6 +437,34 @@ int main(void) {
         lp_page_close(p2);
         lp_document_close(doc);
         lp_cancel_destroy(cancel);
+    }
+
+    /* progress */
+    {
+        lp_open_options oo;
+        lp_load_options lo;
+        lp_reader r;
+        lp_document* d = NULL;
+        lp_page* p2 = NULL;
+        lp_open_options_init(&oo);
+        CHECK(oo.size == sizeof oo && oo.password == NULL && oo.cancel == NULL && oo.progress == NULL);
+        oo.progress = onProgress;
+        lp_reader_init(&r);
+        r.length = g_pdfLen;
+        r.read = readMem;
+        resetProgress();
+        CHECK(lp_document_open_reader(ctx, &r, &oo, &d) == LP_OK);
+        CHECK(g_events > 0 && !g_backwards && g_stage == LP_STAGE_READ && g_done == g_pdfLen && g_total == g_pdfLen);
+        lp_load_options_init(&lo);
+        lo.progress = onProgress;
+        resetProgress();
+        CHECK(lp_page_load(d, 0, &lo, &p2) == LP_OK);
+        CHECK(g_events > 0 && !g_backwards && g_stage == LP_STAGE_CONTENTS && g_total > 0 && g_done == g_total);
+        lp_page_close(p2);
+        lp_document_close(d);
+        d = NULL;
+        oo.size = 4;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, &oo, NULL, NULL, &d) == LP_ERR_ARGUMENT && d == NULL);
     }
 
     /* loading in pieces: the ranges asked for, handed in until the document and its second page are in */

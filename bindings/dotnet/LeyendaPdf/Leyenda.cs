@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 
 namespace LeyendaPdf;
 
@@ -144,6 +147,110 @@ public sealed class CancelToken : IDisposable
 
     /// <inheritdoc/>
     public void Dispose() => Handle.Dispose();
+}
+
+/// <summary>What long work is doing, for a <see cref="ProgressHandler"/>.</summary>
+public enum Stage
+{
+    /// <summary>The document's bytes read from a stream or a <see cref="ReadAt"/>: bytes.</summary>
+    Read = 1,
+    /// <summary>A damaged document rebuilt from its objects: bytes of the file.</summary>
+    Repair = 2,
+    /// <summary>A page's contents interpreted: stored (compressed) bytes of its content streams.</summary>
+    Contents = 3,
+}
+
+/// <summary>
+/// Progress of an open or a page load: <paramref name="done"/> out of <paramref name="total"/> in the stage's units.
+/// Called on the calling thread, at most about every 30 ms while a stage goes on, and once with done equal to total
+/// when it ends. It should return quickly and not use the document or page being opened or loaded. What it throws is
+/// thrown by the call when the work is over; to stop the work, fire a <see cref="CancelToken"/>.
+/// </summary>
+public delegate void ProgressHandler(Stage stage, ulong done, ulong total);
+
+// A progress handler behind a native callback. After it throws it is not called again; Rethrow throws that.
+internal sealed unsafe class ProgressRef : IDisposable
+{
+    private readonly ProgressHandler? handler;
+    private GCHandle gc;
+    private ExceptionDispatchInfo? error;
+
+    public ProgressRef(ProgressHandler? handler)
+    {
+        this.handler = handler;
+        if (handler is not null) gc = GCHandle.Alloc(this);
+    }
+
+    public delegate* unmanaged[Cdecl]<void*, int, ulong, ulong, void> Function =>
+        handler is null ? null : &OnProgress;
+
+    public void* User => handler is null ? null : (void*)GCHandle.ToIntPtr(gc);
+
+    public bool Failed => error is not null;
+
+    public void Rethrow() => error?.Throw();
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnProgress(void* user, int stage, ulong done, ulong total)
+    {
+        var p = (ProgressRef)GCHandle.FromIntPtr((IntPtr)user).Target!;
+        if (p.error is not null) return;
+        try
+        {
+            p.handler!((Stage)stage, done, total);
+        }
+        catch (Exception e)
+        {
+            p.error = ExceptionDispatchInfo.Capture(e);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (gc.IsAllocated) gc.Free();
+    }
+}
+
+// Open options for one native call: the password in UTF-8, the cancel token kept alive, the progress handler.
+internal unsafe ref struct OpenScope
+{
+    private CancelRef cancel;
+    private readonly ProgressRef progress;
+    private byte* password;
+    public OpenOptions Options;
+
+    public OpenScope(string? password, CancelToken? cancel, ProgressHandler? progress)
+    {
+        this.cancel = new CancelRef(cancel);
+        this.progress = new ProgressRef(progress);
+        this.password = Utf8StringMarshaller.ConvertToUnmanaged(password);
+        Options = default;
+        Native.lp_open_options_init(ref Options);
+        Options.password = this.password;
+        Options.cancel = this.cancel.Pointer;
+        Options.progress = this.progress.Function;
+        Options.progress_user = this.progress.User;
+    }
+
+    // The opened document, or what the progress handler threw, or the status as an exception.
+    public PdfDocument Finish(Status s, DocumentHandle h)
+    {
+        if (progress.Failed)
+        {
+            h.Dispose();
+            progress.Rethrow();
+        }
+        LeyendaException.Check(s);
+        return new PdfDocument(h);
+    }
+
+    public void Dispose()
+    {
+        Utf8StringMarshaller.Free(password);
+        password = null;
+        progress.Dispose();
+        cancel.Dispose();
+    }
 }
 
 // Keeps an optional token alive during a native call and gives its pointer.

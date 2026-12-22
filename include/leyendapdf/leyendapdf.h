@@ -97,6 +97,31 @@ LP_API lp_status lp_context_clear_disk_cache(lp_context* ctx);
 /* Bytes the disk cache uses, after the writes in progress; 0 without one. */
 LP_API uint64_t lp_context_disk_cache_usage(lp_context* ctx);
 
+/* ---- cancellation ----------------------------------------------------------------------------------- */
+
+typedef struct lp_cancel lp_cancel;
+
+LP_API lp_status lp_cancel_create(lp_cancel** out);
+/* Any thread. Calls using the token return LP_ERR_CANCELLED as soon as they notice. */
+LP_API void lp_cancel_fire(lp_cancel* cancel);
+LP_API void lp_cancel_reset(lp_cancel* cancel);
+LP_API void lp_cancel_destroy(lp_cancel* cancel);
+
+/* ---- progress --------------------------------------------------------------------------------------- */
+
+/* What long work is doing, with how much of it is done out of its total, in the stage's own units. */
+typedef enum lp_stage {
+    LP_STAGE_READ = 1,     /* the document's bytes read from an lp_reader: bytes                                */
+    LP_STAGE_REPAIR = 2,   /* a damaged document rebuilt from its objects: bytes of the file                   */
+    LP_STAGE_CONTENTS = 3  /* a page's contents interpreted: stored (compressed) bytes of its content streams; */
+                           /* forms and annotations drawn from them do not move it on                         */
+} lp_stage;
+
+/* Called on the thread doing the work, at most about every 30 ms while a stage goes on, and once with done equal
+   to total when it ends (not when the call fails or is cancelled). done never goes back within a stage. The
+   callback must return quickly and must not call into the document or page being opened or loaded. */
+typedef void (*lp_progress)(void* user, int stage, uint64_t done, uint64_t total);
+
 /* ---- document --------------------------------------------------------------------------------------- */
 
 typedef struct lp_document lp_document;
@@ -113,15 +138,28 @@ typedef struct lp_reader {
 
 LP_API void lp_reader_init(lp_reader* reader);
 
-/* password may be NULL. On LP_ERR_PASSWORD no document is returned: open again with a password. */
-LP_API lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* password, lp_document** out);
+typedef struct lp_open_options {
+    uint32_t size;
+    const char* password;  /* user or owner password; NULL for none (the empty password is always tried)      */
+    lp_cancel* cancel;     /* optional: the open stops with LP_ERR_CANCELLED                                   */
+    lp_progress progress;  /* optional: LP_STAGE_READ (lp_document_open_reader), LP_STAGE_REPAIR              */
+    void* progress_user;
+} lp_open_options;
+
+LP_API void lp_open_options_init(lp_open_options* options);
+
+/* options may be NULL for the defaults. On LP_ERR_PASSWORD no document is returned: open again with a
+   password. */
+LP_API lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open_options* options,
+                                       lp_document** out);
 /* The descriptor stays the caller's and may be closed after the call (POSIX; LP_ERR_UNSUPPORTED on Windows). */
-LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_document** out);
+LP_API lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* options, lp_document** out);
 /* data must stay valid until release(user) is called, when the document is gone; release may be NULL. */
-LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const char* password,
-                                         void (*release)(void* user), void* user, lp_document** out);
+LP_API lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length,
+                                         const lp_open_options* options, void (*release)(void* user), void* user,
+                                         lp_document** out);
 /* reader->close, if set, is called exactly once, at the latest when the document is gone. */
-LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const char* password,
+LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reader, const lp_open_options* options,
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */
 LP_API void lp_document_close(lp_document* doc);
@@ -292,16 +330,6 @@ typedef struct lp_repair {
    many codes have a count (call with NULL, 0 to size the array). 0 for a NULL document. Any thread. */
 LP_API int lp_document_repairs(lp_document* doc, lp_repair* out, int cap);
 
-/* ---- cancellation ----------------------------------------------------------------------------------- */
-
-typedef struct lp_cancel lp_cancel;
-
-LP_API lp_status lp_cancel_create(lp_cancel** out);
-/* Any thread. Calls using the token return LP_ERR_CANCELLED as soon as they notice. */
-LP_API void lp_cancel_fire(lp_cancel* cancel);
-LP_API void lp_cancel_reset(lp_cancel* cancel);
-LP_API void lp_cancel_destroy(lp_cancel* cancel);
-
 /* ---- page ------------------------------------------------------------------------------------------- */
 
 typedef struct lp_page lp_page;
@@ -331,6 +359,8 @@ typedef struct lp_load_options {
     int text;          /* collect the page's text for lp_page_text; default 1                              */
     int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
                        /* lp_render_params.layers, of the page's text and of its images                   */
+    lp_progress progress; /* optional: LP_STAGE_CONTENTS                                                   */
+    void* progress_user;
 } lp_load_options;
 
 LP_API void lp_load_options_init(lp_load_options* options);

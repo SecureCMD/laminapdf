@@ -10,6 +10,7 @@
 
 namespace leyenda {
 
+class Progress;
 class TextSink;
 
 struct InterpOptions {
@@ -32,6 +33,10 @@ struct InterpOptions {
     size_t compactBatchPts = size_t(1) << 20;  // raw point coordinates per batch (small in tests)
     // Checked between operators: once set, interpretation stops and interpretPage returns false.
     const std::atomic<bool>* cancel = nullptr;
+    // Reports the stage kStageContents as the page's contents are read: stored bytes of its content streams
+    // done out of their total (forms and annotations drawn from them do not move it on). Called on the
+    // interpreting thread.
+    Progress* progress = nullptr;
     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
 };
 

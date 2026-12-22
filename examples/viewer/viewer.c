@@ -1320,6 +1320,9 @@ static lp_status open_ranges(const char* path, const char* password, lp_document
 }
 
 static lp_status open_source(const char* path, const char* password, lp_document** doc, char* err, size_t n) {
+    lp_open_options oo;
+    lp_open_options_init(&oo);
+    oo.password = password;
     if (ranges_ms >= 0) {
         const lp_status st = open_ranges(path, password, doc);
         SDL_strlcpy(err, lp_error_message(), n);
@@ -1333,12 +1336,12 @@ static lp_status open_source(const char* path, const char* password, lp_document
             return LP_ERR_IO;
         }
         const Sint64 fd = SDL_GetNumberProperty(SDL_GetIOProperties(io), SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1);
-        const lp_status st = fd >= 0 ? lp_document_open_fd(V.ctx, (int)fd, password, doc) : LP_ERR_IO;
+        const lp_status st = fd >= 0 ? lp_document_open_fd(V.ctx, (int)fd, &oo, doc) : LP_ERR_IO;
         SDL_strlcpy(err, fd >= 0 ? lp_error_message() : "no file descriptor", n);
         SDL_CloseIO(io);
         return st;
     }
-    const lp_status st = lp_document_open_file(V.ctx, path, password, doc);
+    const lp_status st = lp_document_open_file(V.ctx, path, &oo, doc);
     SDL_strlcpy(err, lp_error_message(), n);
     return st;
 }
@@ -2862,7 +2865,10 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
-        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, password, &cmp_doc) != LP_OK)
+        lp_open_options cmp_oo;
+        lp_open_options_init(&cmp_oo);
+        cmp_oo.password = password;
+        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, &cmp_oo, &cmp_doc) != LP_OK)
             SDL_Log("--compare: %s", lp_error_message());
         if (measure_opt) {
             meas_on = true;

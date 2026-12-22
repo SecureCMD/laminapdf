@@ -426,6 +426,47 @@ final class LeyendaPDFTests: XCTestCase {
         assertThrows(.argument) { try document.search("widget", cancel: cancel) }
     }
 
+    // MARK: - Progress
+
+    func testProgress() throws {
+        typealias Event = (stage: Stage, done: UInt64, total: UInt64)
+        func ends(_ events: [Event], _ stage: Stage, _ total: Int) -> Bool {
+            !events.isEmpty && events.allSatisfy { $0.stage == stage && $0.total == UInt64(total) }
+                && zip(events, events.dropFirst()).allSatisfy { $0.done <= $1.done } && events.last!.done == UInt64(total)
+        }
+        let content = String(repeating: "0 0 1 1 re f\n", count: 20000)
+        let bytes = TestPDF.pages([content])
+        var opening: [Event] = []
+        let doc = try Document(context: context, data: bytes) { opening.append(($0, $1, $2)) }
+        XCTAssertTrue(opening.isEmpty, "an intact file from memory: nothing to report")
+        var loading: [Event] = []
+        _ = try doc.page(0) { loading.append(($0, $1, $2)) }
+        XCTAssertTrue(ends(loading, .contents, content.utf8.count), "\(loading)")
+
+        var reading: [Event] = []
+        _ = try Document(context: context, length: UInt64(bytes.count), progress: { reading.append(($0, $1, $2)) }) {
+            offset, buffer in
+            let start = Int(offset)
+            let n = min(buffer.count, bytes.count - start)
+            bytes.copyBytes(to: buffer.bindMemory(to: UInt8.self), from: start..<start + n)
+            return n
+        }
+        XCTAssertTrue(ends(reading, .read, bytes.count), "\(reading)")
+
+        // A file whose cross-reference cannot be found: rebuilt.
+        var text = String(decoding: bytes, as: UTF8.self)
+        let at = try XCTUnwrap(text.range(of: "startxref\n"))
+        text.replaceSubrange(at.upperBound..<text.endIndex, with: "999999\n%%EOF\n")
+        let damaged = Data(text.utf8)
+        var repairing: [Event] = []
+        _ = try Document(context: context, data: damaged) { repairing.append(($0, $1, $2)) }
+        XCTAssertTrue(ends(repairing, .repair, damaged.count), "\(repairing)")
+
+        let cancel = try CancelToken()
+        cancel.fire()
+        assertThrows(.cancelled) { try Document(context: context, data: damaged, cancel: cancel) }
+    }
+
     // MARK: - Threads
 
     func testConcurrentCallsOnOneDocument() throws {

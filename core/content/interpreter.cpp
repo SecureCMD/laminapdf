@@ -27,6 +27,7 @@
 #include "syntax/filters.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
+#include "syntax/progress.h"
 
 #if defined(_MSC_VER)
 #define LEYENDA_NOINLINE __declspec(noinline)
@@ -85,16 +86,20 @@ public:
             std::vector<uint8_t> b;
             b.swap(spare_);
             b.clear();
+            winStart_ = bytes;
             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
                 pipeEnd_ = false;
                 piped_ = 0;
+                startStream(s->len);
                 fill(b, kPiece);
             } else {
                 bool dmg = false;
+                startStream(s->len);
                 doc_.decode(s, b, true, &dmg);
                 damaged |= dmg;
                 b.push_back('\n');  // streams are separated as if by white space
                 bytes += b.size();
+                endStream();
             }
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             keep_.push_back(std::move(b));
@@ -113,6 +118,7 @@ public:
     LEYENDA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
                                   bool pending) {
         auto t0 = std::chrono::steady_clock::now();
+        const uint64_t shift = uint64_t(from - keep_.back().data());
         std::vector<uint8_t> b;
         b.swap(spare_);
         b.assign(from, end);
@@ -123,10 +129,15 @@ public:
             keep_.clear();
         }
         keep_.push_back(std::move(b));
+        winStart_ += shift;
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const uint8_t* nf = keep_.back().data();
         return {nf, nf + at, nf + keep_.back().size()};
     }
+    // Position in the decoded contents of 'p', a position in the current window.
+    uint64_t at(const uint8_t* p) const { return keep_.empty() ? 0 : winStart_ + uint64_t(p - keep_.back().data()); }
+    // Records decoded positions against stored ones in 'pr' as the contents are decoded.
+    void track(ContentProgress* pr) { prog_ = pr; }
     double ms = 0;
     uint64_t bytes = 0;
     bool missing = false;  // a stream of the contents array is missing
@@ -146,10 +157,12 @@ private:
                 }
                 if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) {
                     piped_ = 0;
+                    startStream(so.s->len);
                     continue;
                 }
                 const size_t at = b.size();
                 bool dmg = false;
+                startStream(so.s->len);
                 doc_.decode(so.s, scratch_, true, &dmg);
                 damaged |= dmg;
                 if (scratch_.size() > b.size()) {  // the larger buffer goes on; the smaller one is kept for reuse
@@ -160,6 +173,7 @@ private:
                 }
                 b.push_back('\n');
                 bytes += b.size() - at;
+                endStream();
                 continue;
             }
             const size_t at = b.size();
@@ -169,17 +183,29 @@ private:
             b.resize(at + got);
             bytes += got;
             piped_ += got;
+            if (prog_) prog_->add(bytes, stored_ + std::min<uint64_t>(storedLen_, pipe_->inputAt()));
             if (piped_ >= kMaxDecoded) damaged = true;  // decoded size limit, as for whole streams
             if (got < room || piped_ >= kMaxDecoded) {  // end of the stream
                 pipeEnd_ = true;
                 b.push_back('\n');
                 bytes += 1;
+                endStream();
             }
         }
     }
     void stopPipe() {
         pipe_.reset();
         pipeEnd_ = false;
+    }
+    // A stream of 'len' stored bytes starts at the decoded position 'bytes', and ends there.
+    void startStream(uint64_t len) {
+        storedLen_ = len;
+        if (prog_) prog_->add(bytes, stored_);
+    }
+    void endStream() {
+        stored_ += storedLen_;
+        storedLen_ = 0;
+        if (prog_) prog_->add(bytes, stored_);
     }
 
     Document& doc_;
@@ -192,6 +218,9 @@ private:
     bool join_ = false;  // several streams
     bool pipeEnd_ = false;
     size_t piped_ = 0;  // bytes read from the pipe's stream
+    ContentProgress* prog_ = nullptr;
+    uint64_t winStart_ = 0;                // decoded position of the current window's first byte
+    uint64_t stored_ = 0, storedLen_ = 0;  // stored bytes of the streams before this one; this one's
 };
 
 // The page contents read in parallel (ParallelLexer), seen by the interpreter's own lexer where it reads them
@@ -402,6 +431,7 @@ public:
         runContents(pg, ctm);
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
+        if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);
     }
 
 private:
@@ -427,16 +457,21 @@ private:
             }
             for (const Stream* st : streams)
                 if (st) compressed += st->len;
+            contentTotal_ = compressed;
+            if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
+            inContents_ = true;
             if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
                 runParallel(std::move(streams), pg.resources, g);
+                inContents_ = false;
                 return;
             }
         }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
         ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        if (opt_.progress) chain.track(&contentProgress_);
         const uint8_t* p = nullptr;
         size_t n = 0;
         if (chain.next(p, n, false)) {
@@ -445,6 +480,7 @@ private:
             g.fillCS = g.strokeCS = &g_gray;
             run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
+        inContents_ = false;
         out_.st.decodeMs += chain.ms;
         out_.st.contentBytes += chain.bytes;
         if (chain.missing) problem(kProblemMissingContent);
@@ -614,6 +650,18 @@ private:
     const InterpOptions& opt_;
     bool cancelled_ = false;
     uint32_t cancelTick_ = 0;
+    // Progress through the page's contents (opt_.progress): stored bytes, from decoded positions.
+    static constexpr uint64_t kNoPosition = ~uint64_t(0);
+    ContentProgress contentProgress_;
+    uint64_t contentTotal_ = 0;
+    bool inContents_ = false;
+    // Between operators: reports progress at decoded position 'at' of the page's contents (kNoPosition: not
+    // in them) and tells whether to stop.
+    bool poll(uint64_t at) {
+        if (opt_.progress && inContents_ && at != kNoPosition)
+            opt_.progress->report(kStageContents, contentProgress_.stored(at), contentTotal_);
+        return opt_.cancel && opt_.cancel->load(std::memory_order_relaxed);
+    }
     uint64_t parAt_ = 0;      // where the workers' reading took over from the lexer (runParallel)
     bool parSynced_ = false;
     std::pmr::monotonic_buffer_resource tmp_;
@@ -2471,7 +2519,7 @@ private:
                 } else if (!g_lexOnly) {
                     exec(c, k);
                 }
-                if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed)) {
+                if ((++cancelTick_ & 1023) == 0 && poll(chain ? chain->at(p) : kNoPosition)) {
                     cancelled_ = true;
                     return;
                 }
@@ -2504,7 +2552,7 @@ private:
     // Page contents read by ParallelLexer: its workers' groups are run where their reading agrees with the
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk);
+        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr);
         ParWindow win(pl);
         Ctx c;
         c.uncolored = false;
@@ -2619,8 +2667,7 @@ private:
         if (g.syntax) problem(kProblemSyntax);
         if (g.op) {
             if (!g_lexOnly) exec(c, g.op);
-            if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed))
-                cancelled_ = true;
+            if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
         } else {
             longToken(view(ch.toks[g.t0 + g.tn]));
         }

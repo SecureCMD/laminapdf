@@ -180,6 +180,20 @@ internal unsafe struct OpenOptions
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ImageStampNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public byte* rgba;
+    public int width, height;
+    public nuint stride;
+    public void* jpeg;
+    public nuint jpeg_size;
+    public float opacity;
+    public byte* name, contents, author;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct NewPage
 {
     public uint size;
@@ -978,6 +992,15 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_set_page_margins(DocumentHandle doc, int page, double* margins);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_page_margins(DocumentHandle doc, int page, double* margins);
+    [LibraryImport(Lib)] internal static partial byte* lp_standard_stamp(int index);
+    [LibraryImport(Lib)] internal static partial int lp_markup_init_stamp(ref MarkupNative markup, byte* name);
+    [LibraryImport(Lib)] internal static partial void lp_image_stamp_init(ref ImageStampNative stamp);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_image_stamp(DocumentHandle doc, int page, ref ImageStampNative stamp,
+        byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_annot_rect(DocumentHandle doc, int page, string id, double x0, double y0,
+        double x1, double y1);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_attachments(DocumentHandle doc, out AttachmentsHandle attachments);
     [LibraryImport(Lib)] internal static partial void lp_attachments_close(IntPtr attachments);

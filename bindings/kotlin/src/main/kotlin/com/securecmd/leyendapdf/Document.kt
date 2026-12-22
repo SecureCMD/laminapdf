@@ -680,6 +680,41 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Adds a stamp showing [image] stretched over the rectangle ([x0], [y0])-([x1], [y1]) of [page] and returns its
+     * id. Throws [LeyendaException] with [Status.ARGUMENT] for an empty rectangle or an image that will not do.
+     */
+    fun addImageStamp(
+        page: Int, x0: Double, y0: Double, x1: Double, y1: Double, image: StampImage, opacity: Float = 1f,
+        name: String? = null, contents: String? = null, author: String? = null,
+    ): String {
+        val n = name?.cString()
+        val c = contents?.cString()
+        val a = author?.cString()
+        val rect = doubleArrayOf(x0, y0, x1, y1)
+        val id = withHandle {
+            when (image) {
+                is StampImage.Rgba -> Native.documentAddImageStamp(
+                    it, page, rect, image.pixels, intArrayOf(image.width, image.height, image.stride), null, opacity,
+                    n, c, a,
+                )
+                is StampImage.Jpeg -> Native.documentAddImageStamp(
+                    it, page, rect, null, intArrayOf(0, 0, 0), image.bytes, opacity, n, c, a,
+                )
+            }
+        }
+        return id.utf8()
+    }
+
+    /**
+     * Moves and resizes the stamp [id] (text or image) of [page]: its appearance is stretched to the new rectangle.
+     * Throws [LeyendaException] with [Status.UNSUPPORTED] for other kinds (use [setMarkup]).
+     */
+    fun setAnnotationRect(page: Int, id: String, x0: Double, y0: Double, x1: Double, y1: Double) {
+        val i = id.cString()
+        withHandle { Native.documentSetAnnotRect(it, page, i, doubleArrayOf(x0, y0, x1, y1)) }
+    }
+
+    /**
      * Replaces the shape, style and texts of the markup annotation [id] of [page] with [markup]; its id, replies,
      * popup and creation date are kept. Throws [LeyendaException] with [Status.ARGUMENT] when the page has no
      * annotation with that id, it is of another kind than [Markup.kind], or [markup] is not valid for the kind.

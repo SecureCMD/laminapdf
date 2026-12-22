@@ -89,4 +89,9 @@ private:
     std::unique_ptr<ColorStore> ownColor_;
 };
 
+// A JPEG file's size and colours, read from its header, for an image XObject that keeps the file as it is
+// (DCTDecode): components 1 (grey), 3 (RGB) or 4 (CMYK; 'inverted' when an Adobe marker says it is stored
+// inverted, as PDF then needs /Decode [1 0 1 0 1 0 1 0]). False when it is not a JPEG that decodes.
+bool jpegInfo(const uint8_t* data, size_t size, int& width, int& height, int& components, bool& inverted);
+
 }  // namespace leyenda

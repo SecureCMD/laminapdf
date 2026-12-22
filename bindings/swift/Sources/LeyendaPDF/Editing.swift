@@ -184,6 +184,93 @@ public struct Markup: Sendable, Equatable {
     }
 }
 
+extension Markup {
+    /// The standard stamp names (ISO 32000-2), "Approved" first.
+    public static var standardStamps: [String] {
+        var out: [String] = []
+        var i: Int32 = 0
+        while let n = lp_standard_stamp(i) {
+            out.append(String(cString: n))
+            i += 1
+        }
+        return out
+    }
+
+    /// A stamp for a standard name (or its label, "Not Approved"), with its label and usual colour; for any
+    /// other name a stamp showing that text. A second line of `text` (who, when) shows smaller under the first.
+    public static func stamp(_ name: String) -> Markup {
+        var m = Markup(kind: .stamp)
+        var c = lp_markup()
+        name.withCString { n in
+            _ = lp_markup_init_stamp(&c, n)
+            m.text = c.text.map { String(cString: $0) }
+        }
+        m.color = RGBColor(c.color)
+        return m
+    }
+}
+
+/// The picture of an image stamp.
+public enum StampImage: Sendable {
+    /// R G B A bytes (straight alpha), rows `stride` bytes apart; transparent pixels show the page (stickers).
+    case rgba(Data, width: Int, height: Int, stride: Int)
+    /// A JPEG file, kept as it is.
+    case jpeg(Data)
+}
+
+extension Document {
+    /// Adds a stamp showing `image` stretched over `rect` on page `page`; returns its id.
+    @discardableResult
+    public func addImageStamp(page: Int, rect: PageRect, image: StampImage, opacity: Float = 1, name: String? = nil,
+                              contents: String? = nil, author: String? = nil) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var st = lp_image_stamp()
+        lp_image_stamp_init(&st)
+        st.x0 = rect.x0
+        st.y0 = rect.y0
+        st.x1 = rect.x1
+        st.y1 = rect.y1
+        st.opacity = opacity
+        var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        let bytes: Data
+        switch image {
+        case let .rgba(data, width, height, stride):
+            bytes = data
+            st.width = try cInt(width, "width")
+            st.height = try cInt(height, "height")
+            st.stride = stride
+            guard stride >= 0, data.count >= stride * max(height - 1, 0) + width * 4 else {
+                throw argumentError("the pixels are fewer than width, height and stride say")
+            }
+        case let .jpeg(data):
+            bytes = data
+            st.jpeg_size = data.count
+        }
+        try bytes.withUnsafeBytes { raw in
+            if case .jpeg = image { st.jpeg = raw.baseAddress } else { st.rgba = raw.bindMemory(to: UInt8.self).baseAddress }
+            try withOptionalCString(name) { n in
+                try withOptionalCString(contents) { c in
+                    try withOptionalCString(author) { a in
+                        st.name = n
+                        st.contents = c
+                        st.author = a
+                        try check(lp_document_add_image_stamp(d, p, &st, &id, id.count))
+                    }
+                }
+            }
+        }
+        return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    /// Moves and resizes the stamp `id` (text or image) of page `page`: its appearance is stretched to `rect`.
+    /// Throws `.unsupported` for other kinds (use `setMarkup`).
+    public func setAnnotationRect(page: Int, id: String, _ rect: PageRect) throws {
+        try check(lp_document_set_annot_rect(try handle.get(), try cInt(page, "page"), id, rect.x0, rect.y0, rect.x1,
+                                             rect.y1))
+    }
+}
+
 extension Document {
     /// Increases with every edit and every save.
     public var generation: UInt64 { (try? lp_document_generation(handle.get())) ?? 0 }

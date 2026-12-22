@@ -5,7 +5,7 @@
 
 #include <initializer_list>
 
-namespace lamina::cpu {
+namespace leyenda::cpu {
 
 // Kernel levels, lowest first. Each kernel with per-CPU builds offers some of them and runs the highest one
 // the CPU supports and the limit allows.
@@ -36,4 +36,4 @@ Level pick(L... offered) {
     return best;
 }
 
-}  // namespace lamina::cpu
+}  // namespace leyenda::cpu

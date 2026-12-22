@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The repair report: damage found in a file, and the pages that could be read only in part.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <atomic>
 #include <cstdio>
@@ -14,7 +14,7 @@
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 

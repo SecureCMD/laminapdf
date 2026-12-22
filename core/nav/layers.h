@@ -11,7 +11,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -58,4 +58,4 @@ private:
     std::unordered_map<uint32_t, int> index_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

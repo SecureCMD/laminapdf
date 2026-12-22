@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace lamina::gpu {
+namespace leyenda::gpu {
 namespace {
 
 const uint32_t kSpirv[] = {
@@ -114,8 +114,8 @@ struct Device {
         if (!createInstance) return false;
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-        app.pApplicationName = "LaminaPDF";
-        app.pEngineName = "LaminaPDF";
+        app.pApplicationName = "LeyendaPDF";
+        app.pEngineName = "LeyendaPDF";
         app.apiVersion = VK_API_VERSION_1_0;
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -451,4 +451,4 @@ bool runIntLoop(const IntLoop& L, int32_t* st, size_t n) {
     return true;
 }
 
-}  // namespace lamina::gpu
+}  // namespace leyenda::gpu

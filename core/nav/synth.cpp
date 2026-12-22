@@ -12,7 +12,7 @@
 #include "nav/markup.h"
 #include "nav/nav.h"
 
-namespace lamina {
+namespace leyenda {
 namespace {
 
 std::vector<double> numbers(Document& doc, const Obj* o, size_t cap) {
@@ -425,4 +425,4 @@ bool synthesizeWidget(Document& doc, const Dict* w, bool needAppearances, Widget
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

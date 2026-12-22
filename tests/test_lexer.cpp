@@ -6,7 +6,7 @@
 #include "check.h"
 #include "syntax/lexer.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 

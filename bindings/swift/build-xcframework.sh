@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
 #
-# Builds CLaminaPDF.xcframework: the static C library for macOS (arm64, x86_64), iOS (arm64) and the iOS
-# simulator (arm64, x86_64), with the C header and a module map for module CLaminaPDF.
+# Builds CLeyendaPDF.xcframework: the static C library for macOS (arm64, x86_64), iOS (arm64) and the iOS
+# simulator (arm64, x86_64), with the C header and a module map for module CLeyendaPDF.
 #
 # Usage: bindings/swift/build-xcframework.sh
 # Environment:
 #   BUILD_DIR    where the per-platform builds go (default: <repository>/build/swift)
-#   OUTPUT       the XCFramework to write (default: bindings/swift/CLaminaPDF.xcframework)
+#   OUTPUT       the XCFramework to write (default: bindings/swift/CLeyendaPDF.xcframework)
 #   SLICES       platforms to build (default: "macos ios ios-simulator")
 #   JOBS         parallel build jobs (default: the number of cores)
 set -eu
@@ -16,7 +16,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 build_dir=${BUILD_DIR:-$root/build/swift}
-output=${OUTPUT:-$here/CLaminaPDF.xcframework}
+output=${OUTPUT:-$here/CLeyendaPDF.xcframework}
 slices=${SLICES:-"macos ios ios-simulator"}
 jobs=${JOBS:-$(sysctl -n hw.ncpu)}
 
@@ -27,7 +27,7 @@ if ! command -v nasm >/dev/null 2>&1; then
     echo "note: nasm not found: the x86_64 slices are built without JPEG SIMD" >&2
 fi
 
-common="-G Ninja -DCMAKE_BUILD_TYPE=Release -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF -DLAMINA_AI_TOOLS=OFF"
+common="-G Ninja -DCMAKE_BUILD_TYPE=Release -DLEYENDA_TESTS=OFF -DLEYENDA_TOOLS=OFF -DLEYENDA_AI_TOOLS=OFF"
 
 # build_one <name> <cmake arguments...>: configures and builds the merged archive of one architecture.
 build_one() {
@@ -37,8 +37,8 @@ build_one() {
     echo "== $name" >&2
     # shellcheck disable=SC2086
     cmake -S "$root" -B "$dir" $common "$@" >&2
-    cmake --build "$dir" --target laminapdf_merged -j "$jobs" >&2
-    test -f "$dir/package/liblaminapdf.a" || { echo "error: $dir/package/liblaminapdf.a missing" >&2; exit 1; }
+    cmake --build "$dir" --target leyendapdf_merged -j "$jobs" >&2
+    test -f "$dir/package/libleyendapdf.a" || { echo "error: $dir/package/libleyendapdf.a missing" >&2; exit 1; }
 }
 
 # combine <output archive>: one archive with every architecture listed in $archs.
@@ -48,7 +48,7 @@ combine() {
     mkdir -p "$(dirname "$out")"
     set --
     for n in $archs; do
-        set -- "$@" "$build_dir/$n/package/liblaminapdf.a"
+        set -- "$@" "$build_dir/$n/package/libleyendapdf.a"
     done
     if [ $# -eq 1 ]; then
         cp "$1" "$out"
@@ -85,22 +85,22 @@ for slice in $slices; do
             exit 1
             ;;
     esac
-    lib=$build_dir/lib/$slice/liblaminapdf.a
+    lib=$build_dir/lib/$slice/libleyendapdf.a
     combine "$lib"
     xcargs="$xcargs -library $lib -headers $headers"
     first=${archs%% *}
-    version_header=$build_dir/$first/include/laminapdf/laminapdf_version.h
+    version_header=$build_dir/$first/include/leyendapdf/leyendapdf_version.h
 done
 
-# Headers: laminapdf/laminapdf.h includes "laminapdf/laminapdf_version.h", so both live in a laminapdf/
+# Headers: leyendapdf/leyendapdf.h includes "leyendapdf/leyendapdf_version.h", so both live in a leyendapdf/
 # directory under the headers root, next to the module map.
 rm -rf "$headers"
-mkdir -p "$headers/laminapdf"
-cp "$root/include/laminapdf/laminapdf.h" "$headers/laminapdf/"
-cp "$version_header" "$headers/laminapdf/"
+mkdir -p "$headers/leyendapdf"
+cp "$root/include/leyendapdf/leyendapdf.h" "$headers/leyendapdf/"
+cp "$version_header" "$headers/leyendapdf/"
 cat > "$headers/module.modulemap" <<'EOF'
-module CLaminaPDF {
-    umbrella header "laminapdf/laminapdf.h"
+module CLeyendaPDF {
+    umbrella header "leyendapdf/leyendapdf.h"
     export *
     link "c++"
 }

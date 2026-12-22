@@ -10,7 +10,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -207,4 +207,4 @@ bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>
     return f.stream && doc.decode(f.stream, out, false);
 }
 
-}  // namespace lamina
+}  // namespace leyenda

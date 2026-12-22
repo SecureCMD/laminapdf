@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -211,4 +211,4 @@ std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
 }
 #endif
 
-}  // namespace lamina
+}  // namespace leyenda

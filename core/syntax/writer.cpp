@@ -14,7 +14,7 @@
 
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -487,4 +487,4 @@ std::string buildUpdate(const std::vector<UpdateObject>& objs, const UpdateOptio
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

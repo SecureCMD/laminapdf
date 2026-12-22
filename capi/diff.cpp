@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Visual diff of two pages (lp_page_diff), on the public API.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,10 +13,10 @@
 #include <new>
 #include <vector>
 
-namespace lamina::capi {
+namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
 }
-using lamina::capi::fail;
+using leyenda::capi::fail;
 
 struct lp_diff {
     lp_diff_info info{};

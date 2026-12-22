@@ -15,7 +15,7 @@
 #include "io/system_pages.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 class FontProgram;
 class FontStore;
@@ -400,4 +400,4 @@ std::pair<size_t, size_t> compactDL(PageDL& pd);
 // Encodes the raw paths added since the last call and reuses the raw buffers (page DL, while interpreting).
 void compactPartial(DL& d);
 
-}  // namespace lamina
+}  // namespace leyenda

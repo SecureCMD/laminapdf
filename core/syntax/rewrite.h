@@ -4,7 +4,7 @@
 #pragma once
 #include <string>
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -16,4 +16,4 @@ struct RewriteOptions {
 // order they are reached. False with 'err' when the document has no catalog. Under the edit lock.
 bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, std::string& err);
 
-}  // namespace lamina
+}  // namespace leyenda

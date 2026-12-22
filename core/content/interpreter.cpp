@@ -29,14 +29,14 @@
 #include "syntax/lexer.h"
 
 #if defined(_MSC_VER)
-#define LAMINA_NOINLINE __declspec(noinline)
-#define LAMINA_ALWAYS_INLINE __forceinline
+#define LEYENDA_NOINLINE __declspec(noinline)
+#define LEYENDA_ALWAYS_INLINE __forceinline
 #else
-#define LAMINA_NOINLINE __attribute__((noinline))
-#define LAMINA_ALWAYS_INLINE inline __attribute__((always_inline))
+#define LEYENDA_NOINLINE __attribute__((noinline))
+#define LEYENDA_ALWAYS_INLINE inline __attribute__((always_inline))
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
@@ -60,7 +60,7 @@ public:
     }
     ~ContentChain() { stopPipe(); }
 
-    LAMINA_NOINLINE bool next(const uint8_t*& p, size_t& n, bool pending) {
+    LEYENDA_NOINLINE bool next(const uint8_t*& p, size_t& n, bool pending) {
         stopPipe();
         if (!pending && !keep_.empty()) {
             spare_.swap(keep_.back());
@@ -110,7 +110,7 @@ public:
     // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
     // by value: the lexer's position must not have its address taken, or it is kept in memory.)
     struct Window { const uint8_t *from, *p, *end; };
-    LAMINA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
+    LEYENDA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
                                   bool pending) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> b;
@@ -645,14 +645,14 @@ private:
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
     int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
 
-    LAMINA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
+    LEYENDA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
     // A token longer than three characters: an operand keyword, or an unknown operator.
-    LAMINA_NOINLINE void longToken(std::string_view t) {
+    LEYENDA_NOINLINE void longToken(std::string_view t) {
         if (t != "true" && t != "false" && t != "null") otherOperator(0);
     }
     // An operator the interpreter does not execute: valid ones are ignored, others are syntax errors unless
     // inside BX/EX. 'k' is the operator's packed name (K), 0 for one longer than three characters.
-    LAMINA_NOINLINE void otherOperator(uint32_t k) {
+    LEYENDA_NOINLINE void otherOperator(uint32_t k) {
         switch (k) {
             case K("BX"): ++compat_; return;
             case K("EX"): if (compat_ > 0) --compat_; return;
@@ -2059,7 +2059,7 @@ private:
     }
 
     // An "EI" keyword after p (inline image end), as a whole word.
-    LAMINA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
+    LEYENDA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
         for (const uint8_t* q = p; q + 2 <= end; ++q)
             if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
         return false;
@@ -2682,7 +2682,7 @@ private:
     }
 
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
-    LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
+    LEYENDA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
         out_.st.ops++;
         GState& g = c.gs;
         if (c.uncolored)
@@ -3227,4 +3227,4 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

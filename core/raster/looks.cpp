@@ -7,7 +7,7 @@
 #include <cstring>
 #include <memory>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -272,4 +272,4 @@ void applyPanel(uint32_t* px, int w, int h, int stride, const PanelLook& look) {
     }
 }
 
-}  // namespace lamina
+}  // namespace leyenda

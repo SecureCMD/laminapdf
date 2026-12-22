@@ -10,7 +10,7 @@
 
 #include "nav/forms.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct FieldLook {
     double width = 0, height = 0;    // the widget in its own (unrotated) frame
@@ -51,4 +51,4 @@ struct Dict;
 // 'rotation'), border, default appearance (the widget's, else the field's), quadding and the field's flags.
 FieldLook widgetLook(Document& doc, const Dict* widget, const FormField& field, int& rotation);
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Read-only tools for AI agents over one document (lp_tools_json, lp_tool_call), on the public API.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -17,10 +17,10 @@
 #include <utility>
 #include <vector>
 
-namespace lamina::capi {
+namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
 }
-using lamina::capi::fail;
+using leyenda::capi::fail;
 
 struct lp_tool_result {
     std::string text;

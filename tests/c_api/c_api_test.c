@@ -5,7 +5,7 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L /* fileno */
 #endif
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,8 +144,8 @@ int main(void) {
     double m[6];
 
     buildPdf();
-    CHECK(lp_version() == LAMINAPDF_VERSION);
-    CHECK(strcmp(lp_version_string(), LAMINAPDF_VERSION_STRING) == 0);
+    CHECK(lp_version() == LEYENDAPDF_VERSION);
+    CHECK(strcmp(lp_version_string(), LEYENDAPDF_VERSION_STRING) == 0);
 
     /* context */
     lp_context_options_init(&co);

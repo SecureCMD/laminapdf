@@ -7,7 +7,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -159,4 +159,4 @@ void FontCollector::font(const Obj& o, int page, int depth) {
         if (const Obj* r = fd->get("Resources")) resources(doc_.dictOf(*r), page, depth + 1);
 }
 
-}  // namespace lamina
+}  // namespace leyenda

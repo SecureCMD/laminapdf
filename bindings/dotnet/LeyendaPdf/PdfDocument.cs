@@ -1,0 +1,1109 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace LeyendaPdf;
+
+/// <summary>Reads bytes of a document: fills <paramref name="destination"/> from <paramref name="offset"/> on and returns
+/// how many bytes it read; fewer only at the end of the data, 0 on an error.</summary>
+public delegate int ReadAt(long offset, Span<byte> destination);
+
+/// <summary>
+/// An open PDF document. Thread-safe: pages can be loaded, drawn and read from several threads at once.
+/// Pages are numbered from 0. Loaded pages keep the document's data alive until they are disposed.
+/// </summary>
+public sealed class PdfDocument : IDisposable
+{
+    internal readonly DocumentHandle Handle;
+
+    internal PdfDocument(DocumentHandle handle) => Handle = handle;
+
+    /// <summary>Opens a file.</summary>
+    /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LeyendaContext context, string path, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(path);
+        LeyendaException.Check(Native.lp_document_open_file(context.Handle, path, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    /// <summary>Opens a document held in memory; the bytes are copied.</summary>
+    /// <exception cref="LeyendaException">Not a PDF, or it needs a password (<see cref="Status.Password"/>).</exception>
+    public static unsafe PdfDocument Open(LeyendaContext context, ReadOnlySpan<byte> data, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
+        void* copy = NativeMemory.Alloc((nuint)Math.Max(1, data.Length));
+        data.CopyTo(new Span<byte>(copy, data.Length));
+        // the library frees the copy when the document is gone, or at once when opening fails
+        Status s = Native.lp_document_open_memory(context.Handle, copy, (nuint)data.Length, password, &Native.FreeMemory, copy,
+                                                  out DocumentHandle h);
+        LeyendaException.Check(s);
+        return new PdfDocument(h);
+    }
+
+    /// <summary>
+    /// Opens a document read from a seekable stream. The whole document is read when it is opened; the stream is disposed
+    /// when the document is gone, unless <paramref name="leaveOpen"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">The stream cannot be read or cannot seek.</exception>
+    /// <exception cref="LeyendaException">The stream cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LeyendaContext context, Stream stream, string? password = null, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!stream.CanRead || !stream.CanSeek) throw new ArgumentException("The stream must be readable and seekable.", nameof(stream));
+        long length = stream.Length;
+        int ReadStream(long offset, Span<byte> dst)
+        {
+            lock (stream)
+            {
+                stream.Position = offset;
+                int total = 0;
+                while (total < dst.Length)
+                {
+                    int n = stream.Read(dst[total..]);
+                    if (n <= 0) break;
+                    total += n;
+                }
+                return total;
+            }
+        }
+        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password);
+    }
+
+    /// <summary>Opens a document of <paramref name="length"/> bytes read through <paramref name="read"/>, which is called
+    /// while the document is opened, when it is read whole.</summary>
+    /// <exception cref="LeyendaException">The data cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LeyendaContext context, long length, ReadAt read, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(read);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return Open(context, new ReaderSource(read, null), length, password);
+    }
+
+    /// <summary>Opens an open file. The handle stays the caller's and may be closed after the call.</summary>
+    /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
+    public static PdfDocument Open(LeyendaContext context, SafeFileHandle file, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(file);
+        ObjectDisposedException.ThrowIf(file.IsClosed, file);
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows handles are not descriptors: the file is read through the handle instead.
+            long length = RandomAccess.GetLength(file);
+            return Open(context, new ReaderSource((offset, dst) =>
+            {
+                int total = 0;
+                while (total < dst.Length)
+                {
+                    int n = RandomAccess.Read(file, dst[total..], offset + total);
+                    if (n <= 0) break;
+                    total += n;
+                }
+                return total;
+            }, null), length, password);
+        }
+        bool added = false;
+        file.DangerousAddRef(ref added);
+        try
+        {
+            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password);
+        }
+        finally
+        {
+            if (added) file.DangerousRelease();
+        }
+    }
+
+    /// <summary>Opens a file by its POSIX descriptor, which stays the caller's and may be closed after the call.</summary>
+    /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
+    /// or the platform has no descriptors (<see cref="Status.Unsupported"/>, Windows).</exception>
+    public static PdfDocument OpenFileDescriptor(LeyendaContext context, int fd, string? password = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        LeyendaException.Check(Native.lp_document_open_fd(context.Handle, fd, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    private sealed class ReaderSource(ReadAt read, IDisposable? owned)
+    {
+        public readonly ReadAt Read = read;
+        public readonly IDisposable? Owned = owned;
+    }
+
+    private static unsafe PdfDocument Open(LeyendaContext context, ReaderSource source, long length, string? password)
+    {
+        ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
+        ReaderNative r = default;
+        Native.lp_reader_init(ref r);
+        r.length = (ulong)length;
+        r.read = &ReaderRead;
+        r.close = &ReaderClose;
+        r.user = (void*)GCHandle.ToIntPtr(GCHandle.Alloc(source));
+        // the library calls close exactly once, also when opening fails: it frees the handle
+        LeyendaException.Check(Native.lp_document_open_reader(context.Handle, ref r, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe nuint ReaderRead(void* user, ulong offset, void* dst, nuint count)
+    {
+        try
+        {
+            var source = (ReaderSource)GCHandle.FromIntPtr((IntPtr)user).Target!;
+            nuint done = 0;
+            while (done < count)
+            {
+                int n = (int)Math.Min(count - done, (nuint)(1 << 30));
+                int got = source.Read(checked((long)(offset + done)), new Span<byte>((byte*)dst + done, n));
+                if (got < 0 || got > n) return 0;
+                done += (nuint)got;
+                if (got < n) break;
+            }
+            return done;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void ReaderClose(void* user)
+    {
+        try
+        {
+            GCHandle gc = GCHandle.FromIntPtr((IntPtr)user);
+            var source = (ReaderSource)gc.Target!;
+            gc.Free();
+            source.Owned?.Dispose();
+        }
+        catch
+        {
+            // nothing may cross into native code
+        }
+    }
+
+    /// <summary>Facts about the document.</summary>
+    public DocumentInfo Info
+    {
+        get
+        {
+            DocumentInfoNative i = default;
+            Native.lp_document_info_init(ref i);
+            LeyendaException.Check(Native.lp_document_get_info(Handle, ref i));
+            return new DocumentInfo(i.page_count, i.pages_complete != 0, i.encrypted != 0, i.repaired != 0, i.permissions,
+                                    i.pdf_version);
+        }
+    }
+
+    /// <summary>The number of pages (see <see cref="CompletePages"/>).</summary>
+    public int PageCount => Info.PageCount;
+
+    /// <summary>Reads the rest of the page tree, so that <see cref="PageCount"/> is final.</summary>
+    public void CompletePages() => LeyendaException.Check(Native.lp_document_complete_pages(Handle));
+
+    /// <summary>Whether the file the document was opened from (by path or file handle) changed since it was opened. Dispose
+    /// the document and open the file again to see the new version.</summary>
+    public FileState FileState => (FileState)Native.lp_document_file_state(Handle);
+
+    /// <summary>The document's edit generation: it changes with every edit and save. Readable from any thread without
+    /// waiting for the document.</summary>
+    public ulong Generation => Native.lp_document_generation(Handle);
+
+    /// <summary>A page's edit generation: it changes with every edit of the page. A page loaded before an edit keeps
+    /// showing what it showed: load it again when its <see cref="PdfPage.Generation"/> differs. Pages beyond the page
+    /// count known when the document was opened keep generation 0 and cannot be edited.</summary>
+    public ulong PageGeneration(int index) => Native.lp_document_page_generation(Handle, index);
+
+    /// <summary>The document has edits not saved yet.</summary>
+    public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
+
+    /// <summary>Takes back the newest edit (annotations or form field values) and returns the page it changed, or null
+    /// when it changed none.</summary>
+    /// <exception cref="LeyendaException">There is nothing to take back (<see cref="Status.Argument"/>).</exception>
+    public int? Undo()
+    {
+        LeyendaException.Check(Native.lp_document_undo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>Makes again the edit <see cref="Undo"/> last took back and returns the page it changed, or null when it
+    /// changed none. A new edit drops the edits that could be made again.</summary>
+    /// <exception cref="LeyendaException">There is nothing to make again (<see cref="Status.Argument"/>).</exception>
+    public int? Redo()
+    {
+        LeyendaException.Check(Native.lp_document_redo(Handle, out int page));
+        return page >= 0 ? page : null;
+    }
+
+    /// <summary>The edits <see cref="Undo"/> can take back.</summary>
+    public int UndoCount => Native.lp_document_undo_count(Handle);
+
+    /// <summary>The edits <see cref="Redo"/> can make again.</summary>
+    public int RedoCount => Native.lp_document_redo_count(Handle);
+
+    /// <summary>How the file asks to be shown at first; all defaults when it says nothing. An app may use these as the
+    /// document's defaults; the reader's own choice wins.</summary>
+    public ViewerPreferences ViewerPreferences
+    {
+        get
+        {
+            ViewerPrefsNative p = default;
+            Native.lp_viewer_prefs_init(ref p);
+            LeyendaException.Check(Native.lp_document_viewer_prefs(Handle, ref p));
+            return new ViewerPreferences(p.right_to_left != 0, (PageLayout)p.page_layout, (PageMode)p.page_mode,
+                                         p.display_title != 0, p.fit_window != 0, p.hide_toolbar != 0, p.hide_menubar != 0,
+                                         p.hide_window_ui != 0);
+        }
+    }
+
+    /// <summary>
+    /// An identity of the file as 64 hexadecimal digits, for caches and remembered view state: the same for the same
+    /// bytes wherever the file is; an incremental save changes it. Not a checksum of the whole file.
+    /// </summary>
+    public unsafe string Fingerprint
+    {
+        get
+        {
+            byte* buf = stackalloc byte[65];
+            LeyendaException.Check(Native.lp_document_fingerprint(Handle, buf));
+            return Native.Utf8(buf);
+        }
+    }
+
+    /// <summary>A document information entry ("Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+    /// "CreationDate", "ModDate" or another key); null when absent.</summary>
+    public unsafe string? Metadata(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        string v = Native.ReadString((b, n) => Native.lp_document_metadata(Handle, key, b, n));
+        return v.Length == 0 ? null : v;
+    }
+
+    /// <summary>The XMP metadata packet; null when there is none.</summary>
+    public unsafe string? Xmp
+    {
+        get
+        {
+            string v = Native.ReadString((b, n) => Native.lp_document_xmp(Handle, b, n));
+            return v.Length == 0 ? null : v;
+        }
+    }
+
+    /// <summary>The label of a page as the document numbers it ("iii", "A-2", "7").</summary>
+    public unsafe string PageLabel(int index) => Native.ReadString((b, n) => Native.lp_document_page_label(Handle, index, b, n));
+
+    /// <summary>The first page whose label is <paramref name="label"/>; null when none.</summary>
+    public int? PageFromLabel(string label)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        int i = Native.lp_document_page_from_label(Handle, label);
+        return i < 0 ? null : i;
+    }
+
+    /// <summary>A named destination: an action that goes to its page and view; null when the document has none of that name.</summary>
+    public PdfAction? FindDestination(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ActionNative a = default;
+        Native.lp_action_init(ref a);
+        Status s = Native.lp_document_find_dest(Handle, name, ref a);
+        if (s == Status.Argument) return null;
+        LeyendaException.Check(s);
+        return PdfAction.From(a);
+    }
+
+    /// <summary>
+    /// The kinds of damage found in the file so far and worked around, with their counts, in code order. Parts of the file
+    /// are read as they are needed, so the report grows as pages are loaded. Empty for a file without damage.
+    /// </summary>
+    public unsafe IReadOnlyList<Repair> Repairs()
+    {
+        while (true)
+        {
+            int n = Native.lp_document_repairs(Handle, null, 0);
+            if (n <= 0) return [];
+            var buf = new RepairNative[n];
+            int again;
+            fixed (RepairNative* p = buf) again = Native.lp_document_repairs(Handle, p, n);
+            if (again > n) continue;  // more found meanwhile
+            var list = new List<Repair>(again);
+            for (int i = 0; i < again; ++i) list.Add(new Repair((RepairCode)buf[i].code, (int)Math.Min(buf[i].count, int.MaxValue)));
+            return list;
+        }
+    }
+
+    /// <summary>Whether page <paramref name="index"/> and all it draws with have arrived (always, for a document not
+    /// opened from a <see cref="Loader"/>); when not, the missing ranges are added to <see cref="Loader.Needed"/>.</summary>
+    public bool IsPageReady(int index)
+    {
+        Status s = Native.lp_document_page_ready(Handle, index);
+        if (s == Status.Pending) return false;
+        LeyendaException.Check(s);
+        return true;
+    }
+
+    /// <summary>A page's visible area and rotation, without loading the page.</summary>
+    public PageBox PageBox(int index)
+    {
+        PageBoxNative b = default;
+        Native.lp_page_box_init(ref b);
+        LeyendaException.Check(Native.lp_document_page_box(Handle, index, ref b));
+        return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
+    }
+
+    /// <summary>The size in pixels of the thumbnail image the file stores for a page, without loading the page;
+    /// null when the page stores none.</summary>
+    public (int Width, int Height)? ThumbnailSize(int index)
+    {
+        LeyendaException.Check(Native.lp_document_thumbnail_size(Handle, index, out int w, out int h));
+        return w > 0 && h > 0 ? (w, h) : null;
+    }
+
+    /// <summary>
+    /// Draws the thumbnail image the file stores for a page, scaled to <paramref name="width"/> x
+    /// <paramref name="height"/> pixels, opaque on white, without loading the page. Without a height the thumbnail's
+    /// aspect ratio is kept. Returns null when the page stores no thumbnail.
+    /// </summary>
+    /// <exception cref="LeyendaException">The thumbnail cannot be read (<see cref="Status.Format"/>), or the index is out
+    /// of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe RenderedImage? Thumbnail(int index, int width, int? height = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        if (height is { } given) ArgumentOutOfRangeException.ThrowIfLessThan(given, 1, nameof(height));
+        if (ThumbnailSize(index) is not { } size) return null;
+        int h = height ?? checked((int)Math.Max(1, Math.Round((double)width * size.Height / size.Width, MidpointRounding.AwayFromZero)));
+        byte[] px = new byte[checked(width * h * 4)];
+        fixed (byte* p = px)
+        {
+            var bm = new BitmapNative { pixels = (IntPtr)p, width = width, height = h, stride = (nuint)width * 4, format = (int)PixelFormat.Rgba8 };
+            LeyendaException.Check(Native.lp_document_thumbnail(Handle, index, ref bm));
+        }
+        return new RenderedImage(width, h, px);
+    }
+
+    /// <summary>The outline (bookmarks) in order; a child follows its parent.</summary>
+    public IReadOnlyList<OutlineItem> Outline()
+    {
+        LeyendaException.Check(Native.lp_document_outline(Handle, out IntPtr toc));
+        try
+        {
+            int n = Native.lp_outline_count(toc);
+            var items = new List<OutlineItem>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                OutlineItemNative it = default;
+                ActionNative a = default;
+                Native.lp_outline_item_init(ref it);
+                Native.lp_action_init(ref a);
+                Native.lp_outline_get(toc, i, ref it);
+                Native.lp_outline_action(toc, i, ref a);
+                items.Add(new OutlineItem(Native.Utf8(it.title) ?? "", it.depth, it.parent, a.page,
+                                          a.kind == (int)ActionKind.Uri ? Native.Utf8(a.uri) : null)
+                {
+                    Next = it.next,
+                    ChildCount = it.child_count,
+                    Open = it.open != 0,
+                    Bold = it.bold != 0,
+                    Italic = it.italic != 0,
+                    Color = new RgbColor(it.r, it.g, it.b),
+                    Action = PdfAction.From(a),
+                });
+            }
+            return items;
+        }
+        finally
+        {
+            Native.lp_outline_close(toc);
+        }
+    }
+
+    /// <summary>Loads a page.</summary>
+    /// <param name="index">From 0.</param>
+    /// <param name="annotations">The annotations whose appearances are drawn.</param>
+    /// <param name="text">Collect the page's text, for <see cref="PdfPage.Text"/>.</param>
+    /// <param name="cancel">Stops the loading.</param>
+    /// <param name="intent">What the page is loaded for: it selects the annotations drawn and the visibility of layers in
+    /// renders without <see cref="RenderOptions.Layers"/>, in the page's text and in its images.</param>
+    public PdfPage LoadPage(int index, AnnotationFilter annotations = AnnotationFilter.All, bool text = true,
+                            CancelToken? cancel = null, RenderIntent intent = RenderIntent.View)
+    {
+        LoadOptions o = default;
+        Native.lp_load_options_init(ref o);
+        o.annotations = (int)annotations;
+        o.text = text ? 1 : 0;
+        o.intent = (int)intent;
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LeyendaException.Check(Native.lp_page_load(Handle, index, ref o, out PageHandle h));
+        return new PdfPage(h, index);
+    }
+
+    private sealed class HitSink
+    {
+        public readonly List<SearchHit> Hits = [];
+        public int Max;
+        public Exception? Error;
+    }
+
+    /// <summary>Finds text on pages <paramref name="first"/> to <paramref name="last"/> (-1: the last page), with a
+    /// snippet of about <paramref name="context"/> characters on each side of each match.</summary>
+    public unsafe IReadOnlyList<SearchHit> Search(string query, SearchOptions? options = null, int first = 0, int last = -1,
+                                                  int context = 60, int maxResults = int.MaxValue, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        SearchOptionsNative o = (options ?? new SearchOptions()).ToNative();
+        var sink = new HitSink { Max = maxResults };
+        GCHandle gc = GCHandle.Alloc(sink);
+        try
+        {
+            using var c = new CancelRef(cancel);
+            Status s = Native.lp_document_search_snippets(Handle, query, ref o, first, last, context, &OnHit,
+                                                          (void*)GCHandle.ToIntPtr(gc), c.Pointer);
+            if (sink.Error is not null) throw sink.Error;
+            LeyendaException.Check(s);
+            return sink.Hits;
+        }
+        finally
+        {
+            gc.Free();
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnHit(void* user, int page, int index, int count, byte* snippet, int offset, int length)
+    {
+        var sink = (HitSink)GCHandle.FromIntPtr((IntPtr)user).Target!;
+        try
+        {
+            if (sink.Hits.Count >= sink.Max) return 1;
+            int n = 0;
+            while (snippet[n] != 0) ++n;
+            var bytes = new ReadOnlySpan<byte>(snippet, n);
+            offset = Math.Clamp(offset, 0, n);
+            length = Math.Clamp(length, 0, n - offset);
+            var utf8 = System.Text.Encoding.UTF8;
+            string text = utf8.GetString(bytes);
+            int off16 = utf8.GetCharCount(bytes[..offset]);
+            int len16 = utf8.GetCharCount(bytes.Slice(offset, length));
+            sink.Hits.Add(new SearchHit(page, index, count, text, off16, len16));
+            return 0;
+        }
+        catch (Exception e)
+        {
+            sink.Error = e;
+            return 1;
+        }
+    }
+
+    private sealed class ChunkSink
+    {
+        public readonly List<Chunk> Chunks = [];
+        public ChunkMode Mode;
+        public int Max;
+        public Exception? Error;
+    }
+
+    /// <summary>The document's text in pieces, for reading it in parts or indexing it.</summary>
+    /// <param name="mode">By block or by section.</param>
+    /// <param name="maxChars">Longest piece; 0 for no limit. Sections are cut between blocks, longer blocks between words.</param>
+    /// <param name="markdown">The text as Markdown.</param>
+    /// <param name="headersFooters">Include running headers and footers.</param>
+    /// <param name="first">First page.</param>
+    /// <param name="last">Last page; -1 for the last page of the document.</param>
+    /// <param name="maxChunks">Stop after this many.</param>
+    /// <param name="cancel">Stops the call.</param>
+    public unsafe IReadOnlyList<Chunk> Chunks(ChunkMode mode = ChunkMode.Sections, int maxChars = 0, bool markdown = true,
+                                              bool headersFooters = false, int first = 0, int last = -1,
+                                              int maxChunks = int.MaxValue, CancelToken? cancel = null)
+    {
+        ChunkOptionsNative o = default;
+        Native.lp_chunk_options_init(ref o);
+        o.mode = (int)mode;
+        o.max_chars = maxChars;
+        o.markdown = markdown ? 1 : 0;
+        o.headers_footers = headersFooters ? 1 : 0;
+        var sink = new ChunkSink { Mode = mode, Max = maxChunks };
+        GCHandle gc = GCHandle.Alloc(sink);
+        try
+        {
+            using var c = new CancelRef(cancel);
+            Status s = Native.lp_document_chunks(Handle, ref o, first, last, &OnChunk, (void*)GCHandle.ToIntPtr(gc), c.Pointer);
+            if (sink.Error is not null) throw sink.Error;
+            LeyendaException.Check(s);
+            return sink.Chunks;
+        }
+        finally
+        {
+            gc.Free();
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnChunk(void* user, ChunkNative* ch)
+    {
+        var sink = (ChunkSink)GCHandle.FromIntPtr((IntPtr)user).Target!;
+        try
+        {
+            if (sink.Chunks.Count >= sink.Max) return 1;
+            BlockKind? kind = sink.Mode == ChunkMode.Blocks && ch->kind >= 0 ? (BlockKind)ch->kind : null;
+            sink.Chunks.Add(new Chunk(Native.Utf8(ch->text) ?? "", Native.Utf8(ch->headings) ?? "", kind, ch->level,
+                                      ch->first_page, ch->first_char, ch->last_page, ch->end_char, ch->continued != 0));
+            return 0;
+        }
+        catch (Exception e)
+        {
+            sink.Error = e;
+            return 1;
+        }
+    }
+
+    /// <summary>Finds text on pages <paramref name="first"/> to <paramref name="last"/> (-1: the last page), without
+    /// snippets; indices are those of each page's <see cref="PdfText"/>.</summary>
+    public unsafe IReadOnlyList<TextMatch> FindAll(string query, SearchOptions? options = null, int first = 0, int last = -1,
+                                                   int maxResults = int.MaxValue, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        SearchOptionsNative o = (options ?? new SearchOptions()).ToNative();
+        var sink = new MatchSink { Max = maxResults };
+        GCHandle gc = GCHandle.Alloc(sink);
+        try
+        {
+            using var c = new CancelRef(cancel);
+            Status s = Native.lp_document_search(Handle, query, ref o, first, last, &OnMatch, (void*)GCHandle.ToIntPtr(gc),
+                                                 c.Pointer);
+            if (sink.Error is not null) throw sink.Error;
+            LeyendaException.Check(s);
+            return sink.Matches;
+        }
+        finally
+        {
+            gc.Free();
+        }
+    }
+
+    private sealed class MatchSink
+    {
+        public readonly List<TextMatch> Matches = [];
+        public int Max;
+        public Exception? Error;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnMatch(void* user, int page, int index, int count)
+    {
+        var sink = (MatchSink)GCHandle.FromIntPtr((IntPtr)user).Target!;
+        try
+        {
+            if (sink.Matches.Count >= sink.Max) return 1;
+            sink.Matches.Add(new TextMatch(page, index, count));
+            return 0;
+        }
+        catch (Exception e)
+        {
+            sink.Error = e;
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// The fonts the document refers to, each once, in the order first found: those named in the resources of its pages,
+    /// of what these reach, of its annotations' appearances and of the form. Reads every page's resources without loading
+    /// the pages: run it on a worker.
+    /// </summary>
+    public IReadOnlyList<DocumentFont> Fonts(CancelToken? cancel = null)
+    {
+        IntPtr list;
+        using (var c = new CancelRef(cancel))
+            LeyendaException.Check(Native.lp_document_fonts(Handle, c.Pointer, out list));
+        try
+        {
+            int n = Native.lp_fonts_count(list);
+            var fonts = new List<DocumentFont>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                FontNative f = default;
+                Native.lp_font_init(ref f);
+                LeyendaException.Check(Native.lp_fonts_get(list, i, ref f));
+                fonts.Add(new DocumentFont(Native.Utf8(f.name) ?? "", f.subset != 0, (FontType)f.type, f.composite != 0,
+                                           f.embedded != 0, Native.Utf8(f.substitute) ?? "", f.substitute_available != 0,
+                                           Native.Utf8(f.encoding) ?? "", f.page));
+            }
+            return fonts;
+        }
+        finally
+        {
+            Native.lp_fonts_close(list);
+        }
+    }
+
+    /// <summary>A report on the document's form (XFA) and scripts, which are not run.</summary>
+    public FormInfo FormInfo
+    {
+        get
+        {
+            FormInfoNative i = default;
+            Native.lp_form_info_init(ref i);
+            LeyendaException.Check(Native.lp_document_form_info(Handle, ref i));
+            return new FormInfo((XfaForm)i.xfa, i.needs_rendering != 0, i.has_calculations != 0, i.has_scripts != 0,
+                                i.field_count, i.has_document_scripts != 0);
+        }
+    }
+
+    /// <summary>The interactive form fields, in tree order; empty when the document has no form.</summary>
+    public IReadOnlyList<FormField> FormFields()
+    {
+        LeyendaException.Check(Native.lp_document_form(Handle, out IntPtr form));
+        try
+        {
+            int n = Native.lp_form_count(form);
+            var fields = new List<FormField>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                FieldNative f = default;
+                Native.lp_field_init(ref f);
+                LeyendaException.Check(Native.lp_form_get(form, i, ref f));
+                var values = new List<string>(Math.Max(0, f.value_count));
+                for (int k = 0; k < f.value_count; ++k) values.Add(Native.Utf8(Native.lp_form_value(form, i, k)) ?? "");
+                var options = new List<FieldOption>(Math.Max(0, f.option_count));
+                for (int k = 0; k < f.option_count; ++k)
+                {
+                    LeyendaException.Check(Native.lp_form_option(form, i, k, out IntPtr ev, out IntPtr disp));
+                    options.Add(new FieldOption(Native.Utf8(ev) ?? "", Native.Utf8(disp) ?? ""));
+                }
+                var widgets = new List<FieldWidget>(Math.Max(0, f.widget_count));
+                for (int k = 0; k < f.widget_count; ++k)
+                {
+                    FieldWidgetNative w = default;
+                    Native.lp_field_widget_init(ref w);
+                    LeyendaException.Check(Native.lp_form_widget(form, i, k, ref w));
+                    widgets.Add(new FieldWidget(w.page, w.x0, w.y0, w.x1, w.y1, Native.Utf8(w.on_state) ?? "", w.on != 0));
+                }
+                fields.Add(new FormField(Native.Utf8(f.name) ?? "", Native.Utf8(f.label) ?? "", (FieldType)f.type,
+                                         (FieldFlags)f.flags, Native.Utf8(f.value) ?? "", values,
+                                         Native.Utf8(f.default_value) ?? "", options, widgets, f.max_length,
+                                         f.is_signed != 0, f.has_calculation != 0, f.has_scripts != 0));
+            }
+            return fields;
+        }
+        finally
+        {
+            Native.lp_form_close(form);
+        }
+    }
+
+    /// <summary>Sets a form field's value by its fully qualified name and draws its widgets again; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="value">The text; a check box or radio button's state name or "Off"; a combo box or list's option
+    /// export value or display text. Null or "" clears it.</param>
+    /// <exception cref="LeyendaException">No such field or a value it does not take (<see cref="Status.Argument"/>), a
+    /// push button or signature (<see cref="Status.Unsupported"/>), or no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public void SetField(string name, string? value)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        LeyendaException.Check(Native.lp_document_set_field(Handle, name, value));
+    }
+
+    /// <summary>Sets the selections of a list that allows several, by its fully qualified name; scripts are not run.</summary>
+    /// <param name="name">The field's fully qualified name (<see cref="FormField.Name"/>).</param>
+    /// <param name="values">The options' export values or display texts; empty clears the field.</param>
+    /// <exception cref="LeyendaException">No such field or a value it does not take (<see cref="Status.Argument"/>), or
+    /// no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public unsafe void SetFieldValues(string name, IReadOnlyList<string> values)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(values);
+        var ptrs = new IntPtr[values.Count];
+        try
+        {
+            for (int i = 0; i < ptrs.Length; ++i)
+            {
+                string v = values[i] ?? throw new ArgumentException("Values must not be null.", nameof(values));
+                ptrs[i] = Marshal.StringToCoTaskMemUTF8(v);
+            }
+            fixed (IntPtr* p = ptrs)
+                LeyendaException.Check(Native.lp_document_set_field_values(Handle, name, ptrs.Length > 0 ? (byte**)p : null,
+                                                                          ptrs.Length));
+        }
+        finally
+        {
+            foreach (IntPtr q in ptrs) Marshal.FreeCoTaskMem(q);
+        }
+    }
+
+    /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
+    public SignatureReport Signatures()
+    {
+        LeyendaException.Check(Native.lp_document_signatures(Handle, out IntPtr sigs));
+        try
+        {
+            int n = Native.lp_signatures_count(sigs);
+            var signatures = new List<Signature>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                SignatureNative s = default;
+                Native.lp_signature_init(ref s);
+                LeyendaException.Check(Native.lp_signatures_get(sigs, i, ref s));
+                var widgets = new List<SignatureWidget>(Math.Max(0, s.widget_count));
+                for (int k = 0; k < s.widget_count; ++k)
+                {
+                    SignatureWidgetNative w = default;
+                    Native.lp_signature_widget_init(ref w);
+                    LeyendaException.Check(Native.lp_signatures_widget(sigs, i, k, ref w));
+                    widgets.Add(new SignatureWidget(w.page < 0 ? null : w.page, w.x0, w.y0, w.x1, w.y1, w.visible != 0));
+                }
+                signatures.Add(new Signature((SignatureKind)s.kind, (SignatureSource)s.source, Native.Utf8(s.field_name) ?? "",
+                                             s.is_signed != 0, Native.Utf8(s.signer) ?? "", Native.Utf8(s.time) ?? "",
+                                             Native.Utf8(s.reason) ?? "", Native.Utf8(s.location) ?? "",
+                                             Native.Utf8(s.contact) ?? "", Native.Utf8(s.filter) ?? "",
+                                             Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
+                                             s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
+                                             s.covers_revision != 0, (SignatureChanges)s.changes,
+                                             (SignatureVerdict)s.verdict, widgets));
+            }
+            return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
+        }
+        finally
+        {
+            Native.lp_signatures_close(sigs);
+        }
+    }
+
+    /// <summary>The document's revisions, oldest first: the original and one per incremental update. Empty when the
+    /// cross-reference was rebuilt or the chain of updates cannot be followed.</summary>
+    public IReadOnlyList<Revision> Revisions()
+    {
+        LeyendaException.Check(Native.lp_document_revisions(Handle, out IntPtr revs));
+        try
+        {
+            int n = Native.lp_revisions_count(revs);
+            var revisions = new List<Revision>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                RevisionNative r = default;
+                Native.lp_revision_init(ref r);
+                LeyendaException.Check(Native.lp_revisions_get(revs, i, ref r));
+                revisions.Add(new Revision(r.length, r.objects, r.freed));
+            }
+            return revisions;
+        }
+        finally
+        {
+            Native.lp_revisions_close(revs);
+        }
+    }
+
+    /// <summary>Opens the document as it was at a revision of <see cref="Revisions"/>. The result is a document of its
+    /// own: this one may be disposed first.</summary>
+    /// <param name="index">The revision, from 0.</param>
+    /// <param name="password">As for <see cref="Open(LeyendaContext, string, string?)"/>.</param>
+    /// <exception cref="LeyendaException">An index out of range (<see cref="Status.Argument"/>), a wrong password.</exception>
+    public PdfDocument OpenRevision(int index, string? password = null)
+    {
+        LeyendaException.Check(Native.lp_document_open_revision(Handle, index, password, out DocumentHandle h));
+        return new PdfDocument(h);
+    }
+
+    /// <summary>The document's layers, with a visibility state of their own, initially that of
+    /// <see cref="RenderIntent.View"/>. Pass them in <see cref="RenderOptions.Layers"/>.</summary>
+    public PdfLayers Layers()
+    {
+        LeyendaException.Check(Native.lp_document_layers(Handle, out LayersHandle h));
+        return new PdfLayers(h);
+    }
+
+    /// <summary>The files attached to the document. They outlive the document.</summary>
+    public PdfAttachments Attachments()
+    {
+        LeyendaException.Check(Native.lp_document_attachments(Handle, out AttachmentsHandle h));
+        return new PdfAttachments(h);
+    }
+
+    /// <summary>The logical structure (tagged PDF); no elements when the document is not tagged.</summary>
+    public DocumentStructure Structure()
+    {
+        LeyendaException.Check(Native.lp_document_structure(Handle, out IntPtr st));
+        try
+        {
+            int n = Native.lp_structure_count(st);
+            var elements = new List<StructElement>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                StructElementNative e = default;
+                Native.lp_struct_element_init(ref e);
+                LeyendaException.Check(Native.lp_structure_get(st, i, ref e));
+                var items = new List<StructItem>(Math.Max(0, e.item_count));
+                for (int k = 0; k < e.item_count; ++k)
+                {
+                    StructItemNative it = default;
+                    Native.lp_struct_item_init(ref it);
+                    LeyendaException.Check(Native.lp_structure_get_item(st, i, k, ref it));
+                    items.Add(new StructItem((StructItemKind)it.kind, it.element, it.page, it.mcid, it.in_form != 0, it.@object));
+                }
+                elements.Add(new StructElement(Native.Utf8(e.type) ?? "", Native.Utf8(e.role) ?? "", Native.Utf8(e.title) ?? "",
+                                               Native.Utf8(e.alt) ?? "", Native.Utf8(e.actual_text) ?? "",
+                                               Native.Utf8(e.expansion) ?? "", Native.Utf8(e.id) ?? "", Native.Utf8(e.lang) ?? "",
+                                               e.parent, e.depth, e.page, e.has_bbox != 0, e.x0, e.y0, e.x1, e.y1, items));
+            }
+            return new DocumentStructure(Native.lp_structure_marked(st) != 0, elements);
+        }
+        finally
+        {
+            Native.lp_structure_close(st);
+        }
+    }
+
+    /// <summary>
+    /// Adds an ink annotation to a page and returns its id (its /NM, <see cref="Annotation.Name"/>). Edits are kept in
+    /// memory until <see cref="Save(string)"/>; pages show them once loaded again.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="strokes">Its lines; at least one.</param>
+    /// <param name="style">Its look; null for the defaults of <see cref="InkStyle"/>.</param>
+    /// <exception cref="ArgumentException">No strokes, a stroke without points, an odd number of coordinates, or
+    /// widths whose count is not the stroke's point count.</exception>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, a point that is not finite or a bad style (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddInk(int page, IReadOnlyList<InkStroke> strokes, InkStyle? style = null)
+    {
+        ArgumentNullException.ThrowIfNull(strokes);
+        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
+        for (int i = 0; i < strokes.Count; ++i)
+        {
+            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
+            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
+                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
+            if (k.Widths is { } w && w.Length != k.Count)
+                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
+        }
+        InkStyleNative st = (style ?? new InkStyle()).ToNative();
+        var natives = new InkStrokeNative[strokes.Count];
+        var pins = new MemoryHandle[strokes.Count * 2];
+        try
+        {
+            // pinned for the duration of the call
+            for (int i = 0; i < strokes.Count; ++i)
+            {
+                InkStroke k = strokes[i];
+                pins[2 * i] = k.Points.Pin();
+                natives[i].points = (float*)pins[2 * i].Pointer;
+                if (k.Widths is { } w)
+                {
+                    pins[2 * i + 1] = w.Pin();
+                    natives[i].widths = (float*)pins[2 * i + 1].Pointer;
+                }
+                natives[i].count = k.Count;
+            }
+            byte* id = stackalloc byte[Native.AnnotIdMax];
+            id[0] = 0;
+            fixed (InkStrokeNative* p = natives)
+                LeyendaException.Check(Native.lp_document_add_ink(Handle, page, p, natives.Length, ref st, id, Native.AnnotIdMax));
+            return Native.Utf8(id);
+        }
+        finally
+        {
+            foreach (MemoryHandle h in pins) h.Dispose();
+        }
+    }
+
+    /// <summary>Draws an ink annotation again with another style; pen pressure is kept, relative to the new width.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="style">The new look.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a bad style (<see cref="Status.Argument"/>).</exception>
+    public void SetInkStyle(int page, string id, InkStyle style)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(style);
+        InkStyleNative st = style.ToNative();
+        LeyendaException.Check(Native.lp_document_set_ink_style(Handle, page, id, ref st));
+    }
+
+    /// <summary>Removes an annotation, with its popup, from a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void DeleteAnnotation(int page, string id)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LeyendaException.Check(Native.lp_document_delete_annot(Handle, page, id));
+    }
+
+    /// <summary>
+    /// Adds a markup annotation other than ink to a page, with its appearance, and returns its id (its /NM,
+    /// <see cref="Annotation.Name"/>). Edits are kept in memory until <see cref="Save(string)"/>.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="markup">The annotation.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range, an unknown kind, or a shape the kind does not take, such as text markup without quads
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddMarkup(int page, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(markup);
+        byte[] id = new byte[Native.AnnotIdMax];
+        WithMarkup(markup, m =>
+        {
+            fixed (byte* p = id) return Native.lp_document_add_markup(Handle, page, ref *m, p, Native.AnnotIdMax);
+        });
+        fixed (byte* p = id) return Native.Utf8(p);
+    }
+
+    /// <summary>Replaces a markup annotation's shape, style and texts; its kind, id, replies, popup and creation date
+    /// stay.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="markup">Its new shape, style and texts, of the annotation's kind.</param>
+    /// <exception cref="ArgumentException">An odd number of point coordinates.</exception>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no markup
+    /// annotation of that kind with that id on the page, or a bad shape (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetMarkup(int page, string id, Markup markup)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(markup);
+        WithMarkup(markup, m => Native.lp_document_set_markup(Handle, page, id, ref *m));
+    }
+
+    /// <summary>Sets the comment of any annotation of a page.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="contents">The comment; null or "" removes it.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void SetAnnotationContents(int page, string id, string? contents)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LeyendaException.Check(Native.lp_document_set_annot_contents(Handle, page, id, contents));
+    }
+
+    private unsafe delegate Status MarkupCall(MarkupNative* markup);
+
+    // The markup as the native struct, its arrays and strings pinned for the duration of the call.
+    private static unsafe void WithMarkup(Markup markup, MarkupCall call)
+    {
+        if (markup.Points.Length % 2 != 0)
+            throw new ArgumentException("Points must be x, y pairs.", nameof(markup));
+        var quads = new QuadNative[markup.Quads?.Count ?? 0];
+        for (int i = 0; i < quads.Length; ++i)
+        {
+            Quad q = markup.Quads![i];
+            quads[i] = new QuadNative { x0 = q.X0, y0 = q.Y0, x1 = q.X1, y1 = q.Y1, x2 = q.X2, y2 = q.Y2, x3 = q.X3, y3 = q.Y3 };
+        }
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? text = Z(markup.Text), contents = Z(markup.Contents), author = Z(markup.Author);
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)markup.Kind);
+        m.quad_count = quads.Length;
+        m.point_count = markup.Points.Length / 2;
+        m.x0 = markup.X0;
+        m.y0 = markup.Y0;
+        m.x1 = markup.X1;
+        m.y1 = markup.Y1;
+        m.r = markup.Color.R;
+        m.g = markup.Color.G;
+        m.b = markup.Color.B;
+        m.opacity = markup.Opacity;
+        m.width = markup.Width;
+        m.has_fill = markup.Fill is null ? 0 : 1;
+        if (markup.Fill is { } f)
+        {
+            m.fill_r = f.R;
+            m.fill_g = f.G;
+            m.fill_b = f.B;
+        }
+        m.line_start = (int)markup.LineStart;
+        m.line_end = (int)markup.LineEnd;
+        m.font_size = markup.FontSize;
+        using MemoryHandle points = markup.Points.Pin();
+        fixed (QuadNative* q = quads)
+        fixed (byte* t = text, c = contents, a = author)
+        {
+            m.quads = quads.Length > 0 ? q : null;
+            m.points = m.point_count > 0 ? (float*)points.Pointer : null;
+            m.text = t;
+            m.contents = c;
+            m.author = a;
+            LeyendaException.Check(call(&m));
+        }
+    }
+
+    /// <summary>
+    /// Saves the edits as an incremental update: every byte of the file stays as it was and the edits are appended, so
+    /// signatures stay valid. The file the document was opened from is appended to in place; any other path gets the
+    /// whole file. The document then stands for the file written.
+    /// </summary>
+    /// <exception cref="LeyendaException">The file the document was opened from changed on disk, or cannot be written
+    /// (<see cref="Status.IO"/>); the document takes no saves, as when repaired on open: see <see cref="SaveCopy"/>
+    /// (<see cref="Status.ReadOnly"/>).</exception>
+    public void Save(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LeyendaException.Check(Native.lp_document_save(Handle, path));
+    }
+
+    /// <summary>
+    /// Writes the document with its edits as a new file, encrypted as it is unless <paramref name="decrypt"/>; earlier
+    /// revisions are not kept. The document still stands for its own file, with the edits unsaved there.
+    /// </summary>
+    /// <exception cref="LeyendaException">The file cannot be written (<see cref="Status.IO"/>).</exception>
+    public void SaveCopy(string path, bool decrypt = false)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        LeyendaException.Check(Native.lp_document_save_copy(Handle, path, decrypt ? Native.SaveDecrypt : 0));
+    }
+
+    /// <summary>
+    /// Saves the edits as <see cref="Save(string)"/> does, to a POSIX descriptor open for writing, which stays the
+    /// caller's. With <paramref name="append"/>, the descriptor is of the file the document was opened from, whose size
+    /// must be the document's, and the update is appended; otherwise the whole file is written from offset 0.
+    /// </summary>
+    /// <exception cref="LeyendaException">The file cannot be written (<see cref="Status.IO"/>), the document takes no
+    /// saves (<see cref="Status.ReadOnly"/>), or the platform has no descriptors (<see cref="Status.Unsupported"/>,
+    /// Windows).</exception>
+    public void SaveFileDescriptor(int fd, bool append = false) =>
+        LeyendaException.Check(Native.lp_document_save_fd(Handle, fd, append ? Native.SaveAppend : 0));
+
+    /// <summary>
+    /// Runs a tool of <see cref="Leyenda.ToolsJson"/> for an AI agent. Problems with the call that the model can correct
+    /// (page out of range, missing argument) come back as a result with <see cref="ToolResult.IsError"/>.
+    /// </summary>
+    /// <param name="name">The tool's name.</param>
+    /// <param name="argumentsJson">A JSON object; null or "" for none. Unknown members are ignored.</param>
+    /// <param name="cancel">Stops the call.</param>
+    /// <exception cref="LeyendaException">An unknown tool or arguments that are not a JSON object (<see cref="Status.Argument"/>), cancellation.</exception>
+    public unsafe ToolResult CallTool(string name, string? argumentsJson = null, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        IntPtr r;
+        using (var c = new CancelRef(cancel))
+            LeyendaException.Check(Native.lp_tool_call(Handle, name, argumentsJson, c.Pointer, out r));
+        try
+        {
+            string text = Native.Utf8(Native.lp_tool_result_text(r)) ?? "";
+            void* img = Native.lp_tool_result_image(r, out nuint size, out IntPtr mime);
+            byte[]? image = img == null ? null : new ReadOnlySpan<byte>(img, checked((int)size)).ToArray();
+            return new ToolResult(text, Native.lp_tool_result_is_error(r) != 0, image, Native.Utf8(mime));
+        }
+        finally
+        {
+            Native.lp_tool_result_close(r);
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose() => Handle.Dispose();
+}

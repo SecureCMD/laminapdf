@@ -9,7 +9,7 @@
 
 #include "io/byte_source.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -183,4 +183,4 @@ std::unique_ptr<ByteSource> shareSource(std::shared_ptr<const ByteSource> src) {
     return std::make_unique<SharedSource>(std::move(src));
 }
 
-}  // namespace lamina
+}  // namespace leyenda

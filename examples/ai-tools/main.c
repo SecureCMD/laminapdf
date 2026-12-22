@@ -1,6 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
    SPDX-License-Identifier: MIT
-   lamina-mcp FILE.pdf|FOLDER ...  — MCP server over stdio: one JSON-RPC message per line in, one per line out. */
+   leyenda-mcp FILE.pdf|FOLDER ...  — MCP server over stdio: one JSON-RPC message per line in, one per line out. */
 #include "mcp.h"
 
 #include <stdio.h>
@@ -13,10 +13,10 @@
 #endif
 
 static void usage(void) {
-    fputs("usage: lamina-mcp FILE.pdf|FOLDER ...\n"
+    fputs("usage: leyenda-mcp FILE.pdf|FOLDER ...\n"
           "Serves the given PDF files (and the PDF files in the given folders) to an MCP client over stdio.\n"
           "Example client configuration:\n"
-          "  {\"mcpServers\": {\"pdf\": {\"command\": \"/path/to/lamina-mcp\", \"args\": [\"/path/to/docs\"]}}}\n",
+          "  {\"mcpServers\": {\"pdf\": {\"command\": \"/path/to/leyenda-mcp\", \"args\": [\"/path/to/docs\"]}}}\n",
           stderr);
 }
 
@@ -31,10 +31,10 @@ int main(int argc, char** argv) {
 #endif
     mcp_server* s = mcp_create((const char* const*)(argv + 1), argc - 1);
     if (!s) {
-        fputs("lamina-mcp: cannot start\n", stderr);
+        fputs("leyenda-mcp: cannot start\n", stderr);
         return 1;
     }
-    if (!mcp_file_count(s)) fputs("lamina-mcp: no PDF files to serve\n", stderr);
+    if (!mcp_file_count(s)) fputs("leyenda-mcp: no PDF files to serve\n", stderr);
     size_t cap = 1 << 16, n = 0;
     char* line = (char*)malloc(cap);
     if (!line) return 1;

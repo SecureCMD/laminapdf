@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -455,4 +455,4 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -141,4 +141,4 @@ bool Chunker::finish() {
     return flush();
 }
 
-}  // namespace lamina
+}  // namespace leyenda

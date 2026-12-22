@@ -6,5 +6,5 @@
 #include "color/display.h"
 
 struct lp_display_profile {
-    std::shared_ptr<const lamina::DisplayTransform> t;
+    std::shared_ptr<const leyenda::DisplayTransform> t;
 };

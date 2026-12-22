@@ -10,7 +10,7 @@
 #include "nav/nav.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -352,4 +352,4 @@ std::vector<FormField> readForm(Document& doc) {
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

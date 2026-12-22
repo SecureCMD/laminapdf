@@ -15,7 +15,7 @@
 #include "syntax/document.h"
 #include "syntax/filters.h"
 
-namespace lamina {
+namespace leyenda {
 
 // A Flate stream inflated on a helper thread, a few pieces ahead of the reader (decoding overlaps its use).
 class InflatePipe {
@@ -102,4 +102,4 @@ private:
     std::thread th_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

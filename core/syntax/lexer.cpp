@@ -6,7 +6,7 @@
 #include <cstring>
 #include <new>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 constexpr double kPow10[19] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8, 1e9,
@@ -285,4 +285,4 @@ void decodeHex(std::string_view raw, std::string& out) {
     if (hi >= 0) out.push_back(char(hi * 16));
 }
 
-}  // namespace lamina
+}  // namespace leyenda

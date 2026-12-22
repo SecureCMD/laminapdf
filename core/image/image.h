@@ -12,7 +12,7 @@
 #include "color/color.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct ImageLevel {
     int w = 0, h = 0;
@@ -89,4 +89,4 @@ private:
     std::unique_ptr<ColorStore> ownColor_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

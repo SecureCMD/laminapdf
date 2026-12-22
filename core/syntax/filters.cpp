@@ -16,7 +16,7 @@
 
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -432,4 +432,4 @@ void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
     data.swap(out);
 }
 
-}  // namespace lamina
+}  // namespace leyenda

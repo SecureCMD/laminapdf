@@ -10,7 +10,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -98,4 +98,4 @@ std::string infoString(Document& doc, std::string_view key);
 // The catalog's XMP metadata stream, decoded; empty when absent.
 std::string xmpMetadata(Document& doc);
 
-}  // namespace lamina
+}  // namespace leyenda

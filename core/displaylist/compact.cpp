@@ -18,7 +18,7 @@
 
 #include "displaylist/display_list.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -417,4 +417,4 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
     return {before, pd.bytes()};
 }
 
-}  // namespace lamina
+}  // namespace leyenda

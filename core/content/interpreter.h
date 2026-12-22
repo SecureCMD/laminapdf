@@ -8,7 +8,7 @@
 #include "displaylist/display_list.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 class TextSink;
 
@@ -38,4 +38,4 @@ struct InterpOptions {
 // Returns false when opt.cancel stopped it (the display list is then incomplete).
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt);
 
-}  // namespace lamina
+}  // namespace leyenda

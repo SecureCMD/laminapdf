@@ -4,7 +4,7 @@
 #pragma once
 #include <string>
 
-namespace lamina {
+namespace leyenda {
 
 struct InkStroke {
     const float* points;  // x, y pairs, page units
@@ -27,4 +27,4 @@ struct InkAppearance {
 // other than colour, line width, caps, joins and dashes are set.
 InkAppearance inkAppearance(const InkStroke* strokes, int strokeCount, const InkStyle& style);
 
-}  // namespace lamina
+}  // namespace leyenda

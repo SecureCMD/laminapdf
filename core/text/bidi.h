@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace lamina {
+namespace leyenda {
 
 enum class Bidi : uint8_t { L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON };
 
@@ -38,4 +38,4 @@ void bidiLevels(const Bidi* types, size_t n, int para, uint8_t* levels);
 // order, it gives the logical order.
 void bidiReorder(const uint8_t* levels, size_t n, uint32_t* order);
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Navigation through the C API: outline, links, named destinations, page labels and metadata.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <cmath>
 #include <cstring>
@@ -13,8 +13,8 @@
 #include "pdf_builder.h"
 #include "syntax/object.h"
 
-using namespace lamina;
-using namespace lamina::test;
+using namespace leyenda;
+using namespace leyenda::test;
 
 namespace {
 
@@ -283,7 +283,7 @@ Shot render(lp_page* pg, const lp_layers* layers) {
 TEST_CASE("nav: layers") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     lp_context_create(&co, &ctx);
     const std::string bytes = layersPdf();

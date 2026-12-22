@@ -8,7 +8,7 @@
 
 #include "syntax/crypto.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -231,4 +231,4 @@ void StandardSecurity::encrypt(Method m, uint32_t num, uint32_t gen, const uint8
     crypto::aesCbcEncrypt(aes, iv, buf.data(), padded, out.data() + 16);
 }
 
-}  // namespace lamina
+}  // namespace leyenda

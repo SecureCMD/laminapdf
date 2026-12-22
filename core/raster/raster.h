@@ -8,7 +8,7 @@
 
 #include "displaylist/display_list.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct Recolor;
 
@@ -67,4 +67,4 @@ void buildIndex(const PageDL& pd, PageIndex& ix);
 void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
                const PageIndex* ix = nullptr);
 
-}  // namespace lamina
+}  // namespace leyenda

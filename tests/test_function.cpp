@@ -13,9 +13,9 @@
 #include "gpu/gpu.h"
 #include "pdf_builder.h"
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
 
 namespace {
 

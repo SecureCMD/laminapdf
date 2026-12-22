@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // 'globals' may be null. Output: packed rows of ceil(width / 8) bytes in PDF polarity (0 = black).
 // width/height come from the page information segment (fall back to the given ones when absent).
@@ -17,4 +17,4 @@ namespace lamina {
 bool jbig2Decode(const uint8_t* data, size_t len, const uint8_t* globals, size_t globalsLen, int width, int height,
                  std::vector<uint8_t>& out);
 
-}  // namespace lamina
+}  // namespace leyenda

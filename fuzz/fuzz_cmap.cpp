@@ -7,7 +7,7 @@
 #include "font/cmap.h"
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    lamina::CMap m;
+    leyenda::CMap m;
     m.parse(data, size);
     char32_t u[8];
     for (size_t i = 0; i < size;) {

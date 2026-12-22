@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLAMINA_VIEWER=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLEYENDA_VIEWER=ON
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLAMINA_SANITIZE=address,undefined
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLEYENDA_SANITIZE=address,undefined
       - name: Build
         run: cmake --build build --parallel
       - name: Test
@@ -64,7 +64,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLAMINA_DOTNET=ON -DLAMINA_AI_TOOLS=OFF -DLAMINA_TOOLS=OFF
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLEYENDA_DOTNET=ON -DLEYENDA_AI_TOOLS=OFF -DLEYENDA_TOOLS=OFF
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
@@ -75,9 +75,9 @@ jobs:
           out=native/runtimes/${{ matrix.rid }}/native
           mkdir -p "$out"
           case "${{ matrix.rid }}" in
-            win-*) cp build/bin/Release/laminapdf.dll "$out/" ;;
-            osx-*) cp build/capi/liblaminapdf.dylib "$out/" && strip -x "$out/liblaminapdf.dylib" ;;
-            *) cp build/capi/liblaminapdf.so "$out/" && strip --strip-unneeded "$out/liblaminapdf.so" ;;
+            win-*) cp build/bin/Release/leyendapdf.dll "$out/" ;;
+            osx-*) cp build/capi/libleyendapdf.dylib "$out/" && strip -x "$out/libleyendapdf.dylib" ;;
+            *) cp build/capi/libleyendapdf.so "$out/" && strip --strip-unneeded "$out/libleyendapdf.so" ;;
           esac
       - uses: actions/upload-artifact@v4
         with:
@@ -100,9 +100,9 @@ jobs:
       - name: Pack
         shell: bash
         run: |
-          version=$(sed -n 's/^project(LaminaPDF VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
-          dotnet pack bindings/dotnet/LaminaPdf/LaminaPdf.csproj -c Release -p:Version=$version \
-            -p:LaminaNativeDir=$PWD/native -p:PackageOutputPath=$PWD/out
+          version=$(sed -n 's/^project(LeyendaPDF VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          dotnet pack bindings/dotnet/LeyendaPdf/LeyendaPdf.csproj -c Release -p:Version=$version \
+            -p:LeyendaNativeDir=$PWD/native -p:PackageOutputPath=$PWD/out
           unzip -l out/*.nupkg
       - uses: actions/upload-artifact@v4
         with:
@@ -138,8 +138,8 @@ jobs:
         run: |
           kotlinc=$(command -v kotlinc)
           if [ "$RUNNER_OS" = Windows ]; then kotlinc="$RUNNER_TEMP/kotlinc/bin/kotlinc.bat"; fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLAMINA_KOTLIN=ON -DLAMINA_AI_TOOLS=OFF -DLAMINA_TOOLS=OFF \
-            -DLAMINA_KOTLINC="$kotlinc"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLEYENDA_KOTLIN=ON -DLEYENDA_AI_TOOLS=OFF -DLEYENDA_TOOLS=OFF \
+            -DLEYENDA_KOTLINC="$kotlinc"
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test

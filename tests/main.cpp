@@ -4,7 +4,7 @@
 
 #include "check.h"
 
-namespace lamina::test {
+namespace leyenda::test {
 
 std::vector<Case>& registry() {
     static std::vector<Case> r;
@@ -20,10 +20,10 @@ void fail(const char* file, int line, const std::string& what) {
     std::fprintf(stderr, "%s:%d: failed: %s\n", file, line, what.c_str());
 }
 
-}  // namespace lamina::test
+}  // namespace leyenda::test
 
 int main(int argc, char** argv) {
-    using namespace lamina::test;
+    using namespace leyenda::test;
     const char* filter = argc > 1 ? argv[1] : nullptr;
     int run = 0, failedCases = 0;
     for (auto& c : registry()) {

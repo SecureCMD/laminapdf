@@ -29,7 +29,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace lamina {
+namespace leyenda {
 namespace {
 
 constexpr size_t kWin = 32768;
@@ -735,4 +735,4 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -28,7 +28,7 @@
 #include "syntax/lexer.h"
 #include "syntax/security.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -2329,4 +2329,4 @@ double Document::version() {
     return v;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

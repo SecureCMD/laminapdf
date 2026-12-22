@@ -8,7 +8,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -63,4 +63,4 @@ double geodesicArea(const std::vector<double>& latlon, double a, double f);
 double lengthUnitMetres(const std::string& u);
 double areaUnitSquareMetres(const std::string& u);
 
-}  // namespace lamina
+}  // namespace leyenda

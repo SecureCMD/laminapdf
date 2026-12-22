@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
-/CLaminaPDF.xcframework/
+/CLeyendaPDF.xcframework/
 /.build/
 /.swiftpm/
 /Package.resolved

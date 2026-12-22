@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 enum class ObjType : uint8_t { Null, Bool, Int, Real, Name, Str, HexStr, Arr, Dct, Ref, Strm };
 
@@ -91,4 +91,4 @@ struct Stream {
     uint32_t num = 0, gen = 0;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

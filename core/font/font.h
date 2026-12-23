@@ -20,6 +20,11 @@ struct GlyphOutline {
     std::vector<uint8_t> verbs;  // Verb values
     std::vector<float> pts;      // x,y pairs
     float bbox[4] = {0, 0, 0, 0};
+    // For glyphs drawn smaller than a pixel: the outline with each curve as its chord, every subpath closed,
+    // gives chordArea, the integral of x dy around it; curveBend is the largest second difference of the
+    // control points of its curves (how many pieces flattening makes of them). chordKnown: both are set.
+    float chordArea = 0, curveBend = 0;
+    bool chordKnown = false;
 };
 
 class FontProgram {

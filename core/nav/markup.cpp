@@ -14,6 +14,7 @@ constexpr double kMaxCoord = 1e7;
 constexpr size_t kMaxItems = size_t(1) << 16;  // quads or vertices
 constexpr double kCircleK = 0.5522847498;
 constexpr double kNoteSize = 24;
+constexpr double kFileSize = 20;
 
 // Helvetica advance widths (1/1000 em) of WinAnsi codes 32..255.
 const uint16_t kHelv[224] = {
@@ -318,6 +319,62 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
                 }
                 o.s += "S\n";
             }
+            break;
+        }
+        case MarkupKind::File: {
+            if (m.points.size() < 2 || !finite(m.points[0]) || !finite(m.points[1])) return false;
+            const double x = m.points[0], y = m.points[1] - kFileSize;
+            const float dark[3] = {0.2f, 0.2f, 0.2f};
+            o.rgb(m.color, false);
+            o.rgb(dark, true);
+            o.width(1);
+            switch (m.icon) {
+                case FileIcon::PushPin:
+                    // A round head and its needle, leaning left.
+                    o.op(x + 9.5, y + 10.5, "m"), o.op(x + 2, y + 2, "l");
+                    o.s += "S\n";
+                    ellipse(o, x + 7, y + 8, x + 19, y + 20, 0);
+                    o.s += "b\n";
+                    ellipse(o, x + 11, y + 13, x + 14, y + 16, 0);
+                    o.s += "S\n";
+                    break;
+                case FileIcon::Paperclip:
+                    // A wire bent in three loops.
+                    o.width(1.6);
+                    o.rgb(m.color, true);
+                    o.op(x + 13, y + 6, "m");
+                    o.op(x + 13, y + 15, "l");
+                    o.curve(x + 13, y + 18, x + 8, y + 18, x + 8, y + 15);
+                    o.op(x + 8, y + 4, "l");
+                    o.curve(x + 8, y, x + 16, y, x + 16, y + 4);
+                    o.op(x + 16, y + 16, "l");
+                    o.curve(x + 16, y + 21, x + 5, y + 21, x + 5, y + 16);
+                    o.op(x + 5, y + 7, "l");
+                    o.s += "S\n";
+                    break;
+                case FileIcon::Graph:
+                    // Three bars on an axis.
+                    o.op(x + 3, y + 2, "m"), o.op(x + 7, y + 2, "l"), o.op(x + 7, y + 9, "l"), o.op(x + 3, y + 9, "l");
+                    o.s += "h b\n";
+                    o.op(x + 8.5, y + 2, "m"), o.op(x + 12.5, y + 2, "l"), o.op(x + 12.5, y + 17, "l"),
+                        o.op(x + 8.5, y + 17, "l");
+                    o.s += "h b\n";
+                    o.op(x + 14, y + 2, "m"), o.op(x + 18, y + 2, "l"), o.op(x + 18, y + 12, "l"), o.op(x + 14, y + 12, "l");
+                    o.s += "h b\n";
+                    o.op(x + 1, y + 19, "m"), o.op(x + 1, y + 1, "l"), o.op(x + 19, y + 1, "l");
+                    o.s += "S\n";
+                    break;
+                case FileIcon::Tag:
+                    // A label with a pointed end and a hole.
+                    o.op(x + 1, y + 10, "m"), o.op(x + 7, y + 16, "l"), o.op(x + 19, y + 16, "l"), o.op(x + 19, y + 4, "l"),
+                        o.op(x + 7, y + 4, "l");
+                    o.s += "h b\n";
+                    ellipse(o, x + 6, y + 8.5, x + 9, y + 11.5, 0);
+                    o.s += "S\n";
+                    break;
+            }
+            o.grow(x, y);
+            o.grow(x + kFileSize, y + kFileSize);
             break;
         }
         case MarkupKind::Note: {

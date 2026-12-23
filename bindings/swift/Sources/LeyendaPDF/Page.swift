@@ -158,7 +158,9 @@ public final class Page: @unchecked Sendable {
                 opacity: a.opacity,
                 quads: a.quad_count > 0 ? readQuads { lp_annots_quads(out, i, $0, $1) } : [],
                 hasFile: flag(a.has_file), fileName: string(a.file_name),
-                fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil))
+                fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil,
+                layer: string(lp_annots_layer(out, i)),
+                markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i))))
         }
         return Annotations(handle: list, items: items)
     }

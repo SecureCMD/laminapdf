@@ -163,6 +163,10 @@ public:
     // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for
     // the intent's event (ISO 32000-2 8.11.4.4) applied.
     bool ocgHidden(uint32_t num, int intent) const;
+    // Reads the default configuration again, after an edit of /OCProperties.
+    void reloadOptionalContent() {
+        if (const Dict* root = catalog()) loadOptionalContent(root);
+    }
     // The automatic states of a configuration dictionary for an intent's event, as (group, on) pairs in the
     // order they apply. A group whose usage gives no state for any listed category is not included.
     void autoStates(const Dict* config, int intent, std::vector<std::pair<uint32_t, bool>>& out);

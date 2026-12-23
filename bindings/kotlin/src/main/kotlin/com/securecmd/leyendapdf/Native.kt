@@ -145,6 +145,12 @@ internal object Native {
         opacity: Float, name: ByteArray?, contents: ByteArray?, author: ByteArray?,
     ): ByteArray
     @JvmStatic external fun documentSetAnnotRect(handle: Long, page: Int, id: ByteArray, rect: DoubleArray)
+    @JvmStatic external fun documentSetAnnotHidden(handle: Long, page: Int, id: ByteArray, hidden: Boolean)
+    @JvmStatic external fun documentSetAnnotLayer(handle: Long, page: Int, id: ByteArray, layer: ByteArray?)
+    @JvmStatic external fun documentAddFileAnnot(
+        handle: Long, page: Int, x: Double, y: Double, data: ByteArray, fileName: ByteArray, mimeType: ByteArray?,
+        description: ByteArray?, icon: Int, color: FloatArray?, contents: ByteArray?, author: ByteArray?,
+    ): ByteArray
     @JvmStatic external fun toolCall(handle: Long, name: ByteArray, arguments: ByteArray?, cancel: Long, sink: ToolSink)
 
     @JvmStatic external fun layersClose(handle: Long)

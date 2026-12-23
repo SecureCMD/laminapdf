@@ -13,6 +13,7 @@ import com.securecmd.leyendapdf.Dither
 import com.securecmd.leyendapdf.Document
 import com.securecmd.leyendapdf.DocumentReader
 import com.securecmd.leyendapdf.FieldType
+import com.securecmd.leyendapdf.FileAttachmentIcon
 import com.securecmd.leyendapdf.FileState
 import com.securecmd.leyendapdf.Fit
 import com.securecmd.leyendapdf.FontType
@@ -903,6 +904,27 @@ private fun testPages(ctx: Context) {
         )
         doc.deleteAnnotation(0, rid)
         check(doc.undoCount == steps0 + 4, "free text and replace steps: ${doc.undoCount}")
+        // Tape, file attachments, notes in layers.
+        val tid = doc.addMarkup(0, Markup(MarkupKind.TAPE, x0 = 10.0, y0 = 10.0, x1 = 60.0, y1 = 30.0))
+        doc.setAnnotationHidden(0, tid, true)
+        val fid = doc.addFileAttachment(
+            0, 70.0, 95.0, "abc".toByteArray(), "a.txt", mimeType = "text/plain", icon = FileAttachmentIcon.TAG,
+        )
+        doc.setAnnotationLayer(0, tid, "Notes")
+        doc.layers().use { l -> check(l.layers.map { it.name } == listOf("Notes"), "note layer: ${l.layers}") }
+        doc.loadPage(0).use { page ->
+            val list = page.annotations()
+            val tape = list.first { it.name == tid }
+            check(tape.markupKind == MarkupKind.TAPE && tape.layer == "Notes", "tape: $tape")
+            check(tape.flags and Annotation.HIDDEN != 0, "tape lifted")
+            val fi = list.indexOfFirst { it.name == fid }
+            check(list[fi].type == "FileAttachment" && list[fi].fileName == "a.txt", "file: ${list[fi]}")
+            check(page.annotationFile(fi)?.decodeToString() == "abc", "file contents")
+            check(list[fi].markupKind == null, "file attachment kind")
+        }
+        doc.setAnnotationLayer(0, tid, null)
+        expectStatus(Status.ARGUMENT, "hiding an unknown annotation") { doc.setAnnotationHidden(0, "lp-none", true) }
+        expectStatus(Status.ARGUMENT, "file without a name") { doc.addFileAttachment(0, 1.0, 1.0, ByteArray(0), "") }
         // Stamps, images and stickers.
         check(Markup.standardStamps.size == 14 && Markup.standardStamps[0] == "Approved", "standard stamps")
         val approved = Markup.stamp("NotApproved", 0.0, 0.0, 90.0, 40.0)

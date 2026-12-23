@@ -558,6 +558,25 @@ else
     });
     doc.DeleteAnnotation(0, rid);
     Check(doc.UndoCount == steps0 + 4);
+    // Tape, file attachments, notes in layers.
+    string tid = doc.AddMarkup(0, new Markup(MarkupKind.Tape) { X0 = 10, Y0 = 10, X1 = 60, Y1 = 30 });
+    doc.SetAnnotationHidden(0, tid, true);
+    string fid = doc.AddFileAttachment(0, 70, 95, "abc"u8.ToArray(), "a.txt", mimeType: "text/plain",
+                                       icon: FileAttachmentIcon.Graph);
+    doc.SetAnnotationLayer(0, tid, "Notes");
+    using (PdfLayers layers = doc.Layers()) Check(layers.Count == 1 && layers[0].Name == "Notes");
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+    {
+        Annotation tape = list.First(x => x.Name == tid);
+        Check(tape.MarkupKind == MarkupKind.Tape && tape.Layer == "Notes" && tape.Flags.HasFlag(AnnotationFlags.Hidden));
+        int fi = list.ToList().FindIndex(x => x.Name == fid);
+        Check(list[fi].Type == "FileAttachment" && list[fi].FileName == "a.txt" && list[fi].MarkupKind is null);
+        Check(System.Text.Encoding.UTF8.GetString(list.FileData(fi)!) == "abc");
+    }
+    doc.SetAnnotationLayer(0, tid, null);
+    Check(Throws<LeyendaException>(() => doc.SetAnnotationHidden(0, "lp-none", true))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.AddFileAttachment(0, 1, 1, Array.Empty<byte>(), ""))?.Status == Status.Argument);
     // Stamps, images and stickers.
     Check(Markup.StandardStamps.Count == 14 && Markup.StandardStamps[0] == "Approved");
     Markup stamp = Markup.Stamp("NotApproved") with { X0 = 0, Y0 = 0, X1 = 90, Y1 = 40 };

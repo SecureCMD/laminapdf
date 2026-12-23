@@ -724,6 +724,11 @@ public struct Annotation: Sendable, Equatable {
     public var fileName: String
     /// As declared; nil when not given.
     public var fileSize: Int?
+    /// The layer (optional content) it is in; "" when none.
+    public var layer: String = ""
+    /// The kind `Document.setMarkup` takes for it (`.tape` for tape, `.replace` for a caret with struck-out text
+    /// grouped with it); nil when it is not markup of those kinds.
+    public var markupKind: MarkupKind? = nil
 }
 
 /// A file attached to the document.

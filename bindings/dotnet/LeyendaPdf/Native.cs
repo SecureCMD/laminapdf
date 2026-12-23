@@ -194,6 +194,19 @@ internal unsafe struct ImageStampNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct FileAnnotNative
+{
+    public uint size;
+    public double x, y;
+    public void* data;
+    public nuint data_size;
+    public byte* file_name, mime_type, description;
+    public int icon;
+    public float r, g, b;
+    public byte* contents, author;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct NewPage
 {
     public uint size;
@@ -955,6 +968,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_annots_get(AnnotsHandle annots, int index, ref AnnotNative annot);
     [LibraryImport(Lib)] internal static partial int lp_annots_quads(AnnotsHandle annots, int index, QuadNative* quads, int cap);
     [LibraryImport(Lib)] internal static partial long lp_annots_file(AnnotsHandle annots, int index, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static partial byte* lp_annots_layer(AnnotsHandle annots, int index);
+    [LibraryImport(Lib)] internal static partial int lp_annots_markup_kind(AnnotsHandle annots, int index);
 
     internal const int AnnotIdMax = 64;  // LP_ANNOT_ID_MAX
     internal const uint SaveAppend = 1;  // LP_SAVE_APPEND
@@ -999,6 +1014,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_image_stamp_init(ref ImageStampNative stamp);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_add_image_stamp(DocumentHandle doc, int page, ref ImageStampNative stamp,
+        byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_annot_hidden(DocumentHandle doc, int page, string id, int hidden);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_annot_layer(DocumentHandle doc, int page, string id, string? layer);
+    [LibraryImport(Lib)] internal static partial void lp_file_annot_init(ref FileAnnotNative file);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_file_annot(DocumentHandle doc, int page, ref FileAnnotNative file,
         byte* id, nuint cap);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_set_annot_rect(DocumentHandle doc, int page, string id, double x0, double y0,

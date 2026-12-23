@@ -684,7 +684,15 @@ public sealed record Annotation(string Type, double X0, double Y0, double X1, do
                                 string Subject, string Name, string Modified, string Created, string State,
                                 string StateModel, int InReplyTo, bool ReplyIsGroup, int Popup, int Parent,
                                 AnnotationFlags Flags, RgbColor? Color, float Opacity, IReadOnlyList<Quad> Quads,
-                                bool HasFile, string FileName, long FileSize);
+                                bool HasFile, string FileName, long FileSize)
+{
+    /// <summary>The layer (optional content) it is in; "" when none.</summary>
+    public string Layer { get; init; } = "";
+    /// <summary>The kind <see cref="PdfDocument.SetMarkup"/> takes for it (<see cref="LeyendaPdf.MarkupKind.Tape"/> for
+    /// tape, <see cref="LeyendaPdf.MarkupKind.Replace"/> for a caret with struck-out text grouped with it); null for
+    /// other annotations.</summary>
+    public MarkupKind? MarkupKind { get; init; }
+}
 
 /// <summary>A file attached to the document.</summary>
 /// <param name="Name">Its file name.</param>
@@ -1157,6 +1165,22 @@ public enum MarkupKind
     /// <summary>Text replaced: <see cref="Markup.Quads"/> struck out and a caret after them, one annotation for
     /// <see cref="PdfDocument.DeleteAnnotation"/>; <see cref="Markup.Text"/> is the replacement.</summary>
     Replace = 14,
+    /// <summary>Tape: an opaque strip of <see cref="Markup.Color"/> over the rectangle;
+    /// <see cref="PdfDocument.SetAnnotationHidden"/> lifts it and lays it again.</summary>
+    Tape = 15,
+}
+
+/// <summary>The icon of a file attachment annotation (<see cref="PdfDocument.AddFileAttachment"/>).</summary>
+public enum FileAttachmentIcon
+{
+    /// <summary>A push pin.</summary>
+    PushPin = 0,
+    /// <summary>A paperclip.</summary>
+    Paperclip = 1,
+    /// <summary>A graph.</summary>
+    Graph = 2,
+    /// <summary>A tag.</summary>
+    Tag = 3,
 }
 
 /// <summary>What a free text annotation is (<see cref="Markup.Intent"/>).</summary>

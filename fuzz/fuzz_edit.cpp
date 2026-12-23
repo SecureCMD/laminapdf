@@ -146,6 +146,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (ops & 2) lp_document_delete_annot(doc, page, rid);
     }
 
+    // Tape lifted and laid, a file attached (the input as its bytes), both moved into and out of a layer.
+    lp_markup_init(&m, LP_MARKUP_TAPE);
+    m.x0 = 5, m.y0 = 5, m.x1 = (ops & 64) ? 5 : 120, m.y1 = 30;
+    char tid[LP_ANNOT_ID_MAX] = "";
+    lp_document_add_markup(doc, page, &m, tid, sizeof tid);
+    lp_file_annot fa;
+    lp_file_annot_init(&fa);
+    fa.x = (ops & 128) ? 1e9 : 40, fa.y = 60;
+    fa.data = data, fa.data_size = size;
+    fa.file_name = (ops & 8) ? "f\xC3\xA9.bin" : "f.bin";
+    fa.icon = int(ops % 5);
+    char faid[LP_ANNOT_ID_MAX] = "";
+    lp_document_add_file_annot(doc, page, &fa, faid, sizeof faid);
+    if (*tid) {
+        lp_document_set_annot_hidden(doc, page, tid, int(ops & 1));
+        lp_document_set_annot_layer(doc, page, tid, (ops & 2) ? "Notes \xE2\x82\xAC" : "Notes");
+    }
+    if (*faid) lp_document_set_annot_layer(doc, page, faid, (ops & 4) ? nullptr : "Notes");
+    if ((ops & 16) && *tid) lp_document_undo(doc, nullptr);
+
     // Stamps: a standard one with a second line, an image (the input taken as a JPEG, or pixels), moved.
     lp_markup_init_stamp(&m, lp_standard_stamp(int(ops % 15)) ? lp_standard_stamp(int(ops % 15)) : "Custom");
     m.x0 = 5, m.y0 = 5, m.x1 = (ops & 64) ? 5 : 200, m.y1 = 80;

@@ -1945,6 +1945,85 @@ JNIEXPORT jbyteArray FN(documentAddImageStamp)(JNIEnv* env, jclass cls, jlong h,
     return string_of(env, id);
 }
 
+JNIEXPORT void FN(documentSetAnnotHidden)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                          jboolean hidden) {
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    lp_status s;
+    (void)cls;
+    if (failed) return;
+    s = lp_document_set_annot_hidden(PTR(lp_document, h), (int)page, i, hidden ? 1 : 0);
+    free(i);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentSetAnnotLayer)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                         jbyteArray layer) {
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    char* l;
+    lp_status s;
+    (void)cls;
+    if (failed) return;
+    l = cstring(env, layer, &failed);
+    if (failed) {
+        free(i);
+        return;
+    }
+    s = lp_document_set_annot_layer(PTR(lp_document, h), (int)page, i, l);
+    free(i);
+    free(l);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jbyteArray FN(documentAddFileAnnot)(JNIEnv* env, jclass cls, jlong h, jint page, jdouble x, jdouble y,
+                                              jbyteArray data, jbyteArray fileName, jbyteArray mimeType,
+                                              jbyteArray description, jint icon, jfloatArray color,
+                                              jbyteArray contents, jbyteArray author) {
+    lp_file_annot f;
+    char id[LP_ANNOT_ID_MAX];
+    char *fn = NULL, *mt = NULL, *de = NULL, *ct = NULL, *au = NULL;
+    jbyte* bytes = NULL;
+    int failed = 0;
+    lp_status s = LP_ERR_ARGUMENT;
+    (void)cls;
+    lp_file_annot_init(&f);
+    f.x = x, f.y = y;
+    f.icon = (int)icon;
+    if (color) {
+        if ((*env)->GetArrayLength(env, color) != 3) {
+            throw_status(env, LP_ERR_ARGUMENT);
+            return NULL;
+        }
+        (*env)->GetFloatArrayRegion(env, color, 0, 3, f.color);
+    }
+    fn = cstring(env, fileName, &failed);
+    if (!failed) mt = cstring(env, mimeType, &failed);
+    if (!failed) de = cstring(env, description, &failed);
+    if (!failed) ct = cstring(env, contents, &failed);
+    if (!failed) au = cstring(env, author, &failed);
+    if (!failed) {
+        const jsize len = (*env)->GetArrayLength(env, data);
+        bytes = (*env)->GetByteArrayElements(env, data, NULL);
+        if (!bytes) {
+            failed = 1;
+        } else {
+            f.data = bytes, f.data_size = (size_t)len;
+            f.file_name = fn, f.mime_type = mt, f.description = de, f.contents = ct, f.author = au;
+            id[0] = 0;
+            s = lp_document_add_file_annot(PTR(lp_document, h), (int)page, &f, id, sizeof id);
+            (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+        }
+    }
+    free(fn), free(mt), free(de), free(ct), free(au);
+    if (failed) return NULL;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
 JNIEXPORT void FN(documentSetAnnotRect)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
                                         jdoubleArray rect) {
     double r[4] = {0, 0, 0, 0};
@@ -2575,6 +2654,8 @@ JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
         pack_int(&p, x.has_file != 0);
         pack_long(&p, x.file_size);
         pack_list_quads(&p, annot_quads, a, i);
+        pack_string(&p, lp_annots_layer(a, i));
+        pack_int(&p, lp_annots_markup_kind(a, i));
     }
     if (s != LP_OK) {
         pack_free(&p);

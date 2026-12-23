@@ -310,6 +310,35 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(doc.undoCount, 3)
     }
 
+    func testTapeFileAttachmentsAndNoteLayers() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        var tape = Markup(kind: .tape)
+        tape.rect = PageRect(x0: 10, y0: 10, x1: 60, y1: 30)
+        tape.color = RGBColor(red: 0, green: 0, blue: 1)
+        let tid = try doc.addMarkup(page: 0, tape)
+        XCTAssertEqual(try pixel(doc, 20, 20).b, 255)
+        try doc.setAnnotationHidden(page: 0, id: tid, true)
+        XCTAssertEqual(try pixel(doc, 20, 20).r, 255)
+        var list = try doc.page(0).annotations()
+        XCTAssertEqual(list[0].markupKind, .tape)
+        XCTAssertTrue(list[0].flags.contains(.hidden))
+        try doc.setAnnotationHidden(page: 0, id: tid, false)
+        let fid = try doc.addFileAttachment(page: 0, x: 70, y: 95, data: Data("abc".utf8), fileName: "a.txt",
+                                            mimeType: "text/plain", icon: .paperclip)
+        try doc.setAnnotationLayer(page: 0, id: tid, "Notes")
+        XCTAssertEqual(try doc.layers().layers().map(\.name), ["Notes"])
+        list = try doc.page(0).annotations()
+        XCTAssertEqual(list[0].layer, "Notes")
+        let f = try XCTUnwrap(list.firstIndex { $0.name == fid })
+        XCTAssertEqual(list[f].type, "FileAttachment")
+        XCTAssertEqual(list[f].fileName, "a.txt")
+        XCTAssertEqual(try list.fileContents(at: f), Data("abc".utf8))
+        XCTAssertNil(list[f].markupKind)
+        try doc.setAnnotationLayer(page: 0, id: tid, nil)
+        XCTAssertEqual(try doc.page(0).annotations()[0].layer, "")
+        XCTAssertThrowsError(try doc.setAnnotationHidden(page: 0, id: "lp-none", true))
+    }
+
     func testStampsImagesAndStickers() throws {
         XCTAssertEqual(Markup.standardStamps.count, 14)
         XCTAssertEqual(Markup.standardStamps.first, "Approved")

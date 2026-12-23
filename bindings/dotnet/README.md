@@ -52,7 +52,8 @@ Opening a document and loading a page take an optional `ProgressHandler`.
 Pages are arranged, deleted, moved, duplicated, rotated, extracted to a new file and inserted (blank, ruled, or from
 another document; documents merged), and widened with margins beyond the page, with undo and redo. Standard and custom
 stamps, image stamps and stickers are added, moved and resized; text boxes, typewriter text and callouts take an
-alignment; text is marked as replaced or inserted.
+alignment; text is marked as replaced or inserted; tape is laid, lifted and laid again; files are attached at a point;
+annotations are put in layers.
 
 ## Building
 

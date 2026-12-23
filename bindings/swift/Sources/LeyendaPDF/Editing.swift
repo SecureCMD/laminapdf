@@ -88,6 +88,8 @@ public enum MarkupKind: Int32, Sendable {
     case caret = 13
     /// Text replaced: `quads` struck out and a caret after them, one annotation; `text` is the replacement.
     case replace = 14
+    /// Tape: an opaque strip of `color` over `rect`; `Document.setAnnotationHidden` lifts and lays it again.
+    case tape = 15
 }
 
 /// What a free text annotation is: a text box, typewriter text, or a callout (a box with a line to a point).
@@ -398,6 +400,21 @@ extension Document {
         try withOptionalCString(contents) { c in try check(lp_document_set_annot_contents(d, p, id, c)) }
     }
 
+    /// Hides or shows the annotation `id` of page `page`, of any type: tape is lifted and laid again this way. A
+    /// hidden annotation is not drawn but is still listed. One undo step.
+    public func setAnnotationHidden(page: Int, id: String, _ hidden: Bool) throws {
+        try check(lp_document_set_annot_hidden(try handle.get(), try cInt(page, "page"), id, hidden ? 1 : 0))
+    }
+
+    /// Puts the annotation `id` of page `page` in the layer named `layer`, made when the document has none of
+    /// that name (visible, listed with the document's layers); nil or "" takes it out of its layer. Hiding the
+    /// layer hides every annotation in it. One undo step.
+    public func setAnnotationLayer(page: Int, id: String, _ layer: String?) throws {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        try withOptionalCString(layer) { l in try check(lp_document_set_annot_layer(d, p, id, l)) }
+    }
+
     /// Removes the annotation `id` of page `page`, with its popup.
     public func deleteAnnotation(page: Int, id: String) throws {
         try check(lp_document_delete_annot(try handle.get(), try cInt(page, "page"), id))
@@ -605,5 +622,54 @@ public struct PageMargins: Sendable, Equatable {
     public static let zero = PageMargins(left: 0, top: 0, right: 0, bottom: 0)
     public init(left: Double = 0, top: Double = 0, right: Double = 0, bottom: Double = 0) {
         self.left = left; self.top = top; self.right = right; self.bottom = bottom
+    }
+}
+
+/// The icon of a file attachment annotation.
+public enum FileAttachmentIcon: Int32, Sendable {
+    case pushPin = 0
+    case paperclip = 1
+    case graph = 2
+    case tag = 3
+}
+
+extension Document {
+    /// Attaches `data` as the file `fileName` in an annotation of page `page`, shown as `icon` (20 x 20 page units)
+    /// with its top-left corner at (`x`, `y`); returns its id. `Annotations.fileContents(at:)` reads the file back.
+    @discardableResult
+    public func addFileAttachment(page: Int, x: Double, y: Double, data: Data, fileName: String, mimeType: String? = nil,
+                                  description: String? = nil, icon: FileAttachmentIcon = .pushPin,
+                                  color: RGBColor? = nil, contents: String? = nil,
+                                  author: String? = nil) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var f = lp_file_annot()
+        lp_file_annot_init(&f)
+        f.x = x
+        f.y = y
+        f.icon = icon.rawValue
+        if let color { f.color = (color.red, color.green, color.blue) }
+        f.data_size = data.count
+        var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        try data.withUnsafeBytes { raw in
+            f.data = raw.baseAddress
+            try fileName.withCString { n in
+                try withOptionalCString(mimeType) { mt in
+                    try withOptionalCString(description) { de in
+                        try withOptionalCString(contents) { c in
+                            try withOptionalCString(author) { a in
+                                f.file_name = n
+                                f.mime_type = mt
+                                f.description = de
+                                f.contents = c
+                                f.author = a
+                                try check(lp_document_add_file_annot(d, p, &f, &id, id.count))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 }

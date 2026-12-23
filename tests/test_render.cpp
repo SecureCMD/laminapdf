@@ -15,7 +15,9 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "pdf_builder.h"
+#include "cpu/cpu.h"
 #include "raster/raster.h"
+#include "raster/rkernels.h"
 #include "raster/separations.h"
 #include "syntax/document.h"
 
@@ -737,6 +739,15 @@ TEST_CASE("render: hostile content streams") {
     CHECK(r.ok);
 }
 
+// The CPU levels this machine runs that have a rasterizer build of their own.
+static std::vector<cpu::Level> rasterLevels() {
+    std::vector<cpu::Level> out;
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+        if (cpu::supports(l) && rk::kernels(l)) out.push_back(l);
+    std::printf("  raster: %d levels besides the portable one\n", int(out.size()));
+    return out;
+}
+
 TEST_CASE("render: SIMD kernels match the scalar reference") {
     std::string content = "0.2 w ";
     for (int i = 0; i < 25; ++i) {
@@ -753,14 +764,17 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
     for (int i = 0; i < 12; ++i) content += std::to_string(i * 8.3) + " 0 m " + std::to_string(100 - i * 6.1) + " 100 l S ";
     content += "0.9 0.5 0 rg 10 10 m 90 30 l 20 90 l h 15 15 m 85 85 l 70 10 l h f* Q";
     const std::string res = "/ExtGState << /GS0 << /ca 0.37 >> >>";
-    for (int width : {100, 333, 1000}) {
-        RenderSetup vec, ref;
-        vec.width = ref.width = width;
-        ref.simd = false;
-        Rendered a = render(onePage(content, res), vec);
-        Rendered b = render(onePage(content, res), ref);
-        CHECK(a.px == b.px);
-    }
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 333, 1000}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            ref.simd = false;
+            cpu::setLimit(l);
+            Rendered a = render(onePage(content, res), vec);
+            cpu::setLimit(cpu::kAvx2);
+            Rendered b = render(onePage(content, res), ref);
+            CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+        }
 }
 
 TEST_CASE("render: nested clips, each followed by a fill") {
@@ -796,17 +810,20 @@ TEST_CASE("render: nested clips, each followed by a fill") {
         r *= 0.985;
     }
     const std::string res = "/ExtGState << /GS0 << /ca 0.4 >> /GS1 << /ca 1 >> >>";
-    for (int width : {100, 377, 1000})
-        for (int band : {4, 16, 64}) {
-            RenderSetup vec, ref;
-            vec.width = ref.width = width;
-            vec.bandH = ref.bandH = band;
-            ref.simd = false;
-            Rendered a = render(onePage(content, res), vec);
-            Rendered b = render(onePage(content, res), ref);
-            CHECK(a.ok);
-            CHECK(a.px == b.px);
-        }
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 377, 1000})
+            for (int band : {4, 16, 64}) {
+                RenderSetup vec, ref;
+                vec.width = ref.width = width;
+                vec.bandH = ref.bandH = band;
+                ref.simd = false;
+                cpu::setLimit(l);
+                Rendered a = render(onePage(content, res), vec);
+                cpu::setLimit(cpu::kAvx2);
+                Rendered b = render(onePage(content, res), ref);
+                CHECK(a.ok);
+                CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+            }
 }
 
 TEST_CASE("render: the picture does not depend on the band height") {

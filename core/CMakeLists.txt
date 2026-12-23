@@ -8,6 +8,9 @@ add_library(leyenda_core STATIC
   syntax/document.cpp
   syntax/filters.cpp
   syntax/inflate_par.cpp
+  syntax/inflate_copy.cpp
+  syntax/inflate_copy_neon.cpp
+  syntax/inflate_copy_sse41.cpp
   syntax/lexer.cpp
   syntax/security.cpp
   syntax/writer.cpp
@@ -50,11 +53,19 @@ add_library(leyenda_core STATIC
   displaylist/compact.cpp
   raster/raster.cpp
   raster/separations.cpp
-  raster/looks.cpp)
+  raster/looks.cpp
+  raster/rkernels.cpp
+  raster/rkernels_neon.cpp
+  raster/rkernels_sse41.cpp
+  raster/rkernels_avx2.cpp)
 add_library(Leyenda::core ALIAS leyenda_core)
 # GCC and Clang build the AVX2 kernel under a target pragma; MSVC has none, so that one file gets /arch:AVX2.
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X86)$")
-  set_source_files_properties(function/intloop_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(function/intloop_avx2.cpp raster/rkernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
+# 32-bit ARM: NEON is chosen at run time, so only the NEON build is compiled for it.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armeabi.*)$" AND NOT MSVC)
+  set_source_files_properties(raster/rkernels_neon.cpp syntax/inflate_copy_neon.cpp PROPERTIES COMPILE_OPTIONS "-mfpu=neon")
 endif()
 if(APPLE)
   target_sources(leyenda_core PRIVATE gpu/gpu_metal.mm)

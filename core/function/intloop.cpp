@@ -54,7 +54,7 @@ Kernel kernel(cpu::Level l) {
 }
 
 Kernel best() {
-    Kernel k = kernel(cpu::pick(cpu::kNeon, cpu::kSse41, cpu::kAvx2));
+    Kernel k = kernel(cpu::pick(cpu::Kernel::kIntloop, cpu::kNeon, cpu::kSse41, cpu::kAvx2));
     return k ? k : scalarKernel();
 }
 

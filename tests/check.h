@@ -41,6 +41,12 @@ struct Registrar {
     do {                                                                     \
         if (!(cond)) ::leyenda::test::fail(__FILE__, __LINE__, "CHECK(" #cond ")"); \
     } while (0)
+// A check that prints what it was about when it fails.
+#define CHECK_MSG(cond, what)                                                         \
+    do {                                                                              \
+        if (!(cond)) std::fprintf(stderr, "  about: %s\n", std::string(what).c_str()); \
+        CHECK(cond);                                                                  \
+    } while (0)
 
 #define CHECK_EQ(a, b)                                                                        \
     do {                                                                                      \

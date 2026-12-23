@@ -808,10 +808,11 @@ private:
             return;
         }
         if (ss.join == 0) {
-            float c = n1x * n2x + n1y * n2y;  // cos of the angle between the normals
-            // miter length / line width = 1 / sin(phi / 2) = sqrt(2 / (1 + c))
-            if (c > -0.9999f && 2.f / (1.f + c) <= ss.miter * ss.miter) {
-                float k = hw / (1.f + c);
+            // 1 + cos of the angle between the directions (and between the normals), as |d1 + d2|^2 / 2: exact
+            // for the sharpest turns, whose miters are long. Miter length / line width = sqrt(2 / (1 + c)).
+            const float sx = d1x + d2x, sy = d1y + d2y, c1 = 0.5f * (sx * sx + sy * sy);
+            if (c1 > 0.f && 2.f <= ss.miter * ss.miter * c1) {
+                float k = hw / c1;
                 q[2] = {p.x + (n1x + n2x) * k, p.y + (n1y + n2y) * k};
                 polyPos(q, 4);
                 return;
@@ -837,14 +838,19 @@ private:
         polyPos(f, segs + 1);
     }
 
-    void strokePoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss = StrokeStyle{}) {
+    // dash: v is one dash of a dashed stroke rather than a whole subpath.
+    void strokePoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss = StrokeStyle{},
+                    bool dash = false) {
         size_t n = v.size();
         if (n == 0) return;
         bool degenerate = true;
         for (size_t i = 1; i < n && degenerate; ++i) degenerate = v[i].x == v[0].x && v[i].y == v[0].y;
-        if (degenerate) {  // zero-length subpath / dash: a dot for round and square caps (dotted lines)
+        // A zero-length subpath paints a disc with round caps and nothing with butt or square caps, whose
+        // direction is undefined (ISO 32000 8.5.3.2). A zero-length dash is a dot of dotted lines with round and
+        // square caps.
+        if (degenerate) {
             if (ss.cap == 1) disc(v[0], hw);
-            else if (ss.cap == 2) { Pt q[4] = {{v[0].x - hw, v[0].y - hw}, {v[0].x + hw, v[0].y - hw}, {v[0].x + hw, v[0].y + hw}, {v[0].x - hw, v[0].y + hw}}; polyPos(q, 4); }
+            else if (ss.cap == 2 && dash) { Pt q[4] = {{v[0].x - hw, v[0].y - hw}, {v[0].x + hw, v[0].y - hw}, {v[0].x + hw, v[0].y + hw}, {v[0].x - hw, v[0].y + hw}}; polyPos(q, 4); }
             return;
         }
         bool joins = hw > 1.f;
@@ -928,7 +934,7 @@ private:
             auto endOpen = [&] {  // the dash open at a ends at the first change
                 if (on0 && !dash_.empty()) {
                     dash_.push_back(pt(at(0, 0)));
-                    strokePoly(dash_, false, hw, ss);
+                    strokePoly(dash_, false, hw, ss, true);
                 }
                 dash_.clear();
             };
@@ -945,7 +951,7 @@ private:
                     const float e = at(q, j);
                     if (!(e < L)) break;
                     const Pt pe = pt(e);
-                    if (on) { dash_.push_back(pe); strokePoly(dash_, false, hw, ss); dash_.clear(); }
+                    if (on) { dash_.push_back(pe); strokePoly(dash_, false, hw, ss, true); dash_.clear(); }
                     else { dash_.clear(); dash_.push_back(pe); }
                     on = onAfter(j);
                     if (e > c1) break;  // past the visible part
@@ -985,7 +991,7 @@ private:
         };
         for (size_t k = 0; k + 1 < v.size(); ++k) clipped(v[k], v[k + 1]);
         if (closed) clipped(v.back(), v[0]);
-        if (on && !dash_.empty()) strokePoly(dash_, false, hw, ss);
+        if (on && !dash_.empty()) strokePoly(dash_, false, hw, ss, true);
         dash_.clear();
     }
 

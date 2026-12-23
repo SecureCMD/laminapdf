@@ -1081,7 +1081,18 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
     bool lenOk = false;
     if (const Obj* l = o.d->get("Length")) {
         const uint64_t m0 = misses_;
-        Obj lv = l->t == ObjType::Ref ? resolveRef(l->ref) : *l;
+        // A /Length is an integer. Reading the one it refers to may read another stream (an object stream that
+        // holds it), whose /Length may refer on: a few levels are allowed, then the length is searched for, so a
+        // chain of streams each giving the next as its /Length cannot exhaust the stack.
+        static thread_local int lengthDepth = 0;
+        Obj lv;
+        if (l->t != ObjType::Ref) {
+            lv = *l;
+        } else if (lengthDepth < 4) {
+            ++lengthDepth;
+            lv = resolveRef(l->ref);
+            --lengthDepth;
+        }
         if (misses_ != m0) return Obj();
         if (cut && lv.isNum() && lv.num() >= 0 && lv.num() > double(ps.end - q) &&
             lv.num() <= double(data_ + size_ - q))

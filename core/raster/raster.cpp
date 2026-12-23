@@ -2530,6 +2530,9 @@ private:
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
         tb->vpx_ = float(t.k / scale);
+        // Copies this small make a texture, as pattern cells do: a thin line widened to a pixel in each of
+        // them would cover the whole area, so thin lines keep their true coverage.
+        tb->thinFull_ = false;
         tb->avgMode_ = avgMode_;
         tb->updateSimple();
         const DL& sub = pd_.dls[dl];

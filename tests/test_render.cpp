@@ -314,6 +314,25 @@ TEST_CASE("render: image XObject with Flate and an image mask") {
     CHECK(near(m.at(80, 50), 255, 255, 255, 4));
 }
 
+TEST_CASE("render: thin lines in tiny repeated forms keep their true coverage") {
+    // A form whose square outline is 0.8 units wide in 1000, drawn 2 500 times 2 px wide: a texture. Widened to
+    // a pixel in each copy, the outlines would paint the page nearly black; their true coverage is about 0.3 %.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]",
+                                       "0 0 0 RG 0.8 w 100 100 800 800 re S");
+    std::string many;
+    for (int y = 0; y < 50; ++y)
+        for (int x = 0; x < 50; ++x)
+            many += "q 0.002 0 0 0.002 " + std::to_string(x * 2) + " " + std::to_string(y * 2) + " cm /F0 Do Q ";
+    Rendered r = render(onePage(many, "/XObject << /F0 5 0 R >>", "", {form}));
+    double sum = 0;
+    for (int y = 10; y < 90; ++y)
+        for (int x = 10; x < 90; ++x) sum += R(r.at(x, y));
+    CHECK(sum / (80 * 80) > 240);
+    // The same form drawn once, large: its outline, far thinner than a pixel, stays one pixel wide and dark.
+    Rendered one = render(onePage("q 0.1 0 0 0.1 0.5 0 cm /F0 Do Q", "/XObject << /F0 5 0 R >>", "", {form}));
+    CHECK(R(one.at(10, 50)) < 60);
+}
+
 TEST_CASE("render: form XObject drawn twice") {
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
     Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));

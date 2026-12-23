@@ -20,12 +20,6 @@
 #include "raster/raster.h"
 #include "syntax/document.h"
 
-#ifndef LEYENDA_TEST_FONT_DIR
-#define LEYENDA_TEST_FONT_DIR "fonts"
-#endif
-#ifndef LEYENDA_TEST_TMP_DIR
-#define LEYENDA_TEST_TMP_DIR "."
-#endif
 
 using namespace leyenda;
 using leyenda::test::PdfBuilder;

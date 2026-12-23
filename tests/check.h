@@ -16,12 +16,20 @@ struct Case {
 std::vector<Case>& registry();
 void fail(const char* file, int line, const std::string& what);
 
+// The substitute font directory and a writable directory for files the tests make: the environment
+// variables LEYENDA_TEST_FONT_DIR and LEYENDA_TEST_TMP_DIR, else the build's own directories when they exist
+// here, else "fonts" and "." under the working directory (a test run copied to a device).
+const char* fontDir();
+const char* tmpDir();
+
 struct Registrar {
     Registrar(const char* name, std::function<void()> fn) { registry().push_back({name, std::move(fn)}); }
 };
 
 }  // namespace leyenda::test
 
+#define LEYENDA_TEST_FONT_DIR (::leyenda::test::fontDir())
+#define LEYENDA_TEST_TMP_DIR (::leyenda::test::tmpDir())
 #define LEYENDA_CAT2(a, b) a##b
 #define LEYENDA_CAT(a, b) LEYENDA_CAT2(a, b)
 #define TEST_CASE(name)                                                                              \

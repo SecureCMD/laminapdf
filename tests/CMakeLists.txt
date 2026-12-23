@@ -21,8 +21,8 @@ add_executable(leyenda_tests
   test_pages.cpp
   test_parlex.cpp)
 target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf)
-target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR="${LEYENDA_SUBSTITUTE_FONT_DIR}"
-  LEYENDA_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR_BUILT="${LEYENDA_SUBSTITUTE_FONT_DIR}"
+  LEYENDA_TEST_TMP_DIR_BUILT="${CMAKE_CURRENT_BINARY_DIR}")
 leyenda_warnings(leyenda_tests)
 add_test(NAME leyenda_tests COMMAND leyenda_tests)
 

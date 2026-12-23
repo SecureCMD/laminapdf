@@ -21,9 +21,6 @@
 #include "syntax/lexer.h"
 #include "syntax/writer.h"
 
-#ifndef LEYENDA_TEST_FONT_DIR
-#define LEYENDA_TEST_FONT_DIR "fonts"
-#endif
 
 using namespace leyenda;
 using leyenda::test::PdfBuilder;

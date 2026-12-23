@@ -118,8 +118,9 @@ typedef enum lp_stage {
 } lp_stage;
 
 /* Called on the thread doing the work, at most about every 30 ms while a stage goes on, and once with done equal
-   to total when it ends (not when the call fails or is cancelled). done never goes back within a stage. The
-   callback must return quickly and must not call into the document or page being opened or loaded. */
+   to total when it ends (not when the call fails); not at all once the call is cancelled. done never goes back
+   within a stage. The callback must return quickly and must not call into the document or page being opened or
+   loaded. */
 typedef void (*lp_progress)(void* user, int stage, uint64_t done, uint64_t total);
 
 /* ---- document --------------------------------------------------------------------------------------- */

@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// The portable build of the rasterizer kernels and the choice among the builds.
+#include "raster/rkernels.h"
+
+namespace leyenda::rk {
+namespace {
+#include "raster/rkernels_scalar.inc"
+
+void spanOpaque(uint32_t* p, int n, uint32_t c, float a) { spanOpaqueTail(p, 0, n, c, a); }
+bool blockOpaque(uint32_t*, const float*, bool, uint32_t, float) { return false; }
+void spanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) { spanMaskedTail(p, m, 0, n, c, a); }
+bool blockMasked(uint32_t*, const uint8_t*, const float*, bool, uint32_t, float) { return false; }
+bool maskBlock(uint8_t*, const uint8_t*, const float*, bool) { return false; }
+
+const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar};
+
+}  // namespace
+
+const Kernels& portable() { return kPortable; }
+
+const Kernels* kernels(cpu::Level l) {
+    switch (l) {
+        case cpu::kScalar: return &kPortable;
+        case cpu::kNeon: return neonKernels();
+        case cpu::kSse41: return sse41Kernels();
+        case cpu::kAvx2: return avx2Kernels();
+    }
+    return nullptr;
+}
+
+const Kernels& best() {
+    for (cpu::Level l : {cpu::kAvx2, cpu::kSse41, cpu::kNeon})
+        if (l <= cpu::ceiling(cpu::Kernel::kRaster) && cpu::supports(l))
+            if (const Kernels* k = kernels(l)) return *k;
+    return kPortable;
+}
+
+}  // namespace leyenda::rk

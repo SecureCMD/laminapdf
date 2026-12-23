@@ -1843,13 +1843,6 @@ std::vector<float> annotColours(lp_document* doc, int index) {
     return out;
 }
 
-// A check that prints what it was about when it fails.
-#define CHECK_MSG(cond, what)                                     \
-    do {                                                          \
-        if (!(cond)) std::fprintf(stderr, "  about: %s\n", std::string(what).c_str()); \
-        CHECK(cond);                                              \
-    } while (0)
-
 namespace {
 
 // Page 'index' at four pixels per unit, RGBA.

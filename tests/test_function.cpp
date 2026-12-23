@@ -589,9 +589,37 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
     }
 }
 
+TEST_CASE("cpu: a per-model entry holds only its kernel on only its CPUs") {
+    const cpu::ModelCap table[] = {
+        {"GenuineIntel", 6, 0x9e, 0x9e, cpu::Kernel::kRaster, cpu::kSse41},
+        {"ARM", 0, 0xd05, 0xd05, cpu::Kernel::kIntloop, cpu::kScalar},
+    };
+    cpu::Features intel;
+    std::snprintf(intel.vendor, sizeof intel.vendor, "GenuineIntel");
+    intel.family = 6;
+    intel.model = 0x9e;
+    CHECK(cpu::capFor(intel, cpu::Kernel::kRaster, table) == cpu::kSse41);
+    CHECK(cpu::capFor(intel, cpu::Kernel::kIntloop, table) == cpu::kAvx2);
+    cpu::Features other = intel;
+    other.model = 0x9f;
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kAvx2);
+    std::snprintf(other.vendor, sizeof other.vendor, "AuthenticAMD");
+    other.model = 0x9e;
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kAvx2);
+    cpu::Features a55;
+    a55.armPart = 0xd05;
+    CHECK(cpu::capFor(a55, cpu::Kernel::kIntloop, table) == cpu::kScalar);
+    CHECK(cpu::capFor(a55, cpu::Kernel::kRaster, table) == cpu::kAvx2);
+    CHECK(cpu::capFor(cpu::Features{}, cpu::Kernel::kIntloop, table) == cpu::kAvx2);  // part unknown
+    // The limit still caps every kernel.
+    cpu::setLimit(cpu::kScalar);
+    CHECK(cpu::ceiling(cpu::Kernel::kRaster) == cpu::kScalar);
+    cpu::setLimit(cpu::kAvx2);
+}
+
 TEST_CASE("cpu: the levels found agree with the system's own report, and x86 builds have their kernels") {
     const cpu::Features& f = cpu::features();
-    std::printf("cpu: neon %d sse4.1 %d avx2 %d\n", int(f.neon), int(f.sse41), int(f.avx2));
+    std::printf("cpu: %s\n", cpu::describe(f).c_str());
 #if defined(LEYENDA_CPU_X86)
     CHECK(!f.neon);
     // Every x86 build carries the SSE4.1 and AVX2 kernels; which one runs is decided at run time.
@@ -606,11 +634,17 @@ TEST_CASE("cpu: the levels found agree with the system's own report, and x86 bui
     __builtin_cpu_init();
     CHECK(f.sse41 == (__builtin_cpu_supports("sse4.1") != 0));
     CHECK(f.avx2 == (__builtin_cpu_supports("avx2") != 0));
+    CHECK(f.ssse3 == (__builtin_cpu_supports("ssse3") != 0));
+    CHECK(f.fma == (__builtin_cpu_supports("fma") != 0));
+    CHECK(f.bmi2 == (__builtin_cpu_supports("bmi2") != 0));
+    CHECK(f.avx512 == (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                       __builtin_cpu_supports("avx512vl")));
 #endif
     if (f.avx2) CHECK(intloop::best() == intloop::avx2Kernel());
     else if (f.sse41) CHECK(intloop::best() == intloop::sse41Kernel());
 #elif defined(LEYENDA_CPU_ARM64)
     CHECK(f.neon);
+    CHECK(f.sve || !f.sve2);
     CHECK(intloop::best() == intloop::neonKernel());
 #endif
     // A cap on the level is obeyed.

@@ -18,15 +18,13 @@
 #include "raster/raster.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
+#include "raster/rkernels.h"
 
 #include "font/font.h"
 #include "image/image.h"
 
 #include <algorithm>
 #include <bit>
-#if defined(__aarch64__) || defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 #include <climits>
 #include <limits>
 #include <map>
@@ -107,18 +105,7 @@ bool visibleTiles(const ImageEntry& ie, int denom, const Mat& IM, const float r[
     return true;
 }
 
-// Source-over of straight colour c with alpha a onto an opaque destination (the page).
-inline void blendOpaque(uint32_t& d, uint32_t c, float a) {
-    if (a >= 0.996f) {
-        d = c | 0xff000000u;
-        return;
-    }
-    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
-    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
-    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
-    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
-    d = 0xff000000u | b << 16 | g << 8 | r;
-}
+#include "raster/rkernels_scalar.inc"
 
 // Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
 inline void blend(uint32_t& d, uint32_t c, float a) {
@@ -134,255 +121,6 @@ inline void blend(uint32_t& d, uint32_t c, float a) {
     d = al << 24 | b << 16 | g << 8 | r;
 }
 
-constexpr float kMinCov = 1.f / 256.f;  // coverage below this paints nothing
-
-// ---- SIMD kernels ------------------------------------------------------------------------------
-// Each kernel produces exactly what the scalar code produces (same float operations, same integer
-// rounding); the scalar path stays as the reference and is selected with RasterOptions::simd = false.
-namespace simd {
-
-#if defined(__aarch64__) || defined(__ARM_NEON)
-// Any lane set? AArch64 has a horizontal max; ARMv7 combines the two halves with a pairwise max.
-inline uint32_t anyLane(uint32x4_t v) {
-#if defined(__aarch64__)
-    return vmaxvq_u32(v);
-#else
-    const uint32x2_t m = vpmax_u32(vget_low_u32(v), vget_high_u32(v));
-    return vget_lane_u32(vpmax_u32(m, m), 0);
-#endif
-}
-
-// The low byte of each 32-bit lane replicated over the lane's 4 bytes (a 16-entry table lookup: AArch64
-// has vqtbl1q_u8, ARMv7 two 8-byte vtbl2_u8 over the same 16-byte table).
-inline uint8x16_t spreadLowByte(uint32x4_t ai, uint8x16_t spread) {
-#if defined(__aarch64__)
-    return vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread);
-#else
-    const uint8x16_t bytes = vreinterpretq_u8_u32(ai);
-    const uint8x8x2_t table = {{vget_low_u8(bytes), vget_high_u8(bytes)}};
-    return vcombine_u8(vtbl2_u8(table, vget_low_u8(spread)), vtbl2_u8(table, vget_high_u8(spread)));
-#endif
-}
-
-// floor(x) for non-negative x (the even-odd winding formula only uses |sum|). AArch64 rounds down in one
-// instruction; ARMv7 truncates and converts back, exact below 2^23 where floats are all integral.
-inline float32x4_t floorNonNegative(float32x4_t x) {
-#if defined(__aarch64__)
-    return vrndmq_f32(x);
-#else
-    const uint32x4_t large = vcgeq_f32(x, vdupq_n_f32(8388608.f));
-    const float32x4_t trunc = vcvtq_f32_s32(vcvtq_s32_f32(x));
-    return vbslq_f32(large, x, trunc);
-#endif
-}
-
-// d = (d * (256 - ai) + c * ai) >> 8 per colour channel, alpha forced opaque; every term fits 16 bits.
-inline uint8x16_t blend4(uint8x16_t d, uint8x16_t c, uint8x16_t ai) {
-    const uint16x8_t k256 = vdupq_n_u16(256);
-    uint16x8_t ail = vmovl_u8(vget_low_u8(ai)), aih = vmovl_u8(vget_high_u8(ai));
-    uint16x8_t lo = vmulq_u16(vmovl_u8(vget_low_u8(d)), vsubq_u16(k256, ail));
-    uint16x8_t hi = vmulq_u16(vmovl_u8(vget_high_u8(d)), vsubq_u16(k256, aih));
-    lo = vmlaq_u16(lo, vmovl_u8(vget_low_u8(c)), ail);
-    hi = vmlaq_u16(hi, vmovl_u8(vget_high_u8(c)), aih);
-    uint8x16_t r = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
-    return vorrq_u8(r, vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u)));
-}
-#endif
-
-// Constant alpha a (kMinCov < a < 0.996) over n pixels: blendOpaque on each.
-inline void blendSpanOpaque(uint32_t* p, int n, uint32_t c, float a) {
-    int x = 0;
-#if defined(__aarch64__) || defined(__ARM_NEON)
-    if (a < 0.996f) {
-        const uint8_t ai = uint8_t(uint32_t(a * 256.f + 0.5f));
-        const uint8x16_t cv = vreinterpretq_u8_u32(vdupq_n_u32(c)), av = vdupq_n_u8(ai);
-        for (; x + 4 <= n; x += 4)
-            vst1q_u32(p + x, vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(vld1q_u32(p + x)), cv, av)));
-    }
-#endif
-    for (; x < n; ++x) blendOpaque(p[x], c, a);
-}
-
-// 16 pixels whose running winding sums are known: coverage, threshold and blendOpaque on each.
-inline bool blendBlockOpaque(uint32_t* p, const float* sums, bool eo, uint32_t c, float alpha) {
-#if defined(__aarch64__) || defined(__ARM_NEON)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    // Replicates the low byte of each 32-bit lane over the lane's 4 bytes.
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, floorNonNegative(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        if (anyLane(paint) == 0) continue;
-        a = vmulq_f32(a, al);
-        const uint32x4_t opaque = vcgeq_f32(a, full);
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, vdupq_n_f32(256.f)), half));
-        const uint8x16_t ai8 = spreadLowByte(ai, spread);
-        const uint32x4_t d = vld1q_u32(p + i);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, ai8));
-        r = vbslq_u32(opaque, cOpaque, r);
-        vst1q_u32(p + i, vbslq_u32(paint, r, d));
-    }
-    return true;
-#else
-    (void)p; (void)sums; (void)eo; (void)c; (void)alpha;
-    return false;
-#endif
-}
-
-// As blendSpanOpaque under a clip mask m: pixel x gets alpha (a * m[x]) / 255, none where m[x] is 0.
-// ARMv7 has no vector float divide (vdivq_f32) and a reciprocal multiply is not bit-exact with the scalar
-// division, so the masked kernels stay scalar there.
-inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) {
-    int x = 0;
-#if defined(__aarch64__)
-    const float32x4_t av = vdupq_n_f32(a), k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
-    const float32x4_t half = vdupq_n_f32(0.5f), full = vdupq_n_f32(0.996f);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    for (; x + 4 <= n; x += 4) {
-        uint32_t m4;
-        memcpy(&m4, m + x, 4);
-        if (!m4) continue;
-        if (m4 == 0xffffffffu && a >= 0.9961f) { vst1q_u32(p + x, cOpaque); continue; }
-        const uint32x4_t mi = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(m4))));
-        const float32x4_t aa = vdivq_f32(vmulq_f32(av, vcvtq_f32_u32(mi)), k255);
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(aa, k256), half));
-        const uint32x4_t d = vld1q_u32(p + x);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
-        r = vbslq_u32(vcgeq_f32(aa, full), cOpaque, r);
-        vst1q_u32(p + x, vbslq_u32(vtstq_u32(mi, mi), r, d));
-    }
-#endif
-    for (; x < n; ++x)
-        if (m[x]) blendOpaque(p[x], c, a * m[x] / 255.f);
-}
-
-// As blendBlockOpaque under a clip mask m: alpha is coverage * alpha * (m / 255).
-inline bool blendBlockMasked(uint32_t* p, const uint8_t* m, const float* sums, bool eo, uint32_t c, float alpha) {
-#if defined(__aarch64__)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
-    const float32x4_t k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    const uint8x16_t m16 = vld1q_u8(m);
-    if (vmaxvq_u8(m16) == 0) return true;  // fully clipped out
-    const uint16x8_t mlo = vmovl_u8(vget_low_u8(m16)), mhi = vmovl_high_u8(m16);
-    const uint32x4_t mq[4] = {vmovl_u16(vget_low_u16(mlo)), vmovl_high_u16(mlo), vmovl_u16(vget_low_u16(mhi)),
-                              vmovl_high_u16(mhi)};
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        if (vmaxvq_u32(paint) == 0) continue;
-        a = vmulq_f32(vmulq_f32(a, al), vdivq_f32(vcvtq_f32_u32(mq[i / 4]), k255));
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, k256), half));
-        const uint32x4_t d = vld1q_u32(p + i);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
-        r = vbslq_u32(vcgeq_f32(a, full), cOpaque, r);
-        vst1q_u32(p + i, vbslq_u32(paint, r, d));
-    }
-    return true;
-#else
-    (void)p; (void)m; (void)sums; (void)eo; (void)c; (void)alpha;
-    return false;
-#endif
-}
-
-// One 16-px block of a clip mask from its running winding sums: byte = min(1, coverage) * (parent / 255) * 255
-// rounded as the scalar code rounds it (the last multiply and the + 0.5 fused), 0 where coverage is at most
-// kMinCov. q is the parent mask (nullptr: none).
-inline bool maskBlock(uint8_t* o, const uint8_t* q, const float* sums, bool eo) {
-#if defined(__aarch64__)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), k255 = vdupq_n_f32(255.f);
-    uint32x4_t out[4];
-    uint32x4_t qv[4];
-    if (q) {
-        const uint8x16_t q16 = vld1q_u8(q);
-        const uint16x8_t lo = vmovl_u8(vget_low_u8(q16)), hi = vmovl_high_u8(q16);
-        qv[0] = vmovl_u16(vget_low_u16(lo)); qv[1] = vmovl_high_u16(lo);
-        qv[2] = vmovl_u16(vget_low_u16(hi)); qv[3] = vmovl_high_u16(hi);
-    }
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        float32x4_t y = vminq_f32(one, a);
-        y = q ? vmulq_f32(y, vdivq_f32(vcvtq_f32_u32(qv[i / 4]), k255)) : vmulq_f32(y, one);
-        const uint32x4_t u = vcvtq_u32_f32(vfmaq_f32(half, y, k255));
-        out[i / 4] = vandq_u32(u, paint);
-    }
-    const uint16x8_t lo = vcombine_u16(vmovn_u32(out[0]), vmovn_u32(out[1]));
-    const uint16x8_t hi = vcombine_u16(vmovn_u32(out[2]), vmovn_u32(out[3]));
-    vst1q_u8(o, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
-    return true;
-#else
-    (void)o; (void)q; (void)sums; (void)eo;
-    return false;
-#endif
-}
-
-// Running winding sums of one 16-px accumulator block, which it zeroes. s is the sum left of the block; returns
-// the sum at its end. The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added
-// to the carry) so the scalar and NEON versions give identical sums while the carry chain is one add per 4 px.
-inline float prefix16Scalar(float* row, float s, float* sums) {
-    for (int i = 0; i < 16; i += 4) {
-        const float a = row[i], b = row[i + 1], c = row[i + 2], d = row[i + 3];
-        const float t0 = (a + 0.f) + 0.f, t1 = (a + b) + 0.f, t2 = (b + c) + (a + 0.f), t3 = (c + d) + (a + b);
-        sums[i] = s + t0; sums[i + 1] = s + t1; sums[i + 2] = s + t2; sums[i + 3] = s + t3;
-        s = sums[i + 3];
-        row[i] = row[i + 1] = row[i + 2] = row[i + 3] = 0;
-    }
-    return s;
-}
-
-inline float prefix16(float* row, float s, float* sums, bool useSimd) {
-#if defined(__aarch64__) || defined(__ARM_NEON)
-    if (useSimd) {
-        const float32x4_t z = vdupq_n_f32(0.f);
-        float32x4_t carry = vdupq_n_f32(s);
-        for (int i = 0; i < 16; i += 4) {
-            float32x4_t v = vld1q_f32(row + i);
-            v = vaddq_f32(v, vextq_f32(z, v, 3));  // a, a+b, b+c, c+d
-            v = vaddq_f32(v, vextq_f32(z, v, 2));  // a, a+b, (b+c)+a, (c+d)+(a+b)
-            v = vaddq_f32(carry, v);
-            vst1q_f32(sums + i, v);
-            vst1q_f32(row + i, z);
-            carry = vdupq_n_f32(vgetq_lane_f32(v, 3));
-        }
-        return vgetq_lane_f32(carry, 0);
-    }
-#endif
-    (void)useSimd;
-    return prefix16Scalar(row, s, sums);
-}
-
-}  // namespace simd
 
 // ---- blend modes (PDF 11.3.5) ------------------------------------------------------------------
 inline float blendSep(int mode, float cb, float cs) {
@@ -560,7 +298,7 @@ public:
         return std::min({h, y + std::max(4, bandH), (y / kDecideRows + 1) * kDecideRows});
     }
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
-        : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
+        : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), k_(opt.simd ? &rk::best() : &rk::portable()), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
         if (opt.recolor) {
             paints_ = &opt.recolor->paints;
@@ -1916,7 +1654,7 @@ private:
                 const size_t k = size_t(row) * W_ + size_t(bx0);
                 uint8_t tmp[16];
                 uint8_t* o = (a == bx0 && b == bx0 + 16) ? m + k : tmp;
-                if (!simd::maskBlock(o, pm ? pm + k : nullptr, sums, eo)) return false;
+                if (!k_->maskBlock(o, pm ? pm + k : nullptr, sums, eo)) return false;
                 toRow(row);
                 clear(row, cx, a);
                 if (o == tmp) memcpy(m + size_t(row) * W_ + a, tmp + (a - bx0), size_t(b - a));
@@ -2114,7 +1852,7 @@ private:
                         float cv = coverage(s, eo);
                         if (cv > kMinCov) span(r, cur, std::min(bx0, W_), cv);
                     }
-                    s = simd::prefix16(row + bx0, s, sums, simd_);
+                    s = k_->prefix16(row + bx0, s, sums);
                     if (!(bx1 <= W_ && block(r, bx0, sums))) {
                         for (int i = std::max(0, lo - bx0), e = std::min(16, hi - bx0); i < e; ++i) {
                             float cv = coverage(sums[i], eo);
@@ -2189,11 +1927,11 @@ private:
                 const uint8_t* m = mk + size_t(r) * W_;
                 int f0 = std::max(x0, mr.f0), f1 = std::min(x1, mr.f1);
                 if (a >= 0.9961f && f0 < f1) {  // 255 inside: what the masked blend writes there
-                    if (f0 > x0) simd::blendSpanMasked(p + x0, m + x0, f0 - x0, color, a);
+                    if (f0 > x0) k_->spanMasked(p + x0, m + x0, f0 - x0, color, a);
                     std::fill(p + f0, p + f1, color | 0xff000000u);
-                    if (x1 > f1) simd::blendSpanMasked(p + f1, m + f1, x1 - f1, color, a);
+                    if (x1 > f1) k_->spanMasked(p + f1, m + f1, x1 - f1, color, a);
                 } else if (x1 > x0) {
-                    simd::blendSpanMasked(p + x0, m + x0, x1 - x0, color, a);
+                    k_->spanMasked(p + x0, m + x0, x1 - x0, color, a);
                 }
             } else if (mk) {
                 const uint8_t* m = mk + size_t(r) * W_;
@@ -2202,7 +1940,7 @@ private:
                 uint32_t c = color | 0xff000000u;
                 for (int x = x0; x < x1; ++x) p[x] = c;
             } else if (fast && x1 > x0) {
-                simd::blendSpanOpaque(p + x0, x1 - x0, color, a);
+                k_->spanOpaque(p + x0, x1 - x0, color, a);
             } else {
                 for (int x = x0; x < x1; ++x) put(p[x], color, a);
             }
@@ -2235,8 +1973,8 @@ private:
             },
             [&](int r, int x0, const float* sums) {
                 if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
-                if (mk) return simd::blendBlockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
-                return simd::blendBlockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
+                if (mk) return k_->blockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
+                return k_->blockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
             },
             cx0, cx1);
     }
@@ -3435,6 +3173,7 @@ private:
     bool thinFull_;
     float strokeLen_ = 0;  // device length of the last emitStroke
     bool simd_;
+    const rk::Kernels* k_;  // the per-pixel kernels: the CPU's best build, or the portable one
     int Y0_ = 0, Y1_ = 0, H_ = 0, rmin_ = 0, rmax_ = -1;
     std::vector<float> acc_;
     PathScratch ps_;  // decoded compact path (one at a time)

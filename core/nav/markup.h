@@ -9,7 +9,12 @@
 
 namespace leyenda {
 
-enum class MarkupKind { Highlight, Underline, StrikeOut, Squiggly, Note, FreeText, Line, Square, Circle, Polygon, PolyLine, Stamp };
+enum class MarkupKind {
+    Highlight, Underline, StrikeOut, Squiggly, Note, FreeText, Line, Square, Circle, Polygon, PolyLine, Stamp, Caret
+};
+
+// Free text intents (/IT): a text box, typewriter text, a callout.
+enum class FreeTextIntent { Box, Typewriter, Callout };
 
 enum class LineEnd { None, OpenArrow, ClosedArrow, Circle, Square };
 
@@ -25,7 +30,17 @@ struct MarkupSpec {
     LineEnd lineStart = LineEnd::None, lineEnd = LineEnd::None;
     float fontSize = 12;
     std::string text;            // free text, stamp: the text shown, WinAnsi bytes
-};
+    FreeTextIntent intent = FreeTextIntent::Box;  // free text; a callout's line: points = its tip, then a knee
+    int align = 0;               // free text: 0 left, 1 centred, 2 right (/Q)
+};                               // caret: points = left foot, tip, right foot (or else drawn in rect)
+
+// A callout's line: its tip, its knee when given, and where it meets the text box (the middle of the side that
+// faces the point before), as x, y pairs. Empty when the spec has no tip.
+std::vector<double> calloutLine(const MarkupSpec& spec);
+
+// A caret standing on the right end of a text quad (8 numbers, as MarkupSpec::quads): left foot, tip, right
+// foot, in the quad's frame, sized by its height.
+std::vector<double> caretAfter(const double* quad);
 
 struct MarkupAppearance {
     std::string content;  // the content stream; text uses the font resource /Helv (Helvetica, WinAnsi)

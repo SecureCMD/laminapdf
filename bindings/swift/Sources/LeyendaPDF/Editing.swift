@@ -69,7 +69,8 @@ public enum MarkupKind: Int32, Sendable {
     case squiggly = 4
     /// A sticky note: `points` holds its icon's top-left corner.
     case note = 5
-    /// Text shown on the page: `rect`, `text` and `fontSize`.
+    /// Text shown on the page: `rect`, `text`, `fontSize`, `intent` and `alignment`; a callout's line: `points`
+    /// (its tip, then optionally a knee) and `lineStart`.
     case freeText = 6
     /// `points`: its two ends.
     case line = 7
@@ -83,6 +84,24 @@ public enum MarkupKind: Int32, Sendable {
     case polyline = 11
     /// `rect` and `text`.
     case stamp = 12
+    /// Text inserted: a caret after the last of `quads`; `text` is what to insert.
+    case caret = 13
+    /// Text replaced: `quads` struck out and a caret after them, one annotation; `text` is the replacement.
+    case replace = 14
+}
+
+/// What a free text annotation is: a text box, typewriter text, or a callout (a box with a line to a point).
+public enum FreeTextIntent: Int32, Sendable {
+    case box = 0
+    case typewriter = 1
+    case callout = 2
+}
+
+/// How free text lines up in its box.
+public enum FreeTextAlignment: Int32, Sendable {
+    case left = 0
+    case center = 1
+    case right = 2
 }
 
 /// How a line or polyline ends.
@@ -117,11 +136,16 @@ public struct Markup: Sendable, Equatable {
     public var lineEnd: LineEnding
     /// Free text.
     public var fontSize: Float
-    /// Free text and stamps: the text shown (drawn in Helvetica, characters outside Windows-1252 as "?").
+    /// Free text and stamps: the text shown (drawn in Helvetica, characters outside Windows-1252 as "?"); carets
+    /// and replaced text: the text to put in.
     public var text: String?
     /// The comment.
     public var contents: String?
     public var author: String?
+    /// Free text.
+    public var intent: FreeTextIntent
+    /// Free text.
+    public var alignment: FreeTextAlignment
 
     /// A markup of `kind` with its defaults: its usual colour (yellow highlights and notes, red lines and
     /// shapes, black free text), opacity 1, width 1, no fill, no line endings, font size 12 and stamp text
@@ -143,6 +167,8 @@ public struct Markup: Sendable, Equatable {
         text = m.text.map { String(cString: $0) }
         contents = m.contents.map { String(cString: $0) }
         author = m.author.map { String(cString: $0) }
+        intent = FreeTextIntent(rawValue: m.intent) ?? .box
+        alignment = FreeTextAlignment(rawValue: m.align) ?? .left
     }
 
     /// Calls `body` with the C markup, its arrays and strings kept alive for the call.
@@ -164,6 +190,8 @@ public struct Markup: Sendable, Equatable {
         m.line_start = lineStart.rawValue
         m.line_end = lineEnd.rawValue
         m.font_size = fontSize
+        m.intent = intent.rawValue
+        m.align = alignment.rawValue
         let cq = quads.map(\.c)
         return try cq.withUnsafeBufferPointer { q in
             try points.withUnsafeBufferPointer { p in

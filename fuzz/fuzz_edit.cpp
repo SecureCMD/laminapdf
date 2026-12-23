@@ -121,6 +121,31 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         lp_document_set_ink_style(doc, page, id, &style);
     }
 
+    // Free text intents and alignment; replaced and inserted text, changed, then deleted with its group.
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.x0 = 20, m.y0 = 20, m.x1 = (ops & 64) ? 20 : 120, m.y1 = 60;
+    m.intent = int(ops % 4);  // 3 is refused
+    m.align = int((ops >> 2) % 4);
+    m.points = pts;
+    m.point_count = 1 + int((ops >> 4) & 1);
+    m.line_start = int(ops % 5);
+    m.text = "Callout (\xC3\xA9)";
+    char fid[LP_ANNOT_ID_MAX] = "";
+    lp_document_add_markup(doc, page, &m, fid, sizeof fid);
+    if (*fid) lp_document_set_annot_contents(doc, page, fid, (ops & 8) ? "" : "new text \xE2\x82\xAC");
+    lp_markup_init(&m, (ops & 1) ? LP_MARKUP_REPLACE : LP_MARKUP_CARET);
+    const lp_quad rq[2] = {{10, 50, 90, 50, 90, 40, 10, 40}, {0, 0, 0, 0, 0, 0, 0, 0}};
+    m.quads = rq;
+    m.quad_count = 1 + int((ops >> 1) & 1);
+    m.text = (ops & 4) ? "replacement" : nullptr;
+    char rid[LP_ANNOT_ID_MAX] = "";
+    lp_document_add_markup(doc, page, &m, rid, sizeof rid);
+    if (*rid) {
+        m.quad_count = 1;
+        lp_document_set_markup(doc, page, rid, &m);
+        if (ops & 2) lp_document_delete_annot(doc, page, rid);
+    }
+
     // Stamps: a standard one with a second line, an image (the input taken as a JPEG, or pixels), moved.
     lp_markup_init_stamp(&m, lp_standard_stamp(int(ops % 15)) ? lp_standard_stamp(int(ops % 15)) : "Custom");
     m.x0 = 5, m.y0 = 5, m.x1 = (ops & 64) ? 5 : 200, m.y1 = 80;

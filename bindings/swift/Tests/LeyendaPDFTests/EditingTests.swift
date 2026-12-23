@@ -282,6 +282,34 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try labels(part), ["3", "4"])
     }
 
+    func testCalloutsTypewriterAndReplacedText() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        var callout = Markup(kind: .freeText)
+        XCTAssertEqual(callout.intent, .box)
+        XCTAssertEqual(callout.alignment, .left)
+        callout.intent = .callout
+        callout.rect = PageRect(x0: 50, y0: 60, x1: 95, y1: 90)
+        callout.color = RGBColor(red: 1, green: 0, blue: 0)
+        callout.width = 3
+        callout.text = "Look"
+        callout.points = [10, 10, 30, 40]
+        callout.lineStart = .openArrow
+        callout.alignment = .center
+        try doc.addMarkup(page: 0, callout)
+        XCTAssertEqual(try pixel(doc, 20, 25).r, 255)
+        XCTAssertLessThan(try pixel(doc, 20, 25).g, 80)
+        callout.points = []
+        XCTAssertThrowsError(try doc.addMarkup(page: 0, callout))
+        var replace = Markup(kind: .replace)
+        replace.quads = [Quad(x0: 10, y0: 50, x1: 60, y1: 50, x2: 60, y2: 62, x3: 10, y3: 62)]
+        replace.text = "new"
+        let id = try doc.addMarkup(page: 0, replace)
+        XCTAssertEqual(try doc.page(0).annotations().filter { $0.type == "StrikeOut" }.count, 1)
+        try doc.deleteAnnotation(page: 0, id: id)
+        XCTAssertEqual(try doc.page(0).annotations().filter { $0.type == "StrikeOut" }.count, 0)
+        XCTAssertEqual(doc.undoCount, 3)
+    }
+
     func testStampsImagesAndStickers() throws {
         XCTAssertEqual(Markup.standardStamps.count, 14)
         XCTAssertEqual(Markup.standardStamps.first, "Approved")

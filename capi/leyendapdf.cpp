@@ -286,9 +286,12 @@ struct lp_page {
         int w, h;
         bool stencil;
         int32_t mcid;
+        ImageEntry* entry;  // null when the page has no image store
     };
     std::once_flag imagesOnce;
     std::vector<ImageUse> images;
+    std::once_flag scanOnce;
+    bool scan = false;  // isScan, once worked out
     mutable std::once_flag viewportsOnce;
     mutable std::vector<MeasureViewport> viewports;
     // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
@@ -486,7 +489,8 @@ void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t
         const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
         if (c.op == Op::Image && c.a < d.mats.size()) {
             const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
-            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id});
+            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id,
+                           const_cast<ImageEntry*>(e)});
         } else if (c.op == Op::Instance && c.a < d.mats.size()) {
             collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
         }
@@ -505,23 +509,60 @@ const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
     return p->images;
 }
 
-// A scanned page: images (not masks) cover at least half of the page. Looks then act on the whole page, images
-// included, since the page's text is in them.
-bool isScan(const lp_page* page) {
-    const double* bx = page->pd.box;
-    const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
-    if (!(area > 0)) return false;
-    double covered = 0;
-    for (const lp_page::ImageUse& u : imagesOf(page)) {
-        if (u.stencil) continue;
-        const Mat& m = u.m;  // the unit square's corners on the page
-        const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
-        const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
-        const double w = std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
-        const double h = std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
-        if (w > 0 && h > 0) covered += w * h;
+// A picture rather than a scanned page of text: more than a seventh of its pixels in clear colour. Scans of text
+// are paper and ink, with hardly any; photographs and illustrations have plenty. Read from a small decode.
+bool isPicture(ImageEntry* e) {
+    const ImageLevel* l = e ? e->level(0.1f) : nullptr;
+    if (!l || l->px.empty()) return false;
+    size_t n = 0, coloured = 0;
+    const size_t step = std::max<size_t>(1, l->px.size() / 65536);
+    for (size_t i = 0; i < l->px.size(); i += step) {
+        const uint32_t v = l->px[i];
+        if ((v >> 24) < 128) continue;
+        const int r = v & 255, g = v >> 8 & 255, b = v >> 16 & 255;
+        ++n;
+        if (std::max({r, g, b}) - std::min({r, g, b}) > 60) ++coloured;
     }
-    return covered >= 0.5 * area;
+    return n && coloured * 7 > n;
+}
+
+// A scanned page: images (not masks, not pictures) cover at least half of the page. Looks then act on the whole
+// page, images included, since the page's text is in them.
+bool isScan(const lp_page* cp) {
+    lp_page* page = const_cast<lp_page*>(cp);
+    std::call_once(page->scanOnce, [page] {
+        const double* bx = page->pd.box;
+        const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
+        if (!(area > 0)) return;
+        std::vector<std::pair<double, ImageEntry*>> found;
+        double all = 0;
+        for (const lp_page::ImageUse& u : imagesOf(page)) {
+            if (u.stencil) continue;
+            const Mat& m = u.m;  // the unit square's corners on the page
+            const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
+            const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
+            const double w =
+                std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
+            const double h =
+                std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
+            if (w > 0 && h > 0) found.emplace_back(w * h, u.entry), all += w * h;
+        }
+        if (all < 0.5 * area) return;
+        // Largest first: the fewest small decodes settle it.
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::shared_lock<std::shared_mutex> lk(page->doc->use);
+        double covered = 0;
+        for (const auto& [a, e] : found) {
+            if (!isPicture(e)) covered += a;
+            else all -= a;
+            if (covered >= 0.5 * area) {
+                page->scan = true;
+                return;
+            }
+            if (all < 0.5 * area) return;
+        }
+    });
+    return page->scan;
 }
 
 // ---- what is drawn at a point
@@ -2682,9 +2723,10 @@ lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
+    // The save lock first, as a save takes it before marking the fingerprint stale.
+    std::lock_guard<std::mutex> sk(d->saveMu);
     std::lock_guard<std::mutex> lk(d->printMu);
     if (!d->printValid) {
-        std::lock_guard<std::mutex> sk(d->saveMu);
         const ByteSource& src = d->doc->source();
         const uint8_t* p = src.data();
         const uint64_t base = src.size();
@@ -2804,6 +2846,13 @@ void setPageAnnots(Document& doc, RefId pageRef, const Dict* page, uint32_t arra
 }
 
 // The annotation of 'page' named 'id' (/NM): its reference and dictionary.
+// True when the annotation is grouped with the one numbered 'num' (/IRT to it, /RT /Group).
+bool groupedWith(Document& doc, const Dict* ad, uint32_t num) {
+    const Obj* irt = ad ? ad->get("IRT") : nullptr;
+    const Obj* rt = ad ? ad->get("RT") : nullptr;
+    return irt && irt->t == ObjType::Ref && irt->ref.num == num && rt && doc.resolve(*rt).isName("Group");
+}
+
 bool findAnnot(Document& doc, const Dict* page, const char* id, Obj& ref, const Dict*& dict) {
     uint32_t arrayNum;
     for (const Obj& r : pageAnnots(doc, page, arrayNum)) {
@@ -3097,6 +3146,8 @@ lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
         for (const Obj& r : refs) {
             if (ref.t == ObjType::Ref ? same(r, ref) : doc.dictOf(r) == ad) continue;
             if (popup && same(r, *popup)) continue;
+            // Annotations grouped with it (a replace's struck-out text) go too.
+            if (ref.t == ObjType::Ref && groupedWith(doc, doc.dictOf(r), ref.ref.num)) continue;
             keep.push_back(r);
         }
         setPageAnnots(doc, pref, pd, arrayNum, keep);
@@ -3121,7 +3172,8 @@ const KindInfo kMarkupKinds[] = {
     {LP_MARKUP_NOTE, MarkupKind::Note, "Text"},                {LP_MARKUP_FREE_TEXT, MarkupKind::FreeText, "FreeText"},
     {LP_MARKUP_LINE, MarkupKind::Line, "Line"},                {LP_MARKUP_SQUARE, MarkupKind::Square, "Square"},
     {LP_MARKUP_CIRCLE, MarkupKind::Circle, "Circle"},          {LP_MARKUP_POLYGON, MarkupKind::Polygon, "Polygon"},
-    {LP_MARKUP_POLYLINE, MarkupKind::PolyLine, "PolyLine"},    {LP_MARKUP_STAMP, MarkupKind::Stamp, "Stamp"}};
+    {LP_MARKUP_POLYLINE, MarkupKind::PolyLine, "PolyLine"},    {LP_MARKUP_STAMP, MarkupKind::Stamp, "Stamp"},
+    {LP_MARKUP_CARET, MarkupKind::Caret, "Caret"},             {LP_MARKUP_REPLACE, MarkupKind::Caret, "Caret"}};
 
 const KindInfo* kindInfo(int kind) {
     for (const KindInfo& k : kMarkupKinds)
@@ -3227,7 +3279,11 @@ bool finiteColour(const float* c) { return std::isfinite(c[0]) && std::isfinite(
 
 // The core description of a markup; false when the C one is not valid.
 bool toSpec(const lp_markup* m, MarkupSpec& s, const KindInfo*& info) {
-    if (!m || m->size < sizeof(lp_markup) || !(info = kindInfo(m->kind))) return false;
+    if (!m || m->size < offsetof(lp_markup, intent) || !(info = kindInfo(m->kind))) return false;
+    const bool v2 = m->size >= sizeof(lp_markup);
+    const int intent = v2 ? m->intent : LP_FREE_TEXT_BOX, align = v2 ? m->align : LP_ALIGN_LEFT;
+    if (intent < LP_FREE_TEXT_BOX || intent > LP_FREE_TEXT_CALLOUT || align < LP_ALIGN_LEFT || align > LP_ALIGN_RIGHT)
+        return false;
     if (!finiteColour(m->color) || (m->has_fill && !finiteColour(m->fill)) || !std::isfinite(m->opacity) ||
         !std::isfinite(m->width) || m->width < 0 || !std::isfinite(m->font_size))
         return false;
@@ -3258,6 +3314,19 @@ bool toSpec(const lp_markup* m, MarkupSpec& s, const KindInfo*& info) {
     s.lineEnd = LineEnd(m->line_end);
     s.fontSize = m->font_size > 0 ? m->font_size : 12;
     if (m->text) s.text = toWinAnsi(m->text);
+    if (s.kind == MarkupKind::FreeText) {
+        s.intent = FreeTextIntent(intent);
+        s.align = align;
+        if (s.intent == FreeTextIntent::Callout) {
+            if (s.points.size() != 2 && s.points.size() != 4) return false;  // the tip, and a knee
+        } else {
+            s.points.clear();
+        }
+    }
+    if (s.kind == MarkupKind::Caret) {
+        if (s.quads.size() < 8) return false;
+        s.points = caretAfter(&s.quads[s.quads.size() - 8]);
+    }
     return true;
 }
 
@@ -3272,12 +3341,13 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
                                            ap.usesFont);
     Dict* d = newDict(mr);
     if (base) d->v.assign(base->v.begin(), base->v.end());
-    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE"});
+    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE", "CL", "RD", "IT", "Q", "Sy"});
     dictSet(*d, "Type", makeName("Annot", mr));
     dictSet(*d, "Subtype", makeName(info.subtype, mr));
     const double* bb = ap.bbox;
-    if (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Stamp || s.kind == MarkupKind::Square ||
-        s.kind == MarkupKind::Circle)
+    const bool callout = s.kind == MarkupKind::FreeText && s.intent == FreeTextIntent::Callout;
+    if (!callout && (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Stamp || s.kind == MarkupKind::Square ||
+                     s.kind == MarkupKind::Circle))
         dictSet(*d, "Rect", numArray({s.rect[0], s.rect[1], s.rect[2], s.rect[3]}, mr));
     else
         dictSet(*d, "Rect", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
@@ -3305,8 +3375,21 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
             std::snprintf(da, sizeof da, "/Helv %g Tf %g %g %g rg", double(s.fontSize), double(s.color[0]),
                           double(s.color[1]), double(s.color[2]));
             dictSet(*d, "DA", makeString(da, mr));
+            if (s.align) dictSet(*d, "Q", makeInt(s.align));
+            if (s.intent == FreeTextIntent::Typewriter) dictSet(*d, "IT", makeName("FreeTextTypeWriter", mr));
+            if (callout) {
+                dictSet(*d, "IT", makeName("FreeTextCallout", mr));
+                Array* cl = newArray(mr);
+                for (double v : calloutLine(s)) cl->v.push_back(makeReal(v));
+                dictSet(*d, "CL", makeArray(cl));
+                dictSet(*d, "LE", makeName(kLineEnds[int(s.lineStart)], mr));
+                dictSet(*d, "RD", numArray({s.rect[0] - bb[0], s.rect[1] - bb[1], bb[2] - s.rect[2], bb[3] - s.rect[3]}, mr));
+            }
             break;
         }
+        case MarkupKind::Caret:
+            dictSet(*d, "Sy", makeName("None", mr));
+            break;
         case MarkupKind::Line:
             dictSet(*d, "L", numArray({s.points[0], s.points[1], s.points[2], s.points[3]}, mr));
             break;
@@ -3338,8 +3421,9 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
     Dict* bs = newDict(mr);
     dictSet(*bs, "W", makeReal(s.width));
     dictSet(*d, "BS", makeDict(bs));
-    // Free text shows its text, which is its /Contents; other kinds carry the comment.
-    if (s.kind == MarkupKind::FreeText) {
+    // Free text shows its text, which is its /Contents; a caret's text is what to put in; other kinds carry the
+    // comment.
+    if (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Caret) {
         if (m.text && *m.text) dictSet(*d, "Contents", textObj(m.text, mr));
         else dictErase(*d, {"Contents"});
     } else if (m.contents) {
@@ -3359,8 +3443,28 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
     return d;
 }
 
+// The struck-out text of a replace: a strike-out grouped with its caret (an), drawn from the same markup.
+Dict* replaceStrike(Document& doc, const MarkupSpec& spec, const lp_markup& m, RefId pageRef, uint32_t an,
+                    const Dict* base, const std::string& id) {
+    MarkupSpec ss = spec;
+    ss.kind = MarkupKind::StrikeOut;
+    ss.points.clear();
+    ss.text.clear();
+    lp_markup sm = m;
+    sm.kind = LP_MARKUP_STRIKEOUT;
+    sm.text = nullptr;
+    sm.contents = nullptr;
+    Dict* d = buildMarkup(doc, ss, *kindInfo(LP_MARKUP_STRIKEOUT), sm, pageRef, base, id);
+    if (!d) return nullptr;
+    std::pmr::memory_resource* mr = doc.arena();
+    dictSet(*d, "IRT", makeRef(an, 0));
+    dictSet(*d, "RT", makeName("Group", mr));
+    return d;
+}
+
 // A free text annotation's description, read back from its dictionary (to draw it again with other text).
-void freeTextSpec(Document& doc, const Dict* ad, MarkupSpec& s, lp_markup& m) {
+// 'points' keeps a callout's tip and knee, which m.points then shows.
+void freeTextSpec(Document& doc, const Dict* ad, lp_markup& m, std::vector<float>& points) {
     lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
     auto nums = [&](const char* k, std::vector<double>& out) {
         out.clear();
@@ -3369,7 +3473,7 @@ void freeTextSpec(Document& doc, const Dict* ad, MarkupSpec& s, lp_markup& m) {
         if (a.t == ObjType::Arr)
             for (const Obj& v : a.a->v) out.push_back(doc.resolve(v).num());
     };
-    std::vector<double> v;
+    std::vector<double> v, v2;
     nums("Rect", v);
     if (v.size() == 4) m.x0 = v[0], m.y0 = v[1], m.x1 = v[2], m.y1 = v[3];
     nums("C", v);
@@ -3379,6 +3483,26 @@ void freeTextSpec(Document& doc, const Dict* ad, MarkupSpec& s, lp_markup& m) {
     if (const Obj* bs = ad->get("BS"); bs && doc.resolve(*bs).t == ObjType::Dct)
         if (const Obj* w = doc.resolve(*bs).d->get("W")) m.width = float(doc.resolve(*w).num(1));
     if (const Obj* ca = ad->get("CA")) m.opacity = float(doc.resolve(*ca).num(1));
+    if (const Obj* q = ad->get("Q")) m.align = int(std::clamp(doc.resolve(*q).num(0), 0.0, 2.0));
+    if (const Obj* it = ad->get("IT"); it && doc.resolve(*it).t == ObjType::Name) {
+        const std::string_view itv = doc.resolve(*it).str();
+        if (itv == "FreeTextTypeWriter") m.intent = LP_FREE_TEXT_TYPEWRITER;
+        nums("CL", v2);
+        if (itv == "FreeTextCallout" && (v2.size() == 4 || v2.size() == 6)) {
+            // The tip and knee; the end is placed again on the box, which is the rectangle less /RD.
+            m.intent = LP_FREE_TEXT_CALLOUT;
+            points.assign(v2.begin(), v2.end() - 2);
+            m.points = points.data();
+            m.point_count = int(points.size() / 2);
+            if (const Obj* le = ad->get("LE"); le && doc.resolve(*le).t == ObjType::Name)
+                for (int k = 0; k < 5; ++k)
+                    if (doc.resolve(*le).str() == kLineEnds[k]) m.line_start = k;
+        }
+    }
+    nums("RD", v2);
+    if (v2.size() == 4 && v2[0] >= 0 && v2[1] >= 0 && v2[2] >= 0 && v2[3] >= 0 && v2[0] + v2[2] < m.x1 - m.x0 &&
+        v2[1] + v2[3] < m.y1 - m.y0)
+        m.x0 += v2[0], m.y0 += v2[1], m.x1 -= v2[2], m.y1 -= v2[3];
     if (const Obj* da = ad->get("DA")) {
         const std::string t = stringBytes(doc.resolve(*da));
         const size_t tf = t.find(" Tf");
@@ -3388,7 +3512,6 @@ void freeTextSpec(Document& doc, const Dict* ad, MarkupSpec& s, lp_markup& m) {
             if (size > 0) m.font_size = float(size);
         }
     }
-    (void)s;
 }
 
 }  // namespace
@@ -3409,6 +3532,8 @@ void lp_markup_init(lp_markup* m, int kind) {
         case LP_MARKUP_NOTE: rgb(1, 0.85f, 0.25f); break;
         case LP_MARKUP_FREE_TEXT: rgb(0, 0, 0); m->width = 0; break;
         case LP_MARKUP_STAMP: rgb(0.75f, 0.1f, 0.1f); m->width = 2; m->text = "Approved"; break;
+        case LP_MARKUP_CARET:
+        case LP_MARKUP_REPLACE: rgb(0.1f, 0.35f, 0.85f); break;
         default: rgb(0.85f, 0.1f, 0.1f); break;
     }
 }
@@ -3489,6 +3614,16 @@ lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, c
         uint32_t arrayNum;
         std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
         refs.push_back(makeRef(an, 0));
+        if (m->kind == LP_MARKUP_REPLACE) {
+            std::string strike;
+            do strike = "lp-" + randomHex(8);
+            while (strike == name || findAnnot(doc, pd, strike.c_str(), r, found));
+            Dict* sd = replaceStrike(doc, spec, *m, pref, an, nullptr, strike);
+            if (!sd) return fail(LP_ERR_ARGUMENT, "the text to strike out cannot be drawn");
+            const uint32_t sn = doc.newObjectNumber();
+            doc.setObject(sn, makeDict(sd));
+            refs.push_back(makeRef(sn, 0));
+        }
         setPageAnnots(doc, pref, pd, arrayNum, refs);
         step.commit();
     }
@@ -3525,6 +3660,20 @@ lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const
         if (!sub || !sub->isName(info->subtype)) return fail(LP_ERR_ARGUMENT, "the annotation is of another kind");
         Dict* nd = buildMarkup(doc, spec, *info, *m, pref, ad, id);
         if (!nd) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
+        if (m->kind == LP_MARKUP_REPLACE) {
+            // Its struck-out text follows.
+            uint32_t arrayNum;
+            for (const Obj& r : pageAnnots(doc, pd, arrayNum)) {
+                const Dict* sd = doc.dictOf(r);
+                const Obj* st = sd ? sd->get("Subtype") : nullptr;
+                if (r.t != ObjType::Ref || !st || !st->isName("StrikeOut") || !groupedWith(doc, sd, ref.ref.num)) continue;
+                const Obj* nm = sd->get("NM");
+                const std::string sid = nm ? stringBytes(doc.resolve(*nm)) : "lp-" + randomHex(8);
+                Dict* ns = replaceStrike(doc, spec, *m, pref, ref.ref.num, sd, sid);
+                if (!ns) return fail(LP_ERR_ARGUMENT, "the text to strike out cannot be drawn");
+                doc.setObject(r.ref.num, makeDict(ns));
+            }
+        }
         doc.setObject(ref.ref.num, makeDict(nd));
         step.commit();
     }
@@ -3556,7 +3705,8 @@ lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* i
             // Its text is what it shows: drawn again.
             MarkupSpec spec;
             lp_markup m;
-            freeTextSpec(doc, ad, spec, m);
+            std::vector<float> points;
+            freeTextSpec(doc, ad, m, points);
             m.text = contents ? contents : "";
             const KindInfo* info = nullptr;
             if (!toSpec(&m, spec, info) || !(nd = buildMarkup(doc, spec, *info, m, pref, ad, id)))

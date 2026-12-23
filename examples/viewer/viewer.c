@@ -280,7 +280,7 @@ static lp_document* worker_set_document(lp_document* doc) {
 /* Viewer state                                                                                      */
 
 typedef enum Fit { FIT_PAGE, FIT_WIDTH, FIT_NONE } Fit;
-typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND } Input;
+typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND, INPUT_TEXT } Input;
 
 static struct {
     SDL_Window* window;
@@ -980,8 +980,8 @@ static void pen_commit(void) {
 
 static void clear_selection(void);
 
-/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE or _STRIKEOUT. */
-static void mark_selection(int kind) {
+/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE, _STRIKEOUT; _REPLACE or _CARET with 'text'. */
+static void mark_selection_text(int kind, const char* text) {
     if (!V.doc || V.sel_page != V.page || !have_text()) {
         message("Select some text first (Shift+drag)");
         return;
@@ -994,6 +994,7 @@ static void mark_selection(int kind) {
     lp_markup_init(&m, kind);
     m.quads = q;
     m.quad_count = count;
+    m.text = text;
     if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
         char msg[300];
         SDL_snprintf(msg, sizeof msg, "Cannot mark here: %s", lp_error_message());
@@ -1001,6 +1002,39 @@ static void mark_selection(int kind) {
         return;
     }
     clear_selection();
+}
+
+static void mark_selection(int kind) { mark_selection_text(kind, NULL); }
+
+/* The text markup an INPUT_TEXT is for: LP_MARKUP_REPLACE, LP_MARKUP_CARET, or LP_MARKUP_FREE_TEXT with
+   text_intent. */
+static int text_kind, text_intent;
+
+/* Free text in the middle of the current page: typewriter text, or a callout pointing at the page's top-left
+   quarter. */
+static void add_free_text(int intent, const char* text) {
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_document_page_box(V.doc, V.page, &b) != LP_OK) return;
+    const double cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, w = b.x1 - b.x0, h = b.y1 - b.y0;
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.intent = intent;
+    m.text = text;
+    m.x0 = cx - 90, m.y0 = cy - 20, m.x1 = cx + 90, m.y1 = cy + 20;
+    float tip[2] = {(float)(b.x0 + w / 4), (float)(b.y1 - h / 4)};
+    if (intent == LP_FREE_TEXT_CALLOUT) {
+        m.points = tip, m.point_count = 1;
+        m.line_start = LP_LINE_END_OPEN_ARROW;
+        m.color[0] = 0.8f, m.color[1] = 0.1f, m.color[2] = 0.1f;
+        m.width = 1;
+        m.has_fill = 1, m.fill[0] = 1, m.fill[1] = 1, m.fill[2] = 0.85f;
+    }
+    if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot write here: %s", lp_error_message());
+        message(msg);
+    }
 }
 
 static void pen_end(void) {
@@ -1521,10 +1555,11 @@ static void start_input(Input kind) {
     V.input = kind;
     V.input_text[0] = 0;
     if (kind == INPUT_FIND) SDL_strlcpy(V.input_text, V.query, sizeof V.input_text);
+    const bool text = kind == INPUT_FIND || kind == INPUT_TEXT;
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
                           kind == INPUT_GOTO   ? SDL_TEXTINPUT_TYPE_NUMBER
-                          : kind == INPUT_FIND ? SDL_TEXTINPUT_TYPE_TEXT
+                          : text               ? SDL_TEXTINPUT_TYPE_TEXT
                                                : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
     SDL_StartTextInputWithProperties(V.window, props);
     SDL_DestroyProperties(props);
@@ -2407,6 +2442,13 @@ static void draw(void) {
     } else if (V.input == INPUT_FIND) {
         SDL_snprintf(l2, sizeof l2, "Find: %s_", V.input_text);
         lines[n++] = l2;
+    } else if (V.input == INPUT_TEXT) {
+        SDL_snprintf(l2, sizeof l2, "%s: %s_",
+                     text_kind == LP_MARKUP_REPLACE ? "Replace with"
+                     : text_kind == LP_MARKUP_CARET ? "Insert"
+                     : text_intent == LP_FREE_TEXT_CALLOUT ? "Callout text" : "Type",
+                     V.input_text);
+        lines[n++] = l2;
     } else if (V.input == INPUT_PASSWORD) {
         char stars[128];
         const size_t len = SDL_min(SDL_strlen(V.input_text), sizeof stars - 1);
@@ -2438,6 +2480,8 @@ static void draw(void) {
             "Ctrl+C              copy the selection",
             "P                   draw: pen, highlighter, off (one page mode)",
             "Y  U  X             highlight, underline, strike out the selection",
+            "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
+            "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",
             "Ctrl+Z, Ctrl+Y, ^S  undo, redo, save the edits",
             "Shift+R, Shift+L    turn the page right, left",
             "Shift+D, Shift+Del  duplicate, delete the page",
@@ -2520,6 +2564,9 @@ static void finish_input(bool accept) {
             V.hit_page = -1;
         }
         find_next();
+    } else if (in == INPUT_TEXT) {
+        if (text_kind == LP_MARKUP_FREE_TEXT) add_free_text(text_intent, V.input_text);
+        else mark_selection_text(text_kind, V.input_text);
     } else if (in == INPUT_PASSWORD) {
         char pw[128];
         SDL_strlcpy(pw, V.input_text, sizeof pw);
@@ -2596,6 +2643,16 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_O: op = PAGE_NEW_DOTTED; break;
         case SDLK_M: op = PAGE_MARGIN; break;
         case SDLK_S: add_stamp(false); return true;
+        case SDLK_Y: case SDLK_I: case SDLK_T: case SDLK_C:
+            if (!V.doc) return true;
+            text_kind = k->key == SDLK_Y ? LP_MARKUP_REPLACE : k->key == SDLK_I ? LP_MARKUP_CARET : LP_MARKUP_FREE_TEXT;
+            text_intent = k->key == SDLK_C ? LP_FREE_TEXT_CALLOUT : LP_FREE_TEXT_TYPEWRITER;
+            if (text_kind != LP_MARKUP_FREE_TEXT && (V.sel_page != V.page || !have_text())) {
+                message("Select some text first (Shift+drag)");
+                return true;
+            }
+            start_input(INPUT_TEXT);
+            return true;
         case SDLK_K: add_stamp(true); return true;
         default: break;
         }

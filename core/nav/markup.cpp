@@ -141,7 +141,7 @@ double inset(LineEnd e, double w) {
 }
 
 void text(Out& o, const std::vector<std::string>& lines, double x, double yTop, double size, double lead, double maxW,
-          bool centre) {
+          int align) {
     o.s += "BT\n/Helv ";
     o.num(size);
     o.s += "Tf\n";
@@ -149,7 +149,7 @@ void text(Out& o, const std::vector<std::string>& lines, double x, double yTop, 
     for (const std::string& l : lines) {
         const double w = helveticaWidth(l) * size;
         o.s += "1 0 0 1 ";
-        o.num(centre ? x + (maxW - w) / 2 : x);
+        o.num(align == 1 ? x + (maxW - w) / 2 : align == 2 ? x + maxW - w : x);
         o.num(y);
         o.s += "Tm\n(";
         for (char c : l) {
@@ -163,6 +163,32 @@ void text(Out& o, const std::vector<std::string>& lines, double x, double yTop, 
 }
 
 }  // namespace
+
+std::vector<double> calloutLine(const MarkupSpec& m) {
+    if (m.points.size() < 2) return {};
+    std::vector<double> p(m.points.begin(), m.points.begin() + std::ptrdiff_t(std::min<size_t>(m.points.size(), 4)));
+    const double x0 = m.rect[0], y0 = m.rect[1], x1 = m.rect[2], y1 = m.rect[3];
+    const double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, hw = std::max((x1 - x0) / 2, 1e-9),
+                 hh = std::max((y1 - y0) / 2, 1e-9);
+    const double px = p[p.size() - 2], py = p[p.size() - 1];
+    const double dx = (px - cx) / hw, dy = (py - cy) / hh;
+    if (std::fabs(dx) >= std::fabs(dy)) p.push_back(dx < 0 ? x0 : x1), p.push_back(cy);
+    else p.push_back(cx), p.push_back(dy < 0 ? y0 : y1);
+    return p;
+}
+
+std::vector<double> caretAfter(const double* q) {
+    // lower-left, lower-right, upper-right, upper-left
+    double ux = q[2] - q[0], uy = q[3] - q[1];
+    const double ul = std::hypot(ux, uy);
+    if (ul > 0) ux /= ul, uy /= ul;
+    else ux = 1, uy = 0;
+    const double vx = q[4] - q[2], vy = q[5] - q[3];
+    const double h = std::max(std::hypot(vx, vy), 1.0);
+    const double nx = -uy, ny = ux;  // up in the quad's frame
+    const double bx = q[2] - nx * 0.15 * h, by = q[3] - ny * 0.15 * h, half = 0.25 * h;
+    return {bx - ux * half, by - uy * half, q[2] + nx * 0.55 * h, q[3] + ny * 0.55 * h, bx + ux * half, by + uy * half};
+}
 
 std::string toWinAnsi(std::string_view u) {
     std::string out;
@@ -330,6 +356,26 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
             if (!okRect()) return false;
             const double x0 = m.rect[0], y0 = m.rect[1], x1 = m.rect[2], y1 = m.rect[3];
             const bool stamp = m.kind == MarkupKind::Stamp;
+            if (!stamp && m.intent == FreeTextIntent::Callout) {
+                const std::vector<double> p = calloutLine(m);
+                if (p.size() < 4) return false;
+                for (double v : p)
+                    if (!finite(v)) return false;
+                const double lw = w > 0 ? w : 1, h = lw / 2;
+                o.rgb(m.color, true);
+                o.width(lw);
+                o.s += "1 j 1 J\n";
+                double dx = p[0] - p[2], dy = p[1] - p[3];
+                const double l = std::hypot(dx, dy);
+                if (l > 0) dx /= l, dy /= l;
+                const double in = std::min(inset(m.lineStart, lw), l / 2);
+                o.op(p[0] - dx * in, p[1] - dy * in, "m", h);
+                for (size_t i = 2; i < p.size(); i += 2) o.op(p[i], p[i + 1], "l", h);
+                o.s += "S\n";
+                o.grow(p[0], p[1], h);
+                if (m.hasFill) o.rgb(m.fill, false);
+                lineEnd(o, m.lineStart, p[0], p[1], dx, dy, lw, m.hasFill);
+            }
             if (m.hasFill) {
                 o.rgb(m.fill, false);
                 o.op(x0, y0, "m"), o.op(x1, y0, "l"), o.op(x1, y1, "l"), o.op(x0, y1, "l");
@@ -386,16 +432,45 @@ bool markupAppearance(const MarkupSpec& m, MarkupAppearance& ap) {
                         const double block = 0.72 * size + 0.35 * size + 0.72 * size2;
                         const double base1 = (y0 + y1) / 2 + block / 2 - 0.72 * size;
                         const double base2 = base1 - 0.35 * size - 0.72 * size2;
-                        text(o, lines, x0 + pad, base1 + 0.9 * size, size, size, room, true);
-                        text(o, {second}, x0 + pad, base2 + 0.9 * size2, size2, size2, room, true);
+                        text(o, lines, x0 + pad, base1 + 0.9 * size, size, size, room, 1);
+                        text(o, {second}, x0 + pad, base2 + 0.9 * size2, size2, size2, room, 1);
                     } else {
                         const double top = stamp ? (y0 + y1) / 2 + size * 0.45 + size * 0.1 : y1 - pad;
-                        text(o, lines, x0 + pad, top, size, size * 1.17, room, stamp);
+                        text(o, lines, x0 + pad, top, size, size * 1.17, room, stamp ? 1 : std::clamp(m.align, 0, 2));
                     }
                     o.s += "Q\n";
                     ap.usesFont = true;
                 }
             }
+            break;
+        }
+        case MarkupKind::Caret: {
+            double p[6];
+            if (m.points.size() == 6) {
+                std::copy(m.points.begin(), m.points.end(), p);
+            } else {
+                if (!okRect()) return false;
+                const double x0 = m.rect[0], y0 = m.rect[1], x1 = m.rect[2], y1 = m.rect[3];
+                const double q[6] = {x0, y0, (x0 + x1) / 2, y1, x1, y0};
+                std::copy(q, q + 6, p);
+            }
+            for (double v : p)
+                if (!finite(v)) return false;
+            // Sides bowed in towards the middle of the base.
+            const double mx = (p[0] + p[4]) / 2, my = (p[1] + p[5]) / 2;
+            auto bow = [&](double ax, double ay, double bx, double by, double& cx, double& cy) {
+                cx = (ax + bx) / 2 + ((mx - (ax + bx) / 2)) * 0.35;
+                cy = (ay + by) / 2 + ((my - (ay + by) / 2)) * 0.35;
+            };
+            double c1x, c1y, c2x, c2y;
+            bow(p[0], p[1], p[2], p[3], c1x, c1y);
+            bow(p[2], p[3], p[4], p[5], c2x, c2y);
+            o.rgb(m.color, false);
+            o.op(p[0], p[1], "m");
+            o.curve(c1x, c1y, c1x, c1y, p[2], p[3]);
+            o.curve(c2x, c2y, c2x, c2y, p[4], p[5]);
+            o.s += "h f\n";
+            o.grow(p[0], p[1]), o.grow(p[4], p[5]);
             break;
         }
         case MarkupKind::Square:

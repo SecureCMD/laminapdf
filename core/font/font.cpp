@@ -23,7 +23,7 @@ namespace leyenda {
 namespace {
 
 // ---------------------------------------------------------------- encodings
-// WinAnsiEncoding glyph names for 0x20..0xFF ("" = undefined).
+// WinAnsiEncoding glyph names for 0x20..0xFF. Codes it leaves unused show a bullet (ISO 32000-2 Annex D.2).
 const char* const kWinAnsi[224] = {
     "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quotesingle", "parenleft",
     "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four",
@@ -33,10 +33,10 @@ const char* const kWinAnsi[224] = {
     "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
     "braceleft", "bar", "braceright", "asciitilde", "bullet",
     // 0x80
-    "Euro", "", "quotesinglbase", "florin", "quotedblbase", "ellipsis", "dagger", "daggerdbl", "circumflex",
-    "perthousand", "Scaron", "guilsinglleft", "OE", "", "Zcaron", "", "", "quoteleft", "quoteright", "quotedblleft",
-    "quotedblright", "bullet", "endash", "emdash", "tilde", "trademark", "scaron", "guilsinglright", "oe", "",
-    "zcaron", "Ydieresis",
+    "Euro", "bullet", "quotesinglbase", "florin", "quotedblbase", "ellipsis", "dagger", "daggerdbl", "circumflex",
+    "perthousand", "Scaron", "guilsinglleft", "OE", "bullet", "Zcaron", "bullet", "bullet", "quoteleft", "quoteright",
+    "quotedblleft", "quotedblright", "bullet", "endash", "emdash", "tilde", "trademark", "scaron", "guilsinglright",
+    "oe", "bullet", "zcaron", "Ydieresis",
     // 0xA0
     "space", "exclamdown", "cent", "sterling", "currency", "yen", "brokenbar", "section", "dieresis", "copyright",
     "ordfeminine", "guillemotleft", "logicalnot", "hyphen", "registered", "macron", "degree", "plusminus",

@@ -1097,8 +1097,15 @@ enum {
     LP_MARKUP_CIRCLE = 9,    /* rectangle: the ellipse inscribed in it                                       */
     LP_MARKUP_POLYGON = 10,  /* points: the vertices (3 or more)                                             */
     LP_MARKUP_POLYLINE = 11, /* points: the vertices (2 or more)                                             */
-    LP_MARKUP_STAMP = 12     /* rectangle and text                                                           */
+    LP_MARKUP_STAMP = 12,    /* rectangle and text                                                           */
+    LP_MARKUP_CARET = 13,    /* text inserted: a caret after the last of quads; text: what to insert          */
+    LP_MARKUP_REPLACE = 14   /* text replaced: quads struck out and a caret after them, grouped (one          */
+                             /* annotation for lp_document_delete_annot); text: the replacement               */
 };
+/* Free text intents (lp_markup.intent). A callout's line: points holds its tip (where line_start is drawn) and
+   optionally a knee; it meets the text box in the middle of the side facing the point before. */
+enum { LP_FREE_TEXT_BOX = 0, LP_FREE_TEXT_TYPEWRITER = 1, LP_FREE_TEXT_CALLOUT = 2 };
+enum { LP_ALIGN_LEFT = 0, LP_ALIGN_CENTER = 1, LP_ALIGN_RIGHT = 2 };
 enum { LP_LINE_END_NONE = 0, LP_LINE_END_OPEN_ARROW, LP_LINE_END_CLOSED_ARROW, LP_LINE_END_CIRCLE, LP_LINE_END_SQUARE };
 
 typedef struct lp_markup {
@@ -1116,14 +1123,17 @@ typedef struct lp_markup {
     float fill[3];
     int line_start, line_end; /* LP_LINE_END_*, lines and polylines                                          */
     float font_size;         /* free text                                                                    */
-    const char* text;        /* free text and stamp: the text shown (UTF-8; drawn in Helvetica, characters   */
-                             /* outside Windows-1252 as '?')                                                 */
+    const char* text;        /* free text, stamp: the text shown (UTF-8; drawn in Helvetica, characters      */
+                             /* outside Windows-1252 as '?'); caret, replace: the text to put in (its comment) */
     const char* contents;    /* the comment (UTF-8), or NULL                                                 */
     const char* author;      /* or NULL                                                                      */
+    int intent;              /* free text: LP_FREE_TEXT_*                                                     */
+    int align;               /* free text: LP_ALIGN_*                                                         */
 } lp_markup;
 
-/* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text),
-   opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved". */
+/* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text, blue
+   carets), opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved", a left-aligned text
+   box. A markup whose size ends before intent (an older caller) is taken as a left-aligned text box. */
 LP_API void lp_markup_init(lp_markup* markup, int kind);
 /* Stamps. A stamp shows its text's first line as large as its rectangle allows and a second line, if any (who,
    when), smaller under it; its /Name is the first line without spaces, so "Not Approved" makes the standard

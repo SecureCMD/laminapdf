@@ -170,6 +170,38 @@ TEST_CASE("fonts: substitutes that are not available, a composite font without a
     CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));  // fixed pitch by its flags
 }
 
+TEST_CASE("fonts: codes WinAnsiEncoding leaves unused show a bullet") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Contents 4 0 R "
+          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+          "/Encoding /WinAnsiEncoding >> >> >> >>");
+    b.add(streamObj("", "BT /F1 16 Tf 2 4 Td <818D8F909D95> Tj ET"));
+    Doc d(b.build(), LEYENDA_TEST_FONT_DIR);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(d.doc, 0, nullptr, &page) == LP_OK);
+    if (!page) return;
+    lp_text* t = nullptr;
+    CHECK(lp_page_text(page, &t) == LP_OK);
+    char buf[64] = {};
+    lp_text_utf8(t, 0, lp_text_count(t), buf, sizeof buf);
+    CHECK_EQ(std::string(buf), std::string("\u2022\u2022\u2022\u2022\u2022\u2022"));
+    lp_text_close(t);
+    // Each drawn: a dark dot in the middle of its advance.
+    std::vector<uint8_t> px(40 * 20 * 4);
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 20};
+    for (int i = 0; i < 6; ++i) rp.matrix[i] = m[i];
+    lp_bitmap bm = {px.data(), 40, 20, 40 * 4, LP_RGBA8};
+    CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    int dark = 0;
+    for (size_t i = 0; i < px.size(); i += 4) dark += px[i] < 128;
+    CHECK(dark >= 6);
+    lp_page_close(page);
+}
+
 TEST_CASE("fonts: many pages sharing resources, cancellation, arguments and threads") {
     PdfBuilder b;
     const int pages = 300;

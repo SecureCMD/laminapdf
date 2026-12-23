@@ -141,7 +141,10 @@ enum class MarkupKind(
     /** A sticky note: [Markup.points] holds its icon's top-left corner. */
     NOTE(5, Rgb(1f, 0.85f, 0.25f)),
 
-    /** Text shown on the page: the rectangle, [Markup.text] and [Markup.fontSize]. */
+    /**
+     * Text shown on the page: the rectangle, [Markup.text], [Markup.fontSize], [Markup.intent] and
+     * [Markup.alignment]; a callout's line: [Markup.points] (its tip, then optionally a knee) and [Markup.lineStart].
+     */
     FREE_TEXT(6, Rgb(0f, 0f, 0f), 0f),
 
     /** A line: [Markup.points] holds its two ends. */
@@ -161,7 +164,31 @@ enum class MarkupKind(
 
     /** A stamp: the rectangle and [Markup.text]. */
     STAMP(12, Rgb(0.75f, 0.1f, 0.1f), 2f),
+
+    /** Text inserted: a caret after the last of [Markup.quads]; [Markup.text] is what to insert. */
+    CARET(13, Rgb(0.1f, 0.35f, 0.85f)),
+
+    /**
+     * Text replaced: [Markup.quads] struck out and a caret after them, one annotation for
+     * [Document.deleteAnnotation]; [Markup.text] is the replacement.
+     */
+    REPLACE(14, Rgb(0.1f, 0.35f, 0.85f)),
 }
+
+/** What a free text annotation is ([Markup.intent]). */
+enum class FreeTextIntent {
+    /** A text box. */
+    BOX,
+
+    /** Typewriter text. */
+    TYPEWRITER,
+
+    /** A box with a line to a point. */
+    CALLOUT,
+}
+
+/** How free text lines up in its box ([Markup.alignment]). */
+enum class FreeTextAlignment { LEFT, CENTER, RIGHT }
 
 private val RED get() = Rgb(0.85f, 0.1f, 0.1f)
 
@@ -196,9 +223,12 @@ enum class LineEnding {
  * @property fill shapes, closed line endings and free text are filled with it; null for none
  * @property lineStart lines and polylines (also [lineEnd])
  * @property fontSize free text
- * @property text free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?')
+ * @property text free text and stamps: the text shown (drawn in Helvetica; characters outside Windows-1252 as '?');
+ *   carets and replaced text: the text to put in
  * @property contents the comment, or null
  * @property author or null
+ * @property intent free text: a box, typewriter text or a callout
+ * @property alignment free text
  */
 data class Markup(
     val kind: MarkupKind,
@@ -218,6 +248,8 @@ data class Markup(
     val text: String? = if (kind == MarkupKind.STAMP) "Approved" else null,
     val contents: String? = null,
     val author: String? = null,
+    val intent: FreeTextIntent = FreeTextIntent.BOX,
+    val alignment: FreeTextAlignment = FreeTextAlignment.LEFT,
 ) {
     init {
         require(points.size % 2 == 0) { "points must be x, y pairs" }
@@ -228,16 +260,18 @@ data class Markup(
             points.contentEquals(other.points) && x0 == other.x0 && y0 == other.y0 && x1 == other.x1 &&
             y1 == other.y1 && color == other.color && opacity == other.opacity && width == other.width &&
             fill == other.fill && lineStart == other.lineStart && lineEnd == other.lineEnd &&
-            fontSize == other.fontSize && text == other.text && contents == other.contents && author == other.author
+            fontSize == other.fontSize && text == other.text && contents == other.contents && author == other.author &&
+            intent == other.intent && alignment == other.alignment
 
     override fun hashCode(): Int =
         listOf(kind, quads, points.contentHashCode(), x0, y0, x1, y1, color, opacity, width, fill, lineStart, lineEnd,
-            fontSize, text, contents, author).hashCode()
+            fontSize, text, contents, author, intent, alignment).hashCode()
 
     override fun toString() =
         "Markup(kind=$kind, quads=$quads, points=${points.contentToString()}, x0=$x0, y0=$y0, x1=$x1, y1=$y1, " +
             "color=$color, opacity=$opacity, width=$width, fill=$fill, lineStart=$lineStart, lineEnd=$lineEnd, " +
-            "fontSize=$fontSize, text=$text, contents=$contents, author=$author)"
+            "fontSize=$fontSize, text=$text, contents=$contents, author=$author, intent=$intent, " +
+            "alignment=$alignment)"
 
     companion object {
         /** A markup of [kind] with the kind's defaults. */
@@ -262,7 +296,8 @@ data class Markup(
         }
     }
 
-    internal fun ints() = intArrayOf(kind.code, if (fill != null) 1 else 0, lineStart.ordinal, lineEnd.ordinal)
+    internal fun ints() =
+        intArrayOf(kind.code, if (fill != null) 1 else 0, lineStart.ordinal, lineEnd.ordinal, intent.ordinal, alignment.ordinal)
 
     internal fun quadValues(): DoubleArray {
         val v = DoubleArray(quads.size * 8)

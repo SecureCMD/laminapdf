@@ -1119,6 +1119,8 @@ public sealed class PdfDocument : IDisposable
         m.line_start = (int)markup.LineStart;
         m.line_end = (int)markup.LineEnd;
         m.font_size = markup.FontSize;
+        m.intent = (int)markup.Intent;
+        m.align = (int)markup.Alignment;
         using MemoryHandle points = markup.Points.Pin();
         fixed (QuadNative* q = quads)
         fixed (byte* t = text, c = contents, a = author)

@@ -541,6 +541,23 @@ else
     Check(doc.GetPageMargins(2) == new PageMargins(Right: 15));
     Check(Throws<LeyendaException>(() => doc.SetPageMargins(2, new PageMargins(Left: -1)))?.Status == Status.Argument);
     doc.SetPageMargins(2, PageMargins.Zero);
+    // Callouts, typewriter text, replaced text.
+    Markup callout = new Markup(MarkupKind.FreeText)
+    {
+        X0 = 50, Y0 = 60, X1 = 95, Y1 = 90, Text = "Look", Points = new float[] { 10, 10 },
+        LineStart = LineEnding.OpenArrow, Intent = FreeTextIntent.Callout, Alignment = FreeTextAlignment.Right,
+    };
+    Check(new Markup(MarkupKind.FreeText).Intent == FreeTextIntent.Box);
+    int steps0 = doc.UndoCount;
+    doc.AddMarkup(0, callout);
+    doc.AddMarkup(0, callout with { Intent = FreeTextIntent.Typewriter, Points = default });
+    Check(Throws<LeyendaException>(() => doc.AddMarkup(0, callout with { Points = default }))?.Status == Status.Argument);
+    string rid = doc.AddMarkup(0, new Markup(MarkupKind.Replace)
+    {
+        Quads = new[] { new Quad(10, 50, 60, 50, 60, 62, 10, 62) }, Text = "new",
+    });
+    doc.DeleteAnnotation(0, rid);
+    Check(doc.UndoCount == steps0 + 4);
     // Stamps, images and stickers.
     Check(Markup.StandardStamps.Count == 14 && Markup.StandardStamps[0] == "Approved");
     Markup stamp = Markup.Stamp("NotApproved") with { X0 = 0, Y0 = 0, X1 = 90, Y1 = 40 };

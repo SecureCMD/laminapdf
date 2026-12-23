@@ -308,7 +308,46 @@ struct PageDL {
     struct OcTerm {
         enum Policy : uint8_t { One, AnyOn, AllOn, AnyOff, AllOff } policy = One;
         std::vector<uint32_t> groups;  // object numbers of the optional content groups
+        // A membership dictionary's visibility expression (/VE), in prefix order; when present it decides
+        // instead of groups and policy.
+        struct Ve {
+            enum Op : uint8_t { Group, And, Or, Not } op = Group;
+            uint16_t n = 0;      // operands of And/Or (Not has one)
+            uint32_t group = 0;  // Group: the object number
+        };
+        std::vector<Ve> ve;
     };
+    // Whether content under 'term' is visible, given which groups are on.
+    template <class IsOn>
+    static bool ocVisible(const OcTerm& t, IsOn&& on) {
+        if (!t.ve.empty()) {
+            size_t at = 0;
+            return veValue(t.ve, at, on);
+        }
+        if (t.groups.empty()) return true;
+        bool any = false, all = true;
+        for (uint32_t g : t.groups) {
+            const bool v = on(g);
+            any |= v;
+            all &= v;
+        }
+        return t.policy == OcTerm::AllOn    ? all
+               : t.policy == OcTerm::AnyOff ? !all
+               : t.policy == OcTerm::AllOff ? !any
+                                            : any;
+    }
+    template <class IsOn>
+    static bool veValue(const std::vector<OcTerm::Ve>& v, size_t& at, IsOn& on) {
+        const OcTerm::Ve& x = v[at++];
+        if (x.op == OcTerm::Ve::Group) return on(x.group);
+        if (x.op == OcTerm::Ve::Not) return !veValue(v, at, on);
+        bool r = x.op == OcTerm::Ve::And;
+        for (uint16_t k = 0; k < x.n; ++k) {  // every operand is read, to move past it
+            const bool b = veValue(v, at, on);
+            r = x.op == OcTerm::Ve::And ? r && b : r || b;
+        }
+        return r;
+    }
     std::vector<std::vector<OcTerm>> ocgTerms;
     // Overprint (11.7.4): set somewhere on the page (ExtGState OP or op true), and the spot colorants the page
     // uses (Separation and DeviceN names other than the process ones, All and None), each with its process
@@ -329,23 +368,11 @@ struct PageDL {
     void ocgState(IsOn&& on, std::vector<uint8_t>& hiddenOut) const {
         hiddenOut.assign(ocgTerms.size(), 0);
         for (size_t i = 0; i < ocgTerms.size(); ++i)
-            for (const OcTerm& t : ocgTerms[i]) {
-                bool any = false, all = true;
-                for (uint32_t g : t.groups) {
-                    const bool v = on(g);
-                    any |= v;
-                    all &= v;
-                }
-                const bool vis = t.groups.empty()            ? true
-                                 : t.policy == OcTerm::AllOn  ? all
-                                 : t.policy == OcTerm::AnyOff ? !all
-                                 : t.policy == OcTerm::AllOff ? !any
-                                                              : any;
-                if (!vis) {
+            for (const OcTerm& t : ocgTerms[i])
+                if (!ocVisible(t, on)) {
                     hiddenOut[i] = 1;
                     break;
                 }
-            }
     }
     std::vector<std::shared_ptr<const FontProgram>> fonts;  // indexed by Glyphs cmd (b >> 16); null when no FontStore
     std::vector<ImageEntry*> images;        // indexed by Image cmd b; empty when no ImageStore

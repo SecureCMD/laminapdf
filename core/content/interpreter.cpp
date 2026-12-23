@@ -14,8 +14,8 @@
 #include <thread>
 #include <unordered_map>
 
-#include "cpu/per_thread.h"
 #include "content/interpreter.h"
+#include "cpu/per_thread.h"
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
@@ -2255,6 +2255,33 @@ private:
         return ocgForRef(e.ref.num, doc_.resolve(e));
     }
 
+    // A visibility expression (/VE): [/And|/Or operands...] or [/Not operand], each operand a group or a nested
+    // expression. Appends it in prefix order; false when it is not a valid one (then it is ignored).
+    bool visibilityExpr(const Obj& e, int depth, std::vector<PageDL::OcTerm::Ve>& out) {
+        using Ve = PageDL::OcTerm::Ve;
+        if (depth > 32 || out.size() >= 4096) return false;
+        const Obj v = doc_.resolve(e);
+        if (v.t == ObjType::Dct) {
+            if (e.t != ObjType::Ref) return false;
+            out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
+            return true;
+        }
+        if (v.t != ObjType::Arr || v.a->v.empty()) return false;
+        const Obj op = doc_.resolve(v.a->v[0]);
+        const size_t n = v.a->v.size() - 1;
+        Ve node;
+        if (op.isName("And")) node.op = Ve::And;
+        else if (op.isName("Or")) node.op = Ve::Or;
+        else if (op.isName("Not")) node.op = Ve::Not;
+        else return false;
+        if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
+        node.n = uint16_t(n);
+        out.push_back(node);
+        for (size_t i = 1; i <= n; ++i)
+            if (!visibilityExpr(v.a->v[i], depth + 1, out)) return false;
+        return true;
+    }
+
     uint16_t ocgForRef(uint64_t num, const Obj& o) {
         if (!num) return 0;
         auto it = ocgIdx_.find(uint32_t(num));
@@ -2272,11 +2299,9 @@ private:
             }
             if (const Obj* ty = o.d->get("Type"); ty && doc_.resolve(*ty).isName("OCMD")) {
                 // Membership dictionary: /P AnyOn (default), AllOn, AnyOff, AllOff over /OCGs.
-                std::vector<bool> st;
                 term.groups.clear();
                 // Named by its groups' names.
                 auto member = [&](const Obj& r) {
-                    st.push_back(!doc_.ocgHidden(r.ref.num, opt_.intent));
                     term.groups.push_back(r.ref.num);
                     const Obj gd = doc_.resolve(r);
                     if (gd.t != ObjType::Dct || nm.size() > 256) return;
@@ -2302,11 +2327,23 @@ private:
                               : pol == "AnyOff" ? PageDL::OcTerm::AnyOff
                               : pol == "AllOff" ? PageDL::OcTerm::AllOff
                                                 : PageDL::OcTerm::AnyOn;
-                bool any = false, all = true;
-                for (bool v : st) { any |= v; all &= v; }
-                bool vis = st.empty() ? true
-                         : pol == "AllOn" ? all : pol == "AnyOff" ? !all : pol == "AllOff" ? !any : any;
-                hid = !vis;
+                // A visibility expression, when valid, decides instead of /OCGs and /P.
+                if (const Obj* ve = o.d->get("VE")) {
+                    std::vector<PageDL::OcTerm::Ve> expr;
+                    if (visibilityExpr(*ve, 0, expr)) {
+                        term.ve = std::move(expr);
+                        for (const PageDL::OcTerm::Ve& x : term.ve)
+                            if (x.op == PageDL::OcTerm::Ve::Group && term.groups.size() < 64 &&
+                                std::find(term.groups.begin(), term.groups.end(), x.group) == term.groups.end())
+                            {
+                                Obj r;
+                                r.t = ObjType::Ref;
+                                r.ref = {x.group, 0};
+                                member(r);
+                            }
+                    }
+                }
+                hid = !PageDL::ocVisible(term, [&](uint32_t g) { return !doc_.ocgHidden(g, opt_.intent); });
             }
         }
         out_.ocgNames.push_back(nm);

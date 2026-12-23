@@ -559,3 +559,35 @@ TEST_CASE("repair report: counts found by many threads at once") {
     lp_document_close(d);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("repair report: a long chain of streams each giving the next as its /Length") {
+    // The page's second content stream starts a chain of 60 000 streams whose /Length refers to the next one:
+    // reading it must neither recurse once per link nor fail; the lengths are found by scanning.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >>");
+    b.add(streamObj("", "0 0 1 rg 10 10 80 80 re f"));
+    constexpr int kLinks = 60000;
+    for (int k = 0; k < kLinks; ++k)
+        b.add("<< /Length " + std::to_string(6 + k) + " 0 R >>\nstream\n0 g\nendstream");
+    b.add("3");
+    const Report r = inspect(b.build());
+    CHECK(r.opened);
+    CHECK_EQ(r.pages, 1);
+    CHECK(r.count(LP_REPAIR_STREAM_LENGTH) >= 1);
+
+    // A /Length kept as an integer in an object stream is still read, with nothing to repair.
+    PdfBuilder c;
+    c.add("<< /Type /Catalog /Pages 2 0 R >>");
+    c.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    c.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    const std::string ops = "0 0 1 rg 10 10 80 80 re f";
+    c.add("<< /Length 5 0 R >>\nstream\n" + ops + "\nendstream");
+    c.add(std::to_string(ops.size()));
+    const Report s = inspect(c.buildCompressed());
+    CHECK(s.opened);
+    CHECK_EQ(s.pages, 1);
+    CHECK_EQ(s.count(LP_REPAIR_STREAM_LENGTH), 0u);
+    CHECK_EQ(s.problems, 0u);
+}

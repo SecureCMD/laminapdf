@@ -789,7 +789,7 @@ TEST_CASE("render: axis-aligned images give the portable result at every CPU lev
         return s;
     };
     const std::string rgb = noise(37 * 23 * 3), alpha = noise(37 * 23), big = noise(301 * 203 * 3), bits = noise(5 * 40);
-    for (size_t k = 0; k < alpha.size() / 3; ++k) const_cast<char&>(alpha[k]) = char(255);  // a run of opaque samples
+    for (size_t k = 0; k < alpha.size() / 3; ++k) const_cast<char&>(alpha[k]) = '\xff';  // a run of opaque samples
     const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
                                       "/BitsPerComponent 8", rgb);
     const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceGray "

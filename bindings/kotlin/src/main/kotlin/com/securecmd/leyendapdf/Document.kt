@@ -744,6 +744,46 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Hides or shows the annotation [id] of [page], of any kind: tape is lifted and laid again this way. A hidden
+     * annotation is not drawn but is still listed. One undo step. Throws [LeyendaException] with [Status.ARGUMENT]
+     * when the page has no annotation with that id.
+     */
+    fun setAnnotationHidden(page: Int, id: String, hidden: Boolean) {
+        val i = id.cString()
+        withHandle { Native.documentSetAnnotHidden(it, page, i, hidden) }
+    }
+
+    /**
+     * Puts the annotation [id] of [page] in the layer named [layer], made when the document has none of that name
+     * (visible, listed with [layers]); null or "" takes it out of its layer. Hiding the layer hides every
+     * annotation in it. One undo step.
+     */
+    fun setAnnotationLayer(page: Int, id: String, layer: String?) {
+        val i = id.cString()
+        val l = layer?.cString()
+        withHandle { Native.documentSetAnnotLayer(it, page, i, l) }
+    }
+
+    /**
+     * Attaches [data] as the file [fileName] in an annotation of [page], shown as [icon] (20 x 20 page units) with
+     * its top-left corner at ([x], [y]), and returns its id. [Page.annotationFile] reads the file back. Throws
+     * [LeyendaException] with [Status.ARGUMENT] for an empty file name or more than 1 GiB.
+     */
+    fun addFileAttachment(
+        page: Int, x: Double, y: Double, data: ByteArray, fileName: String, mimeType: String? = null,
+        description: String? = null, icon: FileAttachmentIcon = FileAttachmentIcon.PUSH_PIN, color: Rgb? = null,
+        contents: String? = null, author: String? = null,
+    ): String {
+        val f = fileName.cString()
+        val m = mimeType?.cString()
+        val d = description?.cString()
+        val c = contents?.cString()
+        val a = author?.cString()
+        val rgb = color?.let { floatArrayOf(it.r, it.g, it.b) }
+        return withHandle { Native.documentAddFileAnnot(it, page, x, y, data, f, m, d, icon.code, rgb, c, a) }.utf8()
+    }
+
+    /**
      * Sets the form field [name] (fully qualified) to [value] and draws it again; null or "" clears it. Scripts are
      * not run. Throws [LeyendaException] with [Status.ARGUMENT] for an unknown field or a value it does not take.
      */

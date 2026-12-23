@@ -22,6 +22,9 @@ package com.securecmd.leyendapdf
  * @property quads text markup quadrilaterals
  * @property hasFile a file attachment: [fileName], [fileSize] and [Page.annotationFile]
  * @property fileSize as declared; -1 when not given
+ * @property layer the layer (optional content) it is in; "" when none
+ * @property markupKind the kind [Document.setMarkup] takes for it ([MarkupKind.TAPE] for tape,
+ *   [MarkupKind.REPLACE] for a caret with struck-out text grouped with it); null for other annotations
  */
 data class Annotation(
     val type: String,
@@ -48,6 +51,8 @@ data class Annotation(
     val hasFile: Boolean,
     val fileName: String,
     val fileSize: Long,
+    val layer: String = "",
+    val markupKind: MarkupKind? = null,
 ) {
     companion object {
         const val HIDDEN = 2
@@ -173,7 +178,21 @@ enum class MarkupKind(
      * [Document.deleteAnnotation]; [Markup.text] is the replacement.
      */
     REPLACE(14, Rgb(0.1f, 0.35f, 0.85f)),
+
+    /**
+     * Tape: an opaque strip of [Markup.color] over the rectangle; [Document.setAnnotationHidden] lifts it and lays
+     * it again.
+     */
+    TAPE(15, Rgb(0.62f, 0.72f, 0.84f), 0f),
+    ;
+
+    internal companion object {
+        fun ofCode(code: Int): MarkupKind? = entries.firstOrNull { it.code == code }
+    }
 }
+
+/** The icon of a file attachment annotation ([Document.addFileAttachment]). */
+enum class FileAttachmentIcon(internal val code: Int) { PUSH_PIN(0), PAPERCLIP(1), GRAPH(2), TAG(3) }
 
 /** What a free text annotation is ([Markup.intent]). */
 enum class FreeTextIntent {
@@ -341,9 +360,12 @@ internal fun Packed.annotation(): Annotation {
     val hasFile = bool()
     val fileSize = long()
     val quads = quads()
+    val layer = string()
+    val markupKind = MarkupKind.ofCode(int())
     return Annotation(
         type, x0, y0, x1, y1, contents, author, subject, name, modified, created, state, stateModel, inReplyTo,
         replyIsGroup, popup, parent, flags, if (hasColor) color else null, opacity, quads, hasFile, fileName, fileSize,
+        layer, markupKind,
     )
 }
 

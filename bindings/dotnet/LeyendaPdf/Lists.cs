@@ -128,7 +128,11 @@ public sealed class PdfAnnotations : IReadOnlyList<Annotation>, IDisposable
                                       Native.Utf8(a.modified) ?? "", Native.Utf8(a.created) ?? "", Native.Utf8(a.state) ?? "",
                                       Native.Utf8(a.state_model) ?? "", a.in_reply_to, a.reply_is_group != 0, a.popup,
                                       a.parent, (AnnotationFlags)a.flags, a.has_color != 0 ? new RgbColor(a.r, a.g, a.b) : null,
-                                      a.opacity, quads, a.has_file != 0, Native.Utf8(a.file_name) ?? "", a.file_size);
+                                      a.opacity, quads, a.has_file != 0, Native.Utf8(a.file_name) ?? "", a.file_size)
+            {
+                Layer = Native.Utf8(Native.lp_annots_layer(handle, i)) ?? "",
+                MarkupKind = Native.lp_annots_markup_kind(handle, i) is int k and > 0 ? (MarkupKind)k : null,
+            };
         }
     }
 

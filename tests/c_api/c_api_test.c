@@ -552,6 +552,47 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* tape, file attachments, notes in layers */
+    {
+        lp_document* d = NULL;
+        lp_markup tp;
+        lp_file_annot fa;
+        lp_page* pg = NULL;
+        lp_annots* an = NULL;
+        char tid[LP_ANNOT_ID_MAX], fid[LP_ANNOT_ID_MAX];
+        int i, tape = 0, files = 0, layered = 0;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_markup_init(&tp, LP_MARKUP_TAPE);
+        tp.x0 = 20, tp.y0 = 20, tp.x1 = 120, tp.y1 = 40;
+        CHECK(lp_document_add_markup(d, 0, &tp, tid, sizeof tid) == LP_OK);
+        CHECK(lp_document_set_annot_hidden(d, 0, tid, 1) == LP_OK);
+        CHECK(lp_document_set_annot_layer(d, 0, tid, "Notes") == LP_OK);
+        lp_file_annot_init(&fa);
+        fa.x = 150, fa.y = 150;
+        fa.data = "abc", fa.data_size = 3;
+        fa.file_name = "a.txt";
+        fa.icon = LP_FILE_ICON_TAG;
+        CHECK(lp_document_add_file_annot(d, 0, &fa, fid, sizeof fid) == LP_OK);
+        fa.file_name = "";
+        CHECK(lp_document_add_file_annot(d, 0, &fa, fid, sizeof fid) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_set_annot_layer(NULL, 0, tid, "Notes") == LP_ERR_ARGUMENT);
+        CHECK(lp_page_load(d, 0, NULL, &pg) == LP_OK);
+        CHECK(lp_page_annots(pg, &an) == LP_OK);
+        for (i = 0; i < lp_annots_count(an); ++i) {
+            lp_annot x;
+            lp_annot_init(&x);
+            CHECK(lp_annots_get(an, i, &x) == LP_OK);
+            if (lp_annots_markup_kind(an, i) == LP_MARKUP_TAPE) tape += (x.flags & LP_ANNOT_HIDDEN) != 0;
+            if (x.has_file) files += lp_annots_file(an, i, NULL, 0) == 3;
+            layered += strcmp(lp_annots_layer(an, i), "Notes") == 0;
+        }
+        CHECK(tape == 1 && files == 1 && layered == 1);
+        CHECK(lp_annots_markup_kind(an, -1) == 0 && strcmp(lp_annots_layer(NULL, 0), "") == 0);
+        lp_annots_close(an);
+        lp_page_close(pg);
+        lp_document_close(d);
+    }
+
     /* margins beyond a page */
     {
         lp_document* d = NULL;

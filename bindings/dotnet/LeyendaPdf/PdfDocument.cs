@@ -1081,6 +1081,81 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_set_annot_contents(Handle, page, id, contents));
     }
 
+    /// <summary>Hides or shows any annotation of a page: tape is lifted and laid again this way. A hidden annotation is
+    /// not drawn but is still listed. One undo step.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="hidden">Hidden, or shown.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void SetAnnotationHidden(int page, string id, bool hidden)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LeyendaException.Check(Native.lp_document_set_annot_hidden(Handle, page, id, hidden ? 1 : 0));
+    }
+
+    /// <summary>Puts any annotation of a page in a layer by name, made when the document has none of that name (visible,
+    /// listed with <see cref="Layers"/>). Hiding the layer hides every annotation in it. One undo step.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="layer">The layer's name; null or "" takes it out of its layer.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no annotation with
+    /// that id on the page (<see cref="Status.Argument"/>).</exception>
+    public void SetAnnotationLayer(int page, string id, string? layer)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        LeyendaException.Check(Native.lp_document_set_annot_layer(Handle, page, id, layer));
+    }
+
+    /// <summary>Attaches a file in an annotation of a page, shown as an icon 20 x 20 page units; returns its id.
+    /// <see cref="PdfAnnotations.FileData"/> reads the file back.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="x">The icon's top-left corner, page units.</param>
+    /// <param name="y">The icon's top-left corner, page units.</param>
+    /// <param name="data">The file's bytes, at most 1 GiB.</param>
+    /// <param name="fileName">Its name.</param>
+    /// <param name="mimeType">For example "application/pdf", or null.</param>
+    /// <param name="description">Or null.</param>
+    /// <param name="icon">The icon shown.</param>
+    /// <param name="color">The icon's colour; null for blue.</param>
+    /// <param name="contents">The comment, or null.</param>
+    /// <param name="author">Or null.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), an empty file name
+    /// or more than 1 GiB (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddFileAttachment(int page, double x, double y, ReadOnlyMemory<byte> data, string fileName,
+        string? mimeType = null, string? description = null, FileAttachmentIcon icon = FileAttachmentIcon.PushPin,
+        RgbColor? color = null, string? contents = null, string? author = null)
+    {
+        ArgumentNullException.ThrowIfNull(fileName);
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? fn = Z(fileName), mt = Z(mimeType), de = Z(description), c = Z(contents), a = Z(author);
+        FileAnnotNative f = default;
+        Native.lp_file_annot_init(ref f);
+        f.x = x;
+        f.y = y;
+        f.icon = (int)icon;
+        if (color is RgbColor rgb)
+        {
+            f.r = rgb.R;
+            f.g = rgb.G;
+            f.b = rgb.B;
+        }
+        f.data_size = (nuint)data.Length;
+        byte[] id = new byte[Native.AnnotIdMax];
+        using MemoryHandle pin = data.Pin();
+        fixed (byte* pfn = fn, pmt = mt, pde = de, pc = c, pa = a, pid = id)
+        {
+            f.data = pin.Pointer;
+            f.file_name = pfn;
+            f.mime_type = pmt;
+            f.description = pde;
+            f.contents = pc;
+            f.author = pa;
+            LeyendaException.Check(Native.lp_document_add_file_annot(Handle, page, ref f, pid, Native.AnnotIdMax));
+            return Native.Utf8(pid);
+        }
+    }
+
     private unsafe delegate Status MarkupCall(MarkupNative* markup);
 
     // The markup as the native struct, its arrays and strings pinned for the duration of the call.

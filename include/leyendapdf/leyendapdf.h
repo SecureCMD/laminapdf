@@ -1051,6 +1051,11 @@ LP_API int lp_annots_quads(const lp_annots* annots, int index, lp_quad* quads, i
 /* The attached file's contents: copies up to cap bytes and returns the full size; -1 when there is no file
    or it cannot be read. */
 LP_API int64_t lp_annots_file(const lp_annots* annots, int index, void* buf, size_t cap);
+/* The name of the layer (optional content) the annotation is in; "" when none. Lives as long as annots. */
+LP_API const char* lp_annots_layer(const lp_annots* annots, int index);
+/* The LP_MARKUP_* kind lp_document_set_markup takes for the annotation (LP_MARKUP_TAPE for tape, LP_MARKUP_REPLACE
+   for a caret with struck-out text grouped with it); 0 for annotations that are not markup of those kinds. */
+LP_API int lp_annots_markup_kind(const lp_annots* annots, int index);
 
 /* ---- Editing. Edits are kept in memory until saved; pages show them once loaded again (see
    lp_document_page_generation). Annotations are addressed by their /NM (lp_annot.name), which an edit
@@ -1099,8 +1104,10 @@ enum {
     LP_MARKUP_POLYLINE = 11, /* points: the vertices (2 or more)                                             */
     LP_MARKUP_STAMP = 12,    /* rectangle and text                                                           */
     LP_MARKUP_CARET = 13,    /* text inserted: a caret after the last of quads; text: what to insert          */
-    LP_MARKUP_REPLACE = 14   /* text replaced: quads struck out and a caret after them, grouped (one          */
+    LP_MARKUP_REPLACE = 14,  /* text replaced: quads struck out and a caret after them, grouped (one          */
                              /* annotation for lp_document_delete_annot); text: the replacement               */
+    LP_MARKUP_TAPE = 15      /* tape: an opaque strip of colour over the rectangle, hiding what is under it;   */
+                             /* lp_document_set_annot_hidden lifts and lays it again                          */
 };
 /* Free text intents (lp_markup.intent). A callout's line: points holds its tip (where line_start is drawn) and
    optionally a knee; it meets the text box in the middle of the side facing the point before. */
@@ -1132,7 +1139,7 @@ typedef struct lp_markup {
 } lp_markup;
 
 /* Defaults for a kind: its usual colour (yellow highlight and notes, red lines and shapes, black free text, blue
-   carets), opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved", a left-aligned text
+   carets, grey-blue tape), opacity 1, width 1, no fill, no line endings, font size 12, stamp text "Approved", a left-aligned text
    box. A markup whose size ends before intent (an older caller) is taken as a left-aligned text box. */
 LP_API void lp_markup_init(lp_markup* markup, int kind);
 /* Stamps. A stamp shows its text's first line as large as its rectangle allows and a second line, if any (who,
@@ -1176,6 +1183,34 @@ LP_API lp_status lp_document_add_markup(lp_document* doc, int page, const lp_mar
 LP_API lp_status lp_document_set_markup(lp_document* doc, int page, const char* id, const lp_markup* markup);
 /* Sets the comment (/Contents, UTF-8) of any annotation of the page; NULL or "" removes it. */
 LP_API lp_status lp_document_set_annot_contents(lp_document* doc, int page, const char* id, const char* contents);
+/* Hides or shows any annotation of the page (its LP_ANNOT_HIDDEN flag): tape is lifted and laid again this way.
+   A hidden annotation is not drawn but is still listed, so it can be shown again. One undo step. */
+LP_API lp_status lp_document_set_annot_hidden(lp_document* doc, int page, const char* id, int hidden);
+/* Puts any annotation of the page in a layer (optional content) by name, made when the document has none of
+   that name, visible by default and listed with the document's layers; NULL or "" takes it out of its layer.
+   Hiding the layer (lp_layers_set_visible) hides every annotation in it. One undo step. */
+LP_API lp_status lp_document_set_annot_layer(lp_document* doc, int page, const char* id, const char* layer);
+
+/* File attachments: a file embedded in an annotation, shown as an icon at a point of the page. */
+enum { LP_FILE_ICON_PUSH_PIN = 0, LP_FILE_ICON_PAPERCLIP = 1, LP_FILE_ICON_GRAPH = 2, LP_FILE_ICON_TAG = 3 };
+typedef struct lp_file_annot {
+    uint32_t size;
+    double x, y;             /* the icon's top-left corner, page units; it is 20 x 20 page units              */
+    const void* data;        /* the file's bytes, at most 1 GiB                                              */
+    size_t data_size;
+    const char* file_name;   /* UTF-8, required                                                              */
+    const char* mime_type;   /* "application/pdf", …, or NULL                                                */
+    const char* description; /* UTF-8, or NULL                                                               */
+    int icon;                /* LP_FILE_ICON_*, default push pin                                              */
+    float color[3];          /* RGB 0..1, default blue                                                       */
+    const char* contents;    /* the comment (UTF-8), or NULL                                                 */
+    const char* author;      /* or NULL                                                                      */
+} lp_file_annot;
+
+LP_API void lp_file_annot_init(lp_file_annot* file);
+/* Adds a file attachment annotation; its id is written to 'id'. lp_annots_file reads the file back. */
+LP_API lp_status lp_document_add_file_annot(lp_document* doc, int page, const lp_file_annot* file, char* id,
+                                            size_t cap);
 
 enum { LP_SAVE_APPEND = 1, LP_SAVE_DECRYPT = 2 };
 /* Saves the edits as an incremental update: every byte of the file stays as it was and the edits are

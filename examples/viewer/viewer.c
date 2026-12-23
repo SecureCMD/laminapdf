@@ -1006,6 +1006,86 @@ static void mark_selection_text(int kind, const char* text) {
 
 static void mark_selection(int kind) { mark_selection_text(kind, NULL); }
 
+/* The last tape laid, and its page. */
+static char last_tape[LP_ANNOT_ID_MAX];
+static int last_tape_page = -1;
+static bool last_tape_hidden, last_tape_layered;
+
+/* Tape over the selection: one strip over the box of all its lines. */
+static void tape_selection(void) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    lp_quad q[256];
+    const int count = SDL_min(256, lp_text_selection(V.text, a, n, q, 256));
+    if (count <= 0) return;
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_TAPE);
+    m.x0 = m.x1 = q[0].x0, m.y0 = m.y1 = q[0].y0;
+    for (int i = 0; i < count; ++i) {
+        const double xs[4] = {q[i].x0, q[i].x1, q[i].x2, q[i].x3}, ys[4] = {q[i].y0, q[i].y1, q[i].y2, q[i].y3};
+        for (int k = 0; k < 4; ++k) {
+            m.x0 = SDL_min(m.x0, xs[k]), m.x1 = SDL_max(m.x1, xs[k]);
+            m.y0 = SDL_min(m.y0, ys[k]), m.y1 = SDL_max(m.y1, ys[k]);
+        }
+    }
+    m.x0 -= 2, m.y0 -= 2, m.x1 += 2, m.y1 += 2;
+    if (lp_document_add_markup(V.doc, V.page, &m, last_tape, sizeof last_tape) != LP_OK) {
+        message("Cannot tape here");
+        return;
+    }
+    last_tape_page = V.page, last_tape_hidden = last_tape_layered = false;
+    clear_selection();
+}
+
+/* Lifts the last tape, or lays it again; or moves it into the layer "Notes" and out. */
+static void last_tape_toggle(bool layer) {
+    if (!V.doc || last_tape_page < 0) {
+        message("Tape some text first (Shift+P)");
+        return;
+    }
+    lp_status st;
+    if (layer) {
+        st = lp_document_set_annot_layer(V.doc, last_tape_page, last_tape, last_tape_layered ? NULL : "Notes");
+        if (st == LP_OK) last_tape_layered = !last_tape_layered;
+        message(last_tape_layered ? "The tape is in the layer Notes" : "The tape is in no layer");
+    } else {
+        st = lp_document_set_annot_hidden(V.doc, last_tape_page, last_tape, !last_tape_hidden);
+        if (st == LP_OK) last_tape_hidden = !last_tape_hidden;
+    }
+    if (st != LP_OK) message("The tape is gone");
+}
+
+/* The selected text attached as a text file, its icon at the page's top-left corner. */
+static void attach_selection(void) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    const size_t len = lp_text_utf8(V.text, a, n, NULL, 0);
+    char* text = (char*)SDL_malloc(len + 1);
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (!text || lp_document_page_box(V.doc, V.page, &b) != LP_OK) {
+        SDL_free(text);
+        return;
+    }
+    lp_text_utf8(V.text, a, n, text, len + 1);
+    lp_file_annot f;
+    lp_file_annot_init(&f);
+    f.x = b.x0 + 4, f.y = b.y1 - 4;
+    f.data = text, f.data_size = len;
+    f.file_name = "selection.txt";
+    f.mime_type = "text/plain";
+    f.icon = LP_FILE_ICON_PAPERCLIP;
+    message(lp_document_add_file_annot(V.doc, V.page, &f, NULL, 0) == LP_OK ? "Attached" : "Cannot attach here");
+    SDL_free(text);
+    clear_selection();
+}
+
 /* The text markup an INPUT_TEXT is for: LP_MARKUP_REPLACE, LP_MARKUP_CARET, or LP_MARKUP_FREE_TEXT with
    text_intent. */
 static int text_kind, text_intent;
@@ -2491,6 +2571,9 @@ static void draw(void) {
             "Shift+M             a margin to write beside the page / none",
             "Shift+S             a stamp on the page (each time the next standard one)",
             "Shift+K             a sticker on the page",
+            "Shift+P             tape over the selection; Shift+H lift it, lay it again",
+            "Shift+J             the last tape into the layer Notes / out of it",
+            "Shift+A             attach the selection as a text file",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2654,6 +2737,10 @@ static bool key_down(const SDL_KeyboardEvent* k) {
             start_input(INPUT_TEXT);
             return true;
         case SDLK_K: add_stamp(true); return true;
+        case SDLK_P: tape_selection(); return true;
+        case SDLK_H: last_tape_toggle(false); return true;
+        case SDLK_J: last_tape_toggle(true); return true;
+        case SDLK_A: attach_selection(); return true;
         default: break;
         }
         if (op >= 0) {

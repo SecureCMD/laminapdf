@@ -1445,3 +1445,183 @@ TEST_CASE("edit: callouts and carets without appearances are drawn") {
     }
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A query on the annotation with that id: f(annots, index).
+template <class F>
+auto withAnnot(lp_document* doc, int index, const char* id, F&& f) -> decltype(f(nullptr, 0)) {
+    lp_page* page = nullptr;
+    decltype(f(nullptr, 0)) r{};
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return r;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot x;
+            lp_annot_init(&x);
+            if (lp_annots_get(a, i, &x) == LP_OK && std::string(x.name) == id) r = f(a, i);
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return r;
+}
+
+// Like pixelAt, with the layers as 'layers' has them.
+uint32_t pixelWith(lp_document* doc, const lp_layers* layers, int x, int y) {
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, 0, nullptr, &page) != LP_OK) return 0;
+    std::vector<uint32_t> px(100 * 100);
+    lp_bitmap b{px.data(), 100, 100, 400, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {1, 0, 0, -1, 0, 100};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.layers = layers;
+    const lp_status st = lp_page_render(page, &rp, &b);
+    lp_page_close(page);
+    return st == LP_OK ? px[size_t(100 - 1 - y) * 100 + size_t(x)] : 0;
+}
+
+std::vector<std::string> layerNames(lp_document* doc) {
+    std::vector<std::string> out;
+    lp_layers* l = nullptr;
+    if (lp_document_layers(doc, &l) != LP_OK) return out;
+    for (int i = 0; i < lp_layers_count(l); ++i) {
+        lp_layer x;
+        lp_layer_init(&x);
+        if (lp_layers_get(l, i, &x) == LP_OK) out.push_back(x.name);
+    }
+    lp_layers_close(l);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("edit: tape, file attachments and notes in layers") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-tape.pdf";
+    writeFile(path, twoPages(false));
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+
+    // Something to hide: a red square; tape over it, half transparent as asked but laid opaque.
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 10, m.y0 = 10, m.x1 = 40, m.y1 = 40;
+    m.has_fill = 1, m.fill[0] = 1, m.fill[1] = 0, m.fill[2] = 0;
+    char sid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, sid, sizeof sid) == LP_OK);
+    lp_markup_init(&m, LP_MARKUP_TAPE);
+    m.x0 = 5, m.y0 = 20, m.x1 = 60, m.y1 = 30;
+    m.color[0] = 0, m.color[1] = 0.2f, m.color[2] = 1;
+    m.opacity = 0.5f;
+    char tid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, tid, sizeof tid) == LP_OK);
+    CHECK(bluish(pixelAt(doc, 0, 25, 25)) && (pixelAt(doc, 0, 25, 25) & 0xff) == 0);  // nothing of the red shows
+    CHECK(bluish(pixelAt(doc, 0, 55, 25)));
+    CHECK(reddish(pixelAt(doc, 0, 25, 35)));
+    auto kind = [](lp_annots* a, int i) { return lp_annots_markup_kind(a, i); };
+    CHECK(withAnnot(doc, 0, tid, kind) == LP_MARKUP_TAPE);
+    CHECK(withAnnot(doc, 0, sid, kind) == LP_MARKUP_SQUARE);
+    // Lifted, laid again; each an undo step.
+    CHECK(lp_document_set_annot_hidden(doc, 0, tid, 1) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 0, 25, 25)) && white(pixelAt(doc, 0, 55, 25)));
+    auto flags = [](lp_annots* a, int i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(a, i, &x);
+        return x.flags;
+    };
+    CHECK((withAnnot(doc, 0, tid, flags) & LP_ANNOT_HIDDEN) != 0);  // still listed
+    CHECK(lp_document_set_annot_hidden(doc, 0, tid, 0) == LP_OK);
+    CHECK(bluish(pixelAt(doc, 0, 25, 25)));
+    CHECK((withAnnot(doc, 0, tid, flags) & LP_ANNOT_HIDDEN) == 0 && (withAnnot(doc, 0, tid, flags) & LP_ANNOT_PRINT));
+    int page = -1;
+    CHECK(lp_document_undo(doc, &page) == LP_OK && page == 0);
+    CHECK(reddish(pixelAt(doc, 0, 25, 25)));
+    CHECK(lp_document_redo(doc, &page) == LP_OK);
+    CHECK(bluish(pixelAt(doc, 0, 25, 25)));
+    CHECK(lp_document_set_annot_hidden(doc, 0, "nope", 1) == LP_ERR_ARGUMENT);
+    // Restyled as tape it stays tape.
+    m.color[0] = 0, m.color[1] = 0.6f, m.color[2] = 0.1f;
+    CHECK(lp_document_set_markup(doc, 0, tid, &m) == LP_OK);
+    CHECK(withAnnot(doc, 0, tid, kind) == LP_MARKUP_TAPE);
+
+    // A file attached at a point, shown as a paperclip.
+    const char hello[] = "hello, attached";
+    lp_file_annot f;
+    lp_file_annot_init(&f);
+    f.x = 70, f.y = 95;
+    f.data = hello;
+    f.data_size = sizeof hello - 1;
+    f.file_name = "notes \xc3\xa1.txt";
+    f.mime_type = "text/plain";
+    f.description = "Notes";
+    f.icon = LP_FILE_ICON_PAPERCLIP;
+    f.contents = "see the file";
+    char fid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_file_annot(doc, 0, &f, fid, sizeof fid) == LP_OK);
+    CHECK(darkIn(doc, 0, 70, 90, 75, 95) > 5);
+    auto file = [](lp_annots* a, int i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(a, i, &x);
+        std::string data(size_t(std::max<int64_t>(lp_annots_file(a, i, nullptr, 0), 0)), '\0');
+        lp_annots_file(a, i, data.data(), data.size());
+        return std::string(x.type) + "|" + x.file_name + "|" + std::to_string(x.file_size) + "|" + data + "|" +
+               x.contents + "|" + std::to_string(lp_annots_markup_kind(a, i));
+    };
+    CHECK_EQ(withAnnot(doc, 0, fid, file),
+             std::string("FileAttachment|notes \xc3\xa1.txt|15|hello, attached|see the file|0"));
+    lp_file_annot bad = f;
+    bad.file_name = nullptr;
+    CHECK(lp_document_add_file_annot(doc, 0, &bad, nullptr, 0) == LP_ERR_ARGUMENT);
+    bad = f, bad.icon = 9;
+    CHECK(lp_document_add_file_annot(doc, 0, &bad, nullptr, 0) == LP_ERR_ARGUMENT);
+    bad = f, bad.size = 8;
+    CHECK(lp_document_add_file_annot(doc, 0, &bad, nullptr, 0) == LP_ERR_ARGUMENT);
+    for (int icon : {LP_FILE_ICON_PUSH_PIN, LP_FILE_ICON_GRAPH, LP_FILE_ICON_TAG}) {
+        bad = f, bad.icon = icon, bad.x = 5 + 22 * icon, bad.y = 70, bad.data_size = 0, bad.data = nullptr;
+        CHECK(lp_document_add_file_annot(doc, 1, &bad, nullptr, 0) == LP_OK);
+        CHECK(darkIn(doc, 1, 5 + 22 * icon, 25 + 22 * icon, 50, 70) > 5);
+    }
+
+    // Notes in a layer, made on first use; hiding the layer hides them.
+    CHECK(layerNames(doc).empty());
+    CHECK(lp_document_set_annot_layer(doc, 0, tid, "Study notes") == LP_OK);
+    CHECK(lp_document_set_annot_layer(doc, 0, fid, "Study notes") == LP_OK);
+    CHECK(layerNames(doc) == std::vector<std::string>{"Study notes"});
+    auto layer = [](lp_annots* a, int i) { return std::string(lp_annots_layer(a, i)); };
+    CHECK(withAnnot(doc, 0, tid, layer) == "Study notes" && withAnnot(doc, 0, sid, layer).empty());
+    CHECK(bluish(pixelAt(doc, 0, 25, 25)) == false && (pixelAt(doc, 0, 25, 25) & 0xff) == 0);  // green tape
+    lp_layers* ls = nullptr;
+    CHECK(lp_document_layers(doc, &ls) == LP_OK);
+    CHECK(lp_layers_set_visible(ls, 0, 0) == LP_OK);
+    CHECK(reddish(pixelWith(doc, ls, 25, 25)) && darkIn(doc, 0, 70, 90, 75, 95) > 5);
+    CHECK(white(pixelWith(doc, ls, 80, 85)));
+    lp_layers_close(ls);
+    CHECK(lp_document_set_annot_layer(doc, 0, sid, "Other") == LP_OK);
+    CHECK(layerNames(doc) == (std::vector<std::string>{"Study notes", "Other"}));
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK(layerNames(doc) == std::vector<std::string>{"Study notes"});
+    CHECK(lp_document_set_annot_layer(doc, 0, fid, nullptr) == LP_OK);
+    CHECK(withAnnot(doc, 0, fid, layer).empty());
+
+    // Saved and opened again: all of it kept.
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK(withAnnot(doc, 0, tid, kind) == LP_MARKUP_TAPE && withAnnot(doc, 0, tid, layer) == "Study notes");
+        CHECK(withAnnot(doc, 0, fid, file).rfind("FileAttachment|notes", 0) == 0);
+        CHECK(layerNames(doc) == std::vector<std::string>{"Study notes"});
+        lp_document_close(doc);
+    }
+    const std::string bytes = readFile(path);
+    CHECK(bytes.find("/LeyendaTape true") != std::string::npos);
+    CHECK(bytes.find("/Paperclip") != std::string::npos && bytes.find("/EmbeddedFile") != std::string::npos);
+    lp_context_destroy(ctx);
+}

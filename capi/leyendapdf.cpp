@@ -3173,7 +3173,8 @@ const KindInfo kMarkupKinds[] = {
     {LP_MARKUP_LINE, MarkupKind::Line, "Line"},                {LP_MARKUP_SQUARE, MarkupKind::Square, "Square"},
     {LP_MARKUP_CIRCLE, MarkupKind::Circle, "Circle"},          {LP_MARKUP_POLYGON, MarkupKind::Polygon, "Polygon"},
     {LP_MARKUP_POLYLINE, MarkupKind::PolyLine, "PolyLine"},    {LP_MARKUP_STAMP, MarkupKind::Stamp, "Stamp"},
-    {LP_MARKUP_CARET, MarkupKind::Caret, "Caret"},             {LP_MARKUP_REPLACE, MarkupKind::Caret, "Caret"}};
+    {LP_MARKUP_CARET, MarkupKind::Caret, "Caret"},             {LP_MARKUP_REPLACE, MarkupKind::Caret, "Caret"},
+    {LP_MARKUP_TAPE, MarkupKind::Square, "Square"}};
 
 const KindInfo* kindInfo(int kind) {
     for (const KindInfo& k : kMarkupKinds)
@@ -3327,6 +3328,11 @@ bool toSpec(const lp_markup* m, MarkupSpec& s, const KindInfo*& info) {
         if (s.quads.size() < 8) return false;
         s.points = caretAfter(&s.quads[s.quads.size() - 8]);
     }
+    if (m->kind == LP_MARKUP_TAPE) {  // all colour, no border
+        s.hasFill = true;
+        std::copy(m->color, m->color + 3, s.fill);
+        s.width = 0;
+    }
     return true;
 }
 
@@ -3337,12 +3343,15 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
     MarkupAppearance ap;
     if (!markupAppearance(s, ap)) return nullptr;
     std::pmr::memory_resource* mr = doc.arena();
-    const uint32_t apNum = appearanceForms(doc, ap.content, ap.bbox, m.opacity, s.kind == MarkupKind::Highlight,
+    const bool tape = m.kind == LP_MARKUP_TAPE;
+    const float opacity = tape ? 1.f : m.opacity;  // tape hides what is under it
+    const uint32_t apNum = appearanceForms(doc, ap.content, ap.bbox, opacity, s.kind == MarkupKind::Highlight,
                                            ap.usesFont);
     Dict* d = newDict(mr);
     if (base) d->v.assign(base->v.begin(), base->v.end());
-    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE", "CL", "RD", "IT", "Q", "Sy"});
+    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE", "CL", "RD", "IT", "Q", "Sy", kTapeKey});
     dictSet(*d, "Type", makeName("Annot", mr));
+    if (tape) dictSet(*d, kTapeKey, makeBool(true));
     dictSet(*d, "Subtype", makeName(info.subtype, mr));
     const double* bb = ap.bbox;
     const bool callout = s.kind == MarkupKind::FreeText && s.intent == FreeTextIntent::Callout;
@@ -3417,7 +3426,7 @@ Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, cons
     }
     if (s.hasFill) dictSet(*d, "IC", numArray({s.fill[0], s.fill[1], s.fill[2]}, mr));
     dictSet(*d, "C", numArray({s.color[0], s.color[1], s.color[2]}, mr));
-    dictSet(*d, "CA", makeReal(std::clamp(m.opacity, 0.f, 1.f)));
+    dictSet(*d, "CA", makeReal(std::clamp(opacity, 0.f, 1.f)));
     Dict* bs = newDict(mr);
     dictSet(*bs, "W", makeReal(s.width));
     dictSet(*d, "BS", makeDict(bs));
@@ -3534,6 +3543,7 @@ void lp_markup_init(lp_markup* m, int kind) {
         case LP_MARKUP_STAMP: rgb(0.75f, 0.1f, 0.1f); m->width = 2; m->text = "Approved"; break;
         case LP_MARKUP_CARET:
         case LP_MARKUP_REPLACE: rgb(0.1f, 0.35f, 0.85f); break;
+        case LP_MARKUP_TAPE: rgb(0.62f, 0.72f, 0.84f); m->width = 0; break;
         default: rgb(0.85f, 0.1f, 0.1f); break;
     }
 }
@@ -3724,6 +3734,228 @@ lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* i
         step.commit();
     }
     edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// Runs 'change' on a copy of an annotation of the page as one undo step; 'change' returns a status other than
+// LP_OK to give up.
+template <class F>
+lp_status changeAnnot(lp_document* d, int page, const char* id, F&& change) {
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        Dict* nd = newDict(doc.arena());
+        nd->v.assign(ad->v.begin(), ad->v.end());
+        if (lp_status st = change(doc, *nd); st != LP_OK) return st;
+        dictSet(*nd, "M", makeString(pdfDateNow(), doc.arena()));
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+}
+
+// The layer (optional content group) of that name, made when the document has none: listed in /OCProperties
+// /OCGs and the default configuration's /Order, visible by default. Called with the edit lock held.
+lp_status layerNamed(Document& doc, const std::string& utf8, Obj& out) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+    const Dict* cat = doc.catalog();
+    if (!cat || !rootRef || rootRef->t != ObjType::Ref) return fail(LP_ERR_FORMAT, "the document has no catalog");
+    const Obj* ocpo = cat->get("OCProperties");
+    const Dict* ocp = ocpo ? doc.dictOf(*ocpo) : nullptr;
+    Array* ocgs = newArray(mr);
+    if (const Obj* g = ocp ? ocp->get("OCGs") : nullptr) {
+        const Obj ga = doc.resolve(*g);
+        if (ga.t == ObjType::Arr) ocgs->v.assign(ga.a->v.begin(), ga.a->v.end());
+    }
+    for (const Obj& e : ocgs->v)
+        if (const Dict* g = doc.dictOf(e); g && e.t == ObjType::Ref) {
+            const Obj* n = g->get("Name");
+            if (n && textString(doc.resolve(*n)) == utf8) {
+                out = e;
+                return LP_OK;
+            }
+        }
+    Dict* g = newDict(mr);
+    dictSet(*g, "Type", makeName("OCG", mr));
+    dictSet(*g, "Name", textObj(utf8, mr));
+    const uint32_t gn = doc.newObjectNumber();
+    doc.setObject(gn, makeDict(g));
+    out = makeRef(gn, 0);
+    ocgs->v.push_back(out);
+    Dict* np = newDict(mr);
+    if (ocp) np->v.assign(ocp->v.begin(), ocp->v.end());
+    dictSet(*np, "OCGs", makeArray(ocgs));
+    const Obj* dco = ocp ? ocp->get("D") : nullptr;
+    const Dict* dc = dco ? doc.dictOf(*dco) : nullptr;
+    Dict* nd = newDict(mr);
+    if (dc) nd->v.assign(dc->v.begin(), dc->v.end());
+    auto append = [&](const char* key, bool make) {
+        const Obj* a = nd->get(key);
+        const Obj av = a ? doc.resolve(*a) : Obj();
+        if (av.t != ObjType::Arr && !make) return;
+        Array* na = newArray(mr);
+        if (av.t == ObjType::Arr) na->v.assign(av.a->v.begin(), av.a->v.end());
+        na->v.push_back(out);
+        dictSet(*nd, key, makeArray(na));
+    };
+    // Shown in the layers panel, after the others; on where groups start off.
+    append("Order", !dc || dc->get("Order") || ocgs->v.size() == 1);
+    const Obj* bs = nd->get("BaseState");
+    if (bs && doc.resolve(*bs).isName("OFF")) append("ON", true);
+    dictSet(*np, "D", makeDict(nd));
+    if (ocpo && ocpo->t == ObjType::Ref) {
+        doc.setObject(ocpo->ref.num, makeDict(np));
+    } else {
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        dictSet(*c, "OCProperties", makeDict(np));
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+    doc.reloadOptionalContent();
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_set_annot_hidden(lp_document* d, int page, const char* id, int hidden) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return changeAnnot(d, page, id, [&](Document& doc, Dict& a) {
+        uint32_t f = 0;
+        if (const Obj* fo = a.get("F")) f = uint32_t(std::clamp(doc.resolve(*fo).num(), 0.0, 4294967295.0));
+        f = hidden ? f | LP_ANNOT_HIDDEN : f & ~uint32_t(LP_ANNOT_HIDDEN);
+        dictSet(a, "F", makeInt(int64_t(f)));
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_layer(lp_document* d, int page, const char* id, const char* layer) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return changeAnnot(d, page, id, [&](Document& doc, Dict& a) {
+        if (!layer || !*layer) {
+            dictErase(a, {"OC"});
+            return LP_OK;
+        }
+        Obj g;
+        if (lp_status st = layerNamed(doc, layer, g); st != LP_OK) return st;
+        dictSet(a, "OC", g);
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+void lp_file_annot_init(lp_file_annot* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->color[0] = 0.1f, f->color[1] = 0.35f, f->color[2] = 0.85f;
+}
+
+lp_status lp_document_add_file_annot(lp_document* d, int page, const lp_file_annot* f, char* id, size_t idCap) {
+    if (!d || !f || f->size < sizeof(lp_file_annot)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised file");
+    if (!f->file_name || !*f->file_name || (!f->data && f->data_size) || f->data_size > (size_t(1) << 30))
+        return fail(LP_ERR_ARGUMENT, "no file name, or no data, or more than 1 GiB");
+    if (f->icon < LP_FILE_ICON_PUSH_PIN || f->icon > LP_FILE_ICON_TAG || !finiteColour(f->color) ||
+        !std::isfinite(f->x) || !std::isfinite(f->y) || std::fabs(f->x) > 14400 || std::fabs(f->y) > 14400)
+        return fail(LP_ERR_ARGUMENT, "bad icon, colour or position");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        std::pmr::memory_resource* mr = doc.arena();
+        // The file, compressed.
+        const auto* raw = static_cast<const uint8_t*>(f->data);
+        uLongf zn = compressBound(uLong(f->data_size));
+        std::vector<uint8_t> z(zn);
+        if (compress2(z.data(), &zn, raw ? raw : z.data(), uLong(f->data_size), 6) != Z_OK)
+            return fail(LP_ERR_MEMORY, "the file could not be compressed");
+        auto* zb = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(zn, 1), 1));
+        std::memcpy(zb, z.data(), zn);
+        Dict* ef = newDict(mr);
+        dictSet(*ef, "Type", makeName("EmbeddedFile", mr));
+        if (f->mime_type && *f->mime_type) dictSet(*ef, "Subtype", makeName(f->mime_type, mr));
+        dictSet(*ef, "Filter", makeName("FlateDecode", mr));
+        Dict* params = newDict(mr);
+        dictSet(*params, "Size", makeInt(int64_t(f->data_size)));
+        dictSet(*params, "ModDate", makeString(pdfDateNow(), mr));
+        dictSet(*ef, "Params", makeDict(params));
+        const uint32_t efNum = doc.newObjectNumber();
+        doc.setObject(efNum, makeStream(ef, zb, zn, mr));
+        Dict* efd = newDict(mr);
+        dictSet(*efd, "F", makeRef(efNum, 0));
+        dictSet(*efd, "UF", makeRef(efNum, 0));
+        Dict* fs = newDict(mr);
+        dictSet(*fs, "Type", makeName("Filespec", mr));
+        std::string ascii;  // /F: the name in plain characters; /UF: as it is
+        for (const char* c = f->file_name; *c; ++c) ascii += (static_cast<unsigned char>(*c) < 0x80) ? *c : '_';
+        dictSet(*fs, "F", makeString(ascii, mr));
+        dictSet(*fs, "UF", textObj(f->file_name, mr));
+        if (f->description && *f->description) dictSet(*fs, "Desc", textObj(f->description, mr));
+        dictSet(*fs, "EF", makeDict(efd));
+
+        // The annotation, drawn as its icon.
+        static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
+        MarkupSpec spec;
+        spec.kind = MarkupKind::File;
+        spec.points = {f->x, f->y};
+        spec.icon = FileIcon(f->icon);
+        std::copy(f->color, f->color + 3, spec.color);
+        lp_markup m;
+        lp_markup_init(&m, LP_MARKUP_NOTE);
+        std::copy(f->color, f->color + 3, m.color);
+        m.contents = f->contents;
+        m.author = f->author;
+        const KindInfo info{0, MarkupKind::File, "FileAttachment"};
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = buildMarkup(doc, spec, info, m, pref, nullptr, name);
+        if (!ad) return fail(LP_ERR_ARGUMENT, "the icon cannot be drawn there");
+        dictSet(*ad, "Name", makeName(kIcons[f->icon], mr));
+        dictSet(*ad, "FS", makeDict(fs));
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
     return LP_OK;
     LP_GUARD_END
 }
@@ -4810,6 +5042,7 @@ lp_status takeBack(lp_document* d, bool undo, int* page) {
         std::vector<uint32_t> before;
         if (st.tree) before = pageNumbers(doc);
         st.priors = doc.restore(st.priors);
+        doc.reloadOptionalContent();  // the step may have made or dropped a layer
         if (st.tree) {
             doc.reindexPages();
             const std::vector<uint32_t> after = pageNumbers(doc);
@@ -5063,6 +5296,30 @@ int lp_annots_quads(const lp_annots* a, int i, lp_quad* quads, int cap) {
 int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
     if (!a || i < 0 || size_t(i) >= a->a.size() || !a->a[size_t(i)].hasFile) return -1;
     return fileData(a->doc, a->a[size_t(i)].file, buf, cap);
+}
+
+const char* lp_annots_layer(const lp_annots* a, int i) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return "";
+    return a->a[size_t(i)].layer.c_str();
+}
+
+int lp_annots_markup_kind(const lp_annots* a, int i) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    const AnnotInfo& x = a->a[size_t(i)];
+    if (x.type == "Square") return x.tape ? LP_MARKUP_TAPE : LP_MARKUP_SQUARE;
+    if (x.type == "Caret") {
+        for (const AnnotInfo& o : a->a)
+            if (o.type == "StrikeOut" && o.replyGroup && o.inReplyTo == i) return LP_MARKUP_REPLACE;
+        return LP_MARKUP_CARET;
+    }
+    static constexpr std::pair<const char*, int> kKinds[] = {
+        {"Highlight", LP_MARKUP_HIGHLIGHT}, {"Underline", LP_MARKUP_UNDERLINE}, {"StrikeOut", LP_MARKUP_STRIKEOUT},
+        {"Squiggly", LP_MARKUP_SQUIGGLY},   {"Text", LP_MARKUP_NOTE},           {"FreeText", LP_MARKUP_FREE_TEXT},
+        {"Line", LP_MARKUP_LINE},           {"Circle", LP_MARKUP_CIRCLE},       {"Polygon", LP_MARKUP_POLYGON},
+        {"PolyLine", LP_MARKUP_POLYLINE},   {"Stamp", LP_MARKUP_STAMP}};
+    for (const auto& [t, k] : kKinds)
+        if (x.type == t) return k;
+    return 0;
 }
 
 lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {

@@ -131,6 +131,17 @@ std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
             if (qa.t == ObjType::Arr && qa.a->v.size() % 8 == 0 && qa.a->v.size() <= 8 * 4096)
                 for (const Obj& v : qa.a->v) x.quads.push_back(num(doc, v, 0));
         }
+        if (const Obj* oc = a->get("OC"))
+            if (const Dict* g = doc.dictOf(*oc)) {
+                // A membership dictionary: its first group.
+                if (const Obj* ocgs = g->get("OCGs")) {
+                    const Obj v = doc.resolve(*ocgs);
+                    g = v.t == ObjType::Arr ? (v.a->v.empty() ? nullptr : doc.dictOf(v.a->v[0])) : doc.dictOf(*ocgs);
+                }
+                if (g) x.layer = text(doc, g, "Name");
+            }
+        if (x.type == "Square")
+            if (const Obj* t = a->get(kTapeKey)) x.tape = doc.resolve(*t).t == ObjType::Bool && doc.resolve(*t).b;
         if (x.type == "FileAttachment")
             if (const Obj* fs = a->get("FS")) {
                 x.file = fileSpec(doc, *fs);

@@ -38,7 +38,12 @@ struct AnnotInfo {
     std::vector<double> quads;  // /QuadPoints, 8 numbers per quadrilateral
     bool hasFile = false;  // a file attachment annotation
     EmbeddedFile file;
+    std::string layer;     // the /Name of its optional content group (/OC); empty when none
+    bool tape = false;     // a Square laid as tape (kTapeKey)
 };
+
+// The entry that marks a Square annotation as tape.
+inline constexpr const char* kTapeKey = "LeyendaTape";
 
 std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page);
 // Files embedded in the document (the /EmbeddedFiles name tree), in tree order.

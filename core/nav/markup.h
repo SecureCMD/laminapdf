@@ -10,8 +10,12 @@
 namespace leyenda {
 
 enum class MarkupKind {
-    Highlight, Underline, StrikeOut, Squiggly, Note, FreeText, Line, Square, Circle, Polygon, PolyLine, Stamp, Caret
+    Highlight, Underline, StrikeOut, Squiggly, Note, FreeText, Line, Square, Circle, Polygon, PolyLine, Stamp, Caret,
+    File
 };
+
+// File attachment icons (/Name): a push pin, a paperclip, a graph, a tag.
+enum class FileIcon { PushPin, Paperclip, Graph, Tag };
 
 // Free text intents (/IT): a text box, typewriter text, a callout.
 enum class FreeTextIntent { Box, Typewriter, Callout };
@@ -32,6 +36,7 @@ struct MarkupSpec {
     std::string text;            // free text, stamp: the text shown, WinAnsi bytes
     FreeTextIntent intent = FreeTextIntent::Box;  // free text; a callout's line: points = its tip, then a knee
     int align = 0;               // free text: 0 left, 1 centred, 2 right (/Q)
+    FileIcon icon = FileIcon::PushPin;  // file attachment: drawn 20 x 20 with points = its top-left corner
 };                               // caret: points = left foot, tip, right foot (or else drawn in rect)
 
 // A callout's line: its tip, its knee when given, and where it meets the text box (the middle of the side that

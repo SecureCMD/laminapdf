@@ -1,9 +1,9 @@
 /* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
  * SPDX-License-Identifier: MIT
  *
- * lamina-viewer: a minimal PDF viewer built on the LaminaPDF C API and SDL3.
+ * leyenda-viewer: a minimal PDF viewer built on the LeyendaPDF C API and SDL3.
  *
- *   lamina-viewer [options] [file.pdf]
+ *   leyenda-viewer [options] [file.pdf]
  *     --page N          start at page N
  *     --size WxH        window size in points
  *     --fit-width       fit the page width instead of the whole page
@@ -37,7 +37,7 @@
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 /* LP_PIXEL_NATIVE is BGRA on Apple platforms and Windows and RGBA elsewhere: pick the texture to match. */
 #if defined(__APPLE__) || defined(_WIN32)
@@ -58,9 +58,11 @@ enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
 static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
 
 static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
+static const char* const overprint_names[3] = {"automatic (PDF/X)", "on", "off"};
 
-static void set_look(lp_render_params* rp, int look, int night_images) {
+static void set_look(lp_render_params* rp, int look, int night_images, int overprint) {
     rp->night_images = night_images;
+    rp->overprint = overprint;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
@@ -79,6 +81,7 @@ typedef struct Job {
     int thin_lines;
     int look; /* LOOK_* */
     int night_images; /* LP_NIGHT_IMAGES_* */
+    int overprint;    /* LP_OVERPRINT_* */
     const lp_layers* layers;
     unsigned layers_gen; /* changes when a layer is turned on or off */
     uint64_t edit_gen;   /* the page's edit generation */
@@ -120,7 +123,7 @@ static bool worker_text_sent; /* the text of worker_page has reached the main th
 
 static bool same_job(const Job* a, const Job* b) {
     return a->doc_gen == b->doc_gen && a->page == b->page && a->page_px == b->page_px && a->ox == b->ox &&
-           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images &&
+           a->oy == b->oy && a->win_w == b->win_w && a->win_h == b->win_h && a->thin_lines == b->thin_lines && a->look == b->look && a->night_images == b->night_images && a->overprint == b->overprint &&
            a->layers == b->layers && a->layers_gen == b->layers_gen && a->edit_gen == b->edit_gen;
 }
 
@@ -183,7 +186,7 @@ static void run_job(lp_document* doc, const Job* j, Result* r) {
     rp.matrix[4] += j->ox - x0;                      /* ...moved so that the bitmap is the visible part */
     rp.matrix[5] += j->oy - y0;
     rp.thin_lines = j->thin_lines;
-    set_look(&rp, j->look, j->night_images);
+    set_look(&rp, j->look, j->night_images, j->overprint);
     rp.dither_x = x0 - (int)SDL_floor(j->ox);
     rp.dither_y = y0 - (int)SDL_floor(j->oy);
     rp.cancel = W.cancel;
@@ -277,7 +280,7 @@ static lp_document* worker_set_document(lp_document* doc) {
 /* Viewer state                                                                                      */
 
 typedef enum Fit { FIT_PAGE, FIT_WIDTH, FIT_NONE } Fit;
-typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND } Input;
+typedef enum Input { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND, INPUT_TEXT } Input;
 
 static struct {
     SDL_Window* window;
@@ -328,6 +331,7 @@ static struct {
     int thin_lines;
     int look;
     int night_images;
+    int overprint;
     bool info, help;
     double wheel; /* accumulated wheel steps for page turns */
 
@@ -419,7 +423,7 @@ static struct {
     lp_view_draw* list;
     int list_cap;
     uint32_t state;
-    int look, night_images, thin_lines; /* applied to the view */
+    int look, night_images, overprint, thin_lines; /* applied to the view */
     bool overlay;         /* D: tile states and the view's diagnostics */
     Uint32 event;         /* posted by the view when tiles are ready */
     SDL_AtomicInt posted;
@@ -441,10 +445,11 @@ static void cont_apply_render(void) {
     lp_render_params_init(&rp);
     rp.thin_lines = V.thin_lines;
     rp.display = display_profile;
-    set_look(&rp, V.look, V.night_images);
+    set_look(&rp, V.look, V.night_images, V.overprint);
     lp_view_set_render(C.view, &rp);
     C.look = V.look;
     C.night_images = V.night_images;
+    C.overprint = V.overprint;
     C.thin_lines = V.thin_lines;
 }
 
@@ -613,7 +618,7 @@ static SDL_Texture* cont_texture(Uint64 id) {
 /* Takes the finished tiles as textures, drops evicted ones and tells the view where the window is. */
 static void cont_update(void) {
     if (!C.view) return;
-    if (C.look != V.look || C.night_images != V.night_images || C.thin_lines != V.thin_lines) {
+    if (C.look != V.look || C.night_images != V.night_images || C.overprint != V.overprint || C.thin_lines != V.thin_lines) {
         cont_drop_textures();
         cont_apply_render();
     }
@@ -894,6 +899,7 @@ static void request_render(void) {
     j.thin_lines = V.thin_lines;
     j.look = V.look;
     j.night_images = V.night_images;
+    j.overprint = V.overprint;
     j.layers = V.layers;
     j.layers_gen = V.layers_gen;
     j.edit_gen = lp_document_page_generation(V.doc, V.page);
@@ -974,8 +980,8 @@ static void pen_commit(void) {
 
 static void clear_selection(void);
 
-/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE or _STRIKEOUT. */
-static void mark_selection(int kind) {
+/* Marks the selected text: LP_MARKUP_HIGHLIGHT, _UNDERLINE, _STRIKEOUT; _REPLACE or _CARET with 'text'. */
+static void mark_selection_text(int kind, const char* text) {
     if (!V.doc || V.sel_page != V.page || !have_text()) {
         message("Select some text first (Shift+drag)");
         return;
@@ -988,6 +994,7 @@ static void mark_selection(int kind) {
     lp_markup_init(&m, kind);
     m.quads = q;
     m.quad_count = count;
+    m.text = text;
     if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
         char msg[300];
         SDL_snprintf(msg, sizeof msg, "Cannot mark here: %s", lp_error_message());
@@ -997,19 +1004,306 @@ static void mark_selection(int kind) {
     clear_selection();
 }
 
+static void mark_selection(int kind) { mark_selection_text(kind, NULL); }
+
+/* The last tape laid, and its page. */
+static char last_tape[LP_ANNOT_ID_MAX];
+static int last_tape_page = -1;
+static bool last_tape_hidden, last_tape_layered;
+
+/* Tape over the selection: one strip over the box of all its lines. */
+static void tape_selection(void) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    lp_quad q[256];
+    const int count = SDL_min(256, lp_text_selection(V.text, a, n, q, 256));
+    if (count <= 0) return;
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_TAPE);
+    m.x0 = m.x1 = q[0].x0, m.y0 = m.y1 = q[0].y0;
+    for (int i = 0; i < count; ++i) {
+        const double xs[4] = {q[i].x0, q[i].x1, q[i].x2, q[i].x3}, ys[4] = {q[i].y0, q[i].y1, q[i].y2, q[i].y3};
+        for (int k = 0; k < 4; ++k) {
+            m.x0 = SDL_min(m.x0, xs[k]), m.x1 = SDL_max(m.x1, xs[k]);
+            m.y0 = SDL_min(m.y0, ys[k]), m.y1 = SDL_max(m.y1, ys[k]);
+        }
+    }
+    m.x0 -= 2, m.y0 -= 2, m.x1 += 2, m.y1 += 2;
+    if (lp_document_add_markup(V.doc, V.page, &m, last_tape, sizeof last_tape) != LP_OK) {
+        message("Cannot tape here");
+        return;
+    }
+    last_tape_page = V.page, last_tape_hidden = last_tape_layered = false;
+    clear_selection();
+}
+
+/* Lifts the last tape, or lays it again; or moves it into the layer "Notes" and out. */
+static void last_tape_toggle(bool layer) {
+    if (!V.doc || last_tape_page < 0) {
+        message("Tape some text first (Shift+P)");
+        return;
+    }
+    lp_status st;
+    if (layer) {
+        st = lp_document_set_annot_layer(V.doc, last_tape_page, last_tape, last_tape_layered ? NULL : "Notes");
+        if (st == LP_OK) last_tape_layered = !last_tape_layered;
+        message(last_tape_layered ? "The tape is in the layer Notes" : "The tape is in no layer");
+    } else {
+        st = lp_document_set_annot_hidden(V.doc, last_tape_page, last_tape, !last_tape_hidden);
+        if (st == LP_OK) last_tape_hidden = !last_tape_hidden;
+    }
+    if (st != LP_OK) message("The tape is gone");
+}
+
+/* The selected text attached as a text file, its icon at the page's top-left corner. */
+static void attach_selection(void) {
+    if (!V.doc || V.sel_page != V.page || !have_text()) {
+        message("Select some text first (Shift+drag)");
+        return;
+    }
+    const int a = SDL_min(V.sel_a, V.sel_b), n = SDL_abs(V.sel_b - V.sel_a) + 1;
+    const size_t len = lp_text_utf8(V.text, a, n, NULL, 0);
+    char* text = (char*)SDL_malloc(len + 1);
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (!text || lp_document_page_box(V.doc, V.page, &b) != LP_OK) {
+        SDL_free(text);
+        return;
+    }
+    lp_text_utf8(V.text, a, n, text, len + 1);
+    lp_file_annot f;
+    lp_file_annot_init(&f);
+    f.x = b.x0 + 4, f.y = b.y1 - 4;
+    f.data = text, f.data_size = len;
+    f.file_name = "selection.txt";
+    f.mime_type = "text/plain";
+    f.icon = LP_FILE_ICON_PAPERCLIP;
+    message(lp_document_add_file_annot(V.doc, V.page, &f, NULL, 0) == LP_OK ? "Attached" : "Cannot attach here");
+    SDL_free(text);
+    clear_selection();
+}
+
+/* The text markup an INPUT_TEXT is for: LP_MARKUP_REPLACE, LP_MARKUP_CARET, or LP_MARKUP_FREE_TEXT with
+   text_intent. */
+static int text_kind, text_intent;
+
+/* Free text in the middle of the current page: typewriter text, or a callout pointing at the page's top-left
+   quarter. */
+static void add_free_text(int intent, const char* text) {
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_document_page_box(V.doc, V.page, &b) != LP_OK) return;
+    const double cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, w = b.x1 - b.x0, h = b.y1 - b.y0;
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.intent = intent;
+    m.text = text;
+    m.x0 = cx - 90, m.y0 = cy - 20, m.x1 = cx + 90, m.y1 = cy + 20;
+    float tip[2] = {(float)(b.x0 + w / 4), (float)(b.y1 - h / 4)};
+    if (intent == LP_FREE_TEXT_CALLOUT) {
+        m.points = tip, m.point_count = 1;
+        m.line_start = LP_LINE_END_OPEN_ARROW;
+        m.color[0] = 0.8f, m.color[1] = 0.1f, m.color[2] = 0.1f;
+        m.width = 1;
+        m.has_fill = 1, m.fill[0] = 1, m.fill[1] = 1, m.fill[2] = 0.85f;
+    }
+    if (lp_document_add_markup(V.doc, V.page, &m, NULL, 0) != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot write here: %s", lp_error_message());
+        message(msg);
+    }
+}
+
 static void pen_end(void) {
     V.drawing = false;
     pen_commit();
     V.stroke_n = 0;
 }
 
+static void toc_free(void);
+static void toc_toggle(void);
+
+/* After pages were arranged or rotated (or that was undone): the page count, the continuous layout and the
+   outline follow; the search starts again. */
+static void pages_refresh(void) {
+    lp_document_info info;
+    lp_document_info_init(&info);
+    if (lp_document_get_info(V.doc, &info) != LP_OK) return;
+    const int n = info.page_count > 0 ? info.page_count : 1;
+    bool same = n == V.pages;
+    if (C.view) {
+        same = same && C.n == n;
+        for (int i = 0; same && i < n; ++i) {
+            lp_page_box b;
+            lp_page_box_init(&b);
+            if (lp_document_page_box(V.doc, i, &b) != LP_OK) continue;
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            const double w = SDL_fabs(b.x1 - b.x0), h = SDL_fabs(b.y1 - b.y0);
+            same = C.rects[4 * i + 2] == (swap ? h : w) && C.rects[4 * i + 3] == (swap ? w : h);
+        }
+    }
+    if (same) return;
+    V.pages = n;
+    V.hit_page = -1;
+    if (V.toc_loaded) {
+        const bool shown = V.toc;
+        toc_free();
+        if (shown) toc_toggle();
+    }
+    if (C.view) cont_create();
+    V.page = SDL_clamp(V.page, 0, V.pages - 1);
+}
+
+static void toc_reload(void);
+
 /* Takes the last edit back (redo: makes it again) and shows its page. */
 static void edit_undo(bool redo) {
     if (!V.doc) return;
     int page = -1;
     const lp_status st = redo ? lp_document_redo(V.doc, &page) : lp_document_undo(V.doc, &page);
-    if (st != LP_OK) message(redo ? "Nothing to redo" : "Nothing to undo");
-    else if (page >= 0 && page != V.page) go_to(page, false);
+    if (st != LP_OK) {
+        message(redo ? "Nothing to redo" : "Nothing to undo");
+        return;
+    }
+    pages_refresh();
+    toc_reload();
+    if (page >= 0 && page < V.pages) go_to(page, false);
+}
+
+enum { PAGE_ROTATE_CW, PAGE_ROTATE_CCW, PAGE_DUPLICATE, PAGE_DELETE, PAGE_EARLIER, PAGE_LATER, PAGE_EXTRACT,
+       PAGE_NEW_BLANK, PAGE_NEW_LINED, PAGE_NEW_GRID, PAGE_NEW_DOTTED, PAGE_MARGIN };
+
+/* An operation on the shown page; the page shown after it is the one operated on. */
+/* A stamp in the middle of the current page: the next standard one, or a sticker (a round badge, its corners
+   transparent). */
+static void add_stamp(bool sticker) {
+    static int next = 0;
+    if (!V.doc) return;
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_document_page_box(V.doc, V.page, &b) != LP_OK) return;
+    const double cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+    lp_status st;
+    if (sticker) {
+        enum { N = 64 };
+        static uint8_t px[N * N * 4];
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                const double dx = x + 0.5 - N / 2.0, dy = y + 0.5 - N / 2.0, r = SDL_sqrt(dx * dx + dy * dy);
+                uint8_t* p = px + 4 * (y * N + x);
+                const bool ring = r > N / 2.0 - 6;
+                p[0] = ring ? 200 : 255, p[1] = ring ? 120 : 200, p[2] = ring ? 0 : 40;
+                p[3] = (uint8_t)SDL_clamp((N / 2.0 - r) * 255, 0, 255);
+            }
+        lp_image_stamp is;
+        lp_image_stamp_init(&is);
+        is.rgba = px, is.width = N, is.height = N, is.stride = N * 4;
+        is.x0 = cx - 30, is.y0 = cy - 30, is.x1 = cx + 30, is.y1 = cy + 30;
+        is.name = "Sticker";
+        st = lp_document_add_image_stamp(V.doc, V.page, &is, NULL, 0);
+    } else {
+        const char* name = lp_standard_stamp(next++);
+        if (!name) next = 1, name = lp_standard_stamp(0);
+        lp_markup m;
+        lp_markup_init_stamp(&m, name);
+        m.x0 = cx - 90, m.y0 = cy - 25, m.x1 = cx + 90, m.y1 = cy + 25;
+        st = lp_document_add_markup(V.doc, V.page, &m, NULL, 0);
+    }
+    if (st != LP_OK) {
+        char msg[300];
+        SDL_snprintf(msg, sizeof msg, "Cannot stamp here: %s", lp_error_message());
+        message(msg);
+    }
+}
+
+static void page_op(int op) {
+    if (!V.doc) return;
+    const int p = V.page, n = V.pages;
+    int* order = (int*)SDL_malloc(sizeof(int) * (size_t)(n + 1));
+    if (!order) return;
+    int count = 0, show = p;
+    lp_status st = LP_OK;
+    switch (op) {
+    case PAGE_ROTATE_CW:
+    case PAGE_ROTATE_CCW: st = lp_document_rotate_pages(V.doc, &p, 1, op == PAGE_ROTATE_CW ? 90 : -90); break;
+    case PAGE_NEW_BLANK:
+    case PAGE_NEW_LINED:
+    case PAGE_NEW_GRID:
+    case PAGE_NEW_DOTTED: {
+        /* After the shown page, of its size. */
+        lp_page_box b;
+        lp_page_box_init(&b);
+        lp_new_page np;
+        lp_new_page_init(&np);
+        if (lp_document_page_box(V.doc, p, &b) == LP_OK) {
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            np.width = SDL_fabs(swap ? b.y1 - b.y0 : b.x1 - b.x0);
+            np.height = SDL_fabs(swap ? b.x1 - b.x0 : b.y1 - b.y0);
+        }
+        np.template_kind = op == PAGE_NEW_LINED ? LP_PAGE_LINED : op == PAGE_NEW_GRID ? LP_PAGE_GRID
+                         : op == PAGE_NEW_DOTTED ? LP_PAGE_DOTTED : LP_PAGE_BLANK;
+        st = lp_document_insert_blank_pages(V.doc, p + 1, 1, &np);
+        show = p + 1;
+        break;
+    }
+    case PAGE_MARGIN: {
+        /* A margin on the right as shown, a third of the page wide, to write beside it; again: none. */
+        double m[4] = {0, 0, 0, 0};
+        lp_document_page_margins(V.doc, p, m);
+        const bool has = m[0] > 0 || m[1] > 0 || m[2] > 0 || m[3] > 0;
+        lp_page_box b;
+        lp_page_box_init(&b);
+        if (!has && lp_document_page_box(V.doc, p, &b) == LP_OK) {
+            const bool swap = b.rotate == 90 || b.rotate == 270;
+            m[2] = SDL_floor(SDL_fabs(swap ? b.y1 - b.y0 : b.x1 - b.x0) / 3);
+        }
+        if (has) m[0] = m[1] = m[2] = m[3] = 0;
+        st = lp_document_set_page_margins(V.doc, p, m);
+        if (st == LP_OK) message(has ? "Margin removed" : "Margin added on the right");
+        break;
+    }
+    case PAGE_EXTRACT: {
+        char out[sizeof V.path + 32];
+        const char* dot = SDL_strrchr(V.path, '.');
+        const size_t stem = dot ? (size_t)(dot - V.path) : SDL_strlen(V.path);
+        SDL_snprintf(out, sizeof out, "%.*s-page-%d.pdf", (int)stem, V.path, p + 1);
+        st = lp_document_extract_pages(V.doc, &p, 1, out, 0);
+        if (st == LP_OK) {
+            char m[sizeof out + 16];
+            SDL_snprintf(m, sizeof m, "Saved %s", out);
+            message(m);
+        }
+        break;
+    }
+    default:
+        for (int i = 0; i < n; ++i) {
+            if (op == PAGE_DELETE && i == p) continue;
+            if (op == PAGE_EARLIER && i == p - 1) order[count++] = p;
+            if ((op == PAGE_EARLIER || op == PAGE_LATER) && i == p) continue;
+            order[count++] = i;
+            if (op == PAGE_DUPLICATE && i == p) order[count++] = p;
+            if (op == PAGE_LATER && i == p + 1) order[count++] = p;
+        }
+        if (op == PAGE_LATER && p + 1 >= n) order[count++] = p;  /* already last */
+        if (op == PAGE_EARLIER) show = SDL_max(p - 1, 0);
+        if (op == PAGE_LATER) show = SDL_min(p + 1, n - 1);
+        if (op == PAGE_DELETE) show = SDL_min(p, n - 2);
+        if (op == PAGE_DUPLICATE) show = p + 1;
+        st = count > 0 ? lp_document_arrange_pages(V.doc, order, count) : LP_ERR_ARGUMENT;
+        break;
+    }
+    SDL_free(order);
+    if (st != LP_OK) {
+        char m[300];
+        SDL_snprintf(m, sizeof m, "Not done: %s", op == PAGE_DELETE && n == 1 ? "a document needs a page" : lp_error_message());
+        message(m);
+        return;
+    }
+    pages_refresh();
+    go_to(SDL_clamp(show, 0, V.pages - 1), false);
 }
 
 static void pen_toggle(void) {
@@ -1314,6 +1608,9 @@ static lp_status open_ranges(const char* path, const char* password, lp_document
 }
 
 static lp_status open_source(const char* path, const char* password, lp_document** doc, char* err, size_t n) {
+    lp_open_options oo;
+    lp_open_options_init(&oo);
+    oo.password = password;
     if (ranges_ms >= 0) {
         const lp_status st = open_ranges(path, password, doc);
         SDL_strlcpy(err, lp_error_message(), n);
@@ -1327,12 +1624,12 @@ static lp_status open_source(const char* path, const char* password, lp_document
             return LP_ERR_IO;
         }
         const Sint64 fd = SDL_GetNumberProperty(SDL_GetIOProperties(io), SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1);
-        const lp_status st = fd >= 0 ? lp_document_open_fd(V.ctx, (int)fd, password, doc) : LP_ERR_IO;
+        const lp_status st = fd >= 0 ? lp_document_open_fd(V.ctx, (int)fd, &oo, doc) : LP_ERR_IO;
         SDL_strlcpy(err, fd >= 0 ? lp_error_message() : "no file descriptor", n);
         SDL_CloseIO(io);
         return st;
     }
-    const lp_status st = lp_document_open_file(V.ctx, path, password, doc);
+    const lp_status st = lp_document_open_file(V.ctx, path, &oo, doc);
     SDL_strlcpy(err, lp_error_message(), n);
     return st;
 }
@@ -1341,10 +1638,11 @@ static void start_input(Input kind) {
     V.input = kind;
     V.input_text[0] = 0;
     if (kind == INPUT_FIND) SDL_strlcpy(V.input_text, V.query, sizeof V.input_text);
+    const bool text = kind == INPUT_FIND || kind == INPUT_TEXT;
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
                           kind == INPUT_GOTO   ? SDL_TEXTINPUT_TYPE_NUMBER
-                          : kind == INPUT_FIND ? SDL_TEXTINPUT_TYPE_TEXT
+                          : text               ? SDL_TEXTINPUT_TYPE_TEXT
                                                : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
     SDL_StartTextInputWithProperties(V.window, props);
     SDL_DestroyProperties(props);
@@ -1952,6 +2250,116 @@ static void toc_toggle(void) {
     SDL_free(rows);
 }
 
+/* The outline read again after an edit, the panel kept as it was. */
+static void toc_reload(void) {
+    if (!V.toc_loaded) return;
+    const bool shown = V.toc;
+    const int scroll = V.toc_scroll;
+    toc_free();
+    toc_load();
+    V.toc = shown && V.toc_n > 0;
+    V.toc_scroll = scroll;
+    if (V.toc) toc_scroll(0);
+}
+
+/* The page an outline item goes to; -1 when none. */
+static int toc_page(int i) {
+    lp_action a;
+    lp_action_init(&a);
+    return lp_outline_action(V.outline, i, &a) == LP_OK && a.kind == LP_ACTION_GOTO ? a.page : -1;
+}
+
+/* The XFDF file next to the document: its name with .xfdf. */
+static bool xfdf_path(char* out, size_t n) {
+    if (!V.doc || SDL_strncmp(V.path, "content://", 10) == 0) {
+        message("No file to put comments next to");
+        return false;
+    }
+    const char* dot = SDL_strrchr(V.path, '.');
+    const char* slash = SDL_strrchr(V.path, '/');
+    const size_t stem = dot && dot > slash ? (size_t)(dot - V.path) : SDL_strlen(V.path);
+    SDL_snprintf(out, n, "%.*s.xfdf", (int)stem, V.path);
+    return true;
+}
+
+/* Comments and form values written to the XFDF file next to the document. */
+static void export_xfdf(void) {
+    char path[sizeof V.path + 8], m[sizeof V.path + 40];
+    if (!xfdf_path(path, sizeof path)) return;
+    const char* slash = SDL_strrchr(V.path, '/');
+    lp_xfdf* x = NULL;
+    if (lp_document_export_xfdf(V.doc, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, slash ? slash + 1 : V.path, &x) != LP_OK) {
+        SDL_snprintf(m, sizeof m, "Not exported: %s", lp_error_message());
+        message(m);
+        return;
+    }
+    size_t n = 0;
+    const char* data = lp_xfdf_data(x, &n);
+    SDL_snprintf(m, sizeof m, SDL_SaveFile(path, data, n) ? "Comments saved to %s" : "Cannot write %s", path);
+    lp_xfdf_close(x);
+    message(m);
+}
+
+/* Comments and form values read from the XFDF file next to the document. */
+static void import_xfdf(void) {
+    char path[sizeof V.path + 8], m[sizeof V.path + 80];
+    if (!xfdf_path(path, sizeof path)) return;
+    size_t n = 0;
+    void* data = SDL_LoadFile(path, &n);
+    if (!data) {
+        SDL_snprintf(m, sizeof m, "No %s", path);
+        message(m);
+        return;
+    }
+    lp_xfdf_report r;
+    lp_xfdf_report_init(&r);
+    if (lp_document_import_xfdf(V.doc, data, n, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, &r) == LP_OK)
+        SDL_snprintf(m, sizeof m, "Comments: %d added, %d replaced, %d left out; fields: %d set, %d left out",
+                     r.annots_added, r.annots_replaced, r.annots_skipped, r.fields_set, r.fields_skipped);
+    else
+        SDL_snprintf(m, sizeof m, "Not imported: %s", lp_error_message());
+    SDL_free(data);
+    message(m);
+}
+
+/* A bookmark of the current page, at the top level in page order. */
+static void bookmark_page(void) {
+    if (!V.doc) return;
+    toc_load();
+    int before = -1;
+    for (int i = 0; i < V.toc_n && before < 0; ++i)
+        if (V.toc_items[i].parent < 0 && toc_page(i) > V.page) before = i;
+    char title[32];
+    SDL_snprintf(title, sizeof title, "Page %d", V.page + 1);
+    lp_outline_edit e;
+    lp_outline_edit_init(&e);
+    e.title = title;
+    e.page = V.page;
+    if (lp_document_add_outline_item(V.doc, -1, before, &e, NULL) != LP_OK) {
+        message("Cannot change this document's outline");
+        return;
+    }
+    toc_reload();
+    if (!V.toc_loaded) toc_load();
+    message("Bookmarked (C shows the outline)");
+}
+
+/* Deletes the last outline item that goes to the current page, with its children. */
+static void unbookmark_page(void) {
+    if (!V.doc) return;
+    toc_load();
+    int item = -1;
+    for (int i = 0; i < V.toc_n; ++i)
+        if (toc_page(i) == V.page) item = i;
+    if (item < 0) {
+        message("No bookmark goes to this page");
+        return;
+    }
+    message(lp_document_delete_outline_item(V.doc, item) == LP_OK ? "Bookmark deleted (Ctrl+Z brings it back)"
+                                                                   : "Cannot change this document's outline");
+    toc_reload();
+}
+
 /* Visible rows: items whose ancestors are all expanded. Fills rows (up to cap, may be NULL when cap is 0);
    returns the count. */
 static int toc_rows(int* rows, int cap) {
@@ -2177,9 +2585,9 @@ static void draw(void) {
         if (V.lay) draw_lay();
     } else {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
-        const char* lines[] = {"LaminaPDF viewer", "", "Tap Open to choose a PDF.", ""};
+        const char* lines[] = {"LeyendaPDF viewer", "", "Tap Open to choose a PDF.", ""};
 #else
-        const char* lines[] = {"LaminaPDF viewer", "", "Drop a PDF here or press O.", "H shows the keys."};
+        const char* lines[] = {"LeyendaPDF viewer", "", "Drop a PDF here or press O.", "H shows the keys."};
 #endif
         draw_text_panel(scale, -1, -1, lines, 4);
     }
@@ -2227,6 +2635,13 @@ static void draw(void) {
     } else if (V.input == INPUT_FIND) {
         SDL_snprintf(l2, sizeof l2, "Find: %s_", V.input_text);
         lines[n++] = l2;
+    } else if (V.input == INPUT_TEXT) {
+        SDL_snprintf(l2, sizeof l2, "%s: %s_",
+                     text_kind == LP_MARKUP_REPLACE ? "Replace with"
+                     : text_kind == LP_MARKUP_CARET ? "Insert"
+                     : text_intent == LP_FREE_TEXT_CALLOUT ? "Callout text" : "Type",
+                     V.input_text);
+        lines[n++] = l2;
     } else if (V.input == INPUT_PASSWORD) {
         char stars[128];
         const size_t len = SDL_min(SDL_strlen(V.input_text), sizeof stars - 1);
@@ -2258,7 +2673,22 @@ static void draw(void) {
             "Ctrl+C              copy the selection",
             "P                   draw: pen, highlighter, off (one page mode)",
             "Y  U  X             highlight, underline, strike out the selection",
+            "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
+            "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",
             "Ctrl+Z, Ctrl+Y, ^S  undo, redo, save the edits",
+            "Shift+R, Shift+L    turn the page right, left",
+            "Shift+D, Shift+Del  duplicate, delete the page",
+            "[  ]                move the page earlier, later",
+            "Shift+X             save the page as a file next to this one",
+            "Shift+N U G O       new page after this one: blank, lined, grid, dotted",
+            "Shift+M             a margin to write beside the page / none",
+            "Shift+S             a stamp on the page (each time the next standard one)",
+            "Shift+K             a sticker on the page",
+            "Shift+P             tape over the selection; Shift+H lift it, lay it again",
+            "Shift+J             the last tape into the layer Notes / out of it",
+            "Shift+A             attach the selection as a text file",
+            "Shift+B, Shift+E    bookmark this page, delete its bookmark",
+            "Shift+F, Shift+Q    comments and form values to / from name.xfdf next to the file",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2271,6 +2701,7 @@ static void draw(void) {
             "T                   thin lines: 1 px / by coverage",
             "V                   look: normal, night, sepia, e-paper",
             "K                   images at night: scans inverted, all inverted, kept",
+            "Shift+V             overprint: automatic (PDF/X), on, off",
             "I                   page information",
             "S                   save a screenshot to Pictures",
             "R                   reload",
@@ -2331,6 +2762,9 @@ static void finish_input(bool accept) {
             V.hit_page = -1;
         }
         find_next();
+    } else if (in == INPUT_TEXT) {
+        if (text_kind == LP_MARKUP_FREE_TEXT) add_free_text(text_intent, V.input_text);
+        else mark_selection_text(text_kind, V.input_text);
     } else if (in == INPUT_PASSWORD) {
         char pw[128];
         SDL_strlcpy(pw, V.input_text, sizeof pw);
@@ -2344,10 +2778,10 @@ static void next_screenshot(void) {
     static char name[1100];
 #ifdef SDL_PLATFORM_ANDROID
     const char* dir = SDL_GetAndroidExternalStoragePath(); /* readable with adb, no permission needed */
-    SDL_snprintf(name, sizeof name, "%s/lamina-viewer-%d.png", dir ? dir : ".", ++V.shot_count);
+    SDL_snprintf(name, sizeof name, "%s/leyenda-viewer-%d.png", dir ? dir : ".", ++V.shot_count);
 #else
     const char* dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
-    SDL_snprintf(name, sizeof name, "%slamina-viewer-%d.png", dir ? dir : "", ++V.shot_count);
+    SDL_snprintf(name, sizeof name, "%sleyenda-viewer-%d.png", dir ? dir : "", ++V.shot_count);
 #endif
     V.screenshot = name;
 }
@@ -2393,6 +2827,57 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     else if (cmd && k->key == SDLK_Z) edit_undo((k->mod & SDL_KMOD_SHIFT) != 0);
     else if (cmd && k->key == SDLK_Y) edit_undo(true);
     if (cmd) return true;
+    if (k->mod & SDL_KMOD_SHIFT) {
+        int op = -1;
+        switch (k->key) {
+        case SDLK_R: op = PAGE_ROTATE_CW; break;
+        case SDLK_L: op = PAGE_ROTATE_CCW; break;
+        case SDLK_D: op = PAGE_DUPLICATE; break;
+        case SDLK_DELETE: case SDLK_BACKSPACE: op = PAGE_DELETE; break;
+        case SDLK_X: op = PAGE_EXTRACT; break;
+        case SDLK_N: op = PAGE_NEW_BLANK; break;
+        case SDLK_U: op = PAGE_NEW_LINED; break;
+        case SDLK_G: op = PAGE_NEW_GRID; break;
+        case SDLK_O: op = PAGE_NEW_DOTTED; break;
+        case SDLK_M: op = PAGE_MARGIN; break;
+        case SDLK_S: add_stamp(false); return true;
+        case SDLK_Y: case SDLK_I: case SDLK_T: case SDLK_C:
+            if (!V.doc) return true;
+            text_kind = k->key == SDLK_Y ? LP_MARKUP_REPLACE : k->key == SDLK_I ? LP_MARKUP_CARET : LP_MARKUP_FREE_TEXT;
+            text_intent = k->key == SDLK_C ? LP_FREE_TEXT_CALLOUT : LP_FREE_TEXT_TYPEWRITER;
+            if (text_kind != LP_MARKUP_FREE_TEXT && (V.sel_page != V.page || !have_text())) {
+                message("Select some text first (Shift+drag)");
+                return true;
+            }
+            start_input(INPUT_TEXT);
+            return true;
+        case SDLK_K: add_stamp(true); return true;
+        case SDLK_P: tape_selection(); return true;
+        case SDLK_H: last_tape_toggle(false); return true;
+        case SDLK_J: last_tape_toggle(true); return true;
+        case SDLK_A: attach_selection(); return true;
+        case SDLK_B: bookmark_page(); return true;
+        case SDLK_E: unbookmark_page(); return true;
+        case SDLK_F: export_xfdf(); return true;
+        case SDLK_Q: import_xfdf(); return true;
+        default: break;
+        }
+        if (op >= 0) {
+            page_op(op);
+            return true;
+        }
+    }
+    if (k->key == SDLK_LEFTBRACKET || k->key == SDLK_RIGHTBRACKET) {
+        page_op(k->key == SDLK_LEFTBRACKET ? PAGE_EARLIER : PAGE_LATER);
+        return true;
+    }
+    if ((k->mod & SDL_KMOD_SHIFT) && k->key == SDLK_V) {
+        V.overprint = (V.overprint + 1) % 3;
+        char m[80];
+        SDL_snprintf(m, sizeof m, "Overprint: %s", overprint_names[V.overprint]);
+        message(m);
+        return true;
+    }
     switch (k->key) {
     case SDLK_Q: return false;
     case SDLK_F3: case SDLK_N: find_next(); break;
@@ -2810,7 +3295,7 @@ int main(int argc, char** argv) {
         V.screenshot = shot_path;
     }
 #endif
-    V.window = SDL_CreateWindow("LaminaPDF", SDL_max(200, win_w), SDL_max(200, win_h), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    V.window = SDL_CreateWindow("LeyendaPDF", SDL_max(200, win_w), SDL_max(200, win_h), SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     V.renderer = V.window ? SDL_CreateRenderer(V.window, NULL) : NULL;
     if (!V.renderer) {
         SDL_Log("window: %s", SDL_GetError());
@@ -2822,7 +3307,7 @@ int main(int argc, char** argv) {
     lp_context_options_init(&co);
     co.disk_cache_dir = C.cache_dir;
     if (lp_context_create(&co, &V.ctx) != LP_OK) {
-        SDL_Log("LaminaPDF: %s", lp_error_message());
+        SDL_Log("LeyendaPDF: %s", lp_error_message());
         return 1;
     }
     W.lock = SDL_CreateMutex();
@@ -2848,7 +3333,10 @@ int main(int argc, char** argv) {
         }
         go_to(start_page - 1, false);
         if (fit_content_opt) fit_content();
-        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, password, &cmp_doc) != LP_OK)
+        lp_open_options cmp_oo;
+        lp_open_options_init(&cmp_oo);
+        cmp_oo.password = password;
+        if (compare_opt && lp_document_open_file(V.ctx, compare_opt, &cmp_oo, &cmp_doc) != LP_OK)
             SDL_Log("--compare: %s", lp_error_message());
         if (measure_opt) {
             meas_on = true;

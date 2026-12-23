@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Navigation through the C API: outline, links, named destinations, page labels and metadata.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <cmath>
 #include <cstring>
@@ -13,8 +13,8 @@
 #include "pdf_builder.h"
 #include "syntax/object.h"
 
-using namespace lamina;
-using namespace lamina::test;
+using namespace leyenda;
+using namespace leyenda::test;
 
 namespace {
 
@@ -283,7 +283,7 @@ Shot render(lp_page* pg, const lp_layers* layers) {
 TEST_CASE("nav: layers") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     lp_context_create(&co, &ctx);
     const std::string bytes = layersPdf();
@@ -342,6 +342,85 @@ TEST_CASE("nav: layers") {
     lp_page_close(pg);
     lp_layers_close(L);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+// Groups A (5, on), B (6, off), C (7, on); four squares, each under a membership dictionary with a visibility
+// expression: red A and not B (its /OCGs and /P alone would hide it), blue B or (A and not C), green not (B or C)
+// through referenced arrays, black 've4' with /OCGs [B] /P /AllOff to fall back on. Config "B only".
+std::string vePdf(const std::string& ve4) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R 7 0 R] /D << /OFF [6 0 R] >> "
+          "/Configs [<< /Name (B only) /BaseState /OFF /ON [6 0 R] >>] >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 80] /Contents 4 0 R /Resources << "
+          "/Properties << /r 8 0 R /b 9 0 R /g 10 0 R /k 11 0 R >> >> >>");
+    b.add(streamObj("", "/OC /r BDC 1 0 0 rg 0 60 20 20 re f EMC /OC /b BDC 0 0 1 rg 30 60 20 20 re f EMC "
+                        "/OC /g BDC 0 1 0 rg 0 20 20 20 re f EMC /OC /k BDC 0 g 30 20 20 20 re f EMC"));
+    b.add("<< /Type /OCG /Name (A) >>");
+    b.add("<< /Type /OCG /Name (B) >>");
+    b.add("<< /Type /OCG /Name (C) >>");
+    b.add("<< /Type /OCMD /VE [/And 5 0 R [/Not 6 0 R]] /OCGs [6 0 R] /P /AllOn >>");  // 8
+    b.add("<< /Type /OCMD /VE [/Or 6 0 R [/And 5 0 R [/Not 7 0 R]]] >>");              // 9
+    b.add("<< /Type /OCMD /VE 12 0 R >>");                                             // 10
+    b.add("<< /Type /OCMD /VE " + ve4 + " /OCGs [6 0 R] /P /AllOff >>");               // 11
+    b.add("[/Not 13 0 R]");                                                            // 12
+    b.add("[/Or 6 0 R 7 0 R]");                                                        // 13
+    return b.build();
+}
+
+std::string nots(int n, const std::string& inner) {
+    std::string s = inner;
+    for (int i = 0; i < n; ++i) s = "[/Not " + s + "]";
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("nav: visibility expressions decide membership, by default, per layer state and per configuration") {
+    lp_context_options co;
+    lp_context_options_init(&co);
+    lp_context* ctx = nullptr;
+    lp_context_create(&co, &ctx);
+    auto open = [&](const std::string& ve4, lp_document** doc, lp_page** pg) {
+        static std::string bytes;
+        bytes = vePdf(ve4);
+        CHECK_EQ(lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, doc), LP_OK);
+        CHECK_EQ(lp_page_load(*doc, 0, nullptr, pg), LP_OK);
+    };
+    lp_document* doc = nullptr;
+    lp_page* pg = nullptr;
+    open("[/And 5 0 R 7 0 R]", &doc, &pg);
+    CHECK_EQ(render(pg, nullptr).squares(), "rwwk");
+    lp_layers* L = nullptr;
+    CHECK_EQ(lp_document_layers(doc, &L), LP_OK);
+    CHECK_EQ(render(pg, L).squares(), "rwwk");
+    lp_layers_set_visible(L, 1, 1);  // B on
+    CHECK_EQ(render(pg, L).squares(), "wbwk");
+    lp_layers_set_visible(L, 1, 0);
+    lp_layers_set_visible(L, 2, 0);  // C off
+    CHECK_EQ(render(pg, L).squares(), "rbgw");
+    CHECK_EQ(lp_layers_apply_config(L, 0), LP_OK);  // only B on
+    CHECK_EQ(render(pg, L).squares(), "wbww");
+    lp_layers_close(L);
+    lp_page_close(pg);
+    lp_document_close(doc);
+
+    // The black square: valid expressions decide; invalid or too deep ones leave /OCGs and /P (shown).
+    const std::pair<std::string, char> cases[] = {
+        {"[/Not 5 0 R]", 'w'},           {nots(31, "5 0 R"), 'w'},  {nots(30, "5 0 R"), 'k'},
+        {nots(40, "5 0 R"), 'k'},        {"[/Not 5 0 R 6 0 R]", 'k'}, {"[/And]", 'k'},
+        {"[/Xor 5 0 R 6 0 R]", 'k'},     {"[/Or 6 0 R (x)]", 'k'},     {"[/Or 6 0 R 7 0 R]", 'k'},
+        {"[/And 5 0 R [/Or 6 0 R [/Not 7 0 R]]]", 'w'},
+    };
+    for (const auto& [ve, want] : cases) {
+        open(ve, &doc, &pg);
+        CHECK_MSG(render(pg, nullptr).squares()[3] == want, ve);
+        lp_page_close(pg);
+        lp_document_close(doc);
+    }
     lp_context_destroy(ctx);
 }
 

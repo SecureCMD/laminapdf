@@ -8,7 +8,7 @@
 #include <sys/mman.h>
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 void* sysAlloc(size_t bytes) {
     if (bytes == 0) bytes = 1;
@@ -49,4 +49,4 @@ std::pmr::memory_resource* systemPages() {
     return &r;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

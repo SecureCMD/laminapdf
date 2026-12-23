@@ -18,8 +18,9 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
+class ContentProgress;
 class Document;
 
 // Compressed size from which a content stream is inflated in pieces rather than whole. Decoding whole
@@ -76,7 +77,9 @@ public:
     // 2 never).
     static bool wanted(uint64_t compressedSize, int mode);
 
-    ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize = 0);
+    // 'progress', when given, records decoded positions against stored ones as the contents are decoded.
+    ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize = 0,
+                  ContentProgress* progress = nullptr);
     ~ParallelLexer();
     ParallelLexer(const ParallelLexer&) = delete;
     ParallelLexer& operator=(const ParallelLexer&) = delete;
@@ -117,6 +120,7 @@ private:
     Document& doc_;
     std::vector<const Stream*> streams_;
     size_t chunkSize_;
+    ContentProgress* progress_ = nullptr;
     size_t overlap_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -132,4 +136,4 @@ private:
     std::vector<std::thread> workers_;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

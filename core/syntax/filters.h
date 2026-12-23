@@ -8,7 +8,7 @@
 #include <functional>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // The most bytes one filter produces from one stream; output beyond it is dropped and counted as damage.
 constexpr size_t kMaxDecoded = size_t(1) << 30;
@@ -43,9 +43,11 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
                  const std::function<bool(const uint8_t*)>& onRow);
 // Decoding of a zlib stream in pieces of up to 'piece' bytes (the last one may be shorter), without holding the
 // whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
-// Returns the number of bytes delivered.
+// Returns the number of bytes delivered. 'consumed', when given, learns before each piece how many bytes of 'in'
+// have been read to produce it.
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
-                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
+                   const std::function<void(size_t)>& consumed = nullptr);
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
@@ -57,4 +59,4 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
 // 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);
 
-}  // namespace lamina
+}  // namespace leyenda

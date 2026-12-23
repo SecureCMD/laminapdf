@@ -20,16 +20,10 @@
 #include "raster/raster.h"
 #include "syntax/document.h"
 
-#ifndef LAMINA_TEST_FONT_DIR
-#define LAMINA_TEST_FONT_DIR "fonts"
-#endif
-#ifndef LAMINA_TEST_TMP_DIR
-#define LAMINA_TEST_TMP_DIR "."
-#endif
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
 
 namespace {
 
@@ -86,11 +80,11 @@ struct Image {
 
 Image renderPdf(const std::string& pdf, const char* saveAs = nullptr) {
     Image r;
-    if (saveAs) std::ofstream(std::string(LAMINA_TEST_TMP_DIR) + "/" + saveAs, std::ios::binary) << pdf;
+    if (saveAs) std::ofstream(std::string(LEYENDA_TEST_TMP_DIR) + "/" + saveAs, std::ios::binary) << pdf;
     std::string err;
     auto doc = Document::open(std::make_unique<InkBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     ColorStore color(*doc, ColorOptions{});
     ImageStore images;
     images.color = &color;

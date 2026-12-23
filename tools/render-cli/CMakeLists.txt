@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
-add_executable(lamina-render main.cpp)
-target_link_libraries(lamina-render PRIVATE Lamina::core Lamina::zlib)
-target_compile_definitions(lamina-render PRIVATE LAMINA_DEFAULT_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}")
-lamina_warnings(lamina-render)
+add_executable(leyenda-render main.cpp)
+target_link_libraries(leyenda-render PRIVATE Leyenda::core Leyenda::zlib)
+target_compile_definitions(leyenda-render PRIVATE LEYENDA_DEFAULT_FONT_DIR="${LEYENDA_SUBSTITUTE_FONT_DIR}")
+leyenda_warnings(leyenda-render)

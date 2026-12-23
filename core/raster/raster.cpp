@@ -16,17 +16,16 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "cpu/per_thread.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
+#include "raster/rkernels.h"
 
 #include "font/font.h"
 #include "image/image.h"
 
 #include <algorithm>
 #include <bit>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 #include <climits>
 #include <limits>
 #include <map>
@@ -44,12 +43,12 @@
 #include <vector>
 
 #if defined(_MSC_VER)
-#define LAMINA_NOINLINE __declspec(noinline)
+#define LEYENDA_NOINLINE __declspec(noinline)
 #else
-#define LAMINA_NOINLINE __attribute__((noinline))
+#define LEYENDA_NOINLINE __attribute__((noinline))
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -107,18 +106,7 @@ bool visibleTiles(const ImageEntry& ie, int denom, const Mat& IM, const float r[
     return true;
 }
 
-// Source-over of straight colour c with alpha a onto an opaque destination (the page).
-inline void blendOpaque(uint32_t& d, uint32_t c, float a) {
-    if (a >= 0.996f) {
-        d = c | 0xff000000u;
-        return;
-    }
-    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
-    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
-    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
-    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
-    d = 0xff000000u | b << 16 | g << 8 | r;
-}
+#include "raster/rkernels_scalar.inc"
 
 // Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
 inline void blend(uint32_t& d, uint32_t c, float a) {
@@ -134,219 +122,6 @@ inline void blend(uint32_t& d, uint32_t c, float a) {
     d = al << 24 | b << 16 | g << 8 | r;
 }
 
-constexpr float kMinCov = 1.f / 256.f;  // coverage below this paints nothing
-
-// ---- SIMD kernels ------------------------------------------------------------------------------
-// Each kernel produces exactly what the scalar code produces (same float operations, same integer
-// rounding); the scalar path stays as the reference and is selected with RasterOptions::simd = false.
-namespace simd {
-
-#if defined(__aarch64__)
-// d = (d * (256 - ai) + c * ai) >> 8 per colour channel, alpha forced opaque; every term fits 16 bits.
-inline uint8x16_t blend4(uint8x16_t d, uint8x16_t c, uint8x16_t ai) {
-    const uint16x8_t k256 = vdupq_n_u16(256);
-    uint16x8_t ail = vmovl_u8(vget_low_u8(ai)), aih = vmovl_high_u8(ai);
-    uint16x8_t lo = vmulq_u16(vmovl_u8(vget_low_u8(d)), vsubq_u16(k256, ail));
-    uint16x8_t hi = vmulq_u16(vmovl_high_u8(d), vsubq_u16(k256, aih));
-    lo = vmlaq_u16(lo, vmovl_u8(vget_low_u8(c)), ail);
-    hi = vmlaq_u16(hi, vmovl_high_u8(c), aih);
-    uint8x16_t r = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
-    return vorrq_u8(r, vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u)));
-}
-#endif
-
-// Constant alpha a (kMinCov < a < 0.996) over n pixels: blendOpaque on each.
-inline void blendSpanOpaque(uint32_t* p, int n, uint32_t c, float a) {
-    int x = 0;
-#if defined(__aarch64__)
-    if (a < 0.996f) {
-        const uint8_t ai = uint8_t(uint32_t(a * 256.f + 0.5f));
-        const uint8x16_t cv = vreinterpretq_u8_u32(vdupq_n_u32(c)), av = vdupq_n_u8(ai);
-        for (; x + 4 <= n; x += 4)
-            vst1q_u32(p + x, vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(vld1q_u32(p + x)), cv, av)));
-    }
-#endif
-    for (; x < n; ++x) blendOpaque(p[x], c, a);
-}
-
-// 16 pixels whose running winding sums are known: coverage, threshold and blendOpaque on each.
-inline bool blendBlockOpaque(uint32_t* p, const float* sums, bool eo, uint32_t c, float alpha) {
-#if defined(__aarch64__)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    // Replicates the low byte of each 32-bit lane over the lane's 4 bytes.
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        if (vmaxvq_u32(paint) == 0) continue;
-        a = vmulq_f32(a, al);
-        const uint32x4_t opaque = vcgeq_f32(a, full);
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, vdupq_n_f32(256.f)), half));
-        const uint8x16_t ai8 = vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread);
-        const uint32x4_t d = vld1q_u32(p + i);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, ai8));
-        r = vbslq_u32(opaque, cOpaque, r);
-        vst1q_u32(p + i, vbslq_u32(paint, r, d));
-    }
-    return true;
-#else
-    (void)p; (void)sums; (void)eo; (void)c; (void)alpha;
-    return false;
-#endif
-}
-
-// As blendSpanOpaque under a clip mask m: pixel x gets alpha (a * m[x]) / 255, none where m[x] is 0.
-inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) {
-    int x = 0;
-#if defined(__aarch64__)
-    const float32x4_t av = vdupq_n_f32(a), k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
-    const float32x4_t half = vdupq_n_f32(0.5f), full = vdupq_n_f32(0.996f);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    for (; x + 4 <= n; x += 4) {
-        uint32_t m4;
-        memcpy(&m4, m + x, 4);
-        if (!m4) continue;
-        if (m4 == 0xffffffffu && a >= 0.9961f) { vst1q_u32(p + x, cOpaque); continue; }
-        const uint32x4_t mi = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(m4))));
-        const float32x4_t aa = vdivq_f32(vmulq_f32(av, vcvtq_f32_u32(mi)), k255);
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(aa, k256), half));
-        const uint32x4_t d = vld1q_u32(p + x);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
-        r = vbslq_u32(vcgeq_f32(aa, full), cOpaque, r);
-        vst1q_u32(p + x, vbslq_u32(vtstq_u32(mi, mi), r, d));
-    }
-#endif
-    for (; x < n; ++x)
-        if (m[x]) blendOpaque(p[x], c, a * m[x] / 255.f);
-}
-
-// As blendBlockOpaque under a clip mask m: alpha is coverage * alpha * (m / 255).
-inline bool blendBlockMasked(uint32_t* p, const uint8_t* m, const float* sums, bool eo, uint32_t c, float alpha) {
-#if defined(__aarch64__)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
-    const float32x4_t k255 = vdupq_n_f32(255.f), k256 = vdupq_n_f32(256.f);
-    const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
-    const uint32x4_t cOpaque = vdupq_n_u32(c | 0xff000000u);
-    static const uint8_t kSpread[16] = {0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12};
-    const uint8x16_t spread = vld1q_u8(kSpread);
-    const uint8x16_t m16 = vld1q_u8(m);
-    if (vmaxvq_u8(m16) == 0) return true;  // fully clipped out
-    const uint16x8_t mlo = vmovl_u8(vget_low_u8(m16)), mhi = vmovl_high_u8(m16);
-    const uint32x4_t mq[4] = {vmovl_u16(vget_low_u16(mlo)), vmovl_high_u16(mlo), vmovl_u16(vget_low_u16(mhi)),
-                              vmovl_high_u16(mhi)};
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        if (vmaxvq_u32(paint) == 0) continue;
-        a = vmulq_f32(vmulq_f32(a, al), vdivq_f32(vcvtq_f32_u32(mq[i / 4]), k255));
-        const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, k256), half));
-        const uint32x4_t d = vld1q_u32(p + i);
-        uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread)));
-        r = vbslq_u32(vcgeq_f32(a, full), cOpaque, r);
-        vst1q_u32(p + i, vbslq_u32(paint, r, d));
-    }
-    return true;
-#else
-    (void)p; (void)m; (void)sums; (void)eo; (void)c; (void)alpha;
-    return false;
-#endif
-}
-
-// One 16-px block of a clip mask from its running winding sums: byte = min(1, coverage) * (parent / 255) * 255
-// rounded as the scalar code rounds it (the last multiply and the + 0.5 fused), 0 where coverage is at most
-// kMinCov. q is the parent mask (nullptr: none).
-inline bool maskBlock(uint8_t* o, const uint8_t* q, const float* sums, bool eo) {
-#if defined(__aarch64__)
-    const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
-    const float32x4_t minCov = vdupq_n_f32(kMinCov), k255 = vdupq_n_f32(255.f);
-    uint32x4_t out[4];
-    uint32x4_t qv[4];
-    if (q) {
-        const uint8x16_t q16 = vld1q_u8(q);
-        const uint16x8_t lo = vmovl_u8(vget_low_u8(q16)), hi = vmovl_high_u8(q16);
-        qv[0] = vmovl_u16(vget_low_u16(lo)); qv[1] = vmovl_high_u16(lo);
-        qv[2] = vmovl_u16(vget_low_u16(hi)); qv[3] = vmovl_high_u16(hi);
-    }
-    for (int i = 0; i < 16; i += 4) {
-        float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
-        if (eo) {
-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
-            a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
-        } else {
-            a = vminq_f32(one, a);
-        }
-        const uint32x4_t paint = vcgtq_f32(a, minCov);
-        float32x4_t y = vminq_f32(one, a);
-        y = q ? vmulq_f32(y, vdivq_f32(vcvtq_f32_u32(qv[i / 4]), k255)) : vmulq_f32(y, one);
-        const uint32x4_t u = vcvtq_u32_f32(vfmaq_f32(half, y, k255));
-        out[i / 4] = vandq_u32(u, paint);
-    }
-    const uint16x8_t lo = vcombine_u16(vmovn_u32(out[0]), vmovn_u32(out[1]));
-    const uint16x8_t hi = vcombine_u16(vmovn_u32(out[2]), vmovn_u32(out[3]));
-    vst1q_u8(o, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
-    return true;
-#else
-    (void)o; (void)q; (void)sums; (void)eo;
-    return false;
-#endif
-}
-
-// Running winding sums of one 16-px accumulator block, which it zeroes. s is the sum left of the block; returns
-// the sum at its end. The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added
-// to the carry) so the scalar and NEON versions give identical sums while the carry chain is one add per 4 px.
-inline float prefix16Scalar(float* row, float s, float* sums) {
-    for (int i = 0; i < 16; i += 4) {
-        const float a = row[i], b = row[i + 1], c = row[i + 2], d = row[i + 3];
-        const float t0 = (a + 0.f) + 0.f, t1 = (a + b) + 0.f, t2 = (b + c) + (a + 0.f), t3 = (c + d) + (a + b);
-        sums[i] = s + t0; sums[i + 1] = s + t1; sums[i + 2] = s + t2; sums[i + 3] = s + t3;
-        s = sums[i + 3];
-        row[i] = row[i + 1] = row[i + 2] = row[i + 3] = 0;
-    }
-    return s;
-}
-
-inline float prefix16(float* row, float s, float* sums, bool useSimd) {
-#if defined(__aarch64__)
-    if (useSimd) {
-        const float32x4_t z = vdupq_n_f32(0.f);
-        float32x4_t carry = vdupq_n_f32(s);
-        for (int i = 0; i < 16; i += 4) {
-            float32x4_t v = vld1q_f32(row + i);
-            v = vaddq_f32(v, vextq_f32(z, v, 3));  // a, a+b, b+c, c+d
-            v = vaddq_f32(v, vextq_f32(z, v, 2));  // a, a+b, (b+c)+a, (c+d)+(a+b)
-            v = vaddq_f32(carry, v);
-            vst1q_f32(sums + i, v);
-            vst1q_f32(row + i, z);
-            carry = vdupq_laneq_f32(v, 3);
-        }
-        return vgetq_lane_f32(carry, 0);
-    }
-#endif
-    (void)useSimd;
-    return prefix16Scalar(row, s, sums);
-}
-
-}  // namespace simd
 
 // ---- blend modes (PDF 11.3.5) ------------------------------------------------------------------
 inline float blendSep(int mode, float cb, float cs) {
@@ -482,8 +257,7 @@ struct BandScratch {
     std::vector<std::vector<float>> acc;
     std::vector<std::vector<uint64_t>> bits;
     static BandScratch& mine() {
-        thread_local BandScratch s;
-        return s;
+        return perThread<BandScratch>([] {});
     }
     static constexpr size_t kKeep = 2, kMaxBytes = size_t(16) << 20;
 };
@@ -524,7 +298,7 @@ public:
         return std::min({h, y + std::max(4, bandH), (y / kDecideRows + 1) * kDecideRows});
     }
     Band(const PageDL& pd, int W, int stride, uint32_t* pixels, const RasterOptions& opt)
-        : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), opt_(opt) {
+        : pd_(pd), W_(W), S_((W + 2 + 15) & ~15), tol_(opt.tolerance), thinFull_(opt.thinFull), simd_(opt.simd), k_(opt.simd ? &rk::best() : &rk::portable()), opt_(opt) {
         base_ = pixels; baseY_ = 0; rowStride_ = stride;
         if (opt.recolor) {
             paints_ = &opt.recolor->paints;
@@ -623,7 +397,7 @@ private:
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
-                    if (gi->alpha <= 0) return;
+                    if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out
                     DevBox fb{0, 0, float(W_), float(Y1_)};
                     if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
                     groupLayer(sub, c.b, M2, sc2, depth, *gi, fb);
@@ -978,7 +752,7 @@ private:
     }
 
     // Convex polygon with the orientation of the segment quads (positive shoelace sum), or nonzero union fails.
-    LAMINA_NOINLINE void polyPos(Pt* q, int n) {
+    LEYENDA_NOINLINE void polyPos(Pt* q, int n) {
         float area = 0, ymin = q[0].y, ymax = q[0].y;
         for (int i = 0; i < n; ++i) {
             const Pt &a = q[i], &b = q[(i + 1) % n];
@@ -990,7 +764,7 @@ private:
         for (int i = 0; i < n; ++i) line(q[i].x, q[i].y, q[(i + 1) % n].x, q[(i + 1) % n].y);
     }
 
-    LAMINA_NOINLINE void disc(Pt c, float r) {
+    LEYENDA_NOINLINE void disc(Pt c, float r) {
         if (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_) return;
         Pt q[64];
         int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
@@ -1001,7 +775,7 @@ private:
         polyPos(q, n);
     }
 
-    LAMINA_NOINLINE void join(Pt p, Pt a, Pt b, float hw, const StrokeStyle& ss) {  // a -> p -> b
+    LEYENDA_NOINLINE void join(Pt p, Pt a, Pt b, float hw, const StrokeStyle& ss) {  // a -> p -> b
         float d1x = p.x - a.x, d1y = p.y - a.y, d2x = b.x - p.x, d2y = b.y - p.y;
         float l1 = std::sqrt(d1x * d1x + d1y * d1y), l2 = std::sqrt(d2x * d2x + d2y * d2y);
         if (l1 < 1e-6f || l2 < 1e-6f) return;
@@ -1047,7 +821,7 @@ private:
         polyPos(t, 3);
     }
 
-    LAMINA_NOINLINE void capAt(Pt e, Pt from, float hw, uint8_t cap) {  // end point e of a segment coming from 'from'
+    LEYENDA_NOINLINE void capAt(Pt e, Pt from, float hw, uint8_t cap) {  // end point e of a segment coming from 'from'
         float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
         if (l < 1e-6f || cap == 0) return;
         dx /= l; dy /= l;
@@ -1106,7 +880,7 @@ private:
 
     // Dashes along one polyline (device space; lengths already scaled). The pattern runs on across
     // vertices and restarts with each subpath; segments outside the band only advance the pattern.
-    LAMINA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
+    LEYENDA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
                   float phase) {
         const int n = int(len.size());
         float period = 0;
@@ -1286,7 +1060,7 @@ private:
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
-        if ((c.flags & kFill) && (p.fill >> 24)) {
+        if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1305,7 +1079,7 @@ private:
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
             shade_ = nullptr;
         }
-        if ((c.flags & kStroke) && (p.stroke >> 24)) {
+        if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
@@ -1402,7 +1176,8 @@ private:
         if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
         const FontProgram& fp = *pd_.fonts[fi];
         const Paint& p = (*glyphPaints_)[c.paint];
-        bool fill = (c.flags & kFill) && (p.fill >> 24), stroke = (c.flags & kStroke) && (p.stroke >> 24);
+        bool fill = (c.flags & kFill) && ((p.fill >> 24) || knocking()),
+             stroke = (c.flags & kStroke) && ((p.stroke >> 24) || knocking());
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
@@ -1504,8 +1279,8 @@ private:
         const Paint& p = (*paints_)[c.paint];
         bool stencil = (c.flags & kStencil) != 0;
         float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
-        if (galpha <= 0) return;
-        if (grp_) grp_->q = galpha;
+        if (galpha <= 0 && !(grp_ && grp_->knockout)) return;
+        galpha = elementAlpha(galpha);
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         // u = (d*(x-e) - c*(y-f))/det, v = (-b*(x-e) + a*(y-f))/det
         double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;
@@ -1603,6 +1378,13 @@ private:
             const uint32_t* r1 = src + b1;
             uint32_t* row = rowAt(y);
             const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            if constexpr (Simple) {
+                const size_t o = size_t(xa - x0);
+                const rk::ImageRow s{r0, r1, cx0 + o, cx1 + o, cfx + o, fy, uint32_t(ga), mrow ? mrow + xa : nullptr,
+                                     stencil, fill};
+                k_->imageRow(row + xa, xb - xa, s);
+                continue;
+            }
             for (int x = xa; x < xb; ++x) {
                 const size_t i = size_t(x - x0);
                 const int32_t i0 = cx0[i];
@@ -1623,8 +1405,7 @@ private:
                 uint32_t col = stencil ? fill
                                        : ((lerp2(0) + 32768) >> 16) | ((lerp2(8) + 32768) >> 16) << 8 |
                                              ((lerp2(16) + 32768) >> 16) << 16;
-                if constexpr (Simple) blendOpaque(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
-                else put(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
+                put(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
             }
         }
     }
@@ -1880,7 +1661,7 @@ private:
                 const size_t k = size_t(row) * W_ + size_t(bx0);
                 uint8_t tmp[16];
                 uint8_t* o = (a == bx0 && b == bx0 + 16) ? m + k : tmp;
-                if (!simd::maskBlock(o, pm ? pm + k : nullptr, sums, eo)) return false;
+                if (!k_->maskBlock(o, pm ? pm + k : nullptr, sums, eo)) return false;
                 toRow(row);
                 clear(row, cx, a);
                 if (o == tmp) memcpy(m + size_t(row) * W_ + a, tmp + (a - bx0), size_t(b - a));
@@ -2078,7 +1859,7 @@ private:
                         float cv = coverage(s, eo);
                         if (cv > kMinCov) span(r, cur, std::min(bx0, W_), cv);
                     }
-                    s = simd::prefix16(row + bx0, s, sums, simd_);
+                    s = k_->prefix16(row + bx0, s, sums);
                     if (!(bx1 <= W_ && block(r, bx0, sums))) {
                         for (int i = std::max(0, lo - bx0), e = std::min(16, hi - bx0); i < e; ++i) {
                             float cv = coverage(sums[i], eo);
@@ -2104,7 +1885,7 @@ private:
         int cx0 = cl.x0, cx1 = cl.x1, cy0 = cl.y0 - Y0_, cy1 = cl.y1 - Y0_;
         auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
         const bool plain = mode_ == kBlendNormal && !grp_;
-        if (grp_) grp_->q = alpha;
+        alpha = elementAlpha(alpha);
         if (shade_) {  // per-pixel colour from a shading
             const ShadeSampler& sh = *shade_;
             sweepAll(
@@ -2153,11 +1934,11 @@ private:
                 const uint8_t* m = mk + size_t(r) * W_;
                 int f0 = std::max(x0, mr.f0), f1 = std::min(x1, mr.f1);
                 if (a >= 0.9961f && f0 < f1) {  // 255 inside: what the masked blend writes there
-                    if (f0 > x0) simd::blendSpanMasked(p + x0, m + x0, f0 - x0, color, a);
+                    if (f0 > x0) k_->spanMasked(p + x0, m + x0, f0 - x0, color, a);
                     std::fill(p + f0, p + f1, color | 0xff000000u);
-                    if (x1 > f1) simd::blendSpanMasked(p + f1, m + f1, x1 - f1, color, a);
+                    if (x1 > f1) k_->spanMasked(p + f1, m + f1, x1 - f1, color, a);
                 } else if (x1 > x0) {
-                    simd::blendSpanMasked(p + x0, m + x0, x1 - x0, color, a);
+                    k_->spanMasked(p + x0, m + x0, x1 - x0, color, a);
                 }
             } else if (mk) {
                 const uint8_t* m = mk + size_t(r) * W_;
@@ -2166,7 +1947,7 @@ private:
                 uint32_t c = color | 0xff000000u;
                 for (int x = x0; x < x1; ++x) p[x] = c;
             } else if (fast && x1 > x0) {
-                simd::blendSpanOpaque(p + x0, x1 - x0, color, a);
+                k_->spanOpaque(p + x0, x1 - x0, color, a);
             } else {
                 for (int x = x0; x < x1; ++x) put(p[x], color, a);
             }
@@ -2199,8 +1980,8 @@ private:
             },
             [&](int r, int x0, const float* sums) {
                 if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
-                if (mk) return simd::blendBlockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
-                return simd::blendBlockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
+                if (mk) return k_->blockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
+                return k_->blockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
             },
             cx0, cx1);
     }
@@ -2664,11 +2445,10 @@ private:
         if (x0 >= x1 || y0 >= y1) return true;
         ensureMask(int(clips_.size()) - 1);
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
-        const float alpha = gi ? gi->alpha : 1.f;
         const int savedMode = mode_;
         mode_ = blend;
         updateSimple();
-        if (grp_) grp_->q = alpha;
+        const float alpha = elementAlpha(gi ? gi->alpha : 1.f);
         // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
         const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
         const int N = kInstanceTile;
@@ -3125,7 +2905,7 @@ private:
             y0 = std::max(y0, ifloor(b.y0)); y1 = std::min(y1, iceil(b.y1));
         }
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
-        if (grp_) grp_->q = alpha;
+        alpha = elementAlpha(alpha);
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             const uint8_t* m = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
@@ -3166,7 +2946,7 @@ private:
         uint8_t* ag = nullptr;         // group alpha alone (non-isolated), same layout as the layer
         float q = 1.f;                 // opacity of the element being drawn (shape = coverage / q)
     };
-    LAMINA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
+    LEYENDA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
         const GroupCtx& g = *grp_;
         const size_t i = size_t(&d - base_);
         if (!g.knockout) {
@@ -3176,11 +2956,15 @@ private:
             return;
         }
         // Knockout: the element is composited with the group's initial backdrop, then replaces what is
-        // there in proportion to its shape.
+        // there in proportion to its shape. At opacity 0 'a' is the shape alone (see elementAlpha) and the
+        // result is the backdrop.
+        const bool none = g.q <= 0.f;
         const float q = g.q > 1e-4f ? g.q : 1.f, f = std::min(1.f, a / q);
         uint32_t S = g.b0 ? g.b0[i] : 0u;
-        if (mode_ == kBlendNormal) blend(S, c, std::min(q, 1.f));
-        else blendMode(S, c, std::min(q, 1.f), mode_);
+        if (!none) {
+            if (mode_ == kBlendNormal) blend(S, c, std::min(q, 1.f));
+            else blendMode(S, c, std::min(q, 1.f), mode_);
+        }
         if (f >= 0.996f) d = S;
         else {
             const uint32_t fi = uint32_t(f * 256.f + 0.5f), ia = 256 - fi;
@@ -3188,7 +2972,20 @@ private:
             for (int k = 0; k < 32; k += 8) o |= ((((d >> k) & 0xff) * ia + ((S >> k) & 0xff) * fi) >> 8) << k;
             d = o;
         }
-        if (g.ag) g.ag[i] = uint8_t(g.ag[i] * (1.f - f) + 255.f * q * f + 0.5f);
+        if (g.ag) g.ag[i] = uint8_t(g.ag[i] * (1.f - f) + (none ? 0.f : 255.f * q * f) + 0.5f);
+    }
+    // The opacity to draw an element with, also given to the group being drawn. In a knockout group an element
+    // at opacity 0 still replaces what earlier members painted under its shape: it is drawn with opacity 1, so
+    // that put() gets the shape, and the group is told 0.
+    bool knocking() const { return grp_ && grp_->knockout; }
+    float elementAlpha(float alpha) {
+        if (!grp_) return alpha;
+        if (grp_->knockout && alpha <= 0.f) {
+            grp_->q = 0.f;
+            return 1.f;
+        }
+        grp_->q = alpha;
+        return alpha;
     }
     void updateSimple() { simple_ = mode_ == kBlendNormal && nest_ == 0 && !transparent_ && !grp_; }
     uint32_t* rowAt(int y) const { return base_ + size_t(y - baseY_) * rowStride_; }
@@ -3314,7 +3111,7 @@ private:
         const int savedMode = mode_;
         mode_ = gi.blend;
         updateSimple();
-        if (grp_) grp_->q = gi.alpha;
+        const float galpha = elementAlpha(gi.alpha);
         for (int y = y0; y < y1; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;
@@ -3338,9 +3135,9 @@ private:
                         float v = std::clamp(cn + (cn - c0) * k, 0.f, 1.f);
                         c |= uint32_t(v * 255.f + 0.5f) << ch;
                     }
-                    a = ag * gi.alpha;
+                    a = ag * galpha;
                 } else {
-                    a = sa / 255.f * gi.alpha;
+                    a = sa / 255.f * galpha;
                     for (int k = 0; k < 3; ++k) c |= std::min(255u, (((s >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
                 }
                 if (mrow) a *= mrow[x] / 255.f;
@@ -3399,6 +3196,7 @@ private:
     bool thinFull_;
     float strokeLen_ = 0;  // device length of the last emitStroke
     bool simd_;
+    const rk::Kernels* k_;  // the per-pixel kernels: the CPU's best build, or the portable one
     int Y0_ = 0, Y1_ = 0, H_ = 0, rmin_ = 0, rmax_ = -1;
     std::vector<float> acc_;
     PathScratch ps_;  // decoded compact path (one at a time)
@@ -3860,4 +3658,4 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     }
 }
 
-}  // namespace lamina
+}  // namespace leyenda

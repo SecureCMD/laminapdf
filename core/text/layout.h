@@ -10,7 +10,7 @@
 
 #include "text/text.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct LayoutBlock {
     enum Kind : uint8_t { Paragraph, Heading, ListItem, Caption, Header, Footer, TableCell };
@@ -64,4 +64,4 @@ private:
     std::string styled(uint32_t first, uint32_t count, bool bold, bool italic) const;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

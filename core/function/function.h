@@ -8,7 +8,7 @@
 
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
 class PdfFunction {
 public:
@@ -35,4 +35,4 @@ protected:
     bool parseCommon(Document& doc, const Dict* d);
 };
 
-}  // namespace lamina
+}  // namespace leyenda

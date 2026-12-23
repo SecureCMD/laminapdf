@@ -10,7 +10,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -82,6 +82,9 @@ public:
     std::string label(int page) const;
     // The first page with this label, or -1.
     int find(std::string_view label, int pageCount) const;
+    // The parts of a page's label: its range's numbering style (D R r A a, or 0 for none), prefix as written
+    // (null when none) and number. False when the page has no label.
+    bool parts(int page, char& style, Obj& prefix, int64_t& number) const;
 
 private:
     struct Range {
@@ -89,6 +92,7 @@ private:
         char style;  // D R r A a, or 0
         std::string prefix;
         int first;
+        Obj prefixObj;  // as written
     };
     std::vector<Range> ranges_;
 };
@@ -98,4 +102,4 @@ std::string infoString(Document& doc, std::string_view key);
 // The catalog's XMP metadata stream, decoded; empty when absent.
 std::string xmpMetadata(Document& doc);
 
-}  // namespace lamina
+}  // namespace leyenda

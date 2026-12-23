@@ -12,7 +12,7 @@
 #include "syntax/document.h"
 #include "syntax/writer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -107,7 +107,7 @@ bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, s
         if (depth > kMaxDepth) return;
         switch (v.t) {
             case ObjType::Ref:
-                number(v.ref.num);
+                if (!o.dropped.count(v.ref.num)) number(v.ref.num);
                 break;
             case ObjType::Arr:
                 for (const Obj& e : v.a->v) collect(e, depth + 1);
@@ -218,4 +218,4 @@ bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, s
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

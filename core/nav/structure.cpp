@@ -12,7 +12,7 @@
 #include "syntax/document.h"
 #include "text/layout.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -273,4 +273,4 @@ std::vector<std::unordered_map<int32_t, LayoutTag>> layoutTags(const Structure& 
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

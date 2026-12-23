@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "cpu/per_thread.h"
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
@@ -23,19 +24,21 @@
 #include "color/color.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "nav/synth.h"
 #include "syntax/filters.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
+#include "syntax/progress.h"
 
 #if defined(_MSC_VER)
-#define LAMINA_NOINLINE __declspec(noinline)
-#define LAMINA_ALWAYS_INLINE __forceinline
+#define LEYENDA_NOINLINE __declspec(noinline)
+#define LEYENDA_ALWAYS_INLINE __forceinline
 #else
-#define LAMINA_NOINLINE __attribute__((noinline))
-#define LAMINA_ALWAYS_INLINE inline __attribute__((always_inline))
+#define LEYENDA_NOINLINE __attribute__((noinline))
+#define LEYENDA_ALWAYS_INLINE inline __attribute__((always_inline))
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
@@ -59,7 +62,7 @@ public:
     }
     ~ContentChain() { stopPipe(); }
 
-    LAMINA_NOINLINE bool next(const uint8_t*& p, size_t& n, bool pending) {
+    LEYENDA_NOINLINE bool next(const uint8_t*& p, size_t& n, bool pending) {
         stopPipe();
         if (!pending && !keep_.empty()) {
             spare_.swap(keep_.back());
@@ -84,16 +87,20 @@ public:
             std::vector<uint8_t> b;
             b.swap(spare_);
             b.clear();
+            winStart_ = bytes;
             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
                 pipeEnd_ = false;
                 piped_ = 0;
+                startStream(s->len);
                 fill(b, kPiece);
             } else {
                 bool dmg = false;
+                startStream(s->len);
                 doc_.decode(s, b, true, &dmg);
                 damaged |= dmg;
                 b.push_back('\n');  // streams are separated as if by white space
                 bytes += b.size();
+                endStream();
             }
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             keep_.push_back(std::move(b));
@@ -109,9 +116,10 @@ public:
     // past p (fewer at the end of the stream); returns from, p and end rebased onto it. (Pointers go in and out
     // by value: the lexer's position must not have its address taken, or it is kept in memory.)
     struct Window { const uint8_t *from, *p, *end; };
-    LAMINA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
+    LEYENDA_NOINLINE Window refill(const uint8_t* from, const uint8_t* p, const uint8_t* end, size_t want,
                                   bool pending) {
         auto t0 = std::chrono::steady_clock::now();
+        const uint64_t shift = uint64_t(from - keep_.back().data());
         std::vector<uint8_t> b;
         b.swap(spare_);
         b.assign(from, end);
@@ -122,10 +130,15 @@ public:
             keep_.clear();
         }
         keep_.push_back(std::move(b));
+        winStart_ += shift;
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const uint8_t* nf = keep_.back().data();
         return {nf, nf + at, nf + keep_.back().size()};
     }
+    // Position in the decoded contents of 'p', a position in the current window.
+    uint64_t at(const uint8_t* p) const { return keep_.empty() ? 0 : winStart_ + uint64_t(p - keep_.back().data()); }
+    // Records decoded positions against stored ones in 'pr' as the contents are decoded.
+    void track(ContentProgress* pr) { prog_ = pr; }
     double ms = 0;
     uint64_t bytes = 0;
     bool missing = false;  // a stream of the contents array is missing
@@ -145,10 +158,12 @@ private:
                 }
                 if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) {
                     piped_ = 0;
+                    startStream(so.s->len);
                     continue;
                 }
                 const size_t at = b.size();
                 bool dmg = false;
+                startStream(so.s->len);
                 doc_.decode(so.s, scratch_, true, &dmg);
                 damaged |= dmg;
                 if (scratch_.size() > b.size()) {  // the larger buffer goes on; the smaller one is kept for reuse
@@ -159,6 +174,7 @@ private:
                 }
                 b.push_back('\n');
                 bytes += b.size() - at;
+                endStream();
                 continue;
             }
             const size_t at = b.size();
@@ -168,17 +184,29 @@ private:
             b.resize(at + got);
             bytes += got;
             piped_ += got;
+            if (prog_) prog_->add(bytes, stored_ + std::min<uint64_t>(storedLen_, pipe_->inputAt()));
             if (piped_ >= kMaxDecoded) damaged = true;  // decoded size limit, as for whole streams
             if (got < room || piped_ >= kMaxDecoded) {  // end of the stream
                 pipeEnd_ = true;
                 b.push_back('\n');
                 bytes += 1;
+                endStream();
             }
         }
     }
     void stopPipe() {
         pipe_.reset();
         pipeEnd_ = false;
+    }
+    // A stream of 'len' stored bytes starts at the decoded position 'bytes', and ends there.
+    void startStream(uint64_t len) {
+        storedLen_ = len;
+        if (prog_) prog_->add(bytes, stored_);
+    }
+    void endStream() {
+        stored_ += storedLen_;
+        storedLen_ = 0;
+        if (prog_) prog_->add(bytes, stored_);
     }
 
     Document& doc_;
@@ -191,6 +219,9 @@ private:
     bool join_ = false;  // several streams
     bool pipeEnd_ = false;
     size_t piped_ = 0;  // bytes read from the pipe's stream
+    ContentProgress* prog_ = nullptr;
+    uint64_t winStart_ = 0;                // decoded position of the current window's first byte
+    uint64_t stored_ = 0, storedLen_ = 0;  // stored bytes of the streams before this one; this one's
 };
 
 // The page contents read in parallel (ParallelLexer), seen by the interpreter's own lexer where it reads them
@@ -254,7 +285,7 @@ uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
     const DL& d = dls[dl];
     for (const Cmd& c : d.cmds) {
         if (c.op == Op::Path) {
-            thread_local PathScratch ps;
+            PathScratch& ps = perThread<PathScratch>([] {});
             PathData pd = pathData(d, c, ps);
             for (uint32_t i = 0; i < c.b; ++i) {
                 Verb v = Verb(pd.verbs[i]);
@@ -353,6 +384,11 @@ struct GState {
     CSInfo* fillCS = nullptr;
     CSInfo* strokeCS = nullptr;
     double fillAlpha = 1, strokeAlpha = 1;
+    // Overprint (11.7.4.5): OP, op and OPM, and (drawing a separation) the planes the current colours paint,
+    // for overprint mode 0 and 1.
+    bool opFill = false, opStroke = false;
+    uint8_t opm = 0;
+    uint64_t fillInks[2] = {0xf, 0xf}, strokeInks[2] = {0xf, 0xf};  // the initial colour, DeviceGray black
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
@@ -377,6 +413,9 @@ public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
         else { ownColor_ = std::make_shared<ColorStore>(doc); color_ = ownColor_.get(); }
+        images_ = opt.images;
+        plane_ = color_->planeIndex();
+        if (plane_ >= 0) spots_ = color_->spots();
     }
 
     bool cancelled() const { return cancelled_; }
@@ -393,6 +432,7 @@ public:
         runContents(pg, ctm);
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
+        if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);
     }
 
 private:
@@ -418,16 +458,21 @@ private:
             }
             for (const Stream* st : streams)
                 if (st) compressed += st->len;
+            contentTotal_ = compressed;
+            if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
+            inContents_ = true;
             if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
                 runParallel(std::move(streams), pg.resources, g);
+                inContents_ = false;
                 return;
             }
         }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
         ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        if (opt_.progress) chain.track(&contentProgress_);
         const uint8_t* p = nullptr;
         size_t n = 0;
         if (chain.next(p, n, false)) {
@@ -436,6 +481,7 @@ private:
             g.fillCS = g.strokeCS = &g_gray;
             run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
+        inContents_ = false;
         out_.st.decodeMs += chain.ms;
         out_.st.contentBytes += chain.bytes;
         if (chain.missing) problem(kProblemMissingContent);
@@ -461,9 +507,33 @@ private:
             const Obj sub = st ? doc_.resolve(*st) : Obj();
             if (sub.isName("Popup")) continue;
             if (opt_.formsOnly && !sub.isName("Widget")) continue;
+            if (sub.isName("Widget")) {
+                // Fields drawn from their values: widgets without an appearance, or all text and choice
+                // fields when the form asks for it (12.7.4.3, /NeedAppearances).
+                WidgetAppearance wa;
+                if (synthesizeWidget(doc_, ad, needAppearances(), wa)) {
+                    char dict[160];
+                    std::snprintf(dict, sizeof dict,
+                                  "<< /Type /XObject /Subtype /Form /BBox [0 0 %.4f %.4f] /Matrix [%g %g %g %g 0 0]",
+                                  wa.width, wa.height, wa.matrix[0], wa.matrix[1], wa.matrix[2], wa.matrix[3]);
+                    std::string d = dict;
+                    if (!wa.fontResource.empty()) d += " /Resources << /Font << " + wa.fontResource + " >> >>";
+                    d += " >>";
+                    if (const Stream* s = doc_.internSynthetic(d, wa.content)) {
+                        Obj so;
+                        so.t = ObjType::Strm;
+                        so.s = s;
+                        placeAppearance(pg, ad, ctm, uint64_t(reinterpret_cast<uintptr_t>(s)), so);
+                    }
+                    continue;
+                }
+            }
             const Dict* ap = ad->get("AP") ? doc_.dictOf(*ad->get("AP")) : nullptr;
             const Obj* n = ap ? ap->get("N") : nullptr;
-            if (!n) continue;  // no appearance (generating one per subtype is a later step)
+            if (!n) {
+                synthesized(pg, ad, ctm);
+                continue;
+            }
             Obj no = doc_.resolve(*n);
             uint64_t key = n->t == ObjType::Ref ? n->ref.num : 0;
             if (no.t == ObjType::Dct) {  // appearance states: pick /AS
@@ -477,13 +547,36 @@ private:
             }
             if (no.t != ObjType::Strm) continue;
             if (!key) key = uint64_t(reinterpret_cast<uintptr_t>(no.s));
+            placeAppearance(pg, ad, ctm, key, no);
+        }
+    }
+
+    // /NeedAppearances of the document's form, read once.
+    bool needAppearances() {
+        if (needAp_ < 0) {
+            needAp_ = 0;
+            if (const Dict* cat = doc_.catalog())
+                if (const Obj* af = cat->get("AcroForm"))
+                    if (const Dict* acro = doc_.dictOf(*af))
+                        if (const Obj* na = acro->get("NeedAppearances")) {
+                            const Obj b = doc_.resolve(*na);
+                            needAp_ = b.t == ObjType::Bool && b.b ? 1 : 0;
+                        }
+        }
+        return needAp_ == 1;
+    }
+
+    // An appearance stream 'no' placed on the annotation's Rect: its BBox, transformed by its Matrix, is
+    // mapped onto the Rect (matrix A), then the page CTM.
+    void placeAppearance(const Page& pg, const Dict* ad, const Mat& ctm, uint64_t key, const Obj& no) {
+        {
             const Dict* sd = no.s->dict;
             double rect[4];
-            if (!numArray(ad->get("Rect"), rect, 4)) continue;
+            if (!numArray(ad->get("Rect"), rect, 4)) return;
             if (rect[0] > rect[2]) std::swap(rect[0], rect[2]);
             if (rect[1] > rect[3]) std::swap(rect[1], rect[3]);
             double bb[4], m6[6] = {1, 0, 0, 1, 0, 0};
-            if (!numArray(sd->get("BBox"), bb, 4)) continue;
+            if (!numArray(sd->get("BBox"), bb, 4)) return;
             numArray(sd->get("Matrix"), m6, 6);
             Mat fm{m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]};
             float tb[4];
@@ -507,6 +600,38 @@ private:
         }
     }
 
+    // An annotation without an appearance, drawn from its own entries (12.5.5): the content is in page units,
+    // so it is placed with the page CTM alone. Opacity and the highlight's multiply apply to the whole mark,
+    // as a transparency group.
+    void synthesized(const Page& pg, const Dict* ad, const Mat& ctm) {
+        if (opt_.formsOnly) return;
+        SynthAppearance sa;
+        if (!synthesizeAppearance(doc_, ad, sa)) return;
+        char dict[512];
+        std::snprintf(dict, sizeof dict,
+                      "<< /Type /XObject /Subtype /Form /BBox [%.4f %.4f %.4f %.4f] /Group << /S /Transparency >>%s >>",
+                      sa.bbox[0], sa.bbox[1], sa.bbox[2], sa.bbox[3],
+                      sa.usesFont ? " /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+                                    " /Encoding /WinAnsiEncoding >> >> >>"
+                                  : "");
+        const Stream* s = doc_.internSynthetic(dict, sa.content);
+        if (!s) return;
+        Obj so;
+        so.t = ObjType::Strm;
+        so.s = s;
+        Ctx c;
+        c.dl = 0;
+        c.res = pg.resources;
+        c.gs.ctm = ctm;
+        c.gs.fillCS = c.gs.strokeCS = &g_gray;
+        c.gs.fillAlpha = c.gs.strokeAlpha = sa.opacity;
+        if (sa.multiply) c.gs.paint.blend = kBlendMultiply;
+        uint16_t ocg = 0;
+        if (const Obj* oc = ad->get("OC")) ocg = ocgForEntry(*oc);
+        out_.st.annots++;
+        formXObject(c, uint64_t(reinterpret_cast<uintptr_t>(s)), so, s->dict, ocg);
+    }
+
     bool numArray(const Obj* o, double* v, int n) {
         if (!o) return false;
         Obj a = doc_.resolve(*o);
@@ -526,6 +651,18 @@ private:
     const InterpOptions& opt_;
     bool cancelled_ = false;
     uint32_t cancelTick_ = 0;
+    // Progress through the page's contents (opt_.progress): stored bytes, from decoded positions.
+    static constexpr uint64_t kNoPosition = ~uint64_t(0);
+    ContentProgress contentProgress_;
+    uint64_t contentTotal_ = 0;
+    bool inContents_ = false;
+    // Between operators: reports progress at decoded position 'at' of the page's contents (kNoPosition: not
+    // in them) and tells whether to stop.
+    bool poll(uint64_t at) {
+        if (opt_.progress && inContents_ && at != kNoPosition)
+            opt_.progress->report(kStageContents, contentProgress_.stored(at), contentTotal_);
+        return opt_.cancel && opt_.cancel->load(std::memory_order_relaxed);
+    }
     uint64_t parAt_ = 0;      // where the workers' reading took over from the lexer (runParallel)
     bool parSynced_ = false;
     std::pmr::monotonic_buffer_resource tmp_;
@@ -539,6 +676,16 @@ private:
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
+    // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
+    // full colour) the interpreter is.
+    int plane_ = -1;
+    const std::vector<std::string>* spots_ = nullptr;
+    int maskDepth_ = 0;
+    ImageStore* images_ = nullptr;
+    std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
+    uint64_t lastInks_[2] = {~uint64_t(0), ~uint64_t(0)};  // of the last colour converted by colorFromOperands
+    uint64_t lastShadeInks_ = ~uint64_t(0);
+    int needAp_ = -1;  // the form's /NeedAppearances: -1 not read yet
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
@@ -547,14 +694,14 @@ private:
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
     int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
 
-    LAMINA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
+    LEYENDA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
     // A token longer than three characters: an operand keyword, or an unknown operator.
-    LAMINA_NOINLINE void longToken(std::string_view t) {
+    LEYENDA_NOINLINE void longToken(std::string_view t) {
         if (t != "true" && t != "false" && t != "null") otherOperator(0);
     }
     // An operator the interpreter does not execute: valid ones are ignored, others are syntax errors unless
     // inside BX/EX. 'k' is the operator's packed name (K), 0 for one longer than three characters.
-    LAMINA_NOINLINE void otherOperator(uint32_t k) {
+    LEYENDA_NOINLINE void otherOperator(uint32_t k) {
         switch (k) {
             case K("BX"): ++compat_; return;
             case K("EX"): if (compat_ > 0) --compat_; return;
@@ -768,12 +915,90 @@ private:
     // Colour components in 'cs' -> opaque ABGR.
     uint32_t csToRGB(const CSInfo* cs, const float* v, int depth = 0) const { return color_->toRGBA(cs, v, depth); }
 
+    // ---- separations
+    // Drawing one plane, outside soft masks.
+    bool planar() const { return plane_ >= 0 && maskDepth_ == 0; }
+    // Cache keys of forms, glyphs and shadings drawn in a soft mask: their colours differ from the plane's.
+    uint64_t maskKey() const { return plane_ >= 0 && maskDepth_ > 0 ? uint64_t(1) << 63 : 0; }
+    // The planes colour v in cs paints (v null: every component 1, for spaces whose planes do not depend on it).
+    uint64_t inksOf(const CSInfo* cs, const float* v, bool opm1) const {
+        float one[32], o[ColorStore::kMaxPlanes];
+        if (!v) {
+            std::fill(one, one + 32, 1.f);
+            v = one;
+        }
+        return color_->inks(cs, v, *spots_, o, opm1);
+    }
+    // Paint that leaves this plane as it is is drawn transparent: overprinted colour without this ink, and
+    // colorant None, which never marks the page.
+    bool skips(uint64_t inks, bool overprint) const {
+        if (!planar() || (inks >> plane_ & 1)) return false;
+        return overprint || inks == 0;
+    }
+    void inkAlpha(GState& g) const {
+        if (plane_ < 0) return;
+        // The nonzero rule of overprint mode 1 only applies while overprinting: knocked-out 0 0 0 0 paints white.
+        g.paint.fill = withAlpha(g.paint.fill, skips(g.fillInks[g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
+        g.paint.stroke =
+            withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
+    }
+    // The planes of the colour just set (lastInks_) become the fill's or the stroke's.
+    void setInks(GState& g, bool fill) {
+        if (plane_ < 0) return;
+        uint64_t* to = fill ? g.fillInks : g.strokeInks;
+        to[0] = lastInks_[0];
+        to[1] = lastInks_[1];
+        inkAlpha(g);
+    }
+    // g, rg, G, RG drawing a plane: through the plane's colour store.
+    uint32_t deviceColor(const CSInfo* cs, double alpha) {
+        bool pat;
+        return colorFromOperands(cs, alpha, pat);
+    }
+    uint64_t shadeInks(uint16_t shade) const {
+        return shade && size_t(shade - 1u) < shadeInks_.size() ? shadeInks_[shade - 1u] : ~uint64_t(0);
+    }
+    // Spot colorants of a colour space, recorded on the page with their process equivalents (full colour only).
+    void noteSpots(const CSInfo* cs, int depth = 0) {
+        if (!cs || plane_ >= 0 || depth > 4) return;
+        if (cs->kind == CSKind::Indexed || cs->kind == CSKind::Pattern) return noteSpots(cs->alt.get(), depth + 1);
+        if (cs->kind != CSKind::Sep && cs->kind != CSKind::N) return;
+        for (size_t i = 0; i < cs->names.size() && int(i) < cs->comps; ++i) {
+            const std::string& n = cs->names[i];
+            if (n == "Cyan" || n == "Magenta" || n == "Yellow" || n == "Black" || n == "All" || n == "None") continue;
+            bool known = false;
+            for (const auto& sp : out_.spots) known = known || sp.name == n;
+            if (known || out_.spots.size() + 4 >= size_t(ColorStore::kMaxPlanes)) continue;
+            PageDL::Spot sp;
+            sp.name = n;
+            sp.cmyk.resize(256 * 4);
+            static const std::vector<std::string> none;
+            for (int t = 0; t < 256; ++t) {
+                float v[32] = {0}, alt[32] = {0}, k[ColorStore::kMaxPlanes];
+                v[i] = float(t) / 255.f;
+                if (cs->tint && cs->alt) {
+                    cs->tint->eval(v, alt);
+                    color_->inks(cs->alt.get(), alt, none, k, false);
+                } else {
+                    k[0] = k[1] = k[2] = 0;
+                    k[3] = v[i];
+                }
+                for (int j = 0; j < 4; ++j) sp.cmyk[size_t(t) * 4 + size_t(j)] = uint8_t(std::lround(std::clamp(k[j], 0.f, 1.f) * 255));
+            }
+            out_.spots.push_back(std::move(sp));
+        }
+    }
+
     // Initial colour after cs/CS (8.6.5.x): 0 in each component, 1.0 for Separation/DeviceN, black CMYK.
-    uint32_t initialColor(const CSInfo* cs) const {
+    uint32_t initialColor(const CSInfo* cs) {
         float v[32] = {0};
         if (cs->kind == CSKind::Sep || cs->kind == CSKind::N) std::fill(v, v + 32, 1.f);
         if (cs->kind == CSKind::CMYK) v[3] = 1;
         if (cs->kind == CSKind::Pattern) return 0;
+        if (planar()) {
+            lastInks_[0] = inksOf(cs, v, false);
+            lastInks_[1] = inksOf(cs, v, true);
+        }
         return csToRGB(cs, v) & 0x00ffffffu;
     }
 
@@ -947,9 +1172,14 @@ private:
         const Dict* d = sh.t == ObjType::Strm ? sh.s->dict : sh.t == ObjType::Dct ? sh.d : nullptr;
         if (!d) return 0;
         uint64_t key = ref.t == ObjType::Ref ? ref.ref.num : uint64_t(reinterpret_cast<uintptr_t>(d));
-        auto ck = std::make_tuple(key, m.a, m.b, m.c, m.d, m.e, m.f, pattern);
+        auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, pattern);
         if (auto it = shadeIdx_.find(ck); it != shadeIdx_.end()) return it->second;
+        lastShadeInks_ = ~uint64_t(0);
         uint16_t r = buildShading(c, sh, d, m, pattern);
+        if (r) {
+            shadeInks_.resize(out_.shadings.size(), ~uint64_t(0));
+            shadeInks_[r - 1u] = lastShadeInks_;
+        }
         shadeIdx_.emplace(ck, r);
         return r;
     }
@@ -973,6 +1203,8 @@ private:
                 describe(cv, cs, 0);
         }
         if (cs.kind == CSKind::Pattern) return 0;
+        noteSpots(&cs);
+        if (planar()) lastShadeInks_ = inksOf(&cs, nullptr, false);
         std::unique_ptr<PdfFunction> fn;
         if (const Obj* fo = d->get("Function")) {
             fn = PdfFunction::parse(doc_, *fo);
@@ -1304,10 +1536,15 @@ private:
             if (ops_[i].k == 0) fv[nn++] = float(ops_[i].n);
             else if (ops_[i].k == 1) pattern = true;
         if (!cs) cs = &g_gray;
+        lastInks_[0] = lastInks_[1] = ~uint64_t(0);
         if (cs->kind == CSKind::Pattern) {
             pattern = true;
             if (cs->alt && nn > 0) return withAlpha(csToRGB(cs->alt.get(), fv), alpha);  // uncoloured pattern colour
             return withAlpha(packRGBA(0.6, 0.6, 0.6, 1), alpha);
+        }
+        if (planar()) {
+            lastInks_[0] = inksOf(cs, fv, false);
+            lastInks_[1] = inksOf(cs, fv, true);
         }
         return withAlpha(csToRGB(cs, fv), alpha);
     }
@@ -1612,7 +1849,7 @@ private:
         activeForms_.push_back(key);
         if (opt_.instanceForms) {
             const Paint& gp = c.gs.paint;
-            auto ck = std::make_tuple(key, gp.fill, gp.stroke, c.gs.lineWidthUser);
+            auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
             auto it = glyphCache_.find(ck);
             if (it != glyphCache_.end()) {
@@ -1701,8 +1938,8 @@ private:
             DL& dl = out_.dls[c.dl];
             uint32_t mi = matIndex(c.dl, c.gs.ctm);
             Cmd cmd{Op::Image, 0, ocg, 0, mi, key, 0, {}};
-            if (opt_.images) {
-                ImageEntry* ie = opt_.images->get(doc_, is);
+            if (images_) {
+                ImageEntry* ie = images_->get(doc_, is);
                 if (ie->w <= 0 || ie->h <= 0) problem(kProblemImage);
                 cmd.b = uint32_t(out_.images.size());
                 out_.images.push_back(ie);
@@ -1713,7 +1950,10 @@ private:
                     cmd.paint = paintIndex(p);
                 } else {
                     Paint p{};
-                    p.fill = withAlpha(0xffffffu, c.gs.fillAlpha);  // carries the fill alpha (ca)
+                    const CSInfo* ics = imageSpace(c, is);
+                    noteSpots(ics);
+                    const bool skip = planar() && skips(ics ? inksOf(ics, nullptr, false) : 0xf, c.gs.opFill);
+                    p.fill = withAlpha(0xffffffu, skip ? 0 : c.gs.fillAlpha);  // carries the fill alpha (ca)
                     p.blend = c.gs.paint.blend;
                     cmd.paint = paintIndex(p);
                 }
@@ -1721,6 +1961,22 @@ private:
             { float tb[4]; transformBox(c.gs.ctm, 0, 0, 1, 1, tb); dl.setBox(cmd, tb); }
             dl.cmds.push_back(cmd);
         }
+    }
+
+    // An image's colour space (inline images: abbreviated, or a resource name); null when it has none (JPX).
+    const CSInfo* imageSpace(Ctx& c, const Stream* is) {
+        const Obj* o = is->dict->get("ColorSpace");
+        if (!o) o = is->dict->get("CS");
+        if (!o) return nullptr;
+        const Obj v = doc_.resolve(*o);
+        if (v.t == ObjType::Name) {
+            const std::string_view n = v.str();
+            if (n == "G") return &g_gray;
+            if (n == "RGB") return &g_rgb;
+            if (n == "CMYK") return &g_cmyk;
+            if (n != "DeviceGray" && n != "DeviceRGB" && n != "DeviceCMYK" && n != "Pattern") return colorSpace(c, n);
+        }
+        return color_->resolve(*o);
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
@@ -1776,7 +2032,7 @@ private:
         activeForms_.push_back(key);
         if (opt_.instanceForms) {
             const Paint& gp = inner.paint;
-            auto ck = std::make_tuple(key, gp.fill, gp.stroke, c.gs.lineWidthUser);
+            auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
             auto it = formCache_.find(ck);
             if (it != formCache_.end()) {
@@ -1854,7 +2110,7 @@ private:
     }
 
     // An "EI" keyword after p (inline image end), as a whole word.
-    LAMINA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
+    LEYENDA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
         for (const uint8_t* q = p; q + 2 <= end; ++q)
             if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
         return false;
@@ -1899,11 +2155,12 @@ private:
             bpc = 1;
         }
         const uint8_t* stop = nullptr;
-        if (!filtered && w > 0 && h > 0) {
-            size_t len = size_t(h) * size_t((w * comps * bpc + 7) / 8);
-            const uint8_t* e = q + len;
-            Parser chk{e, end, &tmp_};
-            if (e <= end && chk.keyword("EI")) stop = chk.p;
+        if (!filtered && w > 0 && h > 0 && w <= (int64_t(1) << 31) && bpc > 0 && bpc <= 32) {
+            const uint64_t row = (uint64_t(w) * uint64_t(comps) * uint64_t(bpc) + 7) / 8;
+            if (q <= end && uint64_t(h) <= uint64_t(end - q) / row) {
+                Parser chk{q + size_t(uint64_t(h) * row), end, &tmp_};
+                if (chk.keyword("EI")) stop = chk.p;
+            }
         }
         const uint8_t* dataEnd = stop ? stop - 2 : nullptr;
         if (!stop) {
@@ -1998,6 +2255,33 @@ private:
         return ocgForRef(e.ref.num, doc_.resolve(e));
     }
 
+    // A visibility expression (/VE): [/And|/Or operands...] or [/Not operand], each operand a group or a nested
+    // expression. Appends it in prefix order; false when it is not a valid one (then it is ignored).
+    bool visibilityExpr(const Obj& e, int depth, std::vector<PageDL::OcTerm::Ve>& out) {
+        using Ve = PageDL::OcTerm::Ve;
+        if (depth > 32 || out.size() >= 4096) return false;
+        const Obj v = doc_.resolve(e);
+        if (v.t == ObjType::Dct) {
+            if (e.t != ObjType::Ref) return false;
+            out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
+            return true;
+        }
+        if (v.t != ObjType::Arr || v.a->v.empty()) return false;
+        const Obj op = doc_.resolve(v.a->v[0]);
+        const size_t n = v.a->v.size() - 1;
+        Ve node;
+        if (op.isName("And")) node.op = Ve::And;
+        else if (op.isName("Or")) node.op = Ve::Or;
+        else if (op.isName("Not")) node.op = Ve::Not;
+        else return false;
+        if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
+        node.n = uint16_t(n);
+        out.push_back(node);
+        for (size_t i = 1; i <= n; ++i)
+            if (!visibilityExpr(v.a->v[i], depth + 1, out)) return false;
+        return true;
+    }
+
     uint16_t ocgForRef(uint64_t num, const Obj& o) {
         if (!num) return 0;
         auto it = ocgIdx_.find(uint32_t(num));
@@ -2015,11 +2299,9 @@ private:
             }
             if (const Obj* ty = o.d->get("Type"); ty && doc_.resolve(*ty).isName("OCMD")) {
                 // Membership dictionary: /P AnyOn (default), AllOn, AnyOff, AllOff over /OCGs.
-                std::vector<bool> st;
                 term.groups.clear();
                 // Named by its groups' names.
                 auto member = [&](const Obj& r) {
-                    st.push_back(!doc_.ocgHidden(r.ref.num, opt_.intent));
                     term.groups.push_back(r.ref.num);
                     const Obj gd = doc_.resolve(r);
                     if (gd.t != ObjType::Dct || nm.size() > 256) return;
@@ -2045,11 +2327,23 @@ private:
                               : pol == "AnyOff" ? PageDL::OcTerm::AnyOff
                               : pol == "AllOff" ? PageDL::OcTerm::AllOff
                                                 : PageDL::OcTerm::AnyOn;
-                bool any = false, all = true;
-                for (bool v : st) { any |= v; all &= v; }
-                bool vis = st.empty() ? true
-                         : pol == "AllOn" ? all : pol == "AnyOff" ? !all : pol == "AllOff" ? !any : any;
-                hid = !vis;
+                // A visibility expression, when valid, decides instead of /OCGs and /P.
+                if (const Obj* ve = o.d->get("VE")) {
+                    std::vector<PageDL::OcTerm::Ve> expr;
+                    if (visibilityExpr(*ve, 0, expr)) {
+                        term.ve = std::move(expr);
+                        for (const PageDL::OcTerm::Ve& x : term.ve)
+                            if (x.op == PageDL::OcTerm::Ve::Group && term.groups.size() < 64 &&
+                                std::find(term.groups.begin(), term.groups.end(), x.group) == term.groups.end())
+                            {
+                                Obj r;
+                                r.t = ObjType::Ref;
+                                r.ref = {x.group, 0};
+                                member(r);
+                            }
+                    }
+                }
+                hid = !PageDL::ocVisible(term, [&](uint32_t g) { return !doc_.ocgHidden(g, opt_.intent); });
             }
         }
         out_.ocgNames.push_back(nm);
@@ -2263,7 +2557,7 @@ private:
                 } else if (!g_lexOnly) {
                     exec(c, k);
                 }
-                if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed)) {
+                if ((++cancelTick_ & 1023) == 0 && poll(chain ? chain->at(p) : kNoPosition)) {
                     cancelled_ = true;
                     return;
                 }
@@ -2296,7 +2590,7 @@ private:
     // Page contents read by ParallelLexer: its workers' groups are run where their reading agrees with the
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk);
+        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr);
         ParWindow win(pl);
         Ctx c;
         c.uncolored = false;
@@ -2411,8 +2705,7 @@ private:
         if (g.syntax) problem(kProblemSyntax);
         if (g.op) {
             if (!g_lexOnly) exec(c, g.op);
-            if (opt_.cancel && (++cancelTick_ & 1023) == 0 && opt_.cancel->load(std::memory_order_relaxed))
-                cancelled_ = true;
+            if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
         } else {
             longToken(view(ch.toks[g.t0 + g.tn]));
         }
@@ -2476,7 +2769,7 @@ private:
     }
 
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
-    LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
+    LEYENDA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
         out_.st.ops++;
         GState& g = c.gs;
         if (c.uncolored)
@@ -2615,15 +2908,19 @@ private:
             // ---- color
             case K("CS"):
                 g.strokeCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                noteSpots(g.strokeCS);
                 g.paint.stroke = withAlpha(initialColor(g.strokeCS), g.strokeAlpha);
                 g.strokePattern = g.strokeCS->kind == CSKind::Pattern;
                 g.paint.strokeShade = 0;
+                setInks(g, false);
                 break;
             case K("cs"):
                 g.fillCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                noteSpots(g.fillCS);
                 g.paint.fill = withAlpha(initialColor(g.fillCS), g.fillAlpha);
                 g.fillPattern = g.fillCS->kind == CSKind::Pattern;
                 g.paint.fillShade = 0;
+                setInks(g, true);
                 break;
             case K("SC"):
             case K("SCN"): {
@@ -2631,6 +2928,8 @@ private:
                 g.paint.stroke = colorFromOperands(g.strokeCS, g.strokeAlpha, pat);
                 g.strokePattern = pat;
                 g.paint.strokeShade = pat ? patternShade(c, false) : 0;
+                if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.strokeShade);
+                setInks(g, false);
                 break;
             }
             case K("sc"):
@@ -2639,33 +2938,40 @@ private:
                 g.paint.fill = colorFromOperands(g.fillCS, g.fillAlpha, pat);
                 g.fillPattern = pat;
                 g.paint.fillShade = pat ? patternShade(c) : 0;
+                if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.fillShade);
+                setInks(g, true);
                 break;
             }
             case K("G"):
                 g.strokePattern = false;
                 g.strokeCS = &g_gray;
-                g.paint.stroke = packRGBA(num(0), num(0), num(0), g.strokeAlpha);
+                g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.strokeAlpha) : deviceColor(&g_gray, g.strokeAlpha);
+                setInks(g, false);
                 break;
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
-                g.paint.fill = packRGBA(num(0), num(0), num(0), g.fillAlpha);
+                g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.fillAlpha) : deviceColor(&g_gray, g.fillAlpha);
+                setInks(g, true);
                 break;
             case K("RG"):
                 g.strokePattern = false;
                 g.strokeCS = &g_rgb;
-                g.paint.stroke = packRGBA(num(0), num(1), num(2), g.strokeAlpha);
+                g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.strokeAlpha) : deviceColor(&g_rgb, g.strokeAlpha);
+                setInks(g, false);
                 break;
             case K("rg"):
                 g.fillCS = &g_rgb;
                 g.fillPattern = false;
-                g.paint.fill = packRGBA(num(0), num(1), num(2), g.fillAlpha);
+                g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.fillAlpha) : deviceColor(&g_rgb, g.fillAlpha);
+                setInks(g, true);
                 break;
             case K("K"): {
                 bool pat;
                 g.strokePattern = false;
                 g.strokeCS = &g_cmyk;
                 g.paint.stroke = colorFromOperands(&g_cmyk, g.strokeAlpha, pat);
+                setInks(g, false);
                 break;
             }
             case K("k"): {
@@ -2673,6 +2979,7 @@ private:
                 g.fillCS = &g_cmyk;
                 g.fillPattern = false;
                 g.paint.fill = colorFromOperands(&g_cmyk, g.fillAlpha, pat);
+                setInks(g, true);
                 break;
             }
             // ---- text
@@ -2762,7 +3069,7 @@ private:
                 DL& dl = out_.dls[c.dl];
                 uint32_t mi = matIndex(c.dl, g.ctm);
                 Paint p{};
-                p.fill = withAlpha(0xffffffu, g.fillAlpha);
+                p.fill = withAlpha(0xffffffu, skips(shadeInks(si), g.opFill) ? 0 : g.fillAlpha);
                 p.blend = g.paint.blend;
                 p.fillShade = si;
                 Cmd cmd{Op::Shading, kFill, c.ocg, paintIndex(p), mi, uint32_t(si - 1), 0, {-32768, -32768, 32767, 32767}};
@@ -2908,7 +3215,18 @@ private:
         g0.ctm = full;
         g0.fillCS = g0.strokeCS = &g_gray;
         if (key) activeForms_.push_back(key);
+        // A plane's soft masks are drawn in full colour: their luminosity or alpha is what masks.
+        ColorStore* savedColor = color_;
+        ImageStore* savedImages = images_;
+        if (plane_ >= 0) {
+            color_ = &color_->plain();
+            if (opt_.plainImages) images_ = opt_.plainImages;
+        }
+        ++maskDepth_;
         runForm(gs.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, full);
+        --maskDepth_;
+        color_ = savedColor;
+        images_ = savedImages;
         if (key) activeForms_.pop_back();
         sm.dl = sub;
         bool blackBackdrop = (sm.backdrop & 0xffffffu) == 0;
@@ -2936,8 +3254,25 @@ private:
             return;
         }
         GState& g = c.gs;
+        bool fillOp = false;
         for (auto& [k, v0] : d->v) {
             Obj v = doc_.resolve(v0);
+            if (k == "OP" || k == "op") {  // OP sets both unless op is given too
+                const bool on = v.t == ObjType::Bool && v.b;
+                if (k == "op") {
+                    g.opFill = on;
+                    fillOp = true;
+                } else {
+                    g.opStroke = on;
+                    if (!fillOp) g.opFill = on;
+                }
+                if (on) out_.overprint = true;
+                continue;
+            }
+            if (k == "OPM") {
+                g.opm = v.num(0) != 0 ? 1 : 0;
+                continue;
+            }
             if (k == "LW") g.lineWidthUser = float(v.num(1));
             else if (k == "LC") g.paint.cap = small(v.num(), 2);
             else if (k == "LJ") g.paint.join = small(v.num(), 2);
@@ -2960,6 +3295,7 @@ private:
                 setDash(g, arr, float(doc_.resolve(v.a->v[1]).num()));
             }
         }
+        inkAlpha(g);
     }
 };
 
@@ -2978,4 +3314,4 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -331,4 +331,4 @@ int CMap::unicode(uint32_t code, char32_t* out, int cap) const {
     return parent_ ? parent_->unicode(code, out, cap) : 0;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -3,15 +3,15 @@
 // The portable and arm64 builds of the integer loop kernel, and the choice among the builds.
 #include "function/intloop.h"
 
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 #include <arm_neon.h>
 #endif
 
-namespace lamina::intloop {
+namespace leyenda::intloop {
 namespace {
 #include "function/intloop_kernels.inc"
 
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 struct Neon {
     using T = int32x4_t;
     static constexpr int W = 4;
@@ -33,14 +33,15 @@ struct Neon {
 }  // namespace
 
 Kernel scalarKernel() { return &select<S1>; }
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 Kernel neonKernel() { return &select<Neon>; }
 #else
 Kernel neonKernel() { return nullptr; }
 #endif
-#if !(defined(__x86_64__) || defined(__i386__))
+#if !defined(LEYENDA_CPU_X86)
 Kernel sse41Kernel() { return nullptr; }
 Kernel avx2Kernel() { return nullptr; }
+Kernel avx512Kernel() { return nullptr; }
 #endif
 
 Kernel kernel(cpu::Level l) {
@@ -49,13 +50,14 @@ Kernel kernel(cpu::Level l) {
         case cpu::kNeon: return neonKernel();
         case cpu::kSse41: return sse41Kernel();
         case cpu::kAvx2: return avx2Kernel();
+        case cpu::kAvx512: return avx512Kernel();
     }
     return nullptr;
 }
 
 Kernel best() {
-    Kernel k = kernel(cpu::pick(cpu::kNeon, cpu::kSse41, cpu::kAvx2));
+    Kernel k = kernel(cpu::pick(cpu::Kernel::kIntloop, cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512));
     return k ? k : scalarKernel();
 }
 
-}  // namespace lamina::intloop
+}  // namespace leyenda::intloop

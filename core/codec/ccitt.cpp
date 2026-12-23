@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -266,4 +266,4 @@ bool ccittDecode(const uint8_t* data, size_t len, const CcittParams& p, std::vec
     return rows > 0;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

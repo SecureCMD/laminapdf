@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <cstring>
 #include <string>
@@ -10,7 +10,7 @@
 #include "check.h"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -28,7 +28,7 @@ std::string toolsPdf() {
     b.add(streamObj("", "BT /F1 20 Tf 20 160 Td (Gears) Tj ET "
                         "BT /F1 10 Tf 20 120 Td (Gears mesh with the widget.) Tj ET"));               // 6
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");                                 // 7
-    b.add("<< /Title (Tool test) /Author (Lamina) >>");                                               // 8
+    b.add("<< /Title (Tool test) /Author (Leyenda) >>");                                               // 8
     b.add("<< /Type /Outlines /First 10 0 R /Last 10 0 R /Count 1 >>");                               // 9
     b.add("<< /Title (Gears) /Parent 9 0 R /Dest [5 0 R /Fit] >>");                                   // 10
     // "crank" spans about x 128-155 at 10 pt Helvetica from x 20

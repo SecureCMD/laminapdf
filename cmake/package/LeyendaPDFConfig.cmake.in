@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+# SPDX-License-Identifier: MIT
+# find_package(LeyendaPDF) gives the target LeyendaPDF::leyendapdf.
+@PACKAGE_INIT@
+
+if(NOT TARGET LeyendaPDF::leyendapdf)
+  add_library(LeyendaPDF::leyendapdf @LEYENDA_PKG_TYPE@ IMPORTED)
+  set_target_properties(LeyendaPDF::leyendapdf PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/@LEYENDA_PKG_INCLUDEDIR@"
+    IMPORTED_LINK_INTERFACE_LANGUAGES "C;CXX")
+  if("@LEYENDA_PKG_TYPE@" STREQUAL "SHARED")
+    set_property(TARGET LeyendaPDF::leyendapdf PROPERTY INTERFACE_COMPILE_DEFINITIONS LEYENDAPDF_SHARED)
+    if(WIN32)
+      set_target_properties(LeyendaPDF::leyendapdf PROPERTIES
+        IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@LEYENDA_PKG_BINDIR@/@LEYENDA_PKG_FILE@"
+        IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/@LEYENDA_PKG_LIBDIR@/@LEYENDA_PKG_IMPLIB@")
+    else()
+      set_target_properties(LeyendaPDF::leyendapdf PROPERTIES
+        IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@LEYENDA_PKG_LIBDIR@/@LEYENDA_PKG_FILE@")
+    endif()
+  else()
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+    set_target_properties(LeyendaPDF::leyendapdf PROPERTIES
+      IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@LEYENDA_PKG_LIBDIR@/@LEYENDA_PKG_FILE@"
+      INTERFACE_LINK_LIBRARIES "@LEYENDA_PKG_SYSLIBS@;Threads::Threads")
+  endif()
+endif()
+check_required_components(LeyendaPDF)

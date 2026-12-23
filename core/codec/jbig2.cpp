@@ -11,7 +11,7 @@
 
 #include "codec/ccitt.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -1280,4 +1280,4 @@ bool jbig2Decode(const uint8_t* data, size_t len, const uint8_t* globals, size_t
     return !out.empty();
 }
 
-}  // namespace lamina
+}  // namespace leyenda

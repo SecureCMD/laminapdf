@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
-// lamina-render: renders one page of a PDF to PNG and reports timings.
+// leyenda-render: renders one page of a PDF to PNG and reports timings.
 //
-//   lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
+//   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
-//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]
-//                          [--cpu scalar|neon|sse41|avx2] [--no-gpu]
+//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]
+//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]
 #include <zlib.h>
 
 #include <algorithm>
@@ -27,10 +27,11 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "raster/raster.h"
+#include "raster/separations.h"
 #include "syntax/document.h"
 
-#ifndef LAMINA_DEFAULT_FONT_DIR
-#define LAMINA_DEFAULT_FONT_DIR "fonts"
+#ifndef LEYENDA_DEFAULT_FONT_DIR
+#define LEYENDA_DEFAULT_FONT_DIR "fonts"
 #endif
 
 namespace {
@@ -83,10 +84,10 @@ bool writePng(const char* path, const uint32_t* px, int w, int h) {
 
 int usage() {
     fprintf(stderr,
-            "usage: lamina-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
+            "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS]\n"
-            "                     [--cpu scalar|neon|sse41|avx2] [--no-gpu]\n");
+            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]\n"
+            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]\n");
     return 2;
 }
 
@@ -106,14 +107,14 @@ int main(int argc, char** argv) {
 }
 
 static int run(int argc, char** argv) {
-    using namespace lamina;
+    using namespace leyenda;
     if (argc < 2) return usage();
     const char* file = argv[1];
     int page = 1, width = 1240, repeat = 1;
     double zoom = 0;
     const char* out = nullptr;
-    std::string password, fontDir = LAMINA_DEFAULT_FONT_DIR;
-    bool compact = true;
+    std::string password, fontDir = LEYENDA_DEFAULT_FONT_DIR;
+    bool compact = true, overprint = false;
     RasterOptions ropt;
     ropt.threads = 4;
     ColorOptions copt;
@@ -122,15 +123,16 @@ static int run(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
+        if (a == "--overprint") { overprint = true; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
         if (a == "--no-gpu") {
-            lamina::gpu::setEnabled(false);
+            leyenda::gpu::setEnabled(false);
             continue;
         }
         if (a == "--cpu" && i + 1 < argc) {  // the highest kernel level to use
             const std::string l = argv[++i];
-            lamina::cpu::setLimit(l == "scalar" ? lamina::cpu::kScalar : l == "neon" ? lamina::cpu::kNeon
-                                  : l == "sse41" ? lamina::cpu::kSse41 : lamina::cpu::kAvx2);
+            leyenda::cpu::setLimit(l == "scalar" ? leyenda::cpu::kScalar : l == "neon" ? leyenda::cpu::kNeon
+                                  : l == "sse41" ? leyenda::cpu::kSse41 : l == "avx2" ? leyenda::cpu::kAvx2 : leyenda::cpu::kTop);
             continue;
         }
         if (i + 1 >= argc) return usage();
@@ -193,10 +195,20 @@ static int run(int argc, char** argv) {
     std::vector<uint32_t> px(size_t(vp.w) * vp.h);
     std::vector<double> runs;
     RasterStats st;
+    Separations seps;
+    const bool simulate = overprint && pd.overprint;
+    if (simulate) {
+        auto ts = clk::now();
+        InterpOptions so = iopt;
+        so.compact = true;
+        buildSeparations(*doc, pg, pd, so, seps);
+        printf("separations: %zu planes (%zu spots)  interpret %.1f ms\n", seps.planes.size(), pd.spots.size(), msSince(ts));
+    }
     for (int r = 0; r < repeat; ++r) {
         std::fill(px.begin(), px.end(), 0xffffffffu);
         auto ts = clk::now();
-        rasterize(pd, vp, px.data(), ropt, &st, &index);
+        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
+        else rasterize(pd, vp, px.data(), ropt, &st, &index);
         runs.push_back(msSince(ts));
     }
     std::sort(runs.begin(), runs.end());

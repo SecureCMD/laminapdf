@@ -2,14 +2,14 @@
      SPDX-License-Identifier: MIT -->
 # Kotlin bindings
 
-Kotlin access to LaminaPDF for Android and desktop JVMs, package `com.securecmd.laminapdf`: the Kotlin classes
-in [`src/main/kotlin`](src/main/kotlin/com/securecmd/laminapdf) over `liblaminapdf_jni`, a JNI library with the C
+Kotlin access to LeyendaPDF for Android and desktop JVMs, package `com.securecmd.leyendapdf`: the Kotlin classes
+in [`src/main/kotlin`](src/main/kotlin/com/securecmd/leyendapdf) over `libleyendapdf_jni`, a JNI library with the C
 library linked in. The API uses no Android classes.
 
 - `Context`, `Document`, `Page`, `Text`, `Layers`, `View` and `CancelToken` are `AutoCloseable`; close them, or use
   `use { }`. After `close()` a call throws `IllegalStateException`; the native handle is released when calls in
   progress on other threads have returned.
-- Failures throw `LaminaException` with a `Status` (the C API's `lp_status`) and the library's message.
+- Failures throw `LeyendaException` with a `Status` (the C API's `lp_status`) and the library's message.
 - Pages are numbered from 0, as in the C API (the tools for AI agents number them from 1 in their JSON).
 - Documents, pages and text objects may be used from several threads at once. Loaded pages, their text and views
   keep the document alive.
@@ -27,10 +27,10 @@ direct `ByteBuffer`; night, paper tint, darker text, contrast, levels of grey wi
 (plain, Markdown, JSON, snippets, find, characters, blocks, fonts, hit testing, words, selection quads, marked
 content); tiled views for scrolling, zooming viewers (tiles copied into direct `ByteBuffer`s for texture upload,
 evictions, draw lists, a wake listener, statistics and tile states); editing (ink annotations added, restyled
-and removed; markup annotations of every kind added and changed; annotation comments set; edit generations, incremental saves to a path or a file descriptor); with cancellation.
+and removed; markup annotations of every kind added and changed; annotation comments set; pages arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another document; documents merged); margins beyond a page; standard and custom stamps, image stamps and stickers added, moved and resized; text boxes, typewriter text and callouts with alignment; replaced and inserted text; tape, hidden and shown; files attached at a point; annotations put in layers; bookmarks added, changed, moved and deleted; comments and form values exported and imported as XFDF; edit generations, incremental saves to a path or a file descriptor); with cancellation, and progress while a document opens and a page loads.
 
 ```kotlin
-import com.securecmd.laminapdf.*
+import com.securecmd.leyendapdf.*
 
 Context().use { ctx ->
     ctx.open("manual.pdf").use { doc ->
@@ -50,23 +50,23 @@ takes the default `PixelFormat.RGBA_PREMULTIPLIED` as it is.
 ## Android archive
 
 ```sh
-bindings/kotlin/build-aar.sh      # build/kotlin/laminapdf-<version>.aar
+bindings/kotlin/build-aar.sh      # build/kotlin/leyendapdf-<version>.aar
 ```
 
 The script needs the Android SDK and NDK, CMake, `kotlinc` and a JDK 17 or later (see its header for the
-variables it reads). It builds `liblaminapdf_jni.so` for `arm64-v8a`, `armeabi-v7a` and `x86_64` (minimum API
-level 28) and checks that the classes convert to DEX. The archive does not bundle the Kotlin standard library:
+variables it reads). It builds `libleyendapdf_jni.so` for `arm64-v8a`, `armeabi-v7a` and `x86_64` (minimum API
+level 24) and checks that the classes convert to DEX. The archive does not bundle the Kotlin standard library:
 the application provides it.
 
 ## Desktop
 
 ```sh
-cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DLAMINA_KOTLIN=ON
-cmake --build build/release --target laminapdf_jni
-kotlinc bindings/kotlin/src/main/kotlin -d laminapdf.jar
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DLEYENDA_KOTLIN=ON
+cmake --build build/release --target leyendapdf_jni
+kotlinc bindings/kotlin/src/main/kotlin -d leyendapdf.jar
 ```
 
-`LAMINA_KOTLIN` needs the JNI headers of a JDK (`JAVA_HOME`). The library is loaded with
-`System.loadLibrary("laminapdf_jni")` (from `java.library.path`), or from the path in the system property
-`laminapdf.library`. With `LAMINA_TESTS`, a JDK and `kotlinc`, the test `lamina_kotlin` runs
-[`src/test/kotlin/LaminaTest.kt`](src/test/kotlin/LaminaTest.kt).
+`LEYENDA_KOTLIN` needs the JNI headers of a JDK (`JAVA_HOME`). The library is loaded with
+`System.loadLibrary("leyendapdf_jni")` (from `java.library.path`), or from the path in the system property
+`leyendapdf.library`. With `LEYENDA_TESTS`, a JDK and `kotlinc`, the test `leyenda_kotlin` runs
+[`src/test/kotlin/LeyendaTest.kt`](src/test/kotlin/LeyendaTest.kt).

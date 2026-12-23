@@ -1,6 +1,6 @@
-# LaminaPdf for .NET
+# LeyendaPdf for .NET
 
-.NET 10 bindings for [LaminaPDF](https://github.com/SecureCMD/laminapdf): open PDF documents from a path, memory, a
+.NET 10 bindings for [LeyendaPDF](https://github.com/SecureCMD/laminapdf): open PDF documents from a path, memory, a
 stream, a file handle or a read callback; render them with layers, render intents, annotation filters and looks (night,
 paper tint, darker text, contrast, grey levels with dither, colour e-paper panels); read text (characters, blocks, hit
 testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named destinations, page
@@ -12,9 +12,9 @@ tools for AI agents. The native library is included for each
 supported platform (`runtimes/<rid>/native`).
 
 ```csharp
-using LaminaPdf;
+using LeyendaPdf;
 
-using var context = new LaminaContext();
+using var context = new LeyendaContext();
 using var doc = PdfDocument.Open(context, "manual.pdf");
 Console.WriteLine($"{doc.PageCount} pages, {doc.Metadata("Title")}");
 
@@ -40,24 +40,30 @@ using (var page = doc.LoadPage(0, AnnotationFilter.Forms, intent: RenderIntent.P
 foreach (FormField field in doc.FormFields())
     Console.WriteLine($"{field.Name} = {field.Value}");
 
-ToolResult result = doc.CallTool("page_text", """{"page": 1}""");   // for an AI agent; see Lamina.ToolsJson
+ToolResult result = doc.CallTool("page_text", """{"page": 1}""");   // for an AI agent; see Leyenda.ToolsJson
 ```
 
 Pages are numbered from 0, except in the arguments and results of the agent tools, which number them from 1.
 Coordinates are page units (1/72 inch) with the origin at the bottom left. Lists of links, annotations and attachments
 outlive the page or document they come from; dispose them when done.
 Documents are thread-safe: pages can be loaded, drawn and read from several threads at once. Failures throw
-`LaminaException` with a `Status`; a fired `CancelToken` makes a call throw `OperationCanceledLaminaException`.
+`LeyendaException` with a `Status`; a fired `CancelToken` makes a call throw `OperationCanceledLeyendaException`.
+Opening a document and loading a page take an optional `ProgressHandler`.
+Pages are arranged, deleted, moved, duplicated, rotated, extracted to a new file and inserted (blank, ruled, or from
+another document; documents merged), and widened with margins beyond the page, with undo and redo. Standard and custom
+stamps, image stamps and stickers are added, moved and resized; text boxes, typewriter text and callouts take an
+alignment; text is marked as replaced or inserted; tape is laid, lifted and laid again; files are attached at a point;
+annotations are put in layers; bookmarks are added, changed, moved and deleted; comments and form values go out and come in as XFDF.
 
 ## Building
 
-`build-nuget.sh` builds the native library for the machine it runs on and packs `LaminaPdf.<version>.nupkg` into
+`build-nuget.sh` builds the native library for the machine it runs on and packs `LeyendaPdf.<version>.nupkg` into
 `build/dotnet`. Native libraries built on other platforms are added with `NATIVE_DIRS` (folders holding
 `runtimes/<rid>/native/`).
 
 The tests run against a shared build of the library:
 
 ```sh
-cmake -S . -B build/shared -DBUILD_SHARED_LIBS=ON -DLAMINA_DOTNET=ON && cmake --build build/shared
+cmake -S . -B build/shared -DBUILD_SHARED_LIBS=ON -DLEYENDA_DOTNET=ON && cmake --build build/shared
 ctest --test-dir build/shared -R dotnet
 ```

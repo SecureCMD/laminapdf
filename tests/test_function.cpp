@@ -1,21 +1,29 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "cpu/cpu.h"
+#include "cpu/per_thread.h"
 #include "function/function.h"
 #include "function/intloop.h"
 #include "gpu/gpu.h"
 #include "pdf_builder.h"
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
+#if defined(_WIN32)
+// Declared here: <windows.h> defines near and far as macros.
+extern "C" __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(unsigned long feature);
+#endif
+
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
 
 namespace {
 
@@ -523,7 +531,7 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
          [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, -1000, 1000},
     };
     std::vector<cpu::Level> levels;
-    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
         if (cpu::supports(l) && intloop::kernel(l)) levels.push_back(l);
     for (const Case& c : cases) {
         const int rounds = 60;
@@ -572,7 +580,7 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
             CHECK(bad == 0);
             if (bad) std::printf("  round: %s level %d\n", c.round, int(l));
         }
-        cpu::setLimit(cpu::kAvx2);
+        cpu::setLimit(cpu::kTop);
         std::vector<float> got(size_t(pts) * 3);
         if (f->evalAccel(in.data(), got.data(), pts)) {  // the rounds on the GPU
             int bad = 0;
@@ -584,13 +592,115 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
     }
 }
 
+namespace {
+struct Counted {
+    static inline std::atomic<int> made{0}, gone{0};
+    int value = 0;
+    Counted() { ++made; }
+    ~Counted() { ++gone; }
+};
+}  // namespace
+
+TEST_CASE("cpu: per-thread objects are one per site and thread, and go when their thread ends") {
+    const int made0 = Counted::made, gone0 = Counted::gone;
+    auto siteA = [] { return &perThread<Counted>([] {}); };
+    auto siteB = [] { return &perThread<Counted>([] {}); };
+    Counted* a = siteA();
+    CHECK(siteA() == a);
+    CHECK(siteB() != a);
+    a->value = 7;
+    std::vector<std::thread> threads;
+    std::atomic<int> sameAsMain{0}, keptValue{0};
+    for (int t = 0; t < 8; ++t)
+        threads.emplace_back([&] {
+            Counted* mine = siteA();
+            sameAsMain += mine == a;
+            mine->value = 3;
+            keptValue += siteA()->value == 3;
+            siteB();
+        });
+    for (auto& t : threads) t.join();
+    CHECK(sameAsMain == 0);
+    CHECK(keptValue == 8);
+    CHECK(a->value == 7);
+    // main made two (A, B); each thread made two and destroyed them when it ended
+    CHECK_MSG(Counted::made - made0 == 2 + 16, "made " + std::to_string(Counted::made - made0));
+    CHECK_MSG(Counted::gone - gone0 == 16, "gone " + std::to_string(Counted::gone - gone0));
+}
+
+TEST_CASE("cpu: a per-model entry holds only its kernel on only its CPUs") {
+    const cpu::ModelCap table[] = {
+        {"GenuineIntel", 6, 0x9e, 0x9e, cpu::Kernel::kRaster, cpu::kSse41},
+        {"ARM", 0, 0xd05, 0xd05, cpu::Kernel::kIntloop, cpu::kScalar},
+    };
+    cpu::Features intel;
+    std::snprintf(intel.vendor, sizeof intel.vendor, "GenuineIntel");
+    intel.family = 6;
+    intel.model = 0x9e;
+    CHECK(cpu::capFor(intel, cpu::Kernel::kRaster, table) == cpu::kSse41);
+    CHECK(cpu::capFor(intel, cpu::Kernel::kIntloop, table) == cpu::kTop);
+    cpu::Features other = intel;
+    other.model = 0x9f;
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kTop);
+    std::snprintf(other.vendor, sizeof other.vendor, "AuthenticAMD");
+    other.model = 0x9e;
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kTop);
+    cpu::Features a55;
+    a55.armPart = 0xd05;
+    CHECK(cpu::capFor(a55, cpu::Kernel::kIntloop, table) == cpu::kScalar);
+    CHECK(cpu::capFor(a55, cpu::Kernel::kRaster, table) == cpu::kTop);
+    CHECK(cpu::capFor(cpu::Features{}, cpu::Kernel::kIntloop, table) == cpu::kTop);  // part unknown
+    // The limit still caps every kernel.
+    cpu::setLimit(cpu::kScalar);
+    CHECK(cpu::ceiling(cpu::Kernel::kRaster) == cpu::kScalar);
+    cpu::setLimit(cpu::kTop);
+}
+
+TEST_CASE("cpu: the levels found agree with the system's own report, and x86 builds have their kernels") {
+    const cpu::Features& f = cpu::features();
+    std::printf("cpu: %s\n", cpu::describe(f).c_str());
+#if defined(LEYENDA_CPU_X86)
+    CHECK(!f.neon);
+    // Every x86 build carries the SSE4.1 and AVX2 kernels; which one runs is decided at run time.
+    CHECK(intloop::sse41Kernel() != nullptr);
+    CHECK(intloop::avx2Kernel() != nullptr);
+#if defined(_WIN32)
+    // Windows answers for the CPU and for the OS saving the AVX state (37: SSE4.1, 40: AVX2).
+    if (IsProcessorFeaturePresent(37)) CHECK(f.sse41);
+    if (IsProcessorFeaturePresent(40)) CHECK(f.avx2);
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    CHECK(f.sse41 == (__builtin_cpu_supports("sse4.1") != 0));
+    CHECK(f.avx2 == (__builtin_cpu_supports("avx2") != 0));
+    CHECK(f.ssse3 == (__builtin_cpu_supports("ssse3") != 0));
+    CHECK(f.fma == (__builtin_cpu_supports("fma") != 0));
+    CHECK(f.bmi2 == (__builtin_cpu_supports("bmi2") != 0));
+    CHECK(f.avx512 == (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                       __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512dq") &&
+                       __builtin_cpu_supports("avx512vl")));
+#endif
+    if (f.avx512) CHECK(intloop::best() == intloop::avx512Kernel());
+    else if (f.avx2) CHECK(intloop::best() == intloop::avx2Kernel());
+    else if (f.sse41) CHECK(intloop::best() == intloop::sse41Kernel());
+#elif defined(LEYENDA_CPU_ARM64)
+    CHECK(f.neon);
+    CHECK(f.sve || !f.sve2);
+    CHECK(intloop::best() == intloop::neonKernel());
+#endif
+    // A cap on the level is obeyed.
+    cpu::setLimit(cpu::kScalar);
+    CHECK(intloop::best() == intloop::scalarKernel());
+    cpu::setLimit(cpu::kTop);
+}
+
 TEST_CASE("intloop: every CPU level gives the portable result") {
     // Each kind of instruction, with and without an added slot, under each reduction, on lane counts that
     // leave tails; operands kept where the caller's proofs keep them (non-negative and below 2^31 before a
     // reduction that needs it), anything for plain int32 arithmetic.
     const intloop::Kernel ref = intloop::scalarKernel();
     std::vector<intloop::Kernel> others;
-    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
         if (cpu::supports(l) && intloop::kernel(l)) others.push_back(intloop::kernel(l));
     uint64_t seed = 99;
     auto rnd = [&] {

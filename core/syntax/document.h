@@ -19,7 +19,9 @@
 #include "io/byte_source.h"
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
+
+class Progress;
 
 class StandardSecurity;
 
@@ -53,9 +55,10 @@ struct Page {
 class Document {
 public:
     // Opens a document from 'source'. 'password' is the user or owner password of an encrypted file (the
-    // empty password is always tried). Returns null and sets 'err' on failure.
+    // empty password is always tried). Returns null and sets 'err' on failure ("cancelled" when 'progress'
+    // was cancelled). 'progress', when given, reports kStageRepair while a damaged file is rebuilt.
     static std::unique_ptr<Document> open(std::unique_ptr<ByteSource> source, std::string& err,
-                                          const std::string& password = "");
+                                          const std::string& password = "", Progress* progress = nullptr);
     static std::unique_ptr<Document> openFile(const std::string& path, std::string& err,
                                               const std::string& password = "");
     // 'data' must outlive the document.
@@ -160,6 +163,10 @@ public:
     // Whether an OCG starts hidden for an intent: the default configuration with its automatic states (/AS) for
     // the intent's event (ISO 32000-2 8.11.4.4) applied.
     bool ocgHidden(uint32_t num, int intent) const;
+    // Reads the default configuration again, after an edit of /OCProperties.
+    void reloadOptionalContent() {
+        if (const Dict* root = catalog()) loadOptionalContent(root);
+    }
     // The automatic states of a configuration dictionary for an intent's event, as (group, on) pairs in the
     // order they apply. A group whose usage gives no state for any listed category is not included.
     void autoStates(const Dict* config, int intent, std::vector<std::pair<uint32_t, bool>>& out);
@@ -168,10 +175,14 @@ public:
     // named colour spaces resolved through 'res', bytes copied. Identical images are interned.
     const Stream* internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                const Dict* res);
+    // A document-lifetime stream built by the engine (an appearance drawn for an annotation without one): the
+    // dictionary parsed from 'dictText', the data copied, no filters. Identical ones are interned.
+    const Stream* internSynthetic(std::string_view dictText, std::string_view data);
 
     // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
     // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
     std::unique_lock<std::recursive_mutex> editLock() { return std::unique_lock<std::recursive_mutex>(mu_); }
+    std::recursive_mutex& editMutex() { return mu_; }  // to lock two documents together (std::lock)
     uint32_t newObjectNumber();                    // under editLock()
     void setObject(uint32_t num, const Obj& value);  // under editLock()
     // Objects set since the last markSaved(), ascending.
@@ -194,10 +205,18 @@ public:
     uint32_t nextSize();
     // The page object's reference; false when the page is not an indirect object of the page tree.
     bool pageRef(size_t i, RefId& out);
+    // Indexes the pages again, walking the whole tree, after an edit changed it. Under editLock().
+    void reindexPages();
 
 private:
     Document();
     bool load(std::string& err, const std::string& password);
+    // While the document opens: progress and cancellation (null after), and whether it was cancelled.
+    Progress* progress_ = nullptr;
+    bool stopped_ = false;
+    // Repair's progress, at 'done' of its stretch of the bytes of the file [from, from + span) out of 'of'
+    // (false: cancelled).
+    bool repairProgress(uint64_t done, uint64_t of, uint64_t from, uint64_t span);
 
     struct XEntry {        // 16 bytes: documents may hold millions
         uint64_t off = 0;  // file offset, or the object stream's number
@@ -231,7 +250,8 @@ private:
     uint64_t objectEnd(uint64_t off);
     void reach(const Obj& from, uint32_t page, std::unordered_set<uint32_t>& seen);
     // Calls found(number, offset) for every "num gen obj" header in the file, in file order.
-    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found);
+    // 'span': repair's progress over [0, span) of the file's bytes as the scan goes (0: none).
+    void scanObjects(const std::function<void(uint32_t, uint64_t)>& found, uint64_t span = 0);
     bool objectHeaderAt(uint64_t off, uint32_t num);
     bool relocateObject(uint32_t num, uint64_t off, uint64_t& at);
     void loadPages();
@@ -331,4 +351,4 @@ private:
     void put(uint32_t num, const Obj& value);
 };
 
-}  // namespace lamina
+}  // namespace leyenda

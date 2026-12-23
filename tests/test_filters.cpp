@@ -8,9 +8,11 @@
 #include <vector>
 
 #include "check.h"
+#include "cpu/cpu.h"
 #include "syntax/filters.h"
+#include "syntax/inflate_copy.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 std::vector<uint8_t> bytes(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
@@ -295,6 +297,27 @@ TEST_CASE("filters: parallel inflate gives the serial output") {
     }
     CHECK(cases == 36);
     CHECK(bad == 0);
+}
+
+TEST_CASE("filters: every build of the match copy gives the portable output") {
+    using namespace leyenda::flatecopy;
+    int levels = 0;
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512}) {
+        const CopyFn f = copyKernel(l);
+        if (!f || !cpu::supports(l)) continue;
+        ++levels;
+        for (size_t d = 1; d <= 40; ++d)
+            for (size_t len = 3; len <= 258; ++len) {
+                // 64 symbols before the copy, the copy, and 16 symbols of slack.
+                std::vector<uint16_t> a(64 + 258 + 16), b;
+                for (size_t i = 0; i < 64; ++i) a[i] = uint16_t(i * 7919 % 65536);
+                b = a;
+                f(a.data() + 64, d, len);
+                portableCopy()(b.data() + 64, d, len);
+                CHECK(std::equal(a.begin(), a.begin() + 64 + long(len), b.begin()));
+            }
+    }
+    std::printf("  match copy: %d levels besides the portable one\n", levels);
 }
 
 TEST_CASE("filters: parallel inflate of truncated and damaged streams stops where the serial one does") {

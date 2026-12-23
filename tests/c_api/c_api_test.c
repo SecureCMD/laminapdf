@@ -5,7 +5,7 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L /* fileno */
 #endif
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,6 +126,22 @@ static size_t readMem(void* user, uint64_t offset, void* dst, size_t n) {
     memcpy(dst, g_pdf + offset, n);
     return n;
 }
+/* Progress events: the count, the last one, and whether one went back or changed stage or total. */
+static int g_events = 0, g_stage = 0, g_backwards = 0;
+static uint64_t g_done = 0, g_total = 0;
+static void onProgress(void* user, int stage, uint64_t done, uint64_t total) {
+    (void)user;
+    if (g_events && (stage != g_stage || total != g_total || done < g_done)) g_backwards = 1;
+    ++g_events;
+    g_stage = stage;
+    g_done = done;
+    g_total = total;
+}
+static void resetProgress(void) {
+    g_events = g_stage = g_backwards = 0;
+    g_done = g_total = 0;
+}
+
 static size_t readFail(void* user, uint64_t offset, void* dst, size_t n) {
     (void)user, (void)offset, (void)dst, (void)n;
     return 0;
@@ -144,8 +160,8 @@ int main(void) {
     double m[6];
 
     buildPdf();
-    CHECK(lp_version() == LAMINAPDF_VERSION);
-    CHECK(strcmp(lp_version_string(), LAMINAPDF_VERSION_STRING) == 0);
+    CHECK(lp_version() == LEYENDAPDF_VERSION);
+    CHECK(strcmp(lp_version_string(), LEYENDAPDF_VERSION_STRING) == 0);
 
     /* context */
     lp_context_options_init(&co);
@@ -423,6 +439,274 @@ int main(void) {
         lp_cancel_destroy(cancel);
     }
 
+    /* pages arranged and rotated */
+    {
+        lp_document* d = NULL;
+        lp_page_box b0, b1;
+        int order[3] = {1, 0, 1};
+        int first = 0;
+        lp_document_info pi;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_page_box_init(&b0);
+        lp_page_box_init(&b1);
+        CHECK(lp_document_page_box(d, 0, &b0) == LP_OK && lp_document_page_box(d, 1, &b1) == LP_OK);
+        CHECK(lp_document_arrange_pages(d, order, 3) == LP_OK);
+        lp_document_info_init(&pi);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 3);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 1, &box) == LP_OK && box.x1 == b0.x1 && box.rotate == b0.rotate);
+        CHECK(lp_document_page_box(d, 2, &box) == LP_OK && box.x1 == b1.x1 && box.rotate == b1.rotate);
+        CHECK(lp_document_rotate_pages(d, &first, 1, 90) == LP_OK);
+        CHECK(lp_document_page_box(d, 0, &box) == LP_OK && box.rotate == (b1.rotate + 90) % 360);
+        CHECK(lp_document_rotate_pages(d, &first, 1, 30) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_arrange_pages(d, order, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 2);
+        CHECK(lp_document_undo(d, NULL) == LP_OK && lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 2);
+        lp_document_close(d);
+    }
+
+    /* pages inserted: blank, ruled, from another document */
+    {
+        lp_document* d = NULL;
+        lp_document* other = NULL;
+        lp_new_page np;
+        lp_document_info pi;
+        int second = 1;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &other) == LP_OK);
+        lp_new_page_init(&np);
+        CHECK(np.size == sizeof np && np.template_kind == LP_PAGE_BLANK && np.width > 595 && np.width < 596);
+        CHECK(lp_document_insert_blank_pages(d, 0, 1, NULL) == LP_OK);
+        np.width = 200, np.height = 300, np.template_kind = LP_PAGE_GRID;
+        CHECK(lp_document_insert_blank_pages(d, 3, 2, &np) == LP_OK);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 4, &box) == LP_OK && box.x1 == 200 && box.y1 == 300 && box.rotate == 0);
+        CHECK(lp_document_insert_pages(d, 1, other, &second, 1) == LP_OK);
+        CHECK(lp_document_insert_pages(d, 6, other, NULL, 0) == LP_OK);
+        lp_document_info_init(&pi);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 8);
+        np.template_kind = 9;
+        CHECK(lp_document_insert_blank_pages(d, 0, 1, &np) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_insert_pages(d, 9, other, NULL, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_insert_pages(d, 0, d, NULL, 0) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 4);
+        lp_document_close(other);
+        CHECK(lp_document_undo(d, NULL) == LP_OK && lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_get_info(d, &pi) == LP_OK && pi.page_count == 5);
+        lp_document_close(d);
+    }
+
+    /* stamps and images */
+    {
+        lp_document* d = NULL;
+        lp_markup sm;
+        lp_image_stamp is;
+        unsigned char rgba[2 * 2 * 4];
+        char sid[LP_ANNOT_ID_MAX];
+        memset(rgba, 255, sizeof rgba);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_standard_stamp(2) != NULL && strcmp(lp_standard_stamp(2), "NotApproved") == 0);
+        CHECK(lp_standard_stamp(14) == NULL && lp_standard_stamp(-1) == NULL);
+        CHECK(lp_markup_init_stamp(&sm, "Draft") == 1 && sm.kind == LP_MARKUP_STAMP);
+        sm.x0 = 10, sm.y0 = 10, sm.x1 = 110, sm.y1 = 50;
+        CHECK(lp_document_add_markup(d, 0, &sm, sid, sizeof sid) == LP_OK);
+        CHECK(lp_document_set_annot_rect(d, 0, sid, 20, 20, 220, 100) == LP_OK);
+        lp_image_stamp_init(&is);
+        is.rgba = rgba, is.width = 2, is.height = 2, is.stride = 8;
+        is.x0 = 10, is.y0 = 10, is.x1 = 30, is.y1 = 30;
+        CHECK(lp_document_add_image_stamp(d, 0, &is, sid, sizeof sid) == LP_OK);
+        is.stride = 4;
+        CHECK(lp_document_add_image_stamp(d, 0, &is, sid, sizeof sid) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo_count(d) == 3);
+        lp_document_close(d);
+    }
+
+    /* callouts, typewriter text, replaced text */
+    {
+        lp_document* d = NULL;
+        lp_markup ft;
+        char rid[LP_ANNOT_ID_MAX];
+        const float tip[2] = {10, 10};
+        const lp_quad q = {10, 50, 60, 50, 60, 62, 10, 62};
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_markup_init(&ft, LP_MARKUP_FREE_TEXT);
+        CHECK(ft.intent == LP_FREE_TEXT_BOX && ft.align == LP_ALIGN_LEFT);
+        ft.intent = LP_FREE_TEXT_CALLOUT;
+        ft.x0 = 50, ft.y0 = 60, ft.x1 = 150, ft.y1 = 90;
+        ft.text = "Callout";
+        ft.points = tip, ft.point_count = 1;
+        ft.line_start = LP_LINE_END_CLOSED_ARROW;
+        ft.align = LP_ALIGN_CENTER;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        ft.intent = LP_FREE_TEXT_TYPEWRITER;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        ft.align = 3;
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_ERR_ARGUMENT);
+        lp_markup_init(&ft, LP_MARKUP_REPLACE);
+        ft.quads = &q, ft.quad_count = 1;
+        ft.text = "replacement";
+        CHECK(lp_document_add_markup(d, 0, &ft, rid, sizeof rid) == LP_OK);
+        CHECK(lp_document_delete_annot(d, 0, rid) == LP_OK);
+        CHECK(lp_document_undo_count(d) == 4);
+        lp_document_close(d);
+    }
+
+    /* tape, file attachments, notes in layers */
+    {
+        lp_document* d = NULL;
+        lp_markup tp;
+        lp_file_annot fa;
+        lp_page* pg = NULL;
+        lp_annots* an = NULL;
+        char tid[LP_ANNOT_ID_MAX], fid[LP_ANNOT_ID_MAX];
+        int i, tape = 0, files = 0, layered = 0;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_markup_init(&tp, LP_MARKUP_TAPE);
+        tp.x0 = 20, tp.y0 = 20, tp.x1 = 120, tp.y1 = 40;
+        CHECK(lp_document_add_markup(d, 0, &tp, tid, sizeof tid) == LP_OK);
+        CHECK(lp_document_set_annot_hidden(d, 0, tid, 1) == LP_OK);
+        CHECK(lp_document_set_annot_layer(d, 0, tid, "Notes") == LP_OK);
+        lp_file_annot_init(&fa);
+        fa.x = 150, fa.y = 150;
+        fa.data = "abc", fa.data_size = 3;
+        fa.file_name = "a.txt";
+        fa.icon = LP_FILE_ICON_TAG;
+        CHECK(lp_document_add_file_annot(d, 0, &fa, fid, sizeof fid) == LP_OK);
+        fa.file_name = "";
+        CHECK(lp_document_add_file_annot(d, 0, &fa, fid, sizeof fid) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_set_annot_layer(NULL, 0, tid, "Notes") == LP_ERR_ARGUMENT);
+        CHECK(lp_page_load(d, 0, NULL, &pg) == LP_OK);
+        CHECK(lp_page_annots(pg, &an) == LP_OK);
+        for (i = 0; i < lp_annots_count(an); ++i) {
+            lp_annot x;
+            lp_annot_init(&x);
+            CHECK(lp_annots_get(an, i, &x) == LP_OK);
+            if (lp_annots_markup_kind(an, i) == LP_MARKUP_TAPE) tape += (x.flags & LP_ANNOT_HIDDEN) != 0;
+            if (x.has_file) files += lp_annots_file(an, i, NULL, 0) == 3;
+            layered += strcmp(lp_annots_layer(an, i), "Notes") == 0;
+        }
+        CHECK(tape == 1 && files == 1 && layered == 1);
+        CHECK(lp_annots_markup_kind(an, -1) == 0 && strcmp(lp_annots_layer(NULL, 0), "") == 0);
+        lp_annots_close(an);
+        lp_page_close(pg);
+        lp_document_close(d);
+    }
+
+    /* outline editing */
+    {
+        lp_document* d = NULL;
+        lp_outline_edit oe;
+        lp_outline* ol = NULL;
+        int at = -1;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_outline_edit_init(&oe);
+        oe.title = "First";
+        oe.page = 0;
+        CHECK(lp_document_add_outline_item(d, -1, -1, &oe, &at) == LP_OK && at == 0);
+        oe.title = "Child";
+        oe.page = -1;
+        CHECK(lp_document_add_outline_item(d, 0, -1, &oe, &at) == LP_OK && at == 1);
+        oe.title = NULL;
+        oe.open = 1;
+        CHECK(lp_document_set_outline_item(d, 0, &oe) == LP_OK);
+        CHECK(lp_document_move_outline_item(d, 1, -1, 0) == LP_OK);
+        CHECK(lp_document_move_outline_item(d, 0, 0, -1) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_outline(d, &ol) == LP_OK);
+        CHECK(lp_outline_count(ol) == 2);
+        lp_outline_close(ol);
+        CHECK(lp_document_delete_outline_item(d, 0) == LP_OK);
+        CHECK(lp_document_delete_outline_item(d, 1) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_add_outline_item(NULL, -1, -1, &oe, NULL) == LP_ERR_ARGUMENT);
+        lp_document_close(d);
+    }
+
+    /* XFDF */
+    {
+        lp_document* d = NULL;
+        lp_document* e = NULL;
+        lp_markup mk;
+        lp_xfdf* x = NULL;
+        lp_xfdf_report rep;
+        size_t n = 0;
+        const char* s;
+        const char* hand = "<xfdf xmlns='http://ns.adobe.com/xfdf/'><annots>"
+                           "<square page='0' rect='10,10,40,40' name='sq' color='#0000FF'/>"
+                           "<circle page='9' rect='10,10,40,40'/></annots></xfdf>";
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &e) == LP_OK);
+        lp_markup_init(&mk, LP_MARKUP_SQUARE);
+        mk.x0 = 10, mk.y0 = 10, mk.x1 = 40, mk.y1 = 40;
+        mk.contents = "boxed";
+        CHECK(lp_document_add_markup(d, 0, &mk, NULL, 0) == LP_OK);
+        CHECK(lp_document_export_xfdf(d, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, "c.pdf", &x) == LP_OK);
+        s = lp_xfdf_data(x, &n);
+        CHECK(n > 0 && strstr(s, "<square ") != NULL && strstr(s, "<contents>boxed</contents>") != NULL);
+        lp_xfdf_report_init(&rep);
+        CHECK(rep.size == sizeof rep && rep.same_document == -1);
+        CHECK(lp_document_import_xfdf(e, s, n, LP_XFDF_ANNOTS, &rep) == LP_OK);
+        CHECK(rep.annots_added == 1 && rep.annots_replaced == 0 && rep.annots_skipped == 0);
+        lp_xfdf_close(x);
+        CHECK(lp_document_import_xfdf(e, hand, strlen(hand), LP_XFDF_ANNOTS, &rep) == LP_OK);
+        CHECK(rep.annots_added == 1 && rep.annots_skipped == 1);
+        CHECK(lp_document_import_xfdf(e, "<!DOCTYPE x><xfdf/>", 19, LP_XFDF_ANNOTS, NULL) == LP_ERR_FORMAT);
+        CHECK(lp_document_export_xfdf(e, 0, NULL, &x) == LP_ERR_ARGUMENT);
+        CHECK(lp_xfdf_data(NULL, &n) != NULL && n == 0);
+        lp_xfdf_close(NULL);
+        lp_document_close(e);
+        lp_document_close(d);
+    }
+
+    /* margins beyond a page */
+    {
+        lp_document* d = NULL;
+        double mg[4] = {10, 0, 20, 5}, got[4] = {0, 0, 0, 0};
+        lp_page_box b0;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_page_box_init(&b0);
+        CHECK(lp_document_page_box(d, 0, &b0) == LP_OK);
+        CHECK(lp_document_set_page_margins(d, 0, mg) == LP_OK);
+        CHECK(lp_document_page_margins(d, 0, got) == LP_OK);
+        CHECK(got[0] == 10 && got[1] == 0 && got[2] == 20 && got[3] == 5);
+        lp_page_box_init(&box);
+        CHECK(lp_document_page_box(d, 0, &box) == LP_OK);
+        CHECK(box.x1 - box.x0 == b0.x1 - b0.x0 + 30 || box.y1 - box.y0 == b0.y1 - b0.y0 + 30);
+        mg[0] = -1;
+        CHECK(lp_document_set_page_margins(d, 0, mg) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_page_margins(d, 99, got) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_undo(d, NULL) == LP_OK);
+        CHECK(lp_document_page_margins(d, 0, got) == LP_OK && got[0] == 0 && got[2] == 0);
+        lp_document_close(d);
+    }
+
+    /* progress */
+    {
+        lp_open_options oo;
+        lp_load_options lo;
+        lp_reader r;
+        lp_document* d = NULL;
+        lp_page* p2 = NULL;
+        lp_open_options_init(&oo);
+        CHECK(oo.size == sizeof oo && oo.password == NULL && oo.cancel == NULL && oo.progress == NULL);
+        oo.progress = onProgress;
+        lp_reader_init(&r);
+        r.length = g_pdfLen;
+        r.read = readMem;
+        resetProgress();
+        CHECK(lp_document_open_reader(ctx, &r, &oo, &d) == LP_OK);
+        CHECK(g_events > 0 && !g_backwards && g_stage == LP_STAGE_READ && g_done == g_pdfLen && g_total == g_pdfLen);
+        lp_load_options_init(&lo);
+        lo.progress = onProgress;
+        resetProgress();
+        CHECK(lp_page_load(d, 0, &lo, &p2) == LP_OK);
+        CHECK(g_events > 0 && !g_backwards && g_stage == LP_STAGE_CONTENTS && g_total > 0 && g_done == g_total);
+        lp_page_close(p2);
+        lp_document_close(d);
+        d = NULL;
+        oo.size = 4;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, &oo, NULL, NULL, &d) == LP_ERR_ARGUMENT && d == NULL);
+    }
+
     /* loading in pieces: the ranges asked for, handed in until the document and its second page are in */
     {
         lp_loader* ld = NULL;
@@ -629,6 +913,62 @@ int main(void) {
         CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &doc) == LP_OK);
         lp_form_info_init(&fi);
         CHECK(lp_document_form_info(doc, &fi) == LP_OK && fi.xfa == LP_XFA_NONE && fi.field_count == 0);
+        lp_document_close(doc);
+    }
+
+    /* overprint: cyan, then magenta overprinted in mode 1 (blue on press); simulated in PDF/X or when asked */
+    {
+        static const char* const objs[] = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R "
+             "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>"),
+            "<< /Length 55 >>\nstream\n1 0 0 0 k 0 0 10 10 re f /O gs 0 1 0 0 k 0 0 10 10 re f\nendstream",
+        };
+        static const char* const pdfx[] = {
+            "<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX >>] >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R "
+             "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >> >>"),
+            "<< /Length 55 >>\nstream\n1 0 0 0 k 0 0 10 10 re f /O gs 0 1 0 0 k 0 0 10 10 re f\nendstream",
+        };
+        static char opdf[2048], xopdf[2048];
+        const size_t olen = buildObjects(opdf, sizeof opdf, objs, 4);
+        const size_t xolen = buildObjects(xopdf, sizeof xopdf, pdfx, 4);
+        unsigned char opx[10 * 10 * 4];
+        lp_bitmap ob;
+        lp_render_params orp;
+        lp_page* op = NULL;
+        lp_page_box obox;
+        ob.pixels = opx;
+        ob.width = ob.height = 10;
+        ob.stride = 40;
+        ob.format = LP_RGBA8;
+        lp_render_params_init(&orp);
+        lp_page_box_init(&obox);
+        CHECK(orp.overprint == LP_OVERPRINT_AUTO);
+        CHECK(lp_document_open_memory(ctx, opdf, olen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_page_load(doc, 0, NULL, &op) == LP_OK);
+        CHECK(lp_page_get_box(op, &obox) == LP_OK);
+        lp_fit_matrix(&obox, 10, 1.0, orp.matrix);
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK); /* not PDF/X: as drawn without simulation */
+        CHECK(opx[5 * 40 + 20] > 200 && opx[5 * 40 + 22] > 100);  /* magenta */
+        orp.overprint = LP_OVERPRINT_ON;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        CHECK(opx[5 * 40 + 20] < 100 && opx[5 * 40 + 22] > 100); /* cyan and magenta: blue */
+        orp.overprint = LP_OVERPRINT_OFF;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        CHECK(opx[5 * 40 + 20] > 200);
+        orp.overprint = 3;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        lp_page_close(op);
+        lp_document_close(doc);
+        CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_page_load(doc, 0, NULL, &op) == LP_OK);
+        orp.overprint = LP_OVERPRINT_AUTO;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK); /* PDF/X: simulated */
+        CHECK(opx[5 * 40 + 20] < 100 && opx[5 * 40 + 22] > 100);
+        lp_page_close(op);
         lp_document_close(doc);
     }
 

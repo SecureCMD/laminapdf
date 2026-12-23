@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "disk_cache.h"
+#include "cpu/per_thread.h"
 
 #include <libdeflate.h>
 
@@ -14,7 +15,7 @@
 
 namespace fs = std::filesystem;
 
-namespace lamina::capi {
+namespace leyenda::capi {
 
 namespace {
 
@@ -86,7 +87,7 @@ struct DecompressorFree {
 }  // namespace
 
 DiskCache::DiskCache(const std::string& dirUtf8, uint64_t limit)
-    : root_(utf8Path(dirUtf8) / "laminapdf-1"), limit_(limit ? limit : uint64_t(1) << 30) {
+    : root_(utf8Path(dirUtf8) / "leyendapdf-1"), limit_(limit ? limit : uint64_t(1) << 30) {
     busy_ = true;  // until the folder is scanned
     thread_ = std::thread([this] { run(); });
 }
@@ -119,8 +120,11 @@ bool DiskCache::get(const std::string& doc, char kind, uint64_t key, int width, 
             if (n > 0 && n <= raw + raw / 8 + 1024) {
                 std::vector<uint8_t> payload(n);
                 if (f.read(reinterpret_cast<char*>(payload.data()), n)) {
-                    thread_local std::unique_ptr<libdeflate_decompressor, DecompressorFree> d(
-                        libdeflate_alloc_decompressor());
+                    struct Decompressor {
+                        std::unique_ptr<libdeflate_decompressor, DecompressorFree> p{
+                            libdeflate_alloc_decompressor()};
+                    };
+                    auto& d = perThread<Decompressor>([] {}).p;
                     if (d && libdeflate_zlib_decompress(d.get(), payload.data(), n, out, raw, nullptr) ==
                                  LIBDEFLATE_SUCCESS) {
                         unfilter(out, width, height);
@@ -377,4 +381,4 @@ void DiskCache::evict(const std::string& screenOf) {
     }
 }
 
-}  // namespace lamina::capi
+}  // namespace leyenda::capi

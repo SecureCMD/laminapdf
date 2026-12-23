@@ -31,7 +31,7 @@ static int write_pdf(const char* path) {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 1 >>",
         "<< /Title (Second part) /Parent 8 0 R /Dest [5 0 R /Fit] >>",
-        "<< /Title (Test manual) /Author (Lamina) >>",
+        "<< /Title (Test manual) /Author (Leyenda) >>",
     };
     static const char* streams[] = {
         "BT /F1 12 Tf 20 150 Td (Introduction to the widget) Tj 0 -20 Td (The widget turns the crank.) Tj ET",
@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
 
     r = call(s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"document_info\","
                 "\"arguments\":{\"file\":\"mcp-test.pdf\"}}}");
-    CHECK(has(r, "\\\"author\\\":\\\"Lamina\\\"") && has(r, "\\\"outline_items\\\":1"));
+    CHECK(has(r, "\\\"author\\\":\\\"Leyenda\\\"") && has(r, "\\\"outline_items\\\":1"));
     free(r);
 
     r = call(s, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"outline\",\"arguments\":{}}}");

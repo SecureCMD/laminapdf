@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // DeviceCMYK -> sRGB as a 17^4 grid of RGB nodes (C, M, Y, K from 0 to 1 in steps of 1/16, K fastest),
 // sampled with 4D simplex interpolation (5 node lookups per colour). The grid can come from several
@@ -42,4 +42,4 @@ private:
 inline uint32_t cmykToRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) { return CmykGrid::reference().toRGBA(c, m, y, k); }
 inline uint32_t cmykToRGBAf(float c, float m, float y, float k) { return CmykGrid::reference().toRGBAf(c, m, y, k); }
 
-}  // namespace lamina
+}  // namespace leyenda

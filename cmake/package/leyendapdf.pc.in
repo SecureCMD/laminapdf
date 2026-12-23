@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/@LEYENDA_PC_LIBDIR@
+includedir=${prefix}/@LEYENDA_PC_INCLUDEDIR@
+
+Name: LeyendaPDF
+Description: PDF rendering and reading library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lleyendapdf
+Libs.private: @LEYENDA_PC_PRIVATE@
+Cflags: -I${includedir} @LEYENDA_PC_CFLAGS@

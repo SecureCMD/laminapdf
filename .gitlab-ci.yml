@@ -27,6 +27,24 @@ sanitizers:
   rules:
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
-    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLAMINA_SANITIZE=address,undefined
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLEYENDA_SANITIZE=address,undefined
     - cmake --build build --parallel
     - ctest --test-dir build --output-on-failure
+
+windows-msvc:
+  stage: test
+  tags: [windows]
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "api"
+  before_script:
+    - $ErrorActionPreference = "Stop"
+  script:
+    - cmake --version
+    - cmake -S . -B build
+    - if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - cmake --build build --config Release --parallel
+    - if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - ctest --test-dir build -C Release -V -R "^leyenda_tests$"
+    - if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - ctest --test-dir build -C Release --output-on-failure -E "^leyenda_tests$"
+    - if ($LASTEXITCODE) { exit $LASTEXITCODE }

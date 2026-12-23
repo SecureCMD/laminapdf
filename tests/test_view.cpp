@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The view: tiles for a scrolling, zooming viewer.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <chrono>
@@ -23,7 +23,7 @@
 #include "check.h"
 #include "pdf_builder.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 

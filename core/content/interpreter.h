@@ -8,8 +8,9 @@
 #include "displaylist/display_list.h"
 #include "syntax/document.h"
 
-namespace lamina {
+namespace leyenda {
 
+class Progress;
 class TextSink;
 
 struct InterpOptions {
@@ -22,16 +23,24 @@ struct InterpOptions {
     FontStore* fonts = nullptr;  // resolve glyph outlines (one store per document)
     ImageStore* images = nullptr;  // image XObjects (one store per document)
     ColorStore* color = nullptr;   // colour spaces, ICC profiles, CMYK conversion (one per document)
+    // Separations: with a plane store (ColorStore::plane) as 'color', the page is drawn as the grey of that one
+    // ink, and overprinted paint leaves the plane alone. Soft masks keep their colour: their images come from
+    // 'plainImages' (the document's store).
+    ImageStore* plainImages = nullptr;
     // Compact the display list (compactDL) as it is built: the page's raw path buffers stay small instead of
     // holding every path of the page until the end. The result is compacted either way.
     bool compact = false;
     size_t compactBatchPts = size_t(1) << 20;  // raw point coordinates per batch (small in tests)
     // Checked between operators: once set, interpretation stops and interpretPage returns false.
     const std::atomic<bool>* cancel = nullptr;
+    // Reports the stage kStageContents as the page's contents are read: stored bytes of its content streams
+    // done out of their total (forms and annotations drawn from them do not move it on). Called on the
+    // interpreting thread.
+    Progress* progress = nullptr;
     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
 };
 
 // Returns false when opt.cancel stopped it (the display list is then incomplete).
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt);
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -6,7 +6,7 @@
 
 #include "cpu/cpu.h"
 
-namespace lamina::intloop {
+namespace leyenda::intloop {
 
 // d = base [+ c] + s, then reduced, on n lanes of int32. Every value fits int32 (the caller proves it).
 enum Kind : uint8_t {
@@ -47,5 +47,6 @@ Kernel scalarKernel();
 Kernel neonKernel();
 Kernel sse41Kernel();
 Kernel avx2Kernel();
+Kernel avx512Kernel();
 
-}  // namespace lamina::intloop
+}  // namespace leyenda::intloop

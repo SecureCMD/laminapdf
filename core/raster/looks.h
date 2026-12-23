@@ -7,7 +7,7 @@
 
 #include "displaylist/display_list.h"
 
-namespace lamina {
+namespace leyenda {
 
 // How the colours of a page are shown: night (lightness inverted, hue kept), a paper tint the page's white
 // becomes, and darker text. Images keep their own colours.
@@ -48,4 +48,4 @@ void widenDark(const uint32_t* src, int w, int h, int srcStride, uint32_t* dst, 
 // pixels: RGBA8 rows (R in the low byte), opaque.
 void applyPanel(uint32_t* pixels, int w, int h, int stride, const PanelLook& look);
 
-}  // namespace lamina
+}  // namespace leyenda

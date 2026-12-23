@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "syntax/filters.h"
+#include "cpu/per_thread.h"
 
 #include <brotli/decode.h>
 
@@ -16,7 +17,7 @@
 
 #include "syntax/lexer.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -25,7 +26,10 @@ bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t
     struct Free {
         void operator()(libdeflate_decompressor* d) const { libdeflate_free_decompressor(d); }
     };
-    thread_local std::unique_ptr<libdeflate_decompressor, Free> d(libdeflate_alloc_decompressor());
+    struct Decompressor {
+        std::unique_ptr<libdeflate_decompressor, Free> p{libdeflate_alloc_decompressor()};
+    };
+    std::unique_ptr<libdeflate_decompressor, Free>& d = perThread<Decompressor>([] {}).p;
     if (!d) return false;
     const size_t base = out.size();
     size_t cap = std::min(limit, std::max<size_t>(n * 6, 4096));
@@ -355,8 +359,10 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 }
 
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
-                   const std::function<bool(const uint8_t*, size_t)>& onPiece) {
+                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
+                   const std::function<void(size_t)>& consumed) {
     if (piece == 0) return 0;
+    const size_t whole = n;
     std::vector<uint8_t> buf(piece);
     size_t have = 0, total = 0;
     z_stream zs{};
@@ -377,6 +383,7 @@ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
                           (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);
         if (have == piece || (done && have > 0)) {
             total += have;
+            if (consumed) consumed(whole - n - zs.avail_in);
             const bool more = onPiece(buf.data(), have);
             have = 0;
             if (!more) break;
@@ -432,4 +439,4 @@ void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
     data.swap(out);
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -8,7 +8,7 @@
 #endif
 #include "mcp.h"
 
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -408,7 +408,7 @@ static void add_file(mcp_server* s, const char* path) {
     if (s->count >= MAX_FILES) return;
     char* c = canonical(path);
     if (!c) {
-        fprintf(stderr, "lamina-mcp: cannot find %s\n", path);
+        fprintf(stderr, "leyenda-mcp: cannot find %s\n", path);
         return;
     }
     for (int i = 0; i < s->count; ++i)
@@ -464,7 +464,7 @@ mcp_server* mcp_create(const char* const* paths, int count) {
     for (int i = 0; i < count; ++i) {
         struct stat st;
         if (stat(paths[i], &st) != 0) {
-            fprintf(stderr, "lamina-mcp: cannot find %s\n", paths[i]);
+            fprintf(stderr, "leyenda-mcp: cannot find %s\n", paths[i]);
             continue;
         }
         if ((st.st_mode & S_IFMT) == S_IFDIR) add_folder(s, paths[i]);
@@ -676,10 +676,10 @@ char* mcp_handle(mcp_server* s, const char* msg, size_t len) {
         begin_result(&b, id);
         sb_puts(&b, "{\"protocolVersion\":");
         sb_jsons(&b, ver);
-        sb_puts(&b, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"lamina-mcp\",\"version\":");
+        sb_puts(&b, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"leyenda-mcp\",\"version\":");
         sb_jsons(&b, lp_version_string());
         sb_puts(&b, "},\"instructions\":");
-        sb_jsons(&b, "Reads local PDF files with LaminaPDF. Start with list_documents; use outline and search to find "
+        sb_jsons(&b, "Reads local PDF files with LeyendaPDF. Start with list_documents; use outline and search to find "
                      "what you need, page_text to read it, page_layout for structure and tables, region_image to look at "
                      "figures or scanned pages. Pages are numbered from 1.");
         sb_puts(&b, "}}");

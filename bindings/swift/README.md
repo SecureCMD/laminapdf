@@ -2,20 +2,20 @@
 SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 SPDX-License-Identifier: MIT
 -->
-# LaminaPDF for Swift
+# LeyendaPDF for Swift
 
-Swift bindings for the LaminaPDF C API, for macOS 13 and iOS 16 or later. The package has two parts:
+Swift bindings for the LeyendaPDF C API, for macOS 13 and iOS 16 or later. The package has two parts:
 
-- `CLaminaPDF`: the static C library as an XCFramework (macOS arm64 and x86_64, iOS arm64, iOS simulator
+- `CLeyendaPDF`: the static C library as an XCFramework (macOS arm64 and x86_64, iOS arm64, iOS simulator
   arm64 and x86_64), with the C header and a module map.
-- `LaminaPDF`: Swift classes over it: `Context`, `Document`, `Page`, `Text`, `Layers`, `View`, `CancelToken`,
-  value types for results, and `LaminaError` for failures.
+- `LeyendaPDF`: Swift classes over it: `Context`, `Document`, `Page`, `Text`, `Layers`, `View`, `CancelToken`,
+  value types for results, and `LeyendaError` for failures.
 
 The bindings cover the whole C API:
 
 - Context: threads, substitute fonts, the image cache, and a disk cache of page images with its usage and
   clearing.
-- Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password.
+- Opening: by path or URL, from a file descriptor, from `Data`, or from a read function; with a password, a cancel token and a progress handler.
 - Document: information, metadata, XMP, fingerprint, page labels and the page for a label, page boxes, stored thumbnails,
   outline, named destinations, attachments, form fields and the form report (XFA, scripts), signatures,
   fonts, logical structure, layers, the repair report, viewer preferences (page layout, page mode,
@@ -26,13 +26,18 @@ The bindings cover the whole C API:
   content left out by limits or by damage.
 - Text: plain, Markdown, JSON, characters, blocks, fonts, hit testing, words, selection quads, marked
   content, find and snippets; document search and chunks.
-- Editing: ink annotations (pen and highlighter, pen pressure) added, restyled and removed, edit
-  generations, and incremental saves to a path or a descriptor.
+- Editing: ink annotations (pen and highlighter, pen pressure) added, restyled and removed, pages
+  arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another
+  document; documents merged), margins beyond a page, standard and custom stamps, image stamps and
+  stickers, text boxes, typewriter text and callouts with alignment, replaced and inserted text, tape
+  (hidden and shown), files attached at a point, annotations in layers, bookmarks added, changed, moved and deleted, comments and form values as XFDF,
+  undo and redo, edit generations, and
+  incremental saves to a path or a descriptor.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.
 - The tools for AI agents.
 
-Pages are numbered from 0, as in the C API. The tools for AI agents (`Lamina.toolsJSON()`,
+Pages are numbered from 0, as in the C API. The tools for AI agents (`Leyenda.toolsJSON()`,
 `Document.callTool`) number pages from 1 in their JSON arguments and results.
 
 Documents and pages may be used from several threads at once; a `Text` from one thread at a time. Calls on a
@@ -48,7 +53,7 @@ Requires Xcode, CMake and Ninja (and nasm for JPEG SIMD in the x86_64 slices). F
 bindings/swift/build-xcframework.sh
 ```
 
-This writes `bindings/swift/CLaminaPDF.xcframework`; the intermediate builds go to `build/swift`. Set
+This writes `bindings/swift/CLeyendaPDF.xcframework`; the intermediate builds go to `build/swift`. Set
 `SLICES="macos"` to build only for macOS. Then run the tests:
 
 ```sh
@@ -61,15 +66,15 @@ In Xcode, add `bindings/swift` as a local package (File > Add Package Dependenci
 `Package.swift`:
 
 ```swift
-.package(path: "path/to/laminapdf/bindings/swift"),
+.package(path: "path/to/leyendapdf/bindings/swift"),
 // in the target:
-.product(name: "LaminaPDF", package: "LaminaPDF"),
+.product(name: "LeyendaPDF", package: "LeyendaPDF"),
 ```
 
 ## Example
 
 ```swift
-import LaminaPDF
+import LeyendaPDF
 
 let context = try Context()
 let document = try Document(context: context, url: fileURL, password: nil)

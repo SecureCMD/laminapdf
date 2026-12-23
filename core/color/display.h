@@ -7,7 +7,7 @@
 #include <memory>
 #include <string>
 
-namespace lamina {
+namespace leyenda {
 
 class DisplayTransform {
 public:
@@ -40,4 +40,4 @@ private:
     bool identity_ = false;
 };
 
-}  // namespace lamina
+}  // namespace leyenda

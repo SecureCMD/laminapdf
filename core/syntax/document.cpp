@@ -26,9 +26,10 @@
 #include "syntax/filters.h"
 #include "io/system_pages.h"
 #include "syntax/lexer.h"
+#include "syntax/progress.h"
 #include "syntax/security.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -66,7 +67,7 @@ Document::Document() : arena_(1 << 20) {}
 Document::~Document() = default;
 
 std::unique_ptr<Document> Document::open(std::unique_ptr<ByteSource> source, std::string& err,
-                                         const std::string& password) {
+                                         const std::string& password, Progress* progress) {
     if (!source) {
         err = "no data";
         return nullptr;
@@ -75,7 +76,10 @@ std::unique_ptr<Document> Document::open(std::unique_ptr<ByteSource> source, std
     d->source_ = std::move(source);
     d->data_ = d->source_->data();
     d->size_ = d->source_->size();
-    if (!d->load(err, password)) return nullptr;
+    d->progress_ = progress;
+    const bool ok = d->load(err, password);
+    d->progress_ = nullptr;
+    if (!ok) return nullptr;
     return d;
 }
 
@@ -282,7 +286,7 @@ bool Document::load(std::string& err, const std::string& password) {
         return true;
     }
     if (!loadXref(err) && !repair()) {
-        err = "cross-reference table missing and repair failed";
+        err = stopped_ ? "cancelled" : "cross-reference table missing and repair failed";
         return false;
     }
     if (!setupEncryption(password, err)) return false;
@@ -294,6 +298,10 @@ bool Document::load(std::string& err, const std::string& password) {
             if (!security_ && !setupEncryption(password, err)) return false;
             loadPages();
         }
+    }
+    if (stopped_) {
+        err = "cancelled";
+        return false;
     }
     if (pageCount() == 0 && repaired_) recoverPages();
     if (pageCount() == 0) {
@@ -871,22 +879,34 @@ bool Document::repair() {
     xref_.clear();
     trailer_ = Obj();
     const uint8_t* e = data_ + size_;
-    scanObjects([&](uint32_t num, uint64_t at) {
-        if (xref_.size() <= num) xref_.resize(size_t(num) + 1);
-        if (xref_[num].type == 1 && xref_[num].off != at) noteRepair(Repair::DuplicateObject, num);
-        xref_[num] = {at, 0, 1};
-    });
-    for (const uint8_t* q = data_; q + 7 <= e; ++q)
-        if (q[0] == 't' && memcmp(q, "trailer", 7) == 0) {
-            Parser tp{q + 7, e, &arena_};
-            Obj t = tp.parse();
-            if (t.t == ObjType::Dct && t.d->get("Root")) trailer_ = t;
-        }
+    // Progress over the bytes of the file, shared by the three passes as their times compare: the object
+    // headers 2/7, the trailers 1/7, the objects 4/7.
+    const uint64_t scanSpan = size_ / 7 * 2, trailerSpan = size_ / 7, objectSpan = size_ - scanSpan - trailerSpan;
+    scanObjects(
+        [&](uint32_t num, uint64_t at) {
+            if (xref_.size() <= num) xref_.resize(size_t(num) + 1);
+            if (xref_[num].type == 1 && xref_[num].off != at) noteRepair(Repair::DuplicateObject, num);
+            xref_[num] = {at, 0, 1};
+        },
+        scanSpan);
+    if (stopped_) return false;
+    constexpr size_t kBlock = size_t(1) << 20;
+    for (const uint8_t* b = data_; b + 7 <= e; b += kBlock) {
+        if (!repairProgress(uint64_t(b - data_), size_, scanSpan, trailerSpan)) return false;
+        const uint8_t* lim = size_t(e - b) >= kBlock + 7 ? b + kBlock : e - 6;
+        for (const uint8_t* q = b; q < lim; ++q)
+            if (q[0] == 't' && memcmp(q, "trailer", 7) == 0) {
+                Parser tp{q + 7, e, &arena_};
+                Obj t = tp.parse();
+                if (t.t == ObjType::Dct && t.d->get("Root")) trailer_ = t;
+            }
+    }
     resetCaches();
     {
         uint64_t bestXrefOff = 0;
         const size_t top = xref_.size();
         for (uint32_t n = 1; n < top; ++n) {
+            if ((n & 4095) == 0 && !repairProgress(n, top, scanSpan + trailerSpan, objectSpan)) return false;
             if (xref_[n].type != 1) continue;
             Obj o = resolveRef({n, 0});
             if (o.t != ObjType::Strm) continue;
@@ -926,26 +946,44 @@ bool Document::repair() {
             break;
         }
     }
+    if (!repairProgress(1, 1, 0, size_)) return false;
     return !trailer_.isNull();
+}
+
+bool Document::repairProgress(uint64_t done, uint64_t of, uint64_t from, uint64_t span) {
+    if (!progress_) return true;
+    if (progress_->cancelled()) {
+        stopped_ = true;
+        return false;
+    }
+    const uint64_t at = from + (of ? uint64_t(double(span) * double(std::min(done, of)) / double(of)) : 0);
+    progress_->report(kStageRepair, at, size_, done == of && from + span == size_);
+    return true;
 }
 
 // ---------------------------------------------------------------- objects
 
-void Document::scanObjects(const std::function<void(uint32_t, uint64_t)>& found) {
+void Document::scanObjects(const std::function<void(uint32_t, uint64_t)>& found, uint64_t span) {
     const uint8_t* e = data_ + size_;
-    for (const uint8_t* q = data_ + 1; q + 4 < e; ++q) {
-        if (q[0] != 'o' || q[1] != 'b' || q[2] != 'j' || isRegular(q[3])) continue;
-        const uint8_t* b = q - 1;  // walk back over "num gen "
-        while (b > data_ && isWs(*b)) --b;
-        while (b > data_ && isDigit(*b)) --b;
-        while (b > data_ && isWs(*b)) --b;
-        const uint8_t* ns = b;
-        while (ns > data_ && isDigit(ns[-1])) --ns;
-        if (ns >= b + 1 || !isDigit(*ns)) continue;
-        Parser ps{ns, e, &arena_};
-        int64_t num, gen;
-        if (!ps.readInt(num) || !ps.readInt(gen) || num <= 0 || num > int64_t(objectLimit(size_)) || gen < 0) continue;
-        found(uint32_t(num), uint64_t(ns - data_));
+    constexpr size_t kBlock = size_t(1) << 20;  // between progress reports
+    for (const uint8_t* blk = data_ + 1; blk + 4 < e; blk += kBlock) {
+        if (span && !repairProgress(uint64_t(blk - data_), size_, 0, span)) return;
+        const uint8_t* lim = size_t(e - blk) > kBlock + 4 ? blk + kBlock : e - 4;
+        for (const uint8_t* q = blk; q < lim; ++q) {
+            if (q[0] != 'o' || q[1] != 'b' || q[2] != 'j' || isRegular(q[3])) continue;
+            const uint8_t* b = q - 1;  // walk back over "num gen "
+            while (b > data_ && isWs(*b)) --b;
+            while (b > data_ && isDigit(*b)) --b;
+            while (b > data_ && isWs(*b)) --b;
+            const uint8_t* ns = b;
+            while (ns > data_ && isDigit(ns[-1])) --ns;
+            if (ns >= b + 1 || !isDigit(*ns)) continue;
+            Parser ps{ns, e, &arena_};
+            int64_t num, gen;
+            if (!ps.readInt(num) || !ps.readInt(gen) || num <= 0 || num > int64_t(objectLimit(size_)) || gen < 0)
+                continue;
+            found(uint32_t(num), uint64_t(ns - data_));
+        }
     }
 }
 
@@ -1204,6 +1242,33 @@ const Dict* Document::dictOf(const Obj& o) {
     if (r.t == ObjType::Dct) return r.d;
     if (r.t == ObjType::Strm) return r.s->dict;
     return nullptr;
+}
+
+const Stream* Document::internSynthetic(std::string_view dictText, std::string_view data) {
+    uint64_t h = 1469598103934665603ull ^ 0x5ull;  // FNV-1a, apart from inline images by the seed and a separator
+    auto mix = [&](std::string_view v) {
+        for (unsigned char ch : v) {
+            h ^= ch;
+            h *= 1099511628211ull;
+        }
+        h ^= 0xff;
+        h *= 1099511628211ull;
+    };
+    mix("synthetic");
+    mix(dictText);
+    mix(data);
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dictText.size() + 1, 1));
+    memcpy(dcopy, dictText.data(), dictText.size());
+    Parser ps{dcopy, dcopy + dictText.size(), &arena_};
+    Obj o = ps.parse();
+    if (o.t != ObjType::Dct) return nullptr;
+    auto* bytes = static_cast<uint8_t*>(arena_.allocate(data.size() ? data.size() : 1, 1));
+    if (!data.empty()) memcpy(bytes, data.data(), data.size());
+    auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, bytes, data.size()};
+    inline_.emplace(h, st);
+    return st;
 }
 
 const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
@@ -1781,6 +1846,16 @@ size_t Document::pageCount() {
     return index_.size();
 }
 
+void Document::reindexPages() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    jumped_.clear();
+    pageOfRef_.clear();
+    pageOfDict_.clear();
+    pageMapBuilt_ = false;
+    loadPages();
+    walkTo(SIZE_MAX);
+}
+
 void Document::completePages() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     walkTo(SIZE_MAX);
@@ -2302,4 +2377,4 @@ double Document::version() {
     return v;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

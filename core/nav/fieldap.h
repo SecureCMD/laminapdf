@@ -8,7 +8,9 @@
 #include <string_view>
 #include <vector>
 
-namespace lamina {
+#include "nav/forms.h"
+
+namespace leyenda {
 
 struct FieldLook {
     double width = 0, height = 0;    // the widget in its own (unrotated) frame
@@ -42,4 +44,11 @@ std::string listAppearance(const FieldLook& look, const std::vector<std::string>
 // A check box (a check mark) or radio button (a dot), on or off.
 std::string buttonAppearance(const FieldLook& look, bool radio, bool on);
 
-}  // namespace lamina
+class Document;
+struct Dict;
+
+// The look of a field's widget: size in its own frame, /MK colours and rotation (0, 90, 180, 270 in
+// 'rotation'), border, default appearance (the widget's, else the field's), quadding and the field's flags.
+FieldLook widgetLook(Document& doc, const Dict* widget, const FormField& field, int& rotation);
+
+}  // namespace leyenda

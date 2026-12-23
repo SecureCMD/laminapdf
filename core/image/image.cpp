@@ -16,7 +16,7 @@
 #include <cstring>
 #include <string>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 std::atomic<uint64_t> g_useClock{0};
@@ -121,7 +121,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, 
             ok = tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA) == 0;
             if (ok && jpegInvert_)
                 for (uint32_t& q : out.px) q ^= 0x00ffffffu;
-            if (ok && jcs != TJCS_GRAY) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
+            if (ok && (jcs != TJCS_GRAY || color_->planeIndex() >= 0)) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
         }
     }
     tj3Destroy(tj);
@@ -298,7 +298,7 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     auto sample = [&](const uint8_t* sp, int c) { return c < int(chans.size()) ? sp[chans[size_t(c)]] : uint8_t(0); };
     // Rows converted as 8-bit images are: a table for one component, RGB and CMYK directly, the rest by row.
     const bool one = comps == 1;
-    const bool rgb8 = !indexed && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
+    const bool rgb8 = !indexed && color_->planeIndex() < 0 && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
     const bool cmyk8 = !indexed && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
     uint32_t lut[256];
     if (one)
@@ -394,7 +394,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                     dmax[c] = hi;
                 }
         }
-        const bool rgb8 = bpc == 8 && defaultDec && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
+        const bool rgb8 = bpc == 8 && defaultDec && color_->planeIndex() < 0 && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
         const bool cmyk8 = bpc == 8 && defaultDec && (cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4));
         const bool lutPath = stencil || (comps == 1 && bpc <= 8);
         uint32_t lut[256];
@@ -540,7 +540,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
     auto applyAlpha = [&](const Stream* ms, bool explicitMask) {
         ImageEntry me;
-        me.doc_ = doc_; me.s_ = ms; me.color_ = color_;
+        me.doc_ = doc_; me.s_ = ms; me.color_ = &color_->plain();  // a mask's samples are alpha, not colour
         auto mn = [&](const char* k, double def) { const Obj* o = ms->dict->get(k); return o ? doc.resolve(*o).num(def) : def; };
         me.w = int(mn("Width", 0)); me.h = int(mn("Height", 0));
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
@@ -763,4 +763,36 @@ size_t ImageStore::bytes() const {
     return b;
 }
 
-}  // namespace lamina
+bool jpegInfo(const uint8_t* data, size_t size, int& width, int& height, int& components, bool& inverted) {
+    if (!data || size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+    if (!tj) return false;
+    bool ok = tj3DecompressHeader(tj, data, size) == 0;
+    width = tj3Get(tj, TJPARAM_JPEGWIDTH), height = tj3Get(tj, TJPARAM_JPEGHEIGHT);
+    const int cs = tj3Get(tj, TJPARAM_COLORSPACE);
+    ok = ok && width > 0 && height > 0 && cs >= 0;
+    components = cs == TJCS_GRAY ? 1 : cs == TJCS_CMYK || cs == TJCS_YCCK ? 4 : 3;
+    // It decodes (at 1/8, which reads every scan).
+    if (ok) {
+        const tjscalingfactor sf = {1, 8};
+        ok = tj3SetScalingFactor(tj, sf) == 0;
+        const int ow = TJSCALED(width, sf), oh = TJSCALED(height, sf);
+        const int pf = components == 1 ? TJPF_GRAY : components == 4 ? TJPF_CMYK : TJPF_RGB;
+        std::vector<uint8_t> px(size_t(ow) * size_t(oh) * size_t(tjPixelSize[pf]));
+        ok = ok && tj3Decompress8(tj, data, size, px.data(), 0, pf) == 0;
+    }
+    tj3Destroy(tj);
+    // An Adobe APP14 marker: its CMYK is stored inverted.
+    inverted = false;
+    if (ok && components == 4)
+        for (size_t i = 2; i + 9 < size && data[i] == 0xFF;) {
+            const uint8_t m = data[i + 1];
+            if (m == 0xDA || m == 0xD9) break;  // the scan: no more markers to read
+            const size_t len = size_t(data[i + 2]) << 8 | data[i + 3];
+            if (m == 0xEE && len >= 12 && std::memcmp(data + i + 4, "Adobe", 5) == 0) inverted = true;
+            i += 2 + len;
+        }
+    return ok;
+}
+
+}  // namespace leyenda

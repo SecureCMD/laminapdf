@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // CMaps, and page text through the C API: extraction, lines and blocks, hit testing, selection, search.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,8 +17,8 @@
 #include "text/bidi.h"
 #include "text/text.h"
 
-using namespace lamina;
-using namespace lamina::test;
+using namespace leyenda;
+using namespace leyenda::test;
 
 namespace {
 
@@ -49,7 +49,7 @@ struct Doc {
     explicit Doc(std::string pdf) : bytes(std::move(pdf)) {
         lp_context_options co;
         lp_context_options_init(&co);
-        co.font_dir = LAMINA_TEST_FONT_DIR;
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
         lp_context_create(&co, &ctx);
         if (ctx) lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc);
     }

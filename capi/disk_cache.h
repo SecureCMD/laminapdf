@@ -14,7 +14,7 @@
 #include <thread>
 #include <vector>
 
-namespace lamina::capi {
+namespace leyenda::capi {
 
 class DiskCache {
 public:
@@ -75,4 +75,4 @@ private:
     std::atomic<uint64_t> usage_{0};
 };
 
-}  // namespace lamina::capi
+}  // namespace leyenda::capi

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Page contents split into tokens on several threads give the same page as read on one.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <cstring>
 #include <fstream>
@@ -11,12 +11,12 @@
 #include "check.h"
 #include "pdf_builder.h"
 
-namespace lamina {
+namespace leyenda {
 extern int g_parLexMode;
 extern size_t g_parLexChunk;
-}  // namespace lamina
+}  // namespace leyenda
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -98,31 +98,31 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     b.add(streamObj("", " 60 l S\n" + contents(1)));
     b.add(streamObj("/Filter /FlateDecode", zlibCompress(contents(2) + " 3 4 (unterminated")));
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-    const std::string path = "parlex-test.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parlex-test.pdf";
     {
         const std::string bytes = b.build();
         std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
     }
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
-    lamina::g_parLexMode = 2;
+    leyenda::g_parLexMode = 2;
     uint32_t p0 = 0;
     const std::vector<uint8_t> one = render(ctx, path, p0);
     CHECK(!one.empty());
     CHECK(p0 != 0);  // the stray delimiters and the unterminated string are reported
     for (size_t chunk : {size_t(3), size_t(64), size_t(333), size_t(4096), size_t(0)}) {
-        lamina::g_parLexMode = 1;
-        lamina::g_parLexChunk = chunk;
+        leyenda::g_parLexMode = 1;
+        leyenda::g_parLexChunk = chunk;
         uint32_t p1 = 0;
         const std::vector<uint8_t> par = render(ctx, path, p1);
         CHECK(par == one);
         CHECK_EQ(p1, p0);
     }
-    lamina::g_parLexMode = 0;
-    lamina::g_parLexChunk = 0;
+    leyenda::g_parLexMode = 0;
+    leyenda::g_parLexChunk = 0;
     lp_context_destroy(ctx);
     std::remove(path.c_str());
 }

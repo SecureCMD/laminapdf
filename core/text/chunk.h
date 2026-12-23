@@ -10,7 +10,7 @@
 
 #include "text/layout.h"
 
-namespace lamina {
+namespace leyenda {
 
 struct Chunk {
     std::string text;
@@ -51,4 +51,4 @@ private:
     bool emitPieces(Chunk c);  // a block longer than maxChars in pieces
 };
 
-}  // namespace lamina
+}  // namespace leyenda

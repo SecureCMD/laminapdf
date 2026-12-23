@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "content/parlex.h"
 
+
 #include <algorithm>
 #include <chrono>
 #include <memory_resource>
@@ -9,8 +10,9 @@
 #include "syntax/document.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
+#include "syntax/progress.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -29,8 +31,9 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
     return compressedSize >= (uint64_t(4) << 20) && std::thread::hardware_concurrency() >= 4;
 }
 
-ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize)
-    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk),
+ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
+                             ContentProgress* progress)
+    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress),
       overlap_(std::min(kOverlap, chunkSize_)) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
@@ -58,6 +61,7 @@ void ParallelLexer::produce() {
     std::vector<uint8_t> pend, scratch;
     size_t off = 0;
     uint64_t pos = 0;
+    uint64_t stored = 0;  // stored bytes of the streams before this one
     const size_t sealAt = chunkSize_ + overlap_;
     auto seal = [&](bool last) {
         auto c = std::make_unique<Chunk>();
@@ -104,6 +108,7 @@ void ParallelLexer::produce() {
         };
         std::unique_ptr<InflatePipe> pipe;
         if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s);
+        if (progress_) progress_->add(bytes, stored);
         if (pipe) {
             for (;;) {
                 const size_t at = pend.size();
@@ -111,6 +116,7 @@ void ParallelLexer::produce() {
                 const size_t got = pipe->read(pend.data() + at, InflatePipe::kPiece);
                 pend.resize(at + got);
                 bytes += got;
+                if (progress_) progress_->add(bytes, stored + std::min<uint64_t>(s->len, pipe->inputAt()));
                 took();
                 while (pend.size() - off >= sealAt)
                     if (!seal(false)) return;
@@ -126,6 +132,8 @@ void ParallelLexer::produce() {
         }
         pend.push_back('\n');  // streams are separated as if by white space
         bytes += 1;
+        stored += s->len;
+        if (progress_) progress_->add(bytes, stored);
         took();
         while (pend.size() - off >= sealAt)
             if (!seal(false)) return;
@@ -446,4 +454,4 @@ void ParallelLexer::release(uint64_t at) {
     if (freed) cv_.notify_all();
 }
 
-}  // namespace lamina
+}  // namespace leyenda

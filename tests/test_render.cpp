@@ -15,17 +15,17 @@
 #include "font/font.h"
 #include "image/image.h"
 #include "pdf_builder.h"
+#include "cpu/cpu.h"
 #include "raster/raster.h"
+#include "raster/rkernels.h"
+#include "raster/separations.h"
 #include "syntax/document.h"
 
-#ifndef LAMINA_TEST_FONT_DIR
-#define LAMINA_TEST_FONT_DIR "fonts"
-#endif
 
-using namespace lamina;
-using lamina::test::PdfBuilder;
-using lamina::test::streamObj;
-using lamina::test::zlibCompress;
+using namespace leyenda;
+using leyenda::test::PdfBuilder;
+using leyenda::test::streamObj;
+using leyenda::test::zlibCompress;
 
 namespace {
 
@@ -83,7 +83,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     std::string err;
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     ColorStore color(*doc, rs.color);
     ImageStore ownImages;
     ImageStore& images = rs.images ? *rs.images : ownImages;
@@ -489,6 +489,231 @@ TEST_CASE("render: buffers reused across frames of different sizes keep the outp
     CHECK(first.px == single.px);
 }
 
+TEST_CASE("render: annotations without an appearance are drawn from their entries") {
+    const std::string annots =
+        "/Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R]";
+    const std::vector<std::string> objs = {
+        // 5: highlight, quads in the common order (upper-left, upper-right, lower-left, lower-right)
+        "<< /Type /Annot /Subtype /Highlight /Rect [10 80 40 90] /C [1 1 0] /QuadPoints [10 90 40 90 10 80 40 80] >>",
+        // 6: square, red border, no fill
+        "<< /Type /Annot /Subtype /Square /Rect [55 55 95 95] /C [1 0 0] /BS << /W 2 >> >>",
+        // 7: free text in blue Helvetica
+        "<< /Type /Annot /Subtype /FreeText /Rect [10 50 50 66] /Contents (HHHH) /DA (/Helv 12 Tf 0 0 1 rg) >>",
+        // 8: ink, blue
+        "<< /Type /Annot /Subtype /Ink /Rect [8 8 42 42] /C [0 0 1] /BS << /W 3 >> /InkList [[10 10 40 40]] >>",
+        // 9: line, green
+        "<< /Type /Annot /Subtype /Line /Rect [58 8 92 42] /C [0 1 0] /L [60 10 90 40] /BS << /W 3 >> >>",
+        // 10: hidden: not drawn
+        "<< /Type /Annot /Subtype /Square /Rect [0 0 6 6] /F 2 /C [1 0 0] /IC [1 0 0] >>",
+        // 11: a link: never drawn without an appearance
+        "<< /Type /Annot /Subtype /Link /Rect [0 94 6 100] /C [1 0 0] >>",
+        // 12: no colour: a line with nothing to draw
+        "<< /Type /Annot /Subtype /Line /Rect [0 40 10 50] /L [0 45 10 45] >>",
+    };
+    Rendered r = render(onePage("", "", annots, objs));
+    CHECK(r.ok);
+    CHECK(r.pd.st.annots >= 5);
+    // Highlight: yellow (multiplied over white).
+    const uint32_t hl = r.at(25, 15);
+    CHECK((R(hl) > 230 && G(hl) > 230 && B(hl) < 40));
+    // Square: red on its border, white inside.
+    const uint32_t sb = r.at(56, 25), si = r.at(75, 25);
+    CHECK((R(sb) > 200 && G(sb) < 60 && B(sb) < 60));
+    CHECK(si == 0xffffffffu);
+    // Free text: blue glyphs inside its rectangle.
+    int blue = 0;
+    for (int y = 34; y < 50; ++y)
+        for (int x = 10; x < 50; ++x) blue += B(r.at(x, y)) > 150 && R(r.at(x, y)) < 100;
+    CHECK(blue > 20);
+    // Ink: blue along the diagonal; line: green along its diagonal.
+    CHECK((B(r.at(25, 75)) > 150 && R(r.at(25, 75)) < 100));
+    CHECK((G(r.at(75, 75)) > 150 && R(r.at(75, 75)) < 100));
+    // Hidden square, link and the colourless line leave the page white.
+    CHECK(r.at(3, 97) == 0xffffffffu);
+    CHECK(r.at(3, 3) == 0xffffffffu);
+    CHECK(r.at(5, 55) == 0xffffffffu);
+}
+
+TEST_CASE("render: form fields drawn from their values") {
+    // Page objects: 5 a text field whose appearance is stale (a red box), 6 a text field without one, 7 a combo
+    // box without one, 8 the stale appearance, 9 Helvetica in the form's resources.
+    auto pdf = [](bool need) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R] ") +
+              "/DR << /Font << /Helv 9 0 R >> >> /DA (/Helv 0 Tf 0 g)" + (need ? " /NeedAppearances true" : "") +
+              " >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (HHHH) /Rect [5 75 95 95] /AP << /N 8 0 R >> >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (HHHH) /Rect [5 45 95 65] >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (c) /V (m) /Opt [[(s) (Small)] [(m) (HHHH)]] "
+              "/Rect [5 15 95 35] >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 90 20]", "1 0 0 rg 0 0 90 20 re f"));
+        b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+        return b.build();
+    };
+    auto dark = [](const Rendered& r, int y0, int y1) {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = 5; x < 95; ++x) n += R(r.at(x, y)) < 100 && G(r.at(x, y)) < 100 && B(r.at(x, y)) < 100;
+        return n;
+    };
+    const Rendered keep = render(pdf(false)), redraw = render(pdf(true));
+    CHECK(keep.ok);
+    CHECK(redraw.ok);
+    // Without /NeedAppearances the field's own appearance is drawn; with it, the value is.
+    CHECK((R(keep.at(50, 15)) > 200 && G(keep.at(50, 15)) < 60));
+    CHECK(dark(keep, 5, 25) == 0);
+    CHECK(redraw.at(50, 15) != keep.at(50, 15));
+    CHECK(dark(redraw, 5, 25) > 20);
+    // Fields without an appearance show their values either way: the text, and the combo's display text.
+    for (const Rendered* r : {&keep, &redraw}) {
+        CHECK(dark(*r, 35, 55) > 20);
+        CHECK(dark(*r, 65, 85) > 20);
+    }
+}
+
+TEST_CASE("render: XFA documents show their static fallback") {
+    // The page's own content (a black bar) and an AcroForm field drawn from its value; the XFA packet is not laid
+    // out. 'only': a dynamic form that asks for XFA rendering (/NeedsRendering) and keeps the page as it is.
+    auto pdf = [](bool only) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R ") + (only ? "/NeedsRendering true " : "") +
+              "/AcroForm << /Fields [5 0 R] /XFA 6 0 R /DA (/Helv 0 Tf 0 g) >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", "0 g 5 80 90 10 re f"));
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (HHHH) /Rect [5 30 95 50] >>");
+        b.add(streamObj("", "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template/></xdp:xdp>"));
+        return b.build();
+    };
+    for (bool only : {false, true}) {
+        const Rendered r = render(pdf(only));
+        CHECK(r.ok);
+        CHECK((R(r.at(50, 15)) < 40 && G(r.at(50, 15)) < 40 && B(r.at(50, 15)) < 40));  // rows from the top
+        int dark = 0;
+        for (int y = 50; y < 70; ++y)
+            for (int x = 5; x < 95; ++x) dark += R(r.at(x, y)) < 100 && G(r.at(x, y)) < 100 && B(r.at(x, y)) < 100;
+        CHECK(dark > 20);
+        CHECK(R(r.at(50, 35)) == 255);
+    }
+}
+
+namespace {
+
+// A page drawn as separations (overprint simulated), 100 x 100 px, y down.
+struct Separated {
+    std::vector<uint32_t> px = std::vector<uint32_t>(100 * 100, 0xffffffffu);
+    bool overprint = false;
+    size_t planes = 0;
+    uint32_t at(int x, int y) const { return px[size_t(y) * 100 + size_t(x)]; }
+};
+
+Separated separate(const std::string& pdf) {
+    Separated r;
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    if (!doc || doc->pageCount() == 0) return r;
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    io.compact = true;
+    const Page pg = doc->page(0);
+    PageDL pd;
+    if (!interpretPage(*doc, pg, pd, io)) return r;
+    r.overprint = pd.overprint;
+    Separations seps;
+    if (!buildSeparations(*doc, pg, pd, io, seps)) return r;
+    r.planes = seps.planes.size();
+    const Viewport vp = fitViewport(pd, 0, 100, 0);
+    RasterOptions ro;
+    drawSeparations(seps, color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
+    return r;
+}
+
+bool near(uint32_t a, uint32_t b, int tol = 3) {
+    for (int k = 0; k < 24; k += 8)
+        if (std::abs(int(a >> k & 0xff) - int(b >> k & 0xff)) > tol) return false;
+    return true;
+}
+
+}  // namespace
+
+TEST_CASE("render: overprint simulated with separations") {
+    // Squares of 30 units, each starting with cyan: (A) magenta overprinted in mode 0, (B) magenta in mode 1,
+    // (C) white in mode 1, (D) a spot (Gold) overprinted, (E) the spot knocking out, (F) DeviceGray black
+    // overprinted, (G) cyan through a luminosity soft mask, white on the left and black on the right, (H) white
+    // knocking out with mode 1 still set.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O0 << /OP true /op true /OPM 0 >> /O1 << /OP true /op true /OPM 1 >> /N << /OP false /op false >> "
+          "/SM << /SMask << /S /Luminosity /G 6 0 R >> >> >> "
+          "/ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> >> >>");
+    b.add(streamObj("",
+                    "1 0 0 0 k 0 70 30 30 re f /O0 gs 0 1 0 0 k 0 70 30 30 re f /N gs "
+                    "1 0 0 0 k 35 70 30 30 re f /O1 gs 0 1 0 0 k 35 70 30 30 re f /N gs "
+                    "1 0 0 0 k 70 70 30 30 re f /O1 gs 0 0 0 0 k 70 70 30 30 re f /N gs "
+                    "1 0 0 0 k 0 35 30 30 re f /O0 gs /Gold cs 1 scn 0 35 30 30 re f /N gs "
+                    "1 0 0 0 k 35 35 30 30 re f /Gold cs 1 scn 35 35 30 30 re f "
+                    "1 0 0 0 k 70 35 30 30 re f /O0 gs 0 g 70 35 30 30 re f /N gs "
+                    "q /SM gs 1 0 0 0 k 0 0 30 30 re f Q "
+                    "1 0 0 0 k 35 0 30 30 re f /O1 gs /N gs 0 0 0 0 k 35 0 30 30 re f"));
+    b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.3 1 0] /N 1 >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                    "1 g 0 0 15 30 re f 0 g 15 0 15 30 re f"));
+    const Separated r = separate(b.build());
+    CHECK(r.overprint);
+    CHECK(r.planes == 5);  // C, M, Y, K and Gold
+    const CmykGrid& g = CmykGrid::reference();
+    CHECK(near(r.at(15, 15), g.toRGBA(0, 255, 0, 0)));     // A: mode 0 paints every process ink: magenta
+    CHECK(near(r.at(50, 15), g.toRGBA(255, 255, 0, 0)));   // B: mode 1 keeps the cyan: blue
+    CHECK(near(r.at(85, 15), g.toRGBA(255, 0, 0, 0)));     // C: white paints nothing in mode 1
+    CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: gold over cyan
+    CHECK(near(r.at(50, 50), g.toRGBA(0, 77, 255, 0)));    // E: gold alone
+    CHECK(near(r.at(85, 50), g.toRGBA(0, 0, 0, 255)));     // F: grey paints the process inks
+    CHECK(near(r.at(7, 85), g.toRGBA(255, 0, 0, 0)));      // G: cyan where the mask is white
+    CHECK(r.at(22, 85) == 0xffffffffu);                    //    nothing where it is black
+    CHECK(r.at(50, 85) == 0xffffffffu);                    // H: the mode applies only while overprinting
+}
+
+TEST_CASE("render: overprint simulated for images") {
+    // Cyan squares under a 1 x 1 image: (A) Gold (a spot) overprinted, (B) DeviceCMYK magenta overprinted (images
+    // paint every process ink, whatever the overprint mode), (C) an inline Gold image overprinted, (D) an indexed
+    // image over Gold overprinted (only the spot ink).
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O << /OP true /op true /OPM 1 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+          "/XObject << /G 6 0 R /M 7 0 R /I 8 0 R >> >> >>");
+    b.add(streamObj("", "1 0 0 0 k 0 70 30 30 re f 35 70 30 30 re f 70 70 30 30 re f 0 35 30 30 re f /O gs "
+                        "q 30 0 0 30 0 70 cm /G Do Q q 30 0 0 30 35 70 cm /M Do Q "
+                        "q 30 0 0 30 70 70 cm BI /W 1 /H 1 /BPC 8 /CS /Gold ID \xff EI Q "
+                        "q 30 0 0 30 0 35 cm /I Do Q"));
+    b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.3 1 0] /N 1 >>");
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                    "/ColorSpace [/Separation /Gold /DeviceCMYK 5 0 R]", std::string("\xff", 1)));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK",
+                    std::string("\x00\xff\x00\x00", 4)));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                    "/ColorSpace [/Indexed [/Separation /Gold /DeviceCMYK 5 0 R] 0 <ff>]", std::string("\x00", 1)));
+    const Separated r = separate(b.build());
+    CHECK(r.planes == 5);
+    const CmykGrid& g = CmykGrid::reference();
+    CHECK(near(r.at(15, 15), g.toRGBA(255, 77, 255, 0)));  // A: gold over cyan
+    CHECK(near(r.at(50, 15), g.toRGBA(0, 255, 0, 0)));     // B: magenta replaces the cyan
+    CHECK(near(r.at(85, 15), g.toRGBA(255, 77, 255, 0)));  // C: the inline image, as A
+    CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",
@@ -497,6 +722,8 @@ TEST_CASE("render: hostile content streams") {
         "0 0 0 0 0 0 cm 0 g 0 0 100 100 re f",
         "BT /F9 12 Tf (no font) Tj ET /X9 Do /Sh9 sh /GS9 gs",
         "BI /W 100000 /H 100000 /CS /RGB /BPC 8 ID \x01\x02 EI",
+        "BI /W 1000000000000000 /H 1000000000000000 /CS /CMYK /BPC 1000000000000000 ID \x01\x02 EI",
+        "BI /W 4294967296 /H 4294967297 /CS /RGB /BPC 16 ID \x01\x02 EI 0 g 0 0 1 1 re f",
         "[ [ [ [ ( << >> ) ] ] 0 g",
         "10 10 m 20 20 l 30 c v y W* n f B b* S s",
         "1 0 0 rg 0 0 100 100 re f 0 w 1e-30 0 0 1e-30 0 0 cm 0 0 1 1 re S",
@@ -510,6 +737,15 @@ TEST_CASE("render: hostile content streams") {
                                        "/F0 Do 0 g 0 0 1 1 re f");
     Rendered r = render(onePage("/F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));
     CHECK(r.ok);
+}
+
+// The CPU levels this machine runs that have a rasterizer build of their own.
+static std::vector<cpu::Level> rasterLevels() {
+    std::vector<cpu::Level> out;
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
+        if (cpu::supports(l) && rk::kernels(l)) out.push_back(l);
+    std::printf("  raster: %d levels besides the portable one\n", int(out.size()));
+    return out;
 }
 
 TEST_CASE("render: SIMD kernels match the scalar reference") {
@@ -528,14 +764,65 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
     for (int i = 0; i < 12; ++i) content += std::to_string(i * 8.3) + " 0 m " + std::to_string(100 - i * 6.1) + " 100 l S ";
     content += "0.9 0.5 0 rg 10 10 m 90 30 l 20 90 l h 15 15 m 85 85 l 70 10 l h f* Q";
     const std::string res = "/ExtGState << /GS0 << /ca 0.37 >> >>";
-    for (int width : {100, 333, 1000}) {
-        RenderSetup vec, ref;
-        vec.width = ref.width = width;
-        ref.simd = false;
-        Rendered a = render(onePage(content, res), vec);
-        Rendered b = render(onePage(content, res), ref);
-        CHECK(a.px == b.px);
-    }
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 333, 1000}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            ref.simd = false;
+            cpu::setLimit(l);
+            Rendered a = render(onePage(content, res), vec);
+            cpu::setLimit(cpu::kTop);
+            Rendered b = render(onePage(content, res), ref);
+            CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+        }
+}
+
+TEST_CASE("render: axis-aligned images give the portable result at every CPU level") {
+    // Noise images (so every fraction and channel matters): RGB, a soft mask of the same size, a 1-bit stencil.
+    uint32_t seed = 12345;
+    auto noise = [&](size_t n) {
+        std::string s(n, '\0');
+        for (char& c : s) {
+            seed = seed * 1664525u + 1013904223u;
+            c = char(seed >> 24);
+        }
+        return s;
+    };
+    const std::string rgb = noise(37 * 23 * 3), alpha = noise(37 * 23), big = noise(301 * 203 * 3), bits = noise(5 * 40);
+    for (size_t k = 0; k < alpha.size() / 3; ++k) const_cast<char&>(alpha[k]) = '\xff';  // a run of opaque samples
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceGray "
+                                        "/BitsPerComponent 8", alpha);
+    const std::string soft = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                       "/BitsPerComponent 8 /SMask 6 0 R", rgb);
+    const std::string large = streamObj("/Type /XObject /Subtype /Image /Width 301 /Height 203 /ColorSpace /DeviceRGB "
+                                        "/BitsPerComponent 8", big);
+    const std::string stencil = streamObj("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ImageMask true "
+                                          "/BitsPerComponent 1", bits);
+    const std::string res = "/XObject << /A 5 0 R /B 7 0 R /M 8 0 R /S 9 0 R >> /ExtGState << /H << /ca 0.6 >> >>";
+    const std::string content =
+        "0.2 0.5 0.8 rg 0 0 100 100 re f 1 1 0 rg 20 20 60 30 re f "
+        "q 61.3 0 0 37.7 3.2 5.1 cm /A Do Q "            // upscaled
+        "q 40 0 0 30 55.5 60.25 cm /B Do Q "             // soft mask: partial alpha
+        "q /H gs 50 0 0 40 30 30 cm /A Do Q "            // constant alpha
+        "q 0 45 -35 0 95 2 cm /A Do Q "                  // turned 90 degrees
+        "q 9.7 0 0 6.3 70 10 cm /M Do Q "                // reduced
+        "q 50 50 m 90 60 l 60 95 l 20 70 l h W n 80 0 0 80 10 10 cm /B Do Q "  // under a clip mask
+        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q";    // stencil
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 333, 1000}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            ref.simd = false;
+            cpu::setLimit(l);
+            Rendered a = render(onePage(content, res, "", {img, smask, soft, large, stencil}), vec);
+            cpu::setLimit(cpu::kTop);
+            Rendered b = render(onePage(content, res, "", {img, smask, soft, large, stencil}), ref);
+            CHECK(a.ok);
+            CHECK(a.st.imagesDrawn >= 7);
+            CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+        }
 }
 
 TEST_CASE("render: nested clips, each followed by a fill") {
@@ -571,17 +858,20 @@ TEST_CASE("render: nested clips, each followed by a fill") {
         r *= 0.985;
     }
     const std::string res = "/ExtGState << /GS0 << /ca 0.4 >> /GS1 << /ca 1 >> >>";
-    for (int width : {100, 377, 1000})
-        for (int band : {4, 16, 64}) {
-            RenderSetup vec, ref;
-            vec.width = ref.width = width;
-            vec.bandH = ref.bandH = band;
-            ref.simd = false;
-            Rendered a = render(onePage(content, res), vec);
-            Rendered b = render(onePage(content, res), ref);
-            CHECK(a.ok);
-            CHECK(a.px == b.px);
-        }
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 377, 1000})
+            for (int band : {4, 16, 64}) {
+                RenderSetup vec, ref;
+                vec.width = ref.width = width;
+                vec.bandH = ref.bandH = band;
+                ref.simd = false;
+                cpu::setLimit(l);
+                Rendered a = render(onePage(content, res), vec);
+                cpu::setLimit(cpu::kTop);
+                Rendered b = render(onePage(content, res), ref);
+                CHECK(a.ok);
+                CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+            }
 }
 
 TEST_CASE("render: the picture does not depend on the band height") {
@@ -842,6 +1132,44 @@ TEST_CASE("render: overlapping transparency groups in one band each start from a
     CHECK(near(r.at(25, 50), 127, 127, 255, 4));
     CHECK(near(r.at(35, 50), 255, 127, 127, 4));
     CHECK(near(r.at(45, 50), 255, 255, 255));
+}
+
+TEST_CASE("render: in a knockout group an element at opacity 0 still knocks out earlier members") {
+    // Green page, then a group with a red square and, at opacity 0: a fill and a transparency group over the
+    // upper half, a thick stroke along the top and text in the lower half. With /K they show the green
+    // backdrop under them; without, the red stays.
+    auto draw = [](const std::string& k) {
+        const std::string grp = "/Type /XObject /Subtype /Form /Group << /S /Transparency" + k + " >> ";
+        return render(onePage("0 1 0 rg 0 0 100 100 re f /F1 Do", "/XObject << /F1 5 0 R >>", "",
+                              {streamObj(grp + "/BBox [0 0 100 100] /Resources << /XObject << /F2 6 0 R >> "
+                                               "/ExtGState << /Z 7 0 R >> /Font << /T << /Type /Font /Subtype "
+                                               "/Type1 /BaseFont /Helvetica >> >> >>",
+                                         "1 0 0 rg 10 10 80 80 re f q /Z gs 0 0 1 rg 0 0 1 RG 20 50 30 30 re f "
+                                         "/F2 Do 6 w 10 85 m 90 85 l S BT /T 30 Tf 14 18 Td (HHH) Tj ET Q"),
+                               streamObj("/Type /XObject /Subtype /Form /Group << /S /Transparency >> /BBox [0 0 100 100]",
+                                         "0 0 1 rg 50 50 30 30 re f"),
+                               "<< /Type /ExtGState /ca 0 /CA 0 >>"}));
+    };
+    auto greenInText = [](const Rendered& r) {
+        int n = 0;
+        for (int y = 55; y < 85; ++y)
+            for (int x = 12; x < 88; ++x) n += near(r.at(x, y), 0, 255, 0);
+        return n;
+    };
+    Rendered ko = draw(" /K true");
+    CHECK(ko.ok);
+    CHECK(near(ko.at(15, 35), 255, 0, 0));
+    CHECK(near(ko.at(35, 35), 0, 255, 0));  // fill
+    CHECK(near(ko.at(65, 35), 0, 255, 0));  // group
+    CHECK(near(ko.at(85, 35), 255, 0, 0));
+    CHECK(near(ko.at(50, 15), 0, 255, 0));  // stroke
+    CHECK(near(ko.at(5, 50), 0, 255, 0));
+    CHECK_MSG(greenInText(ko) > 150, std::to_string(greenInText(ko)));
+    Rendered plain = draw("");
+    CHECK(near(plain.at(35, 35), 255, 0, 0));
+    CHECK(near(plain.at(65, 35), 255, 0, 0));
+    CHECK(near(plain.at(50, 15), 255, 0, 0));
+    CHECK_EQ(greenInText(plain), 0);
 }
 
 TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
@@ -1148,7 +1476,7 @@ TEST_CASE("render: thin fills along a pixel axis") {
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     std::string ttf;
     {
-        std::ifstream f(LAMINA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
+        std::ifstream f(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf", std::ios::binary);
         CHECK(f.good());
         if (!f) return;
         ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -1175,7 +1503,7 @@ TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     auto doc = Document::open(std::make_unique<OwnedBytes>(b.build()), err, "");
     CHECK(doc && doc->pageCount() == n);
     if (!doc || doc->pageCount() != n) return;
-    FontStore fonts(LAMINA_TEST_FONT_DIR);
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
     InterpOptions io;
     io.fonts = &fonts;
     auto load = [&](int i, PageDL& pd) { interpretPage(*doc, doc->page(i), pd, io); };

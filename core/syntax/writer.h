@@ -11,7 +11,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 // Values built in memory. Names, literal strings and hex strings hold the same form the parser gives them:
 // a name in its written form (#xx escapes), a literal string escaped as between its parentheses, a hex
@@ -72,4 +72,4 @@ struct UpdateOptions {
 // skipped.
 std::string buildUpdate(const std::vector<UpdateObject>& objs, const UpdateOptions& o);
 
-}  // namespace lamina
+}  // namespace leyenda

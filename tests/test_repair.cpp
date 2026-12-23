@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The repair report: damage found in a file, and the pages that could be read only in part.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <atomic>
 #include <cstdio>
@@ -13,8 +13,9 @@
 #include "check.h"
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
+#include "open_options.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -163,7 +164,7 @@ TEST_CASE("repair report: healthy files report nothing") {
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     lp_document* d = nullptr;
-    CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, "user", nullptr, nullptr, &d) == LP_OK);
+    CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, Password("user"), nullptr, nullptr, &d) == LP_OK);
     lp_page* page = nullptr;
     CHECK(lp_page_load(d, 0, nullptr, &page) == LP_OK);
     CHECK_EQ(lp_page_problems(page), uint32_t(LP_PROBLEM_MISSING_RESOURCE));  // its content names no font it has

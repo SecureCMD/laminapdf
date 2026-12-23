@@ -4,7 +4,7 @@
     { "name": "debug", "binaryDir": "build/debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
     { "name": "release", "binaryDir": "build/release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
     { "name": "asan", "binaryDir": "build/asan",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LAMINA_SANITIZE": "address,undefined" } }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LEYENDA_SANITIZE": "address,undefined" } }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },

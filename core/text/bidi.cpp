@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -489,4 +489,4 @@ void bidiReorder(const uint8_t* levels, size_t n, uint32_t* order) {
         }
 }
 
-}  // namespace lamina
+}  // namespace leyenda

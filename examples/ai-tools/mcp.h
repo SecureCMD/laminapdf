@@ -1,10 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
    SPDX-License-Identifier: MIT
-   lamina-mcp: a Model Context Protocol server over stdio that lets an AI assistant read local PDF files
-   through the LaminaPDF C API. Only the files and folders given at start are served; nothing is sent
+   leyenda-mcp: a Model Context Protocol server over stdio that lets an AI assistant read local PDF files
+   through the LeyendaPDF C API. Only the files and folders given at start are served; nothing is sent
    anywhere else. */
-#ifndef LAMINA_MCP_H
-#define LAMINA_MCP_H
+#ifndef LEYENDA_MCP_H
+#define LEYENDA_MCP_H
 
 #include <stddef.h>
 

@@ -11,7 +11,7 @@
 #include <new>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // Page-aligned zeroed memory; null when the system refuses.
 void* sysAlloc(size_t bytes);
@@ -50,4 +50,4 @@ struct SysAlloc {
 template <class T>
 using SysVec = std::vector<T, SysAlloc<T>>;
 
-}  // namespace lamina
+}  // namespace leyenda

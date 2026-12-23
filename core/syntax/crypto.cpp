@@ -5,17 +5,13 @@
 #include <atomic>
 #include <cstring>
 
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_ARM)
 #include <arm_neon.h>
-#if defined(__linux__)
-#include <sys/auxv.h>
-#ifndef HWCAP_AES
-#define HWCAP_AES (1 << 3)
-#endif
-#endif
+#elif defined(LEYENDA_AES_X86)
+#include <immintrin.h>
 #endif
 
-namespace lamina::crypto {
+namespace leyenda::crypto {
 namespace {
 
 inline uint32_t rol(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
@@ -227,12 +223,10 @@ inline uint8_t mul(uint8_t a, uint8_t b) {
 
 namespace {
 bool detectAes() {
-#if !defined(LAMINA_AES_ARM)
-    return false;
-#elif defined(__APPLE__)
-    return true;  // every 64-bit Apple CPU has the AES instructions
-#elif defined(__linux__)
-    return (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+#if defined(LEYENDA_AES_ARM)
+    return cpu::features().armAes;
+#elif defined(LEYENDA_AES_X86)
+    return cpu::features().aes;
 #else
     return false;
 #endif
@@ -242,27 +236,36 @@ std::atomic<bool>& aesHwFlag() {
     return f;
 }
 
-#if defined(LAMINA_AES_ARM)
+// The hardware builds: round keys as bytes (ek, from the first round on), and the keys of the equivalent
+// inverse cipher (dk: the last round key, the inner ones through InvMixColumns, the first). Both instruction
+// sets take the same tables. Each runs only on CPUs that report the instructions (see detectAes).
+#if defined(LEYENDA_AES_ARM)
 #if defined(__clang__)
-#define LAMINA_AES_TARGET __attribute__((target("aes")))
+#define LEYENDA_AES_TARGET __attribute__((target("aes")))
 #else
-#define LAMINA_AES_TARGET __attribute__((target("+aes")))
+#define LEYENDA_AES_TARGET __attribute__((target("+aes")))
 #endif
-LAMINA_AES_TARGET void hwInverseKeys(const uint8_t (*ek)[16], uint8_t (*dk)[16], int nr) {
+LEYENDA_AES_TARGET void hwInverseKeys(const uint8_t (*ek)[16], uint8_t (*dk)[16], int nr) {
     vst1q_u8(dk[0], vld1q_u8(ek[nr]));
     for (int i = 1; i < nr; ++i) vst1q_u8(dk[i], vaesimcq_u8(vld1q_u8(ek[nr - i])));
     vst1q_u8(dk[nr], vld1q_u8(ek[0]));
 }
-LAMINA_AES_TARGET inline uint8x16_t hwEnc(uint8x16_t s, const uint8_t (*k)[16], int nr) {
+LEYENDA_AES_TARGET inline uint8x16_t hwEnc(uint8x16_t s, const uint8_t (*k)[16], int nr) {
     for (int r = 0; r < nr - 1; ++r) s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(k[r])));
     return veorq_u8(vaeseq_u8(s, vld1q_u8(k[nr - 1])), vld1q_u8(k[nr]));
 }
-LAMINA_AES_TARGET inline uint8x16_t hwDec(uint8x16_t s, const uint8_t (*k)[16], int nr) {
+LEYENDA_AES_TARGET inline uint8x16_t hwDec(uint8x16_t s, const uint8_t (*k)[16], int nr) {
     for (int r = 0; r < nr - 1; ++r) s = vaesimcq_u8(vaesdq_u8(s, vld1q_u8(k[r])));
     return veorq_u8(vaesdq_u8(s, vld1q_u8(k[nr - 1])), vld1q_u8(k[nr]));
 }
+LEYENDA_AES_TARGET void hwEncBlock(const uint8_t (*k)[16], int nr, const uint8_t* in, uint8_t* out) {
+    vst1q_u8(out, hwEnc(vld1q_u8(in), k, nr));
+}
+LEYENDA_AES_TARGET void hwDecBlock(const uint8_t (*k)[16], int nr, const uint8_t* in, uint8_t* out) {
+    vst1q_u8(out, hwDec(vld1q_u8(in), k, nr));
+}
 // CBC decryption, four independent blocks at a time.
-LAMINA_AES_TARGET void hwCbcDecrypt(const uint8_t (*k)[16], int nr, const uint8_t* iv, const uint8_t* in, size_t len,
+LEYENDA_AES_TARGET void hwCbcDecrypt(const uint8_t (*k)[16], int nr, const uint8_t* iv, const uint8_t* in, size_t len,
                                     uint8_t* out) {
     uint8x16_t prev = vld1q_u8(iv);
     size_t o = 0;
@@ -284,6 +287,63 @@ LAMINA_AES_TARGET void hwCbcDecrypt(const uint8_t (*k)[16], int nr, const uint8_
     for (; o + 16 <= len; o += 16) {
         uint8x16_t c = vld1q_u8(in + o);
         vst1q_u8(out + o, veorq_u8(hwDec(c, k, nr), prev));
+        prev = c;
+    }
+}
+#elif defined(LEYENDA_AES_X86)
+#if defined(__clang__) || defined(__GNUC__)
+#define LEYENDA_AES_TARGET __attribute__((target("aes,sse2")))
+#else
+#define LEYENDA_AES_TARGET  // MSVC takes the intrinsics in any function
+#endif
+LEYENDA_AES_TARGET inline __m128i ld(const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
+LEYENDA_AES_TARGET inline void st(uint8_t* p, __m128i v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); }
+LEYENDA_AES_TARGET void hwInverseKeys(const uint8_t (*ek)[16], uint8_t (*dk)[16], int nr) {
+    st(dk[0], ld(ek[nr]));
+    for (int i = 1; i < nr; ++i) st(dk[i], _mm_aesimc_si128(ld(ek[nr - i])));
+    st(dk[nr], ld(ek[0]));
+}
+LEYENDA_AES_TARGET inline __m128i hwEnc(__m128i s, const uint8_t (*k)[16], int nr) {
+    s = _mm_xor_si128(s, ld(k[0]));
+    for (int r = 1; r < nr; ++r) s = _mm_aesenc_si128(s, ld(k[r]));
+    return _mm_aesenclast_si128(s, ld(k[nr]));
+}
+LEYENDA_AES_TARGET inline __m128i hwDec(__m128i s, const uint8_t (*k)[16], int nr) {
+    s = _mm_xor_si128(s, ld(k[0]));
+    for (int r = 1; r < nr; ++r) s = _mm_aesdec_si128(s, ld(k[r]));
+    return _mm_aesdeclast_si128(s, ld(k[nr]));
+}
+LEYENDA_AES_TARGET void hwEncBlock(const uint8_t (*k)[16], int nr, const uint8_t* in, uint8_t* out) {
+    st(out, hwEnc(ld(in), k, nr));
+}
+LEYENDA_AES_TARGET void hwDecBlock(const uint8_t (*k)[16], int nr, const uint8_t* in, uint8_t* out) {
+    st(out, hwDec(ld(in), k, nr));
+}
+// CBC decryption, four independent blocks at a time.
+LEYENDA_AES_TARGET void hwCbcDecrypt(const uint8_t (*k)[16], int nr, const uint8_t* iv, const uint8_t* in, size_t len,
+                                    uint8_t* out) {
+    __m128i prev = ld(iv);
+    size_t o = 0;
+    for (; o + 64 <= len; o += 64) {
+        const __m128i c0 = ld(in + o), c1 = ld(in + o + 16), c2 = ld(in + o + 32), c3 = ld(in + o + 48);
+        const __m128i k0 = ld(k[0]);
+        __m128i s0 = _mm_xor_si128(c0, k0), s1 = _mm_xor_si128(c1, k0), s2 = _mm_xor_si128(c2, k0),
+                s3 = _mm_xor_si128(c3, k0);
+        for (int r = 1; r < nr; ++r) {
+            const __m128i kr = ld(k[r]);
+            s0 = _mm_aesdec_si128(s0, kr); s1 = _mm_aesdec_si128(s1, kr);
+            s2 = _mm_aesdec_si128(s2, kr); s3 = _mm_aesdec_si128(s3, kr);
+        }
+        const __m128i kl = ld(k[nr]);
+        st(out + o, _mm_xor_si128(_mm_aesdeclast_si128(s0, kl), prev));
+        st(out + o + 16, _mm_xor_si128(_mm_aesdeclast_si128(s1, kl), c0));
+        st(out + o + 32, _mm_xor_si128(_mm_aesdeclast_si128(s2, kl), c1));
+        st(out + o + 48, _mm_xor_si128(_mm_aesdeclast_si128(s3, kl), c2));
+        prev = c3;
+    }
+    for (; o + 16 <= len; o += 16) {
+        const __m128i c = ld(in + o);
+        st(out + o, _mm_xor_si128(hwDec(c, k, nr), prev));
         prev = c;
     }
 }
@@ -315,7 +375,7 @@ Aes::Aes(const uint8_t* key, int keyBytes) {
         rk_[i] = rk_[i - nk] ^ x;
     }
     hw_ = aesHwFlag().load(std::memory_order_relaxed);
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_HW)
     if (hw_) {
         for (int r = 0; r <= rounds_; ++r)
             for (int c = 0; c < 4; ++c)
@@ -326,9 +386,9 @@ Aes::Aes(const uint8_t* key, int keyBytes) {
 }
 
 void Aes::encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_HW)
     if (hw_) {
-        vst1q_u8(out, hwEnc(vld1q_u8(in), ek_, rounds_));
+        hwEncBlock(ek_, rounds_, in, out);
         return;
     }
 #endif
@@ -359,9 +419,9 @@ void Aes::encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
 }
 
 void Aes::decryptBlock(const uint8_t in[16], uint8_t out[16]) const {
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_HW)
     if (hw_) {
-        vst1q_u8(out, hwDec(vld1q_u8(in), dk_, rounds_));
+        hwDecBlock(dk_, rounds_, in, out);
         return;
     }
 #endif
@@ -403,7 +463,7 @@ void aesCbcEncrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size
 }
 
 void aesCbcDecrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size_t len, uint8_t* out) {
-#if defined(LAMINA_AES_ARM)
+#if defined(LEYENDA_AES_HW)
     if (aes.hw_) {
         hwCbcDecrypt(aes.dk_, aes.rounds_, iv, in, len, out);
         return;
@@ -419,4 +479,4 @@ void aesCbcDecrypt(const Aes& aes, const uint8_t iv[16], const uint8_t* in, size
     }
 }
 
-}  // namespace lamina::crypto
+}  // namespace leyenda::crypto

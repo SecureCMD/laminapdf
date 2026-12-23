@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 // Contiguous, immutable bytes that stay valid for the lifetime of the source.
 class ByteSource {
@@ -82,4 +82,4 @@ std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size);
 // Takes ownership of 'data' (size bytes).
 std::unique_ptr<ByteSource> adoptMemory(std::unique_ptr<uint8_t[]> data, size_t size);
 
-}  // namespace lamina
+}  // namespace leyenda

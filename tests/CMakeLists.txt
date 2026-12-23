@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 # SPDX-License-Identifier: MIT
-add_executable(lamina_tests
+add_executable(leyenda_tests
   main.cpp
   test_lexer.cpp
   test_filters.cpp
@@ -18,31 +18,32 @@ add_executable(lamina_tests
   test_writer.cpp
   test_ink.cpp
   test_edit.cpp
+  test_pages.cpp
   test_parlex.cpp)
-target_link_libraries(lamina_tests PRIVATE Lamina::core Lamina::zlib Lamina::lcms2 LaminaPDF::laminapdf)
-target_compile_definitions(lamina_tests PRIVATE LAMINA_TEST_FONT_DIR="${LAMINA_SUBSTITUTE_FONT_DIR}"
-  LAMINA_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-lamina_warnings(lamina_tests)
-add_test(NAME lamina_tests COMMAND lamina_tests)
+target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf)
+target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR_BUILT="${LEYENDA_SUBSTITUTE_FONT_DIR}"
+  LEYENDA_TEST_TMP_DIR_BUILT="${CMAKE_CURRENT_BINARY_DIR}")
+leyenda_warnings(leyenda_tests)
+add_test(NAME leyenda_tests COMMAND leyenda_tests)
 
 # The C API compiled as C99, as an application written in C would use it.
-add_executable(lamina_c_api_test c_api/c_api_test.c)
-set_target_properties(lamina_c_api_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_link_libraries(lamina_c_api_test PRIVATE LaminaPDF::laminapdf)
+add_executable(leyenda_c_api_test c_api/c_api_test.c)
+set_target_properties(leyenda_c_api_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(leyenda_c_api_test PRIVATE LeyendaPDF::leyendapdf)
 if(MSVC)
-  target_compile_options(lamina_c_api_test PRIVATE /W4 $<$<BOOL:${LAMINA_WERROR}>:/WX>)
+  target_compile_options(leyenda_c_api_test PRIVATE /W4 $<$<BOOL:${LEYENDA_WERROR}>:/WX>)
 else()
-  target_compile_options(lamina_c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow $<$<BOOL:${LAMINA_WERROR}>:-Werror>)
+  target_compile_options(leyenda_c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow $<$<BOOL:${LEYENDA_WERROR}>:-Werror>)
 endif()
-add_test(NAME lamina_c_api COMMAND lamina_c_api_test)
+add_test(NAME leyenda_c_api COMMAND leyenda_c_api_test)
 
 # An application built against the installed package.
-if(LAMINA_INSTALL)
+if(LEYENDA_INSTALL)
   set(_package_link_flags "")
-  if(LAMINA_SANITIZE AND NOT MSVC)
-    set(_package_link_flags "-fsanitize=${LAMINA_SANITIZE}")
+  if(LEYENDA_SANITIZE AND NOT MSVC)
+    set(_package_link_flags "-fsanitize=${LEYENDA_SANITIZE}")
   endif()
-  add_test(NAME lamina_package COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${PROJECT_BINARY_DIR}
+  add_test(NAME leyenda_package COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${PROJECT_BINARY_DIR}
     -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/package -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package-test
     -DCONFIG=$<CONFIG> -DGENERATOR=${CMAKE_GENERATOR} "-DCOMPILER=${CMAKE_C_COMPILER}"
     "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // The C API: passwords, and one page rendered from many threads at once.
 #include <deque>
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <atomic>
 #include <cmath>
@@ -12,6 +12,7 @@
 #include <map>
 #include <fstream>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -23,8 +24,9 @@
 #include "check.h"
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
+#include "open_options.h"
 
-using namespace lamina::test;
+using namespace leyenda::test;
 
 namespace {
 
@@ -49,10 +51,10 @@ TEST_CASE("c api: passwords") {
     CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, nullptr, nullptr, nullptr, &doc) ==
           LP_ERR_PASSWORD);
     CHECK(doc == nullptr);
-    CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, "wrong", nullptr, nullptr, &doc) ==
+    CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, Password("wrong"), nullptr, nullptr, &doc) ==
           LP_ERR_PASSWORD);
     for (const char* pw : {"user", "owner"}) {
-        CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, pw, nullptr, nullptr, &doc) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, kPdfAes256, sizeof kPdfAes256, Password(pw), nullptr, nullptr, &doc) == LP_OK);
         lp_document_info info;
         lp_document_info_init(&info);
         CHECK(lp_document_get_info(doc, &info) == LP_OK);
@@ -167,7 +169,7 @@ TEST_CASE("c api: document fingerprint") {
     }
     // a file and the same bytes in memory
     const std::string a = make(1000, 'z');
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/fingerprint.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/fingerprint.pdf";
     {
         std::ofstream f(path, std::ios::binary);
         f.write(a.data(), static_cast<std::streamsize>(a.size()));
@@ -188,7 +190,7 @@ TEST_CASE("c api: whether the file changed since it was opened") {
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
     const std::string pdf = b.build();
-    const std::string path = std::string(LAMINA_TEST_TMP_DIR) + "/file-state.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/file-state.pdf";
     auto save = [&](const std::string& p, const std::string& bytes) {
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -635,6 +637,35 @@ TEST_CASE("c api: night mode and images, scans with their strokes widened") {
     const auto paper = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) { p.paper = 0xf0e0c0; });
     CHECK(rgb(paper[size_t(29) * 60 + 5]) == 0xf0e0c0);
     lp_document_close(doc);
+
+    // A photograph over the whole page, white margins and all, is not a scan: it keeps its colours at night.
+    std::string photo;
+    for (int y = 0; y < 60; ++y)
+        for (int x = 0; x < 60; ++x) {
+            const bool margin = x < 5 || x >= 55 || y < 5 || y >= 55;
+            photo += margin ? std::string("\xff\xff\xff", 3) : x < 30 ? std::string("\x30\x40\xc0", 3)
+                                                                       : std::string("\xe0\x60\x90", 3);
+        }
+    PdfBuilder c;
+    c.add("<< /Type /Catalog /Pages 2 0 R >>");
+    c.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    c.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    c.add(streamObj("", "q 60 0 0 60 0 0 cm /Im0 Do Q"));
+    c.add(streamObj("/Type /XObject /Subtype /Image /Width 60 /Height 60 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    photo));
+    const std::string pic = c.build();
+    CHECK(lp_document_open_memory(ctx, pic.data(), pic.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    const auto dark = renderPart(doc, 60, 60, 0, 60, night(0));
+    CHECK(rgb(dark[size_t(30) * 60 + 15]) == 0x3040c0);
+    CHECK(rgb(dark[size_t(30) * 60 + 45]) == 0xe06090);
+    CHECK(rgb(dark[size_t(2) * 60 + 2]) == 0xffffff);
+    const auto inverted = renderPart(doc, 60, 60, 0, 60, [](lp_render_params& p) {
+        p.look = LP_LOOK_NIGHT;
+        p.night_images = LP_NIGHT_IMAGES_INVERT;
+    });
+    CHECK(rgb(inverted[size_t(2) * 60 + 2]) == 0x000000);  // asked for, it is inverted all the same
+    lp_document_close(doc);
     lp_context_destroy(ctx);
 }
 
@@ -845,7 +876,7 @@ TEST_CASE("c api: a font's glyphs added on one thread while another draws with i
     const std::string pdf = b.build();
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -997,7 +1028,7 @@ TEST_CASE("c api: content box: margins, white fills, tinted paper, specks") {
 TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     PdfBuilder a;
@@ -1280,7 +1311,7 @@ static DiffRun runDiff(lp_context* ctx, const std::string& ca, const std::string
 TEST_CASE("c api: visual diff of two pages") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
@@ -1507,7 +1538,7 @@ std::string linearizedPdf() {
 TEST_CASE("c api: loading a document in pieces") {
     lp_context_options co;
     lp_context_options_init(&co);
-    co.font_dir = LAMINA_TEST_FONT_DIR;
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
 
@@ -1644,5 +1675,178 @@ TEST_CASE("c api: loading a document in pieces") {
         CHECK(lp_document_page_ready(nullptr, 0) == LP_ERR_ARGUMENT);
         lp_loader_destroy(l);
     }
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+struct Event {
+    int stage;
+    uint64_t done, total;
+};
+
+struct Events {
+    std::vector<Event> all;
+    lp_cancel* fireAt = nullptr;  // fired on the first event
+    static void add(void* user, int stage, uint64_t done, uint64_t total) {
+        auto* e = static_cast<Events*>(user);
+        e->all.push_back({stage, done, total});
+        if (e->fireAt) {
+            lp_cancel_fire(e->fireAt);
+            // Longer than the interval between reports: any report still to come would be due by now.
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+    }
+    // One stage, a fixed total, never going back, ending at the total.
+    bool ends(int stage, uint64_t total) const {
+        if (all.empty() || all.back().done != total) return false;
+        for (size_t i = 0; i < all.size(); ++i)
+            if (all[i].stage != stage || all[i].total != total || (i && all[i].done < all[i - 1].done)) return false;
+        return true;
+    }
+};
+
+// A page drawn by a plain and a compressed content stream; 'stored' gets the bytes the two take in the file.
+std::string progressPdf(uint64_t* stored) {
+    std::string plain, packed;
+    for (int i = 0; i < 30000; ++i) plain += "0 0 1 1 re f\n";
+    for (int i = 0; i < 30000; ++i) packed += "1 0 0 rg " + std::to_string(i % 97) + " 0 1 1 re f\n";
+    const std::string z = zlibCompress(packed);
+    *stored = plain.size() + z.size();
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >>");
+    b.add(streamObj("", plain));
+    b.add(streamObj("/Filter /FlateDecode", z));
+    return b.build();
+}
+
+// The same file with a cross-reference that cannot be found: it is rebuilt when opened.
+std::string damaged(std::string pdf) {
+    const size_t at = pdf.rfind("startxref\n") + 10;
+    return pdf.substr(0, at) + "999999\n%%EOF\n";
+}
+
+}  // namespace
+
+TEST_CASE("c api: progress while a page's contents are interpreted") {
+    uint64_t stored = 0;
+    const std::string pdf = progressPdf(&stored);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    for (int threads : {1, 4}) {
+        lp_context* c = nullptr;
+        lp_context_options co;
+        lp_context_options_init(&co);
+        co.threads = threads;
+        CHECK(lp_context_create(&co, &c) == LP_OK);
+        lp_document* d = nullptr;
+        CHECK(lp_document_open_memory(c, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &d) == LP_OK);
+        Events e;
+        lp_load_options o;
+        lp_load_options_init(&o);
+        o.progress = Events::add;
+        o.progress_user = &e;
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(d, 0, &o, &page) == LP_OK);
+        CHECK(e.ends(LP_STAGE_CONTENTS, stored));
+        CHECK(!e.all.empty() && e.all.front().done == 0);
+        lp_page_close(page);
+        lp_document_close(d);
+        lp_context_destroy(c);
+    }
+    // Cancelled from the callback: the load stops and no final report comes.
+    lp_cancel* cancel = nullptr;
+    CHECK(lp_cancel_create(&cancel) == LP_OK);
+    Events e;
+    e.fireAt = cancel;
+    lp_load_options o;
+    lp_load_options_init(&o);
+    o.cancel = cancel;
+    o.progress = Events::add;
+    o.progress_user = &e;
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, &o, &page) == LP_ERR_CANCELLED);
+    CHECK(page == nullptr);
+    CHECK(e.all.size() == 1 && e.all[0].done == 0);
+    lp_cancel_destroy(cancel);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: progress and cancellation while a document opens") {
+    uint64_t stored = 0;
+    const std::string pdf = progressPdf(&stored), broken = damaged(pdf);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_open_options o;
+    lp_open_options_init(&o);
+    CHECK(o.size == sizeof o);
+    Events e;
+    o.progress = Events::add;
+    o.progress_user = &e;
+
+    // An intact file in memory: nothing to report.
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), &o, nullptr, nullptr, &doc) == LP_OK);
+    CHECK(e.all.empty());
+    lp_document_close(doc);
+
+    // A damaged one is rebuilt, in bytes of the file.
+    doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, broken.data(), broken.size(), &o, nullptr, nullptr, &doc) == LP_OK);
+    CHECK(e.ends(LP_STAGE_REPAIR, broken.size()));
+    lp_document_info info;
+    lp_document_info_init(&info);
+    CHECK(lp_document_get_info(doc, &info) == LP_OK);
+    CHECK(info.page_count == 1);
+    lp_document_close(doc);
+
+    // Read through a reader: the bytes read, then nothing more for an intact file.
+    struct Source {
+        const std::string* data;
+        static size_t read(void* user, uint64_t at, void* dst, size_t n) {
+            const auto* s = static_cast<Source*>(user)->data;
+            if (at >= s->size()) return 0;
+            n = std::min<size_t>(n, s->size() - size_t(at));
+            std::memcpy(dst, s->data() + at, n);
+            return n;
+        }
+    } src{&pdf};
+    lp_reader r;
+    lp_reader_init(&r);
+    r.length = pdf.size();
+    r.read = Source::read;
+    r.user = &src;
+    e.all.clear();
+    doc = nullptr;
+    CHECK(lp_document_open_reader(ctx, &r, &o, &doc) == LP_OK);
+    CHECK(e.ends(LP_STAGE_READ, pdf.size()));
+    lp_document_close(doc);
+
+    // Cancelled before it starts, and from the callback during the repair.
+    lp_cancel* cancel = nullptr;
+    CHECK(lp_cancel_create(&cancel) == LP_OK);
+    o.cancel = cancel;
+    lp_cancel_fire(cancel);
+    e.all.clear();
+    doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, broken.data(), broken.size(), &o, nullptr, nullptr, &doc) == LP_ERR_CANCELLED);
+    CHECK(doc == nullptr);
+    CHECK(e.all.empty());
+    lp_cancel_reset(cancel);
+    e.fireAt = cancel;
+    CHECK(lp_document_open_memory(ctx, broken.data(), broken.size(), &o, nullptr, nullptr, &doc) == LP_ERR_CANCELLED);
+    CHECK(doc == nullptr);
+    CHECK(e.all.size() == 1);
+    lp_cancel_reset(cancel);
+    e.fireAt = nullptr;
+    // Options of an unknown size are refused.
+    o.size = 0;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), &o, nullptr, nullptr, &doc) == LP_ERR_ARGUMENT);
+    lp_cancel_destroy(cancel);
     lp_context_destroy(ctx);
 }

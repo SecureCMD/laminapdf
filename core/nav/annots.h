@@ -9,7 +9,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -38,12 +38,19 @@ struct AnnotInfo {
     std::vector<double> quads;  // /QuadPoints, 8 numbers per quadrilateral
     bool hasFile = false;  // a file attachment annotation
     EmbeddedFile file;
+    std::string layer;     // the /Name of its optional content group (/OC); empty when none
+    bool tape = false;     // a Square laid as tape (kTapeKey)
 };
+
+// The entry that marks a Square annotation as tape.
+inline constexpr const char* kTapeKey = "LeyendaTape";
 
 std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page);
 // Files embedded in the document (the /EmbeddedFiles name tree), in tree order.
 std::vector<EmbeddedFile> readAttachments(Document& doc);
+// A file specification's embedded file (its name, description, type, dates; no stream when not embedded).
+EmbeddedFile fileSpec(Document& doc, const Obj& spec);
 // The decoded contents of an embedded file; false when it cannot be decoded.
 bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>& out);
 
-}  // namespace lamina
+}  // namespace leyenda

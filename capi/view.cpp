@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Tiles for a scrolling, zooming viewer (lp_view_*), on the public API.
-#include <laminapdf/laminapdf.h>
+#include <leyendapdf/leyendapdf.h>
 
 #include <algorithm>
 #include <array>
@@ -23,16 +23,16 @@
 #include "disk_cache.h"
 #include "display_profile.h"
 
-namespace lamina::capi {
+namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
 void retainDocument(lp_document* d);
 void releaseDocument(lp_document* d);
 DiskCache* diskCacheOf(lp_document* d);
 const std::string& fontDirOf(lp_document* d);
 const std::string& fontsIdOf(lp_document* d);
-}  // namespace lamina::capi
-using lamina::capi::DiskCache;
-using lamina::capi::fail;
+}  // namespace leyenda::capi
+using leyenda::capi::DiskCache;
+using leyenda::capi::fail;
 
 namespace {
 
@@ -279,6 +279,7 @@ void hashParams(lp_view* v) {
     h.add(p.dither);
     h.add(p.night_images);
     h.add(p.scan_bold);
+    h.add(p.overprint);
     h.add(v->display && v->display->t && !v->display->t->identity() ? v->display->t->hash() : uint64_t(0));
     v->paramsSalt = h.h;
     v->diskParams = p.layers == nullptr;
@@ -355,11 +356,35 @@ void evictPage(lp_view* v, int page) {
         if (k.page == page) lp_cancel_fire(f.cancel);
 }
 
+// Called with v->m held: the view takes the document's page count, as pages are arranged. Pages beyond it lose
+// their tiles, their loaded page and their place in the layout.
+void followPageCount(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
+    lp_document_info info;
+    lp_document_info_init(&info);
+    if (lp_document_get_info(v->doc, &info) != LP_OK) return;
+    const int n = std::max(0, info.page_count);
+    if (n == v->pageCount) return;
+    for (int i = n; i < v->pageCount; ++i) {
+        evictPage(v, i);
+        if (auto it = v->pages.find(i); it != v->pages.end()) {
+            dropped.push_back(std::move(it->second.first));
+            v->pages.erase(it);
+        }
+    }
+    v->boxes.resize(size_t(n));
+    v->boxRead.resize(size_t(n), 0);
+    v->pageGen.resize(size_t(n), 0);
+    v->editGen.resize(size_t(n), 0);
+    if (v->rects.size() > size_t(n)) v->rects.resize(size_t(n));
+    v->pageCount = n;
+}
+
 // Called with v->m held: pages edited since last seen lose their tiles, their loaded page and their box.
 void followEdits(lp_view* v, std::vector<std::shared_ptr<PageSlot>>& dropped) {
     const uint64_t g = lp_document_generation(v->doc);
     if (g == v->docGen) return;
     v->docGen = g;
+    followPageCount(v, dropped);
     for (int i = 0; i < v->pageCount; ++i) {
         const uint64_t pg = lp_document_page_generation(v->doc, i);
         if (pg == v->editGen[size_t(i)]) continue;
@@ -409,6 +434,12 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     int active = 1;
     {
         std::lock_guard<std::mutex> lk(v->m);
+        if (!valid(v, key)) {  // the page went while the job waited
+            v->inFlight.erase(key);
+            --v->rendering;
+            ++v->cancelled;
+            return;
+        }
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
@@ -512,7 +543,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         }
         if (st == LP_ERR_PENDING) {
             // Not received yet: no tile; asked for again by the next update.
-        } else if (st == LP_ERR_CANCELLED || (st == LP_OK && (gen != v->pageGen[size_t(key.page)] || !valid(v, key)))) {
+        } else if (st == LP_ERR_CANCELLED || (st == LP_OK && (!valid(v, key) || gen != v->pageGen[size_t(key.page)]))) {
             ++v->cancelled;
         } else if (st == LP_OK && !v->tiles.count(key)) {
             if (fromDisk) {
@@ -756,7 +787,7 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
     lp_view* v = nullptr;
     try {
         v = new lp_view;
-        lamina::capi::retainDocument(doc);
+        leyenda::capi::retainDocument(doc);
         v->doc = doc;
         v->opt = o;
         v->pageCount = std::max(0, info.page_count);
@@ -771,14 +802,14 @@ lp_status lp_view_create(lp_document* doc, const lp_view_options* options, lp_vi
         hashParams(v);
         lp_viewport_init(&v->vp);
         char print[65];
-        if (o.disk_cache && lamina::capi::diskCacheOf(doc) && lp_document_fingerprint(doc, print) == LP_OK) {
-            v->disk = lamina::capi::diskCacheOf(doc);
+        if (o.disk_cache && leyenda::capi::diskCacheOf(doc) && lp_document_fingerprint(doc, print) == LP_OK) {
+            v->disk = leyenda::capi::diskCacheOf(doc);
             v->docId = print;
             Hasher h;
             h.add(std::string("view-1"));
             h.add(std::string(lp_version_string()));
-            h.add(lamina::capi::fontDirOf(doc));
-            h.add(lamina::capi::fontsIdOf(doc));
+            h.add(leyenda::capi::fontDirOf(doc));
+            h.add(leyenda::capi::fontsIdOf(doc));
             h.add(int(o.format));
             h.add(o.annotations);
             h.add(o.intent);
@@ -807,7 +838,7 @@ void lp_view_destroy(lp_view* v) {
     for (auto& t : v->threads) t.join();
     v->pages.clear();
     v->tiles.clear();
-    if (v->doc) lamina::capi::releaseDocument(v->doc);
+    if (v->doc) leyenda::capi::releaseDocument(v->doc);
     delete v;
 }
 

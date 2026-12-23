@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace lamina::test {
+namespace leyenda::test {
 
 inline std::string zlibCompress(const std::string& in) {
     uLongf n = compressBound(uLong(in.size()));
@@ -106,4 +106,4 @@ public:
     }
 };
 
-}  // namespace lamina::test
+}  // namespace leyenda::test

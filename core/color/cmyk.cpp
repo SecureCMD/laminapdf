@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace lamina {
+namespace leyenda {
 namespace {
 #include "color/cmyk_table.inc"
 
@@ -100,4 +100,4 @@ std::shared_ptr<CmykGrid> CmykGrid::naive() {
     });
 }
 
-}  // namespace lamina
+}  // namespace leyenda

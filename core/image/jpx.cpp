@@ -13,7 +13,7 @@
 #include <TargetConditionals.h>
 #endif
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -50,10 +50,13 @@ OPJ_BOOL seekFn(OPJ_OFF_T n, void* user) {
 void quiet(const char*, void*) {}
 
 // OpenJPEG's own code-block parallelism (one big image is otherwise decoded on one core).
-// Threads inside one decode. On phones and tablets (fast and slow cores mixed) splitting one image into
-// code-block jobs costs more than it gains: images are decoded one per thread there.
+// Threads inside one decode. On Android a scanned page is often one big image and one tile waits for the
+// whole decode: devices with at least four cores decode with two OpenJPEG workers. Smaller devices and
+// iPhones keep one worker.
 int threads() {
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__)
+    return std::thread::hardware_concurrency() >= 4 ? 2 : 1;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
     return 1;
 #else
     static const int n = int(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
@@ -214,4 +217,4 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     return true;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

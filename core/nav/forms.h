@@ -8,7 +8,7 @@
 
 #include "syntax/object.h"
 
-namespace lamina {
+namespace leyenda {
 
 class Document;
 
@@ -59,4 +59,4 @@ struct FormInfo {
 
 FormInfo readFormInfo(Document& doc);
 
-}  // namespace lamina
+}  // namespace leyenda

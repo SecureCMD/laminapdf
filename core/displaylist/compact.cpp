@@ -17,8 +17,9 @@
 #include <memory>
 
 #include "displaylist/display_list.h"
+#include "cpu/per_thread.h"
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -35,8 +36,13 @@ inline uint32_t pointsOf(Verb v) { return v == Verb::Cubic ? 3 : v == Verb::Clos
 void encodeRun(DL::Vec<uint8_t>& g, const uint8_t* v, uint32_t nv, const float* pt, uint32_t np, float q,
                int32_t ox, int32_t oy) {
     // encode into an uninitialized scratch buffer (worst case), then append only the bytes produced
-    thread_local std::unique_ptr<uint8_t[]> buf;
-    thread_local size_t bufCap = 0;
+    struct Scratch {
+        std::unique_ptr<uint8_t[]> buf;
+        size_t cap = 0;
+    };
+    Scratch& sc = perThread<Scratch>([] {});
+    std::unique_ptr<uint8_t[]>& buf = sc.buf;
+    size_t& bufCap = sc.cap;
     size_t need = nv + size_t(np) * 8 + np / 2 + 8;
     if (need > bufCap) { bufCap = std::max(need, bufCap * 2); buf.reset(new uint8_t[bufCap]); }
     uint8_t* const o0 = buf.get();
@@ -417,4 +423,4 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
     return {before, pd.bytes()};
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -12,7 +12,7 @@
 
 #include "text/bidi.h"
 
-namespace lamina {
+namespace leyenda {
 
 // ---------------------------------------------------------------- sink
 
@@ -1001,4 +1001,4 @@ bool TextPage::search(const std::u32string& query, const SearchOptions& o, size_
     return false;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

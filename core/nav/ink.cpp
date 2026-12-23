@@ -6,7 +6,7 @@
 #include <cmath>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -335,4 +335,4 @@ InkAppearance inkAppearance(const InkStroke* strokes, int strokeCount, const Ink
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -13,7 +13,7 @@
 #include <mutex>
 #include <string>
 
-namespace lamina::gpu {
+namespace leyenda::gpu {
 namespace {
 
 constexpr int kSteps = 4, kSlots = 16, kState = 8, kFixed = 4, kNext = 8;
@@ -228,4 +228,4 @@ bool runIntLoop(const IntLoop& L, int32_t* st, size_t n) {
     return true;
 }
 
-}  // namespace lamina::gpu
+}  // namespace leyenda::gpu

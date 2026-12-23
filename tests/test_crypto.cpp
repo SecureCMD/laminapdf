@@ -6,7 +6,7 @@
 #include "check.h"
 #include "syntax/crypto.h"
 
-using namespace lamina;
+using namespace leyenda;
 
 namespace {
 std::string hex(const uint8_t* p, size_t n) {

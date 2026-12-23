@@ -1,0 +1,7374 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// The C API over the engine. No exception crosses it: every entry point catches and maps to lp_status.
+#include "leyendapdf/leyendapdf.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <random>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "disk_cache.h"
+#include "color/color.h"
+#include "content/interpreter.h"
+#include "cpu/per_thread.h"
+#include "displaylist/display_list.h"
+#include "font/font.h"
+#include "image/image.h"
+#include "io/byte_source.h"
+#include "nav/annots.h"
+#include "nav/fonts.h"
+#include "nav/forms.h"
+#include "nav/ink.h"
+#include "nav/fieldap.h"
+#include "syntax/rewrite.h"
+#include "nav/markup.h"
+#include "nav/xml.h"
+#include "nav/signatures.h"
+#include "nav/layers.h"
+#include "nav/structure.h"
+#include "nav/nav.h"
+#include "raster/separations.h"
+#include "nav/measure.h"
+#include "nav/pages.h"
+#include "display_profile.h"
+#include "raster/raster.h"
+#include "raster/looks.h"
+#include "syntax/crypto.h"
+#include "syntax/document.h"
+#include "syntax/lexer.h"
+#include "syntax/progress.h"
+#include "syntax/writer.h"
+#include "text/chunk.h"
+#include "text/layout.h"
+#include "text/text.h"
+
+using namespace leyenda;
+
+namespace {
+
+// The last error message of the calling thread.
+std::string& lastError() { return perThread<std::string>([] {}); }
+
+lp_status fail(lp_status s, const char* msg) {
+    lastError() = msg;
+    return s;
+}
+
+}  // namespace
+
+namespace leyenda::capi {
+lp_status fail(lp_status s, const char* msg) { return ::fail(s, msg); }
+}  // namespace leyenda::capi
+
+namespace {
+
+#define LP_GUARD_BEGIN try {
+// Functions that read beyond one page wait for the whole file of a document opened from a loader.
+#define LP_REQUIRE_WHOLE(d)                                                    \
+    if (!(d)->doc->requireComplete()) return fail(LP_ERR_PENDING, "the document has not been fully received")
+#define LP_GUARD_END                                                    \
+    }                                                                   \
+    catch (const std::bad_alloc&) {                                     \
+        return fail(LP_ERR_MEMORY, "out of memory");                    \
+    }                                                                   \
+    catch (...) {                                                       \
+        return fail(LP_ERR_FORMAT, "internal error");                   \
+    }
+
+template <class T>
+bool sized(const T* p) {
+    return p && p->size >= sizeof(T);
+}
+
+}  // namespace
+
+struct lp_context {
+    std::atomic<int> refs{1};
+    int threads = 1;
+    std::string fontDir;
+    std::string fontsId;  // the substitute fonts as found at creation: names, sizes and times
+    size_t budget = 0;
+    std::mutex mu;
+    std::vector<lp_document*> docs;  // open documents, for lp_context_trim
+    std::unique_ptr<leyenda::capi::DiskCache> disk;
+};
+
+namespace {
+
+// What a file was when it was opened, to tell later whether it changed.
+struct FileStamp {
+    enum { None, Path, Descriptor } kind = None;
+    std::string path;
+    int fd = -1;  // a duplicate, kept for the document's life
+    uint64_t size = 0, dev = 0, ino = 0;
+    int64_t mtime = 0;
+};
+
+#ifndef _WIN32
+int64_t mtimeOf(const struct stat& st) {
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+}
+#endif
+
+// Fills size, mtime and identity from the file now; returns LP_FILE_MISSING, LP_FILE_UNKNOWN or
+// LP_FILE_UNCHANGED (read).
+int readStamp(const FileStamp& f, FileStamp& now) {
+#ifdef _WIN32
+    if (f.kind != FileStamp::Path) return LP_FILE_UNKNOWN;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(std::u8string(reinterpret_cast<const char8_t*>(f.path.data()), f.path.size()));
+    if (!fs::exists(p, ec)) return ec ? LP_FILE_UNKNOWN : LP_FILE_MISSING;
+    now.size = fs::file_size(p, ec);
+    if (ec) return LP_FILE_UNKNOWN;
+    now.mtime = int64_t(fs::last_write_time(p, ec).time_since_epoch().count());
+    if (ec) return LP_FILE_UNKNOWN;
+    return LP_FILE_UNCHANGED;
+#else
+    struct stat st;
+    if (f.kind == FileStamp::Path) {
+        if (stat(f.path.c_str(), &st) != 0)
+            return errno == ENOENT || errno == ENOTDIR ? LP_FILE_MISSING : LP_FILE_UNKNOWN;
+    } else if (f.kind == FileStamp::Descriptor) {
+        if (fstat(f.fd, &st) != 0) return LP_FILE_UNKNOWN;
+        if (st.st_nlink == 0) return LP_FILE_MISSING;
+    } else {
+        return LP_FILE_UNKNOWN;
+    }
+    now.size = uint64_t(st.st_size);
+    now.mtime = mtimeOf(st);
+    now.dev = uint64_t(st.st_dev);
+    now.ino = uint64_t(st.st_ino);
+    return LP_FILE_UNCHANGED;
+#endif
+}
+
+}  // namespace
+
+struct lp_document {
+    std::atomic<int> refs{1};
+    lp_context* ctx = nullptr;
+    std::unique_ptr<Document> doc;
+    std::unique_ptr<FontStore> fonts;
+    std::unique_ptr<ColorStore> color;
+    std::unique_ptr<ImageStore> images;
+    // Shared while pages load or render; exclusive to trim the image cache, which invalidates decoded images.
+    std::shared_mutex use;
+    void (*release)(void*) = nullptr;
+    void* releaseUser = nullptr;
+    // Page labels and the structure tree's tags per page, built on first use and again after the pages change
+    // (under cacheMu). Replaced ones stay alive with the document: what was handed out may still be in use.
+    std::mutex cacheMu;
+    std::shared_ptr<const PageLabels> labels;
+    std::shared_ptr<const std::vector<LayoutTags>> tags;
+    std::vector<std::shared_ptr<const void>> retired;
+    std::mutex printMu;
+    bool printValid = false;
+    char print[65] = {};
+    FileStamp file;
+    // Edits: the document's generation, one per page, and whether edits are unsaved. The page generations cover
+    // the pages known at open, and all pages once pages were rearranged. Their array grows by being replaced:
+    // the new one is published before the count, and old ones stay alive (read without a lock).
+    std::atomic<uint64_t> gen{0};
+    std::atomic<std::atomic<uint64_t>*> pageGen{nullptr};
+    std::atomic<size_t> pageGenCount{0};
+    size_t pageGenCap = 0;  // under saveMu, after open
+    std::vector<std::unique_ptr<std::atomic<uint64_t>[]>> pageGenArrays;
+    std::atomic<bool> dirty{false};
+    std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
+    // Edits that can be taken back, oldest first, and those taken back that can be made again (under saveMu).
+    struct Step {
+        std::vector<Document::Prior> priors;
+        std::vector<int> pages;
+        bool tree = false;  // the pages were rearranged or rotated: indexed again when taken back
+    };
+    std::vector<Step> undo, redo;
+    // Saves of this session: the bytes appended after the file as opened, and the newest xref section's offset.
+    std::mutex saveMu;
+    std::string tail;
+    uint64_t lastXref = 0;
+    bool xrefStream = false;
+    ~lp_document() {
+#ifndef _WIN32
+        if (file.fd >= 0) close(file.fd);
+#endif
+    }
+};
+
+namespace {
+
+// Page i's generation; null beyond the pages it covers.
+std::atomic<uint64_t>* genOf(const lp_document* d, int i) {
+    if (i < 0 || size_t(i) >= d->pageGenCount.load(std::memory_order_acquire)) return nullptr;
+    return d->pageGen.load(std::memory_order_acquire) + i;
+}
+
+// The page generations cover 'n' pages. Pages that newly get one after open start at 1 at least, so that
+// they are not taken for what the index showed at open. Under saveMu, or while the document opens.
+void setPageCount(lp_document* d, size_t n, bool atOpen = false) {
+    if (n > d->pageGenCap) {
+        const size_t cap = std::max(n, d->pageGenCap * 2);
+        auto grown = std::make_unique<std::atomic<uint64_t>[]>(std::max<size_t>(cap, 1));
+        const size_t had = d->pageGenCount.load();
+        std::atomic<uint64_t>* old = d->pageGen.load();
+        for (size_t i = 0; i < had; ++i) grown[i].store(old[i].load());
+        d->pageGen.store(grown.get(), std::memory_order_release);
+        d->pageGenArrays.push_back(std::move(grown));
+        d->pageGenCap = cap;
+    }
+    std::atomic<uint64_t>* g = d->pageGen.load();
+    if (!atOpen)
+        for (size_t i = d->pageGenCount.load(); i < n; ++i) g[i].store(std::max<uint64_t>(g[i].load(), 1));
+    d->pageGenCount.store(n, std::memory_order_release);
+}
+
+// The object numbers of the pages in order (0 for a page that is not an indirect object).
+std::vector<uint32_t> pageNumbers(Document& doc) {
+    std::vector<uint32_t> out(doc.pageCount(), 0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        RefId r;
+        if (doc.pageRef(i, r)) out[i] = r.num;
+    }
+    return out;
+}
+
+// After the pages were rearranged: labels and tags are built again when next asked for.
+void pagesChanged(lp_document* d) {
+    std::lock_guard<std::mutex> ck(d->cacheMu);
+    if (d->labels) d->retired.push_back(std::move(d->labels));
+    if (d->tags) d->retired.push_back(std::move(d->tags));
+    d->labels.reset();
+    d->tags.reset();
+}
+
+}  // namespace
+
+struct lp_page {
+    lp_document* doc = nullptr;
+    int index = 0;
+    int intent = LP_INTENT_VIEW;  // from the load options
+    bool annotations = true, formsOnly = false;  // from the load options
+    uint64_t gen = 0;             // the page's generation when loaded
+    Page page;
+    PageDL pd;
+    PageIndex ix;
+    mutable std::atomic<uint32_t> dropped{0};
+    mutable std::atomic<uint32_t> problems{0};
+    std::unique_ptr<TextSink> sink;  // until the text is built
+    std::once_flag textOnce;
+    std::shared_ptr<const TextPage> text;
+    struct ImageUse {
+        Mat m;
+        int w, h;
+        bool stencil;
+        int32_t mcid;
+        ImageEntry* entry;  // null when the page has no image store
+    };
+    std::once_flag imagesOnce;
+    std::vector<ImageUse> images;
+    std::once_flag scanOnce;
+    bool scan = false;  // isScan, once worked out
+    mutable std::once_flag viewportsOnce;
+    mutable std::vector<MeasureViewport> viewports;
+    // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
+    mutable std::mutex lookMu;
+    mutable uint64_t lookKey = 0;
+    mutable std::shared_ptr<const Recolor> look;
+    // The page as separations, made on the first render that simulates overprint.
+    mutable std::mutex sepMu;
+    mutable std::shared_ptr<const Separations> seps;
+};
+
+struct lp_text {
+    lp_document* doc = nullptr;  // held for the structure tree
+    std::shared_ptr<const TextPage> t;
+    double box[4] = {0, 0, 0, 0};
+    int rotate = 0;
+    int page = 0;
+    std::once_flag layoutOnce;
+    std::unique_ptr<Layout> layout;
+    std::vector<int32_t> blockOf;  // per char: layout block, -1 for none
+    ~lp_text();
+};
+
+struct lp_outline {
+    std::vector<OutlineItem> items;
+};
+
+struct lp_links {
+    std::vector<Link> links;
+};
+
+// Annotations and attachments keep the document alive: their files are read from it on demand.
+struct lp_annots {
+    lp_document* doc = nullptr;
+    std::vector<AnnotInfo> a;
+    ~lp_annots();
+};
+
+struct lp_structure {
+    Structure s;
+};
+
+struct lp_attachments {
+    lp_document* doc = nullptr;
+    std::vector<EmbeddedFile> f;
+    ~lp_attachments();
+};
+
+struct lp_form {
+    std::vector<FormField> f;
+};
+
+struct lp_signatures {
+    SignatureReport r;
+};
+
+struct lp_revisions {
+    std::vector<lp_revision> r;
+};
+
+struct lp_fonts {
+    std::vector<FontInfo> f;
+    std::vector<std::string> substitute;  // per font
+    std::vector<uint8_t> available;       // per font
+};
+
+struct lp_layers {
+    lp_document* doc = nullptr;  // identity only: a render with layers of another document uses its own
+    std::unique_ptr<Layers> l;
+    mutable std::mutex mu;
+    std::vector<uint8_t> state;  // per layer
+    int intent = LP_INTENT_VIEW;
+};
+
+struct lp_cancel {
+    std::atomic<bool> fired{false};
+};
+
+namespace {
+
+void ctxRelease(lp_context* c) {
+    if (c && c->refs.fetch_sub(1) == 1) delete c;
+}
+
+void docRelease(lp_document* d) {
+    if (!d || d->refs.fetch_sub(1) != 1) return;
+    {
+        std::lock_guard<std::mutex> lk(d->ctx->mu);
+        auto& v = d->ctx->docs;
+        v.erase(std::remove(v.begin(), v.end(), d), v.end());
+    }
+    lp_context* c = d->ctx;
+    void (*release)(void*) = d->release;
+    void* user = d->releaseUser;
+    // The stores reference the document: destroy them first, then the document, then give the bytes back.
+    d->images.reset();
+    d->color.reset();
+    d->fonts.reset();
+    d->doc.reset();
+    delete d;
+    if (release) release(user);
+    ctxRelease(c);
+}
+
+lp_status openStatus(const std::string& err) {
+    if (err == "cancelled") return LP_ERR_CANCELLED;
+    if (err.find("password") != std::string::npos) return LP_ERR_PASSWORD;
+    if (err.find("unsupported") != std::string::npos) return LP_ERR_UNSUPPORTED;
+    if (err.find("not been received") != std::string::npos) return LP_ERR_PENDING;
+    return LP_ERR_FORMAT;
+}
+
+// Progress and cancellation of an open.
+Progress progressOf(const lp_open_options* o) {
+    if (!o) return Progress();
+    return Progress(o->progress, o->progress_user, o->cancel ? &o->cancel->fired : nullptr);
+}
+
+// Opens a document over 'src'. On failure the release callback is not called here: the caller decides.
+// The first bytes of another document's source; keeps that document alive.
+class PrefixSource final : public ByteSource {
+public:
+    PrefixSource(lp_document* d, size_t n) : d_(d), n_(n) { d_->refs.fetch_add(1); }
+    ~PrefixSource() override { docRelease(d_); }
+    const uint8_t* data() const override { return d_->doc->source().data(); }
+    size_t size() const override { return n_; }
+    void release(const uint8_t* p, size_t n) const override { d_->doc->source().release(p, n); }
+
+private:
+    lp_document* d_;
+    size_t n_;
+};
+
+lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out,
+                     Progress* progress = nullptr) {
+    std::string err;
+    std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "", progress);
+    if (!doc) return fail(openStatus(err), err.empty() ? "cannot open document" : err.c_str());
+    auto d = std::make_unique<lp_document>();
+    d->ctx = ctx;
+    d->fonts = std::make_unique<FontStore>(ctx->fontDir);
+    d->color = std::make_unique<ColorStore>(*doc);
+    d->images = std::make_unique<ImageStore>();
+    d->images->color = d->color.get();
+    d->doc = std::move(doc);
+    setPageCount(d.get(), d->doc->pageCount(), true);
+    ctx->refs.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->docs.push_back(d.get());
+    }
+    *out = d.release();
+    return LP_OK;
+}
+
+void boxOf(const Page& p, lp_page_box* out) {
+    out->x0 = p.box[0];
+    out->y0 = p.box[1];
+    out->x1 = p.box[2];
+    out->y1 = p.box[3];
+    out->rotate = ((p.rotate % 360) + 360) % 360 / 90 * 90;
+}
+
+bool nativeBgra() {
+#if defined(__APPLE__) || defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool isBgra(lp_pixel_format f) {
+    if (f == LP_PIXEL_NATIVE) return nativeBgra();
+    return f == LP_BGRA8_PREMULTIPLIED || f == LP_BGRA8;
+}
+
+// The engine draws RGBA (R in the low byte) and the page is opaque, so premultiplied and straight alpha are
+// the same bytes: formats differ only in the order of R and B.
+void swapRB(uint8_t* row, int w) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(row);
+    for (int x = 0; x < w; ++x) {
+        const uint32_t v = p[x];
+        p[x] = (v & 0xff00ff00u) | (v & 0xffu) << 16 | (v >> 16 & 0xffu);
+    }
+}
+
+// The images a DL draws, through its form instances, with their matrices to page units.
+void collectImages(const PageDL& pd, size_t dl, const Mat& M, int depth, int32_t mcid,
+                   std::vector<lp_page::ImageUse>& out) {
+    if (depth > 16 || dl >= pd.dls.size() || out.size() >= 65536) return;
+    const DL& d = pd.dls[dl];
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (pd.hidden(c)) continue;
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
+        if (c.op == Op::Image && c.a < d.mats.size()) {
+            const ImageEntry* e = c.b < pd.images.size() ? pd.images[c.b] : nullptr;
+            out.push_back({d.mats[c.a].mul(M), e ? e->nativeW : 0, e ? e->nativeH : 0, (c.flags & kStencil) != 0, id,
+                           const_cast<ImageEntry*>(e)});
+        } else if (c.op == Op::Instance && c.a < d.mats.size()) {
+            collectImages(pd, c.b, d.mats[c.a].mul(M), depth + 1, id, out);
+        }
+    }
+}
+
+const std::vector<lp_page::ImageUse>& imagesOf(const lp_page* cp) {
+    lp_page* p = const_cast<lp_page*>(cp);
+    std::call_once(p->imagesOnce, [p] {
+        try {
+            collectImages(p->pd, 0, Mat{}, 0, -1, p->images);
+        } catch (...) {
+            p->images.clear();
+        }
+    });
+    return p->images;
+}
+
+// A picture rather than a scanned page of text: more than a seventh of its pixels in clear colour. Scans of text
+// are paper and ink, with hardly any; photographs and illustrations have plenty. Read from a small decode.
+bool isPicture(ImageEntry* e) {
+    const ImageLevel* l = e ? e->level(0.1f) : nullptr;
+    if (!l || l->px.empty()) return false;
+    size_t n = 0, coloured = 0;
+    const size_t step = std::max<size_t>(1, l->px.size() / 65536);
+    for (size_t i = 0; i < l->px.size(); i += step) {
+        const uint32_t v = l->px[i];
+        if ((v >> 24) < 128) continue;
+        const int r = v & 255, g = v >> 8 & 255, b = v >> 16 & 255;
+        ++n;
+        if (std::max({r, g, b}) - std::min({r, g, b}) > 60) ++coloured;
+    }
+    return n && coloured * 7 > n;
+}
+
+// A scanned page: images (not masks, not pictures) cover at least half of the page. Looks then act on the whole
+// page, images included, since the page's text is in them.
+bool isScan(const lp_page* cp) {
+    lp_page* page = const_cast<lp_page*>(cp);
+    std::call_once(page->scanOnce, [page] {
+        const double* bx = page->pd.box;
+        const double area = (bx[2] - bx[0]) * (bx[3] - bx[1]);
+        if (!(area > 0)) return;
+        std::vector<std::pair<double, ImageEntry*>> found;
+        double all = 0;
+        for (const lp_page::ImageUse& u : imagesOf(page)) {
+            if (u.stencil) continue;
+            const Mat& m = u.m;  // the unit square's corners on the page
+            const double xs[4] = {m.e, m.a + m.e, m.c + m.e, m.a + m.c + m.e};
+            const double ys[4] = {m.f, m.b + m.f, m.d + m.f, m.b + m.d + m.f};
+            const double w =
+                std::min(*std::max_element(xs, xs + 4), bx[2]) - std::max(*std::min_element(xs, xs + 4), bx[0]);
+            const double h =
+                std::min(*std::max_element(ys, ys + 4), bx[3]) - std::max(*std::min_element(ys, ys + 4), bx[1]);
+            if (w > 0 && h > 0) found.emplace_back(w * h, u.entry), all += w * h;
+        }
+        if (all < 0.5 * area) return;
+        // Largest first: the fewest small decodes settle it.
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::shared_lock<std::shared_mutex> lk(page->doc->use);
+        double covered = 0;
+        for (const auto& [a, e] : found) {
+            if (!isPicture(e)) covered += a;
+            else all -= a;
+            if (covered >= 0.5 * area) {
+                page->scan = true;
+                return;
+            }
+            if (all < 0.5 * area) return;
+        }
+    });
+    return page->scan;
+}
+
+// ---- what is drawn at a point
+struct ObjectHit {
+    int kind = LP_OBJECT_NONE;
+    const Cmd* cmd = nullptr;
+    const DL* dl = nullptr;
+    Mat m;              // the DL's coordinates -> page units
+    const char* layer = nullptr;
+    int32_t mcid = -1;
+};
+
+// A path's segments, curves flattened, in the DL's coordinates.
+template <class F>
+void pathSegments(const DL& d, const Cmd& c, PathScratch& ps, F&& seg) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    float sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open) seg(cx, cy, sx, sy);  // fills close their subpaths
+                sx = cx = p[0], sy = cy = p[1];
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                seg(cx, cy, p[0], p[1]);
+                cx = p[0], cy = p[1];
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const float x0 = cx, y0 = cy;
+                for (int k = 1; k <= 12; ++k) {
+                    const float t = k / 12.f, u = 1 - t;
+                    const float x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    const float y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                    seg(cx, cy, x, y);
+                    cx = x, cy = y;
+                }
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                seg(cx, cy, sx, sy);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open) seg(cx, cy, sx, sy);
+}
+
+double segDistance(double px, double py, double x0, double y0, double x1, double y1) {
+    const double dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy;
+    double t = l > 0 ? ((px - x0) * dx + (py - y0) * dy) / l : 0;
+    t = std::clamp(t, 0.0, 1.0);
+    return std::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+// Inside the path's fill (nonzero or even-odd), or within tol of its outline; strokes: within half the width
+// plus tol of the line. The path's own open subpaths are closed for the fill test, as filling does.
+bool pathHit(const DL& d, const Cmd& c, PathScratch& ps, double x, double y, double tol, bool fill, bool evenOdd,
+             double halfWidth) {
+    int wind = 0;
+    double near = 1e300;
+    // Strokes do not close open subpaths: only segments the path itself draws are measured.
+    pathSegments(d, c, ps, [&](float x0, float y0, float x1, float y1) {
+        if ((y0 <= y) != (y1 <= y)) {
+            const double xc = x0 + (y - y0) / double(y1 - y0) * (x1 - x0);
+            if (xc > x) wind += y1 > y0 ? 1 : -1;
+        }
+        near = std::min(near, segDistance(x, y, x0, y0, x1, y1));
+    });
+    if (fill && (evenOdd ? (wind & 1) != 0 : wind != 0)) return true;
+    if (fill && near <= tol) return true;
+    return halfWidth >= 0 && near <= halfWidth + tol;
+}
+
+bool invertMat(const Mat& m, Mat& out) {
+    const double det = m.a * m.d - m.b * m.c;
+    if (!(std::fabs(det) > 1e-300) || !std::isfinite(det)) return false;
+    out.a = m.d / det, out.b = -m.b / det, out.c = -m.c / det, out.d = m.a / det;
+    out.e = -(out.a * m.e + out.c * m.f), out.f = -(out.b * m.e + out.d * m.f);
+    return true;
+}
+
+void objectAt(const PageDL& pd, size_t dl, const Mat& M, double px, double py, double tol, int depth,
+              const char* layer, int32_t mcid, PathScratch& ps, ObjectHit& hit) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));  // DL units -> page units
+    if (!(k > 0)) return;
+    const double t = tol / k;
+    std::vector<bool> clips;  // whether the point is inside each clip pushed in this DL
+    auto inside = [&] { return std::find(clips.begin(), clips.end(), false) == clips.end(); };
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            bool in = true;
+            if (!(c.flags & kSoftMask)) {
+                const Box b = d.box(c);
+                in = x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t &&
+                     pathHit(d, c, ps, x, y, t, true, (c.flags & kClipEvenOdd) != 0, -1);
+            }
+            clips.push_back(in);
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (!clips.empty()) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c) || !inside()) continue;
+        const char* lay = layer;
+        if (c.ocg && c.ocg <= pd.ocgNames.size() && !pd.ocgNames[c.ocg - 1].empty()) lay = pd.ocgNames[c.ocg - 1].c_str();
+        const int32_t id = depth ? mcid : pd.mcidAt(uint32_t(i));
+        const Box b = d.box(c);
+        auto inBox = [&](double pad) { return x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad; };
+        auto take = [&](int kind) { hit = {kind, &c, &d, M, lay, id}; };
+        switch (c.op) {
+            case Op::Path: {
+                if (c.paint >= pd.paints.size()) break;
+                const Paint& p = pd.paints[c.paint];
+                const bool stroke = (c.flags & kStroke) != 0;
+                const double half = stroke ? std::max<double>(p.width, 0) * 0.5 * strokeReach(p) : -1;
+                if (!inBox(t + std::max(half, 0.0))) break;
+                if (pathHit(d, c, ps, x, y, t, (c.flags & kFill) != 0, (c.flags & kEvenOdd) != 0,
+                            stroke ? std::max<double>(p.width, 0) * 0.5 : -1))
+                    take(LP_OBJECT_PATH);
+                break;
+            }
+            case Op::Glyphs:  // invisible text (a scan's recognised text) shows nothing
+                if ((c.flags & (kFill | kStroke)) && inBox(t)) take(LP_OBJECT_TEXT);
+                break;
+            case Op::Image: {
+                if (c.a >= d.mats.size()) break;
+                Mat mi;
+                if (!invertMat(d.mats[c.a], mi)) break;
+                const double u = mi.a * x + mi.c * y + mi.e, v = mi.b * x + mi.d * y + mi.f;
+                const double m = d.mats[c.a].scale(), e = m > 0 ? t / m : 0;
+                if (u >= -e && u <= 1 + e && v >= -e && v <= 1 + e) take(LP_OBJECT_IMAGE);
+                break;
+            }
+            case Op::Shading:
+                if (inBox(t)) take(LP_OBJECT_SHADING);
+                break;
+            case Op::Instance:
+                if (c.a < d.mats.size() && inBox(t))
+                    objectAt(pd, c.b, d.mats[c.a].mul(M), px, py, tol, depth + 1, lay, id, ps, hit);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// ---- snapping to vector geometry
+struct SnapClip {
+    const DL* d;
+    const Cmd* c;
+    Mat inv;  // page units -> the DL's coordinates
+    double t; // tolerance in the DL's units
+};
+
+struct SnapSeg {
+    double x0, y0, x1, y1;
+    uint32_t owner;  // which path: pieces of one path meeting at their ends are not intersections
+};
+
+struct Snapper {
+    double px, py, r;
+    unsigned kinds;
+    PathScratch ps;      // the path being walked
+    PathScratch clipPs;  // clip outlines, tested while a path is being walked
+    std::vector<SnapClip> clips;
+    std::vector<SnapSeg> segs;
+    std::vector<std::vector<SnapClip>> ownerClips;  // each path's clips, for its intersections
+    uint32_t owners = 0;
+    uint32_t ia = 0, ib = 0;  // the paths of an intersection being offered
+    int bestTier = 99;
+    double bestDist = 0;
+    int bestKind = 0;
+    double bx = 0, by = 0;
+
+    bool visible(double x, double y) { return visibleIn(clips, x, y); }
+    bool visibleIn(const std::vector<SnapClip>& cl, double x, double y) {
+        for (const SnapClip& k : cl) {
+            if (!k.c) continue;  // soft masks have no outline
+            const double u = k.inv.a * x + k.inv.c * y + k.inv.e, v = k.inv.b * x + k.inv.d * y + k.inv.f;
+            if (!pathHit(*k.d, *k.c, clipPs, u, v, k.t, true, (k.c->flags & kClipEvenOdd) != 0, -1)) return false;
+        }
+        return true;
+    }
+    // x, y in page units
+    void offer(int kind, double x, double y) {
+        if (!(kinds & unsigned(kind)) || !std::isfinite(x) || !std::isfinite(y)) return;
+        const double dist = std::hypot(x - px, y - py);
+        const int tier = kind == LP_SNAP_ENDPOINT || kind == LP_SNAP_INTERSECTION ? 0 : kind == LP_SNAP_MIDPOINT ? 1 : 2;
+        if (dist > r || tier > bestTier || (tier == bestTier && dist >= bestDist)) return;
+        if (kind == LP_SNAP_INTERSECTION ? !(visibleIn(ownerClips[ia], x, y) && visibleIn(ownerClips[ib], x, y))
+                                         : !visible(x, y))
+            return;
+        bestTier = tier, bestDist = dist, bestKind = kind, bx = x, by = y;
+    }
+    void walk(const PageDL& pd, size_t dl, const Mat& M, int depth);
+    void path(const DL& d, const Cmd& c, const Mat& M);
+    void intersections();
+};
+
+void Snapper::path(const DL& d, const Cmd& c, const Mat& M) {
+    const PathData pd = pathData(d, c, ps);
+    const float* p = pd.pts;
+    const uint32_t owner = owners++;
+    const bool fill = (c.flags & kFill) != 0;
+    auto map = [&](double x, double y, double& ox, double& oy) {
+        ox = M.a * x + M.c * y + M.e, oy = M.b * x + M.d * y + M.f;
+    };
+    auto vertex = [&](double x, double y) {
+        double u, v;
+        map(x, y, u, v);
+        offer(LP_SNAP_ENDPOINT, u, v);
+    };
+    // a straight piece in page units; whole: a segment of the path (its midpoint counts)
+    auto piece = [&](double x0, double y0, double x1, double y1, bool whole) {
+        double a0, b0, a1, b1;
+        map(x0, y0, a0, b0);
+        map(x1, y1, a1, b1);
+        if (segDistance(px, py, a0, b0, a1, b1) > r) return;
+        if (whole) offer(LP_SNAP_MIDPOINT, (a0 + a1) / 2, (b0 + b1) / 2);
+        const double dx = a1 - a0, dy = b1 - b0, l = dx * dx + dy * dy;
+        const double t = l > 0 ? std::clamp(((px - a0) * dx + (py - b0) * dy) / l, 0.0, 1.0) : 0;
+        offer(LP_SNAP_ON_PATH, a0 + t * dx, b0 + t * dy);
+        if ((kinds & LP_SNAP_INTERSECTION) && segs.size() < 4096 && l > 0) {
+            if (ownerClips.size() <= owner) ownerClips.resize(owner + 1);
+            if (ownerClips[owner].empty() && !clips.empty()) ownerClips[owner] = clips;
+            segs.push_back({a0, b0, a1, b1, owner});
+        }
+    };
+    double sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    for (uint32_t i = 0; i < pd.nv; ++i) {
+        switch (Verb(pd.verbs[i])) {
+            case Verb::Move:
+                if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);  // fills close it
+                sx = cx = p[0], sy = cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                open = true;
+                break;
+            case Verb::Line:
+                piece(cx, cy, p[0], p[1], true);
+                cx = p[0], cy = p[1];
+                vertex(cx, cy);
+                p += 2;
+                break;
+            case Verb::Cubic: {
+                const double x0 = cx, y0 = cy;
+                auto at = [&](double t, double& x, double& y) {
+                    const double u = 1 - t;
+                    x = u * u * u * x0 + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+                    y = u * u * u * y0 + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+                };
+                double mx, my, u, v;
+                at(0.5, mx, my);
+                map(mx, my, u, v);
+                offer(LP_SNAP_MIDPOINT, u, v);
+                double lx = x0, ly = y0;
+                for (int k = 1; k <= 24; ++k) {
+                    double x, y;
+                    at(k / 24.0, x, y);
+                    piece(lx, ly, x, y, false);
+                    lx = x, ly = y;
+                }
+                cx = p[4], cy = p[5];
+                vertex(cx, cy);
+                p += 6;
+                break;
+            }
+            case Verb::Close:
+                if (cx != sx || cy != sy) piece(cx, cy, sx, sy, true);
+                cx = sx, cy = sy;
+                open = false;
+                break;
+        }
+    }
+    if (open && fill && (cx != sx || cy != sy)) piece(cx, cy, sx, sy, true);
+}
+
+void Snapper::walk(const PageDL& pd, size_t dl, const Mat& M, int depth) {
+    if (depth > 16 || dl >= pd.dls.size()) return;
+    const DL& d = pd.dls[dl];
+    Mat inv;
+    if (!invertMat(M, inv)) return;
+    const double x = inv.a * px + inv.c * py + inv.e, y = inv.b * px + inv.d * py + inv.f;
+    const double k = std::sqrt(std::fabs(M.a * M.d - M.b * M.c));
+    if (!(k > 0)) return;
+    const double t = r / k * 1.5;  // a search box comfortably holding the radius under shear
+    const size_t base = clips.size();
+    for (size_t i = 0; i < d.cmds.size(); ++i) {
+        const Cmd& c = d.cmds[i];
+        if (c.op == Op::ClipPush) {
+            if (!(c.flags & kSoftMask)) clips.push_back({&d, &c, inv, 1e-3 / k});
+            else clips.push_back({nullptr, nullptr, inv, 0});
+            continue;
+        }
+        if (c.op == Op::ClipPop) {
+            if (clips.size() > base) clips.pop_back();
+            continue;
+        }
+        if (pd.hidden(c)) continue;
+        const Box b = d.box(c);
+        if (!(x >= b[0] - t && x <= b[2] + t && y >= b[1] - t && y <= b[3] + t)) continue;
+        if (c.op == Op::Path) path(d, c, M);
+        else if (c.op == Op::Instance && c.a < d.mats.size()) walk(pd, c.b, d.mats[c.a].mul(M), depth + 1);
+    }
+    clips.resize(base);
+}
+
+void Snapper::intersections() {
+    for (size_t i = 0; i < segs.size(); ++i)
+        for (size_t j = i + 1; j < segs.size(); ++j) {
+            const SnapSeg &a = segs[i], &b = segs[j];
+            if (std::max(a.x0, a.x1) < std::min(b.x0, b.x1) || std::max(b.x0, b.x1) < std::min(a.x0, a.x1) ||
+                std::max(a.y0, a.y1) < std::min(b.y0, b.y1) || std::max(b.y0, b.y1) < std::min(a.y0, a.y1))
+                continue;
+            const double rx = a.x1 - a.x0, ry = a.y1 - a.y0, sx = b.x1 - b.x0, sy = b.y1 - b.y0;
+            const double den = rx * sy - ry * sx;
+            if (std::fabs(den) <= 1e-12 * (rx * rx + ry * ry + sx * sx + sy * sy)) continue;  // parallel
+            const double qx = b.x0 - a.x0, qy = b.y0 - a.y0;
+            const double ta = (qx * sy - qy * sx) / den, tb = (qx * ry - qy * rx) / den;
+            constexpr double e = 1e-9;
+            if (ta < -e || ta > 1 + e || tb < -e || tb > 1 + e) continue;
+            // pieces of one path joined end to end: a vertex or a curve's joint, not a crossing
+            if (a.owner == b.owner && (ta <= e || ta >= 1 - e) && (tb <= e || tb >= 1 - e)) continue;
+            ia = a.owner, ib = b.owner;
+            offer(LP_SNAP_INTERSECTION, a.x0 + ta * rx, a.y0 + ta * ry);
+        }
+}
+
+Viewport fit(const lp_page_box* b, int width, double zoom) {
+    PageDL pd;
+    pd.box[0] = b->x0, pd.box[1] = b->y0, pd.box[2] = b->x1, pd.box[3] = b->y1;
+    return fitViewport(pd, b->rotate, width, zoom);
+}
+
+}  // namespace
+
+namespace {
+
+const std::vector<MeasureViewport>& pageViewports(const lp_page* pg) {
+    std::call_once(pg->viewportsOnce, [pg] {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        pg->viewports = readViewports(*pg->doc->doc, pg->page.dict);
+    });
+    return pg->viewports;
+}
+
+const char* geoLengthLabel(const std::string& u) {
+    if (u == "KM") return "km";
+    if (u == "FT") return "ft";
+    if (u == "USFT") return "ft (US)";
+    if (u == "MI") return "mi";
+    if (u == "NM") return "nmi";
+    return "m";
+}
+
+const char* geoAreaLabel(const std::string& u) {
+    if (u == "SQKM") return "km\xc2\xb2";
+    if (u == "HA") return "ha";
+    if (u == "A") return "ac";
+    if (u == "SQFT") return "ft\xc2\xb2";
+    if (u == "SQMI") return "mi\xc2\xb2";
+    return "m\xc2\xb2";
+}
+
+bool finitePoints(const double* xy, int n) {
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(xy[i])) return false;
+    return true;
+}
+
+// Page point -> latitude, longitude in a geo viewport (inside the area it is valid in).
+bool pageGeo(const MeasureViewport& v, double x, double y, double& lat, double& lon) {
+    double u, w;
+    v.unit(x, y, u, w);
+    return v.geo.inBounds(u, w) && v.geo.toGeo(u, w, lat, lon);
+}
+
+lp_status measureShape(const lp_page* page, const double* xy, int n, lp_measure* out, bool area) {
+    if (!page || !xy || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or measure size too small");
+    if (n < (area ? 3 : 1) || !finitePoints(xy, n)) return fail(LP_ERR_ARGUMENT, "too few points or a point not finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, xy[0], xy[1]);
+    const MeasureViewport* v = i >= 0 ? &vps[size_t(i)] : nullptr;
+    out->viewport = i;
+    if (v && v->kind == MeasureViewport::Geo) {
+        std::vector<double> ll(size_t(n) * 2);
+        bool ok = true;
+        for (int k = 0; k < n && ok; ++k) {
+            double u, w;
+            v->unit(xy[2 * k], xy[2 * k + 1], u, w);  // beyond the map's bounds too: a line may leave the map
+            ok = v->geo.toGeo(u, w, ll[2 * size_t(k)], ll[2 * size_t(k) + 1]);
+        }
+        if (ok) {
+            out->kind = LP_MEASURE_GEO;
+            if (area) {
+                out->value = geodesicArea(ll, v->geo.a, v->geo.f) / areaUnitSquareMetres(v->geo.areaUnit);
+                out->units = geoAreaLabel(v->geo.areaUnit);
+            } else {
+                double d = 0;
+                for (int k = 1; k < n; ++k)
+                    d += geodesicDistance(ll[2 * size_t(k - 1)], ll[2 * size_t(k - 1) + 1], ll[2 * size_t(k)],
+                                          ll[2 * size_t(k) + 1], v->geo.a, v->geo.f);
+                out->value = d / lengthUnitMetres(v->geo.lengthUnit);
+                out->units = geoLengthLabel(v->geo.lengthUnit);
+            }
+            return LP_OK;
+        }
+    }
+    // Page units, or a scale: y scaled to x's units first.
+    const double ky = v && v->kind == MeasureViewport::Scale && v->y.factor > 0 ? v->y.factor * v->cyx / v->x.factor : 1;
+    double value = 0;
+    if (area) {
+        for (int k = 0; k < n; ++k) {
+            const int j = (k + 1) % n;
+            value += xy[2 * k] * xy[2 * j + 1] * ky - xy[2 * j] * xy[2 * k + 1] * ky;
+        }
+        value = std::fabs(value) / 2;
+    } else {
+        for (int k = 1; k < n; ++k)
+            value += std::hypot(xy[2 * k] - xy[2 * k - 2], (xy[2 * k + 1] - xy[2 * k - 1]) * ky);
+    }
+    if (v && v->kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->value = value * (area ? v->area.factor : v->distance.factor);
+        out->units = area ? v->area.label.c_str() : v->distance.label.c_str();
+    } else {
+        out->value = value;
+        out->units = area ? "pt\xc2\xb2" : "pt";
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+}  // namespace
+
+lp_annots::~lp_annots() { docRelease(doc); }
+lp_text::~lp_text() {
+    if (doc) docRelease(doc);
+}
+lp_attachments::~lp_attachments() { docRelease(doc); }
+
+extern "C" {
+
+uint32_t lp_version(void) { return LEYENDAPDF_VERSION; }
+const char* lp_version_string(void) { return LEYENDAPDF_VERSION_STRING; }
+const char* lp_error_message(void) { return lastError().c_str(); }
+
+/* ---- context ---- */
+
+void lp_context_options_init(lp_context_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
+    if (!out) return fail(LP_ERR_ARGUMENT, "null out");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    auto c = std::make_unique<lp_context>();
+    const int cores = int(std::max(1u, std::thread::hardware_concurrency()));
+    c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
+    if (o && o->font_dir) c->fontDir = o->font_dir;
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::string> files;
+        const std::string dir = c->fontDir.empty() ? std::string("fonts") : c->fontDir;
+        const fs::path root(std::u8string(reinterpret_cast<const char8_t*>(dir.data()), dir.size()));
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e1, e2;
+            const auto size = it->file_size(e1);
+            const auto time = it->last_write_time(e2).time_since_epoch().count();
+            const std::u8string name = it->path().filename().u8string();
+            files.push_back(std::string(name.begin(), name.end()) + ":" + std::to_string(e1 ? 0 : static_cast<unsigned long long>(size)) + ":" +
+                            std::to_string(e2 ? 0 : static_cast<long long>(time)));
+        }
+        std::sort(files.begin(), files.end());
+        for (const std::string& f : files) c->fontsId += f + "\n";
+    }
+    if (o) c->budget = o->cache_budget;
+    if (o && o->disk_cache_dir && *o->disk_cache_dir)
+        c->disk = std::make_unique<leyenda::capi::DiskCache>(o->disk_cache_dir, o->disk_cache_limit);
+    *out = c.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_context_destroy(lp_context* ctx) { ctxRelease(ctx); }
+
+lp_status lp_context_clear_disk_cache(lp_context* ctx) {
+    if (!ctx) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (!ctx->disk) return fail(LP_ERR_UNSUPPORTED, "the context has no disk cache");
+    LP_GUARD_BEGIN
+    ctx->disk->clear();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+uint64_t lp_context_disk_cache_usage(lp_context* ctx) {
+    if (!ctx || !ctx->disk) return 0;
+    try {
+        return ctx->disk->usage();
+    } catch (...) {
+        return 0;
+    }
+}
+
+void lp_context_trim(lp_context* ctx, size_t target) {
+    if (!ctx) return;
+    try {
+        std::vector<lp_document*> docs;
+        {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            for (lp_document* d : ctx->docs) {
+                d->refs.fetch_add(1);
+                docs.push_back(d);
+            }
+        }
+        for (lp_document* d : docs) {
+            {
+                std::unique_lock<std::shared_mutex> lk(d->use);
+                d->images->trim(target);
+            }
+            d->fonts->trim(target);
+            docRelease(d);
+        }
+    } catch (...) {
+    }
+}
+
+/* ---- document ---- */
+
+void lp_reader_init(lp_reader* r) {
+    if (!r) return;
+    std::memset(r, 0, sizeof *r);
+    r->size = sizeof *r;
+}
+
+lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open_options* o, lp_document** out) {
+    if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    const char* password = o ? o->password : nullptr;
+    Progress pr = progressOf(o);
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+    std::string err;
+    FileStamp stamp;
+    stamp.kind = FileStamp::Path;
+    stamp.path = path;
+    if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
+    auto src = mapFile(path, err);
+    if (!src) return fail(LP_ERR_IO, err.c_str());
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr);
+    if (s == LP_OK) (*out)->file = std::move(stamp);
+    return s;
+    LP_GUARD_END
+}
+
+lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* o, lp_document** out) {
+    if (!ctx || fd < 0 || !out) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    const char* password = o ? o->password : nullptr;
+    Progress pr = progressOf(o);
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+    std::string err;
+    auto src = mapFd(fd, err);
+#ifdef _WIN32
+    if (!src) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+#else
+    if (!src) return fail(LP_ERR_IO, err.c_str());
+#endif
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr);
+#ifndef _WIN32
+    if (s == LP_OK) {
+        FileStamp& f = (*out)->file;
+        f.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        f.kind = FileStamp::Descriptor;
+        if (f.fd < 0 || readStamp(f, f) != LP_FILE_UNCHANGED) f.kind = FileStamp::None;
+    }
+#endif
+    return s;
+    LP_GUARD_END
+}
+
+lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t length, const lp_open_options* o,
+                                  void (*release)(void*), void* user, lp_document** out) {
+    if (!ctx || (!data && length) || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    Progress pr = progressOf(o);
+    lp_status s = pr.cancelled() ? fail(LP_ERR_CANCELLED, "cancelled")
+                                 : openSource(ctx, borrowMemory(static_cast<const uint8_t*>(data), length),
+                                              o ? o->password : nullptr, out, &pr);
+    if (s != LP_OK) {
+        if (release) release(user);
+        return s;
+    }
+    (*out)->release = release;
+    (*out)->releaseUser = user;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const lp_open_options* o, lp_document** out) {
+    if (!ctx || !sized(r) || !r->read || !out || (o && !sized(o))) {
+        if (r && r->close) r->close(r->user);
+        return fail(LP_ERR_ARGUMENT, "null argument or reader or options size too small");
+    }
+    struct Closer {
+        const lp_reader* r;
+        ~Closer() { if (r->close) r->close(r->user); }
+    } closer{r};
+    LP_GUARD_BEGIN
+    if (r->length > uint64_t(SIZE_MAX)) return fail(LP_ERR_MEMORY, "document larger than memory");
+    const size_t n = size_t(r->length);
+    Progress pr = progressOf(o);
+    std::unique_ptr<uint8_t[]> buf(n ? new uint8_t[n] : nullptr);
+    constexpr size_t kAsk = size_t(4) << 20;  // bytes asked for at a time, between progress reports
+    for (size_t at = 0; at < n;) {
+        if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+        pr.report(kStageRead, at, n);
+        const size_t want = pr.wanted() || (o && o->cancel) ? std::min(kAsk, n - at) : n - at;
+        const size_t got = r->read(r->user, at, buf.get() + at, want);
+        if (got == 0 || got > want) return fail(LP_ERR_IO, "reader failed");
+        at += got;
+    }
+    if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
+    pr.report(kStageRead, n, n, true);
+    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr);
+    LP_GUARD_END
+}
+
+void lp_document_close(lp_document* doc) { docRelease(doc); }
+
+struct lp_loader {
+    lp_context* ctx = nullptr;
+    std::shared_ptr<PartialSource> src;
+};
+
+lp_status lp_loader_create(lp_context* ctx, uint64_t length, lp_loader** out) {
+    if (!ctx || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_loader>();
+    l->src = PartialSource::create(length);
+    if (!l->src) return fail(LP_ERR_MEMORY, "document larger than memory");
+    l->ctx = ctx;
+    ctx->refs.fetch_add(1);
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_loader_destroy(lp_loader* l) {
+    if (!l) return;
+    lp_context* ctx = l->ctx;
+    delete l;
+    ctxRelease(ctx);
+}
+
+lp_status lp_loader_add(lp_loader* l, uint64_t offset, const void* data, size_t count) {
+    if (!l || (!data && count)) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (!l->src->add(offset, static_cast<const uint8_t*>(data), count))
+        return fail(LP_ERR_ARGUMENT, "bytes beyond the end of the file");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_loader_needed(lp_loader* l, lp_byte_range* out, size_t max) {
+    if (!l) return 0;
+    try {
+        const auto w = l->src->wanted();
+        for (size_t i = 0; i < w.size() && i < max && out; ++i) out[i] = {w[i].first, w[i].second};
+        return w.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+uint64_t lp_loader_received(lp_loader* l) { return l ? l->src->received() : 0; }
+
+lp_status lp_loader_open(lp_loader* l, const char* password, lp_document** out) {
+    if (!l || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return openSource(l->ctx, shareSource(l->src), password, out);
+    LP_GUARD_END
+}
+
+lp_status lp_document_page_ready(lp_document* d, int index) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_document_info_init(lp_document_info* i) {
+    if (!i) return;
+    std::memset(i, 0, sizeof *i);
+    i->size = sizeof *i;
+}
+
+lp_status lp_document_get_info(lp_document* d, lp_document_info* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    LP_GUARD_BEGIN
+    Document& doc = *d->doc;
+    out->page_count = int(std::min<size_t>(doc.pageCount(), size_t(INT32_MAX)));
+    out->pages_complete = doc.pagesComplete();
+    out->encrypted = doc.encrypted();
+    out->repaired = doc.repaired();
+    out->permissions = -1;
+    if (doc.encrypted() && doc.trailer().t == ObjType::Dct) {
+        if (const Obj* e = doc.trailer().d->get("Encrypt"))
+            if (const Dict* ed = doc.dictOf(*e))
+                if (const Obj* p = ed->get("P")) out->permissions = int32_t(int64_t(doc.resolve(*p).num(-1)));
+    }
+    out->pdf_version = doc.version();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_viewer_prefs_init(lp_viewer_prefs* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+}
+
+lp_status lp_document_viewer_prefs(lp_document* d, lp_viewer_prefs* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or prefs size too small");
+    LP_GUARD_BEGIN
+    const uint32_t size = out->size;
+    std::memset(out, 0, sizeof *out);
+    out->size = size;
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    Document& doc = *d->doc;
+    const Dict* cat = doc.catalog();
+    if (!cat) return LP_OK;
+    auto name = [&](const Dict* dict, const char* key) -> std::string {
+        const Obj* o = dict ? dict->get(key) : nullptr;
+        if (!o) return {};
+        const Obj& r = doc.resolve(*o);
+        return r.t == ObjType::Name ? std::string(r.str()) : std::string();
+    };
+    static const std::pair<const char*, int> layouts[] = {
+        {"SinglePage", LP_PAGE_LAYOUT_SINGLE_PAGE},        {"OneColumn", LP_PAGE_LAYOUT_ONE_COLUMN},
+        {"TwoColumnLeft", LP_PAGE_LAYOUT_TWO_COLUMN_LEFT}, {"TwoColumnRight", LP_PAGE_LAYOUT_TWO_COLUMN_RIGHT},
+        {"TwoPageLeft", LP_PAGE_LAYOUT_TWO_PAGE_LEFT},     {"TwoPageRight", LP_PAGE_LAYOUT_TWO_PAGE_RIGHT}};
+    static const std::pair<const char*, int> modes[] = {
+        {"UseNone", LP_PAGE_MODE_NONE},           {"UseOutlines", LP_PAGE_MODE_OUTLINES},
+        {"UseThumbs", LP_PAGE_MODE_THUMBNAILS},   {"FullScreen", LP_PAGE_MODE_FULL_SCREEN},
+        {"UseOC", LP_PAGE_MODE_LAYERS},           {"UseAttachments", LP_PAGE_MODE_ATTACHMENTS}};
+    const std::string layout = name(cat, "PageLayout"), mode = name(cat, "PageMode");
+    for (auto& [n, v] : layouts)
+        if (layout == n) out->page_layout = v;
+    for (auto& [n, v] : modes)
+        if (mode == n) out->page_mode = v;
+    const Obj* vp = cat->get("ViewerPreferences");
+    const Dict* prefs = vp ? doc.dictOf(*vp) : nullptr;
+    if (prefs) {
+        out->right_to_left = name(prefs, "Direction") == "R2L";
+        auto flag = [&](const char* key) {
+            const Obj* o = prefs->get(key);
+            if (!o) return 0;
+            const Obj& r = doc.resolve(*o);
+            return r.t == ObjType::Bool && r.b ? 1 : 0;
+        };
+        out->display_title = flag("DisplayDocTitle");
+        out->fit_window = flag("FitWindow");
+        out->hide_toolbar = flag("HideToolbar");
+        out->hide_menubar = flag("HideMenubar");
+        out->hide_window_ui = flag("HideWindowUI");
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_complete_pages(lp_document* d) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null document");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    d->doc->completePages();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_page_box_init(lp_page_box* b) {
+    if (!b) return;
+    std::memset(b, 0, sizeof *b);
+    b->size = sizeof *b;
+}
+
+lp_status lp_document_page_box(lp_document* d, int index, lp_page_box* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or box size too small");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    Page p;
+    if (!d->doc->pageBox(size_t(index), p.box, p.rotate))
+        return d->doc->incomplete() ? fail(LP_ERR_PENDING, "the page has not been received yet")
+                                    : fail(LP_ERR_FORMAT, "page not found");
+    boxOf(p, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- stored thumbnails ---- */
+
+namespace {
+
+// The page's /Thumb image, or null.
+const Stream* thumbOf(lp_document* d, int index) {
+    const Page p = d->doc->page(size_t(index));
+    if (!p.dict) return nullptr;
+    const Obj* t = p.dict->get("Thumb");
+    if (!t) return nullptr;
+    const Obj o = d->doc->resolve(*t);
+    return o.t == ObjType::Strm ? o.s : nullptr;
+}
+
+}  // namespace
+
+lp_status lp_document_thumbnail_size(lp_document* d, int index, int* width, int* height) {
+    if (!d || !width || !height) return fail(LP_ERR_ARGUMENT, "null argument");
+    *width = *height = 0;
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    if (const Stream* s = thumbOf(d, index)) {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const ImageEntry* ie = d->images->get(*d->doc, s);
+        if (ie && !ie->unsupported && !ie->stencil) {
+            *width = ie->w;
+            *height = ie->h;
+        }
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
+    if (!d || !dst || !dst->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    const Stream* s = thumbOf(d, index);
+    if (!s) return fail(LP_ERR_FORMAT, "the page has no thumbnail");
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    ImageEntry* ie = d->images->get(*d->doc, s);
+    if (!ie || ie->unsupported || ie->stencil) return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int W = dst->width, H = dst->height;
+    float need = std::max(float(W) / float(ie->w), float(H) / float(ie->h));
+    while (ie->tiledAt(ie->denomFor(need)) && need > 1.f / 64) need /= 2;
+    const ImageLevel* L = ie->level(need);
+    if (!L || L->w <= 0 || L->h <= 0 || L->px.size() < size_t(L->w) * size_t(L->h))
+        return fail(LP_ERR_FORMAT, "unreadable thumbnail");
+    const int lw = L->w, lh = L->h;
+    const uint32_t* src = L->px.data();
+    const bool bgra = isBgra(dst->format), up = lw <= W && lh <= H;
+    uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    for (int y = 0; y < H; ++y) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+        for (int x = 0; x < W; ++x) {
+            uint32_t sum[4] = {0, 0, 0, 0};
+            uint32_t n = 0;
+            if (up) {  // bilinear between sample centres
+                const float sx = std::clamp((float(x) + 0.5f) * float(lw) / float(W) - 0.5f, 0.f, float(lw - 1));
+                const float sy = std::clamp((float(y) + 0.5f) * float(lh) / float(H) - 0.5f, 0.f, float(lh - 1));
+                const int x0 = int(sx), y0 = int(sy), x1 = std::min(x0 + 1, lw - 1), y1 = std::min(y0 + 1, lh - 1);
+                const uint32_t fx = uint32_t((sx - float(x0)) * 256), fy = uint32_t((sy - float(y0)) * 256);
+                const uint32_t w4[4] = {(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy};
+                const uint32_t q[4] = {src[size_t(y0) * lw + x0], src[size_t(y0) * lw + x1], src[size_t(y1) * lw + x0],
+                                       src[size_t(y1) * lw + x1]};
+                for (int k = 0; k < 4; ++k)
+                    for (int c = 0; c < 4; ++c) sum[c] += (q[k] >> (8 * c) & 0xff) * w4[k];
+                n = 65536;
+            } else {  // the average of the samples under the pixel
+                const int x0 = int(int64_t(x) * lw / W), x1 = std::max(x0 + 1, int(int64_t(x + 1) * lw / W));
+                const int y0 = int(int64_t(y) * lh / H), y1 = std::max(y0 + 1, int(int64_t(y + 1) * lh / H));
+                for (int yy = y0; yy < y1; ++yy)
+                    for (int xx = x0; xx < x1; ++xx) {
+                        const uint32_t v = src[size_t(yy) * lw + xx];
+                        for (int c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xff;
+                    }
+                n = uint32_t((x1 - x0) * (y1 - y0));
+            }
+            const uint32_t a = (sum[3] + n / 2) / n;
+            uint32_t out = 0xff000000u;
+            for (int c = 0; c < 3; ++c) {  // over white
+                const uint32_t v = (sum[c] + n / 2) / n;
+                out |= ((v * a + 255 * (255 - a) + 127) / 255) << (8 * c);
+            }
+            row[x] = out;
+        }
+        if (bgra) swapRB(reinterpret_cast<uint8_t*>(row), W);
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- repair report ---- */
+
+static_assert(size_t(LP_REPAIR_DUPLICATE_OBJECT) == kRepairKinds &&
+              LP_REPAIR_XREF_REBUILT == 1 + int(Repair::XrefRebuilt) &&
+              LP_REPAIR_STREAM_DATA == 1 + int(Repair::StreamData));
+static_assert(uint32_t(LP_PROBLEM_CONTENT_SYNTAX) == kProblemSyntax &&
+              uint32_t(LP_PROBLEM_MISSING_RESOURCE) == kProblemResource &&
+              uint32_t(LP_PROBLEM_STREAM_DATA) == kProblemStreamData &&
+              uint32_t(LP_PROBLEM_MISSING_CONTENT) == kProblemMissingContent &&
+              uint32_t(LP_PROBLEM_IMAGE) == kProblemImage && uint32_t(LP_PROBLEM_FONT) == kProblemFont);
+
+int lp_document_repairs(lp_document* d, lp_repair* out, int cap) {
+    if (!d) return 0;
+    int n = 0;
+    for (size_t i = 0; i < kRepairKinds; ++i) {
+        const uint32_t count = d->doc->repairCount(Repair(i));
+        if (count == 0) continue;
+        if (out && n < cap) {
+            out[n].code = lp_repair_code(i + 1);
+            out[n].count = count;
+        }
+        ++n;
+    }
+    return n;
+}
+
+/* ---- cancellation ---- */
+
+lp_status lp_cancel_create(lp_cancel** out) {
+    if (!out) return fail(LP_ERR_ARGUMENT, "null out");
+    LP_GUARD_BEGIN
+    *out = new lp_cancel;
+    return LP_OK;
+    LP_GUARD_END
+}
+void lp_cancel_fire(lp_cancel* c) {
+    if (c) c->fired.store(true);
+}
+void lp_cancel_reset(lp_cancel* c) {
+    if (c) c->fired.store(false);
+}
+void lp_cancel_destroy(lp_cancel* c) { delete c; }
+
+/* ---- page ---- */
+
+void lp_open_options_init(lp_open_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+void lp_load_options_init(lp_load_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->annotations = 1;
+    o->text = 1;
+}
+
+lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_page** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    if (o && (o->intent < LP_INTENT_VIEW || o->intent > LP_INTENT_EXPORT))
+        return fail(LP_ERR_ARGUMENT, "unknown intent");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    auto pg = std::make_unique<lp_page>();
+    pg->intent = o ? o->intent : LP_INTENT_VIEW;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        pg->gen = lp_document_page_generation(d, index);
+        pg->page = d->doc->page(size_t(index));
+        pg->index = index;
+        if (!pg->page.dict) return fail(LP_ERR_FORMAT, "page not found");
+        InterpOptions io;
+        io.fonts = d->fonts.get();
+        io.images = d->images.get();
+        io.color = d->color.get();
+        io.compact = true;
+        io.annotations = !o || o->annotations != LP_ANNOTS_NONE;
+        io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
+        io.intent = pg->intent;
+        pg->annotations = io.annotations;
+        pg->formsOnly = io.formsOnly;
+        io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
+        Progress pr(o ? o->progress : nullptr, o ? o->progress_user : nullptr, io.cancel);
+        if (pr.wanted()) io.progress = &pr;
+        if (!o || o->text) {
+            pg->sink = std::make_unique<TextSink>();
+            io.text = pg->sink.get();
+        }
+        if (!interpretPage(*d->doc, pg->page, pg->pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        buildIndex(pg->pd, pg->ix);
+    }
+    pg->dropped.store(pg->pd.dropped);
+    pg->problems.store(pg->pd.problems);
+    d->refs.fetch_add(1);
+    pg->doc = d;
+    *out = pg.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_page_close(lp_page* page) {
+    if (!page) return;
+    lp_document* d = page->doc;
+    delete page;
+    docRelease(d);
+}
+
+lp_status lp_page_get_box(const lp_page* page, lp_page_box* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or box size too small");
+    boxOf(page->page, out);
+    return LP_OK;
+}
+
+uint32_t lp_page_dropped(const lp_page* page) { return page ? page->dropped.load() : 0; }
+
+uint32_t lp_page_problems(const lp_page* page) { return page ? page->problems.load() : 0; }
+
+/* ---- render ---- */
+
+void lp_render_params_init(lp_render_params* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    p->matrix[0] = p->matrix[3] = 1;
+    p->background = 0xffffffffu;
+    p->paper = 0xffffffu;
+    p->scan_bold = 50;
+    p->overprint = LP_OVERPRINT_AUTO;
+}
+
+void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
+    if (!b || !m || width <= 0) return;
+    const Mat v = fit(b, width, zoom).m;
+    m[0] = v.a, m[1] = v.b, m[2] = v.c, m[3] = v.d, m[4] = v.e, m[5] = v.f;
+}
+
+int lp_region_matrix(const lp_page_box* b, double x0, double y0, double x1, double y1, int width, double m[6]) {
+    if (!b || !m || width <= 0) return 0;
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    if (!(x1 > x0 && y1 > y0) || !std::isfinite(x1 - x0) || !std::isfinite(y1 - y0)) return 0;
+    lp_page_box unit = *b;  // the page's rotation, at 1 px per unit
+    const double pw = std::max(1e-9, std::abs(b->x1 - b->x0)), ph = std::max(1e-9, std::abs(b->y1 - b->y0));
+    const bool side = (b->rotate / 90) % 2 != 0;
+    const Mat r = fit(&unit, int(std::clamp(std::ceil(side ? ph : pw), 1.0, 1e6)), 0).m;
+    double dx0 = 1e300, dy0 = 1e300, dx1 = -1e300, dy1 = -1e300;
+    for (double x : {x0, x1})
+        for (double y : {y0, y1}) {
+            const double u = r.a * x + r.c * y + r.e, v = r.b * x + r.d * y + r.f;
+            dx0 = std::min(dx0, u), dx1 = std::max(dx1, u), dy0 = std::min(dy0, v), dy1 = std::max(dy1, v);
+        }
+    if (!(dx1 > dx0 && dy1 > dy0)) return 0;
+    const double s = width / (dx1 - dx0);
+    m[0] = r.a * s, m[1] = r.b * s, m[2] = r.c * s, m[3] = r.d * s;
+    m[4] = (r.e - dx0) * s, m[5] = (r.f - dy0) * s;
+    const double h = std::ceil((dy1 - dy0) * s - 1e-6);
+    return h >= 1 && h < 1e7 ? int(h) : 0;
+}
+
+void lp_page_image_init(lp_page_image* i) {
+    if (!i) return;
+    std::memset(i, 0, sizeof *i);
+    i->size = sizeof *i;
+}
+
+int lp_page_image_count(const lp_page* p) { return p ? int(imagesOf(p).size()) : 0; }
+
+lp_status lp_page_get_image(const lp_page* p, int i, lp_page_image* out) {
+    if (!p || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or image size too small");
+    const auto& v = imagesOf(p);
+    if (i < 0 || size_t(i) >= v.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_page::ImageUse& u = v[size_t(i)];
+    const Mat& m = u.m;
+    out->matrix[0] = m.a, out->matrix[1] = m.b, out->matrix[2] = m.c;
+    out->matrix[3] = m.d, out->matrix[4] = m.e, out->matrix[5] = m.f;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (double x : {0.0, 1.0})
+        for (double y : {0.0, 1.0}) {
+            const double u2 = m.a * x + m.c * y + m.e, v2 = m.b * x + m.d * y + m.f;
+            x0 = std::min(x0, u2), x1 = std::max(x1, u2), y0 = std::min(y0, v2), y1 = std::max(y1, v2);
+        }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    out->width = u.w;
+    out->height = u.h;
+    out->stencil = u.stencil;
+    out->mcid = u.mcid;
+    return LP_OK;
+}
+
+void lp_object_info_init(lp_object_info* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->mcid = -1;
+}
+
+lp_status lp_page_object_at(const lp_page* page, double x, double y, double tol, lp_object_info* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(tol >= 0) || !std::isfinite(tol))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and tolerance >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->mcid = -1;
+    LP_GUARD_BEGIN
+    const PageDL& pd = page->pd;
+    PathScratch ps;
+    ObjectHit hit;
+    objectAt(pd, 0, Mat{}, x, y, tol, 0, nullptr, -1, ps, hit);
+    if (!hit.cmd) return LP_OK;
+    const Cmd& c = *hit.cmd;
+    auto argb = [](uint32_t abgr) { return (abgr & 0xff00ff00u) | (abgr & 0xffu) << 16 | (abgr >> 16 & 0xffu); };
+    out->kind = hit.kind;
+    out->layer = hit.layer;
+    out->mcid = hit.mcid;
+    const Box b = hit.dl->box(c);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int i = 0; i < 4; ++i) {
+        const double u = b[i & 1 ? 2 : 0], v = b[i & 2 ? 3 : 1];
+        const double px = hit.m.a * u + hit.m.c * v + hit.m.e, py = hit.m.b * u + hit.m.d * v + hit.m.f;
+        x0 = std::min(x0, px), x1 = std::max(x1, px), y0 = std::min(y0, py), y1 = std::max(y1, py);
+    }
+    out->x0 = x0, out->y0 = y0, out->x1 = x1, out->y1 = y1;
+    if ((c.op == Op::Path || c.op == Op::Glyphs) && c.paint < pd.paints.size()) {
+        const Paint& p = pd.paints[c.paint];
+        out->filled = (c.flags & kFill) != 0;
+        out->stroked = (c.flags & kStroke) != 0;
+        if (out->filled) out->fill_color = argb(p.fill);
+        if (out->stroked) {
+            out->stroke_color = argb(p.stroke);
+            out->line_width = std::max<double>(p.width, 0) * hit.m.scale();
+        }
+    }
+    if (c.op == Op::Glyphs) {
+        const size_t f = c.b >> 16;
+        if (f < pd.fonts.size() && pd.fonts[f] && !pd.fonts[f]->name().empty()) out->font = pd.fonts[f]->name().c_str();
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_snap_init(lp_snap* s) {
+    if (!s) return;
+    std::memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
+}
+
+lp_status lp_page_snap(const lp_page* page, double x, double y, double radius, unsigned kinds, lp_snap* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or snap size too small");
+    if (!std::isfinite(x) || !std::isfinite(y) || !(radius >= 0) || !std::isfinite(radius))
+        return fail(LP_ERR_ARGUMENT, "x, y must be finite and radius >= 0");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    LP_GUARD_BEGIN
+    Snapper s;
+    s.px = x, s.py = y, s.r = radius;
+    s.kinds = kinds ? kinds : unsigned(LP_SNAP_ALL);
+    s.walk(page->pd, 0, Mat{}, 0);
+    s.intersections();
+    if (s.bestKind) out->kind = s.bestKind, out->x = s.bx, out->y = s.by, out->distance = s.bestDist;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_page_viewport_init(lp_page_viewport* v) {
+    if (!v) return;
+    std::memset(v, 0, sizeof *v);
+    v->size = sizeof *v;
+}
+
+int lp_page_viewport_count(const lp_page* page) {
+    if (!page) return 0;
+    try {
+        return int(pageViewports(page).size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+lp_status lp_page_viewport_get(const lp_page* page, int i, lp_page_viewport* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or viewport size too small");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (i < 0 || size_t(i) >= vps.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const MeasureViewport& v = vps[size_t(i)];
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->x0 = std::min(v.bbox[0], v.bbox[2]), out->x1 = std::max(v.bbox[0], v.bbox[2]);
+    out->y0 = std::min(v.bbox[1], v.bbox[3]), out->y1 = std::max(v.bbox[1], v.bbox[3]);
+    out->name = v.name.c_str();
+    out->kind = v.kind == MeasureViewport::Scale ? LP_MEASURE_SCALE : v.kind == MeasureViewport::Geo ? LP_MEASURE_GEO : LP_MEASURE_NONE;
+    out->ratio = v.ratio.c_str();
+    out->units = "";
+    out->length_units = "";
+    out->area_units = "";
+    if (v.kind == MeasureViewport::Scale) {
+        out->units = v.x.label.c_str();
+        out->length_units = v.distance.label.c_str();
+        out->area_units = v.area.label.c_str();
+    } else if (v.kind == MeasureViewport::Geo) {
+        out->length_units = geoLengthLabel(v.geo.lengthUnit);
+        out->area_units = geoAreaLabel(v.geo.areaUnit);
+    }
+    out->crs = v.geo.crs.c_str();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_page_viewport_at(const lp_page* page, double x, double y) {
+    if (!page) return -1;
+    try {
+        return viewportAt(pageViewports(page), x, y);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void lp_measure_point_init(lp_measure_point* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    p->viewport = -1;
+}
+
+lp_status lp_page_measure_point(const lp_page* page, double x, double y, lp_measure_point* out) {
+    if (!page || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or point size too small");
+    if (!std::isfinite(x) || !std::isfinite(y)) return fail(LP_ERR_ARGUMENT, "x, y must be finite");
+    const uint32_t size = out->size;
+    std::memset(out, 0, size);
+    out->size = size;
+    out->viewport = -1;
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    const int i = viewportAt(vps, x, y);
+    if (i < 0) return LP_OK;
+    out->viewport = i;
+    const MeasureViewport& v = vps[size_t(i)];
+    if (v.kind == MeasureViewport::Scale) {
+        out->kind = LP_MEASURE_SCALE;
+        out->x = (x - v.origin[0]) * v.x.factor;
+        out->y = (y - v.origin[1]) * (v.y.factor > 0 ? v.y.factor : v.x.factor);
+    } else if (v.kind == MeasureViewport::Geo && pageGeo(v, x, y, out->lat, out->lon)) {
+        out->kind = LP_MEASURE_GEO;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_page_geo_to_point(const lp_page* page, int viewport, double lat, double lon, double* x, double* y) {
+    if (!page || !x || !y || !std::isfinite(lat) || !std::isfinite(lon)) return fail(LP_ERR_ARGUMENT, "null or invalid argument");
+    LP_GUARD_BEGIN
+    const std::vector<MeasureViewport>& vps = pageViewports(page);
+    if (viewport < 0 || size_t(viewport) >= vps.size() || vps[size_t(viewport)].kind != MeasureViewport::Geo)
+        return fail(LP_ERR_ARGUMENT, "not a geographic viewport");
+    const MeasureViewport& v = vps[size_t(viewport)];
+    double u, w;
+    if (!v.geo.fromGeo(lat, lon, u, w)) return fail(LP_ERR_ARGUMENT, "the point cannot be placed in this viewport");
+    v.page(u, w, *x, *y);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_measure_init(lp_measure* m) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+    m->viewport = -1;
+}
+
+lp_status lp_page_measure_length(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, false);
+}
+
+lp_status lp_page_measure_area(const lp_page* page, const double* xy, int n, lp_measure* out) {
+    return measureShape(page, xy, n, out, true);
+}
+
+void lp_content_box_options_init(lp_content_box_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 1;
+    o->threshold = 24;
+    o->min_size = 2;
+}
+
+lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* o, double out[4]) {
+    lp_content_box_options def;
+    lp_content_box_options_init(&def);
+    if (!o) o = &def;
+    if (!page || !out || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!(o->resolution > 0) || !std::isfinite(o->resolution)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0");
+    if (o->threshold < 1 || o->threshold > 255) return fail(LP_ERR_ARGUMENT, "threshold is 1-255");
+    if (!(o->min_size >= 0) || !std::isfinite(o->min_size)) return fail(LP_ERR_ARGUMENT, "min_size must be >= 0");
+    out[0] = out[1] = out[2] = out[3] = 0;
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return LP_ERR_ARGUMENT;
+    const double pw = b.x1 - b.x0, ph = b.y1 - b.y0;
+    if (!(pw > 0 && ph > 0)) return LP_OK;
+    double r = o->resolution;
+    constexpr double kMaxSide = 4096;
+    r = std::min(r, kMaxSide / std::max(pw, ph));
+    const int w = std::max(1, int(std::ceil(pw * r))), h = std::max(1, int(std::ceil(ph * r)));
+    LP_GUARD_BEGIN
+    std::vector<uint32_t> px(size_t(w) * size_t(h));
+    lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    // page units -> pixels, y down, without the page's rotation
+    const double m[6] = {r, 0, 0, -r, -b.x0 * r, b.y1 * r};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.cancel = o->cancel;
+    if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+    std::unordered_map<uint32_t, int> edge;
+    for (int x = 0; x < w; ++x) ++edge[px[size_t(x)]], ++edge[px[size_t(h - 1) * w + size_t(x)]];
+    for (int y = 0; y < h; ++y) ++edge[px[size_t(y) * w]], ++edge[px[size_t(y) * w + size_t(w - 1)]];
+    // The background: the colour most common along the edge; of two as common, the lighter.
+    auto light = [](uint32_t c) { return int(c & 0xff) + int(c >> 8 & 0xff) + int(c >> 16 & 0xff); };
+    uint32_t bg = 0xffffffffu;
+    int most = 0;
+    for (const auto& [c, n] : edge)
+        if (n > most || (n == most && (light(c) > light(bg) || (light(c) == light(bg) && c < bg)))) bg = c, most = n;
+    std::vector<int> rows(size_t(h), 0), cols(size_t(w), 0);
+    const int t = o->threshold;
+    const int minPx = std::max(1, int(std::ceil(o->min_size * r - 1e-9)));
+    for (int y = 0; y < h; ++y) {
+        const uint32_t* row = px.data() + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+            const uint32_t c = row[x];
+            if (c == bg) continue;
+            bool ink = false;
+            for (int k = 0; k < 24 && !ink; k += 8)
+                ink = std::abs(int(c >> k & 0xff) - int(bg >> k & 0xff)) > t;
+            if (ink) ++rows[size_t(y)], ++cols[size_t(x)];
+        }
+    }
+    auto first = [&](const std::vector<int>& v) {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    auto last = [&](const std::vector<int>& v) {
+        for (size_t i = v.size(); i-- > 0;)
+            if (v[i] >= minPx) return int(i);
+        return -1;
+    };
+    const int r0 = first(rows), r1 = last(rows), c0 = first(cols), c1 = last(cols);
+    if (r0 < 0 || c0 < 0) return LP_OK;
+    out[0] = std::max(b.x0, b.x0 + c0 / r);
+    out[2] = std::min(b.x1, b.x0 + (c1 + 1) / r);
+    out[1] = std::max(b.y0, b.y1 - (r1 + 1) / r);
+    out[3] = std::min(b.y1, b.y1 - r0 / r);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_fit_height(const lp_page_box* b, int width) {
+    if (!b || width <= 0) return 0;
+    return std::max(0, fit(b, width, 0).h);
+}
+
+lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitmap* dst) {
+    if (!page || !sized(p) || !dst || !dst->pixels) return fail(LP_ERR_ARGUMENT, "null argument or params size too small");
+    if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    if (p->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL)) return fail(LP_ERR_ARGUMENT, "unknown look");
+    if (p->text_darken < 0 || p->text_darken > 100 || p->contrast < 0 || p->contrast > 100)
+        return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
+    if (p->levels != 0 && (p->levels < 2 || p->levels > 256)) return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
+    if (p->dither != LP_DITHER_ORDERED && p->dither != LP_DITHER_DIFFUSION) return fail(LP_ERR_ARGUMENT, "unknown dither");
+    if (p->night_images < LP_NIGHT_IMAGES_AUTO || p->night_images > LP_NIGHT_IMAGES_KEEP)
+        return fail(LP_ERR_ARGUMENT, "unknown night_images");
+    if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
+    if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
+    for (double v : p->matrix)
+        if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
+    LP_GUARD_BEGIN
+    lp_document* d = page->doc;
+    const bool bgra = isBgra(dst->format);
+    const int w = dst->width, h = dst->height;
+    uint8_t* base = static_cast<uint8_t*>(dst->pixels);
+    ColorLook look;
+    look.night = (p->look & LP_LOOK_NIGHT) != 0;
+    look.paper = p->paper & 0xffffffu;
+    look.textDarken = float(p->text_darken) / 100.f;
+    // Overprint simulated: the page drawn as separations (built on first use, kept with the page).
+    std::shared_ptr<const Separations> seps;
+    if (page->pd.overprint && p->overprint != LP_OVERPRINT_OFF) {
+        bool on = p->overprint == LP_OVERPRINT_ON;
+        if (!on) {
+            int x = d->pdfx.load();
+            if (x < 0) {
+                std::shared_lock<std::shared_mutex> lk(d->use);
+                x = isPdfX(*d->doc) ? 1 : 0;
+                d->pdfx.store(x);
+            }
+            on = x == 1;
+        }
+        if (on) {
+            std::lock_guard<std::mutex> lk(page->sepMu);
+            if (!page->seps) {
+                auto s = std::make_shared<Separations>();
+                InterpOptions io;
+                io.fonts = d->fonts.get();
+                io.images = d->images.get();
+                io.color = d->color.get();
+                io.compact = true;
+                io.annotations = page->annotations;
+                io.formsOnly = page->formsOnly;
+                io.intent = page->intent;
+                io.cancel = p->cancel ? &p->cancel->fired : nullptr;
+                std::shared_lock<std::shared_mutex> ul(d->use);
+                if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
+                page->seps = std::move(s);
+            }
+            seps = page->seps;
+        }
+    }
+    // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead;
+    // so do they on separations, which are drawn in their own colours.
+    ColorLook whole;
+    bool bold = false;
+    if (seps && !look.identity()) {
+        whole = look;
+        whole.textDarken = 0;
+        look = ColorLook{};
+    }
+    if (look.night || (look.paper & 0xffffff) != 0xffffff) {
+        const bool scan = p->night_images != LP_NIGHT_IMAGES_KEEP && isScan(page);
+        if (scan || p->night_images == LP_NIGHT_IMAGES_INVERT) {
+            whole = look;
+            whole.textDarken = 0;
+            look.night = false;
+            look.paper = 0xffffff;
+            bold = scan && whole.night && p->scan_bold > 0;
+        }
+    }
+    if (p->background >> 24) {
+        // 0xAARRGGBB -> RGBA bytes; drawn opaque whatever its alpha, as the page is.
+        const uint32_t bg = look.map(0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
+                                     (p->background & 0xff) << 16);
+        for (int y = 0; y < h; ++y) std::fill_n(reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride), w, bg);
+    } else if (bgra) {
+        for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
+    }
+    Viewport vp;
+    vp.w = w;
+    vp.h = h;
+    vp.m = Mat{p->matrix[0], p->matrix[1], p->matrix[2], p->matrix[3], p->matrix[4], p->matrix[5]};
+    RasterOptions ro;
+    ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
+    ro.thinFull = p->thin_lines == 0;
+    ro.stride = int(dst->stride / 4);
+    ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
+    std::vector<uint8_t> hidden;
+    if (p->layers && p->layers->doc == d && !page->pd.ocgTerms.empty()) {
+        std::vector<uint8_t> state;
+        {
+            std::lock_guard<std::mutex> lk(p->layers->mu);
+            state = p->layers->state;
+        }
+        const Layers& L = *p->layers->l;
+        const Document& doc = *d->doc;
+        const int intent = page->intent;
+        page->pd.ocgState(
+            [&](uint32_t num) {
+                const int i = L.indexOf(num);
+                return i >= 0 && size_t(i) < state.size() ? state[size_t(i)] != 0 : !doc.ocgHidden(num, intent);
+            },
+            hidden);
+        ro.ocgHidden = &hidden;
+    }
+    std::shared_ptr<const Recolor> recolored;
+    if (!look.identity()) {
+        std::lock_guard<std::mutex> lk(page->lookMu);
+        if (!page->look || page->lookKey != look.key()) {
+            page->look = std::make_shared<const Recolor>(recolor(page->pd, look));
+            page->lookKey = look.key();
+        }
+        recolored = page->look;
+        ro.recolor = recolored.get();
+    }
+    RasterStats st;
+    if (bold) {
+        // Drawn with a pixel of margin, so that the widening sees the same neighbours in every tile.
+        const int W2 = w + 2, H2 = h + 2;
+        std::vector<uint32_t> big(size_t(W2) * size_t(H2));
+        for (int y = 0; y < H2; ++y) {
+            const uint32_t* from =
+                reinterpret_cast<const uint32_t*>(base + size_t(std::clamp(y - 1, 0, h - 1)) * dst->stride);
+            uint32_t* to = big.data() + size_t(y) * W2;
+            to[0] = from[0];
+            std::copy(from, from + w, to + 1);
+            to[W2 - 1] = from[w - 1];
+        }
+        Viewport vb = vp;
+        vb.w = W2;
+        vb.h = H2;
+        vb.m.e += 1;
+        vb.m.f += 1;
+        RasterOptions rb = ro;
+        rb.stride = W2;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vb, big.data(), rb, &st);
+            else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
+        }
+        if (!st.cancelled)
+            widenDark(big.data(), W2, H2, W2, reinterpret_cast<uint32_t*>(base), int(dst->stride / 4),
+                      float(p->scan_bold) / 100.f);
+    } else {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
+        else rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
+    }
+    PanelLook panel;
+    panel.contrast = float(p->contrast) / 100.f;
+    panel.colorPanel = (p->look & LP_LOOK_COLOR_PANEL) != 0;
+    panel.levels = p->levels;
+    panel.diffusion = p->dither == LP_DITHER_DIFFUSION;
+    panel.originX = p->dither_x;
+    panel.originY = p->dither_y;
+    if (!st.cancelled && !whole.identity())
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride);
+            for (int x = 0; x < w; ++x) row[x] = whole.map(row[x]);
+        }
+    if (!st.cancelled && p->display && p->display->t)
+        p->display->t->apply(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), ro.threads);
+    if (!st.cancelled) applyPanel(reinterpret_cast<uint32_t*>(base), w, h, int(dst->stride / 4), panel);
+    if (bgra)
+        for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
+    page->dropped.fetch_or(st.dropped);
+    page->problems.fetch_or(st.problems);
+    if (d->ctx->budget) {
+        std::unique_lock<std::shared_mutex> lk(d->use, std::try_to_lock);
+        if (lk.owns_lock() && d->images->bytes() > d->ctx->budget) d->images->trim(d->ctx->budget);
+        if (lk.owns_lock() && seps)  // the planes' images share the budget
+            for (const auto& is : seps->images)
+                if (is->bytes() > d->ctx->budget / seps->images.size()) is->trim(d->ctx->budget / seps->images.size());
+    }
+    if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- display profile ---- */
+
+lp_status lp_display_profile_create(const void* icc, size_t size, lp_display_profile** out) {
+    if (!icc || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    LP_GUARD_BEGIN
+    std::string err;
+    auto t = DisplayTransform::create(static_cast<const uint8_t*>(icc), size, err);
+    if (!t) return fail(LP_ERR_ARGUMENT, err.c_str());
+    *out = new lp_display_profile{std::move(t)};
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_display_profile_destroy(lp_display_profile* p) { delete p; }
+
+const char* lp_display_profile_name(const lp_display_profile* p) { return p && p->t ? p->t->name().c_str() : ""; }
+
+int lp_display_profile_is_srgb(const lp_display_profile* p) { return p && p->t ? p->t->identity() : 1; }
+
+uint32_t lp_display_color(const lp_display_profile* p, uint32_t rgb) {
+    if (!p || !p->t) return rgb & 0xffffff;
+    uint32_t px = 0xff000000u | (rgb >> 16 & 0xff) | (rgb & 0xff00) | (rgb & 0xff) << 16;
+    p->t->apply(&px, 1, 1, 1);
+    return (px & 0xff) << 16 | (px & 0xff00) | (px >> 16 & 0xff);
+}
+
+lp_status lp_display_apply(const lp_display_profile* p, lp_bitmap* b) {
+    if (!p || !b || !b->pixels) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (b->width <= 0 || b->height <= 0 || b->stride % 4 != 0 || b->stride / 4 < size_t(b->width))
+        return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
+    if (b->format < LP_PIXEL_NATIVE || b->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
+    LP_GUARD_BEGIN
+    const bool bgra = isBgra(b->format);
+    const bool pre = b->format == LP_PIXEL_NATIVE || b->format == LP_RGBA8_PREMULTIPLIED || b->format == LP_BGRA8_PREMULTIPLIED;
+    uint8_t* base = static_cast<uint8_t*>(b->pixels);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
+    p->t->applyAny(reinterpret_cast<uint32_t*>(base), b->width, b->height, int(b->stride / 4), pre);
+    if (bgra)
+        for (int y = 0; y < b->height; ++y) swapRB(base + size_t(y) * b->stride, b->width);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+/* ---- text ---- */
+
+}  // extern "C"
+
+namespace {
+
+// The structure tree's tags of a page; null when untagged.
+const LayoutTags* tagsOf(lp_document* d, int page) {
+    std::shared_ptr<const std::vector<LayoutTags>> tags;
+    {
+        std::lock_guard<std::mutex> ck(d->cacheMu);
+        if (!d->tags) {
+            auto built = std::make_shared<std::vector<LayoutTags>>();
+            try {
+                std::shared_lock<std::shared_mutex> lk(d->use);
+                const Structure s = readStructure(*d->doc);
+                if (!s.elements.empty()) *built = layoutTags(s, d->doc->pageCount());
+            } catch (...) {
+                built->clear();
+            }
+            d->tags = std::move(built);
+        }
+        tags = d->tags;
+    }
+    // Alive as long as the document: a replaced vector is kept in 'retired'.
+    return page >= 0 && size_t(page) < tags->size() && !(*tags)[size_t(page)].empty() ? &(*tags)[size_t(page)] : nullptr;
+}
+
+// The page's layout, built on first use; null when it cannot be built.
+const Layout* layoutOf(const lp_text* ct) {
+    lp_text* t = const_cast<lp_text*>(ct);
+    try {
+        std::call_once(t->layoutOnce, [t] {
+            auto lay = std::make_unique<Layout>(*t->t, t->box, t->rotate, t->doc ? tagsOf(t->doc, t->page) : nullptr);
+            t->blockOf.assign(t->t->chars().size(), -1);
+            for (size_t b = 0; b < lay->blocks().size(); ++b) {
+                const LayoutBlock& lb = lay->blocks()[b];
+                for (uint32_t k = lb.first; k < lb.first + lb.count && k < t->blockOf.size(); ++k)
+                    t->blockOf[k] = int32_t(b);
+            }
+            t->layout = std::move(lay);
+        });
+    } catch (...) {
+        return nullptr;
+    }
+    return t->layout.get();
+}
+
+void toQuad(const Quad& q, lp_quad* o) {
+    o->x0 = q.p[0], o->y0 = q.p[1], o->x1 = q.p[2], o->y1 = q.p[3];
+    o->x2 = q.p[4], o->y2 = q.p[5], o->x3 = q.p[6], o->y3 = q.p[7];
+}
+
+// Copies a string out like lp_text_utf8: NUL-terminated, truncated at a character boundary; returns its size.
+size_t copyOut(const std::string& s, char* buf, size_t cap) {
+    if (buf && cap) {
+        size_t n = std::min(s.size(), cap - 1);
+        while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;
+        std::memcpy(buf, s.data(), n);
+        buf[n] = 0;
+    }
+    return s.size();
+}
+
+void toAction(const Action& a, lp_action* o) {
+    static const lp_action_kind kKinds[] = {LP_ACTION_NONE,   LP_ACTION_GOTO,  LP_ACTION_URI,
+                                            LP_ACTION_REMOTE, LP_ACTION_LAUNCH, LP_ACTION_NAMED,
+                                            LP_ACTION_JAVASCRIPT, LP_ACTION_OTHER};
+    static const lp_fit kFits[] = {LP_FIT_NONE, LP_FIT_XYZ,    LP_FIT_PAGE,  LP_FIT_H,    LP_FIT_V,
+                                   LP_FIT_RECT, LP_FIT_BOX,    LP_FIT_BOX_H, LP_FIT_BOX_V};
+    o->kind = kKinds[size_t(a.kind)];
+    o->page = a.dest.page;
+    o->fit = kFits[size_t(a.dest.fit)];
+    o->left = a.dest.left;
+    o->top = a.dest.top;
+    o->right = a.dest.right;
+    o->bottom = a.dest.bottom;
+    o->zoom = a.dest.zoom;
+    o->uri = a.uri.empty() ? nullptr : a.uri.c_str();
+    o->file = a.file.empty() ? nullptr : a.file.c_str();
+    o->name = a.name.empty() ? nullptr : a.name.c_str();
+    o->new_window = a.newWindow;
+}
+
+// /QuadPoints are written in two orders: upper-left, upper-right, lower-left, lower-right (the common one),
+// or counterclockwise from lower-left. The one whose diagonals bisect each other is taken.
+void linkQuad(const double* p, lp_quad* o) {
+    auto mid = [&](int a, int b, int k) { return (p[2 * a + k] + p[2 * b + k]) / 2; };
+    const double z = std::abs(mid(0, 3, 0) - mid(1, 2, 0)) + std::abs(mid(0, 3, 1) - mid(1, 2, 1));
+    const double c = std::abs(mid(0, 2, 0) - mid(1, 3, 0)) + std::abs(mid(0, 2, 1) - mid(1, 3, 1));
+    static const int kZ[4] = {2, 3, 1, 0}, kC[4] = {0, 1, 2, 3};
+    const int* m = c < z ? kC : kZ;
+    double* d = &o->x0;
+    for (int k = 0; k < 4; ++k) {
+        d[2 * k] = p[2 * m[k]];
+        d[2 * k + 1] = p[2 * m[k] + 1];
+    }
+}
+
+bool inQuad(const lp_quad& q, double x, double y) {
+    const double* v = &q.x0;
+    int pos = 0, neg = 0;
+    for (int k = 0; k < 4; ++k) {
+        const double ax = v[2 * k], ay = v[2 * k + 1], bx = v[2 * ((k + 1) % 4)], by = v[2 * ((k + 1) % 4) + 1];
+        const double cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if (cr > 0) ++pos;
+        else if (cr < 0) ++neg;
+    }
+    return pos == 0 || neg == 0;
+}
+
+int64_t fileData(lp_document* d, const EmbeddedFile& f, void* buf, size_t cap) {
+    try {
+        std::vector<uint8_t> data;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            if (!readEmbeddedFile(*d->doc, f, data)) return -1;
+        }
+        if (buf && cap) std::memcpy(buf, data.data(), std::min(cap, data.size()));
+        return int64_t(data.size());
+    } catch (...) {
+        return -1;
+    }
+}
+
+const PageLabels* labelsOf(lp_document* d) {
+    std::lock_guard<std::mutex> ck(d->cacheMu);
+    if (!d->labels) {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        d->labels = std::make_shared<PageLabels>(*d->doc);
+    }
+    return d->labels.get();  // alive as long as the document: a replaced one is kept in 'retired'
+}
+
+SearchOptions searchOptions(const lp_search_options* o) {
+    SearchOptions so;
+    if (o) {
+        so.matchCase = o->match_case != 0;
+        so.diacritics = o->match_diacritics != 0;
+        so.wholeWord = o->whole_word != 0;
+    }
+    return so;
+}
+
+bool inRange(const lp_text* t, int i) { return t && i >= 0 && size_t(i) < t->t->chars().size(); }
+
+}  // namespace
+
+extern "C" {
+
+lp_status lp_page_text(lp_page* page, lp_text** out) {
+    if (!page || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::call_once(page->textOnce, [&] {
+        if (!page->sink) return;
+        page->text = std::make_shared<const TextPage>(*page->sink, &page->pd.ocgHidden);
+        page->sink.reset();
+    });
+    if (!page->text) return fail(LP_ERR_UNSUPPORTED, "page loaded without text");
+    auto t = std::make_unique<lp_text>();
+    t->t = page->text;
+    std::memcpy(t->box, page->page.box, sizeof t->box);
+    t->rotate = page->page.rotate;
+    t->page = page->index;
+    page->doc->refs.fetch_add(1);
+    t->doc = page->doc;
+    *out = t.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_text_close(lp_text* t) { delete t; }
+
+int lp_text_count(const lp_text* t) { return t ? int(std::min<size_t>(t->t->chars().size(), INT32_MAX)) : 0; }
+
+void lp_text_char_init(lp_text_char* c) {
+    if (!c) return;
+    std::memset(c, 0, sizeof *c);
+    c->size = sizeof *c;
+}
+
+lp_status lp_text_get_char(const lp_text* t, int i, lp_text_char* out) {
+    if (!sized(out) || !inRange(t, i)) return fail(LP_ERR_ARGUMENT, "null argument, size too small or index out of range");
+    const TextPage::Char& c = t->t->chars()[size_t(i)];
+    out->code_point = uint32_t(c.u);
+    toQuad(c.q, &out->quad);
+    out->font_size = c.size;
+    out->line = int(c.line);
+    const Layout* lay = layoutOf(t);
+    out->block = lay ? t->blockOf[size_t(i)] : -1;
+    out->flags = (c.flags & kTextInvisible ? LP_CHAR_INVISIBLE : 0) | (c.flags & kTextSynthetic ? LP_CHAR_SYNTHETIC : 0);
+    out->font = c.font;
+    out->mcid = c.mcid;
+    return LP_OK;
+}
+
+size_t lp_text_utf8(const lp_text* t, int i, int count, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        std::string s = t->t->utf8(size_t(i), size_t(count));
+        if (buf && cap) {
+            size_t n = std::min(s.size(), cap - 1);
+            while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) --n;  // whole characters only
+            std::memcpy(buf, s.data(), n);
+            buf[n] = 0;
+        }
+        return s.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lp_text_hit(const lp_text* t, double x, double y, double tol) {
+    if (!t || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    return int(t->t->hit(x, y, std::isfinite(tol) ? std::max(0.0, tol) : 0.0));
+}
+
+int lp_text_word(const lp_text* t, int i, int* first) {
+    if (first) *first = i;
+    if (!inRange(t, i)) return 0;
+    size_t f, n;
+    t->t->word(size_t(i), f, n);
+    if (first) *first = int(f);
+    return int(n);
+}
+
+int lp_text_selection(const lp_text* t, int i, int count, lp_quad* quads, int cap) {
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        std::vector<Quad> q;
+        t->t->selection(size_t(i), size_t(count), q);
+        for (int k = 0; quads && k < cap && size_t(k) < q.size(); ++k) toQuad(q[size_t(k)], &quads[k]);
+        return int(q.size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+void lp_search_options_init(lp_search_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+int lp_text_find(const lp_text* t, const char* query, const lp_search_options* o, int start, int* mi, int* mc) {
+    if (!t || !query || (o && !sized(o))) return 0;
+    try {
+        size_t f, n;
+        if (!t->t->search(utf8ToUtf32(query, std::strlen(query)), searchOptions(o), size_t(std::max(0, start)), f, n))
+            return 0;
+        if (mi) *mi = int(f);
+        if (mc) *mc = int(n);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+}  // extern "C"
+
+namespace {
+
+template <class Found>
+lp_status searchPages(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                      lp_cancel* cancel, Found&& found) {
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    const std::u32string q = utf8ToUtf32(query, std::strlen(query));
+    const SearchOptions so = searchOptions(o);
+    const int n = int(std::min<size_t>(d->doc->pageCount(), INT32_MAX));
+    if (last < 0 || last >= n) last = n - 1;
+    for (int p = std::max(0, first); p <= last; ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        TextSink sink;
+        PageDL pd;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            Page page = d->doc->page(size_t(p));
+            if (!page.dict) continue;
+            InterpOptions io;
+            io.fonts = d->fonts.get();
+            io.images = nullptr;  // text only: images are not decoded
+            io.color = d->color.get();
+            io.compact = true;
+            io.cancel = cancel ? &cancel->fired : nullptr;
+            io.text = &sink;
+            if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        }
+        TextPage tp(sink, &pd.ocgHidden);
+        size_t at = 0, f, k;
+        while (tp.search(q, so, at, f, k)) {
+            if (found(p, tp, f, k)) return LP_OK;
+            at = f + 1;
+        }
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+}  // namespace
+
+extern "C" {
+
+lp_status lp_document_search(lp_document* d, const char* query, const lp_search_options* o, int first, int last,
+                             lp_search_found found, void* user, lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage&, size_t f, size_t k) {
+        return found(user, p, int(f), int(k)) != 0;
+    });
+}
+
+lp_status lp_document_search_snippets(lp_document* d, const char* query, const lp_search_options* o, int first,
+                                      int last, int context, lp_search_snippet_found found, void* user,
+                                      lp_cancel* cancel) {
+    if (!d || !query || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_REQUIRE_WHOLE(d);
+    return searchPages(d, query, o, first, last, cancel, [&](int p, const TextPage& tp, size_t f, size_t k) {
+        size_t at = 0, len = 0;
+        const std::string s = tp.snippet(f, k, size_t(std::max(0, context)), at, len);
+        return found(user, p, int(f), int(k), s.c_str(), int(at), int(len)) != 0;
+    });
+}
+
+
+
+
+// ---------------------------------------------------------------- navigation
+
+void lp_action_init(lp_action* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->page = -1;
+    a->left = a->top = a->right = a->bottom = a->zoom = std::nan("");
+}
+
+void lp_outline_item_init(lp_outline_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+    it->parent = it->next = -1;
+}
+
+void lp_link_init(lp_link* l) {
+    if (!l) return;
+    std::memset(l, 0, sizeof *l);
+    l->size = sizeof *l;
+}
+
+lp_status lp_document_outline(lp_document* d, lp_outline** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto o = std::make_unique<lp_outline>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        o->items = readOutline(*d->doc);
+    }
+    *out = o.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_outline_close(lp_outline* o) { delete o; }
+
+int lp_outline_count(const lp_outline* o) { return o ? int(o->items.size()) : 0; }
+
+lp_status lp_outline_get(const lp_outline* o, int i, lp_outline_item* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const OutlineItem& it = o->items[size_t(i)];
+    out->title = it.title.c_str();
+    out->depth = it.depth;
+    out->parent = it.parent;
+    out->next = it.next;
+    out->child_count = it.children;
+    out->open = it.open;
+    out->bold = it.bold;
+    out->italic = it.italic;
+    for (int k = 0; k < 3; ++k) out->color[k] = it.color[k];
+    return LP_OK;
+}
+
+lp_status lp_outline_action(const lp_outline* o, int i, lp_action* out) {
+    if (!o || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= o->items.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(o->items[size_t(i)].action, out);
+    return LP_OK;
+}
+
+lp_status lp_page_links(const lp_page* pg, lp_links** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_links>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        l->links = readLinks(*pg->doc->doc, pg->page.dict);
+    }
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_links_close(lp_links* l) { delete l; }
+
+int lp_links_count(const lp_links* l) { return l ? int(l->links.size()) : 0; }
+
+lp_status lp_links_get(const lp_links* l, int i, lp_link* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or link size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Link& k = l->links[size_t(i)];
+    out->x0 = k.rect[0];
+    out->y0 = k.rect[1];
+    out->x1 = k.rect[2];
+    out->y1 = k.rect[3];
+    out->quad_count = int(k.quads.size() / 8);
+    return LP_OK;
+}
+
+lp_status lp_links_action(const lp_links* l, int i, lp_action* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    if (i < 0 || size_t(i) >= l->links.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    toAction(l->links[size_t(i)].action, out);
+    return LP_OK;
+}
+
+int lp_links_quads(const lp_links* l, int i, lp_quad* quads, int cap) {
+    if (!l || i < 0 || size_t(i) >= l->links.size()) return 0;
+    const std::vector<double>& q = l->links[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int lp_links_hit(const lp_links* l, double x, double y) {
+    if (!l || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    for (size_t i = l->links.size(); i-- > 0;) {
+        const Link& k = l->links[i];
+        if (k.quads.empty()) {
+            if (x >= k.rect[0] && x <= k.rect[2] && y >= k.rect[1] && y <= k.rect[3]) return int(i);
+            continue;
+        }
+        for (size_t j = 0; j + 8 <= k.quads.size(); j += 8) {
+            lp_quad q;
+            linkQuad(&k.quads[j], &q);
+            if (inQuad(q, x, y)) return int(i);
+        }
+    }
+    return -1;
+}
+
+lp_status lp_document_find_dest(lp_document* d, const char* name, lp_action* out) {
+    if (!d || !name || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or action size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    Action a;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!findDest(*d->doc, name, a.dest)) return fail(LP_ERR_ARGUMENT, "destination not found");
+    }
+    a.kind = ActionKind::GoTo;
+    toAction(a, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+size_t lp_document_page_label(lp_document* d, int index, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        return pl ? copyOut(pl->label(index), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lp_document_page_from_label(lp_document* d, const char* label) {
+    if (!d || !label) return -1;
+    try {
+        const PageLabels* pl = labelsOf(d);
+        if (!pl || pl->empty()) return -1;
+        return pl->find(label, int(std::min<size_t>(d->doc->pageCount(), INT32_MAX)));
+    } catch (...) {
+        return -1;
+    }
+}
+
+size_t lp_document_metadata(lp_document* d, const char* key, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d || !key) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = infoString(*d->doc, key);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+namespace {
+
+// The fingerprint of 'n' bytes read through 'copy(offset, length, out)'.
+void fingerprintOf(uint64_t n, const std::function<void(uint64_t, uint64_t, std::vector<uint8_t>&)>& copy,
+                   char print[65]) {
+    constexpr size_t kEnd = 64 * 1024, kSample = 4096, kSamples = 16;
+    std::vector<uint8_t> in;
+    in.reserve(16 + 2 * kEnd + kSamples * kSample);
+    static const char tag[] = "LPF1";
+    in.insert(in.end(), tag, tag + 4);
+    for (int i = 0; i < 8; ++i) in.push_back(static_cast<uint8_t>(n >> (8 * i)));
+    if (n <= 2 * kEnd + kSamples * kSample) {
+        copy(0, n, in);
+    } else {
+        copy(0, kEnd, in);
+        const uint64_t span = n - 2 * kEnd - kSample;
+        for (size_t i = 0; i < kSamples; ++i) copy(kEnd + span * (2 * i + 1) / (2 * kSamples), kSample, in);
+        copy(n - kEnd, kEnd, in);
+    }
+    uint8_t h[32];
+    crypto::sha256(in.data(), in.size(), h);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) print[2 * i] = hex[h[i] >> 4], print[2 * i + 1] = hex[h[i] & 15];
+    print[64] = 0;
+}
+
+}  // namespace
+
+lp_status lp_document_fingerprint(lp_document* d, char out[65]) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    // The save lock first, as a save takes it before marking the fingerprint stale.
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::lock_guard<std::mutex> lk(d->printMu);
+    if (!d->printValid) {
+        const ByteSource& src = d->doc->source();
+        const uint8_t* p = src.data();
+        const uint64_t base = src.size();
+        const std::string& tail = d->tail;
+        // The file as it is now: the bytes opened, then those this session appended.
+        auto copy = [&](uint64_t at, uint64_t len, std::vector<uint8_t>& in) {
+            for (uint64_t end = at + len; at < end;) {
+                if (at < base) {
+                    const uint64_t k = std::min(end, base) - at;
+                    in.insert(in.end(), p + at, p + at + k);
+                    at += k;
+                } else {
+                    const uint64_t k = end - at;
+                    in.insert(in.end(), tail.begin() + ptrdiff_t(at - base), tail.begin() + ptrdiff_t(at - base + k));
+                    at += k;
+                }
+            }
+        };
+        fingerprintOf(base + tail.size(), copy, d->print);
+        d->printValid = true;
+    }
+    std::memcpy(out, d->print, 65);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// Why the document takes no edits or saves; null when it does.
+// Permission bits (/P) an edit needs: either one.
+constexpr uint32_t kMayAnnotate = 1u << 5, kMayFillForms = 1u << 8;
+constexpr uint32_t kMayModify = 1u << 3, kMayAssemble = 1u << 10;  // pages, outline
+
+// Why the document takes no edits that need 'needs', or (needs 0) no incremental update; null when it does.
+// A damaged file takes edits, saved as a copy (lp_document_save_copy) and not appended to.
+const char* notEditable(lp_document* d, uint32_t needs = 0) {
+    Document& doc = *d->doc;
+    const uint32_t p = uint32_t(doc.permissions());
+    if (needs && !(p & needs))
+        return needs & kMayFillForms ? "the document's permissions do not allow filling in forms"
+                                     : "the document's permissions do not allow changing annotations";
+    if (needs) return nullptr;
+    if (doc.repaired() || doc.repairCount(Repair::XrefDamaged) || doc.repairCount(Repair::XrefOffset) ||
+        doc.repairCount(Repair::Truncated) || doc.startXref() == 0 || doc.trailer().t != ObjType::Dct)
+        return "the file is damaged: an incremental update would not be valid (save a copy)";
+    return nullptr;
+}
+
+std::string randomHex(size_t bytes) {
+    static thread_local std::mt19937_64 rng{std::random_device{}() ^ uint64_t(std::time(nullptr))};
+    static const char hex[] = "0123456789abcdef";
+    std::string s;
+    for (size_t i = 0; i < bytes; ++i) {
+        const unsigned v = unsigned(rng() & 0xff);
+        s += hex[v >> 4];
+        s += hex[v & 15];
+    }
+    return s;
+}
+
+std::string pdfDateNow() {
+    const std::time_t t = std::time(nullptr);
+    std::tm u{};
+#ifdef _WIN32
+    gmtime_s(&u, &t);
+#else
+    gmtime_r(&t, &u);
+#endif
+    char b[96];
+    std::snprintf(b, sizeof b, "D:%04d%02d%02d%02d%02d%02dZ", std::clamp(u.tm_year + 1900, 0, 9999), u.tm_mon + 1,
+                  u.tm_mday, u.tm_hour, u.tm_min, u.tm_sec);
+    return b;
+}
+
+// A literal or hex string's bytes.
+std::string stringBytes(const Obj& o) {
+    std::string t;
+    if (o.t == ObjType::Str) decodeLiteral(o.str(), t);
+    else if (o.t == ObjType::HexStr) decodeHex(o.str(), t);
+    return t;
+}
+
+Obj numArray(std::initializer_list<double> v, std::pmr::memory_resource* mr) {
+    Array* a = newArray(mr);
+    for (double x : v) a->v.push_back(makeReal(x));
+    return makeArray(a);
+}
+
+// The page's annotation references, and where the array lives (its object number; 0: direct or absent).
+std::vector<Obj> pageAnnots(Document& doc, const Dict* page, uint32_t& arrayNum) {
+    std::vector<Obj> out;
+    arrayNum = 0;
+    const Obj* a = page->get("Annots");
+    if (!a) return out;
+    if (a->t == ObjType::Ref) arrayNum = a->ref.num;
+    const Obj av = doc.resolve(*a);
+    if (av.t == ObjType::Arr) out.assign(av.a->v.begin(), av.a->v.end());
+    return out;
+}
+
+// Publishes the page's new annotation array: under its own number when it has one, else in a new object that
+// a new page dictionary points to. Called with the document's edit lock held.
+void setPageAnnots(Document& doc, RefId pageRef, const Dict* page, uint32_t arrayNum, const std::vector<Obj>& refs) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Array* a = newArray(mr);
+    a->v.assign(refs.begin(), refs.end());
+    if (arrayNum) {
+        doc.setObject(arrayNum, makeArray(a));
+        return;
+    }
+    const uint32_t n = doc.newObjectNumber();
+    doc.setObject(n, makeArray(a));
+    Dict* pd = newDict(mr);
+    pd->v.assign(page->v.begin(), page->v.end());
+    dictSet(*pd, "Annots", makeRef(n, 0));
+    doc.setObject(pageRef.num, makeDict(pd));
+}
+
+// The annotation of 'page' named 'id' (/NM): its reference and dictionary.
+// True when the annotation is grouped with the one numbered 'num' (/IRT to it, /RT /Group).
+bool groupedWith(Document& doc, const Dict* ad, uint32_t num) {
+    const Obj* irt = ad ? ad->get("IRT") : nullptr;
+    const Obj* rt = ad ? ad->get("RT") : nullptr;
+    return irt && irt->t == ObjType::Ref && irt->ref.num == num && rt && doc.resolve(*rt).isName("Group");
+}
+
+bool findAnnot(Document& doc, const Dict* page, const char* id, Obj& ref, const Dict*& dict) {
+    uint32_t arrayNum;
+    for (const Obj& r : pageAnnots(doc, page, arrayNum)) {
+        const Dict* ad = doc.dictOf(r);
+        if (!ad) continue;
+        const Obj* nm = ad->get("NM");
+        if (nm && stringBytes(doc.resolve(*nm)) == id) {
+            ref = r;
+            dict = ad;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct InkPoints {
+    std::vector<std::vector<float>> xy, w;  // per stroke: points, and widths (empty: the style width)
+};
+
+// The ink annotation's appearance and dictionary entries, published as new objects; returns the dictionary.
+// Called with the document's edit lock held.
+Dict* buildInk(Document& doc, const InkPoints& pts, const lp_ink_style& st, RefId pageRef, const Dict* base,
+               const std::string& id) {
+    std::pmr::memory_resource* mr = doc.arena();
+    std::vector<InkStroke> strokes(pts.xy.size());
+    for (size_t i = 0; i < pts.xy.size(); ++i)
+        strokes[i] = {pts.xy[i].data(), pts.w[i].empty() ? nullptr : pts.w[i].data(), int(pts.xy[i].size() / 2)};
+    InkStyle is{{st.color[0], st.color[1], st.color[2]}, st.width};
+    const InkAppearance ap = inkAppearance(strokes.data(), int(strokes.size()), is);
+    const double* bb = ap.bbox;
+    auto bytes = [&](const std::string& t) {
+        auto* p = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(t.size(), 1), 1));
+        std::memcpy(p, t.data(), t.size());
+        return p;
+    };
+    // The strokes drawn opaque in a transparency group, composited with the opacity and blend mode as a whole.
+    Dict* inner = newDict(mr);
+    dictSet(*inner, "Type", makeName("XObject", mr));
+    dictSet(*inner, "Subtype", makeName("Form", mr));
+    dictSet(*inner, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    Dict* grp = newDict(mr);
+    dictSet(*grp, "S", makeName("Transparency", mr));
+    dictSet(*inner, "Group", makeDict(grp));
+    const uint32_t innerNum = doc.newObjectNumber();
+    doc.setObject(innerNum, makeStream(inner, bytes(ap.content), ap.content.size(), mr));
+
+    const float a = std::clamp(st.opacity, 0.f, 1.f);
+    Dict* gs = newDict(mr);
+    dictSet(*gs, "CA", makeReal(a));
+    dictSet(*gs, "ca", makeReal(a));
+    dictSet(*gs, "BM", makeName(st.blend == LP_INK_MULTIPLY ? "Multiply" : "Normal", mr));
+    Dict* gsd = newDict(mr);
+    dictSet(*gsd, "G", makeDict(gs));
+    Dict* xo = newDict(mr);
+    dictSet(*xo, "I", makeRef(innerNum, 0));
+    Dict* res = newDict(mr);
+    dictSet(*res, "ExtGState", makeDict(gsd));
+    dictSet(*res, "XObject", makeDict(xo));
+    Dict* outer = newDict(mr);
+    dictSet(*outer, "Type", makeName("XObject", mr));
+    dictSet(*outer, "Subtype", makeName("Form", mr));
+    dictSet(*outer, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    dictSet(*outer, "Resources", makeDict(res));
+    static const std::string kOuter = "/G gs /I Do";
+    const uint32_t outerNum = doc.newObjectNumber();
+    doc.setObject(outerNum, makeStream(outer, bytes(kOuter), kOuter.size(), mr));
+
+    Dict* d = newDict(mr);
+    if (base) d->v.assign(base->v.begin(), base->v.end());
+    dictSet(*d, "Type", makeName("Annot", mr));
+    dictSet(*d, "Subtype", makeName("Ink", mr));
+    dictSet(*d, "Rect", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    Array* list = newArray(mr);
+    Array* wlist = newArray(mr);
+    bool anyWidths = false;
+    for (size_t i = 0; i < pts.xy.size(); ++i) {
+        Array* s1 = newArray(mr);
+        for (float v : pts.xy[i]) s1->v.push_back(makeReal(v));
+        list->v.push_back(makeArray(s1));
+        Array* w1 = newArray(mr);
+        for (float v : pts.w[i]) w1->v.push_back(makeReal(v / st.width));
+        anyWidths = anyWidths || !pts.w[i].empty();
+        wlist->v.push_back(makeArray(w1));
+    }
+    dictSet(*d, "InkList", makeArray(list));
+    // Pen pressure as widths relative to /BS /W, one list per stroke (empty: constant width).
+    if (anyWidths) dictSet(*d, "LPWidths", makeArray(wlist));
+    else if (d->get("LPWidths")) dictSet(*d, "LPWidths", makeArray(newArray(mr)));
+    dictSet(*d, "C", numArray({st.color[0], st.color[1], st.color[2]}, mr));
+    dictSet(*d, "CA", makeReal(a));
+    Dict* bs = newDict(mr);
+    dictSet(*bs, "W", makeReal(st.width));
+    dictSet(*d, "BS", makeDict(bs));
+    if (!d->get("F")) dictSet(*d, "F", makeInt(LP_ANNOT_PRINT));
+    dictSet(*d, "NM", makeString(id, mr));
+    const std::string now = pdfDateNow();
+    dictSet(*d, "M", makeString(now, mr));
+    if (!d->get("CreationDate")) dictSet(*d, "CreationDate", makeString(now, mr));
+    dictSet(*d, "P", makeRef(pageRef.num, pageRef.gen));
+    Dict* apd = newDict(mr);
+    dictSet(*apd, "N", makeRef(outerNum, 0));
+    dictSet(*d, "AP", makeDict(apd));
+    return d;
+}
+
+bool validStyle(const lp_ink_style* st) {
+    return st && st->size >= sizeof(lp_ink_style) && st->width > 0 && std::isfinite(st->width) &&
+           std::isfinite(st->opacity) && std::isfinite(st->color[0]) && std::isfinite(st->color[1]) &&
+           std::isfinite(st->color[2]) && (st->blend == LP_INK_NORMAL || st->blend == LP_INK_MULTIPLY);
+}
+
+// Common checks of an edit of 'page'; on success 'pageRef' and 'dict' are the page's.
+lp_status editTarget(lp_document* d, int page, RefId& pageRef, const Dict*& dict) {
+    if (const char* why = notEditable(d, kMayAnnotate)) return fail(LP_ERR_READ_ONLY, why);
+    if (page < 0 || size_t(page) >= d->pageGenCount.load() || size_t(page) >= d->doc->pageCount())
+        return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageRef(size_t(page), pageRef)) return fail(LP_ERR_UNSUPPORTED, "the page is not an indirect object");
+    dict = d->doc->dictOf(makeRef(pageRef.num, pageRef.gen));
+    if (!dict) return fail(LP_ERR_FORMAT, "page not found");
+    return LP_OK;
+}
+
+constexpr size_t kMaxUndo = 10000;
+
+// One edit, made with the edit lock and saveMu held: kept for undo when committed, otherwise rolled back.
+class EditStep {
+public:
+    EditStep(lp_document* d, std::vector<int> touched) : d_(d), pages(std::move(touched)) { d->doc->beginStep(); }
+    EditStep(const EditStep&) = delete;
+    EditStep& operator=(const EditStep&) = delete;
+    void commit() { ok_ = true; }
+    ~EditStep() {
+        try {
+            std::vector<Document::Prior> priors = d_->doc->endStep();
+            if (priors.empty()) return;
+            if (!ok_) {
+                d_->doc->restore(priors);
+                return;
+            }
+            d_->redo.clear();
+            d_->undo.push_back({std::move(priors), std::move(pages), tree});
+            if (d_->undo.size() > kMaxUndo) d_->undo.erase(d_->undo.begin());
+        } catch (...) {
+        }
+    }
+
+private:
+    lp_document* d_;
+    bool ok_ = false;
+
+public:
+    std::vector<int> pages;
+    bool tree = false;  // see lp_document::Step
+};
+
+void edited(lp_document* d, int page) {
+    if (std::atomic<uint64_t>* g = genOf(d, page)) g->fetch_add(1, std::memory_order_acq_rel);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_ink_style_init(lp_ink_style* st) {
+    if (!st) return;
+    std::memset(st, 0, sizeof *st);
+    st->size = sizeof *st;
+    st->width = 2;
+    st->opacity = 1;
+    st->blend = LP_INK_NORMAL;
+}
+
+lp_status lp_document_add_ink(lp_document* d, int page, const lp_ink_stroke* strokes, int count,
+                              const lp_ink_style* style, char* id, size_t idCap) {
+    if (!d || !strokes || count <= 0 || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    InkPoints pts;
+    for (int i = 0; i < count; ++i) {
+        const lp_ink_stroke& k = strokes[i];
+        if (!k.points || k.count <= 0) return fail(LP_ERR_ARGUMENT, "a stroke without points");
+        pts.xy.emplace_back(k.points, k.points + 2 * size_t(k.count));
+        pts.w.emplace_back();
+        if (k.widths) pts.w.back().assign(k.widths, k.widths + k.count);
+        for (float v : pts.xy.back())
+            if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "a point is not finite");
+    }
+    std::lock_guard<std::mutex> sk(d->saveMu);  // edits and saves one at a time
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = buildInk(doc, pts, *style, pref, nullptr, name);
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, const lp_ink_style* style) {
+    if (!d || !id || !validStyle(style)) return fail(LP_ERR_ARGUMENT, "null argument or bad style");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        const Obj list = ad->get("InkList") ? doc.resolve(*ad->get("InkList")) : Obj();
+        if (!sub || !sub->isName("Ink") || list.t != ObjType::Arr) return fail(LP_ERR_ARGUMENT, "not an ink annotation");
+        const Obj wl = ad->get("LPWidths") ? doc.resolve(*ad->get("LPWidths")) : Obj();
+        InkPoints pts;
+        for (size_t i = 0; i < list.a->v.size(); ++i) {
+            const Obj sv = doc.resolve(list.a->v[i]);
+            if (sv.t != ObjType::Arr) continue;
+            std::vector<float> xy;
+            for (const Obj& v : sv.a->v) xy.push_back(float(doc.resolve(v).num()));
+            if (xy.size() < 2) continue;
+            xy.resize(xy.size() & ~size_t(1));
+            std::vector<float> w;
+            const Obj wv = wl.t == ObjType::Arr && i < wl.a->v.size() ? doc.resolve(wl.a->v[i]) : Obj();
+            if (wv.t == ObjType::Arr && wv.a->v.size() == xy.size() / 2)
+                for (const Obj& v : wv.a->v) w.push_back(float(doc.resolve(v).num()) * style->width);
+            pts.xy.push_back(std::move(xy));
+            pts.w.push_back(std::move(w));
+        }
+        if (pts.xy.empty()) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
+        doc.setObject(ref.ref.num, makeDict(buildInk(doc, pts, *style, pref, ad, id)));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_delete_annot(lp_document* d, int page, const char* id) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        // Its popup goes with it.
+        const Obj* popup = ad->get("Popup");
+        auto same = [](const Obj& a, const Obj& b) {
+            return a.t == ObjType::Ref && b.t == ObjType::Ref && a.ref.num == b.ref.num;
+        };
+        std::vector<Obj> keep;
+        for (const Obj& r : refs) {
+            if (ref.t == ObjType::Ref ? same(r, ref) : doc.dictOf(r) == ad) continue;
+            if (popup && same(r, *popup)) continue;
+            // Annotations grouped with it (a replace's struck-out text) go too.
+            if (ref.t == ObjType::Ref && groupedWith(doc, doc.dictOf(r), ref.ref.num)) continue;
+            keep.push_back(r);
+        }
+        setPageAnnots(doc, pref, pd, arrayNum, keep);
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+struct KindInfo {
+    int kind;
+    MarkupKind core;
+    const char* subtype;
+};
+const KindInfo kMarkupKinds[] = {
+    {LP_MARKUP_HIGHLIGHT, MarkupKind::Highlight, "Highlight"}, {LP_MARKUP_UNDERLINE, MarkupKind::Underline, "Underline"},
+    {LP_MARKUP_STRIKEOUT, MarkupKind::StrikeOut, "StrikeOut"}, {LP_MARKUP_SQUIGGLY, MarkupKind::Squiggly, "Squiggly"},
+    {LP_MARKUP_NOTE, MarkupKind::Note, "Text"},                {LP_MARKUP_FREE_TEXT, MarkupKind::FreeText, "FreeText"},
+    {LP_MARKUP_LINE, MarkupKind::Line, "Line"},                {LP_MARKUP_SQUARE, MarkupKind::Square, "Square"},
+    {LP_MARKUP_CIRCLE, MarkupKind::Circle, "Circle"},          {LP_MARKUP_POLYGON, MarkupKind::Polygon, "Polygon"},
+    {LP_MARKUP_POLYLINE, MarkupKind::PolyLine, "PolyLine"},    {LP_MARKUP_STAMP, MarkupKind::Stamp, "Stamp"},
+    {LP_MARKUP_CARET, MarkupKind::Caret, "Caret"},             {LP_MARKUP_REPLACE, MarkupKind::Caret, "Caret"},
+    {LP_MARKUP_TAPE, MarkupKind::Square, "Square"}};
+
+const KindInfo* kindInfo(int kind) {
+    for (const KindInfo& k : kMarkupKinds)
+        if (k.kind == kind) return &k;
+    return nullptr;
+}
+
+const char* const kLineEnds[] = {"None", "OpenArrow", "ClosedArrow", "Circle", "Square"};
+
+// A text string: PDFDocEncoding-safe ASCII as a literal, anything else as UTF-16BE with a byte order mark.
+Obj textObj(std::string_view utf8, std::pmr::memory_resource* mr) {
+    bool ascii = true;
+    for (char c : utf8) ascii = ascii && static_cast<unsigned char>(c) < 0x80;
+    if (ascii) return makeString(utf8, mr);
+    std::string b = "\xFE\xFF";
+    for (size_t i = 0; i < utf8.size();) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        const int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        uint32_t cp = 0xFFFD;
+        if (len && i + size_t(len) <= utf8.size()) {
+            cp = len == 1 ? c : len == 2 ? c & 0x1F : len == 3 ? c & 0x0F : c & 0x07;
+            for (int k = 1; k < len; ++k) cp = cp << 6 | (static_cast<unsigned char>(utf8[i + size_t(k)]) & 0x3F);
+            i += size_t(len);
+        } else {
+            ++i;
+        }
+        auto unit = [&](uint32_t u) {
+            b += char(u >> 8);
+            b += char(u & 0xFF);
+        };
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            unit(0xD800 + (cp >> 10));
+            unit(0xDC00 + (cp & 0x3FF));
+        } else {
+            unit(cp > 0xFFFF ? 0xFFFD : cp);
+        }
+    }
+    return makeHexString(b, mr);
+}
+
+void dictErase(Dict& d, std::initializer_list<std::string_view> keys) {
+    d.v.erase(std::remove_if(d.v.begin(), d.v.end(),
+                             [&](const auto& e) { return std::find(keys.begin(), keys.end(), e.first) != keys.end(); }),
+              d.v.end());
+}
+
+// The appearance as two forms: the marks drawn opaque in a transparency group, composited with the opacity
+// and blend mode as a whole. Returns the outer form's object number. Called with the edit lock held.
+uint32_t appearanceForms(Document& doc, const std::string& content, const double* bb, float opacity, bool multiply,
+                         bool font) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto bytes = [&](const std::string& t) {
+        auto* p = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(t.size(), 1), 1));
+        std::memcpy(p, t.data(), t.size());
+        return p;
+    };
+    Dict* inner = newDict(mr);
+    dictSet(*inner, "Type", makeName("XObject", mr));
+    dictSet(*inner, "Subtype", makeName("Form", mr));
+    dictSet(*inner, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    Dict* grp = newDict(mr);
+    dictSet(*grp, "S", makeName("Transparency", mr));
+    dictSet(*inner, "Group", makeDict(grp));
+    if (font) {
+        Dict* f = newDict(mr);
+        dictSet(*f, "Type", makeName("Font", mr));
+        dictSet(*f, "Subtype", makeName("Type1", mr));
+        dictSet(*f, "BaseFont", makeName("Helvetica", mr));
+        dictSet(*f, "Encoding", makeName("WinAnsiEncoding", mr));
+        Dict* fonts = newDict(mr);
+        dictSet(*fonts, "Helv", makeDict(f));
+        Dict* res = newDict(mr);
+        dictSet(*res, "Font", makeDict(fonts));
+        dictSet(*inner, "Resources", makeDict(res));
+    }
+    const uint32_t innerNum = doc.newObjectNumber();
+    doc.setObject(innerNum, makeStream(inner, bytes(content), content.size(), mr));
+    const float a = std::isfinite(opacity) ? std::clamp(opacity, 0.f, 1.f) : 1.f;
+    Dict* gs = newDict(mr);
+    dictSet(*gs, "CA", makeReal(a));
+    dictSet(*gs, "ca", makeReal(a));
+    dictSet(*gs, "BM", makeName(multiply ? "Multiply" : "Normal", mr));
+    Dict* gsd = newDict(mr);
+    dictSet(*gsd, "G", makeDict(gs));
+    Dict* xo = newDict(mr);
+    dictSet(*xo, "I", makeRef(innerNum, 0));
+    Dict* res = newDict(mr);
+    dictSet(*res, "ExtGState", makeDict(gsd));
+    dictSet(*res, "XObject", makeDict(xo));
+    Dict* outer = newDict(mr);
+    dictSet(*outer, "Type", makeName("XObject", mr));
+    dictSet(*outer, "Subtype", makeName("Form", mr));
+    dictSet(*outer, "BBox", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    dictSet(*outer, "Resources", makeDict(res));
+    static const std::string kOuter = "/G gs /I Do";
+    const uint32_t outerNum = doc.newObjectNumber();
+    doc.setObject(outerNum, makeStream(outer, bytes(kOuter), kOuter.size(), mr));
+    return outerNum;
+}
+
+bool finiteColour(const float* c) { return std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]); }
+
+// The core description of a markup; false when the C one is not valid.
+bool toSpec(const lp_markup* m, MarkupSpec& s, const KindInfo*& info) {
+    if (!m || m->size < offsetof(lp_markup, intent) || !(info = kindInfo(m->kind))) return false;
+    const bool v2 = m->size >= sizeof(lp_markup);
+    const int intent = v2 ? m->intent : LP_FREE_TEXT_BOX, align = v2 ? m->align : LP_ALIGN_LEFT;
+    if (intent < LP_FREE_TEXT_BOX || intent > LP_FREE_TEXT_CALLOUT || align < LP_ALIGN_LEFT || align > LP_ALIGN_RIGHT)
+        return false;
+    if (!finiteColour(m->color) || (m->has_fill && !finiteColour(m->fill)) || !std::isfinite(m->opacity) ||
+        !std::isfinite(m->width) || m->width < 0 || !std::isfinite(m->font_size))
+        return false;
+    if (m->line_start < 0 || m->line_start > LP_LINE_END_SQUARE || m->line_end < 0 || m->line_end > LP_LINE_END_SQUARE)
+        return false;
+    s.kind = info->core;
+    if (m->quads && m->quad_count > 0) {
+        if (m->quad_count > (1 << 16)) return false;
+        for (int i = 0; i < m->quad_count; ++i) {
+            const double* q = &m->quads[i].x0;
+            // lp_quad: bottom-left, bottom-right, top-right, top-left, as the core takes them.
+            s.quads.insert(s.quads.end(), q, q + 8);
+        }
+    }
+    if (m->points && m->point_count > 0) {
+        if (m->point_count > (1 << 16)) return false;
+        s.points.assign(m->points, m->points + 2 * size_t(m->point_count));
+    }
+    s.rect[0] = std::min(m->x0, m->x1);
+    s.rect[1] = std::min(m->y0, m->y1);
+    s.rect[2] = std::max(m->x0, m->x1);
+    s.rect[3] = std::max(m->y0, m->y1);
+    std::copy(m->color, m->color + 3, s.color);
+    s.width = m->width;
+    s.hasFill = m->has_fill != 0;
+    if (s.hasFill) std::copy(m->fill, m->fill + 3, s.fill);
+    s.lineStart = LineEnd(m->line_start);
+    s.lineEnd = LineEnd(m->line_end);
+    s.fontSize = m->font_size > 0 ? m->font_size : 12;
+    if (m->text) s.text = toWinAnsi(m->text);
+    if (s.kind == MarkupKind::FreeText) {
+        s.intent = FreeTextIntent(intent);
+        s.align = align;
+        if (s.intent == FreeTextIntent::Callout) {
+            if (s.points.size() != 2 && s.points.size() != 4) return false;  // the tip, and a knee
+        } else {
+            s.points.clear();
+        }
+    }
+    if (s.kind == MarkupKind::Caret) {
+        if (s.quads.size() < 8) return false;
+        s.points = caretAfter(&s.quads[s.quads.size() - 8]);
+    }
+    if (m->kind == LP_MARKUP_TAPE) {  // all colour, no border
+        s.hasFill = true;
+        std::copy(m->color, m->color + 3, s.fill);
+        s.width = 0;
+    }
+    return true;
+}
+
+// The annotation's dictionary with its new appearance; 'base' (an existing one) keeps its other entries.
+// Null when the markup cannot be drawn. Called with the edit lock held.
+Dict* buildMarkup(Document& doc, const MarkupSpec& s, const KindInfo& info, const lp_markup& m, RefId pageRef,
+                  const Dict* base, const std::string& id) {
+    MarkupAppearance ap;
+    if (!markupAppearance(s, ap)) return nullptr;
+    std::pmr::memory_resource* mr = doc.arena();
+    const bool tape = m.kind == LP_MARKUP_TAPE;
+    const float opacity = tape ? 1.f : m.opacity;  // tape hides what is under it
+    const uint32_t apNum = appearanceForms(doc, ap.content, ap.bbox, opacity, s.kind == MarkupKind::Highlight,
+                                           ap.usesFont);
+    Dict* d = newDict(mr);
+    if (base) d->v.assign(base->v.begin(), base->v.end());
+    dictErase(*d, {"QuadPoints", "L", "Vertices", "IC", "LE", "DA", "DS", "RC", "AS", "BE", "CL", "RD", "IT", "Q", "Sy", kTapeKey});
+    dictSet(*d, "Type", makeName("Annot", mr));
+    if (tape) dictSet(*d, kTapeKey, makeBool(true));
+    dictSet(*d, "Subtype", makeName(info.subtype, mr));
+    const double* bb = ap.bbox;
+    const bool callout = s.kind == MarkupKind::FreeText && s.intent == FreeTextIntent::Callout;
+    if (!callout && (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Stamp || s.kind == MarkupKind::Square ||
+                     s.kind == MarkupKind::Circle))
+        dictSet(*d, "Rect", numArray({s.rect[0], s.rect[1], s.rect[2], s.rect[3]}, mr));
+    else
+        dictSet(*d, "Rect", numArray({bb[0], bb[1], bb[2], bb[3]}, mr));
+    switch (s.kind) {
+        case MarkupKind::Highlight:
+        case MarkupKind::Underline:
+        case MarkupKind::StrikeOut:
+        case MarkupKind::Squiggly: {
+            // Upper-left, upper-right, lower-left, lower-right: the order most readers expect.
+            Array* a = newArray(mr);
+            for (size_t i = 0; i + 8 <= s.quads.size(); i += 8)
+                for (int k : {3, 2, 0, 1}) {
+                    a->v.push_back(makeReal(s.quads[i + 2 * size_t(k)]));
+                    a->v.push_back(makeReal(s.quads[i + 2 * size_t(k) + 1]));
+                }
+            dictSet(*d, "QuadPoints", makeArray(a));
+            break;
+        }
+        case MarkupKind::Note:
+            dictSet(*d, "Name", makeName("Comment", mr));
+            if (!d->get("Open")) dictSet(*d, "Open", makeBool(false));
+            break;
+        case MarkupKind::FreeText: {
+            char da[128];
+            std::snprintf(da, sizeof da, "/Helv %g Tf %g %g %g rg", double(s.fontSize), double(s.color[0]),
+                          double(s.color[1]), double(s.color[2]));
+            dictSet(*d, "DA", makeString(da, mr));
+            if (s.align) dictSet(*d, "Q", makeInt(s.align));
+            if (s.intent == FreeTextIntent::Typewriter) dictSet(*d, "IT", makeName("FreeTextTypeWriter", mr));
+            if (callout) {
+                dictSet(*d, "IT", makeName("FreeTextCallout", mr));
+                Array* cl = newArray(mr);
+                for (double v : calloutLine(s)) cl->v.push_back(makeReal(v));
+                dictSet(*d, "CL", makeArray(cl));
+                dictSet(*d, "LE", makeName(kLineEnds[int(s.lineStart)], mr));
+                dictSet(*d, "RD", numArray({s.rect[0] - bb[0], s.rect[1] - bb[1], bb[2] - s.rect[2], bb[3] - s.rect[3]}, mr));
+            }
+            break;
+        }
+        case MarkupKind::Caret:
+            dictSet(*d, "Sy", makeName("None", mr));
+            break;
+        case MarkupKind::Line:
+            dictSet(*d, "L", numArray({s.points[0], s.points[1], s.points[2], s.points[3]}, mr));
+            break;
+        case MarkupKind::Polygon:
+        case MarkupKind::PolyLine: {
+            Array* a = newArray(mr);
+            for (double v : s.points) a->v.push_back(makeReal(v));
+            dictSet(*d, "Vertices", makeArray(a));
+            break;
+        }
+        case MarkupKind::Stamp: {
+            std::string name;  // from the first line: "Not Approved" is /NotApproved
+            for (char c : s.text.substr(0, s.text.find('\n')))
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) name += c;
+            dictSet(*d, "Name", makeName(name.empty() ? "Draft" : name, mr));
+            break;
+        }
+        default: break;
+    }
+    if (s.kind == MarkupKind::Line || s.kind == MarkupKind::PolyLine) {
+        Array* le = newArray(mr);
+        le->v.push_back(makeName(kLineEnds[int(s.lineStart)], mr));
+        le->v.push_back(makeName(kLineEnds[int(s.lineEnd)], mr));
+        dictSet(*d, "LE", makeArray(le));
+    }
+    if (s.hasFill) dictSet(*d, "IC", numArray({s.fill[0], s.fill[1], s.fill[2]}, mr));
+    dictSet(*d, "C", numArray({s.color[0], s.color[1], s.color[2]}, mr));
+    dictSet(*d, "CA", makeReal(std::clamp(opacity, 0.f, 1.f)));
+    Dict* bs = newDict(mr);
+    dictSet(*bs, "W", makeReal(s.width));
+    dictSet(*d, "BS", makeDict(bs));
+    // Free text shows its text, which is its /Contents; a caret's text is what to put in; other kinds carry the
+    // comment.
+    if (s.kind == MarkupKind::FreeText || s.kind == MarkupKind::Caret) {
+        if (m.text && *m.text) dictSet(*d, "Contents", textObj(m.text, mr));
+        else dictErase(*d, {"Contents"});
+    } else if (m.contents) {
+        if (*m.contents) dictSet(*d, "Contents", textObj(m.contents, mr));
+        else dictErase(*d, {"Contents"});
+    }
+    if (m.author) dictSet(*d, "T", textObj(m.author, mr));
+    if (!d->get("F")) dictSet(*d, "F", makeInt(LP_ANNOT_PRINT));
+    dictSet(*d, "NM", makeString(id, mr));
+    const std::string now = pdfDateNow();
+    dictSet(*d, "M", makeString(now, mr));
+    if (!d->get("CreationDate")) dictSet(*d, "CreationDate", makeString(now, mr));
+    dictSet(*d, "P", makeRef(pageRef.num, pageRef.gen));
+    Dict* apd = newDict(mr);
+    dictSet(*apd, "N", makeRef(apNum, 0));
+    dictSet(*d, "AP", makeDict(apd));
+    return d;
+}
+
+// The struck-out text of a replace: a strike-out grouped with its caret (an), drawn from the same markup.
+Dict* replaceStrike(Document& doc, const MarkupSpec& spec, const lp_markup& m, RefId pageRef, uint32_t an,
+                    const Dict* base, const std::string& id) {
+    MarkupSpec ss = spec;
+    ss.kind = MarkupKind::StrikeOut;
+    ss.points.clear();
+    ss.text.clear();
+    lp_markup sm = m;
+    sm.kind = LP_MARKUP_STRIKEOUT;
+    sm.text = nullptr;
+    sm.contents = nullptr;
+    Dict* d = buildMarkup(doc, ss, *kindInfo(LP_MARKUP_STRIKEOUT), sm, pageRef, base, id);
+    if (!d) return nullptr;
+    std::pmr::memory_resource* mr = doc.arena();
+    dictSet(*d, "IRT", makeRef(an, 0));
+    dictSet(*d, "RT", makeName("Group", mr));
+    return d;
+}
+
+// A free text annotation's description, read back from its dictionary (to draw it again with other text).
+// 'points' keeps a callout's tip and knee, which m.points then shows.
+void freeTextSpec(Document& doc, const Dict* ad, lp_markup& m, std::vector<float>& points) {
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    auto nums = [&](const char* k, std::vector<double>& out) {
+        out.clear();
+        const Obj* o = ad->get(k);
+        const Obj a = o ? doc.resolve(*o) : Obj();
+        if (a.t == ObjType::Arr)
+            for (const Obj& v : a.a->v) out.push_back(doc.resolve(v).num());
+    };
+    std::vector<double> v, v2;
+    nums("Rect", v);
+    if (v.size() == 4) m.x0 = v[0], m.y0 = v[1], m.x1 = v[2], m.y1 = v[3];
+    nums("C", v);
+    if (v.size() == 3) m.color[0] = float(v[0]), m.color[1] = float(v[1]), m.color[2] = float(v[2]);
+    nums("IC", v);
+    if (v.size() == 3) m.has_fill = 1, m.fill[0] = float(v[0]), m.fill[1] = float(v[1]), m.fill[2] = float(v[2]);
+    if (const Obj* bs = ad->get("BS"); bs && doc.resolve(*bs).t == ObjType::Dct)
+        if (const Obj* w = doc.resolve(*bs).d->get("W")) m.width = float(doc.resolve(*w).num(1));
+    if (const Obj* ca = ad->get("CA")) m.opacity = float(doc.resolve(*ca).num(1));
+    if (const Obj* q = ad->get("Q")) m.align = int(std::clamp(doc.resolve(*q).num(0), 0.0, 2.0));
+    if (const Obj* it = ad->get("IT"); it && doc.resolve(*it).t == ObjType::Name) {
+        const std::string_view itv = doc.resolve(*it).str();
+        if (itv == "FreeTextTypeWriter") m.intent = LP_FREE_TEXT_TYPEWRITER;
+        nums("CL", v2);
+        if (itv == "FreeTextCallout" && (v2.size() == 4 || v2.size() == 6)) {
+            // The tip and knee; the end is placed again on the box, which is the rectangle less /RD.
+            m.intent = LP_FREE_TEXT_CALLOUT;
+            points.assign(v2.begin(), v2.end() - 2);
+            m.points = points.data();
+            m.point_count = int(points.size() / 2);
+            if (const Obj* le = ad->get("LE"); le && doc.resolve(*le).t == ObjType::Name)
+                for (int k = 0; k < 5; ++k)
+                    if (doc.resolve(*le).str() == kLineEnds[k]) m.line_start = k;
+        }
+    }
+    nums("RD", v2);
+    if (v2.size() == 4 && v2[0] >= 0 && v2[1] >= 0 && v2[2] >= 0 && v2[3] >= 0 && v2[0] + v2[2] < m.x1 - m.x0 &&
+        v2[1] + v2[3] < m.y1 - m.y0)
+        m.x0 += v2[0], m.y0 += v2[1], m.x1 -= v2[2], m.y1 -= v2[3];
+    if (const Obj* da = ad->get("DA")) {
+        const std::string t = stringBytes(doc.resolve(*da));
+        const size_t tf = t.find(" Tf");
+        if (tf != std::string::npos) {
+            size_t b = t.rfind(' ', tf - 1);
+            const double size = std::atof(t.c_str() + (b == std::string::npos ? 0 : b + 1));
+            if (size > 0) m.font_size = float(size);
+        }
+    }
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_markup_init(lp_markup* m, int kind) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+    m->kind = kind;
+    m->opacity = 1;
+    m->width = 1;
+    m->font_size = 12;
+    auto rgb = [&](float r, float g, float b) { m->color[0] = r, m->color[1] = g, m->color[2] = b; };
+    switch (kind) {
+        case LP_MARKUP_HIGHLIGHT: rgb(1, 0.9f, 0.2f); break;
+        case LP_MARKUP_UNDERLINE: rgb(0, 0.45f, 0.9f); break;
+        case LP_MARKUP_NOTE: rgb(1, 0.85f, 0.25f); break;
+        case LP_MARKUP_FREE_TEXT: rgb(0, 0, 0); m->width = 0; break;
+        case LP_MARKUP_STAMP: rgb(0.75f, 0.1f, 0.1f); m->width = 2; m->text = "Approved"; break;
+        case LP_MARKUP_CARET:
+        case LP_MARKUP_REPLACE: rgb(0.1f, 0.35f, 0.85f); break;
+        case LP_MARKUP_TAPE: rgb(0.62f, 0.72f, 0.84f); m->width = 0; break;
+        default: rgb(0.85f, 0.1f, 0.1f); break;
+    }
+}
+
+extern "C++" {
+namespace {
+
+// The standard stamps (ISO 32000-2 Table 184): the name, the label shown, the colour.
+struct StandardStamp {
+    const char* name;
+    const char* label;
+    float rgb[3];
+};
+constexpr float kGreen[3] = {0.1f, 0.5f, 0.15f}, kRed[3] = {0.75f, 0.1f, 0.1f}, kBlue[3] = {0.1f, 0.25f, 0.65f};
+#define LP_STAMP(n, l, c) {n, l, {c[0], c[1], c[2]}}
+const StandardStamp kStandardStamps[] = {
+    LP_STAMP("Approved", "Approved", kGreen),
+    LP_STAMP("Experimental", "Experimental", kBlue),
+    LP_STAMP("NotApproved", "Not Approved", kRed),
+    LP_STAMP("AsIs", "As Is", kBlue),
+    LP_STAMP("Expired", "Expired", kRed),
+    LP_STAMP("NotForPublicRelease", "Not For Public Release", kRed),
+    LP_STAMP("Confidential", "Confidential", kRed),
+    LP_STAMP("Final", "Final", kGreen),
+    LP_STAMP("Sold", "Sold", kGreen),
+    LP_STAMP("Departmental", "Departmental", kBlue),
+    LP_STAMP("ForComment", "For Comment", kBlue),
+    LP_STAMP("TopSecret", "Top Secret", kRed),
+    LP_STAMP("Draft", "Draft", kBlue),
+    LP_STAMP("ForPublicRelease", "For Public Release", kGreen),
+};
+#undef LP_STAMP
+
+}  // namespace
+}  // extern "C++"
+
+const char* lp_standard_stamp(int i) {
+    return i >= 0 && size_t(i) < std::size(kStandardStamps) ? kStandardStamps[i].name : nullptr;
+}
+
+int lp_markup_init_stamp(lp_markup* m, const char* name) {
+    lp_markup_init(m, LP_MARKUP_STAMP);
+    if (!m || !name) return 0;
+    for (const StandardStamp& st : kStandardStamps)
+        if (std::strcmp(st.name, name) == 0 || std::strcmp(st.label, name) == 0) {
+            m->text = st.label;
+            std::copy(st.rgb, st.rgb + 3, m->color);
+            return 1;
+        }
+    m->text = name;
+    return 0;
+}
+
+lp_status lp_document_add_markup(lp_document* d, int page, const lp_markup* m, char* id, size_t idCap) {
+    MarkupSpec spec;
+    const KindInfo* info = nullptr;
+    if (!d || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = buildMarkup(doc, spec, *info, *m, pref, nullptr, name);
+        if (!ad) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        if (m->kind == LP_MARKUP_REPLACE) {
+            std::string strike;
+            do strike = "lp-" + randomHex(8);
+            while (strike == name || findAnnot(doc, pd, strike.c_str(), r, found));
+            Dict* sd = replaceStrike(doc, spec, *m, pref, an, nullptr, strike);
+            if (!sd) return fail(LP_ERR_ARGUMENT, "the text to strike out cannot be drawn");
+            const uint32_t sn = doc.newObjectNumber();
+            doc.setObject(sn, makeDict(sd));
+            refs.push_back(makeRef(sn, 0));
+        }
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_markup(lp_document* d, int page, const char* id, const lp_markup* m) {
+    MarkupSpec spec;
+    const KindInfo* info = nullptr;
+    if (!d || !id || !toSpec(m, spec, info)) return fail(LP_ERR_ARGUMENT, "null argument or bad markup");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName(info->subtype)) return fail(LP_ERR_ARGUMENT, "the annotation is of another kind");
+        Dict* nd = buildMarkup(doc, spec, *info, *m, pref, ad, id);
+        if (!nd) return fail(LP_ERR_ARGUMENT, "the markup has too few points or quads, or an empty rectangle");
+        if (m->kind == LP_MARKUP_REPLACE) {
+            // Its struck-out text follows.
+            uint32_t arrayNum;
+            for (const Obj& r : pageAnnots(doc, pd, arrayNum)) {
+                const Dict* sd = doc.dictOf(r);
+                const Obj* st = sd ? sd->get("Subtype") : nullptr;
+                if (r.t != ObjType::Ref || !st || !st->isName("StrikeOut") || !groupedWith(doc, sd, ref.ref.num)) continue;
+                const Obj* nm = sd->get("NM");
+                const std::string sid = nm ? stringBytes(doc.resolve(*nm)) : "lp-" + randomHex(8);
+                Dict* ns = replaceStrike(doc, spec, *m, pref, ref.ref.num, sd, sid);
+                if (!ns) return fail(LP_ERR_ARGUMENT, "the text to strike out cannot be drawn");
+                doc.setObject(r.ref.num, makeDict(ns));
+            }
+        }
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_contents(lp_document* d, int page, const char* id, const char* contents) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        Dict* nd = nullptr;
+        if (sub && sub->isName("FreeText")) {
+            // Its text is what it shows: drawn again.
+            MarkupSpec spec;
+            lp_markup m;
+            std::vector<float> points;
+            freeTextSpec(doc, ad, m, points);
+            m.text = contents ? contents : "";
+            const KindInfo* info = nullptr;
+            if (!toSpec(&m, spec, info) || !(nd = buildMarkup(doc, spec, *info, m, pref, ad, id)))
+                return fail(LP_ERR_FORMAT, "the free text annotation cannot be drawn again");
+        } else {
+            std::pmr::memory_resource* mr = doc.arena();
+            nd = newDict(mr);
+            nd->v.assign(ad->v.begin(), ad->v.end());
+            dictErase(*nd, {"RC"});  // rich text would show the old comment
+            if (contents && *contents) dictSet(*nd, "Contents", textObj(contents, mr));
+            else dictErase(*nd, {"Contents"});
+            dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+        }
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// Runs 'change' on a copy of an annotation of the page as one undo step; 'change' returns a status other than
+// LP_OK to give up.
+template <class F>
+lp_status changeAnnot(lp_document* d, int page, const char* id, F&& change) {
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        Dict* nd = newDict(doc.arena());
+        nd->v.assign(ad->v.begin(), ad->v.end());
+        if (lp_status st = change(doc, *nd); st != LP_OK) return st;
+        dictSet(*nd, "M", makeString(pdfDateNow(), doc.arena()));
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+}
+
+// The layer (optional content group) of that name, made when the document has none: listed in /OCProperties
+// /OCGs and the default configuration's /Order, visible by default. Called with the edit lock held.
+lp_status layerNamed(Document& doc, const std::string& utf8, Obj& out) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+    const Dict* cat = doc.catalog();
+    if (!cat || !rootRef || rootRef->t != ObjType::Ref) return fail(LP_ERR_FORMAT, "the document has no catalog");
+    const Obj* ocpo = cat->get("OCProperties");
+    const Dict* ocp = ocpo ? doc.dictOf(*ocpo) : nullptr;
+    Array* ocgs = newArray(mr);
+    if (const Obj* g = ocp ? ocp->get("OCGs") : nullptr) {
+        const Obj ga = doc.resolve(*g);
+        if (ga.t == ObjType::Arr) ocgs->v.assign(ga.a->v.begin(), ga.a->v.end());
+    }
+    for (const Obj& e : ocgs->v)
+        if (const Dict* g = doc.dictOf(e); g && e.t == ObjType::Ref) {
+            const Obj* n = g->get("Name");
+            if (n && textString(doc.resolve(*n)) == utf8) {
+                out = e;
+                return LP_OK;
+            }
+        }
+    Dict* g = newDict(mr);
+    dictSet(*g, "Type", makeName("OCG", mr));
+    dictSet(*g, "Name", textObj(utf8, mr));
+    const uint32_t gn = doc.newObjectNumber();
+    doc.setObject(gn, makeDict(g));
+    out = makeRef(gn, 0);
+    ocgs->v.push_back(out);
+    Dict* np = newDict(mr);
+    if (ocp) np->v.assign(ocp->v.begin(), ocp->v.end());
+    dictSet(*np, "OCGs", makeArray(ocgs));
+    const Obj* dco = ocp ? ocp->get("D") : nullptr;
+    const Dict* dc = dco ? doc.dictOf(*dco) : nullptr;
+    Dict* nd = newDict(mr);
+    if (dc) nd->v.assign(dc->v.begin(), dc->v.end());
+    auto append = [&](const char* key, bool make) {
+        const Obj* a = nd->get(key);
+        const Obj av = a ? doc.resolve(*a) : Obj();
+        if (av.t != ObjType::Arr && !make) return;
+        Array* na = newArray(mr);
+        if (av.t == ObjType::Arr) na->v.assign(av.a->v.begin(), av.a->v.end());
+        na->v.push_back(out);
+        dictSet(*nd, key, makeArray(na));
+    };
+    // Shown in the layers panel, after the others; on where groups start off.
+    append("Order", !dc || dc->get("Order") || ocgs->v.size() == 1);
+    const Obj* bs = nd->get("BaseState");
+    if (bs && doc.resolve(*bs).isName("OFF")) append("ON", true);
+    dictSet(*np, "D", makeDict(nd));
+    if (ocpo && ocpo->t == ObjType::Ref) {
+        doc.setObject(ocpo->ref.num, makeDict(np));
+    } else {
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        dictSet(*c, "OCProperties", makeDict(np));
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+    doc.reloadOptionalContent();
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_set_annot_hidden(lp_document* d, int page, const char* id, int hidden) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return changeAnnot(d, page, id, [&](Document& doc, Dict& a) {
+        uint32_t f = 0;
+        if (const Obj* fo = a.get("F")) f = uint32_t(std::clamp(doc.resolve(*fo).num(), 0.0, 4294967295.0));
+        f = hidden ? f | LP_ANNOT_HIDDEN : f & ~uint32_t(LP_ANNOT_HIDDEN);
+        dictSet(a, "F", makeInt(int64_t(f)));
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_layer(lp_document* d, int page, const char* id, const char* layer) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return changeAnnot(d, page, id, [&](Document& doc, Dict& a) {
+        if (!layer || !*layer) {
+            dictErase(a, {"OC"});
+            return LP_OK;
+        }
+        Obj g;
+        if (lp_status st = layerNamed(doc, layer, g); st != LP_OK) return st;
+        dictSet(a, "OC", g);
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+void lp_file_annot_init(lp_file_annot* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->color[0] = 0.1f, f->color[1] = 0.35f, f->color[2] = 0.85f;
+}
+
+extern "C++" {
+namespace {
+
+// A file attachment annotation's dictionary, its file embedded; 'base' (may be null) gives its other entries.
+// Null (the error set) when it cannot be made. Called with the edit lock held.
+Dict* fileAnnotDict(Document& doc, const lp_file_annot* f, RefId pref, const Dict* base, const std::string& name,
+                    lp_status& st, const char* modified = nullptr, const char* created = nullptr) {
+    std::pmr::memory_resource* mr = doc.arena();
+    // The file, compressed.
+    const auto* raw = static_cast<const uint8_t*>(f->data);
+    uLongf zn = compressBound(uLong(f->data_size));
+    std::vector<uint8_t> z(zn);
+    if (compress2(z.data(), &zn, raw ? raw : z.data(), uLong(f->data_size), 6) != Z_OK)
+        return st = fail(LP_ERR_MEMORY, "the file could not be compressed"), nullptr;
+    auto* zb = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(zn, 1), 1));
+    std::memcpy(zb, z.data(), zn);
+    Dict* ef = newDict(mr);
+    dictSet(*ef, "Type", makeName("EmbeddedFile", mr));
+    if (f->mime_type && *f->mime_type) dictSet(*ef, "Subtype", makeName(f->mime_type, mr));
+    dictSet(*ef, "Filter", makeName("FlateDecode", mr));
+    Dict* params = newDict(mr);
+    dictSet(*params, "Size", makeInt(int64_t(f->data_size)));
+    dictSet(*params, "ModDate", makeString(modified && *modified ? modified : pdfDateNow().c_str(), mr));
+    if (created && *created) dictSet(*params, "CreationDate", makeString(created, mr));
+    dictSet(*ef, "Params", makeDict(params));
+    const uint32_t efNum = doc.newObjectNumber();
+    doc.setObject(efNum, makeStream(ef, zb, zn, mr));
+    Dict* efd = newDict(mr);
+    dictSet(*efd, "F", makeRef(efNum, 0));
+    dictSet(*efd, "UF", makeRef(efNum, 0));
+    Dict* fs = newDict(mr);
+    dictSet(*fs, "Type", makeName("Filespec", mr));
+    std::string ascii;  // /F: the name in plain characters; /UF: as it is
+    for (const char* c = f->file_name; *c; ++c) ascii += (static_cast<unsigned char>(*c) < 0x80) ? *c : '_';
+    dictSet(*fs, "F", makeString(ascii, mr));
+    dictSet(*fs, "UF", textObj(f->file_name, mr));
+    if (f->description && *f->description) dictSet(*fs, "Desc", textObj(f->description, mr));
+    dictSet(*fs, "EF", makeDict(efd));
+
+    // The annotation, drawn as its icon.
+    static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
+    MarkupSpec spec;
+    spec.kind = MarkupKind::File;
+    spec.points = {f->x, f->y};
+    spec.icon = FileIcon(f->icon);
+    std::copy(f->color, f->color + 3, spec.color);
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_NOTE);
+    std::copy(f->color, f->color + 3, m.color);
+    m.contents = f->contents;
+    m.author = f->author;
+    const KindInfo info{0, MarkupKind::File, "FileAttachment"};
+    Dict* ad = buildMarkup(doc, spec, info, m, pref, base, name);
+    if (!ad) return st = fail(LP_ERR_ARGUMENT, "the icon cannot be drawn there"), nullptr;
+    dictSet(*ad, "Name", makeName(kIcons[f->icon], mr));
+    dictSet(*ad, "FS", makeDict(fs));
+    return ad;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_add_file_annot(lp_document* d, int page, const lp_file_annot* f, char* id, size_t idCap) {
+    if (!d || !f || f->size < sizeof(lp_file_annot)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised file");
+    if (!f->file_name || !*f->file_name || (!f->data && f->data_size) || f->data_size > (size_t(1) << 30))
+        return fail(LP_ERR_ARGUMENT, "no file name, or no data, or more than 1 GiB");
+    if (f->icon < LP_FILE_ICON_PUSH_PIN || f->icon > LP_FILE_ICON_TAG || !finiteColour(f->color) ||
+        !std::isfinite(f->x) || !std::isfinite(f->y) || std::fabs(f->x) > 14400 || std::fabs(f->y) > 14400)
+        return fail(LP_ERR_ARGUMENT, "bad icon, colour or position");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        lp_status st = LP_OK;
+        Dict* ad = fileAnnotDict(doc, f, pref, nullptr, name, st);
+        if (!ad) return st;
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// The outline as a tree of its items' objects, read in the order and with the cuts of readOutline, so that the
+// indices are those lp_document_outline gives.
+struct OutlineTree {
+    struct Node {
+        uint32_t num = 0;         // its object
+        int parent = -1;
+        std::vector<int> kids;
+        bool open = false;
+        bool cut = false;         // its children are beyond the depth read: kept as they are
+        bool gone = false;        // deleted
+        Dict* fresh = nullptr;    // a new item, not yet written
+    };
+    std::vector<Node> n;
+    std::vector<int> top;
+    uint32_t root = 0;            // the /Outlines object; 0 when there is none, or it is not indirect
+    bool complete = true;         // every item read, each an indirect object
+    std::unordered_map<uint32_t, uint16_t> gens;  // generations of the objects read that are not 0
+    Obj ref(uint32_t num) const {
+        const auto it = gens.find(num);
+        return makeRef(num, it == gens.end() ? 0 : it->second);
+    }
+    // The items in pre-order, as the outline lists them.
+    std::vector<int> order() const {
+        std::vector<int> out;
+        std::vector<int> stack(top.rbegin(), top.rend());
+        while (!stack.empty()) {
+            const int k = stack.back();
+            stack.pop_back();
+            out.push_back(k);
+            stack.insert(stack.end(), n[size_t(k)].kids.rbegin(), n[size_t(k)].kids.rend());
+        }
+        return out;
+    }
+    std::vector<int>& kidsOf(int parent) { return parent < 0 ? top : n[size_t(parent)].kids; }
+    bool within(int k, int ancestor) const {
+        for (; k >= 0; k = n[size_t(k)].parent)
+            if (k == ancestor) return true;
+        return false;
+    }
+};
+
+constexpr size_t kMaxOutlineEdit = 1 << 20;  // as readOutline reads
+
+OutlineTree outlineTree(Document& doc) {
+    OutlineTree t;
+    const Dict* cat = doc.catalog();
+    const Obj* ol = cat ? cat->get("Outlines") : nullptr;
+    const Dict* root = ol ? doc.dictOf(*ol) : nullptr;
+    if (ol && ol->t == ObjType::Ref && root) {
+        t.root = ol->ref.num;
+        if (ol->ref.gen) t.gens[t.root] = ol->ref.gen;
+    }
+    const Obj* first = root ? root->get("First") : nullptr;
+    if (!first) return t;
+    struct Frame {
+        Obj node;
+        int depth, parent;
+    };
+    std::vector<Frame> stack{{*first, 0, -1}};
+    std::unordered_set<const Dict*> seen;
+    seen.insert(root);
+    while (!stack.empty()) {
+        if (t.n.size() >= kMaxOutlineEdit) {
+            t.complete = false;
+            break;
+        }
+        const Frame f = stack.back();
+        stack.pop_back();
+        const Dict* d = doc.dictOf(f.node);
+        if (!d || !seen.insert(d).second) continue;
+        if (f.node.t != ObjType::Ref) t.complete = false;
+        const int k = int(t.n.size());
+        OutlineTree::Node node;
+        node.num = f.node.t == ObjType::Ref ? f.node.ref.num : 0;
+        if (f.node.t == ObjType::Ref && f.node.ref.gen) t.gens[node.num] = f.node.ref.gen;
+        node.parent = f.parent;
+        if (const Obj* c = d->get("Count")) {
+            const Obj cv = doc.resolve(*c);
+            node.open = cv.isNum() && cv.num() > 0;
+        }
+        t.n.push_back(std::move(node));
+        t.kidsOf(f.parent).push_back(k);
+        if (const Obj* nx = d->get("Next")) stack.push_back({*nx, f.depth, f.parent});
+        if (const Obj* ch = d->get("First")) {
+            if (f.depth < 255) stack.push_back({*ch, f.depth + 1, k});
+            else t.n[size_t(k)].cut = true;
+        }
+    }
+    return t;
+}
+
+// Writes the tree's links (/Parent /First /Last /Prev /Next /Count) into the items whose links changed, new items
+// and the /Outlines dictionary, made when there is none. Called with the edit lock held.
+void writeOutline(Document& doc, OutlineTree& t) {
+    std::pmr::memory_resource* mr = doc.arena();
+    if (!t.root) {
+        const Dict* cat = doc.catalog();
+        const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+        if (!cat || !rootRef || rootRef->t != ObjType::Ref) throw std::runtime_error("the document has no catalog");
+        Dict* r = newDict(mr);
+        if (const Obj* ol = cat->get("Outlines"))
+            if (const Dict* old = doc.dictOf(*ol)) r->v.assign(old->v.begin(), old->v.end());
+        dictSet(*r, "Type", makeName("Outlines", mr));
+        t.root = doc.newObjectNumber();
+        doc.setObject(t.root, makeDict(r));
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        dictSet(*c, "Outlines", t.ref(t.root));
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+    for (OutlineTree::Node& x : t.n)
+        if (x.fresh && !x.gone) x.num = doc.newObjectNumber();
+    // Visible descendants: those shown when every open item above them is open.
+    std::vector<int64_t> shown(t.n.size(), 0);
+    const std::vector<int> order = t.order();
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        const OutlineTree::Node& x = t.n[size_t(*it)];
+        for (int c : x.kids) shown[size_t(*it)] += 1 + (t.n[size_t(c)].open ? shown[size_t(c)] : 0);
+    }
+    auto sameRef = [&](const Dict* d, const char* key, uint32_t num) {
+        const Obj* o = d ? d->get(key) : nullptr;
+        return num ? o && o->t == ObjType::Ref && o->ref.num == num && o->ref.gen == t.ref(num).ref.gen : !o;
+    };
+    auto sameInt = [&](const Dict* d, const char* key, bool has, int64_t v) {
+        const Obj* o = d ? d->get(key) : nullptr;
+        if (!has) return !o;
+        if (!o) return false;
+        const Obj ov = doc.resolve(*o);
+        return ov.isNum() && ov.num() == double(v);
+    };
+    auto link = [&](uint32_t self, const Dict* cur, Dict* base, uint32_t parent, const std::vector<int>& kids,
+                    uint32_t prev, uint32_t next, bool hasCount, int64_t count, bool cut) {
+        const uint32_t first = kids.empty() ? 0 : t.n[size_t(kids.front())].num;
+        const uint32_t last = kids.empty() ? 0 : t.n[size_t(kids.back())].num;
+        const bool same = cur && sameRef(cur, "Parent", parent) && sameRef(cur, "Prev", prev) &&
+                          sameRef(cur, "Next", next) &&
+                          (cut || (sameRef(cur, "First", first) && sameRef(cur, "Last", last) &&
+                                   sameInt(cur, "Count", hasCount, count)));
+        if (same && !base) return;
+        Dict* d = base ? base : newDict(mr);
+        if (!base) d->v.assign(cur->v.begin(), cur->v.end());
+        auto put = [&](const char* key, uint32_t num) {
+            if (num) dictSet(*d, key, t.ref(num));
+            else dictErase(*d, {key});
+        };
+        if (parent || self != t.root) put("Parent", parent);
+        put("Prev", prev);
+        put("Next", next);
+        if (!cut) {
+            put("First", first);
+            put("Last", last);
+            if (hasCount) dictSet(*d, "Count", makeInt(count));
+            else dictErase(*d, {"Count"});
+        }
+        doc.setObject(self, makeDict(d));
+    };
+    auto siblings = [&](const std::vector<int>& kids, uint32_t parent) {
+        for (size_t i = 0; i < kids.size(); ++i) {
+            OutlineTree::Node& x = t.n[size_t(kids[i])];
+            const uint32_t prev = i ? t.n[size_t(kids[i - 1])].num : 0;
+            const uint32_t next = i + 1 < kids.size() ? t.n[size_t(kids[i + 1])].num : 0;
+            const int64_t c = shown[size_t(kids[i])];
+            link(x.num, x.fresh ? nullptr : doc.dictOf(t.ref(x.num)), x.fresh, parent, x.kids, prev, next,
+                 !x.kids.empty(), x.open ? c : -c, x.cut);
+        }
+    };
+    int64_t rootCount = 0;
+    for (int c : t.top) rootCount += 1 + (t.n[size_t(c)].open ? shown[size_t(c)] : 0);
+    link(t.root, doc.dictOf(t.ref(t.root)), nullptr, 0, t.top, 0, 0, true, rootCount, false);
+    siblings(t.top, t.root);
+    for (int k : order) siblings(t.n[size_t(k)].kids, t.n[size_t(k)].num);
+}
+
+// Checks and runs an outline edit as one undo step: change(tree) edits the tree (and item dictionaries) and
+// returns LP_OK, or a status to give up with.
+template <class F>
+lp_status editOutline(lp_document* d, F&& change) {
+    LP_REQUIRE_WHOLE(d);
+    if (!(uint32_t(d->doc->permissions()) & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its outline");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        doc.completePages();
+        EditStep step(d, {});
+        OutlineTree t = outlineTree(doc);
+        if (!t.complete) return fail(LP_ERR_UNSUPPORTED, "the outline is too large, or has items that are not objects");
+        if (lp_status st = change(doc, t); st != LP_OK) return st;
+        writeOutline(doc, t);
+        step.commit();
+    }
+    return LP_OK;
+}
+
+// An item's title, style and destination from an edit, into 'd'.
+lp_status outlineFields(lp_document* ld, Document& doc, const lp_outline_edit& e, Dict& d) {
+    std::pmr::memory_resource* mr = doc.arena();
+    if (!finiteColour(e.color) || (e.has_top && !std::isfinite(e.top)))
+        return fail(LP_ERR_ARGUMENT, "a colour or top that is not a number");
+    if (e.title) dictSet(d, "Title", textObj(e.title, mr));
+    const bool black = e.color[0] <= 0 && e.color[1] <= 0 && e.color[2] <= 0;
+    if (black) dictErase(d, {"C"});
+    else dictSet(d, "C", numArray({std::clamp(e.color[0], 0.f, 1.f), std::clamp(e.color[1], 0.f, 1.f),
+                                   std::clamp(e.color[2], 0.f, 1.f)}, mr));
+    const int f = (e.italic ? 1 : 0) | (e.bold ? 2 : 0);
+    if (f) dictSet(d, "F", makeInt(f));
+    else dictErase(d, {"F"});
+    if (e.page >= 0) {
+        RefId pr;
+        if (size_t(e.page) >= doc.pageCount() || size_t(e.page) >= ld->pageGenCount.load())
+            return fail(LP_ERR_ARGUMENT, "page index out of range");
+        if (!doc.pageRef(size_t(e.page), pr)) return fail(LP_ERR_UNSUPPORTED, "the page is not an indirect object");
+        Array* dest = newArray(mr);
+        dest->v.push_back(makeRef(pr.num, pr.gen));
+        if (e.has_top) {
+            dest->v.push_back(makeName("XYZ", mr));
+            dest->v.push_back(Obj());
+            dest->v.push_back(makeReal(e.top));
+            dest->v.push_back(Obj());
+        } else {
+            dest->v.push_back(makeName("Fit", mr));
+        }
+        dictErase(d, {"A", "SE"});
+        dictSet(d, "Dest", makeArray(dest));
+    }
+    return LP_OK;
+}
+
+// Where an item goes: 'parent' an item or -1, 'before' one of its children or -1.
+lp_status outlinePlace(const OutlineTree& t, int parent, int before) {
+    if (parent < -1 || parent >= int(t.n.size())) return fail(LP_ERR_ARGUMENT, "parent out of range");
+    if (parent >= 0 && t.n[size_t(parent)].cut) return fail(LP_ERR_UNSUPPORTED, "the parent is nested too deep");
+    if (before == -1) return LP_OK;
+    const std::vector<int>& kids = parent < 0 ? t.top : t.n[size_t(parent)].kids;
+    if (std::find(kids.begin(), kids.end(), before) == kids.end())
+        return fail(LP_ERR_ARGUMENT, "'before' is not a child of 'parent'");
+    return LP_OK;
+}
+
+void outlineInsert(OutlineTree& t, int k, int parent, int before) {
+    std::vector<int>& kids = t.kidsOf(parent);
+    kids.insert(before < 0 ? kids.end() : std::find(kids.begin(), kids.end(), before), k);
+    t.n[size_t(k)].parent = parent;
+}
+
+void outlineDetach(OutlineTree& t, int k) {
+    std::vector<int>& kids = t.kidsOf(t.n[size_t(k)].parent);
+    kids.erase(std::find(kids.begin(), kids.end(), k));
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_outline_edit_init(lp_outline_edit* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+    e->page = -1;
+}
+
+lp_status lp_document_add_outline_item(lp_document* d, int parent, int before, const lp_outline_edit* e, int* index) {
+    if (!d || !e || e->size < sizeof(lp_outline_edit) || !e->title)
+        return fail(LP_ERR_ARGUMENT, "null argument, uninitialised edit or no title");
+    LP_GUARD_BEGIN
+    int added = -1;
+    lp_status st = editOutline(d, [&](Document& doc, OutlineTree& t) {
+        if (lp_status s2 = outlinePlace(t, parent, before); s2 != LP_OK) return s2;
+        Dict* item = newDict(doc.arena());
+        if (lp_status s2 = outlineFields(d, doc, *e, *item); s2 != LP_OK) return s2;
+        OutlineTree::Node x;
+        x.fresh = item;
+        x.open = e->open != 0;
+        t.n.push_back(std::move(x));
+        const int k = int(t.n.size()) - 1;
+        outlineInsert(t, k, parent, before);
+        const std::vector<int> order = t.order();
+        added = int(std::find(order.begin(), order.end(), k) - order.begin());
+        return LP_OK;
+    });
+    if (st == LP_OK && index) *index = added;
+    return st;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_outline_item(lp_document* d, int index, const lp_outline_edit* e) {
+    if (!d || !e || e->size < sizeof(lp_outline_edit)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised edit");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document& doc, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        const int k = t.order()[size_t(index)];
+        OutlineTree::Node& x = t.n[size_t(k)];
+        const Dict* cur = doc.dictOf(t.ref(x.num));
+        if (!cur) return fail(LP_ERR_FORMAT, "the item is missing");
+        Dict* item = newDict(doc.arena());
+        item->v.assign(cur->v.begin(), cur->v.end());
+        if (lp_status s2 = outlineFields(d, doc, *e, *item); s2 != LP_OK) return s2;
+        x.open = e->open != 0;
+        doc.setObject(x.num, makeDict(item));
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_move_outline_item(lp_document* d, int index, int parent, int before) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document&, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        if (lp_status s2 = outlinePlace(t, parent, before); s2 != LP_OK) return s2;
+        const std::vector<int> order = t.order();
+        const int k = order[size_t(index)];
+        const int p = parent < 0 ? -1 : order[size_t(parent)], b = before < 0 ? -1 : order[size_t(before)];
+        if (p >= 0 && t.within(p, k)) return fail(LP_ERR_ARGUMENT, "an item cannot go under itself");
+        if (b == k) return LP_OK;
+        outlineDetach(t, k);
+        outlineInsert(t, k, p, b);
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_delete_outline_item(lp_document* d, int index) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document&, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        const int k = t.order()[size_t(index)];
+        outlineDetach(t, k);
+        std::vector<int> stack{k};
+        while (!stack.empty()) {
+            const int x = stack.back();
+            stack.pop_back();
+            t.n[size_t(x)].gone = true;
+            stack.insert(stack.end(), t.n[size_t(x)].kids.begin(), t.n[size_t(x)].kids.end());
+        }
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// The widget's look: its size in its own frame, rotation, colours and border (/MK, /BS, /Border).
+
+// The font for a field's appearance: the form's /DR entry when it is a simple font, with its widths; otherwise
+// Helvetica, which the look then names.
+Obj fieldFont(Document& doc, const Dict* form, FieldLook& l, std::pmr::memory_resource* mr) {
+    l.widths = helveticaWidths();
+    const Dict* dr = form ? doc.dictOf(form->get("DR") ? *form->get("DR") : Obj()) : nullptr;
+    const Dict* fonts = dr ? doc.dictOf(dr->get("Font") ? *dr->get("Font") : Obj()) : nullptr;
+    const Obj* fo = fonts ? fonts->get(l.font) : nullptr;
+    const Dict* fd = fo ? doc.dictOf(*fo) : nullptr;
+    const Obj* sub = fd ? fd->get("Subtype") : nullptr;
+    if (fd && sub && (sub->isName("Type1") || sub->isName("TrueType") || sub->isName("MMType1"))) {
+        const Obj* fc = fd->get("FirstChar");
+        const Obj* wa = fd->get("Widths");
+        const Obj ws = wa ? doc.resolve(*wa) : Obj();
+        if (fc && ws.t == ObjType::Arr) {
+            const double first = doc.resolve(*fc).num(-1);
+            if (first >= 0 && first < 256)
+                for (size_t i = 0; i < ws.a->v.size() && size_t(first) + i < 256; ++i) {
+                    const double v = doc.resolve(ws.a->v[i]).num(0);
+                    if (std::isfinite(v) && v > 0 && v < 5000) l.widths[size_t(first) + i] = v / 1000;
+                }
+        }
+        return *fo;
+    }
+    l.font = "Helv";
+    Dict* f = newDict(mr);
+    dictSet(*f, "Type", makeName("Font", mr));
+    dictSet(*f, "Subtype", makeName("Type1", mr));
+    dictSet(*f, "BaseFont", makeName("Helvetica", mr));
+    dictSet(*f, "Encoding", makeName("WinAnsiEncoding", mr));
+    return makeDict(f);
+}
+
+// A form XObject with 'content', in the look's frame turned by 'rotation'. Called with the edit lock held.
+uint32_t fieldForm(Document& doc, const FieldLook& l, int rotation, const std::string& content, const Obj* font) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Dict* x = newDict(mr);
+    dictSet(*x, "Type", makeName("XObject", mr));
+    dictSet(*x, "Subtype", makeName("Form", mr));
+    dictSet(*x, "BBox", numArray({0, 0, l.width, l.height}, mr));
+    if (rotation == 90) dictSet(*x, "Matrix", numArray({0, 1, -1, 0, 0, 0}, mr));
+    else if (rotation == 180) dictSet(*x, "Matrix", numArray({-1, 0, 0, -1, 0, 0}, mr));
+    else if (rotation == 270) dictSet(*x, "Matrix", numArray({0, -1, 1, 0, 0, 0}, mr));
+    if (font) {
+        Dict* fonts = newDict(mr);
+        dictSet(*fonts, makeKey(nameString(l.font), mr), *font);
+        Dict* res = newDict(mr);
+        dictSet(*res, "Font", makeDict(fonts));
+        dictSet(*x, "Resources", makeDict(res));
+    }
+    auto* p = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(content.size(), 1), 1));
+    std::memcpy(p, content.data(), content.size());
+    const uint32_t n = doc.newObjectNumber();
+    doc.setObject(n, makeStream(x, p, content.size(), mr));
+    return n;
+}
+
+size_t utf8Length(std::string_view s) {
+    size_t n = 0;
+    for (char c : s) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+    return n;
+}
+
+std::string utf8Prefix(std::string_view s, size_t chars) {
+    size_t i = 0, n = 0;
+    for (; i < s.size(); ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80 && n++ == chars) break;
+    return std::string(s.substr(0, i));
+}
+
+// Setting a field: the field, the values as stored, for choices the options they select, a button's state.
+struct FieldPlan {
+    const FormField* f = nullptr;
+    std::vector<std::string> values;
+    std::vector<bool> selected;
+    std::string state;
+    bool isButton = false;
+};
+
+lp_status planOne(const FormField* f, const std::vector<std::string>& in, FieldPlan& p) {
+    p.f = f;
+    if (f->type == FormField::Push || f->type == FormField::Signature || f->type == FormField::Unknown)
+        return fail(LP_ERR_UNSUPPORTED, "the field holds no value that can be set");
+    if (f->ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the field is not an indirect object");
+    if (in.size() > 1 && !(f->type == FormField::List && (f->flags & LP_FIELD_MULTISELECT)))
+        return fail(LP_ERR_ARGUMENT, "only a list that allows several selections takes several values");
+
+    // The values as stored, and for choices the options they select.
+    std::vector<std::string>& values = p.values;
+    values = in;
+    std::vector<bool>& selected = p.selected;
+    selected.assign(f->options.size(), false);
+    const bool isButton = p.isButton = f->type == FormField::Checkbox || f->type == FormField::Radio;
+    std::string& state = p.state;
+    state = "Off";
+    if (isButton) {
+        if (!values.empty() && !values[0].empty() && values[0] != "Off") {
+            state = values[0];
+            bool known = false;
+            for (const auto& w : f->widgets) known = known || w.onState == state;
+            const bool bare = f->type == FormField::Checkbox && f->widgets.size() == 1 && f->widgets[0].onState.empty();
+            if (!known && !bare)
+                return fail(LP_ERR_ARGUMENT, "no button of the field has that state");
+        }
+    } else if (f->type == FormField::Combo || f->type == FormField::List) {
+        const bool editable = f->type == FormField::Combo && (f->flags & (1u << 18));
+        for (std::string& v : values) {
+            if (v.empty() && values.size() == 1) break;
+            size_t k = 0;
+            while (k < f->options.size() && f->options[k].exportValue != v) ++k;
+            if (k == f->options.size()) {
+                k = 0;
+                while (k < f->options.size() && f->options[k].display != v) ++k;
+                if (k < f->options.size()) v = f->options[k].exportValue;
+            }
+            if (k < f->options.size()) selected[k] = true;
+            else if (!editable) return fail(LP_ERR_ARGUMENT, "the value is not one of the field's options");
+        }
+        if (values.size() == 1 && values[0].empty()) values.clear();
+    } else if (f->type == FormField::Text) {
+        if (values.empty()) values.emplace_back();
+        if (f->maxLen >= 0 && utf8Length(values[0]) > size_t(f->maxLen))
+            values[0] = utf8Prefix(values[0], size_t(f->maxLen));
+        if (values[0].empty()) values.clear();
+    }
+    return LP_OK;
+}
+
+// Plans every field of that name (a form may repeat one), each checked before any is changed.
+lp_status planField(const std::vector<FormField>& form, const std::string& name, const std::vector<std::string>& in,
+                    std::vector<FieldPlan>& plans) {
+    const size_t n0 = plans.size();
+    for (const FormField& x : form)
+        if (x.name == name) {
+            plans.emplace_back();
+            if (lp_status st = planOne(&x, in, plans.back()); st != LP_OK) {
+                plans.resize(n0);
+                return st;
+            }
+        }
+    if (plans.size() == n0) return fail(LP_ERR_ARGUMENT, "no field with that name");
+    return LP_OK;
+}
+
+// Sets the planned fields and draws their widgets; the pages of the widgets are added to 'pages'. Called with
+// the edit lock held, in an edit step.
+lp_status applyFields(Document& doc, const std::vector<FieldPlan>& plans, std::vector<int>& pages) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const Dict* acro = nullptr;
+    if (const Dict* cat = doc.catalog())
+        if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
+    // New dictionaries by object number: the field's, and each widget's (the same one when merged).
+    std::unordered_map<uint32_t, Dict*> changed;
+    auto copyOf = [&](const Obj& ref) -> Dict* {
+        auto it = changed.find(ref.ref.num);
+        if (it != changed.end()) return it->second;
+        const Dict* old = doc.dictOf(ref);
+        if (!old) return nullptr;
+        Dict* nd = newDict(mr);
+        nd->v.assign(old->v.begin(), old->v.end());
+        changed.emplace(ref.ref.num, nd);
+        return nd;
+    };
+    for (const FieldPlan& pl : plans) {
+        const FormField* f = pl.f;
+        const std::vector<std::string>& values = pl.values;
+        const std::vector<bool>& selected = pl.selected;
+        const std::string& state = pl.state;
+        const bool isButton = pl.isButton;
+        Dict* fd = copyOf(f->ref);
+        if (!fd) return fail(LP_ERR_FORMAT, "field not found");
+        if (isButton) dictSet(*fd, "V", makeName(state, mr));
+        else if (values.empty()) dictErase(*fd, {"V"});
+        else if (values.size() == 1) dictSet(*fd, "V", textObj(values[0], mr));
+        else {
+            Array* a = newArray(mr);
+            for (const std::string& v : values) a->v.push_back(textObj(v, mr));
+            dictSet(*fd, "V", makeArray(a));
+        }
+        if (f->type == FormField::List || f->type == FormField::Combo) {
+            Array* idx = newArray(mr);
+            for (size_t k = 0; k < selected.size(); ++k)
+                if (selected[k]) idx->v.push_back(makeInt(int64_t(k)));
+            if (idx->v.empty() || f->type == FormField::Combo) dictErase(*fd, {"I"});
+            else dictSet(*fd, "I", makeArray(idx));
+        }
+
+        for (const auto& w : f->widgets) {
+            if (w.ref.t != ObjType::Ref) continue;
+            Dict* wd = copyOf(w.ref);
+            if (!wd) continue;
+            if (w.page >= 0) pages.push_back(w.page);
+            int rotation = 0;
+            FieldLook l = widgetLook(doc, wd, *f, rotation);
+            if (isButton) {
+                std::string on = w.onState.empty() ? (state != "Off" ? state : "Yes") : w.onState;
+                dictSet(*wd, "AS", makeName(state == on ? on : "Off", mr));
+                if (!w.onState.empty()) continue;  // its appearances are there
+                // None to show: drawn, on and off.
+                const bool radio = f->type == FormField::Radio;
+                l.font.clear();
+                const uint32_t onForm =
+                    fieldForm(doc, l, rotation, buttonAppearance(l, radio, true), nullptr);
+                const uint32_t offForm =
+                    fieldForm(doc, l, rotation, buttonAppearance(l, radio, false), nullptr);
+                Dict* n = newDict(mr);
+                dictSet(*n, makeKey(on, mr), makeRef(onForm, 0));
+                dictSet(*n, "Off", makeRef(offForm, 0));
+                Dict* ap = newDict(mr);
+                dictSet(*ap, "N", makeDict(n));
+                dictSet(*wd, "AP", makeDict(ap));
+                continue;
+            }
+            const Obj font = fieldFont(doc, acro, l, mr);
+            std::string content;
+            if (f->type == FormField::List) {
+                std::vector<std::string> shown;
+                for (const auto& o : f->options) shown.push_back(toWinAnsi(o.display));
+                int top = 0;
+                if (const Obj* ti = fd->get("TI")) top = int(std::clamp(doc.resolve(*ti).num(), 0.0, 1e6));
+                content = listAppearance(l, shown, selected, top);
+            } else {
+                std::string text = values.empty() ? std::string() : values[0];
+                if (f->type == FormField::Combo)
+                    for (size_t k = 0; k < selected.size(); ++k)
+                        if (selected[k]) text = f->options[k].display;
+                content = textFieldAppearance(l, toWinAnsi(text));
+            }
+            const uint32_t apNum = fieldForm(doc, l, rotation, content, &font);
+            Dict* ap = newDict(mr);
+            dictSet(*ap, "N", makeRef(apNum, 0));
+            dictSet(*wd, "AP", makeDict(ap));
+            dictErase(*wd, {"AS"});
+        }
+    }
+    for (const auto& [num, nd] : changed) doc.setObject(num, makeDict(nd));
+    return LP_OK;
+}
+
+lp_status setField(lp_document* d, const char* name, const std::vector<std::string>& in) {
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    if (const char* why = notEditable(d, kMayAnnotate | kMayFillForms)) return fail(LP_ERR_READ_ONLY, why);
+    Document& doc = *d->doc;
+    std::vector<FormField> form;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        form = readForm(doc);
+    }
+    std::vector<FieldPlan> plans;
+    if (lp_status st = planField(form, name, in, plans); st != LP_OK) return st;
+    std::vector<int> pages;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {});
+        if (lp_status st = applyFields(doc, plans, pages); st != LP_OK) return st;
+        std::vector<int> ps = pages;
+        std::sort(ps.begin(), ps.end());
+        ps.erase(std::unique(ps.begin(), ps.end()), ps.end());
+        step.pages = ps;
+        step.commit();
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    for (int p : pages)
+        if (p >= 0) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_set_field(lp_document* d, const char* name, const char* value) {
+    if (!d || !name) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::vector<std::string> v;
+    v.emplace_back(value ? value : "");
+    return setField(d, name, v);
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_field_values(lp_document* d, const char* name, const char* const* values, int count) {
+    if (!d || !name || count < 0 || (count > 0 && !values) || count > (1 << 16))
+        return fail(LP_ERR_ARGUMENT, "null argument or bad count");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::vector<std::string> v;
+    for (int i = 0; i < count; ++i) {
+        if (!values[i]) return fail(LP_ERR_ARGUMENT, "null value");
+        v.emplace_back(values[i]);
+    }
+    return setField(d, name, v);
+    LP_GUARD_END
+}
+
+// ---------------------------------------------------------------- XFDF
+
+struct lp_xfdf {
+    std::string data;
+};
+
+extern "C++" {
+namespace {
+
+// The annotation subtypes XFDF carries, with their element names.
+constexpr std::pair<const char*, const char*> kXfdfKinds[] = {
+    {"Text", "text"},         {"FreeText", "freetext"},   {"Line", "line"},           {"Square", "square"},
+    {"Circle", "circle"},     {"Polygon", "polygon"},     {"PolyLine", "polyline"},   {"Highlight", "highlight"},
+    {"Underline", "underline"}, {"Squiggly", "squiggly"}, {"StrikeOut", "strikeout"}, {"Stamp", "stamp"},
+    {"Caret", "caret"},       {"Ink", "ink"},             {"FileAttachment", "fileattachment"}};
+
+// /F bits in order, as XFDF names them.
+constexpr const char* kXfdfFlags[] = {"invisible", "hidden", "print", "nozoom", "norotate",
+                                      "noview",    "readonly", "locked", "togglenoview", "lockedcontents"};
+
+std::string xfdfNum(double v) {
+    if (!std::isfinite(v)) v = 0;
+    char b[48];
+    std::snprintf(b, sizeof b, "%.4f", v);
+    std::string s = b;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s == "-0" ? "0" : s;
+}
+
+// The numbers of an array object (resolved), at most 'cap'.
+std::vector<double> numbers(Document& doc, const Obj* o, size_t cap = size_t(1) << 24) {
+    std::vector<double> v;
+    if (!o) return v;
+    const Obj a = doc.resolve(*o);
+    if (a.t != ObjType::Arr) return v;
+    for (const Obj& e : a.a->v) {
+        if (v.size() >= cap) break;
+        const Obj n = doc.resolve(e);
+        v.push_back(n.isNum() && std::isfinite(n.num()) ? n.num() : 0);
+    }
+    return v;
+}
+
+std::string joinNums(const std::vector<double>& v, size_t from = 0, size_t count = SIZE_MAX, const char* sep = ",") {
+    std::string s;
+    for (size_t i = from; i < v.size() && i - from < count; ++i) {
+        if (i > from) s += sep;
+        s += xfdfNum(v[i]);
+    }
+    return s;
+}
+
+// "#RRGGBB" for a colour array (grey, RGB or CMYK); empty when none.
+std::string xfdfColour(const std::vector<double>& c) {
+    double r, g, b;
+    if (c.size() == 1) r = g = b = c[0];
+    else if (c.size() == 3) r = c[0], g = c[1], b = c[2];
+    else if (c.size() == 4) r = (1 - c[0]) * (1 - c[3]), g = (1 - c[1]) * (1 - c[3]), b = (1 - c[2]) * (1 - c[3]);
+    else return {};
+    char s[8];
+    auto byte = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+    std::snprintf(s, sizeof s, "#%02X%02X%02X", byte(r), byte(g), byte(b));
+    return s;
+}
+
+std::string hexOf(std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string s;
+    s.reserve(bytes.size() * 2);
+    for (unsigned char c : bytes) s += kHex[c >> 4], s += kHex[c & 15];
+    return s;
+}
+
+// The file identifiers (/ID) as hex; empty when none.
+std::pair<std::string, std::string> fileIds(Document& doc) {
+    const Obj& t = doc.trailer();
+    const Obj* id = t.t == ObjType::Dct ? t.d->get("ID") : nullptr;
+    const Obj a = id ? doc.resolve(*id) : Obj();
+    if (a.t != ObjType::Arr || a.a->v.size() < 2) return {};
+    return {hexOf(stringBytes(doc.resolve(a.a->v[0]))), hexOf(stringBytes(doc.resolve(a.a->v[1])))};
+}
+
+class XfdfOut {
+public:
+    std::string s;
+    void open(const char* el) { s += '<', s += el; }
+    void attr(const char* k, std::string_view v) {
+        s += ' ', s += k, s += "=\"";
+        xmlEscape(s, v, true);
+        s += '"';
+    }
+    void text(const char* el, std::string_view v) {
+        s += '<', s += el, s += '>';
+        xmlEscape(s, v);
+        s += "</", s += el, s += ">\n";
+    }
+};
+
+// A dictionary entry as text (a text string, a name, or a number); empty when absent.
+std::string entryText(Document& doc, const Dict* d, const char* key) {
+    const Obj* o = d->get(key);
+    if (!o) return {};
+    const Obj v = doc.resolve(*o);
+    if (v.t == ObjType::Name) return nameString(v.str());
+    if (v.t == ObjType::Str || v.t == ObjType::HexStr) return textString(v);
+    return {};
+}
+
+void exportAnnot(Document& doc, XfdfOut& o, const Dict* ad, const char* element, int page, const std::string& name,
+                 const std::unordered_map<uint32_t, std::string>& names, const Dict* popup) {
+    o.open(element);
+    o.attr("page", std::to_string(page));
+    const std::vector<double> rect = numbers(doc, ad->get("Rect"), 4);
+    if (rect.size() == 4)
+        o.attr("rect", xfdfNum(std::min(rect[0], rect[2])) + "," + xfdfNum(std::min(rect[1], rect[3])) + "," +
+                           xfdfNum(std::max(rect[0], rect[2])) + "," + xfdfNum(std::max(rect[1], rect[3])));
+    o.attr("name", name);
+    for (auto [key, attr] : {std::pair{"T", "title"}, {"Subj", "subject"}, {"M", "date"}, {"CreationDate", "creationdate"}})
+        if (std::string v = entryText(doc, ad, key); !v.empty()) o.attr(attr, v);
+    if (const Obj* f = ad->get("F")) {
+        const int64_t v = toInt64(doc.resolve(*f).num());
+        std::string list;
+        for (int i = 0; i < 10; ++i)
+            if (v & (int64_t(1) << i)) list += (list.empty() ? "" : ","), list += kXfdfFlags[i];
+        if (!list.empty()) o.attr("flags", list);
+    }
+    if (std::string c = xfdfColour(numbers(doc, ad->get("C"), 4)); !c.empty()) o.attr("color", c);
+    if (std::string c = xfdfColour(numbers(doc, ad->get("IC"), 4)); !c.empty()) o.attr("interior-color", c);
+    if (const Obj* ca = ad->get("CA")) {
+        const Obj v = doc.resolve(*ca);
+        if (v.isNum() && v.num() < 1) o.attr("opacity", xfdfNum(std::clamp(v.num(), 0.0, 1.0)));
+    }
+    double width = -1;
+    std::string style;
+    std::vector<double> dashes;
+    if (const Dict* bs = ad->get("BS") ? doc.dictOf(*ad->get("BS")) : nullptr) {
+        if (const Obj* w = bs->get("W")) width = doc.resolve(*w).num(1);
+        const std::string st = entryText(doc, bs, "S");
+        static constexpr std::pair<const char*, const char*> kStyles[] = {
+            {"D", "dash"}, {"B", "bevelled"}, {"I", "inset"}, {"U", "underline"}};
+        for (auto [k, v] : kStyles)
+            if (st == k) style = v;
+        if (style == "dash") dashes = numbers(doc, bs->get("D"), 16);
+    } else if (const std::vector<double> b = numbers(doc, ad->get("Border"), 3); b.size() == 3) {
+        width = b[2];
+    }
+    if (const Dict* be = ad->get("BE") ? doc.dictOf(*ad->get("BE")) : nullptr)
+        if (entryText(doc, be, "S") == "C") {
+            style = "cloudy";
+            if (const Obj* i = be->get("I")) o.attr("intensity", xfdfNum(doc.resolve(*i).num()));
+        }
+    if (width >= 0) o.attr("width", xfdfNum(width));
+    if (!style.empty()) o.attr("style", style);
+    if (!dashes.empty()) o.attr("dashes", joinNums(dashes));
+    if (std::string it = entryText(doc, ad, "IT"); !it.empty()) o.attr("intent", it);
+    if (const Obj* irt = ad->get("IRT"); irt && irt->t == ObjType::Ref) {
+        auto it = names.find(irt->ref.num);
+        if (it != names.end()) {
+            o.attr("inreplyto", it->second);
+            if (entryText(doc, ad, "RT") == "Group") o.attr("replyType", "group");
+        }
+    }
+    if (std::string v = entryText(doc, ad, "State"); !v.empty()) o.attr("state", v);
+    if (std::string v = entryText(doc, ad, "StateModel"); !v.empty()) o.attr("statemodel", v);
+    const std::string_view el = element;
+    if (el == "text" || el == "stamp" || el == "fileattachment")
+        if (std::string v = entryText(doc, ad, "Name"); !v.empty()) o.attr("icon", v);
+    if (el == "stamp" || el == "freetext")
+        if (const Obj* r = ad->get("Rotate")) o.attr("rotation", xfdfNum(doc.resolve(*r).num()));
+    if (el == "highlight" || el == "underline" || el == "strikeout" || el == "squiggly") {
+        const std::vector<double> q = numbers(doc, ad->get("QuadPoints"));
+        if (!q.empty()) o.attr("coords", joinNums(q, 0, q.size() - q.size() % 8));
+    }
+    auto lineEnds = [&](bool both) {
+        const Obj* le = ad->get("LE");
+        const Obj v = le ? doc.resolve(*le) : Obj();
+        if (v.t == ObjType::Name) o.attr("head", nameString(v.str()));
+        if (v.t == ObjType::Arr && !v.a->v.empty()) {
+            const Obj h = doc.resolve(v.a->v[0]);
+            if (h.t == ObjType::Name) o.attr("head", nameString(h.str()));
+            if (both && v.a->v.size() > 1) {
+                const Obj t = doc.resolve(v.a->v[1]);
+                if (t.t == ObjType::Name) o.attr("tail", nameString(t.str()));
+            }
+        }
+    };
+    if (el == "line") {
+        const std::vector<double> l = numbers(doc, ad->get("L"), 4);
+        if (l.size() == 4) o.attr("start", joinNums(l, 0, 2)), o.attr("end", joinNums(l, 2, 2));
+        lineEnds(true);
+        for (auto [key, attr] : {std::pair{"LL", "leaderLength"}, {"LLE", "leaderExtended"}, {"LLO", "leaderOffset"}})
+            if (const Obj* v = ad->get(key)) o.attr(attr, xfdfNum(doc.resolve(*v).num()));
+        if (const Obj* cap = ad->get("Cap"); cap && doc.resolve(*cap).t == ObjType::Bool && doc.resolve(*cap).b)
+            o.attr("caption", "yes");
+    }
+    if (el == "polyline") lineEnds(true);
+    if (el == "freetext") {
+        if (const Obj* q = ad->get("Q")) {
+            const int64_t v = toInt64(doc.resolve(*q).num());
+            o.attr("justification", v == 1 ? "centered" : v == 2 ? "right" : "left");
+        }
+        if (const std::vector<double> cl = numbers(doc, ad->get("CL"), 6); cl.size() == 4 || cl.size() == 6)
+            o.attr("callout", joinNums(cl));
+        lineEnds(false);
+    }
+    if (el == "freetext" || el == "square" || el == "circle" || el == "caret")
+        if (const std::vector<double> rd = numbers(doc, ad->get("RD"), 4); rd.size() == 4) o.attr("fringe", joinNums(rd));
+    if (el == "caret") o.attr("symbol", entryText(doc, ad, "Sy") == "P" ? "paragraph" : "none");
+    EmbeddedFile file;
+    std::vector<uint8_t> data;
+    bool hasData = false;
+    if (el == "fileattachment")
+        if (const Obj* fs = ad->get("FS")) {
+            file = fileSpec(doc, *fs);
+            if (!file.name.empty()) o.attr("file", file.name);
+            if (!file.mime.empty()) o.attr("mimetype", file.mime);
+            if (!file.created.empty()) o.attr("creation", file.created);
+            if (!file.modified.empty()) o.attr("modification", file.modified);
+            if (!file.description.empty()) o.attr("description", file.description);
+            hasData = readEmbeddedFile(doc, file, data);
+            if (hasData) o.attr("size", std::to_string(data.size()));
+        }
+    o.s += ">\n";
+    if (const Obj* c = ad->get("Contents")) {
+        const std::string v = textString(doc.resolve(*c));
+        if (!v.empty()) o.text("contents", v);
+    }
+    if (const Obj* rc = ad->get("RC")) {
+        const Obj v = doc.resolve(*rc);
+        std::string rich;
+        if (v.t == ObjType::Str || v.t == ObjType::HexStr) rich = textString(v);
+        else if (v.t == ObjType::Strm) {
+            std::vector<uint8_t> b;
+            if (doc.decode(v.s, b)) rich.assign(b.begin(), b.end());
+        }
+        XmlNode body;
+        std::string error;
+        // Only rich text that is itself well-formed goes in as markup.
+        if (!rich.empty() && parseXml(rich, body, error) && body.local() == "body") {
+            const size_t start = rich.find('<', rich.find("?>") == std::string::npos ? 0 : rich.find("?>") + 2);
+            o.s += "<contents-richtext>";
+            o.s.append(rich, start, std::string::npos);
+            o.s += "</contents-richtext>\n";
+        }
+    }
+    if (el == "polygon" || el == "polyline") {
+        const std::vector<double> v = numbers(doc, ad->get("Vertices"));
+        std::string s;
+        for (size_t i = 0; i + 1 < v.size(); i += 2) s += (i ? ";" : ""), s += xfdfNum(v[i]) + "," + xfdfNum(v[i + 1]);
+        o.text("vertices", s);
+    }
+    if (el == "ink") {
+        o.s += "<inklist>\n";
+        const Obj* il = ad->get("InkList");
+        const Obj list = il ? doc.resolve(*il) : Obj();
+        if (list.t == ObjType::Arr)
+            for (const Obj& g : list.a->v) {
+                const std::vector<double> v = numbers(doc, &g);
+                std::string s;
+                for (size_t i = 0; i + 1 < v.size(); i += 2) s += (i ? ";" : ""), s += xfdfNum(v[i]) + "," + xfdfNum(v[i + 1]);
+                o.text("gesture", s);
+            }
+        o.s += "</inklist>\n";
+    }
+    if (el == "freetext") {
+        if (std::string da = entryText(doc, ad, "DA"); !da.empty()) o.text("defaultappearance", da);
+        if (std::string ds = entryText(doc, ad, "DS"); !ds.empty()) o.text("defaultstyle", ds);
+    }
+    if (hasData) {
+        o.s += "<data MODE=\"raw\" encoding=\"hex\" length=\"" + std::to_string(data.size()) + "\">";
+        o.s += hexOf(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+        o.s += "</data>\n";
+    }
+    if (popup) {
+        o.open("popup");
+        const std::vector<double> pr = numbers(doc, popup->get("Rect"), 4);
+        if (pr.size() == 4) o.attr("rect", joinNums(pr));
+        if (const Obj* op = popup->get("Open"); op && doc.resolve(*op).t == ObjType::Bool)
+            o.attr("open", doc.resolve(*op).b ? "yes" : "no");
+        if (const Obj* f = popup->get("F")) {
+            const int64_t v = toInt64(doc.resolve(*f).num());
+            std::string list;
+            for (int i = 0; i < 10; ++i)
+                if (v & (int64_t(1) << i)) list += (list.empty() ? "" : ","), list += kXfdfFlags[i];
+            if (!list.empty()) o.attr("flags", list);
+        }
+        o.s += "/>\n";
+    }
+    o.s += "</", o.s += element, o.s += ">\n";
+}
+
+// Fields nested by their partial names.
+struct XfdfFieldNode {
+    std::string name;
+    const FormField* field = nullptr;
+    std::vector<XfdfFieldNode> kids;
+};
+
+void exportFields(XfdfOut& o, const std::vector<XfdfFieldNode>& nodes) {
+    for (const XfdfFieldNode& n : nodes) {
+        o.open("field");
+        o.attr("name", n.name);
+        o.s += ">\n";
+        if (n.field) {
+            const FormField& f = *n.field;
+            if (f.type == FormField::Checkbox || f.type == FormField::Radio)
+                o.text("value", f.values.empty() || f.values[0].empty() ? "Off" : f.values[0]);
+            else if (f.values.empty())
+                o.text("value", "");
+            else
+                for (const std::string& v : f.values) o.text("value", v);
+        }
+        exportFields(o, n.kids);
+        o.s += "</field>\n";
+    }
+}
+
+std::string exportXfdf(lp_document* d, uint32_t what, const char* fileName) {
+    Document& doc = *d->doc;
+    XfdfOut o;
+    o.s = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n";
+    if (fileName && *fileName) {
+        o.open("f");
+        o.attr("href", fileName);
+        o.s += "/>\n";
+    }
+    if (auto [orig, mod] = fileIds(doc); !orig.empty()) {
+        o.open("ids");
+        o.attr("original", orig);
+        o.attr("modified", mod);
+        o.s += "/>\n";
+    }
+    if (what & LP_XFDF_ANNOTS) {
+        o.s += "<annots>\n";
+        const size_t n = std::min(doc.pageCount(), size_t(d->pageGenCount.load()));
+        for (size_t p = 0; p < n; ++p) {
+            RefId pr;
+            const Dict* pd = doc.pageRef(p, pr) ? doc.dictOf(makeRef(pr.num, pr.gen)) : nullptr;
+            if (!pd) continue;
+            uint32_t arrayNum;
+            const std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+            // Names by object (an annotation without one gets one from its object), and popups by parent.
+            std::unordered_map<uint32_t, std::string> names;
+            std::unordered_map<uint32_t, const Dict*> popups;
+            for (const Obj& r : refs) {
+                const Dict* ad = doc.dictOf(r);
+                if (!ad || r.t != ObjType::Ref) continue;
+                std::string nm = entryText(doc, ad, "NM");
+                names[r.ref.num] = nm.empty() ? "annot-" + std::to_string(r.ref.num) : nm;
+                const Obj* st = ad->get("Subtype");
+                const Obj* parent = ad->get("Parent");
+                if (st && st->isName("Popup") && parent && parent->t == ObjType::Ref) popups[parent->ref.num] = ad;
+            }
+            int synthetic = 0;
+            for (const Obj& r : refs) {
+                const Dict* ad = doc.dictOf(r);
+                const Obj* st = ad ? ad->get("Subtype") : nullptr;
+                if (!st) continue;
+                const char* element = nullptr;
+                for (auto [sub, el] : kXfdfKinds)
+                    if (st->isName(sub)) element = el;
+                if (!element) continue;
+                std::string name;
+                const Dict* popup = nullptr;
+                if (r.t == ObjType::Ref) {
+                    name = names[r.ref.num];
+                    if (auto it = popups.find(r.ref.num); it != popups.end()) popup = it->second;
+                } else {
+                    name = entryText(doc, ad, "NM");
+                    if (name.empty()) name = "annot-" + std::to_string(p) + "-" + std::to_string(synthetic++);
+                }
+                if (!popup)
+                    if (const Obj* pp = ad->get("Popup")) popup = doc.dictOf(*pp);
+                exportAnnot(doc, o, ad, element, int(p), name, names, popup);
+            }
+        }
+        o.s += "</annots>\n";
+    }
+    if (what & LP_XFDF_FIELDS) {
+        const std::vector<FormField> form = readForm(doc);
+        std::vector<XfdfFieldNode> roots;
+        for (const FormField& f : form) {
+            if (f.type == FormField::Push || f.type == FormField::Signature || f.type == FormField::Unknown) continue;
+            std::vector<XfdfFieldNode>* level = &roots;
+            size_t at = 0;
+            XfdfFieldNode* node;
+            while (true) {
+                const size_t dot = f.name.find('.', at);
+                const std::string part = f.name.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+                auto it = std::find_if(level->begin(), level->end(), [&](const XfdfFieldNode& x) { return x.name == part; });
+                if (dot == std::string::npos && it != level->end() && it->field) break;  // a name repeated: once
+                if (it == level->end()) {
+                    level->push_back({part, nullptr, {}});
+                    it = level->end() - 1;
+                }
+                node = &*it;
+                if (dot == std::string::npos) {
+                    node->field = &f;
+                    break;
+                }
+                level = &node->kids;
+                at = dot + 1;
+            }
+        }
+        o.s += "<fields>\n";
+        exportFields(o, roots);
+        o.s += "</fields>\n";
+    }
+    o.s += "</xfdf>\n";
+    return std::move(o.s);
+}
+
+// ---- import
+
+// The numbers in a list ("1,2;3 4"); false when any is not a number.
+bool parseNums(std::string_view s, std::vector<double>& out, size_t cap = size_t(1) << 24) {
+    out.clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ';' || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+        if (i >= s.size()) break;
+        size_t j = i;
+        while (j < s.size() && s[j] != ',' && s[j] != ';' && s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r') ++j;
+        const std::string tok(s.substr(i, j - i));
+        char* end = nullptr;
+        const double v = std::strtod(tok.c_str(), &end);
+        if (end != tok.c_str() + tok.size() || !std::isfinite(v) || std::fabs(v) > 1e7 || out.size() >= cap) return false;
+        out.push_back(v);
+        i = j;
+    }
+    return true;
+}
+
+bool parseColour(const std::string* s, float* c) {
+    if (!s || s->size() != 7 || (*s)[0] != '#') return false;
+    for (int k = 0; k < 3; ++k) {
+        unsigned v = 0;
+        for (int j = 1; j <= 2; ++j) {
+            const char h = (*s)[size_t(1 + 2 * k + j - 1)];
+            unsigned d;
+            if (h >= '0' && h <= '9') d = unsigned(h - '0');
+            else if ((h | 0x20) >= 'a' && (h | 0x20) <= 'f') d = unsigned((h | 0x20) - 'a' + 10);
+            else return false;
+            v = v * 16 + d;
+        }
+        c[k] = float(v) / 255.f;
+    }
+    return true;
+}
+
+int64_t parseFlags(const std::string& s) {
+    int64_t v = 0;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find(',', i);
+        if (j == std::string::npos) j = s.size();
+        std::string t = s.substr(i, j - i);
+        t.erase(0, t.find_first_not_of(' '));
+        t.erase(t.find_last_not_of(' ') + 1);
+        for (char& c : t) c = char(std::tolower(static_cast<unsigned char>(c)));
+        for (int k = 0; k < 10; ++k)
+            if (t == kXfdfFlags[k]) v |= int64_t(1) << k;
+        i = j + 1;
+    }
+    return v;
+}
+
+int lineEndOf(const std::string* s) {
+    if (!s) return LP_LINE_END_NONE;
+    for (int k = 0; k < 5; ++k)
+        if (*s == kLineEnds[k]) return k;
+    return LP_LINE_END_NONE;
+}
+
+// Hex digits into bytes; false when not hex.
+bool unhex(std::string_view s, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(s.size() / 2);
+    int hi = -1;
+    for (char c : s) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') d = (c | 0x20) - 'a' + 10;
+        else if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        else return false;
+        if (hi < 0) hi = d;
+        else out.push_back(uint8_t(hi * 16 + d)), hi = -1;
+    }
+    if (hi >= 0) out.push_back(uint8_t(hi * 16));
+    return true;
+}
+
+bool inflateAll(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, size_t cap) {
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) return false;
+    out.clear();
+    z.next_in = const_cast<Bytef*>(in.data());
+    z.avail_in = uInt(in.size());
+    uint8_t buf[65536];
+    int r;
+    do {
+        z.next_out = buf;
+        z.avail_out = sizeof buf;
+        r = inflate(&z, Z_NO_FLUSH);
+        if (r != Z_OK && r != Z_STREAM_END) break;
+        out.insert(out.end(), buf, buf + (sizeof buf - z.avail_out));
+        if (out.size() > cap) r = Z_DATA_ERROR;
+    } while (r == Z_OK && (z.avail_in || z.avail_out == 0));
+    inflateEnd(&z);
+    return r == Z_STREAM_END;
+}
+
+// Font size and text colour of a default appearance string ("/Helv 12 Tf 1 0 0 rg").
+void parseDa(const std::string& da, float& size, float* colour, bool& hasColour) {
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < da.size()) {
+        while (i < da.size() && std::isspace(static_cast<unsigned char>(da[i]))) ++i;
+        size_t j = i;
+        while (j < da.size() && !std::isspace(static_cast<unsigned char>(da[j]))) ++j;
+        if (j > i) toks.push_back(da.substr(i, j - i));
+        i = j;
+    }
+    auto num = [&](size_t k, double& v) {
+        char* e = nullptr;
+        v = std::strtod(toks[k].c_str(), &e);
+        return e && *e == 0 && std::isfinite(v);
+    };
+    for (size_t k = 0; k < toks.size(); ++k) {
+        double a, b, c;
+        if (toks[k] == "Tf" && k >= 1 && num(k - 1, a) && a > 0 && a < 1000) size = float(a);
+        if (toks[k] == "rg" && k >= 3 && num(k - 3, a) && num(k - 2, b) && num(k - 1, c))
+            colour[0] = float(a), colour[1] = float(b), colour[2] = float(c), hasColour = true;
+        if (toks[k] == "g" && k >= 1 && num(k - 1, a)) colour[0] = colour[1] = colour[2] = float(a), hasColour = true;
+    }
+}
+
+// The space markup appearances leave around what they draw (core/nav/markup.cpp).
+constexpr double kApMargin = 1;
+
+// One annotation read from XFDF, made but not yet written.
+struct XfdfMade {
+    int page;
+    uint32_t num;             // its object
+    Dict* dict;
+    std::string name;
+    const XmlNode* node;
+};
+
+// Makes an annotation's dictionary from its XFDF element; null when it cannot. Called with the edit lock held.
+Dict* xfdfAnnot(Document& doc, const XmlNode& n, RefId pref, const std::string& name) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const std::string_view el = n.local();
+    std::vector<double> rect;
+    if (const std::string* r = n.attr("rect"); !r || !parseNums(*r, rect) || rect.size() != 4) rect.clear();
+    else {
+        if (rect[0] > rect[2]) std::swap(rect[0], rect[2]);
+        if (rect[1] > rect[3]) std::swap(rect[1], rect[3]);
+    }
+    float colour[3] = {0, 0, 0};
+    const bool hasColour = parseColour(n.attr("color"), colour);
+    float fill[3];
+    const bool hasFill = parseColour(n.attr("interior-color"), fill);
+    double width = -1, opacity = 1;
+    if (const std::string* w = n.attr("width")) {
+        std::vector<double> v;
+        if (parseNums(*w, v) && v.size() == 1 && v[0] >= 0 && v[0] < 1000) width = v[0];
+    }
+    if (const std::string* w = n.attr("opacity")) {
+        std::vector<double> v;
+        if (parseNums(*w, v) && v.size() == 1) opacity = std::clamp(v[0], 0.0, 1.0);
+    }
+    const XmlNode* cn = n.child("contents");
+    const std::string contents = cn ? cn->text : std::string();
+    std::vector<double> fringe;
+    if (const std::string* f = n.attr("fringe"); !f || !parseNums(*f, fringe) || fringe.size() != 4) fringe.clear();
+    auto inset = [&](std::vector<double>& r) {
+        if (fringe.size() == 4 && r.size() == 4 && r[2] - r[0] > fringe[0] + fringe[2] && r[3] - r[1] > fringe[1] + fringe[3])
+            r = {r[0] + fringe[0], r[1] + fringe[1], r[2] - fringe[2], r[3] - fringe[3]};
+    };
+
+    Dict* ad = nullptr;
+    if (el == "ink") {
+        InkPoints pts;
+        if (const XmlNode* il = n.child("inklist"))
+            for (const XmlNode& g : il->kids) {
+                std::vector<double> v;
+                if (g.local() != "gesture" || !parseNums(g.text, v) || v.size() < 2) continue;
+                pts.xy.emplace_back(v.begin(), v.end() - long(v.size() % 2));
+                pts.w.emplace_back();
+            }
+        if (pts.xy.empty()) return nullptr;
+        lp_ink_style st;
+        lp_ink_style_init(&st);
+        if (hasColour) std::copy(colour, colour + 3, st.color);
+        if (width > 0) st.width = float(width);
+        st.opacity = float(opacity);
+        ad = buildInk(doc, pts, st, pref, nullptr, name);
+    } else if (el == "fileattachment") {
+        const XmlNode* dn = n.child("data");
+        const std::string* file = n.attr("file");
+        if (!dn || !file || file->empty() || rect.size() != 4) return nullptr;
+        const std::string* enc = dn->attr("encoding");
+        if (enc && *enc != "hex") return nullptr;
+        std::vector<uint8_t> data;
+        if (!unhex(dn->text, data)) return nullptr;
+        if (const std::string* filter = dn->attr("filter"); filter && !filter->empty()) {
+            if (*filter != "FlateDecode") return nullptr;
+            std::vector<uint8_t> raw;
+            if (!inflateAll(data, raw, size_t(1) << 30)) return nullptr;
+            data.swap(raw);
+        }
+        if (data.size() > (size_t(1) << 30)) return nullptr;
+        lp_file_annot f;
+        lp_file_annot_init(&f);
+        f.x = rect[0] + kApMargin, f.y = rect[3] - kApMargin;  // the icon's corner, inside the drawing's margin
+        f.data = data.data(), f.data_size = data.size();
+        f.file_name = file->c_str();
+        const std::string* mime = n.attr("mimetype");
+        f.mime_type = mime ? mime->c_str() : nullptr;
+        const std::string* desc = n.attr("description");
+        f.description = desc ? desc->c_str() : nullptr;
+        static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
+        if (const std::string* icon = n.attr("icon"))
+            for (int k = 0; k < 4; ++k)
+                if (*icon == kIcons[k]) f.icon = k;
+        if (hasColour) std::copy(colour, colour + 3, f.color);
+        f.contents = contents.c_str();
+        const std::string* mod = n.attr("modification");
+        const std::string* cre = n.attr("creation");
+        lp_status st = LP_OK;
+        ad = fileAnnotDict(doc, &f, pref, nullptr, name, st, mod ? mod->c_str() : nullptr, cre ? cre->c_str() : nullptr);
+    } else {
+        int kind = 0;
+        static constexpr std::pair<const char*, int> kKinds[] = {
+            {"text", LP_MARKUP_NOTE},         {"freetext", LP_MARKUP_FREE_TEXT}, {"line", LP_MARKUP_LINE},
+            {"square", LP_MARKUP_SQUARE},     {"circle", LP_MARKUP_CIRCLE},      {"polygon", LP_MARKUP_POLYGON},
+            {"polyline", LP_MARKUP_POLYLINE}, {"highlight", LP_MARKUP_HIGHLIGHT}, {"underline", LP_MARKUP_UNDERLINE},
+            {"squiggly", LP_MARKUP_SQUIGGLY}, {"strikeout", LP_MARKUP_STRIKEOUT}, {"stamp", LP_MARKUP_STAMP},
+            {"caret", LP_MARKUP_CARET}};
+        for (auto [e, k] : kKinds)
+            if (el == e) kind = k;
+        if (!kind) return nullptr;
+        lp_markup m;
+        lp_markup_init(&m, kind);
+        std::string stampText;
+        std::vector<float> pts;
+        std::vector<lp_quad> quads;
+        if (kind == LP_MARKUP_STAMP) {
+            std::string icon = n.attr("icon") ? *n.attr("icon") : std::string("Draft");
+            // Business stamps of some readers: "SBApproved", "SHSignHere".
+            std::string bare = icon.size() > 2 && (icon.compare(0, 2, "SB") == 0 || icon.compare(0, 2, "SH") == 0)
+                                   ? icon.substr(2) : icon;
+            if (!bare.empty() && bare[0] == '#') bare.erase(0, 1);
+            stampText = bare;
+            if (lp_markup_init_stamp(&m, stampText.c_str()) || lp_markup_init_stamp(&m, icon.c_str())) {
+                stampText = m.text ? m.text : stampText;
+            }
+            m.text = stampText.c_str();
+        }
+        if (hasColour) std::copy(colour, colour + 3, m.color);
+        if (hasFill && kind != LP_MARKUP_FREE_TEXT) std::copy(fill, fill + 3, m.fill), m.has_fill = 1;
+        if (width >= 0) m.width = float(width);
+        m.opacity = float(opacity);
+        m.contents = contents.c_str();
+        if (rect.size() == 4) m.x0 = rect[0], m.y0 = rect[1], m.x1 = rect[2], m.y1 = rect[3];
+        auto pairsOf = [&](const std::string* s) {
+            std::vector<double> v;
+            if (s && parseNums(*s, v) && v.size() == 2) pts.push_back(float(v[0])), pts.push_back(float(v[1]));
+        };
+        switch (kind) {
+            case LP_MARKUP_HIGHLIGHT:
+            case LP_MARKUP_UNDERLINE:
+            case LP_MARKUP_STRIKEOUT:
+            case LP_MARKUP_SQUIGGLY: {
+                std::vector<double> q;
+                if (const std::string* c = n.attr("coords"); c && parseNums(*c, q) && q.size() >= 8) {
+                    // Upper-left, upper-right, lower-left, lower-right, as most writers put them.
+                    for (size_t i = 0; i + 8 <= q.size(); i += 8)
+                        quads.push_back({q[i + 4], q[i + 5], q[i + 6], q[i + 7], q[i + 2], q[i + 3], q[i], q[i + 1]});
+                } else if (rect.size() == 4) {
+                    quads.push_back({rect[0], rect[1], rect[2], rect[1], rect[2], rect[3], rect[0], rect[3]});
+                }
+                break;
+            }
+            case LP_MARKUP_NOTE:
+                if (rect.size() == 4) pts = {float(rect[0] + kApMargin), float(rect[3] - kApMargin)};
+                break;
+            case LP_MARKUP_FREE_TEXT: {
+                std::string da;
+                if (const XmlNode* dn = n.child("defaultappearance")) da = dn->text;
+                bool daColour = false;
+                parseDa(da, m.font_size, m.color, daColour);
+                if (!daColour && !hasColour) m.color[0] = m.color[1] = m.color[2] = 0;
+                if (hasFill) std::copy(fill, fill + 3, m.fill), m.has_fill = 1;
+                if (width < 0) m.width = 0;
+                if (const std::string* j = n.attr("justification"))
+                    m.align = *j == "centered" ? LP_ALIGN_CENTER : *j == "right" ? LP_ALIGN_RIGHT : LP_ALIGN_LEFT;
+                const std::string it = n.attr("intent") ? *n.attr("intent") : std::string();
+                if (it == "FreeTextTypeWriter" || it == "FreeTextTypewriter") m.intent = LP_FREE_TEXT_TYPEWRITER;
+                std::vector<double> cl;
+                if (it == "FreeTextCallout" && n.attr("callout") && parseNums(*n.attr("callout"), cl) &&
+                    (cl.size() == 4 || cl.size() == 6)) {
+                    m.intent = LP_FREE_TEXT_CALLOUT;
+                    pts = {float(cl[0]), float(cl[1])};
+                    if (cl.size() == 6) pts.push_back(float(cl[2])), pts.push_back(float(cl[3]));
+                    m.line_start = lineEndOf(n.attr("head"));
+                }
+                std::vector<double> r = rect;
+                inset(r);
+                if (r.size() == 4) m.x0 = r[0], m.y0 = r[1], m.x1 = r[2], m.y1 = r[3];
+                m.text = contents.c_str();
+                m.contents = nullptr;
+                break;
+            }
+            case LP_MARKUP_LINE:
+                pairsOf(n.attr("start"));
+                pairsOf(n.attr("end"));
+                m.line_start = lineEndOf(n.attr("head"));
+                m.line_end = lineEndOf(n.attr("tail"));
+                break;
+            case LP_MARKUP_SQUARE:
+            case LP_MARKUP_CIRCLE: {
+                std::vector<double> r = rect;
+                inset(r);
+                if (r.size() == 4) m.x0 = r[0], m.y0 = r[1], m.x1 = r[2], m.y1 = r[3];
+                break;
+            }
+            case LP_MARKUP_POLYGON:
+            case LP_MARKUP_POLYLINE: {
+                std::vector<double> v;
+                if (const XmlNode* vn = n.child("vertices"); vn && parseNums(vn->text, v))
+                    for (size_t i = 0; i + 1 < v.size(); i += 2) pts.push_back(float(v[i])), pts.push_back(float(v[i + 1]));
+                if (kind == LP_MARKUP_POLYLINE) {
+                    m.line_start = lineEndOf(n.attr("head"));
+                    m.line_end = lineEndOf(n.attr("tail"));
+                }
+                break;
+            }
+            case LP_MARKUP_CARET:
+                // Drawn to fill the rectangle (below); the quad is only what the kind asks for.
+                if (rect.size() == 4) quads.push_back({rect[0], rect[1], rect[2], rect[1], rect[2], rect[3], rect[0], rect[3]});
+                m.text = contents.c_str();
+                m.contents = nullptr;
+                break;
+            default: break;
+        }
+        m.points = pts.empty() ? nullptr : pts.data();
+        m.point_count = int(pts.size() / 2);
+        m.quads = quads.empty() ? nullptr : quads.data();
+        m.quad_count = int(quads.size());
+        MarkupSpec spec;
+        const KindInfo* info = nullptr;
+        if (!toSpec(&m, spec, info)) return nullptr;
+        if (kind == LP_MARKUP_CARET) {
+            std::vector<double> r = rect;
+            if (r[2] - r[0] > 2 * kApMargin && r[3] - r[1] > 2 * kApMargin)
+                r = {r[0] + kApMargin, r[1] + kApMargin, r[2] - kApMargin, r[3] - kApMargin};
+            spec.points = {r[0], r[1], (r[0] + r[2]) / 2, r[3], r[2], r[1]};
+        }
+        ad = buildMarkup(doc, spec, *info, m, pref, nullptr, name);
+        if (!ad) return nullptr;
+        if (kind == LP_MARKUP_NOTE || kind == LP_MARKUP_STAMP)
+            if (const std::string* icon = n.attr("icon"); icon && !icon->empty()) dictSet(*ad, "Name", makeName(*icon, mr));
+        if (kind == LP_MARKUP_CARET && n.attr("symbol") && *n.attr("symbol") == "paragraph") dictSet(*ad, "Sy", makeName("P", mr));
+    }
+    if (!ad) return nullptr;
+    // What XFDF says about it beyond its look.
+    if (const std::string* v = n.attr("title")) dictSet(*ad, "T", textObj(*v, mr));
+    if (const std::string* v = n.attr("subject")) dictSet(*ad, "Subj", textObj(*v, mr));
+    if (const std::string* v = n.attr("date"); v && !v->empty()) dictSet(*ad, "M", makeString(*v, mr));
+    if (const std::string* v = n.attr("creationdate"); v && !v->empty()) dictSet(*ad, "CreationDate", makeString(*v, mr));
+    if (const std::string* v = n.attr("flags")) dictSet(*ad, "F", makeInt(parseFlags(*v)));
+    if (el != "freetext" && el != "caret" && !contents.empty() && !ad->get("Contents"))
+        dictSet(*ad, "Contents", textObj(contents, mr));
+    if (const std::string* v = n.attr("intent"); v && !v->empty() && el != "freetext") dictSet(*ad, "IT", makeName(*v, mr));
+    if (const std::string* v = n.attr("state"); v && !v->empty()) dictSet(*ad, "State", textObj(*v, mr));
+    if (const std::string* v = n.attr("statemodel"); v && !v->empty()) dictSet(*ad, "StateModel", textObj(*v, mr));
+    if (const XmlNode* rc = n.child("contents-richtext"); rc && !rc->inner.empty()) {
+        std::string_view inner = rc->inner;
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front()))) inner.remove_prefix(1);
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back()))) inner.remove_suffix(1);
+        if (!inner.empty()) dictSet(*ad, "RC", textObj(inner, mr));
+    }
+    return ad;
+}
+
+lp_status importXfdf(lp_document* d, const XmlNode& root, uint32_t what, lp_xfdf_report& rep) {
+    Document& doc = *d->doc;
+    const uint32_t perm = uint32_t(doc.permissions());
+    const bool mayAnnot = (perm & kMayAnnotate) != 0, mayFill = (perm & (kMayAnnotate | kMayFillForms)) != 0;
+    const XmlNode* annots = (what & LP_XFDF_ANNOTS) ? root.child("annots") : nullptr;
+    const XmlNode* fields = (what & LP_XFDF_FIELDS) ? root.child("fields") : nullptr;
+    if ((annots && !annots->kids.empty() && !mayAnnot) && !(fields && mayFill))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing annotations");
+    if ((fields && !fields->kids.empty() && !mayFill) && !(annots && mayAnnot))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow filling in forms");
+    if (const XmlNode* ids = root.child("ids"); ids && ids->attr("original")) {
+        const std::string mine = fileIds(doc).first;
+        std::string theirs = *ids->attr("original");
+        for (char& c : theirs) c = char(std::toupper(static_cast<unsigned char>(c)));
+        rep.same_document = mine.empty() ? -1 : mine == theirs ? 1 : 0;
+    }
+    // The field values, planned before anything changes.
+    std::vector<FieldPlan> plans;
+    std::vector<FormField> form;
+    if (fields && mayFill) {
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            form = readForm(doc);
+        }
+        std::vector<std::pair<const XmlNode*, std::string>> stack;
+        for (auto it = fields->kids.rbegin(); it != fields->kids.rend(); ++it) stack.push_back({&*it, ""});
+        while (!stack.empty()) {
+            auto [n, prefix] = stack.back();
+            stack.pop_back();
+            if (n->local() != "field" || !n->attr("name")) continue;
+            const std::string full = prefix.empty() ? *n->attr("name") : prefix + "." + *n->attr("name");
+            std::vector<std::string> values;
+            bool hasValue = false;
+            for (const XmlNode& k : n->kids)
+                if (k.local() == "value") values.push_back(k.text), hasValue = true;
+                else if (k.local() == "value-richtext" && values.empty()) values.push_back(k.text), hasValue = true;
+            if (hasValue) {
+                if (values.size() == 1 && values[0].empty()) values.clear();
+                const size_t n0 = plans.size();
+                if (planField(form, full, values, plans) == LP_OK) {
+                    ++rep.fields_set;
+                    // A field that already has the value is left as it is, its appearance too.
+                    plans.erase(std::remove_if(plans.begin() + long(n0), plans.end(),
+                                               [](const FieldPlan& p) {
+                                                   const std::vector<std::string>& now = p.f->values;
+                                                   if (p.isButton)
+                                                       return p.state == (now.empty() || now[0].empty() ? "Off" : now[0]);
+                                                   return p.values == now;
+                                               }),
+                                plans.end());
+                } else {
+                    ++rep.fields_skipped;
+                }
+            }
+            for (auto it = n->kids.rbegin(); it != n->kids.rend(); ++it)
+                if (it->local() == "field") stack.push_back({&*it, full});
+        }
+    } else if (fields) {
+        for (const XmlNode& k : fields->kids) rep.fields_skipped += k.local() == "field";
+    }
+
+    std::vector<int> pages;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        doc.completePages();
+        EditStep step(d, {});
+        std::pmr::memory_resource* mr = doc.arena();
+        const size_t pageCount = std::min(doc.pageCount(), size_t(d->pageGenCount.load()));
+        // Per page: its annotation list as it will be, and the names made so far.
+        struct PageEdit {
+            RefId ref;
+            const Dict* dict = nullptr;
+            uint32_t arrayNum = 0;
+            std::vector<Obj> refs;
+            std::unordered_map<std::string, uint32_t> made;
+        };
+        std::map<int, PageEdit> edits;
+        std::vector<XfdfMade> made;
+        if (annots) {
+            for (const XmlNode& n : annots->kids) {
+                const std::string_view el = n.local();
+                bool known = false;
+                for (auto [sub, e] : kXfdfKinds) known = known || el == e;
+                std::vector<double> pv;
+                const std::string* ps = n.attr("page");
+                if (!known || !mayAnnot || !ps || !parseNums(*ps, pv) || pv.size() != 1 || pv[0] < 0 ||
+                    pv[0] >= double(pageCount) || pv[0] != std::floor(pv[0])) {
+                    ++rep.annots_skipped;
+                    continue;
+                }
+                const int page = int(pv[0]);
+                auto [pit, fresh] = edits.try_emplace(page);
+                PageEdit& pe = pit->second;
+                if (fresh) {
+                    if (!doc.pageRef(size_t(page), pe.ref) || !(pe.dict = doc.dictOf(makeRef(pe.ref.num, pe.ref.gen)))) {
+                        edits.erase(pit);
+                        ++rep.annots_skipped;
+                        continue;
+                    }
+                    pe.refs = pageAnnots(doc, pe.dict, pe.arrayNum);
+                }
+                std::string name = n.attr("name") ? *n.attr("name") : std::string();
+                if (name.size() > 512) name.resize(512);
+                uint32_t num = 0;
+                if (!name.empty()) {
+                    if (auto it = pe.made.find(name); it != pe.made.end()) {
+                        num = it->second;
+                    } else {
+                        Obj r;
+                        const Dict* found;
+                        if (findAnnot(doc, pe.dict, name.c_str(), r, found) && r.t == ObjType::Ref) {
+                            num = r.ref.num;
+                            // Its popup goes; one comes back if the XFDF has one.
+                            if (const Obj* pp = found->get("Popup"); pp && pp->t == ObjType::Ref)
+                                pe.refs.erase(std::remove_if(pe.refs.begin(), pe.refs.end(),
+                                                             [&](const Obj& x) { return x.t == ObjType::Ref && x.ref.num == pp->ref.num; }),
+                                              pe.refs.end());
+                        }
+                    }
+                } else {
+                    Obj r;
+                    const Dict* found;
+                    do name = "lp-" + randomHex(8);
+                    while (findAnnot(doc, pe.dict, name.c_str(), r, found) || pe.made.count(name));
+                }
+                Dict* ad = xfdfAnnot(doc, n, pe.ref, name);
+                if (!ad) {
+                    ++rep.annots_skipped;
+                    continue;
+                }
+                if (!num) {
+                    num = doc.newObjectNumber();
+                    pe.refs.push_back(makeRef(num, 0));
+                    ++rep.annots_added;
+                } else {
+                    // A replaced one keeps its place; one replaced twice in the same XFDF counts once.
+                    for (XfdfMade& x : made)
+                        if (x.page == page && x.num == num) x.dict = nullptr;
+                    if (!pe.made.count(name)) ++rep.annots_replaced;
+                }
+                pe.made[name] = num;
+                made.push_back({page, num, ad, name, &n});
+            }
+            // Replies, popups; then everything written.
+            for (XfdfMade& x : made) {
+                if (!x.dict) continue;
+                PageEdit& pe = edits[x.page];
+                if (const std::string* irt = x.node->attr("inreplyto"); irt && !irt->empty()) {
+                    uint32_t target = 0;
+                    if (auto it = pe.made.find(*irt); it != pe.made.end()) target = it->second;
+                    else {
+                        Obj r;
+                        const Dict* found;
+                        if (findAnnot(doc, pe.dict, irt->c_str(), r, found) && r.t == ObjType::Ref) target = r.ref.num;
+                    }
+                    if (target && target != x.num) {
+                        // An object written again keeps its generation (one replaced here too).
+                        dictSet(*x.dict, "IRT", makeRef(target, doc.objectGeneration(target)));
+                        const std::string* rt = x.node->attr("replyType");
+                        if (rt && (*rt == "group" || *rt == "Group")) dictSet(*x.dict, "RT", makeName("Group", mr));
+                    }
+                }
+                if (const XmlNode* pn = x.node->child("popup")) {
+                    std::vector<double> pr;
+                    if (const std::string* r = pn->attr("rect"); r && parseNums(*r, pr) && pr.size() == 4) {
+                        Dict* pd = newDict(mr);
+                        dictSet(*pd, "Type", makeName("Annot", mr));
+                        dictSet(*pd, "Subtype", makeName("Popup", mr));
+                        dictSet(*pd, "Rect", numArray({pr[0], pr[1], pr[2], pr[3]}, mr));
+                        dictSet(*pd, "Parent", makeRef(x.num, doc.objectGeneration(x.num)));
+                        dictSet(*pd, "Open", makeBool(pn->attr("open") && *pn->attr("open") == "yes"));
+                        if (const std::string* f = pn->attr("flags")) dictSet(*pd, "F", makeInt(parseFlags(*f)));
+                        dictSet(*pd, "P", makeRef(pe.ref.num, pe.ref.gen));
+                        const uint32_t pnum = doc.newObjectNumber();
+                        doc.setObject(pnum, makeDict(pd));
+                        dictSet(*x.dict, "Popup", makeRef(pnum, 0));
+                        pe.refs.push_back(makeRef(pnum, 0));
+                    }
+                }
+                doc.setObject(x.num, makeDict(x.dict));
+            }
+            for (auto& [page, pe] : edits) {
+                // The list as it will be, with the replaced entries pointing at their objects' generation.
+                for (Obj& r : pe.refs)
+                    if (r.t == ObjType::Ref && r.ref.gen == 0 && doc.objectGeneration(r.ref.num))
+                        r = makeRef(r.ref.num, doc.objectGeneration(r.ref.num));
+                setPageAnnots(doc, pe.ref, pe.dict, pe.arrayNum, pe.refs);
+                pages.push_back(page);
+            }
+        }
+        if (!plans.empty())
+            if (lp_status st = applyFields(doc, plans, pages); st != LP_OK) return st;
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        step.pages = pages;
+        step.commit();
+    }
+    for (int p : pages)
+        if (p >= 0) edited(d, p);
+    if (!pages.empty() || !plans.empty()) {
+        d->gen.fetch_add(1, std::memory_order_acq_rel);
+        d->dirty.store(true, std::memory_order_release);
+    }
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_export_xfdf(lp_document* d, uint32_t what, const char* fileName, lp_xfdf** out) {
+    if (!d || !out || !(what & (LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) || (what & ~uint32_t(LP_XFDF_ANNOTS | LP_XFDF_FIELDS)))
+        return fail(LP_ERR_ARGUMENT, "null argument or nothing to export");
+    *out = nullptr;
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto x = std::make_unique<lp_xfdf>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        x->data = exportXfdf(d, what, fileName);
+    }
+    *out = x.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+const char* lp_xfdf_data(const lp_xfdf* x, size_t* size) {
+    if (size) *size = x ? x->data.size() : 0;
+    return x ? x->data.c_str() : "";
+}
+
+void lp_xfdf_close(lp_xfdf* x) { delete x; }
+
+void lp_xfdf_report_init(lp_xfdf_report* r) {
+    if (!r) return;
+    std::memset(r, 0, sizeof *r);
+    r->size = sizeof *r;
+    r->same_document = -1;
+}
+
+lp_status lp_document_import_xfdf(lp_document* d, const void* data, size_t size, uint32_t what, lp_xfdf_report* report) {
+    if (!d || (!data && size) || !(what & (LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) ||
+        (what & ~uint32_t(LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) || (report && report->size < sizeof(lp_xfdf_report)))
+        return fail(LP_ERR_ARGUMENT, "null argument, nothing to import or an uninitialised report");
+    if (size > (size_t(1) << 31)) return fail(LP_ERR_ARGUMENT, "more than 2 GiB of XFDF");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    lp_xfdf_report rep;
+    lp_xfdf_report_init(&rep);
+    XmlNode root;
+    std::string error;
+    if (!parseXml(std::string_view(static_cast<const char*>(data), size), root, error))
+        return fail(LP_ERR_FORMAT, ("not well-formed XML: " + error).c_str());
+    if (root.local() != "xfdf") return fail(LP_ERR_FORMAT, "not XFDF");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    const lp_status st = importXfdf(d, root, what, rep);
+    if (st == LP_OK && report) *report = rep;
+    return st;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// The incremental update for the unsaved edits (empty when there are none), and the offset of its xref
+// section. Called with saveMu held.
+lp_status buildSave(lp_document* d, std::string& update, uint64_t& xref, bool& xrefStream) {
+    update.clear();
+    Document& doc = *d->doc;
+    const std::vector<uint32_t> nums = doc.unsavedObjects();
+    if (nums.empty()) return LP_OK;
+    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    const ByteSource& src = doc.source();
+    UpdateOptions o;
+    o.baseSize = src.size() + d->tail.size();
+    const uint8_t last = d->tail.empty() ? (src.size() ? src.data()[src.size() - 1] : 0) : uint8_t(d->tail.back());
+    o.baseEndsWithEol = last == '\n' || last == '\r';
+    o.prevXref = d->tail.empty() ? doc.startXref() : d->lastXref;
+    o.trailer = doc.trailer().d;
+    const Obj* ty = o.trailer->get("Type");
+    xrefStream = d->tail.empty() ? ty && ty->isName("XRef") : d->xrefStream;
+    o.xrefStream = xrefStream;
+    std::vector<UpdateObject> objs;
+    {
+        auto lk = doc.editLock();
+        if (xrefStream) o.xrefStreamNum = doc.newObjectNumber();
+        o.size = doc.nextSize();
+        for (uint32_t n : nums) {
+            const uint16_t gen = doc.objectGeneration(n);
+            objs.push_back({n, gen, doc.encryptForWrite(doc.resolve(makeRef(n, 0)), n, gen)});
+        }
+    }
+    std::string id;
+    const std::string hex = randomHex(16);
+    decodeHex(hex, id);
+    o.newId = id;
+    update = buildUpdate(objs, o);
+    const size_t at = update.rfind("startxref");
+    if (at == std::string::npos) return fail(LP_ERR_FORMAT, "cannot write the update");
+    xref = std::strtoull(update.c_str() + at + 9, nullptr, 10);
+    return LP_OK;
+}
+
+// After a save: the update is part of the file.
+void saved(lp_document* d, const std::string& update, uint64_t xref, bool xrefStream) {
+    if (!update.empty()) {
+        d->tail += update;
+        d->lastXref = xref;
+        d->xrefStream = xrefStream;
+        d->doc->markSaved();
+    }
+    d->dirty.store(false, std::memory_order_release);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lk(d->printMu);
+    d->printValid = false;
+}
+
+#ifndef _WIN32
+bool writeAll(int fd, const void* p, size_t n, uint64_t at) {
+    const char* c = static_cast<const char*>(p);
+    while (n) {
+        const ssize_t k = pwrite(fd, c, n, off_t(at));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        c += k;
+        n -= size_t(k);
+        at += uint64_t(k);
+    }
+    return true;
+}
+
+// The whole file (as opened, earlier saves, this update) written to fd from offset 0.
+bool writeWhole(lp_document* d, int fd, const std::string& update) {
+    const ByteSource& src = d->doc->source();
+    uint64_t at = 0;
+    if (!writeAll(fd, src.data(), src.size(), at)) return false;
+    at += src.size();
+    if (!writeAll(fd, d->tail.data(), d->tail.size(), at)) return false;
+    at += d->tail.size();
+    if (!writeAll(fd, update.data(), update.size(), at)) return false;
+    at += update.size();
+    return ftruncate(fd, off_t(at)) == 0 && fsync(fd) == 0;
+}
+#endif
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_save(lp_document* d, const char* path) {
+    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string update;
+    uint64_t xref = 0;
+    bool xs = false;
+    if (lp_status st = buildSave(d, update, xref, xs); st != LP_OK) return st;
+    const uint64_t base = d->doc->source().size() + d->tail.size();
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    const fs::path target(std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
+    std::error_code ec;
+    const bool inPlace = d->file.kind == FileStamp::Path &&
+                         fs::equivalent(target, fs::path(std::u8string(reinterpret_cast<const char8_t*>(d->file.path.data()), d->file.path.size())), ec) &&
+                         fs::file_size(target, ec) == base;
+    if (inPlace) {
+        std::ofstream f(target, std::ios::binary | std::ios::app);
+        f.write(update.data(), std::streamsize(update.size()));
+        if (!f.flush()) return fail(LP_ERR_IO, "cannot write the file");
+    } else {
+        fs::path tmp = target;
+        tmp += ".lp-" + randomHex(4);
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            const ByteSource& src = d->doc->source();
+            f.write(reinterpret_cast<const char*>(src.data()), std::streamsize(src.size()));
+            f.write(d->tail.data(), std::streamsize(d->tail.size()));
+            f.write(update.data(), std::streamsize(update.size()));
+            if (!f.flush()) {
+                f.close();
+                fs::remove(tmp, ec);
+                return fail(LP_ERR_IO, "cannot write the file");
+            }
+        }
+        fs::rename(tmp, target, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            return fail(LP_ERR_IO, "cannot replace the file");
+        }
+    }
+#else
+    struct stat st;
+    const bool same = d->file.kind != FileStamp::None && stat(path, &st) == 0 && uint64_t(st.st_dev) == d->file.dev &&
+                      uint64_t(st.st_ino) == d->file.ino;
+    if (same && uint64_t(st.st_size) != base) return fail(LP_ERR_IO, "the file changed on disk since it was opened");
+    if (same) {
+        if (!update.empty()) {
+            const int fd = open(path, O_WRONLY | O_CLOEXEC);
+            if (fd < 0) return fail(LP_ERR_IO, "cannot open the file for writing");
+            const bool ok = writeAll(fd, update.data(), update.size(), base) && fsync(fd) == 0;
+            close(fd);
+            if (!ok) return fail(LP_ERR_IO, "cannot write the file");
+        }
+    } else {
+        const std::string tmp = std::string(path) + ".lp-" + randomHex(4);
+        const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) return fail(LP_ERR_IO, "cannot create the file");
+        const bool ok = writeWhole(d, fd, update);
+        close(fd);
+        if (!ok || std::rename(tmp.c_str(), path) != 0) {
+            unlink(tmp.c_str());
+            return fail(LP_ERR_IO, "cannot write the file");
+        }
+    }
+#endif
+    saved(d, update, xref, xs);
+    // The document now stands for the file written.
+    FileStamp stamp;
+    stamp.kind = FileStamp::Path;
+    stamp.path = path;
+    if (readStamp(stamp, stamp) == LP_FILE_UNCHANGED) {
+#ifndef _WIN32
+        if (d->file.kind == FileStamp::Descriptor && d->file.fd >= 0) close(d->file.fd);
+#endif
+        d->file = std::move(stamp);
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// Writes 'bytes' to a file at 'path', replacing it only once the whole file is written.
+lp_status writeNewFile(const char* path, const std::string& bytes) {
+    namespace fs = std::filesystem;
+    const fs::path target(std::u8string(reinterpret_cast<const char8_t*>(path), std::strlen(path)));
+    fs::path tmp = target;
+    tmp += ".lp-" + randomHex(4);
+    std::error_code ec;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(bytes.data(), std::streamsize(bytes.size()));
+        if (!f.flush()) {
+            f.close();
+            fs::remove(tmp, ec);
+            return fail(LP_ERR_IO, "cannot write the file");
+        }
+    }
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return fail(LP_ERR_IO, "cannot replace the file");
+    }
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags) {
+    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string bytes, err;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = d->doc->editLock();
+        RewriteOptions o;
+        o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
+        if (!rewriteDocument(*d->doc, o, bytes, err)) return fail(LP_ERR_FORMAT, err.c_str());
+    }
+    return writeNewFile(path, bytes);
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+// Common checks of a page operation; 'pages' gets the indices, each checked to be a page of the document.
+lp_status pagesTarget(lp_document* d, const int* list, int count, std::vector<int>& pages) {
+    const uint32_t p = uint32_t(d->doc->permissions());
+    if (!(p & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its pages");
+    d->doc->completePages();
+    const size_t n = d->doc->pageCount();
+    pages.assign(list, list + count);
+    for (int i : pages)
+        if (i < 0 || size_t(i) >= n) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    return LP_OK;
+}
+
+// After pages were rearranged or rotated: the pages that changed get new generations.
+void pagesEdited(lp_document* d, const std::vector<int>& changed) {
+    pagesChanged(d);
+    for (int p : changed) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_arrange_pages(lp_document* d, const int* order, int count) {
+    if (!d || !order || count <= 0) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);  // edits and saves one at a time
+    std::vector<int> ord;
+    if (lp_status st = pagesTarget(d, order, count, ord); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    ArrangeResult res;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = arrangePages(doc, ord, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();  // the step was rolled back
+        setPageCount(d, doc.pageCount());
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    if (!res.changed.empty()) pagesEdited(d, res.changed);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_rotate_pages(lp_document* d, const int* pages, int count, int degrees) {
+    if (!d || !pages || count <= 0) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    if (degrees % 90 != 0) return fail(LP_ERR_ARGUMENT, "the rotation is not a multiple of 90 degrees");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> list;
+    if (lp_status st = pagesTarget(d, pages, count, list); st != LP_OK) return st;
+    if (degrees % 360 == 0) return LP_OK;
+    Document& doc = *d->doc;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = rotatePages(doc, list, degrees, err);
+            if (ok) {
+                std::sort(list.begin(), list.end());
+                list.erase(std::unique(list.begin(), list.end()), list.end());
+                step.pages = list;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    pagesEdited(d, list);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_extract_pages(lp_document* d, const int* order, int count, const char* path, uint32_t flags) {
+    if (!d || !order || count <= 0 || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> ord;
+    if (lp_status st = pagesTarget(d, order, count, ord); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string bytes, err;
+    bool ok = false;
+    {
+        // The pages are rearranged for the copy, and the document put back as it was.
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        const std::vector<uint32_t> before = pageNumbers(doc);
+        doc.beginStep();
+        ArrangeResult res;
+        ok = arrangePages(doc, ord, res, err);
+        if (ok) {
+            RewriteOptions o;
+            o.keepEncryption = !(flags & LP_SAVE_DECRYPT);
+            std::vector<char> kept(before.size(), 0);
+            for (int i : ord) kept[size_t(i)] = 1;
+            for (size_t i = 0; i < before.size(); ++i)
+                if (!kept[i] && before[i]) o.dropped.insert(before[i]);
+            // The logical structure leads to every page: the copy has none.
+            const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+            if (const Dict* cat = doc.catalog(); cat && cat->get("StructTreeRoot") && rootRef &&
+                                                rootRef->t == ObjType::Ref) {
+                Dict* c = newDict(doc.arena());
+                for (const auto& kv : cat->v)
+                    if (kv.first != "StructTreeRoot") c->v.push_back(kv);
+                doc.setObject(rootRef->ref.num, makeDict(c));
+            }
+            ok = rewriteDocument(doc, o, bytes, err);
+        }
+        doc.restore(doc.endStep());
+        doc.reindexPages();
+    }
+    if (!ok) return fail(err == "the document has no catalog" ? LP_ERR_FORMAT : LP_ERR_UNSUPPORTED, err.c_str());
+    return writeNewFile(path, bytes);
+    LP_GUARD_END
+}
+
+void lp_new_page_init(lp_new_page* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+    const NewPage def;
+    p->width = def.width;
+    p->height = def.height;
+    p->template_kind = LP_PAGE_BLANK;
+}
+
+extern "C++" {
+namespace {
+
+// A page insertion under the locks of 'd' (and of 'src', taken together so that two documents inserting
+// into each other wait rather than deadlock): one undo step.
+template <class F>
+lp_status insertStep(lp_document* d, lp_document* src, F&& insert) {
+    const uint32_t p = uint32_t(d->doc->permissions());
+    if (!(p & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its pages");
+    d->doc->completePages();
+    Document& doc = *d->doc;
+    ArrangeResult res;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use, std::defer_lock);
+        std::unique_lock<std::recursive_mutex> lk(doc.editMutex(), std::defer_lock);
+        if (src) {
+            std::shared_lock<std::shared_mutex> suse(src->use, std::defer_lock);
+            std::unique_lock<std::recursive_mutex> slk(src->doc->editMutex(), std::defer_lock);
+            std::lock(use, lk, suse, slk);
+            EditStep step(d, {});
+            ok = insert(doc, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        } else {
+            std::lock(use, lk);
+            EditStep step(d, {});
+            ok = insert(doc, res, err);
+            if (ok) {
+                step.pages = res.changed;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();  // the step was rolled back
+        setPageCount(d, doc.pageCount());
+    }
+    if (!ok) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+    if (!res.changed.empty()) pagesEdited(d, res.changed);
+    return LP_OK;
+}
+
+lp_status insertAt(lp_document* d, int at) {
+    d->doc->completePages();
+    return at < 0 || size_t(at) > d->doc->pageCount() ? fail(LP_ERR_ARGUMENT, "page index out of range") : LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_insert_blank_pages(lp_document* d, int at, int count, const lp_new_page* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (page && page->size < offsetof(lp_new_page, spacing) + sizeof page->spacing)
+        return fail(LP_ERR_ARGUMENT, "lp_new_page not initialised (call lp_new_page_init)");
+    NewPage np;
+    if (page) {
+        if (page->template_kind < LP_PAGE_BLANK || page->template_kind > LP_PAGE_DOTTED)
+            return fail(LP_ERR_ARGUMENT, "unknown page template");
+        np.width = page->width;
+        np.height = page->height;
+        np.kind = PageTemplate(page->template_kind);
+        np.spacing = page->spacing;
+    }
+    if (count < 1 || count > 10000) return fail(LP_ERR_ARGUMENT, "the number of pages is out of range");
+    if (!(np.width >= 3 && np.width <= 14400 && np.height >= 3 && np.height <= 14400))
+        return fail(LP_ERR_ARGUMENT, "the page size is out of range");
+    if (np.kind != PageTemplate::Blank && np.spacing != 0 &&
+        !(np.spacing >= 2 && np.spacing <= std::min(np.width, np.height)))
+        return fail(LP_ERR_ARGUMENT, "the spacing is out of range");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    if (lp_status st = insertAt(d, at); st != LP_OK) return st;
+    return insertStep(d, nullptr, [&](Document& doc, ArrangeResult& res, std::string& err) {
+        return insertBlankPages(doc, at, count, np, res, err);
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_insert_pages(lp_document* d, int at, lp_document* src, const int* pages, int count) {
+    if (!d || !src || (pages && count <= 0)) return fail(LP_ERR_ARGUMENT, "null argument or no pages");
+    if (src == d) return fail(LP_ERR_ARGUMENT, "to copy pages of the document itself, arrange them");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    LP_REQUIRE_WHOLE(src);
+    constexpr uint32_t kMayCopy = 1u << 4;
+    if (!(uint32_t(src->doc->permissions()) & kMayCopy))
+        return fail(LP_ERR_READ_ONLY, "the other document's permissions do not allow copying its content");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    src->doc->completePages();
+    std::vector<int> list;
+    if (pages) list.assign(pages, pages + count);
+    else
+        for (size_t i = 0; i < src->doc->pageCount(); ++i) list.push_back(int(i));
+    for (int i : list)
+        if (i < 0 || size_t(i) >= src->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (lp_status st = insertAt(d, at); st != LP_OK) return st;
+    return insertStep(d, src, [&](Document& doc, ArrangeResult& res, std::string& err) {
+        return insertPages(doc, at, *src->doc, list, res, err);
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_page_margins(lp_document* d, int page, const double margins[4]) {
+    if (!d || !margins) return fail(LP_ERR_ARGUMENT, "null argument");
+    for (int i = 0; i < 4; ++i)
+        if (!(margins[i] >= 0 && margins[i] <= 14400)) return fail(LP_ERR_ARGUMENT, "a margin is out of range");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::vector<int> list;
+    if (lp_status st = pagesTarget(d, &page, 1, list); st != LP_OK) return st;
+    // A signed revision would no longer show what was signed.
+    for (const SignatureInfo& s : readSignatures(*d->doc).signatures)
+        if (s.isSigned && s.coversRevision)
+            return fail(LP_ERR_READ_ONLY, "the document is signed: save a copy and open it to change page sizes");
+    Document& doc = *d->doc;
+    std::string err;
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        {
+            EditStep step(d, {});
+            ok = setPageMargins(doc, page, margins, pdfDateNow(), err);
+            if (ok) {
+                step.pages = list;
+                step.tree = true;
+                step.commit();
+            }
+        }
+        if (!ok) doc.reindexPages();
+    }
+    if (!ok) return fail(err.find("range") != std::string::npos || err.find("larger") != std::string::npos
+                             ? LP_ERR_ARGUMENT
+                             : LP_ERR_UNSUPPORTED,
+                         err.c_str());
+    pagesEdited(d, list);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_page_margins(lp_document* d, int page, double out[4]) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    d->doc->completePages();
+    if (page < 0 || size_t(page) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    pageMargins(*d->doc, page, out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_image_stamp_init(lp_image_stamp* st) {
+    if (!st) return;
+    std::memset(st, 0, sizeof *st);
+    st->size = sizeof *st;
+    st->opacity = 1;
+}
+
+extern "C++" {
+namespace {
+
+// The image XObject of an image stamp: a JPEG kept as it is, or RGBA pixels as Flate RGB with a soft mask when
+// any pixel is not opaque. Null object (and 'err') when the image will not do.
+Obj stampImage(Document& doc, const lp_image_stamp& st, const char*& err) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto copy = [&](const void* p, size_t n) {
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(n, 1), 1));
+        if (n) std::memcpy(b, p, n);
+        return b;
+    };
+    auto flate = [&](const std::vector<uint8_t>& raw, Dict* d) {
+        uLongf zn = compressBound(uLong(raw.size()));
+        std::vector<uint8_t> z(zn);
+        if (compress2(z.data(), &zn, raw.data(), uLong(raw.size()), 6) != Z_OK) return Obj();
+        dictSet(*d, "Filter", makeName("FlateDecode", mr));
+        return makeStream(d, copy(z.data(), zn), zn, mr);
+    };
+    Dict* im = newDict(mr);
+    dictSet(*im, "Type", makeName("XObject", mr));
+    dictSet(*im, "Subtype", makeName("Image", mr));
+    dictSet(*im, "BitsPerComponent", makeInt(8));
+    if (st.jpeg) {
+        int w = 0, h = 0, comps = 0;
+        bool inverted = false;
+        if (st.jpeg_size > (size_t(64) << 20) ||
+            !jpegInfo(static_cast<const uint8_t*>(st.jpeg), st.jpeg_size, w, h, comps, inverted)) {
+            err = "not a JPEG that decodes (or larger than 64 MiB)";
+            return Obj();
+        }
+        dictSet(*im, "Width", makeInt(w));
+        dictSet(*im, "Height", makeInt(h));
+        dictSet(*im, "ColorSpace", makeName(comps == 1 ? "DeviceGray" : comps == 4 ? "DeviceCMYK" : "DeviceRGB", mr));
+        if (inverted) dictSet(*im, "Decode", numArray({1, 0, 1, 0, 1, 0, 1, 0}, mr));
+        dictSet(*im, "Filter", makeName("DCTDecode", mr));
+        return makeStream(im, copy(st.jpeg, st.jpeg_size), st.jpeg_size, mr);
+    }
+    const int w = st.width, h = st.height;
+    if (!st.rgba || w < 1 || h < 1 || w > 16384 || h > 16384 || st.stride < size_t(w) * 4) {
+        err = "no image: rgba with width and height 1 to 16384 and stride of 4 bytes a pixel or more, or jpeg";
+        return Obj();
+    }
+    std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3), alpha(size_t(w) * size_t(h));
+    bool opaque = true;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = st.rgba + size_t(y) * st.stride;
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * size_t(w) + size_t(x);
+            std::memcpy(&rgb[i * 3], row + size_t(x) * 4, 3);
+            alpha[i] = row[size_t(x) * 4 + 3];
+            opaque = opaque && alpha[i] == 255;
+        }
+    }
+    dictSet(*im, "Width", makeInt(w));
+    dictSet(*im, "Height", makeInt(h));
+    dictSet(*im, "ColorSpace", makeName("DeviceRGB", mr));
+    if (!opaque) {
+        Dict* sm = newDict(mr);
+        dictSet(*sm, "Type", makeName("XObject", mr));
+        dictSet(*sm, "Subtype", makeName("Image", mr));
+        dictSet(*sm, "Width", makeInt(w));
+        dictSet(*sm, "Height", makeInt(h));
+        dictSet(*sm, "ColorSpace", makeName("DeviceGray", mr));
+        dictSet(*sm, "BitsPerComponent", makeInt(8));
+        const Obj mask = flate(alpha, sm);
+        if (mask.t == ObjType::Null) return Obj();
+        const uint32_t mn = doc.newObjectNumber();
+        doc.setObject(mn, mask);
+        dictSet(*im, "SMask", makeRef(mn, 0));
+    }
+    return flate(rgb, im);
+}
+
+bool okRect(double x0, double y0, double x1, double y1) {
+    return std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1) && x1 - x0 > 0 &&
+           y1 - y0 > 0 && x1 - x0 <= 14400 && y1 - y0 <= 14400;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_add_image_stamp(lp_document* d, int page, const lp_image_stamp* st, char* id, size_t idCap) {
+    if (!d || !st || st->size < sizeof(lp_image_stamp)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised stamp");
+    if (!okRect(st->x0, st->y0, st->x1, st->y1))
+        return fail(LP_ERR_ARGUMENT, "the rectangle is empty, reversed or larger than 14400 units");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st2 = editTarget(d, page, pref, pd); st2 != LP_OK) return st2;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        std::pmr::memory_resource* mr = doc.arena();
+        const char* err = "the image could not be stored";
+        const Obj image = stampImage(doc, *st, err);
+        if (image.t == ObjType::Null) return fail(LP_ERR_ARGUMENT, err);
+        const uint32_t imNum = doc.newObjectNumber();
+        doc.setObject(imNum, image);
+        // The appearance: the image on the unit square, which the annotation's rectangle maps it to (12.5.5).
+        const float a = std::isfinite(st->opacity) ? std::clamp(st->opacity, 0.f, 1.f) : 1.f;
+        std::string content = "q\n";
+        Dict* res = newDict(mr);
+        Dict* xo = newDict(mr);
+        dictSet(*xo, "Im", makeRef(imNum, 0));
+        dictSet(*res, "XObject", makeDict(xo));
+        if (a < 1) {
+            Dict* gs = newDict(mr);
+            dictSet(*gs, "CA", makeReal(a));
+            dictSet(*gs, "ca", makeReal(a));
+            Dict* gsd = newDict(mr);
+            dictSet(*gsd, "G", makeDict(gs));
+            dictSet(*res, "ExtGState", makeDict(gsd));
+            content += "/G gs\n";
+        }
+        content += "/Im Do\nQ\n";
+        Dict* form = newDict(mr);
+        dictSet(*form, "Type", makeName("XObject", mr));
+        dictSet(*form, "Subtype", makeName("Form", mr));
+        dictSet(*form, "BBox", numArray({0, 0, 1, 1}, mr));
+        dictSet(*form, "Resources", makeDict(res));
+        auto* cb = static_cast<uint8_t*>(mr->allocate(content.size(), 1));
+        std::memcpy(cb, content.data(), content.size());
+        const uint32_t apNum = doc.newObjectNumber();
+        doc.setObject(apNum, makeStream(form, cb, content.size(), mr));
+
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* ad = newDict(mr);
+        dictSet(*ad, "Type", makeName("Annot", mr));
+        dictSet(*ad, "Subtype", makeName("Stamp", mr));
+        dictSet(*ad, "Rect", numArray({st->x0, st->y0, st->x1, st->y1}, mr));
+        std::string nm;
+        for (const char* c = st->name ? st->name : "Image"; *c; ++c)
+            if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9')) nm += *c;
+        dictSet(*ad, "Name", makeName(nm.empty() ? "Image" : nm, mr));
+        dictSet(*ad, "CA", makeReal(a));
+        dictSet(*ad, "F", makeInt(LP_ANNOT_PRINT));
+        if (st->contents && *st->contents) dictSet(*ad, "Contents", textObj(st->contents, mr));
+        if (st->author && *st->author) dictSet(*ad, "T", textObj(st->author, mr));
+        dictSet(*ad, "NM", makeString(name, mr));
+        const std::string now = pdfDateNow();
+        dictSet(*ad, "M", makeString(now, mr));
+        dictSet(*ad, "CreationDate", makeString(now, mr));
+        dictSet(*ad, "P", makeRef(pref.num, pref.gen));
+        Dict* apd = newDict(mr);
+        dictSet(*apd, "N", makeRef(apNum, 0));
+        dictSet(*ad, "AP", makeDict(apd));
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(ad));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        refs.push_back(makeRef(an, 0));
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_annot_rect(lp_document* d, int page, const char* id, double x0, double y0, double x1,
+                                     double y1) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (!okRect(x0, y0, x1, y1)) return fail(LP_ERR_ARGUMENT, "the rectangle is empty, reversed or larger than 14400 units");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName("Stamp")) return fail(LP_ERR_UNSUPPORTED, "only stamps are moved and resized this way");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        std::pmr::memory_resource* mr = doc.arena();
+        Dict* nd = newDict(mr);
+        nd->v.assign(ad->v.begin(), ad->v.end());
+        dictSet(*nd, "Rect", numArray({x0, y0, x1, y1}, mr));
+        dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_save_fd(lp_document* d, int fd, uint32_t flags) {
+    if (!d || fd < 0) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
+#ifdef _WIN32
+    (void)flags;
+    return fail(LP_ERR_UNSUPPORTED, "file descriptors are not supported on this platform");
+#else
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string update;
+    uint64_t xref = 0;
+    bool xs = false;
+    if (lp_status st = buildSave(d, update, xref, xs); st != LP_OK) return st;
+    const uint64_t base = d->doc->source().size() + d->tail.size();
+    if (flags & LP_SAVE_APPEND) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) return fail(LP_ERR_IO, "cannot examine the file");
+        if (uint64_t(st.st_size) != base) return fail(LP_ERR_IO, "the file does not end where the document does");
+        if (!update.empty() && (!writeAll(fd, update.data(), update.size(), base) || fsync(fd) != 0))
+            return fail(LP_ERR_IO, "cannot write the file");
+    } else if (!writeWhole(d, fd, update)) {
+        return fail(LP_ERR_IO, "cannot write the file");
+    }
+    saved(d, update, xref, xs);
+    if (d->file.kind == FileStamp::Descriptor) readStamp(d->file, d->file);
+    return LP_OK;
+    LP_GUARD_END
+#endif
+}
+
+uint64_t lp_document_generation(const lp_document* d) { return d ? d->gen.load(std::memory_order_acquire) : 0; }
+
+uint64_t lp_document_page_generation(const lp_document* d, int page) {
+    if (!d || page < 0) return 0;
+    const std::atomic<uint64_t>* g = genOf(d, page);
+    return g ? g->load(std::memory_order_acquire) : 0;
+}
+
+uint64_t lp_page_generation(const lp_page* page) { return page ? page->gen : 0; }
+
+int lp_document_is_dirty(const lp_document* d) { return d && d->dirty.load(std::memory_order_acquire) ? 1 : 0; }
+
+extern "C++" {
+namespace {
+
+lp_status takeBack(lp_document* d, bool undo, int* page) {
+    if (page) *page = -1;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    auto& from = undo ? d->undo : d->redo;
+    auto& to = undo ? d->redo : d->undo;
+    if (from.empty()) return fail(LP_ERR_ARGUMENT, undo ? "nothing to undo" : "nothing to redo");
+    lp_document::Step st = std::move(from.back());
+    from.pop_back();
+    Document& doc = *d->doc;
+    std::vector<int> touched = st.pages;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        std::vector<uint32_t> before;
+        if (st.tree) before = pageNumbers(doc);
+        st.priors = doc.restore(st.priors);
+        doc.reloadOptionalContent();  // the step may have made or dropped a layer
+        if (st.tree) {
+            doc.reindexPages();
+            const std::vector<uint32_t> after = pageNumbers(doc);
+            for (size_t i = 0; i < after.size(); ++i)
+                if (i >= before.size() || before[i] != after[i]) touched.push_back(int(i));
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            setPageCount(d, after.size());
+        }
+    }
+    if (st.tree) pagesChanged(d);
+    for (int p : touched)
+        if (p >= 0) edited(d, p);
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(!doc.unsavedObjects().empty(), std::memory_order_release);
+    if (page && !touched.empty()) *page = touched.front();
+    to.push_back(std::move(st));
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_undo(lp_document* d, int* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return takeBack(d, true, page);
+    LP_GUARD_END
+}
+
+lp_status lp_document_redo(lp_document* d, int* page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return takeBack(d, false, page);
+    LP_GUARD_END
+}
+
+int lp_document_undo_count(lp_document* d) {
+    if (!d) return 0;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    return int(d->undo.size());
+}
+
+int lp_document_redo_count(lp_document* d) {
+    if (!d) return 0;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    return int(d->redo.size());
+}
+
+lp_file_state lp_document_file_state(lp_document* d) {
+    if (!d) return LP_FILE_UNKNOWN;
+    try {
+        FileStamp now;
+        const int r = readStamp(d->file, now);
+        if (r != LP_FILE_UNCHANGED) return lp_file_state(r);
+        const FileStamp& f = d->file;
+        if (now.size != f.size || now.mtime != f.mtime || now.dev != f.dev || now.ino != f.ino) return LP_FILE_CHANGED;
+        return LP_FILE_UNCHANGED;
+    } catch (...) {
+        return LP_FILE_UNKNOWN;
+    }
+}
+
+size_t lp_document_xmp(lp_document* d, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!d) return 0;
+    try {
+        std::string v;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            v = xmpMetadata(*d->doc);
+        }
+        return copyOut(v, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+// ---------------------------------------------------------------- layers
+
+lp_status lp_document_layers(lp_document* d, lp_layers** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto l = std::make_unique<lp_layers>();
+    l->doc = d;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        l->l = std::make_unique<Layers>(*d->doc);
+    }
+    l->state = l->l->defaults();
+    *out = l.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_layers_close(lp_layers* l) { delete l; }
+
+int lp_layers_count(const lp_layers* l) { return l ? int(l->l->layers().size()) : 0; }
+
+void lp_layer_init(lp_layer* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+void lp_layer_row_init(lp_layer_row* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->layer = -1;
+}
+
+lp_status lp_layers_get(const lp_layers* l, int i, lp_layer* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or layer size too small");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Layer& x = l->l->layers()[size_t(i)];
+    out->name = x.name.c_str();
+    out->locked = x.locked;
+    std::lock_guard<std::mutex> lk(l->mu);
+    out->visible = l->state[size_t(i)] != 0;
+    return LP_OK;
+}
+
+lp_status lp_layers_set_visible(lp_layers* l, int i, int visible) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (i < 0 || size_t(i) >= l->l->layers().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->set(i, visible != 0, l->state);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_layers_row_count(const lp_layers* l) { return l ? int(l->l->rows().size()) : 0; }
+
+lp_status lp_layers_get_row(const lp_layers* l, int i, lp_layer_row* out) {
+    if (!l || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or row size too small");
+    if (i < 0 || size_t(i) >= l->l->rows().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const Layers::Row& r = l->l->rows()[size_t(i)];
+    out->layer = r.layer;
+    out->label = r.layer < 0 ? r.label.c_str() : nullptr;
+    out->depth = r.depth;
+    return LP_OK;
+}
+
+int lp_layers_config_count(const lp_layers* l) { return l ? int(l->l->configs().size()) : 0; }
+
+const char* lp_layers_config_name(const lp_layers* l, int k) {
+    if (!l || k < 0 || size_t(k) >= l->l->configs().size()) return nullptr;
+    return l->l->configs()[size_t(k)].name.c_str();
+}
+
+lp_status lp_layers_apply_config(lp_layers* l, int k) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (k < -1 || (k >= 0 && size_t(k) >= l->l->configs().size())) return fail(LP_ERR_ARGUMENT, "index out of range");
+    LP_GUARD_BEGIN
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->l->apply(k, l->state, l->intent);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_layers_apply_intent(lp_layers* l, int intent) {
+    if (!l) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (intent < LP_INTENT_VIEW || intent > LP_INTENT_EXPORT) return fail(LP_ERR_ARGUMENT, "unknown intent");
+    LP_GUARD_BEGIN
+    std::vector<uint8_t> state = l->l->defaults(intent);
+    std::lock_guard<std::mutex> lk(l->mu);
+    l->state = std::move(state);
+    l->intent = intent;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+
+// ---------------------------------------------------------------- annotations and attachments
+
+void lp_annot_init(lp_annot* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->in_reply_to = a->popup = a->parent = -1;
+    a->file_size = -1;
+    a->opacity = 1;
+}
+
+void lp_attachment_init(lp_attachment* a) {
+    if (!a) return;
+    std::memset(a, 0, sizeof *a);
+    a->size = sizeof *a;
+    a->file_size = -1;
+}
+
+lp_status lp_page_annots(const lp_page* pg, lp_annots** out) {
+    if (!pg || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    auto a = std::make_unique<lp_annots>();
+    {
+        std::shared_lock<std::shared_mutex> lk(pg->doc->use);
+        a->a = readAnnots(*pg->doc->doc, pg->page.dict);
+    }
+    pg->doc->refs.fetch_add(1);
+    a->doc = pg->doc;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_annots_close(lp_annots* a) { delete a; }
+
+int lp_annots_count(const lp_annots* a) { return a ? int(a->a.size()) : 0; }
+
+lp_status lp_annots_get(const lp_annots* a, int i, lp_annot* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or annot size too small");
+    if (i < 0 || size_t(i) >= a->a.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const AnnotInfo& x = a->a[size_t(i)];
+    out->type = x.type.c_str();
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->contents = x.contents.c_str();
+    out->author = x.author.c_str();
+    out->subject = x.subject.c_str();
+    out->name = x.name.c_str();
+    out->modified = x.modified.c_str();
+    out->created = x.created.c_str();
+    out->state = x.state.c_str();
+    out->state_model = x.stateModel.c_str();
+    out->in_reply_to = x.inReplyTo;
+    out->reply_is_group = x.replyGroup;
+    out->popup = x.popup;
+    out->parent = x.parent;
+    out->flags = x.flags;
+    out->has_color = x.hasColor;
+    for (int k = 0; k < 3; ++k) out->color[k] = x.color[k];
+    out->opacity = x.opacity;
+    out->quad_count = int(x.quads.size() / 8);
+    out->has_file = x.hasFile;
+    out->file_name = x.file.name.c_str();
+    out->file_size = x.file.size;
+    return LP_OK;
+}
+
+int lp_annots_quads(const lp_annots* a, int i, lp_quad* quads, int cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    const std::vector<double>& q = a->a[size_t(i)].quads;
+    const int n = int(q.size() / 8);
+    for (int k = 0; quads && k < n && k < cap; ++k) linkQuad(&q[size_t(k) * 8], &quads[k]);
+    return n;
+}
+
+int64_t lp_annots_file(const lp_annots* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size() || !a->a[size_t(i)].hasFile) return -1;
+    return fileData(a->doc, a->a[size_t(i)].file, buf, cap);
+}
+
+const char* lp_annots_layer(const lp_annots* a, int i) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return "";
+    return a->a[size_t(i)].layer.c_str();
+}
+
+int lp_annots_markup_kind(const lp_annots* a, int i) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    const AnnotInfo& x = a->a[size_t(i)];
+    if (x.type == "Square") return x.tape ? LP_MARKUP_TAPE : LP_MARKUP_SQUARE;
+    if (x.type == "Caret") {
+        for (const AnnotInfo& o : a->a)
+            if (o.type == "StrikeOut" && o.replyGroup && o.inReplyTo == i) return LP_MARKUP_REPLACE;
+        return LP_MARKUP_CARET;
+    }
+    static constexpr std::pair<const char*, int> kKinds[] = {
+        {"Highlight", LP_MARKUP_HIGHLIGHT}, {"Underline", LP_MARKUP_UNDERLINE}, {"StrikeOut", LP_MARKUP_STRIKEOUT},
+        {"Squiggly", LP_MARKUP_SQUIGGLY},   {"Text", LP_MARKUP_NOTE},           {"FreeText", LP_MARKUP_FREE_TEXT},
+        {"Line", LP_MARKUP_LINE},           {"Circle", LP_MARKUP_CIRCLE},       {"Polygon", LP_MARKUP_POLYGON},
+        {"PolyLine", LP_MARKUP_POLYLINE},   {"Stamp", LP_MARKUP_STAMP}};
+    for (const auto& [t, k] : kKinds)
+        if (x.type == t) return k;
+    return 0;
+}
+
+lp_status lp_document_attachments(lp_document* d, lp_attachments** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto a = std::make_unique<lp_attachments>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        a->f = readAttachments(*d->doc);
+    }
+    d->refs.fetch_add(1);
+    a->doc = d;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_attachments_close(lp_attachments* a) { delete a; }
+
+int lp_attachments_count(const lp_attachments* a) { return a ? int(a->f.size()) : 0; }
+
+lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out) {
+    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or attachment size too small");
+    if (i < 0 || size_t(i) >= a->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const EmbeddedFile& f = a->f[size_t(i)];
+    out->name = f.name.c_str();
+    out->description = f.description.c_str();
+    out->mime = f.mime.c_str();
+    out->created = f.created.c_str();
+    out->modified = f.modified.c_str();
+    out->file_size = f.size;
+    return LP_OK;
+}
+
+int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t cap) {
+    if (!a || i < 0 || size_t(i) >= a->f.size()) return -1;
+    return fileData(a->doc, a->f[size_t(i)], buf, cap);
+}
+
+
+// ---------------------------------------------------------------- fonts
+
+void lp_font_init(lp_font* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->name = f->substitute = f->encoding = "";
+    f->page = -1;
+}
+
+lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto r = std::make_unique<lp_fonts>();
+    FontCollector fc(*d->doc);
+    // The page count is read again on each step: it is final once the page tree walk has reached the end.
+    for (size_t p = 0; p < size_t(INT32_MAX); ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (p >= d->doc->pageCount()) break;
+        const Page page = d->doc->page(p);
+        if (page.dict) fc.addPage(page, int(p));
+    }
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const Dict* cat = d->doc->catalog();
+        const Obj* af = cat ? cat->get("AcroForm") : nullptr;
+        const Dict* form = af ? d->doc->dictOf(*af) : nullptr;
+        const Obj* dr = form ? form->get("DR") : nullptr;
+        if (dr) fc.addResources(d->doc->dictOf(*dr), -1);
+    }
+    if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+    r->f = std::move(fc.fonts());
+    r->substitute.resize(r->f.size());
+    r->available.resize(r->f.size(), 0);
+    for (size_t i = 0; i < r->f.size(); ++i) {
+        const FontInfo& x = r->f[i];
+        if (x.embedded) continue;
+        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags);
+        r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_fonts_close(lp_fonts* f) { delete f; }
+
+int lp_fonts_count(const lp_fonts* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_fonts_get(const lp_fonts* f, int i, lp_font* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or font size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_font_type kTypes[] = {LP_FONT_TYPE_UNKNOWN,  LP_FONT_TYPE_TYPE1,     LP_FONT_TYPE_MMTYPE1,
+                                          LP_FONT_TYPE_TRUETYPE, LP_FONT_TYPE_TYPE3,     LP_FONT_TYPE_TYPE0,
+                                          LP_FONT_TYPE_CID_TYPE0, LP_FONT_TYPE_CID_TYPE2, LP_FONT_TYPE_OPENTYPE};
+    const FontInfo& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->subset = x.subset;
+    out->type = kTypes[size_t(x.type)];
+    out->composite = x.composite;
+    out->embedded = x.embedded;
+    out->substitute = f->substitute[size_t(i)].c_str();
+    out->substitute_available = f->available[size_t(i)];
+    out->encoding = x.encoding.c_str();
+    out->page = x.page;
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- form report
+
+void lp_form_info_init(lp_form_info* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+}
+
+lp_status lp_document_form_info(lp_document* d, lp_form_info* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or form info size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    FormInfo x;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        x = readFormInfo(*d->doc);
+    }
+    out->xfa = x.xfa == FormInfo::XfaOnly ? LP_XFA_ONLY : x.xfa == FormInfo::Hybrid ? LP_XFA_HYBRID : LP_XFA_NONE;
+    out->needs_rendering = x.needsRendering;
+    out->has_calculations = x.hasCalculations;
+    out->has_scripts = x.hasScripts;
+    out->field_count = x.fieldCount;
+    out->has_document_scripts = x.hasDocumentScripts;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+// ---------------------------------------------------------------- form fields
+
+void lp_field_init(lp_field* f) {
+    if (!f) return;
+    std::memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->max_length = -1;
+}
+
+void lp_field_widget_init(lp_field_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_document_form(lp_document* d, lp_form** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto f = std::make_unique<lp_form>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        f->f = readForm(*d->doc);
+    }
+    *out = f.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_form_close(lp_form* f) { delete f; }
+
+int lp_form_count(const lp_form* f) { return f ? int(f->f.size()) : 0; }
+
+lp_status lp_form_get(const lp_form* f, int i, lp_field* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or field size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_field_type kTypes[] = {LP_FIELD_UNKNOWN, LP_FIELD_TEXT,  LP_FIELD_CHECKBOX, LP_FIELD_RADIO,
+                                           LP_FIELD_BUTTON,  LP_FIELD_COMBO, LP_FIELD_LIST,     LP_FIELD_SIGNATURE};
+    const FormField& x = f->f[size_t(i)];
+    out->name = x.name.c_str();
+    out->label = x.label.c_str();
+    out->type = kTypes[size_t(x.type)];
+    out->flags = x.flags;
+    out->value = x.values.empty() ? "" : x.values[0].c_str();
+    out->value_count = int(x.values.size());
+    out->default_value = x.defaults.empty() ? "" : x.defaults[0].c_str();
+    out->option_count = int(x.options.size());
+    out->widget_count = int(x.widgets.size());
+    out->max_length = x.maxLen;
+    out->is_signed = x.isSigned;
+    out->has_calculation = x.hasCalculation;
+    out->has_scripts = x.hasScripts;
+    return LP_OK;
+}
+
+const char* lp_form_value(const lp_form* f, int i, int k) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return nullptr;
+    const auto& v = f->f[size_t(i)].values;
+    return k >= 0 && size_t(k) < v.size() ? v[size_t(k)].c_str() : nullptr;
+}
+
+lp_status lp_form_option(const lp_form* f, int i, int k, const char** ev, const char** display) {
+    if (!f || i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& o = f->f[size_t(i)].options;
+    if (k < 0 || size_t(k) >= o.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    if (ev) *ev = o[size_t(k)].exportValue.c_str();
+    if (display) *display = o[size_t(k)].display.c_str();
+    return LP_OK;
+}
+
+lp_status lp_form_widget(const lp_form* f, int i, int k, lp_field_widget* out) {
+    if (!f || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= f->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = f->f[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const FormField::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->on_state = x.onState.c_str();
+    out->on = x.on;
+    return LP_OK;
+}
+
+
+// ---------------------------------------------------------------- signatures
+
+static_assert(int(LP_SIGNATURE_TIMESTAMP) == int(SignatureInfo::Timestamp) &&
+                  int(LP_SIGNATURE_FROM_PERMS) == int(SignatureInfo::Perms) &&
+                  int(LP_SIGNATURE_CHANGED_NOT_ALLOWED) == int(SignatureInfo::NotAllowed),
+              "signature enums");
+static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t(LP_SIGNATURE_CHANGED_ANNOTATIONS) == kSigChangedAnnotations &&
+                  uint32_t(LP_SIGNATURE_CHANGED_SIGNATURES) == kSigChangedSignatures && uint32_t(LP_SIGNATURE_CHANGED_DSS) == kSigChangedDss &&
+                  uint32_t(LP_SIGNATURE_CHANGED_CONTENT) == kSigChangedContent && uint32_t(LP_SIGNATURE_CHANGED_OTHER) == kSigChangedOther,
+              "signature change bits");
+
+lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto s = std::make_unique<lp_signatures>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->r = readSignatures(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_signatures_close(lp_signatures* s) { delete s; }
+
+int lp_signatures_count(const lp_signatures* s) { return s ? int(s->r.signatures.size()) : 0; }
+
+int lp_signatures_revision_count(const lp_signatures* s) { return s ? s->r.revisions : 0; }
+
+void lp_signature_init(lp_signature* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+    x->revision = -1;
+}
+
+lp_status lp_signatures_get(const lp_signatures* s, int i, lp_signature* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or signature size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo& x = s->r.signatures[size_t(i)];
+    out->kind = lp_signature_kind(x.kind);
+    out->source = lp_signature_source(x.source);
+    out->field_name = x.field.c_str();
+    out->is_signed = x.isSigned;
+    out->signer = x.signer.c_str();
+    out->time = x.time.c_str();
+    out->reason = x.reason.c_str();
+    out->location = x.location.c_str();
+    out->contact = x.contact.c_str();
+    out->filter = x.filter.c_str();
+    out->sub_filter = x.subFilter.c_str();
+    out->mdp_level = x.mdp;
+    out->widget_count = int(x.widgets.size());
+    out->revision = x.revision;
+    out->byte_range_ok = x.byteRangeOk;
+    out->covers_revision = x.coversRevision;
+    out->changes = x.changes;
+    out->verdict = lp_signature_verdict(x.verdict);
+    return LP_OK;
+}
+
+void lp_signature_widget_init(lp_signature_widget* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->page = -1;
+}
+
+lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signature_widget* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or widget size too small");
+    if (i < 0 || size_t(i) >= s->r.signatures.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const auto& w = s->r.signatures[size_t(i)].widgets;
+    if (k < 0 || size_t(k) >= w.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const SignatureInfo::Widget& x = w[size_t(k)];
+    out->page = x.page;
+    out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
+    out->visible = x.visible;
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- revisions
+
+lp_status lp_document_revisions(lp_document* d, lp_revisions** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto r = std::make_unique<lp_revisions>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        if (!d->doc->repaired())
+            for (const Document::Revision& v : d->doc->revisions()) {
+                lp_revision x;
+                lp_revision_init(&x);
+                x.length = v.end;
+                for (const Document::RevisionEntry& e : v.entries) ++(e.type == 0 ? x.freed : x.objects);
+                r->r.push_back(x);
+            }
+    }
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_revisions_close(lp_revisions* r) { delete r; }
+
+int lp_revisions_count(const lp_revisions* r) { return r ? int(r->r.size()) : 0; }
+
+void lp_revision_init(lp_revision* x) {
+    if (!x) return;
+    std::memset(x, 0, sizeof *x);
+    x->size = sizeof *x;
+}
+
+lp_status lp_revisions_get(const lp_revisions* r, int i, lp_revision* out) {
+    if (!r || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or revision size too small");
+    if (i < 0 || size_t(i) >= r->r.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_revision& x = r->r[size_t(i)];
+    out->length = x.length;
+    out->objects = x.objects;
+    out->freed = x.freed;
+    return LP_OK;
+}
+
+lp_status lp_document_open_revision(lp_document* d, int i, const char* password, lp_document** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    uint64_t end = 0;
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const auto& revs = d->doc->revisions();
+        if (d->doc->repaired() || i < 0 || size_t(i) >= revs.size()) return fail(LP_ERR_ARGUMENT, "no such revision");
+        end = revs[size_t(i)].end;
+    }
+    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out);
+    LP_GUARD_END
+}
+
+// ---------------------------------------------------------------- page structure
+
+const char* lp_text_font(const lp_text* t, int font, uint32_t* style) {
+    if (!t || font < 0 || size_t(font) >= t->t->fonts().size()) return nullptr;
+    const TextSink::Font& f = t->t->fonts()[size_t(font)];
+    if (style) {
+        *style = (f.style & FontProgram::kBold ? LP_FONT_BOLD : 0) | (f.style & FontProgram::kItalic ? LP_FONT_ITALIC : 0) |
+                 (f.style & FontProgram::kMono ? LP_FONT_MONO : 0) | (f.style & FontProgram::kSerif ? LP_FONT_SERIF : 0);
+    }
+    return f.name.c_str();
+}
+
+int lp_text_block_count(const lp_text* t) {
+    const Layout* l = t ? layoutOf(t) : nullptr;
+    return l ? int(l->blocks().size()) : 0;
+}
+
+void lp_text_block_init(lp_text_block* b) {
+    if (!b) return;
+    std::memset(b, 0, sizeof *b);
+    b->size = sizeof *b;
+}
+
+lp_status lp_text_get_block(const lp_text* t, int i, lp_text_block* out) {
+    if (!t || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or block size too small");
+    const Layout* l = layoutOf(t);
+    if (!l || i < 0 || size_t(i) >= l->blocks().size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
+    const LayoutBlock& b = l->blocks()[size_t(i)];
+    out->kind = kKinds[b.kind];
+    out->level = b.level;
+    out->first = int(b.first);
+    out->count = int(b.count);
+    out->x0 = b.bbox[0], out->y0 = b.bbox[1], out->x1 = b.bbox[2], out->y1 = b.bbox[3];
+    out->font_size = b.size;
+    out->bold = b.bold;
+    out->italic = b.italic;
+    out->table = b.table;
+    out->row = b.row;
+    out->col = b.col;
+    out->element = b.element;
+    out->rtl = b.rtl;
+    return LP_OK;
+}
+
+size_t lp_text_plain(const lp_text* t, int i, int count, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!inRange(t, i) || count <= 0) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->text(uint32_t(i), uint32_t(count)), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_markdown(const lp_text* t, uint32_t flags, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->markdown(flags & LP_MARKDOWN_HEADERS_FOOTERS), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t lp_text_json(const lp_text* t, char* buf, size_t cap) {
+    if (cap && buf) buf[0] = 0;
+    if (!t) return 0;
+    try {
+        const Layout* l = layoutOf(t);
+        return l ? copyOut(l->json(t->page), buf, cap) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+size_t lp_text_snippet(const lp_text* t, int i, int count, int context, char* buf, size_t cap, int* mo, int* ml) {
+    if (cap && buf) buf[0] = 0;
+    if (mo) *mo = 0;
+    if (ml) *ml = 0;
+    if (!inRange(t, i) || count < 0) return 0;
+    try {
+        size_t at = 0, len = 0;
+        const std::string s = t->t->snippet(size_t(i), size_t(count), size_t(std::max(0, context)), at, len);
+        if (mo) *mo = int(at);
+        if (ml) *ml = int(len);
+        return copyOut(s, buf, cap);
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+int lp_text_find_mcid(const lp_text* t, int mcid, int start, int* first, int* count) {
+    if (!t || mcid < 0) return 0;
+    const auto& ch = t->t->chars();
+    size_t i = size_t(std::max(0, start));
+    while (i < ch.size() && ch[i].mcid != mcid) ++i;
+    if (i >= ch.size()) return 0;
+    size_t j = i;
+    while (j < ch.size() && (ch[j].mcid == mcid || ((ch[j].flags & kTextSynthetic) && j + 1 < ch.size() &&
+                                                   ch[j + 1].mcid == mcid)))
+        ++j;
+    if (first) *first = int(i);
+    if (count) *count = int(j - i);
+    return 1;
+}
+
+// ---------------------------------------------------------------- logical structure
+
+lp_status lp_document_structure(lp_document* d, lp_structure** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto s = std::make_unique<lp_structure>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        s->s = readStructure(*d->doc);
+    }
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_structure_close(lp_structure* s) { delete s; }
+int lp_structure_marked(const lp_structure* s) { return s && s->s.marked; }
+int lp_structure_count(const lp_structure* s) { return s ? int(s->s.elements.size()) : 0; }
+
+void lp_struct_element_init(lp_struct_element* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+}
+
+lp_status lp_structure_get(const lp_structure* s, int i, lp_struct_element* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or element size too small");
+    if (i < 0 || size_t(i) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructElement& e = s->s.elements[size_t(i)];
+    out->type = e.type.c_str();
+    out->role = e.role.c_str();
+    out->title = e.title.c_str();
+    out->alt = e.alt.c_str();
+    out->actual_text = e.actualText.c_str();
+    out->expansion = e.expansion.c_str();
+    out->id = e.id.c_str();
+    out->lang = e.lang.c_str();
+    out->parent = e.parent;
+    out->depth = e.depth;
+    out->page = e.page;
+    out->item_count = int(e.itemCount);
+    out->has_bbox = e.hasBBox;
+    out->x0 = e.bbox[0], out->y0 = e.bbox[1], out->x1 = e.bbox[2], out->y1 = e.bbox[3];
+    return LP_OK;
+}
+
+void lp_struct_item_init(lp_struct_item* it) {
+    if (!it) return;
+    std::memset(it, 0, sizeof *it);
+    it->size = sizeof *it;
+}
+
+lp_status lp_structure_get_item(const lp_structure* s, int el, int i, lp_struct_item* out) {
+    if (!s || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or item size too small");
+    if (el < 0 || size_t(el) >= s->s.elements.size()) return fail(LP_ERR_ARGUMENT, "element out of range");
+    const StructElement& e = s->s.elements[size_t(el)];
+    if (i < 0 || uint32_t(i) >= e.itemCount) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const StructItem& x = s->s.items[e.firstItem + uint32_t(i)];
+    out->kind = x.kind == StructItem::Element ? LP_STRUCT_ELEMENT
+                : x.kind == StructItem::Content ? LP_STRUCT_CONTENT
+                                                : LP_STRUCT_OBJECT;
+    out->element = x.element;
+    out->page = x.page;
+    out->mcid = x.mcid;
+    out->in_form = x.inForm;
+    out->object = x.obj;
+    return LP_OK;
+}
+
+
+void lp_chunk_options_init(lp_chunk_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+}
+
+lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int first, int last, lp_chunk_found found,
+                             void* user, lp_cancel* cancel) {
+    if (!d || !found) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    Chunker::Options co;
+    if (o) {
+        co.sections = o->mode == LP_CHUNK_SECTIONS;
+        co.maxChars = o->max_chars > 0 ? size_t(o->max_chars) : 0;
+        co.markdown = o->markdown != 0;
+        co.headersAndFooters = o->headers_footers != 0;
+    }
+    static const lp_block_kind kKinds[] = {LP_BLOCK_PARAGRAPH, LP_BLOCK_HEADING, LP_BLOCK_LIST_ITEM, LP_BLOCK_CAPTION,
+                                           LP_BLOCK_HEADER,    LP_BLOCK_FOOTER,  LP_BLOCK_TABLE_CELL};
+    Chunker ch(co, [&](const Chunk& c) {
+        lp_chunk out;
+        std::memset(&out, 0, sizeof out);
+        out.size = sizeof out;
+        out.text = c.text.c_str();
+        out.headings = c.headings.c_str();
+        out.kind = c.kind >= 0 && c.kind < 7 ? int(kKinds[c.kind]) : -1;
+        out.level = c.level;
+        out.first_page = c.firstPage;
+        out.first_char = int(c.firstChar);
+        out.last_page = c.lastPage;
+        out.end_char = int(c.endChar);
+        out.continued = c.continued;
+        return found(user, &out) == 0;
+    });
+    const int n = int(std::min<size_t>(d->doc->pageCount(), INT32_MAX));
+    if (last < 0 || last >= n) last = n - 1;
+    for (int p = std::max(0, first); p <= last; ++p) {
+        if (cancel && cancel->fired.load()) return fail(LP_ERR_CANCELLED, "cancelled");
+        TextSink sink;
+        PageDL pd;
+        Page page;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            page = d->doc->page(size_t(p));
+            if (!page.dict) continue;
+            InterpOptions io;
+            io.fonts = d->fonts.get();
+            io.images = nullptr;  // text only
+            io.color = d->color.get();
+            io.compact = true;
+            io.cancel = cancel ? &cancel->fired : nullptr;
+            io.text = &sink;
+            if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
+        }
+        TextPage tp(sink, &pd.ocgHidden);
+        Layout lay(tp, page.box, page.rotate, tagsOf(d, p));
+        if (!ch.page(p, lay)) return LP_OK;
+    }
+    ch.finish();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+}  // extern "C"
+
+namespace leyenda::capi {
+void retainDocument(lp_document* d) { d->refs.fetch_add(1); }
+void releaseDocument(lp_document* d) { docRelease(d); }
+DiskCache* diskCacheOf(lp_document* d) { return d->ctx->disk.get(); }
+const std::string& fontDirOf(lp_document* d) { return d->ctx->fontDir; }
+const std::string& fontsIdOf(lp_document* d) { return d->ctx->fontsId; }
+}  // namespace leyenda::capi

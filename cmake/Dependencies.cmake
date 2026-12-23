@@ -13,10 +13,10 @@ endif()
 # The libraries' headers come ahead of any other copy installed on the machine. On macOS an older copy in
 # /usr/local/include can be searched before -isystem directories, so there they are plain -I directories.
 if(APPLE)
-  set(_lamina_sys "")
+  set(_leyenda_sys "")
   set(CMAKE_NO_SYSTEM_FROM_IMPORTED ON)
 else()
-  set(_lamina_sys SYSTEM)
+  set(_leyenda_sys SYSTEM)
 endif()
 
 # libdeflate (MIT): fast whole-buffer zlib compression and decompression.
@@ -44,14 +44,14 @@ FetchContent_Declare(zlib
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(zlib)
 set(_z ${zlib_SOURCE_DIR})
-add_library(lamina_zlib STATIC
+add_library(leyenda_zlib STATIC
   ${_z}/adler32.c ${_z}/compress.c ${_z}/crc32.c ${_z}/deflate.c ${_z}/infback.c ${_z}/inffast.c
   ${_z}/inflate.c ${_z}/inftrees.c ${_z}/trees.c ${_z}/uncompr.c ${_z}/zutil.c)
-target_include_directories(lamina_zlib ${_lamina_sys} BEFORE PUBLIC ${_z})
+target_include_directories(leyenda_zlib ${_leyenda_sys} BEFORE PUBLIC ${_z})
 if(NOT MSVC)
-  target_compile_definitions(lamina_zlib PRIVATE HAVE_UNISTD_H)
+  target_compile_definitions(leyenda_zlib PRIVATE HAVE_UNISTD_H)
 endif()
-add_library(Lamina::zlib ALIAS lamina_zlib)
+add_library(Leyenda::zlib ALIAS leyenda_zlib)
 
 # FreeType (FreeType Licence): font program parsing; outlines are rasterized by our own code.
 FetchContent_Declare(freetype
@@ -63,10 +63,10 @@ foreach(opt ZLIB BZIP2 PNG HARFBUZZ BROTLI)
   set(FT_DISABLE_${opt} ON CACHE BOOL "" FORCE)
 endforeach()
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-set(_lamina_shared ${BUILD_SHARED_LIBS})
-set(BUILD_SHARED_LIBS OFF)  # linked into liblaminapdf, also when that is shared
+set(_leyenda_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)  # linked into libleyendapdf, also when that is shared
 FetchContent_MakeAvailable(freetype)
-set(BUILD_SHARED_LIBS ${_lamina_shared})
+set(BUILD_SHARED_LIBS ${_leyenda_shared})
 
 # Little-CMS (MIT): ICC colour management.
 FetchContent_Declare(lcms2
@@ -76,38 +76,38 @@ FetchContent_Declare(lcms2
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(lcms2)
 file(GLOB _lcms_srcs ${lcms2_SOURCE_DIR}/src/*.c)
-add_library(lamina_lcms2 STATIC ${_lcms_srcs})
-target_include_directories(lamina_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/src)
-target_include_directories(lamina_lcms2 ${_lamina_sys} BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
-add_library(Lamina::lcms2 ALIAS lamina_lcms2)
+add_library(leyenda_lcms2 STATIC ${_lcms_srcs})
+target_include_directories(leyenda_lcms2 BEFORE PRIVATE ${lcms2_SOURCE_DIR}/src)
+target_include_directories(leyenda_lcms2 ${_leyenda_sys} BEFORE PUBLIC ${lcms2_SOURCE_DIR}/include)
+add_library(Leyenda::lcms2 ALIAS leyenda_lcms2)
 
 # OpenJPEG (BSD-2-Clause): JPEG 2000 decoding. The decoder sources are kept in third_party/openjpeg.
 set(_opj ${PROJECT_SOURCE_DIR}/third_party/openjpeg/src)
 set(_opj_srcs thread.c bio.c cio.c dwt.c event.c ht_dec.c image.c invert.c j2k.c jp2.c mct.c mqc.c openjpeg.c
   opj_clock.c pi.c t1.c t2.c tcd.c tgt.c function_list.c opj_malloc.c sparse_array.c)
 list(TRANSFORM _opj_srcs PREPEND ${_opj}/)
-add_library(lamina_openjp2 STATIC ${_opj_srcs})
-target_include_directories(lamina_openjp2 ${_lamina_sys} BEFORE PUBLIC ${_opj})
+add_library(leyenda_openjp2 STATIC ${_opj_srcs})
+target_include_directories(leyenda_openjp2 ${_leyenda_sys} BEFORE PUBLIC ${_opj})
 find_package(Threads REQUIRED)
 if(WIN32)
-  target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)
+  target_compile_definitions(leyenda_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_win32)
 else()
-  target_compile_definitions(lamina_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_pthread)
+  target_compile_definitions(leyenda_openjp2 PUBLIC OPJ_STATIC PRIVATE MUTEX_pthread)
 endif()
-target_link_libraries(lamina_openjp2 PUBLIC Threads::Threads)
-set_target_properties(lamina_openjp2 PROPERTIES C_STANDARD 99)
-add_library(Lamina::openjp2 ALIAS lamina_openjp2)
+target_link_libraries(leyenda_openjp2 PUBLIC Threads::Threads)
+set_target_properties(leyenda_openjp2 PROPERTIES C_STANDARD 99)
+add_library(Leyenda::openjp2 ALIAS leyenda_openjp2)
 
 # Brotli (MIT): BrotliDecode streams (PDF 2.0). The decoder sources are kept in third_party/brotli.
 set(_br ${PROJECT_SOURCE_DIR}/third_party/brotli/c)
 file(GLOB _br_srcs ${_br}/common/*.c ${_br}/dec/*.c)
-add_library(lamina_brotli STATIC ${_br_srcs})
-target_include_directories(lamina_brotli ${_lamina_sys} BEFORE PUBLIC ${_br}/include)
-set_target_properties(lamina_brotli PROPERTIES C_STANDARD 99)
+add_library(leyenda_brotli STATIC ${_br_srcs})
+target_include_directories(leyenda_brotli ${_leyenda_sys} BEFORE PUBLIC ${_br}/include)
+set_target_properties(leyenda_brotli PROPERTIES C_STANDARD 99)
 if(MSVC)
-  target_compile_definitions(lamina_brotli PRIVATE _CRT_SECURE_NO_WARNINGS)
+  target_compile_definitions(leyenda_brotli PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
-add_library(Lamina::brotli ALIAS lamina_brotli)
+add_library(Leyenda::brotli ALIAS leyenda_brotli)
 
 # libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because
 # its build is not designed to be embedded; SIMD is used where the toolchain supports it.
@@ -211,11 +211,11 @@ else()
   add_custom_target(libjpeg_turbo_ext DEPENDS ${_tj_lib})
 endif()
 file(MAKE_DIRECTORY ${_tj_prefix}/include)
-add_library(lamina_turbojpeg STATIC IMPORTED GLOBAL)
-set_target_properties(lamina_turbojpeg PROPERTIES IMPORTED_LOCATION ${_tj_lib}
+add_library(leyenda_turbojpeg STATIC IMPORTED GLOBAL)
+set_target_properties(leyenda_turbojpeg PROPERTIES IMPORTED_LOCATION ${_tj_lib}
   INTERFACE_INCLUDE_DIRECTORIES ${_tj_prefix}/include)
-add_dependencies(lamina_turbojpeg libjpeg_turbo_ext)
-add_library(Lamina::turbojpeg ALIAS lamina_turbojpeg)
+add_dependencies(leyenda_turbojpeg libjpeg_turbo_ext)
+add_library(Leyenda::turbojpeg ALIAS leyenda_turbojpeg)
 
 # Liberation fonts (SIL OFL 1.1): metric-compatible substitutes for non-embedded fonts. Data only.
 FetchContent_Declare(liberation_fonts
@@ -225,4 +225,4 @@ FetchContent_Declare(liberation_fonts
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
 # The substitute fonts, for lp_context_options.font_dir; visible to a parent project.
-set(LAMINA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")
+set(LEYENDA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")

@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-namespace lamina {
+namespace leyenda {
 
 namespace {
 
@@ -309,4 +309,4 @@ void DisplayTransform::applyAny(uint32_t* px, int w, int h, int stride, bool pre
     }
 }
 
-}  // namespace lamina
+}  // namespace leyenda

@@ -9,7 +9,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace lamina {
+namespace leyenda {
 namespace {
 
 #include "font/cjk_data.inc"
@@ -156,4 +156,4 @@ std::vector<FontFile> cjkFontCandidates(Collection c, bool serif, const std::str
     return out;
 }
 
-}  // namespace lamina
+}  // namespace leyenda

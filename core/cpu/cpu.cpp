@@ -4,28 +4,54 @@
 
 #include <atomic>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(LEYENDA_CPU_X86) && defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#elif defined(LEYENDA_CPU_X86)
 #include <cpuid.h>
 #endif
 
 namespace leyenda::cpu {
 namespace {
 
+#if defined(LEYENDA_CPU_X86)
+// CPUID leaf and subleaf into r = {eax, ebx, ecx, edx}; false when the CPU has no such leaf.
+bool cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int v[4];
+    __cpuid(v, int(leaf & 0x80000000u));
+    if (unsigned(v[0]) < leaf) return false;
+    __cpuidex(v, int(leaf), int(sub));
+    for (int i = 0; i < 4; ++i) r[i] = unsigned(v[i]);
+    return true;
+#else
+    return __get_cpuid_count(leaf, sub, &r[0], &r[1], &r[2], &r[3]) != 0;
+#endif
+}
+
+// The low half of XCR0: the register state the OS saves on a context switch.
+unsigned xcr0() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return unsigned(_xgetbv(0));
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return lo;
+#endif
+}
+#endif
+
 Features detect() {
     Features f;
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
     f.neon = true;  // part of the arm64 baseline
-#elif defined(__x86_64__) || defined(__i386__)
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (__get_cpuid(1, &a, &b, &c, &d)) {
-        f.sse41 = (c & bit_SSE4_1) != 0;
+#elif defined(LEYENDA_CPU_X86)
+    unsigned r[4] = {};
+    if (cpuid(1, 0, r)) {
+        const unsigned c = r[2];
+        f.sse41 = (c >> 19 & 1) != 0;
         // AVX state must be enabled by the OS (OSXSAVE, then XCR0 bits 1 and 2).
-        const bool osxsave = (c & bit_OSXSAVE) != 0, avx = (c & bit_AVX) != 0;
-        if (osxsave && avx) {
-            unsigned lo = 0, hi = 0;
-            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-            if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d)) f.avx2 = (b & bit_AVX2) != 0;
-        }
+        const bool osxsave = (c >> 27 & 1) != 0, avx = (c >> 28 & 1) != 0;
+        if (osxsave && avx && (xcr0() & 6) == 6 && cpuid(7, 0, r)) f.avx2 = (r[1] >> 5 & 1) != 0;
     }
 #endif
     return f;

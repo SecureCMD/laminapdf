@@ -3,7 +3,7 @@
 // The portable and arm64 builds of the integer loop kernel, and the choice among the builds.
 #include "function/intloop.h"
 
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 #include <arm_neon.h>
 #endif
 
@@ -11,7 +11,7 @@ namespace leyenda::intloop {
 namespace {
 #include "function/intloop_kernels.inc"
 
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 struct Neon {
     using T = int32x4_t;
     static constexpr int W = 4;
@@ -33,12 +33,12 @@ struct Neon {
 }  // namespace
 
 Kernel scalarKernel() { return &select<S1>; }
-#if defined(__aarch64__)
+#if defined(LEYENDA_CPU_ARM64)
 Kernel neonKernel() { return &select<Neon>; }
 #else
 Kernel neonKernel() { return nullptr; }
 #endif
-#if !(defined(__x86_64__) || defined(__i386__))
+#if !defined(LEYENDA_CPU_X86)
 Kernel sse41Kernel() { return nullptr; }
 Kernel avx2Kernel() { return nullptr; }
 #endif

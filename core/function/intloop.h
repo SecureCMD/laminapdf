@@ -47,5 +47,6 @@ Kernel scalarKernel();
 Kernel neonKernel();
 Kernel sse41Kernel();
 Kernel avx2Kernel();
+Kernel avx512Kernel();
 
 }  // namespace leyenda::intloop

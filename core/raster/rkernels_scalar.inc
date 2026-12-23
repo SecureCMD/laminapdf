@@ -39,3 +39,30 @@ inline void spanMaskedTail(uint32_t* p, const uint8_t* m, int x, int n, uint32_t
     for (; x < n; ++x)
         if (m[x]) blendOpaque(p[x], c, a * m[x] / 255.f);
 }
+
+// Bilinear blend of one channel (bit k) of four samples: 0 to 255 * 65536.
+inline uint32_t imageLerp(uint32_t q00, uint32_t q10, uint32_t q01, uint32_t q11, int k, uint32_t fx, uint32_t fy) {
+    const uint32_t t0 = ((q00 >> k) & 0xff) * (256 - fx) + ((q10 >> k) & 0xff) * fx;
+    const uint32_t t1 = ((q01 >> k) & 0xff) * (256 - fx) + ((q11 >> k) & 0xff) * fx;
+    return t0 * (256 - fy) + t1 * fy;
+}
+
+inline void imageRowTail(uint32_t* p, int x, int n, const rk::ImageRow& s) {
+    for (; x < n; ++x) {
+        const int32_t i0 = s.cx0[x];
+        if (i0 < 0) continue;
+        const int32_t i1 = s.cx1[x];
+        const uint32_t q00 = s.r0[i0], q10 = s.r0[i1], q01 = s.r1[i0], q11 = s.r1[i1];
+        if (((q00 | q10 | q01 | q11) >> 24) == 0) continue;  // fully transparent (sparse stencil masks)
+        const uint32_t fx = s.cfx[x];
+        const uint32_t a16 = ((q00 & q10 & q01 & q11) >> 24) == 255 ? 255u << 16 : imageLerp(q00, q10, q01, q11, 24, fx, s.fy);
+        uint32_t a = uint32_t((uint64_t(a16) * s.ga) >> 8);
+        if (s.m) a = uint32_t((uint64_t(a) * s.m[x]) / 255);
+        if (a <= (255u << 16) / 256) continue;  // kMinCov
+        const uint32_t col = s.stencil ? s.fill
+                                       : ((imageLerp(q00, q10, q01, q11, 0, fx, s.fy) + 32768) >> 16) |
+                                             ((imageLerp(q00, q10, q01, q11, 8, fx, s.fy) + 32768) >> 16) << 8 |
+                                             ((imageLerp(q00, q10, q01, q11, 16, fx, s.fy) + 32768) >> 16) << 16;
+        blendOpaque(p[x], col, float(a) * (1.f / (255.f * 65536.f)));
+    }
+}

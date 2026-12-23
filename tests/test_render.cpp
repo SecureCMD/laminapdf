@@ -742,7 +742,7 @@ TEST_CASE("render: hostile content streams") {
 // The CPU levels this machine runs that have a rasterizer build of their own.
 static std::vector<cpu::Level> rasterLevels() {
     std::vector<cpu::Level> out;
-    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
         if (cpu::supports(l) && rk::kernels(l)) out.push_back(l);
     std::printf("  raster: %d levels besides the portable one\n", int(out.size()));
     return out;
@@ -771,8 +771,56 @@ TEST_CASE("render: SIMD kernels match the scalar reference") {
             ref.simd = false;
             cpu::setLimit(l);
             Rendered a = render(onePage(content, res), vec);
-            cpu::setLimit(cpu::kAvx2);
+            cpu::setLimit(cpu::kTop);
             Rendered b = render(onePage(content, res), ref);
+            CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+        }
+}
+
+TEST_CASE("render: axis-aligned images give the portable result at every CPU level") {
+    // Noise images (so every fraction and channel matters): RGB, a soft mask of the same size, a 1-bit stencil.
+    uint32_t seed = 12345;
+    auto noise = [&](size_t n) {
+        std::string s(n, '\0');
+        for (char& c : s) {
+            seed = seed * 1664525u + 1013904223u;
+            c = char(seed >> 24);
+        }
+        return s;
+    };
+    const std::string rgb = noise(37 * 23 * 3), alpha = noise(37 * 23), big = noise(301 * 203 * 3), bits = noise(5 * 40);
+    for (size_t k = 0; k < alpha.size() / 3; ++k) const_cast<char&>(alpha[k]) = char(255);  // a run of opaque samples
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceGray "
+                                        "/BitsPerComponent 8", alpha);
+    const std::string soft = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                       "/BitsPerComponent 8 /SMask 6 0 R", rgb);
+    const std::string large = streamObj("/Type /XObject /Subtype /Image /Width 301 /Height 203 /ColorSpace /DeviceRGB "
+                                        "/BitsPerComponent 8", big);
+    const std::string stencil = streamObj("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ImageMask true "
+                                          "/BitsPerComponent 1", bits);
+    const std::string res = "/XObject << /A 5 0 R /B 7 0 R /M 8 0 R /S 9 0 R >> /ExtGState << /H << /ca 0.6 >> >>";
+    const std::string content =
+        "0.2 0.5 0.8 rg 0 0 100 100 re f 1 1 0 rg 20 20 60 30 re f "
+        "q 61.3 0 0 37.7 3.2 5.1 cm /A Do Q "            // upscaled
+        "q 40 0 0 30 55.5 60.25 cm /B Do Q "             // soft mask: partial alpha
+        "q /H gs 50 0 0 40 30 30 cm /A Do Q "            // constant alpha
+        "q 0 45 -35 0 95 2 cm /A Do Q "                  // turned 90 degrees
+        "q 9.7 0 0 6.3 70 10 cm /M Do Q "                // reduced
+        "q 50 50 m 90 60 l 60 95 l 20 70 l h W n 80 0 0 80 10 10 cm /B Do Q "  // under a clip mask
+        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q";    // stencil
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 333, 1000}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            ref.simd = false;
+            cpu::setLimit(l);
+            Rendered a = render(onePage(content, res, "", {img, smask, soft, large, stencil}), vec);
+            cpu::setLimit(cpu::kTop);
+            Rendered b = render(onePage(content, res, "", {img, smask, soft, large, stencil}), ref);
+            CHECK(a.ok);
+            CHECK(a.st.imagesDrawn >= 7);
             CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
         }
 }
@@ -819,7 +867,7 @@ TEST_CASE("render: nested clips, each followed by a fill") {
                 ref.simd = false;
                 cpu::setLimit(l);
                 Rendered a = render(onePage(content, res), vec);
-                cpu::setLimit(cpu::kAvx2);
+                cpu::setLimit(cpu::kTop);
                 Rendered b = render(onePage(content, res), ref);
                 CHECK(a.ok);
                 CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));

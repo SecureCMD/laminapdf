@@ -528,7 +528,7 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
          [](int64_t x, int64_t y, int64_t k) { return (x + y * y + k) % 4093; }, nullptr, -1000, 1000},
     };
     std::vector<cpu::Level> levels;
-    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+    for (cpu::Level l : {cpu::kScalar, cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
         if (cpu::supports(l) && intloop::kernel(l)) levels.push_back(l);
     for (const Case& c : cases) {
         const int rounds = 60;
@@ -577,7 +577,7 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
             CHECK(bad == 0);
             if (bad) std::printf("  round: %s level %d\n", c.round, int(l));
         }
-        cpu::setLimit(cpu::kAvx2);
+        cpu::setLimit(cpu::kTop);
         std::vector<float> got(size_t(pts) * 3);
         if (f->evalAccel(in.data(), got.data(), pts)) {  // the rounds on the GPU
             int bad = 0;
@@ -599,22 +599,22 @@ TEST_CASE("cpu: a per-model entry holds only its kernel on only its CPUs") {
     intel.family = 6;
     intel.model = 0x9e;
     CHECK(cpu::capFor(intel, cpu::Kernel::kRaster, table) == cpu::kSse41);
-    CHECK(cpu::capFor(intel, cpu::Kernel::kIntloop, table) == cpu::kAvx2);
+    CHECK(cpu::capFor(intel, cpu::Kernel::kIntloop, table) == cpu::kTop);
     cpu::Features other = intel;
     other.model = 0x9f;
-    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kAvx2);
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kTop);
     std::snprintf(other.vendor, sizeof other.vendor, "AuthenticAMD");
     other.model = 0x9e;
-    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kAvx2);
+    CHECK(cpu::capFor(other, cpu::Kernel::kRaster, table) == cpu::kTop);
     cpu::Features a55;
     a55.armPart = 0xd05;
     CHECK(cpu::capFor(a55, cpu::Kernel::kIntloop, table) == cpu::kScalar);
-    CHECK(cpu::capFor(a55, cpu::Kernel::kRaster, table) == cpu::kAvx2);
-    CHECK(cpu::capFor(cpu::Features{}, cpu::Kernel::kIntloop, table) == cpu::kAvx2);  // part unknown
+    CHECK(cpu::capFor(a55, cpu::Kernel::kRaster, table) == cpu::kTop);
+    CHECK(cpu::capFor(cpu::Features{}, cpu::Kernel::kIntloop, table) == cpu::kTop);  // part unknown
     // The limit still caps every kernel.
     cpu::setLimit(cpu::kScalar);
     CHECK(cpu::ceiling(cpu::Kernel::kRaster) == cpu::kScalar);
-    cpu::setLimit(cpu::kAvx2);
+    cpu::setLimit(cpu::kTop);
 }
 
 TEST_CASE("cpu: the levels found agree with the system's own report, and x86 builds have their kernels") {
@@ -638,9 +638,11 @@ TEST_CASE("cpu: the levels found agree with the system's own report, and x86 bui
     CHECK(f.fma == (__builtin_cpu_supports("fma") != 0));
     CHECK(f.bmi2 == (__builtin_cpu_supports("bmi2") != 0));
     CHECK(f.avx512 == (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                       __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512dq") &&
                        __builtin_cpu_supports("avx512vl")));
 #endif
-    if (f.avx2) CHECK(intloop::best() == intloop::avx2Kernel());
+    if (f.avx512) CHECK(intloop::best() == intloop::avx512Kernel());
+    else if (f.avx2) CHECK(intloop::best() == intloop::avx2Kernel());
     else if (f.sse41) CHECK(intloop::best() == intloop::sse41Kernel());
 #elif defined(LEYENDA_CPU_ARM64)
     CHECK(f.neon);
@@ -650,7 +652,7 @@ TEST_CASE("cpu: the levels found agree with the system's own report, and x86 bui
     // A cap on the level is obeyed.
     cpu::setLimit(cpu::kScalar);
     CHECK(intloop::best() == intloop::scalarKernel());
-    cpu::setLimit(cpu::kAvx2);
+    cpu::setLimit(cpu::kTop);
 }
 
 TEST_CASE("intloop: every CPU level gives the portable result") {
@@ -659,7 +661,7 @@ TEST_CASE("intloop: every CPU level gives the portable result") {
     // reduction that needs it), anything for plain int32 arithmetic.
     const intloop::Kernel ref = intloop::scalarKernel();
     std::vector<intloop::Kernel> others;
-    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2})
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512})
         if (cpu::supports(l) && intloop::kernel(l)) others.push_back(intloop::kernel(l));
     uint64_t seed = 99;
     auto rnd = [&] {

@@ -5,7 +5,7 @@
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]
-//                          [--cpu scalar|neon|sse41|avx2] [--no-gpu]
+//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]
 #include <zlib.h>
 
 #include <algorithm>
@@ -87,7 +87,7 @@ int usage() {
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]\n"
-            "                     [--cpu scalar|neon|sse41|avx2] [--no-gpu]\n");
+            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]\n");
     return 2;
 }
 
@@ -132,7 +132,7 @@ static int run(int argc, char** argv) {
         if (a == "--cpu" && i + 1 < argc) {  // the highest kernel level to use
             const std::string l = argv[++i];
             leyenda::cpu::setLimit(l == "scalar" ? leyenda::cpu::kScalar : l == "neon" ? leyenda::cpu::kNeon
-                                  : l == "sse41" ? leyenda::cpu::kSse41 : leyenda::cpu::kAvx2);
+                                  : l == "sse41" ? leyenda::cpu::kSse41 : l == "avx2" ? leyenda::cpu::kAvx2 : leyenda::cpu::kTop);
             continue;
         }
         if (i + 1 >= argc) return usage();

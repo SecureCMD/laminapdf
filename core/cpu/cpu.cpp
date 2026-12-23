@@ -131,7 +131,8 @@ Features detect() {
             f.avx2 = ymm && (b >> 5 & 1);
             f.bmi2 = b >> 8 & 1;
             f.sha = b >> 29 & 1;
-            f.avx512 = zmm && (b >> 16 & 1) && (b >> 30 & 1) && (b >> 31 & 1);
+            // F 16, DQ 17, CD 28, BW 30, VL 31
+            f.avx512 = zmm && (b >> 16 & 1) && (b >> 17 & 1) && (b >> 28 & 1) && (b >> 30 & 1) && (b >> 31 & 1);
             f.vnni = f.avx512 && (c7 >> 11 & 1);
             unsigned l71[4] = {};
             if (!f.vnni && ymm && cpuid(7, 1, l71)) f.vnni = l71[0] >> 4 & 1;  // AVX-VNNI
@@ -141,7 +142,7 @@ Features detect() {
     return f;
 }
 
-std::atomic<int> gLimit{kAvx2};
+std::atomic<int> gLimit{kTop};
 
 // Per-model caps, from measurements on the machines named in each entry's comment. Empty until a higher build is
 // measured slower than a lower one on some model; each kernel's own build is otherwise always the best one.
@@ -161,6 +162,7 @@ bool supports(Level l) {
         case kNeon: return f.neon;
         case kSse41: return f.sse41;
         case kAvx2: return f.avx2 && f.sse41;
+        case kAvx512: return f.avx512 && f.avx2 && f.sse41;
     }
     return false;
 }
@@ -183,7 +185,7 @@ std::string describe(const Features& f) {
 }
 
 Level capFor(const Features& f, Kernel k, std::span<const ModelCap> table) {
-    Level cap = kAvx2;
+    Level cap = kTop;
     for (const ModelCap& m : table) {
         if (m.kernel != k) continue;
         const bool arm = std::strcmp(m.vendor, "ARM") == 0;

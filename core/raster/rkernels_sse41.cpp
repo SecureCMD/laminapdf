@@ -179,7 +179,80 @@ float prefix16(float* row, float s, float* sums) {
     return _mm_cvtss_f32(carry);
 }
 
-const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16};
+// Exact x / 255 of each 32-bit lane: (x * 0x80808081) >> 39, which holds for every 32-bit x.
+inline __m128i div255(__m128i x) {
+    const __m128i k = _mm_set1_epi32(int(0x80808081u));
+    const __m128i even = _mm_srli_epi64(_mm_mul_epu32(x, k), 39);
+    const __m128i odd = _mm_slli_epi64(_mm_srli_epi64(_mm_mul_epu32(_mm_srli_epi64(x, 32), k), 39), 32);
+    return _mm_blend_epi16(even, odd, 0xCC);
+}
+
+// imageLerp of channel K for 4 pixels; every product fits 32 bits.
+template <int K>
+inline __m128i lerp4(__m128i q00, __m128i q10, __m128i q01, __m128i q11, __m128i fx, __m128i ifx, __m128i fy,
+                     __m128i ify) {
+    const __m128i ff = _mm_set1_epi32(0xff);
+    auto ch = [&](__m128i q) { return _mm_and_si128(_mm_srli_epi32(q, K), ff); };
+    const __m128i t0 = _mm_add_epi32(_mm_mullo_epi32(ch(q00), ifx), _mm_mullo_epi32(ch(q10), fx));
+    const __m128i t1 = _mm_add_epi32(_mm_mullo_epi32(ch(q01), ifx), _mm_mullo_epi32(ch(q11), fx));
+    return _mm_add_epi32(_mm_mullo_epi32(t0, ify), _mm_mullo_epi32(t1, fy));
+}
+
+void imageRow(uint32_t* p, int n, const ImageRow& s) {
+    int x = 0;
+    if (s.ga <= 256) {  // (a16 * ga) fits 32 bits
+        const __m128i fy = _mm_set1_epi32(int(s.fy)), ify = _mm_set1_epi32(int(256 - s.fy));
+        const __m128i ga = _mm_set1_epi32(int(s.ga)), k256 = _mm_set1_epi32(256), none = _mm_set1_epi32(-1);
+        const __m128i z = _mm_setzero_si128(), thr = _mm_set1_epi32(int((255u << 16) / 256)), rnd = _mm_set1_epi32(32768);
+        const __m128i fillv = _mm_set1_epi32(int(s.fill)), top = _mm_set1_epi32(int(0xff000000u)), spread = spreadMask();
+        const __m128 scale = _mm_set1_ps(1.f / (255.f * 65536.f)), full = _mm_set1_ps(0.996f);
+        const __m128 k256f = _mm_set1_ps(256.f), half = _mm_set1_ps(0.5f);
+        for (; x + 4 <= n; x += 4) {
+            __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.cx0 + x));
+            const __m128i in = _mm_cmpgt_epi32(i0, none);
+            if (!_mm_movemask_ps(_mm_castsi128_ps(in))) continue;
+            i0 = _mm_and_si128(i0, in);  // pixels outside read column 0, and are not painted
+            const __m128i i1 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.cx1 + x)), in);
+            alignas(16) int32_t a0[4], a1[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(a0), i0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(a1), i1);
+            const __m128i q00 = _mm_setr_epi32(int(s.r0[a0[0]]), int(s.r0[a0[1]]), int(s.r0[a0[2]]), int(s.r0[a0[3]]));
+            const __m128i q10 = _mm_setr_epi32(int(s.r0[a1[0]]), int(s.r0[a1[1]]), int(s.r0[a1[2]]), int(s.r0[a1[3]]));
+            const __m128i q01 = _mm_setr_epi32(int(s.r1[a0[0]]), int(s.r1[a0[1]]), int(s.r1[a0[2]]), int(s.r1[a0[3]]));
+            const __m128i q11 = _mm_setr_epi32(int(s.r1[a1[0]]), int(s.r1[a1[1]]), int(s.r1[a1[2]]), int(s.r1[a1[3]]));
+            const __m128i seen = _mm_srli_epi32(_mm_or_si128(_mm_or_si128(q00, q10), _mm_or_si128(q01, q11)), 24);
+            const __m128i fx = _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s.cfx + x)));
+            const __m128i ifx = _mm_sub_epi32(k256, fx);
+            // All four samples opaque give 255 << 16 here too, as the portable shortcut does.
+            __m128i a = _mm_srli_epi32(_mm_mullo_epi32(lerp4<24>(q00, q10, q01, q11, fx, ifx, fy, ify), ga), 8);
+            if (s.m) {
+                int32_t mb;
+                std::memcpy(&mb, s.m + x, 4);
+                a = div255(_mm_mullo_epi32(a, _mm_cvtepu8_epi32(_mm_cvtsi32_si128(mb))));
+            }
+            const __m128i paint = _mm_andnot_si128(_mm_cmpeq_epi32(seen, z), _mm_and_si128(in, _mm_cmpgt_epi32(a, thr)));
+            if (!_mm_movemask_ps(_mm_castsi128_ps(paint))) continue;
+            __m128i col = fillv;
+            if (!s.stencil) {
+                const __m128i r = _mm_srli_epi32(_mm_add_epi32(lerp4<0>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                const __m128i g = _mm_srli_epi32(_mm_add_epi32(lerp4<8>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                const __m128i b = _mm_srli_epi32(_mm_add_epi32(lerp4<16>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                col = _mm_or_si128(r, _mm_or_si128(_mm_slli_epi32(g, 8), _mm_slli_epi32(b, 16)));
+            }
+            const __m128 af = _mm_mul_ps(_mm_cvtepi32_ps(a), scale);
+            const __m128 opaque = _mm_cmpge_ps(af, full);
+            const __m128i ai = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(af, k256f), half));
+            __m128i* q = reinterpret_cast<__m128i*>(p + x);
+            const __m128i d = _mm_loadu_si128(q);
+            __m128i out = blend4(d, col, _mm_shuffle_epi8(ai, spread));
+            out = _mm_blendv_epi8(out, _mm_or_si128(col, top), _mm_castps_si128(opaque));
+            _mm_storeu_si128(q, _mm_blendv_epi8(d, out, paint));
+        }
+    }
+    imageRowTail(p, x, n, s);
+}
+
+const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow};
 
 }  // namespace
 #if defined(__clang__)

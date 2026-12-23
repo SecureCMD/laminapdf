@@ -302,7 +302,7 @@ TEST_CASE("filters: parallel inflate gives the serial output") {
 TEST_CASE("filters: every build of the match copy gives the portable output") {
     using namespace leyenda::flatecopy;
     int levels = 0;
-    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2}) {
+    for (cpu::Level l : {cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512}) {
         const CopyFn f = copyKernel(l);
         if (!f || !cpu::supports(l)) continue;
         ++levels;

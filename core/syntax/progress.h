@@ -26,9 +26,9 @@ public:
     Progress(Fn fn, void* user, const std::atomic<bool>* cancel = nullptr) : fn_(fn), user_(user), cancel_(cancel) {}
     static constexpr int kIntervalMs = 30;
 
-    // Reports when kIntervalMs have passed since the last report, or always with 'force'.
+    // Reports when kIntervalMs have passed since the last report, or always with 'force'; never once cancelled.
     void report(int stage, uint64_t done, uint64_t total, bool force = false) {
-        if (!fn_) return;
+        if (!fn_ || cancelled()) return;
         const auto now = std::chrono::steady_clock::now();
         if (!force && have_ && now - last_ < std::chrono::milliseconds(kIntervalMs)) return;
         have_ = true;

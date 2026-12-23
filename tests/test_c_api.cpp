@@ -12,6 +12,7 @@
 #include <map>
 #include <fstream>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -1690,7 +1691,11 @@ struct Events {
     static void add(void* user, int stage, uint64_t done, uint64_t total) {
         auto* e = static_cast<Events*>(user);
         e->all.push_back({stage, done, total});
-        if (e->fireAt) lp_cancel_fire(e->fireAt);
+        if (e->fireAt) {
+            lp_cancel_fire(e->fireAt);
+            // Longer than the interval between reports: any report still to come would be due by now.
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
     }
     // One stage, a fixed total, never going back, ending at the total.
     bool ends(int stage, uint64_t total) const {

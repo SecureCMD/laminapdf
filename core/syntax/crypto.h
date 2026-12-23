@@ -2,14 +2,21 @@
 // SPDX-License-Identifier: MIT
 // Cryptographic primitives for the PDF standard security handler. Decryption only needs AES-CBC
 // decryption; AES encryption is used by the revision 6 password hash. Small portable implementations; AES
-// uses the ARMv8 AES instructions when the CPU has them.
+// uses the CPU's AES instructions (ARMv8 AES, x86 AES-NI) when it has them, chosen at run time.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#include "cpu/cpu.h"
+
+#if defined(LEYENDA_CPU_ARM64) && (defined(__clang__) || defined(__GNUC__))
 #define LEYENDA_AES_ARM 1
+#elif defined(LEYENDA_CPU_X86)
+#define LEYENDA_AES_X86 1
+#endif
+#if defined(LEYENDA_AES_ARM) || defined(LEYENDA_AES_X86)
+#define LEYENDA_AES_HW 1
 #endif
 
 namespace leyenda::crypto {
@@ -35,7 +42,7 @@ private:
     uint32_t rk_[60];
     int rounds_;
     bool hw_ = false;
-#if defined(LEYENDA_AES_ARM)
+#if defined(LEYENDA_AES_HW)
     alignas(16) uint8_t ek_[15][16];  // hardware path: round keys as bytes, and the inverse-cipher keys
     alignas(16) uint8_t dk_[15][16];
 #endif

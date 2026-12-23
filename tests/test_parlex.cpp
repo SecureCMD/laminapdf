@@ -98,7 +98,7 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     b.add(streamObj("", " 60 l S\n" + contents(1)));
     b.add(streamObj("/Filter /FlateDecode", zlibCompress(contents(2) + " 3 4 (unterminated")));
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-    const std::string path = "parlex-test.pdf";
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parlex-test.pdf";
     {
         const std::string bytes = b.build();
         std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));

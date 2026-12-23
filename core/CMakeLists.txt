@@ -21,6 +21,7 @@ add_library(leyenda_core STATIC
   function/intloop.cpp
   function/intloop_x86.cpp
   function/intloop_avx2.cpp
+  function/intloop_avx512.cpp
   cpu/cpu.cpp
   color/cmyk.cpp
   color/display.cpp
@@ -62,6 +63,7 @@ add_library(Leyenda::core ALIAS leyenda_core)
 # GCC and Clang build the AVX2 kernel under a target pragma; MSVC has none, so that one file gets /arch:AVX2.
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X86)$")
   set_source_files_properties(function/intloop_avx2.cpp raster/rkernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(function/intloop_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 endif()
 # 32-bit ARM: NEON is chosen at run time, so only the NEON build is compiled for it.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armeabi.*)$" AND NOT MSVC)

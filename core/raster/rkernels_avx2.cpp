@@ -172,7 +172,81 @@ float prefix16(float* row, float s, float* sums) {
     return _mm_cvtss_f32(carry);
 }
 
-const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16};
+// Exact x / 255 of each 32-bit lane: (x * 0x80808081) >> 39, which holds for every 32-bit x.
+inline __m256i div255(__m256i x) {
+    const __m256i k = _mm256_set1_epi32(int(0x80808081u));
+    const __m256i even = _mm256_srli_epi64(_mm256_mul_epu32(x, k), 39);
+    const __m256i odd = _mm256_slli_epi64(_mm256_srli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(x, 32), k), 39), 32);
+    return _mm256_blend_epi32(even, odd, 0xAA);
+}
+
+// imageLerp of channel K for 8 pixels; every product fits 32 bits.
+template <int K>
+inline __m256i lerp8(__m256i q00, __m256i q10, __m256i q01, __m256i q11, __m256i fx, __m256i ifx, __m256i fy,
+                     __m256i ify) {
+    const __m256i ff = _mm256_set1_epi32(0xff);
+    auto ch = [&](__m256i q) { return _mm256_and_si256(_mm256_srli_epi32(q, K), ff); };
+    const __m256i t0 = _mm256_add_epi32(_mm256_mullo_epi32(ch(q00), ifx), _mm256_mullo_epi32(ch(q10), fx));
+    const __m256i t1 = _mm256_add_epi32(_mm256_mullo_epi32(ch(q01), ifx), _mm256_mullo_epi32(ch(q11), fx));
+    return _mm256_add_epi32(_mm256_mullo_epi32(t0, ify), _mm256_mullo_epi32(t1, fy));
+}
+
+void imageRow(uint32_t* p, int n, const ImageRow& s) {
+    int x = 0;
+    if (s.ga <= 256) {  // (a16 * ga) fits 32 bits
+        const __m256i fy = _mm256_set1_epi32(int(s.fy)), ify = _mm256_set1_epi32(int(256 - s.fy));
+        const __m256i ga = _mm256_set1_epi32(int(s.ga)), k256 = _mm256_set1_epi32(256), none = _mm256_set1_epi32(-1);
+        const __m256i z = _mm256_setzero_si256(), thr = _mm256_set1_epi32(int((255u << 16) / 256));
+        const __m256i rnd = _mm256_set1_epi32(32768), fillv = _mm256_set1_epi32(int(s.fill));
+        const __m256i top = _mm256_set1_epi32(int(0xff000000u)), spread = spreadMask();
+        const __m256 scale = _mm256_set1_ps(1.f / (255.f * 65536.f)), full = _mm256_set1_ps(0.996f);
+        const __m256 k256f = _mm256_set1_ps(256.f), half = _mm256_set1_ps(0.5f);
+        const int* r0 = reinterpret_cast<const int*>(s.r0);
+        const int* r1 = reinterpret_cast<const int*>(s.r1);
+        for (; x + 8 <= n; x += 8) {
+            __m256i i0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s.cx0 + x));
+            const __m256i in = _mm256_cmpgt_epi32(i0, none);
+            if (!_mm256_movemask_ps(_mm256_castsi256_ps(in))) continue;
+            i0 = _mm256_and_si256(i0, in);  // pixels outside read column 0, and are not painted
+            const __m256i i1 = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s.cx1 + x)), in);
+            const __m256i q00 = _mm256_i32gather_epi32(r0, i0, 4), q10 = _mm256_i32gather_epi32(r0, i1, 4);
+            const __m256i q01 = _mm256_i32gather_epi32(r1, i0, 4), q11 = _mm256_i32gather_epi32(r1, i1, 4);
+            const __m256i seen =
+                _mm256_srli_epi32(_mm256_or_si256(_mm256_or_si256(q00, q10), _mm256_or_si256(q01, q11)), 24);
+            const __m256i fx = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.cfx + x)));
+            const __m256i ifx = _mm256_sub_epi32(k256, fx);
+            // All four samples opaque give 255 << 16 here too, as the portable shortcut does.
+            __m256i a = _mm256_srli_epi32(_mm256_mullo_epi32(lerp8<24>(q00, q10, q01, q11, fx, ifx, fy, ify), ga), 8);
+            if (s.m)
+                a = div255(_mm256_mullo_epi32(
+                    a, _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s.m + x)))));
+            const __m256i paint =
+                _mm256_andnot_si256(_mm256_cmpeq_epi32(seen, z), _mm256_and_si256(in, _mm256_cmpgt_epi32(a, thr)));
+            if (!_mm256_movemask_ps(_mm256_castsi256_ps(paint))) continue;
+            __m256i col = fillv;
+            if (!s.stencil) {
+                const __m256i r =
+                    _mm256_srli_epi32(_mm256_add_epi32(lerp8<0>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                const __m256i g =
+                    _mm256_srli_epi32(_mm256_add_epi32(lerp8<8>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                const __m256i b =
+                    _mm256_srli_epi32(_mm256_add_epi32(lerp8<16>(q00, q10, q01, q11, fx, ifx, fy, ify), rnd), 16);
+                col = _mm256_or_si256(r, _mm256_or_si256(_mm256_slli_epi32(g, 8), _mm256_slli_epi32(b, 16)));
+            }
+            const __m256 af = _mm256_mul_ps(_mm256_cvtepi32_ps(a), scale);
+            const __m256 opaque = _mm256_cmp_ps(af, full, _CMP_GE_OQ);
+            const __m256i ai = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(af, k256f), half));
+            __m256i* q = reinterpret_cast<__m256i*>(p + x);
+            const __m256i d = _mm256_loadu_si256(q);
+            __m256i out = blend8(d, col, _mm256_shuffle_epi8(ai, spread));
+            out = _mm256_blendv_epi8(out, _mm256_or_si256(col, top), _mm256_castps_si256(opaque));
+            _mm256_storeu_si256(q, _mm256_blendv_epi8(d, out, paint));
+        }
+    }
+    imageRowTail(p, x, n, s);
+}
+
+const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow};
 
 }  // namespace
 #if defined(__clang__)

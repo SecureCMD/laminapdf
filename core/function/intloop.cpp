@@ -41,6 +41,7 @@ Kernel neonKernel() { return nullptr; }
 #if !defined(LEYENDA_CPU_X86)
 Kernel sse41Kernel() { return nullptr; }
 Kernel avx2Kernel() { return nullptr; }
+Kernel avx512Kernel() { return nullptr; }
 #endif
 
 Kernel kernel(cpu::Level l) {
@@ -49,12 +50,13 @@ Kernel kernel(cpu::Level l) {
         case cpu::kNeon: return neonKernel();
         case cpu::kSse41: return sse41Kernel();
         case cpu::kAvx2: return avx2Kernel();
+        case cpu::kAvx512: return avx512Kernel();
     }
     return nullptr;
 }
 
 Kernel best() {
-    Kernel k = kernel(cpu::pick(cpu::Kernel::kIntloop, cpu::kNeon, cpu::kSse41, cpu::kAvx2));
+    Kernel k = kernel(cpu::pick(cpu::Kernel::kIntloop, cpu::kNeon, cpu::kSse41, cpu::kAvx2, cpu::kAvx512));
     return k ? k : scalarKernel();
 }
 

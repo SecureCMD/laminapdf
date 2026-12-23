@@ -9,6 +9,21 @@
 
 namespace leyenda::rk {
 
+// One device row of an axis-aligned image, sampled bilinearly with 8-bit fractions. Tables are indexed by the
+// pixel's place in the row.
+struct ImageRow {
+    const uint32_t* r0;    // the two source rows (straight RGBA, alpha in the top byte)
+    const uint32_t* r1;
+    const int32_t* cx0;    // per pixel: the two source columns (cx0 < 0: the pixel is outside the image)
+    const int32_t* cx1;
+    const uint16_t* cfx;   // per pixel: the columns' fraction, 0 to 255
+    uint32_t fy;           // the rows' fraction, 0 to 255
+    uint32_t ga;           // constant alpha times 256
+    const uint8_t* m;      // the clip mask of the row (nullptr: none)
+    bool stencil;          // paint 'fill' with the image's alpha
+    uint32_t fill;
+};
+
 struct Kernels {
     // Constant alpha a over n pixels of an opaque destination.
     void (*spanOpaque)(uint32_t* p, int n, uint32_t c, float a);
@@ -23,6 +38,8 @@ struct Kernels {
     bool (*maskBlock)(uint8_t* o, const uint8_t* q, const float* sums, bool eo);
     // Running winding sums of one 16-px accumulator block, which it zeroes; returns the sum at its end.
     float (*prefix16)(float* row, float s, float* sums);
+    // n pixels of an image row onto an opaque destination, normal blend.
+    void (*imageRow)(uint32_t* p, int n, const ImageRow& s);
 };
 
 // The build of a level (null when this binary has none for it), the portable one, and the one to use: the

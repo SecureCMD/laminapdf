@@ -13,7 +13,9 @@ void spanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) { spa
 bool blockMasked(uint32_t*, const uint8_t*, const float*, bool, uint32_t, float) { return false; }
 bool maskBlock(uint8_t*, const uint8_t*, const float*, bool) { return false; }
 
-const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar};
+void imageRow(uint32_t* p, int n, const ImageRow& s) { imageRowTail(p, 0, n, s); }
+
+const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar, imageRow};
 
 }  // namespace
 
@@ -25,6 +27,7 @@ const Kernels* kernels(cpu::Level l) {
         case cpu::kNeon: return neonKernels();
         case cpu::kSse41: return sse41Kernels();
         case cpu::kAvx2: return avx2Kernels();
+        case cpu::kAvx512: return nullptr;  // no gain measured over AVX2: AVX-512 CPUs run the AVX2 build
     }
     return nullptr;
 }

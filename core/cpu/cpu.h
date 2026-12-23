@@ -27,6 +27,8 @@ enum Level : int {
     kNeon = 1,    // arm64 baseline; on 32-bit ARM only when the CPU reports it
     kSse41 = 2,   // x86-64-v2
     kAvx2 = 3,    // x86-64-v3
+    kAvx512 = 4,  // x86-64-v4: AVX-512 F, BW, CD, DQ and VL
+    kTop = kAvx512,
 };
 
 // What the CPU (and, for register state, the OS) offers. The levels above use neon, sse41 and avx2; the rest
@@ -35,7 +37,7 @@ struct Features {
     bool neon = false, sse41 = false, avx2 = false;
     // x86
     bool ssse3 = false, fma = false, bmi2 = false, aes = false, sha = false;
-    bool avx512 = false;  // F, BW and VL, with the OS saving the 512-bit state
+    bool avx512 = false;  // F, BW, CD, DQ and VL, with the OS saving the 512-bit state
     bool vnni = false;    // AVX-VNNI or AVX512-VNNI
     // ARM
     bool rdm = false, dotprod = false, fp16 = false, i8mm = false, sve = false, sve2 = false;
@@ -54,7 +56,7 @@ std::string describe(const Features& f);
 const Features& features();
 // Whether the CPU supports a level.
 bool supports(Level l);
-// Caps the level every kernel uses (benchmarks, tests); kAvx2 (the default) means no cap.
+// Caps the level every kernel uses (benchmarks, tests); kTop (the default) means no cap.
 void setLimit(Level l);
 Level limit();
 // The kernels with per-CPU builds, for the per-model table below.
@@ -68,7 +70,7 @@ struct ModelCap {
     Kernel kernel;
     Level max;
 };
-// The level a table holds a kernel to on a CPU (kAvx2: no entry).
+// The level a table holds a kernel to on a CPU (kTop: no entry).
 Level capFor(const Features& f, Kernel k, std::span<const ModelCap> table);
 // The highest level a kernel may use here: the limit, and this CPU's entry in the built-in table.
 Level ceiling(Kernel k);

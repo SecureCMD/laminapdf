@@ -1377,6 +1377,13 @@ private:
             const uint32_t* r1 = src + b1;
             uint32_t* row = rowAt(y);
             const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            if constexpr (Simple) {
+                const size_t o = size_t(xa - x0);
+                const rk::ImageRow s{r0, r1, cx0 + o, cx1 + o, cfx + o, fy, uint32_t(ga), mrow ? mrow + xa : nullptr,
+                                     stencil, fill};
+                k_->imageRow(row + xa, xb - xa, s);
+                continue;
+            }
             for (int x = xa; x < xb; ++x) {
                 const size_t i = size_t(x - x0);
                 const int32_t i0 = cx0[i];
@@ -1397,8 +1404,7 @@ private:
                 uint32_t col = stencil ? fill
                                        : ((lerp2(0) + 32768) >> 16) | ((lerp2(8) + 32768) >> 16) << 8 |
                                              ((lerp2(16) + 32768) >> 16) << 16;
-                if constexpr (Simple) blendOpaque(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
-                else put(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
+                put(row[x], col, float(a) * (1.f / (255.f * 65536.f)));
             }
         }
     }

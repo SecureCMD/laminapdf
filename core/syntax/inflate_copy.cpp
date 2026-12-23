@@ -26,7 +26,8 @@ CopyFn copyKernel(cpu::Level l) {
         case cpu::kScalar: return &copyPortable;
         case cpu::kNeon: return neonCopy();
         case cpu::kSse41: return sse41Copy();
-        case cpu::kAvx2: return nullptr;  // 16 bytes at a time: the SSE4.1 build serves AVX2 CPUs
+        case cpu::kAvx2:
+        case cpu::kAvx512: return nullptr;  // 16 bytes at a time: the SSE4.1 build serves these CPUs
     }
     return nullptr;
 }

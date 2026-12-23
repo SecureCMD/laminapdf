@@ -16,8 +16,8 @@
 #include <cstring>
 #include <memory>
 
-#include "cpu/per_thread.h"
 #include "displaylist/display_list.h"
+#include "cpu/per_thread.h"
 
 namespace leyenda {
 

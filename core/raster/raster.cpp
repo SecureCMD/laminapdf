@@ -15,8 +15,8 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
-#include "cpu/per_thread.h"
 #include "raster/raster.h"
+#include "cpu/per_thread.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
 #include "raster/rkernels.h"

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "syntax/filters.h"
+#include "cpu/per_thread.h"
 
 #include <brotli/decode.h>
 
@@ -25,7 +26,10 @@ bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t
     struct Free {
         void operator()(libdeflate_decompressor* d) const { libdeflate_free_decompressor(d); }
     };
-    thread_local std::unique_ptr<libdeflate_decompressor, Free> d(libdeflate_alloc_decompressor());
+    struct Decompressor {
+        std::unique_ptr<libdeflate_decompressor, Free> p{libdeflate_alloc_decompressor()};
+    };
+    std::unique_ptr<libdeflate_decompressor, Free>& d = perThread<Decompressor>([] {}).p;
     if (!d) return false;
     const size_t base = out.size();
     size_t cap = std::min(limit, std::max<size_t>(n * 6, 4096));

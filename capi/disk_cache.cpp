@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "disk_cache.h"
+#include "cpu/per_thread.h"
 
 #include <libdeflate.h>
 
@@ -119,8 +120,11 @@ bool DiskCache::get(const std::string& doc, char kind, uint64_t key, int width, 
             if (n > 0 && n <= raw + raw / 8 + 1024) {
                 std::vector<uint8_t> payload(n);
                 if (f.read(reinterpret_cast<char*>(payload.data()), n)) {
-                    thread_local std::unique_ptr<libdeflate_decompressor, DecompressorFree> d(
-                        libdeflate_alloc_decompressor());
+                    struct Decompressor {
+                        std::unique_ptr<libdeflate_decompressor, DecompressorFree> p{
+                            libdeflate_alloc_decompressor()};
+                    };
+                    auto& d = perThread<Decompressor>([] {}).p;
                     if (d && libdeflate_zlib_decompress(d.get(), payload.data(), n, out, raw, nullptr) ==
                                  LIBDEFLATE_SUCCESS) {
                         unfilter(out, width, height);

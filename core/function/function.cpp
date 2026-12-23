@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "function/function.h"
+#include "cpu/per_thread.h"
 #include "function/intloop.h"
 #include "gpu/gpu.h"
 
@@ -572,7 +573,7 @@ public:
     };
     template <int L>
     void runLanes(const float* in, float* out, int n) const {
-        static thread_local std::unique_ptr<LaneWork<L>> work;
+        auto& work = perThread<std::unique_ptr<LaneWork<L>>>([] {});
         if (!work) work = std::make_unique<LaneWork<L>>();
         auto& R = work->R;
         for (int l = 0; l < L; ++l) {
@@ -596,8 +597,8 @@ public:
     // Each point runs what runLanes runs for it.
     void runPooled(const float* in, float* out, int n) const {
         constexpr int L = kLanes;
-        static thread_local std::unique_ptr<LaneWork<L>> work;
-        static thread_local std::vector<double> H;  // per point, the homes that carry between the parts
+        auto& work = perThread<std::unique_ptr<LaneWork<L>>>([] {});
+        auto& H = perThread<std::vector<double>>([] {});  // per point, the homes that carry between the parts
         if (!work) work = std::make_unique<LaneWork<L>>();
         auto& R = work->R;
         int K = 0;
@@ -1305,11 +1306,11 @@ public:
     __attribute__((noinline))
 #endif
     bool runInt(const FastLoop& F, double (&R)[kMaxRegs][L]) const {
-        thread_local std::vector<intloop::Mod> mode;
-        thread_local std::vector<int64_t> stateMu;
+        auto& mode = perThread<std::vector<intloop::Mod>>([] {});
+        auto& stateMu = perThread<std::vector<int64_t>>([] {});
         if (!analyseInt<L>(F, R, true, mode, stateMu) && !analyseInt<L>(F, R, false, mode, stateMu)) return false;
-        thread_local std::vector<int32_t> buf;
-        thread_local std::vector<int32_t*> P;
+        auto& buf = perThread<std::vector<int32_t>>([] {});
+        auto& P = perThread<std::vector<int32_t*>>([] {});
         buf.resize(size_t(F.slots) * L + 16);
         P.resize(F.slots);
         for (uint16_t i = 0; i < F.slots; ++i) P[i] = buf.data() + size_t(i) * L;
@@ -1325,7 +1326,7 @@ public:
             int32_t add;
             uint16_t d, a, b, c;
         };
-        thread_local std::vector<Step> steps;
+        auto& steps = perThread<std::vector<Step>>([] {});
         steps.clear();
         const intloop::Kernel pick = intloop::best();
         for (size_t i = 0; i < F.icode.size(); ++i) {
@@ -1458,10 +1459,10 @@ public:
             return true;
         }
         if (!F.icode.empty() && runInt<L>(F, R)) return true;
-        thread_local std::vector<uint8_t> nonneg;  // per instruction: its operand a is never negative
+        auto& nonneg = perThread<std::vector<uint8_t>>([] {});  // per instruction: its operand a is never negative
         if (!provenExact<L>(F, R, nonneg)) return false;
-        thread_local std::vector<float> buf;
-        thread_local std::vector<float*> P;
+        auto& buf = perThread<std::vector<float>>([] {});
+        auto& P = perThread<std::vector<float*>>([] {});
         buf.resize(size_t(F.slots) * L + 16);
         P.resize(F.slots);
         for (uint16_t i = 0; i < F.slots; ++i) P[i] = buf.data() + size_t(i) * L;

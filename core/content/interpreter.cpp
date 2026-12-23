@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "cpu/per_thread.h"
 #include "content/interpreter.h"
 #include "content/parlex.h"
 #include "text/text.h"
@@ -284,7 +285,7 @@ uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
     const DL& d = dls[dl];
     for (const Cmd& c : d.cmds) {
         if (c.op == Op::Path) {
-            thread_local PathScratch ps;
+            PathScratch& ps = perThread<PathScratch>([] {});
             PathData pd = pathData(d, c, ps);
             for (uint32_t i = 0; i < c.b; ++i) {
                 Verb v = Verb(pd.verbs[i]);

@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "cpu/cpu.h"
+#include "cpu/per_thread.h"
 #include "function/function.h"
 #include "function/intloop.h"
 #include "gpu/gpu.h"
@@ -587,6 +590,42 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
             if (bad) std::printf("  round: %s on the GPU\n", c.round);
         }
     }
+}
+
+namespace {
+struct Counted {
+    static inline std::atomic<int> made{0}, gone{0};
+    int value = 0;
+    Counted() { ++made; }
+    ~Counted() { ++gone; }
+};
+}  // namespace
+
+TEST_CASE("cpu: per-thread objects are one per site and thread, and go when their thread ends") {
+    const int made0 = Counted::made, gone0 = Counted::gone;
+    auto siteA = [] { return &perThread<Counted>([] {}); };
+    auto siteB = [] { return &perThread<Counted>([] {}); };
+    Counted* a = siteA();
+    CHECK(siteA() == a);
+    CHECK(siteB() != a);
+    a->value = 7;
+    std::vector<std::thread> threads;
+    std::atomic<int> sameAsMain{0}, keptValue{0};
+    for (int t = 0; t < 8; ++t)
+        threads.emplace_back([&] {
+            Counted* mine = siteA();
+            sameAsMain += mine == a;
+            mine->value = 3;
+            keptValue += siteA()->value == 3;
+            siteB();
+        });
+    for (auto& t : threads) t.join();
+    CHECK(sameAsMain == 0);
+    CHECK(keptValue == 8);
+    CHECK(a->value == 7);
+    // main made two (A, B); each thread made two and destroyed them when it ended
+    CHECK_MSG(Counted::made - made0 == 2 + 16, "made " + std::to_string(Counted::made - made0));
+    CHECK_MSG(Counted::gone - gone0 == 16, "gone " + std::to_string(Counted::gone - gone0));
 }
 
 TEST_CASE("cpu: a per-model entry holds only its kernel on only its CPUs") {

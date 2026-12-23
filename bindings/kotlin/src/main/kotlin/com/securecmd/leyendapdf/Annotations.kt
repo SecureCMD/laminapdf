@@ -380,3 +380,28 @@ sealed class StampImage {
     /** A JPEG file, kept as it is. */
     class Jpeg(val bytes: ByteArray) : StampImage()
 }
+
+/**
+ * What an outline item shows and where it goes ([Document.addOutlineItem], [Document.setOutlineItem]).
+ *
+ * @property title required when adding; null leaves it unchanged when setting
+ * @property page the page it goes to; null: none when adding, unchanged when setting
+ * @property top the page height shown at the top of the window, page units; null: the whole page fits
+ * @property open its children shown by default
+ * @property color null: black
+ */
+data class OutlineItemEdit(
+    val title: String? = null,
+    val page: Int? = null,
+    val top: Double? = null,
+    val open: Boolean = false,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val color: Rgb? = null,
+) {
+    internal fun ints() = intArrayOf(
+        page ?: -1, if (top != null) 1 else 0, if (open) 1 else 0, if (bold) 1 else 0, if (italic) 1 else 0,
+    )
+
+    internal fun rgb() = color?.let { floatArrayOf(it.r, it.g, it.b) }
+}

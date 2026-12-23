@@ -1329,3 +1329,15 @@ public abstract record StampImage
     /// <param name="Bytes">The file.</param>
     public sealed record Jpeg(ReadOnlyMemory<byte> Bytes) : StampImage;
 }
+
+/// <summary>What an outline item shows and where it goes, for <see cref="PdfDocument.AddOutlineItem"/> and
+/// <see cref="PdfDocument.SetOutlineItem"/>.</summary>
+/// <param name="Title">Required when adding; null leaves it unchanged when setting.</param>
+/// <param name="Page">The page it goes to, from 0; null: none when adding, unchanged when setting.</param>
+/// <param name="Top">The page height shown at the top of the window, page units; null: the whole page fits.</param>
+/// <param name="Open">Its children shown by default.</param>
+/// <param name="Bold">Bold title.</param>
+/// <param name="Italic">Italic title.</param>
+/// <param name="Color">Null: black.</param>
+public sealed record OutlineItemEdit(string? Title = null, int? Page = null, double? Top = null, bool Open = false,
+    bool Bold = false, bool Italic = false, RgbColor? Color = null);

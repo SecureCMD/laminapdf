@@ -1945,6 +1945,64 @@ JNIEXPORT jbyteArray FN(documentAddImageStamp)(JNIEnv* env, jclass cls, jlong h,
     return string_of(env, id);
 }
 
+/* An outline edit from its parts: ints = page, has_top, open, bold, italic; color may be NULL (black). */
+static int outline_edit(JNIEnv* env, lp_outline_edit* e, jbyteArray title, jintArray ints, jdouble top,
+                        jfloatArray color, char** t) {
+    jint v[5] = {-1, 0, 0, 0, 0};
+    int failed = 0;
+    if ((*env)->GetArrayLength(env, ints) != 5 || (color && (*env)->GetArrayLength(env, color) != 3)) {
+        throw_status(env, LP_ERR_ARGUMENT);
+        return 0;
+    }
+    lp_outline_edit_init(e);
+    (*env)->GetIntArrayRegion(env, ints, 0, 5, v);
+    e->page = v[0], e->has_top = v[1], e->open = v[2], e->bold = v[3], e->italic = v[4];
+    e->top = top;
+    if (color) (*env)->GetFloatArrayRegion(env, color, 0, 3, e->color);
+    *t = cstring(env, title, &failed);
+    if (failed) return 0;
+    e->title = *t;
+    return 1;
+}
+
+JNIEXPORT jint FN(documentAddOutlineItem)(JNIEnv* env, jclass cls, jlong h, jint parent, jint before,
+                                          jbyteArray title, jintArray ints, jdouble top, jfloatArray color) {
+    lp_outline_edit e;
+    char* t = NULL;
+    int index = -1;
+    lp_status s;
+    (void)cls;
+    if (!outline_edit(env, &e, title, ints, top, color, &t)) return -1;
+    s = lp_document_add_outline_item(PTR(lp_document, h), (int)parent, (int)before, &e, &index);
+    free(t);
+    if (s != LP_OK) throw_status(env, s);
+    return index;
+}
+
+JNIEXPORT void FN(documentSetOutlineItem)(JNIEnv* env, jclass cls, jlong h, jint index, jbyteArray title,
+                                          jintArray ints, jdouble top, jfloatArray color) {
+    lp_outline_edit e;
+    char* t = NULL;
+    lp_status s;
+    (void)cls;
+    if (!outline_edit(env, &e, title, ints, top, color, &t)) return;
+    s = lp_document_set_outline_item(PTR(lp_document, h), (int)index, &e);
+    free(t);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentMoveOutlineItem)(JNIEnv* env, jclass cls, jlong h, jint index, jint parent, jint before) {
+    const lp_status s = lp_document_move_outline_item(PTR(lp_document, h), (int)index, (int)parent, (int)before);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(documentDeleteOutlineItem)(JNIEnv* env, jclass cls, jlong h, jint index) {
+    const lp_status s = lp_document_delete_outline_item(PTR(lp_document, h), (int)index);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
 JNIEXPORT void FN(documentSetAnnotHidden)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
                                           jboolean hidden) {
     int failed = 0;

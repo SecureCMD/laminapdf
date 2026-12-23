@@ -14,6 +14,7 @@ import com.securecmd.leyendapdf.Document
 import com.securecmd.leyendapdf.DocumentReader
 import com.securecmd.leyendapdf.FieldType
 import com.securecmd.leyendapdf.FileAttachmentIcon
+import com.securecmd.leyendapdf.OutlineItemEdit
 import com.securecmd.leyendapdf.FileState
 import com.securecmd.leyendapdf.Fit
 import com.securecmd.leyendapdf.FontType
@@ -904,6 +905,17 @@ private fun testPages(ctx: Context) {
         )
         doc.deleteAnnotation(0, rid)
         check(doc.undoCount == steps0 + 4, "free text and replace steps: ${doc.undoCount}")
+        // Outline editing.
+        val outline0 = doc.outline().size
+        val oi = doc.addOutlineItem(OutlineItemEdit("Added", page = 1, top = 40.0))
+        doc.addOutlineItem(OutlineItemEdit("Inner"), parent = oi)
+        doc.setOutlineItem(oi, OutlineItemEdit(title = "Renamed", open = true, italic = true))
+        check(doc.outline()[oi].title == "Renamed" && doc.outline()[oi + 1].title == "Inner", "outline: ${doc.outline()}")
+        expectStatus(Status.ARGUMENT, "outline item under itself") { doc.moveOutlineItem(oi, parent = oi + 1) }
+        doc.moveOutlineItem(oi + 1)
+        doc.deleteOutlineItem(oi)
+        check(doc.outline().size == outline0 + 1 && doc.outline().last().title == "Inner", "outline after: ${doc.outline()}")
+        expectStatus(Status.ARGUMENT, "outline item without a title") { doc.addOutlineItem(OutlineItemEdit()) }
         // Tape, file attachments, notes in layers.
         val tid = doc.addMarkup(0, Markup(MarkupKind.TAPE, x0 = 10.0, y0 = 10.0, x1 = 60.0, y1 = 30.0))
         doc.setAnnotationHidden(0, tid, true)

@@ -593,6 +593,34 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* outline editing */
+    {
+        lp_document* d = NULL;
+        lp_outline_edit oe;
+        lp_outline* ol = NULL;
+        int at = -1;
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        lp_outline_edit_init(&oe);
+        oe.title = "First";
+        oe.page = 0;
+        CHECK(lp_document_add_outline_item(d, -1, -1, &oe, &at) == LP_OK && at == 0);
+        oe.title = "Child";
+        oe.page = -1;
+        CHECK(lp_document_add_outline_item(d, 0, -1, &oe, &at) == LP_OK && at == 1);
+        oe.title = NULL;
+        oe.open = 1;
+        CHECK(lp_document_set_outline_item(d, 0, &oe) == LP_OK);
+        CHECK(lp_document_move_outline_item(d, 1, -1, 0) == LP_OK);
+        CHECK(lp_document_move_outline_item(d, 0, 0, -1) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_outline(d, &ol) == LP_OK);
+        CHECK(lp_outline_count(ol) == 2);
+        lp_outline_close(ol);
+        CHECK(lp_document_delete_outline_item(d, 0) == LP_OK);
+        CHECK(lp_document_delete_outline_item(d, 1) == LP_ERR_ARGUMENT);
+        CHECK(lp_document_add_outline_item(NULL, -1, -1, &oe, NULL) == LP_ERR_ARGUMENT);
+        lp_document_close(d);
+    }
+
     /* margins beyond a page */
     {
         lp_document* d = NULL;

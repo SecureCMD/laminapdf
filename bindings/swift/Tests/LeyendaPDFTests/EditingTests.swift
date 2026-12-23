@@ -339,6 +339,22 @@ final class EditingTests: XCTestCase {
         XCTAssertThrowsError(try doc.setAnnotationHidden(page: 0, id: "lp-none", true))
     }
 
+    func testOutlineEditing() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        XCTAssertEqual(try doc.addOutlineItem(OutlineItemEdit(title: "One", page: 0, top: 50)), 0)
+        XCTAssertEqual(try doc.addOutlineItem(OutlineItemEdit(title: "Two")), 1)
+        XCTAssertEqual(try doc.addOutlineItem(parent: 0, OutlineItemEdit(title: "Inner")), 1)
+        try doc.setOutlineItem(0, OutlineItemEdit(title: "First", open: true, bold: true))
+        try doc.moveOutlineItem(2, before: 0)
+        var titles = try doc.outline().map(\.title)
+        XCTAssertEqual(titles, ["Two", "First", "Inner"])
+        XCTAssertEqual(try doc.outline()[1].page, 0)
+        XCTAssertThrowsError(try doc.moveOutlineItem(1, parent: 2))
+        try doc.deleteOutlineItem(1)
+        titles = try doc.outline().map(\.title)
+        XCTAssertEqual(titles, ["Two"])
+    }
+
     func testStampsImagesAndStickers() throws {
         XCTAssertEqual(Markup.standardStamps.count, 14)
         XCTAssertEqual(Markup.standardStamps.first, "Approved")

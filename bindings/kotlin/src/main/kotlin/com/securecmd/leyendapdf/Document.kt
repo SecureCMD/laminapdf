@@ -744,6 +744,36 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Adds an outline item under the item [parent] (null: the top level) before its child [before] (null: last) and
+     * returns its index in [outline]. Items are addressed by their index in [outline] as it is before each edit.
+     * One undo step. Throws [LeyendaException] with [Status.ARGUMENT] when [OutlineItemEdit.title] is null or an
+     * index is out of range.
+     */
+    fun addOutlineItem(item: OutlineItemEdit, parent: Int? = null, before: Int? = null): Int {
+        val t = item.title?.cString()
+        return withHandle {
+            Native.documentAddOutlineItem(it, parent ?: -1, before ?: -1, t, item.ints(), item.top ?: 0.0, item.rgb())
+        }
+    }
+
+    /** Sets the title (when not null), style, open state and, when [OutlineItemEdit.page] is set, where item [index] goes. */
+    fun setOutlineItem(index: Int, item: OutlineItemEdit) {
+        val t = item.title?.cString()
+        withHandle { Native.documentSetOutlineItem(it, index, t, item.ints(), item.top ?: 0.0, item.rgb()) }
+    }
+
+    /**
+     * Moves the outline item [index], with its children, under [parent] (null: the top level) before its child
+     * [before] (null: last). Throws [LeyendaException] with [Status.ARGUMENT] when [parent] is the item or one of its
+     * descendants.
+     */
+    fun moveOutlineItem(index: Int, parent: Int? = null, before: Int? = null) =
+        withHandle { Native.documentMoveOutlineItem(it, index, parent ?: -1, before ?: -1) }
+
+    /** Deletes the outline item [index] with its children. */
+    fun deleteOutlineItem(index: Int) = withHandle { Native.documentDeleteOutlineItem(it, index) }
+
+    /**
      * Hides or shows the annotation [id] of [page], of any kind: tape is lifted and laid again this way. A hidden
      * annotation is not drawn but is still listed. One undo step. Throws [LeyendaException] with [Status.ARGUMENT]
      * when the page has no annotation with that id.

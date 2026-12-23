@@ -1157,6 +1157,8 @@ static void pages_refresh(void) {
     V.page = SDL_clamp(V.page, 0, V.pages - 1);
 }
 
+static void toc_reload(void);
+
 /* Takes the last edit back (redo: makes it again) and shows its page. */
 static void edit_undo(bool redo) {
     if (!V.doc) return;
@@ -1167,6 +1169,7 @@ static void edit_undo(bool redo) {
         return;
     }
     pages_refresh();
+    toc_reload();
     if (page >= 0 && page < V.pages) go_to(page, false);
 }
 
@@ -2247,6 +2250,63 @@ static void toc_toggle(void) {
     SDL_free(rows);
 }
 
+/* The outline read again after an edit, the panel kept as it was. */
+static void toc_reload(void) {
+    if (!V.toc_loaded) return;
+    const bool shown = V.toc;
+    const int scroll = V.toc_scroll;
+    toc_free();
+    toc_load();
+    V.toc = shown && V.toc_n > 0;
+    V.toc_scroll = scroll;
+    if (V.toc) toc_scroll(0);
+}
+
+/* The page an outline item goes to; -1 when none. */
+static int toc_page(int i) {
+    lp_action a;
+    lp_action_init(&a);
+    return lp_outline_action(V.outline, i, &a) == LP_OK && a.kind == LP_ACTION_GOTO ? a.page : -1;
+}
+
+/* A bookmark of the current page, at the top level in page order. */
+static void bookmark_page(void) {
+    if (!V.doc) return;
+    toc_load();
+    int before = -1;
+    for (int i = 0; i < V.toc_n && before < 0; ++i)
+        if (V.toc_items[i].parent < 0 && toc_page(i) > V.page) before = i;
+    char title[32];
+    SDL_snprintf(title, sizeof title, "Page %d", V.page + 1);
+    lp_outline_edit e;
+    lp_outline_edit_init(&e);
+    e.title = title;
+    e.page = V.page;
+    if (lp_document_add_outline_item(V.doc, -1, before, &e, NULL) != LP_OK) {
+        message("Cannot change this document's outline");
+        return;
+    }
+    toc_reload();
+    if (!V.toc_loaded) toc_load();
+    message("Bookmarked (C shows the outline)");
+}
+
+/* Deletes the last outline item that goes to the current page, with its children. */
+static void unbookmark_page(void) {
+    if (!V.doc) return;
+    toc_load();
+    int item = -1;
+    for (int i = 0; i < V.toc_n; ++i)
+        if (toc_page(i) == V.page) item = i;
+    if (item < 0) {
+        message("No bookmark goes to this page");
+        return;
+    }
+    message(lp_document_delete_outline_item(V.doc, item) == LP_OK ? "Bookmark deleted (Ctrl+Z brings it back)"
+                                                                   : "Cannot change this document's outline");
+    toc_reload();
+}
+
 /* Visible rows: items whose ancestors are all expanded. Fills rows (up to cap, may be NULL when cap is 0);
    returns the count. */
 static int toc_rows(int* rows, int cap) {
@@ -2574,6 +2634,7 @@ static void draw(void) {
             "Shift+P             tape over the selection; Shift+H lift it, lay it again",
             "Shift+J             the last tape into the layer Notes / out of it",
             "Shift+A             attach the selection as a text file",
+            "Shift+B, Shift+E    bookmark this page, delete its bookmark",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2741,6 +2802,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_H: last_tape_toggle(false); return true;
         case SDLK_J: last_tape_toggle(true); return true;
         case SDLK_A: attach_selection(); return true;
+        case SDLK_B: bookmark_page(); return true;
+        case SDLK_E: unbookmark_page(); return true;
         default: break;
         }
         if (op >= 0) {

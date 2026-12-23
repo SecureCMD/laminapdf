@@ -166,6 +166,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (*faid) lp_document_set_annot_layer(doc, page, faid, (ops & 4) ? nullptr : "Notes");
     if ((ops & 16) && *tid) lp_document_undo(doc, nullptr);
 
+    // The outline: items added, changed, moved and deleted, on whatever outline the input has.
+    lp_outline_edit oe;
+    lp_outline_edit_init(&oe);
+    oe.title = (ops & 8) ? "Item \xC3\xA9" : "Item";
+    oe.page = (ops & 4) ? page : -1;
+    oe.has_top = int(ops & 1), oe.top = 50, oe.open = int(ops & 2);
+    int oi = -1;
+    lp_document_add_outline_item(doc, int(ops % 3) - 1, -1, &oe, &oi);
+    lp_document_add_outline_item(doc, oi, -1, &oe, nullptr);
+    lp_document_set_outline_item(doc, int(ops % 5), &oe);
+    lp_document_move_outline_item(doc, int(ops % 4), int(ops % 3) - 1, -1);
+    lp_document_move_outline_item(doc, 0, oi, -1);
+    if (ops & 32) lp_document_delete_outline_item(doc, int(ops % 2));
+
     // Stamps: a standard one with a second line, an image (the input taken as a JPEG, or pixels), moved.
     lp_markup_init_stamp(&m, lp_standard_stamp(int(ops % 15)) ? lp_standard_stamp(int(ops % 15)) : "Custom");
     m.x0 = 5, m.y0 = 5, m.x1 = (ops & 64) ? 5 : 200, m.y1 = 80;

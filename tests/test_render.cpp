@@ -19,9 +19,6 @@
 #include "raster/separations.h"
 #include "syntax/document.h"
 
-#ifndef LEYENDA_TEST_FONT_DIR
-#define LEYENDA_TEST_FONT_DIR "fonts"
-#endif
 
 using namespace leyenda;
 using leyenda::test::PdfBuilder;
@@ -1376,7 +1373,7 @@ TEST_CASE("render: thin fills along a pixel axis") {
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     std::string ttf;
     {
-        std::ifstream f(LEYENDA_TEST_FONT_DIR "/LiberationSans-Regular.ttf", std::ios::binary);
+        std::ifstream f(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf", std::ios::binary);
         CHECK(f.good());
         if (!f) return;
         ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

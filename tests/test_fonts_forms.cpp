@@ -12,9 +12,6 @@
 
 using namespace leyenda::test;
 
-#ifndef LEYENDA_TEST_FONT_DIR
-#define LEYENDA_TEST_FONT_DIR "fonts"
-#endif
 
 namespace {
 

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 #include "check.h"
 
@@ -13,6 +15,31 @@ std::vector<Case>& registry() {
 
 namespace {
 int g_failures = 0;
+}
+
+namespace {
+std::string dirOf(const char* variable, const char* built, const char* local) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv: read once, before any test runs
+#endif
+    const char* v = std::getenv(variable);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (v && *v) return v;
+    std::error_code ec;
+    return std::filesystem::is_directory(built, ec) ? built : local;
+}
+}  // namespace
+
+const char* fontDir() {
+    static const std::string d = dirOf("LEYENDA_TEST_FONT_DIR", LEYENDA_TEST_FONT_DIR_BUILT, "fonts");
+    return d.c_str();
+}
+const char* tmpDir() {
+    static const std::string d = dirOf("LEYENDA_TEST_TMP_DIR", LEYENDA_TEST_TMP_DIR_BUILT, ".");
+    return d.c_str();
 }
 
 void fail(const char* file, int line, const std::string& what) {

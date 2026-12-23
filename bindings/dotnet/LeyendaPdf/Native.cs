@@ -207,6 +207,17 @@ internal unsafe struct FileAnnotNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OutlineEditNative
+{
+    public uint size;
+    public byte* title;
+    public int page;
+    public double top;
+    public int has_top, open, bold, italic;
+    public float r, g, b;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct NewPage
 {
     public uint size;
@@ -1019,6 +1030,15 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_set_annot_hidden(DocumentHandle doc, int page, string id, int hidden);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_set_annot_layer(DocumentHandle doc, int page, string id, string? layer);
+    [LibraryImport(Lib)] internal static partial void lp_outline_edit_init(ref OutlineEditNative edit);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_add_outline_item(DocumentHandle doc, int parent, int before,
+        ref OutlineEditNative edit, out int index);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_set_outline_item(DocumentHandle doc, int index, ref OutlineEditNative edit);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_move_outline_item(DocumentHandle doc, int index, int parent, int before);
+    [LibraryImport(Lib)] internal static partial Status lp_document_delete_outline_item(DocumentHandle doc, int index);
     [LibraryImport(Lib)] internal static partial void lp_file_annot_init(ref FileAnnotNative file);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_add_file_annot(DocumentHandle doc, int page, ref FileAnnotNative file,

@@ -53,7 +53,7 @@ Pages are arranged, deleted, moved, duplicated, rotated, extracted to a new file
 another document; documents merged), and widened with margins beyond the page, with undo and redo. Standard and custom
 stamps, image stamps and stickers are added, moved and resized; text boxes, typewriter text and callouts take an
 alignment; text is marked as replaced or inserted; tape is laid, lifted and laid again; files are attached at a point;
-annotations are put in layers.
+annotations are put in layers; bookmarks are added, changed, moved and deleted.
 
 ## Building
 

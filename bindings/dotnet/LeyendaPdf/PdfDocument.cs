@@ -1094,6 +1094,70 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_set_annot_hidden(Handle, page, id, hidden ? 1 : 0));
     }
 
+    unsafe Status OutlineEdit(OutlineItemEdit item, OutlineEditFn call)
+    {
+        byte[]? t = item.Title is null ? null : System.Text.Encoding.UTF8.GetBytes(item.Title + "\0");
+        OutlineEditNative e = default;
+        Native.lp_outline_edit_init(ref e);
+        e.page = item.Page ?? -1;
+        if (item.Top is double top)
+        {
+            e.top = top;
+            e.has_top = 1;
+        }
+        e.open = item.Open ? 1 : 0;
+        e.bold = item.Bold ? 1 : 0;
+        e.italic = item.Italic ? 1 : 0;
+        if (item.Color is RgbColor rgb)
+        {
+            e.r = rgb.R;
+            e.g = rgb.G;
+            e.b = rgb.B;
+        }
+        fixed (byte* pt = t)
+        {
+            e.title = pt;
+            return call(ref e);
+        }
+    }
+
+    delegate Status OutlineEditFn(ref OutlineEditNative edit);
+
+    /// <summary>Adds an outline item under the item <paramref name="parent"/> (-1: the top level) before its child
+    /// <paramref name="before"/> (-1: last). Items are addressed by their index in <see cref="Outline"/> as it is before
+    /// each edit. One undo step.</summary>
+    /// <returns>The new item's index in <see cref="Outline"/>.</returns>
+    /// <exception cref="LeyendaException">No title or an index out of range (<see cref="Status.Argument"/>), the document
+    /// takes no edits (<see cref="Status.ReadOnly"/>).</exception>
+    public int AddOutlineItem(OutlineItemEdit item, int parent = -1, int before = -1)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        int index = -1;
+        LeyendaException.Check(OutlineEdit(item,
+            (ref OutlineEditNative e) => Native.lp_document_add_outline_item(Handle, parent, before, ref e, out index)));
+        return index;
+    }
+
+    /// <summary>Sets the title (when not null), style, open state and, when <see cref="OutlineItemEdit.Page"/> is set,
+    /// where the item goes. One undo step.</summary>
+    public void SetOutlineItem(int index, OutlineItemEdit item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        LeyendaException.Check(OutlineEdit(item,
+            (ref OutlineEditNative e) => Native.lp_document_set_outline_item(Handle, index, ref e)));
+    }
+
+    /// <summary>Moves an outline item, with its children, under <paramref name="parent"/> (-1: the top level) before its
+    /// child <paramref name="before"/> (-1: last). One undo step.</summary>
+    /// <exception cref="LeyendaException"><paramref name="parent"/> is the item or one of its descendants
+    /// (<see cref="Status.Argument"/>).</exception>
+    public void MoveOutlineItem(int index, int parent = -1, int before = -1) =>
+        LeyendaException.Check(Native.lp_document_move_outline_item(Handle, index, parent, before));
+
+    /// <summary>Deletes an outline item with its children. One undo step.</summary>
+    public void DeleteOutlineItem(int index) =>
+        LeyendaException.Check(Native.lp_document_delete_outline_item(Handle, index));
+
     /// <summary>Puts any annotation of a page in a layer by name, made when the document has none of that name (visible,
     /// listed with <see cref="Layers"/>). Hiding the layer hides every annotation in it. One undo step.</summary>
     /// <param name="page">The annotation's page, from 0.</param>

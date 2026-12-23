@@ -27,7 +27,7 @@ direct `ByteBuffer`; night, paper tint, darker text, contrast, levels of grey wi
 (plain, Markdown, JSON, snippets, find, characters, blocks, fonts, hit testing, words, selection quads, marked
 content); tiled views for scrolling, zooming viewers (tiles copied into direct `ByteBuffer`s for texture upload,
 evictions, draw lists, a wake listener, statistics and tile states); editing (ink annotations added, restyled
-and removed; markup annotations of every kind added and changed; annotation comments set; pages arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another document; documents merged); margins beyond a page; standard and custom stamps, image stamps and stickers added, moved and resized; text boxes, typewriter text and callouts with alignment; replaced and inserted text; tape, hidden and shown; files attached at a point; annotations put in layers; edit generations, incremental saves to a path or a file descriptor); with cancellation, and progress while a document opens and a page loads.
+and removed; markup annotations of every kind added and changed; annotation comments set; pages arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another document; documents merged); margins beyond a page; standard and custom stamps, image stamps and stickers added, moved and resized; text boxes, typewriter text and callouts with alignment; replaced and inserted text; tape, hidden and shown; files attached at a point; annotations put in layers; bookmarks added, changed, moved and deleted; edit generations, incremental saves to a path or a file descriptor); with cancellation, and progress while a document opens and a page loads.
 
 ```kotlin
 import com.securecmd.leyendapdf.*

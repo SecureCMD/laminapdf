@@ -930,6 +930,33 @@ LP_API void lp_outline_item_init(lp_outline_item* item);
 LP_API lp_status lp_outline_get(const lp_outline* outline, int index, lp_outline_item* out);
 LP_API lp_status lp_outline_action(const lp_outline* outline, int index, lp_action* out);
 
+/* Outline editing. Items are addressed by their index in lp_document_outline as it is before the edit; read the
+   outline again after each edit. Each edit is one undo step; it needs the permission to modify the document or
+   to assemble it. */
+typedef struct lp_outline_edit {
+    uint32_t size;
+    const char* title;   /* UTF-8; required when adding                                                    */
+    int page;            /* the page it goes to; -1: none when adding, unchanged when setting               */
+    double top;          /* with has_top, the page height shown at the top of the window, page units        */
+    int has_top;         /* 0: the whole page fits the window                                               */
+    int open;            /* its children shown by default                                                   */
+    int bold, italic;
+    float color[3];      /* RGB 0..1, default black                                                         */
+} lp_outline_edit;
+
+LP_API void lp_outline_edit_init(lp_outline_edit* edit);
+/* Adds an item under 'parent' (-1: the top level) before its child 'before' (-1: after the last); the new item's
+   index is written to 'index' (may be NULL). */
+LP_API lp_status lp_document_add_outline_item(lp_document* doc, int parent, int before, const lp_outline_edit* edit,
+                                              int* index);
+/* Sets an item's title (NULL: unchanged), style, open state and, when edit->page >= 0, where it goes. */
+LP_API lp_status lp_document_set_outline_item(lp_document* doc, int index, const lp_outline_edit* edit);
+/* Moves an item, with its children, under 'parent' (-1: the top level) before its child 'before' (-1: last).
+   LP_ERR_ARGUMENT when 'parent' is the item or one of its descendants. */
+LP_API lp_status lp_document_move_outline_item(lp_document* doc, int index, int parent, int before);
+/* Deletes an item with its children. */
+LP_API lp_status lp_document_delete_outline_item(lp_document* doc, int index);
+
 /* The link annotations of a page, in drawing order. */
 typedef struct lp_links lp_links;
 

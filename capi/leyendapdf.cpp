@@ -2759,6 +2759,7 @@ namespace {
 // Why the document takes no edits or saves; null when it does.
 // Permission bits (/P) an edit needs: either one.
 constexpr uint32_t kMayAnnotate = 1u << 5, kMayFillForms = 1u << 8;
+constexpr uint32_t kMayModify = 1u << 3, kMayAssemble = 1u << 10;  // pages, outline
 
 // Why the document takes no edits that need 'needs', or (needs 0) no incremental update; null when it does.
 // A damaged file takes edits, saved as a copy (lp_document_save_copy) and not appended to.
@@ -3963,6 +3964,351 @@ lp_status lp_document_add_file_annot(lp_document* d, int page, const lp_file_ann
 extern "C++" {
 namespace {
 
+// The outline as a tree of its items' objects, read in the order and with the cuts of readOutline, so that the
+// indices are those lp_document_outline gives.
+struct OutlineTree {
+    struct Node {
+        uint32_t num = 0;         // its object
+        int parent = -1;
+        std::vector<int> kids;
+        bool open = false;
+        bool cut = false;         // its children are beyond the depth read: kept as they are
+        bool gone = false;        // deleted
+        Dict* fresh = nullptr;    // a new item, not yet written
+    };
+    std::vector<Node> n;
+    std::vector<int> top;
+    uint32_t root = 0;            // the /Outlines object; 0 when there is none, or it is not indirect
+    bool complete = true;         // every item read, each an indirect object
+    std::unordered_map<uint32_t, uint16_t> gens;  // generations of the objects read that are not 0
+    Obj ref(uint32_t num) const {
+        const auto it = gens.find(num);
+        return makeRef(num, it == gens.end() ? 0 : it->second);
+    }
+    // The items in pre-order, as the outline lists them.
+    std::vector<int> order() const {
+        std::vector<int> out;
+        std::vector<int> stack(top.rbegin(), top.rend());
+        while (!stack.empty()) {
+            const int k = stack.back();
+            stack.pop_back();
+            out.push_back(k);
+            stack.insert(stack.end(), n[size_t(k)].kids.rbegin(), n[size_t(k)].kids.rend());
+        }
+        return out;
+    }
+    std::vector<int>& kidsOf(int parent) { return parent < 0 ? top : n[size_t(parent)].kids; }
+    bool within(int k, int ancestor) const {
+        for (; k >= 0; k = n[size_t(k)].parent)
+            if (k == ancestor) return true;
+        return false;
+    }
+};
+
+constexpr size_t kMaxOutlineEdit = 1 << 20;  // as readOutline reads
+
+OutlineTree outlineTree(Document& doc) {
+    OutlineTree t;
+    const Dict* cat = doc.catalog();
+    const Obj* ol = cat ? cat->get("Outlines") : nullptr;
+    const Dict* root = ol ? doc.dictOf(*ol) : nullptr;
+    if (ol && ol->t == ObjType::Ref && root) {
+        t.root = ol->ref.num;
+        if (ol->ref.gen) t.gens[t.root] = ol->ref.gen;
+    }
+    const Obj* first = root ? root->get("First") : nullptr;
+    if (!first) return t;
+    struct Frame {
+        Obj node;
+        int depth, parent;
+    };
+    std::vector<Frame> stack{{*first, 0, -1}};
+    std::unordered_set<const Dict*> seen;
+    seen.insert(root);
+    while (!stack.empty()) {
+        if (t.n.size() >= kMaxOutlineEdit) {
+            t.complete = false;
+            break;
+        }
+        const Frame f = stack.back();
+        stack.pop_back();
+        const Dict* d = doc.dictOf(f.node);
+        if (!d || !seen.insert(d).second) continue;
+        if (f.node.t != ObjType::Ref) t.complete = false;
+        const int k = int(t.n.size());
+        OutlineTree::Node node;
+        node.num = f.node.t == ObjType::Ref ? f.node.ref.num : 0;
+        if (f.node.t == ObjType::Ref && f.node.ref.gen) t.gens[node.num] = f.node.ref.gen;
+        node.parent = f.parent;
+        if (const Obj* c = d->get("Count")) {
+            const Obj cv = doc.resolve(*c);
+            node.open = cv.isNum() && cv.num() > 0;
+        }
+        t.n.push_back(std::move(node));
+        t.kidsOf(f.parent).push_back(k);
+        if (const Obj* nx = d->get("Next")) stack.push_back({*nx, f.depth, f.parent});
+        if (const Obj* ch = d->get("First")) {
+            if (f.depth < 255) stack.push_back({*ch, f.depth + 1, k});
+            else t.n[size_t(k)].cut = true;
+        }
+    }
+    return t;
+}
+
+// Writes the tree's links (/Parent /First /Last /Prev /Next /Count) into the items whose links changed, new items
+// and the /Outlines dictionary, made when there is none. Called with the edit lock held.
+void writeOutline(Document& doc, OutlineTree& t) {
+    std::pmr::memory_resource* mr = doc.arena();
+    if (!t.root) {
+        const Dict* cat = doc.catalog();
+        const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+        if (!cat || !rootRef || rootRef->t != ObjType::Ref) throw std::runtime_error("the document has no catalog");
+        Dict* r = newDict(mr);
+        if (const Obj* ol = cat->get("Outlines"))
+            if (const Dict* old = doc.dictOf(*ol)) r->v.assign(old->v.begin(), old->v.end());
+        dictSet(*r, "Type", makeName("Outlines", mr));
+        t.root = doc.newObjectNumber();
+        doc.setObject(t.root, makeDict(r));
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        dictSet(*c, "Outlines", t.ref(t.root));
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+    for (OutlineTree::Node& x : t.n)
+        if (x.fresh && !x.gone) x.num = doc.newObjectNumber();
+    // Visible descendants: those shown when every open item above them is open.
+    std::vector<int64_t> shown(t.n.size(), 0);
+    const std::vector<int> order = t.order();
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        const OutlineTree::Node& x = t.n[size_t(*it)];
+        for (int c : x.kids) shown[size_t(*it)] += 1 + (t.n[size_t(c)].open ? shown[size_t(c)] : 0);
+    }
+    auto sameRef = [&](const Dict* d, const char* key, uint32_t num) {
+        const Obj* o = d ? d->get(key) : nullptr;
+        return num ? o && o->t == ObjType::Ref && o->ref.num == num && o->ref.gen == t.ref(num).ref.gen : !o;
+    };
+    auto sameInt = [&](const Dict* d, const char* key, bool has, int64_t v) {
+        const Obj* o = d ? d->get(key) : nullptr;
+        if (!has) return !o;
+        if (!o) return false;
+        const Obj ov = doc.resolve(*o);
+        return ov.isNum() && ov.num() == double(v);
+    };
+    auto link = [&](uint32_t self, const Dict* cur, Dict* base, uint32_t parent, const std::vector<int>& kids,
+                    uint32_t prev, uint32_t next, bool hasCount, int64_t count, bool cut) {
+        const uint32_t first = kids.empty() ? 0 : t.n[size_t(kids.front())].num;
+        const uint32_t last = kids.empty() ? 0 : t.n[size_t(kids.back())].num;
+        const bool same = cur && sameRef(cur, "Parent", parent) && sameRef(cur, "Prev", prev) &&
+                          sameRef(cur, "Next", next) &&
+                          (cut || (sameRef(cur, "First", first) && sameRef(cur, "Last", last) &&
+                                   sameInt(cur, "Count", hasCount, count)));
+        if (same && !base) return;
+        Dict* d = base ? base : newDict(mr);
+        if (!base) d->v.assign(cur->v.begin(), cur->v.end());
+        auto put = [&](const char* key, uint32_t num) {
+            if (num) dictSet(*d, key, t.ref(num));
+            else dictErase(*d, {key});
+        };
+        if (parent || self != t.root) put("Parent", parent);
+        put("Prev", prev);
+        put("Next", next);
+        if (!cut) {
+            put("First", first);
+            put("Last", last);
+            if (hasCount) dictSet(*d, "Count", makeInt(count));
+            else dictErase(*d, {"Count"});
+        }
+        doc.setObject(self, makeDict(d));
+    };
+    auto siblings = [&](const std::vector<int>& kids, uint32_t parent) {
+        for (size_t i = 0; i < kids.size(); ++i) {
+            OutlineTree::Node& x = t.n[size_t(kids[i])];
+            const uint32_t prev = i ? t.n[size_t(kids[i - 1])].num : 0;
+            const uint32_t next = i + 1 < kids.size() ? t.n[size_t(kids[i + 1])].num : 0;
+            const int64_t c = shown[size_t(kids[i])];
+            link(x.num, x.fresh ? nullptr : doc.dictOf(t.ref(x.num)), x.fresh, parent, x.kids, prev, next,
+                 !x.kids.empty(), x.open ? c : -c, x.cut);
+        }
+    };
+    int64_t rootCount = 0;
+    for (int c : t.top) rootCount += 1 + (t.n[size_t(c)].open ? shown[size_t(c)] : 0);
+    link(t.root, doc.dictOf(t.ref(t.root)), nullptr, 0, t.top, 0, 0, true, rootCount, false);
+    siblings(t.top, t.root);
+    for (int k : order) siblings(t.n[size_t(k)].kids, t.n[size_t(k)].num);
+}
+
+// Checks and runs an outline edit as one undo step: change(tree) edits the tree (and item dictionaries) and
+// returns LP_OK, or a status to give up with.
+template <class F>
+lp_status editOutline(lp_document* d, F&& change) {
+    LP_REQUIRE_WHOLE(d);
+    if (!(uint32_t(d->doc->permissions()) & (kMayModify | kMayAssemble)))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing its outline");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        doc.completePages();
+        EditStep step(d, {});
+        OutlineTree t = outlineTree(doc);
+        if (!t.complete) return fail(LP_ERR_UNSUPPORTED, "the outline is too large, or has items that are not objects");
+        if (lp_status st = change(doc, t); st != LP_OK) return st;
+        writeOutline(doc, t);
+        step.commit();
+    }
+    return LP_OK;
+}
+
+// An item's title, style and destination from an edit, into 'd'.
+lp_status outlineFields(lp_document* ld, Document& doc, const lp_outline_edit& e, Dict& d) {
+    std::pmr::memory_resource* mr = doc.arena();
+    if (!finiteColour(e.color) || (e.has_top && !std::isfinite(e.top)))
+        return fail(LP_ERR_ARGUMENT, "a colour or top that is not a number");
+    if (e.title) dictSet(d, "Title", textObj(e.title, mr));
+    const bool black = e.color[0] <= 0 && e.color[1] <= 0 && e.color[2] <= 0;
+    if (black) dictErase(d, {"C"});
+    else dictSet(d, "C", numArray({std::clamp(e.color[0], 0.f, 1.f), std::clamp(e.color[1], 0.f, 1.f),
+                                   std::clamp(e.color[2], 0.f, 1.f)}, mr));
+    const int f = (e.italic ? 1 : 0) | (e.bold ? 2 : 0);
+    if (f) dictSet(d, "F", makeInt(f));
+    else dictErase(d, {"F"});
+    if (e.page >= 0) {
+        RefId pr;
+        if (size_t(e.page) >= doc.pageCount() || size_t(e.page) >= ld->pageGenCount.load())
+            return fail(LP_ERR_ARGUMENT, "page index out of range");
+        if (!doc.pageRef(size_t(e.page), pr)) return fail(LP_ERR_UNSUPPORTED, "the page is not an indirect object");
+        Array* dest = newArray(mr);
+        dest->v.push_back(makeRef(pr.num, pr.gen));
+        if (e.has_top) {
+            dest->v.push_back(makeName("XYZ", mr));
+            dest->v.push_back(Obj());
+            dest->v.push_back(makeReal(e.top));
+            dest->v.push_back(Obj());
+        } else {
+            dest->v.push_back(makeName("Fit", mr));
+        }
+        dictErase(d, {"A", "SE"});
+        dictSet(d, "Dest", makeArray(dest));
+    }
+    return LP_OK;
+}
+
+// Where an item goes: 'parent' an item or -1, 'before' one of its children or -1.
+lp_status outlinePlace(const OutlineTree& t, int parent, int before) {
+    if (parent < -1 || parent >= int(t.n.size())) return fail(LP_ERR_ARGUMENT, "parent out of range");
+    if (parent >= 0 && t.n[size_t(parent)].cut) return fail(LP_ERR_UNSUPPORTED, "the parent is nested too deep");
+    if (before == -1) return LP_OK;
+    const std::vector<int>& kids = parent < 0 ? t.top : t.n[size_t(parent)].kids;
+    if (std::find(kids.begin(), kids.end(), before) == kids.end())
+        return fail(LP_ERR_ARGUMENT, "'before' is not a child of 'parent'");
+    return LP_OK;
+}
+
+void outlineInsert(OutlineTree& t, int k, int parent, int before) {
+    std::vector<int>& kids = t.kidsOf(parent);
+    kids.insert(before < 0 ? kids.end() : std::find(kids.begin(), kids.end(), before), k);
+    t.n[size_t(k)].parent = parent;
+}
+
+void outlineDetach(OutlineTree& t, int k) {
+    std::vector<int>& kids = t.kidsOf(t.n[size_t(k)].parent);
+    kids.erase(std::find(kids.begin(), kids.end(), k));
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_outline_edit_init(lp_outline_edit* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+    e->page = -1;
+}
+
+lp_status lp_document_add_outline_item(lp_document* d, int parent, int before, const lp_outline_edit* e, int* index) {
+    if (!d || !e || e->size < sizeof(lp_outline_edit) || !e->title)
+        return fail(LP_ERR_ARGUMENT, "null argument, uninitialised edit or no title");
+    LP_GUARD_BEGIN
+    int added = -1;
+    lp_status st = editOutline(d, [&](Document& doc, OutlineTree& t) {
+        if (lp_status s2 = outlinePlace(t, parent, before); s2 != LP_OK) return s2;
+        Dict* item = newDict(doc.arena());
+        if (lp_status s2 = outlineFields(d, doc, *e, *item); s2 != LP_OK) return s2;
+        OutlineTree::Node x;
+        x.fresh = item;
+        x.open = e->open != 0;
+        t.n.push_back(std::move(x));
+        const int k = int(t.n.size()) - 1;
+        outlineInsert(t, k, parent, before);
+        const std::vector<int> order = t.order();
+        added = int(std::find(order.begin(), order.end(), k) - order.begin());
+        return LP_OK;
+    });
+    if (st == LP_OK && index) *index = added;
+    return st;
+    LP_GUARD_END
+}
+
+lp_status lp_document_set_outline_item(lp_document* d, int index, const lp_outline_edit* e) {
+    if (!d || !e || e->size < sizeof(lp_outline_edit)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised edit");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document& doc, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        const int k = t.order()[size_t(index)];
+        OutlineTree::Node& x = t.n[size_t(k)];
+        const Dict* cur = doc.dictOf(t.ref(x.num));
+        if (!cur) return fail(LP_ERR_FORMAT, "the item is missing");
+        Dict* item = newDict(doc.arena());
+        item->v.assign(cur->v.begin(), cur->v.end());
+        if (lp_status s2 = outlineFields(d, doc, *e, *item); s2 != LP_OK) return s2;
+        x.open = e->open != 0;
+        doc.setObject(x.num, makeDict(item));
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_move_outline_item(lp_document* d, int index, int parent, int before) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document&, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        if (lp_status s2 = outlinePlace(t, parent, before); s2 != LP_OK) return s2;
+        const std::vector<int> order = t.order();
+        const int k = order[size_t(index)];
+        const int p = parent < 0 ? -1 : order[size_t(parent)], b = before < 0 ? -1 : order[size_t(before)];
+        if (p >= 0 && t.within(p, k)) return fail(LP_ERR_ARGUMENT, "an item cannot go under itself");
+        if (b == k) return LP_OK;
+        outlineDetach(t, k);
+        outlineInsert(t, k, p, b);
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+lp_status lp_document_delete_outline_item(lp_document* d, int index) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    return editOutline(d, [&](Document&, OutlineTree& t) {
+        if (index < 0 || size_t(index) >= t.n.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+        const int k = t.order()[size_t(index)];
+        outlineDetach(t, k);
+        std::vector<int> stack{k};
+        while (!stack.empty()) {
+            const int x = stack.back();
+            stack.pop_back();
+            t.n[size_t(x)].gone = true;
+            stack.insert(stack.end(), t.n[size_t(x)].kids.begin(), t.n[size_t(x)].kids.end());
+        }
+        return LP_OK;
+    });
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
 // The widget's look: its size in its own frame, rotation, colours and border (/MK, /BS, /Border).
 
 // The font for a field's appearance: the form's /DR entry when it is a simple font, with its widths; otherwise
@@ -4461,8 +4807,6 @@ lp_status lp_document_save_copy(lp_document* d, const char* path, uint32_t flags
 
 extern "C++" {
 namespace {
-
-constexpr uint32_t kMayModify = 1u << 3, kMayAssemble = 1u << 10;
 
 // Common checks of a page operation; 'pages' gets the indices, each checked to be a page of the document.
 lp_status pagesTarget(lp_document* d, const int* list, int count, std::vector<int>& pages) {

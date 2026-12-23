@@ -145,6 +145,14 @@ internal object Native {
         opacity: Float, name: ByteArray?, contents: ByteArray?, author: ByteArray?,
     ): ByteArray
     @JvmStatic external fun documentSetAnnotRect(handle: Long, page: Int, id: ByteArray, rect: DoubleArray)
+    @JvmStatic external fun documentAddOutlineItem(
+        handle: Long, parent: Int, before: Int, title: ByteArray?, ints: IntArray, top: Double, color: FloatArray?,
+    ): Int
+    @JvmStatic external fun documentSetOutlineItem(
+        handle: Long, index: Int, title: ByteArray?, ints: IntArray, top: Double, color: FloatArray?,
+    )
+    @JvmStatic external fun documentMoveOutlineItem(handle: Long, index: Int, parent: Int, before: Int)
+    @JvmStatic external fun documentDeleteOutlineItem(handle: Long, index: Int)
     @JvmStatic external fun documentSetAnnotHidden(handle: Long, page: Int, id: ByteArray, hidden: Boolean)
     @JvmStatic external fun documentSetAnnotLayer(handle: Long, page: Int, id: ByteArray, layer: ByteArray?)
     @JvmStatic external fun documentAddFileAnnot(

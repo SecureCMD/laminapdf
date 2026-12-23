@@ -558,6 +558,17 @@ else
     });
     doc.DeleteAnnotation(0, rid);
     Check(doc.UndoCount == steps0 + 4);
+    // Outline editing.
+    int outline0 = doc.Outline().Count;
+    int oi = doc.AddOutlineItem(new OutlineItemEdit("Added", Page: 0, Top: 40));
+    doc.AddOutlineItem(new OutlineItemEdit("Inner"), parent: oi);
+    doc.SetOutlineItem(oi, new OutlineItemEdit(Open: true, Bold: true));
+    Check(doc.Outline()[oi].Title == "Added" && doc.Outline()[oi + 1].Title == "Inner" && doc.Outline()[oi].Page == 0);
+    Check(Throws<LeyendaException>(() => doc.MoveOutlineItem(oi, oi + 1))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.AddOutlineItem(new OutlineItemEdit()))?.Status == Status.Argument);
+    doc.MoveOutlineItem(oi + 1);
+    doc.DeleteOutlineItem(oi);
+    Check(doc.Outline().Count == outline0 + 1 && doc.Outline()[^1].Title == "Inner");
     // Tape, file attachments, notes in layers.
     string tid = doc.AddMarkup(0, new Markup(MarkupKind.Tape) { X0 = 10, Y0 = 10, X1 = 60, Y1 = 30 });
     doc.SetAnnotationHidden(0, tid, true);

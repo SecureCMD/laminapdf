@@ -1625,3 +1625,201 @@ TEST_CASE("edit: tape, file attachments and notes in layers") {
     CHECK(bytes.find("/Paperclip") != std::string::npos && bytes.find("/EmbeddedFile") != std::string::npos);
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// The outline in one line: each item as depth dots, title, '*' when open, "@page" where it goes.
+std::string outlineText(lp_document* doc) {
+    lp_outline* o = nullptr;
+    if (lp_document_outline(doc, &o) != LP_OK) return "?";
+    std::string s;
+    for (int i = 0; i < lp_outline_count(o); ++i) {
+        lp_outline_item it;
+        lp_outline_item_init(&it);
+        lp_outline_get(o, i, &it);
+        lp_action a;
+        lp_action_init(&a);
+        lp_outline_action(o, i, &a);
+        if (i) s += " ";
+        s += std::string(size_t(it.depth), '.') + it.title + (it.open ? "*" : "");
+        if (a.page >= 0) s += "@" + std::to_string(a.page);
+    }
+    lp_outline_close(o);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("edit: outline items added, changed, moved and deleted") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-outline.pdf";
+    writeFile(path, twoPages(false));
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+
+    // Made from nothing.
+    CHECK(outlineText(doc).empty());
+    lp_outline_edit e;
+    lp_outline_edit_init(&e);
+    CHECK(e.page == -1 && e.has_top == 0);
+    e.title = "Chapter \xc3\xa1";
+    e.page = 0, e.top = 80, e.has_top = 1;
+    int idx = -2;
+    CHECK(lp_document_add_outline_item(doc, -1, -1, &e, &idx) == LP_OK && idx == 0);
+    e.title = "Appendix", e.page = 1, e.has_top = 0;
+    CHECK(lp_document_add_outline_item(doc, -1, -1, &e, &idx) == LP_OK && idx == 1);
+    e.title = "Section", e.page = 0;
+    CHECK(lp_document_add_outline_item(doc, 0, -1, &e, &idx) == LP_OK && idx == 1);
+    e.title = "Intro", e.page = -1;
+    CHECK(lp_document_add_outline_item(doc, -1, 0, &e, &idx) == LP_OK && idx == 0);
+    CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1@0 .Section@0 Appendix@1"));
+    {
+        lp_outline* o = nullptr;
+        CHECK(lp_document_outline(doc, &o) == LP_OK);
+        lp_action a;
+        lp_action_init(&a);
+        CHECK(lp_outline_action(o, 1, &a) == LP_OK && a.top == 80);
+        lp_outline_close(o);
+    }
+
+    // Changed: opened, renamed, styled, sent elsewhere; a NULL title keeps it.
+    lp_outline_edit_init(&e);
+    e.open = 1, e.page = 1;
+    CHECK(lp_document_set_outline_item(doc, 1, &e) == LP_OK);
+    e.title = "Appendix A", e.bold = 1, e.color[0] = 1, e.open = 0, e.page = -1;
+    CHECK(lp_document_set_outline_item(doc, 3, &e) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1*@1 .Section@0 Appendix A@1"));
+    {
+        lp_outline* o = nullptr;
+        CHECK(lp_document_outline(doc, &o) == LP_OK);
+        lp_outline_item it;
+        lp_outline_item_init(&it);
+        CHECK(lp_outline_get(o, 3, &it) == LP_OK && it.bold && !it.italic && it.color[0] == 1 && it.color[1] == 0);
+        lp_outline_close(o);
+    }
+
+    // Moved: the appendix under the chapter, before its section; then the section to the top level, last.
+    CHECK(lp_document_move_outline_item(doc, 3, 1, 2) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1*@1 .Appendix A@1 .Section@0"));
+    CHECK(lp_document_move_outline_item(doc, 3, -1, -1) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1*@1 .Appendix A@1 Section@0"));
+    // Not under itself or its own children; 'before' must be a child of 'parent'.
+    CHECK(lp_document_move_outline_item(doc, 1, 2, -1) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_move_outline_item(doc, 1, 1, -1) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_move_outline_item(doc, 0, 1, 3) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_move_outline_item(doc, 9, -1, -1) == LP_ERR_ARGUMENT);
+    e.title = "x";
+    CHECK(lp_document_add_outline_item(doc, 7, -1, &e, nullptr) == LP_ERR_ARGUMENT);
+    e.page = 5;
+    CHECK(lp_document_add_outline_item(doc, -1, -1, &e, nullptr) == LP_ERR_ARGUMENT);
+    e.page = -1, e.title = nullptr;
+    CHECK(lp_document_add_outline_item(doc, -1, -1, &e, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_delete_outline_item(doc, 4) == LP_ERR_ARGUMENT);
+
+    // Deleted with its children; undone and done again.
+    CHECK(lp_document_delete_outline_item(doc, 1) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Section@0"));
+    int page = 0;
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1*@1 .Appendix A@1 Section@0"));
+    CHECK(lp_document_redo(doc, &page) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Intro Section@0"));
+    CHECK(lp_document_undo(doc, &page) == LP_OK);
+
+    // Saved and opened again; the counts are those of the tree (the chapter open with one child).
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK_EQ(outlineText(doc), std::string("Intro Chapter \xc3\xa1*@1 .Appendix A@1 Section@0"));
+        lp_document_close(doc);
+    }
+    const std::string bytes = readFile(path);
+    CHECK(bytes.find("/Type /Outlines") != std::string::npos || bytes.find("/Type/Outlines") != std::string::npos);
+    CHECK(bytes.find("/Count 4") != std::string::npos);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: an outline the document has keeps what it does not change") {
+    // Two items, the second going to a web page; the outline dictionary written in the catalog itself.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /Outlines << /Type /Outlines /First 4 0 R /Last 5 0 R /Count 2 >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    b.add("<< /Title (One) /Next 5 0 R /Dest [3 0 R /Fit] >>");
+    b.add("<< /Title (Two) /Prev 4 0 R /A << /S /URI /URI (https://example.com/) >> /F 1 >>");
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK_EQ(outlineText(doc), std::string("One@0 Two"));
+    CHECK(lp_document_move_outline_item(doc, 1, -1, 0) == LP_OK);
+    lp_outline_edit e;
+    lp_outline_edit_init(&e);
+    e.title = "Inside";
+    CHECK(lp_document_add_outline_item(doc, 0, -1, &e, nullptr) == LP_OK);
+    CHECK_EQ(outlineText(doc), std::string("Two .Inside One@0"));
+    lp_outline* o = nullptr;
+    CHECK(lp_document_outline(doc, &o) == LP_OK);
+    lp_action a;
+    lp_action_init(&a);
+    CHECK(lp_outline_action(o, 0, &a) == LP_OK && a.uri && std::string(a.uri) == "https://example.com/");
+    lp_outline_item it;
+    lp_outline_item_init(&it);
+    CHECK(lp_outline_get(o, 0, &it) == LP_OK && it.italic && it.child_count == 1 && it.next == 2);
+    lp_outline_close(o);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: outline items of a later generation keep it") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Page /Parent 2 0 R >>");
+    b.add("<< /Title (One) /Parent 6 0 R /Next 5 0 R >>");
+    b.add("<< /Title (Two) /Parent 6 0 R /Prev 4 0 R >>");
+    b.add("<< /Type /Outlines /First 4 0 R /Last 5 0 R /Count 2 >>");
+    std::string pdf = b.build();
+    // Items 4 and 5 made generation 1: the objects, the references to them and their cross-reference entries.
+    auto swap = [&](const std::string& from, const std::string& to) {
+        for (size_t at = pdf.find(from); at != std::string::npos; at = pdf.find(from, at + to.size()))
+            pdf.replace(at, from.size(), to);
+    };
+    for (const char* n : {"4", "5"}) {
+        swap(std::string("\n") + n + " 0 obj", std::string("\n") + n + " 1 obj");
+        swap(std::string(" ") + n + " 0 R", std::string(" ") + n + " 1 R");
+    }
+    const size_t xref = pdf.find("xref\n");
+    CHECK(xref != std::string::npos);
+    if (xref == std::string::npos) return;
+    for (int entry : {4, 5}) {
+        const size_t line = pdf.find('\n', xref + 5) + 1 + size_t(entry) * 20;
+        pdf.replace(line + 11, 5, "00001");
+    }
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-outline-gen.pdf";
+    writeFile(path, pdf);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    CHECK_EQ(outlineText(doc), std::string("One Two"));
+    CHECK(lp_document_move_outline_item(doc, 1, -1, 0) == LP_OK);
+    CHECK(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    if (doc) {
+        CHECK_EQ(outlineText(doc), std::string("Two One"));
+        lp_document_close(doc);
+    }
+    const std::string bytes = readFile(path);
+    CHECK(bytes.find(" 4 0 R") == std::string::npos);
+    CHECK(bytes.find(" 5 0 R") == std::string::npos);
+    CHECK(bytes.find("\n5 1 obj", pdf.size()) != std::string::npos);
+    lp_context_destroy(ctx);
+}

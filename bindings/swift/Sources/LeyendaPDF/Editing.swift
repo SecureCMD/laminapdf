@@ -673,3 +673,73 @@ extension Document {
         return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 }
+
+/// What an outline item shows and where it goes, for `Document.addOutlineItem` and `setOutlineItem`.
+public struct OutlineItemEdit: Sendable, Equatable {
+    /// Required when adding; nil leaves it unchanged when setting.
+    public var title: String?
+    /// The 0-based page it goes to; nil: none when adding, unchanged when setting.
+    public var page: Int?
+    /// The page height shown at the top of the window, page units; nil: the whole page fits.
+    public var top: Double?
+    /// Its children shown by default.
+    public var open: Bool
+    public var bold: Bool
+    public var italic: Bool
+    /// nil: black.
+    public var color: RGBColor?
+
+    public init(title: String? = nil, page: Int? = nil, top: Double? = nil, open: Bool = false, bold: Bool = false,
+                italic: Bool = false, color: RGBColor? = nil) {
+        self.title = title; self.page = page; self.top = top; self.open = open
+        self.bold = bold; self.italic = italic; self.color = color
+    }
+
+    func withC<R>(_ body: (UnsafePointer<lp_outline_edit>) throws -> R) throws -> R {
+        var e = lp_outline_edit()
+        lp_outline_edit_init(&e)
+        e.page = try page.map { try cInt($0, "page") } ?? -1
+        if let top { e.top = top; e.has_top = 1 }
+        e.open = open ? 1 : 0
+        e.bold = bold ? 1 : 0
+        e.italic = italic ? 1 : 0
+        if let color { e.color = (color.red, color.green, color.blue) }
+        return try withOptionalCString(title) { t in
+            e.title = t
+            return try body(&e)
+        }
+    }
+}
+
+extension Document {
+    /// Adds an outline item under the item `parent` (nil: the top level) before its child `before` (nil: last);
+    /// returns its index in `outline()`. Items are addressed by their index in `outline()` as it is before each
+    /// edit. One undo step.
+    @discardableResult
+    public func addOutlineItem(parent: Int? = nil, before: Int? = nil, _ item: OutlineItemEdit) throws -> Int {
+        let d = try handle.get()
+        let p = try cInt(parent ?? -1, "parent"), b = try cInt(before ?? -1, "before")
+        var index: Int32 = -1
+        try item.withC { e in try check(lp_document_add_outline_item(d, p, b, e, &index)) }
+        return Int(index)
+    }
+
+    /// Sets the title (when not nil), style, open state and, when `page` is not nil, where the item `index` goes.
+    public func setOutlineItem(_ index: Int, _ item: OutlineItemEdit) throws {
+        let d = try handle.get()
+        let i = try cInt(index, "index")
+        try item.withC { e in try check(lp_document_set_outline_item(d, i, e)) }
+    }
+
+    /// Moves the outline item `index`, with its children, under `parent` (nil: the top level) before its child
+    /// `before` (nil: last). Throws `.argument` when `parent` is the item or one of its descendants.
+    public func moveOutlineItem(_ index: Int, parent: Int? = nil, before: Int? = nil) throws {
+        try check(lp_document_move_outline_item(try handle.get(), try cInt(index, "index"),
+                                                try cInt(parent ?? -1, "parent"), try cInt(before ?? -1, "before")))
+    }
+
+    /// Deletes the outline item `index` with its children.
+    public func deleteOutlineItem(_ index: Int) throws {
+        try check(lp_document_delete_outline_item(try handle.get(), try cInt(index, "index")))
+    }
+}

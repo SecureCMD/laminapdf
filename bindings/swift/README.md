@@ -30,7 +30,7 @@ The bindings cover the whole C API:
   arranged, deleted, moved, duplicated, rotated, extracted and inserted (blank, ruled, or from another
   document; documents merged), margins beyond a page, standard and custom stamps, image stamps and
   stickers, text boxes, typewriter text and callouts with alignment, replaced and inserted text, tape
-  (hidden and shown), files attached at a point, annotations in layers,
+  (hidden and shown), files attached at a point, annotations in layers, bookmarks added, changed, moved and deleted,
   undo and redo, edit generations, and
   incremental saves to a path or a descriptor.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted

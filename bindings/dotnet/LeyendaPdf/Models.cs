@@ -1341,3 +1341,13 @@ public abstract record StampImage
 /// <param name="Color">Null: black.</param>
 public sealed record OutlineItemEdit(string? Title = null, int? Page = null, double? Top = null, bool Open = false,
     bool Bold = false, bool Italic = false, RgbColor? Color = null);
+
+/// <summary>What <see cref="PdfDocument.ImportXfdf"/> did.</summary>
+/// <param name="AnnotationsAdded">New annotations.</param>
+/// <param name="AnnotationsReplaced">Annotations of the same name on the same page, replaced.</param>
+/// <param name="AnnotationsSkipped">Of a kind not imported, on a page the document does not have, or not drawable.</param>
+/// <param name="FieldsSet">Fields set.</param>
+/// <param name="FieldsSkipped">Not in the form, or a value the field does not take.</param>
+/// <param name="SameDocument">Whether the XFDF names this document (by its file identifier); null when unknown.</param>
+public sealed record XfdfImportReport(int AnnotationsAdded, int AnnotationsReplaced, int AnnotationsSkipped, int FieldsSet,
+    int FieldsSkipped, bool? SameDocument);

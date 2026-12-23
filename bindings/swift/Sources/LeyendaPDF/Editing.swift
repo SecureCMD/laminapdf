@@ -743,3 +743,48 @@ extension Document {
         try check(lp_document_delete_outline_item(try handle.get(), try cInt(index, "index")))
     }
 }
+
+/// What `Document.importXFDF` did.
+public struct XFDFImportReport: Sendable, Equatable {
+    public var annotationsAdded: Int
+    /// Annotations of the same name on the same page, replaced.
+    public var annotationsReplaced: Int
+    /// Of a kind not imported, on a page the document does not have, or not drawable.
+    public var annotationsSkipped: Int
+    public var fieldsSet: Int
+    /// Not in the form, or a value the field does not take.
+    public var fieldsSkipped: Int
+    /// Whether the XFDF names this document (by its file identifier); nil when unknown.
+    public var sameDocument: Bool?
+}
+
+extension Document {
+    /// The document's comments and markup and, with `fields`, its form values, as XFDF (UTF-8). Appearances are not
+    /// written: an image stamp comes back as a stamp of its name. `fileName` is written as the PDF the data belongs to.
+    public func exportXFDF(annotations: Bool = true, fields: Bool = true, fileName: String? = nil) throws -> Data {
+        let what = (annotations ? UInt32(LP_XFDF_ANNOTS) : 0) | (fields ? UInt32(LP_XFDF_FIELDS) : 0)
+        let d = try handle.get()
+        var x: OpaquePointer?
+        try withOptionalCString(fileName) { f in try check(lp_document_export_xfdf(d, what, f, &x)) }
+        defer { lp_xfdf_close(x) }
+        var n = 0
+        guard let p = lp_xfdf_data(x, &n) else { return Data() }
+        return Data(bytes: p, count: n)
+    }
+
+    /// Reads XFDF: its annotations are added to their pages (replacing those of the same name on the page) and drawn,
+    /// and the form fields it names are set. One undo step. What cannot be imported is counted in the report.
+    /// Throws `.format` when the data is not well-formed XFDF.
+    @discardableResult
+    public func importXFDF(_ data: Data, annotations: Bool = true, fields: Bool = true) throws -> XFDFImportReport {
+        let what = (annotations ? UInt32(LP_XFDF_ANNOTS) : 0) | (fields ? UInt32(LP_XFDF_FIELDS) : 0)
+        let d = try handle.get()
+        var r = lp_xfdf_report()
+        lp_xfdf_report_init(&r)
+        try data.withUnsafeBytes { b in try check(lp_document_import_xfdf(d, b.baseAddress, b.count, what, &r)) }
+        return XFDFImportReport(annotationsAdded: Int(r.annots_added), annotationsReplaced: Int(r.annots_replaced),
+                                annotationsSkipped: Int(r.annots_skipped), fieldsSet: Int(r.fields_set),
+                                fieldsSkipped: Int(r.fields_skipped),
+                                sameDocument: r.same_document < 0 ? nil : r.same_document == 1)
+    }
+}

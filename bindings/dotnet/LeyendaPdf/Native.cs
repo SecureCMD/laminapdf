@@ -207,6 +207,13 @@ internal unsafe struct FileAnnotNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct XfdfReportNative
+{
+    public uint size;
+    public int annots_added, annots_replaced, annots_skipped, fields_set, fields_skipped, same_document;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct OutlineEditNative
 {
     public uint size;
@@ -1030,6 +1037,14 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_set_annot_hidden(DocumentHandle doc, int page, string id, int hidden);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_set_annot_layer(DocumentHandle doc, int page, string id, string? layer);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_export_xfdf(DocumentHandle doc, uint what, string? fileName, out IntPtr xfdf);
+    [LibraryImport(Lib)] internal static partial byte* lp_xfdf_data(IntPtr xfdf, out nuint size);
+    [LibraryImport(Lib)] internal static partial void lp_xfdf_close(IntPtr xfdf);
+    [LibraryImport(Lib)] internal static partial void lp_xfdf_report_init(ref XfdfReportNative report);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_import_xfdf(DocumentHandle doc, byte* data, nuint size, uint what,
+        ref XfdfReportNative report);
     [LibraryImport(Lib)] internal static partial void lp_outline_edit_init(ref OutlineEditNative edit);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_add_outline_item(DocumentHandle doc, int parent, int before,

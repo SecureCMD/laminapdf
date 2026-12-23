@@ -44,6 +44,7 @@
 #include "nav/fieldap.h"
 #include "syntax/rewrite.h"
 #include "nav/markup.h"
+#include "nav/xml.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -3872,6 +3873,68 @@ void lp_file_annot_init(lp_file_annot* f) {
     f->color[0] = 0.1f, f->color[1] = 0.35f, f->color[2] = 0.85f;
 }
 
+extern "C++" {
+namespace {
+
+// A file attachment annotation's dictionary, its file embedded; 'base' (may be null) gives its other entries.
+// Null (the error set) when it cannot be made. Called with the edit lock held.
+Dict* fileAnnotDict(Document& doc, const lp_file_annot* f, RefId pref, const Dict* base, const std::string& name,
+                    lp_status& st, const char* modified = nullptr, const char* created = nullptr) {
+    std::pmr::memory_resource* mr = doc.arena();
+    // The file, compressed.
+    const auto* raw = static_cast<const uint8_t*>(f->data);
+    uLongf zn = compressBound(uLong(f->data_size));
+    std::vector<uint8_t> z(zn);
+    if (compress2(z.data(), &zn, raw ? raw : z.data(), uLong(f->data_size), 6) != Z_OK)
+        return st = fail(LP_ERR_MEMORY, "the file could not be compressed"), nullptr;
+    auto* zb = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(zn, 1), 1));
+    std::memcpy(zb, z.data(), zn);
+    Dict* ef = newDict(mr);
+    dictSet(*ef, "Type", makeName("EmbeddedFile", mr));
+    if (f->mime_type && *f->mime_type) dictSet(*ef, "Subtype", makeName(f->mime_type, mr));
+    dictSet(*ef, "Filter", makeName("FlateDecode", mr));
+    Dict* params = newDict(mr);
+    dictSet(*params, "Size", makeInt(int64_t(f->data_size)));
+    dictSet(*params, "ModDate", makeString(modified && *modified ? modified : pdfDateNow().c_str(), mr));
+    if (created && *created) dictSet(*params, "CreationDate", makeString(created, mr));
+    dictSet(*ef, "Params", makeDict(params));
+    const uint32_t efNum = doc.newObjectNumber();
+    doc.setObject(efNum, makeStream(ef, zb, zn, mr));
+    Dict* efd = newDict(mr);
+    dictSet(*efd, "F", makeRef(efNum, 0));
+    dictSet(*efd, "UF", makeRef(efNum, 0));
+    Dict* fs = newDict(mr);
+    dictSet(*fs, "Type", makeName("Filespec", mr));
+    std::string ascii;  // /F: the name in plain characters; /UF: as it is
+    for (const char* c = f->file_name; *c; ++c) ascii += (static_cast<unsigned char>(*c) < 0x80) ? *c : '_';
+    dictSet(*fs, "F", makeString(ascii, mr));
+    dictSet(*fs, "UF", textObj(f->file_name, mr));
+    if (f->description && *f->description) dictSet(*fs, "Desc", textObj(f->description, mr));
+    dictSet(*fs, "EF", makeDict(efd));
+
+    // The annotation, drawn as its icon.
+    static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
+    MarkupSpec spec;
+    spec.kind = MarkupKind::File;
+    spec.points = {f->x, f->y};
+    spec.icon = FileIcon(f->icon);
+    std::copy(f->color, f->color + 3, spec.color);
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_NOTE);
+    std::copy(f->color, f->color + 3, m.color);
+    m.contents = f->contents;
+    m.author = f->author;
+    const KindInfo info{0, MarkupKind::File, "FileAttachment"};
+    Dict* ad = buildMarkup(doc, spec, info, m, pref, base, name);
+    if (!ad) return st = fail(LP_ERR_ARGUMENT, "the icon cannot be drawn there"), nullptr;
+    dictSet(*ad, "Name", makeName(kIcons[f->icon], mr));
+    dictSet(*ad, "FS", makeDict(fs));
+    return ad;
+}
+
+}  // namespace
+}  // extern "C++"
+
 lp_status lp_document_add_file_annot(lp_document* d, int page, const lp_file_annot* f, char* id, size_t idCap) {
     if (!d || !f || f->size < sizeof(lp_file_annot)) return fail(LP_ERR_ARGUMENT, "null argument or uninitialised file");
     if (!f->file_name || !*f->file_name || (!f->data && f->data_size) || f->data_size > (size_t(1) << 30))
@@ -3891,58 +3954,13 @@ lp_status lp_document_add_file_annot(lp_document* d, int page, const lp_file_ann
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
         EditStep step(d, {page});
-        std::pmr::memory_resource* mr = doc.arena();
-        // The file, compressed.
-        const auto* raw = static_cast<const uint8_t*>(f->data);
-        uLongf zn = compressBound(uLong(f->data_size));
-        std::vector<uint8_t> z(zn);
-        if (compress2(z.data(), &zn, raw ? raw : z.data(), uLong(f->data_size), 6) != Z_OK)
-            return fail(LP_ERR_MEMORY, "the file could not be compressed");
-        auto* zb = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(zn, 1), 1));
-        std::memcpy(zb, z.data(), zn);
-        Dict* ef = newDict(mr);
-        dictSet(*ef, "Type", makeName("EmbeddedFile", mr));
-        if (f->mime_type && *f->mime_type) dictSet(*ef, "Subtype", makeName(f->mime_type, mr));
-        dictSet(*ef, "Filter", makeName("FlateDecode", mr));
-        Dict* params = newDict(mr);
-        dictSet(*params, "Size", makeInt(int64_t(f->data_size)));
-        dictSet(*params, "ModDate", makeString(pdfDateNow(), mr));
-        dictSet(*ef, "Params", makeDict(params));
-        const uint32_t efNum = doc.newObjectNumber();
-        doc.setObject(efNum, makeStream(ef, zb, zn, mr));
-        Dict* efd = newDict(mr);
-        dictSet(*efd, "F", makeRef(efNum, 0));
-        dictSet(*efd, "UF", makeRef(efNum, 0));
-        Dict* fs = newDict(mr);
-        dictSet(*fs, "Type", makeName("Filespec", mr));
-        std::string ascii;  // /F: the name in plain characters; /UF: as it is
-        for (const char* c = f->file_name; *c; ++c) ascii += (static_cast<unsigned char>(*c) < 0x80) ? *c : '_';
-        dictSet(*fs, "F", makeString(ascii, mr));
-        dictSet(*fs, "UF", textObj(f->file_name, mr));
-        if (f->description && *f->description) dictSet(*fs, "Desc", textObj(f->description, mr));
-        dictSet(*fs, "EF", makeDict(efd));
-
-        // The annotation, drawn as its icon.
-        static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
-        MarkupSpec spec;
-        spec.kind = MarkupKind::File;
-        spec.points = {f->x, f->y};
-        spec.icon = FileIcon(f->icon);
-        std::copy(f->color, f->color + 3, spec.color);
-        lp_markup m;
-        lp_markup_init(&m, LP_MARKUP_NOTE);
-        std::copy(f->color, f->color + 3, m.color);
-        m.contents = f->contents;
-        m.author = f->author;
-        const KindInfo info{0, MarkupKind::File, "FileAttachment"};
         Obj r;
         const Dict* found;
         do name = "lp-" + randomHex(8);
         while (findAnnot(doc, pd, name.c_str(), r, found));
-        Dict* ad = buildMarkup(doc, spec, info, m, pref, nullptr, name);
-        if (!ad) return fail(LP_ERR_ARGUMENT, "the icon cannot be drawn there");
-        dictSet(*ad, "Name", makeName(kIcons[f->icon], mr));
-        dictSet(*ad, "FS", makeDict(fs));
+        lp_status st = LP_OK;
+        Dict* ad = fileAnnotDict(doc, f, pref, nullptr, name, st);
+        if (!ad) return st;
         const uint32_t an = doc.newObjectNumber();
         doc.setObject(an, makeDict(ad));
         uint32_t arrayNum;
@@ -4380,6 +4398,175 @@ std::string utf8Prefix(std::string_view s, size_t chars) {
     return std::string(s.substr(0, i));
 }
 
+// Setting a field: the field, the values as stored, for choices the options they select, a button's state.
+struct FieldPlan {
+    const FormField* f = nullptr;
+    std::vector<std::string> values;
+    std::vector<bool> selected;
+    std::string state;
+    bool isButton = false;
+};
+
+lp_status planOne(const FormField* f, const std::vector<std::string>& in, FieldPlan& p) {
+    p.f = f;
+    if (f->type == FormField::Push || f->type == FormField::Signature || f->type == FormField::Unknown)
+        return fail(LP_ERR_UNSUPPORTED, "the field holds no value that can be set");
+    if (f->ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the field is not an indirect object");
+    if (in.size() > 1 && !(f->type == FormField::List && (f->flags & LP_FIELD_MULTISELECT)))
+        return fail(LP_ERR_ARGUMENT, "only a list that allows several selections takes several values");
+
+    // The values as stored, and for choices the options they select.
+    std::vector<std::string>& values = p.values;
+    values = in;
+    std::vector<bool>& selected = p.selected;
+    selected.assign(f->options.size(), false);
+    const bool isButton = p.isButton = f->type == FormField::Checkbox || f->type == FormField::Radio;
+    std::string& state = p.state;
+    state = "Off";
+    if (isButton) {
+        if (!values.empty() && !values[0].empty() && values[0] != "Off") {
+            state = values[0];
+            bool known = false;
+            for (const auto& w : f->widgets) known = known || w.onState == state;
+            const bool bare = f->type == FormField::Checkbox && f->widgets.size() == 1 && f->widgets[0].onState.empty();
+            if (!known && !bare)
+                return fail(LP_ERR_ARGUMENT, "no button of the field has that state");
+        }
+    } else if (f->type == FormField::Combo || f->type == FormField::List) {
+        const bool editable = f->type == FormField::Combo && (f->flags & (1u << 18));
+        for (std::string& v : values) {
+            if (v.empty() && values.size() == 1) break;
+            size_t k = 0;
+            while (k < f->options.size() && f->options[k].exportValue != v) ++k;
+            if (k == f->options.size()) {
+                k = 0;
+                while (k < f->options.size() && f->options[k].display != v) ++k;
+                if (k < f->options.size()) v = f->options[k].exportValue;
+            }
+            if (k < f->options.size()) selected[k] = true;
+            else if (!editable) return fail(LP_ERR_ARGUMENT, "the value is not one of the field's options");
+        }
+        if (values.size() == 1 && values[0].empty()) values.clear();
+    } else if (f->type == FormField::Text) {
+        if (values.empty()) values.emplace_back();
+        if (f->maxLen >= 0 && utf8Length(values[0]) > size_t(f->maxLen))
+            values[0] = utf8Prefix(values[0], size_t(f->maxLen));
+        if (values[0].empty()) values.clear();
+    }
+    return LP_OK;
+}
+
+// Plans every field of that name (a form may repeat one), each checked before any is changed.
+lp_status planField(const std::vector<FormField>& form, const std::string& name, const std::vector<std::string>& in,
+                    std::vector<FieldPlan>& plans) {
+    const size_t n0 = plans.size();
+    for (const FormField& x : form)
+        if (x.name == name) {
+            plans.emplace_back();
+            if (lp_status st = planOne(&x, in, plans.back()); st != LP_OK) {
+                plans.resize(n0);
+                return st;
+            }
+        }
+    if (plans.size() == n0) return fail(LP_ERR_ARGUMENT, "no field with that name");
+    return LP_OK;
+}
+
+// Sets the planned fields and draws their widgets; the pages of the widgets are added to 'pages'. Called with
+// the edit lock held, in an edit step.
+lp_status applyFields(Document& doc, const std::vector<FieldPlan>& plans, std::vector<int>& pages) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const Dict* acro = nullptr;
+    if (const Dict* cat = doc.catalog())
+        if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
+    // New dictionaries by object number: the field's, and each widget's (the same one when merged).
+    std::unordered_map<uint32_t, Dict*> changed;
+    auto copyOf = [&](const Obj& ref) -> Dict* {
+        auto it = changed.find(ref.ref.num);
+        if (it != changed.end()) return it->second;
+        const Dict* old = doc.dictOf(ref);
+        if (!old) return nullptr;
+        Dict* nd = newDict(mr);
+        nd->v.assign(old->v.begin(), old->v.end());
+        changed.emplace(ref.ref.num, nd);
+        return nd;
+    };
+    for (const FieldPlan& pl : plans) {
+        const FormField* f = pl.f;
+        const std::vector<std::string>& values = pl.values;
+        const std::vector<bool>& selected = pl.selected;
+        const std::string& state = pl.state;
+        const bool isButton = pl.isButton;
+        Dict* fd = copyOf(f->ref);
+        if (!fd) return fail(LP_ERR_FORMAT, "field not found");
+        if (isButton) dictSet(*fd, "V", makeName(state, mr));
+        else if (values.empty()) dictErase(*fd, {"V"});
+        else if (values.size() == 1) dictSet(*fd, "V", textObj(values[0], mr));
+        else {
+            Array* a = newArray(mr);
+            for (const std::string& v : values) a->v.push_back(textObj(v, mr));
+            dictSet(*fd, "V", makeArray(a));
+        }
+        if (f->type == FormField::List || f->type == FormField::Combo) {
+            Array* idx = newArray(mr);
+            for (size_t k = 0; k < selected.size(); ++k)
+                if (selected[k]) idx->v.push_back(makeInt(int64_t(k)));
+            if (idx->v.empty() || f->type == FormField::Combo) dictErase(*fd, {"I"});
+            else dictSet(*fd, "I", makeArray(idx));
+        }
+
+        for (const auto& w : f->widgets) {
+            if (w.ref.t != ObjType::Ref) continue;
+            Dict* wd = copyOf(w.ref);
+            if (!wd) continue;
+            if (w.page >= 0) pages.push_back(w.page);
+            int rotation = 0;
+            FieldLook l = widgetLook(doc, wd, *f, rotation);
+            if (isButton) {
+                std::string on = w.onState.empty() ? (state != "Off" ? state : "Yes") : w.onState;
+                dictSet(*wd, "AS", makeName(state == on ? on : "Off", mr));
+                if (!w.onState.empty()) continue;  // its appearances are there
+                // None to show: drawn, on and off.
+                const bool radio = f->type == FormField::Radio;
+                l.font.clear();
+                const uint32_t onForm =
+                    fieldForm(doc, l, rotation, buttonAppearance(l, radio, true), nullptr);
+                const uint32_t offForm =
+                    fieldForm(doc, l, rotation, buttonAppearance(l, radio, false), nullptr);
+                Dict* n = newDict(mr);
+                dictSet(*n, makeKey(on, mr), makeRef(onForm, 0));
+                dictSet(*n, "Off", makeRef(offForm, 0));
+                Dict* ap = newDict(mr);
+                dictSet(*ap, "N", makeDict(n));
+                dictSet(*wd, "AP", makeDict(ap));
+                continue;
+            }
+            const Obj font = fieldFont(doc, acro, l, mr);
+            std::string content;
+            if (f->type == FormField::List) {
+                std::vector<std::string> shown;
+                for (const auto& o : f->options) shown.push_back(toWinAnsi(o.display));
+                int top = 0;
+                if (const Obj* ti = fd->get("TI")) top = int(std::clamp(doc.resolve(*ti).num(), 0.0, 1e6));
+                content = listAppearance(l, shown, selected, top);
+            } else {
+                std::string text = values.empty() ? std::string() : values[0];
+                if (f->type == FormField::Combo)
+                    for (size_t k = 0; k < selected.size(); ++k)
+                        if (selected[k]) text = f->options[k].display;
+                content = textFieldAppearance(l, toWinAnsi(text));
+            }
+            const uint32_t apNum = fieldForm(doc, l, rotation, content, &font);
+            Dict* ap = newDict(mr);
+            dictSet(*ap, "N", makeRef(apNum, 0));
+            dictSet(*wd, "AP", makeDict(ap));
+            dictErase(*wd, {"AS"});
+        }
+    }
+    for (const auto& [num, nd] : changed) doc.setObject(num, makeDict(nd));
+    return LP_OK;
+}
+
 lp_status setField(lp_document* d, const char* name, const std::vector<std::string>& in) {
     std::lock_guard<std::mutex> sk(d->saveMu);
     if (const char* why = notEditable(d, kMayAnnotate | kMayFillForms)) return fail(LP_ERR_READ_ONLY, why);
@@ -4389,164 +4576,14 @@ lp_status setField(lp_document* d, const char* name, const std::vector<std::stri
         std::shared_lock<std::shared_mutex> lk(d->use);
         form = readForm(doc);
     }
-    // Every field of that name (a form may repeat one), each checked before any is changed.
-    struct Plan {
-        const FormField* f = nullptr;
-        std::vector<std::string> values;  // as stored
-        std::vector<bool> selected;       // the options they select
-        std::string state;                // a button's
-        bool isButton = false;
-    };
-    auto plan = [&](const FormField* f, Plan& p) -> lp_status {
-        p.f = f;
-        if (f->type == FormField::Push || f->type == FormField::Signature || f->type == FormField::Unknown)
-            return fail(LP_ERR_UNSUPPORTED, "the field holds no value that can be set");
-        if (f->ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the field is not an indirect object");
-        if (in.size() > 1 && !(f->type == FormField::List && (f->flags & LP_FIELD_MULTISELECT)))
-            return fail(LP_ERR_ARGUMENT, "only a list that allows several selections takes several values");
-
-        // The values as stored, and for choices the options they select.
-        std::vector<std::string>& values = p.values;
-        values = in;
-        std::vector<bool>& selected = p.selected;
-        selected.assign(f->options.size(), false);
-        const bool isButton = p.isButton = f->type == FormField::Checkbox || f->type == FormField::Radio;
-        std::string& state = p.state;
-        state = "Off";
-        if (isButton) {
-            if (!values.empty() && !values[0].empty() && values[0] != "Off") {
-                state = values[0];
-                bool known = false;
-                for (const auto& w : f->widgets) known = known || w.onState == state;
-                const bool bare = f->type == FormField::Checkbox && f->widgets.size() == 1 && f->widgets[0].onState.empty();
-                if (!known && !bare)
-                    return fail(LP_ERR_ARGUMENT, "no button of the field has that state");
-            }
-        } else if (f->type == FormField::Combo || f->type == FormField::List) {
-            const bool editable = f->type == FormField::Combo && (f->flags & (1u << 18));
-            for (std::string& v : values) {
-                if (v.empty() && values.size() == 1) break;
-                size_t k = 0;
-                while (k < f->options.size() && f->options[k].exportValue != v) ++k;
-                if (k == f->options.size()) {
-                    k = 0;
-                    while (k < f->options.size() && f->options[k].display != v) ++k;
-                    if (k < f->options.size()) v = f->options[k].exportValue;
-                }
-                if (k < f->options.size()) selected[k] = true;
-                else if (!editable) return fail(LP_ERR_ARGUMENT, "the value is not one of the field's options");
-            }
-            if (values.size() == 1 && values[0].empty()) values.clear();
-        } else if (f->type == FormField::Text) {
-            if (values.empty()) values.emplace_back();
-            if (f->maxLen >= 0 && utf8Length(values[0]) > size_t(f->maxLen))
-                values[0] = utf8Prefix(values[0], size_t(f->maxLen));
-            if (values[0].empty()) values.clear();
-        }
-        return LP_OK;
-    };
-    std::vector<Plan> plans;
-    for (const FormField& x : form)
-        if (x.name == name) {
-            plans.emplace_back();
-            if (lp_status st = plan(&x, plans.back()); st != LP_OK) return st;
-        }
-    if (plans.empty()) return fail(LP_ERR_ARGUMENT, "no field with that name");
-
+    std::vector<FieldPlan> plans;
+    if (lp_status st = planField(form, name, in, plans); st != LP_OK) return st;
     std::vector<int> pages;
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
         EditStep step(d, {});
-        std::pmr::memory_resource* mr = doc.arena();
-        const Dict* acro = nullptr;
-        if (const Dict* cat = doc.catalog())
-            if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
-        // New dictionaries by object number: the field's, and each widget's (the same one when merged).
-        std::unordered_map<uint32_t, Dict*> changed;
-        auto copyOf = [&](const Obj& ref) -> Dict* {
-            auto it = changed.find(ref.ref.num);
-            if (it != changed.end()) return it->second;
-            const Dict* old = doc.dictOf(ref);
-            if (!old) return nullptr;
-            Dict* nd = newDict(mr);
-            nd->v.assign(old->v.begin(), old->v.end());
-            changed.emplace(ref.ref.num, nd);
-            return nd;
-        };
-        for (const Plan& pl : plans) {
-            const FormField* f = pl.f;
-            const std::vector<std::string>& values = pl.values;
-            const std::vector<bool>& selected = pl.selected;
-            const std::string& state = pl.state;
-            const bool isButton = pl.isButton;
-            Dict* fd = copyOf(f->ref);
-            if (!fd) return fail(LP_ERR_FORMAT, "field not found");
-            if (isButton) dictSet(*fd, "V", makeName(state, mr));
-            else if (values.empty()) dictErase(*fd, {"V"});
-            else if (values.size() == 1) dictSet(*fd, "V", textObj(values[0], mr));
-            else {
-                Array* a = newArray(mr);
-                for (const std::string& v : values) a->v.push_back(textObj(v, mr));
-                dictSet(*fd, "V", makeArray(a));
-            }
-            if (f->type == FormField::List || f->type == FormField::Combo) {
-                Array* idx = newArray(mr);
-                for (size_t k = 0; k < selected.size(); ++k)
-                    if (selected[k]) idx->v.push_back(makeInt(int64_t(k)));
-                if (idx->v.empty() || f->type == FormField::Combo) dictErase(*fd, {"I"});
-                else dictSet(*fd, "I", makeArray(idx));
-            }
-
-            for (const auto& w : f->widgets) {
-                if (w.ref.t != ObjType::Ref) continue;
-                Dict* wd = copyOf(w.ref);
-                if (!wd) continue;
-                if (w.page >= 0) pages.push_back(w.page);
-                int rotation = 0;
-                FieldLook l = widgetLook(doc, wd, *f, rotation);
-                if (isButton) {
-                    std::string on = w.onState.empty() ? (state != "Off" ? state : "Yes") : w.onState;
-                    dictSet(*wd, "AS", makeName(state == on ? on : "Off", mr));
-                    if (!w.onState.empty()) continue;  // its appearances are there
-                    // None to show: drawn, on and off.
-                    const bool radio = f->type == FormField::Radio;
-                    l.font.clear();
-                    const uint32_t onForm =
-                        fieldForm(doc, l, rotation, buttonAppearance(l, radio, true), nullptr);
-                    const uint32_t offForm =
-                        fieldForm(doc, l, rotation, buttonAppearance(l, radio, false), nullptr);
-                    Dict* n = newDict(mr);
-                    dictSet(*n, makeKey(on, mr), makeRef(onForm, 0));
-                    dictSet(*n, "Off", makeRef(offForm, 0));
-                    Dict* ap = newDict(mr);
-                    dictSet(*ap, "N", makeDict(n));
-                    dictSet(*wd, "AP", makeDict(ap));
-                    continue;
-                }
-                const Obj font = fieldFont(doc, acro, l, mr);
-                std::string content;
-                if (f->type == FormField::List) {
-                    std::vector<std::string> shown;
-                    for (const auto& o : f->options) shown.push_back(toWinAnsi(o.display));
-                    int top = 0;
-                    if (const Obj* ti = fd->get("TI")) top = int(std::clamp(doc.resolve(*ti).num(), 0.0, 1e6));
-                    content = listAppearance(l, shown, selected, top);
-                } else {
-                    std::string text = values.empty() ? std::string() : values[0];
-                    if (f->type == FormField::Combo)
-                        for (size_t k = 0; k < selected.size(); ++k)
-                            if (selected[k]) text = f->options[k].display;
-                    content = textFieldAppearance(l, toWinAnsi(text));
-                }
-                const uint32_t apNum = fieldForm(doc, l, rotation, content, &font);
-                Dict* ap = newDict(mr);
-                dictSet(*ap, "N", makeRef(apNum, 0));
-                dictSet(*wd, "AP", makeDict(ap));
-                dictErase(*wd, {"AS"});
-            }
-        }
-        for (const auto& [num, nd] : changed) doc.setObject(num, makeDict(nd));
+        if (lp_status st = applyFields(doc, plans, pages); st != LP_OK) return st;
         std::vector<int> ps = pages;
         std::sort(ps.begin(), ps.end());
         ps.erase(std::unique(ps.begin(), ps.end()), ps.end());
@@ -4586,6 +4623,1055 @@ lp_status lp_document_set_field_values(lp_document* d, const char* name, const c
         v.emplace_back(values[i]);
     }
     return setField(d, name, v);
+    LP_GUARD_END
+}
+
+// ---------------------------------------------------------------- XFDF
+
+struct lp_xfdf {
+    std::string data;
+};
+
+extern "C++" {
+namespace {
+
+// The annotation subtypes XFDF carries, with their element names.
+constexpr std::pair<const char*, const char*> kXfdfKinds[] = {
+    {"Text", "text"},         {"FreeText", "freetext"},   {"Line", "line"},           {"Square", "square"},
+    {"Circle", "circle"},     {"Polygon", "polygon"},     {"PolyLine", "polyline"},   {"Highlight", "highlight"},
+    {"Underline", "underline"}, {"Squiggly", "squiggly"}, {"StrikeOut", "strikeout"}, {"Stamp", "stamp"},
+    {"Caret", "caret"},       {"Ink", "ink"},             {"FileAttachment", "fileattachment"}};
+
+// /F bits in order, as XFDF names them.
+constexpr const char* kXfdfFlags[] = {"invisible", "hidden", "print", "nozoom", "norotate",
+                                      "noview",    "readonly", "locked", "togglenoview", "lockedcontents"};
+
+std::string xfdfNum(double v) {
+    if (!std::isfinite(v)) v = 0;
+    char b[48];
+    std::snprintf(b, sizeof b, "%.4f", v);
+    std::string s = b;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s == "-0" ? "0" : s;
+}
+
+// The numbers of an array object (resolved), at most 'cap'.
+std::vector<double> numbers(Document& doc, const Obj* o, size_t cap = size_t(1) << 24) {
+    std::vector<double> v;
+    if (!o) return v;
+    const Obj a = doc.resolve(*o);
+    if (a.t != ObjType::Arr) return v;
+    for (const Obj& e : a.a->v) {
+        if (v.size() >= cap) break;
+        const Obj n = doc.resolve(e);
+        v.push_back(n.isNum() && std::isfinite(n.num()) ? n.num() : 0);
+    }
+    return v;
+}
+
+std::string joinNums(const std::vector<double>& v, size_t from = 0, size_t count = SIZE_MAX, const char* sep = ",") {
+    std::string s;
+    for (size_t i = from; i < v.size() && i - from < count; ++i) {
+        if (i > from) s += sep;
+        s += xfdfNum(v[i]);
+    }
+    return s;
+}
+
+// "#RRGGBB" for a colour array (grey, RGB or CMYK); empty when none.
+std::string xfdfColour(const std::vector<double>& c) {
+    double r, g, b;
+    if (c.size() == 1) r = g = b = c[0];
+    else if (c.size() == 3) r = c[0], g = c[1], b = c[2];
+    else if (c.size() == 4) r = (1 - c[0]) * (1 - c[3]), g = (1 - c[1]) * (1 - c[3]), b = (1 - c[2]) * (1 - c[3]);
+    else return {};
+    char s[8];
+    auto byte = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+    std::snprintf(s, sizeof s, "#%02X%02X%02X", byte(r), byte(g), byte(b));
+    return s;
+}
+
+std::string hexOf(std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string s;
+    s.reserve(bytes.size() * 2);
+    for (unsigned char c : bytes) s += kHex[c >> 4], s += kHex[c & 15];
+    return s;
+}
+
+// The file identifiers (/ID) as hex; empty when none.
+std::pair<std::string, std::string> fileIds(Document& doc) {
+    const Obj& t = doc.trailer();
+    const Obj* id = t.t == ObjType::Dct ? t.d->get("ID") : nullptr;
+    const Obj a = id ? doc.resolve(*id) : Obj();
+    if (a.t != ObjType::Arr || a.a->v.size() < 2) return {};
+    return {hexOf(stringBytes(doc.resolve(a.a->v[0]))), hexOf(stringBytes(doc.resolve(a.a->v[1])))};
+}
+
+class XfdfOut {
+public:
+    std::string s;
+    void open(const char* el) { s += '<', s += el; }
+    void attr(const char* k, std::string_view v) {
+        s += ' ', s += k, s += "=\"";
+        xmlEscape(s, v, true);
+        s += '"';
+    }
+    void text(const char* el, std::string_view v) {
+        s += '<', s += el, s += '>';
+        xmlEscape(s, v);
+        s += "</", s += el, s += ">\n";
+    }
+};
+
+// A dictionary entry as text (a text string, a name, or a number); empty when absent.
+std::string entryText(Document& doc, const Dict* d, const char* key) {
+    const Obj* o = d->get(key);
+    if (!o) return {};
+    const Obj v = doc.resolve(*o);
+    if (v.t == ObjType::Name) return nameString(v.str());
+    if (v.t == ObjType::Str || v.t == ObjType::HexStr) return textString(v);
+    return {};
+}
+
+void exportAnnot(Document& doc, XfdfOut& o, const Dict* ad, const char* element, int page, const std::string& name,
+                 const std::unordered_map<uint32_t, std::string>& names, const Dict* popup) {
+    o.open(element);
+    o.attr("page", std::to_string(page));
+    const std::vector<double> rect = numbers(doc, ad->get("Rect"), 4);
+    if (rect.size() == 4)
+        o.attr("rect", xfdfNum(std::min(rect[0], rect[2])) + "," + xfdfNum(std::min(rect[1], rect[3])) + "," +
+                           xfdfNum(std::max(rect[0], rect[2])) + "," + xfdfNum(std::max(rect[1], rect[3])));
+    o.attr("name", name);
+    for (auto [key, attr] : {std::pair{"T", "title"}, {"Subj", "subject"}, {"M", "date"}, {"CreationDate", "creationdate"}})
+        if (std::string v = entryText(doc, ad, key); !v.empty()) o.attr(attr, v);
+    if (const Obj* f = ad->get("F")) {
+        const int64_t v = toInt64(doc.resolve(*f).num());
+        std::string list;
+        for (int i = 0; i < 10; ++i)
+            if (v & (int64_t(1) << i)) list += (list.empty() ? "" : ","), list += kXfdfFlags[i];
+        if (!list.empty()) o.attr("flags", list);
+    }
+    if (std::string c = xfdfColour(numbers(doc, ad->get("C"), 4)); !c.empty()) o.attr("color", c);
+    if (std::string c = xfdfColour(numbers(doc, ad->get("IC"), 4)); !c.empty()) o.attr("interior-color", c);
+    if (const Obj* ca = ad->get("CA")) {
+        const Obj v = doc.resolve(*ca);
+        if (v.isNum() && v.num() < 1) o.attr("opacity", xfdfNum(std::clamp(v.num(), 0.0, 1.0)));
+    }
+    double width = -1;
+    std::string style;
+    std::vector<double> dashes;
+    if (const Dict* bs = ad->get("BS") ? doc.dictOf(*ad->get("BS")) : nullptr) {
+        if (const Obj* w = bs->get("W")) width = doc.resolve(*w).num(1);
+        const std::string st = entryText(doc, bs, "S");
+        static constexpr std::pair<const char*, const char*> kStyles[] = {
+            {"D", "dash"}, {"B", "bevelled"}, {"I", "inset"}, {"U", "underline"}};
+        for (auto [k, v] : kStyles)
+            if (st == k) style = v;
+        if (style == "dash") dashes = numbers(doc, bs->get("D"), 16);
+    } else if (const std::vector<double> b = numbers(doc, ad->get("Border"), 3); b.size() == 3) {
+        width = b[2];
+    }
+    if (const Dict* be = ad->get("BE") ? doc.dictOf(*ad->get("BE")) : nullptr)
+        if (entryText(doc, be, "S") == "C") {
+            style = "cloudy";
+            if (const Obj* i = be->get("I")) o.attr("intensity", xfdfNum(doc.resolve(*i).num()));
+        }
+    if (width >= 0) o.attr("width", xfdfNum(width));
+    if (!style.empty()) o.attr("style", style);
+    if (!dashes.empty()) o.attr("dashes", joinNums(dashes));
+    if (std::string it = entryText(doc, ad, "IT"); !it.empty()) o.attr("intent", it);
+    if (const Obj* irt = ad->get("IRT"); irt && irt->t == ObjType::Ref) {
+        auto it = names.find(irt->ref.num);
+        if (it != names.end()) {
+            o.attr("inreplyto", it->second);
+            if (entryText(doc, ad, "RT") == "Group") o.attr("replyType", "group");
+        }
+    }
+    if (std::string v = entryText(doc, ad, "State"); !v.empty()) o.attr("state", v);
+    if (std::string v = entryText(doc, ad, "StateModel"); !v.empty()) o.attr("statemodel", v);
+    const std::string_view el = element;
+    if (el == "text" || el == "stamp" || el == "fileattachment")
+        if (std::string v = entryText(doc, ad, "Name"); !v.empty()) o.attr("icon", v);
+    if (el == "stamp" || el == "freetext")
+        if (const Obj* r = ad->get("Rotate")) o.attr("rotation", xfdfNum(doc.resolve(*r).num()));
+    if (el == "highlight" || el == "underline" || el == "strikeout" || el == "squiggly") {
+        const std::vector<double> q = numbers(doc, ad->get("QuadPoints"));
+        if (!q.empty()) o.attr("coords", joinNums(q, 0, q.size() - q.size() % 8));
+    }
+    auto lineEnds = [&](bool both) {
+        const Obj* le = ad->get("LE");
+        const Obj v = le ? doc.resolve(*le) : Obj();
+        if (v.t == ObjType::Name) o.attr("head", nameString(v.str()));
+        if (v.t == ObjType::Arr && !v.a->v.empty()) {
+            const Obj h = doc.resolve(v.a->v[0]);
+            if (h.t == ObjType::Name) o.attr("head", nameString(h.str()));
+            if (both && v.a->v.size() > 1) {
+                const Obj t = doc.resolve(v.a->v[1]);
+                if (t.t == ObjType::Name) o.attr("tail", nameString(t.str()));
+            }
+        }
+    };
+    if (el == "line") {
+        const std::vector<double> l = numbers(doc, ad->get("L"), 4);
+        if (l.size() == 4) o.attr("start", joinNums(l, 0, 2)), o.attr("end", joinNums(l, 2, 2));
+        lineEnds(true);
+        for (auto [key, attr] : {std::pair{"LL", "leaderLength"}, {"LLE", "leaderExtended"}, {"LLO", "leaderOffset"}})
+            if (const Obj* v = ad->get(key)) o.attr(attr, xfdfNum(doc.resolve(*v).num()));
+        if (const Obj* cap = ad->get("Cap"); cap && doc.resolve(*cap).t == ObjType::Bool && doc.resolve(*cap).b)
+            o.attr("caption", "yes");
+    }
+    if (el == "polyline") lineEnds(true);
+    if (el == "freetext") {
+        if (const Obj* q = ad->get("Q")) {
+            const int64_t v = toInt64(doc.resolve(*q).num());
+            o.attr("justification", v == 1 ? "centered" : v == 2 ? "right" : "left");
+        }
+        if (const std::vector<double> cl = numbers(doc, ad->get("CL"), 6); cl.size() == 4 || cl.size() == 6)
+            o.attr("callout", joinNums(cl));
+        lineEnds(false);
+    }
+    if (el == "freetext" || el == "square" || el == "circle" || el == "caret")
+        if (const std::vector<double> rd = numbers(doc, ad->get("RD"), 4); rd.size() == 4) o.attr("fringe", joinNums(rd));
+    if (el == "caret") o.attr("symbol", entryText(doc, ad, "Sy") == "P" ? "paragraph" : "none");
+    EmbeddedFile file;
+    std::vector<uint8_t> data;
+    bool hasData = false;
+    if (el == "fileattachment")
+        if (const Obj* fs = ad->get("FS")) {
+            file = fileSpec(doc, *fs);
+            if (!file.name.empty()) o.attr("file", file.name);
+            if (!file.mime.empty()) o.attr("mimetype", file.mime);
+            if (!file.created.empty()) o.attr("creation", file.created);
+            if (!file.modified.empty()) o.attr("modification", file.modified);
+            if (!file.description.empty()) o.attr("description", file.description);
+            hasData = readEmbeddedFile(doc, file, data);
+            if (hasData) o.attr("size", std::to_string(data.size()));
+        }
+    o.s += ">\n";
+    if (const Obj* c = ad->get("Contents")) {
+        const std::string v = textString(doc.resolve(*c));
+        if (!v.empty()) o.text("contents", v);
+    }
+    if (const Obj* rc = ad->get("RC")) {
+        const Obj v = doc.resolve(*rc);
+        std::string rich;
+        if (v.t == ObjType::Str || v.t == ObjType::HexStr) rich = textString(v);
+        else if (v.t == ObjType::Strm) {
+            std::vector<uint8_t> b;
+            if (doc.decode(v.s, b)) rich.assign(b.begin(), b.end());
+        }
+        XmlNode body;
+        std::string error;
+        // Only rich text that is itself well-formed goes in as markup.
+        if (!rich.empty() && parseXml(rich, body, error) && body.local() == "body") {
+            const size_t start = rich.find('<', rich.find("?>") == std::string::npos ? 0 : rich.find("?>") + 2);
+            o.s += "<contents-richtext>";
+            o.s.append(rich, start, std::string::npos);
+            o.s += "</contents-richtext>\n";
+        }
+    }
+    if (el == "polygon" || el == "polyline") {
+        const std::vector<double> v = numbers(doc, ad->get("Vertices"));
+        std::string s;
+        for (size_t i = 0; i + 1 < v.size(); i += 2) s += (i ? ";" : ""), s += xfdfNum(v[i]) + "," + xfdfNum(v[i + 1]);
+        o.text("vertices", s);
+    }
+    if (el == "ink") {
+        o.s += "<inklist>\n";
+        const Obj* il = ad->get("InkList");
+        const Obj list = il ? doc.resolve(*il) : Obj();
+        if (list.t == ObjType::Arr)
+            for (const Obj& g : list.a->v) {
+                const std::vector<double> v = numbers(doc, &g);
+                std::string s;
+                for (size_t i = 0; i + 1 < v.size(); i += 2) s += (i ? ";" : ""), s += xfdfNum(v[i]) + "," + xfdfNum(v[i + 1]);
+                o.text("gesture", s);
+            }
+        o.s += "</inklist>\n";
+    }
+    if (el == "freetext") {
+        if (std::string da = entryText(doc, ad, "DA"); !da.empty()) o.text("defaultappearance", da);
+        if (std::string ds = entryText(doc, ad, "DS"); !ds.empty()) o.text("defaultstyle", ds);
+    }
+    if (hasData) {
+        o.s += "<data MODE=\"raw\" encoding=\"hex\" length=\"" + std::to_string(data.size()) + "\">";
+        o.s += hexOf(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+        o.s += "</data>\n";
+    }
+    if (popup) {
+        o.open("popup");
+        const std::vector<double> pr = numbers(doc, popup->get("Rect"), 4);
+        if (pr.size() == 4) o.attr("rect", joinNums(pr));
+        if (const Obj* op = popup->get("Open"); op && doc.resolve(*op).t == ObjType::Bool)
+            o.attr("open", doc.resolve(*op).b ? "yes" : "no");
+        if (const Obj* f = popup->get("F")) {
+            const int64_t v = toInt64(doc.resolve(*f).num());
+            std::string list;
+            for (int i = 0; i < 10; ++i)
+                if (v & (int64_t(1) << i)) list += (list.empty() ? "" : ","), list += kXfdfFlags[i];
+            if (!list.empty()) o.attr("flags", list);
+        }
+        o.s += "/>\n";
+    }
+    o.s += "</", o.s += element, o.s += ">\n";
+}
+
+// Fields nested by their partial names.
+struct XfdfFieldNode {
+    std::string name;
+    const FormField* field = nullptr;
+    std::vector<XfdfFieldNode> kids;
+};
+
+void exportFields(XfdfOut& o, const std::vector<XfdfFieldNode>& nodes) {
+    for (const XfdfFieldNode& n : nodes) {
+        o.open("field");
+        o.attr("name", n.name);
+        o.s += ">\n";
+        if (n.field) {
+            const FormField& f = *n.field;
+            if (f.type == FormField::Checkbox || f.type == FormField::Radio)
+                o.text("value", f.values.empty() || f.values[0].empty() ? "Off" : f.values[0]);
+            else if (f.values.empty())
+                o.text("value", "");
+            else
+                for (const std::string& v : f.values) o.text("value", v);
+        }
+        exportFields(o, n.kids);
+        o.s += "</field>\n";
+    }
+}
+
+std::string exportXfdf(lp_document* d, uint32_t what, const char* fileName) {
+    Document& doc = *d->doc;
+    XfdfOut o;
+    o.s = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n";
+    if (fileName && *fileName) {
+        o.open("f");
+        o.attr("href", fileName);
+        o.s += "/>\n";
+    }
+    if (auto [orig, mod] = fileIds(doc); !orig.empty()) {
+        o.open("ids");
+        o.attr("original", orig);
+        o.attr("modified", mod);
+        o.s += "/>\n";
+    }
+    if (what & LP_XFDF_ANNOTS) {
+        o.s += "<annots>\n";
+        const size_t n = std::min(doc.pageCount(), size_t(d->pageGenCount.load()));
+        for (size_t p = 0; p < n; ++p) {
+            RefId pr;
+            const Dict* pd = doc.pageRef(p, pr) ? doc.dictOf(makeRef(pr.num, pr.gen)) : nullptr;
+            if (!pd) continue;
+            uint32_t arrayNum;
+            const std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+            // Names by object (an annotation without one gets one from its object), and popups by parent.
+            std::unordered_map<uint32_t, std::string> names;
+            std::unordered_map<uint32_t, const Dict*> popups;
+            for (const Obj& r : refs) {
+                const Dict* ad = doc.dictOf(r);
+                if (!ad || r.t != ObjType::Ref) continue;
+                std::string nm = entryText(doc, ad, "NM");
+                names[r.ref.num] = nm.empty() ? "annot-" + std::to_string(r.ref.num) : nm;
+                const Obj* st = ad->get("Subtype");
+                const Obj* parent = ad->get("Parent");
+                if (st && st->isName("Popup") && parent && parent->t == ObjType::Ref) popups[parent->ref.num] = ad;
+            }
+            int synthetic = 0;
+            for (const Obj& r : refs) {
+                const Dict* ad = doc.dictOf(r);
+                const Obj* st = ad ? ad->get("Subtype") : nullptr;
+                if (!st) continue;
+                const char* element = nullptr;
+                for (auto [sub, el] : kXfdfKinds)
+                    if (st->isName(sub)) element = el;
+                if (!element) continue;
+                std::string name;
+                const Dict* popup = nullptr;
+                if (r.t == ObjType::Ref) {
+                    name = names[r.ref.num];
+                    if (auto it = popups.find(r.ref.num); it != popups.end()) popup = it->second;
+                } else {
+                    name = entryText(doc, ad, "NM");
+                    if (name.empty()) name = "annot-" + std::to_string(p) + "-" + std::to_string(synthetic++);
+                }
+                if (!popup)
+                    if (const Obj* pp = ad->get("Popup")) popup = doc.dictOf(*pp);
+                exportAnnot(doc, o, ad, element, int(p), name, names, popup);
+            }
+        }
+        o.s += "</annots>\n";
+    }
+    if (what & LP_XFDF_FIELDS) {
+        const std::vector<FormField> form = readForm(doc);
+        std::vector<XfdfFieldNode> roots;
+        for (const FormField& f : form) {
+            if (f.type == FormField::Push || f.type == FormField::Signature || f.type == FormField::Unknown) continue;
+            std::vector<XfdfFieldNode>* level = &roots;
+            size_t at = 0;
+            XfdfFieldNode* node;
+            while (true) {
+                const size_t dot = f.name.find('.', at);
+                const std::string part = f.name.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+                auto it = std::find_if(level->begin(), level->end(), [&](const XfdfFieldNode& x) { return x.name == part; });
+                if (dot == std::string::npos && it != level->end() && it->field) break;  // a name repeated: once
+                if (it == level->end()) {
+                    level->push_back({part, nullptr, {}});
+                    it = level->end() - 1;
+                }
+                node = &*it;
+                if (dot == std::string::npos) {
+                    node->field = &f;
+                    break;
+                }
+                level = &node->kids;
+                at = dot + 1;
+            }
+        }
+        o.s += "<fields>\n";
+        exportFields(o, roots);
+        o.s += "</fields>\n";
+    }
+    o.s += "</xfdf>\n";
+    return std::move(o.s);
+}
+
+// ---- import
+
+// The numbers in a list ("1,2;3 4"); false when any is not a number.
+bool parseNums(std::string_view s, std::vector<double>& out, size_t cap = size_t(1) << 24) {
+    out.clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ';' || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+        if (i >= s.size()) break;
+        size_t j = i;
+        while (j < s.size() && s[j] != ',' && s[j] != ';' && s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r') ++j;
+        const std::string tok(s.substr(i, j - i));
+        char* end = nullptr;
+        const double v = std::strtod(tok.c_str(), &end);
+        if (end != tok.c_str() + tok.size() || !std::isfinite(v) || std::fabs(v) > 1e7 || out.size() >= cap) return false;
+        out.push_back(v);
+        i = j;
+    }
+    return true;
+}
+
+bool parseColour(const std::string* s, float* c) {
+    if (!s || s->size() != 7 || (*s)[0] != '#') return false;
+    for (int k = 0; k < 3; ++k) {
+        unsigned v = 0;
+        for (int j = 1; j <= 2; ++j) {
+            const char h = (*s)[size_t(1 + 2 * k + j - 1)];
+            unsigned d;
+            if (h >= '0' && h <= '9') d = unsigned(h - '0');
+            else if ((h | 0x20) >= 'a' && (h | 0x20) <= 'f') d = unsigned((h | 0x20) - 'a' + 10);
+            else return false;
+            v = v * 16 + d;
+        }
+        c[k] = float(v) / 255.f;
+    }
+    return true;
+}
+
+int64_t parseFlags(const std::string& s) {
+    int64_t v = 0;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find(',', i);
+        if (j == std::string::npos) j = s.size();
+        std::string t = s.substr(i, j - i);
+        t.erase(0, t.find_first_not_of(' '));
+        t.erase(t.find_last_not_of(' ') + 1);
+        for (char& c : t) c = char(std::tolower(static_cast<unsigned char>(c)));
+        for (int k = 0; k < 10; ++k)
+            if (t == kXfdfFlags[k]) v |= int64_t(1) << k;
+        i = j + 1;
+    }
+    return v;
+}
+
+int lineEndOf(const std::string* s) {
+    if (!s) return LP_LINE_END_NONE;
+    for (int k = 0; k < 5; ++k)
+        if (*s == kLineEnds[k]) return k;
+    return LP_LINE_END_NONE;
+}
+
+// Hex digits into bytes; false when not hex.
+bool unhex(std::string_view s, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(s.size() / 2);
+    int hi = -1;
+    for (char c : s) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') d = (c | 0x20) - 'a' + 10;
+        else if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        else return false;
+        if (hi < 0) hi = d;
+        else out.push_back(uint8_t(hi * 16 + d)), hi = -1;
+    }
+    if (hi >= 0) out.push_back(uint8_t(hi * 16));
+    return true;
+}
+
+bool inflateAll(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, size_t cap) {
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) return false;
+    out.clear();
+    z.next_in = const_cast<Bytef*>(in.data());
+    z.avail_in = uInt(in.size());
+    uint8_t buf[65536];
+    int r;
+    do {
+        z.next_out = buf;
+        z.avail_out = sizeof buf;
+        r = inflate(&z, Z_NO_FLUSH);
+        if (r != Z_OK && r != Z_STREAM_END) break;
+        out.insert(out.end(), buf, buf + (sizeof buf - z.avail_out));
+        if (out.size() > cap) r = Z_DATA_ERROR;
+    } while (r == Z_OK && (z.avail_in || z.avail_out == 0));
+    inflateEnd(&z);
+    return r == Z_STREAM_END;
+}
+
+// Font size and text colour of a default appearance string ("/Helv 12 Tf 1 0 0 rg").
+void parseDa(const std::string& da, float& size, float* colour, bool& hasColour) {
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < da.size()) {
+        while (i < da.size() && std::isspace(static_cast<unsigned char>(da[i]))) ++i;
+        size_t j = i;
+        while (j < da.size() && !std::isspace(static_cast<unsigned char>(da[j]))) ++j;
+        if (j > i) toks.push_back(da.substr(i, j - i));
+        i = j;
+    }
+    auto num = [&](size_t k, double& v) {
+        char* e = nullptr;
+        v = std::strtod(toks[k].c_str(), &e);
+        return e && *e == 0 && std::isfinite(v);
+    };
+    for (size_t k = 0; k < toks.size(); ++k) {
+        double a, b, c;
+        if (toks[k] == "Tf" && k >= 1 && num(k - 1, a) && a > 0 && a < 1000) size = float(a);
+        if (toks[k] == "rg" && k >= 3 && num(k - 3, a) && num(k - 2, b) && num(k - 1, c))
+            colour[0] = float(a), colour[1] = float(b), colour[2] = float(c), hasColour = true;
+        if (toks[k] == "g" && k >= 1 && num(k - 1, a)) colour[0] = colour[1] = colour[2] = float(a), hasColour = true;
+    }
+}
+
+// The space markup appearances leave around what they draw (core/nav/markup.cpp).
+constexpr double kApMargin = 1;
+
+// One annotation read from XFDF, made but not yet written.
+struct XfdfMade {
+    int page;
+    uint32_t num;             // its object
+    Dict* dict;
+    std::string name;
+    const XmlNode* node;
+};
+
+// Makes an annotation's dictionary from its XFDF element; null when it cannot. Called with the edit lock held.
+Dict* xfdfAnnot(Document& doc, const XmlNode& n, RefId pref, const std::string& name) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const std::string_view el = n.local();
+    std::vector<double> rect;
+    if (const std::string* r = n.attr("rect"); !r || !parseNums(*r, rect) || rect.size() != 4) rect.clear();
+    else {
+        if (rect[0] > rect[2]) std::swap(rect[0], rect[2]);
+        if (rect[1] > rect[3]) std::swap(rect[1], rect[3]);
+    }
+    float colour[3] = {0, 0, 0};
+    const bool hasColour = parseColour(n.attr("color"), colour);
+    float fill[3];
+    const bool hasFill = parseColour(n.attr("interior-color"), fill);
+    double width = -1, opacity = 1;
+    if (const std::string* w = n.attr("width")) {
+        std::vector<double> v;
+        if (parseNums(*w, v) && v.size() == 1 && v[0] >= 0 && v[0] < 1000) width = v[0];
+    }
+    if (const std::string* w = n.attr("opacity")) {
+        std::vector<double> v;
+        if (parseNums(*w, v) && v.size() == 1) opacity = std::clamp(v[0], 0.0, 1.0);
+    }
+    const XmlNode* cn = n.child("contents");
+    const std::string contents = cn ? cn->text : std::string();
+    std::vector<double> fringe;
+    if (const std::string* f = n.attr("fringe"); !f || !parseNums(*f, fringe) || fringe.size() != 4) fringe.clear();
+    auto inset = [&](std::vector<double>& r) {
+        if (fringe.size() == 4 && r.size() == 4 && r[2] - r[0] > fringe[0] + fringe[2] && r[3] - r[1] > fringe[1] + fringe[3])
+            r = {r[0] + fringe[0], r[1] + fringe[1], r[2] - fringe[2], r[3] - fringe[3]};
+    };
+
+    Dict* ad = nullptr;
+    if (el == "ink") {
+        InkPoints pts;
+        if (const XmlNode* il = n.child("inklist"))
+            for (const XmlNode& g : il->kids) {
+                std::vector<double> v;
+                if (g.local() != "gesture" || !parseNums(g.text, v) || v.size() < 2) continue;
+                pts.xy.emplace_back(v.begin(), v.end() - long(v.size() % 2));
+                pts.w.emplace_back();
+            }
+        if (pts.xy.empty()) return nullptr;
+        lp_ink_style st;
+        lp_ink_style_init(&st);
+        if (hasColour) std::copy(colour, colour + 3, st.color);
+        if (width > 0) st.width = float(width);
+        st.opacity = float(opacity);
+        ad = buildInk(doc, pts, st, pref, nullptr, name);
+    } else if (el == "fileattachment") {
+        const XmlNode* dn = n.child("data");
+        const std::string* file = n.attr("file");
+        if (!dn || !file || file->empty() || rect.size() != 4) return nullptr;
+        const std::string* enc = dn->attr("encoding");
+        if (enc && *enc != "hex") return nullptr;
+        std::vector<uint8_t> data;
+        if (!unhex(dn->text, data)) return nullptr;
+        if (const std::string* filter = dn->attr("filter"); filter && !filter->empty()) {
+            if (*filter != "FlateDecode") return nullptr;
+            std::vector<uint8_t> raw;
+            if (!inflateAll(data, raw, size_t(1) << 30)) return nullptr;
+            data.swap(raw);
+        }
+        if (data.size() > (size_t(1) << 30)) return nullptr;
+        lp_file_annot f;
+        lp_file_annot_init(&f);
+        f.x = rect[0] + kApMargin, f.y = rect[3] - kApMargin;  // the icon's corner, inside the drawing's margin
+        f.data = data.data(), f.data_size = data.size();
+        f.file_name = file->c_str();
+        const std::string* mime = n.attr("mimetype");
+        f.mime_type = mime ? mime->c_str() : nullptr;
+        const std::string* desc = n.attr("description");
+        f.description = desc ? desc->c_str() : nullptr;
+        static constexpr const char* kIcons[] = {"PushPin", "Paperclip", "Graph", "Tag"};
+        if (const std::string* icon = n.attr("icon"))
+            for (int k = 0; k < 4; ++k)
+                if (*icon == kIcons[k]) f.icon = k;
+        if (hasColour) std::copy(colour, colour + 3, f.color);
+        f.contents = contents.c_str();
+        const std::string* mod = n.attr("modification");
+        const std::string* cre = n.attr("creation");
+        lp_status st = LP_OK;
+        ad = fileAnnotDict(doc, &f, pref, nullptr, name, st, mod ? mod->c_str() : nullptr, cre ? cre->c_str() : nullptr);
+    } else {
+        int kind = 0;
+        static constexpr std::pair<const char*, int> kKinds[] = {
+            {"text", LP_MARKUP_NOTE},         {"freetext", LP_MARKUP_FREE_TEXT}, {"line", LP_MARKUP_LINE},
+            {"square", LP_MARKUP_SQUARE},     {"circle", LP_MARKUP_CIRCLE},      {"polygon", LP_MARKUP_POLYGON},
+            {"polyline", LP_MARKUP_POLYLINE}, {"highlight", LP_MARKUP_HIGHLIGHT}, {"underline", LP_MARKUP_UNDERLINE},
+            {"squiggly", LP_MARKUP_SQUIGGLY}, {"strikeout", LP_MARKUP_STRIKEOUT}, {"stamp", LP_MARKUP_STAMP},
+            {"caret", LP_MARKUP_CARET}};
+        for (auto [e, k] : kKinds)
+            if (el == e) kind = k;
+        if (!kind) return nullptr;
+        lp_markup m;
+        lp_markup_init(&m, kind);
+        std::string stampText;
+        std::vector<float> pts;
+        std::vector<lp_quad> quads;
+        if (kind == LP_MARKUP_STAMP) {
+            std::string icon = n.attr("icon") ? *n.attr("icon") : std::string("Draft");
+            // Business stamps of some readers: "SBApproved", "SHSignHere".
+            std::string bare = icon.size() > 2 && (icon.compare(0, 2, "SB") == 0 || icon.compare(0, 2, "SH") == 0)
+                                   ? icon.substr(2) : icon;
+            if (!bare.empty() && bare[0] == '#') bare.erase(0, 1);
+            stampText = bare;
+            if (lp_markup_init_stamp(&m, stampText.c_str()) || lp_markup_init_stamp(&m, icon.c_str())) {
+                stampText = m.text ? m.text : stampText;
+            }
+            m.text = stampText.c_str();
+        }
+        if (hasColour) std::copy(colour, colour + 3, m.color);
+        if (hasFill && kind != LP_MARKUP_FREE_TEXT) std::copy(fill, fill + 3, m.fill), m.has_fill = 1;
+        if (width >= 0) m.width = float(width);
+        m.opacity = float(opacity);
+        m.contents = contents.c_str();
+        if (rect.size() == 4) m.x0 = rect[0], m.y0 = rect[1], m.x1 = rect[2], m.y1 = rect[3];
+        auto pairsOf = [&](const std::string* s) {
+            std::vector<double> v;
+            if (s && parseNums(*s, v) && v.size() == 2) pts.push_back(float(v[0])), pts.push_back(float(v[1]));
+        };
+        switch (kind) {
+            case LP_MARKUP_HIGHLIGHT:
+            case LP_MARKUP_UNDERLINE:
+            case LP_MARKUP_STRIKEOUT:
+            case LP_MARKUP_SQUIGGLY: {
+                std::vector<double> q;
+                if (const std::string* c = n.attr("coords"); c && parseNums(*c, q) && q.size() >= 8) {
+                    // Upper-left, upper-right, lower-left, lower-right, as most writers put them.
+                    for (size_t i = 0; i + 8 <= q.size(); i += 8)
+                        quads.push_back({q[i + 4], q[i + 5], q[i + 6], q[i + 7], q[i + 2], q[i + 3], q[i], q[i + 1]});
+                } else if (rect.size() == 4) {
+                    quads.push_back({rect[0], rect[1], rect[2], rect[1], rect[2], rect[3], rect[0], rect[3]});
+                }
+                break;
+            }
+            case LP_MARKUP_NOTE:
+                if (rect.size() == 4) pts = {float(rect[0] + kApMargin), float(rect[3] - kApMargin)};
+                break;
+            case LP_MARKUP_FREE_TEXT: {
+                std::string da;
+                if (const XmlNode* dn = n.child("defaultappearance")) da = dn->text;
+                bool daColour = false;
+                parseDa(da, m.font_size, m.color, daColour);
+                if (!daColour && !hasColour) m.color[0] = m.color[1] = m.color[2] = 0;
+                if (hasFill) std::copy(fill, fill + 3, m.fill), m.has_fill = 1;
+                if (width < 0) m.width = 0;
+                if (const std::string* j = n.attr("justification"))
+                    m.align = *j == "centered" ? LP_ALIGN_CENTER : *j == "right" ? LP_ALIGN_RIGHT : LP_ALIGN_LEFT;
+                const std::string it = n.attr("intent") ? *n.attr("intent") : std::string();
+                if (it == "FreeTextTypeWriter" || it == "FreeTextTypewriter") m.intent = LP_FREE_TEXT_TYPEWRITER;
+                std::vector<double> cl;
+                if (it == "FreeTextCallout" && n.attr("callout") && parseNums(*n.attr("callout"), cl) &&
+                    (cl.size() == 4 || cl.size() == 6)) {
+                    m.intent = LP_FREE_TEXT_CALLOUT;
+                    pts = {float(cl[0]), float(cl[1])};
+                    if (cl.size() == 6) pts.push_back(float(cl[2])), pts.push_back(float(cl[3]));
+                    m.line_start = lineEndOf(n.attr("head"));
+                }
+                std::vector<double> r = rect;
+                inset(r);
+                if (r.size() == 4) m.x0 = r[0], m.y0 = r[1], m.x1 = r[2], m.y1 = r[3];
+                m.text = contents.c_str();
+                m.contents = nullptr;
+                break;
+            }
+            case LP_MARKUP_LINE:
+                pairsOf(n.attr("start"));
+                pairsOf(n.attr("end"));
+                m.line_start = lineEndOf(n.attr("head"));
+                m.line_end = lineEndOf(n.attr("tail"));
+                break;
+            case LP_MARKUP_SQUARE:
+            case LP_MARKUP_CIRCLE: {
+                std::vector<double> r = rect;
+                inset(r);
+                if (r.size() == 4) m.x0 = r[0], m.y0 = r[1], m.x1 = r[2], m.y1 = r[3];
+                break;
+            }
+            case LP_MARKUP_POLYGON:
+            case LP_MARKUP_POLYLINE: {
+                std::vector<double> v;
+                if (const XmlNode* vn = n.child("vertices"); vn && parseNums(vn->text, v))
+                    for (size_t i = 0; i + 1 < v.size(); i += 2) pts.push_back(float(v[i])), pts.push_back(float(v[i + 1]));
+                if (kind == LP_MARKUP_POLYLINE) {
+                    m.line_start = lineEndOf(n.attr("head"));
+                    m.line_end = lineEndOf(n.attr("tail"));
+                }
+                break;
+            }
+            case LP_MARKUP_CARET:
+                // Drawn to fill the rectangle (below); the quad is only what the kind asks for.
+                if (rect.size() == 4) quads.push_back({rect[0], rect[1], rect[2], rect[1], rect[2], rect[3], rect[0], rect[3]});
+                m.text = contents.c_str();
+                m.contents = nullptr;
+                break;
+            default: break;
+        }
+        m.points = pts.empty() ? nullptr : pts.data();
+        m.point_count = int(pts.size() / 2);
+        m.quads = quads.empty() ? nullptr : quads.data();
+        m.quad_count = int(quads.size());
+        MarkupSpec spec;
+        const KindInfo* info = nullptr;
+        if (!toSpec(&m, spec, info)) return nullptr;
+        if (kind == LP_MARKUP_CARET) {
+            std::vector<double> r = rect;
+            if (r[2] - r[0] > 2 * kApMargin && r[3] - r[1] > 2 * kApMargin)
+                r = {r[0] + kApMargin, r[1] + kApMargin, r[2] - kApMargin, r[3] - kApMargin};
+            spec.points = {r[0], r[1], (r[0] + r[2]) / 2, r[3], r[2], r[1]};
+        }
+        ad = buildMarkup(doc, spec, *info, m, pref, nullptr, name);
+        if (!ad) return nullptr;
+        if (kind == LP_MARKUP_NOTE || kind == LP_MARKUP_STAMP)
+            if (const std::string* icon = n.attr("icon"); icon && !icon->empty()) dictSet(*ad, "Name", makeName(*icon, mr));
+        if (kind == LP_MARKUP_CARET && n.attr("symbol") && *n.attr("symbol") == "paragraph") dictSet(*ad, "Sy", makeName("P", mr));
+    }
+    if (!ad) return nullptr;
+    // What XFDF says about it beyond its look.
+    if (const std::string* v = n.attr("title")) dictSet(*ad, "T", textObj(*v, mr));
+    if (const std::string* v = n.attr("subject")) dictSet(*ad, "Subj", textObj(*v, mr));
+    if (const std::string* v = n.attr("date"); v && !v->empty()) dictSet(*ad, "M", makeString(*v, mr));
+    if (const std::string* v = n.attr("creationdate"); v && !v->empty()) dictSet(*ad, "CreationDate", makeString(*v, mr));
+    if (const std::string* v = n.attr("flags")) dictSet(*ad, "F", makeInt(parseFlags(*v)));
+    if (el != "freetext" && el != "caret" && !contents.empty() && !ad->get("Contents"))
+        dictSet(*ad, "Contents", textObj(contents, mr));
+    if (const std::string* v = n.attr("intent"); v && !v->empty() && el != "freetext") dictSet(*ad, "IT", makeName(*v, mr));
+    if (const std::string* v = n.attr("state"); v && !v->empty()) dictSet(*ad, "State", textObj(*v, mr));
+    if (const std::string* v = n.attr("statemodel"); v && !v->empty()) dictSet(*ad, "StateModel", textObj(*v, mr));
+    if (const XmlNode* rc = n.child("contents-richtext"); rc && !rc->inner.empty()) {
+        std::string_view inner = rc->inner;
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front()))) inner.remove_prefix(1);
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back()))) inner.remove_suffix(1);
+        if (!inner.empty()) dictSet(*ad, "RC", textObj(inner, mr));
+    }
+    return ad;
+}
+
+lp_status importXfdf(lp_document* d, const XmlNode& root, uint32_t what, lp_xfdf_report& rep) {
+    Document& doc = *d->doc;
+    const uint32_t perm = uint32_t(doc.permissions());
+    const bool mayAnnot = (perm & kMayAnnotate) != 0, mayFill = (perm & (kMayAnnotate | kMayFillForms)) != 0;
+    const XmlNode* annots = (what & LP_XFDF_ANNOTS) ? root.child("annots") : nullptr;
+    const XmlNode* fields = (what & LP_XFDF_FIELDS) ? root.child("fields") : nullptr;
+    if ((annots && !annots->kids.empty() && !mayAnnot) && !(fields && mayFill))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow changing annotations");
+    if ((fields && !fields->kids.empty() && !mayFill) && !(annots && mayAnnot))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow filling in forms");
+    if (const XmlNode* ids = root.child("ids"); ids && ids->attr("original")) {
+        const std::string mine = fileIds(doc).first;
+        std::string theirs = *ids->attr("original");
+        for (char& c : theirs) c = char(std::toupper(static_cast<unsigned char>(c)));
+        rep.same_document = mine.empty() ? -1 : mine == theirs ? 1 : 0;
+    }
+    // The field values, planned before anything changes.
+    std::vector<FieldPlan> plans;
+    std::vector<FormField> form;
+    if (fields && mayFill) {
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            form = readForm(doc);
+        }
+        std::vector<std::pair<const XmlNode*, std::string>> stack;
+        for (auto it = fields->kids.rbegin(); it != fields->kids.rend(); ++it) stack.push_back({&*it, ""});
+        while (!stack.empty()) {
+            auto [n, prefix] = stack.back();
+            stack.pop_back();
+            if (n->local() != "field" || !n->attr("name")) continue;
+            const std::string full = prefix.empty() ? *n->attr("name") : prefix + "." + *n->attr("name");
+            std::vector<std::string> values;
+            bool hasValue = false;
+            for (const XmlNode& k : n->kids)
+                if (k.local() == "value") values.push_back(k.text), hasValue = true;
+                else if (k.local() == "value-richtext" && values.empty()) values.push_back(k.text), hasValue = true;
+            if (hasValue) {
+                if (values.size() == 1 && values[0].empty()) values.clear();
+                const size_t n0 = plans.size();
+                if (planField(form, full, values, plans) == LP_OK) {
+                    ++rep.fields_set;
+                    // A field that already has the value is left as it is, its appearance too.
+                    plans.erase(std::remove_if(plans.begin() + long(n0), plans.end(),
+                                               [](const FieldPlan& p) {
+                                                   const std::vector<std::string>& now = p.f->values;
+                                                   if (p.isButton)
+                                                       return p.state == (now.empty() || now[0].empty() ? "Off" : now[0]);
+                                                   return p.values == now;
+                                               }),
+                                plans.end());
+                } else {
+                    ++rep.fields_skipped;
+                }
+            }
+            for (auto it = n->kids.rbegin(); it != n->kids.rend(); ++it)
+                if (it->local() == "field") stack.push_back({&*it, full});
+        }
+    } else if (fields) {
+        for (const XmlNode& k : fields->kids) rep.fields_skipped += k.local() == "field";
+    }
+
+    std::vector<int> pages;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        doc.completePages();
+        EditStep step(d, {});
+        std::pmr::memory_resource* mr = doc.arena();
+        const size_t pageCount = std::min(doc.pageCount(), size_t(d->pageGenCount.load()));
+        // Per page: its annotation list as it will be, and the names made so far.
+        struct PageEdit {
+            RefId ref;
+            const Dict* dict = nullptr;
+            uint32_t arrayNum = 0;
+            std::vector<Obj> refs;
+            std::unordered_map<std::string, uint32_t> made;
+        };
+        std::map<int, PageEdit> edits;
+        std::vector<XfdfMade> made;
+        if (annots) {
+            for (const XmlNode& n : annots->kids) {
+                const std::string_view el = n.local();
+                bool known = false;
+                for (auto [sub, e] : kXfdfKinds) known = known || el == e;
+                std::vector<double> pv;
+                const std::string* ps = n.attr("page");
+                if (!known || !mayAnnot || !ps || !parseNums(*ps, pv) || pv.size() != 1 || pv[0] < 0 ||
+                    pv[0] >= double(pageCount) || pv[0] != std::floor(pv[0])) {
+                    ++rep.annots_skipped;
+                    continue;
+                }
+                const int page = int(pv[0]);
+                auto [pit, fresh] = edits.try_emplace(page);
+                PageEdit& pe = pit->second;
+                if (fresh) {
+                    if (!doc.pageRef(size_t(page), pe.ref) || !(pe.dict = doc.dictOf(makeRef(pe.ref.num, pe.ref.gen)))) {
+                        edits.erase(pit);
+                        ++rep.annots_skipped;
+                        continue;
+                    }
+                    pe.refs = pageAnnots(doc, pe.dict, pe.arrayNum);
+                }
+                std::string name = n.attr("name") ? *n.attr("name") : std::string();
+                if (name.size() > 512) name.resize(512);
+                uint32_t num = 0;
+                if (!name.empty()) {
+                    if (auto it = pe.made.find(name); it != pe.made.end()) {
+                        num = it->second;
+                    } else {
+                        Obj r;
+                        const Dict* found;
+                        if (findAnnot(doc, pe.dict, name.c_str(), r, found) && r.t == ObjType::Ref) {
+                            num = r.ref.num;
+                            // Its popup goes; one comes back if the XFDF has one.
+                            if (const Obj* pp = found->get("Popup"); pp && pp->t == ObjType::Ref)
+                                pe.refs.erase(std::remove_if(pe.refs.begin(), pe.refs.end(),
+                                                             [&](const Obj& x) { return x.t == ObjType::Ref && x.ref.num == pp->ref.num; }),
+                                              pe.refs.end());
+                        }
+                    }
+                } else {
+                    Obj r;
+                    const Dict* found;
+                    do name = "lp-" + randomHex(8);
+                    while (findAnnot(doc, pe.dict, name.c_str(), r, found) || pe.made.count(name));
+                }
+                Dict* ad = xfdfAnnot(doc, n, pe.ref, name);
+                if (!ad) {
+                    ++rep.annots_skipped;
+                    continue;
+                }
+                if (!num) {
+                    num = doc.newObjectNumber();
+                    pe.refs.push_back(makeRef(num, 0));
+                    ++rep.annots_added;
+                } else {
+                    // A replaced one keeps its place; one replaced twice in the same XFDF counts once.
+                    for (XfdfMade& x : made)
+                        if (x.page == page && x.num == num) x.dict = nullptr;
+                    if (!pe.made.count(name)) ++rep.annots_replaced;
+                }
+                pe.made[name] = num;
+                made.push_back({page, num, ad, name, &n});
+            }
+            // Replies, popups; then everything written.
+            for (XfdfMade& x : made) {
+                if (!x.dict) continue;
+                PageEdit& pe = edits[x.page];
+                if (const std::string* irt = x.node->attr("inreplyto"); irt && !irt->empty()) {
+                    uint32_t target = 0;
+                    if (auto it = pe.made.find(*irt); it != pe.made.end()) target = it->second;
+                    else {
+                        Obj r;
+                        const Dict* found;
+                        if (findAnnot(doc, pe.dict, irt->c_str(), r, found) && r.t == ObjType::Ref) target = r.ref.num;
+                    }
+                    if (target && target != x.num) {
+                        // An object written again keeps its generation (one replaced here too).
+                        dictSet(*x.dict, "IRT", makeRef(target, doc.objectGeneration(target)));
+                        const std::string* rt = x.node->attr("replyType");
+                        if (rt && (*rt == "group" || *rt == "Group")) dictSet(*x.dict, "RT", makeName("Group", mr));
+                    }
+                }
+                if (const XmlNode* pn = x.node->child("popup")) {
+                    std::vector<double> pr;
+                    if (const std::string* r = pn->attr("rect"); r && parseNums(*r, pr) && pr.size() == 4) {
+                        Dict* pd = newDict(mr);
+                        dictSet(*pd, "Type", makeName("Annot", mr));
+                        dictSet(*pd, "Subtype", makeName("Popup", mr));
+                        dictSet(*pd, "Rect", numArray({pr[0], pr[1], pr[2], pr[3]}, mr));
+                        dictSet(*pd, "Parent", makeRef(x.num, doc.objectGeneration(x.num)));
+                        dictSet(*pd, "Open", makeBool(pn->attr("open") && *pn->attr("open") == "yes"));
+                        if (const std::string* f = pn->attr("flags")) dictSet(*pd, "F", makeInt(parseFlags(*f)));
+                        dictSet(*pd, "P", makeRef(pe.ref.num, pe.ref.gen));
+                        const uint32_t pnum = doc.newObjectNumber();
+                        doc.setObject(pnum, makeDict(pd));
+                        dictSet(*x.dict, "Popup", makeRef(pnum, 0));
+                        pe.refs.push_back(makeRef(pnum, 0));
+                    }
+                }
+                doc.setObject(x.num, makeDict(x.dict));
+            }
+            for (auto& [page, pe] : edits) {
+                // The list as it will be, with the replaced entries pointing at their objects' generation.
+                for (Obj& r : pe.refs)
+                    if (r.t == ObjType::Ref && r.ref.gen == 0 && doc.objectGeneration(r.ref.num))
+                        r = makeRef(r.ref.num, doc.objectGeneration(r.ref.num));
+                setPageAnnots(doc, pe.ref, pe.dict, pe.arrayNum, pe.refs);
+                pages.push_back(page);
+            }
+        }
+        if (!plans.empty())
+            if (lp_status st = applyFields(doc, plans, pages); st != LP_OK) return st;
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        step.pages = pages;
+        step.commit();
+    }
+    for (int p : pages)
+        if (p >= 0) edited(d, p);
+    if (!pages.empty() || !plans.empty()) {
+        d->gen.fetch_add(1, std::memory_order_acq_rel);
+        d->dirty.store(true, std::memory_order_release);
+    }
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_export_xfdf(lp_document* d, uint32_t what, const char* fileName, lp_xfdf** out) {
+    if (!d || !out || !(what & (LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) || (what & ~uint32_t(LP_XFDF_ANNOTS | LP_XFDF_FIELDS)))
+        return fail(LP_ERR_ARGUMENT, "null argument or nothing to export");
+    *out = nullptr;
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto x = std::make_unique<lp_xfdf>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        x->data = exportXfdf(d, what, fileName);
+    }
+    *out = x.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+const char* lp_xfdf_data(const lp_xfdf* x, size_t* size) {
+    if (size) *size = x ? x->data.size() : 0;
+    return x ? x->data.c_str() : "";
+}
+
+void lp_xfdf_close(lp_xfdf* x) { delete x; }
+
+void lp_xfdf_report_init(lp_xfdf_report* r) {
+    if (!r) return;
+    std::memset(r, 0, sizeof *r);
+    r->size = sizeof *r;
+    r->same_document = -1;
+}
+
+lp_status lp_document_import_xfdf(lp_document* d, const void* data, size_t size, uint32_t what, lp_xfdf_report* report) {
+    if (!d || (!data && size) || !(what & (LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) ||
+        (what & ~uint32_t(LP_XFDF_ANNOTS | LP_XFDF_FIELDS)) || (report && report->size < sizeof(lp_xfdf_report)))
+        return fail(LP_ERR_ARGUMENT, "null argument, nothing to import or an uninitialised report");
+    if (size > (size_t(1) << 31)) return fail(LP_ERR_ARGUMENT, "more than 2 GiB of XFDF");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    lp_xfdf_report rep;
+    lp_xfdf_report_init(&rep);
+    XmlNode root;
+    std::string error;
+    if (!parseXml(std::string_view(static_cast<const char*>(data), size), root, error))
+        return fail(LP_ERR_FORMAT, ("not well-formed XML: " + error).c_str());
+    if (root.local() != "xfdf") return fail(LP_ERR_FORMAT, "not XFDF");
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    const lp_status st = importXfdf(d, root, what, rep);
+    if (st == LP_OK && report) *report = rep;
+    return st;
     LP_GUARD_END
 }
 

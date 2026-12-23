@@ -339,6 +339,22 @@ final class EditingTests: XCTestCase {
         XCTAssertThrowsError(try doc.setAnnotationHidden(page: 0, id: "lp-none", true))
     }
 
+    func testXFDF() throws {
+        let a = try Document(context: try Context(), data: Self.blank)
+        var m = Markup(kind: .square)
+        m.rect = PageRect(x0: 10, y0: 10, x1: 40, y1: 40)
+        m.contents = "boxed"
+        try a.addMarkup(page: 0, m)
+        let xfdf = try a.exportXFDF(fileName: "a.pdf")
+        XCTAssertTrue(String(decoding: xfdf, as: UTF8.self).contains("<contents>boxed</contents>"))
+        let b = try Document(context: try Context(), data: Self.blank)
+        let r = try b.importXFDF(xfdf)
+        XCTAssertEqual(r.annotationsAdded, 1)
+        XCTAssertNil(r.sameDocument)
+        XCTAssertEqual(try b.importXFDF(xfdf).annotationsReplaced, 1)
+        XCTAssertThrowsError(try b.importXFDF(Data("<!DOCTYPE x><xfdf/>".utf8)))
+    }
+
     func testOutlineEditing() throws {
         let doc = try Document(context: try Context(), data: Self.blank)
         XCTAssertEqual(try doc.addOutlineItem(OutlineItemEdit(title: "One", page: 0, top: 50)), 0)

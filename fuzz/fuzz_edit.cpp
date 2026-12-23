@@ -166,6 +166,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (*faid) lp_document_set_annot_layer(doc, page, faid, (ops & 4) ? nullptr : "Notes");
     if ((ops & 16) && *tid) lp_document_undo(doc, nullptr);
 
+    // XFDF out and back in: the document's annotations and fields replaced by themselves.
+    if (lp_xfdf* x = nullptr; lp_document_export_xfdf(doc, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, nullptr, &x) == LP_OK) {
+        size_t n = 0;
+        const char* xd = lp_xfdf_data(x, &n);
+        lp_document_import_xfdf(doc, xd, n, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, nullptr);
+        lp_xfdf_close(x);
+    }
+
     // The outline: items added, changed, moved and deleted, on whatever outline the input has.
     lp_outline_edit oe;
     lp_outline_edit_init(&oe);

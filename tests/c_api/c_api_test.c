@@ -621,6 +621,42 @@ int main(void) {
         lp_document_close(d);
     }
 
+    /* XFDF */
+    {
+        lp_document* d = NULL;
+        lp_document* e = NULL;
+        lp_markup mk;
+        lp_xfdf* x = NULL;
+        lp_xfdf_report rep;
+        size_t n = 0;
+        const char* s;
+        const char* hand = "<xfdf xmlns='http://ns.adobe.com/xfdf/'><annots>"
+                           "<square page='0' rect='10,10,40,40' name='sq' color='#0000FF'/>"
+                           "<circle page='9' rect='10,10,40,40'/></annots></xfdf>";
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &d) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &e) == LP_OK);
+        lp_markup_init(&mk, LP_MARKUP_SQUARE);
+        mk.x0 = 10, mk.y0 = 10, mk.x1 = 40, mk.y1 = 40;
+        mk.contents = "boxed";
+        CHECK(lp_document_add_markup(d, 0, &mk, NULL, 0) == LP_OK);
+        CHECK(lp_document_export_xfdf(d, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, "c.pdf", &x) == LP_OK);
+        s = lp_xfdf_data(x, &n);
+        CHECK(n > 0 && strstr(s, "<square ") != NULL && strstr(s, "<contents>boxed</contents>") != NULL);
+        lp_xfdf_report_init(&rep);
+        CHECK(rep.size == sizeof rep && rep.same_document == -1);
+        CHECK(lp_document_import_xfdf(e, s, n, LP_XFDF_ANNOTS, &rep) == LP_OK);
+        CHECK(rep.annots_added == 1 && rep.annots_replaced == 0 && rep.annots_skipped == 0);
+        lp_xfdf_close(x);
+        CHECK(lp_document_import_xfdf(e, hand, strlen(hand), LP_XFDF_ANNOTS, &rep) == LP_OK);
+        CHECK(rep.annots_added == 1 && rep.annots_skipped == 1);
+        CHECK(lp_document_import_xfdf(e, "<!DOCTYPE x><xfdf/>", 19, LP_XFDF_ANNOTS, NULL) == LP_ERR_FORMAT);
+        CHECK(lp_document_export_xfdf(e, 0, NULL, &x) == LP_ERR_ARGUMENT);
+        CHECK(lp_xfdf_data(NULL, &n) != NULL && n == 0);
+        lp_xfdf_close(NULL);
+        lp_document_close(e);
+        lp_document_close(d);
+    }
+
     /* margins beyond a page */
     {
         lp_document* d = NULL;

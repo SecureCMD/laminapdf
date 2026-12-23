@@ -2269,6 +2269,59 @@ static int toc_page(int i) {
     return lp_outline_action(V.outline, i, &a) == LP_OK && a.kind == LP_ACTION_GOTO ? a.page : -1;
 }
 
+/* The XFDF file next to the document: its name with .xfdf. */
+static bool xfdf_path(char* out, size_t n) {
+    if (!V.doc || SDL_strncmp(V.path, "content://", 10) == 0) {
+        message("No file to put comments next to");
+        return false;
+    }
+    const char* dot = SDL_strrchr(V.path, '.');
+    const char* slash = SDL_strrchr(V.path, '/');
+    const size_t stem = dot && dot > slash ? (size_t)(dot - V.path) : SDL_strlen(V.path);
+    SDL_snprintf(out, n, "%.*s.xfdf", (int)stem, V.path);
+    return true;
+}
+
+/* Comments and form values written to the XFDF file next to the document. */
+static void export_xfdf(void) {
+    char path[sizeof V.path + 8], m[sizeof V.path + 40];
+    if (!xfdf_path(path, sizeof path)) return;
+    const char* slash = SDL_strrchr(V.path, '/');
+    lp_xfdf* x = NULL;
+    if (lp_document_export_xfdf(V.doc, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, slash ? slash + 1 : V.path, &x) != LP_OK) {
+        SDL_snprintf(m, sizeof m, "Not exported: %s", lp_error_message());
+        message(m);
+        return;
+    }
+    size_t n = 0;
+    const char* data = lp_xfdf_data(x, &n);
+    SDL_snprintf(m, sizeof m, SDL_SaveFile(path, data, n) ? "Comments saved to %s" : "Cannot write %s", path);
+    lp_xfdf_close(x);
+    message(m);
+}
+
+/* Comments and form values read from the XFDF file next to the document. */
+static void import_xfdf(void) {
+    char path[sizeof V.path + 8], m[sizeof V.path + 80];
+    if (!xfdf_path(path, sizeof path)) return;
+    size_t n = 0;
+    void* data = SDL_LoadFile(path, &n);
+    if (!data) {
+        SDL_snprintf(m, sizeof m, "No %s", path);
+        message(m);
+        return;
+    }
+    lp_xfdf_report r;
+    lp_xfdf_report_init(&r);
+    if (lp_document_import_xfdf(V.doc, data, n, LP_XFDF_ANNOTS | LP_XFDF_FIELDS, &r) == LP_OK)
+        SDL_snprintf(m, sizeof m, "Comments: %d added, %d replaced, %d left out; fields: %d set, %d left out",
+                     r.annots_added, r.annots_replaced, r.annots_skipped, r.fields_set, r.fields_skipped);
+    else
+        SDL_snprintf(m, sizeof m, "Not imported: %s", lp_error_message());
+    SDL_free(data);
+    message(m);
+}
+
 /* A bookmark of the current page, at the top level in page order. */
 static void bookmark_page(void) {
     if (!V.doc) return;
@@ -2635,6 +2688,7 @@ static void draw(void) {
             "Shift+J             the last tape into the layer Notes / out of it",
             "Shift+A             attach the selection as a text file",
             "Shift+B, Shift+E    bookmark this page, delete its bookmark",
+            "Shift+F, Shift+Q    comments and form values to / from name.xfdf next to the file",
             "Wheel, drag, arrows move",
             "Ctrl+wheel, pinch   zoom at the pointer",
             "+  -                zoom in, out",
@@ -2804,6 +2858,8 @@ static bool key_down(const SDL_KeyboardEvent* k) {
         case SDLK_A: attach_selection(); return true;
         case SDLK_B: bookmark_page(); return true;
         case SDLK_E: unbookmark_page(); return true;
+        case SDLK_F: export_xfdf(); return true;
+        case SDLK_Q: import_xfdf(); return true;
         default: break;
         }
         if (op >= 0) {

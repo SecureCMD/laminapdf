@@ -1476,6 +1476,40 @@ LP_API lp_status lp_document_set_field(lp_document* doc, const char* name, const
 LP_API lp_status lp_document_set_field_values(lp_document* doc, const char* name, const char* const* values,
                                               int count);
 
+/* ---- XFDF ------------------------------------------------------------------------------------------- */
+
+/* Annotations and form data as XFDF (ISO 19444-1), to exchange with other readers or keep apart from the file. */
+enum { LP_XFDF_ANNOTS = 1, LP_XFDF_FIELDS = 2 };
+typedef struct lp_xfdf lp_xfdf;
+
+/* Writes the document's comments and markup (not links, widgets or popups: a popup is written with its
+   annotation) and, with LP_XFDF_FIELDS, the values of its form fields (not push buttons or signatures).
+   'file_name' (UTF-8, may be NULL) is written as the PDF the data belongs to. An annotation's appearance is not
+   written: an image stamp comes back as a stamp of its name. */
+LP_API lp_status lp_document_export_xfdf(lp_document* doc, uint32_t what, const char* file_name, lp_xfdf** out);
+/* The XFDF, UTF-8; 'size' (may be NULL) gets its length. Lives as long as 'xfdf'. */
+LP_API const char* lp_xfdf_data(const lp_xfdf* xfdf, size_t* size);
+LP_API void lp_xfdf_close(lp_xfdf* xfdf);
+
+typedef struct lp_xfdf_report {
+    uint32_t size;
+    int annots_added;     /* new annotations                                                               */
+    int annots_replaced;  /* annotations of the same name on the same page, replaced                        */
+    int annots_skipped;   /* of a kind not imported, on a page the document does not have, or not drawable   */
+    int fields_set;
+    int fields_skipped;   /* not in the form, or a value the field does not take                            */
+    int same_document;    /* 1: the XFDF names this document (its file identifier); 0: another; -1 unknown  */
+} lp_xfdf_report;
+
+LP_API void lp_xfdf_report_init(lp_xfdf_report* report);
+/* Reads XFDF: with LP_XFDF_ANNOTS its annotations are added to their pages, replacing those of the same name
+   on the page, and drawn; with LP_XFDF_FIELDS the form fields it names are set. One undo step. What cannot be
+   imported is counted in 'report' (may be NULL) and left out. LP_ERR_FORMAT when the data is not well-formed
+   XFDF (a document type declaration is refused), LP_ERR_READ_ONLY when the document's permissions allow
+   neither. */
+LP_API lp_status lp_document_import_xfdf(lp_document* doc, const void* data, size_t size, uint32_t what,
+                                         lp_xfdf_report* report);
+
 /* ---- signatures ------------------------------------------------------------------------------------- */
 
 /* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.

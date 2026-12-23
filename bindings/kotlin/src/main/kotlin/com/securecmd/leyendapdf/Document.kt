@@ -744,6 +744,27 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * The document's comments and markup and, with [fields], its form values, as XFDF (UTF-8). Appearances are not
+     * written: an image stamp comes back as a stamp of its name. [fileName] is written as the PDF the data belongs to.
+     */
+    fun exportXfdf(annotations: Boolean = true, fields: Boolean = true, fileName: String? = null): ByteArray {
+        val f = fileName?.cString()
+        return withHandle { Native.documentExportXfdf(it, xfdfWhat(annotations, fields), f) }
+    }
+
+    /**
+     * Reads XFDF: its annotations are added to their pages (replacing those of the same name on the page) and drawn,
+     * and the form fields it names are set. One undo step. What cannot be imported is counted in the report. Throws
+     * [LeyendaException] with [Status.FORMAT] when the data is not well-formed XFDF.
+     */
+    fun importXfdf(data: ByteArray, annotations: Boolean = true, fields: Boolean = true): XfdfImportReport {
+        val r = withHandle { Native.documentImportXfdf(it, data, xfdfWhat(annotations, fields)) }
+        return XfdfImportReport(r[0], r[1], r[2], r[3], r[4], if (r[5] < 0) null else r[5] == 1)
+    }
+
+    private fun xfdfWhat(annotations: Boolean, fields: Boolean) = (if (annotations) 1 else 0) or (if (fields) 2 else 0)
+
+    /**
      * Adds an outline item under the item [parent] (null: the top level) before its child [before] (null: last) and
      * returns its index in [outline]. Items are addressed by their index in [outline] as it is before each edit.
      * One undo step. Throws [LeyendaException] with [Status.ARGUMENT] when [OutlineItemEdit.title] is null or an

@@ -558,6 +558,12 @@ else
     });
     doc.DeleteAnnotation(0, rid);
     Check(doc.UndoCount == steps0 + 4);
+    // XFDF.
+    byte[] xfdf = doc.ExportXfdf(fileName: "d.pdf");
+    Check(System.Text.Encoding.UTF8.GetString(xfdf).StartsWith("<?xml"));
+    XfdfImportReport xr = doc.ImportXfdf(xfdf, fields: false);
+    Check(xr.AnnotationsAdded + xr.AnnotationsSkipped == 0 && xr.SameDocument != false);
+    Check(Throws<LeyendaException>(() => doc.ImportXfdf("<!DOCTYPE x><xfdf/>"u8))?.Status == Status.Format);
     // Outline editing.
     int outline0 = doc.Outline().Count;
     int oi = doc.AddOutlineItem(new OutlineItemEdit("Added", Page: 0, Top: 40));

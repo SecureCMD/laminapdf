@@ -1823,3 +1823,406 @@ TEST_CASE("edit: outline items of a later generation keep it") {
     CHECK(bytes.find("\n5 1 obj", pdf.size()) != std::string::npos);
     lp_context_destroy(ctx);
 }
+
+// The colours of a page's annotations, three channels each.
+std::vector<float> annotColours(lp_document* doc, int index) {
+    std::vector<float> out;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return out;
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot x;
+            lp_annot_init(&x);
+            lp_annots_get(a, i, &x);
+            out.insert(out.end(), x.color, x.color + 3);
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return out;
+}
+
+// A check that prints what it was about when it fails.
+#define CHECK_MSG(cond, what)                                     \
+    do {                                                          \
+        if (!(cond)) std::fprintf(stderr, "  about: %s\n", std::string(what).c_str()); \
+        CHECK(cond);                                              \
+    } while (0)
+
+namespace {
+
+// Page 'index' at four pixels per unit, RGBA.
+std::vector<uint32_t> render4(lp_document* doc, int index) {
+    std::vector<uint32_t> px(400 * 400);
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return {};
+    lp_bitmap b{px.data(), 400, 400, 1600, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {4, 0, 0, -4, 0, 400};
+    std::memcpy(rp.matrix, m, sizeof m);
+    const lp_status st = lp_page_render(page, &rp, &b);
+    lp_page_close(page);
+    return st == LP_OK ? px : std::vector<uint32_t>();
+}
+
+// The annotations of a page as text: type, name, author, contents, rectangle, reply and popup, file.
+std::string annotsText(lp_document* doc, int index, bool coarseColour = false) {
+    std::string s;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, index, nullptr, &page) != LP_OK) return "?";
+    lp_annots* a = nullptr;
+    if (lp_page_annots(page, &a) == LP_OK) {
+        for (int i = 0; i < lp_annots_count(a); ++i) {
+            lp_annot x;
+            lp_annot_init(&x);
+            lp_annots_get(a, i, &x);
+            char r[96];
+            std::snprintf(r, sizeof r, " [%.1f %.1f %.1f %.1f]", x.x0, x.y0, x.x1, x.y1);
+            // A channel in 1/255; left out when coarse (compared on their own).
+            auto colour = [&](float v) { return coarseColour ? std::string("*") : std::to_string(int(v * 255)); };
+            s += std::string(x.type) + " " + x.name + " " + x.author + " '" + x.contents + "'" + r + " f" +
+                 std::to_string(x.flags) + " c" + colour(x.color[0]) + "," + colour(x.color[1]) + "," + colour(x.color[2]) + " o" +
+                 std::to_string(int(x.opacity * 100)) + " q" + std::to_string(x.quad_count) + " k" +
+                 std::to_string(lp_annots_markup_kind(a, i));
+            if (x.in_reply_to >= 0) s += " re" + std::to_string(x.in_reply_to) + (x.reply_is_group ? "g" : "");
+            if (x.popup >= 0) s += " pop" + std::to_string(x.popup);
+            if (x.state && *x.state) s += std::string(" ") + x.state_model + ":" + x.state;
+            if (x.has_file) s += std::string(" file:") + x.file_name + ":" + std::to_string(lp_annots_file(a, i, nullptr, 0));
+            s += "\n";
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(page);
+    return s;
+}
+
+std::string exported(lp_document* doc, uint32_t what, const char* name = nullptr) {
+    lp_xfdf* x = nullptr;
+    if (lp_document_export_xfdf(doc, what, name, &x) != LP_OK) return "";
+    size_t n = 0;
+    const char* p = lp_xfdf_data(x, &n);
+    std::string s(p, n);
+    lp_xfdf_close(x);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("edit: annotations through XFDF and back") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string pdf = twoPages(false);
+    lp_document* a = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &a) == LP_OK);
+    if (!a) return;
+
+    // One of each kind, on both pages.
+    auto add = [&](int page, lp_markup& m) {
+        char id[LP_ANNOT_ID_MAX] = "";
+        CHECK(lp_document_add_markup(a, page, &m, id, sizeof id) == LP_OK);
+        return std::string(id);
+    };
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_HIGHLIGHT);
+    const lp_quad q[2] = {{10, 80, 60, 80, 60, 90, 10, 90}, {10, 65, 40, 65, 40, 75, 10, 75}};
+    m.quads = q, m.quad_count = 2;
+    m.contents = "Look \xc3\xa9 <here> & \"there\"";
+    m.author = "Ana";
+    add(0, m);
+    lp_markup_init(&m, LP_MARKUP_NOTE);
+    const float notePt[2] = {70, 95};
+    m.points = notePt, m.point_count = 1;
+    m.contents = "Line one\nline two";
+    add(0, m);
+    lp_markup_init(&m, LP_MARKUP_FREE_TEXT);
+    m.x0 = 40, m.y0 = 20, m.x1 = 90, m.y1 = 40, m.text = "Callout", m.intent = LP_FREE_TEXT_CALLOUT;
+    m.align = LP_ALIGN_CENTER, m.line_start = LP_LINE_END_OPEN_ARROW;
+    m.color[0] = 0.2f, m.color[1] = 0.4f, m.color[2] = 0.6f;
+    const float tip[4] = {10, 10, 25, 30};
+    m.points = tip, m.point_count = 2;
+    add(0, m);
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    const float line[4] = {5, 50, 95, 55};
+    m.points = line, m.point_count = 2, m.line_end = LP_LINE_END_CLOSED_ARROW, m.width = 2, m.opacity = 0.5f;
+    add(1, m);
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 10, m.y0 = 10, m.x1 = 40, m.y1 = 30, m.has_fill = 1, m.fill[0] = 0, m.fill[1] = 1, m.fill[2] = 0;
+    add(1, m);
+    lp_markup_init(&m, LP_MARKUP_POLYGON);
+    const float poly[6] = {50, 10, 90, 10, 70, 40};
+    m.points = poly, m.point_count = 3;
+    add(1, m);
+    lp_markup_init_stamp(&m, "Approved");
+    m.x0 = 50, m.y0 = 60, m.x1 = 95, m.y1 = 80;
+    add(1, m);
+    lp_markup_init(&m, LP_MARKUP_CARET);
+    m.quads = q, m.quad_count = 1, m.text = "inserted";
+    add(1, m);
+    lp_ink_stroke st[2];
+    const float s0[6] = {10, 40, 20, 45, 30, 40}, s1[4] = {60, 90, 80, 95};
+    st[0] = {s0, nullptr, 3}, st[1] = {s1, nullptr, 2};
+    lp_ink_style is;
+    lp_ink_style_init(&is);
+    is.color[0] = 0, is.color[1] = 0, is.color[2] = 1, is.width = 3;
+    CHECK(lp_document_add_ink(a, 0, st, 2, &is, nullptr, 0) == LP_OK);
+    lp_file_annot fa;
+    lp_file_annot_init(&fa);
+    fa.x = 2, fa.y = 98, fa.data = "hello\x00world", fa.data_size = 11, fa.file_name = "h\xc3\xa9.bin";
+    fa.mime_type = "application/octet-stream", fa.icon = LP_FILE_ICON_GRAPH, fa.description = "a file";
+    CHECK(lp_document_add_file_annot(a, 0, &fa, nullptr, 0) == LP_OK);
+
+    const std::string xfdf = exported(a, LP_XFDF_ANNOTS, "two.pdf");
+    CHECK(xfdf.rfind("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"", 0) == 0);
+    for (const char* el : {"<highlight ", "<text ", "<freetext ", "<line ", "<square ", "<polygon ", "<stamp ",
+                           "<caret ", "<ink ", "<fileattachment ", "<f href=\"two.pdf\"/>", "<gesture>",
+                           "<vertices>", "<defaultappearance>", "encoding=\"hex\" length=\"11\">68656C6C6F00776F726C64<",
+                           "Look \xc3\xa9 &lt;here&gt; &amp; \"there\""})
+        CHECK_MSG(xfdf.find(el) != std::string::npos, el);
+    CHECK(xfdf.find("<fields>") == std::string::npos);
+
+    // Into a document without them: the same annotations, drawn the same.
+    lp_document* b = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &b) == LP_OK);
+    if (b) {
+        lp_xfdf_report r;
+        lp_xfdf_report_init(&r);
+        CHECK(r.same_document == -1);
+        CHECK(lp_document_import_xfdf(b, xfdf.data(), xfdf.size(), LP_XFDF_ANNOTS, &r) == LP_OK);
+        CHECK(r.annots_added == 10);
+        CHECK(r.annots_replaced == 0);
+        CHECK(r.annots_skipped == 0);
+        for (int p = 0; p < 2; ++p) {
+            CHECK_MSG(annotsText(b, p, true) == annotsText(a, p, true), "imported:\n" + annotsText(b, p, true) + "original:\n" + annotsText(a, p, true));
+            // Colours go through XFDF as 8 bits a channel: they, and the pages, differ by at most that.
+            const std::vector<float> ca = annotColours(a, p), cb = annotColours(b, p);
+            CHECK(ca.size() == cb.size());
+            for (size_t i = 0; i < std::min(ca.size(), cb.size()); ++i) CHECK(std::fabs(ca[i] - cb[i]) <= 1.f / 255);
+            const std::vector<uint32_t> ra = render4(a, p), rb = render4(b, p);
+            CHECK(ra.size() == rb.size());
+            int worst = 0;
+            for (size_t i = 0; i < std::min(ra.size(), rb.size()); ++i)
+                for (int c = 0; c < 32; c += 8)
+                    worst = std::max(worst, std::abs(int((ra[i] >> c) & 0xff) - int((rb[i] >> c) & 0xff)));
+            CHECK_MSG(worst <= 2, "page " + std::to_string(p) + ": a channel differs by " + std::to_string(worst));
+        }
+        // Exported again: the same XFDF.
+        CHECK_EQ(exported(b, LP_XFDF_ANNOTS, "two.pdf"), xfdf);
+        // Imported again: replaced by name, none added, one undo step.
+        const std::string before = annotsText(b, 0) + annotsText(b, 1);
+        lp_xfdf_report_init(&r);
+        CHECK(lp_document_import_xfdf(b, xfdf.data(), xfdf.size(), LP_XFDF_ANNOTS, &r) == LP_OK);
+        CHECK(r.annots_added == 0);
+        CHECK(r.annots_replaced == 10);
+        CHECK_EQ(annotsText(b, 0) + annotsText(b, 1), before);
+        int page = -1;
+        CHECK(lp_document_undo(b, &page) == LP_OK);
+        CHECK_EQ(annotsText(b, 0) + annotsText(b, 1), before);
+        CHECK(lp_document_undo(b, &page) == LP_OK);
+        CHECK_EQ(annotsText(b, 0) + annotsText(b, 1), std::string());
+        CHECK(lp_document_undo(b, &page) == LP_ERR_ARGUMENT);
+        lp_document_close(b);
+    }
+    lp_document_close(a);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: XFDF from elsewhere: replies, popups, rich text, unknown kinds, bad input") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string pdf = twoPages(false);
+    lp_document* d = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &d) == LP_OK);
+    if (!d) return;
+    const std::string xfdf =
+        "<?xml version='1.0' encoding='UTF-8'?>\n"
+        "<!-- written by another reader -->\n"
+        "<xfdf xmlns='http://ns.adobe.com/xfdf/' xml:space='preserve'>\n"
+        " <annots>\n"
+        "  <reply page='0' rect='0,0,0,0' name='r1' inreplyto='h1' title='Bo' flags='hidden,print' "
+        "state='Accepted' statemodel='Review'/>\n"
+        "  <text page='0' rect='0,80,20,100' name='t2' inreplyto='h1' title='Bo' flags='hidden,print' "
+        "state='Accepted' statemodel='Review' icon='Comment'><contents>OK &#x263A;</contents></text>\n"
+        "  <highlight page='0' rect='10,10,60,20' name='h1' color='#FF0000' coords='10,20,60,20,10,10,60,10' "
+        "title='Ana' date='D:20260101120000Z' creationdate='D:20251231120000Z' subject='Highlight'>\n"
+        "   <contents-richtext><body xmlns='http://www.w3.org/1999/xhtml'><p>Look <b>here</b></p></body></contents-richtext>\n"
+        "   <contents>Look here</contents>\n"
+        "   <popup rect='60,60,100,100' open='yes' flags='print'/>\n"
+        "  </highlight>\n"
+        "  <strikeout page='0' rect='10,30,60,40' coords='10,40,60,40,10,30,60,30' inreplyto='h1' replyType='group'/>\n"
+        "  <sound page='0' rect='0,0,10,10' name='s'/>\n"
+        "  <square page='7' rect='0,0,10,10' name='far'/>\n"
+        "  <stamp page='1' rect='10,10,90,40' icon='SBNotApproved' name='st'/>\n"
+        " </annots>\n"
+        " <ids original='00FF' modified='00FF'/>\n"
+        "</xfdf>\n";
+    lp_xfdf_report r;
+    lp_xfdf_report_init(&r);
+    CHECK(lp_document_import_xfdf(d, xfdf.data(), xfdf.size(), LP_XFDF_ANNOTS | LP_XFDF_FIELDS, &r) == LP_OK);
+    CHECK(r.annots_added == 4);  // text, highlight, strikeout, stamp (and the highlight's popup)
+    CHECK(r.annots_skipped == 3);  // reply (not an XFDF annotation), sound, a page that is not there
+    CHECK(r.same_document == -1);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(d, 0, nullptr, &page) == LP_OK);
+    lp_annots* an = nullptr;
+    CHECK(lp_page_annots(page, &an) == LP_OK);
+    int text = -1, high = -1, strike = -1, popup = -1;
+    for (int i = 0; i < lp_annots_count(an); ++i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(an, i, &x);
+        const std::string t = x.type;
+        if (t == "Text") text = i;
+        if (t == "Highlight") high = i;
+        if (t == "StrikeOut") strike = i;
+        if (t == "Popup") popup = i;
+    }
+    CHECK(text >= 0);
+    CHECK(high >= 0);
+    CHECK(strike >= 0);
+    CHECK(popup >= 0);
+    if (text >= 0 && high >= 0 && strike >= 0 && popup >= 0) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(an, text, &x);
+        CHECK(x.in_reply_to == high);
+        CHECK(std::string(x.state) == "Accepted");
+        CHECK(std::string(x.contents) == "OK \xe2\x98\xba");
+        CHECK((x.flags & LP_ANNOT_HIDDEN) != 0);
+        lp_annots_get(an, strike, &x);
+        CHECK(x.in_reply_to == high);
+        CHECK(x.reply_is_group == 1);
+        lp_annots_get(an, high, &x);
+        CHECK(x.popup == popup);
+        CHECK(std::string(x.author) == "Ana");
+        CHECK(std::string(x.modified) == "D:20260101120000Z");
+        CHECK(std::string(x.created) == "D:20251231120000Z");
+        CHECK(std::string(x.subject) == "Highlight");
+        CHECK(x.color[0] == 1.f);
+        CHECK(x.quad_count == 1);
+        CHECK(std::string(x.name) == "h1");
+    }
+    lp_annots_close(an);
+    lp_page_close(page);
+    // The rich text goes out as it came in.
+    const std::string out = exported(d, LP_XFDF_ANNOTS);
+    CHECK(out.find("<contents-richtext><body xmlns='http://www.w3.org/1999/xhtml'><p>Look <b>here</b></p></body></contents-richtext>") !=
+          std::string::npos);
+    CHECK(out.find("inreplyto=\"h1\" replyType=\"group\"") != std::string::npos);
+    CHECK(out.find("<popup rect=\"60,60,100,100\" open=\"yes\" flags=\"print\"/>") != std::string::npos);
+    CHECK(out.find("icon=\"SBNotApproved\"") != std::string::npos);
+    CHECK(annotsText(d, 1).find("Stamp st ") == 0);
+
+    // Not imported: not XML, not XFDF, a document type, entities, too deep, nothing asked for.
+    const char* bad[] = {"", "<xfdf", "<other/>", "<!DOCTYPE xfdf [<!ENTITY a 'x'>]><xfdf/>",
+                         "<xfdf>&a;</xfdf>", "<xfdf><annots></xfdf>", "<xfdf a='1' a='2'/>", "<xfdf/><x/>"};
+    for (const char* s : bad) CHECK_MSG(lp_document_import_xfdf(d, s, std::strlen(s), LP_XFDF_ANNOTS, nullptr) == LP_ERR_FORMAT, s);
+    std::string deep = "<xfdf>";
+    for (int i = 0; i < 300; ++i) deep += "<a>";
+    CHECK(lp_document_import_xfdf(d, deep.data(), deep.size(), LP_XFDF_ANNOTS, nullptr) == LP_ERR_FORMAT);
+    CHECK(lp_document_import_xfdf(d, "<xfdf/>", 7, 0, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_import_xfdf(d, "<xfdf/>", 7, LP_XFDF_ANNOTS, nullptr) == LP_OK);
+    lp_document_close(d);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: form values through XFDF") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string pdf = formPage();
+    lp_document* a = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &a) == LP_OK);
+    if (!a) return;
+    CHECK(lp_document_set_field(a, "name", "Ana & <Bo>") == LP_OK);
+    CHECK(lp_document_set_field(a, "agree", "Yes") == LP_OK);
+    CHECK(lp_document_set_field(a, "color", "Blue") == LP_OK);
+    CHECK(lp_document_set_field(a, "size", "m") == LP_OK);
+    const char* tags[] = {"a", "c"};
+    CHECK(lp_document_set_field_values(a, "tags", tags, 2) == LP_OK);
+    const std::string xfdf = exported(a, LP_XFDF_FIELDS);
+    CHECK(xfdf.find("<field name=\"name\">\n<value>Ana &amp; &lt;Bo&gt;</value>") != std::string::npos);
+    CHECK(xfdf.find("<field name=\"tags\">\n<value>a</value>\n<value>c</value>") != std::string::npos);
+    CHECK(xfdf.find("<field name=\"color\">\n<value>Blue</value>") != std::string::npos);
+    CHECK(xfdf.find("\"sig\"") == std::string::npos);
+    CHECK(xfdf.find("<annots>") == std::string::npos);
+
+    lp_document* b = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &b) == LP_OK);
+    if (b) {
+        lp_xfdf_report r;
+        lp_xfdf_report_init(&r);
+        CHECK(lp_document_import_xfdf(b, xfdf.data(), xfdf.size(), LP_XFDF_FIELDS, &r) == LP_OK);
+        CHECK(r.fields_skipped == 0);
+        CHECK(r.fields_set == 8);  // the two named "dup" are one field of the XFDF
+        for (const char* f : {"name", "agree", "color", "size", "tags", "bare", "code", "dup"})
+            CHECK_MSG(fieldValues(b, f) == fieldValues(a, f), f);
+        CHECK(render4(a, 0) == render4(b, 0));
+        // Unknown fields and values a field does not take are left out; nested names are joined.
+        const std::string other =
+            "<xfdf xmlns='http://ns.adobe.com/xfdf/'><fields>"
+            "<field name='size'><value>xl</value></field>"
+            "<field name='nothere'><value>1</value></field>"
+            "<field name='outer'><field name='inner'><value>2</value></field></field>"
+            "<field name='code'><value>98765</value></field>"
+            "</fields></xfdf>";
+        lp_xfdf_report_init(&r);
+        CHECK(lp_document_import_xfdf(b, other.data(), other.size(), LP_XFDF_FIELDS, &r) == LP_OK);
+        CHECK(r.fields_set == 1);
+        CHECK(r.fields_skipped == 3);
+        CHECK(fieldValues(b, "code") == Values{"987"});
+        CHECK(fieldValues(b, "size") == Values{"m"});
+        // Only what was asked: fields left alone when only annotations are imported.
+        lp_xfdf_report_init(&r);
+        CHECK(lp_document_import_xfdf(b, xfdf.data(), xfdf.size(), LP_XFDF_ANNOTS, &r) == LP_OK);
+        CHECK(r.fields_set == 0);
+        CHECK(fieldValues(b, "code") == Values{"987"});
+        lp_document_close(b);
+    }
+    lp_document_close(a);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: XFDF replacing an annotation of a later generation") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>");
+    b.add("<< /Type /Annot /Subtype /Highlight /NM (h) /Rect [10 10 60 20] /QuadPoints [10 20 60 20 10 10 60 10] >>");
+    std::string pdf = b.build();
+    // Object 4 made generation 1.
+    auto swap = [&](const std::string& from, const std::string& to) {
+        for (size_t at = pdf.find(from); at != std::string::npos; at = pdf.find(from, at + to.size())) pdf.replace(at, from.size(), to);
+    };
+    swap("\n4 0 obj", "\n4 1 obj");
+    swap(" 4 0 R", " 4 1 R");
+    const size_t xref = pdf.find("xref\n");
+    CHECK(xref != std::string::npos);
+    if (xref == std::string::npos) return;
+    pdf.replace(pdf.find('\n', xref + 5) + 1 + 4 * 20 + 11, 5, "00001");
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/xfdf-gen.pdf";
+    writeFile(path, pdf);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* d = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &d) == LP_OK);
+    if (!d) return;
+    const std::string xfdf = "<xfdf xmlns='http://ns.adobe.com/xfdf/'><annots>"
+                             "<text page='0' rect='0,80,20,100' name='t' inreplyto='h'><contents>re</contents></text>"
+                             "<highlight page='0' rect='10,10,60,20' name='h' coords='10,20,60,20,10,10,60,10'>"
+                             "<popup rect='60,60,100,100'/></highlight></annots></xfdf>";
+    lp_xfdf_report r;
+    lp_xfdf_report_init(&r);
+    CHECK(lp_document_import_xfdf(d, xfdf.data(), xfdf.size(), LP_XFDF_ANNOTS, &r) == LP_OK);
+    CHECK(r.annots_added == 1);
+    CHECK(r.annots_replaced == 1);
+    CHECK(lp_document_save(d, path.c_str()) == LP_OK);
+    lp_document_close(d);
+    const std::string bytes = readFile(path);
+    const std::string update = bytes.substr(pdf.size());
+    CHECK(update.find("\n4 1 obj") != std::string::npos);
+    CHECK(update.find(" 4 0 R") == std::string::npos);  // the reply and the popup point at generation 1
+    CHECK(update.find("/IRT 4 1 R") != std::string::npos);
+    CHECK(update.find("/Parent 4 1 R") != std::string::npos);
+    lp_context_destroy(ctx);
+}

@@ -48,6 +48,8 @@ inline constexpr const char* kTapeKey = "LeyendaTape";
 std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page);
 // Files embedded in the document (the /EmbeddedFiles name tree), in tree order.
 std::vector<EmbeddedFile> readAttachments(Document& doc);
+// A file specification's embedded file (its name, description, type, dates; no stream when not embedded).
+EmbeddedFile fileSpec(Document& doc, const Obj& spec);
 // The decoded contents of an embedded file; false when it cannot be decoded.
 bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>& out);
 

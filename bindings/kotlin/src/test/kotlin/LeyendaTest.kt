@@ -905,6 +905,12 @@ private fun testPages(ctx: Context) {
         )
         doc.deleteAnnotation(0, rid)
         check(doc.undoCount == steps0 + 4, "free text and replace steps: ${doc.undoCount}")
+        // XFDF.
+        val xfdf = doc.exportXfdf(fileName = "d.pdf")
+        check(String(xfdf, Charsets.UTF_8).startsWith("<?xml"), "xfdf")
+        val xr = doc.importXfdf(xfdf, fields = false)
+        check(xr.annotationsAdded + xr.annotationsSkipped == 0 && xr.sameDocument != false, "xfdf back: $xr")
+        expectStatus(Status.FORMAT, "XFDF with a document type") { doc.importXfdf("<!DOCTYPE x><xfdf/>".toByteArray()) }
         // Outline editing.
         val outline0 = doc.outline().size
         val oi = doc.addOutlineItem(OutlineItemEdit("Added", page = 1, top = 40.0))

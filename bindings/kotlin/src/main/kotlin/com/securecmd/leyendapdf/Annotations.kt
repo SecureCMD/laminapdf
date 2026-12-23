@@ -405,3 +405,20 @@ data class OutlineItemEdit(
 
     internal fun rgb() = color?.let { floatArrayOf(it.r, it.g, it.b) }
 }
+
+/**
+ * What [Document.importXfdf] did.
+ *
+ * @property annotationsReplaced annotations of the same name on the same page, replaced
+ * @property annotationsSkipped of a kind not imported, on a page the document does not have, or not drawable
+ * @property fieldsSkipped not in the form, or a value the field does not take
+ * @property sameDocument whether the XFDF names this document (by its file identifier); null when unknown
+ */
+data class XfdfImportReport(
+    val annotationsAdded: Int,
+    val annotationsReplaced: Int,
+    val annotationsSkipped: Int,
+    val fieldsSet: Int,
+    val fieldsSkipped: Int,
+    val sameDocument: Boolean?,
+)

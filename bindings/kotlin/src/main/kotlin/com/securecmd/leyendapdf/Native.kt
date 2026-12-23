@@ -151,6 +151,8 @@ internal object Native {
     @JvmStatic external fun documentSetOutlineItem(
         handle: Long, index: Int, title: ByteArray?, ints: IntArray, top: Double, color: FloatArray?,
     )
+    @JvmStatic external fun documentExportXfdf(handle: Long, what: Int, fileName: ByteArray?): ByteArray
+    @JvmStatic external fun documentImportXfdf(handle: Long, data: ByteArray, what: Int): IntArray
     @JvmStatic external fun documentMoveOutlineItem(handle: Long, index: Int, parent: Int, before: Int)
     @JvmStatic external fun documentDeleteOutlineItem(handle: Long, index: Int)
     @JvmStatic external fun documentSetAnnotHidden(handle: Long, page: Int, id: ByteArray, hidden: Boolean)

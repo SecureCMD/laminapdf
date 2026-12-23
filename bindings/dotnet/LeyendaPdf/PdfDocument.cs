@@ -1094,6 +1094,42 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_set_annot_hidden(Handle, page, id, hidden ? 1 : 0));
     }
 
+    static uint XfdfWhat(bool annotations, bool fields) => (annotations ? 1u : 0u) | (fields ? 2u : 0u);
+
+    /// <summary>The document's comments and markup and, with <paramref name="fields"/>, its form values, as XFDF
+    /// (UTF-8). Appearances are not written: an image stamp comes back as a stamp of its name.</summary>
+    /// <param name="annotations">Comments and markup.</param>
+    /// <param name="fields">Form values.</param>
+    /// <param name="fileName">Written as the PDF the data belongs to; may be null.</param>
+    public unsafe byte[] ExportXfdf(bool annotations = true, bool fields = true, string? fileName = null)
+    {
+        LeyendaException.Check(Native.lp_document_export_xfdf(Handle, XfdfWhat(annotations, fields), fileName, out IntPtr x));
+        try
+        {
+            byte* p = Native.lp_xfdf_data(x, out nuint n);
+            return new ReadOnlySpan<byte>(p, checked((int)n)).ToArray();
+        }
+        finally
+        {
+            Native.lp_xfdf_close(x);
+        }
+    }
+
+    /// <summary>Reads XFDF: its annotations are added to their pages (replacing those of the same name on the page) and
+    /// drawn, and the form fields it names are set. One undo step. What cannot be imported is counted in the report.</summary>
+    /// <exception cref="LeyendaException">Not well-formed XFDF (<see cref="Status.Format"/>), a document whose permissions
+    /// allow neither (<see cref="Status.ReadOnly"/>).</exception>
+    public unsafe XfdfImportReport ImportXfdf(ReadOnlySpan<byte> data, bool annotations = true, bool fields = true)
+    {
+        XfdfReportNative r = default;
+        Native.lp_xfdf_report_init(ref r);
+        fixed (byte* p = data)
+            LeyendaException.Check(Native.lp_document_import_xfdf(Handle, p, (nuint)data.Length, XfdfWhat(annotations, fields),
+                ref r));
+        return new XfdfImportReport(r.annots_added, r.annots_replaced, r.annots_skipped, r.fields_set, r.fields_skipped,
+            r.same_document < 0 ? null : r.same_document == 1);
+    }
+
     unsafe Status OutlineEdit(OutlineItemEdit item, OutlineEditFn call)
     {
         byte[]? t = item.Title is null ? null : System.Text.Encoding.UTF8.GetBytes(item.Title + "\0");

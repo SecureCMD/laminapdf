@@ -2082,6 +2082,53 @@ JNIEXPORT jbyteArray FN(documentAddFileAnnot)(JNIEnv* env, jclass cls, jlong h, 
     return string_of(env, id);
 }
 
+JNIEXPORT jbyteArray FN(documentExportXfdf)(JNIEnv* env, jclass cls, jlong h, jint what, jbyteArray fileName) {
+    int failed = 0;
+    char* fn = cstring(env, fileName, &failed);
+    lp_xfdf* x = NULL;
+    lp_status s;
+    size_t n = 0;
+    const char* p;
+    jbyteArray out;
+    (void)cls;
+    if (failed) return NULL;
+    s = lp_document_export_xfdf(PTR(lp_document, h), (uint32_t)what, fn, &x);
+    free(fn);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    p = lp_xfdf_data(x, &n);
+    out = bytes_of(env, p, n);
+    lp_xfdf_close(x);
+    return out;
+}
+
+/* The report: added, replaced, skipped annotations; fields set, skipped; same document (1, 0, -1). */
+JNIEXPORT jintArray FN(documentImportXfdf)(JNIEnv* env, jclass cls, jlong h, jbyteArray data, jint what) {
+    lp_xfdf_report r;
+    lp_status s;
+    jbyte* bytes;
+    jintArray out;
+    jint v[6];
+    const jsize len = (*env)->GetArrayLength(env, data);
+    (void)cls;
+    bytes = (*env)->GetByteArrayElements(env, data, NULL);
+    if (!bytes) return NULL;
+    lp_xfdf_report_init(&r);
+    s = lp_document_import_xfdf(PTR(lp_document, h), bytes, (size_t)len, (uint32_t)what, &r);
+    (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = r.annots_added, v[1] = r.annots_replaced, v[2] = r.annots_skipped;
+    v[3] = r.fields_set, v[4] = r.fields_skipped, v[5] = r.same_document;
+    out = (*env)->NewIntArray(env, 6);
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, 6, v);
+    return out;
+}
+
 JNIEXPORT void FN(documentSetAnnotRect)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
                                         jdoubleArray rect) {
     double r[4] = {0, 0, 0, 0};

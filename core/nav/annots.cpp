@@ -32,6 +32,8 @@ double num(Document& doc, const Obj& o, double def) {
     return v.isNum() && std::isfinite(v.num()) ? v.num() : def;
 }
 
+}  // namespace
+
 EmbeddedFile fileSpec(Document& doc, const Obj& spec) {
     EmbeddedFile f;
     const Obj v = doc.resolve(spec);
@@ -72,8 +74,6 @@ EmbeddedFile fileSpec(Document& doc, const Obj& spec) {
     }
     return f;
 }
-
-}  // namespace
 
 std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
     std::vector<AnnotInfo> out;

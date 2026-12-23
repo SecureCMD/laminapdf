@@ -33,6 +33,7 @@
 #include "disk_cache.h"
 #include "color/color.h"
 #include "content/interpreter.h"
+#include "cpu/per_thread.h"
 #include "displaylist/display_list.h"
 #include "font/font.h"
 #include "image/image.h"
@@ -68,10 +69,11 @@ using namespace leyenda;
 
 namespace {
 
-thread_local std::string g_error;
+// The last error message of the calling thread.
+std::string& lastError() { return perThread<std::string>([] {}); }
 
 lp_status fail(lp_status s, const char* msg) {
-    g_error = msg;
+    lastError() = msg;
     return s;
 }
 
@@ -1029,7 +1031,7 @@ extern "C" {
 
 uint32_t lp_version(void) { return LEYENDAPDF_VERSION; }
 const char* lp_version_string(void) { return LEYENDAPDF_VERSION_STRING; }
-const char* lp_error_message(void) { return g_error.c_str(); }
+const char* lp_error_message(void) { return lastError().c_str(); }
 
 /* ---- context ---- */
 

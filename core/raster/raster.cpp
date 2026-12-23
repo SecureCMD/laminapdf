@@ -15,6 +15,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
+#include "cpu/per_thread.h"
 #include "raster/raster.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
@@ -256,8 +257,7 @@ struct BandScratch {
     std::vector<std::vector<float>> acc;
     std::vector<std::vector<uint64_t>> bits;
     static BandScratch& mine() {
-        thread_local BandScratch s;
-        return s;
+        return perThread<BandScratch>([] {});
     }
     static constexpr size_t kKeep = 2, kMaxBytes = size_t(16) << 20;
 };

@@ -1134,6 +1134,44 @@ TEST_CASE("render: overlapping transparency groups in one band each start from a
     CHECK(near(r.at(45, 50), 255, 255, 255));
 }
 
+TEST_CASE("render: in a knockout group an element at opacity 0 still knocks out earlier members") {
+    // Green page, then a group with a red square and, at opacity 0: a fill and a transparency group over the
+    // upper half, a thick stroke along the top and text in the lower half. With /K they show the green
+    // backdrop under them; without, the red stays.
+    auto draw = [](const std::string& k) {
+        const std::string grp = "/Type /XObject /Subtype /Form /Group << /S /Transparency" + k + " >> ";
+        return render(onePage("0 1 0 rg 0 0 100 100 re f /F1 Do", "/XObject << /F1 5 0 R >>", "",
+                              {streamObj(grp + "/BBox [0 0 100 100] /Resources << /XObject << /F2 6 0 R >> "
+                                               "/ExtGState << /Z 7 0 R >> /Font << /T << /Type /Font /Subtype "
+                                               "/Type1 /BaseFont /Helvetica >> >> >>",
+                                         "1 0 0 rg 10 10 80 80 re f q /Z gs 0 0 1 rg 0 0 1 RG 20 50 30 30 re f "
+                                         "/F2 Do 6 w 10 85 m 90 85 l S BT /T 30 Tf 14 18 Td (HHH) Tj ET Q"),
+                               streamObj("/Type /XObject /Subtype /Form /Group << /S /Transparency >> /BBox [0 0 100 100]",
+                                         "0 0 1 rg 50 50 30 30 re f"),
+                               "<< /Type /ExtGState /ca 0 /CA 0 >>"}));
+    };
+    auto greenInText = [](const Rendered& r) {
+        int n = 0;
+        for (int y = 55; y < 85; ++y)
+            for (int x = 12; x < 88; ++x) n += near(r.at(x, y), 0, 255, 0);
+        return n;
+    };
+    Rendered ko = draw(" /K true");
+    CHECK(ko.ok);
+    CHECK(near(ko.at(15, 35), 255, 0, 0));
+    CHECK(near(ko.at(35, 35), 0, 255, 0));  // fill
+    CHECK(near(ko.at(65, 35), 0, 255, 0));  // group
+    CHECK(near(ko.at(85, 35), 255, 0, 0));
+    CHECK(near(ko.at(50, 15), 0, 255, 0));  // stroke
+    CHECK(near(ko.at(5, 50), 0, 255, 0));
+    CHECK_MSG(greenInText(ko) > 150, std::to_string(greenInText(ko)));
+    Rendered plain = draw("");
+    CHECK(near(plain.at(35, 35), 255, 0, 0));
+    CHECK(near(plain.at(65, 35), 255, 0, 0));
+    CHECK(near(plain.at(50, 15), 255, 0, 0));
+    CHECK_EQ(greenInText(plain), 0);
+}
+
 TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage") {
     // 400 hairlines across a 100 px page are 4 per pixel: drawn as full one-pixel lines they would paint
     // the page solid black. A single hairline keeps its full weight.

@@ -397,7 +397,7 @@ private:
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
-                    if (gi->alpha <= 0) return;
+                    if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out
                     DevBox fb{0, 0, float(W_), float(Y1_)};
                     if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
                     groupLayer(sub, c.b, M2, sc2, depth, *gi, fb);
@@ -1060,7 +1060,7 @@ private:
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
-        if ((c.flags & kFill) && (p.fill >> 24)) {
+        if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1079,7 +1079,7 @@ private:
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
             shade_ = nullptr;
         }
-        if ((c.flags & kStroke) && (p.stroke >> 24)) {
+        if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
@@ -1176,7 +1176,8 @@ private:
         if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
         const FontProgram& fp = *pd_.fonts[fi];
         const Paint& p = (*glyphPaints_)[c.paint];
-        bool fill = (c.flags & kFill) && (p.fill >> 24), stroke = (c.flags & kStroke) && (p.stroke >> 24);
+        bool fill = (c.flags & kFill) && ((p.fill >> 24) || knocking()),
+             stroke = (c.flags & kStroke) && ((p.stroke >> 24) || knocking());
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
         ensureMask(int(clips_.size()) - 1);
@@ -1278,8 +1279,8 @@ private:
         const Paint& p = (*paints_)[c.paint];
         bool stencil = (c.flags & kStencil) != 0;
         float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
-        if (galpha <= 0) return;
-        if (grp_) grp_->q = galpha;
+        if (galpha <= 0 && !(grp_ && grp_->knockout)) return;
+        galpha = elementAlpha(galpha);
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         // u = (d*(x-e) - c*(y-f))/det, v = (-b*(x-e) + a*(y-f))/det
         double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;
@@ -1884,7 +1885,7 @@ private:
         int cx0 = cl.x0, cx1 = cl.x1, cy0 = cl.y0 - Y0_, cy1 = cl.y1 - Y0_;
         auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
         const bool plain = mode_ == kBlendNormal && !grp_;
-        if (grp_) grp_->q = alpha;
+        alpha = elementAlpha(alpha);
         if (shade_) {  // per-pixel colour from a shading
             const ShadeSampler& sh = *shade_;
             sweepAll(
@@ -2444,11 +2445,10 @@ private:
         if (x0 >= x1 || y0 >= y1) return true;
         ensureMask(int(clips_.size()) - 1);
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
-        const float alpha = gi ? gi->alpha : 1.f;
         const int savedMode = mode_;
         mode_ = blend;
         updateSimple();
-        if (grp_) grp_->q = alpha;
+        const float alpha = elementAlpha(gi ? gi->alpha : 1.f);
         // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
         const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
         const int N = kInstanceTile;
@@ -2905,7 +2905,7 @@ private:
             y0 = std::max(y0, ifloor(b.y0)); y1 = std::min(y1, iceil(b.y1));
         }
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
-        if (grp_) grp_->q = alpha;
+        alpha = elementAlpha(alpha);
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             const uint8_t* m = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
@@ -2956,11 +2956,15 @@ private:
             return;
         }
         // Knockout: the element is composited with the group's initial backdrop, then replaces what is
-        // there in proportion to its shape.
+        // there in proportion to its shape. At opacity 0 'a' is the shape alone (see elementAlpha) and the
+        // result is the backdrop.
+        const bool none = g.q <= 0.f;
         const float q = g.q > 1e-4f ? g.q : 1.f, f = std::min(1.f, a / q);
         uint32_t S = g.b0 ? g.b0[i] : 0u;
-        if (mode_ == kBlendNormal) blend(S, c, std::min(q, 1.f));
-        else blendMode(S, c, std::min(q, 1.f), mode_);
+        if (!none) {
+            if (mode_ == kBlendNormal) blend(S, c, std::min(q, 1.f));
+            else blendMode(S, c, std::min(q, 1.f), mode_);
+        }
         if (f >= 0.996f) d = S;
         else {
             const uint32_t fi = uint32_t(f * 256.f + 0.5f), ia = 256 - fi;
@@ -2968,7 +2972,20 @@ private:
             for (int k = 0; k < 32; k += 8) o |= ((((d >> k) & 0xff) * ia + ((S >> k) & 0xff) * fi) >> 8) << k;
             d = o;
         }
-        if (g.ag) g.ag[i] = uint8_t(g.ag[i] * (1.f - f) + 255.f * q * f + 0.5f);
+        if (g.ag) g.ag[i] = uint8_t(g.ag[i] * (1.f - f) + (none ? 0.f : 255.f * q * f) + 0.5f);
+    }
+    // The opacity to draw an element with, also given to the group being drawn. In a knockout group an element
+    // at opacity 0 still replaces what earlier members painted under its shape: it is drawn with opacity 1, so
+    // that put() gets the shape, and the group is told 0.
+    bool knocking() const { return grp_ && grp_->knockout; }
+    float elementAlpha(float alpha) {
+        if (!grp_) return alpha;
+        if (grp_->knockout && alpha <= 0.f) {
+            grp_->q = 0.f;
+            return 1.f;
+        }
+        grp_->q = alpha;
+        return alpha;
     }
     void updateSimple() { simple_ = mode_ == kBlendNormal && nest_ == 0 && !transparent_ && !grp_; }
     uint32_t* rowAt(int y) const { return base_ + size_t(y - baseY_) * rowStride_; }
@@ -3094,7 +3111,7 @@ private:
         const int savedMode = mode_;
         mode_ = gi.blend;
         updateSimple();
-        if (grp_) grp_->q = gi.alpha;
+        const float galpha = elementAlpha(gi.alpha);
         for (int y = y0; y < y1; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;
@@ -3118,9 +3135,9 @@ private:
                         float v = std::clamp(cn + (cn - c0) * k, 0.f, 1.f);
                         c |= uint32_t(v * 255.f + 0.5f) << ch;
                     }
-                    a = ag * gi.alpha;
+                    a = ag * galpha;
                 } else {
-                    a = sa / 255.f * gi.alpha;
+                    a = sa / 255.f * galpha;
                     for (int k = 0; k < 3; ++k) c |= std::min(255u, (((s >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
                 }
                 if (mrow) a *= mrow[x] / 255.f;

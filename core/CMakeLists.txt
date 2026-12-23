@@ -17,6 +17,7 @@ add_library(leyenda_core STATIC
   function/function.cpp
   function/intloop.cpp
   function/intloop_x86.cpp
+  function/intloop_avx2.cpp
   cpu/cpu.cpp
   color/cmyk.cpp
   color/display.cpp
@@ -51,6 +52,10 @@ add_library(leyenda_core STATIC
   raster/separations.cpp
   raster/looks.cpp)
 add_library(Leyenda::core ALIAS leyenda_core)
+# GCC and Clang build the AVX2 kernel under a target pragma; MSVC has none, so that one file gets /arch:AVX2.
+if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X86)$")
+  set_source_files_properties(function/intloop_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
 if(APPLE)
   target_sources(leyenda_core PRIVATE gpu/gpu_metal.mm)
   set_source_files_properties(gpu/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

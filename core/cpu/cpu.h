@@ -5,6 +5,15 @@
 
 #include <initializer_list>
 
+// The architecture this file is compiled for, whatever the compiler (GCC and Clang name it one way, MSVC
+// another; ARM64EC also defines _M_X64 but runs arm64 code).
+#if defined(__x86_64__) || defined(__i386__) || ((defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC))
+#define LEYENDA_CPU_X86 1
+#endif
+#if defined(__aarch64__)
+#define LEYENDA_CPU_ARM64 1
+#endif
+
 namespace leyenda::cpu {
 
 // Kernel levels, lowest first. Each kernel with per-CPU builds offers some of them and runs the highest one

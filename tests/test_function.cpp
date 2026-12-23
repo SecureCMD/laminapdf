@@ -13,6 +13,11 @@
 #include "gpu/gpu.h"
 #include "pdf_builder.h"
 
+#if defined(_WIN32)
+// Declared here: <windows.h> defines near and far as macros.
+extern "C" __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(unsigned long feature);
+#endif
+
 using namespace leyenda;
 using leyenda::test::PdfBuilder;
 using leyenda::test::streamObj;
@@ -582,6 +587,36 @@ TEST_CASE("function: PostScript integer rounds give the same result at every CPU
             if (bad) std::printf("  round: %s on the GPU\n", c.round);
         }
     }
+}
+
+TEST_CASE("cpu: the levels found agree with the system's own report, and x86 builds have their kernels") {
+    const cpu::Features& f = cpu::features();
+    std::printf("cpu: neon %d sse4.1 %d avx2 %d\n", int(f.neon), int(f.sse41), int(f.avx2));
+#if defined(LEYENDA_CPU_X86)
+    CHECK(!f.neon);
+    // Every x86 build carries the SSE4.1 and AVX2 kernels; which one runs is decided at run time.
+    CHECK(intloop::sse41Kernel() != nullptr);
+    CHECK(intloop::avx2Kernel() != nullptr);
+#if defined(_WIN32)
+    // Windows answers for the CPU and for the OS saving the AVX state (37: SSE4.1, 40: AVX2).
+    if (IsProcessorFeaturePresent(37)) CHECK(f.sse41);
+    if (IsProcessorFeaturePresent(40)) CHECK(f.avx2);
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    CHECK(f.sse41 == (__builtin_cpu_supports("sse4.1") != 0));
+    CHECK(f.avx2 == (__builtin_cpu_supports("avx2") != 0));
+#endif
+    if (f.avx2) CHECK(intloop::best() == intloop::avx2Kernel());
+    else if (f.sse41) CHECK(intloop::best() == intloop::sse41Kernel());
+#elif defined(LEYENDA_CPU_ARM64)
+    CHECK(f.neon);
+    CHECK(intloop::best() == intloop::neonKernel());
+#endif
+    // A cap on the level is obeyed.
+    cpu::setLimit(cpu::kScalar);
+    CHECK(intloop::best() == intloop::scalarKernel());
+    cpu::setLimit(cpu::kAvx2);
 }
 
 TEST_CASE("intloop: every CPU level gives the portable result") {

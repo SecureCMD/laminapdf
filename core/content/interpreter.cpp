@@ -2780,9 +2780,10 @@ private:
     };
     struct SegPool {
         std::mutex mu;
-        std::condition_variable work, finished;
+        std::condition_variable work, finished, placed;
         std::deque<Segment*> queue;
         bool stop = false;
+        bool stuck = false;  // the oldest segment is to be run by the page's thread (see placer)
         std::vector<std::thread> threads;
         ~SegPool() {
             {
@@ -2790,11 +2791,23 @@ private:
                 stop = true;
             }
             work.notify_all();
+            finished.notify_all();
             for (std::thread& t : threads) t.join();
         }
     };
     std::unique_ptr<Segment> seg_;               // being scanned
-    std::deque<std::unique_ptr<Segment>> segs_;  // given to the threads, in order
+    std::deque<std::unique_ptr<Segment>> segs_;  // given to the threads, in order (under SegPool::mu)
+    // What placed segments add to the page's counts and flags, which the scan also sets: added when every
+    // segment is in place.
+    struct Placed {
+        Stats st;
+        uint32_t problems = 0, dropped = 0;
+        bool overprint = false;
+    } placed_;
+    // The page DL's compaction grid, read while no segment waits to be placed (see closeSegment).
+    bool gridOk_ = false;
+    float gridQ_ = 0;
+    int32_t gridOx_ = 0, gridOy_ = 0;
     SegPool* pool_ = nullptr;
     bool parInterp_ = false;  // segments may be cut
     uint32_t segOps_ = 32768;  // operators per segment
@@ -2823,38 +2836,96 @@ private:
             s->fonts[f->dict] = s->copies.back().get();
             s->byInfo[f] = s->copies.back().get();
         }
-        if (opt_.compact && !compactGrid(out_.dls[0], s->cq, s->cox, s->coy)) s->cq = 0;
         Segment* sp = s.get();
-        segs_.push_back(std::move(s));
         {
             std::lock_guard<std::mutex> lk(pool_->mu);
+            if (opt_.compact) {
+                // The placer changes the page DL's compaction state: its grid is read when the placer is idle
+                // (no segment waiting). The grid does not change once made; when compaction is given up later,
+                // a piece encoded with it is not used and its raw paths are placed instead.
+                if (segs_.empty()) gridOk_ = compactGrid(out_.dls[0], gridQ_, gridOx_, gridOy_);
+                if (gridOk_) {
+                    s->cq = gridQ_;
+                    s->cox = gridOx_;
+                    s->coy = gridOy_;
+                } else {
+                    s->cq = 0;
+                }
+            }
+            segs_.push_back(std::move(s));
             pool_->queue.push_back(sp);
         }
         pool_->work.notify_one();
-        while (segs_.size() > maxSegs_) joinOldest(true);
-        while (!segs_.empty() && joinOldest(false)) {}
+        waitPlaced(maxSegs_);
     }
-    // Puts the oldest segment given out in place, waiting for its thread if 'wait'; false when it is not done.
-    bool joinOldest(bool wait) {
-        Segment& s = *segs_.front();
-        {
-            std::unique_lock<std::mutex> lk(pool_->mu);
-            if (!s.done) {
-                if (!wait) return false;
-                pool_->finished.wait(lk, [&] { return s.done; });
+    // Waits until at most 'limit' segments are not in place, running here those the placer leaves to this
+    // thread.
+    void waitPlaced(size_t limit) {
+        std::unique_lock<std::mutex> lk(pool_->mu);
+        for (;;) {
+            if (pool_->stuck) {
+                std::unique_ptr<Segment> s = std::move(segs_.front());
+                segs_.pop_front();
+                lk.unlock();
+                if (!cancelled_) rerun(*s);
+                s.reset();
+                lk.lock();
+                pool_->stuck = false;
+                pool_->finished.notify_all();
+                continue;
             }
+            if (segs_.size() <= limit) return;
+            pool_->placed.wait(lk);
         }
-        if (!cancelled_) place(s);
-        segs_.pop_front();
-        return true;
     }
+    // Every segment in place, and the counts and flags they carry added to the page's.
     void joinAll() {
-        while (!segs_.empty()) joinOldest(true);
+        if (!pool_) return;  // nothing given out
+        waitPlaced(0);
+        Stats& a = out_.st;
+        const Stats& b = placed_.st;
+        a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        out_.problems |= placed_.problems;
+        out_.dropped |= placed_.dropped;
+        out_.overprint |= placed_.overprint;
+        placed_ = Placed{};
     }
-    uint64_t keepFrom(uint64_t at) const {
-        if (!segs_.empty()) at = std::min(at, segs_.front()->keep);
+    uint64_t keepFrom(uint64_t at) {
+        if (pool_) {
+            std::lock_guard<std::mutex> lk(pool_->mu);
+            if (!segs_.empty()) at = std::min(at, segs_.front()->keep);
+        }
         if (seg_) at = std::min(at, seg_->keep);
         return at;
+    }
+
+    // The placer's thread: puts each segment in place, in order, as soon as its thread has run it. While the
+    // page's thread scans, the placer alone changes the page's display list, tables and text; the page's
+    // thread changes them only when no segment waits (joinAll). A segment to be run on the page's thread
+    // (see placeable) stops the placer until that thread has run it.
+    void placer(SegPool& pool) {
+        std::unique_lock<std::mutex> lk(pool.mu);
+        for (;;) {
+            pool.finished.wait(lk, [&] { return pool.stop || (!segs_.empty() && segs_.front()->done && !pool.stuck); });
+            if (segs_.empty() || !segs_.front()->done || pool.stuck) return;  // stopped
+            Segment& s = *segs_.front();
+            if (!placeable(s)) {
+                pool.stuck = true;
+                pool.placed.notify_all();
+                continue;
+            }
+            lk.unlock();
+            place(s);
+            lk.lock();
+            aborts_ = 0;
+            std::unique_ptr<Segment> gone = std::move(segs_.front());
+            segs_.pop_front();
+            pool.placed.notify_all();
+            lk.unlock();
+            gone.reset();
+            lk.lock();
+        }
     }
 
     void segmentWorker(SegPool& pool) {
@@ -2907,19 +2978,20 @@ private:
     }
 
     // Puts a segment's display list after the page's so far: its paths, glyphs and clips, with its paints,
-    // dashes and matrices found in the page's tables. A segment its thread could not run is run here.
-    void place(Segment& s) {
-        PageDL& f = s.frag;
+    // dashes and matrices found in the page's tables. A segment its thread could not run, or that drew more
+    // than paths, glyphs and clips, is not placeable: the page's thread runs it (rerun).
+    static bool placeable(const Segment& s) {
+        const PageDL& f = s.frag;
         bool ok = !s.aborted && f.dls.size() == 1 && f.shadings.empty() && f.fonts.empty() && f.groups.empty() &&
                   f.softMasks.empty() && f.ocgNames.empty() && f.images.empty();
         if (ok)
             for (const Cmd& cmd : f.dls[0].cmds)
                 if (cmd.op != Op::Path && cmd.op != Op::ClipPush && cmd.op != Op::ClipPop && cmd.op != Op::Glyphs) ok = false;
-        if (!ok) {
-            rerun(s);
-            return;
-        }
-        aborts_ = 0;
+        return ok;
+    }
+    // On the placer's thread, a placeable segment.
+    void place(Segment& s) {
+        PageDL& f = s.frag;
         DL& fd = f.dls[0];
         DL& d = out_.dls[0];
         const uint32_t cmd0 = uint32_t(d.cmds.size()), v0 = uint32_t(d.verbs.size()), p0 = uint32_t(d.pts.size() / 2),
@@ -2992,13 +3064,13 @@ private:
             if (!r.empty() && r.back().first == at) r.back().second = id;
             else if (r.size() < (1u << 24)) r.emplace_back(at, id);
         }
-        Stats& a = out_.st;
+        Stats& a = placed_.st;
         const Stats& b = f.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
-        out_.problems |= f.problems;
-        out_.dropped |= f.dropped;
-        out_.overprint |= f.overprint;
+        placed_.problems |= f.problems;
+        placed_.dropped |= f.dropped;
+        placed_.overprint |= f.overprint;
         if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
     }
     // A segment run here after all, from the state it starts in (the page's fonts and tables).
@@ -3082,6 +3154,7 @@ private:
             const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);
             maxSegs_ = size_t(n) * 4 + 2;
             for (unsigned k = 0; k < n; ++k) pool.threads.emplace_back([this, &pool] { segmentWorker(pool); });
+            if (n > 0) pool.threads.emplace_back([this, &pool] { placer(pool); });
             parInterp_ = n > 0;
         }
         uint64_t cur = 0;

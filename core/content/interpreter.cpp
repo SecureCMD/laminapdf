@@ -738,6 +738,7 @@ private:
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
         int32_t mcid = -1;           // innermost MCID
         bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
+        bool contPath = false;     // Worker: the path being built began in earlier segments (see takeCarry)
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
         bool glyph = false;        // a Type 3 glyph: d1 makes it uncoloured
         Mat baseCtm;               // CTM at the start of this content stream (pattern space parent)
@@ -2695,11 +2696,23 @@ private:
     bool scanGroup(Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
         switch (g.op) {
             case 0: return true;  // a long token: reported by its segment
-            case K("m"): case K("l"): case K("c"): case K("v"): case K("y"): case K("re"):
+            case K("m"): case K("re"):
+                lastMoveCh_ = &ch;
+                lastMoveG_ = &g;
+                [[fallthrough]];
+            case K("l"): case K("c"): case K("v"): case K("y"):
                 c.scanPath = true;
+                lastPathCh_ = &ch;
+                lastPathG_ = &g;
+                return true;
+            case K("h"):  // closes a path being built: the current point goes back to the subpath's start
+                if (c.scanPath) {
+                    lastPathCh_ = &ch;
+                    lastPathG_ = &g;
+                }
                 return true;
             // the text matrices matter inside BT ... ET only, and segments start outside
-            case K("h"): case K("Td"): case K("Tm"): case K("T*"):
+            case K("Td"): case K("Tm"): case K("T*"):
                 return true;
             case K("Tj"): case K("TJ"): case K("'"):
                 return !(c.gs.font && c.gs.font->t3);
@@ -2771,6 +2784,12 @@ private:
         CompactPiece piece;
         bool compacted = false;
         bool done = false;  // under SegPool::mu
+        uint64_t seq = 0;   // its place among the segments given out
+        // Cut in the middle of a path: contIn, it starts inside a path begun before it; contOut, it ends inside
+        // one, built as far as tailVerbs and tailPts, which continue the path before it when tailExtends.
+        bool contIn = false, contOut = false, tailExtends = false;
+        SysVec<uint8_t> tailVerbs;
+        SysVec<float> tailPts;
         void add(const ParallelLexer::Chunk* ch, uint32_t gi) {
             if (pieces.empty()) keep = ch->start;
             if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + 1;
@@ -2804,6 +2823,20 @@ private:
         uint32_t problems = 0, dropped = 0;
         bool overprint = false;
     } placed_;
+    // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
+    // thread when it runs a segment the placer left to it or no segment waits.
+    SysVec<uint8_t> carryVerbs_;
+    SysVec<float> carryPts_;
+    uint64_t placedSeq_ = 0;  // segments in place (under SegPool::mu)
+    uint64_t segSeq_ = 0;     // segments given out
+    Interp* parent_ = nullptr;  // Worker: the page's interpreter
+    Segment* curSeg_ = nullptr; // Worker: its segment
+    // Scan: the last path construction operator and the last moveto or re since the segment began, read when
+    // a segment is cut for the current point and subpath start the next one begins with.
+    const ParallelLexer::Chunk* lastPathCh_ = nullptr;
+    const ParallelLexer::Group* lastPathG_ = nullptr;
+    const ParallelLexer::Chunk* lastMoveCh_ = nullptr;
+    const ParallelLexer::Group* lastMoveG_ = nullptr;
     // The page DL's compaction grid, read while no segment waits to be placed (see closeSegment).
     bool gridOk_ = false;
     float gridQ_ = 0;
@@ -2818,10 +2851,42 @@ private:
     bool canCut(const Ctx& c) const {
         return !c.inText && c.verbs.empty() && !c.scanPath && !c.clipPending && nops_ == 0 && arr_.empty();
     }
+    // Scan: a segment may also be cut inside a path that has gone on for a segment's worth of operators,
+    // outside text objects and with no clip pending; the next segment builds the rest of the path and gets
+    // its beginning from the carry when it paints it (after every segment before it is in place, so shorter
+    // paths wait for a clean cut instead).
+    uint64_t pathOps_ = 0;  // Scan: operators since the path being built began
+    bool canCutPath(const Ctx& c) const {
+        return pathOps_ >= segOps_ && !c.inText && c.verbs.empty() && c.scanPath && !c.clipPending && nops_ == 0 &&
+               arr_.empty();
+    }
+    // Scan, at a cut: the current point and subpath start, as the operators since the segment began left them
+    // (the scan follows them only here, from their operands).
+    void resolvePoints(Ctx& c) {
+        if (lastMoveG_) {
+            loadOperands(*lastMoveCh_, *lastMoveG_);
+            c.sx = num(0);
+            c.sy = num(1);
+        }
+        if (lastPathG_) {
+            loadOperands(*lastPathCh_, *lastPathG_);
+            switch (lastPathG_->op) {
+                case K("l"): c.cx = num(0); c.cy = num(1); break;
+                case K("c"): c.cx = num(4); c.cy = num(5); break;
+                case K("v"): case K("y"): c.cx = num(2); c.cy = num(3); break;
+                default: c.cx = c.sx; c.cy = c.sy; break;  // m, re, h
+            }
+        }
+        nops_ = 0;
+        arr_.clear();
+        lastPathG_ = lastMoveG_ = nullptr;
+    }
     void noteFont(FontInfo* f) {
         if (seg_ && f && std::find(seg_->used.begin(), seg_->used.end(), f) == seg_->used.end()) seg_->used.push_back(f);
     }
     void openSegment(const Ctx& c) {
+        lastPathG_ = lastMoveG_ = nullptr;
+        if (!c.scanPath) pathOps_ = 0;
         seg_ = std::make_unique<Segment>();
         seg_->start = c;
         seg_->compat = compat_;
@@ -2837,6 +2902,7 @@ private:
             s->byInfo[f] = s->copies.back().get();
         }
         Segment* sp = s.get();
+        s->seq = segSeq_++;
         {
             std::lock_guard<std::mutex> lk(pool_->mu);
             if (opt_.compact) {
@@ -2871,7 +2937,9 @@ private:
                 s.reset();
                 lk.lock();
                 pool_->stuck = false;
+                ++placedSeq_;
                 pool_->finished.notify_all();
+                pool_->placed.notify_all();
                 continue;
             }
             if (segs_.size() <= limit) return;
@@ -2917,7 +2985,9 @@ private:
             }
             lk.unlock();
             place(s);
+            carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
             lk.lock();
+            ++placedSeq_;
             aborts_ = 0;
             std::unique_ptr<Segment> gone = std::move(segs_.front());
             segs_.pop_front();
@@ -2961,6 +3031,8 @@ private:
         s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
         Interp w(doc_, s.frag, o);
         w.mode_ = Mode::Worker;
+        w.parent_ = this;
+        w.curSeg_ = &s;
         w.segFonts_ = &s.fonts;
         w.compat_ = s.compat;
         memcpy(w.pageFrame_, pageFrame_, sizeof pageFrame_);
@@ -2974,6 +3046,12 @@ private:
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_; ++i) w.replay(c, *pc.ch, pc.ch->groups[i]);
         s.aborted = w.abort_ || w.cancelled_;
+        if (!s.aborted) {
+            s.contOut = !c.verbs.empty() || c.contPath;
+            s.tailExtends = c.contPath;
+            s.tailVerbs = std::move(c.verbs);
+            s.tailPts = std::move(c.pts);
+        }
         if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece);
     }
 
@@ -2988,6 +3066,44 @@ private:
             for (const Cmd& cmd : f.dls[0].cmds)
                 if (cmd.op != Op::Path && cmd.op != Op::ClipPush && cmd.op != Op::ClipPop && cmd.op != Op::Glyphs) ok = false;
         return ok;
+    }
+    static bool paints(uint32_t k) {
+        switch (k) {
+            case K("S"): case K("s"): case K("f"): case K("F"): case K("f*"): case K("B"): case K("B*"):
+            case K("b"): case K("b*"): case K("n"):
+                return true;
+            default:
+                return false;
+        }
+    }
+    // Worker, about to paint a path begun in earlier segments: waits until they are all in place and puts the
+    // path they left (the carry) before what this segment built of it.
+    void takeCarry(Ctx& c) {
+        Interp& p = *parent_;
+        {
+            std::unique_lock<std::mutex> lk(p.pool_->mu);
+            p.pool_->placed.wait(lk, [&] { return p.placedSeq_ >= curSeg_->seq || p.pool_->stop; });
+        }
+        // The carry stays as it is until this segment is in place.
+        SysVec<uint8_t> v(p.carryVerbs_.begin(), p.carryVerbs_.end());
+        SysVec<float> q(p.carryPts_.begin(), p.carryPts_.end());
+        v.insert(v.end(), c.verbs.begin(), c.verbs.end());
+        q.insert(q.end(), c.pts.begin(), c.pts.end());
+        c.verbs.swap(v);
+        c.pts.swap(q);
+        c.contPath = false;
+    }
+    // The carry after a segment in place that ends inside a path ('out'), built as far as 'v' and 'q', which
+    // continue the carry when 'extends'.
+    void carryOn(bool out, bool extends, const SysVec<uint8_t>& v, const SysVec<float>& q) {
+        if (!out || !extends) {
+            carryVerbs_.clear();
+            carryPts_.clear();
+        }
+        if (out) {
+            carryVerbs_.insert(carryVerbs_.end(), v.begin(), v.end());
+            carryPts_.insert(carryPts_.end(), q.begin(), q.end());
+        }
     }
     // On the placer's thread, a placeable segment.
     void place(Segment& s) {
@@ -3085,8 +3201,14 @@ private:
         compat_ = s.compat;
         inContents_ = false;  // progress is reported by the scan
         Ctx c = s.start;
+        if (s.contIn) {  // every segment before is in place: the carry is the path so far
+            c.verbs.assign(carryVerbs_.begin(), carryVerbs_.end());
+            c.pts.assign(carryPts_.begin(), carryPts_.end());
+            c.contPath = false;
+        }
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !cancelled_; ++i) replay(c, *pc.ch, pc.ch->groups[i]);
+        if (!into) carryOn(!c.verbs.empty(), false, c.verbs, c.pts);
         mode_ = m;
         if (!into) compat_ = compat;
         inContents_ = in;
@@ -3099,9 +3221,12 @@ private:
             std::unique_ptr<Segment> s = std::move(seg_);
             if (!cancelled_) rerun(*s, &c);
         } else {
+            if (seg_) resolvePoints(c);  // this thread goes on from the scan's state
             closeSegment();
         }
         joinAll();
+        carryVerbs_ = {};
+        carryPts_ = {};
         serialRun_ = 0;
     }
 
@@ -3113,11 +3238,22 @@ private:
             const bool scanned = scanGroup(c, ch, g);
             mode_ = Mode::Normal;
             if (scanned) {
+                pathOps_ = c.scanPath ? pathOps_ + 1 : 0;
                 seg_->add(&ch, uint32_t(i));
                 if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
-                if (seg_->ops >= segOps_ && canCut(c)) {
-                    closeSegment();
-                    if (parInterp_) openSegment(c);
+                if (seg_->ops >= segOps_) {
+                    const bool clean = canCut(c);
+                    if (clean || canCutPath(c)) {
+                        resolvePoints(c);
+                        closeSegment();
+                        if (parInterp_) {
+                            openSegment(c);
+                            if (!clean) {
+                                seg_->contIn = true;
+                                seg_->start.contPath = true;
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -3343,6 +3479,7 @@ private:
                 return;
             }
             if (mode_ == Mode::Scan) --out_.st.ops;  // counted where the segment is drawn
+            if (c.contPath && paints(k)) takeCarry(c);
         }
         out_.st.ops++;
         GState& g = c.gs;
@@ -3361,7 +3498,7 @@ private:
                 addPt(c, c.cx, c.cy);
                 break;
             case K("l"):
-                if (c.verbs.empty()) {
+                if (c.verbs.empty() && !c.contPath) {
                     c.verbs.push_back(uint8_t(Verb::Move));
                     addPt(c, num(0), num(1));
                 }
@@ -3395,7 +3532,7 @@ private:
                 addPt(c, c.cx, c.cy);
                 break;
             case K("h"):
-                if (!c.verbs.empty()) {
+                if (!c.verbs.empty() || c.contPath) {
                     c.verbs.push_back(uint8_t(Verb::Close));
                     c.cx = c.sx;
                     c.cy = c.sy;

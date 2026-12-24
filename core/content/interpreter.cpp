@@ -2980,7 +2980,7 @@ private:
             }
         }
         if (opt_.text && s.text) {
-            opt_.text->appendPage(*s.text, [&s](const void* k) -> const void* {
+            opt_.text->appendPage(std::move(s.text), [&s](const void* k) -> const void* {
                 for (const auto& [mine, copy] : s.byInfo)
                     if (copy == k) return mine;
                 return k;

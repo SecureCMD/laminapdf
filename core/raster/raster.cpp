@@ -3761,6 +3761,11 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     std::thread gpuThread;
     if (!planes.empty()) gpuThread = std::thread([&] { Band::fillPlanes(planes, shadings, gpuStop); });
     auto t1 = clk::now();
+    // Bands are taken largest list first, so that the long ones start at once and the short ones fill the
+    // threads at the end. Each band's pixels are its own: the order changes no pixel.
+    std::vector<int> order(static_cast<size_t>(nb));
+    for (int b = 0; b < nb; ++b) order[size_t(b)] = b;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bins[size_t(a)].size() > bins[size_t(b)].size(); });
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
@@ -3771,8 +3776,9 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;
         for (;;) {
-            int b = next.fetch_add(1);
-            if (b >= nb) break;
+            int k = next.fetch_add(1);
+            if (k >= nb) break;
+            const int b = order[size_t(k)];
             if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
             band.begin(starts[size_t(b)], starts[size_t(b) + 1]);
             band.runTop(bins[size_t(b)], vp.m);

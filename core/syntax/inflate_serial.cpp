@@ -202,17 +202,30 @@ struct Serial {
         }
     }
 
+    // A stored block, when all of it is there (a cut one is left to zlib before any of it is delivered).
     bool storedBlock(Bits& b) {
         b.align();
         b.refill();
         const uint32_t len = b.take(16), nlen = b.take(16);
         if (len != (~nlen & 0xffff)) return false;
-        for (uint32_t k = 0; k < len; ++k) {
+        if (b.over() || b.pos() / 8 + len > b.n) return false;
+        uint32_t k = 0;
+        while (b.cnt >= 8 && k < len) {  // bytes already in the bit buffer
             if (at + 1 > cap && !flush(b, false)) return false;
-            if (b.cnt < 8) b.refill();
             buf[at++] = uint8_t(b.take(8));
+            ++k;
         }
-        return !b.over();
+        size_t p = size_t(b.pos() / 8);
+        while (k < len) {
+            if (at + 1 > cap && !flush(b, false)) return false;
+            const size_t m = std::min<size_t>(len - k, cap - at);
+            memcpy(buf.data() + at, b.base + p, m);
+            at += m;
+            p += m;
+            k += uint32_t(m);
+        }
+        b = Bits(b.base, b.n, uint64_t(p) * 8);
+        return true;
     }
 };
 

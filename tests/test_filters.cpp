@@ -299,6 +299,56 @@ TEST_CASE("filters: parallel inflate gives the serial output") {
     CHECK(bad == 0);
 }
 
+TEST_CASE("filters: Flate streams decode as zlib decodes them, also damaged") {
+    // Pieces and their sizes, from our decoder or from zlib alone.
+    auto pieces = [](const std::vector<uint8_t>& z, size_t piece, int ours) {
+        g_inflateSerial = ours;
+        std::vector<uint8_t> out;
+        std::vector<size_t> sizes;
+        flateChunks(z.data(), z.size(), piece, [&](const uint8_t* b, size_t n) {
+            out.insert(out.end(), b, b + n);
+            sizes.push_back(n);
+            return true;
+        });
+        g_inflateSerial = 1;
+        return std::make_pair(out, sizes);
+    };
+    const auto src = mixed(300000, 11);
+    uint32_t r = 5;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
+    int bad = 0, cases = 0;
+    for (int level : {0, 1, 6, 9})
+        for (int strategy : {Z_DEFAULT_STRATEGY, Z_HUFFMAN_ONLY, Z_FIXED}) {
+            const auto z = deflateWith(src, level, strategy, 50000, Z_SYNC_FLUSH);
+            for (int v = 0; v < 8; ++v) {
+                auto c = z;
+                if (v == 1) c.resize(c.size() - 5);  // no checksum
+                if (v == 2) c.resize(2 + rnd() % (c.size() - 2));
+                if (v >= 3) c[2 + rnd() % (c.size() - 2)] ^= uint8_t(1u << (rnd() % 8));
+                if (v >= 6) c[2 + rnd() % (c.size() - 2)] ^= uint8_t(1u << (rnd() % 8));
+                for (size_t piece : {size_t(4096), size_t(65536 + 17), size_t(1) << 20}) {
+                    ++cases;
+                    bad += pieces(c, piece, 1) != pieces(c, piece, 0);
+                }
+            }
+        }
+    // Stopping early: the same first pieces.
+    const auto z = deflateWith(src, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    std::vector<uint8_t> first[2];
+    for (int ours : {0, 1}) {
+        g_inflateSerial = ours;
+        int n = 0;
+        flateChunks(z.data(), z.size(), 10000, [&](const uint8_t* b, size_t k) {
+            first[ours].insert(first[ours].end(), b, b + k);
+            return ++n < 3;
+        });
+    }
+    g_inflateSerial = 1;
+    CHECK(cases == 288);
+    CHECK(bad == 0);
+    CHECK(first[0].size() == 30000 && first[0] == first[1]);
+}
+
 TEST_CASE("filters: every build of the match copy gives the portable output") {
     using namespace leyenda::flatecopy;
     int levels = 0;

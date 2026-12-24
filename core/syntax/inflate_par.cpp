@@ -64,6 +64,87 @@ struct Decoder {
             return e;
         };
         bool ok = false;
+        // Fast loop: with 16 input bytes left a refill reads 8 at once and cannot pass the end, so neither needs a
+        // test. The next symbol's entry is read before a match is copied, and up to three literals share a refill.
+        auto refill = [&b] {
+            uint64_t v;
+            memcpy(&v, b.base + b.p, 8);
+            b.buf |= v << b.cnt;
+            b.p += size_t(63 - b.cnt) >> 3;
+            b.cnt |= 56;
+        };
+        if (b.p + 16 <= b.n) {
+            refill();
+            uint32_t e = lt[b.peek(lb)];
+            while (b.p + 16 <= b.n && at + 258 <= cap) {
+                refill();
+                if (eKind(e) == kLit) {
+                    b.drop(int(eLen(e)));
+                    w[at++] = uint16_t(eVal(e));
+                    e = lt[b.peek(lb)];
+                    if (eKind(e) != kLit) continue;
+                    b.drop(int(eLen(e)));
+                    w[at++] = uint16_t(eVal(e));
+                    e = lt[b.peek(lb)];
+                    if (eKind(e) != kLit) continue;
+                    b.drop(int(eLen(e)));
+                    w[at++] = uint16_t(eVal(e));
+                    e = lt[b.peek(lb)];
+                    continue;
+                }
+                if (eKind(e) == kSub) {
+                    b.drop(lb);
+                    e = lt[eVal(e) + b.peek(int(eExtra(e)))];
+                }
+                const Kind k = eKind(e);
+                if (k == kLen) {
+                    uint64_t saved = b.buf;  // code and extra bits in one shift; the value from the bits before it
+                    int cl = int(eLen(e)), x = int(eExtra(e));
+                    b.drop(cl + x);
+                    const size_t len = eVal(e) + size_t((saved >> cl) & ((uint64_t(1) << x) - 1));
+                    uint32_t de = dt[b.peek(db)];
+                    if (eKind(de) == kSub) {
+                        b.drop(db);
+                        de = dt[eVal(de) + b.peek(int(eExtra(de)))];
+                    }
+                    if (eKind(de) != kDist) {
+                        bits = b;
+                        o = at;
+                        return false;
+                    }
+                    refill();  // the distance code's rest and extra bits (15 + 13), then the next entry's 11
+                    saved = b.buf;
+                    cl = int(eLen(de)), x = int(eExtra(de));
+                    b.drop(cl + x);
+                    const size_t d = eVal(de) + size_t((saved >> cl) & ((uint64_t(1) << x) - 1));
+                    e = lt[b.peek(lb)];
+                    uint16_t* q = w + at;
+                    if (d <= at) {
+                        copy(q, d, len);
+                    } else {
+                        if (known) {  // too far back
+                            bits = b;
+                            o = at;
+                            return false;
+                        }
+                        for (size_t j = 0; j < len; ++j) {
+                            const ptrdiff_t from = ptrdiff_t(at + j) - ptrdiff_t(d);
+                            q[j] = from < 0 ? uint16_t(256 + ptrdiff_t(kWin) + from) : w[from];
+                        }
+                    }
+                    at += len;
+                } else if (k == kLit) {
+                    b.drop(int(eLen(e)));
+                    w[at++] = uint16_t(eVal(e));
+                    e = lt[b.peek(lb)];
+                } else {
+                    b.drop(int(eLen(e)));
+                    bits = b;
+                    o = at;
+                    return k == kEob;  // inside the data: not over
+                }
+            }
+        }
         for (;;) {
             if (at + 258 > cap) break;
             b.refill();  // 56+ bits: a length (15 + 5) and a distance code (15) need 35; its extra bits refill again

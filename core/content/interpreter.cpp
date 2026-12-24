@@ -2803,6 +2803,7 @@ private:
         std::deque<Segment*> queue;
         bool stop = false;
         bool stuck = false;  // the oldest segment is to be run by the page's thread (see placer)
+        std::exception_ptr error;  // what stopped the placer, thrown again on the page's thread
         std::vector<std::thread> threads;
         ~SegPool() {
             {
@@ -2929,6 +2930,7 @@ private:
     void waitPlaced(size_t limit) {
         std::unique_lock<std::mutex> lk(pool_->mu);
         for (;;) {
+            if (pool_->error) std::rethrow_exception(pool_->error);
             if (pool_->stuck) {
                 std::unique_ptr<Segment> s = std::move(segs_.front());
                 segs_.pop_front();
@@ -2984,8 +2986,16 @@ private:
                 continue;
             }
             lk.unlock();
-            place(s);
-            carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
+            try {
+                place(s);
+                carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
+            } catch (...) {  // out of memory, mostly: the page's thread throws it, and the placer stops
+                lk.lock();
+                pool.error = std::current_exception();
+                pool.stuck = true;
+                pool.placed.notify_all();
+                return;
+            }
             lk.lock();
             ++placedSeq_;
             aborts_ = 0;
@@ -3008,7 +3018,11 @@ private:
                 s = pool.queue.front();
                 pool.queue.pop_front();
             }
-            runSegment(*s);
+            try {
+                runSegment(*s);
+            } catch (...) {  // out of memory, mostly: the page's thread runs the segment instead
+                s->aborted = true;
+            }
             {
                 std::lock_guard<std::mutex> lk(pool.mu);
                 s->done = true;

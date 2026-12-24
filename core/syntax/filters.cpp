@@ -358,15 +358,26 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
     return rows;
 }
 
+int g_inflateSerial = 1;
+
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
                    const std::function<bool(const uint8_t*, size_t)>& onPiece,
                    const std::function<void(size_t)>& consumed) {
     if (piece == 0) return 0;
     const size_t whole = n;
+    // Well-formed raw deflate data (after a plain zlib header) is decoded by inflateSerial; zlib takes over where
+    // it stops, past the bytes it delivered, for damaged data.
+    size_t skip = 0;
+    if (g_inflateSerial && n >= 2 && (in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 &&
+        !(in[1] & 0x20)) {
+        bool finished = false;
+        skip = inflateSerial(in, n, 2, piece, onPiece, consumed, finished);
+        if (finished) return skip;
+    }
     std::vector<uint8_t> buf(piece);
-    size_t have = 0, total = 0;
+    size_t have = 0, total = skip, dropped = 0;
     z_stream zs{};
-    if (inflateStart(zs, in, n) != Z_OK) return 0;
+    if (inflateStart(zs, in, n) != Z_OK) return total;
     for (;;) {
         if (zs.avail_in == 0 && n > 0) {
             uInt chunk = uInt(std::min<size_t>(n, 1u << 30));
@@ -379,6 +390,12 @@ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
         zs.avail_out = uInt(piece - have);
         const int ret = inflate(&zs, Z_NO_FLUSH);
         have = piece - zs.avail_out;
+        if (dropped < skip) {  // output inflateSerial has delivered already
+            const size_t k = std::min(have, skip - dropped);
+            memmove(buf.data(), buf.data() + k, have - k);
+            have -= k;
+            dropped += k;
+        }
         const bool done = ret == Z_STREAM_END || (ret != Z_OK && ret != Z_BUF_ERROR) ||
                           (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);
         if (have == piece || (done && have > 0)) {

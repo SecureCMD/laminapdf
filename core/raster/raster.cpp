@@ -2045,7 +2045,7 @@ private:
         int tw = 0, th = 0;
         float ox = 0, oy = 0, spanX = 1, spanY = 1;
         bool smooth = false;          // rotated / sheared: filtered, on premultiplied px
-        int ss = 1;                   // smooth: tile px per device px; each device px averages ss x ss samples
+        int ss = 1;                   // smooth: tile px per device px (the tile is drawn finer, then filtered)
         bool direct = false;          // cells far larger than the view: the pattern drawn over device px
         int dx0 = 0, dy0 = 0;         // direct: device position of px[0]
         std::vector<uint32_t> px;     // straight colour (nearest), or premultiplied (smooth)
@@ -2070,35 +2070,9 @@ private:
         uint32_t tileAt(float sx, float sy) const {
             float u = (sx - tile->ox) / tile->spanX, v = (sy - tile->oy) / tile->spanY;
             u -= std::floor(u); v -= std::floor(v);
-            if (tile->smooth) return tile->ss > 1 ? tileArea(u, v) : tileSmooth(u, v);
+            if (tile->smooth) return tileSmooth(u, v);
             int ix = std::min(int(u * tile->tw), tile->tw - 1), iy = std::min(int(v * tile->th), tile->th - 1);
             return tile->px[size_t(std::max(iy, 0)) * tile->tw + std::max(ix, 0)];
-        }
-        // The mean of ss x ss samples spread over the device pixel centred on tile point (u, v) (in periods), each
-        // read from the tile drawn ss times finer: the pixel's own coverage of a rotated or sheared cell.
-        uint32_t tileArea(float u, float v) const {
-            const int tw = tile->tw, th = tile->th, n = tile->ss;
-            const float fx = tw / tile->spanX, fy = th / tile->spanY;
-            const float u0 = u * tw, v0 = v * th;
-            const float ax = float(inv.a) * fx, bx = float(inv.c) * fx, ay = float(inv.b) * fy, by = float(inv.d) * fy;
-            float ch[4] = {0, 0, 0, 0};
-            for (int j = 0; j < n; ++j) {
-                const float oy = (j + 0.5f) / n - 0.5f;
-                for (int i = 0; i < n; ++i) {
-                    const float ox = (i + 0.5f) / n - 0.5f;
-                    int x = ifloor(u0 + ax * ox + bx * oy), y = ifloor(v0 + ay * ox + by * oy);
-                    x %= tw; if (x < 0) x += tw;
-                    y %= th; if (y < 0) y += th;
-                    const uint32_t q = tile->px[size_t(y) * tw + x];
-                    for (int k = 0; k < 4; ++k) ch[k] += float((q >> (8 * k)) & 0xff);
-                }
-            }
-            const float w = 1.f / float(n * n);
-            for (float& c : ch) c *= w;
-            if (ch[3] < 0.5f) return 0;
-            uint32_t o = uint32_t(ch[3] + 0.5f) << 24;
-            for (int k = 0; k < 3; ++k) o |= uint32_t(std::min(255.f, ch[k] * 255.f / ch[3] + 0.5f)) << (8 * k);
-            return o;
         }
         uint32_t tileSmooth(float u, float v) const {
             const int tw = tile->tw, th = tile->th;
@@ -2261,7 +2235,7 @@ private:
         Tile& t = owner.tiles_[key];
         t.ox = S.bbox[0]; t.oy = S.bbox[1];
         const double cellPx = std::min(ax * kx, ay * ky) / tileSS_;  // in device px, also inside a finer tile
-        if (avgMode_ || cellPx < kAverageBelow) {
+        if (avgMode_ || cellPx * tileSS_ < kAverageBelow) {
             // A cell of a pixel or two shows only its average colour. This also ends patterns nested in
             // ever smaller patterns: the average is computed once per pattern.
             t.tw = t.th = 1;
@@ -2290,6 +2264,7 @@ private:
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.
         paintCells(S, t, false, cellPx < kTextureBelow);
+        if (t.ss > 1) areaFilter(t, dev);
         if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
             uint32_t a = q >> 24;
             if (a == 0 || a == 255) continue;
@@ -2298,6 +2273,41 @@ private:
             q = o;
         }
         return &t;
+    }
+
+    // A rotated or sheared pattern covers each device pixel with the same footprint, a turned square: each
+    // pixel of the finer tile becomes the mean over that footprint centred on it (2ss x 2ss samples, the
+    // tile being periodic), so that one filtered read at a pixel's centre gives that pixel's own coverage.
+    void areaFilter(Tile& t, const Mat& dev) {
+        Mat inv;
+        if (!invert(Mat{dev.a, dev.b, dev.c, dev.d, 0, 0}, inv)) return;
+        const int tw = t.tw, th = t.th, n = 2 * t.ss;
+        const double fx = tw / double(t.spanX), fy = th / double(t.spanY);  // tile px per pattern unit
+        std::vector<int> ox(size_t(n) * n), oy(size_t(n) * n);  // sample offsets in tile px (x 256)
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                const double dx = (i + 0.5) / n - 0.5, dy = (j + 0.5) / n - 0.5;  // device px
+                ox[size_t(j) * n + i] = int(std::lround(256 * fx * (inv.a * dx + inv.c * dy)));
+                oy[size_t(j) * n + i] = int(std::lround(256 * fy * (inv.b * dx + inv.d * dy)));
+            }
+        std::vector<uint32_t> out(t.px.size());
+        const uint32_t m = uint32_t(n * n);
+        for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x) {
+                uint32_t ch[4] = {0, 0, 0, 0};
+                for (size_t k = 0; k < ox.size(); ++k) {
+                    // the tile px under the sample (centre of px (x, y) is at x + 0.5)
+                    int sx = (((x << 8) + 128 + ox[k]) >> 8) % tw, sy = (((y << 8) + 128 + oy[k]) >> 8) % th;
+                    if (sx < 0) sx += tw;
+                    if (sy < 0) sy += th;
+                    const uint32_t q = t.px[size_t(sy) * tw + sx];
+                    for (int c = 0; c < 4; ++c) ch[c] += (q >> (8 * c)) & 0xff;
+                }
+                uint32_t o = 0;
+                for (int c = 0; c < 4; ++c) o |= ((ch[c] + m / 2) / m) << (8 * c);
+                out[size_t(y) * tw + x] = o;
+            }
+        t.px.swap(out);
     }
 
     // A pattern whose cells are far larger than the view (a deep zoom) cannot be drawn one period at a time:

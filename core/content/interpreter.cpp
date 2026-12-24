@@ -3081,7 +3081,6 @@ private:
             const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
             const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);
             maxSegs_ = size_t(n) * 4 + 2;
-            pl.keepMore(maxSegs_ + 1);
             for (unsigned k = 0; k < n; ++k) pool.threads.emplace_back([this, &pool] { segmentWorker(pool); });
             parInterp_ = n > 0;
         }

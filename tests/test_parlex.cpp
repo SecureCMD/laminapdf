@@ -170,6 +170,12 @@ std::string segmentContents() {
             case 5: s += "q 15 0 0 9 " + xs + " " + ys + " cm BI /W 2 /H 2 /CS /G /BPC 8 ID \x10\x80\xff\x40 EI Q\n"; break;
             case 6: s += "/CS1 cs 0.2 0.9 0.1 sc " + xs + " 3 40 6 re f\n"; break;  // ICC-less named space
             case 7: s += "0.4 0 0.7 0.1 k 0 1 0 0 K 2 J 1 j 4 M " + xs + " 9 m 90 " + ys + " l 30 60 l s\n"; break;
+            case 8:  // paths cut anywhere: current points, closepaths, a matrix and a form inside them, a clip
+                s += xs + " " + ys + " m 30 40 l 160 50 170 200 v 90 20 100 60 y h 120 30 l 50 70 l 1 0 0 1 3 2 cm "
+                     "20 20 l 180 90 l 30 250 140 270 v h B " + xs + " 5 m 190 5 l 150 270 l h W n 0 0 1 RG " + xs +
+                     " 10 m 30 200 l /Fm1 Do 150 " + ys + " l 70 70 80 20 v S 40 40 l 90 " + ys +
+                     " l 60 10 l f 30 30 70 70 v 10 " + ys + " l f\n";
+                break;
             default: s += xs + " " + ys + " m 40 50 90 10 " + ys + " 99 c h B*\n"; break;
         }
         s += "Q\n";

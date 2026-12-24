@@ -253,6 +253,42 @@ TEST_CASE("render: strokes and hairlines") {
     CHECK(R(t.at(50, 49)) > 150);
 }
 
+TEST_CASE("render: zero-length subpaths paint only with round caps") {
+    // ISO 32000 8.5.3.2: a degenerate subpath paints a disc with round caps and nothing with butt or square caps.
+    for (const char* path : {"50 50 m h", "50 50 m 50 50 l", "50 50 m h 52 50 m h"}) {
+        for (int cap = 0; cap < 3; ++cap) {
+            Rendered r = render(onePage("0 g 40 w " + std::to_string(cap) + " J " + path + " S"));
+            const bool painted = R(r.at(50, 50)) < 10 && R(r.at(50, 35)) < 10;
+            CHECK_MSG(painted == (cap == 1), std::string(path) + " with cap " + std::to_string(cap));
+        }
+    }
+    // Zero-length dashes stay the dots of dotted lines with square caps.
+    Rendered d = render(onePage("0 g 6 w 2 J [0 20] 0 d 10 50 m 90 50 l S"));
+    CHECK(R(d.at(30, 50)) < 10);
+    CHECK(R(d.at(40, 50)) > 245);
+}
+
+TEST_CASE("render: miter joins are drawn up to the file's limit, however long") {
+    // A turn so sharp that its miter is 300 times the line width. With the limit at 600 the miter is drawn and
+    // reaches the middle of the page from a vertex 350 units to its left, beyond 100 half widths; with the limit
+    // at 150 it is beveled.
+    const double ratio = 300, dx = 2000, dy = dx * std::tan(std::asin(1 / ratio));
+    char v[160];
+    snprintf(v, sizeof v, "%g %.4f m -300 50 l %g %.4f l S", -300 - dx, 50 + dy, -300 - dx, 50 - dy);
+    auto darkest = [](const Rendered& r) {  // the miter is a sliver about the middle row
+        int m = 255;
+        for (int y = 47; y <= 52; ++y) m = std::min(m, R(r.at(50, y)));
+        return m;
+    };
+    Rendered drawn = render(onePage("0 g 4 w 0 j 600 M " + std::string(v)));
+    CHECK(darkest(drawn) < 60);
+    Rendered beveled = render(onePage("0 g 4 w 0 j 150 M " + std::string(v)));
+    CHECK(darkest(beveled) > 245);
+    // A thick stroke: the miter covers the page.
+    Rendered thick = render(onePage("0 g 80 w 0 j 600 M " + std::string(v)));
+    CHECK(R(thick.at(50, 50)) < 10);
+}
+
 TEST_CASE("render: colour spaces") {
     Rendered gray = render(onePage("0.5 g 0 0 100 100 re f"));
     CHECK(near(gray.at(50, 50), 128, 128, 128, 2));

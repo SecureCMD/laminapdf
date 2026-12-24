@@ -858,7 +858,12 @@ private:
             if (!(flags & kFill) || !c.gs.fillPattern) p.fillShade = 0;
             if (!(flags & kStroke) || !c.gs.strokePattern) p.strokeShade = 0;
             if (flags & kFill && c.gs.fillPattern) flags |= kPatternFill;
-            float hw = (flags & kStroke) ? std::max(p.width, 0.f) * 0.5f * strokeReach(p) : 0.f;
+            float hw = 0.f;
+            if (flags & kStroke) {
+                const float sharpest =
+                    p.join == 0 && p.miter > 100.f ? miterRatio(c.verbs.data(), c.verbs.size(), c.pts.data()) : 0.f;
+                hw = std::max(p.width, 0.f) * 0.5f * strokeReach(p, sharpest);
+            }
             Cmd cmd{Op::Path, flags, c.ocg, paintIndex(p), v0, uint32_t(c.verbs.size()), p0, {}};
             dl.setBox(cmd, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
             dl.cmds.push_back(cmd);

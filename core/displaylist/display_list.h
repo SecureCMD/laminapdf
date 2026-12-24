@@ -168,9 +168,66 @@ struct DashPattern {
 
 // How far a stroke reaches beyond its centre line, in units of the half width: miter joins up to
 // the miter limit, square caps sqrt(2) at the corners.
-inline float strokeReach(const Paint& p) {
+// 'sharpest': the largest miter ratio the path's joins need (miterRatio), when known; beyond 100 the limit
+// alone would make boxes needlessly large.
+inline float strokeReach(const Paint& p, float sharpest = 0.f) {
     float r = p.cap == 2 ? 1.4143f : 1.f;
-    return p.join == 0 ? std::max(r, std::min(p.miter, 100.f)) : r;
+    return p.join == 0 ? std::max(r, std::min(p.miter, std::max(100.f, sharpest))) : r;
+}
+
+// The largest miter ratio (miter length / line width) among the joins of a path, from its points (curve control
+// points give the tangents at their ends). 1 / sin(angle / 2) = 2 / |d1 + d2| for unit directions d1 into and d2
+// out of the vertex, exact even for the sharpest turns.
+inline float miterRatio(const uint8_t* verbs, size_t nv, const float* pts) {
+    float worst = 1.f;
+    std::vector<float> sub;  // the current subpath's distinct points, x y
+    auto joins = [&](bool closed) {
+        const size_t n = sub.size() / 2;
+        if (n < 3 && !(closed && n >= 2)) return;
+        auto at = [&](size_t i) { return std::pair<float, float>{sub[2 * (i % n)], sub[2 * (i % n) + 1]}; };
+        const size_t first = closed ? 0 : 1, last = closed ? n : n - 1;
+        for (size_t i = first; i < last; ++i) {
+            auto [ax, ay] = at(i + n - 1);
+            auto [px, py] = at(i);
+            auto [bx, by] = at(i + 1);
+            float d1x = px - ax, d1y = py - ay, d2x = bx - px, d2y = by - py;
+            const float l1 = std::hypot(d1x, d1y), l2 = std::hypot(d2x, d2y);
+            if (!(l1 > 0) || !(l2 > 0)) continue;
+            const float s = std::hypot(d1x / l1 + d2x / l2, d1y / l1 + d2y / l2);
+            worst = std::max(worst, s > 0 ? 2.f / s : 3.4e38f);
+        }
+    };
+    size_t k = 0;
+    auto add = [&](float x, float y) {
+        const size_t n = sub.size();
+        if (n >= 2 && sub[n - 2] == x && sub[n - 1] == y) return;
+        sub.push_back(x);
+        sub.push_back(y);
+    };
+    for (size_t i = 0; i < nv; ++i) {
+        const Verb v = Verb(verbs[i]);
+        if (v == Verb::Move) {
+            joins(false);
+            sub.clear();
+            add(pts[2 * k], pts[2 * k + 1]);
+            ++k;
+        } else if (v == Verb::Line) {
+            add(pts[2 * k], pts[2 * k + 1]);
+            ++k;
+        } else if (v == Verb::Cubic) {
+            for (int j = 0; j < 3; ++j, ++k) add(pts[2 * k], pts[2 * k + 1]);
+        } else {  // Close: back to the start, which joins too
+            if (sub.size() >= 4 && sub[sub.size() - 2] == sub[0] && sub[sub.size() - 1] == sub[1]) {
+                sub.pop_back();
+                sub.pop_back();
+            }
+            joins(true);
+            if (sub.size() >= 2) sub.resize(2);  // the next segment starts where the subpath did
+            else sub.clear();
+        }
+    }
+    joins(false);
+    return worst;
 }
 
 struct PaintHash {

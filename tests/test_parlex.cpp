@@ -14,6 +14,8 @@
 namespace leyenda {
 extern int g_parLexMode;
 extern size_t g_parLexChunk;
+extern int g_parInterpMode;
+extern uint32_t g_parInterpOps;
 }  // namespace leyenda
 
 using namespace leyenda::test;
@@ -66,7 +68,25 @@ std::string contents(int part) {
     return s;
 }
 
-std::vector<uint8_t> render(lp_context* ctx, const std::string& path, uint32_t& problems) {
+// The page's text with each character's font, marked-content id and flags.
+std::string textOf(lp_page* pg) {
+    std::string out;
+    lp_text* t = nullptr;
+    if (lp_page_text(pg, &t) != LP_OK) return "(none)";
+    for (int i = 0, n = lp_text_count(t); i < n; ++i) {
+        lp_text_char ch;
+        lp_text_char_init(&ch);
+        if (lp_text_get_char(t, i, &ch) != LP_OK) continue;
+        uint32_t style = 0;
+        const char* fn = lp_text_font(t, ch.font, &style);
+        out += std::to_string(ch.code_point) + "/" + (fn ? fn : "?") + "/" + std::to_string(style) + "/" +
+               std::to_string(ch.mcid) + "/" + std::to_string(ch.flags) + "/" + std::to_string(ch.line) + " ";
+    }
+    lp_text_close(t);
+    return out;
+}
+
+std::vector<uint8_t> render(lp_context* ctx, const std::string& path, uint32_t& problems, std::string* text = nullptr) {
     std::vector<uint8_t> px(size_t(200) * 280 * 4, 0);
     lp_document* d = nullptr;
     if (lp_document_open_file(ctx, path.c_str(), nullptr, &d) != LP_OK) return {};
@@ -79,6 +99,7 @@ std::vector<uint8_t> render(lp_context* ctx, const std::string& path, uint32_t& 
         std::memcpy(rp.matrix, m, sizeof m);
         CHECK(lp_page_render(pg, &rp, &b) == LP_OK);
         problems = lp_page_problems(pg);
+        if (text) *text = textOf(pg);
         lp_page_close(pg);
     }
     lp_document_close(d);
@@ -123,6 +144,101 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     }
     leyenda::g_parLexMode = 0;
     leyenda::g_parLexChunk = 0;
+    lp_context_destroy(ctx);
+    std::remove(path.c_str());
+}
+
+namespace {
+
+// Contents whose state goes on across wherever they are cut into segments: clips, saved states, text state,
+// fonts, dashes, transparency, marked content; and operators only the page's interpreter runs.
+std::string segmentContents() {
+    std::string s;
+    for (int i = 0; i < 60; ++i) {
+        const int x = (i * 29) % 170, y = (i * 47) % 250;
+        const std::string xs = std::to_string(x), ys = std::to_string(y);
+        s += "q " + std::to_string(x / 2) + " 4 " + std::to_string(150 - x / 3) + " 270 re W n\n";
+        s += "/P <</MCID " + std::to_string(i) + ">> BDC\n";
+        s += "q 1 0 0 1 " + std::to_string(i % 5) + " 0 cm " + std::to_string(0.1 * (i % 7)) + " 0.3 0.6 rg\n";
+        s += xs + " " + ys + " 20 9 re f\n";
+        switch (i % 10) {
+            case 0: s += "/GS1 gs 0 0 1 RG [4 2] 1 d 3 w " + xs + " 0 m " + xs + " 280 l S\n"; break;
+            case 1: s += "/GS2 gs 1 0 0 rg 10 " + ys + " 80 30 re f\n"; break;  // a soft mask
+            case 2: s += "/Pattern cs /P1 scn " + xs + " " + ys + " 30 30 re f\n"; break;
+            case 3: s += "BT /F3 12 Tf " + xs + " " + ys + " Td (ab) Tj ET\n"; break;  // Type 3
+            case 4: s += "/Fm1 Do\n"; break;
+            case 5: s += "q 15 0 0 9 " + xs + " " + ys + " cm BI /W 2 /H 2 /CS /G /BPC 8 ID \x10\x80\xff\x40 EI Q\n"; break;
+            case 6: s += "/CS1 cs 0.2 0.9 0.1 sc " + xs + " 3 40 6 re f\n"; break;  // ICC-less named space
+            case 7: s += "0.4 0 0.7 0.1 k 0 1 0 0 K 2 J 1 j 4 M " + xs + " 9 m 90 " + ys + " l 30 60 l s\n"; break;
+            default: s += xs + " " + ys + " m 40 50 90 10 " + ys + " 99 c h B*\n"; break;
+        }
+        s += "Q\n";
+        s += "BT /F" + std::to_string(1 + i % 2) + " " + std::to_string(6 + i % 5) + " Tf 1.5 Tc 2 Tw 90 Tz 11 TL " +
+             std::to_string(i % 4) + " Tr " + xs + " " + ys + " Td (Line) Tj T* [(A) -200 (B)] TJ (q) ' 1 0.5 (r) \" ET\n";
+        s += "EMC Q\n";
+    }
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("parallel interpretation: the same page as interpreted on one thread, wherever it is cut") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << "
+          "/Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> /ExtGState << /GS1 << /CA 0.6 /ca 0.5 /LW 2 /D [[2 3] 0] >> "
+          "/GS2 << /SMask << /S /Luminosity /G 9 0 R >> /ca 0.9 >> >> /Pattern << /P1 10 0 R >> "
+          "/XObject << /Fm1 11 0 R >> /ColorSpace << /CS1 /DeviceRGB >> >> >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(segmentContents())));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>");
+    b.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /FirstChar 97 "
+          "/LastChar 98 /Widths [10 10] /Encoding << /Differences [97 /a /b] >> /CharProcs 8 0 R >>");
+    b.add("<< /a 12 0 R /b 13 0 R >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS /DeviceGray >>",
+                    "0.8 g 0 0 120 280 re f"));
+    b.add(streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 6 6] /XStep 6 /YStep 6 /Resources << >>",
+                    "0 0.5 0 rg 0 0 3 3 re f"));
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Resources << >>",
+                    "q 0.5 0 0.5 rg 5 5 m 60 140 l 120 20 l f Q"));
+    b.add(streamObj("", "10 0 d0 0 0 8 8 re f"));
+    b.add(streamObj("", "10 0 d0 4 4 m 8 0 l 0 0 l f"));
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parinterp-test.pdf";
+    {
+        const std::string bytes = b.build();
+        std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+    }
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    leyenda::g_parLexMode = 1;
+    leyenda::g_parLexChunk = 512;
+    leyenda::g_parInterpMode = 2;
+    uint32_t p0 = 0;
+    std::string t0;
+    const std::vector<uint8_t> one = render(ctx, path, p0, &t0);
+    CHECK(!one.empty());
+    CHECK(t0.size() > 2000);
+    size_t inked = 0;
+    for (size_t i = 3; i < one.size(); i += 4) inked += one[i] != 0;
+    CHECK(inked > one.size() / 8);
+    for (uint32_t ops : {1u, 3u, 17u, 200u, 0u}) {
+        leyenda::g_parInterpMode = 1;
+        leyenda::g_parInterpOps = ops;
+        uint32_t p1 = 0;
+        std::string t1;
+        const std::vector<uint8_t> par = render(ctx, path, p1, &t1);
+        CHECK(par == one);
+        CHECK_EQ(p1, p0);
+        CHECK(t1 == t0);
+    }
+    leyenda::g_parLexMode = 0;
+    leyenda::g_parLexChunk = 0;
+    leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
     lp_context_destroy(ctx);
     std::remove(path.c_str());
 }

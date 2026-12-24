@@ -444,6 +444,14 @@ bool ParallelLexer::copy(uint64_t at, size_t want, std::vector<uint8_t>& out) {
 
 bool ParallelLexer::more(uint64_t at) { return find(at, false) != nullptr; }
 
+void ParallelLexer::keepMore(size_t n) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ahead_ += n;
+    }
+    cv_.notify_all();
+}
+
 void ParallelLexer::release(uint64_t at) {
     std::lock_guard<std::mutex> lk(mu_);
     bool freed = false;

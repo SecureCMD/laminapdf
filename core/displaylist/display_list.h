@@ -491,5 +491,16 @@ std::pair<size_t, size_t> compactDL(PageDL& pd);
 void compactPartial(DL& d);
 // Waits for the batch compactPartial may be encoding on another thread (before the DL is read).
 void compactSettle(DL& d);
+// Paths encoded apart (on another thread) for the page DL, then appended to it in order. compactGrid gives the
+// page DL's quantum and origin (false: it is not compacted while interpreting); compactPiece encodes the paths
+// of a DL of raw paths with them (false: coordinates out of range); appendPiece appends the piece's commands
+// (paints and glyphs already as the page's) after the page DL's (false, with nothing done: not possible).
+struct CompactPiece {
+    std::shared_ptr<CompactState> s;
+    DL::Vec<Cmd> cmds;
+};
+bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy);
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out);
+bool appendPiece(DL& d, CompactPiece& p);
 
 }  // namespace leyenda

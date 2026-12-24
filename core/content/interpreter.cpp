@@ -43,6 +43,8 @@ namespace leyenda {
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
 size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
+int g_parInterpMode = 0;     // interpreting its segments on other threads: 0 automatic, 1 always (2+ threads), 2 never
+uint32_t g_parInterpOps = 0; // operators per segment (0: the default; small in tests)
 
 // The streams of a page's contents, decoded one at a time. Buffers stay alive while operands read from them
 // are still pending (the next stream may hold their operator); otherwise the last one is reused.
@@ -312,6 +314,7 @@ inline uint32_t packRGBA(double r, double g, double b, double a) {
 }
 
 struct FontInfo {
+    const Dict* dict = nullptr;  // the font dictionary
     bool cid = false;
     FontProgram* prog = nullptr;
     uint16_t pageIdx = 0;
@@ -348,7 +351,7 @@ struct FontInfo {
         double box[4] = {0, 0, 0, 0};
         bool hasBox = false;
     };
-    std::unique_ptr<Type3> t3;
+    std::shared_ptr<const Type3> t3;  // shared by the copies made for other threads
     std::unordered_map<uint32_t, float> cidW;
     // Vertical writing (9.7.4.3): DW2 and W2 give each CID's vertical advance w1 and position vector (vx, vy).
     bool vertical = false;
@@ -673,6 +676,7 @@ private:
     // DL (mat index + 1), which finds repeats without growing with every distinct matrix.
     std::vector<uint32_t> paintSlots_;
     uint32_t lastPaint_ = UINT32_MAX;
+    size_t paintsHashed_ = 0;  // out_.paints [0, paintsHashed_) are in paintSlots_
     static constexpr size_t kMatSlots = 512;
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
@@ -694,6 +698,13 @@ private:
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
     int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
+    // Parallel interpretation of very large page contents (runParallel). The interpreting thread scans: it
+    // follows the graphics state and cuts the contents into segments; other threads run each segment from the
+    // state it starts in into a display list of its own, joined to the page's in order.
+    enum class Mode : uint8_t { Normal, Scan, Worker };
+    Mode mode_ = Mode::Normal;
+    bool abort_ = false;  // Worker: the segment needs what only the page's interpreter does; it is run there
+    const std::unordered_map<const Dict*, FontInfo*>* segFonts_ = nullptr;  // Worker: fonts by dictionary
 
     LEYENDA_NOINLINE void problem(uint32_t bit) { out_.problems |= bit; }
     // A token longer than three characters: an operand keyword, or an unknown operator.
@@ -726,6 +737,7 @@ private:
         std::vector<uint16_t> mc;  // marked content stack (ocg index or 0)
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
         int32_t mcid = -1;           // innermost MCID
+        bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
         bool glyph = false;        // a Type 3 glyph: d1 makes it uncoloured
         Mat baseCtm;               // CTM at the start of this content stream (pattern space parent)
@@ -744,6 +756,10 @@ private:
         key.reserve(user.size() + 1);
         key.push_back(phase * scale);
         for (float v : user) key.push_back(v * scale);
+        return internDash(std::move(key));
+    }
+    // key: the phase, then the lengths, in DL units.
+    uint16_t internDash(std::vector<float> key) {
         auto it = dashIdx_.find(key);
         if (it != dashIdx_.end()) return it->second;
         if (out_.dashes.size() >= 65535) {
@@ -780,13 +796,15 @@ private:
     }
     uint32_t paintLookup(const Paint& p) {
         if (paintSlots_.size() < (out_.paints.size() + 1) * 2) {  // grow (and rehash) at half full
-            std::vector<uint32_t>(std::max<size_t>(64, paintSlots_.size() * 2), 0).swap(paintSlots_);
-            const size_t mask = paintSlots_.size() - 1;
-            for (uint32_t i = 0; i < out_.paints.size(); ++i) {
-                size_t h = PaintHash{}(out_.paints[i]) & mask;
-                while (paintSlots_[h]) h = (h + 1) & mask;
-                paintSlots_[h] = i + 1;
-            }
+            size_t n = std::max<size_t>(64, paintSlots_.size() * 2);
+            while (n < (out_.paints.size() + 1) * 2) n *= 2;
+            std::vector<uint32_t>(n, 0).swap(paintSlots_);
+            paintsHashed_ = 0;
+        }
+        for (const size_t mask = paintSlots_.size() - 1; paintsHashed_ < out_.paints.size(); ++paintsHashed_) {
+            size_t h = PaintHash{}(out_.paints[paintsHashed_]) & mask;  // paints added in bulk (segments)
+            while (paintSlots_[h]) h = (h + 1) & mask;
+            paintSlots_[h] = uint32_t(paintsHashed_) + 1;
         }
         const size_t mask = paintSlots_.size() - 1;
         size_t h = PaintHash{}(p) & mask;
@@ -795,6 +813,7 @@ private:
         const uint32_t i = uint32_t(out_.paints.size());
         out_.paints.push_back(p);
         paintSlots_[h] = i + 1;
+        paintsHashed_ = out_.paints.size();
         return i;
     }
     uint32_t matIndex(uint32_t dli, const Mat& m) {
@@ -1565,6 +1584,20 @@ private:
 
     // ------------------------------------------------------------- text
     FontInfo* font(const Ctx& c, std::string_view name) {
+        // Text often sets the same font again and again (a Tf in every BT ... ET).
+        if (c.res == lastFontRes_ && name == lastFontName_ && lastFont_) return lastFont_;
+        FontInfo* f = findFont(c, name);
+        if (f) {
+            lastFontRes_ = c.res;
+            lastFontName_.assign(name);
+            lastFont_ = f;
+        }
+        return f;
+    }
+    const Dict* lastFontRes_ = nullptr;
+    std::string lastFontName_;
+    FontInfo* lastFont_ = nullptr;
+    FontInfo* findFont(const Ctx& c, std::string_view name) {
         const Dict* fd = nullptr;
         if (c.res)
             if (const Obj* f = c.res->get("Font"))
@@ -1574,9 +1607,18 @@ private:
             problem(kProblemResource);
             return nullptr;
         }
+        if (mode_ == Mode::Worker) {  // the copies its segment was given
+            auto it = segFonts_->find(fd);
+            if (it == segFonts_->end()) {
+                abort_ = true;
+                return nullptr;
+            }
+            return it->second;
+        }
         auto it = fonts_.find(fd);
         if (it != fonts_.end()) return it->second.get();
         auto fi = std::make_unique<FontInfo>();
+        fi->dict = fd;
         const Obj* st = fd->get("Subtype");
         if (st && st->isName("Type0")) {
             fi->cid = true;
@@ -2221,7 +2263,7 @@ private:
     void setMcid(Ctx& c, int32_t id) {
         if (id == c.mcid) return;
         c.mcid = id;
-        if (c.depth != 0 || c.dl != 0) return;  // ids inside forms are not the page's
+        if (c.depth != 0 || c.dl != 0 || mode_ == Mode::Scan) return;  // ids inside forms are not the page's
         const uint32_t at = uint32_t(out_.dls[0].cmds.size());
         auto& r = out_.mcidRuns;
         if (!r.empty() && r.back().first == at) r.back().second = id;
@@ -2601,6 +2643,421 @@ private:
 
     // Page contents read by ParallelLexer: its workers' groups are run where their reading agrees with the
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
+    // ---- parallel interpretation (see Mode) ------------------------------------------------------------------
+    static bool deviceSpaceName(std::string_view n) {
+        return n == "DeviceGray" || n == "G" || n == "CalGray" || n == "DeviceRGB" || n == "RGB" || n == "CalRGB" ||
+               n == "DeviceCMYK" || n == "CMYK";
+    }
+    static bool isDeviceCS(const CSInfo* cs) { return cs == &g_gray || cs == &g_rgb || cs == &g_cmyk; }
+    bool nameOperand() const {
+        for (int i = 0; i < nops_; ++i)
+            if (ops_[i].k == 1) return true;
+        return false;
+    }
+    // An ExtGState with a soft mask: it draws the mask's group and pushes a clip.
+    bool gsMasks(const Ctx& c, std::string_view name) {
+        const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
+        const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
+        const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
+        return d && d->get("SMask");
+    }
+
+    // Worker: whether a segment's thread runs operator k here. Others (forms, images, shadings, patterns, colour
+    // spaces other than the device ones, soft masks, optional content, Type 3 text) need the page's tables: the
+    // segment is then run by the page's interpreter instead.
+    bool workerRuns(const Ctx& c, uint32_t k) {
+        const GState& g = c.gs;
+        switch (k) {
+            case K("m"): case K("l"): case K("c"): case K("v"): case K("y"): case K("h"): case K("re"):
+            case K("S"): case K("s"): case K("f"): case K("F"): case K("f*"): case K("B"): case K("B*"):
+            case K("b"): case K("b*"): case K("n"): case K("W"): case K("W*"):
+            case K("q"): case K("Q"): case K("cm"): case K("w"): case K("J"): case K("j"): case K("d"):
+            case K("M"): case K("ri"): case K("i"):
+            case K("G"): case K("g"): case K("RG"): case K("rg"): case K("K"): case K("k"):
+            case K("BT"): case K("ET"): case K("Tc"): case K("Tw"): case K("Tz"): case K("TL"): case K("Ts"):
+            case K("Td"): case K("TD"): case K("Tm"): case K("T*"): case K("Tf"):
+            case K("BMC"): case K("EMC"): case K("BX"): case K("EX"):
+                return true;
+            case K("Tr"): return num(0) >= 0 && num(0) < 4;
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3);
+            case K("CS"): case K("cs"): return nops_ > 0 && ops_[0].k == 1 && deviceSpaceName(ops_[0].s);
+            case K("SC"): case K("SCN"): return isDeviceCS(g.strokeCS) && !nameOperand();
+            case K("sc"): case K("scn"): return isDeviceCS(g.fillCS) && !nameOperand();
+            case K("BDC"): return !(nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC");
+            case K("gs"): return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
+            default: return false;
+        }
+    }
+
+    // Scan: follows one group's effect on the state without drawing (the segment's thread draws it). Returns
+    // false, having done nothing, for an operator a segment's thread does not run (workerRuns): it is run by
+    // the page's interpreter, after every segment before it is in place.
+    bool scanGroup(Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
+        switch (g.op) {
+            case 0: return true;  // a long token: reported by its segment
+            case K("m"): case K("l"): case K("c"): case K("v"): case K("y"): case K("re"):
+                c.scanPath = true;
+                return true;
+            // the text matrices matter inside BT ... ET only, and segments start outside
+            case K("h"): case K("Td"): case K("Tm"): case K("T*"):
+                return true;
+            case K("Tj"): case K("TJ"): case K("'"):
+                return !(c.gs.font && c.gs.font->t3);
+            case K("BT"):
+                c.inText = true;
+                return true;
+            case K("ET"):
+                c.inText = false;
+                return true;
+            case K("S"): case K("s"): case K("f"): case K("F"): case K("f*"): case K("B"): case K("B*"):
+            case K("b"): case K("b*"): case K("n"):
+                if (c.clipPending && c.scanPath) c.gs.clipDepth++;  // as emitPath does
+                c.clipPending = false;
+                c.scanPath = false;
+                return true;
+            case K("W"): case K("W*"):
+                c.clipPending = true;
+                c.clipEO = g.op == K("W*");
+                return true;
+            case K("Q"):  // the clips it pops are popped by the segment
+                if (!c.stack.empty()) {
+                    c.gs = c.stack.back();
+                    c.stack.pop_back();
+                }
+                return true;
+            case K("BI"): case K("Do"): case K("sh"): case K("d0"): case K("d1"): return false;
+            default: break;
+        }
+        loadOperands(ch, g);
+        const bool here = !workerRuns(c, g.op);
+        if (!here) {
+            if (g.op == K("TD")) {
+                c.gs.tl = float(-num(1));
+            } else if (g.op == K("\"")) {  // its text is drawn by the segment; Tw and Tc stay set
+                if (nops_ >= 3 && (ops_[2].k == 2 || ops_[2].k == 3)) {
+                    c.gs.tw = float(ops_[0].n);
+                    c.gs.tc = float(ops_[1].n);
+                }
+            } else {
+                exec(c, g.op);
+                if (g.op == K("Tf")) noteFont(c.gs.font);
+            }
+        }
+        nops_ = 0;
+        arr_.clear();
+        return !here;
+    }
+
+    struct Segment {
+        struct Piece {
+            const ParallelLexer::Chunk* ch;
+            uint32_t g0, g1;
+        };
+        std::vector<Piece> pieces;
+        Ctx start;  // the state it starts in
+        int compat = 0;
+        uint64_t keep = ~uint64_t(0);  // contents position of its first chunk: kept until it is in place
+        uint32_t ops = 0;
+        std::vector<FontInfo*> used;   // the page interpreter's fonts it may draw with
+        std::vector<std::unique_ptr<FontInfo>> copies;  // and its own copies of them
+        std::unordered_map<const Dict*, FontInfo*> fonts;
+        std::unordered_map<const FontInfo*, FontInfo*> byInfo;
+        PageDL frag;
+        std::unique_ptr<TextSink> text;  // its glyphs, when the page's text is collected
+        bool aborted = false;
+        // Its paths encoded on its thread, with the page DL's compaction grid (cq 0: none).
+        float cq = 0;
+        int32_t cox = 0, coy = 0;
+        CompactPiece piece;
+        bool compacted = false;
+        bool done = false;  // under SegPool::mu
+        void add(const ParallelLexer::Chunk* ch, uint32_t gi) {
+            if (pieces.empty()) keep = ch->start;
+            if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + 1;
+            else pieces.push_back({ch, gi, gi + 1});
+            ++ops;
+        }
+    };
+    struct SegPool {
+        std::mutex mu;
+        std::condition_variable work, finished;
+        std::deque<Segment*> queue;
+        bool stop = false;
+        std::vector<std::thread> threads;
+        ~SegPool() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            work.notify_all();
+            for (std::thread& t : threads) t.join();
+        }
+    };
+    std::unique_ptr<Segment> seg_;               // being scanned
+    std::deque<std::unique_ptr<Segment>> segs_;  // given to the threads, in order
+    SegPool* pool_ = nullptr;
+    bool parInterp_ = false;  // segments may be cut
+    uint32_t segOps_ = 32768;  // operators per segment
+    uint32_t serialRun_ = 0;   // operators run here since the last segment
+    int aborts_ = 0;           // segments in a row that had to be run here
+    size_t maxSegs_ = 4;
+
+    bool canCut(const Ctx& c) const {
+        return !c.inText && c.verbs.empty() && !c.scanPath && !c.clipPending && nops_ == 0 && arr_.empty();
+    }
+    void noteFont(FontInfo* f) {
+        if (seg_ && f && std::find(seg_->used.begin(), seg_->used.end(), f) == seg_->used.end()) seg_->used.push_back(f);
+    }
+    void openSegment(const Ctx& c) {
+        seg_ = std::make_unique<Segment>();
+        seg_->start = c;
+        seg_->compat = compat_;
+        noteFont(c.gs.font);
+        for (const GState& s : c.stack) noteFont(s.font);
+    }
+    void closeSegment() {
+        std::unique_ptr<Segment> s = std::move(seg_);
+        if (!s || s->pieces.empty()) return;
+        for (FontInfo* f : s->used) {
+            s->copies.push_back(std::make_unique<FontInfo>(*f));
+            s->fonts[f->dict] = s->copies.back().get();
+            s->byInfo[f] = s->copies.back().get();
+        }
+        if (opt_.compact && !compactGrid(out_.dls[0], s->cq, s->cox, s->coy)) s->cq = 0;
+        Segment* sp = s.get();
+        segs_.push_back(std::move(s));
+        {
+            std::lock_guard<std::mutex> lk(pool_->mu);
+            pool_->queue.push_back(sp);
+        }
+        pool_->work.notify_one();
+        while (segs_.size() > maxSegs_) joinOldest(true);
+        while (!segs_.empty() && joinOldest(false)) {}
+    }
+    // Puts the oldest segment given out in place, waiting for its thread if 'wait'; false when it is not done.
+    bool joinOldest(bool wait) {
+        Segment& s = *segs_.front();
+        {
+            std::unique_lock<std::mutex> lk(pool_->mu);
+            if (!s.done) {
+                if (!wait) return false;
+                pool_->finished.wait(lk, [&] { return s.done; });
+            }
+        }
+        if (!cancelled_) place(s);
+        segs_.pop_front();
+        return true;
+    }
+    void joinAll() {
+        while (!segs_.empty()) joinOldest(true);
+    }
+    uint64_t keepFrom(uint64_t at) const {
+        if (!segs_.empty()) at = std::min(at, segs_.front()->keep);
+        if (seg_) at = std::min(at, seg_->keep);
+        return at;
+    }
+
+    void segmentWorker(SegPool& pool) {
+        for (;;) {
+            Segment* s;
+            {
+                std::unique_lock<std::mutex> lk(pool.mu);
+                pool.work.wait(lk, [&] { return pool.stop || !pool.queue.empty(); });
+                if (pool.queue.empty()) return;
+                s = pool.queue.front();
+                pool.queue.pop_front();
+            }
+            runSegment(*s);
+            {
+                std::lock_guard<std::mutex> lk(pool.mu);
+                s->done = true;
+            }
+            pool.finished.notify_all();
+        }
+    }
+    // On a segment's thread: runs it from its state into its own display list, with copies of its fonts.
+    void runSegment(Segment& s) {
+        InterpOptions o = opt_;
+        o.compact = false;
+        o.progress = nullptr;
+        if (opt_.text) {
+            s.text = std::make_unique<TextSink>();
+            for (auto& f : s.copies) f->textFont = -1;  // added to the segment's text: see place
+        }
+        o.text = s.text.get();
+        o.color = color_;
+        s.frag.dls.emplace_back();
+        s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
+        Interp w(doc_, s.frag, o);
+        w.mode_ = Mode::Worker;
+        w.segFonts_ = &s.fonts;
+        w.compat_ = s.compat;
+        memcpy(w.pageFrame_, pageFrame_, sizeof pageFrame_);
+        Ctx c = s.start;
+        const auto mine = [&s](FontInfo* f) -> FontInfo* {
+            auto it = s.byInfo.find(f);
+            return it == s.byInfo.end() ? nullptr : it->second;
+        };
+        c.gs.font = mine(c.gs.font);
+        for (GState& g : c.stack) g.font = mine(g.font);
+        for (const Segment::Piece& pc : s.pieces)
+            for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_; ++i) w.replay(c, *pc.ch, pc.ch->groups[i]);
+        s.aborted = w.abort_ || w.cancelled_;
+        if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece);
+    }
+
+    // Puts a segment's display list after the page's so far: its paths, glyphs and clips, with its paints,
+    // dashes and matrices found in the page's tables. A segment its thread could not run is run here.
+    void place(Segment& s) {
+        PageDL& f = s.frag;
+        bool ok = !s.aborted && f.dls.size() == 1 && f.shadings.empty() && f.fonts.empty() && f.groups.empty() &&
+                  f.softMasks.empty() && f.ocgNames.empty() && f.images.empty();
+        if (ok)
+            for (const Cmd& cmd : f.dls[0].cmds)
+                if (cmd.op != Op::Path && cmd.op != Op::ClipPush && cmd.op != Op::ClipPop && cmd.op != Op::Glyphs) ok = false;
+        if (!ok) {
+            rerun(s);
+            return;
+        }
+        aborts_ = 0;
+        DL& fd = f.dls[0];
+        DL& d = out_.dls[0];
+        const uint32_t cmd0 = uint32_t(d.cmds.size()), v0 = uint32_t(d.verbs.size()), p0 = uint32_t(d.pts.size() / 2),
+                       g0 = uint32_t(d.glyphs.size()), q0 = uint32_t(d.glyphPos.size());
+        // The segment's paints follow the page's (a paint used by two segments is listed twice).
+        const uint32_t paint0 = uint32_t(out_.paints.size());
+        std::vector<uint16_t> dm(f.dashes.size());
+        for (size_t i = 0; i < f.dashes.size(); ++i) {
+            const DashPattern& dp = f.dashes[i];
+            std::vector<float> key;
+            key.reserve(dp.len.size() + 1);
+            key.push_back(dp.phase);
+            key.insert(key.end(), dp.len.begin(), dp.len.end());
+            dm[i] = internDash(std::move(key));
+        }
+        for (Paint p : f.paints) {
+            if (p.dash) p.dash = p.dash <= dm.size() ? dm[p.dash - 1] : 0;
+            out_.paints.push_back(p);
+        }
+
+        d.glyphs.insert(d.glyphs.end(), fd.glyphs.begin(), fd.glyphs.end());
+        d.glyphPos.insert(d.glyphPos.end(), fd.glyphPos.begin(), fd.glyphPos.end());
+        // Paints and glyphs as the page's; path geometry (raw only) after the page's raw paths.
+        const auto remap = [&](Cmd& cmd, bool raw) {
+            switch (cmd.op) {
+                case Op::Path:
+                case Op::ClipPush:
+                    if (cmd.op == Op::Path) cmd.paint += paint0;
+                    if (raw) {
+                        cmd.a += v0;
+                        cmd.c += p0;
+                    }
+                    break;
+                case Op::Glyphs: {  // a run starts with the index of its matrix
+                    cmd.paint += paint0;
+                    uint32_t mi;
+                    memcpy(&mi, &fd.glyphPos[cmd.c], sizeof mi);
+                    const uint32_t gm = matIndex(0, fd.mats[mi]);
+                    memcpy(&d.glyphPos[q0 + cmd.c], &gm, sizeof gm);
+                    cmd.a += g0;
+                    cmd.c += q0;
+                    break;
+                }
+                default: break;
+            }
+        };
+        bool encoded = false;
+        if (s.compacted) {
+            for (Cmd& cmd : s.piece.cmds) remap(cmd, false);
+            encoded = appendPiece(d, s.piece);
+        }
+        if (!encoded) {
+            d.verbs.insert(d.verbs.end(), fd.verbs.begin(), fd.verbs.end());
+            d.pts.insert(d.pts.end(), fd.pts.begin(), fd.pts.end());
+            for (Cmd cmd : fd.cmds) {
+                remap(cmd, true);
+                d.cmds.push_back(cmd);
+            }
+        }
+        if (opt_.text && s.text) {
+            opt_.text->appendPage(*s.text, [&s](const void* k) -> const void* {
+                for (const auto& [mine, copy] : s.byInfo)
+                    if (copy == k) return mine;
+                return k;
+            });
+        }
+        auto& r = out_.mcidRuns;
+        for (auto [at, id] : f.mcidRuns) {
+            at += cmd0;
+            if (!r.empty() && r.back().first == at) r.back().second = id;
+            else if (r.size() < (1u << 24)) r.emplace_back(at, id);
+        }
+        Stats& a = out_.st;
+        const Stats& b = f.st;
+        a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        out_.problems |= f.problems;
+        out_.dropped |= f.dropped;
+        out_.overprint |= f.overprint;
+        if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
+    }
+    // A segment run here after all, from the state it starts in (the page's fonts and tables).
+    // With 'into', the segment is the open one and the state it leaves is wanted (in the middle of a path or
+    // a text object, where the scan does not follow it).
+    void rerun(Segment& s, Ctx* into = nullptr) {
+        if (!into && ++aborts_ >= 4) parInterp_ = false;  // its contents keep needing this thread: stop cutting
+        const Mode m = mode_;
+        const int compat = compat_;
+        const bool in = inContents_;
+        mode_ = Mode::Normal;
+        compat_ = s.compat;
+        inContents_ = false;  // progress is reported by the scan
+        Ctx c = s.start;
+        for (const Segment::Piece& pc : s.pieces)
+            for (uint32_t i = pc.g0; i < pc.g1 && !cancelled_; ++i) replay(c, *pc.ch, pc.ch->groups[i]);
+        mode_ = m;
+        if (!into) compat_ = compat;
+        inContents_ = in;
+        if (into) *into = std::move(c);
+    }
+    // Every segment in place, and c the state the contents so far leave: from here on this thread interprets.
+    void settleSegments(Ctx& c) {
+        if (seg_ && !canCut(c)) {
+            joinAll();
+            std::unique_ptr<Segment> s = std::move(seg_);
+            if (!cancelled_) rerun(*s, &c);
+        } else {
+            closeSegment();
+        }
+        joinAll();
+        serialRun_ = 0;
+    }
+
+    // One group of the contents, in order: scanned into the open segment, or run here.
+    void step(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
+        const ParallelLexer::Group& g = ch.groups[i];
+        if (seg_) {
+            mode_ = Mode::Scan;
+            const bool scanned = scanGroup(c, ch, g);
+            mode_ = Mode::Normal;
+            if (scanned) {
+                seg_->add(&ch, uint32_t(i));
+                if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
+                if (seg_->ops >= segOps_ && canCut(c)) {
+                    closeSegment();
+                    if (parInterp_) openSegment(c);
+                }
+                return;
+            }
+            settleSegments(c);
+        }
+        replay(c, ch, g);
+        if (parInterp_ && ++serialRun_ >= std::max(1u, segOps_ / 32) && canCut(c) && !cancelled_) {
+            serialRun_ = 0;
+            openSegment(c);
+        }
+    }
+
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
         ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr);
         ParWindow win(pl);
@@ -2614,10 +3071,24 @@ private:
         c.depth = 0;
         nops_ = 0;
         arr_.clear();
+        // Segments interpreted on other threads (see Mode); not for a separation plane, whose inks the page's
+        // interpreter keeps.
+        SegPool pool;
+        parInterp_ = g_parInterpMode != 2 && plane_ < 0 && !g_lexOnly;
+        if (parInterp_) {
+            pool_ = &pool;
+            if (g_parInterpOps) segOps_ = g_parInterpOps;
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);
+            maxSegs_ = size_t(n) * 4 + 2;
+            pl.keepMore(maxSegs_ + 1);
+            for (unsigned k = 0; k < n; ++k) pool.threads.emplace_back([this, &pool] { segmentWorker(pool); });
+            parInterp_ = n > 0;
+        }
         uint64_t cur = 0;
         bool trailing = false;
         while (!cancelled_) {
-            pl.release(cur);
+            pl.release(keepFrom(cur));
             ParallelLexer::Chunk* ch = pl.chunkAt(cur);
             if (!ch) break;
             const long gi = ParallelLexer::resumeAt(*ch, cur);
@@ -2627,7 +3098,7 @@ private:
                 bool looked = false, moved = false;
                 size_t i = size_t(gi);
                 for (; i < ch->groups.size() && !cancelled_; ++i) {
-                    replay(c, *ch, ch->groups[i]);
+                    step(c, *ch, i);
                     cur = ch->endOf(ch->groups[i]);
                     if (cur >= chEnd && !ch->last) {  // into the next chunk: go on with its reading where it agrees
                         if (!looked) {
@@ -2646,7 +3117,8 @@ private:
                     break;
                 }
             }
-            // The interpreter reads from cur itself.
+            // The interpreter reads from cur itself, after every segment before.
+            settleSegments(c);
             const uint8_t* p = nullptr;
             const uint8_t* end = nullptr;
             if (!win.start(cur, p, end)) break;
@@ -2656,6 +3128,11 @@ private:
             if (!parSynced_) break;  // the end of the contents
             cur = parAt_;
         }
+        if (pool_) {
+            settleSegments(c);
+            pool_ = nullptr;
+        }
+        parInterp_ = false;
         if ((nops_ > 0 || !arr_.empty() || trailing) && !cancelled_) problem(kProblemSyntax);
         nops_ = 0;
         arr_.clear();
@@ -2675,6 +3152,21 @@ private:
 
     // One group read by a worker: its operands as the lexer would have read them, then its operator.
     void replay(Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
+        loadOperands(ch, g);
+        if (g.syntax) problem(kProblemSyntax);
+        if (g.op) {
+            if (!g_lexOnly) exec(c, g.op);
+            if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
+        } else {
+            using PL = ParallelLexer;
+            const PL::Tok t = ch.toks[g.t0 + g.tn];
+            longToken(std::string_view(reinterpret_cast<const char*>(ch.data.data() + PL::offOf(t)), PL::lenOf(t)));
+        }
+        nops_ = 0;
+        arr_.clear();
+    }
+
+    void loadOperands(const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
         using PL = ParallelLexer;
         const uint8_t* base = ch.data.data();
         auto view = [base](PL::Tok t) {
@@ -2714,15 +3206,6 @@ private:
             }
         }
         nops_ = g.tn;
-        if (g.syntax) problem(kProblemSyntax);
-        if (g.op) {
-            if (!g_lexOnly) exec(c, g.op);
-            if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
-        } else {
-            longToken(view(ch.toks[g.t0 + g.tn]));
-        }
-        nops_ = 0;
-        arr_.clear();
     }
 
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
@@ -2782,6 +3265,13 @@ private:
 
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
     LEYENDA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
+        if (mode_ != Mode::Normal) {
+            if (mode_ == Mode::Worker && !workerRuns(c, k)) {
+                abort_ = true;
+                return;
+            }
+            if (mode_ == Mode::Scan) --out_.st.ops;  // counted where the segment is drawn
+        }
         out_.st.ops++;
         GState& g = c.gs;
         if (c.uncolored)
@@ -2884,7 +3374,7 @@ private:
                 break;
             // ---- state
             case K("q"):
-                out_.st.qOps++;
+                if (mode_ != Mode::Scan) out_.st.qOps++;
                 if (c.stack.size() < 256) {
                     c.stack.push_back(g);
                     g.clipLevel = g.clipDepth;

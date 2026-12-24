@@ -102,6 +102,9 @@ public:
     bool more(uint64_t at);
     // Chunks entirely before 'at' are no longer needed.
     void release(uint64_t at);
+    // The interpreter keeps up to 'n' more chunks after it has read them (segments still being interpreted):
+    // the producer may hold that many more.
+    void keepMore(size_t n);
     // Stops the threads; the counters below are final then.
     void finish();
 

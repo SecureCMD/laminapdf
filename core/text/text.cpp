@@ -38,6 +38,25 @@ void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, 
     else l.push_back({kGlyphs, gi, 1, Mat{}});
 }
 
+void TextSink::appendPage(const TextSink& o, const std::vector<uint16_t>& fontMap) {
+    if (o.lists_.empty()) return;
+    if (lists_.empty()) lists_.resize(1);
+    auto& l = lists_[0];
+    const uint32_t g0 = uint32_t(glyphs_.size()), u0 = uint32_t(uni_.size());
+    uni_.insert(uni_.end(), o.uni_.begin(), o.uni_.end());
+    for (Glyph g : o.glyphs_) {
+        g.u += u0;
+        g.font = g.font < fontMap.size() ? fontMap[g.font] : 0;
+        glyphs_.push_back(g);
+    }
+    for (const Entry& e : o.lists_[0]) {
+        if (e.sub != kGlyphs) continue;  // none: forms are not interpreted apart
+        const uint32_t a = g0 + e.a;
+        if (!l.empty() && l.back().sub == kGlyphs && l.back().a + l.back().n == a) l.back().n += e.n;
+        else l.push_back({kGlyphs, a, e.n, Mat{}});
+    }
+}
+
 void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, int32_t mcid) {
     if (sub >= lists_.size() || lists_[sub].empty()) return;  // a form without text
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);

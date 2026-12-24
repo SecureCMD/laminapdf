@@ -366,8 +366,9 @@ void undoPartial(DL& d, CompactState& s) {
 
 }  // namespace
 
-void compactPartial(DL& d) {
-    if (d.gq != 0 || d.noPartial) return;
+// The page DL's compaction state, created on first use; null when it is not compacted while interpreting.
+static CompactState* pageState(DL& d) {
+    if (d.gq != 0 || d.noPartial) return nullptr;
     if (!d.cs) {
         // page DL: drawn at scale 1, so the quantum is known before the paths are; the origin is the frame
         auto s = std::make_shared<CompactState>();
@@ -375,11 +376,16 @@ void compactPartial(DL& d) {
         const float fx0 = d.fcx - 32768.f * d.fs, fy0 = d.fcy - 32768.f * d.fs;
         const float fext = std::max({std::fabs(fx0), std::fabs(fy0), std::fabs(d.fcx + 32768.f * d.fs),
                                      std::fabs(d.fcy + 32768.f * d.fs)});
-        if (!(fext / s->q < kMaxQuanta)) return;  // a frame this large: compact at the end instead
+        if (!(fext / s->q < kMaxQuanta)) return nullptr;  // a frame this large: compact at the end instead
         s->ox = int32_t(std::floor(fx0 / s->q));
         s->oy = int32_t(std::floor(fy0 / s->q));
         d.cs = std::move(s);
     }
+    return d.cs.get();
+}
+
+void compactPartial(DL& d) {
+    if (!pageState(d)) return;
     CompactState& s = *d.cs;
     settle(d, s);
     float mx = 1e30f, my = 1e30f, ext = 0;
@@ -403,6 +409,56 @@ void compactPartial(DL& d) {
     s.job = std::thread([sp, fs] {
         encodeCmds(sp->batch.data(), uint32_t(sp->batch.size()), sp->batchVerbs.data(), sp->batchPts.data(), fs, *sp);
     });
+}
+
+bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy) {
+    CompactState* s = pageState(d);
+    if (!s) return false;
+    q = s->q;
+    ox = s->ox;
+    oy = s->oy;
+    return true;
+}
+
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out) {
+    float mx = 1e30f, my = 1e30f, ext = 0;
+    rangeOf(d, 0, uint32_t(d.cmds.size()), mx, my, ext);
+    if (!(ext / q <= kMaxQuanta)) return false;
+    out.s = std::make_shared<CompactState>();
+    out.s->q = q;
+    out.s->ox = ox;
+    out.s->oy = oy;
+    out.s->ext = ext;
+    out.cmds.assign(d.cmds.begin(), d.cmds.end());
+    encodeCmds(out.cmds.data(), uint32_t(out.cmds.size()), d.verbs.data(), d.pts.data(), d.fs, *out.s);
+    return true;
+}
+
+bool appendPiece(DL& d, CompactPiece& p) {
+    CompactState* sp = pageState(d);
+    if (!sp || sp->q != p.s->q || sp->ox != p.s->ox || sp->oy != p.s->oy) return false;
+    CompactState& s = *sp;
+    settle(d, s);
+    if (s.done < d.cmds.size()) {  // raw paths before it: encoded first, here
+        float mx = 1e30f, my = 1e30f, ext = 0;
+        rangeOf(d, s.done, uint32_t(d.cmds.size()), mx, my, ext);
+        if (!(ext / s.q <= kMaxQuanta)) return false;
+        s.ext = std::max(s.ext, ext);
+        encodeRange(d, s);
+        d.verbs.clear();
+        d.pts.clear();
+    }
+    const uint32_t base = uint32_t(s.g.size());
+    s.g.insert(s.g.end(), p.s->g.begin(), p.s->g.end());
+    for (Cmd c : p.cmds) {
+        if (c.op == Op::Path || c.op == Op::ClipPush) c.a += base;
+        d.cmds.push_back(c);
+    }
+    s.done = uint32_t(d.cmds.size());
+    s.ext = std::max(s.ext, p.s->ext);
+    s.dedup += p.s->dedup;
+    s.chunked += p.s->chunked;
+    return true;
 }
 
 void compactSettle(DL& d) {

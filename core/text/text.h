@@ -49,6 +49,16 @@ public:
                uint16_t font = 0, int32_t mcid = -1);
     // A form's glyphs take the instance's mcid (the ids inside a form are not the page's).
     void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1);
+    // Appends the glyphs 'o' collected for the page's own content (display list 0, no instances) after this
+    // sink's, with o's fonts added here in the order o first used them; 'key' gives the key to add each under.
+    template <class KeyOf>
+    void appendPage(const TextSink& o, KeyOf key) {
+        std::vector<uint16_t> fm(o.fonts_.size(), 0);
+        std::vector<const void*> keys(o.fonts_.size(), nullptr);
+        for (const auto& [k, i] : o.fontIndex_) keys[i] = k;
+        for (size_t i = 1; i < o.fonts_.size(); ++i) fm[i] = font(key(keys[i]), o.fonts_[i].name, o.fonts_[i].style);
+        appendPage(o, fm);
+    }
     // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
     // glyphs of hidden content are left out.
     void flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden = nullptr) const;
@@ -70,6 +80,7 @@ private:
     std::unordered_map<const void*, uint16_t> fontIndex_;
     void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
                      std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const;
+    void appendPage(const TextSink& o, const std::vector<uint16_t>& fontMap);
 };
 
 struct SearchOptions {

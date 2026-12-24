@@ -44,8 +44,10 @@
 
 #if defined(_MSC_VER)
 #define LEYENDA_NOINLINE __declspec(noinline)
+#define LEYENDA_ALWAYS_INLINE __forceinline
 #else
 #define LEYENDA_NOINLINE __attribute__((noinline))
+#define LEYENDA_ALWAYS_INLINE inline __attribute__((always_inline))
 #endif
 
 namespace leyenda {
@@ -747,6 +749,14 @@ private:
         if (std::max(a.x, b.x) + hw <= 0 || std::min(a.x, b.x) - hw >= W_) return;
         float nx = -dy / len * hw, ny = dx / len * hw;
         Pt A{a.x + nx, a.y + ny}, B{a.x - nx, a.y - ny}, C{b.x - nx, b.y - ny}, D{b.x + nx, b.y + ny};
+        const float qx0 = std::min(std::min(A.x, B.x), std::min(C.x, D.x));
+        const float qx1 = std::max(std::max(A.x, B.x), std::max(C.x, D.x));
+        if (qx0 >= 0 && qx1 < float(W_) && std::isfinite(A.y + B.y + C.y + D.y)) {
+            // inside the band's width: line() would clip nothing (lineRaw skips what is above or below the band)
+            lineRaw(A.x, A.y, B.x, B.y); lineRaw(B.x, B.y, C.x, C.y);
+            lineRaw(C.x, C.y, D.x, D.y); lineRaw(D.x, D.y, A.x, A.y);
+            return;
+        }
         line(A.x, A.y, B.x, B.y); line(B.x, B.y, C.x, C.y);
         line(C.x, C.y, D.x, D.y); line(D.x, D.y, A.x, A.y);
     }
@@ -1774,7 +1784,7 @@ private:
     }
 
     // Signed-area contribution of an edge piece crossing band row r from x to xn, with d = signed height.
-    inline void rowPiece(int r, float x, float xn, float d) {
+    LEYENDA_ALWAYS_INLINE void rowPiece(int r, float x, float xn, float d) {
         const float w = float(W_);
         float xa = std::clamp(std::min(x, xn), 0.f, w), xb = std::clamp(std::max(x, xn), 0.f, w);
         float* row = &acc_[size_t(r) * S_];
@@ -1787,7 +1797,7 @@ private:
             uint64_t* bw = &bits_[size_t(r) * nw_];  // the one or two 16-px blocks of xai, xai + 1
             const int b0 = xai >> 4, b1 = (xai + 1) >> 4;
             bw[b0 >> 6] |= 1ull << (b0 & 63);
-            bw[b1 >> 6] |= 1ull << (b1 & 63);
+            if (b1 != b0) bw[b1 >> 6] |= 1ull << (b1 & 63);
         } else {
             float s = 1.f / (xb - xa);
             float xf0 = xa - xaf;
@@ -3591,31 +3601,58 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
     std::vector<uint32_t> visible;
     bool useIx = ix && queryIndex(pd, *ix, vp, visible);
     size_t ncand = useIx ? visible.size() : d.cmds.size();
-    for (size_t k = 0; k < ncand; ++k) {
-        uint32_t i = useIx ? visible[k] : uint32_t(k);
-        const Cmd& c = d.cmds[i];
-        if (c.op == Op::ClipPush || c.op == Op::ClipPop) {
-            for (auto& b : bins) b.push_back(i);
-            continue;
-        }
-        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
-        if (pd.hidden(c, opt.ocgHidden)) continue;
-        int b0 = 0, b1 = nb - 1;
-        if (validBox(d.box(c))) {
-            float pad = 2;
-            if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
-            DevBox bx = xfBox(vp.m, d.box(c));
-            if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
-            if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
-            const float f0 = bx.y0 - pad, f1 = bx.y1 + pad;
-            if (f0 == f0 && f1 == f1) {  // NaN coordinates keep every band
-                b0 = bandOf(f0);
-                b1 = bandOf(f1);
-            }
-        }
-        for (int b = b0; b <= b1; ++b) bins[size_t(b)].push_back(i);
-    }
     int T = std::max(1, opt.threads);
+    auto binRange = [&](size_t from, size_t to, std::vector<std::vector<uint32_t>>& out) {
+        for (size_t k = from; k < to; ++k) {
+            uint32_t i = useIx ? visible[k] : uint32_t(k);
+            const Cmd& c = d.cmds[i];
+            if (c.op == Op::ClipPush || c.op == Op::ClipPop) {
+                for (auto& b : out) b.push_back(i);
+                continue;
+            }
+            if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+            if (pd.hidden(c, opt.ocgHidden)) continue;
+            int b0 = 0, b1 = nb - 1;
+            if (validBox(d.box(c))) {
+                float pad = 2;
+                if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
+                DevBox bx = xfBox(vp.m, d.box(c));
+                if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
+                if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
+                const float f0 = bx.y0 - pad, f1 = bx.y1 + pad;
+                if (f0 == f0 && f1 == f1) {  // NaN coordinates keep every band
+                    b0 = bandOf(f0);
+                    b1 = bandOf(f1);
+                }
+            }
+            for (int b = b0; b <= b1; ++b) out[size_t(b)].push_back(i);
+        }
+    };
+    // Long command lists are binned in consecutive pieces on several threads, and each band then takes the
+    // pieces' lists in order: the same lists as one pass.
+    static constexpr size_t kBinPiece = size_t(1) << 16;
+    const size_t pieces = std::min<size_t>(size_t(T), ncand / kBinPiece);
+    if (pieces < 2) {
+        binRange(0, ncand, bins);
+    } else {
+        std::vector<std::vector<std::vector<uint32_t>>> part(pieces, std::vector<std::vector<uint32_t>>(size_t(nb)));
+        WorkerPool::get().run(int(pieces), [&](int t) {
+            binRange(ncand * size_t(t) / pieces, ncand * size_t(t + 1) / pieces, part[size_t(t)]);
+        });
+        std::atomic<int> nextBin{0};
+        WorkerPool::get().run(int(pieces), [&](int) {
+            for (int b; (b = nextBin.fetch_add(1)) < nb;) {
+                size_t n = 0;
+                for (auto& pc : part) n += pc[size_t(b)].size();
+                std::vector<uint32_t>& out = bins[size_t(b)];
+                out.reserve(n);
+                for (auto& pc : part) {
+                    out.insert(out.end(), pc[size_t(b)].begin(), pc[size_t(b)].end());
+                    std::vector<uint32_t>().swap(pc[size_t(b)]);
+                }
+            }
+        });
+    }
     {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
         std::vector<std::pair<ImageEntry*, float>> jobs;
         struct TileJob { ImageEntry* ie; int denom, tx0, ty0, tx1, ty1; };

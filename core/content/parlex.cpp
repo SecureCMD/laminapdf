@@ -107,7 +107,9 @@ void ParallelLexer::produce() {
             t0 = t1;
         };
         std::unique_ptr<InflatePipe> pipe;
-        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s);
+        // Very large streams are also inflated on several threads: one inflating thread would hold back the
+        // workers that split the text into tokens.
+        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin);
         if (progress_) progress_->add(bytes, stored);
         if (pipe) {
             for (;;) {

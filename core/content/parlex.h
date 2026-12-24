@@ -34,6 +34,9 @@ inline constexpr size_t kContentPipeMin = size_t(1) << 20;
 inline constexpr size_t kContentPipeMin = size_t(8) << 20;
 #endif
 
+// Compressed size from which a piped content stream is also inflated on several threads.
+inline constexpr size_t kContentParallelMin = size_t(32) << 20;
+
 class ParallelLexer {
 public:
     // An operand, of the kind in the parallel 'kinds' array, as the interpreter's (0 number, 1 name, 2 literal

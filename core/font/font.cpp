@@ -392,6 +392,45 @@ std::unordered_map<uint16_t, uint16_t> verticalForms(FT_Face f) {
     return out;
 }
 
+namespace {
+
+// Sets the chord fields of an outline from its verbs and points.
+void measureChords(GlyphOutline& g) {
+    double area = 0, bend = 0;
+    double sx = 0, sy = 0, cx = 0, cy = 0;
+    bool open = false;
+    const auto edge = [&](double x, double y) { area += (y - cy) * (cx + x) * 0.5; cx = x; cy = y; };
+    const auto close = [&] {
+        if (open) edge(sx, sy);
+        open = false;
+    };
+    const float* p = g.pts.data();
+    const float* end = p + g.pts.size();
+    for (uint8_t v : g.verbs) {
+        const int n = Verb(v) == Verb::Cubic ? 6 : Verb(v) == Verb::Close ? 0 : 2;
+        if (p + n > end) return;
+        switch (Verb(v)) {
+            case Verb::Move: close(); sx = cx = p[0]; sy = cy = p[1]; open = true; break;
+            case Verb::Line: edge(p[0], p[1]); break;
+            case Verb::Cubic: {
+                const double ax = cx - 2.0 * p[0] + p[2], ay = cy - 2.0 * p[1] + p[3];
+                const double bx = p[0] - 2.0 * p[2] + p[4], by = p[1] - 2.0 * p[3] + p[5];
+                bend = std::max({bend, std::sqrt(ax * ax + ay * ay), std::sqrt(bx * bx + by * by)});
+                edge(p[4], p[5]);
+                break;
+            }
+            case Verb::Close: close(); cx = sx; cy = sy; break;
+        }
+        p += n;
+    }
+    close();
+    g.chordArea = float(area);
+    g.curveBend = float(bend);
+    g.chordKnown = std::isfinite(g.chordArea) && std::isfinite(g.curveBend);
+}
+
+}  // namespace
+
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
     FT_Face f = FT_Face(face_);
     if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
@@ -410,6 +449,7 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
             out.bbox[1] = std::min(out.bbox[1], out.pts[i + 1]); out.bbox[3] = std::max(out.bbox[3], out.pts[i + 1]);
         }
     }
+    measureChords(out);
 }
 
 float FontProgram::advance(uint32_t code) {

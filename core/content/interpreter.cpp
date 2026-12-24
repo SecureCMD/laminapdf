@@ -672,6 +672,7 @@ private:
     // full), a few bytes per paint where a node-based map took ~60. Matrices: a small direct-mapped table per
     // DL (mat index + 1), which finds repeats without growing with every distinct matrix.
     std::vector<uint32_t> paintSlots_;
+    uint32_t lastPaint_ = UINT32_MAX;
     static constexpr size_t kMatSlots = 512;
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
@@ -772,6 +773,12 @@ private:
     }
 
     uint32_t paintIndex(const Paint& p) {
+        // Paths in a row often share their paint; the table is large on big pages, and each look costs misses.
+        if (lastPaint_ < out_.paints.size() && out_.paints[lastPaint_] == p) return lastPaint_;
+        lastPaint_ = paintLookup(p);
+        return lastPaint_;
+    }
+    uint32_t paintLookup(const Paint& p) {
         if (paintSlots_.size() < (out_.paints.size() + 1) * 2) {  // grow (and rehash) at half full
             std::vector<uint32_t>(std::max<size_t>(64, paintSlots_.size() * 2), 0).swap(paintSlots_);
             const size_t mask = paintSlots_.size() - 1;
@@ -3314,6 +3321,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }
+    for (DL& d : out.dls) compactSettle(d);
     if (cancelled) return false;
     if (opt.compact) compactDL(out);
     return true;

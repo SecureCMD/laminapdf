@@ -1196,6 +1196,7 @@ private:
         Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
         if (em < 0.05f) return;
+        const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         auto pass = [&](bool isStroke) {
             float hw = 0.5f * vpx_;
             if (isStroke) {
@@ -1211,7 +1212,7 @@ private:
                 if (g.verbs.empty()) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
-                    emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
+                    if (!glyphCell(g, G, frob)) emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };
@@ -1231,6 +1232,39 @@ private:
         };
         if (fill) pass(false);
         if (stroke) pass(true);
+    }
+
+    // A glyph inside one pixel whose curves flatten to their chords: the edges would add the integral of x dy
+    // around the outline to the cell right of where they are and take it from the cell itself (each edge adds
+    // its height times where it lies across the cell, and the heights of a closed outline cancel); the
+    // integral is the glyph's, scaled by the determinant.
+    bool glyphCell(const GlyphOutline& g, const Mat& G, float frob) {
+        if (!g.chordKnown || capture_ != kNoCapture) return false;
+        if (!(0.75f * g.curveBend * frob < 0.99f * tol_)) return false;  // flatten() would split a curve
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (int k = 0; k < 4; ++k) {
+            const Pt q = xf(G, g.bbox[k & 1 ? 2 : 0], g.bbox[k & 2 ? 3 : 1]);
+            x0 = std::min(x0, q.x), x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
+        }
+        constexpr float m = 1.f / 64;
+        const float cx = std::floor(x0 - m), cy = std::floor(y0 - m);
+        if (!(cx == std::floor(x1 + m) && cy == std::floor(y1 + m) && cx >= 0.f && cx + 1.f <= float(W_) &&
+              cy >= float(Y0_) && cy + 1.f <= float(Y1_)))
+            return false;
+        const float area = float(double(g.chordArea) * (double(G.a) * G.d - double(G.b) * G.c));
+        if (area == 0.f) return true;
+        const int xi = int(cx), r = int(cy) - Y0_;
+        float* row = &acc_[size_t(r) * S_];
+        row[xi] -= area;
+        row[xi + 1] += area;
+        rmin_ = std::min(rmin_, r);
+        rmax_ = std::max(rmax_, r);
+        uint64_t* bw = &bits_[size_t(r) * nw_];
+        const int b0 = xi >> 4, b1 = (xi + 1) >> 4;
+        bw[b0 >> 6] |= 1ull << (b0 & 63);
+        bw[b1 >> 6] |= 1ull << (b1 & 63);
+        return true;
     }
 
     // ---- images -------------------------------------------------------------------------------

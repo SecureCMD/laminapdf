@@ -235,8 +235,13 @@ struct PaintHash {
         uint64_t h = p.fill * 0x9E3779B97F4A7C15ull ^ p.stroke;
         uint32_t w;
         memcpy(&w, &p.width, 4);
-        return size_t(h ^ (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
-                      uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52);
+        h ^= (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
+             uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52;
+        // Tables index by the low bits: mix the high ones down (fills differing in width alone would collide).
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        return size_t(h);
     }
 };
 
@@ -300,7 +305,8 @@ struct DL {
     Box box(const Cmd& c) const {
         return {{fcx + c.bb[0] * fs, fcy + c.bb[1] * fs, fcx + c.bb[2] * fs, fcy + c.bb[3] * fs}};
     }
-    void growBox(Cmd& c, float by) const {  // by >= 0, in DL units
+    void growBox(Cmd& c, float by) const { growBoxIn(c, by, fs); }
+    static void growBoxIn(Cmd& c, float by, float fs) {  // by >= 0, in DL units; fs: the DL's box step
         if (c.bb[0] > c.bb[2]) return;
         const float kf = std::ceil(by / fs);
         const int k = kf < 65536.f ? int(kf) : 65536;  // also NaN
@@ -483,5 +489,7 @@ inline PathData pathData(const DL& d, const Cmd& c, PathScratch& s) {
 std::pair<size_t, size_t> compactDL(PageDL& pd);
 // Encodes the raw paths added since the last call and reuses the raw buffers (page DL, while interpreting).
 void compactPartial(DL& d);
+// Waits for the batch compactPartial may be encoding on another thread (before the DL is read).
+void compactSettle(DL& d);
 
 }  // namespace leyenda

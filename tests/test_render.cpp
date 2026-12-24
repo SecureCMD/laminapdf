@@ -392,6 +392,34 @@ TEST_CASE("render: text with a substituted standard font") {
     CHECK_EQ(marks, 0);
 }
 
+TEST_CASE("render: glyphs smaller than a pixel keep their ink wherever they fall") {
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // 100 glyphs of about 2/3 px, each inside one pixel (offset 0.15) or across a pixel edge (offset 0.6): the
+    // same ink either way.
+    auto page = [&](double dx) {
+        std::string c = "BT /F1 1.2 Tf ";
+        for (int j = 0; j < 10; ++j)
+            for (int i = 0; i < 10; ++i)
+                c += "1 0 0 1 " + std::to_string(10 + 8 * i + dx) + " " + std::to_string(10 + 8 * j + dx) + " Tm (o) Tj ";
+        return onePage(c + "ET", res);
+    };
+    auto ink = [](const Rendered& r) {
+        long n = 0;
+        for (uint32_t p : r.px) n += 255 - R(p);
+        return n;
+    };
+    Rendered in = render(page(0.15)), across = render(page(0.6));
+    CHECK(in.st.glyphsDrawn >= 100);
+    const long a = ink(in), b = ink(across);
+    CHECK(a > 500);
+    CHECK(std::abs(a - b) * 50 < a);  // within 2 %
+    // Inside one pixel, all of a glyph's ink is in that pixel.
+    long inCells = 0;
+    for (int j = 0; j < 10; ++j)
+        for (int i = 0; i < 10; ++i) inCells += 255 - R(in.at(10 + 8 * i, 100 - (10 + 8 * j) - 1));
+    CHECK_EQ(inCells, a);
+}
+
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
     const std::string res =
         "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";

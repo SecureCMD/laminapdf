@@ -81,8 +81,9 @@ void ParallelLexer::produce() {
             }
         }
         std::unique_lock<std::mutex> lk(mu_);
-        // Not too far ahead of the interpreter, unless it waits for a chunk further on.
-        cv_.wait(lk, [&] { return stop_ || chunks_.size() < ahead_ || produced_ <= demand_; });
+        // Not too far ahead of where the interpreter reads (it may keep chunks before that: see release),
+        // unless it waits for a chunk further on.
+        cv_.wait(lk, [&] { return stop_ || produced_ < std::max(first_, reading_) + ahead_ || produced_ <= demand_; });
         if (stop_) return false;
         chunks_.push_back(std::move(c));
         ++produced_;
@@ -361,6 +362,10 @@ void ParallelLexer::lex(Chunk& ch, size_t) {
 
 ParallelLexer::Chunk* ParallelLexer::waitFor(size_t index, bool lexed) {
     std::unique_lock<std::mutex> lk(mu_);
+    if (index > reading_) {
+        reading_ = index;
+        cv_.notify_all();
+    }
     if (index > demand_ && index >= produced_) {
         demand_ = index;
         cv_.notify_all();
@@ -443,14 +448,6 @@ bool ParallelLexer::copy(uint64_t at, size_t want, std::vector<uint8_t>& out) {
 }
 
 bool ParallelLexer::more(uint64_t at) { return find(at, false) != nullptr; }
-
-void ParallelLexer::keepMore(size_t n) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        ahead_ += n;
-    }
-    cv_.notify_all();
-}
 
 void ParallelLexer::release(uint64_t at) {
     std::lock_guard<std::mutex> lk(mu_);

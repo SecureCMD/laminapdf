@@ -102,9 +102,6 @@ public:
     bool more(uint64_t at);
     // Chunks entirely before 'at' are no longer needed.
     void release(uint64_t at);
-    // The interpreter keeps up to 'n' more chunks after it has read them (segments still being interpreted):
-    // the producer may hold that many more.
-    void keepMore(size_t n);
     // Stops the threads; the counters below are final then.
     void finish();
 
@@ -135,6 +132,7 @@ private:
     size_t produced_ = 0;   // chunks sealed so far
     size_t next_ = 0;       // next chunk for a worker
     size_t demand_ = 0;     // a chunk the interpreter waits for
+    size_t reading_ = 0;    // the furthest chunk the interpreter has asked for
     size_t ahead_ = 0;      // chunks the producer may hold before the interpreter takes them
     bool done_ = false;     // the last chunk is sealed
     bool stop_ = false;

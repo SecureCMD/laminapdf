@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -1491,6 +1492,34 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(20, 50), 255, 0, 0));
     CHECK(near(r.at(80, 50), 0, 0, 255));
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
+}
+
+TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of what it covers") {
+    // Cells of 3 px, black on their left half and white on the right, turned 30 degrees: each pixel is compared
+    // with the share of it the black halves cover, from 16 x 16 samples of the exact stripes.
+    const double cell = 3, c = std::cos(M_PI / 6), s = std::sin(M_PI / 6);
+    char m[96];
+    std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * cell / 10, s * cell / 10, -s * cell / 10, c * cell / 10);
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [" + std::string(m) + "] /Resources << >>",
+                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")}));
+    CHECK(r.ok);
+    double err = 0;
+    int n = 0;
+    for (int j = 10; j < 90; ++j)
+        for (int i = 10; i < 90; ++i) {
+            int black = 0;
+            for (int b = 0; b < 16; ++b)
+                for (int a = 0; a < 16; ++a) {
+                    const double x = i + (a + 0.5) / 16, y = 100 - (j + (b + 0.5) / 16);  // user space
+                    const double u = (c * x + s * y) / cell;                              // in cells
+                    black += u - std::floor(u) < 0.5;
+                }
+            err += std::fabs(G(r.at(i, j)) - 255.0 * (1 - black / 256.0));
+            ++n;
+        }
+    CHECK(err / n < 6);  // a tile at device resolution, filtered at one point per pixel: about 24
 }
 
 TEST_CASE("render: a tiling pattern that draws itself ends") {

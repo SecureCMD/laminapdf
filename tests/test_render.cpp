@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -1497,7 +1498,7 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
 TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of what it covers") {
     // Cells of 3 px, black on their left half and white on the right, turned 30 degrees: each pixel is compared
     // with the share of it the black halves cover, from 16 x 16 samples of the exact stripes.
-    const double cell = 3, c = std::cos(M_PI / 6), s = std::sin(M_PI / 6);
+    const double cell = 3, c = std::cos(std::numbers::pi / 6), s = std::sin(std::numbers::pi / 6);
     char m[96];
     std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * cell / 10, s * cell / 10, -s * cell / 10, c * cell / 10);
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",

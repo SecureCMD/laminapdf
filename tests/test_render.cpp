@@ -554,6 +554,33 @@ TEST_CASE("render: thread count does not change the output") {
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: a long command list gives the same output on one thread and on several") {
+    // Overlapping fills in changing colours, with clips in between: any change of order in a band shows.
+    std::string content = "q ";
+    char buf[96];
+    for (int i = 0; i < 140000; ++i) {
+        if (i % 20000 == 19999) {
+            snprintf(buf, sizeof buf, "Q q %d %d 60 70 re W n ", (i / 20000) * 5, (i / 20000) * 3);
+            content += buf;
+        }
+        snprintf(buf, sizeof buf, "%.2f %.2f %.2f rg %d %d %d %d re f ", (i % 7) / 7.0, (i % 11) / 11.0,
+                 (i % 13) / 13.0, (i * 37) % 97, (i * 53) % 89, 1 + i % 9, 1 + i % 5);
+        content += buf;
+    }
+    content += "Q";
+    for (bool index : {true, false}) {
+        RenderSetup one, many;
+        one.threads = 1;
+        many.threads = 8;
+        one.index = many.index = index;
+        one.width = many.width = 333;
+        Rendered a = render(onePage(content), one);
+        Rendered b = render(onePage(content), many);
+        CHECK(a.ok);
+        CHECK(a.px == b.px);
+    }
+}
+
 TEST_CASE("render: buffers reused across frames of different sizes keep the output") {
     std::string content = "0.2 w ";
     for (int i = 0; i < 40; ++i)

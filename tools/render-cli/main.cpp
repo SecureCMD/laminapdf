@@ -191,9 +191,11 @@ static int run(int argc, char** argv) {
 
     const Viewport vp = fitViewport(pd, pg.rotate, width, zoom);
     PageIndex index;
+    auto ti = clk::now();
     buildIndex(pd, index);
+    const double indexMs = msSince(ti);
     std::vector<uint32_t> px(size_t(vp.w) * vp.h);
-    std::vector<double> runs;
+    std::vector<double> runs, bins;
     RasterStats st;
     Separations seps;
     const bool simulate = overprint && pd.overprint;
@@ -210,11 +212,15 @@ static int run(int argc, char** argv) {
         if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
         else rasterize(pd, vp, px.data(), ropt, &st, &index);
         runs.push_back(msSince(ts));
+        bins.push_back(st.binMs);
     }
     std::sort(runs.begin(), runs.end());
+    std::sort(bins.begin(), bins.end());
 
-    printf("page %d/%zu  %dx%d px  open %.1f ms  interpret %.1f ms  compact %.1f ms  raster min %.2f median %.2f ms\n",
-           page, doc->pageCount(), vp.w, vp.h, openMs, interpMs, compactMs, runs.front(), runs[runs.size() / 2]);
+    printf("page %d/%zu  %dx%d px  open %.1f ms  interpret %.1f ms  compact %.1f ms  index %.1f ms  raster min %.2f "
+           "median %.2f ms (binning %.2f)\n",
+           page, doc->pageCount(), vp.w, vp.h, openMs, interpMs, compactMs, indexMs, runs.front(), runs[runs.size() / 2],
+           bins[bins.size() / 2]);
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);

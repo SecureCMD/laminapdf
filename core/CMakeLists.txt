@@ -8,6 +8,7 @@ add_library(leyenda_core STATIC
   syntax/document.cpp
   syntax/filters.cpp
   syntax/inflate_par.cpp
+  syntax/inflate_serial.cpp
   syntax/inflate_copy.cpp
   syntax/inflate_copy_neon.cpp
   syntax/inflate_copy_sse41.cpp

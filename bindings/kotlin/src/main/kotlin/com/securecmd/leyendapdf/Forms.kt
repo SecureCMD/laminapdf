@@ -162,7 +162,7 @@ enum class FontType {
  * @property subset the name has a subset prefix ("ABCDEF+"): only the glyphs used are embedded
  * @property composite a Type0 font
  * @property embedded the font program is in the file; always for Type3 fonts
- * @property substitute not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"
+ * @property substitute not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"
  * @property substituteAvailable the substitute was found in the context's font folder; when not, the font's text
  *   is not drawn
  * @property encoding "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom" for an encoding

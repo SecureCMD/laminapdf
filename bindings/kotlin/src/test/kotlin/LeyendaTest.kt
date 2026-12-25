@@ -1119,7 +1119,7 @@ private fun testFonts(ctx: Context) {
         check(f.size == 5, "fonts ${f.size}")
         if (f.size == 5) {
             check(f[0].name == "Arial" && f[0].subset && !f[0].embedded && f[0].type == FontType.TRUETYPE &&
-                f[0].substitute == "LiberationSans-Regular" && !f[0].substituteAvailable && f[0].page == 0, "font 0 ${f[0]}")
+                f[0].substitute == "texgyreheros-regular" && !f[0].substituteAvailable && f[0].page == 0, "font 0 ${f[0]}")
             check(f[1].name == "Courier-Bold" && f[1].substitute == "LiberationMono-Bold" &&
                 f[1].encoding == "WinAnsiEncoding", "font 1 ${f[1]}")
             check(f[2].type == FontType.TYPE3 && f[2].embedded && f[2].substitute == "" && f[2].encoding == "custom" &&

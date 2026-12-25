@@ -283,6 +283,10 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     }
     std::string nm = code < 256 ? names_[code] : std::string();
     if (substituted_) {  // our substitute is a Unicode TrueType font
+        if (nm == ".notdef") {  // the base encoding's glyph for the code (a space mapped to .notdef still spaces)
+            nm = baseName(baseEnc_ ? baseEnc_ : 2, code);
+            if (nm.empty()) return 0;
+        }
         uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
         if (!u) u = code;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
@@ -529,16 +533,32 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
                                  ((flags & 2) && !has("sans")));
     const bool bold = has("bold") || has("black") || has("heavy");
     const bool italic = has("italic") || has("oblique") || (flags & 64);
-    return std::string(mono ? "LiberationMono" : serif ? "LiberationSerif" : "LiberationSans") + "-" +
-           (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
+    if (mono)
+        return std::string("LiberationMono-") + (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
+    const bool narrow = !serif && (has("narrow") || has("condensed") || has("cond"));
+    return std::string(serif ? "texgyretermes-" : narrow ? "texgyreheroscn-" : "texgyreheros-") +
+           (bold && italic ? "bolditalic" : bold ? "bold" : italic ? "italic" : "regular");
+}
+
+// The Liberation font of a substitute's style, for a font folder without the preferred one.
+static std::string liberationFallback(const std::string& name) {
+    const bool serif = name.rfind("texgyretermes-", 0) == 0;
+    const size_t dash = name.find('-');
+    const std::string st = dash == std::string::npos ? "regular" : name.substr(dash + 1);
+    return std::string(serif ? "LiberationSerif-" : "LiberationSans-") +
+           (st == "bolditalic" ? "BoldItalic" : st == "bold" ? "Bold" : st == "italic" ? "Italic" : "Regular");
 }
 
 const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std::string& name) {
     auto& buf = subst_[name];
     if (!buf) {
         buf = std::make_shared<std::vector<uint8_t>>();
-        std::ifstream in(substituteDir_ + "/" + name + ".ttf", std::ios::binary);
-        buf->assign(std::istreambuf_iterator<char>(in), {});
+        for (const char* ext : {".otf", ".ttf"}) {
+            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary);
+            buf->assign(std::istreambuf_iterator<char>(in), {});
+            if (!buf->empty()) break;
+        }
+        if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));
     }
     return buf;
 }
@@ -695,10 +715,15 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
-        if (be == 0 && (P.truetype_ || !prog) && !P.symbolic_) be = 1;  // non-embedded/TrueType default: WinAnsi-like
+        // No base encoding: TrueType reads WinAnsi-like; a non-embedded Type 1 has its built-in encoding, the
+        // StandardEncoding of the Latin standard fonts (9.6.5).
+        if (be == 0 && !P.symbolic_) be = P.truetype_ ? 1 : !prog ? 2 : 0;
         if (be)
             for (uint32_t c = 0; c < 256; ++c)
-                if (P.names_[c].empty()) P.names_[c] = baseName(be, c);
+                if (P.names_[c].empty()) {
+                    P.names_[c] = baseName(be, c);
+                    if (be == 2 && c >= 0x20 && P.names_[c].empty()) P.names_[c] = ".notdef";  // unused: nothing drawn
+                }
     }
     FT_Face face = nullptr;
     if (prog) {

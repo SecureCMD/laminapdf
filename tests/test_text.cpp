@@ -1099,7 +1099,7 @@ TEST_CASE("rtl: left-to-right pages keep their text") {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char x : s) h = (h ^ x) * 1099511628211ull;
     std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
-    CHECK_EQ(std::string(b), "bd7363597ae4aab6");  // the output of this page, which must not change
+    CHECK_EQ(std::string(b), "b35826883dfaf3c1");  // the output of this page, which must not change
     lp_text_close(t);
 }
 

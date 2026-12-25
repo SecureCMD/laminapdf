@@ -265,6 +265,39 @@ TEST_CASE("render: a shape drawn twice over itself is drawn once") {
     CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
 }
 
+TEST_CASE("render: clips meeting or repeated inside a pixel") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // The same diamond clip set 20 times over itself, then a fill: as with the clip set once.
+    const std::string diamond = "50.3 10.2 m 90.1 50.3 l 50.3 90.4 l 10.2 50.3 l h W n ";
+    std::string many;
+    for (int i = 0; i < 20; ++i) many += diamond;
+    const std::string once = onePage(diamond + "0 g 0 0 100 100 re f");
+    const std::string repeated = onePage(many + "0 g 0 0 100 100 re f");
+    Rendered a = render(once), b = render(repeated), c = render(repeated, plain);
+    int worst = 0, plainWorst = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            worst = std::max(worst, std::abs(R(a.at(x, y)) - R(b.at(x, y))));
+            plainWorst = std::max(plainWorst, std::abs(R(a.at(x, y)) - R(c.at(x, y))));
+        }
+    CHECK(worst <= 2);
+    CHECK(plainWorst > 40);  // each edge pixel taken to the 20th power
+    // Two fills, each in one of two triangle clips sharing the diagonal: no seam along it.
+    const std::string halves = onePage(
+        "q 0 0 m 100 0 l 0 100 l h W n 0 g 0 0 100 100 re f Q "
+        "q 100 0 m 100 100 l 0 100 l h W n 0 g 0 0 100 100 re f Q");
+    Rendered h = render(halves), hp = render(halves, plain);
+    int lightest = 0, plainLightest = 0;
+    for (int y = 5; y < 95; ++y)
+        for (int x = 5; x < 95; ++x) {
+            lightest = std::max(lightest, R(h.at(x, y)));
+            plainLightest = std::max(plainLightest, R(hp.at(x, y)));
+        }
+    CHECK(lightest <= 3);
+    CHECK(plainLightest > 40);
+}
+
 TEST_CASE("render: one shape per pixel draws exactly as the plain blend") {
     RenderSetup plain;
     plain.sharedEdges = false;

@@ -31,6 +31,27 @@
 
 namespace leyenda {
 
+// The crop box as shown: its part inside the media box (14.11.2); the media box when they do not overlap.
+// A page box as read: any two opposite corners (PDF 7.9.5), lower left first. One with no area, or not finite,
+// is ignored: the box keeps what it had (inherited, or the default).
+static void usableBox(double* b, double* out) {
+    if (b[0] > b[2]) std::swap(b[0], b[2]);
+    if (b[1] > b[3]) std::swap(b[1], b[3]);
+    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || !std::isfinite(b[2] - b[0]) || !std::isfinite(b[3] - b[1])) return;
+    for (int k = 0; k < 4; ++k) out[k] = b[k];
+}
+
+static void cropToMedia(double* box, const double* media) {
+    const double x0 = std::max(box[0], media[0]), y0 = std::max(box[1], media[1]);
+    const double x1 = std::min(box[2], media[2]), y1 = std::min(box[3], media[3]);
+    if (x0 < x1 && y0 < y1) {
+        box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
+    } else {
+        for (int k = 0; k < 4; ++k) box[k] = media[k];
+    }
+}
+
+
 namespace {
 
 constexpr uint32_t kMaxObjects = 50'000'000;
@@ -638,6 +659,15 @@ bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec, 
             break;
         }
         if (first < 0 || count < 0) return false;
+        if (first == 1 && count > 0) {  // "1 n" whose first entry is object 0's: written one off, it starts at 0
+            Parser pk = ps;
+            pk.skipWs();
+            static constexpr char kFree0[] = "0000000000 65535 f";
+            if (size_t(end - pk.p) >= sizeof kFree0 - 1 && memcmp(pk.p, kFree0, sizeof kFree0 - 1) == 0) {
+                first = 0;
+                if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
+            }
+        }
         const int64_t limit = objectLimit(size_), last = first < limit ? first + std::min(count, limit - first) : limit;  // entries kept
         if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count; ++k) {
@@ -1439,6 +1469,12 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     }
     const Obj kept = own(*eo, 0);
     auto sec = StandardSecurity::open(prm, password);
+    if (!sec && prm.v >= 4 && prm.stm == StandardSecurity::None && prm.str == StandardSecurity::None) {
+        // Strings and streams left unencrypted (Identity), only the attached files locked: the document opens,
+        // its attachments stay closed without the password.
+        attachmentsLocked_ = true;
+        return true;
+    }
     if (!sec) {
         err = "password required";
         return false;
@@ -2146,12 +2182,12 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
             if (!d->get(key)) return;
             const Obj a = scratchResolve(*d->get(key));
             if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
+                double b[4];
                 for (int k = 0; k < 4; ++k) {
                     const Obj& v = a.a->v[size_t(k)];
-                    outBox[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
+                    b[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
                 }
-                if (outBox[0] > outBox[2]) std::swap(outBox[0], outBox[2]);
-                if (outBox[1] > outBox[3]) std::swap(outBox[1], outBox[3]);
+                usableBox(b, outBox);
             }
         };
         readBox("MediaBox", m);
@@ -2200,6 +2236,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
         double box[4];
         memcpy(box, m, sizeof(m));
         readBox("CropBox", box);
+        cropToMedia(box, m);
         out.page = self;
         out.res = res;
         out.resKind = resKind;
@@ -2302,13 +2339,12 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
             if (!d->get(key)) return;
             Obj a = get(d, key);
             if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
+                double b[4];
                 for (int i = 0; i < 4; ++i) {
                     const Obj& v = a.a->v[size_t(i)];
-                    outBox[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
+                    b[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
                 }
-                // Any two opposite corners (PDF 7.9.5): lower left first.
-                if (outBox[0] > outBox[2]) std::swap(outBox[0], outBox[2]);
-                if (outBox[1] > outBox[3]) std::swap(outBox[1], outBox[3]);
+                usableBox(b, outBox);
             }
         };
         readBox("MediaBox", m);
@@ -2338,6 +2374,7 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
                 double box[4];
                 memcpy(box, m, sizeof(m));
                 readBox("CropBox", box);
+                cropToMedia(box, m);
                 if (lazy) {
                     PageEntry e;
                     e.page = self;

@@ -1099,7 +1099,7 @@ TEST_CASE("rtl: left-to-right pages keep their text") {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char x : s) h = (h ^ x) * 1099511628211ull;
     std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
-    CHECK_EQ(std::string(b), "bd7363597ae4aab6");  // the output of this page, which must not change
+    CHECK_EQ(std::string(b), "b35826883dfaf3c1");  // the output of this page, which must not change
     lp_text_close(t);
 }
 
@@ -1271,4 +1271,26 @@ TEST_CASE("text: Type0 font not embedded, with Identity-H and with a UCS-2 CMap"
     };
     CHECK(ink(80, 106) > 20);   // Ωμ
     CHECK(ink(180, 206) > 20);  // αβ
+}
+
+TEST_CASE("text: a non-embedded ZapfDingbats reads as its Unicode dingbats") {
+    // Codes by the font's own encoding (4 is the heavy check mark, l the black circle), and a glyph name of
+    // its own through Differences.
+    const std::string zd = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >> /F2 << /Type /Font "
+                           "/Subtype /Type1 /BaseFont /ZapfDingbats /Encoding << /Differences [65 /a71] >> >> >>";
+    Doc d(pages({"BT /F1 20 Tf 50 700 Td (4l) Tj /F2 20 Tf (A) Tj ET"}, zd));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    CHECK_EQ(all(t), std::string("\xE2\x9C\x94\xE2\x97\x8F\xE2\x97\x8F"));
+    lp_text_close(t);
+}
+
+TEST_CASE("text: a non-embedded Symbol font reads as its Greek and mathematical characters") {
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    Doc d(pages({"BT /F1 20 Tf 50 700 Td (abW\\042\\245\\341) Tj ET"}, sym));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    // alpha beta Omega, for all, infinity, left angle bracket
+    CHECK_EQ(all(t), std::string("\xCE\xB1\xCE\xB2\xCE\xA9\xE2\x88\x80\xE2\x88\x9E\xE2\x9F\xA8"));
+    lp_text_close(t);
 }

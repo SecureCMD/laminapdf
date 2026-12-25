@@ -38,6 +38,13 @@ void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, 
     else l.push_back({kGlyphs, gi, 1, Mat{}});
 }
 
+void TextSink::appendPage(std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap) {
+    if (!o || o->lists_.empty() || o->lists_[0].empty()) return;
+    if (lists_.empty()) lists_.resize(1);
+    lists_[0].push_back({kPart, uint32_t(parts_.size()), 0, Mat{}});
+    parts_.push_back({std::move(o), std::move(fontMap)});
+}
+
 void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, int32_t mcid) {
     if (sub >= lists_.size() || lists_[sub].empty()) return;  // a form without text
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
@@ -45,12 +52,18 @@ void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, i
 }
 
 void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
-                           std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const {
+                           std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden,
+                           const std::vector<uint16_t>* fontMap) const {
     auto isHidden = [hidden](uint16_t ocg) { return hidden && ocg && ocg <= hidden->size() && (*hidden)[ocg - 1]; };
     if (dl >= lists_.size() || depth > 32) return;
     const bool ident = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0;
     const float sc = float(m.scale());
     for (const Entry& e : lists_[dl]) {
+        if (e.sub == kPart) {
+            const Part& pt = parts_[e.a];
+            pt.sink->flattenList(0, m, depth, mcid, out, uni, hidden, &pt.fontMap);
+            continue;
+        }
         if (e.sub != kGlyphs) {
             if (!isHidden(e.ocg)) flattenList(e.sub, e.m.mul(m), depth + 1, depth ? mcid : e.mcid, out, uni, hidden);
             continue;
@@ -59,6 +72,7 @@ void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, s
             if (isHidden(glyphs_[i].ocg)) continue;
             Glyph g = glyphs_[i];
             if (depth) g.mcid = mcid;
+            if (fontMap) g.font = g.font < fontMap->size() ? (*fontMap)[g.font] : 0;
             g.u = uint32_t(uni.size());
             uni.insert(uni.end(), uni_.begin() + glyphs_[i].u, uni_.begin() + glyphs_[i].u + g.nu);
             if (!ident) {
@@ -83,6 +97,7 @@ void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, cons
 size_t TextSink::bytes() const {
     size_t b = glyphs_.capacity() * sizeof(Glyph) + uni_.capacity() * sizeof(char32_t);
     for (auto& l : lists_) b += l.capacity() * sizeof(Entry);
+    for (const Part& p : parts_) b += p.sink->bytes() + p.fontMap.capacity() * sizeof(uint16_t);
     return b;
 }
 

@@ -48,6 +48,14 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
 size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
                    const std::function<bool(const uint8_t*, size_t)>& onPiece,
                    const std::function<void(size_t)>& consumed = nullptr);
+// flateChunks' decoding of raw deflate data from in + skip, for well-formed data only: on bad or truncated data
+// it stops with 'finished' false, having delivered only the stream's first bytes (whole pieces); 'finished' is
+// true at the end of the final block or when onPiece stopped it. Returns the number of bytes delivered.
+size_t inflateSerial(const uint8_t* in, size_t n, size_t skip, size_t piece,
+                     const std::function<bool(const uint8_t*, size_t)>& onPiece,
+                     const std::function<void(size_t)>& consumed, bool& finished);
+// 0: flateChunks uses zlib alone (for tests comparing the two).
+extern int g_inflateSerial;
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread

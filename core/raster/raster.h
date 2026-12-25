@@ -27,6 +27,9 @@ struct RasterOptions {
     // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
     // false = 1 px with width-proportional alpha.
     bool thinFull = true;
+    // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
+    // leave no seam (false: each shape blended on its own by its coverage, a little faster).
+    bool sharedEdges = true;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;

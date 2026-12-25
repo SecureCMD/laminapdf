@@ -3,6 +3,7 @@
 // Display list: the immutable, resolution-independent result of interpreting a page.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -62,10 +63,11 @@ struct Paint {
     uint8_t blend = 0, pad = 0;    // BlendMode
     uint16_t dash = 0;             // 0 = solid, else 1 + index into PageDL::dashes
     uint16_t fillShade = 0, strokeShade = 0;  // shading pattern: 1 + index into PageDL::shadings (0 = colour)
+    uint16_t pen = 0;  // stroke under a non-uniform transform: 1 + index into PageDL::pens (0 = round pen)
     bool operator==(const Paint& o) const {
         return fill == o.fill && stroke == o.stroke && width == o.width && miter == o.miter && cap == o.cap &&
                join == o.join && blend == o.blend && dash == o.dash && fillShade == o.fillShade &&
-               strokeShade == o.strokeShade;
+               strokeShade == o.strokeShade && pen == o.pen;
     }
 };
 
@@ -168,9 +170,66 @@ struct DashPattern {
 
 // How far a stroke reaches beyond its centre line, in units of the half width: miter joins up to
 // the miter limit, square caps sqrt(2) at the corners.
-inline float strokeReach(const Paint& p) {
+// 'sharpest': the largest miter ratio the path's joins need (miterRatio), when known; beyond 100 the limit
+// alone would make boxes needlessly large.
+inline float strokeReach(const Paint& p, float sharpest = 0.f) {
     float r = p.cap == 2 ? 1.4143f : 1.f;
-    return p.join == 0 ? std::max(r, std::min(p.miter, 100.f)) : r;
+    return p.join == 0 ? std::max(r, std::min(p.miter, std::max(100.f, sharpest))) : r;
+}
+
+// The largest miter ratio (miter length / line width) among the joins of a path, from its points (curve control
+// points give the tangents at their ends). 1 / sin(angle / 2) = 2 / |d1 + d2| for unit directions d1 into and d2
+// out of the vertex, exact even for the sharpest turns.
+inline float miterRatio(const uint8_t* verbs, size_t nv, const float* pts) {
+    float worst = 1.f;
+    std::vector<float> sub;  // the current subpath's distinct points, x y
+    auto joins = [&](bool closed) {
+        const size_t n = sub.size() / 2;
+        if (n < 3 && !(closed && n >= 2)) return;
+        auto at = [&](size_t i) { return std::pair<float, float>{sub[2 * (i % n)], sub[2 * (i % n) + 1]}; };
+        const size_t first = closed ? 0 : 1, last = closed ? n : n - 1;
+        for (size_t i = first; i < last; ++i) {
+            auto [ax, ay] = at(i + n - 1);
+            auto [px, py] = at(i);
+            auto [bx, by] = at(i + 1);
+            float d1x = px - ax, d1y = py - ay, d2x = bx - px, d2y = by - py;
+            const float l1 = std::hypot(d1x, d1y), l2 = std::hypot(d2x, d2y);
+            if (!(l1 > 0) || !(l2 > 0)) continue;
+            const float s = std::hypot(d1x / l1 + d2x / l2, d1y / l1 + d2y / l2);
+            worst = std::max(worst, s > 0 ? 2.f / s : 3.4e38f);
+        }
+    };
+    size_t k = 0;
+    auto add = [&](float x, float y) {
+        const size_t n = sub.size();
+        if (n >= 2 && sub[n - 2] == x && sub[n - 1] == y) return;
+        sub.push_back(x);
+        sub.push_back(y);
+    };
+    for (size_t i = 0; i < nv; ++i) {
+        const Verb v = Verb(verbs[i]);
+        if (v == Verb::Move) {
+            joins(false);
+            sub.clear();
+            add(pts[2 * k], pts[2 * k + 1]);
+            ++k;
+        } else if (v == Verb::Line) {
+            add(pts[2 * k], pts[2 * k + 1]);
+            ++k;
+        } else if (v == Verb::Cubic) {
+            for (int j = 0; j < 3; ++j, ++k) add(pts[2 * k], pts[2 * k + 1]);
+        } else {  // Close: back to the start, which joins too
+            if (sub.size() >= 4 && sub[sub.size() - 2] == sub[0] && sub[sub.size() - 1] == sub[1]) {
+                sub.pop_back();
+                sub.pop_back();
+            }
+            joins(true);
+            if (sub.size() >= 2) sub.resize(2);  // the next segment starts where the subpath did
+            else sub.clear();
+        }
+    }
+    joins(false);
+    return worst;
 }
 
 struct PaintHash {
@@ -178,8 +237,13 @@ struct PaintHash {
         uint64_t h = p.fill * 0x9E3779B97F4A7C15ull ^ p.stroke;
         uint32_t w;
         memcpy(&w, &p.width, 4);
-        return size_t(h ^ (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
-                      uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52);
+        h ^= (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
+             uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52 ^ uint64_t(p.pen) << 28;
+        // Tables index by the low bits: mix the high ones down (fills differing in width alone would collide).
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        return size_t(h);
     }
 };
 
@@ -243,7 +307,8 @@ struct DL {
     Box box(const Cmd& c) const {
         return {{fcx + c.bb[0] * fs, fcy + c.bb[1] * fs, fcx + c.bb[2] * fs, fcy + c.bb[3] * fs}};
     }
-    void growBox(Cmd& c, float by) const {  // by >= 0, in DL units
+    void growBox(Cmd& c, float by) const { growBoxIn(c, by, fs); }
+    static void growBoxIn(Cmd& c, float by, float fs) {  // by >= 0, in DL units; fs: the DL's box step
         if (c.bb[0] > c.bb[2]) return;
         const float kf = std::ceil(by / fs);
         const int k = kf < 65536.f ? int(kf) : 65536;  // also NaN
@@ -298,6 +363,9 @@ struct PageDL {
     std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
     DL::Vec<Paint> paints;  // one per distinct paint: may number millions
     std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
+    // Indexed by Paint::pen - 1: the linear part of the transform a line was stroked under, divided by its
+    // scale (Mat::scale): the pen is a circle in user space, drawn through this map.
+    std::vector<std::array<float, 4>> pens;
     std::vector<GroupInfo> groups;          // indexed by Instance Cmd::paint - 1
     std::vector<Shading> shadings;          // Shading cmd b / Paint fill|strokeShade - 1
     std::vector<SoftMask> softMasks;        // indexed by soft-mask ClipPush Cmd::paint
@@ -426,5 +494,18 @@ inline PathData pathData(const DL& d, const Cmd& c, PathScratch& s) {
 std::pair<size_t, size_t> compactDL(PageDL& pd);
 // Encodes the raw paths added since the last call and reuses the raw buffers (page DL, while interpreting).
 void compactPartial(DL& d);
+// Waits for the batch compactPartial may be encoding on another thread (before the DL is read).
+void compactSettle(DL& d);
+// Paths encoded apart (on another thread) for the page DL, then appended to it in order. compactGrid gives the
+// page DL's quantum and origin (false: it is not compacted while interpreting); compactPiece encodes the paths
+// of a DL of raw paths with them (false: coordinates out of range); appendPiece appends the piece's commands
+// (paints and glyphs already as the page's) after the page DL's (false, with nothing done: not possible).
+struct CompactPiece {
+    std::shared_ptr<CompactState> s;
+    DL::Vec<Cmd> cmds;
+};
+bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy);
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out);
+bool appendPiece(DL& d, CompactPiece& p);
 
 }  // namespace leyenda

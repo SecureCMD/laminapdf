@@ -68,10 +68,28 @@ std::string_view lastFilter(Document& doc, const Dict* d) {
 
 // ---------------------------------------------------------------- ImageEntry
 // Decodes a DCT stream at 1/denom, optionally cropped to (cx, cy, cw, ch) in the scaled grid (cw = 0: whole).
-bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {
+namespace {
+// A call that succeeded, or only warned (a stream slightly off the standard still decodes, as elsewhere).
+bool tjOk(tjhandle tj, int rc) { return rc == 0 || tj3GetErrorCode(tj) == TJERR_WARNING; }
+// Where a JPEG stream starts: a few stray bytes (white space after an inline image's ID) may come first.
+size_t jpegStart(const uint8_t* data, size_t size) {
+    for (size_t i = 0; i < 16 && i + 1 < size; ++i)
+        if (data[i] == 0xFF && data[i + 1] == 0xD8) return i;
+    return 0;
+}
+}  // namespace
+
+bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {
+    const size_t at = jpegStart(whole.data(), whole.size());
+    const struct {
+        const uint8_t* p;
+        size_t n;
+        const uint8_t* data() const { return p; }
+        size_t size() const { return n; }
+    } raw{whole.data() + at, whole.size() - at};
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     if (!tj) return false;
-    bool ok = tj3DecompressHeader(tj, raw.data(), raw.size()) == 0;
+    bool ok = tjOk(tj, tj3DecompressHeader(tj, raw.data(), raw.size()));
     tjscalingfactor sf{1, denom};
     ok = ok && tj3SetScalingFactor(tj, sf) == 0;
     int jw = tj3Get(tj, TJPARAM_JPEGWIDTH), jh = tj3Get(tj, TJPARAM_JPEGHEIGHT);
@@ -90,7 +108,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, 
         const uint32_t inv = jpegInvert_ ? 255u : 0u;
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
-            ok = tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK) == 0;
+            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
             // In PDF the samples are ink amounts as decoded, whatever the Adobe marker says; Photoshop-style
             // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
@@ -113,12 +131,12 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, 
         } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && cs->kind != CSKind::Gray) {
             // Separation, ICC gray, ...: one table over the 256 codes.
             std::vector<uint8_t> buf(size_t(ow) * oh);
-            ok = tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY) == 0;
+            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
             uint32_t lut[256];
             for (int v = 0; v < 256; ++v) { float f = float(int(inv) ^ v) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
             for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
         } else {
-            ok = tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA) == 0;
+            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
             if (ok && jpegInvert_)
                 for (uint32_t& q : out.px) q ^= 0x00ffffffu;
             if (ok && (jcs != TJCS_GRAY || color_->planeIndex() >= 0)) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
@@ -544,13 +562,16 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         auto mn = [&](const char* k, double def) { const Obj* o = ms->dict->get(k); return o ? doc.resolve(*o).num(def) : def; };
         me.w = int(mn("Width", 0)); me.h = int(mn("Height", 0));
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
+        me.jpx_ = lastFilter(doc, ms->dict) == "JPXDecode";
         me.stencil = explicitMask;
         ImageLevel ml;
         // The mask at this level's resolution: on the same grid (box-filtered alike) when it has the image's size,
-        // else the finest power of two that stays at least as fine (nearest-sampled below).
+        // else the finest power of two that stays at least as fine (nearest-sampled below). Coded masks (JPEG,
+        // JPEG 2000) are decoded whole.
+        const bool coded = me.jpeg_ || me.jpx_;
         int mf = 1;
-        if (me.w == w && me.h == h && !me.jpeg_) mf = std::max(1, int(std::lround(1.f / out.scale)));
-        else if (!me.jpeg_)
+        if (me.w == w && me.h == h && !coded) mf = std::max(1, int(std::lround(1.f / out.scale)));
+        else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
         if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
         auto maskAt = [&](int mx, int my) {
@@ -597,7 +618,13 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             if (so.t == ObjType::Strm) applyAlpha(so.s, false);
         } else if (const Obj* mk = d->get("Mask")) {
             Obj mo = doc.resolve(*mk);
-            if (mo.t == ObjType::Strm) applyAlpha(mo.s, true);  // colour-key arrays not handled
+            // A stencil mask; one written without /ImageMask true is a grey image, read as a soft mask (as
+            // other readers do). Colour-key arrays are not handled.
+            if (mo.t == ObjType::Strm) {
+                const Obj* im = mo.s->dict->get("ImageMask");
+                const Obj iv = im ? doc.resolve(*im) : Obj();
+                applyAlpha(mo.s, iv.t == ObjType::Bool && iv.b);
+            }
         }
     }
     (void)boolean;
@@ -764,10 +791,15 @@ size_t ImageStore::bytes() const {
 }
 
 bool jpegInfo(const uint8_t* data, size_t size, int& width, int& height, int& components, bool& inverted) {
+    if (data) {
+        const size_t at = jpegStart(data, size);
+        data += at;
+        size -= at;
+    }
     if (!data || size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     if (!tj) return false;
-    bool ok = tj3DecompressHeader(tj, data, size) == 0;
+    bool ok = tjOk(tj, tj3DecompressHeader(tj, data, size));
     width = tj3Get(tj, TJPARAM_JPEGWIDTH), height = tj3Get(tj, TJPARAM_JPEGHEIGHT);
     const int cs = tj3Get(tj, TJPARAM_COLORSPACE);
     ok = ok && width > 0 && height > 0 && cs >= 0;
@@ -779,7 +811,7 @@ bool jpegInfo(const uint8_t* data, size_t size, int& width, int& height, int& co
         const int ow = TJSCALED(width, sf), oh = TJSCALED(height, sf);
         const int pf = components == 1 ? TJPF_GRAY : components == 4 ? TJPF_CMYK : TJPF_RGB;
         std::vector<uint8_t> px(size_t(ow) * size_t(oh) * size_t(tjPixelSize[pf]));
-        ok = ok && tj3Decompress8(tj, data, size, px.data(), 0, pf) == 0;
+        ok = ok && tjOk(tj, tj3Decompress8(tj, data, size, px.data(), 0, pf));
     }
     tj3Destroy(tj);
     // An Adobe APP14 marker: its CMYK is stored inverted.

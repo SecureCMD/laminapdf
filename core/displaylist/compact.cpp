@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 #include "displaylist/display_list.h"
 #include "cpu/per_thread.h"
@@ -171,6 +172,20 @@ struct CompactState {
     size_t used = 0;
     size_t dedup = 0, chunked = 0;
     std::vector<uint32_t> subStart, subPt;
+    // The batch being encoded on its own thread while the interpreter goes on (compactPartial): copies of its
+    // commands, written back over cmds [batchFrom, ...) once it ends, and the raw buffers it reads. While it
+    // runs, the encoder fields above are its own.
+    std::thread job;
+    DL::Vec<Cmd> batch;
+    DL::Vec<uint8_t> batchVerbs;
+    DL::Vec<float> batchPts;
+    uint32_t batchFrom = 0;
+    CompactState() = default;
+    CompactState(const CompactState&) = delete;
+    CompactState& operator=(const CompactState&) = delete;
+    ~CompactState() {
+        if (job.joinable()) job.join();
+    }
 };
 
 namespace {
@@ -204,15 +219,16 @@ void rangeOf(const DL& d, uint32_t from, uint32_t to, float& mx, float& my, floa
     if (!(ext < 1e30f)) ext = 1e30f;
 }
 
-// Encodes the raw paths of cmds [s.done, end) into s.g.
-void encodeRange(DL& d, CompactState& s) {
+// Encodes the raw paths of cmds [0, n), whose verbs and points are in 'verbs' and 'pts', into s.g. fs: the DL's
+// box step. Reads and writes nothing else of the DL, so that it can run beside the interpreter.
+void encodeCmds(Cmd* cmds, uint32_t n, const uint8_t* verbs, const float* pts, float fs, CompactState& s) {
     const float q = s.q;
     if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0});
-    for (uint32_t ci = s.done; ci < d.cmds.size(); ++ci) {
-        Cmd& c = d.cmds[ci];
+    for (uint32_t ci = 0; ci < n; ++ci) {
+        Cmd& c = cmds[ci];
         if (c.op != Op::Path && c.op != Op::ClipPush) continue;
-        const uint8_t* v = d.verbs.data() + c.a;
-        const float* pt = d.pts.data() + size_t(c.c) * 2;
+        const uint8_t* v = verbs + c.a;
+        const float* pt = pts + size_t(c.c) * 2;
         DL::Vec<uint8_t>& g = s.g;
         s.subStart.clear(); s.subPt.clear();
         uint32_t np = 0;
@@ -288,14 +304,31 @@ void encodeRange(DL& d, CompactState& s) {
         }
         c.a = off;
         c.c = np;
-        d.growBox(c, q);
+        DL::growBoxIn(c, q, fs);
     }
+}
+
+// Encodes the raw paths of cmds [s.done, end) into s.g.
+void encodeRange(DL& d, CompactState& s) {
+    encodeCmds(d.cmds.data() + s.done, uint32_t(d.cmds.size()) - s.done, d.verbs.data(), d.pts.data(), d.fs, s);
     s.done = uint32_t(d.cmds.size());
+}
+
+// Waits for the batch being encoded, if any, and puts its encoded commands in place.
+void settle(DL& d, CompactState& s) {
+    if (!s.job.joinable()) return;
+    s.job.join();
+    std::copy(s.batch.begin(), s.batch.end(), d.cmds.begin() + s.batchFrom);
+    s.done = s.batchFrom + uint32_t(s.batch.size());
+    s.batch.clear();
+    s.batchVerbs.clear();
+    s.batchPts.clear();
 }
 
 // Back to the raw encoding (a batch found coordinates the chosen quantum cannot hold): the encoded paths are
 // decoded in front of the raw tail.
 void undoPartial(DL& d, CompactState& s) {
+    settle(d, s);
     DL t;
     t.geom = std::move(s.g);
     t.geom.insert(t.geom.end(), 4, 0);
@@ -333,8 +366,9 @@ void undoPartial(DL& d, CompactState& s) {
 
 }  // namespace
 
-void compactPartial(DL& d) {
-    if (d.gq != 0 || d.noPartial) return;
+// The page DL's compaction state, created on first use; null when it is not compacted while interpreting.
+static CompactState* pageState(DL& d) {
+    if (d.gq != 0 || d.noPartial) return nullptr;
     if (!d.cs) {
         // page DL: drawn at scale 1, so the quantum is known before the paths are; the origin is the frame
         auto s = std::make_shared<CompactState>();
@@ -342,12 +376,18 @@ void compactPartial(DL& d) {
         const float fx0 = d.fcx - 32768.f * d.fs, fy0 = d.fcy - 32768.f * d.fs;
         const float fext = std::max({std::fabs(fx0), std::fabs(fy0), std::fabs(d.fcx + 32768.f * d.fs),
                                      std::fabs(d.fcy + 32768.f * d.fs)});
-        if (!(fext / s->q < kMaxQuanta)) return;  // a frame this large: compact at the end instead
+        if (!(fext / s->q < kMaxQuanta)) return nullptr;  // a frame this large: compact at the end instead
         s->ox = int32_t(std::floor(fx0 / s->q));
         s->oy = int32_t(std::floor(fy0 / s->q));
         d.cs = std::move(s);
     }
+    return d.cs.get();
+}
+
+void compactPartial(DL& d) {
+    if (!pageState(d)) return;
     CompactState& s = *d.cs;
+    settle(d, s);
     float mx = 1e30f, my = 1e30f, ext = 0;
     rangeOf(d, s.done, uint32_t(d.cmds.size()), mx, my, ext);
     if (!(ext / s.q <= kMaxQuanta)) {  // beyond what this quantum holds: give up on compacting early
@@ -356,9 +396,73 @@ void compactPartial(DL& d) {
         return;
     }
     s.ext = std::max(s.ext, ext);
-    encodeRange(d, s);
-    d.verbs.clear();  // the paths so far live in s.g now; the buffers are reused for the next ones
+    // The batch is encoded on its own thread while the interpreter goes on with fresh buffers (those of the
+    // batch before, reused); settle() puts it in place before the next batch or the end.
+    s.batchFrom = s.done;
+    s.batch.assign(d.cmds.begin() + s.done, d.cmds.end());
+    s.batchVerbs.swap(d.verbs);
+    s.batchPts.swap(d.pts);
+    d.verbs.clear();
     d.pts.clear();
+    CompactState* sp = &s;  // lives as long as the DL holds it, and its destructor waits for the thread
+    const float fs = d.fs;
+    s.job = std::thread([sp, fs] {
+        encodeCmds(sp->batch.data(), uint32_t(sp->batch.size()), sp->batchVerbs.data(), sp->batchPts.data(), fs, *sp);
+    });
+}
+
+bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy) {
+    CompactState* s = pageState(d);
+    if (!s) return false;
+    q = s->q;
+    ox = s->ox;
+    oy = s->oy;
+    return true;
+}
+
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out) {
+    float mx = 1e30f, my = 1e30f, ext = 0;
+    rangeOf(d, 0, uint32_t(d.cmds.size()), mx, my, ext);
+    if (!(ext / q <= kMaxQuanta)) return false;
+    out.s = std::make_shared<CompactState>();
+    out.s->q = q;
+    out.s->ox = ox;
+    out.s->oy = oy;
+    out.s->ext = ext;
+    out.cmds.assign(d.cmds.begin(), d.cmds.end());
+    encodeCmds(out.cmds.data(), uint32_t(out.cmds.size()), d.verbs.data(), d.pts.data(), d.fs, *out.s);
+    return true;
+}
+
+bool appendPiece(DL& d, CompactPiece& p) {
+    CompactState* sp = pageState(d);
+    if (!sp || sp->q != p.s->q || sp->ox != p.s->ox || sp->oy != p.s->oy) return false;
+    CompactState& s = *sp;
+    settle(d, s);
+    if (s.done < d.cmds.size()) {  // raw paths before it: encoded first, here
+        float mx = 1e30f, my = 1e30f, ext = 0;
+        rangeOf(d, s.done, uint32_t(d.cmds.size()), mx, my, ext);
+        if (!(ext / s.q <= kMaxQuanta)) return false;
+        s.ext = std::max(s.ext, ext);
+        encodeRange(d, s);
+        d.verbs.clear();
+        d.pts.clear();
+    }
+    const uint32_t base = uint32_t(s.g.size());
+    s.g.insert(s.g.end(), p.s->g.begin(), p.s->g.end());
+    for (Cmd c : p.cmds) {
+        if (c.op == Op::Path || c.op == Op::ClipPush) c.a += base;
+        d.cmds.push_back(c);
+    }
+    s.done = uint32_t(d.cmds.size());
+    s.ext = std::max(s.ext, p.s->ext);
+    s.dedup += p.s->dedup;
+    s.chunked += p.s->chunked;
+    return true;
+}
+
+void compactSettle(DL& d) {
+    if (d.cs) settle(d, *d.cs);
 }
 
 std::pair<size_t, size_t> compactDL(PageDL& pd) {
@@ -377,6 +481,7 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
         DL& d = pd.dls[i];
         if (d.gq != 0) continue;
         if (d.cs) {  // started while interpreting: encode the rest with the same quantum and origin
+            settle(d, *d.cs);
             float mx = 1e30f, my = 1e30f, ext = 0;
             rangeOf(d, d.cs->done, uint32_t(d.cmds.size()), mx, my, ext);
             if (!(ext / d.cs->q <= kMaxQuanta)) undoPartial(d, *d.cs);

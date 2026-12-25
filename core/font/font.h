@@ -20,6 +20,11 @@ struct GlyphOutline {
     std::vector<uint8_t> verbs;  // Verb values
     std::vector<float> pts;      // x,y pairs
     float bbox[4] = {0, 0, 0, 0};
+    // For glyphs drawn smaller than a pixel: the outline with each curve as its chord, every subpath closed,
+    // gives chordArea, the integral of x dy around it; curveBend is the largest second difference of the
+    // control points of its curves (how many pieces flattening makes of them). chordKnown: both are set.
+    float chordArea = 0, curveBend = 0;
+    bool chordKnown = false;
 };
 
 class FontProgram {
@@ -62,20 +67,26 @@ public:
 private:
     friend class FontStore;
     uint32_t gidFor(uint32_t code);
-    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out);
+    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY = nullptr);
 
     std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face
+    void* face2_ = nullptr;          // FT_Face for the glyphs a substitute lacks (glyph ids with kFallbackGid)
+    std::shared_ptr<const std::vector<uint8_t>> data2_;
+    static constexpr uint32_t kFallbackGid = 0x10000;
+    void* faceOf(uint32_t& gid) const;  // the face of a glyph id; clears the fallback bit
     std::shared_ptr<const std::vector<uint8_t>> data_;  // font program bytes (must outlive the face)
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
+    const struct BuiltinEncoding* builtin_ = nullptr;  // ZapfDingbats or Symbol without its program
     bool ucs2_ = false;              // Type0 with a predefined CMap whose codes are UCS-2 / UTF-16 units
     uint8_t coll_ = 0;               // Type0: the Adobe character collection of its CIDs (Collection), 0 none
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
-    std::vector<uint16_t> cidToGid_; // CIDFontType2 with a CIDToGIDMap stream
+    std::vector<uint16_t> cidToGid_; // CIDToGIDMap stream: CIDFontType2, or a CFF program not keyed by CID
+    bool mapCids_ = false;           // cidToGid_ applies
     std::shared_ptr<const CMap> enc_;  // Type0: the encoding CMap when embedded (else Identity)
     CMap toUnicode_;
     char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)
@@ -114,7 +125,7 @@ public:
     size_t fontCount();
     const std::string& substituteDir() const { return substituteDir_; }
     // The substitute font for a font that is not embedded, by its base name (subset prefix removed) and its
-    // font descriptor's /Flags: a font file name without extension, e.g. "LiberationSans-Bold".
+    // font descriptor's /Flags: a font file name without extension, e.g. "texgyreheros-bold".
     static std::string substituteName(const std::string& baseName, int flags);
     // Whether the substitute font 'name' (from substituteName) can be loaded from the substitute directory.
     bool hasSubstitute(const std::string& name);

@@ -1357,7 +1357,7 @@ typedef struct lp_font {
     lp_font_type type;
     int composite;            /* a Type0 font                                                                */
     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; */
                               /* "" when embedded                                                            */
     int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
                               /* text is not drawn                                                           */

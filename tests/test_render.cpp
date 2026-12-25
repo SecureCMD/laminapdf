@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -66,6 +69,7 @@ struct RenderSetup {
     int width = 100;
     bool compact = true;
     bool thinFull = true;
+    bool sharedEdges = true;
     int threads = 2;
     bool simd = true;
     ColorOptions color;
@@ -106,6 +110,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
     PageIndex ix;
@@ -215,6 +220,141 @@ TEST_CASE("render: half-covered pixel is blended") {
     CHECK(near(r.at(20, 80), 0, 0, 0, 0));
 }
 
+TEST_CASE("render: shapes meeting edge to edge leave no seam") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // Two rectangles sharing the edge x = 10.5: the pixel column they share is covered half by each.
+    const std::string side = onePage("0 g 0 0 10.5 100 re f 10.5 0 89.5 100 re f");
+    Rendered a = render(side), b = render(side, plain);
+    CHECK(near(a.at(10, 50), 0, 0, 0, 1));
+    CHECK(R(b.at(10, 50)) > 40);  // each blended on its own: a quarter of the white shows
+    // The same along a horizontal edge, y = 40.5 in page units (row 59 from the top).
+    const std::string flat = onePage("0 g 0 0 100 40.5 re f 0 40.5 100 59.5 re f");
+    Rendered h = render(flat), hp = render(flat, plain);
+    CHECK(near(h.at(50, 59), 0, 0, 0, 1));
+    CHECK(R(hp.at(50, 59)) > 40);
+    // A square cut along its diagonal into two triangles.
+    const std::string diag = onePage("0 0 1 rg 20 20 m 80 20 l 20 80 l f 80 20 m 80 80 l 20 80 l f");
+    Rendered c = render(diag), e = render(diag, plain);
+    int worstShared = 255, worstPlain = 255;
+    for (int y = 25; y < 75; ++y)
+        for (int x = 25; x < 75; ++x) {
+            worstShared = std::min(worstShared, 255 - R(c.at(x, y)));
+            worstPlain = std::min(worstPlain, 255 - R(e.at(x, y)));
+        }
+    CHECK(worstShared >= 252);  // solid blue all along the diagonal
+    CHECK(worstPlain < 230);
+    // Translucent ones: the shared column takes the same alpha as the rest.
+    const std::string res = "/ExtGState << /GS0 << /ca 0.5 >> >>";
+    Rendered t = render(onePage("/GS0 gs 0 g 0 0 10.5 100 re f 10.5 0 89.5 100 re f", res));
+    CHECK(near(t.at(10, 50), R(t.at(40, 50)), R(t.at(40, 50)), R(t.at(40, 50)), 2));
+}
+
+TEST_CASE("render: a shape drawn twice over itself is drawn once") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    const std::string once = onePage("0 g 10.3 10.3 40.4 40.4 re f");
+    const std::string twice = onePage("0 g 10.3 10.3 40.4 40.4 re f 10.3 10.3 40.4 40.4 re f");
+    Rendered a = render(once), b = render(twice), c = render(twice, plain);
+    int worst = 0, plainWorst = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            worst = std::max(worst, std::abs(R(a.at(x, y)) - R(b.at(x, y))));
+            plainWorst = std::max(plainWorst, std::abs(R(a.at(x, y)) - R(c.at(x, y))));
+        }
+    CHECK(worst <= 1);
+    CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
+}
+
+TEST_CASE("render: text drawn twice is combined with itself, text alone draws as it is") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string run = "BT /F1 11 Tf 8.3 40.2 Td (Weighed ink) Tj ET ";
+    RenderSetup big, bigPlain = plain;
+    big.width = bigPlain.width = 500;
+    Rendered once = render(onePage("0 g " + run, font), big), twice = render(onePage("0 g " + run + run, font), big),
+             plainTwice = render(onePage("0 g " + run + run, font), bigPlain);
+    CHECK(once.px.size() == twice.px.size());
+    CHECK(once.px.size() == plainTwice.px.size());
+    if (once.px.size() != twice.px.size() || once.px.size() != plainTwice.px.size()) return;
+    size_t darker = 0, plainDarker = 0;  // pixels the second run darkens
+    for (size_t i = 0; i < once.px.size(); ++i) {
+        darker += std::abs(int(once.px[i] & 0xff) - int(twice.px[i] & 0xff)) > 1;
+        plainDarker += std::abs(int(once.px[i] & 0xff) - int(plainTwice.px[i] & 0xff)) > 1;
+    }
+    CHECK(plainDarker > 1000);
+    CHECK(darker * 10 < plainDarker);  // only edges finer than the samples, along a few rows
+    // Runs apart from each other: nothing to combine, the same pixels as blended on their own.
+    const std::string apart = onePage("0 g BT /F1 9 Tf 5 80 Td (Apart) Tj ET BT /F1 9 Tf 5 20 Td (Apart) Tj ET", font);
+    Rendered a = render(apart), b = render(apart, plain);
+    CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: clips meeting or repeated inside a pixel") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // The same diamond clip set 20 times over itself, then a fill: as with the clip set once.
+    const std::string diamond = "50.3 10.2 m 90.1 50.3 l 50.3 90.4 l 10.2 50.3 l h W n ";
+    std::string many;
+    for (int i = 0; i < 20; ++i) many += diamond;
+    const std::string once = onePage(diamond + "0 g 0 0 100 100 re f");
+    const std::string repeated = onePage(many + "0 g 0 0 100 100 re f");
+    Rendered a = render(once), b = render(repeated), c = render(repeated, plain);
+    int worst = 0, plainWorst = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            worst = std::max(worst, std::abs(R(a.at(x, y)) - R(b.at(x, y))));
+            plainWorst = std::max(plainWorst, std::abs(R(a.at(x, y)) - R(c.at(x, y))));
+        }
+    CHECK(worst <= 2);
+    CHECK(plainWorst > 40);  // each edge pixel taken to the 20th power
+    // Two fills, each in one of two triangle clips sharing the diagonal: no seam along it.
+    const std::string halves = onePage(
+        "q 0 0 m 100 0 l 0 100 l h W n 0 g 0 0 100 100 re f Q "
+        "q 100 0 m 100 100 l 0 100 l h W n 0 g 0 0 100 100 re f Q");
+    Rendered h = render(halves), hp = render(halves, plain);
+    int lightest = 0, plainLightest = 0;
+    for (int y = 5; y < 95; ++y)
+        for (int x = 5; x < 95; ++x) {
+            lightest = std::max(lightest, R(h.at(x, y)));
+            plainLightest = std::max(plainLightest, R(hp.at(x, y)));
+        }
+    CHECK(lightest <= 3);
+    CHECK(plainLightest > 40);
+}
+
+TEST_CASE("render: one shape per pixel draws exactly as the plain blend") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // Shapes apart from each other, curves, strokes, text and translucency: no pixel has two partial shapes.
+    const std::string pdf = onePage(
+        "1 0 0 rg 5.3 5.7 20 20 re f 0 0 1 RG 1.7 w 40 10 m 60 30 l S "
+        "/GS0 gs 0 g 70 70 m 90 70 90 90 70 90 c f BT /F1 9 Tf 10 50 Td (Ink) Tj ET",
+        "/ExtGState << /GS0 << /ca 0.6 >> >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
+    for (int width : {100, 96, 237}) {
+        RenderSetup s1, s2 = plain;
+        s1.width = s2.width = width;
+        Rendered a = render(pdf, s1), b = render(pdf, s2);
+        CHECK(a.px.size() == b.px.size());
+        if (a.px.size() != b.px.size()) continue;
+        size_t diff = 0;
+        for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != b.px[i];
+        CHECK(diff == 0);
+    }
+}
+
+TEST_CASE("render: shared edges at the right border of widths in whole blocks") {
+    // 96 and 112 px: the band's last block ends at the width, and edges reach it.
+    for (int width : {96, 112, 128}) {
+        RenderSetup s;
+        s.width = width;
+        Rendered r = render(onePage("0 g 50 0 50.2 100 re f 0 0 1 rg 99.7 0 m 101 50 l 99.7 100 l f 30 30 m 100.4 31 l 100.4 33 l f"), s);
+        CHECK(r.ok);
+        CHECK(near(r.at(width - 1, 2), 0, 0, 0, 255));
+    }
+}
+
 TEST_CASE("render: nonzero and even-odd fill rules") {
     const std::string rings = "0 0 1 rg 10 10 80 80 re 30 30 40 40 re ";
     Rendered nz = render(onePage(rings + "f"));
@@ -251,6 +391,42 @@ TEST_CASE("render: strokes and hairlines") {
     cov.thinFull = false;
     Rendered t = render(onePage("0 g 0.25 w 10 50.5 m 90 50.5 l S"), cov);
     CHECK(R(t.at(50, 49)) > 150);
+}
+
+TEST_CASE("render: zero-length subpaths paint only with round caps") {
+    // ISO 32000 8.5.3.2: a degenerate subpath paints a disc with round caps and nothing with butt or square caps.
+    for (const char* path : {"50 50 m h", "50 50 m 50 50 l", "50 50 m h 52 50 m h"}) {
+        for (int cap = 0; cap < 3; ++cap) {
+            Rendered r = render(onePage("0 g 40 w " + std::to_string(cap) + " J " + path + " S"));
+            const bool painted = R(r.at(50, 50)) < 10 && R(r.at(50, 35)) < 10;
+            CHECK_MSG(painted == (cap == 1), std::string(path) + " with cap " + std::to_string(cap));
+        }
+    }
+    // Zero-length dashes stay the dots of dotted lines with square caps.
+    Rendered d = render(onePage("0 g 6 w 2 J [0 20] 0 d 10 50 m 90 50 l S"));
+    CHECK(R(d.at(30, 50)) < 10);
+    CHECK(R(d.at(40, 50)) > 245);
+}
+
+TEST_CASE("render: miter joins are drawn up to the file's limit, however long") {
+    // A turn so sharp that its miter is 300 times the line width. With the limit at 600 the miter is drawn and
+    // reaches the middle of the page from a vertex 350 units to its left, beyond 100 half widths; with the limit
+    // at 150 it is beveled.
+    const double ratio = 300, dx = 2000, dy = dx * std::tan(std::asin(1 / ratio));
+    char v[160];
+    snprintf(v, sizeof v, "%g %.4f m -300 50 l %g %.4f l S", -300 - dx, 50 + dy, -300 - dx, 50 - dy);
+    auto darkest = [](const Rendered& r) {  // the miter is a sliver about the middle row
+        int m = 255;
+        for (int y = 47; y <= 52; ++y) m = std::min(m, R(r.at(50, y)));
+        return m;
+    };
+    Rendered drawn = render(onePage("0 g 4 w 0 j 600 M " + std::string(v)));
+    CHECK(darkest(drawn) < 60);
+    Rendered beveled = render(onePage("0 g 4 w 0 j 150 M " + std::string(v)));
+    CHECK(darkest(beveled) > 245);
+    // A thick stroke: the miter covers the page.
+    Rendered thick = render(onePage("0 g 80 w 0 j 600 M " + std::string(v)));
+    CHECK(R(thick.at(50, 50)) < 10);
 }
 
 TEST_CASE("render: colour spaces") {
@@ -314,6 +490,25 @@ TEST_CASE("render: image XObject with Flate and an image mask") {
     CHECK(near(m.at(80, 50), 255, 255, 255, 4));
 }
 
+TEST_CASE("render: thin lines in tiny repeated forms keep their true coverage") {
+    // A form whose square outline is 0.8 units wide in 1000, drawn 2 500 times 2 px wide: a texture. Widened to
+    // a pixel in each copy, the outlines would paint the page nearly black; their true coverage is about 0.3 %.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]",
+                                       "0 0 0 RG 0.8 w 100 100 800 800 re S");
+    std::string many;
+    for (int y = 0; y < 50; ++y)
+        for (int x = 0; x < 50; ++x)
+            many += "q 0.002 0 0 0.002 " + std::to_string(x * 2) + " " + std::to_string(y * 2) + " cm /F0 Do Q ";
+    Rendered r = render(onePage(many, "/XObject << /F0 5 0 R >>", "", {form}));
+    double sum = 0;
+    for (int y = 10; y < 90; ++y)
+        for (int x = 10; x < 90; ++x) sum += R(r.at(x, y));
+    CHECK(sum / (80 * 80) > 240);
+    // The same form drawn once, large: its outline, far thinner than a pixel, stays one pixel wide and dark.
+    Rendered one = render(onePage("q 0.1 0 0 0.1 0.5 0 cm /F0 Do Q", "/XObject << /F0 5 0 R >>", "", {form}));
+    CHECK(R(one.at(10, 50)) < 60);
+}
+
 TEST_CASE("render: form XObject drawn twice") {
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
     Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));
@@ -335,6 +530,34 @@ TEST_CASE("render: text with a substituted standard font") {
     int marks = 0;
     for (uint32_t p : inv.px) marks += p != 0xffffffffu;
     CHECK_EQ(marks, 0);
+}
+
+TEST_CASE("render: glyphs smaller than a pixel keep their ink wherever they fall") {
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // 100 glyphs of about 2/3 px, each inside one pixel (offset 0.15) or across a pixel edge (offset 0.6): the
+    // same ink either way.
+    auto page = [&](double dx) {
+        std::string c = "BT /F1 1.2 Tf ";
+        for (int j = 0; j < 10; ++j)
+            for (int i = 0; i < 10; ++i)
+                c += "1 0 0 1 " + std::to_string(10 + 8 * i + dx) + " " + std::to_string(10 + 8 * j + dx) + " Tm (o) Tj ";
+        return onePage(c + "ET", res);
+    };
+    auto ink = [](const Rendered& r) {
+        long n = 0;
+        for (uint32_t p : r.px) n += 255 - R(p);
+        return n;
+    };
+    Rendered in = render(page(0.15)), across = render(page(0.6));
+    CHECK(in.st.glyphsDrawn >= 100);
+    const long a = ink(in), b = ink(across);
+    CHECK(a > 500);
+    CHECK(std::abs(a - b) * 50 < a);  // within 2 %
+    // Inside one pixel, all of a glyph's ink is in that pixel.
+    long inCells = 0;
+    for (int j = 0; j < 10; ++j)
+        for (int i = 0; i < 10; ++i) inCells += 255 - R(in.at(10 + 8 * i, 100 - (10 + 8 * j) - 1));
+    CHECK_EQ(inCells, a);
 }
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
@@ -469,6 +692,33 @@ TEST_CASE("render: thread count does not change the output") {
     Rendered a = render(onePage(content), one);
     Rendered b = render(onePage(content), many);
     CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: a long command list gives the same output on one thread and on several") {
+    // Overlapping fills in changing colours, with clips in between: any change of order in a band shows.
+    std::string content = "q ";
+    char buf[96];
+    for (int i = 0; i < 140000; ++i) {
+        if (i % 20000 == 19999) {
+            snprintf(buf, sizeof buf, "Q q %d %d 60 70 re W n ", (i / 20000) * 5, (i / 20000) * 3);
+            content += buf;
+        }
+        snprintf(buf, sizeof buf, "%.2f %.2f %.2f rg %d %d %d %d re f ", (i % 7) / 7.0, (i % 11) / 11.0,
+                 (i % 13) / 13.0, (i * 37) % 97, (i * 53) % 89, 1 + i % 9, 1 + i % 5);
+        content += buf;
+    }
+    content += "Q";
+    for (bool index : {true, false}) {
+        RenderSetup one, many;
+        one.threads = 1;
+        many.threads = 8;
+        one.index = many.index = index;
+        one.width = many.width = 333;
+        Rendered a = render(onePage(content), one);
+        Rendered b = render(onePage(content), many);
+        CHECK(a.ok);
+        CHECK(a.px == b.px);
+    }
 }
 
 TEST_CASE("render: buffers reused across frames of different sizes keep the output") {
@@ -1383,6 +1633,34 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
 }
 
+TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of what it covers") {
+    // Cells of 3 px, black on their left half and white on the right, turned 30 degrees: each pixel is compared
+    // with the share of it the black halves cover, from 16 x 16 samples of the exact stripes.
+    const double cell = 3, c = std::cos(std::numbers::pi / 6), s = std::sin(std::numbers::pi / 6);
+    char m[96];
+    std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * cell / 10, s * cell / 10, -s * cell / 10, c * cell / 10);
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [" + std::string(m) + "] /Resources << >>",
+                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")}));
+    CHECK(r.ok);
+    double err = 0;
+    int n = 0;
+    for (int j = 10; j < 90; ++j)
+        for (int i = 10; i < 90; ++i) {
+            int black = 0;
+            for (int b = 0; b < 16; ++b)
+                for (int a = 0; a < 16; ++a) {
+                    const double x = i + (a + 0.5) / 16, y = 100 - (j + (b + 0.5) / 16);  // user space
+                    const double u = (c * x + s * y) / cell;                              // in cells
+                    black += u - std::floor(u) < 0.5;
+                }
+            err += std::fabs(G(r.at(i, j)) - 255.0 * (1 - black / 256.0));
+            ++n;
+        }
+    CHECK(err / n < 6);  // a tile at device resolution, filtered at one point per pixel: about 24
+}
+
 TEST_CASE("render: a tiling pattern that draws itself ends") {
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
@@ -1567,4 +1845,520 @@ TEST_CASE("render: clips added without q are removed together, and the clip belo
     rs.index = false;
     Rendered d = render(onePage(chained), rs);
     CHECK(c.px == d.px);
+}
+
+namespace {
+
+// A 16 x 16 grey JPEG, dark on the left and light on the right; its scan header is at kGradSos.
+const std::string kGradJpeg(
+    "\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x03\x02\x02\x03\x02\x02\x03"
+    "\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\x0a\x07\x07\x06\x08\x0c\x0a\x0c\x0c\x0b\x0a\x0b\x0b\x0d\x0e\x12\x10\x0d"
+    "\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xc0\x00\x0b\x08\x00\x10"
+    "\x00\x10\x01\x01\x11\x00\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04"
+    "\x05\x06\x07\x08\x09\x0a\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01\x7d\x01\x02\x03\x00"
+    "\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0\x24\x33\x62\x72"
+    "\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55"
+    "\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94"
+    "\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9"
+    "\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xda"
+    "\x00\x08\x01\x01\x00\x00\x3f\x00\xf8\xff\x00\xf6\x6d\xff\x00\x97\x5f\xc2\xbf\x55\x7f\x66\xdf\xf9\x75\xfc\x2b\xf2\xab\xf6\x6d\xff"
+    "\x00\x97\x5f\xc2\xbf\x55\x7f\x66\xdf\xf9\x75\xfc\x2b\xff\xd9",
+    367);
+constexpr size_t kGradSos = 318;
+
+std::string fileBytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// A JPEG drawn over the middle of the page: its left column dark, its right light.
+void checkGradient(const Rendered& r) {
+    CHECK(r.ok);
+    CHECK(R(r.at(30, 50)) < 90);
+    CHECK(R(r.at(70, 50)) > 160);
+}
+
+}  // namespace
+
+TEST_CASE("render: a subset TrueType font whose only Unicode cmap is on the Unicode platform") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto u16 = [&](const std::string& b, size_t o) { return size_t(uint8_t(b[o])) << 8 | uint8_t(b[o + 1]); };
+    auto u32 = [&](const std::string& b, size_t o) { return u16(b, o) << 16 | u16(b, o + 2); };
+    // The same program with its (3,1) table moved to (0,3), the Macintosh tables to another platform and no
+    // glyph names: only the Unicode platform's table maps characters to glyphs.
+    std::string uni = ttf;
+    const size_t tables = u16(ttf, 4);
+    size_t moved = 0;
+    for (size_t i = 0; i < tables; ++i) {
+        const size_t rec = 12 + 16 * i, off = u32(ttf, rec + 8);
+        if (ttf.compare(rec, 4, "cmap") == 0) {
+            const size_t n = u16(ttf, off + 2);
+            for (size_t k = 0; k < n; ++k) {
+                const size_t e = off + 4 + 8 * k;
+                const size_t plat = u16(ttf, e), enc = u16(ttf, e + 2);
+                if (plat == 3 && enc == 1) { uni[e + 1] = 0; uni[e + 3] = 3; ++moved; }
+                else if (plat == 1 || plat == 3) uni[e + 1] = 2;
+            }
+        } else if (ttf.compare(rec, 4, "post") == 0) {
+            uni[off] = 0; uni[off + 1] = 3; uni[off + 2] = 0; uni[off + 3] = 0;  // version 3: no names
+        }
+    }
+    CHECK(moved == 1);
+    auto page = [](const std::string& program) {
+        return onePage("BT /F1 40 Tf 5 30 Td (Hag) Tj ET", "/Font << /F1 5 0 R >>", "",
+                       {"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Sans /FirstChar 32 /LastChar 126 "
+                        "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                        "<< /Type /FontDescriptor /FontName /ABCDEF+Sans /Flags 32 /FontBBox [0 -200 1000 900] "
+                        "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+                        streamObj("/Length1 " + std::to_string(program.size()), program)});
+    };
+    Rendered a = render(page(ttf)), b = render(page(uni));
+    CHECK(a.ok && b.ok);
+    size_t ink = 0;
+    for (uint32_t p : a.px) ink += R(p) < 128;
+    CHECK(ink > 100);
+    CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: JPEG images after stray bytes, or slightly off the standard") {
+    // Inline: "ID" followed by CR LF, so that one stray byte comes before the JPEG's start.
+    checkGradient(render(onePage("q 50 0 0 50 25 25 cm BI /W 16 /H 16 /CS /G /BPC 8 /F [/DCT] /I true ID\r\n" +
+                                 kGradJpeg + "\r\nEI Q")));
+    // A sequential scan whose header says a spectral end of 0: decoders warn and decode it as usual.
+    std::string odd = kGradJpeg;
+    CHECK(uint8_t(odd[kGradSos + 1]) == 0xDA);
+    odd[kGradSos + 8] = 0;  // Se
+    checkGradient(render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                 {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace "
+                                            "/DeviceGray /BitsPerComponent 8 /Filter /DCTDecode", odd)})));
+}
+
+TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
+    // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
+    // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the
+    // rectangle after it is still masked.
+    const std::string pdf = onePage(
+        "/GS gs q 50 0 0 50 25 25 cm /Im1 Do Q 0 0 1 rg 80 80 10 10 re f", "/ExtGState << /GS 5 0 R >> /XObject << /Im1 7 0 R >>",
+        "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >>",
+                   "q Q"),
+         streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/SMask 8 0 R",
+                   std::string(1, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                   std::string(1, '\xff'))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+    CHECK(near(r.at(85, 15), 255, 255, 255, 3));  // the rectangle: still masked
+}
+
+TEST_CASE("render: an older cross-reference section numbered one off") {
+    // An image, object 1, reached only through the first section, written as "1 6" though its entries start at
+    // object 0 (read as written, object 1 is free); the update after it is right.
+    PdfBuilder b;
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    std::string(1, '\0')));
+    b.add("<< /Type /Catalog /Pages 3 0 R >>");
+    b.add("<< /Type /Pages /Kids [4 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Contents 5 0 R /Resources << /XObject << /Im1 1 0 R >> >> >>");
+    b.add(streamObj("", "q 50 0 0 50 25 25 cm /Im1 Do Q"));
+    std::string pdf = b.build("2 0 R");
+    const size_t x = pdf.rfind("xref\n0 6\n");
+    CHECK(x != std::string::npos);
+    if (x == std::string::npos) return;
+    pdf[x + 5] = '1';
+    std::string upd;
+    std::vector<size_t> offs;
+    for (int i = 1; i < 5; ++i) {
+        offs.push_back(pdf.size() + upd.size());
+        upd += std::to_string(i + 1) + " 0 obj\n" + b.objects[size_t(i)] + "\nendobj\n";
+    }
+    const size_t nx = pdf.size() + upd.size();
+    upd += "xref\n2 4\n";
+    char line[32];
+    for (size_t o : offs) {
+        std::snprintf(line, sizeof line, "%010zu 00000 n \n", o);
+        upd += line;
+    }
+    upd += "trailer\n<< /Size 6 /Root 2 0 R /Prev " + std::to_string(x) + " >>\nstartxref\n" + std::to_string(nx) +
+           "\n%%EOF\n";
+    Rendered r = render(pdf + upd);
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+}
+
+TEST_CASE("render: a crop box reaching outside the media box is cut to it") {
+    // The crop box runs 50 units past the media box's right side: the page is its left half, 50 x 100.
+    Rendered r = render(onePage("0 0 1 rg 0 0 100 100 re f", "", "/CropBox [50 0 150 100]"));
+    CHECK(r.ok);
+    CHECK_EQ(r.h, 2 * r.w);
+    CHECK(near(r.at(r.w - 2, r.h / 2), 0, 0, 255));  // blue to its right edge: nothing of the area outside
+    // A crop box that misses the media box altogether: the media box.
+    Rendered m = render(onePage("0 0 1 rg 0 0 100 100 re f", "", "/CropBox [200 200 300 250]"));
+    CHECK(m.ok);
+    CHECK_EQ(m.h, m.w);
+}
+
+TEST_CASE("render: a mask image without ImageMask is a soft mask") {
+    // A black image whose /Mask is a 2 x 1 grey image (8 bits, no /ImageMask): its left sample makes the
+    // image's left half transparent, its right sample the right half opaque.
+    const std::string pdf = onePage(
+        "q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/Mask 6 0 R",
+                   std::string(2, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                   std::string("\x00\xff", 2))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(80, 50), 0, 0, 0, 3));
+}
+
+TEST_CASE("render: Lab colours are adapted from their white point") {
+    // Under a D50 white point, L* 100 is white and L* 50 a neutral grey: no tint from reading them as D65.
+    const std::string lab = "[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-100 100 -100 100] >>]";
+    Rendered r = render(onePage("/L cs 100 0 0 sc 0 0 50 100 re f 50 0 0 sc 50 0 50 100 re f", "/ColorSpace << /L " + lab + " >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 255, 255, 2));
+    const uint32_t g = r.at(75, 50);
+    CHECK(std::abs(R(g) - G(g)) <= 2);
+    CHECK(std::abs(B(g) - G(g)) <= 2);
+}
+
+TEST_CASE("render: an image mask filled with a shading or a tiling pattern") {
+    // A 1 x 1 stencil over the whole page, painted with an axial shading from red (left) to blue (right).
+    const std::string stencil =
+        streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1 /Decode [1 0]",
+                  std::string(1, '\xff'));
+    Rendered s = render(onePage(
+        "/Pattern cs /P sc q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >> /Pattern << /P 6 0 R >>", "",
+        {stencil, "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                  "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"}));
+    CHECK(s.ok);
+    CHECK(R(s.at(5, 50)) > 220);
+    CHECK(B(s.at(5, 50)) < 40);
+    CHECK(B(s.at(95, 50)) > 220);
+    CHECK(R(s.at(95, 50)) < 40);
+    // The same stencil painted with a tiling pattern of green cells.
+    Rendered t = render(onePage(
+        "/Pattern cs /P sc q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >> /Pattern << /P 6 0 R >>", "",
+        {stencil, streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 "
+                            "/Resources << >>",
+                            "0 1 0 rg 0 0 10 10 re f")}));
+    CHECK(t.ok);
+    CHECK(near(t.at(50, 50), 0, 255, 0, 3));
+}
+
+TEST_CASE("render: a pattern that cannot be made paints nothing") {
+    // A tiling pattern without /XStep and /YStep: the rectangle filled with it stays blank.
+    Rendered r = render(onePage("/Pattern cs /P sc 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /Resources << >>",
+                                           "0 0 1 rg 0 0 10 10 re f")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: a membership dictionary naming one group by itself") {
+    // /OCGs as a single reference, not an array: the group is off, so is the content marked with it.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /Properties << /M 6 0 R >> >> >>");
+    b.add(streamObj("", "/OC /M BDC 0 0 1 rg 0 0 100 100 re f EMC"));
+    b.add("<< /Type /OCG /Name (Hidden) >>");
+    b.add("<< /Type /OCMD /OCGs 5 0 R >>");
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: lines stroked under a non-uniform transform") {
+    // Under 1 0 0 0.25 cm a line 20 units wide is 20 wide across vertical runs and 5 across horizontal ones:
+    // the pen is a circle in user space. A round pen of the transform's mean scale would make both 10.
+    auto check = [](const Rendered& r) {
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 0, 0, 0, 3));   // the horizontal line at y 50
+        CHECK(near(r.at(50, 46), 255, 255, 255, 3));  // 5 tall: 47.5 to 52.5
+        CHECK(near(r.at(82, 20), 0, 0, 0, 3));   // the vertical line at x 90, 20 wide: 80 to 100
+    };
+    check(render(onePage("1 0 0 0.25 0 0 cm 20 w 10 200 m 75 200 l S 90 40 m 90 360 l S")));
+    // The same lines in the cell of a pattern whose matrix scales the same way.
+    check(render(onePage("/Pattern cs /P sc 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                         {streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 400] /XStep 100 "
+                                    "/YStep 400 /Matrix [1 0 0 0.25 0 0] /Resources << >>",
+                                    "20 w 10 200 m 75 200 l S 90 40 m 90 360 l S")})));
+}
+
+namespace {
+
+// A bare CFF font (not CID-keyed) of three glyphs: .notdef, an empty one, and a square (100..900 units).
+const std::string kBoxCff(
+    "\x01\x00\x04\x01\x00\x01\x01\x01\x04\x42\x6f\x78\x00\x01\x01\x01\x12\x1d\x00\x00\x00\x26\x11\x1d\x00\x00\x00"
+    "\x00\x1d\x00\x00\x00\x3c\x12\x00\x00\x00\x00\x00\x03\x01\x01\x02\x03\x10\x0e\x0e\xef\x8b\x15\xf9\xb4\x06\xf9"
+    "\xb4\x07\xfd\xb4\x06\x0e",
+    60);
+
+}  // namespace
+
+TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
+    // CID 1 maps to glyph 2, the square; glyph 1 is empty.
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td <0001> Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type0 /BaseFont /Box /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+         "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Box /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+         "/Supplement 0 >> /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap 9 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Box /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 8 0 R >>",
+         streamObj("/Subtype /CIDFontType0C", kBoxCff), streamObj("", std::string("\x00\x00\x00\x02", 4))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
+namespace {
+
+// An 8 x 8 grey JPEG 2000 codestream (lossless): the left half 0, the right half 255.
+const std::string kHalfJ2k(
+    "\xff\x4f\xff\x51\x00\x29\x00\x00\x00\x00\x00\x08\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    "\x08\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x07\x01\x01\xff\x52\x00\x0c\x00\x00\x00\x01\x00"
+    "\x00\x04\x04\x00\x01\xff\x5c\x00\x04\x40\x40\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x47\x00\x01\xff\x93\xdf\x81"
+    "\xb0\x11\x50\x42\x76\xc2\xc3\xa7\x47\x38\x06\x12\x04\xfd\x60\x00\x02\xfc\x4e\x5d\x51\xb5\x69\xfb\x11\xcd\x87"
+    "\xe6\xc3\xf3\x61\xf9\xb0\xfc\xd8\x7e\x6c\x3f\x36\x1f\x9b\x0f\xcd\x87\xe6\xc3\xf3\x61\xf9\xb0\xfc\xd8\x7e\x6c"
+    "\x3f\xff\xd9",
+    138);
+
+}  // namespace
+
+TEST_CASE("render: a JPEG 2000 soft mask is decoded") {
+    // A black image whose soft mask is JPEG 2000 coded: transparent on the left, opaque on the right.
+    const std::string pdf = onePage(
+        "q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/SMask 6 0 R",
+                   std::string(64, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/Filter /JPXDecode",
+                   kHalfJ2k)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(80, 50), 0, 0, 0, 3));
+}
+
+namespace {
+
+int darkPixels(const Rendered& r) {
+    int n = 0;
+    for (uint32_t p : r.px) n += R(p) < 128;
+    return n;
+}
+
+int rightmostInk(const Rendered& r) {
+    int x1 = -1;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x)
+            if (R(r.at(x, y)) < 128) x1 = std::max(x1, x);
+    return x1;
+}
+
+}  // namespace
+
+TEST_CASE("render: a non-embedded Type 1 font without an encoding uses StandardEncoding") {
+    // Code 0xC1 is the grave accent in StandardEncoding (WinAnsi's capital A acute would ink far more); 0x9B is
+    // unused and draws nothing.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    Rendered grave = render(onePage("BT /F1 60 Tf 20 30 Td (\\301) Tj ET", font));
+    Rendered a = render(onePage("BT /F1 60 Tf 20 30 Td (A) Tj ET", font));
+    Rendered none = render(onePage("BT /F1 60 Tf 20 30 Td (\\233) Tj ET", font));
+    CHECK(grave.ok && a.ok && none.ok);
+    CHECK(darkPixels(grave) > 0);
+    CHECK(darkPixels(grave) * 4 < darkPixels(a));
+    CHECK_EQ(darkPixels(none), 0);
+}
+
+TEST_CASE("render: a space mapped to .notdef in a non-embedded font still spaces") {
+    // Differences give code 32 the name .notdef: the base encoding's glyph (space) is drawn, so the line is as
+    // long as without the Differences.
+    auto line = [](const std::string& enc) {
+        return render(onePage("BT /F1 20 Tf 5 40 Td (A A A) Tj ET",
+                              "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman " + enc + " >> >>"));
+    };
+    Rendered plain = line("");
+    Rendered notdef = line("/Encoding << /Type /Encoding /Differences [32 /.notdef] >>");
+    CHECK(plain.ok && notdef.ok);
+    CHECK(rightmostInk(plain) > 40);
+    CHECK_EQ(rightmostInk(notdef), rightmostInk(plain));
+}
+
+TEST_CASE("fonts: substitutes shaped like Times and Helvetica, narrow ones condensed") {
+    CHECK_EQ(FontStore::substituteName("Times-Roman", 0), std::string("texgyretermes-regular"));
+    CHECK_EQ(FontStore::substituteName("Helvetica-BoldOblique", 0), std::string("texgyreheros-bolditalic"));
+    CHECK_EQ(FontStore::substituteName("ArialNarrow-Bold", 0), std::string("texgyreheroscn-bold"));
+    CHECK_EQ(FontStore::substituteName("Courier", 0), std::string("LiberationMono-Regular"));
+    // A font folder holding only the Liberation fonts still serves every style.
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "leyenda-liberation-only";
+    fs::create_directories(dir);
+    fs::copy_file(fs::path(LEYENDA_TEST_FONT_DIR) / "LiberationSerif-Regular.ttf", dir / "LiberationSerif-Regular.ttf",
+                  fs::copy_options::overwrite_existing);
+    FontStore fonts(dir.string());
+    CHECK(fonts.hasSubstitute("texgyretermes-regular"));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("render: text in a clipping render mode clips what follows until Q") {
+    // A tall "I" in mode 7 (clip only): the blue page fill after it shows only inside the letter's stem, and
+    // not at all after Q. Mode 4 also fills the letter itself.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    Rendered plain = render(onePage("BT /F1 90 Tf 40 10 Td (I) Tj ET", font));
+    int sx0 = -1, sx1 = -1;  // the stem's columns, from the ink of a plain "I"
+    for (int x = 0; x < plain.w; ++x)
+        if (R(plain.at(x, 50)) < 128) { if (sx0 < 0) sx0 = x; sx1 = x; }
+    CHECK(sx0 > 0);
+    const int mid = (sx0 + sx1) / 2;
+    Rendered r = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td (I) Tj ET 0 0 1 rg 0 0 100 100 re f Q 1 0 0 rg 0 0 10 10 re f", font));
+    CHECK(r.ok);
+    CHECK(near(r.at(mid, 50), 0, 0, 255, 3));     // inside the letter
+    CHECK(near(r.at(80, 50), 255, 255, 255, 3));  // outside it
+    CHECK(near(r.at(5, 95), 255, 0, 0, 3));       // after Q: no clip
+    Rendered m4 = render(onePage("q 0 1 0 rg BT /F1 90 Tf 4 Tr 40 10 Td (I) Tj ET 0 0 1 rg 0 0 100 50 re f Q", font));
+    CHECK(near(m4.at(mid, 30), 0, 255, 0, 3));   // the letter, filled green, above the blue
+    CHECK(near(m4.at(mid, 75), 0, 0, 255, 3));   // the blue, inside the letter
+    CHECK(near(m4.at(80, 75), 255, 255, 255, 3));
+    // A text object in clip mode that shows no glyph clips everything away.
+    Rendered none = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td () Tj ET 0 0 1 rg 0 0 100 100 re f Q", font));
+    CHECK(near(none.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: a page box with no area is ignored") {
+    // MediaBox [0 0 0 0] on the page: the inherited one (here the default, US Letter) is used, and the crop box,
+    // as empty, with it.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] /CropBox [0 0 0 0] /Contents 4 0 R >>");
+    b.add(streamObj("", "0 0 1 rg 0 0 612 792 re f"));
+    RenderSetup rs;
+    rs.width = 612;
+    Rendered r = render(b.build(), rs);
+    CHECK(r.ok);
+    CHECK_EQ(r.w, 612);
+    CHECK_EQ(r.h, 792);
+    CHECK(near(r.at(300, 400), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: outside its group's box an alpha soft mask is its transfer function of 0") {
+    // The mask group covers 10..20 only; /TR maps alpha 0 to 0.5, so the blue page fill shows at half strength
+    // everywhere else, and fully over the group.
+    const std::string pdf = onePage(
+        "q /GS gs 0 0 1 rg 0 0 100 100 re f Q", "/ExtGState << /GS 5 0 R >>", "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R /TR << /FunctionType 2 /Domain [0 1] "
+         "/C0 [0.5] /C1 [1] /N 1 >> >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [10 10 20 20] /Group << /S /Transparency >>",
+                   "10 10 10 10 re f")});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 255, 3));
+    CHECK(near(r.at(60, 40), 127, 127, 255, 3));
+}
+
+TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code's ToUnicode text") {
+    // Code 0x41 is named "g9999" (neither a standard name nor in the font) and its ToUnicode text is "B": the
+    // font's Unicode cmap gives the B, as plain text "B" draws it.
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(!ttf.empty());
+    const std::string cmap =
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def "
+        "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0042> endbfchar endcmap "
+        "CMapName currentdict /CMap defineresource pop end end";
+    auto page = [&](const std::string& text, const std::string& extra) {
+        return render(onePage("BT /F1 60 Tf 20 30 Td (" + text + ") Tj ET", "/Font << /F1 5 0 R >>", "",
+                              {"<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 65 /LastChar 66 "
+                               "/Widths [667 667] /FontDescriptor 6 0 R " + extra + " >>",
+                               "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] "
+                               "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+                               streamObj("/Length1 " + std::to_string(ttf.size()), ttf), streamObj("", cmap)}));
+    };
+    Rendered named = page("A", "/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /g9999] >> "
+                               "/ToUnicode 8 0 R");
+    Rendered b = page("B", "/Encoding /WinAnsiEncoding");
+    CHECK(named.ok && b.ok);
+    CHECK(darkPixels(b) > 0);
+    CHECK(named.px == b.px);
+}
+
+TEST_CASE("render: a non-embedded ZapfDingbats draws its dingbats at its standard widths") {
+    const std::string zd = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >> /F2 << /Type /Font "
+                           "/Subtype /Type1 /BaseFont /ZapfDingbats /Encoding << /Differences [65 /a20] >> >> >>";
+    // The check mark (code 4) and the black circle (code l) advance by their standard widths, 846 and 791.
+    Rendered both = render(onePage("BT /F1 40 Tf 5 30 Td (4l) Tj ET", zd));
+    Rendered apart = render(onePage("BT /F1 40 Tf 5 30 Td (4) Tj 33.84 0 Td (l) Tj ET", zd));
+    CHECK(both.ok && apart.ok);
+    CHECK(darkPixels(both) > 100);
+    CHECK(both.px == apart.px);
+    // The glyph is the dingbat, not the letter of a text font: the circle fills its centre.
+    Rendered circle = render(onePage("BT /F1 60 Tf 20 20 Td (l) Tj ET", zd));
+    Rendered letter = render(onePage("BT /F1 60 Tf 20 20 Td (l) Tj ET",
+                                     "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"));
+    CHECK(darkPixels(circle) > 2 * darkPixels(letter));
+    // A glyph name of the font's own selects the same glyph as its code.
+    Rendered byName = render(onePage("BT /F2 40 Tf 5 30 Td (A) Tj ET", zd));
+    Rendered byCode = render(onePage("BT /F1 40 Tf 5 30 Td (4) Tj ET", zd));
+    CHECK(byName.px == byCode.px);
+    // The circled digits (codes AC-B5, B6-D3) come from the second symbol font.
+    Rendered one = render(onePage("BT /F1 60 Tf 20 20 Td <AC> Tj ET", zd));
+    Rendered neg = render(onePage("BT /F1 60 Tf 20 20 Td <B6> Tj ET", zd));
+    CHECK(darkPixels(one) > 50);
+    CHECK(darkPixels(neg) > 2 * darkPixels(one));
+}
+
+TEST_CASE("render: a glyph the substitute font lacks draws nothing") {
+    // An ideograph named in a non-embedded ZapfDingbats: its substitute has none, and draws no box for it.
+    Rendered r = render(onePage("BT /F1 60 Tf 20 20 Td (A) Tj ET",
+                                "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats "
+                                "/Encoding << /Differences [65 /uni4E00] >> >> >>"));
+    CHECK(r.ok);
+    CHECK_EQ(darkPixels(r), 0);
+}
+
+TEST_CASE("render: a non-embedded Symbol font draws its own characters at its standard widths") {
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    const std::string times = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >> >>";
+    // alpha (code a) advances by its standard width, 631; it is not the Latin a.
+    Rendered both = render(onePage("BT /F1 40 Tf 5 30 Td (ab) Tj ET", sym));
+    Rendered apart = render(onePage("BT /F1 40 Tf 5 30 Td (a) Tj 25.24 0 Td (b) Tj ET", sym));
+    Rendered latin = render(onePage("BT /F1 40 Tf 5 30 Td (ab) Tj ET", times));
+    CHECK(both.ok && apart.ok);
+    CHECK(darkPixels(both) > 100);
+    CHECK(both.px == apart.px);
+    CHECK(both.px != latin.px);
+    // A mathematical symbol the serif substitute lacks (for all, code 22) comes from the second one.
+    Rendered forall = render(onePage("BT /F1 60 Tf 20 20 Td <22> Tj ET", sym));
+    CHECK(darkPixels(forall) > 50);
+    // A code the font does not use draws nothing (not the WinAnsi character).
+    Rendered unused = render(onePage("BT /F1 60 Tf 20 20 Td <86> Tj ET", sym));
+    CHECK_EQ(darkPixels(unused), 0);
+}
+
+TEST_CASE("render: a Symbol bracket piece spans its standard extent, so that stacked pieces join") {
+    // The left parenthesis extender (code E7) spans -0.079 to 0.925 em: at 50 pt on the baseline y = 20, from
+    // y = 16 to 66 (rows 84 down to 34 of the 100-pixel page).
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    Rendered r = render(onePage("BT /F1 50 Tf 30 20 Td <E7> Tj ET", sym));
+    CHECK(r.ok);
+    int top = -1, bottom = -1;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x)
+            if (R(r.at(x, y)) < 128) {
+                if (top < 0) top = y;
+                bottom = y;
+            }
+    CHECK(std::abs(top - 34) <= 1);
+    CHECK(std::abs(bottom - 83) <= 1);
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Lexical layer: character classes, numbers, string decoding and the object parser.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -29,7 +30,52 @@ constexpr bool isRegular(uint8_t c) { return detail::classOf(c) == 0; }
 
 // Parses a PDF number at p (advancing it). Integers are returned in 'iv' with isInt set; reals as the
 // return value. Repeated signs are tolerated.
-double parseNumber(const uint8_t*& p, const uint8_t* end, bool& isInt, int64_t& iv);
+inline double parseNumber(const uint8_t*& p, const uint8_t* end, bool& isInt, int64_t& iv) {
+    static constexpr double kPow10[19] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8, 1e9,
+                                          1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
+    bool neg = false;
+    if (p < end && (*p == '-' || *p == '+')) {
+        neg = *p == '-';
+        ++p;
+        while (p < end && (*p == '-' || *p == '+')) ++p;  // tolerate "--5"
+    }
+    uint64_t m = 0;
+    int nd = 0, dropped = 0;  // significant digits kept; integer digits beyond 18 (scale only)
+    unsigned d;
+    while (p < end && (d = unsigned(*p - '0')) < 10) {
+        if (nd < 18) {
+            m = m * 10 + d;
+            ++nd;
+        } else {
+            ++dropped;
+        }
+        ++p;
+    }
+    if (p < end && *p == '.') {
+        ++p;
+        int frac = 0;
+        while (p < end && (d = unsigned(*p - '0')) < 10) {
+            if (nd < 18 && !dropped) {
+                m = m * 10 + d;
+                ++frac;
+                ++nd;
+            }
+            ++p;
+        }
+        isInt = false;
+        double v = double(m) / kPow10[frac];
+        if (dropped) v *= std::pow(10.0, dropped);
+        return neg ? -v : v;
+    }
+    if (dropped) {  // too large for an integer: keep the magnitude as a real
+        isInt = false;
+        double v = double(m) * std::pow(10.0, dropped);
+        return neg ? -v : v;
+    }
+    isInt = true;
+    iv = neg ? -int64_t(m) : int64_t(m);
+    return double(iv);
+}
 
 // Object parser over [p, end). Containers are allocated in 'mr'; names and strings point into the input,
 // which must outlive the parsed objects.

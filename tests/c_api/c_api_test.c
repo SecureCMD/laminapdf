@@ -867,7 +867,7 @@ int main(void) {
         lp_font_init(&font);
         CHECK(lp_fonts_get(fonts, 0, &font) == LP_OK);
         CHECK(strcmp(font.name, "Arial") == 0 && font.subset && !font.embedded && font.type == LP_FONT_TYPE_TRUETYPE);
-        CHECK(strcmp(font.substitute, "LiberationSans-Regular") == 0 && !font.substitute_available);
+        CHECK(strcmp(font.substitute, "texgyreheros-regular") == 0 && !font.substitute_available);
         CHECK(lp_fonts_get(fonts, 1, &font) == LP_OK);
         CHECK(strcmp(font.name, "Courier-Bold") == 0 && strcmp(font.substitute, "LiberationMono-Bold") == 0);
         CHECK(strcmp(font.encoding, "WinAnsiEncoding") == 0 && font.page == 0);

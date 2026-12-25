@@ -224,5 +224,38 @@ FetchContent_Declare(liberation_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
-# The substitute fonts, for lp_context_options.font_dir; visible to a parent project.
-set(LEYENDA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")
+# TeX Gyre Termes and Heros (GUST Font License, an LPPL 1.3c instance): substitutes shaped like Times and
+# Helvetica. Data only.
+FetchContent_Declare(tex_gyre_fonts
+  URL https://www.gust.org.pl/projects/e-foundry/tex-gyre/whole/tg2_501otf.zip
+  URL_HASH SHA256=d7f8be5317bec4e644cf16c5abf876abeeb83c43dbec0ccb4eee4516b73b1bbe
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(tex_gyre_fonts)
+# TeX Gyre Termes Math (GUST Font License): the mathematical symbols of a non-embedded Symbol font. Data only.
+FetchContent_Declare(tex_gyre_math
+  URL https://www.gust.org.pl/projects/e-foundry/tg-math/download/texgyretermes-math-1543.zip
+  URL_HASH SHA256=5875b39d3987cbe4258e5933a2292fbece870177053c5a8f495492769e2d4bb2
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(tex_gyre_math)
+# Noto Sans Symbols 2 and Noto Sans Symbols (SIL OFL 1.1, one licence): the dingbats of a non-embedded
+# ZapfDingbats, the second for the few the first lacks. Data only.
+set(_noto_ofl https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl)
+set(_noto_dir ${CMAKE_BINARY_DIR}/_deps/noto-symbols)
+file(DOWNLOAD ${_noto_ofl}/notosanssymbols2/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
+  EXPECTED_HASH SHA256=7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21)
+file(DOWNLOAD "${_noto_ofl}/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf" ${_noto_dir}/NotoSansSymbols-Regular.ttf
+  EXPECTED_HASH SHA256=f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7)
+file(DOWNLOAD ${_noto_ofl}/notosanssymbols2/OFL.txt ${_noto_dir}/NotoSansSymbols-OFL.txt
+  EXPECTED_HASH SHA256=b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0)
+# The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
+set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
+file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
+  ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
+  ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
+  ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt
+  ${tex_gyre_math_SOURCE_DIR}/opentype/texgyretermes-math.otf)
+file(COPY ${_subst_files} DESTINATION ${_subst_dir})
+configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)
+set(LEYENDA_SUBSTITUTE_FONT_DIR ${_subst_dir} CACHE INTERNAL "")

@@ -2375,12 +2375,23 @@ private:
             return o;
         }
         bool useGrid = false;  // type 1: the domain covers so few pixels that the sampled grid is as fine
+        // The cells under the pixel's footprint (gfx x gfy cells about it, set by setupType1), averaged.
+        float gfx = 1, gfy = 1;
         uint32_t gridAt(double u, double v) const {
             const Shading& s = *S;
             constexpr int G = Shading::kGrid;
-            int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
-            int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
-            return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
+            const uint32_t* g = s.func->grid(s.domain);
+            const double fx = (u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G;
+            const double fy = (v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G;
+            if (gfx <= 1 && gfy <= 1) {
+                const int gx = std::clamp(int(fx), 0, G - 1), gy = std::clamp(int(fy), 0, G - 1);
+                return g[size_t(gy) * G + gx] | 0xff000000u;
+            }
+            const int gx0 = std::clamp(int(std::floor(fx - gfx * 0.5 + 0.5)), 0, G - 1);
+            const int gy0 = std::clamp(int(std::floor(fy - gfy * 0.5 + 0.5)), 0, G - 1);
+            const int gx1 = std::clamp(gx0 + std::max(1, int(gfx + 0.5)), gx0 + 1, G);
+            const int gy1 = std::clamp(gy0 + std::max(1, int(gfy + 0.5)), gy0 + 1, G);
+            return s.func->gridMean(gx0, gy0, gx1, gy1);
         }
         // Type 1, pixel x of the row at device y (its centre): true when the colour is the function's at
         // in[0..1], false with the colour in *out.
@@ -2724,17 +2735,24 @@ private:
         }
     }
 
-    // ---- tiny form instances ---------------------------------------------------------------------
-    // A form whose content spans less than kInstanceTileBelow px per side is drawn once into a small tile
-    // (kInstanceTile px over its content box) and every instance at that scale is composited from it,
-    // sampled through the instance's own transform, with its opacity and blend mode. The tile is drawn as the
-    // form would be at that size (thin lines, small symbols: see vpx_); forms nested in it that are small
-    // there come from tiles in turn. Thousands of nested forms shrinking below a pixel (a fractal) then cost
-    // one small drawing each, and keep their structure down to the pixel for blend modes and masks.
-    static constexpr double kInstanceTileBelow = 4;
-    static constexpr int kInstanceTile = 32;
+    // ---- small form instances --------------------------------------------------------------------
+    // A form drawn more than once whose content spans less than kInstanceTileBelow px per side (and paints
+    // several things, unless it is below kInstanceTextureBelow) is drawn once into a tile over its content
+    // box, at kInstanceSuper tile px per device px or more (kInstanceTileMin to kInstanceTileMax px), and
+    // every instance at that scale is composited from it, sampled through the instance's own transform, with
+    // its opacity and blend mode. The tile is drawn as the form would be at that size (thin lines, small
+    // symbols: see vpx_); forms nested in it that are small there come from tiles in turn. Thousands of
+    // nested forms shrinking below a pixel (a fractal) then cost one small drawing each. Drawn finer than the
+    // page, the shapes inside a tile overlap as their areas do: drawn directly, shapes sharing a pixel would
+    // be composited each with its own coverage, as if they did not overlap, and a group of many small shapes
+    // would come out lighter than it is.
+    static constexpr double kInstanceTileBelow = 32;
+    static constexpr double kInstanceTextureBelow = 4;  // below this, copies make a texture (drawInstanceTile)
+    static constexpr int kInstanceTileMin = 32, kInstanceTileMax = 128;
+    static constexpr double kInstanceSuper = 4;
     struct InstanceTile {
         float box[4] = {0, 0, 0, 0};
+        int n = kInstanceTileMin;      // tile side, px
         double k = 0, ox = 0, oy = 0;  // form units -> tile px: (u - box) * k + o
         std::vector<uint32_t> px;      // premultiplied
         std::vector<uint16_t> lit;     // (N + 1)^2 summed counts of pixels with alpha: lit[y][x] over [0, y) x [0, x)
@@ -2743,8 +2761,23 @@ private:
     // Per form and scale (eighths of an octave): the policies for thin lines depend on the size in pixels.
     std::unordered_map<uint64_t, InstanceTile> instTiles_;
     std::unordered_map<uint32_t, int> instBlend_;
+    std::unordered_map<uint32_t, bool> instSeveral_;
     std::vector<uint32_t> instRefs_;                 // Instance commands naming each DL, counted on first need
-    static constexpr size_t kMaxInstanceTiles = 1024;  // per thread: 4 MB of tiles
+    size_t instTileBytes_ = 0;
+    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
+
+    // Whether a form paints more than one thing (or holds forms): only then can its shapes share pixels.
+    bool paintsSeveral(uint32_t dl) {
+        Band& owner = cacheOwner();
+        if (auto it = owner.instSeveral_.find(dl); it != owner.instSeveral_.end()) return it->second;
+        int n = 0;
+        for (const Cmd& c : pd_.dls[dl].cmds) {
+            if (c.op == Op::Instance) { n = 2; break; }
+            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading)
+                if (++n > 1) break;
+        }
+        return owner.instSeveral_[dl] = n > 1;
+    }
 
     // Only forms drawn more than once are worth a tile: a form used once is cheaper to draw.
     bool reused(uint32_t dl) {
@@ -2792,7 +2825,7 @@ private:
         const uint64_t key = uint64_t(dl) << 32 | uint32_t(bin);
         auto it = owner.instTiles_.find(key);
         if (it == owner.instTiles_.end()) {
-            if (owner.instTiles_.size() >= kMaxInstanceTiles || !reused(dl)) return false;
+            if (owner.instTileBytes_ >= kMaxInstanceTileBytes || !reused(dl)) return false;
             InstanceTile t;
             if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
             it = owner.instTiles_.emplace(key, std::move(t)).first;
@@ -2803,7 +2836,10 @@ private:
         const Pt p0 = xf(M2, b[0], b[1]), p1 = xf(M2, b[2], b[1]), p2 = xf(M2, b[2], b[3]), p3 = xf(M2, b[0], b[3]);
         const float qx0 = std::min({p0.x, p1.x, p2.x, p3.x}), qx1 = std::max({p0.x, p1.x, p2.x, p3.x});
         const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
-        if (!(std::max(qx1 - qx0, qy1 - qy0) < kInstanceTileBelow * vpx_)) return false;
+        const float extent = std::max(qx1 - qx0, qy1 - qy0);
+        if (!(extent < kInstanceTileBelow * vpx_)) return false;
+        // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
+        if (!(extent < kInstanceTextureBelow * vpx_) && !paintsSeveral(dl)) return false;
         const int blend = instanceBlend(dl, gi);
         if (blend < 0) return false;
         Mat inv;
@@ -2815,7 +2851,8 @@ private:
             drawInstanceTile(dl, t, std::exp2(bin / 8.0));
             t.busy = false;
             t.valid = true;
-            const int n = kInstanceTile;
+            const int n = t.n;
+            owner.instTileBytes_ += size_t(n) * n * 6;
             t.lit.assign(size_t(n + 1) * (n + 1), 0);
             for (int y = 0; y < n; ++y)
                 for (int x = 0; x < n; ++x)
@@ -2835,7 +2872,7 @@ private:
         const float alpha = elementAlpha(gi ? gi->alpha : 1.f);
         // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
         const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
-        const int N = kInstanceTile;
+        const int N = t.n;
         const float inv2 = 1.f / float(S * S);
         double off[8];  // the sample offsets within a pixel
         for (int i = 0; i < S; ++i) off[i] = (i + 0.5) / S;
@@ -2874,7 +2911,7 @@ private:
     // for that margin to hold say no.
     static bool clearUnder(const InstanceTile& t, const Mat& inv, const float* b, const double* off, int S, int x,
                            int y) {
-        const int N = kInstanceTile;
+        const int N = t.n;
         double tx0 = 1e300, tx1 = -1e300, ty0 = 1e300, ty1 = -1e300;
         for (int j : {0, S - 1})
             for (int i : {0, S - 1}) {
@@ -2898,12 +2935,14 @@ private:
         return L[(r1 + 1) * w + c1 + 1] - L[r0 * w + c1 + 1] - L[(r1 + 1) * w + c0] + L[r0 * w + c0] == 0;
     }
 
-    // Draws a form's content box into t at kInstanceTile px, as it would be drawn at 'scale' device pixels per
-    // unit: thin lines, dashes and small symbols follow the policies of that size.
+    // Draws a form's content box into t, as it would be drawn at 'scale' device pixels per unit: thin lines,
+    // dashes and small symbols follow the policies of that size.
     void drawInstanceTile(uint32_t dl, InstanceTile& t, double scale) {
-        const int N = kInstanceTile;
-        t.px.assign(size_t(N) * N, 0);
         const double bw = t.box[2] - t.box[0], bh = t.box[3] - t.box[1];
+        const double devPx = std::max(bw, bh) * scale;  // the form's size on the page
+        t.n = std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+        const int N = t.n;
+        t.px.assign(size_t(N) * N, 0);
         t.k = N / std::max(bw, bh);  // the same along both axes
         t.ox = (N - bw * t.k) / 2;
         t.oy = (N - bh * t.k) / 2;
@@ -2915,8 +2954,9 @@ private:
         tb->stackTop_ = stackTop_;
         tb->vpx_ = float(t.k / scale);
         // Copies this small make a texture, as pattern cells do: a thin line widened to a pixel in each of
-        // them would cover the whole area, so thin lines keep their true coverage.
-        tb->thinFull_ = false;
+        // them would cover the whole area, so thin lines keep their true coverage. Larger ones are drawn as
+        // they would be directly.
+        if (devPx < kInstanceTextureBelow) tb->thinFull_ = false;
         tb->avgMode_ = avgMode_;
         tb->updateSimple();
         const DL& sub = pd_.dls[dl];
@@ -3034,6 +3074,11 @@ private:
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
         o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
+        if (o.useGrid) {  // a pixel's extent in cells, along each axis of the domain
+            const double cw = (S.domain[1] - S.domain[0]) / Shading::kGrid, ch = (S.domain[3] - S.domain[2]) / Shading::kGrid;
+            o.gfx = float((std::fabs(o.inv2.a) + std::fabs(o.inv2.c)) / cw);
+            o.gfy = float((std::fabs(o.inv2.b) + std::fabs(o.inv2.d)) / ch);
+        }
         return true;
     }
 

@@ -1607,6 +1607,38 @@ TEST_CASE("render: a function-based shading is evaluated at every pixel") {
     CHECK(bad == 0);
 }
 
+TEST_CASE("render: a function-based shading finer than its pixels shows their mean") {
+    // A 200 x 200 checkerboard over 50 x 50 px: four cells per pixel each way, so every pixel is half black.
+    const std::string fn = streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+                                     "{ 200 mul floor exch 200 mul floor add 2 mod }");
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {fn, "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 1 0 1] "
+                                     "/Matrix [50 0 0 50 25 25] /Function 5 0 R >>"}));
+    CHECK(r.ok);
+    int bad = 0;
+    for (int y = 27; y < 73; ++y)
+        for (int x = 27; x < 73; ++x) bad += !near(r.at(x, y), 128, 128, 128, 40);
+    CHECK(bad == 0);
+}
+
+TEST_CASE("render: small shapes sharing pixels cover them as their areas do") {
+    // A form of 16 x 16 abutting black squares, drawn twice at 10 px: squares of 0.625 px, their seams
+    // inside pixels. Together they cover the form's box, so its inside is black, not grey at the seams.
+    std::string squares;
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+            squares += std::to_string(i * 6.25) + " " + std::to_string(j * 6.25) + " 6.25 6.25 re f ";
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", squares);
+    Rendered r = render(onePage("q 0.1 0 0 0.1 20.3 40.3 cm /F Do Q q 0.1 0 0 0.1 60.7 40.7 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    int worst = 0;
+    for (int x0 : {21, 62})
+        for (int y = 51; y < 58; ++y)  // device y runs down: the form spans rows 49.7..59.7 (and 49.3..59.3)
+            for (int x = x0; x < x0 + 8; ++x) worst = std::max(worst, int(r.at(x, y) & 0xff));
+    CHECK(worst <= 8);
+}
+
 TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
     std::string ps = "{ 0 0 0\n";
     for (int i = 0; i < 2000; ++i)

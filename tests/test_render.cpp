@@ -1272,6 +1272,35 @@ TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh sto
     CHECK(plain.px == flate.px);
 }
 
+TEST_CASE("render: blend modes see an unpainted page as transparent") {
+    // The page starts transparent and the paper goes under it at the end: Difference over the left half,
+    // painted, mixes; over the right half, never painted, the colour shows as it is.
+    Rendered r = render(onePage("0.8 0.2 0.4 rg 0 0 50 100 re f /D gs 0.2 0.6 0.1 rg 0 0 100 100 re f",
+                                "/ExtGState << /D << /BM /Difference >> >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 153, 102, 77));  // |0.8 - 0.2|, |0.2 - 0.6|, |0.4 - 0.1|
+    CHECK(near(r.at(75, 50), 51, 153, 26));   // the colour, not inverted against white
+    // A page painted with Normal only is drawn as before.
+    Rendered n = render(onePage("0.2 0.6 0.1 rg 0 0 100 50 re f"));
+    CHECK(near(n.at(50, 75), 51, 153, 26, 0));
+    CHECK(near(n.at(50, 25), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: fill and stroke with transparency are one object") {
+    // B with a translucent stroke: where the stroke falls it is drawn over the backdrop, not over the fill.
+    Rendered r = render(onePage("0.9 0.85 0.25 rg 0 0 100 100 re f /GS gs 0.1 0.25 0.8 rg 0.85 0.25 0.35 RG 20 w "
+                                "20 20 60 60 re B",
+                                "/ExtGState << /GS << /CA 0.4 /ca 0.9 >> >>"));
+    CHECK(r.ok);
+    auto mix = [](double b, double c, double a) { return int(std::lround(255 * (b + a * (c - b)))); };
+    // Inside the rectangle, under the inner half of the stroke: the stroke at 0.4 over the yellow.
+    CHECK(near(r.at(25, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
+    // The middle, fill only: the fill at 0.9 over the yellow.
+    CHECK(near(r.at(50, 50), mix(0.9, 0.1, 0.9), mix(0.85, 0.25, 0.9), mix(0.25, 0.8, 0.9)));
+    // Outside the rectangle, under the outer half of the stroke.
+    CHECK(near(r.at(15, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
+}
+
 TEST_CASE("render: shadings use the blend mode of the graphics state") {
     // Red under a green shading: Multiply gives black, Normal gives green.
     const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "

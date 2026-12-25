@@ -1058,7 +1058,7 @@ else
     ]));
     var fonts = doc.Fonts();
     Check(fonts.Count == 4, string.Join("; ", fonts));
-    Check(fonts[0] is { Name: "Helvetica-BoldOblique", Type: FontType.Type1, Embedded: false, Substitute: "LiberationSans-BoldItalic", SubstituteAvailable: false, Page: 0 });
+    Check(fonts[0] is { Name: "Helvetica-BoldOblique", Type: FontType.Type1, Embedded: false, Substitute: "texgyreheros-bolditalic", SubstituteAvailable: false, Page: 0 });
     Check(fonts[1] is { Type: FontType.Type0, Composite: true, Embedded: false, Encoding: "UniJIS-UCS2-H" });
     Check(fonts[2] is { Type: FontType.CidType0, Encoding: "Custom-H", Substitute: "LiberationMono-Regular" });
     Check(fonts[3] is { Name: "ZapfDingbats", Page: -1 });

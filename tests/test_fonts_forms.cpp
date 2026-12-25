@@ -113,7 +113,7 @@ TEST_CASE("fonts: every font of the document once, with its type, embedding and 
 
     // page 1: its resources, then the form XObject's, then the annotation appearance's
     CHECK(f[0].name == "Helvetica" && f[0].type == LP_FONT_TYPE_TYPE1 && !f[0].embedded && !f[0].subset);
-    CHECK(f[0].substitute == "LiberationSans-Regular" && f[0].available == 1);
+    CHECK(f[0].substitute == "texgyreheros-regular" && f[0].available == 1);
     CHECK(f[0].encoding == "WinAnsiEncoding" && f[0].page == 0);
 
     CHECK(f[1].name == "Arial-BoldMT" && f[1].subset && f[1].embedded && f[1].type == LP_FONT_TYPE_TRUETYPE);
@@ -127,7 +127,7 @@ TEST_CASE("fonts: every font of the document once, with its type, embedding and 
     CHECK(f[3].encoding.empty());
 
     CHECK(f[4].name == "Times-Italic" && f[4].page == 0);  // only in an annotation appearance
-    CHECK_EQ(f[4].substitute, std::string("LiberationSerif-Italic"));
+    CHECK_EQ(f[4].substitute, std::string("texgyretermes-italic"));
 
     // page 2: Helvetica again is not repeated; the Type3 font, then the font its glyphs use
     CHECK(f[5].type == LP_FONT_TYPE_TYPE3 && f[5].embedded && f[5].name.empty() && f[5].page == 1);
@@ -139,7 +139,7 @@ TEST_CASE("fonts: every font of the document once, with its type, embedding and 
 
     // broken dictionaries: listed, without crashing
     CHECK(f[8].name.empty() && f[8].type == LP_FONT_TYPE_TYPE1 && !f[8].embedded);
-    CHECK_EQ(f[8].substitute, std::string("LiberationSans-Regular"));
+    CHECK_EQ(f[8].substitute, std::string("texgyreheros-regular"));
     CHECK(f[9].name.empty() && f[9].type == LP_FONT_TYPE_UNKNOWN && !f[9].embedded && f[9].encoding.empty());
 
     // only in the form's default resources
@@ -161,7 +161,7 @@ TEST_CASE("fonts: substitutes that are not available, a composite font without a
     const std::vector<FontRow> f = fontsOf(d.doc);
     CHECK_EQ(f.size(), size_t(3));
     if (f.size() != 3) return;
-    CHECK(f[0].substitute == "LiberationSans-BoldItalic" && f[0].available == 0);
+    CHECK(f[0].substitute == "texgyreheros-bolditalic" && f[0].available == 0);
     CHECK(f[1].type == LP_FONT_TYPE_TYPE0 && f[1].composite && !f[1].embedded && f[1].encoding == "UniJIS-UCS2-H");
     CHECK(f[2].type == LP_FONT_TYPE_CID_TYPE0 && f[2].encoding == "Custom-H");
     CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));  // fixed pitch by its flags

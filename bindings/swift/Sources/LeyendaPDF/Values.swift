@@ -777,7 +777,7 @@ public struct DocumentFont: Sendable, Equatable {
     public var composite: Bool
     /// The font program is in the file; always for Type3 fonts.
     public var embedded: Bool
-    /// Not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; "" when embedded.
+    /// Not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; "" when embedded.
     public var substitute: String
     /// The substitute was found in the context's font directory; when not, the font's text is not drawn.
     public var substituteAvailable: Bool

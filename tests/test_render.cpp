@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <numbers>
@@ -2148,4 +2149,65 @@ TEST_CASE("render: a JPEG 2000 soft mask is decoded") {
     CHECK(r.ok);
     CHECK(near(r.at(20, 50), 255, 255, 255, 3));
     CHECK(near(r.at(80, 50), 0, 0, 0, 3));
+}
+
+namespace {
+
+int darkPixels(const Rendered& r) {
+    int n = 0;
+    for (uint32_t p : r.px) n += R(p) < 128;
+    return n;
+}
+
+int rightmostInk(const Rendered& r) {
+    int x1 = -1;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x)
+            if (R(r.at(x, y)) < 128) x1 = std::max(x1, x);
+    return x1;
+}
+
+}  // namespace
+
+TEST_CASE("render: a non-embedded Type 1 font without an encoding uses StandardEncoding") {
+    // Code 0xC1 is the grave accent in StandardEncoding (WinAnsi's capital A acute would ink far more); 0x9B is
+    // unused and draws nothing.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    Rendered grave = render(onePage("BT /F1 60 Tf 20 30 Td (\\301) Tj ET", font));
+    Rendered a = render(onePage("BT /F1 60 Tf 20 30 Td (A) Tj ET", font));
+    Rendered none = render(onePage("BT /F1 60 Tf 20 30 Td (\\233) Tj ET", font));
+    CHECK(grave.ok && a.ok && none.ok);
+    CHECK(darkPixels(grave) > 0);
+    CHECK(darkPixels(grave) * 4 < darkPixels(a));
+    CHECK_EQ(darkPixels(none), 0);
+}
+
+TEST_CASE("render: a space mapped to .notdef in a non-embedded font still spaces") {
+    // Differences give code 32 the name .notdef: the base encoding's glyph (space) is drawn, so the line is as
+    // long as without the Differences.
+    auto line = [](const std::string& enc) {
+        return render(onePage("BT /F1 20 Tf 5 40 Td (A A A) Tj ET",
+                              "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman " + enc + " >> >>"));
+    };
+    Rendered plain = line("");
+    Rendered notdef = line("/Encoding << /Type /Encoding /Differences [32 /.notdef] >>");
+    CHECK(plain.ok && notdef.ok);
+    CHECK(rightmostInk(plain) > 40);
+    CHECK_EQ(rightmostInk(notdef), rightmostInk(plain));
+}
+
+TEST_CASE("fonts: substitutes shaped like Times and Helvetica, narrow ones condensed") {
+    CHECK_EQ(FontStore::substituteName("Times-Roman", 0), std::string("texgyretermes-regular"));
+    CHECK_EQ(FontStore::substituteName("Helvetica-BoldOblique", 0), std::string("texgyreheros-bolditalic"));
+    CHECK_EQ(FontStore::substituteName("ArialNarrow-Bold", 0), std::string("texgyreheroscn-bold"));
+    CHECK_EQ(FontStore::substituteName("Courier", 0), std::string("LiberationMono-Regular"));
+    // A font folder holding only the Liberation fonts still serves every style.
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "leyenda-liberation-only";
+    fs::create_directories(dir);
+    fs::copy_file(fs::path(LEYENDA_TEST_FONT_DIR) / "LiberationSerif-Regular.ttf", dir / "LiberationSerif-Regular.ttf",
+                  fs::copy_options::overwrite_existing);
+    FontStore fonts(dir.string());
+    CHECK(fonts.hasSubstitute("texgyretermes-regular"));
+    fs::remove_all(dir);
 }

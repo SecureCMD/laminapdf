@@ -224,5 +224,19 @@ FetchContent_Declare(liberation_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
-# The substitute fonts, for lp_context_options.font_dir; visible to a parent project.
-set(LEYENDA_SUBSTITUTE_FONT_DIR ${liberation_fonts_SOURCE_DIR} CACHE INTERNAL "")
+# TeX Gyre Termes and Heros (GUST Font License, an LPPL 1.3c instance): substitutes shaped like Times and
+# Helvetica. Data only.
+FetchContent_Declare(tex_gyre_fonts
+  URL https://www.gust.org.pl/projects/e-foundry/tex-gyre/whole/tg2_501otf.zip
+  URL_HASH SHA256=d7f8be5317bec4e644cf16c5abf876abeeb83c43dbec0ccb4eee4516b73b1bbe
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(tex_gyre_fonts)
+# The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
+set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
+file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
+  ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
+  ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf)
+file(COPY ${_subst_files} DESTINATION ${_subst_dir})
+configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)
+set(LEYENDA_SUBSTITUTE_FONT_DIR ${_subst_dir} CACHE INTERNAL "")

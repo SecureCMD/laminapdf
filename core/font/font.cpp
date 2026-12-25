@@ -164,17 +164,73 @@ char32_t dingbatUnicode(uint32_t c) {
     return 0x26C0 + c;
 }
 
-// The ZapfDingbats code of a glyph name ("a1".."a206"), 0 when it is not one.
-uint32_t dingbatCode(const std::string& n) {
-    if (n.size() < 2 || n[0] != 'a' || n[1] < '1' || n[1] > '9') return 0;
-    for (uint32_t c = 0x21; c < 0xFF; ++c)
-        if (n == kDingbatNames[c - 0x21]) return c;
-    return 0;
+// Symbol built-in encoding: glyph names of codes 0x21-0xFE (Adobe), "" unused; their Unicode (0 none: the
+// Apple logo) and advance widths in 1/1000 em (the font's standard metrics).
+const char* const kSymbolNames[0xFE - 0x20] = {
+    "exclam", "universal", "numbersign", "existential", "percent", "ampersand", "suchthat", "parenleft", "parenright",
+    "asteriskmath", "plus", "comma", "minus", "period", "slash", "zero", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "congruent", "Alpha",
+    "Beta", "Chi", "Delta", "Epsilon", "Phi", "Gamma", "Eta", "Iota", "theta1", "Kappa", "Lambda", "Mu", "Nu",
+    "Omicron", "Pi", "Theta", "Rho", "Sigma", "Tau", "Upsilon", "sigma1", "Omega", "Xi", "Psi", "Zeta", "bracketleft",
+    "therefore", "bracketright", "perpendicular", "underscore", "radicalex", "alpha", "beta", "chi", "delta",
+    "epsilon", "phi", "gamma", "eta", "iota", "phi1", "kappa", "lambda", "mu", "nu", "omicron", "pi", "theta", "rho",
+    "sigma", "tau", "upsilon", "omega1", "omega", "xi", "psi", "zeta", "braceleft", "bar", "braceright", "similar",
+    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "Euro", "Upsilon1", "minute", "lessequal", "fraction", "infinity", "florin", "club",
+    "diamond", "heart", "spade", "arrowboth", "arrowleft", "arrowup", "arrowright", "arrowdown", "degree",
+    "plusminus", "second", "greaterequal", "multiply", "proportional", "partialdiff", "bullet", "divide", "notequal",
+    "equivalence", "approxequal", "ellipsis", "arrowvertex", "arrowhorizex", "carriagereturn", "aleph", "Ifraktur",
+    "Rfraktur", "weierstrass", "circlemultiply", "circleplus", "emptyset", "intersection", "union", "propersuperset",
+    "reflexsuperset", "notsubset", "propersubset", "reflexsubset", "element", "notelement", "angle", "gradient",
+    "registerserif", "copyrightserif", "trademarkserif", "product", "radical", "dotmath", "logicalnot", "logicaland",
+    "logicalor", "arrowdblboth", "arrowdblleft", "arrowdblup", "arrowdblright", "arrowdbldown", "lozenge",
+    "angleleft", "registersans", "copyrightsans", "trademarksans", "summation", "parenlefttp", "parenleftex",
+    "parenleftbt", "bracketlefttp", "bracketleftex", "bracketleftbt", "bracelefttp", "braceleftmid", "braceleftbt",
+    "braceex", "apple", "angleright", "integral", "integraltp", "integralex", "integralbt", "parenrighttp",
+    "parenrightex", "parenrightbt", "bracketrighttp", "bracketrightex", "bracketrightbt", "bracerighttp",
+    "bracerightmid", "bracerightbt",
+};
+const uint16_t kSymbolUnicode[0xFE - 0x20] = {
+    0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220D, 0x0028, 0x0029, 0x2217, 0x002B, 0x002C, 0x2212, 0x002E,
+    0x002F, 0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x003B, 0x003C,
+    0x003D, 0x003E, 0x003F, 0x2245, 0x0391, 0x0392, 0x03A7, 0x0394, 0x0395, 0x03A6, 0x0393, 0x0397, 0x0399, 0x03D1,
+    0x039A, 0x039B, 0x039C, 0x039D, 0x039F, 0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9, 0x039E,
+    0x03A8, 0x0396, 0x005B, 0x2234, 0x005D, 0x22A5, 0x005F, 0xF8E5, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6,
+    0x03B3, 0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF, 0x03C0, 0x03B8, 0x03C1, 0x03C3, 0x03C4,
+    0x03C5, 0x03D6, 0x03C9, 0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663, 0x2666, 0x2665, 0x2660, 0x2194, 0x2190,
+    0x2191, 0x2192, 0x2193, 0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022, 0x00F7, 0x2260, 0x2261,
+    0x2248, 0x2026, 0x23D0, 0x23AF, 0x21B5, 0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229, 0x222A,
+    0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209, 0x2220, 0x2207, 0x00AE, 0x00A9, 0x2122, 0x220F, 0x221A,
+    0x22C5, 0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3, 0x25CA, 0x27E8, 0x00AE, 0x00A9, 0x2122,
+    0x2211, 0x239B, 0x239C, 0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA, 0x0000, 0x27E9, 0x222B,
+    0x2320, 0x23AE, 0x2321, 0x239E, 0x239F, 0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD,
+};
+const uint16_t kSymbolWidths[0xFE - 0x20] = {
+    333, 713, 500, 549, 833, 778, 439, 333, 333, 500, 549, 250, 549, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 278, 278, 549, 549, 549, 444, 549, 722, 667, 722, 612, 611, 763, 603, 722, 333, 631, 722, 686, 889, 722,
+    722, 768, 741, 556, 592, 611, 690, 439, 768, 645, 795, 611, 333, 863, 333, 658, 500, 500, 631, 549, 549, 494, 439,
+    521, 411, 603, 329, 603, 549, 549, 576, 521, 549, 549, 521, 549, 603, 439, 576, 713, 686, 493, 686, 494, 480, 200,
+    480, 549, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 744,
+    620, 247, 549, 167, 713, 500, 753, 753, 753, 753, 1042, 987, 603, 987, 603, 400, 549, 411, 549, 549, 713, 494,
+    460, 549, 549, 549, 549, 1000, 603, 1000, 658, 823, 686, 795, 987, 768, 768, 823, 768, 768, 713, 713, 713, 713,
+    713, 713, 713, 768, 713, 790, 790, 890, 823, 549, 250, 713, 603, 603, 1042, 987, 603, 987, 603, 494, 329, 790,
+    790, 786, 713, 384, 384, 384, 384, 384, 384, 494, 494, 494, 494, 790, 329, 274, 686, 686, 686, 384, 384, 384, 384,
+    384, 384, 494, 494, 494,
+};
+
+char32_t symbolUnicode(uint32_t c) {
+    return c == 0x20 ? 0x20 : c > 0x20 && c < 0xFF ? kSymbolUnicode[c - 0x21] : 0;
 }
 
-char32_t dingbatNameUnicode(const std::string& n) {
-    const uint32_t c = dingbatCode(n);
-    return c ? dingbatUnicode(c) : 0;
+// Other code points fonts give a character: the angle brackets of the Symbol font.
+char32_t altUnicode(char32_t u, int i) {
+    static const char32_t alt[][3] = {{0x27E8, 0x2329, 0x3008}, {0x27E9, 0x232A, 0x3009}};
+    for (auto& a : alt)
+        if (a[0] == u && i < 2) return a[i + 1];
+    return 0;
 }
 
 // Glyph name -> Unicode (subset of the Adobe Glyph List sufficient for Latin text).
@@ -271,6 +327,43 @@ int cubicTo(const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* p, void* 
 
 }  // namespace
 
+// A standard font whose own encoding is not Latin, drawn without its program from fonts with its characters.
+struct BuiltinEncoding {
+    const char* const* names;     // glyph names of codes 0x21-0xFE, "" unused
+    const uint16_t* widths;       // standard advance widths of codes 0x21-0xFE
+    uint16_t spaceWidth;
+    char32_t (*unicode)(uint32_t code);
+    const char* font;             // substitute, and the one for what it lacks
+    const char* fallback;
+    // The code of one of its glyph names, 0 when it is not one.
+    uint32_t code(const std::string& n) const {
+        if (n.empty()) return 0;
+        for (uint32_t c = 0x21; c < 0xFF; ++c)
+            if (n == names[c - 0x21]) return c;
+        return 0;
+    }
+    char32_t nameUnicode(const std::string& n) const {
+        const uint32_t c = code(n);
+        return c ? unicode(c) : 0;
+    }
+};
+
+namespace {
+const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
+                                "NotoSansSymbols-Regular"};
+const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
+                              "texgyretermes-math"};
+
+// The standard font a font name stands for, when its encoding is its own.
+const BuiltinEncoding* builtinFor(const std::string& name) {
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+    if (low.find("dingbats") != std::string::npos) return &kDingbats;
+    if (low.find("symbol") != std::string::npos) return &kSymbol;
+    return nullptr;
+}
+}  // namespace
+
 // ---------------------------------------------------------------- FontProgram
 FontProgram::~FontProgram() {
     if (face_) FT_Done_Face(FT_Face(face_));
@@ -362,13 +455,20 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             if (nm.empty()) return 0;
         }
         uint32_t u = 0;
-        if (dingbats_) u = nm.empty() ? dingbatUnicode(code) : dingbatNameUnicode(nm);
+        if (builtin_) {
+            if (code < 256 && names_[code] == "apple") return 0;  // a glyph no free font has
+            u = nm.empty() ? builtin_->unicode(code) : builtin_->nameUnicode(nm);
+        }
         if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
         if (!u) u = code;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
-        if (FT_UInt g = FT_Get_Char_Index(f, u)) return g;
-        if (face2_ && FT_Select_Charmap(FT_Face(face2_), FT_ENCODING_UNICODE) == 0)  // what the substitute lacks
-            if (FT_UInt g = FT_Get_Char_Index(FT_Face(face2_), u)) return g | kFallbackGid;
+        for (int i = -1; i < 2; ++i) {
+            const uint32_t v = i < 0 ? u : altUnicode(u, i);
+            if (!v) break;
+            if (FT_UInt g = FT_Get_Char_Index(f, v)) return g;
+            if (face2_ && FT_Select_Charmap(FT_Face(face2_), FT_ENCODING_UNICODE) == 0)  // what the substitute lacks
+                if (FT_UInt g = FT_Get_Char_Index(FT_Face(face2_), v)) return g | kFallbackGid;
+        }
         return 0;
     }
     if (truetype_) {
@@ -545,9 +645,9 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
 float FontProgram::advance(uint32_t code) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!face_ || cid_) return 0;
-    if (dingbats_ && code < 256) {  // the standard metrics, not the substitute's
-        if (names_[code] == "space") return 278;
-        if (const uint32_t c = dingbatCode(names_[code])) return kDingbatWidths[c - 0x21];
+    if (builtin_ && code < 256) {  // the standard metrics, not the substitute's
+        if (names_[code] == "space") return builtin_->spaceWidth;
+        if (const uint32_t c = builtin_->code(names_[code])) return builtin_->widths[c - 0x21];
     }
     uint32_t gid = gidFor(code);
     FT_Face f = FT_Face(faceOf(gid));
@@ -616,7 +716,7 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
-    if (has("dingbats")) return "NotoSansSymbols2-Regular";
+    if (const BuiltinEncoding* b = builtinFor(baseName)) return b->font;
     const bool mono = has("courier") || has("mono") || (flags & 1);
     const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
                                  ((flags & 2) && !has("sans")));
@@ -803,15 +903,12 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (((flags & 2) || has("times") || has("serif")) && !has("sans")) sty |= FontProgram::kSerif;
         P.style_ = sty;
     }
-    // ZapfDingbats without its program: its own encoding, drawn from a font with the Unicode dingbats.
-    {
-        std::string low = P.name_;
-        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
-        P.dingbats_ = !P.cid_ && !prog && low.find("dingbats") != std::string::npos;
-    }
-    if (P.dingbats_) {
+    // ZapfDingbats or Symbol without its program: its own encoding, drawn from fonts with its characters.
+    P.builtin_ = !P.cid_ && !prog ? builtinFor(P.name_) : nullptr;
+    if (P.builtin_) {
         for (uint32_t c = 0x21; c < 0xFF; ++c)
-            if (P.names_[c].empty()) P.names_[c] = kDingbatNames[c - 0x21];
+            if (P.names_[c].empty()) P.names_[c] = P.builtin_->names[c - 0x21];
+        if (P.names_[0x20].empty()) P.names_[0x20] = "space";
     } else if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
         // No base encoding: TrueType reads WinAnsi-like; a non-embedded Type 1 has its built-in encoding, the
@@ -873,8 +970,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
-    if (P.dingbats_ && P.substituted_) {  // what the dingbats substitute lacks, from its companion
-        const auto& b2 = substituteData("NotoSansSymbols-Regular");
+    if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
+        const auto& b2 = substituteData(P.builtin_->fallback);
         FT_Face f2 = nullptr;
         if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
             P.data2_ = b2;
@@ -915,7 +1012,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     if (!P.cid_) {
         bool needGid = false;
         for (uint32_t c = 0; c < 256; ++c) {
-            if (P.dingbats_) P.uni8_[c] = dingbatNameUnicode(P.names_[c]);
+            if (P.builtin_) P.uni8_[c] = P.builtin_->nameUnicode(P.names_[c]);
             if (!P.uni8_[c] && !P.names_[c].empty()) P.uni8_[c] = nameToUnicode(P.names_[c]);
             if (!P.uni8_[c] && !P.names_[c].empty()) P.uni8_[c] = codeNameToUnicode(P.names_[c]);
             needGid |= c >= 0x20 && !P.uni8_[c];

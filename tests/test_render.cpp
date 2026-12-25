@@ -2311,6 +2311,11 @@ TEST_CASE("render: a non-embedded ZapfDingbats draws its dingbats at its standar
     Rendered byName = render(onePage("BT /F2 40 Tf 5 30 Td (A) Tj ET", zd));
     Rendered byCode = render(onePage("BT /F1 40 Tf 5 30 Td (4) Tj ET", zd));
     CHECK(byName.px == byCode.px);
+    // The circled digits (codes AC-B5, B6-D3) come from the second symbol font.
+    Rendered one = render(onePage("BT /F1 60 Tf 20 20 Td <AC> Tj ET", zd));
+    Rendered neg = render(onePage("BT /F1 60 Tf 20 20 Td <B6> Tj ET", zd));
+    CHECK(darkPixels(one) > 50);
+    CHECK(darkPixels(neg) > 2 * darkPixels(one));
 }
 
 TEST_CASE("render: a glyph the substitute font lacks draws nothing") {

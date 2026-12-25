@@ -71,6 +71,10 @@ private:
 
     std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face
+    void* face2_ = nullptr;          // FT_Face for the glyphs a substitute lacks (glyph ids with kFallbackGid)
+    std::shared_ptr<const std::vector<uint8_t>> data2_;
+    static constexpr uint32_t kFallbackGid = 0x10000;
+    void* faceOf(uint32_t& gid) const;  // the face of a glyph id; clears the fallback bit
     std::shared_ptr<const std::vector<uint8_t>> data_;  // font program bytes (must outlive the face)
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;

@@ -274,6 +274,13 @@ int cubicTo(const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* p, void* 
 // ---------------------------------------------------------------- FontProgram
 FontProgram::~FontProgram() {
     if (face_) FT_Done_Face(FT_Face(face_));
+    if (face2_) FT_Done_Face(FT_Face(face2_));
+}
+
+void* FontProgram::faceOf(uint32_t& gid) const {
+    if (!(gid & kFallbackGid)) return face_;
+    gid &= ~kFallbackGid;
+    return face2_;
 }
 
 uint32_t FontProgram::cidFor(uint32_t code) const {
@@ -359,7 +366,10 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
         if (!u) u = code;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
-        return FT_Get_Char_Index(f, u);
+        if (FT_UInt g = FT_Get_Char_Index(f, u)) return g;
+        if (face2_ && FT_Select_Charmap(FT_Face(face2_), FT_ENCODING_UNICODE) == 0)  // what the substitute lacks
+            if (FT_UInt g = FT_Get_Char_Index(FT_Face(face2_), u)) return g | kFallbackGid;
+        return 0;
     }
     if (truetype_) {
         // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code. A Unicode
@@ -512,7 +522,7 @@ void measureChords(GlyphOutline& g) {
 }  // namespace
 
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
-    FT_Face f = FT_Face(face_);
+    FT_Face f = FT_Face(faceOf(gid));
     if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
     if (f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
     FT_Outline_Funcs fn{moveTo, lineTo, conicTo, cubicTo, 0, 0};
@@ -539,8 +549,8 @@ float FontProgram::advance(uint32_t code) {
         if (names_[code] == "space") return 278;
         if (const uint32_t c = dingbatCode(names_[code])) return kDingbatWidths[c - 0x21];
     }
-    FT_Face f = FT_Face(face_);
-    const uint32_t gid = gidFor(code);
+    uint32_t gid = gidFor(code);
+    FT_Face f = FT_Face(faceOf(gid));
     if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
     return float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
 }
@@ -559,8 +569,9 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     uint32_t gid = gidFor(code);
     float sx = 1.f, dx = 0.f;
     if (substituted_ && pdfWidth > 0) {  // stretch to the PDF's advance width, as other readers do
-        FT_Face f = FT_Face(face_);
-        if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && f->glyph->metrics.horiAdvance > 0) {
+        uint32_t g = gid;
+        FT_Face f = FT_Face(faceOf(g));
+        if (FT_Load_Glyph(f, g, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && f->glyph->metrics.horiAdvance > 0) {
             float adv = float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
             sx = std::clamp(pdfWidth / adv, 0.5f, 2.f);
             if (coll_ && adv < pdfWidth) {  // a Chinese, Japanese or Korean font: narrow glyphs centred, not widened
@@ -862,6 +873,14 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
+    if (P.dingbats_ && P.substituted_) {  // what the dingbats substitute lacks, from its companion
+        const auto& b2 = substituteData("NotoSansSymbols-Regular");
+        FT_Face f2 = nullptr;
+        if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
+            P.data2_ = b2;
+            P.face2_ = f2;
+        }
+    }
     // A CID font's map applies to TrueType programs, and to CFF ones whose glyphs are not keyed by CID (a
     // CID-keyed CFF maps CIDs to glyphs itself).
     P.mapCids_ = !P.cidToGid_.empty() && face && (P.truetype_ || !FT_IS_CID_KEYED(face));

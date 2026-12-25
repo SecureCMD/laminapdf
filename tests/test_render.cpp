@@ -265,6 +265,31 @@ TEST_CASE("render: a shape drawn twice over itself is drawn once") {
     CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
 }
 
+TEST_CASE("render: text drawn twice is combined with itself, text alone draws as it is") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string run = "BT /F1 11 Tf 8.3 40.2 Td (Weighed ink) Tj ET ";
+    RenderSetup big, bigPlain = plain;
+    big.width = bigPlain.width = 500;
+    Rendered once = render(onePage("0 g " + run, font), big), twice = render(onePage("0 g " + run + run, font), big),
+             plainTwice = render(onePage("0 g " + run + run, font), bigPlain);
+    CHECK(once.px.size() == twice.px.size());
+    CHECK(once.px.size() == plainTwice.px.size());
+    if (once.px.size() != twice.px.size() || once.px.size() != plainTwice.px.size()) return;
+    size_t darker = 0, plainDarker = 0;  // pixels the second run darkens
+    for (size_t i = 0; i < once.px.size(); ++i) {
+        darker += std::abs(int(once.px[i] & 0xff) - int(twice.px[i] & 0xff)) > 1;
+        plainDarker += std::abs(int(once.px[i] & 0xff) - int(plainTwice.px[i] & 0xff)) > 1;
+    }
+    CHECK(plainDarker > 1000);
+    CHECK(darker * 10 < plainDarker);  // only edges finer than the samples, along a few rows
+    // Runs apart from each other: nothing to combine, the same pixels as blended on their own.
+    const std::string apart = onePage("0 g BT /F1 9 Tf 5 80 Td (Apart) Tj ET BT /F1 9 Tf 5 20 Td (Apart) Tj ET", font);
+    Rendered a = render(apart), b = render(apart, plain);
+    CHECK(a.px == b.px);
+}
+
 TEST_CASE("render: clips meeting or repeated inside a pixel") {
     RenderSetup plain;
     plain.sharedEdges = false;

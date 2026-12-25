@@ -765,6 +765,10 @@ private:
         Mat tm, tlm;
         std::vector<uint16_t> mc;  // marked content stack (ocg index or 0)
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
+        // Per level, what holds inside it: the nested optional content (from the base it was built on) and
+        // the innermost MCID, so EMC does not walk the whole stack.
+        std::vector<uint16_t> mcOcg, mcBase;
+        std::vector<int32_t> mcEff;
         int32_t mcid = -1;           // innermost MCID
         bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
         bool contPath = false;     // Worker: the path being built began in earlier segments (see takeCarry)
@@ -3898,29 +3902,38 @@ private:
             }
             // ---- marked content
             case K("BMC"):
-                c.mc.push_back(0);
-                c.mcids.push_back(-1);
+                pushMarked(c, 0, -1);
                 break;
             case K("BDC"): {
                 uint16_t o = 0;
                 if (nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC") o = ocgFor(c, ops_[1]);
-                c.mc.push_back(o);
-                c.ocg = ocgNest(c.ocg, o);
                 const int32_t id = nops_ >= 2 ? mcidFor(c, ops_[1]) : -1;
-                c.mcids.push_back(id);
+                pushMarked(c, o, id);
                 if (id >= 0) setMcid(c, id);
                 break;
             }
             case K("EMC"): {
-                if (!c.mc.empty()) c.mc.pop_back();
-                c.ocg = c.gs.ocgBase;
-                for (uint16_t m : c.mc) c.ocg = ocgNest(c.ocg, m);
+                if (!c.mc.empty()) {
+                    c.mc.pop_back();
+                    c.mcOcg.pop_back();
+                    c.mcBase.pop_back();
+                }
+                if (c.mc.empty()) {
+                    c.ocg = c.gs.ocgBase;
+                } else if (c.mcBase.back() == c.gs.ocgBase) {
+                    c.ocg = c.mcOcg.back();
+                } else {  // the base changed inside: build again from it
+                    c.ocg = c.gs.ocgBase;
+                    for (size_t i = 0; i < c.mc.size(); ++i) {
+                        c.ocg = ocgNest(c.ocg, c.mc[i]);
+                        c.mcOcg[i] = c.ocg;
+                        c.mcBase[i] = c.gs.ocgBase;
+                    }
+                }
                 if (!c.mcids.empty()) {
                     c.mcids.pop_back();
-                    int32_t id = -1;
-                    for (int32_t v : c.mcids)
-                        if (v >= 0) id = v;
-                    setMcid(c, id);
+                    c.mcEff.pop_back();
+                    setMcid(c, c.mcEff.empty() ? -1 : c.mcEff.back());
                 }
                 break;
             }
@@ -3930,6 +3943,26 @@ private:
             case K("d0"): break;
             default: otherOperator(k); break;
         }
+    }
+
+    void pushMarked(Ctx& c, uint16_t o, int32_t id) {
+        const uint16_t base = c.mcBase.empty() ? c.gs.ocgBase : c.mcBase.back();
+        if (c.mc.empty() || base == c.gs.ocgBase) {
+            if (o) c.ocg = ocgNest(c.ocg, o);
+        } else {  // the base changed since the levels below were built
+            c.ocg = c.gs.ocgBase;
+            for (size_t i = 0; i < c.mc.size(); ++i) {
+                c.ocg = ocgNest(c.ocg, c.mc[i]);
+                c.mcOcg[i] = c.ocg;
+                c.mcBase[i] = c.gs.ocgBase;
+            }
+            c.ocg = ocgNest(c.ocg, o);
+        }
+        c.mc.push_back(o);
+        c.mcOcg.push_back(c.ocg);
+        c.mcBase.push_back(c.gs.ocgBase);
+        c.mcids.push_back(id);
+        c.mcEff.push_back(id >= 0 ? id : (c.mcEff.empty() ? -1 : c.mcEff.back()));
     }
 
     uint8_t blendMode(const Obj& v) {

@@ -2078,6 +2078,29 @@ TEST_CASE("render: a membership dictionary naming one group by itself") {
     CHECK(near(r.at(50, 50), 255, 255, 255, 0));
 }
 
+TEST_CASE("render: deeply nested marked content") {
+    // A million marked-content levels inside a hidden group: what is drawn inside stays hidden, and what
+    // follows the group's EMC is drawn. Closing each level must not look through all the open ones.
+    constexpr int kLevels = 1000000;
+    std::string ops = "1 0 0 rg /OC /M BDC ";
+    ops.reserve(size_t(kLevels) * 10 + 200);
+    for (int k = 0; k < kLevels; ++k) ops += "/a BMC ";
+    ops += "0 0 100 50 re f ";
+    for (int k = 0; k < kLevels; ++k) ops += "EMC ";
+    ops += "0 50 100 50 re f EMC 0 0 1 rg 0 50 100 50 re f";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /Properties << /M 5 0 R >> >> >>");
+    b.add(streamObj("", ops));
+    b.add("<< /Type /OCG /Name (Hidden) >>");
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 75), 255, 255, 255, 0));  // the bottom half, drawn inside the hidden group
+    CHECK(near(r.at(50, 25), 0, 0, 255, 0));      // the top half, drawn after it
+}
+
 TEST_CASE("render: lines stroked under a non-uniform transform") {
     // Under 1 0 0 0.25 cm a line 20 units wide is 20 wide across vertical runs and 5 across horizontal ones:
     // the pen is a circle in user space. A round pen of the transform's mean scale would make both 10.

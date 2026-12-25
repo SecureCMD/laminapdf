@@ -292,6 +292,8 @@ private:
     bool sparse_ = false;                  // opened from a partial source
     uint64_t misses_ = 0;                  // objects or sections found missing (under mu_, or while opening)
     std::vector<uint64_t> bounds_;         // sorted offsets of objects and sections (partial sources)
+    std::vector<uint64_t> endstreams_;     // offsets of every "endstream", built on the first damaged length
+    size_t endstreamsOf_ = SIZE_MAX;       // the size of the bytes endstreams_ was built from (under mu_)
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
     std::pmr::monotonic_buffer_resource arena_;

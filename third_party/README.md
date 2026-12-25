@@ -15,6 +15,7 @@ are fetched at build time from pinned upstream releases (verified by SHA-256).
 | [Little-CMS](https://www.littlecms.com) | 2.20 | MIT | ICC colour management |
 | [Liberation fonts](https://github.com/liberationfonts/liberation-fonts) | 2.1.5 | SIL OFL 1.1 | Substitutes for non-embedded fonts (data, not linked) |
 | [TeX Gyre](https://www.gust.org.pl/projects/e-foundry/tex-gyre) Termes, Heros | 2.004 (package 2.501) | GUST Font License (LPPL 1.3c), in [tex-gyre](tex-gyre) | Substitutes for non-embedded fonts (data, not linked) |
+| [Noto Sans Symbols 2](https://github.com/notofonts/symbols) | google/fonts 8b0a1d0 | SIL OFL 1.1 | Dingbats of a non-embedded ZapfDingbats (data, not linked) |
 
 ## Included data
 
@@ -25,5 +26,8 @@ Applications that do not want this data can select the formula-based or ICC-base
 `core/font/cjk_data.inc` holds the predefined Chinese, Japanese and Korean CMaps and the CID to Unicode tables
 of Adobe's CMap resources, Copyright 1990-2022 Adobe, BSD-3-Clause; its licence is in
 [adobe-cmaps/LICENSE](adobe-cmaps/LICENSE).
+
+`core/font/font.cpp` holds the glyph names and advance widths of the ZapfDingbats standard font, as in Adobe's
+Core 14 font metrics (which may be used, copied and distributed for any purpose).
 
 Test fixtures are synthetic: generated bitmaps and hand-written PDF files.

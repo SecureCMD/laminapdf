@@ -2211,3 +2211,27 @@ TEST_CASE("fonts: substitutes shaped like Times and Helvetica, narrow ones conde
     CHECK(fonts.hasSubstitute("texgyretermes-regular"));
     fs::remove_all(dir);
 }
+
+TEST_CASE("render: text in a clipping render mode clips what follows until Q") {
+    // A tall "I" in mode 7 (clip only): the blue page fill after it shows only inside the letter's stem, and
+    // not at all after Q. Mode 4 also fills the letter itself.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    Rendered plain = render(onePage("BT /F1 90 Tf 40 10 Td (I) Tj ET", font));
+    int sx0 = -1, sx1 = -1;  // the stem's columns, from the ink of a plain "I"
+    for (int x = 0; x < plain.w; ++x)
+        if (R(plain.at(x, 50)) < 128) { if (sx0 < 0) sx0 = x; sx1 = x; }
+    CHECK(sx0 > 0);
+    const int mid = (sx0 + sx1) / 2;
+    Rendered r = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td (I) Tj ET 0 0 1 rg 0 0 100 100 re f Q 1 0 0 rg 0 0 10 10 re f", font));
+    CHECK(r.ok);
+    CHECK(near(r.at(mid, 50), 0, 0, 255, 3));     // inside the letter
+    CHECK(near(r.at(80, 50), 255, 255, 255, 3));  // outside it
+    CHECK(near(r.at(5, 95), 255, 0, 0, 3));       // after Q: no clip
+    Rendered m4 = render(onePage("q 0 1 0 rg BT /F1 90 Tf 4 Tr 40 10 Td (I) Tj ET 0 0 1 rg 0 0 100 50 re f Q", font));
+    CHECK(near(m4.at(mid, 30), 0, 255, 0, 3));   // the letter, filled green, above the blue
+    CHECK(near(m4.at(mid, 75), 0, 0, 255, 3));   // the blue, inside the letter
+    CHECK(near(m4.at(80, 75), 255, 255, 255, 3));
+    // A text object in clip mode that shows no glyph clips everything away.
+    Rendered none = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td () Tj ET 0 0 1 rg 0 0 100 100 re f Q", font));
+    CHECK(near(none.at(50, 50), 255, 255, 255, 0));
+}

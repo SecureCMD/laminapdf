@@ -758,6 +758,10 @@ private:
         double cx = 0, cy = 0, sx = 0, sy = 0;  // current & subpath start (user space)
         bool clipPending = false, clipEO = false;
         bool inText = false;
+        // Text render modes 4-7: the outlines of the glyphs shown, in DL space, added to the clip at ET.
+        bool clipText = false;
+        decltype(verbs) clipTextVerbs;
+        decltype(pts) clipTextPts;
         Mat tm, tlm;
         std::vector<uint16_t> mc;  // marked content stack (ocg index or 0)
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
@@ -938,6 +942,28 @@ private:
         c.verbs.clear();
         c.pts.clear();
         if (opt_.compact && c.dl == 0 && dl.pts.size() >= opt_.compactBatchPts) compactPartial(dl);
+    }
+
+    static constexpr size_t kMaxClipTextPts = size_t(1) << 24;
+    // ET after text shown in a clipping render mode: the glyphs' outlines, unioned (nonzero), intersect the
+    // clip (9.3.6). Text in such a mode that showed no glyph clips everything away.
+    void clipToText(Ctx& c) {
+        auto verbs = std::move(c.verbs);  // no path is under construction in a text object, but keep whatever is there
+        auto pts = std::move(c.pts);
+        c.verbs = std::move(c.clipTextVerbs);
+        c.pts = std::move(c.clipTextPts);
+        if (c.verbs.empty()) {  // an empty clipping path: a degenerate one at the origin
+            c.verbs = {uint8_t(Verb::Move), uint8_t(Verb::Line), uint8_t(Verb::Close)};
+            c.pts = {0, 0, 0, 0};
+        }
+        c.clipPending = true;
+        c.clipEO = false;
+        emitPath(c, 0);
+        c.verbs = std::move(verbs);
+        c.pts = std::move(pts);
+        c.clipTextVerbs.clear();
+        c.clipTextPts.clear();
+        c.clipText = false;
     }
 
     void popClips(Ctx& c, int toDepth) {
@@ -1781,6 +1807,8 @@ private:
         Mat run = base.mul(c.tm).mul(g.ctm);  // the 2x2 part is constant within the string
         TextSink* text = opt_.text;
         const int tr3 = g.tr & 3;
+        const bool clipMode = (g.tr & 4) && g.tr <= 7 && c.inText;
+        if (clipMode) c.clipText = true;
         const float runSize = text ? float(std::hypot(run.c, run.d)) : 0.f;
         const auto* sb = reinterpret_cast<const uint8_t*>(sbuf_.data());
         const size_t sn = sbuf_.size();
@@ -1831,6 +1859,17 @@ private:
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
             dl.glyphs.push_back(prog ? g.font->slot(code, float(w0 * 1000.0)) : uint16_t(code));
+            if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
+                const GlyphOutline& o = prog->outline(dl.glyphs.back());
+                if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {
+                    c.clipTextVerbs.insert(c.clipTextVerbs.end(), o.verbs.begin(), o.verbs.end());
+                    for (size_t j = 0; j + 1 < o.pts.size(); j += 2) {
+                        const double gx = o.pts[j], gy = o.pts[j + 1];
+                        c.clipTextPts.push_back(float(run.a * gx + run.c * gy + px));
+                        c.clipTextPts.push_back(float(run.b * gx + run.d * gy + py));
+                    }
+                }
+            }
             x0 = std::min(x0, px);
             y0 = std::min(y0, py);
             x1 = std::max(x1, px);
@@ -3755,8 +3794,14 @@ private:
             case K("BT"):
                 c.inText = true;
                 c.tm = c.tlm = Mat();
+                c.clipText = false;
+                c.clipTextVerbs.clear();
+                c.clipTextPts.clear();
                 break;
-            case K("ET"): c.inText = false; break;
+            case K("ET"):
+                c.inText = false;
+                if (c.clipText) clipToText(c);
+                break;
             case K("Tc"): g.tc = float(num(0)); break;
             case K("Tw"): g.tw = float(num(0)); break;
             case K("Tz"): g.th = float(num(0) / 100.0); break;

@@ -2235,3 +2235,60 @@ TEST_CASE("render: text in a clipping render mode clips what follows until Q") {
     Rendered none = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td () Tj ET 0 0 1 rg 0 0 100 100 re f Q", font));
     CHECK(near(none.at(50, 50), 255, 255, 255, 0));
 }
+
+TEST_CASE("render: a page box with no area is ignored") {
+    // MediaBox [0 0 0 0] on the page: the inherited one (here the default, US Letter) is used, and the crop box,
+    // as empty, with it.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] /CropBox [0 0 0 0] /Contents 4 0 R >>");
+    b.add(streamObj("", "0 0 1 rg 0 0 612 792 re f"));
+    RenderSetup rs;
+    rs.width = 612;
+    Rendered r = render(b.build(), rs);
+    CHECK(r.ok);
+    CHECK_EQ(r.w, 612);
+    CHECK_EQ(r.h, 792);
+    CHECK(near(r.at(300, 400), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: outside its group's box an alpha soft mask is its transfer function of 0") {
+    // The mask group covers 10..20 only; /TR maps alpha 0 to 0.5, so the blue page fill shows at half strength
+    // everywhere else, and fully over the group.
+    const std::string pdf = onePage(
+        "q /GS gs 0 0 1 rg 0 0 100 100 re f Q", "/ExtGState << /GS 5 0 R >>", "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R /TR << /FunctionType 2 /Domain [0 1] "
+         "/C0 [0.5] /C1 [1] /N 1 >> >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [10 10 20 20] /Group << /S /Transparency >>",
+                   "10 10 10 10 re f")});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 255, 3));
+    CHECK(near(r.at(60, 40), 127, 127, 255, 3));
+}
+
+TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code's ToUnicode text") {
+    // Code 0x41 is named "g9999" (neither a standard name nor in the font) and its ToUnicode text is "B": the
+    // font's Unicode cmap gives the B, as plain text "B" draws it.
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(!ttf.empty());
+    const std::string cmap =
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def "
+        "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0042> endbfchar endcmap "
+        "CMapName currentdict /CMap defineresource pop end end";
+    auto page = [&](const std::string& text, const std::string& extra) {
+        return render(onePage("BT /F1 60 Tf 20 30 Td (" + text + ") Tj ET", "/Font << /F1 5 0 R >>", "",
+                              {"<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 65 /LastChar 66 "
+                               "/Widths [667 667] /FontDescriptor 6 0 R " + extra + " >>",
+                               "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] "
+                               "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+                               streamObj("/Length1 " + std::to_string(ttf.size()), ttf), streamObj("", cmap)}));
+    };
+    Rendered named = page("A", "/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /g9999] >> "
+                               "/ToUnicode 8 0 R");
+    Rendered b = page("B", "/Encoding /WinAnsiEncoding");
+    CHECK(named.ok && b.ok);
+    CHECK(darkPixels(b) > 0);
+    CHECK(named.px == b.px);
+}

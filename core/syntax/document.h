@@ -114,6 +114,8 @@ public:
     // The document catalog, or null.
     const Dict* catalog();
     bool encrypted() const { return security_ != nullptr; }
+    // Opened without the password of a file that encrypts only its attached files: those cannot be read.
+    bool attachmentsLocked() const { return attachmentsLocked_; }
     // Encrypted and opened without the owner password: the /P permission bits that apply; otherwise -1 (all).
     int32_t permissions() const;
     // The encryption dictionary with its entries resolved, and the trailer's /ID, as read to authenticate (raw,
@@ -321,6 +323,7 @@ private:
     Obj trailer_;
     bool repaired_ = false;
     std::unique_ptr<StandardSecurity> security_;
+    bool attachmentsLocked_ = false;
     uint32_t encryptNum_ = 0;
     Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;

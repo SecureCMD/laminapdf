@@ -342,8 +342,10 @@ public:
     void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
         const DL& d = pd_.dls[0];
         float sc = float(M.scale());
+        markLone(d, bin, M, sc);
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            loneNow_ = lone_[k] != 0;
             if (k + 2 < bin.size() && c.op == Op::Path && coversNext(d, d.cmds[bin[k + 1]], d.cmds[bin[k + 2]], M)) {
                 // The next clip is pushed first: where it leaves the page fully visible, the fill after it
                 // paints over everything this one paints.
@@ -357,10 +359,12 @@ public:
                 hide_.on = false;
                 clips_.push_back(next);
                 ++k;
+                loneNow_ = false;
                 continue;
             }
             cmd(d, c, M, sc, 0, false);
         }
+        loneNow_ = false;
     }
 
     RasterStats st;
@@ -1083,7 +1087,7 @@ private:
         st.pathsDrawn++;
         if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
             combining_ = wantSamples(p.fillShade != 0);
-            sampling_ = combining_ && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
+            sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;  // outlines of thousands of pieces: costly, gain little
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1107,7 +1111,7 @@ private:
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
             combining_ = wantSamples(p.strokeShade != 0);
-            sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs;  // drawn wider than it is: samples of no use
+            sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs && !loneNow_;  // drawn wider: samples of no use
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             StrokeStyle ss{p.cap, p.join, p.miter};
@@ -1136,7 +1140,7 @@ private:
                     discard();
                     startCapture(c.b, kStore);
                     hw = wdev * 0.5f * vpx_;
-                    sampling_ = combining_ && c.b < kDenseMinVerbs;
+                    sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
                     emitStroke(d, c, M, hw, ss, dash, phase);
                 } else if (captureDense()) {
@@ -1155,7 +1159,7 @@ private:
                 }
                 if (dense && wdev > 0.f && wdev < 1.f) {
                     hw = wdev * 0.5f * vpx_;
-                    sampling_ = combining_ && c.b < kDenseMinVerbs;
+                    sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
                     if (!thinFull_) alpha /= wdev;
                     dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
                     startCapture(c.b, kStore);
@@ -1225,6 +1229,7 @@ private:
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         auto pass = [&](bool isStroke) {
             sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
+            if (loneNow_) sampling_ = false;
             float hw = 0.5f * vpx_;
             if (isStroke) {
                 float wdev = p.width * float(M.scale());
@@ -3565,6 +3570,139 @@ private:
     Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
     double tileSS_ = 1;  // tile px per device px from finer tiles (see kTileSS)
 
+    // A top-level command whose shapes meet no other command's partial pixels in the band needs no samples:
+    // nothing ever reads its masks, and the picture is the same without them. Per pixel, which command may
+    // leave it partial (or translucent): the pixels of the ink box of a run of glyphs (their coverage is exact),
+    // the edges of an opaque axis-aligned rectangle and the box of anything else, both a pixel wider (thin
+    // shapes are drawn wider). Commands inside non-rectangular clips, and fills that are also stroked, are
+    // always sampled; so is every command of a band where the boxes would take long to mark.
+    static constexpr size_t kLoneMaxCmds = 4000;
+    std::vector<uint8_t> lone_;
+    std::vector<int32_t> loneCell_;  // per band pixel: -1 no command, -2 several, else its position in the bin
+    bool loneNow_ = false;
+    void markLone(const DL& d, const std::vector<uint32_t>& bin, const Mat& M, float sc) {
+        lone_.assign(bin.size(), 0);
+        if (!sharedOpt_ || tileDepth_ != 0 || bin.size() > kLoneMaxCmds) return;
+        struct Box { int k; float x0, y0, x1, y1; bool exact; };
+        std::vector<Box> boxes;
+        std::vector<uint8_t> cand(bin.size(), 0);
+        std::vector<uint8_t> clipRect;  // per open clip: rectangular
+        int nonRect = 0;
+        for (size_t k = 0; k < bin.size(); ++k) {
+            const Cmd& c = d.cmds[bin[k]];
+            if (c.op == Op::ClipPush) {
+                int r[4];
+                const bool rect = !(c.flags & kSoftMask) && rectClip(d, c, M, r);
+                clipRect.push_back(rect ? 1 : 0);
+                nonRect += rect ? 0 : 1;
+                continue;
+            }
+            if (c.op == Op::ClipPop) {
+                if (!clipRect.empty()) {
+                    nonRect -= clipRect.back() ? 0 : 1;
+                    clipRect.pop_back();
+                }
+                continue;
+            }
+            if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading)
+                continue;
+            if (pd_.hidden(c, opt_.ocgHidden)) continue;
+            const int ki = int(k);
+            const Paint* p = c.op == Op::Path ? (c.paint < (*paints_).size() ? &(*paints_)[c.paint] : nullptr)
+                             : c.op == Op::Glyphs ? (c.paint < (*glyphPaints_).size() ? &(*glyphPaints_)[c.paint] : nullptr)
+                                                  : nullptr;
+            const bool fill = (c.flags & kFill) != 0, stroke = (c.flags & kStroke) != 0;
+            const bool plainPaint = p && p->blend == 0 && fill != stroke && !(fill ? p->fillShade : p->strokeShade);
+            if (c.op == Op::Glyphs && plainPaint && fill && nonRect == 0) {
+                float b[4];
+                if (glyphInkBox(d, c, M, b)) {
+                    cand[k] = 1;
+                    if (b[0] <= b[2]) boxes.push_back({ki, b[0], b[1], b[2], b[3], true});
+                    continue;
+                }
+            }
+            float r[4];
+            if (c.op == Op::Path && plainPaint && fill && (p->fill >> 24) == 255 && nonRect == 0 && rectBox(d, c, M, r)) {
+                cand[k] = 1;  // inside, opaque and whole: what was there is gone, regions and all
+                boxes.push_back({ki, r[0], r[1], r[0], r[3], false});
+                boxes.push_back({ki, r[2], r[1], r[2], r[3], false});
+                boxes.push_back({ki, r[0], r[1], r[2], r[1], false});
+                boxes.push_back({ki, r[0], r[3], r[2], r[3], false});
+                continue;
+            }
+            if (!validBox(d.box(c))) return;  // anywhere: nothing is known alone
+            float pad = 0;
+            if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * std::max(1.f, strokeReach(*p));
+            if (!(pad < 1e6f)) return;
+            const DevBox bx = xfBox(M, d.box(c));
+            if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return;
+            if (c.op == Op::Path && plainPaint && nonRect == 0) cand[k] = 1;
+            boxes.push_back({ki, bx.x0 - pad, bx.y0 - pad, bx.x1 + pad, bx.y1 + pad, false});
+        }
+        // The band pixels a box may reach: those it touches, and one beyond on every side unless exact.
+        struct Px { int x0, r0, x1, r1; };
+        auto pixels = [&](const Box& b) {
+            const int m = b.exact ? 0 : 1;
+            const float X0 = std::max(-2.f, std::min(float(W_) + 1, b.x0)), X1 = std::max(-2.f, std::min(float(W_) + 1, b.x1));
+            const float R0 = std::max(-2.f, std::min(float(H_) + 1, b.y0 - float(Y0_)));
+            const float R1 = std::max(-2.f, std::min(float(H_) + 1, b.y1 - float(Y0_)));
+            Px q{std::max(0, int(std::floor(X0)) - m), std::max(0, int(std::floor(R0)) - m),
+                 std::min(W_, std::max(int(std::ceil(X1)), int(std::floor(X0)) + 1) + m),
+                 std::min(H_, std::max(int(std::ceil(R1)), int(std::floor(R0)) + 1) + m)};
+            return q;
+        };
+        double work = 0;
+        for (const Box& b : boxes) {
+            const Px q = pixels(b);
+            if (q.x0 < q.x1 && q.r0 < q.r1) work += double(q.x1 - q.x0) * double(q.r1 - q.r0);
+        }
+        if (work > 4.0 * double(W_) * double(H_)) return;
+        loneCell_.assign(size_t(W_) * size_t(H_), -1);
+        auto cells = [&](const Box& b, auto&& f) {
+            const Px q = pixels(b);
+            for (int r = q.r0; r < q.r1; ++r) {
+                int32_t* row = &loneCell_[size_t(r) * size_t(W_)];
+                for (int x = q.x0; x < q.x1; ++x) f(row[x]);
+            }
+        };
+        for (const Box& b : boxes)
+            cells(b, [&](int32_t& o) { o = (o == -1 || o == b.k) ? b.k : -2; });
+        std::vector<uint8_t> shared(bin.size(), 0);
+        for (const Box& b : boxes)
+            if (!shared[size_t(b.k)]) cells(b, [&](int32_t& o) { if (o != b.k) shared[size_t(b.k)] = 1; });
+        for (size_t k = 0; k < bin.size(); ++k) lone_[k] = cand[k] && !shared[k];
+    }
+    // The device box of the ink of a run of glyphs (empty: x0 > x1), from their outlines' boxes.
+    bool glyphInkBox(const DL& d, const Cmd& c, const Mat& M, float b[4]) {
+        uint32_t fi = c.b >> 16, n = c.b & 0xffff;
+        if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return false;
+        if (size_t(c.c) + 1 > d.glyphPos.size()) return false;
+        const FontProgram& fp = *pd_.fonts[fi];
+        uint32_t mi;
+        memcpy(&mi, &d.glyphPos[c.c], sizeof mi);
+        if (mi >= d.mats.size()) return false;
+        const Mat& R = d.mats[mi];
+        const float* gp = d.glyphPos.data() + c.c + 1;
+        const bool oneBaseline = c.flags & kOneBaseline;
+        Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
+        b[0] = b[1] = 1e30f;
+        b[2] = b[3] = -1e30f;
+        for (uint32_t i = 0; i < n; ++i) {
+            float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
+            Pt o = xf(M, x, y);
+            const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
+            if (g.verbs.empty()) continue;
+            Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
+            for (int k = 0; k < 4; ++k) {
+                const Pt q = xf(G, g.bbox[k & 1 ? 2 : 0], g.bbox[k & 2 ? 3 : 1]);
+                if (!(q.x == q.x && q.y == q.y)) return false;
+                b[0] = std::min(b[0], q.x); b[1] = std::min(b[1], q.y);
+                b[2] = std::max(b[2], q.x); b[3] = std::max(b[3], q.y);
+            }
+        }
+        return true;
+    }
+
     // ---- shared edges ---------------------------------------------------------------------------------------
     // Coverage alone says how much of a pixel a shape covers, not where: two shapes meeting edge to edge, each
     // on half a pixel, leave a quarter of the backdrop showing, and a shape drawn twice comes out darker. With
@@ -3696,12 +3834,12 @@ private:
     void blockMasks(int r, int blk, int bx0, const float* sums, bool eo, int* run, uint64_t* masks) {
         int32_t& cref = cellOf_[size_t(r) * size_t(cellBlocks_) + size_t(blk)];
         if (cref < 0) {  // no edge crossed a sample here: the windings hold across the block
+            uint64_t all = 0;
+            for (int k = 0; k < 8; ++k)
+                if (eo ? (run[k] & 1) : run[k] != 0) all |= 0xffull << (8 * k);
             for (int i = 0; i < 16; ++i) {
-                masks[i] = 0;
                 const float cv = coverage(sums[i], eo);
-                if (bx0 + i >= W_ || !(cv > kMinCov && cv < 1.f - kMinCov)) continue;
-                for (int k = 0; k < 8; ++k)
-                    if (eo ? (run[k] & 1) : run[k] != 0) masks[i] |= 0xffull << (8 * k);
+                masks[i] = bx0 + i < W_ && cv > kMinCov && cv < 1.f - kMinCov ? all : 0;
             }
             return;
         }
@@ -3714,26 +3852,30 @@ private:
             const float cv = coverage(sums[i], eo);
             if (cv > kMinCov && cv < 1.f - kMinCov) partial |= 1u << i;
         }
-        // Row by row, only the pixels an edge touched or whose mask is wanted, left to right.
+        // Row by row: the pixels an edge touched sample by sample, left to right; between them the winding holds,
+        // so the pixels there are inside or out as a whole.
         for (int k = 0; k < 8; ++k) {
             const unsigned t = tch[k];
             tch[k] = 0;
             int w = run[k];
-            for (unsigned v = t | partial; v; v &= v - 1) {
+            unsigned in = 0;  // untouched pixels inside
+            int from = 0;
+            const uint64_t rowBits = 0xffull << (8 * k);
+            for (unsigned v = t; v; v &= v - 1) {
                 const int i = std::countr_zero(v);
-                if (!((t >> i) & 1)) {
-                    if (eo ? (w & 1) : w != 0) masks[i] |= 0xffull << (8 * k);
-                    continue;
-                }
+                if (eo ? (w & 1) : w != 0) in |= ((1u << i) - 1) & ~((1u << from) - 1);
                 int16_t* sp = cell + k * kCellCols + i * 8;
                 uint64_t byte = 0;
                 for (int c = 0; c < 8; ++c) {
                     w += sp[c];
-                    if (eo ? (w & 1) : w != 0) byte |= uint64_t{1} << c;
+                    byte |= uint64_t(eo ? (w & 1) != 0 : w != 0) << c;
                 }
                 std::memset(sp, 0, 16);
-                if ((partial >> i) & 1) masks[i] |= byte << (8 * k);
+                masks[i] |= (byte << (8 * k)) & (uint64_t(0) - ((partial >> i) & 1));
+                from = i + 1;
             }
+            if (eo ? (w & 1) : w != 0) in |= 0xffffu & ~((1u << from) - 1);
+            for (unsigned v = in & partial; v; v &= v - 1) masks[std::countr_zero(v)] |= rowBits;
             run[k] = w;
         }
         cellFree_.push_back(cref);
@@ -3790,6 +3932,27 @@ private:
         if (known && !full) {  // a mask far from the exact area is no shape to go by
             const int nm = std::popcount(m);
             if (nm == 0 || std::fabs(float(nm) / 64.f - std::min(1.f, cv)) > 0.25f) known = false;
+            else if (gi < 0) {  // the first shape on the pixel: what the general way below gives, more directly
+                const float c = std::min(1.f, cv);
+                const float tot = 1.f * float(nm) / float(64);
+                const float ain = std::min(1.f, 1.f * float(nm) / float(64) * (c / tot));
+                if (c - ain <= 1e-6f) {
+                    uint32_t plain = d, cc = d;
+                    put(plain, color, alpha * cv);
+                    put(cc, color, alpha);
+                    if (cc != d && ain > 1e-6f && 1.f - ain > 1e-6f) {
+                        gi = newRegions(pi);
+                        regionOf_[pi] = gi;
+                        Regions& G = regions_[size_t(gi)];
+                        G.n = 2;
+                        G.g[0] = Region{m, cc, ain};
+                        G.g[1] = Region{~m, d, 1.f - ain};
+                        G.last = plain;
+                    }
+                    d = plain;
+                    return;
+                }
+            }
         }
         if (full) {
             if (opaque) {  // covers everything below

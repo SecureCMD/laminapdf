@@ -1621,6 +1621,24 @@ TEST_CASE("render: a function-based shading finer than its pixels shows their me
     CHECK(bad == 0);
 }
 
+TEST_CASE("render: small shapes sharing pixels cover them as their areas do") {
+    // A form of 16 x 16 abutting black squares, drawn twice at 10 px: squares of 0.625 px, their seams
+    // inside pixels. Together they cover the form's box, so its inside is black, not grey at the seams.
+    std::string squares;
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+            squares += std::to_string(i * 6.25) + " " + std::to_string(j * 6.25) + " 6.25 6.25 re f ";
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", squares);
+    Rendered r = render(onePage("q 0.1 0 0 0.1 20.3 40.3 cm /F Do Q q 0.1 0 0 0.1 60.7 40.7 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    int worst = 0;
+    for (int x0 : {21, 62})
+        for (int y = 51; y < 58; ++y)  // device y runs down: the form spans rows 49.7..59.7 (and 49.3..59.3)
+            for (int x = x0; x < x0 + 8; ++x) worst = std::max(worst, int(r.at(x, y) & 0xff));
+    CHECK(worst <= 8);
+}
+
 TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
     std::string ps = "{ 0 0 0\n";
     for (int i = 0; i < 2000; ++i)

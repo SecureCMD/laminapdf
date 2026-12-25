@@ -110,6 +110,73 @@ const char* baseName(int enc, uint32_t c) {
     return kWinAnsi[c - 0x20];
 }
 
+// ZapfDingbats built-in encoding: glyph names of codes 0x21-0xFE (Adobe), "" unused.
+const char* const kDingbatNames[0xFE - 0x20] = {
+    "a1", "a2", "a202", "a3", "a4", "a5", "a119", "a118", "a117", "a11", "a12", "a13", "a14", "a15", "a16", "a105",
+    "a17", "a18", "a19", "a20", "a21", "a22", "a23", "a24", "a25", "a26", "a27", "a28", "a6", "a7", "a8", "a9", "a10",
+    "a29", "a30", "a31", "a32", "a33", "a34", "a35", "a36", "a37", "a38", "a39", "a40", "a41", "a42", "a43", "a44",
+    "a45", "a46", "a47", "a48", "a49", "a50", "a51", "a52", "a53", "a54", "a55", "a56", "a57", "a58", "a59", "a60",
+    "a61", "a62", "a63", "a64", "a65", "a66", "a67", "a68", "a69", "a70", "a71", "a72", "a73", "a74", "a203", "a75",
+    "a204", "a76", "a77", "a78", "a79", "a81", "a82", "a83", "a84", "a97", "a98", "a99", "a100", "", "a89", "a90",
+    "a93", "a94", "a91", "a92", "a205", "a85", "a206", "a86", "a87", "a88", "a95", "a96", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "", "", "", "a101", "a102", "a103", "a104", "a106", "a107", "a108", "a112",
+    "a111", "a110", "a109", "a120", "a121", "a122", "a123", "a124", "a125", "a126", "a127", "a128", "a129", "a130",
+    "a131", "a132", "a133", "a134", "a135", "a136", "a137", "a138", "a139", "a140", "a141", "a142", "a143", "a144",
+    "a145", "a146", "a147", "a148", "a149", "a150", "a151", "a152", "a153", "a154", "a155", "a156", "a157", "a158",
+    "a159", "a160", "a161", "a163", "a164", "a196", "a165", "a192", "a166", "a167", "a168", "a169", "a170", "a171",
+    "a172", "a173", "a162", "a174", "a175", "a176", "a177", "a178", "a179", "a193", "a180", "a199", "a181", "a200",
+    "a182", "", "a201", "a183", "a184", "a197", "a185", "a194", "a198", "a186", "a195", "a187", "a188", "a189",
+    "a190", "a191",
+};
+
+// Their advance widths in 1/1000 em (the font's standard metrics), 0 unused.
+const uint16_t kDingbatWidths[0xFE - 0x20] = {
+    974, 961, 974, 980, 719, 789, 790, 791, 690, 960, 939, 549, 855, 911, 933, 911, 945, 974, 755, 846, 762, 761, 571,
+    677, 763, 760, 759, 754, 494, 552, 537, 577, 692, 786, 788, 788, 790, 793, 794, 816, 823, 789, 841, 823, 833, 816,
+    831, 923, 744, 723, 749, 790, 792, 695, 776, 768, 792, 759, 707, 708, 682, 701, 826, 815, 789, 789, 707, 687, 696,
+    689, 786, 787, 713, 791, 785, 791, 873, 761, 762, 762, 759, 759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392,
+    668, 668, 0, 390, 390, 317, 317, 276, 276, 509, 509, 410, 410, 234, 234, 334, 334, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 732, 544, 544, 910, 667, 760, 760, 776, 595, 694, 626, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928, 928,
+    834, 873, 828, 924, 924, 917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874, 0, 874, 760, 946, 771, 865,
+    771, 888, 967, 888, 831, 873, 927, 970, 918,
+};
+
+// Unicode of a ZapfDingbats code (the Unicode Dingbats block follows the font's order), 0 unused.
+char32_t dingbatUnicode(uint32_t c) {
+    if (c == 0x20) return 0x20;
+    if (c >= 0x21 && c <= 0x7E) {
+        switch (c) {
+            case 0x25: return 0x260E; case 0x2A: return 0x261B; case 0x2B: return 0x261E; case 0x48: return 0x2605;
+            case 0x6C: return 0x25CF; case 0x6E: return 0x25A0; case 0x73: return 0x25B2; case 0x74: return 0x25BC;
+            case 0x75: return 0x25C6; case 0x77: return 0x25D7;
+        }
+        return 0x26E0 + c;
+    }
+    if (c >= 0x80 && c <= 0x8D) return 0x2768 + (c - 0x80);
+    if (c < 0xA1 || c > 0xFE || c == 0xF0) return 0;
+    switch (c) {
+        case 0xA8: return 0x2663; case 0xA9: return 0x2666; case 0xAA: return 0x2665; case 0xAB: return 0x2660;
+        case 0xD5: return 0x2192; case 0xD6: return 0x2194; case 0xD7: return 0x2195;
+    }
+    if (c >= 0xAC && c <= 0xB5) return 0x2460 + (c - 0xAC);
+    return 0x26C0 + c;
+}
+
+// The ZapfDingbats code of a glyph name ("a1".."a206"), 0 when it is not one.
+uint32_t dingbatCode(const std::string& n) {
+    if (n.size() < 2 || n[0] != 'a' || n[1] < '1' || n[1] > '9') return 0;
+    for (uint32_t c = 0x21; c < 0xFF; ++c)
+        if (n == kDingbatNames[c - 0x21]) return c;
+    return 0;
+}
+
+char32_t dingbatNameUnicode(const std::string& n) {
+    const uint32_t c = dingbatCode(n);
+    return c ? dingbatUnicode(c) : 0;
+}
+
 // Glyph name -> Unicode (subset of the Adobe Glyph List sufficient for Latin text).
 uint32_t nameToUnicode(const std::string& n) {
     static const std::unordered_map<std::string, uint32_t> table = [] {
@@ -287,7 +354,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             nm = baseName(baseEnc_ ? baseEnc_ : 2, code);
             if (nm.empty()) return 0;
         }
-        uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
+        uint32_t u = 0;
+        if (dingbats_) u = nm.empty() ? dingbatUnicode(code) : dingbatNameUnicode(nm);
+        if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
         if (!u) u = code;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
         return FT_Get_Char_Index(f, u);
@@ -466,6 +535,10 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
 float FontProgram::advance(uint32_t code) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!face_ || cid_) return 0;
+    if (dingbats_ && code < 256) {  // the standard metrics, not the substitute's
+        if (names_[code] == "space") return 278;
+        if (const uint32_t c = dingbatCode(names_[code])) return kDingbatWidths[c - 0x21];
+    }
     FT_Face f = FT_Face(face_);
     const uint32_t gid = gidFor(code);
     if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
@@ -508,7 +581,7 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
             owned_[b] = std::make_unique<GlyphOutline[]>(kBlock);
             blocks_[b].store(owned_[b].get(), std::memory_order_release);
         }
-        extract(gid, sx, dx, owned_[b][n & (kBlock - 1)]);
+        if (gid || !substituted_) extract(gid, sx, dx, owned_[b][n & (kBlock - 1)]);  // a substitute's .notdef box is not the file's
         outlineCount_.store(n + 1, std::memory_order_release);
         sl = uint16_t(n);
         slots_.emplace(key, sl);
@@ -532,6 +605,7 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
+    if (has("dingbats")) return "NotoSansSymbols2-Regular";
     const bool mono = has("courier") || has("mono") || (flags & 1);
     const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
                                  ((flags & 2) && !has("sans")));
@@ -563,6 +637,7 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
             if (!buf->empty()) break;
         }
         if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));
+        if (buf->empty() && name.rfind("NotoSansSymbols2", 0) == 0) buf = substituteData("texgyreheros-regular");
     }
     return buf;
 }
@@ -717,7 +792,16 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (((flags & 2) || has("times") || has("serif")) && !has("sans")) sty |= FontProgram::kSerif;
         P.style_ = sty;
     }
-    if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
+    // ZapfDingbats without its program: its own encoding, drawn from a font with the Unicode dingbats.
+    {
+        std::string low = P.name_;
+        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+        P.dingbats_ = !P.cid_ && !prog && low.find("dingbats") != std::string::npos;
+    }
+    if (P.dingbats_) {
+        for (uint32_t c = 0x21; c < 0xFF; ++c)
+            if (P.names_[c].empty()) P.names_[c] = kDingbatNames[c - 0x21];
+    } else if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
         // No base encoding: TrueType reads WinAnsi-like; a non-embedded Type 1 has its built-in encoding, the
         // StandardEncoding of the Latin standard fonts (9.6.5).
@@ -812,7 +896,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     if (!P.cid_) {
         bool needGid = false;
         for (uint32_t c = 0; c < 256; ++c) {
-            if (!P.names_[c].empty()) P.uni8_[c] = nameToUnicode(P.names_[c]);
+            if (P.dingbats_) P.uni8_[c] = dingbatNameUnicode(P.names_[c]);
+            if (!P.uni8_[c] && !P.names_[c].empty()) P.uni8_[c] = nameToUnicode(P.names_[c]);
             if (!P.uni8_[c] && !P.names_[c].empty()) P.uni8_[c] = codeNameToUnicode(P.names_[c]);
             needGid |= c >= 0x20 && !P.uni8_[c];
         }

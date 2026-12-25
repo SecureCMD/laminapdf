@@ -2292,3 +2292,32 @@ TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code'
     CHECK(darkPixels(b) > 0);
     CHECK(named.px == b.px);
 }
+
+TEST_CASE("render: a non-embedded ZapfDingbats draws its dingbats at its standard widths") {
+    const std::string zd = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >> /F2 << /Type /Font "
+                           "/Subtype /Type1 /BaseFont /ZapfDingbats /Encoding << /Differences [65 /a20] >> >> >>";
+    // The check mark (code 4) and the black circle (code l) advance by their standard widths, 846 and 791.
+    Rendered both = render(onePage("BT /F1 40 Tf 5 30 Td (4l) Tj ET", zd));
+    Rendered apart = render(onePage("BT /F1 40 Tf 5 30 Td (4) Tj 33.84 0 Td (l) Tj ET", zd));
+    CHECK(both.ok && apart.ok);
+    CHECK(darkPixels(both) > 100);
+    CHECK(both.px == apart.px);
+    // The glyph is the dingbat, not the letter of a text font: the circle fills its centre.
+    Rendered circle = render(onePage("BT /F1 60 Tf 20 20 Td (l) Tj ET", zd));
+    Rendered letter = render(onePage("BT /F1 60 Tf 20 20 Td (l) Tj ET",
+                                     "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"));
+    CHECK(darkPixels(circle) > 2 * darkPixels(letter));
+    // A glyph name of the font's own selects the same glyph as its code.
+    Rendered byName = render(onePage("BT /F2 40 Tf 5 30 Td (A) Tj ET", zd));
+    Rendered byCode = render(onePage("BT /F1 40 Tf 5 30 Td (4) Tj ET", zd));
+    CHECK(byName.px == byCode.px);
+}
+
+TEST_CASE("render: a glyph the substitute font lacks draws nothing") {
+    // An ideograph named in a non-embedded ZapfDingbats: its substitute has none, and draws no box for it.
+    Rendered r = render(onePage("BT /F1 60 Tf 20 20 Td (A) Tj ET",
+                                "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats "
+                                "/Encoding << /Differences [65 /uni4E00] >> >> >>"));
+    CHECK(r.ok);
+    CHECK_EQ(darkPixels(r), 0);
+}

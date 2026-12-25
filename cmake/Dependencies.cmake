@@ -232,11 +232,19 @@ FetchContent_Declare(tex_gyre_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(tex_gyre_fonts)
+# Noto Sans Symbols 2 (SIL OFL 1.1): the dingbats of a non-embedded ZapfDingbats. Data only.
+set(_noto_sym2 https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notosanssymbols2)
+set(_noto_dir ${CMAKE_BINARY_DIR}/_deps/noto-symbols2)
+file(DOWNLOAD ${_noto_sym2}/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
+  EXPECTED_HASH SHA256=7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21)
+file(DOWNLOAD ${_noto_sym2}/OFL.txt ${_noto_dir}/NotoSansSymbols2-OFL.txt
+  EXPECTED_HASH SHA256=b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0)
 # The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
 set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
 file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
   ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
-  ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf)
+  ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
+  ${_noto_dir}/NotoSansSymbols2-OFL.txt)
 file(COPY ${_subst_files} DESTINATION ${_subst_dir})
 configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)
 set(LEYENDA_SUBSTITUTE_FONT_DIR ${_subst_dir} CACHE INTERNAL "")

@@ -289,14 +289,17 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         return FT_Get_Char_Index(f, u);
     }
     if (truetype_) {
-        // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code.
-        FT_CharMap c31 = nullptr, c30 = nullptr, c10 = nullptr;
+        // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code. A Unicode
+        // platform table (0,x) stands for (3,1) when there is none: subsets may keep only that one right.
+        FT_CharMap c31 = nullptr, c30 = nullptr, c10 = nullptr, c0 = nullptr;
         for (int i = 0; i < f->num_charmaps; ++i) {
             FT_CharMap cm = f->charmaps[i];
             if (cm->platform_id == 3 && cm->encoding_id == 1) c31 = cm;
             else if (cm->platform_id == 3 && cm->encoding_id == 0) c30 = cm;
             else if (cm->platform_id == 1 && cm->encoding_id == 0) c10 = cm;
+            else if (cm->platform_id == 0 && cm->encoding_id != 5 && cm->encoding_id != 14 && !c0) c0 = cm;
         }
+        if (!c31) c31 = c0;
         if (c31 && (!symbolic_ || hasDiff_)) {
             uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
             FT_Set_Charmap(f, c31);

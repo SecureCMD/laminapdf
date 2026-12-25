@@ -4043,12 +4043,15 @@ private:
         images_ = savedImages;
         if (key) activeForms_.pop_back();
         sm.dl = sub;
-        bool blackBackdrop = (sm.backdrop & 0xffffffu) == 0;
+        // The mask's value outside the group's BBox: the backdrop's luminosity, or alpha 0, through /TR (11.6.5.2).
+        const uint32_t bd = sm.backdrop;
+        uint32_t outside = sm.luminosity ? ((bd & 0xff) * 77u + ((bd >> 8) & 0xff) * 151u + ((bd >> 16) & 0xff) * 28u + 128u) >> 8 : 0;
+        if (sm.transfer.size() == 256) outside = sm.transfer[outside];
         out_.softMasks.push_back(std::move(sm));
         DL& dl = out_.dls[c.dl];
         Cmd cmd{Op::ClipPush, kSoftMask, c.ocg, uint32_t(out_.softMasks.size() - 1), uint32_t(dl.verbs.size()), 0,
                 uint32_t(dl.pts.size() / 2), {-32768, -32768, 32767, 32767}};
-        if (hasBB && (!sm.luminosity || blackBackdrop)) {  // the mask is zero outside the group's BBox
+        if (hasBB && outside == 0) {  // the mask is zero outside the group's BBox
             float tb[4];
             transformBox(full, std::min(bb[0], bb[2]), std::min(bb[1], bb[3]), std::max(bb[0], bb[2]), std::max(bb[1], bb[3]), tb);
             dl.setBox(cmd, tb);

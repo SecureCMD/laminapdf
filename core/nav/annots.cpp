@@ -215,7 +215,7 @@ std::vector<EmbeddedFile> readAttachments(Document& doc) {
 
 bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>& out) {
     out.clear();
-    return f.stream && doc.decode(f.stream, out, false);
+    return f.stream && !doc.attachmentsLocked() && doc.decode(f.stream, out, false);
 }
 
 }  // namespace leyenda

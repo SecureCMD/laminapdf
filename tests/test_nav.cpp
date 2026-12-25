@@ -576,3 +576,32 @@ TEST_CASE("nav: form fields") {
     CHECK_EQ(lp_form_get(f, 6, &x), LP_ERR_ARGUMENT);
     lp_form_close(f);
 }
+
+TEST_CASE("nav: a file encrypting only its attachments opens, its attachments stay closed") {
+    // Standard security, revision 6, strings and streams Identity, attached files through /EFF; the password
+    // is not the empty one, so the attachment's key is unknown.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    b.add(streamObj("", "0 0 1 rg 0 0 100 100 re f"));
+    b.add("<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>");
+    b.add(streamObj("/Type /EmbeddedFile", std::string(32, '\x5a')));
+    const std::string h48(96, '7'), h32(64, '3');
+    b.add("<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /O <" + h48 + "> /U <" + h48 + "> /OE <" + h32 +
+          "> /UE <" + h32 + "> /Perms <" + std::string(32, '1') + "> /CF << /StdCF << /AuthEvent /EFOpen /CFM /AESV3 "
+          "/Length 32 >> >> /StmF /Identity /StrF /Identity /EFF /StdCF >>");
+    b.trailerExtra = "/Encrypt 7 0 R";
+    Doc d(b.build());
+    CHECK(d.doc != nullptr);
+    if (!d.doc) return;
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    lp_page_close(pg);
+    lp_attachments* at = nullptr;
+    CHECK_EQ(lp_document_attachments(d.doc, &at), LP_OK);
+    CHECK_EQ(lp_attachments_count(at), 1);
+    char buf[64];
+    CHECK_EQ(lp_attachments_data(at, 0, buf, sizeof buf), -1);  // never the ciphertext
+    lp_attachments_close(at);
+}

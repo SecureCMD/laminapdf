@@ -309,6 +309,10 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             FT_Set_Charmap(f, c31);
             if (u)
                 if (FT_UInt g = FT_Get_Char_Index(f, u)) return g;
+            // A glyph name nothing defines (e.g. "g5167", no post table): the code's text from ToUnicode.
+            char32_t t[2];
+            if (!u && !nm.empty() && toUnicode_.unicode(code, t, 2) == 1)
+                if (FT_UInt g = FT_Get_Char_Index(f, t[0])) return g;
         }
         if (c30) {
             FT_Set_Charmap(f, c30);

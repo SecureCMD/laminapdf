@@ -591,3 +591,57 @@ TEST_CASE("repair report: a long chain of streams each giving the next as its /L
     CHECK_EQ(s.count(LP_REPAIR_STREAM_LENGTH), 0u);
     CHECK_EQ(s.problems, 0u);
 }
+
+TEST_CASE("repair report: hostile files cost time and memory in proportion to their size") {
+    const std::string head =
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n"
+        "4 0 obj\n<< /Length 25 >>\nstream\n0 0 1 rg 10 10 80 80 re f\nendstream\nendobj\n";
+    {
+        // No usable cross-reference and many trailers that never end, before and after the good one: none is
+        // read to the end of the file, and the page is found (through that trailer or the catalog).
+        std::string pdf = head;
+        constexpr int kTrailers = 100000;
+        for (int k = 0; k < kTrailers; ++k) pdf += "trailer(\n";
+        pdf += "trailer\n<< /Root 1 0 R >>\n";
+        for (int k = 0; k < kTrailers; ++k) pdf += "trailer<< /Root (\n";
+        const Report r = inspect(pdf);
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 1);
+        CHECK(r.count(LP_REPAIR_XREF_REBUILT) == 1);
+    }
+    {
+        // Streams without "endstream": each one's data runs to the next, found without scanning the rest of the
+        // file each time.
+        std::string pdf = head;
+        constexpr int kStreams = 30000;
+        for (int k = 0; k < kStreams; ++k)
+            pdf += std::to_string(5 + k) + " 0 obj << /Length 9 >> stream\nabc\nendobj\n";
+        pdf += "trailer\n<< /Root 1 0 R >>\n";
+        const Report r = inspect(pdf);
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 1);
+    }
+    {
+        // An /Encrypt dictionary whose many entries all refer to one dictionary that does the same, three levels
+        // deep: each object is kept once, not once per path to it.
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+        constexpr int kKeys = 1000;
+        auto fan = [&](const std::string& extra, int to) {
+            std::string d = "<< " + extra;
+            for (int k = 0; k < kKeys; ++k) d += " /K" + std::to_string(k) + " " + std::to_string(to) + " 0 R";
+            return d + " >>";
+        };
+        b.add(fan("/Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4", 5));
+        b.add(fan("", 6));
+        b.add(fan("", 7));
+        b.add("<< /A 1 >>");
+        b.trailerExtra = "/Encrypt 4 0 R /ID [<00><00>]";
+        const Report r = inspect(b.build());
+        CHECK(!r.opened);  // the password check fails, quickly
+    }
+}

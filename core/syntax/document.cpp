@@ -8,6 +8,7 @@
 #include <functional>
 #include <new>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -920,16 +921,31 @@ bool Document::repair() {
         },
         scanSpan);
     if (stopped_) return false;
+    // The last trailer with a root wins: look from the end and stop at the first one. Only a dictionary
+    // counts, each parsed within a bounded window, and only so many are tried: unterminated trailers
+    // must not cost the square of the file.
     constexpr size_t kBlock = size_t(1) << 20;
-    for (const uint8_t* b = data_; b + 7 <= e; b += kBlock) {
-        if (!repairProgress(uint64_t(b - data_), size_, scanSpan, trailerSpan)) return false;
-        const uint8_t* lim = size_t(e - b) >= kBlock + 7 ? b + kBlock : e - 6;
-        for (const uint8_t* q = b; q < lim; ++q)
-            if (q[0] == 't' && memcmp(q, "trailer", 7) == 0) {
-                Parser tp{q + 7, e, &arena_};
+    constexpr size_t kTrailerWindow = size_t(1) << 16;
+    constexpr int kTrailerTries = 1024;
+    int tries = 0;
+    for (const uint8_t* q = size_ >= 7 ? e - 7 : data_; size_ >= 7 && tries < kTrailerTries; --q) {
+        if ((uint64_t(e - q) & (kBlock - 1)) == 0 &&
+            !repairProgress(uint64_t(e - q), size_, scanSpan, trailerSpan))
+            return false;
+        if (q[0] == 't' && memcmp(q, "trailer", 7) == 0) {
+            const uint8_t* p = q + 7;
+            while (p < e && isWs(*p)) ++p;
+            if (e - p >= 2 && p[0] == '<' && p[1] == '<') {
+                ++tries;
+                Parser tp{p, size_t(e - p) > kTrailerWindow ? p + kTrailerWindow : e, &arena_};
                 Obj t = tp.parse();
-                if (t.t == ObjType::Dct && t.d->get("Root")) trailer_ = t;
+                if (t.t == ObjType::Dct && t.d->get("Root")) {
+                    trailer_ = t;
+                    break;
+                }
             }
+        }
+        if (q == data_) break;
     }
     resetCaches();
     {
@@ -1138,11 +1154,24 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
         noteRepair(Repair::StreamLength, off);
         const uint8_t* e = ps.end;
         const uint8_t* f = nullptr;
-        for (const uint8_t* s = q; s + 9 <= e; ++s)
-            if (*s == 'e' && memcmp(s, "endstream", 9) == 0) {
-                f = s;
-                break;
+        if (q >= data_ && e <= data_ + size_) {
+            // In the file: every stream with a damaged length would scan on to the next "endstream", maybe
+            // to the end of the file; one pass finds them all.
+            if (endstreamsOf_ != size_) {
+                endstreams_.clear();
+                for (const uint8_t* s = data_; s + 9 <= data_ + size_; ++s)
+                    if (*s == 'e' && memcmp(s, "endstream", 9) == 0) endstreams_.push_back(uint64_t(s - data_));
+                endstreamsOf_ = size_;
             }
+            auto it = std::lower_bound(endstreams_.begin(), endstreams_.end(), uint64_t(q - data_));
+            if (it != endstreams_.end() && *it + 9 <= uint64_t(e - data_)) f = data_ + *it;
+        } else {
+            for (const uint8_t* s = q; s + 9 <= e; ++s)
+                if (*s == 'e' && memcmp(s, "endstream", 9) == 0) {
+                    f = s;
+                    break;
+                }
+        }
         if (!f) f = e;
         while (f > q && (f[-1] == '\n' || f[-1] == '\r')) --f;
         len = size_t(f - q);
@@ -1424,8 +1453,19 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     prm.p = int32_t(toInt64(num("P", 0)));
     // Kept for writing the file again, as read now (before decryption applies to what is resolved), and
     // copied into the arena: objects parsed so far may point into object streams that are dropped below.
+    // An object referred to from several places is copied once: a dictionary whose entries all refer to one
+    // that does the same, level after level, must not multiply the copies.
+    std::unordered_map<uint64_t, Obj> owned;
     std::function<Obj(const Obj&, int)> own = [&](const Obj& in, int depth) -> Obj {
-        Obj v = in.t == ObjType::Ref ? resolve(in) : in;
+        if (in.t == ObjType::Ref) {
+            const uint64_t key = uint64_t(in.ref.num) << 32 | in.ref.gen;
+            if (auto it = owned.find(key); it != owned.end()) return it->second;
+            owned[key] = Obj();  // a cycle back to it gets null
+            Obj r = own(resolve(in), depth);
+            owned[key] = r;
+            return r;
+        }
+        Obj v = in;
         auto copyOf = [&](std::string_view b) {
             char* p = static_cast<char*>(arena_.allocate(b.size() + 1, 1));
             std::memcpy(p, b.data(), b.size());

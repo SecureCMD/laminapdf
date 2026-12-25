@@ -124,7 +124,19 @@ void fillInfo(Codec& c, JpxInfo& info) {
     if (info.alpha < 0 && info.colorComps > 0 && int(im->numcomps) == info.colorComps + 1) info.alpha = info.colorComps;
     info.levels = 0;
     if (opj_codestream_info_v2_t* ci = opj_get_cstr_info(c.codec)) {
-        if (ci->m_default_tile_info.tccp_info) info.levels = int(ci->m_default_tile_info.tccp_info[0].numresolutions) - 1;
+        if (const opj_tccp_info_t* tc = ci->m_default_tile_info.tccp_info) {
+            info.levels = int(tc[0].numresolutions) - 1;
+            // Each resolution's subbands are cut in code-blocks; with the coarser levels they add up to about
+            // 4/3 of the finest one's count, set up whatever region or reduction is decoded.
+            info.codeBlocks = 0;
+            for (OPJ_UINT32 i = 0; i < im->numcomps && i < ci->nbcomps; ++i) {
+                const int64_t cw = int64_t(1) << std::min<OPJ_UINT32>(tc[i].cblkw, 15);
+                const int64_t ch = int64_t(1) << std::min<OPJ_UINT32>(tc[i].cblkh, 15);
+                const int64_t dx = std::max<OPJ_UINT32>(1, im->comps[i].dx), dy = std::max<OPJ_UINT32>(1, im->comps[i].dy);
+                const int64_t w = (int64_t(info.w) + dx - 1) / dx, h = (int64_t(info.h) + dy - 1) / dy;
+                info.codeBlocks += ((w + cw - 1) / cw) * ((h + ch - 1) / ch) * 4 / 3;
+            }
+        }
         opj_destroy_cstr_info(&ci);
     }
 }
@@ -140,6 +152,7 @@ bool jpxInfo(const uint8_t* data, size_t len, JpxInfo& out) {
 
 namespace {
 constexpr int64_t kMaxDecodedBytes = int64_t(1) << 30;
+constexpr int64_t kMaxCodeBlocks = int64_t(1) << 21;
 }  // namespace
 
 bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, bool raw, JpxImage& out) {
@@ -150,6 +163,8 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
         fillInfo(probe, info);
     }
     if (info.w <= 0 || info.h <= 0) return false;
+    // Tiny code-blocks over a huge image: OpenJPEG sets every one of them up before decoding anything.
+    if (info.codeBlocks > kMaxCodeBlocks) return false;
     reduce = std::clamp(reduce, 0, std::max(0, info.levels));
     {
         // OpenJPEG holds the decoded region as 32-bit samples per component: refuse what would not fit

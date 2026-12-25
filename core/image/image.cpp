@@ -562,13 +562,16 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         auto mn = [&](const char* k, double def) { const Obj* o = ms->dict->get(k); return o ? doc.resolve(*o).num(def) : def; };
         me.w = int(mn("Width", 0)); me.h = int(mn("Height", 0));
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";
+        me.jpx_ = lastFilter(doc, ms->dict) == "JPXDecode";
         me.stencil = explicitMask;
         ImageLevel ml;
         // The mask at this level's resolution: on the same grid (box-filtered alike) when it has the image's size,
-        // else the finest power of two that stays at least as fine (nearest-sampled below).
+        // else the finest power of two that stays at least as fine (nearest-sampled below). Coded masks (JPEG,
+        // JPEG 2000) are decoded whole.
+        const bool coded = me.jpeg_ || me.jpx_;
         int mf = 1;
-        if (me.w == w && me.h == h && !me.jpeg_) mf = std::max(1, int(std::lround(1.f / out.scale)));
-        else if (!me.jpeg_)
+        if (me.w == w && me.h == h && !coded) mf = std::max(1, int(std::lround(1.f / out.scale)));
+        else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
         if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
         auto maskAt = [&](int mx, int my) {
@@ -615,7 +618,13 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             if (so.t == ObjType::Strm) applyAlpha(so.s, false);
         } else if (const Obj* mk = d->get("Mask")) {
             Obj mo = doc.resolve(*mk);
-            if (mo.t == ObjType::Strm) applyAlpha(mo.s, true);  // colour-key arrays not handled
+            // A stencil mask; one written without /ImageMask true is a grey image, read as a soft mask (as
+            // other readers do). Colour-key arrays are not handled.
+            if (mo.t == ObjType::Strm) {
+                const Obj* im = mo.s->dict->get("ImageMask");
+                const Obj iv = im ? doc.resolve(*im) : Obj();
+                applyAlpha(mo.s, iv.t == ObjType::Bool && iv.b);
+            }
         }
     }
     (void)boolean;

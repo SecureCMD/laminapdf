@@ -215,7 +215,7 @@ uint32_t FontProgram::cidFor(uint32_t code) const {
 }
 
 uint32_t FontProgram::gidForCid(uint32_t cid) const {
-    if (truetype_ && !cidToGid_.empty()) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
+    if (mapCids_) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
     return cid;
 }
 
@@ -278,7 +278,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     }
     if (cid_) {
         uint32_t cid = cidFor(code);
-        if (truetype_ && !cidToGid_.empty()) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
+        if (mapCids_) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
         return cid;  // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself)
     }
     std::string nm = code < 256 ? names_[code] : std::string();
@@ -749,6 +749,9 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
+    // A CID font's map applies to TrueType programs, and to CFF ones whose glyphs are not keyed by CID (a
+    // CID-keyed CFF maps CIDs to glyphs itself).
+    P.mapCids_ = !P.cidToGid_.empty() && face && (P.truetype_ || !FT_IS_CID_KEYED(face));
     P.lib_ = lib_;
     // ---- text: Unicode and vertical metrics
     if (const Obj* tu = fd->get("ToUnicode")) {

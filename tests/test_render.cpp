@@ -1989,3 +1989,163 @@ TEST_CASE("render: an older cross-reference section numbered one off") {
     CHECK(r.ok);
     CHECK(near(r.at(50, 50), 0, 0, 0, 3));
 }
+
+TEST_CASE("render: a crop box reaching outside the media box is cut to it") {
+    // The crop box runs 50 units past the media box's right side: the page is its left half, 50 x 100.
+    Rendered r = render(onePage("0 0 1 rg 0 0 100 100 re f", "", "/CropBox [50 0 150 100]"));
+    CHECK(r.ok);
+    CHECK_EQ(r.h, 2 * r.w);
+    CHECK(near(r.at(r.w - 2, r.h / 2), 0, 0, 255));  // blue to its right edge: nothing of the area outside
+    // A crop box that misses the media box altogether: the media box.
+    Rendered m = render(onePage("0 0 1 rg 0 0 100 100 re f", "", "/CropBox [200 200 300 250]"));
+    CHECK(m.ok);
+    CHECK_EQ(m.h, m.w);
+}
+
+TEST_CASE("render: a mask image without ImageMask is a soft mask") {
+    // A black image whose /Mask is a 2 x 1 grey image (8 bits, no /ImageMask): its left sample makes the
+    // image's left half transparent, its right sample the right half opaque.
+    const std::string pdf = onePage(
+        "q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/Mask 6 0 R",
+                   std::string(2, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                   std::string("\x00\xff", 2))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(80, 50), 0, 0, 0, 3));
+}
+
+TEST_CASE("render: Lab colours are adapted from their white point") {
+    // Under a D50 white point, L* 100 is white and L* 50 a neutral grey: no tint from reading them as D65.
+    const std::string lab = "[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-100 100 -100 100] >>]";
+    Rendered r = render(onePage("/L cs 100 0 0 sc 0 0 50 100 re f 50 0 0 sc 50 0 50 100 re f", "/ColorSpace << /L " + lab + " >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 255, 255, 2));
+    const uint32_t g = r.at(75, 50);
+    CHECK(std::abs(R(g) - G(g)) <= 2);
+    CHECK(std::abs(B(g) - G(g)) <= 2);
+}
+
+TEST_CASE("render: an image mask filled with a shading or a tiling pattern") {
+    // A 1 x 1 stencil over the whole page, painted with an axial shading from red (left) to blue (right).
+    const std::string stencil =
+        streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1 /Decode [1 0]",
+                  std::string(1, '\xff'));
+    Rendered s = render(onePage(
+        "/Pattern cs /P sc q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >> /Pattern << /P 6 0 R >>", "",
+        {stencil, "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                  "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"}));
+    CHECK(s.ok);
+    CHECK(R(s.at(5, 50)) > 220);
+    CHECK(B(s.at(5, 50)) < 40);
+    CHECK(B(s.at(95, 50)) > 220);
+    CHECK(R(s.at(95, 50)) < 40);
+    // The same stencil painted with a tiling pattern of green cells.
+    Rendered t = render(onePage(
+        "/Pattern cs /P sc q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >> /Pattern << /P 6 0 R >>", "",
+        {stencil, streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 "
+                            "/Resources << >>",
+                            "0 1 0 rg 0 0 10 10 re f")}));
+    CHECK(t.ok);
+    CHECK(near(t.at(50, 50), 0, 255, 0, 3));
+}
+
+TEST_CASE("render: a pattern that cannot be made paints nothing") {
+    // A tiling pattern without /XStep and /YStep: the rectangle filled with it stays blank.
+    Rendered r = render(onePage("/Pattern cs /P sc 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /Resources << >>",
+                                           "0 0 1 rg 0 0 10 10 re f")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: a membership dictionary naming one group by itself") {
+    // /OCGs as a single reference, not an array: the group is off, so is the content marked with it.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /Properties << /M 6 0 R >> >> >>");
+    b.add(streamObj("", "/OC /M BDC 0 0 1 rg 0 0 100 100 re f EMC"));
+    b.add("<< /Type /OCG /Name (Hidden) >>");
+    b.add("<< /Type /OCMD /OCGs 5 0 R >>");
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: lines stroked under a non-uniform transform") {
+    // Under 1 0 0 0.25 cm a line 20 units wide is 20 wide across vertical runs and 5 across horizontal ones:
+    // the pen is a circle in user space. A round pen of the transform's mean scale would make both 10.
+    auto check = [](const Rendered& r) {
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 0, 0, 0, 3));   // the horizontal line at y 50
+        CHECK(near(r.at(50, 46), 255, 255, 255, 3));  // 5 tall: 47.5 to 52.5
+        CHECK(near(r.at(82, 20), 0, 0, 0, 3));   // the vertical line at x 90, 20 wide: 80 to 100
+    };
+    check(render(onePage("1 0 0 0.25 0 0 cm 20 w 10 200 m 75 200 l S 90 40 m 90 360 l S")));
+    // The same lines in the cell of a pattern whose matrix scales the same way.
+    check(render(onePage("/Pattern cs /P sc 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                         {streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 400] /XStep 100 "
+                                    "/YStep 400 /Matrix [1 0 0 0.25 0 0] /Resources << >>",
+                                    "20 w 10 200 m 75 200 l S 90 40 m 90 360 l S")})));
+}
+
+namespace {
+
+// A bare CFF font (not CID-keyed) of three glyphs: .notdef, an empty one, and a square (100..900 units).
+const std::string kBoxCff(
+    "\x01\x00\x04\x01\x00\x01\x01\x01\x04\x42\x6f\x78\x00\x01\x01\x01\x12\x1d\x00\x00\x00\x26\x11\x1d\x00\x00\x00"
+    "\x00\x1d\x00\x00\x00\x3c\x12\x00\x00\x00\x00\x00\x03\x01\x01\x02\x03\x10\x0e\x0e\xef\x8b\x15\xf9\xb4\x06\xf9"
+    "\xb4\x07\xfd\xb4\x06\x0e",
+    60);
+
+}  // namespace
+
+TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
+    // CID 1 maps to glyph 2, the square; glyph 1 is empty.
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td <0001> Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type0 /BaseFont /Box /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+         "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Box /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+         "/Supplement 0 >> /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap 9 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Box /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 8 0 R >>",
+         streamObj("/Subtype /CIDFontType0C", kBoxCff), streamObj("", std::string("\x00\x00\x00\x02", 4))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
+namespace {
+
+// An 8 x 8 grey JPEG 2000 codestream (lossless): the left half 0, the right half 255.
+const std::string kHalfJ2k(
+    "\xff\x4f\xff\x51\x00\x29\x00\x00\x00\x00\x00\x08\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    "\x08\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x07\x01\x01\xff\x52\x00\x0c\x00\x00\x00\x01\x00"
+    "\x00\x04\x04\x00\x01\xff\x5c\x00\x04\x40\x40\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x47\x00\x01\xff\x93\xdf\x81"
+    "\xb0\x11\x50\x42\x76\xc2\xc3\xa7\x47\x38\x06\x12\x04\xfd\x60\x00\x02\xfc\x4e\x5d\x51\xb5\x69\xfb\x11\xcd\x87"
+    "\xe6\xc3\xf3\x61\xf9\xb0\xfc\xd8\x7e\x6c\x3f\x36\x1f\x9b\x0f\xcd\x87\xe6\xc3\xf3\x61\xf9\xb0\xfc\xd8\x7e\x6c"
+    "\x3f\xff\xd9",
+    138);
+
+}  // namespace
+
+TEST_CASE("render: a JPEG 2000 soft mask is decoded") {
+    // A black image whose soft mask is JPEG 2000 coded: transparent on the left, opaque on the right.
+    const std::string pdf = onePage(
+        "q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/SMask 6 0 R",
+                   std::string(64, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/Filter /JPXDecode",
+                   kHalfJ2k)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(80, 50), 0, 0, 0, 3));
+}

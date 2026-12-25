@@ -74,8 +74,9 @@ struct Codec {
         if (stream) opj_stream_destroy(stream);
         if (codec) opj_destroy_codec(codec);
     }
-    // reduce < 0: header only
-    bool open(const uint8_t* d, size_t n, int reduce) {
+    // reduce < 0: header only. indices: the samples as coded, without the file's palette (the PDF's Indexed
+    // colour space maps them).
+    bool open(const uint8_t* d, size_t n, int reduce, bool indices = false) {
         if (n < 12) return false;
         static const uint8_t jp2sig[] = {0, 0, 0, 0x0c, 'j', 'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a};
         bool jp2 = memcmp(d, jp2sig, 12) == 0;
@@ -88,6 +89,7 @@ struct Codec {
         opj_dparameters_t prm;
         opj_set_default_decoder_parameters(&prm);
         prm.cp_reduce = OPJ_UINT32(std::max(0, reduce));
+        if (indices) prm.flags |= OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG;
         if (!opj_setup_decoder(codec, &prm)) return false;
         if (reduce >= 0) opj_codec_set_threads(codec, threads());
         src = {d, n, 0};
@@ -144,7 +146,7 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     JpxInfo info;
     {
         Codec probe;
-        if (!probe.open(data, len, -1)) return false;
+        if (!probe.open(data, len, -1, raw)) return false;
         fillInfo(probe, info);
     }
     if (info.w <= 0 || info.h <= 0) return false;
@@ -162,7 +164,7 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
         if (rw * rh * std::max(1, info.comps) * 4 > kMaxDecodedBytes) return false;
     }
     Codec c;
-    if (!c.open(data, len, reduce)) return false;
+    if (!c.open(data, len, reduce, raw)) return false;
     opj_image_t* im = c.image;
     if (area) {
         int x0 = std::clamp(area[0], 0, info.w), y0 = std::clamp(area[1], 0, info.h);

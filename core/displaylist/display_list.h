@@ -3,6 +3,7 @@
 // Display list: the immutable, resolution-independent result of interpreting a page.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -62,10 +63,11 @@ struct Paint {
     uint8_t blend = 0, pad = 0;    // BlendMode
     uint16_t dash = 0;             // 0 = solid, else 1 + index into PageDL::dashes
     uint16_t fillShade = 0, strokeShade = 0;  // shading pattern: 1 + index into PageDL::shadings (0 = colour)
+    uint16_t pen = 0;  // stroke under a non-uniform transform: 1 + index into PageDL::pens (0 = round pen)
     bool operator==(const Paint& o) const {
         return fill == o.fill && stroke == o.stroke && width == o.width && miter == o.miter && cap == o.cap &&
                join == o.join && blend == o.blend && dash == o.dash && fillShade == o.fillShade &&
-               strokeShade == o.strokeShade;
+               strokeShade == o.strokeShade && pen == o.pen;
     }
 };
 
@@ -236,7 +238,7 @@ struct PaintHash {
         uint32_t w;
         memcpy(&w, &p.width, 4);
         h ^= (uint64_t(w) << 17) ^ (uint64_t(p.cap | p.join << 4 | p.blend << 8) | uint64_t(p.dash) << 16) ^
-             uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52;
+             uint64_t(p.fillShade) << 40 ^ uint64_t(p.strokeShade) << 52 ^ uint64_t(p.pen) << 28;
         // Tables index by the low bits: mix the high ones down (fills differing in width alone would collide).
         h ^= h >> 33;
         h *= 0xFF51AFD7ED558CCDull;
@@ -361,6 +363,9 @@ struct PageDL {
     std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
     DL::Vec<Paint> paints;  // one per distinct paint: may number millions
     std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
+    // Indexed by Paint::pen - 1: the linear part of the transform a line was stroked under, divided by its
+    // scale (Mat::scale): the pen is a circle in user space, drawn through this map.
+    std::vector<std::array<float, 4>> pens;
     std::vector<GroupInfo> groups;          // indexed by Instance Cmd::paint - 1
     std::vector<Shading> shadings;          // Shading cmd b / Paint fill|strokeShade - 1
     std::vector<SoftMask> softMasks;        // indexed by soft-mask ClipPush Cmd::paint

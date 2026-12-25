@@ -681,6 +681,30 @@ private:
     static constexpr size_t kMatSlots = 512;
     std::vector<std::array<uint32_t, kMatSlots>> matSlots_;
     std::map<std::vector<float>, uint16_t> dashIdx_;
+    std::map<std::array<float, 4>, uint16_t> penIdx_;
+    // A transform that scales some directions more than others (singular values apart by more than 2 %)
+    // strokes with an elliptical pen: its normalised linear part, interned. 0 for a round pen.
+    static bool anisotropic(const Mat& m, double* smax = nullptr) {
+        const double s2 = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d, det = std::fabs(m.a * m.d - m.b * m.c);
+        const double r = std::sqrt(std::max(0.0, s2 * s2 - 4 * det * det));
+        const double hi = std::sqrt((s2 + r) / 2), lo = std::sqrt(std::max(0.0, (s2 - r) / 2));
+        if (smax) *smax = hi;
+        return det > 0 && std::isfinite(s2) && hi > lo * 1.02;
+    }
+    uint16_t penIndex(const Mat& m) {
+        if (!anisotropic(m)) return 0;
+        const double s = m.scale();
+        return internPen({float(m.a / s), float(m.b / s), float(m.c / s), float(m.d / s)});
+    }
+    uint16_t internPen(const std::array<float, 4>& key) {
+        auto it = penIdx_.find(key);
+        if (it != penIdx_.end()) return it->second;
+        if (out_.pens.size() >= 65535) return 0;
+        out_.pens.push_back(key);
+        uint16_t idx = uint16_t(out_.pens.size());
+        penIdx_.emplace(key, idx);
+        return idx;
+    }
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
     // full colour) the interpreter is.
@@ -879,8 +903,9 @@ private:
                 p.width = 0;
                 p.cap = p.join = 0;
                 p.miter = 10;
-            } else if (!c.gs.dashUser.empty()) {
-                p.dash = dashIndex(c.gs.dashUser, c.gs.dashPhaseUser, float(c.gs.ctm.scale()));
+            } else {
+                if (!c.gs.dashUser.empty()) p.dash = dashIndex(c.gs.dashUser, c.gs.dashPhaseUser, float(c.gs.ctm.scale()));
+                p.pen = penIndex(c.gs.ctm);
             }
             if (!(flags & kFill)) p.fill = 0;
             if (!(flags & kFill) || !c.gs.fillPattern) p.fillShade = 0;
@@ -891,6 +916,8 @@ private:
                 const float sharpest =
                     p.join == 0 && p.miter > 100.f ? miterRatio(c.verbs.data(), c.verbs.size(), c.pts.data()) : 0.f;
                 hw = std::max(p.width, 0.f) * 0.5f * strokeReach(p, sharpest);
+                double smax;
+                if (p.pen && anisotropic(c.gs.ctm, &smax)) hw *= float(smax / c.gs.ctm.scale());  // the pen's longest axis
             }
             Cmd cmd{Op::Path, flags, c.ocg, paintIndex(p), v0, uint32_t(c.verbs.size()), p0, {}};
             dl.setBox(cmd, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
@@ -2381,8 +2408,8 @@ private:
                 };
                 if (const Obj* g = o.d->get("OCGs")) {
                     Obj gv = doc_.resolve(*g);
-                    if (gv.t == ObjType::Ref) {
-                        member(gv);
+                    if (g->t == ObjType::Ref && gv.t == ObjType::Dct) {  // one group
+                        member(*g);
                     } else if (gv.t == ObjType::Arr) {
                         for (const Obj& e : gv.a->v)
                             if (e.t == ObjType::Ref) member(e);
@@ -3149,8 +3176,11 @@ private:
             key.insert(key.end(), dp.len.begin(), dp.len.end());
             dm[i] = internDash(std::move(key));
         }
+        std::vector<uint16_t> pm(f.pens.size());
+        for (size_t i = 0; i < f.pens.size(); ++i) pm[i] = internPen(f.pens[i]);
         for (Paint p : f.paints) {
             if (p.dash) p.dash = p.dash <= dm.size() ? dm[p.dash - 1] : 0;
+            if (p.pen) p.pen = p.pen <= pm.size() ? pm[p.pen - 1] : 0;
             out_.paints.push_back(p);
         }
 
@@ -3665,6 +3695,7 @@ private:
                 g.paint.stroke = colorFromOperands(g.strokeCS, g.strokeAlpha, pat);
                 g.strokePattern = pat;
                 g.paint.strokeShade = pat ? patternShade(c, false) : 0;
+                if (pat && !g.paint.strokeShade) g.paint.stroke &= 0x00ffffffu;  // a pattern that cannot be made: nothing
                 if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.strokeShade);
                 setInks(g, false);
                 break;
@@ -3675,6 +3706,7 @@ private:
                 g.paint.fill = colorFromOperands(g.fillCS, g.fillAlpha, pat);
                 g.fillPattern = pat;
                 g.paint.fillShade = pat ? patternShade(c) : 0;
+                if (pat && !g.paint.fillShade) g.paint.fill &= 0x00ffffffu;  // a pattern that cannot be made: nothing
                 if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.fillShade);
                 setInks(g, true);
                 break;

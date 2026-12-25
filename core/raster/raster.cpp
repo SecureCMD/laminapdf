@@ -754,6 +754,12 @@ private:
         float dx = b.x - a.x, dy = b.y - a.y;
         float len = std::sqrt(dx * dx + dy * dy);
         if (len < 1e-6f) return;
+        if (pen_) {  // pen space: the outline goes to the device through the pen's map
+            float nx = -dy / len * hw, ny = dx / len * hw;
+            penLine({a.x + nx, a.y + ny}, {a.x - nx, a.y - ny}); penLine({a.x - nx, a.y - ny}, {b.x - nx, b.y - ny});
+            penLine({b.x - nx, b.y - ny}, {b.x + nx, b.y + ny}); penLine({b.x + nx, b.y + ny}, {a.x + nx, a.y + ny});
+            return;
+        }
         if (std::max(a.y, b.y) + hw <= Y0_ || std::min(a.y, b.y) - hw >= Y1_) return;
         if (std::max(a.x, b.x) + hw <= 0 || std::min(a.x, b.x) - hw >= W_) return;
         float nx = -dy / len * hw, ny = dx / len * hw;
@@ -778,13 +784,17 @@ private:
             area += a.x * b.y - b.x * a.y;
             ymin = std::min(ymin, a.y); ymax = std::max(ymax, a.y);
         }
-        if (ymax <= Y0_ || ymin >= Y1_) return;
         if (area < 0) std::reverse(q, q + n);
+        if (pen_) {
+            for (int i = 0; i < n; ++i) penLine(q[i], q[(i + 1) % n]);
+            return;
+        }
+        if (ymax <= Y0_ || ymin >= Y1_) return;
         for (int i = 0; i < n; ++i) line(q[i].x, q[i].y, q[(i + 1) % n].x, q[(i + 1) % n].y);
     }
 
     LEYENDA_NOINLINE void disc(Pt c, float r) {
-        if (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_) return;
+        if (!pen_ && (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_)) return;
         Pt q[64];
         int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
         for (int i = 0; i < n; ++i) {
@@ -798,7 +808,7 @@ private:
         float d1x = p.x - a.x, d1y = p.y - a.y, d2x = b.x - p.x, d2y = b.y - p.y;
         float l1 = std::sqrt(d1x * d1x + d1y * d1y), l2 = std::sqrt(d2x * d2x + d2y * d2y);
         if (l1 < 1e-6f || l2 < 1e-6f) return;
-        if (p.y + hw * ss.miter <= Y0_ || p.y - hw * ss.miter >= Y1_) return;
+        if (!pen_ && (p.y + hw * ss.miter <= Y0_ || p.y - hw * ss.miter >= Y1_)) return;
         d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2;
         float cr = d1x * d2y - d1y * d2x;
         // nearly straight on (flattened curves): the outer gap between the quads is < 0.2 px
@@ -845,7 +855,7 @@ private:
         float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
         if (l < 1e-6f || cap == 0) return;
         dx /= l; dy /= l;
-        if (e.y + hw <= Y0_ || e.y - hw >= Y1_ || e.x + hw <= 0 || e.x - hw >= W_) return;
+        if (!pen_ && (e.y + hw <= Y0_ || e.y - hw >= Y1_ || e.x + hw <= 0 || e.x - hw >= W_)) return;
         if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
         Pt f[34];  // round: half disc beyond the end
         int segs = std::clamp(int(2.5f * std::sqrt(hw)), 2, 32);  // hw 1.5: 3, 4: 5, 16: 10
@@ -922,6 +932,12 @@ private:
         dash_.clear();
         if (on) dash_.push_back(v[0]);
         const float m = ss.reach(hw);
+        float bx0 = 0, bx1 = float(W_), by0 = float(Y0_), by1 = float(Y1_);
+        if (pen_) {  // the band's rectangle in pen space: the box of its corners
+            const Pt k[4] = {penInv({0, float(Y0_)}), penInv({float(W_), float(Y0_)}), penInv({0, float(Y1_)}), penInv({float(W_), float(Y1_)})};
+            bx0 = bx1 = k[0].x; by0 = by1 = k[0].y;
+            for (const Pt& q : k) { bx0 = std::min(bx0, q.x); bx1 = std::max(bx1, q.x); by0 = std::min(by0, q.y); by1 = std::max(by1, q.y); }
+        }
         // Along a segment of length L the pattern changes at e(q, j) = rem + q * period + pre[j] (j < n): pre[j]
         // sums the j elements after element i. Every position comes from that formula, whatever part of the
         // segment is visible, so that each band (and band height) cuts the same dashes; dash ends are those
@@ -1003,7 +1019,7 @@ private:
                 return true;
             };
             const float L = std::sqrt(dx * dx + dy * dy);
-            if (!edge(-dx, a.x + m) || !edge(dx, W_ + m - a.x) || !edge(-dy, a.y - (Y0_ - m)) || !edge(dy, Y1_ + m - a.y))
+            if (!edge(-dx, a.x - (bx0 - m)) || !edge(dx, bx1 + m - a.x) || !edge(-dy, a.y - (by0 - m)) || !edge(dy, by1 + m - a.y))
                 seg(a, b, 1.f, 0.f);  // fully outside: advance only
             else
                 seg(a, b, t0 > 0 ? t0 * L : 0.f, t1 < 1 ? t1 * L : L);
@@ -1016,6 +1032,39 @@ private:
 
     std::vector<float> dashPre_;
 
+    // Elliptical pen (a stroke under a non-uniform transform): the stroke is built in pen space, where the pen
+    // is round, and its outline mapped to the device by pen_ (determinant > 0, so outlines keep their
+    // orientation). penMax_: the map's largest stretch.
+    bool pen_ = false;
+    float pnA_ = 1, pnB_ = 0, pnC_ = 0, pnD_ = 1, ia_ = 1, ib_ = 0, ic_ = 0, id_ = 1, penMax_ = 1;
+    Pt penInv(Pt q) const { return {ia_ * q.x + ic_ * q.y, ib_ * q.x + id_ * q.y}; }
+    void penLine(Pt a, Pt b) {
+        line(pnA_ * a.x + pnC_ * a.y, pnB_ * a.x + pnD_ * a.y, pnA_ * b.x + pnC_ * b.y, pnB_ * b.x + pnD_ * b.y);
+    }
+    // Sets the pen for a paint's stroke drawn through M (the paint's own pen, and M's when M itself is not
+    // uniform, as in a pattern cell under a skewed pattern matrix); false when the pen is near round.
+    bool setPen(const Paint& p, const Mat& M) {
+        pen_ = false;
+        static constexpr std::array<float, 4> kRound{1, 0, 0, 1};
+        const std::array<float, 4>& n = p.pen && p.pen <= pd_.pens.size() ? pd_.pens[p.pen - 1] : kRound;
+        const double m = M.scale();
+        if (!(m > 0)) return false;
+        // device = M (linear) . pen, over M's own scale: a pure rotation and scale of M leave it unchanged
+        double a = (M.a * n[0] + M.c * n[1]) / m, b = (M.b * n[0] + M.d * n[1]) / m;
+        double c = (M.a * n[2] + M.c * n[3]) / m, d = (M.b * n[2] + M.d * n[3]) / m;
+        if (a * d - b * c < 0) { c = -c; d = -d; }  // mirrored: the round pen does not mind a reflection first
+        const double det = a * d - b * c;
+        if (!(det > 1e-9) || !std::isfinite(det)) return false;
+        const double s2 = a * a + b * b + c * c + d * d, r = std::sqrt(std::max(0.0, s2 * s2 - 4 * det * det));
+        const double hi = std::sqrt((s2 + r) / 2), lo = std::sqrt(std::max(0.0, (s2 - r) / 2));
+        if (!(hi > lo * 1.02)) return false;  // as round as makes no difference
+        penMax_ = float(hi);
+        pnA_ = float(a); pnB_ = float(b); pnC_ = float(c); pnD_ = float(d);
+        ia_ = float(d / det); ib_ = float(-b / det); ic_ = float(-c / det); id_ = float(a / det);
+        pen_ = true;
+        return true;
+    }
+
     void emitStroke(const DL& d, const Cmd& c, const Mat& M, float hw, const StrokeStyle& ss = StrokeStyle{},
                     const std::vector<float>* dash = nullptr, float phase = 0) {
         poly_.clear();
@@ -1023,6 +1072,8 @@ private:
         bool seg = false;  // the subpath has a segment (a lone moveto, or the point left by closepath, draws nothing)
         auto flush = [&](bool closed) {
             if (seg) {
+                if (pen_)
+                    for (Pt& q : poly_) q = penInv(q);
                 if (dash) dashPoly(poly_, closed, hw, ss, *dash, phase);
                 else strokePoly(poly_, closed, hw, ss);
             }
@@ -1031,7 +1082,7 @@ private:
         };
         // A chord would change where the joins at its ends point and, under a dash pattern, the length along
         // the path, hence where every later dash falls: dashed curves are always flattened.
-        const float reach = ss.reach(hw);
+        const float reach = ss.reach(hw) * (pen_ ? penMax_ : 1.f);
         walk(
             d, c, M, reach, dash ? std::numeric_limits<float>::infinity() : reach,
             [&](Pt p) { flush(false); poly_.push_back(p); },
@@ -1115,6 +1166,7 @@ private:
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             StrokeStyle ss{p.cap, p.join, p.miter};
+            if (wdev >= 1.f) setPen(p, M);  // thinner lines keep the round pen: their shape does not show
             const std::vector<float>* dash = nullptr;
             float phase = 0;
             if (p.dash && p.dash <= pd_.dashes.size()) {
@@ -1170,6 +1222,7 @@ private:
                 denseKnown_ = dense;
                 emitStroke(d, c, M, hw, ss, dash, phase);
             }
+            pen_ = false;
             densify(false);
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
@@ -1359,7 +1412,10 @@ private:
         double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;
         const int lw = tiled ? sw : L->w, lh = tiled ? sh : L->h;
         const uint32_t* src = tiled ? nullptr : L->px.data();
-        if (src && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
+        // A stencil painted with a shading: the shading's colour at each pixel.
+        const ShadeSampler* shade = stencil && p.fillShade ? prepShade(p.fillShade, M) : nullptr;
+        if (stencil && p.fillShade && (!shade || !ensureTile())) return;
+        if (src && !shade && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
             imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk);
             st.imagesDrawn++;
             return;
@@ -1393,6 +1449,11 @@ private:
                 if (a <= kMinCov) continue;
                 uint32_t col = stencil ? p.fill
                                        : uint32_t(ch(0) + .5f) | uint32_t(ch(8) + .5f) << 8 | uint32_t(ch(16) + .5f) << 16;
+                if (shade) {
+                    col = shade->at(x + 0.5f, y + 0.5f, x, y - Y0_);
+                    a *= float(col >> 24) * (1.f / 255.f);
+                    if (a <= kMinCov) continue;
+                }
                 put(row[x], col, a);
             }
         }

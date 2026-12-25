@@ -80,7 +80,8 @@ private:
     uint8_t coll_ = 0;               // Type0: the Adobe character collection of its CIDs (Collection), 0 none
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)
     int baseEnc_ = 0;                // 0 none/builtin, 1 WinAnsi, 2 Standard, 3 MacRoman
-    std::vector<uint16_t> cidToGid_; // CIDFontType2 with a CIDToGIDMap stream
+    std::vector<uint16_t> cidToGid_; // CIDToGIDMap stream: CIDFontType2, or a CFF program not keyed by CID
+    bool mapCids_ = false;           // cidToGid_ applies
     std::shared_ptr<const CMap> enc_;  // Type0: the encoding CMap when embedded (else Identity)
     CMap toUnicode_;
     char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)

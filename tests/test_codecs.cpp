@@ -183,3 +183,46 @@ TEST_CASE("jpx: tiny code-blocks over a huge image are refused before decoding")
     // An ordinary small image still decodes.
     CHECK(leyenda::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, false, im));
 }
+
+namespace {
+
+// G4 (MMR) lines for tests, against an all-white reference line.
+struct G4Writer {
+    std::vector<uint8_t> out;
+    int n = 0;
+    void put(uint32_t code, int len) {
+        for (int i = len - 1; i >= 0; --i) {
+            if (n % 8 == 0) out.push_back(0);
+            if ((code >> i) & 1) out.back() |= uint8_t(0x80 >> (n % 8));
+            ++n;
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("ccitt: lines wider than a filter's are decoded when the caller allows them") {
+    // One line of 1 100 000 white pixels and 8 black ones (horizontal mode), then EOFB: a JBIG2 height class
+    // holds all its symbols side by side in such a line.
+    constexpr int kWhite = 1100000, kCols = kWhite + 8;
+    G4Writer w;
+    w.put(0x1, 3);                                       // horizontal mode
+    for (int k = 0; k < kWhite / 2560; ++k) w.put(0x1f, 12);  // white makeup 2560
+    w.put(0x9b, 9);                                      // white makeup 1728 (1100000 - 429 x 2560 = 1760)
+    w.put(0x1b, 8);                                      // white terminating 32
+    w.put(0x5, 6);                                       // black terminating 8
+    w.put(0x1, 12);                                      // EOFB
+    w.put(0x1, 12);
+    leyenda::CcittParams p;
+    p.k = -1; p.columns = kCols; p.rows = 1; p.blackIs1 = true; p.exactRows = true;
+    std::vector<uint8_t> rows;
+    int got = 0;
+    CHECK(!leyenda::ccittDecode(w.out.data(), w.out.size(), p, rows, &got, nullptr));  // over the filter's limit
+    p.maxColumns = 1 << 24;
+    CHECK(leyenda::ccittDecode(w.out.data(), w.out.size(), p, rows, &got, nullptr));
+    CHECK_EQ(got, 1);
+    CHECK_EQ(rows.size(), size_t(kCols + 7) / 8);
+    if (rows.size() < size_t(kCols + 7) / 8) return;
+    CHECK_EQ(int(rows[kWhite / 8 - 1]), 0);
+    CHECK_EQ(int(rows[kWhite / 8]), 0xff);  // 1100000 is a multiple of 8: the black run fills one byte
+}

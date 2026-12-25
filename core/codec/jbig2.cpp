@@ -389,6 +389,7 @@ bool decodeGenericMmr(const uint8_t* d, size_t n, int w, int h, Bitmap& out, siz
     if (w == 0 || h == 0) { if (used) *used = 0; return true; }
     CcittParams cp;
     cp.k = -1; cp.columns = w; cp.rows = h; cp.blackIs1 = true; cp.exactRows = true; cp.endOfBlock = true;
+    cp.maxColumns = 1 << 24;  // a height class's collective bitmap holds all its symbols side by side
     std::vector<uint8_t> rows;
     int got = 0;
     ccittDecode(d, n, cp, rows, &got, used);

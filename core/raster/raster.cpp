@@ -340,6 +340,51 @@ public:
     }
 
     void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
+        // The page is an isolated group that starts transparent; the paper goes under it at the end (ISO 32000
+        // 11.4.7). Only blend modes painted onto the page itself can tell: then the page is drawn in a layer.
+        if (!pageBlends() || nest_ >= kMaxNest) {
+            runTopIn(bin, M);
+            return;
+        }
+        uint32_t* L = beginLayer(0, Y0_, W_, Y1_);
+        runTopIn(bin, M);
+        endLayer();
+        for (int y = Y0_; y < Y1_; ++y) {
+            const uint32_t* src = L + size_t(y - Y0_) * W_;
+            uint32_t* dst = rowAt(y);
+            for (int x = 0; x < W_; ++x) {
+                const uint32_t sv = src[x], sa = sv >> 24;
+                if (sa == 0) continue;
+                uint32_t c = 0;
+                for (int k = 0; k < 3; ++k) c |= std::min(255u, (((sv >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
+                put(dst[x], c, sa / 255.f);
+            }
+        }
+    }
+
+    // Does the page's own content blend with what is under it (a blend mode outside isolated groups)?
+    bool pageBlends() {
+        if (pageBlends_ < 0) {
+            pageBlends_ = 0;
+            for (const Cmd& c : pd_.dls[0].cmds) {
+                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) &&
+                    c.paint < (*paints_).size() && (*paints_)[c.paint].blend != kBlendNormal) {
+                    pageBlends_ = 1;
+                    break;
+                }
+                if (c.op != Op::Instance) continue;
+                const GroupInfo* gi =
+                    (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
+                if (gi ? gi->blend != kBlendNormal || (!gi->isolated && blendInside(c.b)) : blendInside(c.b)) {
+                    pageBlends_ = 1;
+                    break;
+                }
+            }
+        }
+        return pageBlends_ != 0;
+    }
+
+    void runTopIn(const std::vector<uint32_t>& bin, const Mat& M) {
         const DL& d = pd_.dls[0];
         float sc = float(M.scale());
         markLone(d, bin, M, sc);
@@ -370,6 +415,7 @@ public:
     RasterStats st;
 
 private:
+    int pageBlends_ = -1;
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced

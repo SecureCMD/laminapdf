@@ -113,15 +113,16 @@ struct Bits {
 // Run length of one colour: makeup codes then a terminating code. -1 on error.
 int readRun(Bits& b, bool black) {
     const Entry* t = black ? tables().black : tables().white;
+    // Each makeup code consumes input; the run is bounded by the widest line a caller may allow.
     int total = 0;
-    for (int guard = 0; guard < 64; ++guard) {
+    for (;;) {
         Entry e = t[b.peek(kBits)];
         if (e.len == 0 || b.atEnd()) return -1;
         b.skip(e.len);
         total += e.run;
         if (e.run < 64) return total;
+        if (total > (1 << 25)) return -1;
     }
-    return -1;
 }
 
 // At a line start: consumes fill bits and an EOL if present. Returns true if an EOL was consumed.
@@ -165,7 +166,7 @@ void putRow(const std::vector<int>& ch, int cols, bool blackIs1, uint8_t* row) {
 bool ccittDecode(const uint8_t* data, size_t len, const CcittParams& p, std::vector<uint8_t>& out, int* rowsOut,
                  size_t* bytesUsed) {
     out.clear();
-    if (p.columns > (1 << 20)) return false;
+    if (p.columns > p.maxColumns) return false;
     const int cols = std::max(1, p.columns);
     const size_t rowBytes = size_t(cols + 7) / 8;
     Bits b{data, len};

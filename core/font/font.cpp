@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <fstream>
 
 #include "displaylist/display_list.h"
@@ -221,13 +222,23 @@ const uint16_t kSymbolWidths[0xFE - 0x20] = {
     384, 384, 494, 494, 494,
 };
 
+// The vertical extents of the Symbol font's bracket, integral and arrow pieces (codes, then bottom and top in
+// 1/1000 em, from its standard metrics): a substitute's pieces are fitted to them, so that stacked they join.
+const int16_t kSymbolPieces[][3] = {
+    {0xBD, -120, 1010}, {0xE6, -293, 926}, {0xE7, -79, 925}, {0xE8, -293, 926}, {0xE9, -80, 926}, {0xEA, -85, 925},
+    {0xEB, -80, 926}, {0xEC, -75, 926}, {0xED, -85, 935}, {0xEE, -70, 926}, {0xEF, -79, 925}, {0xF3, -83, 922},
+    {0xF4, -88, 975}, {0xF5, -81, 921}, {0xF6, -293, 926}, {0xF7, -70, 935}, {0xF8, -293, 926}, {0xF9, -80, 926},
+    {0xFA, -85, 925}, {0xFB, -80, 926}, {0xFC, -75, 926}, {0xFD, -85, 935}, {0xFE, -70, 926}};
+
 char32_t symbolUnicode(uint32_t c) {
     return c == 0x20 ? 0x20 : c > 0x20 && c < 0xFF ? kSymbolUnicode[c - 0x21] : 0;
 }
 
-// Other code points fonts give a character: the angle brackets of the Symbol font.
+// Other code points fonts give a character: the Symbol font's angle brackets, and its arrow and radical
+// extenders (a horizontal line at the arrows' height, a bar at the radical's top).
 char32_t altUnicode(char32_t u, int i) {
-    static const char32_t alt[][3] = {{0x27E8, 0x2329, 0x3008}, {0x27E9, 0x232A, 0x3009}};
+    static const char32_t alt[][3] = {{0x27E8, 0x2329, 0x3008}, {0x27E9, 0x232A, 0x3009}, {0x23AF, 0x2500, 0},
+                                      {0xF8E5, 0x203E, 0}};
     for (auto& a : alt)
         if (a[0] == u && i < 2) return a[i + 1];
     return 0;
@@ -284,9 +295,10 @@ struct Decomp {
     GlyphOutline* o;
     float s, sx;  // 1/unitsPerEm, horizontal stretch
     float dx = 0;  // em, added after the stretch
+    float sy = 1, dy = 0;  // vertical scale, and em added after it
     float cx = 0, cy = 0;
     bool open = false;
-    void pt(float x, float y) { o->pts.push_back(x * s * sx + dx); o->pts.push_back(y * s); }
+    void pt(float x, float y) { o->pts.push_back(x * s * sx + dx); o->pts.push_back(y * s * sy + dy); }
 };
 
 int moveTo(const FT_Vector* p, void* u) {
@@ -335,6 +347,8 @@ struct BuiltinEncoding {
     char32_t (*unicode)(uint32_t code);
     const char* font;             // substitute, and the one for what it lacks
     const char* fallback;
+    const int16_t (*pieces)[3] = nullptr;  // codes whose glyphs fit a vertical extent: code, bottom, top
+    int pieceCount = 0;
     // The code of one of its glyph names, 0 when it is not one.
     uint32_t code(const std::string& n) const {
         if (n.empty()) return 0;
@@ -346,13 +360,19 @@ struct BuiltinEncoding {
         const uint32_t c = code(n);
         return c ? unicode(c) : 0;
     }
+    // The vertical extent of a piece's glyph ([bottom, top] in em), or null when the code is not a piece.
+    const int16_t* piece(uint32_t c) const {
+        for (int i = 0; i < pieceCount; ++i)
+            if (uint32_t(pieces[i][0]) == c) return pieces[i];
+        return nullptr;
+    }
 };
 
 namespace {
 const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
                                 "NotoSansSymbols-Regular"};
 const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
-                              "texgyretermes-math"};
+                              "texgyretermes-math", kSymbolPieces, int(std::size(kSymbolPieces))};
 
 // The standard font a font name stands for, when its encoding is its own.
 const BuiltinEncoding* builtinFor(const std::string& name) {
@@ -456,12 +476,16 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         }
         uint32_t u = 0;
         if (builtin_) {
-            if (code < 256 && names_[code] == "apple") return 0;  // a glyph no free font has
+            if (nm.empty() || nm == "apple") return 0;  // unused codes; a glyph no free font has
             u = nm.empty() ? builtin_->unicode(code) : builtin_->nameUnicode(nm);
         }
         if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
         if (!u) u = code;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
+        // The pieces of a large bracket or integral all from one font, the second one, so that they line up.
+        if (builtin_ && face2_ && builtin_->piece(builtin_->code(nm)) &&
+            FT_Select_Charmap(FT_Face(face2_), FT_ENCODING_UNICODE) == 0)
+            if (FT_UInt g = FT_Get_Char_Index(FT_Face(face2_), u)) return g | kFallbackGid;
         for (int i = -1; i < 2; ++i) {
             const uint32_t v = i < 0 ? u : altUnicode(u, i);
             if (!v) break;
@@ -621,7 +645,7 @@ void measureChords(GlyphOutline& g) {
 
 }  // namespace
 
-void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
+void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY) {
     FT_Face f = FT_Face(faceOf(gid));
     if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
     if (f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
@@ -629,6 +653,15 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out) {
     float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
     Decomp d{&out, 1.f / upem, sx};
     d.dx = dx;
+    if (fitY) {  // the glyph's vertical extent mapped onto [fitY[0], fitY[1]] em
+        FT_BBox b;
+        FT_Outline_Get_CBox(&f->glyph->outline, &b);
+        const float b0 = float(b.yMin) / upem, b1 = float(b.yMax) / upem;
+        if (b1 - b0 > 1e-3f) {
+            d.sy = (fitY[1] - fitY[0]) / (b1 - b0);
+            d.dy = fitY[0] - b0 * d.sy;
+        }
+    }
     FT_Outline_Decompose(&f->glyph->outline, &fn, &d);
     if (d.open) out.verbs.push_back(uint8_t(Verb::Close));
     if (!out.pts.empty()) {
@@ -680,7 +713,16 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
             }
         }
     }
-    uint64_t key = uint64_t(gid) << 32 | uint64_t(std::lround(sx * 1000.f) & 0xffff) << 16 |
+    float fit[2];
+    uint32_t piece = 0;  // a piece of a standard font fitted to its extent (the code, in the key)
+    if (builtin_ && substituted_ && code < 256)
+        if (const uint32_t c = builtin_->code(names_[code]))
+            if (const int16_t* pc = builtin_->piece(c)) {
+                piece = c;
+                fit[0] = pc[1] / 1000.f;
+                fit[1] = pc[2] / 1000.f;
+            }
+    uint64_t key = uint64_t(piece) << 52 | uint64_t(gid) << 32 | uint64_t(std::lround(sx * 1000.f) & 0xffff) << 16 |
                    uint64_t(std::lround(dx * 10000.f) & 0xffff);
     uint16_t sl = 0;
     auto it = slots_.find(key);
@@ -692,7 +734,7 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
             owned_[b] = std::make_unique<GlyphOutline[]>(kBlock);
             blocks_[b].store(owned_[b].get(), std::memory_order_release);
         }
-        if (gid || !substituted_) extract(gid, sx, dx, owned_[b][n & (kBlock - 1)]);  // a substitute's .notdef box is not the file's
+        if (gid || !substituted_) extract(gid, sx, dx, owned_[b][n & (kBlock - 1)], piece ? fit : nullptr);  // a substitute's .notdef box is not the file's
         outlineCount_.store(n + 1, std::memory_order_release);
         sl = uint16_t(n);
         slots_.emplace(key, sl);

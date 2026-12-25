@@ -67,7 +67,7 @@ public:
 private:
     friend class FontStore;
     uint32_t gidFor(uint32_t code);
-    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out);
+    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY = nullptr);
 
     std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face

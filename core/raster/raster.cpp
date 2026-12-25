@@ -3583,7 +3583,7 @@ private:
                 uint64_t byte = 0;
                 for (int c = 0; c < 8; ++c) {
                     run[k] += sp[c];
-                    if (eo ? (run[k] & 1) : run[k] != 0) byte |= 1u << c;
+                    if (eo ? (run[k] & 1) : run[k] != 0) byte |= uint64_t{1} << c;
                 }
                 std::memset(sp, 0, 16);
                 if (partial) m |= byte << (8 * k);

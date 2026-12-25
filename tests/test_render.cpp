@@ -68,6 +68,7 @@ struct RenderSetup {
     int width = 100;
     bool compact = true;
     bool thinFull = true;
+    bool sharedEdges = true;
     int threads = 2;
     bool simd = true;
     ColorOptions color;
@@ -108,6 +109,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
     PageIndex ix;
@@ -215,6 +217,83 @@ TEST_CASE("render: half-covered pixel is blended") {
     const uint32_t p = r.at(10, 80);
     CHECK(R(p) > 100 && R(p) < 155);
     CHECK(near(r.at(20, 80), 0, 0, 0, 0));
+}
+
+TEST_CASE("render: shapes meeting edge to edge leave no seam") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // Two rectangles sharing the edge x = 10.5: the pixel column they share is covered half by each.
+    const std::string side = onePage("0 g 0 0 10.5 100 re f 10.5 0 89.5 100 re f");
+    Rendered a = render(side), b = render(side, plain);
+    CHECK(near(a.at(10, 50), 0, 0, 0, 1));
+    CHECK(R(b.at(10, 50)) > 40);  // each blended on its own: a quarter of the white shows
+    // The same along a horizontal edge, y = 40.5 in page units (row 59 from the top).
+    const std::string flat = onePage("0 g 0 0 100 40.5 re f 0 40.5 100 59.5 re f");
+    Rendered h = render(flat), hp = render(flat, plain);
+    CHECK(near(h.at(50, 59), 0, 0, 0, 1));
+    CHECK(R(hp.at(50, 59)) > 40);
+    // A square cut along its diagonal into two triangles.
+    const std::string diag = onePage("0 0 1 rg 20 20 m 80 20 l 20 80 l f 80 20 m 80 80 l 20 80 l f");
+    Rendered c = render(diag), e = render(diag, plain);
+    int worstShared = 255, worstPlain = 255;
+    for (int y = 25; y < 75; ++y)
+        for (int x = 25; x < 75; ++x) {
+            worstShared = std::min(worstShared, 255 - R(c.at(x, y)));
+            worstPlain = std::min(worstPlain, 255 - R(e.at(x, y)));
+        }
+    CHECK(worstShared >= 252);  // solid blue all along the diagonal
+    CHECK(worstPlain < 230);
+    // Translucent ones: the shared column takes the same alpha as the rest.
+    const std::string res = "/ExtGState << /GS0 << /ca 0.5 >> >>";
+    Rendered t = render(onePage("/GS0 gs 0 g 0 0 10.5 100 re f 10.5 0 89.5 100 re f", res));
+    CHECK(near(t.at(10, 50), R(t.at(40, 50)), R(t.at(40, 50)), R(t.at(40, 50)), 2));
+}
+
+TEST_CASE("render: a shape drawn twice over itself is drawn once") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    const std::string once = onePage("0 g 10.3 10.3 40.4 40.4 re f");
+    const std::string twice = onePage("0 g 10.3 10.3 40.4 40.4 re f 10.3 10.3 40.4 40.4 re f");
+    Rendered a = render(once), b = render(twice), c = render(twice, plain);
+    int worst = 0, plainWorst = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            worst = std::max(worst, std::abs(R(a.at(x, y)) - R(b.at(x, y))));
+            plainWorst = std::max(plainWorst, std::abs(R(a.at(x, y)) - R(c.at(x, y))));
+        }
+    CHECK(worst <= 1);
+    CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
+}
+
+TEST_CASE("render: one shape per pixel draws exactly as the plain blend") {
+    RenderSetup plain;
+    plain.sharedEdges = false;
+    // Shapes apart from each other, curves, strokes, text and translucency: no pixel has two partial shapes.
+    const std::string pdf = onePage(
+        "1 0 0 rg 5.3 5.7 20 20 re f 0 0 1 RG 1.7 w 40 10 m 60 30 l S "
+        "/GS0 gs 0 g 70 70 m 90 70 90 90 70 90 c f BT /F1 9 Tf 10 50 Td (Ink) Tj ET",
+        "/ExtGState << /GS0 << /ca 0.6 >> >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
+    for (int width : {100, 96, 237}) {
+        RenderSetup s1, s2 = plain;
+        s1.width = s2.width = width;
+        Rendered a = render(pdf, s1), b = render(pdf, s2);
+        CHECK(a.px.size() == b.px.size());
+        if (a.px.size() != b.px.size()) continue;
+        size_t diff = 0;
+        for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != b.px[i];
+        CHECK(diff == 0);
+    }
+}
+
+TEST_CASE("render: shared edges at the right border of widths in whole blocks") {
+    // 96 and 112 px: the band's last block ends at the width, and edges reach it.
+    for (int width : {96, 112, 128}) {
+        RenderSetup s;
+        s.width = width;
+        Rendered r = render(onePage("0 g 50 0 50.2 100 re f 0 0 1 rg 99.7 0 m 101 50 l 99.7 100 l f 30 30 m 100.4 31 l 100.4 33 l f"), s);
+        CHECK(r.ok);
+        CHECK(near(r.at(width - 1, 2), 0, 0, 0, 255));
+    }
 }
 
 TEST_CASE("render: nonzero and even-odd fill rules") {

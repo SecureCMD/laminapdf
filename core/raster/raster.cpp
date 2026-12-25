@@ -310,6 +310,7 @@ public:
         }
         nw_ = ((W + 2 + 15) / 16 + 63) / 64;
         maxH_ = std::max(4, opt.bandH);
+        sharedOpt_ = opt.sharedEdges;
         BandScratch& sc = BandScratch::mine();
         if (!sc.acc.empty()) { acc_ = std::move(sc.acc.back()); sc.acc.pop_back(); }
         if (!sc.bits.empty()) { bits_ = std::move(sc.bits.back()); sc.bits.pop_back(); }
@@ -327,6 +328,8 @@ public:
     Band& operator=(const Band&) = delete;
 
     void begin(int y0, int y1) {
+        shared_ = sharedOpt_ && tileDepth_ == 0;
+        if (shared_) startShared(y1 - y0);
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
         clips_.push_back(Clip{0, y0, W_, y1});
@@ -1077,6 +1080,8 @@ private:
         ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
         if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
+            combining_ = wantSamples(p.fillShade != 0);
+            sampling_ = combining_ && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1093,11 +1098,14 @@ private:
             densify((c.flags & kEvenOdd) != 0);
             if (p.fillShade) { shade_ = prepShade(p.fillShade, M); if (!shade_) { discard(); return; } }
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
+            sampling_ = combining_ = false;
             shade_ = nullptr;
         }
         if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
+            combining_ = wantSamples(p.strokeShade != 0);
+            sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs;  // drawn wider than it is: samples of no use
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             StrokeStyle ss{p.cap, p.join, p.miter};
@@ -1126,6 +1134,7 @@ private:
                     discard();
                     startCapture(c.b, kStore);
                     hw = wdev * 0.5f * vpx_;
+                    sampling_ = combining_ && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
                     emitStroke(d, c, M, hw, ss, dash, phase);
                 } else if (captureDense()) {
@@ -1144,6 +1153,7 @@ private:
                 }
                 if (dense && wdev > 0.f && wdev < 1.f) {
                     hw = wdev * 0.5f * vpx_;
+                    sampling_ = combining_ && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;
                     dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
                     startCapture(c.b, kStore);
@@ -1156,7 +1166,10 @@ private:
             }
             densify(false);
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
+            wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
             composite(false, p.stroke, alpha);
+            wideOp_ = false;
+            sampling_ = combining_ = false;
             shade_ = nullptr;
         }
     }
@@ -1208,6 +1221,7 @@ private:
         if (em < 0.05f) return;
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         auto pass = [&](bool isStroke) {
+            sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
             float hw = 0.5f * vpx_;
             if (isStroke) {
                 float wdev = p.width * float(M.scale());
@@ -1238,6 +1252,7 @@ private:
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
             composite(false, isStroke ? p.stroke : p.fill, 1.f);
+            sampling_ = combining_ = false;
             shade_ = nullptr;
         };
         if (fill) pass(false);
@@ -1854,6 +1869,7 @@ private:
         rmin_ = std::min(rmin_, r0);
         rmax_ = std::max(rmax_, r1);
         if (capture_ == kMeasure) return;
+        if (sampling_) sampleEdge(x0, y0, x1, y1, ys, ye, dir);
         if (iy1 - iy0 == 1 && ys == y0 && ye == y1) {  // the whole edge inside one pixel row: no slope needed
             rowPiece(r0, x0, x1, (y1 - y0) * dir);
             return;
@@ -1898,6 +1914,8 @@ private:
             uint64_t* b = &bits_[size_t(r) * nw_];
             float s = 0;
             int cur = 0;
+            int run[8] = {};  // winding along each sample row of the pixel row, left of the block
+            uint64_t masks[16];
             for (int wi = 0; wi < nw_; ++wi) {
                 uint64_t m = b[wi];
                 b[wi] = 0;
@@ -1907,21 +1925,33 @@ private:
                     const int bx0 = blk * 16, bx1 = bx0 + 16;  // rows are padded to whole blocks
                     if (bx0 > cur && cur < W_) {
                         float cv = coverage(s, eo);
+                        const uint64_t sm = runMask(run, eo);  // no edge in between: the same samples all along
+                        spanMask_ = sampling_ ? &sm : nullptr;
                         if (cv > kMinCov) span(r, cur, std::min(bx0, W_), cv);
+                        spanMask_ = nullptr;
                     }
                     s = k_->prefix16(row + bx0, s, sums);
+                    if (sampling_) {
+                        blockMasks(r, blk, bx0, sums, eo, run, masks);
+                        blockMasks_ = masks;
+                    }
                     if (!(bx1 <= W_ && block(r, bx0, sums))) {
                         for (int i = std::max(0, lo - bx0), e = std::min(16, hi - bx0); i < e; ++i) {
                             float cv = coverage(sums[i], eo);
+                            pixMask_ = sampling_ ? &masks[i] : nullptr;
                             if (cv > kMinCov) pix(r, bx0 + i, cv);
                         }
+                        pixMask_ = nullptr;
                     }
                     cur = bx1;
                 }
             }
             if (cur < W_) {
                 float cv = coverage(s, eo);
+                const uint64_t sm = runMask(run, eo);
+                spanMask_ = sampling_ ? &sm : nullptr;
                 if (cv > kMinCov) span(r, cur, W_, cv);
+                spanMask_ = nullptr;
             }
         }
         rmin_ = H_;
@@ -1975,9 +2005,15 @@ private:
             return;
         }
         const bool fast = simd_ && simple_;  // opaque page, Normal blend
+        const bool sh = combining_ && plain && !mk;  // partial pixels combined by where each shape lies in them
         auto spanAt = [&](int r, int x0, int x1, float cv) {
             uint32_t* p = rowPtr(r);
             float a = cv * alpha;
+            if (sh && (rowRegions_[size_t(r)] != 0 || (cv >= 1.f - kMinCov && cv < 1.f) ||
+                       (spanMask_ && cv < 1.f - kMinCov))) {  // partial along a horizontal edge: masks too
+                for (int x = x0; x < x1; ++x) sharedPut(r, x, cv, spanMask_, color, alpha);
+                return;
+            }
             if (mk && fast && x1 > x0) {
                 const MaskRow& mr = pool_[size_t(cl.mask)].rows[size_t(r)];
                 x0 = std::max(x0, mr.z0); x1 = std::min(x1, mr.z1);  // zero outside
@@ -2024,12 +2060,33 @@ private:
             },
             [&](int r, int x, float cv) {
                 if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
+                if (sh) {
+                    sharedPut(r, x, cv, pixMask_, color, alpha);
+                    return;
+                }
                 float a = cv * alpha;
                 if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
                 put(rowPtr(r)[x], color, a);
             },
             [&](int r, int x0, const float* sums) {
                 if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
+                if (sh) {  // the kernel for the block, then its partial pixels again from what was there
+                    const size_t p0 = size_t(r) * size_t(W_) + size_t(x0);
+                    for (int i = 0; i < 16; ++i)
+                        if (regionOf_[p0 + size_t(i)] >= 0) return false;
+                    uint32_t* p = rowPtr(r) + x0;
+                    uint32_t before[16];
+                    std::memcpy(before, p, sizeof before);
+                    if (!k_->blockOpaque(p, sums, eo, color, alpha)) return false;
+                    for (int i = 0; i < 16; ++i) {
+                        const float cvi = coverage(sums[i], eo);
+                        if (cvi > kMinCov && cvi < 1.f) {
+                            p[i] = before[i];
+                            sharedPut(r, x0 + i, cvi, sampling_ ? blockMasks_ + i : nullptr, color, alpha);
+                        }
+                    }
+                    return true;
+                }
                 if (mk) return k_->blockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
                 return k_->blockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
             },
@@ -3392,6 +3449,331 @@ private:
     std::map<std::tuple<uint16_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
     Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
     double tileSS_ = 1;  // tile px per device px from finer tiles (see kTileSS)
+
+    // ---- shared edges ---------------------------------------------------------------------------------------
+    // Coverage alone says how much of a pixel a shape covers, not where: two shapes meeting edge to edge, each
+    // on half a pixel, leave a quarter of the backdrop showing, and a shape drawn twice comes out darker. With
+    // sharedEdges, every edge is also point-sampled on an 8x8 grid per pixel, giving each partial shape a mask
+    // of where it lies. A pixel touched by a second partial shape keeps up to kMaxRegions regions (samples,
+    // exact area, colour); a new shape shares its exact coverage among the regions it meets, in proportion to
+    // the samples it covers in each, so shapes side by side add up and a shape over itself adds nothing. A
+    // pixel with one shape is exactly what the plain blend gives.
+    static constexpr int kMaxRegions = 8;
+    static constexpr int kCellCols = 128;                 // sample columns of a 16-px block
+    static constexpr int kCellSize = 8 * kCellCols;       // winding deltas of one block of a pixel row
+    struct Region { uint64_t m; uint32_t c; float a; };   // samples, colour, exact area
+    struct Regions { uint32_t last; int n; Region g[kMaxRegions]; };  // last: the pixel as they left it
+    bool sharedOpt_ = false, shared_ = false;
+    bool combining_ = false;  // the shape being drawn is combined with the regions of the pixels it touches
+    bool sampling_ = false;   // and its edges are sampled for its masks
+    bool wantSamples(bool shaded) const {
+        return shared_ && !shaded && mode_ == kBlendNormal && !grp_ && clips_.back().mask < 0;
+    }
+    bool wideOp_ = false;  // the shape being composited is drawn wider than it is: no usable samples
+    std::vector<int16_t> cells_;       // 8 sample rows x 128 columns per touched block, zero while free
+    std::vector<int32_t> cellOf_;      // band row x block: index in cells_ / kCellSize, -1 none
+    std::vector<int32_t> cellFree_;
+    int cellBlocks_ = 0;               // blocks per band row
+    std::vector<int32_t> regionOf_;    // band pixel: index in regions_, -1 none
+    std::vector<int32_t> regionPix_;   // band pixels with regions
+    std::vector<int32_t> rowRegions_;  // pixels with regions per band row
+    std::vector<Regions> regions_;
+    std::vector<int32_t> regionFree_;
+    const uint64_t* blockMasks_ = nullptr;  // the 16 masks of the block being swept
+    const uint64_t* pixMask_ = nullptr;     // the mask of the pixel being composited
+    const uint64_t* spanMask_ = nullptr;    // the mask of every pixel of the span being composited
+    static uint64_t runMask(const int* run, bool eo) {
+        uint64_t m = 0;
+        for (int k = 0; k < 8; ++k)
+            if (eo ? (run[k] & 1) : run[k] != 0) m |= 0xffull << (8 * k);
+        return m;
+    }
+
+    void startShared(int rows) {
+        cellBlocks_ = (W_ + 2 + 15) / 16;  // as the sweep counts blocks: one past the width can be visited
+        for (int32_t& c : cellOf_)
+            if (c >= 0) {
+                std::memset(&cells_[size_t(c) * kCellSize], 0, kCellSize * sizeof(int16_t));
+                cellFree_.push_back(c);
+                c = -1;
+            }
+        cellOf_.assign(size_t(cellBlocks_) * size_t(rows), -1);
+        for (int32_t k : regionPix_) regionOf_[size_t(k)] = -1;
+        regionPix_.clear();
+        if (regionOf_.size() != size_t(W_) * size_t(rows)) regionOf_.assign(size_t(W_) * size_t(rows), -1);
+        rowRegions_.assign(size_t(rows), 0);
+        regions_.clear();
+        regionFree_.clear();
+    }
+
+    // The samples (k + 0.5) / 8 down each pixel row that the edge crosses: a winding delta at the first sample
+    // column at or right of it.
+    void sampleEdge(float x0, float y0, float x1, float y1, float ys, float ye, int dir) {
+        const float dxdy = (x1 - x0) / (y1 - y0);
+        const int k0 = int(std::ceil(ys * 8.f - 0.5f)), k1 = int(std::ceil(ye * 8.f - 0.5f));
+        const int16_t d = dir > 0 ? 1 : -1;
+        const float colMax = float(W_ * 8);
+        int lastRow = INT_MIN, rmn = INT_MAX, rmx = INT_MIN;
+        int32_t* crow = nullptr;
+        uint64_t* brow = nullptr;
+        for (int k = std::max(k0, Y0_ * 8); k < std::min(k1, Y1_ * 8); ++k) {
+            const float sy = (float(k) + 0.5f) * 0.125f;
+            const float xx = x0 + (sy - y0) * dxdy;
+            const float cf = std::ceil(xx * 8.f - 0.5f);
+            if (!(cf < colMax)) continue;  // right of every sample
+            const int col = cf < 0 ? 0 : int(cf);
+            const int rr = (k >> 3) - Y0_;
+            if (rr != lastRow) {
+                lastRow = rr;
+                crow = &cellOf_[size_t(rr) * size_t(cellBlocks_)];
+                brow = &bits_[size_t(rr) * nw_];
+                rmn = std::min(rmn, rr);
+                rmx = std::max(rmx, rr);
+            }
+            const int bk = col >> 7;
+            int32_t& c = crow[bk];
+            if (c < 0) {
+                if (!cellFree_.empty()) {
+                    c = cellFree_.back();
+                    cellFree_.pop_back();
+                } else {
+                    c = int32_t(cells_.size() / kCellSize);
+                    cells_.resize(cells_.size() + kCellSize, 0);
+                }
+            }
+            cells_[size_t(c) * kCellSize + size_t(k & 7) * kCellCols + size_t(col & (kCellCols - 1))] += d;
+            brow[size_t(bk >> 6)] |= 1ull << (bk & 63);
+        }
+        if (rmn <= rmx) {
+            rmin_ = std::min(rmin_, rmn);
+            rmax_ = std::max(rmax_, rmx);
+        }
+    }
+
+    // The 8x8 masks of the 16 pixels of block blk in band row r (bit 8k + c: sample row k, column c), for the
+    // partial pixels (others get 0); carries the windings along and leaves the block's cells zero and free.
+    void blockMasks(int r, int blk, int bx0, const float* sums, bool eo, int* run, uint64_t* masks) {
+        int32_t& cref = cellOf_[size_t(r) * size_t(cellBlocks_) + size_t(blk)];
+        if (cref < 0) {  // no edge crossed a sample here: the windings hold across the block
+            for (int i = 0; i < 16; ++i) {
+                masks[i] = 0;
+                const float cv = coverage(sums[i], eo);
+                if (bx0 + i >= W_ || !(cv > kMinCov && cv < 1.f - kMinCov)) continue;
+                for (int k = 0; k < 8; ++k)
+                    if (eo ? (run[k] & 1) : run[k] != 0) masks[i] |= 0xffull << (8 * k);
+            }
+            return;
+        }
+        int16_t* cell = &cells_[size_t(cref) * kCellSize];
+        for (int i = 0; i < 16; ++i) {
+            masks[i] = 0;
+            if (bx0 + i >= W_) continue;
+            const float cv = coverage(sums[i], eo);
+            const bool partial = cv > kMinCov && cv < 1.f - kMinCov;
+            uint64_t m = 0;
+            for (int k = 0; k < 8; ++k) {
+                int16_t* sp = cell + k * kCellCols + i * 8;
+                uint64_t q0, q1;
+                std::memcpy(&q0, sp, 8);
+                std::memcpy(&q1, sp + 4, 8);
+                if ((q0 | q1) == 0) {
+                    if (partial && (eo ? (run[k] & 1) : run[k] != 0)) m |= 0xffull << (8 * k);
+                    continue;
+                }
+                uint64_t byte = 0;
+                for (int c = 0; c < 8; ++c) {
+                    run[k] += sp[c];
+                    if (eo ? (run[k] & 1) : run[k] != 0) byte |= 1u << c;
+                }
+                std::memset(sp, 0, 16);
+                if (partial) m |= byte << (8 * k);
+            }
+            masks[i] = m;
+        }
+        cellFree_.push_back(cref);
+        cref = -1;
+    }
+
+    int32_t newRegions(size_t pi) {
+        ++rowRegions_[pi / size_t(W_)];
+        regionPix_.push_back(int32_t(pi));
+        if (!regionFree_.empty()) {
+            const int32_t k = regionFree_.back();
+            regionFree_.pop_back();
+            return k;
+        }
+        regions_.emplace_back();
+        return int32_t(regions_.size() - 1);
+    }
+    void dropRegions(size_t pi) {
+        regionFree_.push_back(regionOf_[pi]);
+        regionOf_[pi] = -1;
+        --rowRegions_[pi / size_t(W_)];
+    }
+    static uint32_t mixRegions(const Region* g, int n) {
+        float t[4] = {0, 0, 0, 0}, A = 0;
+        for (int i = 0; i < n; ++i) {
+            A += g[i].a;
+            for (int k = 0; k < 4; ++k) t[k] += g[i].a * float((g[i].c >> (8 * k)) & 0xff);
+        }
+        uint32_t o = 0;
+        for (int k = 0; k < 4; ++k) o |= uint32_t(std::clamp(t[k] / A + 0.5f, 0.f, 255.f)) << (8 * k);
+        return o;
+    }
+
+    // One shape on pixel (r, x): exact coverage cv, mask of the samples it covers (null: none known).
+    void sharedPut(int r, int x, float cv, const uint64_t* mask, uint32_t color, float alpha) {
+        uint32_t& d = rowAt(Y0_ + r)[x];
+        const size_t pi = size_t(r) * size_t(W_) + size_t(x);
+        int32_t gi = regionOf_[pi];
+        if (gi >= 0 && d != regions_[size_t(gi)].last) {  // painted since by other means: start over
+            dropRegions(pi);
+            gi = -1;
+        }
+        const bool full = cv >= 1.f - kMinCov;
+        const bool opaque = alpha >= 0.996f && (color >> 24) == 255;
+        if (wideOp_) mask = nullptr;
+        if (gi < 0 && mask == nullptr && !(full && cv < 1.f)) {  // nothing kept, nothing to keep
+            put(d, color, full && opaque ? alpha : alpha * cv);
+            return;
+        }
+        uint64_t m = mask ? *mask : 0;
+        bool known = mask != nullptr;
+        if (known && !full) {  // a mask far from the exact area is no shape to go by
+            const int nm = std::popcount(m);
+            if (nm == 0 || std::fabs(float(nm) / 64.f - std::min(1.f, cv)) > 0.25f) known = false;
+        }
+        if (full) {
+            if (opaque) {  // covers everything below
+                if (gi >= 0) dropRegions(pi);
+                put(d, color, alpha);
+                return;
+            }
+            known = true;
+            m = ~0ull;
+        }
+        if (!known) {  // where it lies is unknown: over every region, by its coverage
+            if (gi >= 0) {
+                Regions& G = regions_[size_t(gi)];
+                for (int i = 0; i < G.n; ++i) put(G.g[i].c, color, alpha * std::min(1.f, cv));
+                d = mixRegions(G.g, G.n);
+                G.last = d;
+            } else {
+                put(d, color, alpha * cv);
+            }
+            return;
+        }
+        const bool first = gi < 0;
+        uint32_t plain = d;
+        put(plain, color, alpha * cv);
+        if (first) {
+            gi = newRegions(pi);
+            regionOf_[pi] = gi;
+            Regions& G = regions_[size_t(gi)];
+            G.n = 1;
+            G.g[0] = Region{~0ull, d, 1.f};
+        }
+        Regions& G = regions_[size_t(gi)];
+        const int n = G.n;
+        const float c = std::min(1.f, cv);
+        // Its area goes to the regions it meets, as the share of each region's samples it covers, scaled to c and
+        // capped by each region's area.
+        float tot = 0;
+        for (int i = 0; i < n; ++i) {
+            const int gc = std::popcount(G.g[i].m);
+            if (gc) tot += G.g[i].a * float(std::popcount(G.g[i].m & m)) / float(gc);
+        }
+        const float scale = tot > 0 ? c / tot : 0.f;
+        Region out[3 * kMaxRegions];
+        bool hit[3 * kMaxRegions];
+        int no = 0;
+        float placed = 0;
+        for (int i = 0; i < n; ++i) {
+            const Region& g = G.g[i];
+            const int in = std::popcount(g.m & m), gc = std::popcount(g.m);
+            if (in == 0 || gc == 0 || scale == 0) {
+                hit[no] = false;
+                out[no++] = g;
+                continue;
+            }
+            const float ain = std::min(g.a, g.a * float(in) / float(gc) * scale);
+            placed += ain;
+            uint32_t cc = g.c;
+            put(cc, color, alpha);
+            if (ain > 1e-6f) {
+                hit[no] = true;
+                out[no++] = Region{g.m & m, cc, ain};
+            }
+            if (g.a - ain > 1e-6f) {
+                hit[no] = false;
+                out[no++] = Region{g.m & ~m, g.c, g.a - ain};  // may own no sample
+            }
+        }
+        // Area its samples could not place goes to the parts it missed, by their area: its ink is always c.
+        const float rest = c - placed;
+        if (rest > 1e-6f) {
+            float pool = 0;
+            for (int k = 0; k < no; ++k)
+                if (!hit[k]) pool += out[k].a;
+            if (pool > 1e-6f) {
+                const float f = std::min(1.f, rest / pool);
+                const int no0 = no;
+                for (int k = 0; k < no0; ++k) {
+                    if (hit[k]) continue;
+                    const float t = out[k].a * f;
+                    uint32_t cc = out[k].c;
+                    put(cc, color, alpha);
+                    hit[no] = true;
+                    out[no++] = Region{0, cc, t};  // where exactly is unknown: no sample
+                    out[k].a -= t;
+                }
+                int w = 0;
+                for (int k = 0; k < no; ++k)
+                    if (out[k].a > 1e-6f) out[w++] = out[k];
+                no = w;
+            }
+        }
+        // Regions of one colour merge; past kMaxRegions, the smallest folds into the closest colour.
+        Region mg[3 * kMaxRegions];
+        int nm = 0;
+        for (int k = 0; k < no; ++k) {
+            bool done = false;
+            for (int h = 0; h < nm && !done; ++h)
+                if (mg[h].c == out[k].c) {
+                    mg[h].m |= out[k].m;
+                    mg[h].a += out[k].a;
+                    done = true;
+                }
+            if (!done) mg[nm++] = out[k];
+        }
+        while (nm > kMaxRegions) {
+            int s0 = 0;
+            for (int i = 1; i < nm; ++i)
+                if (mg[i].a < mg[s0].a) s0 = i;
+            int best = s0 == 0 ? 1 : 0, bd = INT_MAX;
+            for (int i = 0; i < nm; ++i) {
+                if (i == s0) continue;
+                int dd = 0;
+                for (int k = 0; k < 3; ++k) dd += std::abs(int((mg[i].c >> (8 * k)) & 0xff) - int((mg[s0].c >> (8 * k)) & 0xff));
+                if (dd < bd) {
+                    bd = dd;
+                    best = i;
+                }
+            }
+            mg[best].m |= mg[s0].m;
+            mg[best].a += mg[s0].a;
+            for (int i = s0; i + 1 < nm; ++i) mg[i] = mg[i + 1];
+            --nm;
+        }
+        for (int i = 0; i < nm; ++i) G.g[i] = mg[i];
+        G.n = nm;
+        d = first ? plain : mixRegions(G.g, nm);  // one shape so far: exactly the plain blend
+        if (nm == 1) {
+            dropRegions(pi);
+            return;
+        }
+        G.last = d;
+    }
     float vpx_ = 1.f;  // band pixels per device pixel, for the policies stated in pixels (tiles for averages)
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use

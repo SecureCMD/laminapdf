@@ -232,6 +232,13 @@ FetchContent_Declare(tex_gyre_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(tex_gyre_fonts)
+# TeX Gyre Termes Math (GUST Font License): the mathematical symbols of a non-embedded Symbol font. Data only.
+FetchContent_Declare(tex_gyre_math
+  URL https://www.gust.org.pl/projects/e-foundry/tg-math/download/texgyretermes-math-1543.zip
+  URL_HASH SHA256=5875b39d3987cbe4258e5933a2292fbece870177053c5a8f495492769e2d4bb2
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR do-not-add)
+FetchContent_MakeAvailable(tex_gyre_math)
 # Noto Sans Symbols 2 and Noto Sans Symbols (SIL OFL 1.1, one licence): the dingbats of a non-embedded
 # ZapfDingbats, the second for the few the first lacks. Data only.
 set(_noto_ofl https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl)
@@ -247,7 +254,8 @@ set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
 file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
   ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
   ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
-  ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt)
+  ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt
+  ${tex_gyre_math_SOURCE_DIR}/opentype/texgyretermes-math.otf)
 file(COPY ${_subst_files} DESTINATION ${_subst_dir})
 configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)
 set(LEYENDA_SUBSTITUTE_FONT_DIR ${_subst_dir} CACHE INTERNAL "")

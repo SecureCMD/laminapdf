@@ -1284,3 +1284,13 @@ TEST_CASE("text: a non-embedded ZapfDingbats reads as its Unicode dingbats") {
     CHECK_EQ(all(t), std::string("\xE2\x9C\x94\xE2\x97\x8F\xE2\x97\x8F"));
     lp_text_close(t);
 }
+
+TEST_CASE("text: a non-embedded Symbol font reads as its Greek and mathematical characters") {
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    Doc d(pages({"BT /F1 20 Tf 50 700 Td (abW\\042\\245\\341) Tj ET"}, sym));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    // alpha beta Omega, for all, infinity, left angle bracket
+    CHECK_EQ(all(t), std::string("\xCE\xB1\xCE\xB2\xCE\xA9\xE2\x88\x80\xE2\x88\x9E\xE2\x9F\xA8"));
+    lp_text_close(t);
+}

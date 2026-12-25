@@ -67,7 +67,7 @@ public:
 private:
     friend class FontStore;
     uint32_t gidFor(uint32_t code);
-    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out);
+    void extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY = nullptr);
 
     std::shared_ptr<void> lib_;      // FT_Library of the face
     void* face_ = nullptr;           // FT_Face
@@ -80,7 +80,7 @@ private:
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
-    bool dingbats_ = false;          // a substituted ZapfDingbats: codes and names read as its dingbats
+    const struct BuiltinEncoding* builtin_ = nullptr;  // ZapfDingbats or Symbol without its program
     bool ucs2_ = false;              // Type0 with a predefined CMap whose codes are UCS-2 / UTF-16 units
     uint8_t coll_ = 0;               // Type0: the Adobe character collection of its CIDs (Collection), 0 none
     std::string names_[256];         // simple fonts: glyph name per code (from Encoding/Differences)

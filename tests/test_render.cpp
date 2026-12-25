@@ -2326,3 +2326,39 @@ TEST_CASE("render: a glyph the substitute font lacks draws nothing") {
     CHECK(r.ok);
     CHECK_EQ(darkPixels(r), 0);
 }
+
+TEST_CASE("render: a non-embedded Symbol font draws its own characters at its standard widths") {
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    const std::string times = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >> >>";
+    // alpha (code a) advances by its standard width, 631; it is not the Latin a.
+    Rendered both = render(onePage("BT /F1 40 Tf 5 30 Td (ab) Tj ET", sym));
+    Rendered apart = render(onePage("BT /F1 40 Tf 5 30 Td (a) Tj 25.24 0 Td (b) Tj ET", sym));
+    Rendered latin = render(onePage("BT /F1 40 Tf 5 30 Td (ab) Tj ET", times));
+    CHECK(both.ok && apart.ok);
+    CHECK(darkPixels(both) > 100);
+    CHECK(both.px == apart.px);
+    CHECK(both.px != latin.px);
+    // A mathematical symbol the serif substitute lacks (for all, code 22) comes from the second one.
+    Rendered forall = render(onePage("BT /F1 60 Tf 20 20 Td <22> Tj ET", sym));
+    CHECK(darkPixels(forall) > 50);
+    // A code the font does not use draws nothing (not the WinAnsi character).
+    Rendered unused = render(onePage("BT /F1 60 Tf 20 20 Td <86> Tj ET", sym));
+    CHECK_EQ(darkPixels(unused), 0);
+}
+
+TEST_CASE("render: a Symbol bracket piece spans its standard extent, so that stacked pieces join") {
+    // The left parenthesis extender (code E7) spans -0.079 to 0.925 em: at 50 pt on the baseline y = 20, from
+    // y = 16 to 66 (rows 84 down to 34 of the 100-pixel page).
+    const std::string sym = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Symbol >> >>";
+    Rendered r = render(onePage("BT /F1 50 Tf 30 20 Td <E7> Tj ET", sym));
+    CHECK(r.ok);
+    int top = -1, bottom = -1;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x)
+            if (R(r.at(x, y)) < 128) {
+                if (top < 0) top = y;
+                bottom = y;
+            }
+    CHECK(std::abs(top - 34) <= 1);
+    CHECK(std::abs(bottom - 83) <= 1);
+}

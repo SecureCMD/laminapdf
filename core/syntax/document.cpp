@@ -638,6 +638,15 @@ bool Document::loadXrefTable(const uint8_t* p, std::vector<RevisionEntry>* rec, 
             break;
         }
         if (first < 0 || count < 0) return false;
+        if (first == 1 && count > 0) {  // "1 n" whose first entry is object 0's: written one off, it starts at 0
+            Parser pk = ps;
+            pk.skipWs();
+            static constexpr char kFree0[] = "0000000000 65535 f";
+            if (size_t(end - pk.p) >= sizeof kFree0 - 1 && memcmp(pk.p, kFree0, sizeof kFree0 - 1) == 0) {
+                first = 0;
+                if (!rec) noteRepair(Repair::XrefDamaged, kNoObject);
+            }
+        }
         const int64_t limit = objectLimit(size_), last = first < limit ? first + std::min(count, limit - first) : limit;  // entries kept
         if (!rec && int64_t(xref_.size()) < last) xref_.resize(size_t(last));
         for (int64_t k = 0; k < count; ++k) {

@@ -1845,3 +1845,147 @@ TEST_CASE("render: clips added without q are removed together, and the clip belo
     Rendered d = render(onePage(chained), rs);
     CHECK(c.px == d.px);
 }
+
+namespace {
+
+// A 16 x 16 grey JPEG, dark on the left and light on the right; its scan header is at kGradSos.
+const std::string kGradJpeg(
+    "\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x03\x02\x02\x03\x02\x02\x03"
+    "\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\x0a\x07\x07\x06\x08\x0c\x0a\x0c\x0c\x0b\x0a\x0b\x0b\x0d\x0e\x12\x10\x0d"
+    "\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xc0\x00\x0b\x08\x00\x10"
+    "\x00\x10\x01\x01\x11\x00\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04"
+    "\x05\x06\x07\x08\x09\x0a\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01\x7d\x01\x02\x03\x00"
+    "\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0\x24\x33\x62\x72"
+    "\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55"
+    "\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94"
+    "\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9"
+    "\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xda"
+    "\x00\x08\x01\x01\x00\x00\x3f\x00\xf8\xff\x00\xf6\x6d\xff\x00\x97\x5f\xc2\xbf\x55\x7f\x66\xdf\xf9\x75\xfc\x2b\xf2\xab\xf6\x6d\xff"
+    "\x00\x97\x5f\xc2\xbf\x55\x7f\x66\xdf\xf9\x75\xfc\x2b\xff\xd9",
+    367);
+constexpr size_t kGradSos = 318;
+
+std::string fileBytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// A JPEG drawn over the middle of the page: its left column dark, its right light.
+void checkGradient(const Rendered& r) {
+    CHECK(r.ok);
+    CHECK(R(r.at(30, 50)) < 90);
+    CHECK(R(r.at(70, 50)) > 160);
+}
+
+}  // namespace
+
+TEST_CASE("render: a subset TrueType font whose only Unicode cmap is on the Unicode platform") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto u16 = [&](const std::string& b, size_t o) { return size_t(uint8_t(b[o])) << 8 | uint8_t(b[o + 1]); };
+    auto u32 = [&](const std::string& b, size_t o) { return u16(b, o) << 16 | u16(b, o + 2); };
+    // The same program with its (3,1) table moved to (0,3), the Macintosh tables to another platform and no
+    // glyph names: only the Unicode platform's table maps characters to glyphs.
+    std::string uni = ttf;
+    const size_t tables = u16(ttf, 4);
+    size_t moved = 0;
+    for (size_t i = 0; i < tables; ++i) {
+        const size_t rec = 12 + 16 * i, off = u32(ttf, rec + 8);
+        if (ttf.compare(rec, 4, "cmap") == 0) {
+            const size_t n = u16(ttf, off + 2);
+            for (size_t k = 0; k < n; ++k) {
+                const size_t e = off + 4 + 8 * k;
+                const size_t plat = u16(ttf, e), enc = u16(ttf, e + 2);
+                if (plat == 3 && enc == 1) { uni[e + 1] = 0; uni[e + 3] = 3; ++moved; }
+                else if (plat == 1 || plat == 3) uni[e + 1] = 2;
+            }
+        } else if (ttf.compare(rec, 4, "post") == 0) {
+            uni[off] = 0; uni[off + 1] = 3; uni[off + 2] = 0; uni[off + 3] = 0;  // version 3: no names
+        }
+    }
+    CHECK(moved == 1);
+    auto page = [](const std::string& program) {
+        return onePage("BT /F1 40 Tf 5 30 Td (Hag) Tj ET", "/Font << /F1 5 0 R >>", "",
+                       {"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Sans /FirstChar 32 /LastChar 126 "
+                        "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                        "<< /Type /FontDescriptor /FontName /ABCDEF+Sans /Flags 32 /FontBBox [0 -200 1000 900] "
+                        "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+                        streamObj("/Length1 " + std::to_string(program.size()), program)});
+    };
+    Rendered a = render(page(ttf)), b = render(page(uni));
+    CHECK(a.ok && b.ok);
+    size_t ink = 0;
+    for (uint32_t p : a.px) ink += R(p) < 128;
+    CHECK(ink > 100);
+    CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: JPEG images after stray bytes, or slightly off the standard") {
+    // Inline: "ID" followed by CR LF, so that one stray byte comes before the JPEG's start.
+    checkGradient(render(onePage("q 50 0 0 50 25 25 cm BI /W 16 /H 16 /CS /G /BPC 8 /F [/DCT] /I true ID\r\n" +
+                                 kGradJpeg + "\r\nEI Q")));
+    // A sequential scan whose header says a spectral end of 0: decoders warn and decode it as usual.
+    std::string odd = kGradJpeg;
+    CHECK(uint8_t(odd[kGradSos + 1]) == 0xDA);
+    odd[kGradSos + 8] = 0;  // Se
+    checkGradient(render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                 {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace "
+                                            "/DeviceGray /BitsPerComponent 8 /Filter /DCTDecode", odd)})));
+}
+
+TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
+    // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
+    // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the
+    // rectangle after it is still masked.
+    const std::string pdf = onePage(
+        "/GS gs q 50 0 0 50 25 25 cm /Im1 Do Q 0 0 1 rg 80 80 10 10 re f", "/ExtGState << /GS 5 0 R >> /XObject << /Im1 7 0 R >>",
+        "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >>",
+                   "q Q"),
+         streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                   "/SMask 8 0 R",
+                   std::string(1, '\0')),
+         streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                   std::string(1, '\xff'))});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+    CHECK(near(r.at(85, 15), 255, 255, 255, 3));  // the rectangle: still masked
+}
+
+TEST_CASE("render: an older cross-reference section numbered one off") {
+    // An image, object 1, reached only through the first section, written as "1 6" though its entries start at
+    // object 0 (read as written, object 1 is free); the update after it is right.
+    PdfBuilder b;
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    std::string(1, '\0')));
+    b.add("<< /Type /Catalog /Pages 3 0 R >>");
+    b.add("<< /Type /Pages /Kids [4 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Contents 5 0 R /Resources << /XObject << /Im1 1 0 R >> >> >>");
+    b.add(streamObj("", "q 50 0 0 50 25 25 cm /Im1 Do Q"));
+    std::string pdf = b.build("2 0 R");
+    const size_t x = pdf.rfind("xref\n0 6\n");
+    CHECK(x != std::string::npos);
+    if (x == std::string::npos) return;
+    pdf[x + 5] = '1';
+    std::string upd;
+    std::vector<size_t> offs;
+    for (int i = 1; i < 5; ++i) {
+        offs.push_back(pdf.size() + upd.size());
+        upd += std::to_string(i + 1) + " 0 obj\n" + b.objects[size_t(i)] + "\nendobj\n";
+    }
+    const size_t nx = pdf.size() + upd.size();
+    upd += "xref\n2 4\n";
+    char line[32];
+    for (size_t o : offs) {
+        std::snprintf(line, sizeof line, "%010zu 00000 n \n", o);
+        upd += line;
+    }
+    upd += "trailer\n<< /Size 6 /Root 2 0 R /Prev " + std::to_string(x) + " >>\nstartxref\n" + std::to_string(nx) +
+           "\n%%EOF\n";
+    Rendered r = render(pdf + upd);
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+}

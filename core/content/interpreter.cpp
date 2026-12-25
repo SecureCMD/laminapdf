@@ -397,6 +397,7 @@ struct GState {
     int clipDepth = 0;
     int clipLevel = 0;   // clipDepth at the last q (or the start of the content)
     int smaskDepth = 0;  // clipDepth at which the active soft-mask clip was pushed (0: none)
+    Cmd smaskCmd{};      // that clip, to push again
     float tc = 0, tw = 0, th = 1, tl = 0, ts = 0, fs = 0;
     int tr = 0;
     FontInfo* font = nullptr;
@@ -1980,7 +1981,18 @@ private:
         uint16_t xocg = c.ocg;
         if (const Obj* oc = sd->get("OC")) xocg = ocgNest(c.ocg, ocgForEntry(*oc));
         if (st && st->isName("Image")) {
+            // An image's own soft mask overrides the one in the graphics state (11.6.5.3): its clip is left
+            // while the image is drawn, when nothing was clipped after it.
+            const Obj* ism = sd->get("SMask");
+            const bool own = ism && doc_.resolve(*ism).t == ObjType::Strm && c.gs.smaskDepth > 0 &&
+                             c.gs.smaskDepth == c.gs.clipDepth;
+            if (own) popClips(c, c.gs.clipDepth - 1);
             emitImage(c, so.s, uint32_t(key), xocg);
+            if (own) {
+                out_.dls[c.dl].cmds.push_back(c.gs.smaskCmd);
+                c.gs.clipDepth++;
+                out_.st.clips++;
+            }
             out_.st.images++;
             return;
         }
@@ -3965,6 +3977,7 @@ private:
             dl.setBox(cmd, tb);
         }
         dl.cmds.push_back(cmd);
+        g.smaskCmd = cmd;
         g.clipDepth++;
         g.smaskDepth = g.clipDepth;
         out_.st.clips++;

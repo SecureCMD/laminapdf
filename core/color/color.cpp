@@ -13,6 +13,37 @@
 
 namespace leyenda {
 
+// XYZ under a Lab space's white point -> linear sRGB: Bradford adaptation to D65, then the sRGB matrix. The
+// space's white (L 100, a 0, b 0) comes out white.
+static void labMatrix(CSInfo& cs) {
+    static const double B[9] = {0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296};
+    static const double Bi[9] = {0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912,
+                                 -0.0085287, 0.0400428, 0.9684867};
+    static const double S[9] = {3.2406, -1.5372, -0.4986, -0.9689, 1.8758, 0.0415, 0.0557, -0.2040, 1.0570};
+    static const double d65[3] = {0.95047, 1.0, 1.08883};
+    if (!(cs.wp[0] > 0 && cs.wp[1] > 0 && cs.wp[2] > 0)) return;
+    double src[3], dst[3];
+    for (int i = 0; i < 3; ++i) {
+        src[i] = B[3 * i] * cs.wp[0] + B[3 * i + 1] * cs.wp[1] + B[3 * i + 2] * cs.wp[2];
+        dst[i] = B[3 * i] * d65[0] + B[3 * i + 1] * d65[1] + B[3 * i + 2] * d65[2];
+        if (!(std::fabs(src[i]) > 1e-9)) return;
+    }
+    double A[9], M[9];  // A = Bi * diag(dst / src) * B; M = S * A
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            double v = 0;
+            for (int k = 0; k < 3; ++k) v += Bi[3 * i + k] * (dst[k] / src[k]) * B[3 * k + j];
+            A[3 * i + j] = v;
+        }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            double v = 0;
+            for (int k = 0; k < 3; ++k) v += S[3 * i + k] * A[3 * k + j];
+            M[3 * i + j] = v;
+        }
+    for (int i = 0; i < 9; ++i) cs.labToRgb[i] = float(M[i]);
+}
+
 namespace {
 CSInfo deviceSpace(CSKind kind, int comps) {
     CSInfo i;
@@ -235,6 +266,7 @@ void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
             if (nums(doc_, ld->get("WhitePoint"), w, 3)) for (int i = 0; i < 3; ++i) info.wp[i] = float(w[i]);
             if (nums(doc_, ld->get("Range"), r, 4)) for (int i = 0; i < 4; ++i) info.range[i] = float(r[i]);
         }
+        labMatrix(info);
     } else if (fam == "Separation") {
         info = CSInfo{};
         info.kind = CSKind::Sep;
@@ -320,15 +352,16 @@ uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
             return uint32_t(out[0]) | uint32_t(out[1]) << 8 | uint32_t(out[2]) << 16 | 0xff000000u;
         }
         case CSKind::Lab: {
-            // L*a*b* -> XYZ (white point) -> linear sRGB (D65 matrix, no adaptation) -> sRGB
+            // L*a*b* -> XYZ (white point) -> adapted to D65 -> linear sRGB -> sRGB
             float L = std::clamp(v[0], 0.f, 100.f), a = std::clamp(v[1], cs->range[0], cs->range[1]),
                   b = std::clamp(v[2], cs->range[2], cs->range[3]);
             auto g = [](float t) { return t > 6.f / 29 ? t * t * t : 3 * (6.f / 29) * (6.f / 29) * (t - 4.f / 29); };
             float M = (L + 16) / 116;
             float X = cs->wp[0] * g(M + a / 500), Y = cs->wp[1] * g(M), Z = cs->wp[2] * g(M - b / 200);
-            float r = 3.2406f * X - 1.5372f * Y - 0.4986f * Z;
-            float gg = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
-            float bb = 0.0557f * X - 0.2040f * Y + 1.0570f * Z;
+            const float* m = cs->labToRgb;
+            float r = m[0] * X + m[1] * Y + m[2] * Z;
+            float gg = m[3] * X + m[4] * Y + m[5] * Z;
+            float bb = m[6] * X + m[7] * Y + m[8] * Z;
             auto enc = [](float c) {
                 c = std::clamp(c, 0.f, 1.f);
                 return double(c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f);

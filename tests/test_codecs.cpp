@@ -151,3 +151,12 @@ TEST_CASE("jpx: a palette is applied to the component its mapping names") {
     if (im.px.size() < 3) return;
     CHECK(im.px[0] == 0 && im.px[1] == 0 && im.px[2] == 255);  // blue: component 1 read through the palette
 }
+
+TEST_CASE("jpx: read raw, the palette is left for the PDF's own colour space") {
+    leyenda::JpxImage im;
+    CHECK(leyenda::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, true, im));
+    CHECK_EQ(im.w, 8);
+    CHECK_EQ(im.comps, 2);  // the components as coded: the second holds palette indices
+    if (im.px.size() < 2) return;
+    CHECK(im.px[0] == 0 && im.px[1] == 1);
+}

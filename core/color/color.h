@@ -31,6 +31,7 @@ struct CSInfo {
     std::shared_ptr<CSInfo> alt;        // its alternate space; Indexed: base space; Pattern: underlying space
     float wp[3] = {0.9505f, 1.f, 1.089f};      // Lab white point
     float range[4] = {-100, 100, -100, 100};   // Lab a*, b* range
+    float labToRgb[9] = {3.2406f, -1.5372f, -0.4986f, -0.9689f, 1.8758f, 0.0415f, 0.0557f, -0.2040f, 1.0570f};  // Lab XYZ -> linear sRGB
     std::shared_ptr<IccLink> icc;       // ICC: profile -> sRGB
     std::vector<std::string> names;     // Separation / DeviceN: colorant names
 };

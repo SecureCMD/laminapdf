@@ -31,6 +31,18 @@
 
 namespace leyenda {
 
+// The crop box as shown: its part inside the media box (14.11.2); the media box when they do not overlap.
+static void cropToMedia(double* box, const double* media) {
+    const double x0 = std::max(box[0], media[0]), y0 = std::max(box[1], media[1]);
+    const double x1 = std::min(box[2], media[2]), y1 = std::min(box[3], media[3]);
+    if (x0 < x1 && y0 < y1) {
+        box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
+    } else {
+        for (int k = 0; k < 4; ++k) box[k] = media[k];
+    }
+}
+
+
 namespace {
 
 constexpr uint32_t kMaxObjects = 50'000'000;
@@ -2209,6 +2221,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
         double box[4];
         memcpy(box, m, sizeof(m));
         readBox("CropBox", box);
+        cropToMedia(box, m);
         out.page = self;
         out.res = res;
         out.resKind = resKind;
@@ -2347,6 +2360,7 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
                 double box[4];
                 memcpy(box, m, sizeof(m));
                 readBox("CropBox", box);
+                cropToMedia(box, m);
                 if (lazy) {
                     PageEntry e;
                     e.page = self;

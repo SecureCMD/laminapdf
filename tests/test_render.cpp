@@ -1607,6 +1607,20 @@ TEST_CASE("render: a function-based shading is evaluated at every pixel") {
     CHECK(bad == 0);
 }
 
+TEST_CASE("render: a function-based shading finer than its pixels shows their mean") {
+    // A 200 x 200 checkerboard over 50 x 50 px: four cells per pixel each way, so every pixel is half black.
+    const std::string fn = streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+                                     "{ 200 mul floor exch 200 mul floor add 2 mod }");
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {fn, "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 1 0 1] "
+                                     "/Matrix [50 0 0 50 25 25] /Function 5 0 R >>"}));
+    CHECK(r.ok);
+    int bad = 0;
+    for (int y = 27; y < 73; ++y)
+        for (int x = 27; x < 73; ++x) bad += !near(r.at(x, y), 128, 128, 128, 40);
+    CHECK(bad == 0);
+}
+
 TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
     std::string ps = "{ 0 0 0\n";
     for (int i = 0; i < 2000; ++i)

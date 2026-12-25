@@ -100,31 +100,74 @@ struct Shading {
         virtual double cost() const { return 1; }
         // colors() computed on the GPU, with exactly the same result; false when it cannot (out unspecified).
         virtual bool colorsAccel(const float* in, int n, uint32_t* out) const { return false; }
-        // The function sampled on a kGrid x kGrid grid over the domain (cell centres), made on first use:
-        // as good as evaluating every pixel where the whole domain covers no more pixels than that.
+        // The function on a kGrid x kGrid grid over the domain, made on first use: each cell the mean of
+        // K x K points in it, as a pixel covering the cell shows it (K up to kGridSub, as the function's cost
+        // allows). Used where the whole domain covers no more pixels than that; one point per cell would
+        // alias detail finer than a cell the same way wherever the shading is drawn.
         const uint32_t* grid(const float* dom) const {
             std::call_once(gridOnce_, [&] {
                 constexpr int G = kGrid;
-                std::vector<float> at(size_t(2) * G * G);
-                for (int y = 0; y < G; ++y)
-                    for (int x = 0; x < G; ++x) {
-                        at[size_t(2) * (y * G + x)] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / G);
-                        at[size_t(2) * (y * G + x) + 1] = float(dom[2] + (dom[3] - dom[2]) * (y + 0.5) / G);
-                    }
+                int K = kGridSub;
+                while (K > 1 && double(G) * G * K * K * cost() > kGridWork) K /= 2;
+                const int N = G * K;
+                std::vector<uint32_t> row(size_t(N) * K);
+                std::vector<float> at2(size_t(2) * N * K);
                 grid_.resize(size_t(G) * G);
-                colors(at.data(), G * G, grid_.data());
+                for (int y = 0; y < G; ++y) {
+                    for (int sy = 0; sy < K; ++sy)
+                        for (int x = 0; x < N; ++x) {
+                            const size_t i = size_t(2) * (size_t(sy) * N + x);
+                            at2[i] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / N);
+                            at2[i + 1] = float(dom[2] + (dom[3] - dom[2]) * (y * K + sy + 0.5) / N);
+                        }
+                    colors(at2.data(), N * K, row.data());
+                    for (int x = 0; x < G; ++x) {
+                        uint32_t sum[3] = {0, 0, 0};
+                        for (int sy = 0; sy < K; ++sy)
+                            for (int sx = 0; sx < K; ++sx) {
+                                const uint32_t c = row[size_t(sy) * N + x * K + sx];
+                                for (int k = 0; k < 3; ++k) sum[k] += (c >> (8 * k)) & 0xff;
+                            }
+                        uint32_t o = 0xff000000u;
+                        for (int k = 0; k < 3; ++k) o |= ((sum[k] + K * K / 2) / (K * K)) << (8 * k);
+                        grid_[size_t(y) * G + x] = o;
+                    }
+                }
+                // Summed areas of the cells, per channel, for the mean over a pixel that covers several.
+                sat_.assign(size_t(G + 1) * (G + 1) * 3, 0);
+                for (int y = 0; y < G; ++y)
+                    for (int x = 0; x < G; ++x)
+                        for (int k = 0; k < 3; ++k)
+                            sat_[(size_t(y + 1) * (G + 1) + x + 1) * 3 + k] =
+                                ((grid_[size_t(y) * G + x] >> (8 * k)) & 0xff) + sat_[(size_t(y) * (G + 1) + x + 1) * 3 + k] +
+                                sat_[(size_t(y + 1) * (G + 1) + x) * 3 + k] - sat_[(size_t(y) * (G + 1) + x) * 3 + k];
             });
             return grid_.data();
+        }
+        // The mean of the grid over cells gx0..gx1-1, gy0..gy1-1 (after grid()).
+        uint32_t gridMean(int gx0, int gy0, int gx1, int gy1) const {
+            constexpr int G = kGrid;
+            const uint32_t n = uint32_t((gx1 - gx0) * (gy1 - gy0));
+            uint32_t o = 0xff000000u;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t v = sat_[(size_t(gy1) * (G + 1) + gx1) * 3 + k] - sat_[(size_t(gy0) * (G + 1) + gx1) * 3 + k] -
+                                   sat_[(size_t(gy1) * (G + 1) + gx0) * 3 + k] + sat_[(size_t(gy0) * (G + 1) + gx0) * 3 + k];
+                o |= ((v + n / 2) / n) << (8 * k);
+            }
+            return o;
         }
 
     private:
         mutable std::once_flag gridOnce_;
         mutable std::vector<uint32_t> grid_;
+        mutable std::vector<uint32_t> sat_;
     };
     float domain[4] = {0, 1, 0, 1};
     Mat fmat;
     std::shared_ptr<const Func> func;
-    static constexpr int kGrid = 64;  // Func::grid
+    static constexpr int kGrid = 64;     // Func::grid
+    static constexpr int kGridSub = 8;   // points per cell side, averaged, at most
+    static constexpr double kGridWork = double(1 << 26);  // the grid's budget, in Func::cost units
     // types 4-7: triangles in shading space (patches subdivided), 3 vertices each
     SysVec<float> tri;       // x, y per vertex
     SysVec<uint32_t> triC;   // colour per vertex (useT = 0)

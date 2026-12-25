@@ -2375,12 +2375,23 @@ private:
             return o;
         }
         bool useGrid = false;  // type 1: the domain covers so few pixels that the sampled grid is as fine
+        // The cells under the pixel's footprint (gfx x gfy cells about it, set by setupType1), averaged.
+        float gfx = 1, gfy = 1;
         uint32_t gridAt(double u, double v) const {
             const Shading& s = *S;
             constexpr int G = Shading::kGrid;
-            int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
-            int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
-            return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
+            const uint32_t* g = s.func->grid(s.domain);
+            const double fx = (u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G;
+            const double fy = (v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G;
+            if (gfx <= 1 && gfy <= 1) {
+                const int gx = std::clamp(int(fx), 0, G - 1), gy = std::clamp(int(fy), 0, G - 1);
+                return g[size_t(gy) * G + gx] | 0xff000000u;
+            }
+            const int gx0 = std::clamp(int(std::floor(fx - gfx * 0.5 + 0.5)), 0, G - 1);
+            const int gy0 = std::clamp(int(std::floor(fy - gfy * 0.5 + 0.5)), 0, G - 1);
+            const int gx1 = std::clamp(gx0 + std::max(1, int(gfx + 0.5)), gx0 + 1, G);
+            const int gy1 = std::clamp(gy0 + std::max(1, int(gfy + 0.5)), gy0 + 1, G);
+            return s.func->gridMean(gx0, gy0, gx1, gy1);
         }
         // Type 1, pixel x of the row at device y (its centre): true when the colour is the function's at
         // in[0..1], false with the colour in *out.
@@ -3034,6 +3045,11 @@ private:
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
         o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
+        if (o.useGrid) {  // a pixel's extent in cells, along each axis of the domain
+            const double cw = (S.domain[1] - S.domain[0]) / Shading::kGrid, ch = (S.domain[3] - S.domain[2]) / Shading::kGrid;
+            o.gfx = float((std::fabs(o.inv2.a) + std::fabs(o.inv2.c)) / cw);
+            o.gfy = float((std::fabs(o.inv2.b) + std::fabs(o.inv2.d)) / ch);
+        }
         return true;
     }
 

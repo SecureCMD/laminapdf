@@ -16,6 +16,7 @@ struct JpxInfo {
     int colorComps = 0;        // colour components named by the JP2 colr box (1 gray, 3 RGB/YCC, 4 CMYK), 0 = unknown
     int alpha = -1;            // component index of an alpha channel (JP2 cdef), or -1
     int prec = 8;              // precision of component 0
+    int64_t codeBlocks = 0;    // code-blocks the decoder sets up, about (all resolutions and components)
 };
 
 struct JpxImage {

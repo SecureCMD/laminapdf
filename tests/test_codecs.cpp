@@ -160,3 +160,26 @@ TEST_CASE("jpx: read raw, the palette is left for the PDF's own colour space") {
     if (im.px.size() < 2) return;
     CHECK(im.px[0] == 0 && im.px[1] == 1);
 }
+
+TEST_CASE("jpx: tiny code-blocks over a huge image are refused before decoding") {
+    // 16384 x 16384, one tile, ten levels, 4 x 4 code-blocks: about 22 million blocks in a few dozen bytes.
+    std::vector<uint8_t> j2k = {
+        0xff, 0x4f,                                                                    // SOC
+        0xff, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00,  // SIZ
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x01,
+        0xff, 0x52, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01,  // COD
+        0xff, 0x5c, 0x00, 0x22, 0x40};                                                 // QCD, no quantization
+    for (int k = 0; k < 31; ++k) j2k.push_back(0x48);
+    const uint8_t tail[] = {0xff, 0x90, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x01,  // SOT
+                            0xff, 0x93, 0xff, 0xd9};                                                 // SOD, EOC
+    j2k.insert(j2k.end(), tail, tail + sizeof tail);
+    leyenda::JpxInfo info;
+    CHECK(leyenda::jpxInfo(j2k.data(), j2k.size(), info));
+    CHECK_EQ(info.w, 16384);
+    CHECK(info.codeBlocks > (int64_t(1) << 24));
+    leyenda::JpxImage im;
+    CHECK(!leyenda::jpxDecode(j2k.data(), j2k.size(), 6, nullptr, false, im));
+    // An ordinary small image still decodes.
+    CHECK(leyenda::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, false, im));
+}

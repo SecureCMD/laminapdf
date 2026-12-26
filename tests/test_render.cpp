@@ -1339,6 +1339,29 @@ TEST_CASE("render: the graphics state can set the font") {
     CHECK(ink > 100);
 }
 
+TEST_CASE("render: a non-embedded CID font draws the scripts its substitute lacks") {
+    // Times New Roman, not embedded, Identity-H with a ToUnicode to Cyrillic: the letters come from a second
+    // substitute when the first has no Cyrillic.
+    const std::string cmap =
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def\n"
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        "3 beginbfchar <0244> <0414> <0245> <0430> <0246> <0442> endbfchar\n"
+        "endcmap CMapName currentdict /CMap defineresource pop end end";
+    Rendered r = render(onePage(
+        "BT /F1 40 Tf 10 40 Td <024402450246> Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type0 /BaseFont /TimesNewRoman /Encoding /Identity-H /DescendantFonts [6 0 R] "
+         "/ToUnicode 8 0 R >>",
+         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TimesNewRoman /CIDSystemInfo << /Registry (Adobe) "
+         "/Ordering (Identity) /Supplement 0 >> /DW 500 /FontDescriptor 7 0 R >>",
+         "<< /Type /FontDescriptor /FontName /TimesNewRoman /Flags 34 /FontBBox [-568 -216 2046 693] /ItalicAngle 0 "
+         "/Ascent 891 /Descent -216 /CapHeight 693 /StemV 80 >>",
+         streamObj("", cmap)}));
+    CHECK(r.ok);
+    int ink = 0;
+    for (uint32_t p : r.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

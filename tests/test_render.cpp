@@ -2486,6 +2486,47 @@ int rightmostInk(const Rendered& r) {
 
 }  // namespace
 
+namespace {
+
+// A bare CFF font of two glyphs, .notdef and a square named Asmall, with the predefined Expert encoding (code
+// 0x61 is Asmall there).
+std::string expertCff() {
+    auto index = [](const std::vector<std::string>& items) {
+        std::string s{'\0', char(items.size()), '\x01', '\x01'};
+        size_t off = 1;
+        for (const std::string& i : items) s += char(off += i.size());
+        for (const std::string& i : items) s += i;
+        return s;
+    };
+    auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
+    const std::string box("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13);
+    const std::string head("\x01\x00\x04\x01", 4), name = index({"Exp"}), strings(2, '\0'), gsubrs(2, '\0');
+    const std::string charset("\x00\x01\x12", 3);  // format 0: glyph 1 is SID 274, Asmall
+    const std::string charstrings = index({"\x0e", box});
+    const size_t topLen = 5 + 25, charsetAt = head.size() + name.size() + topLen + strings.size() + gsubrs.size();
+    const size_t charstringsAt = charsetAt + charset.size(), privateAt = charstringsAt + charstrings.size();
+    const std::string top = i32(charsetAt) + "\x0f" + "\x8c\x10" + i32(charstringsAt) + "\x11" + i32(0) + i32(privateAt) + "\x12";
+    return head + name + index({top}) + strings + gsubrs + charset + charstrings;
+}
+
+}  // namespace
+
+TEST_CASE("render: an embedded CFF font's built-in Expert encoding") {
+    // An encoding dictionary with neither a base encoding nor differences: the font's own encoding decides, here
+    // the predefined Expert encoding, where 'a' is the small capital A.
+    const std::string cff = expertCff();
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", cff)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
 TEST_CASE("render: a non-embedded Type 1 font without an encoding uses StandardEncoding") {
     // Code 0xC1 is the grave accent in StandardEncoding (WinAnsi's capital A acute would ink far more); 0x9B is
     // unused and draws nothing.

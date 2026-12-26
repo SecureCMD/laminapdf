@@ -2980,3 +2980,37 @@ TEST_CASE("render: an inline image in ASCII base-85 whose end-of-data marker lac
     CHECK(near(r.at(25, 75), 255, 0, 0, 3));  // the square
     CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));
 }
+
+TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps codes to CIDs") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    // Code 0x0041 drawn through an embedded CMap, against glyph 43 drawn through Identity-H.
+    auto page = [&](const std::string& encoding, const std::string& text, const std::string& cmap) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding " + encoding + " /DescendantFonts [6 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans /CIDSystemInfo << /Registry (Adobe) /Ordering "
+            "(Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap /Identity >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
+        if (!cmap.empty())
+            objs.push_back(streamObj("/Type /CMap /CMapName /CM1 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+                                     "/Supplement 0 >>",
+                                     "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /CM1 def "
+                                     "1 begincodespacerange <0000> <FFFF> endcodespacerange " + cmap +
+                                     " endcmap CMapName currentdict /CMap defineresource pop end end"));
+        return render(onePage("BT /F1 60 Tf 20 30 Td " + text + " Tj ET", "/Font << /F1 5 0 R >>", "", objs));
+    };
+    Rendered ref = page("/Identity-H", "<002B>", "");
+    size_t ink = 0;
+    for (uint32_t p : ref.px) ink += R(p) < 128;
+    CHECK(ink > 50);
+    for (const std::string& cmap : {std::string("1 beginbfchar <0041> <002B> endbfchar"),
+                                    std::string("1 beginbfrange <0040> <0042> <002A> endbfrange"),
+                                    std::string("1 begincidrange <0041> <0041> 43 endcidrange")}) {
+        Rendered r = page("9 0 R", "<0041>", cmap);
+        CHECK(r.ok);
+        CHECK(r.px == ref.px);
+    }
+}

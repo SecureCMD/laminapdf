@@ -1313,3 +1313,31 @@ TEST_CASE("text: a non-embedded Symbol font reads as its Greek and mathematical 
     CHECK_EQ(all(t), std::string("\xCE\xB1\xCE\xB2\xCE\xA9\xE2\x88\x80\xE2\x88\x9E\xE2\x9F\xA8"));
     lp_text_close(t);
 }
+
+TEST_CASE("text: a non-embedded TrueType font drawn by glyph id reads through the font's glyph order") {
+    // Arial's glyph ids (36 A, 37 B, 207 O acute) and Arial Black's (208 O acute in the Macintosh order), with
+    // no ToUnicode: drawn by a substitute, and the text extracts.
+    auto font = [](const char* name) {
+        return std::vector<std::string>{
+            std::string("<< /Type /Font /Subtype /Type0 /BaseFont /") + name +
+                " /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+            std::string("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /") + name +
+                " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R "
+                "/DW 700 >>",
+            std::string("<< /Type /FontDescriptor /FontName /") + name +
+                " /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 "
+                "/StemV 80 >>"};
+    };
+    Doc arial(pages({"BT /F1 30 Tf 50 700 Td <0024002500CF> Tj ET"}, "/Font << /F1 5 0 R >>", font("Arial")));
+    lp_text* t = arial.text(0);
+    CHECK(t);
+    if (!t) return;
+    CHECK_EQ(all(t), std::string("AB\xc3\x93"));
+    lp_text_close(t);
+    Doc black(pages({"BT /F1 30 Tf 50 700 Td <002400D0> Tj ET"}, "/Font << /F1 5 0 R >>", font("Arial-Black")));
+    t = black.text(0);
+    CHECK(t);
+    if (!t) return;
+    CHECK_EQ(all(t), std::string("A\xc3\x93"));
+    lp_text_close(t);
+}

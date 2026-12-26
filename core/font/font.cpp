@@ -23,6 +23,8 @@ namespace leyenda {
 
 namespace {
 
+#include "font/glyph_order.inc"
+
 // ---------------------------------------------------------------- encodings
 // WinAnsiEncoding glyph names for 0x20..0xFF. Codes it leaves unused show a bullet (ISO 32000-2 Annex D.2).
 const char* const kWinAnsi[224] = {
@@ -1101,6 +1103,26 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             if (!P.uni8_[c] && P.names_[c].empty()) P.uni8_[c] = c;  // unknown encoding: ASCII
     } else if (!P.toUnicode_.hasUnicode() && !P.ucs2_ && !P.substituted_) {
         P.gidUni_ = gidUnicode();
+    } else if (!P.toUnicode_.hasUnicode() && !P.ucs2_ && P.substituted_ && !P.coll_) {
+        // A TrueType font drawn by glyph id and not embedded: the ids are those of the original font, most often
+        // a Windows core font. Their glyph order gives the characters for the substitute.
+        std::string key;
+        for (char ch : P.name_)
+            if (std::isalnum(static_cast<unsigned char>(ch))) key += char(std::tolower(static_cast<unsigned char>(ch)));
+        auto has = [&](const char* w) { return key.find(w) != std::string::npos; };
+        if (has("arialblack") || has("impact")) {
+            for (uint16_t g = 3; g < 258; ++g)
+                if (const uint32_t u = nameToUnicode(kMacStandardOrder[g])) P.gidUni_.emplace(g, char32_t(u));
+        } else {
+            // How far each family follows the order; other fonts share only its first 151 glyphs (ASCII and the
+            // Mac Roman accented letters) with every order known.
+            const size_t n = has("arial") || has("times") || has("courier") ? std::size(kWindowsCoreOrder)
+                             : has("verdana") || has("tahoma")              ? 312
+                             : has("georgia")                               ? 194
+                                                                            : 151;
+            for (uint16_t g = 3; g < n; ++g)
+                if (kWindowsCoreOrder[g]) P.gidUni_.emplace(g, char32_t(kWindowsCoreOrder[g]));
+        }
     }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);

@@ -3014,3 +3014,24 @@ TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps
         CHECK(r.px == ref.px);
     }
 }
+
+TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
+    // A form XObject whose /OC is a direct OCMD over a group that is off: hidden. One over a group that is
+    // on: drawn.
+    for (const char* state : {"/OFF", "/ON"}) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << ") + state +
+              " [5 0 R] >> >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+              "/Resources << /XObject << /X 6 0 R >> >> >>");
+        b.add(streamObj("", "/X Do"));
+        b.add("<< /Type /OCG /Name (Layer) >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /OC << /Type /OCMD /OCGs [5 0 R] >>",
+                        "0 0 1 rg 0 0 100 100 re f"));
+        Rendered r = render(b.build());
+        CHECK(r.ok);
+        if (std::string(state) == "/OFF") CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+        else CHECK(near(r.at(50, 50), 0, 0, 255, 0));
+    }
+}

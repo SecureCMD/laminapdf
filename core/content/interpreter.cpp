@@ -733,6 +733,7 @@ private:
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
+    std::unordered_map<const Dict*, uint16_t> ocmdIdx_;  // membership dictionaries written directly
     std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
@@ -2616,7 +2617,7 @@ private:
     }
 
     uint16_t ocgForEntry(const Obj& e) {
-        if (e.t != ObjType::Ref) return 0;
+        if (e.t != ObjType::Ref) return ocgForRef(0, e);  // a direct membership dictionary, or nothing
         return ocgForRef(e.ref.num, doc_.resolve(e));
     }
 
@@ -2648,9 +2649,16 @@ private:
     }
 
     uint16_t ocgForRef(uint64_t num, const Obj& o) {
-        if (!num) return 0;
-        auto it = ocgIdx_.find(uint32_t(num));
-        if (it != ocgIdx_.end()) return it->second;
+        // A group is an indirect object; a membership dictionary may also be written directly (no number).
+        const bool direct = !num && o.t == ObjType::Dct && isOcmd(o.d);
+        if (!num && !direct) return 0;
+        if (direct) {
+            auto it = ocmdIdx_.find(o.d);
+            if (it != ocmdIdx_.end()) return it->second;
+        } else {
+            auto it = ocgIdx_.find(uint32_t(num));
+            if (it != ocgIdx_.end()) return it->second;
+        }
         if (out_.ocgTerms.size() >= 65535) return 0;  // out of indices: shown
         uint16_t idx = uint16_t(out_.ocgNames.size() + 1);
         std::string nm;
@@ -2662,7 +2670,7 @@ private:
                 Obj nv = doc_.resolve(*n);
                 if (nv.t == ObjType::Str) decodeLiteral(nv.str(), nm);
             }
-            if (const Obj* ty = o.d->get("Type"); ty && doc_.resolve(*ty).isName("OCMD")) {
+            if (isOcmd(o.d)) {
                 // Membership dictionary: /P AnyOn (default), AllOn, AnyOff, AllOff over /OCGs.
                 term.groups.clear();
                 // Named by its groups' names.
@@ -2714,8 +2722,14 @@ private:
         out_.ocgNames.push_back(nm);
         out_.ocgHidden.push_back(hid);
         out_.ocgTerms.push_back({std::move(term)});
-        ocgIdx_.emplace(uint32_t(num), idx);
+        if (direct) ocmdIdx_.emplace(o.d, idx);
+        else ocgIdx_.emplace(uint32_t(num), idx);
         return idx;
+    }
+
+    bool isOcmd(const Dict* d) {
+        const Obj* ty = d->get("Type");
+        return ty && doc_.resolve(*ty).isName("OCMD");
     }
 
     // ------------------------------------------------------------- main loop

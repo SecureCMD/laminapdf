@@ -2842,3 +2842,14 @@ TEST_CASE("render: malformed operands skip their operator") {
     CHECK(near(r.at(5, 95), 255, 255, 255, 3));    // nothing drawn towards the origin
     CHECK(near(r.at(50, 50), 255, 255, 255, 3));
 }
+
+TEST_CASE("render: a Type 3 glyph made again in a wider frame keeps its images") {
+    // An image glyph far outside FontBBox [0 0 1000 1000], drawn twice: the glyph is made again in a frame that
+    // holds it, and the image's matrix is looked up afresh.
+    const std::string glyph = "1000 0 d0 q 1000 0 0 3000 0 -1000 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x40 EI Q";
+    Rendered r = render(type3Page("BT /F1 20 Tf 10 40 Td (aa) Tj ET", glyph));
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 75), 0x40, 0x40, 0x40, 3));  // below FontBBox
+    CHECK(near(r.at(40, 25), 0x40, 0x40, 0x40, 3));  // the second glyph, above it
+    CHECK(near(r.at(80, 50), 255, 255, 255, 3));
+}

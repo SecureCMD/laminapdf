@@ -930,6 +930,11 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     auto dim = [&](const char* k) { double v = num(k); return v >= 1 && v <= double(1 << 24) ? int(v) : 0; };
     e->w = dim("Width"); e->h = dim("Height");
     if (const Obj* im = d->get("ImageMask")) { Obj r = doc.resolve(*im); e->stencil = r.t == ObjType::Bool && r.b; }
+    {
+        bool interpolate = false;
+        if (const Obj* ip = d->get("Interpolate")) { Obj r = doc.resolve(*ip); interpolate = r.t == ObjType::Bool && r.b; }
+        e->crisp = !interpolate && (e->stencil || num("BitsPerComponent") == 1);
+    }
     std::string_view f = lastFilter(doc, d);
     e->jpeg_ = f == "DCTDecode" || f == "DCT";
     e->jpx_ = f == "JPXDecode";

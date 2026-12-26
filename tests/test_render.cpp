@@ -2490,7 +2490,9 @@ namespace {
 
 // A bare CFF font of two glyphs, .notdef and a square named Asmall, with the predefined Expert encoding (code
 // 0x61 is Asmall there).
-std::string expertCff() {
+// A CFF font with the predefined Expert encoding, its glyph 1 (Asmall, code 'a') being 'glyph' (charstring; default an
+// 800-unit square).
+std::string expertCff(std::string glyph = std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13)) {
     auto index = [](const std::vector<std::string>& items) {
         std::string s{'\0', char(items.size()), '\x01', '\x01'};
         size_t off = 1;
@@ -2499,7 +2501,7 @@ std::string expertCff() {
         return s;
     };
     auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
-    const std::string box("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13);
+    const std::string& box = glyph;
     const std::string head("\x01\x00\x04\x01", 4), name = index({"Exp"}), strings(2, '\0'), gsubrs(2, '\0');
     const std::string charset("\x00\x01\x12", 3);  // format 0: glyph 1 is SID 274, Asmall
     const std::string charstrings = index({"\x0e", box});
@@ -2805,5 +2807,27 @@ TEST_CASE("render: a Type 3 glyph is drawn whole beyond its font's FontBBox") {
         CHECK(near(r.at(20, 25), 255, 0, 0));    // above it
         CHECK(near(r.at(20, 10), 255, 255, 255));
         CHECK(near(r.at(40, 50), 255, 255, 255));
+    }
+}
+
+TEST_CASE("render: a glyph reaching far beyond an em from its origin is drawn whole in short bands") {
+    // An embedded CFF glyph 800 wide from y -1000 to 3000 units (4 em tall), at 10 units on a 100 unit page.
+    const std::string tall("\xef\xfe\x7c\x15\xf9\xb4\x06\x1c\x0f\xa0\x07\xfd\xb4\x06\x0e", 15);
+    const std::string pdf = onePage(
+        "BT /F1 10 Tf 20 40 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 -1000 1000 3000] /ItalicAngle 0 "
+         "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", expertCff(tall))});
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(25, 33), 0, 0, 0, 3));   // 2.7 em above the baseline
+        CHECK(near(r.at(25, 55), 0, 0, 0, 3));
+        CHECK(near(r.at(25, 68), 0, 0, 0, 3));   // 0.8 em below it
+        CHECK(near(r.at(25, 25), 255, 255, 255, 3));
     }
 }

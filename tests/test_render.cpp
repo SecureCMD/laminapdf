@@ -3134,3 +3134,23 @@ TEST_CASE("render kernels: an opaque image row gives what the general row gives,
         }
     }
 }
+
+TEST_CASE("render: grey images of 1, 2 and 4 bits a sample, rows not ending on a byte") {
+    // One row of 5 samples at each depth: codes 0, max, 1, max - 1, 0 (Decode as default). Each sample is drawn
+    // 20 px wide; its centre shows its grey.
+    for (int bpc : {1, 2, 4}) {
+        const int mx = (1 << bpc) - 1;
+        const int codes[5] = {0, mx, 1, mx - 1, 0};
+        std::string bits(size_t((5 * bpc + 7) / 8), '\0');
+        for (int i = 0; i < 5; ++i)
+            bits[size_t(i * bpc / 8)] = char(uint8_t(bits[size_t(i * bpc / 8)]) | (codes[i] << (8 - bpc - (i * bpc) % 8)));
+        const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 5 /Height 1 /ColorSpace /DeviceGray "
+                                          "/BitsPerComponent " + std::to_string(bpc), bits);
+        Rendered r = render(onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+        CHECK(r.ok);
+        for (int i = 0; i < 5; ++i) {
+            const int g = codes[i] * 255 / mx;
+            CHECK(near(r.at(10 + 20 * i, 50), g, g, g, 8));  // the centre takes 1/40 of its neighbour
+        }
+    }
+}

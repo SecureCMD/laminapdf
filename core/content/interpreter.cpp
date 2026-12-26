@@ -2424,7 +2424,46 @@ private:
         return false;
     }
 
+    // An inline image whose first filter is ASCII hex or ASCII base-85 (from just after BI): its data ends at the
+    // filter's end-of-data marker, which may be followed by white space and EI only. Returns that marker's end
+    // (null when the filter is another, or the marker is not in [p, end)); 'ascii' tells whether it is one.
+    const uint8_t* asciiDataEnd(const uint8_t* p, const uint8_t* end, bool& ascii) {
+        ascii = false;
+        Parser ps{p, end, &tmp_};
+        int kind = 0;  // 1 hex, 2 base 85
+        for (;;) {
+            ps.skipWs();
+            if (ps.p >= end) return nullptr;
+            if (ps.p + 2 <= end && ps.p[0] == 'I' && ps.p[1] == 'D' && (ps.p + 2 == end || !isRegular(ps.p[2]))) {
+                ps.p += 2;
+                break;
+            }
+            Obj k = ps.parse();
+            if (k.t != ObjType::Name) {
+                if (ps.p < end && k.isNull()) ++ps.p;
+                continue;
+            }
+            Obj v = ps.parse();
+            if (k.str() != "F" && k.str() != "Filter") continue;
+            if (v.t == ObjType::Arr && !v.a->v.empty()) v = v.a->v[0];
+            const std::string_view f = v.t == ObjType::Name ? v.str() : std::string_view();
+            kind = (f == "AHx" || f == "ASCIIHexDecode") ? 1 : (f == "A85" || f == "ASCII85Decode") ? 2 : 0;
+        }
+        if (!kind) return nullptr;
+        ascii = true;
+        for (const uint8_t* t = ps.p; t < end; ++t) {
+            if (*t != (kind == 1 ? '>' : '~')) continue;
+            if (kind == 1) return t + 1;
+            const uint8_t* u = t + 1;
+            while (u < end && isWs(*u)) ++u;  // white space is ignored inside base-85 data
+            if (u < end && *u == '>') return u + 1;
+        }
+        return nullptr;
+    }
+
     void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
+        bool ascii;
+        const uint8_t* eod = asciiDataEnd(p, end, ascii);
         Parser ps{p, end, &tmp_};
         const uint8_t* dictBeg = p;
         const uint8_t* dictEnd = p;
@@ -2471,6 +2510,13 @@ private:
             }
         }
         const uint8_t* dataEnd = stop ? stop - 2 : nullptr;
+        if (!stop && eod) {  // ASCII data: EI only after its end-of-data marker
+            Parser chk{eod, end, &tmp_};
+            if (chk.keyword("EI")) {
+                stop = chk.p;
+                dataEnd = eod;
+            }
+        }
         if (!stop) {
             // "EI" preceded by white space, followed by a delimiter, and then by text that looks like content
             // (binary filter output can contain " EI " by chance).
@@ -2856,7 +2902,8 @@ private:
                 for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
                 if (k == K("BI")) {
                     // the whole inline image (up to EI) must be in the window
-                    while (kWindow && win && !hasEI(p, end)) {
+                    bool ascii = false;
+                    while (kWindow && win && (!hasEI(p, end) || (!asciiDataEnd(p, end, ascii) && ascii))) {
                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
                         tok = w.from, p = w.p, end = w.end;
                         win = chain->partial();

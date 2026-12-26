@@ -1126,17 +1126,40 @@ TEST_CASE("render: an image drawn smaller averages what each pixel covers") {
     }
 }
 
-TEST_CASE("render: an image edge inside a pixel covers it in part") {
-    // A white image drawn smaller than its samples on black, from x = 10.5 to 15.5: pixels 10 and 15 are half
-    // covered, the ones between fully.
+TEST_CASE("render: reduced images leave the pixels around them alone") {
+    // Images of different sizes and offsets, one after another (the per-image tables are reused): nothing
+    // outside each image's pixel centres changes from the white page.
+    std::string rgb;
+    for (int i = 0; i < 24 * 24; ++i) rgb += "\x10\x20\x30";
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 24 /Height 24 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    std::string content;
+    for (int k = 0; k < 6; ++k)
+        content += "q " + std::to_string(12.0 + k * 0.7) + " 0 0 " + std::to_string(12.0 + k * 0.7) + " " +
+                   std::to_string(3.0 + k * 15.31) + " " + std::to_string(40.0 + k * 0.37) + " cm /I Do Q ";
+    Rendered r = render(onePage(content, "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int k = 0; k < 6; ++k) {
+        const double x0 = 3.0 + k * 15.31, s = 12.0 + k * 0.7;
+        const int left = int(std::lround(x0)) - 1, right = int(std::lround(x0 + s));  // first pixels outside
+        CHECK_MSG(r.at(left, 50) == 0xffffffffu, std::to_string(k));
+        CHECK_MSG(r.at(right, 50) == 0xffffffffu, std::to_string(k));
+    }
+}
+
+TEST_CASE("render: a reduced image's edges follow pixel centres") {
+    // A white image drawn smaller than its samples on black, from x = 10.5 to 15.5: pixels whose centre is inside
+    // (10 .. 14) are white, 15 stays black; two such images side by side leave no seam.
     const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray "
                                       "/BitsPerComponent 8", std::string(64, '\xff'));
-    Rendered r = render(onePage("0 g 0 0 100 100 re f q 5 0 0 5 10.5 10 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img}));
+    Rendered r = render(onePage("0 g 0 0 100 100 re f q 5 0 0 5 10.5 10 cm /I Do Q q 5 0 0 5 15.5 10 cm /I Do Q",
+                                "/XObject << /I 5 0 R >>", "", {img}));
     CHECK(r.ok);
-    CHECK(std::abs(int(r.at(10, 87) & 0xff) - 128) <= 1);
-    CHECK((r.at(12, 87) & 0xff) == 255);
-    CHECK(std::abs(int(r.at(15, 87) & 0xff) - 128) <= 1);
-    CHECK((r.at(16, 87) & 0xff) == 0);
+    for (int x = 10; x < 20; ++x) CHECK_MSG((r.at(x, 87) & 0xff) == 255, std::to_string(x));
+    CHECK((r.at(9, 87) & 0xff) == 0);
+    CHECK((r.at(20, 87) & 0xff) == 0);
+    CHECK((r.at(12, 85) & 0xff) == 255);
+    CHECK((r.at(12, 84) & 0xff) == 0);
 }
 
 TEST_CASE("render: nested clips, each followed by a fill") {

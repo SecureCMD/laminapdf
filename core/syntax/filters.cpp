@@ -293,24 +293,69 @@ static int inflateStart(z_stream& zs, const uint8_t*& in, size_t& n) {
     return inflateInit(&zs);
 }
 
-void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp) {
-    const int type = row[0];
-    row += 1;
-    for (size_t x = 0; x < rowBytes; ++x) {
-        int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
-        switch (type) {
-            case 1: row[x] = uint8_t(row[x] + a); break;
-            case 2: row[x] = uint8_t(row[x] + b); break;
-            case 3: row[x] = uint8_t(row[x] + (a + b) / 2); break;
-            case 4: {
-                int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
-                row[x] = uint8_t(row[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
-                break;
-            }
-            default: break;
+namespace {
+inline uint8_t paeth(int a, int b, int c) {
+    const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+    return uint8_t((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c));
+}
+
+// Sub, Average and Paeth for B bytes per pixel, the left pixel kept in registers (reading it back from the row
+// just written would chain every byte on a store-to-load round trip).
+template <size_t B>
+void unpredictLeft(int type, uint8_t* row, const uint8_t* prev, size_t rowBytes) {
+    uint8_t a[B] = {}, c[B] = {};  // left and upper-left: zero before the first pixel
+    const size_t whole = rowBytes / B * B;
+    size_t x = 0;
+    for (; x < whole; x += B)
+        for (size_t k = 0; k < B; ++k) {
+            const uint8_t b = prev[x + k];
+            uint8_t v = row[x + k];
+            if (type == 1) v = uint8_t(v + a[k]);
+            else if (type == 3) v = uint8_t(v + (a[k] + b) / 2);
+            else v = uint8_t(v + paeth(a[k], b, c[k]));
+            row[x + k] = v;
+            a[k] = v;
+            c[k] = b;
+        }
+    for (size_t k = 0; x < rowBytes; ++x, ++k) {  // a partial last pixel
+        const uint8_t b = prev[x];
+        uint8_t v = row[x];
+        if (type == 1) v = uint8_t(v + a[k]);
+        else if (type == 3) v = uint8_t(v + (a[k] + b) / 2);
+        else v = uint8_t(v + paeth(a[k], b, c[k]));
+        row[x] = v;
+    }
+}
+}  // namespace
+
+namespace {
+// One PNG row (filter 'type', without its type byte) undone in place against the row above.
+void unpredictRow(int type, uint8_t* row, const uint8_t* prev, size_t rowBytes, size_t bpp) {
+    if (type == 2) {
+        for (size_t x = 0; x < rowBytes; ++x) row[x] = uint8_t(row[x] + prev[x]);
+    } else if (type == 1 || type == 3 || type == 4) {
+        switch (bpp) {
+            case 1: unpredictLeft<1>(type, row, prev, rowBytes); break;
+            case 2: unpredictLeft<2>(type, row, prev, rowBytes); break;
+            case 3: unpredictLeft<3>(type, row, prev, rowBytes); break;
+            case 4: unpredictLeft<4>(type, row, prev, rowBytes); break;
+            case 6: unpredictLeft<6>(type, row, prev, rowBytes); break;
+            case 8: unpredictLeft<8>(type, row, prev, rowBytes); break;
+            default:
+                for (size_t x = 0; x < rowBytes; ++x) {
+                    const int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+                    if (type == 1) row[x] = uint8_t(row[x] + a);
+                    else if (type == 3) row[x] = uint8_t(row[x] + (a + b) / 2);
+                    else row[x] = uint8_t(row[x] + paeth(a, b, c));
+                }
         }
     }
-    memcpy(prev, row, rowBytes);
+}
+}  // namespace
+
+void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp) {
+    unpredictRow(row[0], row + 1, prev, rowBytes, bpp);
+    memcpy(prev, row + 1, rowBytes);
 }
 
 size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& pp,
@@ -325,22 +370,13 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
     const size_t unit = rowBytes + (png ? 1 : 0);  // PNG rows start with their filter type
     std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
     size_t have = 0, rows = 0;
-    z_stream zs{};
-    if (inflateStart(zs, in, n) != Z_OK) return 0;
-    bool stop = false;
-    while (!stop) {
-        if (zs.avail_in == 0 && n > 0) {
-            uInt chunk = uInt(std::min<size_t>(n, 1u << 30));
-            zs.next_in = const_cast<Bytef*>(in);
-            zs.avail_in = chunk;
-            in += chunk;
-            n -= chunk;
-        }
-        zs.next_out = cur.data() + have;
-        zs.avail_out = uInt(unit - have);
-        int ret = inflate(&zs, Z_NO_FLUSH);
-        have = unit - zs.avail_out;
-        if (have == unit) {
+    // Decoded as flateChunks decodes (damaged data: the rows before the damage); rows are cut from its pieces.
+    flateChunks(in, n, size_t(1) << 18, [&](const uint8_t* p, size_t len) {
+        while (len > 0) {
+            const size_t take = std::min(len, unit - have);
+            memcpy(cur.data() + have, p, take);
+            have += take, p += take, len -= take;
+            if (have < unit) break;
             uint8_t* row = cur.data();
             if (png) {
                 unpredictPngRow(row, prev.data(), rowBytes, bpp);
@@ -348,13 +384,10 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
             }
             ++rows;
             have = 0;
-            if (!onRow(row)) break;
+            if (!onRow(row)) return false;
         }
-        if (ret == Z_STREAM_END) break;
-        if (ret != Z_OK && ret != Z_BUF_ERROR) break;  // damaged: keep the rows delivered so far
-        if (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0) break;
-    }
-    inflateEnd(&zs);
+        return true;
+    });
     return rows;
 }
 
@@ -425,33 +458,17 @@ void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
             for (size_t i = bpp; i < rowLen; ++i) data[r + i] = uint8_t(data[r + i] + data[r + i - bpp]);
         return;
     }
-    std::vector<uint8_t> out;
-    out.reserve(data.size());
-    std::vector<uint8_t> prev(rowLen, 0), cur(rowLen);
-    size_t i = 0;
-    while (i < data.size()) {
-        int type = data[i++];
-        size_t k = std::min(rowLen, data.size() - i);
-        std::fill(cur.begin(), cur.end(), 0);
-        if (k) memcpy(cur.data(), data.data() + i, k);
-        i += k;
-        for (size_t x = 0; x < rowLen; ++x) {
-            int a = x >= bpp ? cur[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
-            switch (type) {
-                case 1: cur[x] = uint8_t(cur[x] + a); break;
-                case 2: cur[x] = uint8_t(cur[x] + b); break;
-                case 3: cur[x] = uint8_t(cur[x] + (a + b) / 2); break;
-                case 4: {
-                    int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
-                    cur[x] = uint8_t(cur[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c)));
-                    break;
-                }
-                default: break;
-            }
-        }
-        out.insert(out.end(), cur.begin(), cur.end());
-        prev.swap(cur);
-        if (k < rowLen) break;
+    // Rows of 1 + rowLen bytes; a last partial row is padded with zeros and kept whole.
+    const size_t unit = rowLen + 1;
+    const size_t rows = (data.size() + unit - 1) / unit;
+    std::vector<uint8_t> out(rows * rowLen, 0);
+    const std::vector<uint8_t> zero(rowLen, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        const size_t i = r * unit;
+        const size_t k = std::min(rowLen, data.size() - i - 1);
+        uint8_t* row = out.data() + r * rowLen;
+        if (k) memcpy(row, data.data() + i + 1, k);
+        unpredictRow(data[i], row, r ? row - rowLen : zero.data(), rowLen, bpp);
     }
     data.swap(out);
 }

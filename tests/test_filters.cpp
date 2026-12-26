@@ -207,6 +207,68 @@ TEST_CASE("filters: row streaming matches whole decoding") {
 }
 
 namespace {
+// PNG un-prediction byte by byte, as the specification states it: the reference for the faster code.
+std::vector<uint8_t> unpredictReference(const std::vector<uint8_t>& data, size_t rowLen, size_t bpp) {
+    std::vector<uint8_t> out, prev(rowLen, 0), cur(rowLen);
+    for (size_t i = 0; i < data.size();) {
+        const int type = data[i++];
+        const size_t k = std::min(rowLen, data.size() - i);
+        std::fill(cur.begin(), cur.end(), 0);
+        std::copy(data.begin() + std::ptrdiff_t(i), data.begin() + std::ptrdiff_t(i + k), cur.begin());
+        i += k;
+        for (size_t x = 0; x < rowLen; ++x) {
+            const int a = x >= bpp ? cur[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+            const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+            const int pth = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+            const int add = type == 1 ? a : type == 2 ? b : type == 3 ? (a + b) / 2 : type == 4 ? pth : 0;
+            cur[x] = uint8_t(cur[x] + add);
+        }
+        out.insert(out.end(), cur.begin(), cur.end());
+        prev = cur;
+        if (k < rowLen) break;
+    }
+    return out;
+}
+}  // namespace
+
+TEST_CASE("filters: PNG predictors match the byte-by-byte definition") {
+    // Every filter type in turn (and unknown ones), pixels of 1 to 9 bytes, rows that are not whole pixels'
+    // worth of bytes, a partial last row; through applyPredictor and flateRows.
+    uint32_t seed = 99;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
+    const int shapes[][3] = {{1, 8, 37}, {2, 8, 19}, {3, 8, 41}, {4, 8, 23}, {3, 16, 11}, {4, 16, 9},
+                             {5, 8, 13}, {9, 8, 7},  {1, 1, 61}, {3, 4, 17}, {1, 2, 3},  {1, 8, 1}};
+    for (const auto& sh : shapes) {
+        const PredictorParams pp{15, sh[0], sh[1], sh[2]};
+        const size_t rowLen = (size_t(sh[0]) * size_t(sh[1]) * size_t(sh[2]) + 7) / 8;
+        const size_t bpp = std::max<size_t>(1, (size_t(sh[0]) * size_t(sh[1]) + 7) / 8);
+        std::vector<uint8_t> enc;
+        for (int r = 0; r < 40; ++r) {
+            enc.push_back(uint8_t(r % 7));  // 5 and 6: unknown types, left as they are
+            for (size_t i = 0; i < rowLen; ++i) enc.push_back(rnd());
+        }
+        std::vector<uint8_t> partial = enc;
+        partial.resize(partial.size() - rowLen / 2 - 1);
+        for (const auto* in : {&enc, &partial}) {
+            const std::vector<uint8_t> want = unpredictReference(*in, rowLen, bpp);
+            std::vector<uint8_t> got = *in;
+            applyPredictor(got, pp);
+            CHECK_MSG(got == want, "colors " + std::to_string(sh[0]) + " bpc " + std::to_string(sh[1]));
+        }
+        const std::vector<uint8_t> z = deflate(enc), want = unpredictReference(enc, rowLen, bpp);
+        std::vector<uint8_t> rows;
+        flateRows(z.data(), z.size(), rowLen, pp, [&](const uint8_t* row) {
+            rows.insert(rows.end(), row, row + rowLen);
+            return true;
+        });
+        CHECK(rows == want);
+    }
+}
+
+namespace {
 // Compresses with the given level and strategy; 'flushEvery' > 0 flushes (sync, or full) every that many bytes.
 std::vector<uint8_t> deflateWith(const std::vector<uint8_t>& in, int level, int strategy, size_t flushEvery,
                                  int flush) {

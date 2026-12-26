@@ -42,7 +42,7 @@ public:
     static constexpr int kTile = 1024;
     static constexpr int64_t kWholeMaxPx = 16 << 20;
     static constexpr int64_t kStreamMaxPx = 64 << 20;  // largest box-filtered level of a non-DCT image
-    static constexpr int64_t kStreamBytes = 64 << 20;  // decoded size above which a reduced decode streams rows
+    static constexpr int64_t kStreamBytes = 1 << 20;  // decoded size above which a reduced decode streams rows
     int denomFor(float need) const;
     bool tiledAt(int denom) const;
     int scaledW(int denom) const { return (w + denom - 1) / denom; }

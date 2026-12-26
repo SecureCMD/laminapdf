@@ -1327,6 +1327,25 @@ TEST_CASE("render: content left out at a limit is reported") {
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
 }
 
+TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
+    // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
+    // line is solid; with butt caps it is half covered.
+    Rendered sq = render(onePage("0 0 0 RG 20 w 2 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    Rendered bt = render(onePage("0 0 0 RG 20 w 0 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    CHECK(near(sq.at(50, 50), 0, 0, 0, 8));
+    CHECK(near(bt.at(50, 50), 128, 128, 128, 16));
+}
+
+TEST_CASE("render: a stroke that turns straight back has its join there") {
+    // m A l B h: closed over two points, it turns back at B and at A. With round joins those ends are half
+    // discs (joins, not caps: butt caps do not cut them); with miter joins, flat.
+    Rendered rj = render(onePage("0 0 0 RG 20 w 0 J 1 j 30 50 m 70 50 l h S"));
+    Rendered mj = render(onePage("0 0 0 RG 20 w 0 J 0 j 30 50 m 70 50 l h S"));
+    CHECK(near(rj.at(76, 50), 0, 0, 0, 8));
+    CHECK(near(rj.at(23, 50), 0, 0, 0, 8));
+    CHECK(near(mj.at(76, 50), 255, 255, 255, 8));
+}
+
 TEST_CASE("render: a small image drawn smaller still shows the mean of its samples") {
     // 40 x 40 one-sample stripes, black and white, drawn at 7.7 px (a bitmap glyph's size): five stripe
     // pairs per pixel, so the inside is mid grey, not stripes of whatever samples the pixel centres hit.

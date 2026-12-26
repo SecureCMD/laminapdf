@@ -22,6 +22,7 @@ import com.securecmd.leyendapdf.FormField
 import com.securecmd.leyendapdf.FreeTextAlignment
 import com.securecmd.leyendapdf.FreeTextIntent
 import com.securecmd.leyendapdf.ImageSize
+import com.securecmd.leyendapdf.ImageTextLines
 import com.securecmd.leyendapdf.DiffKind
 import com.securecmd.leyendapdf.DiffOptions
 import com.securecmd.leyendapdf.DisplayProfile
@@ -1335,6 +1336,32 @@ private fun testDiff(ctx: Context) {
     }
 }
 
+private fun testImageTextLines(ctx: Context) {
+    ctx.open(pages(listOf("1 0 0 rg 0 0 300 400 re f"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.imageTextLines().lines.isEmpty(), "image text lines: none on shapes")
+            expectStatus(Status.ARGUMENT, "image text lines: bad resolution") { page.imageTextLines(resolution = 0.0) }
+        }
+    }
+    val grey = ByteArray(400 * 120) { 230.toByte() }
+    for (r in 0 until 3) {  // baselines at rows 30, 65, 100; a space every sixth mark
+        var x = 10
+        for (k in 0 until 24) {
+            val h = if (k % 5 == 1) 18 else 12
+            val wd = 2 + k % 3
+            for (y in 30 + 35 * r - h until 30 + 35 * r) grey.fill(20, y * 400 + x, y * 400 + x + wd)
+            x += wd + if (k % 6 == 5) 12 else 3
+        }
+    }
+    val t = ImageTextLines.fromGrey(grey, 400, 120, 400)
+    check(t.lines.size == 3 && t.words.size == 12, "image text lines: ${t.lines.size} lines, ${t.words.size} words")
+    val l = t.lines[1]
+    check(l.firstWord == 4 && l.wordCount == 4 && t.words[4].line == 1, "image text lines: words of line 1")
+    check(l.by0 > 64 && l.by0 < 66 && l.xHeight > 11 && l.xHeight < 13, "image text lines: baseline $l")
+    expectStatus(Status.ARGUMENT, "image text lines: stride too small") { ImageTextLines.fromGrey(grey, 400, 120, 100) }
+    expectStatus(Status.ARGUMENT, "image text lines: pixels too few") { ImageTextLines.fromGrey(grey, 400, 121, 400) }
+}
+
 private fun testLoader(ctx: Context) {
     val big = StringBuilder("0 0 1 RG ")
     var i = 0
@@ -2423,6 +2450,7 @@ fun main(args: Array<String>) {
             testMeasurement(ctx)
             testDisplayProfile(ctx)
             testDiff(ctx)
+            testImageTextLines(ctx)
             testLoader(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)

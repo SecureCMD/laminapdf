@@ -458,6 +458,35 @@ internal struct ContentBoxOptionsNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct LinesOptionsNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public double resolution;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LineNative
+{
+    public uint size;
+    public QuadNative quad;
+    public double x0, y0, x1, y1;
+    public double bx0, by0, bx1, by1;
+    public double x_height;
+    public int first_word, words;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LineWordNative
+{
+    public uint size;
+    public QuadNative quad;
+    public double x0, y0, x1, y1;
+    public int line;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct PageImageNative
 {
     public uint size;
@@ -940,6 +969,16 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial void lp_diff_region_init(ref DiffRegionNative region);
     [LibraryImport(Lib)] internal static partial Status lp_diff_get(IntPtr diff, int index, ref DiffRegionNative region);
     [LibraryImport(Lib)] internal static partial Status lp_diff_mask(IntPtr diff, byte* mask, nuint stride);
+    [LibraryImport(Lib)] internal static partial void lp_lines_options_init(ref LinesOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_page_lines(PageHandle page, ref LinesOptionsNative options, out IntPtr lines);
+    [LibraryImport(Lib)] internal static partial Status lp_grey_lines(byte* grey, int width, int height, nuint stride, out IntPtr lines);
+    [LibraryImport(Lib)] internal static partial void lp_lines_close(IntPtr lines);
+    [LibraryImport(Lib)] internal static partial int lp_lines_count(IntPtr lines);
+    [LibraryImport(Lib)] internal static partial int lp_lines_word_count(IntPtr lines);
+    [LibraryImport(Lib)] internal static partial void lp_line_init(ref LineNative line);
+    [LibraryImport(Lib)] internal static partial void lp_line_word_init(ref LineWordNative word);
+    [LibraryImport(Lib)] internal static partial Status lp_lines_get(IntPtr lines, int index, ref LineNative line);
+    [LibraryImport(Lib)] internal static partial Status lp_lines_get_word(IntPtr lines, int index, ref LineWordNative word);
     [LibraryImport(Lib)] internal static partial int lp_page_image_count(PageHandle page);
     [LibraryImport(Lib)] internal static partial Status lp_page_get_image(PageHandle page, int index, ref PageImageNative image);
 
@@ -1179,6 +1218,9 @@ internal static unsafe partial class Native
         Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
+        Probe<LinesOptionsNative>(&lp_lines_options_init, nameof(LinesOptionsNative), bad);
+        Probe<LineNative>(&lp_line_init, nameof(LineNative), bad);
+        Probe<LineWordNative>(&lp_line_word_init, nameof(LineWordNative), bad);
         Probe<ObjectInfoNative>(&lp_object_info_init, nameof(ObjectInfoNative), bad);
         Probe<SnapNative>(&lp_snap_init, nameof(SnapNative), bad);
         Probe<PageViewportNative>(&lp_page_viewport_init, nameof(PageViewportNative), bad);

@@ -184,6 +184,10 @@ internal object Native {
     @JvmStatic external fun pageSnap(handle: Long, x: Double, y: Double, radius: Double, kinds: Int, out: DoubleArray): Int
     @JvmStatic external fun pageObjectAt(handle: Long, x: Double, y: Double, tolerance: Double, ints: IntArray, doubles: DoubleArray, strings: Array<String?>)
     @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)
+    @JvmStatic external fun pageLines(handle: Long, region: DoubleArray, resolution: Double, cancel: Long): Long
+    @JvmStatic external fun greyLines(grey: ByteArray, width: Int, height: Int, stride: Int): Long
+    @JvmStatic external fun linesData(handle: Long): DoubleArray
+    @JvmStatic external fun linesClose(handle: Long)
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int

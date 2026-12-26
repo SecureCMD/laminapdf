@@ -1056,6 +1056,32 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertThrowsError(try a.diff(with: b, options: DiffOptions(threshold: 0)))
     }
 
+    func testImageTextLines() throws {
+        let doc = try open(TestPDF.pages(["1 0 0 rg 0 0 300 400 re f"]))
+        XCTAssertTrue(try doc.page(0).imageTextLines().lines.isEmpty)
+        XCTAssertThrowsError(try doc.page(0).imageTextLines(resolution: 0))
+        var grey = Data(repeating: 230, count: 400 * 120)
+        for r in 0..<3 {  // baselines at rows 30, 65, 100; a space every sixth mark
+            var x = 10
+            for k in 0..<24 {
+                let h = k % 5 == 1 ? 18 : 12, wd = 2 + k % 3
+                for y in (30 + 35 * r - h)..<(30 + 35 * r) {
+                    grey.replaceSubrange(y * 400 + x ..< y * 400 + x + wd, with: repeatElement(20, count: wd))
+                }
+                x += wd + (k % 6 == 5 ? 12 : 3)
+            }
+        }
+        let t = try ImageTextLines(grey: grey, width: 400, height: 120, stride: 400)
+        XCTAssertEqual(t.lines.count, 3)
+        XCTAssertEqual(t.words.count, 12)
+        let line = t.lines[1]
+        XCTAssertEqual(line.firstWord, 4); XCTAssertEqual(line.wordCount, 4)
+        XCTAssertEqual(line.by0, 65, accuracy: 1); XCTAssertEqual(line.xHeight, 12, accuracy: 1)
+        XCTAssertEqual(t.words[4].line, 1)
+        XCTAssertThrowsError(try ImageTextLines(grey: grey, width: 400, height: 120, stride: 100))
+        XCTAssertThrowsError(try ImageTextLines(grey: grey.prefix(1000), width: 400, height: 120, stride: 400))
+    }
+
     func testLoader() throws {
         var big = "0 0 1 RG "
         var i = 0

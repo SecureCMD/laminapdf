@@ -137,6 +137,73 @@ public readonly record struct DiffRegion(double X0, double Y0, double X1, double
 public sealed record PageDiff(int Width, int Height, double Resolution, double X0, double Y1, double Dx, double Dy,
                               long Pixels, IReadOnlyList<DiffRegion> Regions, byte[] Mask);
 
+/// <summary>A line of text found in an image (<see cref="ImageTextLines"/>).</summary>
+/// <param name="Quad">Its ink, the bottom along the lowest descender, turned with the line.</param>
+/// <param name="Box">The box of its ink.</param>
+/// <param name="Bx0">The baseline's start (<paramref name="Bx0"/>, <paramref name="By0"/>), where the line starts.</param>
+/// <param name="By0">The baseline's start.</param>
+/// <param name="Bx1">The baseline's end (<paramref name="Bx1"/>, <paramref name="By1"/>), where the line ends.</param>
+/// <param name="By1">The baseline's end.</param>
+/// <param name="XHeight">Above the baseline.</param>
+/// <param name="FirstWord">Its first word in <see cref="ImageTextLines.Words"/>.</param>
+/// <param name="WordCount">Its words.</param>
+public readonly record struct ImageTextLine(Quad Quad, PageRect Box, double Bx0, double By0, double Bx1, double By1,
+                                            double XHeight, int FirstWord, int WordCount);
+
+/// <summary>A word of a line found in an image, with the index of its <paramref name="Line"/> in
+/// <see cref="ImageTextLines.Lines"/>.</summary>
+public readonly record struct ImageTextWord(Quad Quad, PageRect Box, int Line);
+
+/// <summary>The lines and words of text a page or an image shows, found from their shapes without recognising them
+/// (<see cref="PdfPage.ImageTextLines"/>, <see cref="FromGrey"/>): for scanned pages and other images of text.
+/// <see cref="Lines"/> top to bottom, then left to right; <see cref="Words"/> line by line, left to right.</summary>
+public sealed record ImageTextLines(IReadOnlyList<ImageTextLine> Lines, IReadOnlyList<ImageTextWord> Words)
+{
+    /// <summary>The lines and words of text in <paramref name="grey"/> pixels (0 black, 255 white),
+    /// <paramref name="width"/> x <paramref name="height"/>, rows <paramref name="stride"/> bytes apart, top to bottom.
+    /// Coordinates in pixels from the top left, y down; the quads' bottom edge has the larger y.</summary>
+    /// <exception cref="LeyendaException">A bad size, or fewer pixels than it needs (<see cref="Status.Argument"/>).</exception>
+    public static unsafe ImageTextLines FromGrey(ReadOnlySpan<byte> grey, int width, int height, int stride)
+    {
+        if (width < 1 || height < 1 || stride < width || (long)stride * (height - 1) + width > grey.Length)
+            throw new LeyendaException(Status.Argument, "the pixels are fewer than width, height and stride say");
+        IntPtr l;
+        fixed (byte* p = grey)
+            LeyendaException.Check(Native.lp_grey_lines(p, width, height, (nuint)stride, out l));
+        return Read(l);
+    }
+
+    /// <summary>Copies out and closes <paramref name="l"/>.</summary>
+    internal static ImageTextLines Read(IntPtr l)
+    {
+        try
+        {
+            var lines = new ImageTextLine[Native.lp_lines_count(l)];
+            for (int i = 0; i < lines.Length; ++i)
+            {
+                LineNative r = default;
+                Native.lp_line_init(ref r);
+                LeyendaException.Check(Native.lp_lines_get(l, i, ref r));
+                lines[i] = new ImageTextLine(Quad.From(r.quad), new PageRect(r.x0, r.y0, r.x1, r.y1), r.bx0, r.by0, r.bx1,
+                                             r.by1, r.x_height, r.first_word, r.words);
+            }
+            var words = new ImageTextWord[Native.lp_lines_word_count(l)];
+            for (int i = 0; i < words.Length; ++i)
+            {
+                LineWordNative r = default;
+                Native.lp_line_word_init(ref r);
+                LeyendaException.Check(Native.lp_lines_get_word(l, i, ref r));
+                words[i] = new ImageTextWord(Quad.From(r.quad), new PageRect(r.x0, r.y0, r.x1, r.y1), r.line);
+            }
+            return new ImageTextLines(lines, words);
+        }
+        finally
+        {
+            Native.lp_lines_close(l);
+        }
+    }
+}
+
 /// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
 public enum PageObjectKind
 {

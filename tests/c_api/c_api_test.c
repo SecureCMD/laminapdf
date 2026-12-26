@@ -299,6 +299,34 @@ int main(void) {
             lp_diff_close(df);
             CHECK(lp_page_diff(page, NULL, NULL, &df) == LP_ERR_ARGUMENT && df == NULL);
         }
+        {   /* text lines: none on this page (shapes only); three rows of letter-like marks in grey pixels */
+            lp_lines* ls = NULL;
+            lp_lines_options lo;
+            lp_line ln;
+            lp_line_word lw;
+            static unsigned char img[120 * 400];
+            int r, k, x, y;
+            lp_lines_options_init(&lo);
+            CHECK(lo.resolution == 2);
+            CHECK(lp_page_lines(page, &lo, &ls) == LP_OK && ls != NULL && lp_lines_count(ls) == 0);
+            lp_lines_close(ls);
+            memset(img, 230, sizeof img);
+            for (r = 0; r < 3; ++r) /* baselines at rows 30, 65, 100; strokes 2-4 px wide, 12 or 18 high */
+                for (k = 0, x = 10; k < 24; ++k) {
+                    int h = k % 5 == 1 ? 18 : 12, wd = 2 + k % 3;
+                    for (y = 30 + 35 * r - h; y < 30 + 35 * r; ++y) memset(img + y * 400 + x, 20, (size_t)wd);
+                    x += wd + (k % 6 == 5 ? 12 : 3); /* a space every sixth mark */
+                }
+            CHECK(lp_grey_lines(img, 400, 120, 400, &ls) == LP_OK && lp_lines_count(ls) == 3);
+            lp_line_init(&ln);
+            CHECK(lp_lines_get(ls, 1, &ln) == LP_OK && ln.words == 4 && ln.first_word == 4);
+            CHECK(ln.by0 > 64 && ln.by0 < 66 && ln.x_height > 11 && ln.x_height < 13);
+            lp_line_word_init(&lw);
+            CHECK(lp_lines_word_count(ls) == 12 && lp_lines_get_word(ls, 4, &lw) == LP_OK && lw.line == 1);
+            CHECK(lp_lines_get(ls, 3, &ln) == LP_ERR_ARGUMENT);
+            lp_lines_close(ls);
+            CHECK(lp_grey_lines(img, 400, 120, 100, &ls) == LP_ERR_ARGUMENT && ls == NULL);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];

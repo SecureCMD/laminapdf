@@ -874,6 +874,51 @@ LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query
                                              int first, int last, int context, lp_search_snippet_found found,
                                              void* user, lp_cancel* cancel);
 
+/* ---- text lines of images ---------------------------------------------------------------------------- */
+
+/* The lines and words of text a page shows as it is drawn, found from its shapes without recognising them:
+   for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
+   drawn (with the page's rotation), slanted by at most about 14 degrees. Deterministic. */
+typedef struct lp_lines lp_lines;
+
+typedef struct lp_lines_options {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the region looked at, page units; all 0 (default) for the whole crop box      */
+    double resolution;     /* pixels per page unit looked at; default 2 (144 dpi); at most 4096 pixels a side*/
+    lp_cancel* cancel;     /* optional                                                                      */
+} lp_lines_options;
+
+typedef struct lp_line {
+    uint32_t size;
+    lp_quad quad;            /* the line's ink, its bottom along the lowest descender, turned with the line */
+    double x0, y0, x1, y1;   /* the box of its ink                                                          */
+    double bx0, by0, bx1, by1; /* the baseline, from where the line starts to where it ends               */
+    double x_height;         /* above the baseline                                                          */
+    int first_word, words;   /* lp_lines_get_word                                                           */
+} lp_line;
+
+typedef struct lp_line_word {
+    uint32_t size;
+    lp_quad quad;
+    double x0, y0, x1, y1;
+    int line;
+} lp_line_word;
+
+LP_API void lp_lines_options_init(lp_lines_options* options);
+/* Coordinates in page units. options may be NULL. out is closed with lp_lines_close. */
+LP_API lp_status lp_page_lines(const lp_page* page, const lp_lines_options* options, lp_lines** out);
+/* The same for grey pixels (0 black, 255 white), width x height, rows 'stride' bytes apart, top to bottom:
+   coordinates in pixels from the top left, y down, the quads' bottom edge the larger y. */
+LP_API lp_status lp_grey_lines(const uint8_t* grey, int width, int height, size_t stride, lp_lines** out);
+LP_API void lp_lines_close(lp_lines* lines);
+/* Lines top to bottom, then left to right; words line by line, left to right. */
+LP_API int lp_lines_count(const lp_lines* lines);
+LP_API int lp_lines_word_count(const lp_lines* lines);
+LP_API void lp_line_init(lp_line* line);
+LP_API void lp_line_word_init(lp_line_word* word);
+LP_API lp_status lp_lines_get(const lp_lines* lines, int index, lp_line* out);
+LP_API lp_status lp_lines_get_word(const lp_lines* lines, int index, lp_line_word* out);
+
 /* ---- navigation ------------------------------------------------------------------------------------- */
 
 typedef enum lp_fit {

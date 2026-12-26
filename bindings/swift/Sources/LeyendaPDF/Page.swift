@@ -331,6 +331,31 @@ public final class Page: @unchecked Sendable {
         return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
     }
 
+    /// The lines and words of text the page shows as it is drawn, found from its shapes without recognising them:
+    /// for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
+    /// drawn (with its rotation), slanted by at most about 14 degrees. Page units.
+    /// - Parameters:
+    ///   - region: the part of the page looked at; nil for the whole crop box.
+    ///   - resolution: pixels per page unit looked at (2 = 144 dpi); at most 4096 pixels a side.
+    public func imageTextLines(region: PageRect? = nil, resolution: Double = 2,
+                               cancel: CancelToken? = nil) throws -> ImageTextLines {
+        var o = lp_lines_options()
+        lp_lines_options_init(&o)
+        if let region { o.x0 = region.x0; o.y0 = region.y0; o.x1 = region.x1; o.y1 = region.y1 }
+        o.resolution = resolution
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_lines(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        return try ImageTextLines(l)
+    }
+
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
                       display: DisplayProfile? = nil, cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }
@@ -375,3 +400,41 @@ extension Bitmap {
     }
 }
 #endif
+
+extension ImageTextLines {
+    /// The lines and words of text in grey pixels (0 black, 255 white), `width` x `height`, rows `stride` bytes
+    /// apart, top to bottom. Coordinates in pixels from the top left, y down; the quads' bottom edge has the
+    /// larger y.
+    public init(grey: Data, width: Int, height: Int, stride: Int) throws {
+        let w = try cInt(width, "width"), h = try cInt(height, "height")
+        guard width > 0, height > 0, stride >= width else { throw argumentError("bad image size") }
+        let (rows, o1) = stride.multipliedReportingOverflow(by: height - 1)
+        let (need, o2) = rows.addingReportingOverflow(width)
+        guard !o1, !o2, grey.count >= need else { throw argumentError("grey data too short") }
+        var out: OpaquePointer?
+        try grey.withUnsafeBytes { b in
+            try check(lp_grey_lines(b.baseAddress!.assumingMemoryBound(to: UInt8.self), w, h, stride, &out))
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        try self.init(l)
+    }
+
+    init(_ l: OpaquePointer) throws {
+        let lines = try (0..<lp_lines_count(l)).map { i -> Line in
+            var r = lp_line()
+            lp_line_init(&r)
+            try check(lp_lines_get(l, i, &r))
+            return Line(quad: Quad(r.quad), box: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1),
+                        bx0: r.bx0, by0: r.by0, bx1: r.bx1, by1: r.by1, xHeight: r.x_height,
+                        firstWord: Int(r.first_word), wordCount: Int(r.words))
+        }
+        let words = try (0..<lp_lines_word_count(l)).map { i -> Word in
+            var r = lp_line_word()
+            lp_line_word_init(&r)
+            try check(lp_lines_get_word(l, i, &r))
+            return Word(quad: Quad(r.quad), box: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1), line: Int(r.line))
+        }
+        self.init(lines: lines, words: words)
+    }
+}

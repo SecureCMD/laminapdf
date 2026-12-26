@@ -1283,3 +1283,33 @@ public struct PageDiff: Sendable, Equatable {
     public let mask: Data
 }
 
+/// The lines and words of text a page or an image shows, found from their shapes without recognising them
+/// (`Page.imageTextLines(region:resolution:cancel:)`, `init(grey:width:height:stride:)`): for scanned pages and
+/// other images of text. Lines top to bottom, then left to right; words line by line, left to right.
+public struct ImageTextLines: Sendable, Equatable {
+    /// A line of text.
+    public struct Line: Sendable, Equatable {
+        /// Its ink, the bottom along the lowest descender, turned with the line.
+        public let quad: Quad
+        /// The box of its ink.
+        public let box: PageRect
+        /// The baseline, from where the line starts (bx0, by0) to where it ends (bx1, by1).
+        public let bx0, by0, bx1, by1: Double
+        /// Above the baseline.
+        public let xHeight: Double
+        /// Its words: `words[firstWord ..< firstWord + wordCount]`.
+        public let firstWord, wordCount: Int
+    }
+
+    /// A word of a line.
+    public struct Word: Sendable, Equatable {
+        public let quad: Quad
+        public let box: PageRect
+        /// The index of its line in `lines`.
+        public let line: Int
+    }
+
+    public let lines: [Line]
+    public let words: [Word]
+}
+

@@ -2625,6 +2625,97 @@ JNIEXPORT void FN(pageContentBox)(JNIEnv* env, jclass cls, jlong h, jdouble reso
     (*env)->SetDoubleArrayRegion(env, out, 0, 4, r);
 }
 
+/* region: x0, y0, x1, y1 (all 0: the crop box). */
+JNIEXPORT jlong FN(pageLines)(JNIEnv* env, jclass cls, jlong h, jdoubleArray region, jdouble resolution,
+                              jlong cancel) {
+    lp_lines_options o;
+    lp_lines* l = NULL;
+    lp_status s;
+    jdouble r[4];
+    (void)cls;
+    if ((*env)->GetArrayLength(env, region) != 4) {
+        throw_status(env, LP_ERR_ARGUMENT);
+        return 0;
+    }
+    (*env)->GetDoubleArrayRegion(env, region, 0, 4, r);
+    lp_lines_options_init(&o);
+    o.x0 = r[0], o.y0 = r[1], o.x1 = r[2], o.y1 = r[3];
+    o.resolution = resolution;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_lines(PTR(const lp_page, h), &o, &l);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)l;
+}
+
+JNIEXPORT jlong FN(greyLines)(JNIEnv* env, jclass cls, jbyteArray grey, jint width, jint height, jint stride) {
+    lp_lines* l = NULL;
+    lp_status s;
+    jbyte* px;
+    (void)cls;
+    if (width < 1 || height < 1 || stride < width ||
+        (jlong)stride * (height - 1) + width > (jlong)(*env)->GetArrayLength(env, grey)) {
+        throw_message(env, LP_ERR_ARGUMENT, "the pixels are fewer than width, height and stride say");
+        return 0;
+    }
+    px = (*env)->GetByteArrayElements(env, grey, NULL);
+    if (!px) return 0;
+    s = lp_grey_lines((const uint8_t*)px, width, height, (size_t)stride, &l);
+    (*env)->ReleaseByteArrayElements(env, grey, px, JNI_ABORT);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)l;
+}
+
+/* line count, word count; per line quad (8), x0, y0, x1, y1, bx0, by0, bx1, by1, x_height, first_word, words;
+   per word quad (8), x0, y0, x1, y1, line. */
+JNIEXPORT jdoubleArray FN(linesData)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_lines* l = PTR(const lp_lines, h);
+    const int n = lp_lines_count(l), m = lp_lines_word_count(l);
+    jdoubleArray out;
+    jsize at = 2;
+    int k;
+    (void)cls;
+    out = (*env)->NewDoubleArray(env, 2 + 19 * n + 13 * m);
+    if (!out) return NULL;
+    {
+        const jdouble v[2] = {n, m};
+        (*env)->SetDoubleArrayRegion(env, out, 0, 2, v);
+    }
+    for (k = 0; k < n; ++k, at += 19) {
+        lp_line r;
+        lp_line_init(&r);
+        lp_lines_get(l, k, &r);
+        {
+            const jdouble v[19] = {r.quad.x0, r.quad.y0, r.quad.x1, r.quad.y1, r.quad.x2, r.quad.y2,
+                                   r.quad.x3, r.quad.y3, r.x0, r.y0, r.x1, r.y1, r.bx0, r.by0, r.bx1, r.by1,
+                                   r.x_height, r.first_word, r.words};
+            (*env)->SetDoubleArrayRegion(env, out, at, 19, v);
+        }
+    }
+    for (k = 0; k < m; ++k, at += 13) {
+        lp_line_word w;
+        lp_line_word_init(&w);
+        lp_lines_get_word(l, k, &w);
+        {
+            const jdouble v[13] = {w.quad.x0, w.quad.y0, w.quad.x1, w.quad.y1, w.quad.x2, w.quad.y2,
+                                   w.quad.x3, w.quad.y3, w.x0, w.y0, w.x1, w.y1, w.line};
+            (*env)->SetDoubleArrayRegion(env, out, at, 13, v);
+        }
+    }
+    return out;
+}
+
+JNIEXPORT void FN(linesClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_lines_close(PTR(lp_lines, h));
+}
+
 JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;

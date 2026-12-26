@@ -206,6 +206,30 @@ public sealed class PdfPage : IDisposable
         return new PageRect(r[0], r[1], r[2], r[3]);
     }
 
+    /// <summary>
+    /// The lines and words of text the page shows as it is drawn, found from its shapes without recognising them: for
+    /// scanned pages and other images of text. Dark text on a light ground; lines running across the page as drawn
+    /// (with its rotation), slanted by at most about 14 degrees. Page units. <paramref name="region"/> is the part of
+    /// the page looked at (null: the whole crop box); <paramref name="resolution"/> is in pixels per page unit
+    /// (2 = 144 dpi), at most 4096 pixels a side.
+    /// </summary>
+    /// <exception cref="LeyendaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public ImageTextLines ImageTextLines(PageRect? region = null, double resolution = 2, CancelToken? cancel = null)
+    {
+        LinesOptionsNative o = default;
+        Native.lp_lines_options_init(ref o);
+        if (region is { } r) (o.x0, o.y0, o.x1, o.y1) = (r.X0, r.Y0, r.X1, r.Y1);
+        o.resolution = resolution;
+        IntPtr l;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_lines(Handle, ref o, out l));
+        }
+        GC.KeepAlive(this);
+        return LeyendaPdf.ImageTextLines.Read(l);
+    }
+
     /// <summary>Content that damage in the file kept from being read completely, from loading and from every render so
     /// far: the page is drawn without it.</summary>
     public PageProblems Problems => (PageProblems)Native.lp_page_problems(Handle);

@@ -1362,6 +1362,21 @@ TEST_CASE("render: a non-embedded CID font draws the scripts its substitute lack
     CHECK(ink > 100);
 }
 
+TEST_CASE("render: colours premultiplied against a soft mask's Matte are taken back out") {
+    // Red under a half alpha, stored premultiplied against black (128 0 0): drawn over white it is red at half,
+    // not dark red at half.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /SMask 6 0 R",
+                                      std::string("\xff\x00\x00\x80\x00\x00", 6));
+    const std::string mask = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray "
+                                       "/BitsPerComponent 8 /Matte [0 0 0]",
+                                       std::string("\xff\x80", 2));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img, mask}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 0, 0, 8));
+    CHECK(near(r.at(75, 50), 255, 127, 127, 10));
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

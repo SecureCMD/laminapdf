@@ -620,6 +620,34 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
         if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
+        // /Matte: the colours were premultiplied by the mask against this colour (ISO 32000-1 11.6.5.3),
+        // c' = m + a (c - m); taken back out once the alpha is known.
+        bool matte = false;
+        uint32_t mrgb = 0;
+        if (!explicitMask)
+            if (const Obj* mo = ms->dict->get("Matte")) {
+                const Obj ma = doc.resolve(*mo);
+                if (ma.t == ObjType::Arr && int(ma.a->v.size()) == cs->comps && cs->comps <= 32) {
+                    float v[32];
+                    for (int i = 0; i < cs->comps; ++i) v[i] = float(doc.resolve(ma.a->v[size_t(i)]).num(0));
+                    mrgb = color_->toRGBA(cs, v);
+                    matte = true;
+                }
+            }
+        auto setAlpha = [&](uint32_t& q, uint32_t a) {
+            const uint32_t na = (q >> 24) * a / 255;
+            if (matte && a < 255) {
+                uint32_t rgb = 0;
+                for (int k = 0; k < 24; k += 8) {
+                    const int m = int(mrgb >> k & 0xff), c = int(q >> k & 0xff);
+                    const int u = a ? std::clamp(m + ((c - m) * 255 + int(a) / 2) / int(a), 0, 255) : m;
+                    rgb |= uint32_t(u) << k;
+                }
+                q = rgb | (na << 24);
+            } else {
+                q = (q & 0x00ffffffu) | (na << 24);
+            }
+        };
         auto maskAt = [&](int mx, int my) {
             uint32_t m = ml.px[size_t(my) * ml.w + mx];
             return explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
@@ -641,8 +669,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                     }
                     const uint32_t cnt = uint32_t((sy1 - sy0) * (sx1 - sx0));
                     const uint32_t a = (sum + cnt / 2) / cnt;
-                    uint32_t& q = px[size_t(y) * out.w + x];
-                    q = (q & 0x00ffffffu) | (((q >> 24) * a / 255) << 24);
+                    setAlpha(px[size_t(y) * out.w + x], a);
                 }
             }
             return;
@@ -653,8 +680,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 int mx = std::min(ml.w - 1, int((x + 0.5f) * ml.w / out.w));
                 uint32_t m = ml.px[size_t(my) * ml.w + mx];
                 uint32_t a = explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
-                uint32_t& p = px[size_t(y) * out.w + x];
-                p = (p & 0x00ffffffu) | (((p >> 24) * a / 255) << 24);
+                setAlpha(px[size_t(y) * out.w + x], a);
             }
         }
     };

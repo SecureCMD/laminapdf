@@ -649,10 +649,19 @@ void measureChords(GlyphOutline& g) {
 
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY) {
     FT_Face f = FT_Face(faceOf(gid));
-    if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
+    float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
+    if (FT_IS_TRICKY(f) && f->units_per_EM) {
+        // Glyphs that their instructions assemble (parts placed by hinting): loaded unscaled they come apart.
+        // Hinted at one font unit a pixel instead, in 26.6 units.
+        if (FT_Set_Pixel_Sizes(f, f->units_per_EM, f->units_per_EM) != 0 ||
+            FT_Load_Glyph(f, gid, FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT) != 0)
+            return;
+        upem *= 64.f;
+    } else if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) {
+        return;
+    }
     if (f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
     FT_Outline_Funcs fn{moveTo, lineTo, conicTo, cubicTo, 0, 0};
-    float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
     Decomp d{&out, 1.f / upem, sx};
     d.dx = dx;
     if (fitY) {  // the glyph's vertical extent mapped onto [fitY[0], fitY[1]] em

@@ -3054,3 +3054,31 @@ TEST_CASE("render: a caret without an appearance needs its colour") {
     CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [0 0 100 100] >>") == 0);
     CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [40 40 60 60] /C [0 0 1] >>") > 20);
 }
+
+TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unless they interpolate") {
+    // A 4 x 4 checkerboard (rows 0xA0 / 0x50) drawn 25 px per sample, as a mask, as a 1-bit image, and turned
+    // a little: within the samples, more than a pixel from their edges, only black or white.
+    const std::string bits("\xA0\x50\xA0\x50", 4);
+    auto draw = [&](const std::string& ctm, const std::string& dict) {
+        return render(onePage("q " + ctm + " cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 " + dict, bits)}));
+    };
+    auto midTones = [](const Rendered& r, bool aligned) {
+        int n = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) {
+                const int ex = x % 25, ey = y % 25;
+                if (aligned && (ex < 2 || ex > 22 || ey < 2 || ey > 22)) continue;  // near a sample edge
+                const uint32_t v = R(r.at(x, y));
+                n += v > 8 && v < 247;
+            }
+        return n;
+    };
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true"), true) == 0);
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ColorSpace /DeviceGray /BitsPerComponent 1"), true) == 0);
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true /Interpolate true"), true) > 1000);
+    // Turned: edges are no longer on the pixel grid, but the blend still spans about one pixel per edge.
+    const Rendered turned = draw("99.5 10 -10 99.5 5 -5", "/ImageMask true");
+    CHECK(midTones(turned, false) < 900);
+    CHECK(midTones(draw("99.5 10 -10 99.5 5 -5", "/ImageMask true /Interpolate true"), false) > 2 * midTones(turned, false));
+}

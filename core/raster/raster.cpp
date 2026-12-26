@@ -1536,10 +1536,11 @@ private:
         const ShadeSampler* shade = stencil && p.fillShade ? prepShade(p.fillShade, M) : nullptr;
         if (stencil && p.fillShade && (!shade || !ensureTile())) return;
         if (src && !shade && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
-            imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk, !tiled && L->opaque);
+            imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk, !tiled && L->opaque, ie.crisp);
             st.imagesDrawn++;
             return;
         }
+        const double crispU = std::hypot(IM.a, IM.b) / lw, crispV = std::hypot(IM.c, IM.d) / lh;
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             double dy = y + 0.5 - IM.f;
@@ -1549,6 +1550,7 @@ private:
                 float sx = float(u * lw - 0.5), sy = float((1 - v) * lh - 0.5);
                 int ix = ifloor(sx), iy = ifloor(sy);
                 float fx = sx - ix, fy = sy - iy;
+                if (ie.crisp) fx = float(sharpen(fx, crispU)), fy = float(sharpen(fy, crispV));
                 int ix0 = std::clamp(ix, 0, lw - 1), ix1 = std::clamp(ix + 1, 0, lw - 1);
                 int iy0 = std::clamp(iy, 0, lh - 1), iy1 = std::clamp(iy + 1, 0, lh - 1);
                 uint32_t q00, q10, q01, q11;
@@ -1580,10 +1582,16 @@ private:
         st.imagesDrawn++;
     }
 
+    // The fraction between two samples, for a crisp image enlarged 'mag' times: the samples' common edge lies at
+    // fraction 0.5, and only the pixel it crosses blends them (by how much of it lies on each side).
+    static double sharpen(double f, double mag) {
+        return mag > 1 ? std::clamp((f - 0.5) * mag + 0.5, 0.0, 1.0) : f;
+    }
+
     // Axis-aligned or 90-degree-rotated image: the source address of a device pixel is
     // rowPart(y) + colPart(x), each with its own fraction, so both are tabulated once.
     void imageAxisAligned(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int x1, int y1,
-                          bool stencil, uint32_t fill, float galpha, const uint8_t* mk, bool opaque) {
+                          bool stencil, uint32_t fill, float galpha, const uint8_t* mk, bool opaque, bool crisp = false) {
         const bool swap = IM.a == 0 && IM.d == 0;  // x drives v (source rows), y drives u (source columns)
         // non-swap: u = (x + .5 - e) / a, v = (y + .5 - f) / d;  swap: v = (x + .5 - e) / c, u = (y + .5 - f) / b
         {
@@ -1597,12 +1605,18 @@ private:
                 return;
             }
         }
+        // Device pixels per sample along the columns (u) and the rows (v): enlarged crisp images keep sharp
+        // sample edges, the blend between two samples squeezed into the pixel their edge crosses.
+        const double magU = swap ? std::fabs(IM.b) / lw : std::fabs(IM.a) / lw;
+        const double magV = swap ? std::fabs(IM.c) / lh : std::fabs(IM.d) / lh;
         // sample grid: sx = u*lw - .5 (columns), sy = (1 - v)*lh - .5 (rows)
         auto axis = [&](double t, bool isV, int32_t& o0, int32_t& o1, uint32_t& f) -> bool {
             if (t < 0 || t >= 1) return false;
             double sc = isV ? (1 - t) * lh - 0.5 : t * lw - 0.5;
             int i = ifloor(sc);
-            f = uint32_t((sc - i) * 256.0);
+            double fr = sc - i;
+            if (crisp) fr = sharpen(fr, isV ? magV : magU);
+            f = uint32_t(fr * 256.0);
             int lim = isV ? lh - 1 : lw - 1, mul = isV ? lw : 1;
             o0 = std::clamp(i, 0, lim) * mul;
             o1 = std::clamp(i + 1, 0, lim) * mul;

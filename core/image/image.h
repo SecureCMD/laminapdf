@@ -19,6 +19,7 @@ struct ImageLevel {
     float scale = 1;            // relative to the native sample grid
     int from = 1;               // the 1/denom decode this level is, or was halved from
     bool mip = false;           // halved from that decode
+    bool halved = false;        // a decode whose halvings have been made (on first use smaller than it)
     std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
     mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };

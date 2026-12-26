@@ -4133,6 +4133,14 @@ private:
         std::vector<Box> boxes;
         std::vector<uint8_t> cand(bin.size(), 0);
         std::vector<uint8_t> clipRect;  // per open clip: rectangular
+        // Per open clip: the device box nothing drawn inside it leaves (its geometry's box within its parent's).
+        std::vector<DevBox> clipBound{DevBox{-1e30f, -1e30f, 1e30f, 1e30f}};
+        auto add = [&](Box b) {
+            const DevBox& cb = clipBound.back();
+            b.x0 = std::max(b.x0, cb.x0), b.y0 = std::max(b.y0, cb.y0);
+            b.x1 = std::min(b.x1, cb.x1), b.y1 = std::min(b.y1, cb.y1);
+            if (b.x0 <= b.x1 && b.y0 <= b.y1) boxes.push_back(b);
+        };
         int nonRect = 0;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
@@ -4141,12 +4149,20 @@ private:
                 const bool rect = !(c.flags & kSoftMask) && rectClip(d, c, M, r);
                 clipRect.push_back(rect ? 1 : 0);
                 nonRect += rect ? 0 : 1;
+                DevBox cb = clipBound.back();
+                if (!(c.flags & kSoftMask) && validBox(d.box(c))) {
+                    const DevBox g = xfBox(M, d.box(c));
+                    if (g.x0 == g.x0 && g.x1 == g.x1 && g.y0 == g.y0 && g.y1 == g.y1)
+                        cb = DevBox{std::max(cb.x0, g.x0), std::max(cb.y0, g.y0), std::min(cb.x1, g.x1), std::min(cb.y1, g.y1)};
+                }
+                clipBound.push_back(cb);
                 continue;
             }
             if (c.op == Op::ClipPop) {
                 if (!clipRect.empty()) {
                     nonRect -= clipRect.back() ? 0 : 1;
                     clipRect.pop_back();
+                    if (clipBound.size() > 1) clipBound.pop_back();
                 }
                 continue;
             }
@@ -4163,27 +4179,34 @@ private:
                 float b[4];
                 if (glyphInkBox(d, c, M, b)) {
                     cand[k] = 1;
-                    if (b[0] <= b[2]) boxes.push_back({ki, b[0], b[1], b[2], b[3], true});
+                    if (b[0] <= b[2]) add({ki, b[0], b[1], b[2], b[3], true});
                     continue;
                 }
             }
             float r[4];
             if (c.op == Op::Path && plainPaint && fill && (p->fill >> 24) == 255 && nonRect == 0 && rectBox(d, c, M, r)) {
                 cand[k] = 1;  // inside, opaque and whole: what was there is gone, regions and all
-                boxes.push_back({ki, r[0], r[1], r[0], r[3], false});
-                boxes.push_back({ki, r[2], r[1], r[2], r[3], false});
-                boxes.push_back({ki, r[0], r[1], r[2], r[1], false});
-                boxes.push_back({ki, r[0], r[3], r[2], r[3], false});
+                add({ki, r[0], r[1], r[0], r[3], false});
+                add({ki, r[2], r[1], r[2], r[3], false});
+                add({ki, r[0], r[1], r[2], r[1], false});
+                add({ki, r[0], r[3], r[2], r[3], false});
                 continue;
             }
             if (!validBox(d.box(c))) return;  // anywhere: nothing is known alone
             float pad = 0;
             if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * std::max(1.f, strokeReach(*p));
             if (!(pad < 1e6f)) return;
-            const DevBox bx = xfBox(M, d.box(c));
+            DevBox bx = xfBox(M, d.box(c));
             if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return;
+            if (c.op == Op::Instance && c.a < d.mats.size()) {  // a form reaches only as far as what it draws
+                const std::array<float, 4>& ib = inkOf(c.b, 0);
+                if (!(ib[0] <= ib[2])) continue;  // draws nothing
+                const DevBox ix = xfBox(d.mats[c.a].mul(M), ib.data());
+                if (ix.x0 == ix.x0 && ix.x1 == ix.x1 && ix.y0 == ix.y0 && ix.y1 == ix.y1)
+                    bx = DevBox{std::max(bx.x0, ix.x0), std::max(bx.y0, ix.y0), std::min(bx.x1, ix.x1), std::min(bx.y1, ix.y1)};
+            }
             if (c.op == Op::Path && plainPaint && nonRect == 0) cand[k] = 1;
-            boxes.push_back({ki, bx.x0 - pad, bx.y0 - pad, bx.x1 + pad, bx.y1 + pad, false});
+            add({ki, bx.x0 - pad, bx.y0 - pad, bx.x1 + pad, bx.y1 + pad, false});
         }
         // The band pixels a box may reach: those it touches, and one beyond on every side unless exact.
         struct Px { int x0, r0, x1, r1; };
@@ -4218,6 +4241,38 @@ private:
             if (!shared[size_t(b.k)]) cells(b, [&](int32_t& o) { if (o != b.k) shared[size_t(b.k)] = 1; });
         for (size_t k = 0; k < bin.size(); ++k) lone_[k] = cand[k] && !shared[k];
     }
+    // The box, in its own space, of what a display list draws: the union of its drawing commands' boxes (empty:
+    // x0 > x1; everywhere when one of them has none). Kept per list.
+    const std::array<float, 4>& inkOf(uint32_t dl, int depth) {
+        static constexpr std::array<float, 4> kAll{-1e30f, -1e30f, 1e30f, 1e30f};
+        if (dl >= pd_.dls.size() || depth > 16) return kAll;
+        if (inkMemo_.size() < pd_.dls.size()) inkMemo_.resize(pd_.dls.size());
+        auto& m = inkMemo_[dl];
+        if (m.first) return m.second;
+        std::array<float, 4> u{1e30f, 1e30f, -1e30f, -1e30f};
+        const DL& d = pd_.dls[dl];
+        for (const Cmd& c : d.cmds) {
+            if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading)
+                continue;
+            Box b = d.box(c);
+            if (!validBox(b.v)) { u = kAll; break; }
+            if (c.op == Op::Instance && c.a < d.mats.size()) {
+                const std::array<float, 4>& ib = inkOf(c.b, depth + 1);
+                if (!(ib[0] <= ib[2])) continue;
+                if (ib != kAll) {
+                    const DevBox t = xfBox(d.mats[c.a], ib.data());
+                    b.v[0] = std::max(b.v[0], t.x0), b.v[1] = std::max(b.v[1], t.y0);
+                    b.v[2] = std::min(b.v[2], t.x1), b.v[3] = std::min(b.v[3], t.y1);
+                    if (!(b.v[0] <= b.v[2] && b.v[1] <= b.v[3])) continue;
+                }
+            }
+            u = {std::min(u[0], b.v[0]), std::min(u[1], b.v[1]), std::max(u[2], b.v[2]), std::max(u[3], b.v[3])};
+        }
+        m = {true, u};
+        return m.second;
+    }
+    std::vector<std::pair<bool, std::array<float, 4>>> inkMemo_;
+
     // The device box of the ink of a run of glyphs (empty: x0 > x1), from their outlines' boxes.
     bool glyphInkBox(const DL& d, const Cmd& c, const Mat& M, float b[4]) {
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;

@@ -2831,3 +2831,14 @@ TEST_CASE("render: a glyph reaching far beyond an em from its origin is drawn wh
         CHECK(near(r.at(25, 25), 255, 255, 255, 3));
     }
 }
+
+TEST_CASE("render: malformed operands skip their operator") {
+    // c with two numbers is skipped (no curve to the origin); m with four uses the last two; "0.5.9" is one
+    // malformed number (0.5), not two operands for the next operator.
+    Rendered r = render(onePage("0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
+                                "0 1 0 rg 0 0 1 RG 20 20 m 1 2 3 4 5 6 7 8 30 30 l 40 x 20 l S"));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 25), 128, 128, 128, 3));   // the grey rectangle
+    CHECK(near(r.at(5, 95), 255, 255, 255, 3));    // nothing drawn towards the origin
+    CHECK(near(r.at(50, 50), 255, 255, 255, 3));
+}

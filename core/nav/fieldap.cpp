@@ -346,7 +346,7 @@ FieldLook widgetLook(Document& doc, const Dict* w, const FormField& f, int& rota
     if (const Dict* mk = doc.dictOf(w->get("MK") ? *w->get("MK") : Obj())) {
         if (const Obj* bg = mk->get("BG")) l.hasBackground = colour(*bg, l.background);
         if (const Obj* bc = mk->get("BC")) l.hasBorder = colour(*bc, l.border);
-        if (const Obj* ro = mk->get("R")) rotation = ((int(doc.resolve(*ro).num()) / 90 % 4) + 4) % 4 * 90;
+        if (const Obj* ro = mk->get("R")) rotation = ((toInt(doc.resolve(*ro).num()) / 90 % 4) + 4) % 4 * 90;
     }
     l.borderWidth = 1;
     if (const Dict* bs = doc.dictOf(w->get("BS") ? *w->get("BS") : Obj())) {

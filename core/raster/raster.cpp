@@ -881,7 +881,7 @@ private:
             float da = a1 - a0;
             while (da > 3.14159265f) da -= 6.2831853f;
             while (da < -3.14159265f) da += 6.2831853f;
-            int segs = std::min(32, int(std::fabs(da) * std::sqrt(hw) * 0.8f));
+            int segs = int(std::min(32.f, std::fabs(da) * std::sqrt(hw) * 0.8f));  // NaN and huge widths: 32
             if (segs >= 2) {
                 Pt f[34];
                 f[0] = p;

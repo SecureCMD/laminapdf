@@ -968,6 +968,7 @@ TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",
         "Q Q Q Q 0 g 0 0 10 10 re f",
+        "1e30 w 1 j 10 10 m 50 90 l 90 10 l S 3e38 w 10 10 m 50 50 l 90 12 l S",
         "1e308 1e308 1e308 1e308 re f 0 0 m 1e38 -1e38 l S",
         "0 0 0 0 0 0 cm 0 g 0 0 100 100 re f",
         "BT /F9 12 Tf (no font) Tj ET /X9 Do /Sh9 sh /GS9 gs",
@@ -1333,6 +1334,16 @@ TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh sto
     CHECK(plain.ok && flate.ok);
     CHECK(plain.pd.dropped == 0);
     CHECK(plain.px == flate.px);
+}
+
+TEST_CASE("render: mesh shadings with out-of-range integers draw nothing and do not fail") {
+    for (const char* rows : {"1e300", "-1e300", "4294967296", "3"}) {
+        const std::string dict = std::string("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 1e40 "
+                                             "/BitsPerComponent 8 /VerticesPerRow ") + rows +
+                                 " /Decode [0 100 0 100 0 1 0 1 0 1]";
+        Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {streamObj(dict, std::string(64, 'x'))}));
+        CHECK(r.ok);
+    }
 }
 
 TEST_CASE("render: blend modes see an unpainted page as transparent") {

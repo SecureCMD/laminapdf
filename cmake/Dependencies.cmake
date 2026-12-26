@@ -224,6 +224,35 @@ FetchContent_Declare(liberation_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
+# Fetches one file to 'dest', trying each URL in turn (a pause between tries) until one gives the expected
+# SHA-256; a file already there with that hash is kept. Sets 'out' to TRUE or FALSE.
+function(leyenda_fetch_file out dest hash)
+  set(_have "")
+  if(EXISTS ${dest})
+    file(SHA256 ${dest} _have)
+  endif()
+  set(_first ON)
+  foreach(_u IN LISTS ARGN)
+    if(_have STREQUAL hash)
+      break()
+    endif()
+    if(NOT _first)
+      execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 3)
+    endif()
+    set(_first OFF)
+    file(DOWNLOAD ${_u} ${dest} TIMEOUT 120 INACTIVITY_TIMEOUT 30 STATUS _st)
+    list(GET _st 0 _code)
+    set(_have "")
+    if(_code EQUAL 0)
+      file(SHA256 ${dest} _have)
+    endif()
+  endforeach()
+  if(_have STREQUAL hash)
+    set(${out} TRUE PARENT_SCOPE)
+  else()
+    set(${out} FALSE PARENT_SCOPE)
+  endif()
+endfunction()
 # TeX Gyre Termes, Heros and Heros Cn (GUST Font License, an LPPL 1.3c instance): substitutes shaped like
 # Times and Helvetica; TeX Gyre Termes Math: the mathematical symbols of a non-embedded Symbol font. Data only.
 # Each file comes from CTAN, checked against its hash; if any is missing, from the foundry's archives.
@@ -251,23 +280,14 @@ foreach(_i RANGE 0 ${_tg_last} 2)
   list(GET _tg_files ${_i} _f)
   list(GET _tg_files ${_j} _h)
   if(_f STREQUAL "texgyretermes-math.otf")
-    set(_u https://mirrors.ctan.org/fonts/tex-gyre-math/opentype/${_f})
+    set(_p fonts/tex-gyre-math/opentype/${_f})
   else()
-    set(_u https://mirrors.ctan.org/fonts/tex-gyre/opentype/${_f})
+    set(_p fonts/tex-gyre/opentype/${_f})
   endif()
-  set(_have "")
-  if(EXISTS ${_tg_dir}/${_f})
-    file(SHA256 ${_tg_dir}/${_f} _have)
-  endif()
-  if(NOT _have STREQUAL _h)
-    file(DOWNLOAD ${_u} ${_tg_dir}/${_f} TIMEOUT 120 INACTIVITY_TIMEOUT 30 STATUS _st)
-    list(GET _st 0 _code)
-    set(_have "")
-    if(_code EQUAL 0)
-      file(SHA256 ${_tg_dir}/${_f} _have)
-    endif()
-  endif()
-  if(_have STREQUAL _h)
+  # The CTAN redirector picks a mirror per request; then two fixed mirrors.
+  leyenda_fetch_file(_got ${_tg_dir}/${_f} ${_h} https://mirrors.ctan.org/${_p} https://mirrors.ctan.org/${_p}
+    https://mirrors.ctan.org/${_p} https://ftp.math.utah.edu/pub/ctan/tex-archive/${_p} https://mirror.init7.net/ctan/${_p})
+  if(_got)
     list(APPEND _tg_paths ${_tg_dir}/${_f})
   else()
     set(_tg_ok OFF)
@@ -294,12 +314,19 @@ endif()
 # ZapfDingbats, the second for the few the first lacks. Data only.
 set(_noto_ofl https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl)
 set(_noto_dir ${CMAKE_BINARY_DIR}/_deps/noto-symbols)
-file(DOWNLOAD ${_noto_ofl}/notosanssymbols2/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
-  EXPECTED_HASH SHA256=7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21)
-file(DOWNLOAD "${_noto_ofl}/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf" ${_noto_dir}/NotoSansSymbols-Regular.ttf
-  EXPECTED_HASH SHA256=f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7)
-file(DOWNLOAD ${_noto_ofl}/notosanssymbols2/OFL.txt ${_noto_dir}/NotoSansSymbols-OFL.txt
-  EXPECTED_HASH SHA256=b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0)
+set(_noto_raw https://github.com/google/fonts/raw/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl)
+foreach(_n "notosanssymbols2/NotoSansSymbols2-Regular.ttf;NotoSansSymbols2-Regular.ttf;7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21"
+           "notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf;NotoSansSymbols-Regular.ttf;f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7"
+           "notosanssymbols2/OFL.txt;NotoSansSymbols-OFL.txt;b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0")
+  list(GET _n 0 _src)
+  list(GET _n 1 _dst)
+  list(GET _n 2 _h)
+  leyenda_fetch_file(_got ${_noto_dir}/${_dst} ${_h} ${_noto_ofl}/${_src} ${_noto_ofl}/${_src} ${_noto_raw}/${_src}
+    ${_noto_ofl}/${_src})
+  if(NOT _got)
+    message(FATAL_ERROR "Could not download ${_src} with the expected hash")
+  endif()
+endforeach()
 # The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
 set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
 file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE

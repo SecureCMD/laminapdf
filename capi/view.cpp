@@ -292,6 +292,7 @@ uint64_t diskKey(lp_view* v, const Key& k, int fullW, int fullH) {
     h.add(v->paramsSalt);
     h.add(k.page);
     h.add(k.level);
+    if (k.level == LP_VIEW_PREVIEW) h.add(uint32_t(2));  // how previews are drawn: thin lines by coverage
     h.add(k.tx);
     h.add(k.ty);
     h.add(fullW);
@@ -444,6 +445,9 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         slot = slotFor(v, key.page, dropped);
         tileGeometry(v, key, &px, &py, &pw, &ph, &fw, &fh, &where);
         params = v->params;
+        // A preview is shown enlarged: lines thinner than one of its pixels get their share of it, as on the
+        // screen, instead of a whole pixel that the enlargement turns into a bar.
+        if (preview) params.thin_lines = 1;
         display = v->display;  // alive while this tile is drawn
         active = v->active;
         box = boxOf(v, key.page);

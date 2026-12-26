@@ -645,3 +645,28 @@ TEST_CASE("repair report: hostile files cost time and memory in proportion to th
         CHECK(!r.opened);  // the password check fails, quickly
     }
 }
+
+TEST_CASE("repair report: the last trailer in the file wins, classic or cross-reference stream") {
+    const std::string page = "/Type /Page /MediaBox [0 0 100 100] /Contents 9 0 R";
+    const std::vector<std::pair<int, std::string>> objs = {
+        {1, "<< /Type /Catalog /Pages 2 0 R >>"},  // one page
+        {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+        {3, "<< " + page + " /Parent 2 0 R >>"},
+        {5, "<< /Type /Catalog /Pages 6 0 R >>"},  // two pages
+        {6, "<< /Type /Pages /Kids [7 0 R 8 0 R] /Count 2 >>"},
+        {7, "<< " + page + " /Parent 6 0 R >>"},
+        {8, "<< " + page + " /Parent 6 0 R >>"},
+        {9, streamObj("", "0 0 10 10 re f")}};
+    const std::string stream = "20 0 obj\n" + streamObj("/Type /XRef /Size 21 /W [1 2 1] /Root 1 0 R", "") + "\nendobj\n";
+    const std::string trailer = "trailer\n<< /Size 21 /Root 5 0 R >>\n";
+    {  // an older cross-reference stream, then the classic trailer of a later update
+        const Report r = inspect(bareObjects(objs) + stream + trailer + "startxref\n999999\n%%EOF\n");
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 2);
+    }
+    {  // a classic trailer, then the cross-reference stream of a later update
+        const Report r = inspect(bareObjects(objs) + trailer + stream + "startxref\n999999\n%%EOF\n");
+        CHECK(r.opened);
+        CHECK_EQ(r.pages, 1);
+    }
+}

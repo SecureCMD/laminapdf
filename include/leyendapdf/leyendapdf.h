@@ -467,6 +467,7 @@ typedef struct lp_render_params {
                           /* A view keeps its own reference: the profile may be destroyed after the call. */
     int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
                           /* do on press (pages that set no overprint are drawn as usual either way)        */
+    int jpx_decode;       /* LP_JPX_DECODE_*: whether JPEG 2000 images apply their Decode array            */
 } lp_render_params;
 
 enum {
@@ -483,6 +484,10 @@ enum {
     LP_OVERPRINT_AUTO = 0, /* simulated in PDF/X documents (default)                                       */
     LP_OVERPRINT_ON = 1,   /* simulated in every document                                                  */
     LP_OVERPRINT_OFF = 2   /* never simulated                                                              */
+};
+enum {
+    LP_JPX_DECODE_AUTO = 0,  /* applied when the image gives its colour space, as most readers do (default)  */
+    LP_JPX_DECODE_STRICT = 1 /* ignored, as ISO 32000-1 7.4.9 reads (image masks excepted)                   */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
@@ -1747,7 +1752,8 @@ LP_API void lp_view_destroy(lp_view* view);
    again. */
 LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
 /* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
-   (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. A change
+   (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. Previews
+   draw lines thinner than a pixel by coverage whatever thin_lines asks, since they are shown enlarged. A change
    evicts every tile. The layers, if any, must stay open until the next lp_view_set_render or lp_view_destroy;
    after changing their state, call lp_view_set_render again. */
 LP_API lp_status lp_view_set_render(lp_view* view, const lp_render_params* params);

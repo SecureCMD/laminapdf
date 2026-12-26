@@ -221,7 +221,7 @@ bool synthesizeAppearance(Document& doc, const Dict* ad, SynthAppearance& out) {
         }
     } else if (k == "Caret") {
         if (rect.size() != 4) return false;
-        if (!hasColour) c[0] = 0.1f, c[1] = 0.35f, c[2] = 0.85f;
+        if (!hasColour) return false;  // as other markups without a colour: nothing to draw it in
         std::copy(c, c + 3, s.color);
         s.kind = MarkupKind::Caret;
         const std::vector<double> rd = numbers(doc, ad->get("RD"), 4);

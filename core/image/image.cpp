@@ -105,7 +105,13 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
         out.w = ow; out.h = oh;
         out.px.resize(size_t(ow) * oh);
         const CSInfo* cs = jpegCS_;
-        const uint32_t inv = jpegInvert_ ? 255u : 0u;
+        static const DecodeMap kIdentity = [] {
+            DecodeMap t(4);
+            for (auto& c : t)
+                for (int v = 0; v < 256; ++v) c[size_t(v)] = uint8_t(v);
+            return t;
+        }();
+        const DecodeMap& map = decodeMap_ && decodeMap_->size() >= 4 ? *decodeMap_ : kIdentity;
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
@@ -114,7 +120,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
                 const CmykGrid& g = color_->cmykFor(cs);
                 for (size_t i = 0; ok && i < out.px.size(); ++i)
-                    out.px[i] = g.toRGBA(inv ^ buf[i * 4], inv ^ buf[i * 4 + 1], inv ^ buf[i * 4 + 2], inv ^ buf[i * 4 + 3]);
+                    out.px[i] = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]], map[3][buf[i * 4 + 3]]);
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
                 uint32_t lastIn = ~0u, lastOut = 0;
                 for (size_t i = 0; ok && i < out.px.size(); ++i) {
@@ -122,7 +128,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     memcpy(&key, &buf[i * 4], 4);
                     if (key != lastIn) {
                         float v[4];
-                        for (int k = 0; k < 4; ++k) v[k] = float(inv ^ buf[i * 4 + size_t(k)]) / 255.f;
+                        for (int k = 0; k < 4; ++k) v[k] = float(map[size_t(k)][buf[i * 4 + size_t(k)]]) / 255.f;
                         lastIn = key; lastOut = color_->toRGBA(cs, v);
                     }
                     out.px[i] = lastOut;
@@ -133,12 +139,17 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             std::vector<uint8_t> buf(size_t(ow) * oh);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
             uint32_t lut[256];
-            for (int v = 0; v < 256; ++v) { float f = float(int(inv) ^ v) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
+            for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
             for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
         } else {
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
-            if (ok && jpegInvert_)
-                for (uint32_t& q : out.px) q ^= 0x00ffffffu;
+            if (ok && decodeMap_) {  // gray: the one component's map on all three
+                const auto& m0 = map[0];
+                const auto& m1 = jcs == TJCS_GRAY ? map[0] : map[1];
+                const auto& m2 = jcs == TJCS_GRAY ? map[0] : map[2];
+                for (uint32_t& q : out.px)
+                    q = (q & 0xff000000u) | uint32_t(m2[q >> 16 & 0xff]) << 16 | uint32_t(m1[q >> 8 & 0xff]) << 8 | m0[q & 0xff];
+            }
             if (ok && (jcs != TJCS_GRAY || color_->planeIndex() >= 0)) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
         }
     }
@@ -220,6 +231,7 @@ size_t ImageEntry::bytes() const {
     size_t b = 0;
     for (auto& l : levels_) b += l->px.size() * 4;
     for (auto& [k, t] : tiles_) b += t->px.size() * 4;
+    if (strict_) b += strict_->bytes();
     return b;
 }
 
@@ -259,7 +271,7 @@ void ImageEntry::addMips(size_t base) {
     const ImageLevel* src = levels_[base].get();
     while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
-        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true;
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true; m->opaque = src->opaque;
         const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
         // Columns first, into float rows of the new width; then rows.
         std::vector<float> mid(size_t(m->w) * src->h * 4);
@@ -340,7 +352,9 @@ const ImageLevel* ImageEntry::level(float need) {
 
 // JPX at 1/denom (resolution reduction), optionally only 'area' (x0, y0, x1, y1 on the full grid).
 // PDF 8.9.5.3 / 7.4.9: colour space from the dictionary if present, else from the codestream;
-// BitsPerComponent and Decode do not apply; SMaskInData selects the embedded alpha channel.
+// BitsPerComponent does not apply; SMaskInData selects the embedded alpha channel. Decode, which 7.4.9 says
+// does not apply either, is applied when the dictionary gives the colour space, as other readers do
+// (strictJpx() reads it to the letter).
 bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
@@ -367,7 +381,11 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     out.scale = float(ji.w) / float(std::max(1, area ? (area[2] - area[0]) : w));
     out.px.assign(size_t(ji.w) * ji.h, 0);
     const int sc = ji.comps;
-    auto sample = [&](const uint8_t* sp, int c) { return c < int(chans.size()) ? sp[chans[size_t(c)]] : uint8_t(0); };
+    const DecodeMap* dm = decodeMap_ && !indexed && decodeMap_->size() >= size_t(comps) ? decodeMap_.get() : nullptr;
+    auto sample = [&](const uint8_t* sp, int c) {
+        const uint8_t v = c < int(chans.size()) ? sp[chans[size_t(c)]] : uint8_t(0);
+        return dm ? (*dm)[size_t(c)][v] : v;
+    };
     // Rows converted as 8-bit images are: a table for one component, RGB and CMYK directly, the rest by row.
     const bool one = comps == 1;
     const bool rgb8 = !indexed && color_->planeIndex() < 0 && (cs->kind == CSKind::RGB || (cs->kind == CSKind::ICC && cs->comps == 3 && !color_->needsTransform(cs)));
@@ -471,6 +489,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         const bool lutPath = stencil || (comps == 1 && bpc <= 8);
         uint32_t lut[256];
         std::vector<uint8_t> codes;
+        std::vector<uint32_t> byteLut;  // lut of each sample of every byte (fewer than 8 bits a sample)
         std::vector<float> fl;
         if (lutPath) {
             // One table over the 2^bpc codes (gray, Separation, Indexed, ICC gray, stencil).
@@ -480,6 +499,12 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 lut[k] = stencil ? (v < 0.5f ? 0xffffffffu : 0x00ffffffu) : color_->toRGBA(cs, &v);  // stencil: sample 0 paints
             }
             codes.resize(size_t(w));
+            if (bpc < 8) {  // every byte's 8 / bpc samples at once
+                const int per = 8 / bpc, mask = (1 << bpc) - 1;
+                byteLut.resize(size_t(256) * size_t(per));
+                for (int v = 0; v < 256; ++v)
+                    for (int i = 0; i < per; ++i) byteLut[size_t(v) * per + size_t(i)] = lut[(v >> (8 - bpc * (i + 1))) & mask];
+            }
         } else if (!rgb8 && !cmyk8) {
             fl.resize(size_t(w) * comps);
         }
@@ -499,7 +524,11 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
         // One row of samples to RGBA.
         auto convert = [&](const uint8_t* r, uint32_t* o) {
-            if (lutPath) {
+            if (lutPath && !byteLut.empty()) {
+                const int per = 8 / bpc, whole = w / per;
+                for (int k = 0; k < whole; ++k) memcpy(o + size_t(k) * per, &byteLut[size_t(r[k]) * per], size_t(per) * 4);
+                for (int x = whole * per; x < w; ++x) o[x] = byteLut[size_t(r[whole]) * per + size_t(x - whole * per)];
+            } else if (lutPath) {
                 unpackCodes(r, w, bpc, codes.data());
                 for (int x = 0; x < w; ++x) o[x] = lut[codes[size_t(x)]];
             } else if (rgb8) {
@@ -533,6 +562,8 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             // Box filter f x f while the rows arrive: memory is the output plus one row.
             std::vector<uint32_t> line(static_cast<size_t>(w));
             std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
+            std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
+            std::vector<uint64_t> lut64;     // (8-bit table path: the table split two channels a word)
             int y = 0;
             auto emit = [&](int oy, int ny) {
                 uint32_t* o = &px[size_t(oy) * out.w];
@@ -562,6 +593,54 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                         for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
                         const uint32_t zeros = uint32_t(x1 - x0) - ones;
                         for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                    }
+                    return;
+                }
+                if (lutPath && bpc == 8) {  // a byte a pixel through the table: block sums straight from it
+                    if (lut64.empty()) {  // two channels a word: two additions a pixel
+                        lut64.resize(512);
+                        for (int v = 0; v < 256; ++v) {
+                            uint32_t p = lut[v];
+                            if (keyed && v >= lo[0] && v <= hi[0]) p &= 0x00ffffffu;
+                            lut64[size_t(v)] = uint64_t(p & 0xff) | uint64_t((p >> 8) & 0xff) << 32;
+                            lut64[size_t(v) + 256] = uint64_t((p >> 16) & 0xff) | uint64_t(p >> 24) << 32;
+                        }
+                    }
+                    const uint64_t* __restrict la = lut64.data();
+                    const uint64_t* __restrict lb = la + 256;
+                    uint32_t* a = sum.data();
+                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                        const int x1 = std::min(w, x0 + f);
+                        uint64_t sa = 0, sb = 0;  // (255 x a block's width stays far below 2^32: no carry between halves)
+                        for (int x = x0; x < x1; ++x) {
+                            sa += la[r[x]];
+                            sb += lb[r[x]];
+                        }
+                        a[0] += uint32_t(sa); a[1] += uint32_t(sa >> 32); a[2] += uint32_t(sb); a[3] += uint32_t(sb >> 32);
+                    }
+                    return;
+                }
+                if (rgb8 && !keyed && f == 2) {  // the common halving: two pixels a block, in plain loops
+                    const int pairs = w / 2;
+                    pairSum.resize(size_t(pairs) * 3);
+                    // (restrict: the samples are bytes, which may alias anything; told they do not, the compiler
+                    // keeps them in registers and vectorizes)
+                    uint16_t* __restrict ps = pairSum.data();
+                    const uint8_t* __restrict q = r;
+                    for (int i = 0; i < pairs; ++i) {
+                        ps[3 * i] = uint16_t(q[6 * i] + q[6 * i + 3]);
+                        ps[3 * i + 1] = uint16_t(q[6 * i + 1] + q[6 * i + 4]);
+                        ps[3 * i + 2] = uint16_t(q[6 * i + 2] + q[6 * i + 5]);
+                    }
+                    uint32_t* __restrict a = sum.data();
+                    for (int i = 0; i < pairs; ++i) {
+                        a[4 * i] += ps[3 * i]; a[4 * i + 1] += ps[3 * i + 1]; a[4 * i + 2] += ps[3 * i + 2];
+                        a[4 * i + 3] += 510u;
+                    }
+                    a += size_t(pairs) * 4;
+                    if (w & 1) {
+                        const uint8_t* t = q + size_t(pairs) * 6;
+                        a[0] += t[0]; a[1] += t[1]; a[2] += t[2]; a[3] += 255u;
                     }
                     return;
                 }
@@ -708,6 +787,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
     }
     (void)boolean;
+    out.opaque = std::all_of(px.begin(), px.end(), [](uint32_t v) { return (v >> 24) == 255; });
     return true;
 }
 
@@ -791,17 +871,20 @@ size_t ImageStore::trim(size_t budget) {
     };
     std::vector<Victim> v;
     size_t total = 0;
-    for (auto& [k, e] : images_) {
+    auto collect = [&](ImageEntry* e) {
         std::lock_guard<std::mutex> el(e->mu_);
         for (auto& l : e->levels_) {
-            v.push_back({l->used.load(std::memory_order_relaxed), e.get(), l.get()});
+            v.push_back({l->used.load(std::memory_order_relaxed), e, l.get()});
             total += l->px.size() * 4;
         }
         for (auto& [tk, t] : e->tiles_) {
-            v.push_back({t->used.load(std::memory_order_relaxed), e.get(), t.get()});
+            v.push_back({t->used.load(std::memory_order_relaxed), e, t.get()});
             total += t->px.size() * 4;
         }
-    }
+        return e->strict_.get();
+    };
+    for (auto& [k, e] : images_)
+        if (ImageEntry* twin = collect(e.get())) collect(twin);
     if (total <= budget) return total;
     std::sort(v.begin(), v.end(), [](const Victim& a, const Victim& b) { return a.used < b.used; });
     for (const Victim& x : v) {
@@ -809,6 +892,40 @@ size_t ImageStore::trim(size_t budget) {
         total -= x.e->evict(x.l);
     }
     return total;
+}
+
+namespace {
+// A Decode array (8.9.5.2) as a 256-entry map per component, components beyond its pairs repeating the last pair;
+// null when it maps every code to itself or is not an array of pairs.
+std::shared_ptr<const ImageEntry::DecodeMap> decodeMapOf(Document& doc, const Obj& a, size_t comps) {
+    if (a.t != ObjType::Arr || a.a->v.size() < 2) return nullptr;
+    auto m = std::make_shared<ImageEntry::DecodeMap>(comps);
+    bool identity = true;
+    for (size_t c = 0; c < comps; ++c) {
+        const size_t k = std::min(c, a.a->v.size() / 2 - 1);
+        const double lo = doc.resolve(a.a->v[2 * k]).num(0), hi = doc.resolve(a.a->v[2 * k + 1]).num(1);
+        for (int v = 0; v < 256; ++v) {
+            const double x = std::clamp(lo + v / 255.0 * (hi - lo), 0.0, 1.0);
+            (*m)[c][size_t(v)] = uint8_t(std::lround(x * 255));
+            identity = identity && (*m)[c][size_t(v)] == v;
+        }
+    }
+    return identity ? nullptr : m;
+}
+}  // namespace
+
+ImageEntry* ImageEntry::strictJpx() {
+    if (!jpx_ || !decodeMap_ || colour_) return this;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!strict_) {
+        auto e = std::make_unique<ImageEntry>();
+        e->doc_ = doc_; e->s_ = s_; e->color_ = color_;
+        e->w = w; e->h = h; e->nativeW = nativeW; e->nativeH = nativeH;
+        e->stencil = stencil; e->unsupported = unsupported;
+        e->jpx_ = true; e->noMask_ = noMask_;
+        strict_ = std::move(e);
+    }
+    return strict_.get();
 }
 
 ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
@@ -824,15 +941,26 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     auto dim = [&](const char* k) { double v = num(k); return v >= 1 && v <= double(1 << 24) ? int(v) : 0; };
     e->w = dim("Width"); e->h = dim("Height");
     if (const Obj* im = d->get("ImageMask")) { Obj r = doc.resolve(*im); e->stencil = r.t == ObjType::Bool && r.b; }
+    {
+        bool interpolate = false;
+        if (const Obj* ip = d->get("Interpolate")) { Obj r = doc.resolve(*ip); interpolate = r.t == ObjType::Bool && r.b; }
+        e->crisp = !interpolate && (e->stencil || num("BitsPerComponent") == 1);
+    }
     std::string_view f = lastFilter(doc, d);
     e->jpeg_ = f == "DCTDecode" || f == "DCT";
     e->jpx_ = f == "JPXDecode";
     if (e->jpeg_)
         if (const Obj* dec = d->get("Decode")) {
             Obj a = doc.resolve(*dec);
-            if (a.t == ObjType::Arr && a.a->v.size() >= 2)
-                e->jpegInvert_ = doc.resolve(a.a->v[0]).num() > doc.resolve(a.a->v[1]).num();
+            e->decodeMap_ = decodeMapOf(doc, a, 4);
         }
+    if (e->jpx_ && !e->stencil)
+        if (const Obj* dec = d->get("Decode"))
+            if (const Obj* c = d->get("ColorSpace")) {
+                const CSInfo* cs = e->color_->resolve(*c);
+                if (cs && cs->comps > 0 && cs->comps <= 32 && cs->kind != CSKind::Pattern && cs->kind != CSKind::Indexed)
+                    e->decodeMap_ = decodeMapOf(doc, doc.resolve(*dec), size_t(cs->comps));
+            }
     e->unsupported = e->w <= 0 || e->h <= 0;
     e->nativeW = e->w;
     e->nativeH = e->h;
@@ -849,7 +977,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
                 auto c = std::make_unique<ImageEntry>();
                 c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_;
                 c->w = c->nativeW = e->w; c->h = c->nativeH = e->h;
-                c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->jpegInvert_ = e->jpegInvert_;
+                c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->decodeMap_ = e->decodeMap_;
                 c->noMask_ = true;
                 e->colour_ = std::move(c);
                 e->w = int(mw);

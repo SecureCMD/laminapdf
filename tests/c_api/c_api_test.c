@@ -961,6 +961,13 @@ int main(void) {
         CHECK(opx[5 * 40 + 20] > 200);
         orp.overprint = 3;
         CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        orp.overprint = LP_OVERPRINT_OFF;
+        CHECK(orp.jpx_decode == LP_JPX_DECODE_AUTO);
+        orp.jpx_decode = LP_JPX_DECODE_STRICT;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        orp.jpx_decode = 2;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        orp.jpx_decode = LP_JPX_DECODE_AUTO;
         lp_page_close(op);
         lp_document_close(doc);
         CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);

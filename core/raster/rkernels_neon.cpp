@@ -52,7 +52,8 @@ inline float32x4_t floorNonNegative(float32x4_t x) {
 #endif
 }
 
-// d = (d * (256 - ai) + c * ai) >> 8 per colour channel, alpha forced opaque; every term fits 16 bits.
+// d = (d * (256 - ai) + c * ai + 128) >> 8 per colour channel as blendChannel, alpha forced opaque; every term
+// fits 16 bits.
 inline uint8x16_t blend4(uint8x16_t d, uint8x16_t c, uint8x16_t ai) {
     const uint16x8_t k256 = vdupq_n_u16(256);
     uint16x8_t ail = vmovl_u8(vget_low_u8(ai)), aih = vmovl_u8(vget_high_u8(ai));
@@ -60,7 +61,11 @@ inline uint8x16_t blend4(uint8x16_t d, uint8x16_t c, uint8x16_t ai) {
     uint16x8_t hi = vmulq_u16(vmovl_u8(vget_high_u8(d)), vsubq_u16(k256, aih));
     lo = vmlaq_u16(lo, vmovl_u8(vget_low_u8(c)), ail);
     hi = vmlaq_u16(hi, vmovl_u8(vget_high_u8(c)), aih);
-    uint8x16_t r = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+    uint8x16_t r = vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));  // rounded to the nearest
+    // unchanged though painted (ai > 0, c != d): one level toward c (blendChannel)
+    const uint8x16_t still = vandq_u8(vceqq_u8(r, d), vtstq_u8(ai, ai));
+    r = vsubq_u8(r, vandq_u8(still, vcgtq_u8(c, d)));  // + 1
+    r = vaddq_u8(r, vandq_u8(still, vcgtq_u8(d, c)));  // - 1
     return vorrq_u8(r, vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u)));
 }
 
@@ -242,7 +247,49 @@ inline uint32x4_t lerp4<0>(uint32x4_t q00, uint32x4_t q10, uint32x4_t q01, uint3
     return vmlaq_u32(vmulq_u32(t0, ify), t1, fy);
 }
 
+// Opaque samples replacing the pixels: the four channels of four pixels at once, 16-bit across a row (at most
+// 255 * 256), 32-bit down; (v + 32768) >> 16 as the general path rounds.
+void imageRowOpaque(uint32_t* p, int n, const ImageRow& s) {
+    int x = 0;
+    const uint16x4_t fy = vdup_n_u16(uint16_t(s.fy)), ify = vdup_n_u16(uint16_t(256 - s.fy));
+    const uint16x8_t k256 = vdupq_n_u16(256);
+    const uint32x4_t top = vdupq_n_u32(0xff000000u);
+    for (; x + 4 <= n; x += 4) {
+        const int32x4_t c0 = vld1q_s32(s.cx0 + x);
+        const uint32x4_t in = vcgeq_s32(c0, vdupq_n_s32(0));
+        if (anyLane(in) == 0) continue;
+        uint32_t a0[4], a1[4];
+        vst1q_u32(a0, vandq_u32(vreinterpretq_u32_s32(c0), in));
+        vst1q_u32(a1, vandq_u32(vreinterpretq_u32_s32(vld1q_s32(s.cx1 + x)), in));
+        const uint32_t q00a[4] = {s.r0[a0[0]], s.r0[a0[1]], s.r0[a0[2]], s.r0[a0[3]]};
+        const uint32_t q10a[4] = {s.r0[a1[0]], s.r0[a1[1]], s.r0[a1[2]], s.r0[a1[3]]};
+        const uint32_t q01a[4] = {s.r1[a0[0]], s.r1[a0[1]], s.r1[a0[2]], s.r1[a0[3]]};
+        const uint32_t q11a[4] = {s.r1[a1[0]], s.r1[a1[1]], s.r1[a1[2]], s.r1[a1[3]]};
+        const uint8x16_t q00 = vreinterpretq_u8_u32(vld1q_u32(q00a)), q10 = vreinterpretq_u8_u32(vld1q_u32(q10a));
+        const uint8x16_t q01 = vreinterpretq_u8_u32(vld1q_u32(q01a)), q11 = vreinterpretq_u8_u32(vld1q_u32(q11a));
+        // each pixel's fraction in its four channel lanes
+        const uint16x4_t f4 = vld1_u16(s.cfx + x);
+        const uint16x8_t fxl = vcombine_u16(vdup_lane_u16(f4, 0), vdup_lane_u16(f4, 1));
+        const uint16x8_t fxh = vcombine_u16(vdup_lane_u16(f4, 2), vdup_lane_u16(f4, 3));
+        const uint16x8_t ifxl = vsubq_u16(k256, fxl), ifxh = vsubq_u16(k256, fxh);
+        const uint16x8_t t0l = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(q00)), ifxl), vmovl_u8(vget_low_u8(q10)), fxl);
+        const uint16x8_t t0h = vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(q00)), ifxh), vmovl_u8(vget_high_u8(q10)), fxh);
+        const uint16x8_t t1l = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(q01)), ifxl), vmovl_u8(vget_low_u8(q11)), fxl);
+        const uint16x8_t t1h = vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(q01)), ifxh), vmovl_u8(vget_high_u8(q11)), fxh);
+        const uint32x4_t v0 = vmlal_u16(vmull_u16(vget_low_u16(t0l), ify), vget_low_u16(t1l), fy);
+        const uint32x4_t v1 = vmlal_u16(vmull_u16(vget_high_u16(t0l), ify), vget_high_u16(t1l), fy);
+        const uint32x4_t v2 = vmlal_u16(vmull_u16(vget_low_u16(t0h), ify), vget_low_u16(t1h), fy);
+        const uint32x4_t v3 = vmlal_u16(vmull_u16(vget_high_u16(t0h), ify), vget_high_u16(t1h), fy);
+        const uint16x8_t lo = vcombine_u16(vrshrn_n_u32(v0, 16), vrshrn_n_u32(v1, 16));
+        const uint16x8_t hi = vcombine_u16(vrshrn_n_u32(v2, 16), vrshrn_n_u32(v3, 16));
+        const uint32x4_t col = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vmovn_u16(lo), vmovn_u16(hi))), top);
+        vst1q_u32(p + x, vbslq_u32(in, col, vld1q_u32(p + x)));
+    }
+    imageRowTail(p, x, n, s);
+}
+
 void imageRow(uint32_t* p, int n, const ImageRow& s) {
+    if (s.opaque) return imageRowOpaque(p, n, s);
     int x = 0;
     if (s.ga <= 256) {  // (a16 * ga) fits 32 bits
         const uint32x4_t fy = vdupq_n_u32(s.fy), ify = vdupq_n_u32(256 - s.fy), ga = vdupq_n_u32(s.ga);
@@ -296,7 +343,49 @@ void imageRow(uint32_t* p, int n, const ImageRow& s) {
     imageRowTail(p, x, n, s);
 }
 
-const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow};
+// Three samples per pixel: the first two in one 8-byte load, the third alone; 16-bit products (each sum is at
+// most 255 * 256).
+inline uint16x8_t premul8(uint16x8_t v) {  // two pixels: colour lanes times their alpha, / 255 rounded
+    const uint16x8_t al = vcombine_u16(vdup_laneq_u16(v, 3), vdup_laneq_u16(v, 7));
+    const uint16x8_t t = vaddq_u16(vmulq_u16(v, al), vdupq_n_u16(128));
+    const uint16x8_t q = vshrq_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
+    const uint16x8_t amask = vreinterpretq_u16_u64(vdupq_n_u64(0xffff000000000000ull));
+    return vbslq_u16(amask, v, q);
+}
+
+void areaLine(uint16_t* o, int n, const AreaTap* t, const uint32_t* line, bool premul) {
+    for (int x = 0; x < n; ++x) {
+        const AreaTap& a = t[x];
+        if (a.first < 0) { vst1_u16(o + size_t(x) * 4, vdup_n_u16(0)); continue; }
+        const uint32_t* s = line + a.first;
+        uint16x8_t s01 = vmovl_u8(vreinterpret_u8_u32(vld1_u32(s)));
+        uint16x8_t s22 = vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32(s + 2)));
+        if (premul) { s01 = premul8(s01); s22 = premul8(s22); }
+        uint16x4_t r = vmul_n_u16(vget_low_u16(s01), a.w[0]);
+        r = vmla_n_u16(r, vget_high_u16(s01), a.w[1]);
+        r = vmla_n_u16(r, vget_low_u16(s22), a.w[2]);
+        vst1_u16(o + size_t(x) * 4, r);
+    }
+}
+
+void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0, uint32_t w1,
+             uint32_t w2) {
+    int x = 0;
+    const uint32x4_t half = vdupq_n_u32(32768u);
+    for (; x + 2 <= n; x += 2) {
+        const size_t i = size_t(x) * 4;
+        const uint16x8_t va = vld1q_u16(a + i), vb = vld1q_u16(b + i), vc = vld1q_u16(c + i);
+        uint32x4_t lo = vmlal_n_u16(vmlal_n_u16(vmlal_n_u16(half, vget_low_u16(va), uint16_t(w0)), vget_low_u16(vb), uint16_t(w1)),
+                                    vget_low_u16(vc), uint16_t(w2));
+        uint32x4_t hi = vmlal_n_u16(vmlal_n_u16(vmlal_n_u16(half, vget_high_u16(va), uint16_t(w0)), vget_high_u16(vb), uint16_t(w1)),
+                                    vget_high_u16(vc), uint16_t(w2));
+        const uint16x8_t q = vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16));
+        vst1_u32(p + x, vreinterpret_u32_u8(vmovn_u16(q)));
+    }
+    areaRowTail(p, x, n, a, b, c, w0, w1, w2);
+}
+
+const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow};
 
 }  // namespace
 

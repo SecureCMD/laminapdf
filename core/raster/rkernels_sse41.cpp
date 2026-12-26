@@ -23,7 +23,8 @@ namespace leyenda::rk {
 namespace {
 #include "raster/rkernels_scalar.inc"
 
-// d = (d * (256 - ai) + c * ai) >> 8 per colour channel, alpha forced opaque; every term fits 16 bits.
+// d = (d * (256 - ai) + c * ai + 128) >> 8 per colour channel as blendChannel, alpha forced opaque; every term
+// fits 16 bits.
 inline __m128i blend4(__m128i d, __m128i c, __m128i ai) {
     const __m128i z = _mm_setzero_si128(), k256 = _mm_set1_epi16(256);
     const __m128i ail = _mm_unpacklo_epi8(ai, z), aih = _mm_unpackhi_epi8(ai, z);
@@ -31,7 +32,14 @@ inline __m128i blend4(__m128i d, __m128i c, __m128i ai) {
     __m128i hi = _mm_mullo_epi16(_mm_unpackhi_epi8(d, z), _mm_sub_epi16(k256, aih));
     lo = _mm_add_epi16(lo, _mm_mullo_epi16(_mm_unpacklo_epi8(c, z), ail));
     hi = _mm_add_epi16(hi, _mm_mullo_epi16(_mm_unpackhi_epi8(c, z), aih));
-    const __m128i r = _mm_packus_epi16(_mm_srli_epi16(lo, 8), _mm_srli_epi16(hi, 8));
+    const __m128i half = _mm_set1_epi16(128);  // rounded to the nearest
+    __m128i r =
+        _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(lo, half), 8), _mm_srli_epi16(_mm_add_epi16(hi, half), 8));
+    // unchanged though painted (ai > 0, c != d): one level toward c (blendChannel)
+    const __m128i still = _mm_andnot_si128(_mm_cmpeq_epi8(ai, z), _mm_cmpeq_epi8(r, d));
+    const __m128i cle = _mm_cmpeq_epi8(_mm_max_epu8(c, d), d), dle = _mm_cmpeq_epi8(_mm_max_epu8(c, d), c);
+    r = _mm_sub_epi8(r, _mm_andnot_si128(cle, still));  // c > d: + 1
+    r = _mm_add_epi8(r, _mm_andnot_si128(dle, still));  // d > c: - 1
     return _mm_or_si128(r, _mm_set1_epi32(int(0xff000000u)));
 }
 
@@ -198,7 +206,56 @@ inline __m128i lerp4(__m128i q00, __m128i q10, __m128i q01, __m128i q11, __m128i
     return _mm_add_epi32(_mm_mullo_epi32(t0, ify), _mm_mullo_epi32(t1, fy));
 }
 
+// Opaque samples replacing the pixels, four at a time: all four channels together, 16-bit across a row (at most
+// 255 * 256), 32-bit down; (v + 32768) >> 16 as the general path rounds. f4: the four fractions (16-bit, low half).
+inline __m128i opaque4(__m128i q00, __m128i q10, __m128i q01, __m128i q11, __m128i f4, __m128i fy, __m128i ify) {
+    const __m128i k256 = _mm_set1_epi16(256), rnd = _mm_set1_epi32(32768);
+    const __m128i f2 = _mm_unpacklo_epi16(f4, f4);
+    const __m128i fxl = _mm_unpacklo_epi32(f2, f2), fxh = _mm_unpackhi_epi32(f2, f2);
+    const __m128i ifxl = _mm_sub_epi16(k256, fxl), ifxh = _mm_sub_epi16(k256, fxh);
+    auto row = [&](__m128i a, __m128i b, __m128i f, __m128i nf, bool high) {
+        const __m128i ca = _mm_cvtepu8_epi16(high ? _mm_srli_si128(a, 8) : a);
+        const __m128i cb = _mm_cvtepu8_epi16(high ? _mm_srli_si128(b, 8) : b);
+        return _mm_add_epi16(_mm_mullo_epi16(ca, nf), _mm_mullo_epi16(cb, f));
+    };
+    auto down = [&](__m128i t0, __m128i t1) {  // t0 * ify + t1 * fy, rounded >> 16, as 16-bit
+        const __m128i l0 = _mm_mullo_epi16(t0, ify), h0 = _mm_mulhi_epu16(t0, ify);
+        const __m128i l1 = _mm_mullo_epi16(t1, fy), h1 = _mm_mulhi_epu16(t1, fy);
+        __m128i lo = _mm_add_epi32(_mm_add_epi32(_mm_unpacklo_epi16(l0, h0), _mm_unpacklo_epi16(l1, h1)), rnd);
+        __m128i hi = _mm_add_epi32(_mm_add_epi32(_mm_unpackhi_epi16(l0, h0), _mm_unpackhi_epi16(l1, h1)), rnd);
+        return _mm_packus_epi32(_mm_srli_epi32(lo, 16), _mm_srli_epi32(hi, 16));
+    };
+    const __m128i a = down(row(q00, q10, fxl, ifxl, false), row(q01, q11, fxl, ifxl, false));
+    const __m128i b = down(row(q00, q10, fxh, ifxh, true), row(q01, q11, fxh, ifxh, true));
+    return _mm_or_si128(_mm_packus_epi16(a, b), _mm_set1_epi32(int(0xff000000u)));
+}
+
+void imageRowOpaque(uint32_t* p, int n, const ImageRow& s) {
+    int x = 0;
+    const __m128i fy = _mm_set1_epi16(short(s.fy)), ify = _mm_set1_epi16(short(256 - s.fy)), none = _mm_set1_epi32(-1);
+    for (; x + 4 <= n; x += 4) {
+        __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.cx0 + x));
+        const __m128i in = _mm_cmpgt_epi32(i0, none);
+        if (!_mm_movemask_ps(_mm_castsi128_ps(in))) continue;
+        i0 = _mm_and_si128(i0, in);
+        const __m128i i1 = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.cx1 + x)), in);
+        alignas(16) int32_t a0[4], a1[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(a0), i0);
+        _mm_store_si128(reinterpret_cast<__m128i*>(a1), i1);
+        const __m128i q00 = _mm_setr_epi32(int(s.r0[a0[0]]), int(s.r0[a0[1]]), int(s.r0[a0[2]]), int(s.r0[a0[3]]));
+        const __m128i q10 = _mm_setr_epi32(int(s.r0[a1[0]]), int(s.r0[a1[1]]), int(s.r0[a1[2]]), int(s.r0[a1[3]]));
+        const __m128i q01 = _mm_setr_epi32(int(s.r1[a0[0]]), int(s.r1[a0[1]]), int(s.r1[a0[2]]), int(s.r1[a0[3]]));
+        const __m128i q11 = _mm_setr_epi32(int(s.r1[a1[0]]), int(s.r1[a1[1]]), int(s.r1[a1[2]]), int(s.r1[a1[3]]));
+        const __m128i f4 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(s.cfx + x));
+        const __m128i col = opaque4(q00, q10, q01, q11, f4, fy, ify);
+        __m128i* q = reinterpret_cast<__m128i*>(p + x);
+        _mm_storeu_si128(q, _mm_blendv_epi8(_mm_loadu_si128(q), col, in));
+    }
+    imageRowTail(p, x, n, s);
+}
+
 void imageRow(uint32_t* p, int n, const ImageRow& s) {
+    if (s.opaque) return imageRowOpaque(p, n, s);
     int x = 0;
     if (s.ga <= 256) {  // (a16 * ga) fits 32 bits
         const __m128i fy = _mm_set1_epi32(int(s.fy)), ify = _mm_set1_epi32(int(256 - s.fy));
@@ -252,7 +309,58 @@ void imageRow(uint32_t* p, int n, const ImageRow& s) {
     imageRowTail(p, x, n, s);
 }
 
-const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow};
+// Three samples per pixel: the first two in one 8-byte load, the third alone; 16-bit products (each sum is at
+// most 255 * 256).
+inline __m128i premul8(__m128i v) {  // two pixels: colour lanes times their alpha, / 255 rounded
+    const __m128i al = _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, 0xff), 0xff);
+    const __m128i t = _mm_add_epi16(_mm_mullo_epi16(v, al), _mm_set1_epi16(128));
+    const __m128i q = _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8);
+    return _mm_blend_epi16(q, v, 0x88);
+}
+
+void areaLine(uint16_t* o, int n, const AreaTap* t, const uint32_t* line, bool premul) {
+    for (int x = 0; x < n; ++x) {
+        const AreaTap& a = t[x];
+        if (a.first < 0) { _mm_storel_epi64(reinterpret_cast<__m128i*>(o + size_t(x) * 4), _mm_setzero_si128()); continue; }
+        const uint32_t* s = line + a.first;
+        __m128i s01 = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)));
+        __m128i s2 = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(int(s[2])));
+        if (premul) { s01 = premul8(s01); s2 = premul8(s2); }
+        const __m128i w01 = _mm_set_epi16(short(a.w[1]), short(a.w[1]), short(a.w[1]), short(a.w[1]), short(a.w[0]),
+                                          short(a.w[0]), short(a.w[0]), short(a.w[0]));
+        const __m128i m = _mm_mullo_epi16(s01, w01);
+        __m128i r = _mm_add_epi16(m, _mm_srli_si128(m, 8));
+        r = _mm_add_epi16(r, _mm_mullo_epi16(s2, _mm_set1_epi16(short(a.w[2]))));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(o + size_t(x) * 4), r);
+    }
+}
+
+void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0, uint32_t w1,
+             uint32_t w2) {
+    int x = 0;
+    const __m128i half = _mm_set1_epi32(32768), z = _mm_setzero_si128();
+    const __m128i k0 = _mm_set1_epi32(int(w0)), k1 = _mm_set1_epi32(int(w1)), k2 = _mm_set1_epi32(int(w2));
+    for (; x + 2 <= n; x += 2) {
+        const size_t i = size_t(x) * 4;
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        const __m128i vc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c + i));
+        auto sum = [&](__m128i (*widen)(__m128i, __m128i)) {
+            __m128i s = _mm_add_epi32(half, _mm_mullo_epi32(widen(va, z), k0));
+            s = _mm_add_epi32(s, _mm_mullo_epi32(widen(vb, z), k1));
+            s = _mm_add_epi32(s, _mm_mullo_epi32(widen(vc, z), k2));
+            return _mm_srli_epi32(s, 16);
+        };
+        const __m128i lo = sum([](__m128i v, __m128i zz) { return _mm_unpacklo_epi16(v, zz); });
+        const __m128i hi = sum([](__m128i v, __m128i zz) { return _mm_unpackhi_epi16(v, zz); });
+        const __m128i q16 = _mm_packus_epi32(lo, hi);
+        const __m128i q8 = _mm_packus_epi16(q16, z);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(p + x), q8);
+    }
+    areaRowTail(p, x, n, a, b, c, w0, w1, w2);
+}
+
+const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow};
 
 }  // namespace
 #if defined(__clang__)

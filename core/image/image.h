@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Image XObjects: decode on demand at the resolution the view needs, cache mip levels.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -20,6 +21,7 @@ struct ImageLevel {
     int from = 1;               // the 1/denom decode this level is, or was halved from
     bool mip = false;           // halved from that decode
     bool halved = false;        // a decode whose halvings have been made (on first use smaller than it)
+    bool opaque = false;        // every sample has alpha 255
     std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
     mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };
@@ -30,18 +32,24 @@ public:
     int nativeW = 0, nativeH = 0;  // the image's own samples
     bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
     bool unsupported = false;   // undecodable (damaged data, unknown filter)
+    // Enlarged with sharp sample edges (8.9.5.3): one bit per sample or an image mask, without /Interpolate.
+    bool crisp = false;
     // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
     // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
     // decoded before. Thread-safe; the returned level stays valid.
     const ImageLevel* level(float need);
     size_t bytes() const;
+    // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
+    // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
+    ImageEntry* strictJpx();
+    using DecodeMap = std::vector<std::array<uint8_t, 256>>;  // per component: code -> code
 
     // Tiled mode: when the needed resolution of a DCT image exceeds kWholeMaxPx, only the visible
     // tiles are decoded (crop + DCT scaling) and cached. Tile size is kTile samples of the scaled grid.
     static constexpr int kTile = 1024;
     static constexpr int64_t kWholeMaxPx = 16 << 20;
     static constexpr int64_t kStreamMaxPx = 64 << 20;  // largest box-filtered level of a non-DCT image
-    static constexpr int64_t kStreamBytes = 64 << 20;  // decoded size above which a reduced decode streams rows
+    static constexpr int64_t kStreamBytes = 1 << 20;  // decoded size above which a reduced decode streams rows
     int denomFor(float need) const;
     bool tiledAt(int denom) const;
     int scaledW(int denom) const { return (w + denom - 1) / denom; }
@@ -63,7 +71,10 @@ private:
     Document* doc_ = nullptr;
     const Stream* s_ = nullptr;
     bool jpeg_ = false;
-    bool jpegInvert_ = false;                   // DCT with /Decode [1 0 ...]: samples inverted (Adobe CMYK)
+    // DCT or JPX with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g.
+    // [1 0 ...] for inverted CMYK; null: as decoded.
+    std::shared_ptr<const DecodeMap> decodeMap_;
+    std::unique_ptr<ImageEntry> strict_;        // strictJpx(), made on first use
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
     ColorStore* color_ = nullptr;
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling

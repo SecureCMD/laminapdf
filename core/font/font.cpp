@@ -23,6 +23,8 @@ namespace leyenda {
 
 namespace {
 
+#include "font/glyph_order.inc"
+
 // ---------------------------------------------------------------- encodings
 // WinAnsiEncoding glyph names for 0x20..0xFF. Codes it leaves unused show a bullet (ISO 32000-2 Annex D.2).
 const char* const kWinAnsi[224] = {
@@ -397,8 +399,15 @@ void* FontProgram::faceOf(uint32_t& gid) const {
 }
 
 uint32_t FontProgram::cidFor(uint32_t code) const {
-    if (!enc_ || !enc_->hasCid()) return code;
-    return enc_->cid(code);
+    if (!enc_) return code;
+    bool found = false;
+    const uint32_t cid = enc_->hasCid() ? enc_->cid(code, &found) : code;
+    if (found) return cid;
+    // bfchar / bfrange in an encoding CMap (ToUnicode syntax, but writers use it there): its two-byte
+    // destination is the CID, as other readers take it.
+    char32_t u[2];
+    if (enc_->hasUnicode() && enc_->unicode(code, u, 2) == 1 && u[0] <= 0xffff) return uint32_t(u[0]);
+    return cid;
 }
 
 uint32_t FontProgram::gidForCid(uint32_t cid) const {
@@ -539,7 +548,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     // Type 1 / CFF: by glyph name, else the font's built-in encoding.
     if (!nm.empty())
         if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
-    for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_LATIN_1})
+    for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_EXPERT, FT_ENCODING_ADOBE_LATIN_1})
         if (FT_Select_Charmap(f, e) == 0)
             if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
     return 0;
@@ -765,7 +774,7 @@ FontStore::~FontStore() {
 }
 
 
-std::string FontStore::substituteName(const std::string& baseName, int flags) {
+std::string FontStore::substituteName(const std::string& baseName, int flags, bool heavy) {
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
@@ -773,11 +782,11 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
     const bool mono = has("courier") || has("mono") || (flags & 1);
     const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
                                  ((flags & 2) && !has("sans")));
-    const bool bold = has("bold") || has("black") || has("heavy");
+    const bool bold = heavy || (flags & (1 << 18)) || has("bold") || has("black") || has("heavy") || has("impact");
     const bool italic = has("italic") || has("oblique") || (flags & 64);
     if (mono)
         return std::string("LiberationMono-") + (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
-    const bool narrow = !serif && (has("narrow") || has("condensed") || has("cond"));
+    const bool narrow = !serif && (has("narrow") || has("condensed") || has("cond") || has("impact"));
     return std::string(serif ? "texgyretermes-" : narrow ? "texgyreheroscn-" : "texgyreheros-") +
            (bold && italic ? "bolditalic" : bold ? "bold" : italic ? "italic" : "regular");
 }
@@ -939,17 +948,23 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             }
     }
     P.symbolic_ = (flags & 4) != 0 && (flags & 32) == 0;
+    bool heavyStems = false;
     {
         std::string low = P.name_;
         std::transform(low.begin(), low.end(), low.begin(), ::tolower);
         auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
-        double weight = 0, angle = 0;
+        double weight = 0, angle = 0, stem = 0;
         if (desc) {
             if (const Obj* w = desc->get("FontWeight")) weight = doc.resolve(*w).num();
             if (const Obj* a = desc->get("ItalicAngle")) angle = doc.resolve(*a).num();
+            if (const Obj* v = desc->get("StemV")) stem = doc.resolve(*v).num();
         }
         uint8_t sty = 0;
-        if ((flags & (1 << 18)) || weight >= 600 || has("bold") || has("black") || has("heavy") || has("demi"))
+        // Heavy stems (StemV 160 and up at 1000 units; semibold faces stay below) are a bold face whatever the weight
+        // says.
+        heavyStems = stem >= 160 && stem < 1000;
+        if ((flags & (1 << 18)) || weight >= 600 || heavyStems || has("bold") || has("black") || has("heavy") ||
+            has("demi") || has("impact"))
             sty |= FontProgram::kBold;
         if ((flags & 64) || (angle != 0 && std::isfinite(angle)) || has("italic") || has("oblique")) sty |= FontProgram::kItalic;
         if ((flags & 1) || has("mono") || has("courier") || has("consol")) sty |= FontProgram::kMono;
@@ -1017,7 +1032,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     std::string subName;
     if (!face) {  // substitute (non-embedded or unreadable program)
-        subName = substituteName(P.name_, flags);
+        subName = substituteName(P.name_, flags, heavyStems);
         const auto& buf = substituteData(subName);
         if (!buf->empty()) {
             P.data_ = buf;
@@ -1095,6 +1110,26 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             if (!P.uni8_[c] && P.names_[c].empty()) P.uni8_[c] = c;  // unknown encoding: ASCII
     } else if (!P.toUnicode_.hasUnicode() && !P.ucs2_ && !P.substituted_) {
         P.gidUni_ = gidUnicode();
+    } else if (!P.toUnicode_.hasUnicode() && !P.ucs2_ && P.substituted_ && !P.coll_) {
+        // A TrueType font drawn by glyph id and not embedded: the ids are those of the original font, most often
+        // a Windows core font. Their glyph order gives the characters for the substitute.
+        std::string key;
+        for (char ch : P.name_)
+            if (std::isalnum(static_cast<unsigned char>(ch))) key += char(std::tolower(static_cast<unsigned char>(ch)));
+        auto has = [&](const char* w) { return key.find(w) != std::string::npos; };
+        if (has("arialblack") || has("impact")) {
+            for (uint16_t g = 3; g < 258; ++g)
+                if (const uint32_t u = nameToUnicode(kMacStandardOrder[g])) P.gidUni_.emplace(g, char32_t(u));
+        } else {
+            // How far each family follows the order; other fonts share only its first 151 glyphs (ASCII and the
+            // Mac Roman accented letters) with every order known.
+            const size_t n = has("arial") || has("times") || has("courier") ? std::size(kWindowsCoreOrder)
+                             : has("verdana") || has("tahoma")              ? 312
+                             : has("georgia")                               ? 194
+                                                                            : 151;
+            for (uint16_t g = 3; g < n; ++g)
+                if (kWindowsCoreOrder[g]) P.gidUni_.emplace(g, char32_t(kWindowsCoreOrder[g]));
+        }
     }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);

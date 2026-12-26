@@ -928,6 +928,7 @@ bool Document::repair() {
     constexpr size_t kTrailerWindow = size_t(1) << 16;
     constexpr int kTrailerTries = 1024;
     int tries = 0;
+    uint64_t trailerOff = 0;  // where that trailer is: a cross-reference stream after it replaces it
     for (const uint8_t* q = size_ >= 7 ? e - 7 : data_; size_ >= 7 && tries < kTrailerTries; --q) {
         if ((uint64_t(e - q) & (kBlock - 1)) == 0 &&
             !repairProgress(uint64_t(e - q), size_, scanSpan, trailerSpan))
@@ -941,6 +942,7 @@ bool Document::repair() {
                 Obj t = tp.parse();
                 if (t.t == ObjType::Dct && t.d->get("Root")) {
                     trailer_ = t;
+                    trailerOff = uint64_t(q - data_);
                     break;
                 }
             }
@@ -949,7 +951,8 @@ bool Document::repair() {
     }
     resetCaches();
     {
-        uint64_t bestXrefOff = 0;
+        // The last in the file wins: a classic trailer, or a cross-reference stream after it.
+        uint64_t bestXrefOff = trailer_.isNull() ? 0 : trailerOff + 1;
         const size_t top = xref_.size();
         for (uint32_t n = 1; n < top; ++n) {
             if ((n & 4095) == 0 && !repairProgress(n, top, scanSpan + trailerSpan, objectSpan)) return false;
@@ -1690,6 +1693,66 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
     if (rowBytes == 0) return false;
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
+    // [FlateDecode] RunLengthDecode: the run-length data (inflated whole: it is far smaller than the image)
+    // expanded a row at a time.
+    {
+        bool rl = filt.isName("RunLengthDecode") || filt.isName("RL"), inflate = false;
+        if (filt.t == ObjType::Arr && filt.a->v.size() == 2) {
+            const Obj a = resolve(filt.a->v[0]), b = resolve(filt.a->v[1]);
+            const Obj p0 = parms.t == ObjType::Arr && !parms.a->v.empty() ? resolve(parms.a->v[0]) : Obj();
+            const Obj* pr = p0.t == ObjType::Dct ? p0.d->get("Predictor") : nullptr;
+            inflate = (a.isName("FlateDecode") || a.isName("Fl")) && (!pr || resolve(*pr).num(1) <= 1);
+            rl = inflate && (b.isName("RunLengthDecode") || b.isName("RL"));
+        }
+        if (rl) {
+            std::vector<uint8_t> dec, runs;
+            const uint8_t* data = s->data;
+            size_t len = s->len;
+            if (security_ && s->num != 0) {
+                security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, dec);
+                data = dec.data();
+                len = dec.size();
+            }
+            if (inflate) {
+                flateDecode(data, len, runs);
+                data = runs.data();
+                len = runs.size();
+            }
+            std::vector<uint8_t> row(rowBytes);
+            size_t fill = 0;
+            auto put = [&](const uint8_t* src, uint8_t v, size_t k) {  // k bytes, copied from src or all v
+                while (k) {
+                    const size_t m = std::min(k, rowBytes - fill);
+                    if (src) {
+                        memcpy(row.data() + fill, src, m);
+                        src += m;
+                    } else {
+                        memset(row.data() + fill, v, m);
+                    }
+                    fill += m;
+                    k -= m;
+                    if (fill == rowBytes) {
+                        fill = 0;
+                        ++rows;
+                        if (!onRow(row.data())) return false;
+                    }
+                }
+                return true;
+            };
+            for (size_t i = 0; i < len;) {
+                const int c = data[i++];
+                if (c == 128) break;
+                if (c < 128) {
+                    const size_t k = std::min<size_t>(size_t(c) + 1, len - i);
+                    if (!put(data + i, 0, k)) break;
+                    i += k;
+                } else if (i < len) {
+                    if (!put(nullptr, data[i++], size_t(257 - c))) break;
+                }
+            }
+            return true;
+        }
+    }
     if (filt.t == ObjType::Arr) {
         if (filt.a->v.size() > 1) return false;
         filt = filt.a->v.empty() ? Obj() : resolve(filt.a->v[0]);

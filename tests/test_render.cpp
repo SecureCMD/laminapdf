@@ -80,6 +80,7 @@ struct RenderSetup {
     bool index = true;             // through a page index
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
+    bool strictJpx = false;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -110,6 +111,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.strictJpx = rs.strictJpx;
     ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
@@ -934,6 +936,28 @@ TEST_CASE("render: overprint simulated with separations") {
     CHECK(r.at(50, 85) == 0xffffffffu);                    // H: the mode applies only while overprinting
 }
 
+TEST_CASE("render: overprint simulation keeps RGB colours") {
+    // RGB content becomes inks that the page's CMYK conversion turns back into the same colour: (A) a green fill,
+    // (B) a 1 x 1 RGB image, (C) a mid grey, (D) a dark blue; all with an overprinting cyan square elsewhere.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O << /OP true /op true /OPM 1 >> >> /XObject << /I 5 0 R >> >> >>");
+    b.add(streamObj("", "0.2 0.6 0.3 rg 0 70 30 30 re f q 30 0 0 30 35 70 cm /I Do Q "
+                        "0.5 0.5 0.5 rg 70 70 30 30 re f 0.2 0.25 0.5 rg 0 35 30 30 re f "
+                        "/O gs 1 0 0 0 k 70 0 30 30 re f"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+                    std::string("\xc8\x78\x32", 3)));
+    const Separated r = separate(b.build());
+    CHECK(r.overprint);
+    auto rgb = [](int R, int G, int B) { return 0xff000000u | uint32_t(B) << 16 | uint32_t(G) << 8 | uint32_t(R); };
+    CHECK(near(r.at(15, 15), rgb(51, 153, 77), 4));   // A
+    CHECK(near(r.at(50, 15), rgb(200, 120, 50), 4));  // B
+    CHECK(near(r.at(85, 15), rgb(128, 128, 128), 4)); // C
+    CHECK(near(r.at(15, 50), rgb(51, 64, 128), 4));   // D
+}
+
 TEST_CASE("render: overprint simulated for images") {
     // Cyan squares under a 1 x 1 image: (A) Gold (a spot) overprinted, (B) DeviceCMYK magenta overprinted (images
     // paint every process ink, whatever the overprint mode), (C) an inline Gold image overprinted, (D) an indexed
@@ -942,7 +966,7 @@ TEST_CASE("render: overprint simulated for images") {
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
-          "/O << /OP true /op true /OPM 1 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+          "/O << /OP true /op true /OPM 1 >> /O0 << /OP true /OPM 0 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
           "/XObject << /G 6 0 R /M 7 0 R /I 8 0 R >> >> >>");
     b.add(streamObj("", "1 0 0 0 k 0 70 30 30 re f 35 70 30 30 re f 70 70 30 30 re f 0 35 30 30 re f /O gs "
                         "q 30 0 0 30 0 70 cm /G Do Q q 30 0 0 30 35 70 cm /M Do Q "
@@ -968,6 +992,7 @@ TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",
         "Q Q Q Q 0 g 0 0 10 10 re f",
+        "1e30 w 1 j 10 10 m 50 90 l 90 10 l S 3e38 w 10 10 m 50 50 l 90 12 l S",
         "1e308 1e308 1e308 1e308 re f 0 0 m 1e38 -1e38 l S",
         "0 0 0 0 0 0 cm 0 g 0 0 100 100 re f",
         "BT /F9 12 Tf (no font) Tj ET /X9 Do /Sh9 sh /GS9 gs",
@@ -1059,7 +1084,9 @@ TEST_CASE("render: axis-aligned images give the portable result at every CPU lev
         "q 0 45 -35 0 95 2 cm /A Do Q "                  // turned 90 degrees
         "q 9.7 0 0 6.3 70 10 cm /M Do Q "                // reduced
         "q 50 50 m 90 60 l 60 95 l 20 70 l h W n 80 0 0 80 10 10 cm /B Do Q "  // under a clip mask
-        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q";    // stencil
+        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q "    // stencil
+        "q 25.3 0 0 15.1 70.4 80.2 cm /B Do Q "          // soft mask, reduced (at 100 px wide)
+        "q 0.1 0.6 0.3 rg 25.5 0 0 25.5 60.2 30.7 cm /S Do Q";  // stencil, reduced (at 100 px wide)
     for (cpu::Level l : rasterLevels())
         for (int width : {100, 333, 1000}) {
             RenderSetup vec, ref;
@@ -1070,9 +1097,93 @@ TEST_CASE("render: axis-aligned images give the portable result at every CPU lev
             cpu::setLimit(cpu::kTop);
             Rendered b = render(onePage(content, res, "", {img, smask, soft, large, stencil}), ref);
             CHECK(a.ok);
-            CHECK(a.st.imagesDrawn >= 7);
+            CHECK(a.st.imagesDrawn >= 9);
             CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
         }
+}
+
+TEST_CASE("render: blending rounds to the nearest") {
+    // Black at half opacity (128/255 once stored) over white: 255 - 128 = 127 exactly; truncation gave 126.
+    for (bool simd : {true, false}) {
+        RenderSetup rs;
+        rs.simd = simd;
+        Rendered r = render(onePage("/G gs 0 g 0 0 100 100 re f", "/ExtGState << /G << /ca 0.5 >> >>"), rs);
+        CHECK(r.ok);
+        CHECK_MSG((r.at(50, 50) & 0xff) == 127, std::to_string(r.at(50, 50) & 0xff));
+    }
+}
+
+TEST_CASE("render: paint repeated at low opacity reaches its colour") {
+    // Sixty fills at 10% opacity leave 0.9^60 (0.2%) of what was under them: the colour itself, within a level,
+    // going lighter and going darker (rounding alone stops where a step is under half a level).
+    for (bool simd : {true, false})
+        for (const char* under : {"0 g", "1 g"}) {
+            std::string content = std::string(under) + " 0 0 100 100 re f /G gs 0.5 g ";
+            for (int i = 0; i < 60; ++i) content += "0 0 100 100 re f ";
+            RenderSetup rs;
+            rs.simd = simd;
+            Rendered r = render(onePage(content, "/ExtGState << /G << /ca 0.1 >> >>"), rs);
+            Rendered ref = render(onePage("0.5 g 0 0 100 100 re f"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(std::abs(int(r.at(50, 50) & 0xff) - int(ref.at(50, 50) & 0xff)) <= 1,
+                      std::string(under) + ": " + std::to_string(r.at(50, 50) & 0xff));
+        }
+}
+
+TEST_CASE("render: an image drawn smaller averages what each pixel covers") {
+    // Eight one-sample columns, black and white in turn, drawn 5 px wide: each pixel is the share of white
+    // under it (1.6 columns), not the colour at its centre.
+    std::string data;
+    for (int y = 0; y < 8; ++y) data += std::string("\x00\xff\x00\xff\x00\xff\x00\xff", 8);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", data);
+    Rendered r = render(onePage("q 5 0 0 5 10 10 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int i = 0; i < 5; ++i) {
+        double white = 0;  // columns [1.6 i, 1.6 (i + 1)), odd columns white
+        for (int c = 0; c < 8; ++c) {
+            const double lo = std::max(1.6 * i, double(c)), hi = std::min(1.6 * (i + 1), double(c + 1));
+            if (hi > lo && c % 2) white += hi - lo;
+        }
+        const int want = int(std::lround(255 * white / 1.6));
+        CHECK(std::abs(int(r.at(10 + i, 87) & 0xff) - want) <= 1);
+    }
+}
+
+TEST_CASE("render: reduced images leave the pixels around them alone") {
+    // Images of different sizes and offsets, one after another (the per-image tables are reused): nothing
+    // outside each image's pixel centres changes from the white page.
+    std::string rgb;
+    for (int i = 0; i < 24 * 24; ++i) rgb += "\x10\x20\x30";
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 24 /Height 24 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    std::string content;
+    for (int k = 0; k < 6; ++k)
+        content += "q " + std::to_string(12.0 + k * 0.7) + " 0 0 " + std::to_string(12.0 + k * 0.7) + " " +
+                   std::to_string(3.0 + k * 15.31) + " " + std::to_string(40.0 + k * 0.37) + " cm /I Do Q ";
+    Rendered r = render(onePage(content, "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int k = 0; k < 6; ++k) {
+        const double x0 = 3.0 + k * 15.31, s = 12.0 + k * 0.7;
+        const int left = int(std::lround(x0)) - 1, right = int(std::lround(x0 + s));  // first pixels outside
+        CHECK_MSG(r.at(left, 50) == 0xffffffffu, std::to_string(k));
+        CHECK_MSG(r.at(right, 50) == 0xffffffffu, std::to_string(k));
+    }
+}
+
+TEST_CASE("render: a reduced image's edges follow pixel centres") {
+    // A white image drawn smaller than its samples on black, from x = 10.5 to 15.5: pixels whose centre is inside
+    // (10 .. 14) are white, 15 stays black; two such images side by side leave no seam.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", std::string(64, '\xff'));
+    Rendered r = render(onePage("0 g 0 0 100 100 re f q 5 0 0 5 10.5 10 cm /I Do Q q 5 0 0 5 15.5 10 cm /I Do Q",
+                                "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int x = 10; x < 20; ++x) CHECK_MSG((r.at(x, 87) & 0xff) == 255, std::to_string(x));
+    CHECK((r.at(9, 87) & 0xff) == 0);
+    CHECK((r.at(20, 87) & 0xff) == 0);
+    CHECK((r.at(12, 85) & 0xff) == 255);
+    CHECK((r.at(12, 84) & 0xff) == 0);
 }
 
 TEST_CASE("render: nested clips, each followed by a fill") {
@@ -1270,6 +1381,16 @@ TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh sto
     CHECK(plain.ok && flate.ok);
     CHECK(plain.pd.dropped == 0);
     CHECK(plain.px == flate.px);
+}
+
+TEST_CASE("render: mesh shadings with out-of-range integers draw nothing and do not fail") {
+    for (const char* rows : {"1e300", "-1e300", "4294967296", "3"}) {
+        const std::string dict = std::string("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 1e40 "
+                                             "/BitsPerComponent 8 /VerticesPerRow ") + rows +
+                                 " /Decode [0 100 0 100 0 1 0 1 0 1]";
+        Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {streamObj(dict, std::string(64, 'x'))}));
+        CHECK(r.ok);
+    }
 }
 
 TEST_CASE("render: blend modes see an unpainted page as transparent") {
@@ -2367,6 +2488,49 @@ int rightmostInk(const Rendered& r) {
 
 }  // namespace
 
+namespace {
+
+// A bare CFF font of two glyphs, .notdef and a square named Asmall, with the predefined Expert encoding (code
+// 0x61 is Asmall there).
+// A CFF font with the predefined Expert encoding, its glyph 1 (Asmall, code 'a') being 'glyph' (charstring; default an
+// 800-unit square).
+std::string expertCff(std::string glyph = std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13)) {
+    auto index = [](const std::vector<std::string>& items) {
+        std::string s{'\0', char(items.size()), '\x01', '\x01'};
+        size_t off = 1;
+        for (const std::string& i : items) s += char(off += i.size());
+        for (const std::string& i : items) s += i;
+        return s;
+    };
+    auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
+    const std::string& box = glyph;
+    const std::string head("\x01\x00\x04\x01", 4), name = index({"Exp"}), strings(2, '\0'), gsubrs(2, '\0');
+    const std::string charset("\x00\x01\x12", 3);  // format 0: glyph 1 is SID 274, Asmall
+    const std::string charstrings = index({"\x0e", box});
+    const size_t topLen = 5 + 25, charsetAt = head.size() + name.size() + topLen + strings.size() + gsubrs.size();
+    const size_t charstringsAt = charsetAt + charset.size(), privateAt = charstringsAt + charstrings.size();
+    const std::string top = i32(charsetAt) + "\x0f" + "\x8c\x10" + i32(charstringsAt) + "\x11" + i32(0) + i32(privateAt) + "\x12";
+    return head + name + index({top}) + strings + gsubrs + charset + charstrings;
+}
+
+}  // namespace
+
+TEST_CASE("render: an embedded CFF font's built-in Expert encoding") {
+    // An encoding dictionary with neither a base encoding nor differences: the font's own encoding decides, here
+    // the predefined Expert encoding, where 'a' is the small capital A.
+    const std::string cff = expertCff();
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", cff)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
 TEST_CASE("render: a non-embedded Type 1 font without an encoding uses StandardEncoding") {
     // Code 0xC1 is the grave accent in StandardEncoding (WinAnsi's capital A acute would ink far more); 0x9B is
     // unused and draws nothing.
@@ -2394,11 +2558,32 @@ TEST_CASE("render: a space mapped to .notdef in a non-embedded font still spaces
     CHECK_EQ(rightmostInk(notdef), rightmostInk(plain));
 }
 
+TEST_CASE("render: a non-embedded font with heavy stems gets a bold substitute") {
+    // The same name and a regular weight; only StemV differs (204, as heavy faces declare, against 80).
+    auto line = [](int stem) {
+        return render(onePage("BT /F1 40 Tf 5 30 Td (Hmm) Tj ET", "/Font << /F1 5 0 R >>", "",
+                              {"<< /Type /Font /Subtype /TrueType /BaseFont /Frutiger /FirstChar 72 /LastChar 109 "
+                               "/Widths [722 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 833] "
+                               "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                               "<< /Type /FontDescriptor /FontName /Frutiger /Flags 32 /FontBBox [0 -200 1000 900] "
+                               "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /FontWeight 400 /StemV " +
+                                   std::to_string(stem) + " >>"}));
+    };
+    Rendered heavy = line(204), plain = line(80);
+    CHECK(heavy.ok && plain.ok);
+    CHECK(darkPixels(plain) > 0);
+    CHECK(darkPixels(heavy) * 10 > darkPixels(plain) * 12);  // a fifth more ink at least
+}
+
 TEST_CASE("fonts: substitutes shaped like Times and Helvetica, narrow ones condensed") {
     CHECK_EQ(FontStore::substituteName("Times-Roman", 0), std::string("texgyretermes-regular"));
     CHECK_EQ(FontStore::substituteName("Helvetica-BoldOblique", 0), std::string("texgyreheros-bolditalic"));
     CHECK_EQ(FontStore::substituteName("ArialNarrow-Bold", 0), std::string("texgyreheroscn-bold"));
     CHECK_EQ(FontStore::substituteName("Courier", 0), std::string("LiberationMono-Regular"));
+    // Heavy faces: Impact (condensed), the descriptor's ForceBold flag, or heavy stems.
+    CHECK_EQ(FontStore::substituteName("Impact", 32), std::string("texgyreheroscn-bold"));
+    CHECK_EQ(FontStore::substituteName("Frutiger", 32 | 1 << 18), std::string("texgyreheros-bold"));
+    CHECK_EQ(FontStore::substituteName("Frutiger", 32, true), std::string("texgyreheros-bold"));
     // A font folder holding only the Liberation fonts still serves every style.
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "leyenda-liberation-only";
@@ -2559,4 +2744,413 @@ TEST_CASE("render: a Symbol bracket piece spans its standard extent, so that sta
             }
     CHECK(std::abs(top - 34) <= 1);
     CHECK(std::abs(bottom - 83) <= 1);
+}
+
+TEST_CASE("render: a large run-length coded indexed image, reduced, with a colour key") {
+    // 1600 x 800 samples (over the size from which reduced images stream their rows), Flate over RunLength:
+    // the left half index 0 (black), the right half index 1 (white), keyed out over a red page.
+    const int w = 1600, h = 800;
+    std::string runs;
+    auto run = [&](uint8_t v, int n) {
+        for (; n > 0; n -= 128) {
+            const int k = std::min(n, 128);
+            runs += char(257 - k);
+            runs += char(v);
+        }
+    };
+    for (int y = 0; y < h; ++y) {
+        run(0, w / 2);
+        run(1, w / 2);
+    }
+    runs += char(128);
+    Rendered r = render(onePage(
+        "1 0 0 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " + std::to_string(h) +
+                       " /ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>] /BitsPerComponent 8 /Mask [1 1] "
+                       "/Filter [/FlateDecode /RunLengthDecode]",
+                   zlibCompress(runs))}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 0, 0, 0, 3));
+    CHECK(near(r.at(75, 50), 255, 0, 0, 3));
+}
+
+TEST_CASE("render: overprint is simulated only when it can change the page") {
+    auto page = [](const std::string& content, const std::string& extra = "") {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+              "/O << /OP true /op true /OPM 1 >> /O0 << /OP true /OPM 0 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+              ">> >>");
+        b.add(streamObj("", content + extra));
+        b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.2 0.9 0.1] /N 1 >>");
+        return separate(b.build());
+    };
+    // Black overprinted (mode 1) over white, grey and black: the inks it leaves (C, M, Y) are marked nowhere.
+    const std::string black = "0 0 0 0 k 0 0 100 100 re f 0.5 g 10 10 40 40 re f 0 G 4 w 2 2 96 96 re S "
+                              "/O gs 0 0 0 1 k 20 20 60 60 re f 0 0 0 1 K 50 50 m 90 90 l S ";
+    CHECK(!page(black).overprint);
+    CHECK(!page("1 0 0 0 k 0 0 50 50 re f /O0 gs 0 0 0 1 k 20 20 60 60 re f").overprint);  // mode 0: all four
+    CHECK(page(black, "q 1 0 0 0 k 0 0 0 RG 0 0 30 30 re f Q").overprint);  // cyan marked somewhere
+    CHECK(page("0.2 0.6 0.3 rg 0 0 50 50 re f /O gs 0 0 0 1 k 20 20 60 60 re f").overprint);  // RGB colour
+    CHECK(page("/Gold cs 1 scn 0 0 50 50 re f /O gs 0 g 20 20 60 60 re f").overprint);  // a spot ink below
+    CHECK(!page("/O gs 0 0 0 1 k 0 0 100 100 re f 0 0 0 0 k 0 0 1 0 k").overprint);   // nothing marks C, M, Y
+}
+
+TEST_CASE("render: a Type 3 glyph is drawn whole beyond its font's FontBBox") {
+    // FontBBox [0 0 1000 1000] (type3Page), the glyph 0 -1000 to 1000 2000: drawn whole at any band height.
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(type3Page("BT /F1 20 Tf 10 40 Td (a) Tj ET", "1000 0 d0 1 0 0 rg 0 -1000 1000 3000 re f"), rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(20, 50), 255, 0, 0));    // inside FontBBox
+        CHECK(near(r.at(20, 75), 255, 0, 0));    // below it
+        CHECK(near(r.at(20, 25), 255, 0, 0));    // above it
+        CHECK(near(r.at(20, 10), 255, 255, 255));
+        CHECK(near(r.at(40, 50), 255, 255, 255));
+    }
+}
+
+TEST_CASE("render: a glyph reaching far beyond an em from its origin is drawn whole in short bands") {
+    // An embedded CFF glyph 800 wide from y -1000 to 3000 units (4 em tall), at 10 units on a 100 unit page.
+    const std::string tall("\xef\xfe\x7c\x15\xf9\xb4\x06\x1c\x0f\xa0\x07\xfd\xb4\x06\x0e", 15);
+    const std::string pdf = onePage(
+        "BT /F1 10 Tf 20 40 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 -1000 1000 3000] /ItalicAngle 0 "
+         "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", expertCff(tall))});
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(25, 33), 0, 0, 0, 3));   // 2.7 em above the baseline
+        CHECK(near(r.at(25, 55), 0, 0, 0, 3));
+        CHECK(near(r.at(25, 68), 0, 0, 0, 3));   // 0.8 em below it
+        CHECK(near(r.at(25, 25), 255, 255, 255, 3));
+    }
+}
+
+TEST_CASE("render: malformed operands skip their operator") {
+    // c with two numbers is skipped (no curve to the origin); m with four uses the last two; "0.5.9" is one
+    // malformed number (0.5), not two operands for the next operator.
+    Rendered r = render(onePage("0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
+                                "0 1 0 rg 0 0 1 RG 20 20 m 1 2 3 4 5 6 7 8 30 30 l 40 x 20 l S"));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 25), 128, 128, 128, 3));   // the grey rectangle
+    CHECK(near(r.at(5, 95), 255, 255, 255, 3));    // nothing drawn towards the origin
+    CHECK(near(r.at(50, 50), 255, 255, 255, 3));
+}
+
+TEST_CASE("render: a Type 3 glyph made again in a wider frame keeps its images") {
+    // An image glyph far outside FontBBox [0 0 1000 1000], drawn twice: the glyph is made again in a frame that
+    // holds it, and the image's matrix is looked up afresh.
+    const std::string glyph = "1000 0 d0 q 1000 0 0 3000 0 -1000 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x40 EI Q";
+    Rendered r = render(type3Page("BT /F1 20 Tf 10 40 Td (aa) Tj ET", glyph));
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 75), 0x40, 0x40, 0x40, 3));  // below FontBBox
+    CHECK(near(r.at(40, 25), 0x40, 0x40, 0x40, 3));  // the second glyph, above it
+    CHECK(near(r.at(80, 50), 255, 255, 255, 3));
+}
+
+TEST_CASE("render: an inline image in ASCII base-85 ends at its end-of-data marker") {
+    // The data holds a line break, then "EI(((" (base-85 digits: bytes 71 7a 45 d5), which looks like the end of
+    // the image followed by content; the image really ends at "~>". A red square follows it.
+    Rendered r = render(onePage("q 100 0 0 50 0 50 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /A85 ID\nEI(((~> EI Q "
+                                "1 0 0 rg 0 0 50 50 re f"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0, 3));  // the square
+    CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));  // the samples' centres
+    CHECK(near(r.at(62, 25), 0x45, 0x45, 0x45, 8));
+    CHECK(near(r.at(87, 25), 0xd5, 0xd5, 0xd5, 8));
+}
+
+TEST_CASE("render: dotted lines of tiny round-capped dashes on thin strokes") {
+    // 0.5 wide (half a pixel at 100 px), round caps, dashes of 0 / 0.001 / 0.1 every 1.77: the caps are the dots,
+    // so the dots are there whatever the dashes' length.
+    auto ink = [](const std::string& dash, bool thinFull) {
+        RenderSetup rs;
+        rs.width = 200;
+        rs.thinFull = thinFull;
+        Rendered r = render(onePage("0.5 w 1 J [" + dash + " 1.77] 0 d 10 10 80 80 re S"), rs);
+        double sum = 0;
+        for (uint32_t p : r.px) sum += 255 - double(p & 0xff);
+        return sum;
+    };
+    for (bool full : {false, true}) {
+        const double dots = ink("0", full);
+        CHECK(dots > 0);
+        CHECK(std::fabs(ink("0.001", full) - dots) < 0.05 * dots);
+        const double longer = ink("0.1", full);  // dots plus bodies of 0.2 px: about a quarter more
+        CHECK(longer > dots);
+        CHECK(longer < 1.45 * dots);
+    }
+}
+
+TEST_CASE("render: a JPEG image's Decode array maps its samples") {
+    auto draw = [](const std::string& decode) {
+        return render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray "
+                                         "/BitsPerComponent 8 /Filter /DCTDecode /Decode " + decode, kGradJpeg)}));
+    };
+    checkGradient(draw("[0 1]"));
+    Rendered flat = draw("[.2 .3]");  // dark and flat: 51 to 77
+    CHECK(flat.ok);
+    for (int x : {30, 50, 70}) {
+        CHECK(R(flat.at(x, 50)) >= 49);
+        CHECK(R(flat.at(x, 50)) <= 79);
+    }
+    Rendered inv = draw("[1 0]");
+    CHECK(R(inv.at(30, 50)) > 160);
+    CHECK(R(inv.at(70, 50)) < 90);
+}
+
+TEST_CASE("render: a rotated glyph whose corner reaches beyond an em is drawn whole in short bands") {
+    // The default expert glyph, a square 800 units wide, turned 45 degrees at 80 units: its top corner lies
+    // 1.13 em above the origin (y 5), at y 95.5.
+    const std::string pdf = onePage(
+        "BT /F1 80 Tf 0.7071 0.7071 -0.7071 0.7071 50 5 Tm (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
+         "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", expertCff())});
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 7), 0, 0, 0, 3));   // near the top corner
+        CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+        CHECK(near(r.at(50, 2), 255, 255, 255, 3));
+    }
+}
+
+TEST_CASE("render: a JPEG 2000 image applies its Decode array when it gives its colour space") {
+    auto pdfWith = [](const std::string& dict) {
+        return onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                       {streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 "
+                                  "/Filter /JPXDecode " + dict, kHalfJ2k)});
+    };
+    // One page drawn by default, to the letter of the standard, and by default again (the same image entry).
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdfWith("/ColorSpace /DeviceGray /Decode [1 0]")), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    PageDL pd;
+    interpretPage(*doc, doc->page(0), pd, io);
+    Viewport vp = fitViewport(pd, 0, 100, 0);
+    auto draw = [&](bool strict) {
+        std::vector<uint32_t> px(size_t(vp.w) * vp.h, 0xffffffffu);
+        RasterOptions ro;
+        ro.strictJpx = strict;
+        rasterize(pd, vp, px.data(), ro, nullptr, nullptr);
+        return px;
+    };
+    auto at = [&](const std::vector<uint32_t>& px, int x, int y) { return px[size_t(y) * vp.w + x] & 0xff; };
+    const auto inv = draw(false), strict = draw(true), again = draw(false);
+    CHECK(at(inv, 20, 50) > 250);
+    CHECK(at(inv, 80, 50) < 5);
+    CHECK(at(strict, 20, 50) < 5);
+    CHECK(at(strict, 80, 50) > 250);
+    CHECK(again == inv);
+    // Without /ColorSpace the codestream's colours are used as they are.
+    Rendered own = render(pdfWith("/Decode [1 0]"));
+    CHECK(near(own.at(20, 50), 0, 0, 0, 3));
+    CHECK(near(own.at(80, 50), 255, 255, 255, 3));
+}
+
+TEST_CASE("render: an inline image in ASCII base-85 whose end-of-data marker lacks its '>'") {
+    // "~" then white space and EI: the image ends there, and the content after it is drawn (a later "~>" in
+    // the content does not count).
+    Rendered r = render(onePage("q 100 0 0 50 0 50 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /A85 ID\nEI(((~ \nEI Q "
+                                "1 0 0 rg 0 0 50 50 re f (~>) pop"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0, 3));  // the square
+    CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));
+}
+
+TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps codes to CIDs") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    // Code 0x0041 drawn through an embedded CMap, against glyph 43 drawn through Identity-H.
+    auto page = [&](const std::string& encoding, const std::string& text, const std::string& cmap) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding " + encoding + " /DescendantFonts [6 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans /CIDSystemInfo << /Registry (Adobe) /Ordering "
+            "(Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap /Identity >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
+        if (!cmap.empty())
+            objs.push_back(streamObj("/Type /CMap /CMapName /CM1 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+                                     "/Supplement 0 >>",
+                                     "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /CM1 def "
+                                     "1 begincodespacerange <0000> <FFFF> endcodespacerange " + cmap +
+                                     " endcmap CMapName currentdict /CMap defineresource pop end end"));
+        return render(onePage("BT /F1 60 Tf 20 30 Td " + text + " Tj ET", "/Font << /F1 5 0 R >>", "", objs));
+    };
+    Rendered ref = page("/Identity-H", "<002B>", "");
+    size_t ink = 0;
+    for (uint32_t p : ref.px) ink += R(p) < 128;
+    CHECK(ink > 50);
+    for (const std::string& cmap : {std::string("1 beginbfchar <0041> <002B> endbfchar"),
+                                    std::string("1 beginbfrange <0040> <0042> <002A> endbfrange"),
+                                    std::string("1 begincidrange <0041> <0041> 43 endcidrange")}) {
+        Rendered r = page("9 0 R", "<0041>", cmap);
+        CHECK(r.ok);
+        CHECK(r.px == ref.px);
+    }
+}
+
+TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
+    // A form XObject whose /OC is a direct OCMD over a group that is off: hidden. One over a group that is
+    // on: drawn.
+    for (const char* state : {"/OFF", "/ON"}) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << ") + state +
+              " [5 0 R] >> >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+              "/Resources << /XObject << /X 6 0 R >> >> >>");
+        b.add(streamObj("", "/X Do"));
+        b.add("<< /Type /OCG /Name (Layer) >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /OC << /Type /OCMD /OCGs [5 0 R] >>",
+                        "0 0 1 rg 0 0 100 100 re f"));
+        Rendered r = render(b.build());
+        CHECK(r.ok);
+        if (std::string(state) == "/OFF") CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+        else CHECK(near(r.at(50, 50), 0, 0, 255, 0));
+    }
+}
+
+TEST_CASE("render: a caret without an appearance needs its colour") {
+    // Without /C there is nothing to draw it in (as for other markups): the page stays blank, even when its
+    // Rect is the whole page. With /C it is drawn.
+    auto ink = [](const std::string& annot) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add(annot);
+        const Rendered r = render(b.build());
+        int n = 0;
+        for (uint32_t p : r.px) n += R(p) < 200 || G(p) < 200 || B(p) < 200;
+        return n;
+    };
+    CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [0 0 100 100] >>") == 0);
+    CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [40 40 60 60] /C [0 0 1] >>") > 20);
+}
+
+TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unless they interpolate") {
+    // A 4 x 4 checkerboard (rows 0xA0 / 0x50) drawn 25 px per sample, as a mask, as a 1-bit image, and turned
+    // a little: within the samples, more than a pixel from their edges, only black or white.
+    const std::string bits("\xA0\x50\xA0\x50", 4);
+    auto draw = [&](const std::string& ctm, const std::string& dict) {
+        return render(onePage("q " + ctm + " cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 " + dict, bits)}));
+    };
+    auto midTones = [](const Rendered& r, bool aligned) {
+        int n = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) {
+                const int ex = x % 25, ey = y % 25;
+                if (aligned && (ex < 2 || ex > 22 || ey < 2 || ey > 22)) continue;  // near a sample edge
+                const uint32_t v = R(r.at(x, y));
+                n += v > 8 && v < 247;
+            }
+        return n;
+    };
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true"), true) == 0);
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ColorSpace /DeviceGray /BitsPerComponent 1"), true) == 0);
+    CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true /Interpolate true"), true) > 1000);
+    // Turned: edges are no longer on the pixel grid, but the blend still spans about one pixel per edge.
+    const Rendered turned = draw("99.5 10 -10 99.5 5 -5", "/ImageMask true");
+    CHECK(midTones(turned, false) < 900);
+    CHECK(midTones(draw("99.5 10 -10 99.5 5 -5", "/ImageMask true /Interpolate true"), false) > 2 * midTones(turned, false));
+}
+
+TEST_CASE("render: a non-knockout group inside a knockout group composites its own objects") {
+    // Outer group /K true holds one inner group /K false with a red and a blue rectangle at 50%, overlapping in
+    // the middle. The inner objects mix where they overlap (blue over red over white), instead of blue
+    // knocking red out.
+    const std::string pdf = onePage(
+        "/Outer Do", "/XObject << /Outer 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                   "/Resources << /XObject << /Inner 6 0 R >> >>",
+                   "/Inner Do"),
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K false >> "
+                   "/Resources << /ExtGState << /H << /ca 0.5 >> >> >>",
+                   "/H gs 1 0 0 rg 0 0 60 100 re f 0 0 1 rg 40 0 60 100 re f")});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 128, 128, 3));  // red alone
+    CHECK(near(r.at(80, 50), 128, 128, 255, 3));  // blue alone
+    CHECK(near(r.at(50, 50), 128, 64, 191, 4));   // blue over red over white
+}
+
+TEST_CASE("render kernels: an opaque image row gives what the general row gives, on every CPU level") {
+    // Random opaque samples, some pixels outside the image, every fraction; the result must match the portable
+    // general path byte for byte on each build this CPU runs.
+    uint32_t seed = 12345;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    const int lw = 29, n = 77;
+    std::vector<uint32_t> r0(lw), r1(lw);
+    for (int i = 0; i < lw; ++i) r0[size_t(i)] = rnd() | 0xff000000u, r1[size_t(i)] = rnd() | 0xff000000u;
+    std::vector<int32_t> cx0(n), cx1(n);
+    std::vector<uint16_t> cfx(n);
+    for (int i = 0; i < n; ++i) {
+        const int c = int(rnd() % lw);
+        cx0[size_t(i)] = (i % 11 == 5) ? -1 : c;
+        cx1[size_t(i)] = std::min(c + 1, lw - 1);
+        cfx[size_t(i)] = uint16_t(rnd() % 256);
+    }
+    std::vector<uint32_t> base(n);
+    for (int i = 0; i < n; ++i) base[size_t(i)] = rnd() | 0xff000000u;
+    for (uint32_t fy : {0u, 1u, 100u, 255u}) {
+        rk::ImageRow s{r0.data(), r1.data(), cx0.data(), cx1.data(), cfx.data(), fy, 256, nullptr, false, 0};
+        std::vector<uint32_t> want = base;
+        rk::portable().imageRow(want.data(), n, s);
+        s.opaque = true;
+        for (int l = cpu::kScalar; l <= cpu::kTop; ++l) {
+            const rk::Kernels* k = l == cpu::kScalar ? &rk::portable() : rk::kernels(cpu::Level(l));
+            if (!k || !cpu::supports(cpu::Level(l))) continue;
+            std::vector<uint32_t> got = base;
+            k->imageRow(got.data(), n, s);
+            CHECK(got == want);
+        }
+    }
+}
+
+TEST_CASE("render: grey images of 1, 2 and 4 bits a sample, rows not ending on a byte") {
+    // One row of 5 samples at each depth: codes 0, max, 1, max - 1, 0 (Decode as default). Each sample is drawn
+    // 20 px wide; its centre shows its grey.
+    for (int bpc : {1, 2, 4}) {
+        const int mx = (1 << bpc) - 1;
+        const int codes[5] = {0, mx, 1, mx - 1, 0};
+        std::string bits(size_t((5 * bpc + 7) / 8), '\0');
+        for (int i = 0; i < 5; ++i)
+            bits[size_t(i * bpc / 8)] = char(uint8_t(bits[size_t(i * bpc / 8)]) | (codes[i] << (8 - bpc - (i * bpc) % 8)));
+        const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 5 /Height 1 /ColorSpace /DeviceGray "
+                                          "/BitsPerComponent " + std::to_string(bpc), bits);
+        Rendered r = render(onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+        CHECK(r.ok);
+        for (int i = 0; i < 5; ++i) {
+            const int g = codes[i] * 255 / mx;
+            CHECK(near(r.at(10 + 20 * i, 50), g, g, g, 8));  // the centre takes 1/40 of its neighbour
+        }
+    }
 }

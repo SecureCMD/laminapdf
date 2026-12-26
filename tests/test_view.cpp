@@ -936,3 +936,49 @@ TEST_CASE("view: tiles drawn for a display profile, which the app may destroy at
     CHECK(app.colourAt(list, 100, 400) == int(green));
     lp_view_destroy(v);
 }
+
+TEST_CASE("view: a preview draws lines thinner than its pixels by their share, not a pixel wide") {
+    // One page with a 0.1 point black rule across it; the app asks for thin lines one pixel wide.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >>");
+    b.add(streamObj("", "1 g 0 0 200 300 re f 0 G 0.1 w 0 150 m 200 150 l S"));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    lp_document* doc = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    App app;
+    lp_view* v = makeView(doc, app, size_t(64) << 20);
+    if (v) {
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.thin_lines = 0;
+        CHECK(lp_view_set_render(v, &rp) == LP_OK);
+        const auto rects = column(1);
+        CHECK(lp_view_set_layout(v, rects.data(), 1) == LP_OK);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.x = 0, vp.y = 0, vp.width = 200, vp.height = 300;
+        vp.scale = 2;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        uint32_t state = 0;
+        app.settle(v, &state, 0);
+        // The rule's ink in the preview, in square points: about its 200 x 0.1, not a preview pixel tall.
+        bool found = false;
+        for (const auto& [id, h] : app.held) {
+            if (h.level != LP_VIEW_PREVIEW) continue;
+            found = true;
+            double ink = 0;
+            for (size_t i = 0; i < h.px.size(); i += 4) ink += (255 - h.px[i]) / 255.0;
+            ink *= (200.0 / h.w) * (300.0 / h.h);
+            CHECK(ink < 40.0);
+        }
+        CHECK(found);
+        lp_view_destroy(v);
+    }
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

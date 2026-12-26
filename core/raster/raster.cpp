@@ -4150,7 +4150,7 @@ private:
     std::vector<uint8_t> loneSub_;    // lone, per command of the forms looked into (indices from bin.size())
     int32_t loneSubBase_ = -1;        // the form being drawn at the top: its commands' place in loneSub_
     const DL* loneSubDL_ = nullptr;   // and its list
-    void markLone(const DL& d, const std::vector<uint32_t>& bin, const Mat& M, float sc) {
+    void markLone(const DL& top, const std::vector<uint32_t>& bin, const Mat& Mtop, float scTop) {
         lone_.assign(bin.size(), 0);
         loneSubOf_.assign(bin.size(), -1);
         loneSub_.clear();
@@ -4158,8 +4158,8 @@ private:
         // A form drawn straight into the page (no group) is looked into: its commands are tested one by one.
         size_t total = bin.size();
         for (size_t k = 0; k < bin.size(); ++k) {
-            const Cmd& c = d.cmds[bin[k]];
-            if (c.op != Op::Instance || (c.flags & kGroup) || c.b >= pd_.dls.size() || c.a >= d.mats.size()) continue;
+            const Cmd& c = top.cmds[bin[k]];
+            if (c.op != Op::Instance || (c.flags & kGroup) || c.b >= pd_.dls.size() || c.a >= top.mats.size()) continue;
             const size_t n = pd_.dls[c.b].cmds.size();
             if (total + n > kLoneMaxCmds) continue;
             loneSubOf_[k] = int32_t(total);
@@ -4248,10 +4248,10 @@ private:
             return true;
         };
         for (size_t k = 0; k < bin.size(); ++k) {
-            const Cmd& c = d.cmds[bin[k]];
+            const Cmd& c = top.cmds[bin[k]];
             if (loneSubOf_[k] >= 0 && !pd_.hidden(c, opt_.ocgHidden)) {
                 const DL& sub = pd_.dls[c.b];
-                const Mat M2 = d.mats[c.a].mul(M);
+                const Mat M2 = top.mats[c.a].mul(Mtop);
                 const float sc2 = float(M2.scale());
                 const size_t clips = clipRect.size();
                 const int nonRect0 = nonRect;
@@ -4262,7 +4262,7 @@ private:
                 nonRect = nonRect0;
                 continue;
             }
-            if (!visit(d, c, M, sc, k)) return;
+            if (!visit(top, c, Mtop, scTop, k)) return;
         }
         // The band pixels a box may reach: those it touches, and one beyond on every side unless exact.
         struct Px { int x0, r0, x1, r1; };

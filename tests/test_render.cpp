@@ -2554,11 +2554,32 @@ TEST_CASE("render: a space mapped to .notdef in a non-embedded font still spaces
     CHECK_EQ(rightmostInk(notdef), rightmostInk(plain));
 }
 
+TEST_CASE("render: a non-embedded font with heavy stems gets a bold substitute") {
+    // The same name and a regular weight; only StemV differs (204, as heavy faces declare, against 80).
+    auto line = [](int stem) {
+        return render(onePage("BT /F1 40 Tf 5 30 Td (Hmm) Tj ET", "/Font << /F1 5 0 R >>", "",
+                              {"<< /Type /Font /Subtype /TrueType /BaseFont /Frutiger /FirstChar 72 /LastChar 109 "
+                               "/Widths [722 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 833] "
+                               "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                               "<< /Type /FontDescriptor /FontName /Frutiger /Flags 32 /FontBBox [0 -200 1000 900] "
+                               "/ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /FontWeight 400 /StemV " +
+                                   std::to_string(stem) + " >>"}));
+    };
+    Rendered heavy = line(204), plain = line(80);
+    CHECK(heavy.ok && plain.ok);
+    CHECK(darkPixels(plain) > 0);
+    CHECK(darkPixels(heavy) * 10 > darkPixels(plain) * 12);  // a fifth more ink at least
+}
+
 TEST_CASE("fonts: substitutes shaped like Times and Helvetica, narrow ones condensed") {
     CHECK_EQ(FontStore::substituteName("Times-Roman", 0), std::string("texgyretermes-regular"));
     CHECK_EQ(FontStore::substituteName("Helvetica-BoldOblique", 0), std::string("texgyreheros-bolditalic"));
     CHECK_EQ(FontStore::substituteName("ArialNarrow-Bold", 0), std::string("texgyreheroscn-bold"));
     CHECK_EQ(FontStore::substituteName("Courier", 0), std::string("LiberationMono-Regular"));
+    // Heavy faces: Impact (condensed), the descriptor's ForceBold flag, or heavy stems.
+    CHECK_EQ(FontStore::substituteName("Impact", 32), std::string("texgyreheroscn-bold"));
+    CHECK_EQ(FontStore::substituteName("Frutiger", 32 | 1 << 18), std::string("texgyreheros-bold"));
+    CHECK_EQ(FontStore::substituteName("Frutiger", 32, true), std::string("texgyreheros-bold"));
     // A font folder holding only the Liberation fonts still serves every style.
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "leyenda-liberation-only";

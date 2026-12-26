@@ -3082,3 +3082,22 @@ TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unl
     CHECK(midTones(turned, false) < 900);
     CHECK(midTones(draw("99.5 10 -10 99.5 5 -5", "/ImageMask true /Interpolate true"), false) > 2 * midTones(turned, false));
 }
+
+TEST_CASE("render: a non-knockout group inside a knockout group composites its own objects") {
+    // Outer group /K true holds one inner group /K false with a red and a blue rectangle at 50%, overlapping in
+    // the middle. The inner objects mix where they overlap (blue over red over white), instead of blue
+    // knocking red out.
+    const std::string pdf = onePage(
+        "/Outer Do", "/XObject << /Outer 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                   "/Resources << /XObject << /Inner 6 0 R >> >>",
+                   "/Inner Do"),
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K false >> "
+                   "/Resources << /ExtGState << /H << /ca 0.5 >> >> >>",
+                   "/H gs 1 0 0 rg 0 0 60 100 re f 0 0 1 rg 40 0 60 100 re f")});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(20, 50), 255, 128, 128, 3));  // red alone
+    CHECK(near(r.at(80, 50), 128, 128, 255, 3));  // blue alone
+    CHECK(near(r.at(50, 50), 128, 64, 191, 4));   // blue over red over white
+}

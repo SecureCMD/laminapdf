@@ -457,8 +457,11 @@ private:
                 const DL& sub = pd_.dls[c.b];
                 const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
                 if (tinyInstance(c.b, M2, gi)) break;
+                // A group inside a knockout group is one element of it: drawn on its own first, so that only the
+                // group as a whole knocks out what is below it (11.4.6).
                 const bool needsLayer =
-                    gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)));
+                    gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)) ||
+                           (grp_ && grp_->knockout));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
                     if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out

@@ -2762,7 +2762,7 @@ TEST_CASE("render: a large run-length coded indexed image, reduced, with a colou
         run(0, w / 2);
         run(1, w / 2);
     }
-    runs += char(128);
+    runs += '\x80';
     Rendered r = render(onePage(
         "1 0 0 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
         {streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " + std::to_string(h) +

@@ -460,10 +460,13 @@ struct PageDL {
         return r;
     }
     std::vector<std::vector<OcTerm>> ocgTerms;
-    // Overprint (11.7.4): set somewhere on the page (ExtGState OP or op true), and the spot colorants the page
+    // Overprint (11.7.4): whether it can change the page, that is whether some paint with overprint on (OP or op
+    // true) leaves an ink that the page marks somewhere (inkLeaves, inkMarks: bits 0-3 process, the rest spots),
+    // and the spot colorants the page
     // uses (Separation and DeviceN names other than the process ones, All and None), each with its process
     // equivalent at 256 tints (C, M, Y, K as 0..255), from its alternate space.
     bool overprint = false;
+    uint64_t inkMarks = 0, inkLeaves = 0;
     struct Spot {
         std::string name;
         std::vector<uint8_t> cmyk;  // 256 x 4

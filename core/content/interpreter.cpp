@@ -392,6 +392,10 @@ struct GState {
     bool opFill = false, opStroke = false;
     uint8_t opm = 0;
     uint64_t fillInks[2] = {0xf, 0xf}, strokeInks[2] = {0xf, 0xf};  // the initial colour, DeviceGray black
+    // Overprint test (any page): the inks the colours mark (nonzero), and those they leave as they are when
+    // overprinted, for overprint mode 0 and 1.
+    uint64_t fillMarks = 8, strokeMarks = 8;
+    uint64_t fillLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)}, strokeLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)};
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
@@ -715,6 +719,16 @@ private:
     std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
     uint64_t lastInks_[2] = {~uint64_t(0), ~uint64_t(0)};  // of the last colour converted by colorFromOperands
     uint64_t lastShadeInks_ = ~uint64_t(0);
+    struct InkUse {
+        uint64_t marks = ~uint64_t(0), leaves[2] = {~uint64_t(0), ~uint64_t(0)};
+    };
+    std::vector<InkUse> shadeUse_;  // per PageDL shading
+    InkUse lastShadeUse_, lastUse_;  // of the last shading made, of the last colour converted
+    bool lastUseSet_ = false;
+    void useColor(const CSInfo* cs, const float* v) {
+        lastUse_ = cs ? inkUse(cs, v) : InkUse{};
+        lastUseSet_ = true;
+    }
     int needAp_ = -1;  // the form's /NeedAppearances: -1 not read yet
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
@@ -888,6 +902,7 @@ private:
             c.pts.clear();
             return;
         }
+        notePaint(c.gs, flags & kFill, flags & kStroke);
         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
         const bool knock = (flags & kFill) && (flags & kStroke) &&
                            ((c.gs.paint.stroke >> 24) < 255 || c.gs.paint.blend != kBlendNormal);
@@ -1073,8 +1088,75 @@ private:
         g.paint.stroke =
             withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
     }
+    // The inks paint in this colour marks with a nonzero value (bits 0-3 process, above: spots, all of them
+    // when unsure), and those it leaves as they are below when overprinted. Overprint can only change the page
+    // when an ink some overprinted paint leaves is marked somewhere on it.
+    static InkUse inkUse(const CSInfo* cs, const float* v, int depth = 0) {
+        InkUse u;
+        constexpr uint64_t kSpots = ~uint64_t(0xf);
+        if (!cs || depth > 4) return u;
+        switch (cs->kind) {
+            case CSKind::Gray:
+                u.marks = v && !(v[0] < 1) ? 0 : 8;
+                u.leaves[0] = u.leaves[1] = kSpots;
+                return u;
+            case CSKind::ICC:
+            case CSKind::CMYK:
+                if (cs->kind == CSKind::CMYK || cs->comps == 4) {
+                    u.marks = 0;
+                    u.leaves[0] = u.leaves[1] = kSpots;
+                    for (int i = 0; i < 4; ++i)
+                        if (!v || v[i] > 0) u.marks |= uint64_t(1) << i;
+                        else u.leaves[1] |= uint64_t(1) << i;  // nonzero overprint mode
+                    return u;
+                }
+                [[fallthrough]];
+            case CSKind::RGB:
+            case CSKind::Lab: {
+                bool white = v && cs->kind == CSKind::RGB;
+                for (int i = 0; white && i < 3; ++i) white = !(v[i] < 1);
+                u.marks = white ? 0 : 0xf;
+                u.leaves[0] = u.leaves[1] = kSpots;
+                return u;
+            }
+            case CSKind::Indexed: {
+                InkUse b = inkUse(cs->alt.get(), nullptr, depth + 1);
+                b.leaves[1] = b.leaves[0];
+                return b;
+            }
+            default: return u;  // Separation, DeviceN, patterns
+        }
+    }
+    // A paint: what it marks, and (with overprint on) what it leaves.
+    void notePaint(const GState& g, bool fill, bool stroke, const InkUse& fu) {
+        if (maskDepth_) return;
+        fill = fill && (g.paint.fill >> 24);
+        stroke = stroke && (g.paint.stroke >> 24);
+        if (fill) {
+            out_.inkMarks |= fu.marks;
+            if (g.opFill) out_.inkLeaves |= fu.leaves[g.opm];
+        }
+        if (stroke) {
+            out_.inkMarks |= g.strokeMarks;
+            if (g.opStroke) out_.inkLeaves |= g.strokeLeaves[g.opm];
+        }
+    }
+    void notePaint(const GState& g, bool fill, bool stroke) {
+        InkUse fu;
+        fu.marks = g.fillMarks;
+        fu.leaves[0] = g.fillLeaves[0];
+        fu.leaves[1] = g.fillLeaves[1];
+        notePaint(g, fill, stroke, fu);
+    }
     // The planes of the colour just set (lastInks_) become the fill's or the stroke's.
     void setInks(GState& g, bool fill) {
+        if (lastUseSet_) {
+            (fill ? g.fillMarks : g.strokeMarks) = lastUse_.marks;
+            uint64_t* l = fill ? g.fillLeaves : g.strokeLeaves;
+            l[0] = lastUse_.leaves[0];
+            l[1] = lastUse_.leaves[1];
+            lastUseSet_ = false;
+        }
         if (plane_ < 0) return;
         uint64_t* to = fill ? g.fillInks : g.strokeInks;
         to[0] = lastInks_[0];
@@ -1125,6 +1207,7 @@ private:
         float v[32] = {0};
         if (cs->kind == CSKind::Sep || cs->kind == CSKind::N) std::fill(v, v + 32, 1.f);
         if (cs->kind == CSKind::CMYK) v[3] = 1;
+        useColor(cs, v);
         if (cs->kind == CSKind::Pattern) return 0;
         if (planar()) {
             lastInks_[0] = inksOf(cs, v, false);
@@ -1306,10 +1389,13 @@ private:
         auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, pattern);
         if (auto it = shadeIdx_.find(ck); it != shadeIdx_.end()) return it->second;
         lastShadeInks_ = ~uint64_t(0);
+        lastShadeUse_ = InkUse{};
         uint16_t r = buildShading(c, sh, d, m, pattern);
         if (r) {
             shadeInks_.resize(out_.shadings.size(), ~uint64_t(0));
             shadeInks_[r - 1u] = lastShadeInks_;
+            shadeUse_.resize(out_.shadings.size());
+            shadeUse_[r - 1u] = lastShadeUse_;
         }
         shadeIdx_.emplace(ck, r);
         return r;
@@ -1335,6 +1421,8 @@ private:
         }
         if (cs.kind == CSKind::Pattern) return 0;
         noteSpots(&cs);
+        lastShadeUse_ = inkUse(&cs, nullptr);
+        lastShadeUse_.leaves[1] = lastShadeUse_.leaves[0];
         if (planar()) lastShadeInks_ = inksOf(&cs, nullptr, false);
         std::unique_ptr<PdfFunction> fn;
         if (const Obj* fo = d->get("Function")) {
@@ -1668,6 +1756,7 @@ private:
             else if (ops_[i].k == 1) pattern = true;
         if (!cs) cs = &g_gray;
         lastInks_[0] = lastInks_[1] = ~uint64_t(0);
+        useColor(cs, fv);
         if (cs->kind == CSKind::Pattern) {
             pattern = true;
             if (cs->alt && nn > 0) return withAlpha(csToRGB(cs->alt.get(), fv), alpha);  // uncoloured pattern colour
@@ -1843,6 +1932,7 @@ private:
             showType3(c);
             return;
         }
+        notePaint(c.gs, c.gs.tr % 4 == 0 || c.gs.tr % 4 == 2, c.gs.tr % 4 == 1 || c.gs.tr % 4 == 2);
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
@@ -2127,6 +2217,7 @@ private:
                 out_.images.push_back(ie);
                 if (ie->stencil) {
                     cmd.flags |= kStencil;
+                    notePaint(c.gs, true, false);
                     Paint p = c.gs.paint;
                     p.stroke = 0; p.width = 0;
                     cmd.paint = paintIndex(p);
@@ -2134,6 +2225,14 @@ private:
                     Paint p{};
                     const CSInfo* ics = imageSpace(c, is);
                     noteSpots(ics);
+                    {
+                        InkUse iu = inkUse(ics, nullptr);
+                        if (!ics) iu.marks = 0xf, iu.leaves[0] = ~uint64_t(0xf);  // JPX: its own colours
+                        iu.leaves[1] = iu.leaves[0];
+                        GState ig = c.gs;
+                        ig.paint.fill = withAlpha(0xffffffu, c.gs.fillAlpha);
+                        notePaint(ig, true, false, iu);
+                    }
                     const bool skip = planar() && skips(ics ? inksOf(ics, nullptr, false) : 0xf, c.gs.opFill);
                     p.fill = withAlpha(0xffffffu, skip ? 0 : c.gs.fillAlpha);  // carries the fill alpha (ca)
                     p.blend = c.gs.paint.blend;
@@ -2950,6 +3049,7 @@ private:
         Stats st;
         uint32_t problems = 0, dropped = 0;
         bool overprint = false;
+        uint64_t inkMarks = 0, inkLeaves = 0;
     } placed_;
     // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
     // thread when it runs a segment the placer left to it or no segment waits.
@@ -3086,6 +3186,8 @@ private:
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
+        out_.inkMarks |= placed_.inkMarks;
+        out_.inkLeaves |= placed_.inkLeaves;
         placed_ = Placed{};
     }
     uint64_t keepFrom(uint64_t at) {
@@ -3331,6 +3433,8 @@ private:
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
+        placed_.inkMarks |= f.inkMarks;
+        placed_.inkLeaves |= f.inkLeaves;
         if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
     }
     // A segment run here after all, from the state it starts in (the page's fonts and tables).
@@ -3785,6 +3889,7 @@ private:
                 g.paint.strokeShade = pat ? patternShade(c, false) : 0;
                 if (pat && !g.paint.strokeShade) g.paint.stroke &= 0x00ffffffu;  // a pattern that cannot be made: nothing
                 if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.strokeShade);
+                if (pat) useColor(nullptr, nullptr);
                 setInks(g, false);
                 break;
             }
@@ -3796,6 +3901,7 @@ private:
                 g.paint.fillShade = pat ? patternShade(c) : 0;
                 if (pat && !g.paint.fillShade) g.paint.fill &= 0x00ffffffu;  // a pattern that cannot be made: nothing
                 if (pat) lastInks_[0] = lastInks_[1] = shadeInks(g.paint.fillShade);
+                if (pat) useColor(nullptr, nullptr);
                 setInks(g, true);
                 break;
             }
@@ -3803,24 +3909,40 @@ private:
                 g.strokePattern = false;
                 g.strokeCS = &g_gray;
                 g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.strokeAlpha) : deviceColor(&g_gray, g.strokeAlpha);
+                if (plane_ < 0) {
+                    const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
+                    useColor(&g_gray, v);
+                }
                 setInks(g, false);
                 break;
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
                 g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.fillAlpha) : deviceColor(&g_gray, g.fillAlpha);
+                if (plane_ < 0) {
+                    const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
+                    useColor(&g_gray, v);
+                }
                 setInks(g, true);
                 break;
             case K("RG"):
                 g.strokePattern = false;
                 g.strokeCS = &g_rgb;
                 g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.strokeAlpha) : deviceColor(&g_rgb, g.strokeAlpha);
+                if (plane_ < 0) {
+                    const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
+                    useColor(&g_rgb, v);
+                }
                 setInks(g, false);
                 break;
             case K("rg"):
                 g.fillCS = &g_rgb;
                 g.fillPattern = false;
                 g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.fillAlpha) : deviceColor(&g_rgb, g.fillAlpha);
+                if (plane_ < 0) {
+                    const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
+                    useColor(&g_rgb, v);
+                }
                 setInks(g, true);
                 break;
             case K("K"): {
@@ -3931,6 +4053,11 @@ private:
                 if (!si) break;
                 DL& dl = out_.dls[c.dl];
                 uint32_t mi = matIndex(c.dl, g.ctm);
+                {
+                    GState sg = g;
+                    sg.paint.fill = withAlpha(0xffffffu, g.fillAlpha);
+                    notePaint(sg, true, false, size_t(si - 1u) < shadeUse_.size() ? shadeUse_[si - 1u] : InkUse{});
+                }
                 Paint p{};
                 p.fill = withAlpha(0xffffffu, skips(shadeInks(si), g.opFill) ? 0 : g.fillAlpha);
                 p.blend = g.paint.blend;
@@ -4162,7 +4289,6 @@ private:
                     g.opStroke = on;
                     if (!fillOp) g.opFill = on;
                 }
-                if (on) out_.overprint = true;
                 continue;
             }
             if (k == "OPM") {
@@ -4215,6 +4341,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }
+    out.overprint = out.overprint || (out.inkMarks & out.inkLeaves);
     for (DL& d : out.dls) compactSettle(d);
     if (cancelled) return false;
     if (opt.compact) compactDL(out);

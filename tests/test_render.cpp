@@ -964,7 +964,7 @@ TEST_CASE("render: overprint simulated for images") {
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
-          "/O << /OP true /op true /OPM 1 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+          "/O << /OP true /op true /OPM 1 >> /O0 << /OP true /OPM 0 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
           "/XObject << /G 6 0 R /M 7 0 R /I 8 0 R >> >> >>");
     b.add(streamObj("", "1 0 0 0 k 0 70 30 30 re f 35 70 30 30 re f 70 70 30 30 re f 0 35 30 30 re f /O gs "
                         "q 30 0 0 30 0 70 cm /G Do Q q 30 0 0 30 35 70 cm /M Do Q "
@@ -2768,4 +2768,27 @@ TEST_CASE("render: a large run-length coded indexed image, reduced, with a colou
     CHECK(r.ok);
     CHECK(near(r.at(25, 50), 0, 0, 0, 3));
     CHECK(near(r.at(75, 50), 255, 0, 0, 3));
+}
+
+TEST_CASE("render: overprint is simulated only when it can change the page") {
+    auto page = [](const std::string& content, const std::string& extra = "") {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+              "/O << /OP true /op true /OPM 1 >> /O0 << /OP true /OPM 0 >> >> /ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> "
+              ">> >>");
+        b.add(streamObj("", content + extra));
+        b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.2 0.9 0.1] /N 1 >>");
+        return separate(b.build());
+    };
+    // Black overprinted (mode 1) over white, grey and black: the inks it leaves (C, M, Y) are marked nowhere.
+    const std::string black = "0 0 0 0 k 0 0 100 100 re f 0.5 g 10 10 40 40 re f 0 G 4 w 2 2 96 96 re S "
+                              "/O gs 0 0 0 1 k 20 20 60 60 re f 0 0 0 1 K 50 50 m 90 90 l S ";
+    CHECK(!page(black).overprint);
+    CHECK(!page("1 0 0 0 k 0 0 50 50 re f /O0 gs 0 0 0 1 k 20 20 60 60 re f").overprint);  // mode 0: all four
+    CHECK(page(black, "q 1 0 0 0 k 0 0 0 RG 0 0 30 30 re f Q").overprint);  // cyan marked somewhere
+    CHECK(page("0.2 0.6 0.3 rg 0 0 50 50 re f /O gs 0 0 0 1 k 20 20 60 60 re f").overprint);  // RGB colour
+    CHECK(page("/Gold cs 1 scn 0 0 50 50 re f /O gs 0 g 20 20 60 60 re f").overprint);  // a spot ink below
+    CHECK(!page("/O gs 0 0 0 1 k 0 0 100 100 re f 0 0 0 0 k 0 0 1 0 k").overprint);   // nothing marks C, M, Y
 }

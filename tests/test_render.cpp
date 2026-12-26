@@ -1059,7 +1059,9 @@ TEST_CASE("render: axis-aligned images give the portable result at every CPU lev
         "q 0 45 -35 0 95 2 cm /A Do Q "                  // turned 90 degrees
         "q 9.7 0 0 6.3 70 10 cm /M Do Q "                // reduced
         "q 50 50 m 90 60 l 60 95 l 20 70 l h W n 80 0 0 80 10 10 cm /B Do Q "  // under a clip mask
-        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q";    // stencil
+        "q 0.8 0.1 0.1 rg 33 0 0 33 5 60 cm /S Do Q "    // stencil
+        "q 25.3 0 0 15.1 70.4 80.2 cm /B Do Q "          // soft mask, reduced (at 100 px wide)
+        "q 0.1 0.6 0.3 rg 25.5 0 0 25.5 60.2 30.7 cm /S Do Q";  // stencil, reduced (at 100 px wide)
     for (cpu::Level l : rasterLevels())
         for (int width : {100, 333, 1000}) {
             RenderSetup vec, ref;
@@ -1070,9 +1072,70 @@ TEST_CASE("render: axis-aligned images give the portable result at every CPU lev
             cpu::setLimit(cpu::kTop);
             Rendered b = render(onePage(content, res, "", {img, smask, soft, large, stencil}), ref);
             CHECK(a.ok);
-            CHECK(a.st.imagesDrawn >= 7);
+            CHECK(a.st.imagesDrawn >= 9);
             CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
         }
+}
+
+TEST_CASE("render: blending rounds to the nearest") {
+    // Black at half opacity (128/255 once stored) over white: 255 - 128 = 127 exactly; truncation gave 126.
+    for (bool simd : {true, false}) {
+        RenderSetup rs;
+        rs.simd = simd;
+        Rendered r = render(onePage("/G gs 0 g 0 0 100 100 re f", "/ExtGState << /G << /ca 0.5 >> >>"), rs);
+        CHECK(r.ok);
+        CHECK_MSG((r.at(50, 50) & 0xff) == 127, std::to_string(r.at(50, 50) & 0xff));
+    }
+}
+
+TEST_CASE("render: paint repeated at low opacity reaches its colour") {
+    // Sixty fills at 10% opacity leave 0.9^60 (0.2%) of what was under them: the colour itself, within a level,
+    // going lighter and going darker (rounding alone stops where a step is under half a level).
+    for (bool simd : {true, false})
+        for (const char* under : {"0 g", "1 g"}) {
+            std::string content = std::string(under) + " 0 0 100 100 re f /G gs 0.5 g ";
+            for (int i = 0; i < 60; ++i) content += "0 0 100 100 re f ";
+            RenderSetup rs;
+            rs.simd = simd;
+            Rendered r = render(onePage(content, "/ExtGState << /G << /ca 0.1 >> >>"), rs);
+            Rendered ref = render(onePage("0.5 g 0 0 100 100 re f"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(std::abs(int(r.at(50, 50) & 0xff) - int(ref.at(50, 50) & 0xff)) <= 1,
+                      std::string(under) + ": " + std::to_string(r.at(50, 50) & 0xff));
+        }
+}
+
+TEST_CASE("render: an image drawn smaller averages what each pixel covers") {
+    // Eight one-sample columns, black and white in turn, drawn 5 px wide: each pixel is the share of white
+    // under it (1.6 columns), not the colour at its centre.
+    std::string data;
+    for (int y = 0; y < 8; ++y) data += std::string("\x00\xff\x00\xff\x00\xff\x00\xff", 8);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", data);
+    Rendered r = render(onePage("q 5 0 0 5 10 10 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int i = 0; i < 5; ++i) {
+        double white = 0;  // columns [1.6 i, 1.6 (i + 1)), odd columns white
+        for (int c = 0; c < 8; ++c) {
+            const double lo = std::max(1.6 * i, double(c)), hi = std::min(1.6 * (i + 1), double(c + 1));
+            if (hi > lo && c % 2) white += hi - lo;
+        }
+        const int want = int(std::lround(255 * white / 1.6));
+        CHECK(std::abs(int(r.at(10 + i, 87) & 0xff) - want) <= 1);
+    }
+}
+
+TEST_CASE("render: an image edge inside a pixel covers it in part") {
+    // A white image drawn smaller than its samples on black, from x = 10.5 to 15.5: pixels 10 and 15 are half
+    // covered, the ones between fully.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", std::string(64, '\xff'));
+    Rendered r = render(onePage("0 g 0 0 100 100 re f q 5 0 0 5 10.5 10 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    CHECK(std::abs(int(r.at(10, 87) & 0xff) - 128) <= 1);
+    CHECK((r.at(12, 87) & 0xff) == 255);
+    CHECK(std::abs(int(r.at(15, 87) & 0xff) - 128) <= 1);
+    CHECK((r.at(16, 87) & 0xff) == 0);
 }
 
 TEST_CASE("render: nested clips, each followed by a fill") {

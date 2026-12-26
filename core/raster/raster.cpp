@@ -13,6 +13,7 @@
 //  * Strokes become one quad per segment (plus bevel joins for wide strokes), unioned with nonzero.
 //    Zero-width strokes are 1 px; thinner positive widths are 1 px with proportionally reduced alpha.
 #if defined(_MSC_VER) && !defined(__clang__)
+#include <array>
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
@@ -110,18 +111,24 @@ bool visibleTiles(const ImageEntry& ie, int denom, const Mat& IM, const float r[
 
 #include "raster/rkernels_scalar.inc"
 
+// 255 * 65536 / a, rounded, for a = 1 .. 255 (0 at 0): x * 255 / a as (x * kRecip255[a] + 32768) >> 16.
+constexpr auto kRecip255 = [] {
+    std::array<uint32_t, 256> r{};
+    for (uint32_t a = 1; a < 256; ++a) r[a] = (255u * 65536u + a / 2) / a;
+    return r;
+}();
+
 // Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
 inline void blend(uint32_t& d, uint32_t c, float a) {
     if (a >= 0.996f) {
         d = c | 0xff000000u;
         return;
     }
-    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
-    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
-    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
-    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
-    uint32_t al = ((d >> 24) * ia + 255u * ai) >> 8;
-    d = al << 24 | b << 16 | g << 8 | r;
+    // rounded as blendOpaque rounds, each premultiplied channel toward its value at alpha 1
+    const uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
+    uint32_t out = blendChannel(d >> 24, 255u, ai, ia) << 24;
+    for (int k = 0; k < 24; k += 8) out |= blendChannel((d >> k) & 0xff, (c >> k) & 0xff, ai, ia) << k;
+    d = out;
 }
 
 
@@ -1519,7 +1526,7 @@ private:
         const ShadeSampler* shade = stencil && p.fillShade ? prepShade(p.fillShade, M) : nullptr;
         if (stencil && p.fillShade && (!shade || !ensureTile())) return;
         if (src && !shade && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
-            imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk);
+            imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk, !tiled && L->opaque);
             st.imagesDrawn++;
             return;
         }
@@ -1566,9 +1573,20 @@ private:
     // Axis-aligned or 90-degree-rotated image: the source address of a device pixel is
     // rowPart(y) + colPart(x), each with its own fraction, so both are tabulated once.
     void imageAxisAligned(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int x1, int y1,
-                          bool stencil, uint32_t fill, float galpha, const uint8_t* mk) {
+                          bool stencil, uint32_t fill, float galpha, const uint8_t* mk, bool opaque) {
         const bool swap = IM.a == 0 && IM.d == 0;  // x drives v (source rows), y drives u (source columns)
         // non-swap: u = (x + .5 - e) / a, v = (y + .5 - f) / d;  swap: v = (x + .5 - e) / c, u = (y + .5 - f) / b
+        {
+            // drawn smaller than the level along both axes: each device pixel averages the area it covers
+            const double kx = swap ? lh / std::fabs(IM.c) : lw / std::fabs(IM.a);
+            const double ky = swap ? lw / std::fabs(IM.b) : lh / std::fabs(IM.d);
+            if (kx > 1.0001 && ky > 1.0001) {
+                if (!(kx < 2 && ky < 2 &&
+                      imageAreaFast(IM, src, lw, lh, x0, y0, x1, y1, swap, opaque && !stencil, stencil, fill, galpha, mk)))
+                    imageAreaAligned(IM, src, lw, lh, x0, y0, x1, y1, swap, stencil, fill, galpha, mk);
+                return;
+            }
+        }
         // sample grid: sx = u*lw - .5 (columns), sy = (1 - v)*lh - .5 (rows)
         auto axis = [&](double t, bool isV, int32_t& o0, int32_t& o1, uint32_t& f) -> bool {
             if (t < 0 || t >= 1) return false;
@@ -1596,6 +1614,287 @@ private:
         const int ga = int(galpha * 256.f + .5f);
         if (simple_) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
         else axisRows<false>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
+    }
+
+    // The level samples a device pixel's footprint covers along one axis, each with the share of the footprint it
+    // takes: shares add up to the part of the footprint inside the image (an edge pixel is partly covered). t0, t1:
+    // the pixel's edges in the image's unit square; isV: the axis runs along the source rows (v, flipped). False
+    // when the footprint misses the image.
+    static bool areaTaps(double t0, double t1, bool isV, int lw, int lh, int& first, std::vector<float>& w) {
+        double a = isV ? (1 - t0) * lh : t0 * lw, b = isV ? (1 - t1) * lh : t1 * lw;
+        if (a > b) std::swap(a, b);
+        const double lim = isV ? lh : lw, len = b - a;
+        w.clear();
+        if (!(len > 0) || b <= 0 || a >= lim) return false;
+        a = std::max(a, 0.0);
+        b = std::min(b, lim);
+        if (b <= a) return false;
+        first = int(std::floor(a));
+        const int last = std::min(int(lim) - 1, std::max(first, int(std::ceil(b)) - 1));
+        for (int i = first; i <= last; ++i) w.push_back(float((std::min(b, double(i + 1)) - std::max(a, double(i))) / len));
+        return true;
+    }
+
+    // areaTaps in 1/256ths for imageAreaFast, without allocating: three weights from t.first, the cumulative
+    // shares rounded (they sum to the covered part, 256 inside the image), shifted back to keep the three inside. 1: done (t.first -1 when nothing is covered), 0: more than
+    // three samples, or fewer than three in all.
+    static int areaTap3(double t0, double t1, bool isV, int lw, int lh, rk::AreaTap& t) {
+        t.first = -1;
+        double a = isV ? (1 - t0) * lh : t0 * lw, b = isV ? (1 - t1) * lh : t1 * lw;
+        if (a > b) std::swap(a, b);
+        const int lim = isV ? lh : lw;
+        const double len = b - a;
+        if (!(len > 0) || b <= 0 || a >= lim) return 1;
+        a = std::max(a, 0.0);
+        b = std::min(b, double(lim));
+        if (b <= a) return 1;
+        int first = int(std::floor(a));
+        const int last = std::min(lim - 1, std::max(first, int(std::ceil(b)) - 1));
+        if (last - first >= 3) return 0;
+        uint16_t q[3] = {0, 0, 0};
+        float cum = 0;
+        int prev = 0;
+        for (int i = first; i <= last; ++i) {
+            cum += float((std::min(b, double(i + 1)) - std::max(a, double(i))) / len);
+            const int r = int(std::lround(cum * 256.f));
+            q[i - first] = uint16_t(std::max(0, r - prev));
+            prev = std::max(prev, r);
+        }
+        if (first + 3 > lim) {  // keep the three samples inside the line: shift the weights right
+            const int sh = first + 3 - lim;
+            for (int k = 2; k >= 0; --k) q[k] = k - sh >= 0 ? q[k - sh] : 0;
+            first -= sh;
+            if (first < 0) return 0;
+        }
+        t.w[0] = q[0]; t.w[1] = q[1]; t.w[2] = q[2];
+        t.sum = uint16_t(q[0] + q[1] + q[2]);
+        if (t.sum != 0) t.first = first;
+        return 1;
+    }
+
+    // imageAreaAligned for a level drawn at most twice smaller than it along each axis: every footprint touches
+    // at most three samples per axis, so each pixel sums three weighted samples (a zero weight where it touches
+    // fewer), in 1/256ths. Opaque levels: no alpha weighting, only the pixels on the image's edge (covered in
+    // part) divide by their coverage. Stencils: the alpha alone, painted with 'fill'. Others: colours
+    // premultiplied by alpha. False when a footprint is wider (imageAreaAligned then draws it).
+    bool imageAreaFast(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int x1, int y1, bool swap,
+                       bool opaque, bool stencil, uint32_t fill, float galpha, const uint8_t* mk) {
+        if (swap && !opaque) return false;  // turned images with transparency: imageAreaAligned
+        const bool premul = !opaque && !stencil;
+        const int n = x1 - x0;
+        using Tap = rk::AreaTap;
+        std::vector<Tap>& xt = areaTaps_;
+        xt.resize(size_t(n));
+        const double den = swap ? IM.c : IM.a;
+        for (int i = 0; i < n; ++i)
+            if (!areaTap3((x0 + i - IM.e) / den, (x0 + i + 1 - IM.e) / den, swap, lw, lh, xt[size_t(i)])) return false;
+        int fullA = 0, fullB = 0;  // the columns covered whole: one run
+        while (fullA < n && xt[size_t(fullA)].sum != 256) ++fullA;
+        fullB = fullA;
+        while (fullB < n && xt[size_t(fullB)].sum == 256) ++fullB;
+        for (int i = fullB; i < n; ++i)
+            if (xt[size_t(i)].sum == 256) fullA = fullB = 0;
+        // lines reduced along x: r, g, b, - sums (at most 255 * 256), by level line
+        AreaLine* lines = areaLines_;
+        for (int k = 0; k < 4; ++k) lines[k].idx = -1, lines[k].used = 0;
+        uint64_t clock = 0;
+        auto line = [&](int idx) -> const uint16_t* {
+            AreaLine* l = nullptr;
+            for (int k = 0; k < 4; ++k) {
+                AreaLine& c = lines[k];
+                if (c.idx == idx) { c.used = ++clock; return c.v.data(); }
+                if (!l || c.used < l->used) l = &c;  // the least recently used: not one this row fetched (3 at most)
+            }
+            l->idx = idx;
+            l->used = ++clock;
+            l->v.resize(size_t(n) * 4 + 8);  // the kernels may read a few lanes past the last pixel's
+            if (!swap) {
+                k_->areaLine(l->v.data(), n, xt.data(), src + size_t(idx) * lw, premul);
+                return l->v.data();
+            }
+            const uint32_t* base = src + idx;
+            const size_t step = size_t(lw);
+            uint16_t* o = l->v.data();
+            for (int i = 0; i < n; ++i, o += 4) {
+                const Tap& t = xt[size_t(i)];
+                if (t.first < 0) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
+                const uint8_t* p0 = reinterpret_cast<const uint8_t*>(base + size_t(t.first) * step);
+                const uint8_t* p1 = reinterpret_cast<const uint8_t*>(base + size_t(t.first + 1) * step);
+                const uint8_t* p2 = reinterpret_cast<const uint8_t*>(base + size_t(t.first + 2) * step);
+                for (int c = 0; c < 4; ++c)
+                    o[c] = uint16_t(t.w[0] * p0[c] + t.w[1] * p1[c] + t.w[2] * p2[c]);
+            }
+            return l->v.data();
+        };
+        std::vector<uint32_t>& cols = areaCols_;
+        const bool plain = galpha >= 1.f && !mk;
+        const double yden = swap ? IM.b : IM.d;
+        for (int y = y0; y < y1; ++y) {
+            rk::AreaTap ty;
+            if (!areaTap3((y - IM.f) / yden, (y + 1 - IM.f) / yden, !swap, lw, lh, ty)) return false;  // (before any row)
+            if (ty.first < 0) continue;
+            const int first = ty.first;
+            const uint32_t w0 = ty.w[0], w1 = ty.w[1], w2 = ty.w[2], ySum = ty.sum;
+            const uint16_t* r0 = line(first);
+            const uint16_t* r1 = line(first + 1);
+            const uint16_t* r2 = line(first + 2);
+            uint32_t* row = rowAt(y);
+            const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            cols.resize(size_t(n));
+            k_->areaRow(cols.data(), n, r0, r1, r2, w0, w1, w2);
+            auto pixel = [&](int i) {
+                const Tap& t = xt[size_t(i)];
+                if (t.first < 0) return;
+                const uint32_t v = cols[size_t(i)];
+                if (!opaque) {  // the alpha sum is the coverage, edges included (outside counts as clear)
+                    const uint32_t al = v >> 24;
+                    if (al == 0) return;
+                    if (al == 255 && plain && simple_) {
+                        row[x0 + i] = stencil ? fill | 0xff000000u : v;
+                        return;
+                    }
+                    float cov = float(al) * (1.f / 255.f) * galpha;
+                    if (mrow) cov *= mrow[x0 + i] * (1.f / 255.f);
+                    if (cov <= kMinCov) return;
+                    uint32_t col = fill;
+                    if (!stencil) {  // un-premultiplied: c * 255 / alpha, rounded
+                        const uint32_t k = kRecip255[al];
+                        col = 0;
+                        for (int c = 0; c < 3; ++c)
+                            col |= std::min(255u, (((v >> (8 * c)) & 0xff) * k + 32768u) >> 16) << (8 * c);
+                    }
+                    put(row[x0 + i], col, std::min(1.f, cov));
+                    return;
+                }
+                const uint32_t area = uint32_t(t.sum) * ySum;  // 65536: the whole pixel
+                if (area == 65536u) {
+                    if (plain) {
+                        if (simple_) row[x0 + i] = v | 0xff000000u;
+                        else put(row[x0 + i], v & 0xffffffu, 1.f);
+                        return;
+                    }
+                    float cov = galpha;
+                    if (mrow) cov *= mrow[x0 + i] * (1.f / 255.f);
+                    if (cov > kMinCov) put(row[x0 + i], v & 0xffffffu, std::min(1.f, cov));
+                    return;
+                }
+                // on the image's edge: the sums divided by the part covered
+                const size_t o = size_t(i) * 4;
+                uint32_t col = 0;
+                for (int c = 0; c < 3; ++c) {
+                    const uint32_t sum = w0 * r0[o + size_t(c)] + w1 * r1[o + size_t(c)] + w2 * r2[o + size_t(c)];
+                    col |= uint32_t((sum + area / 2) / area) << (8 * c);
+                }
+                float cov = float(area) * (1.f / 65536.f) * galpha;
+                if (mrow) cov *= mrow[x0 + i] * (1.f / 255.f);
+                if (cov <= kMinCov) return;
+                put(row[x0 + i], col, std::min(1.f, cov));
+            };
+            if (plain && simple_ && opaque && ySum == 256 && fullA < fullB) {  // whole pixels: the sums
+                std::memcpy(row + x0 + fullA, cols.data() + fullA, size_t(fullB - fullA) * 4);
+                for (int i = 0; i < fullA; ++i) pixel(i);
+                for (int i = fullB; i < n; ++i) pixel(i);
+            } else if (plain && simple_ && !opaque) {  // clear pixels skipped, opaque ones written
+                const uint32_t* cv = cols.data();
+                for (int i = 0; i < n; ++i) {
+                    const uint32_t v = cv[i], al = v >> 24;
+                    if (al == 0) continue;
+                    if (al == 255) row[x0 + i] = stencil ? fill | 0xff000000u : v;
+                    else pixel(i);
+                }
+            } else {
+                for (int i = 0; i < n; ++i) pixel(i);
+            }
+        }
+        return true;
+    }
+
+    // Axis-aligned or 90-degree image drawn smaller than its level: box-filtered, each device pixel the
+    // alpha-weighted mean of the samples under it, partly covered samples by the part covered. Separable: lines
+    // reduced along x are kept while the rows of the pixels below still use them.
+    void imageAreaAligned(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int x1, int y1,
+                          bool swap, bool stencil, uint32_t fill, float galpha, const uint8_t* mk) {
+        const int n = x1 - x0;
+        std::vector<int> xFirst(size_t(n), -1), xOff(size_t(n) + 1, 0);
+        std::vector<float> xw, tmp;
+        for (int i = 0; i < n; ++i) {
+            const double den = swap ? IM.c : IM.a;
+            xOff[size_t(i) + 1] = xOff[size_t(i)];
+            int first;
+            if (!areaTaps((x0 + i - IM.e) / den, (x0 + i + 1 - IM.e) / den, swap, lw, lh, first, tmp)) continue;
+            xFirst[size_t(i)] = first;
+            xw.insert(xw.end(), tmp.begin(), tmp.end());
+            xOff[size_t(i) + 1] = int(xw.size());
+        }
+        // Lines reduced along x, by the index of the level line along y they come from: premultiplied
+        // (r, g, b) * a and a, each weighted.
+        struct Line { int idx = -1; uint64_t used = 0; std::vector<float> v; };
+        std::vector<Line> lines;
+        uint64_t clock = 0;
+        auto line = [&](int idx) -> const float* {
+            for (Line& l : lines)
+                if (l.idx == idx) { l.used = ++clock; return l.v.data(); }
+            Line* l = nullptr;  // the least recently used: never one this row has fetched (enough slots)
+            for (Line& c : lines)
+                if (!l || c.used < l->used) l = &c;
+            l->idx = idx;
+            l->used = ++clock;
+            l->v.assign(size_t(n) * 4, 0.f);
+            // the level line this reduction reads: x steps one sample along it (by lw when the image is turned)
+            const uint32_t* base = swap ? src + idx : src + size_t(idx) * lw;
+            const size_t step = swap ? size_t(lw) : 1;
+            for (int i = 0; i < n; ++i) {
+                const int first = xFirst[size_t(i)];
+                if (first < 0) continue;
+                float acc[4] = {0, 0, 0, 0};
+                const uint32_t* q = base + size_t(first) * step;
+                for (int k = xOff[size_t(i)]; k < xOff[size_t(i) + 1]; ++k, q += step) {
+                    const uint32_t v = *q;
+                    const float wa = xw[size_t(k)] * float(v >> 24);
+                    acc[0] += wa * float(v & 0xff);
+                    acc[1] += wa * float((v >> 8) & 0xff);
+                    acc[2] += wa * float((v >> 16) & 0xff);
+                    acc[3] += wa;
+                }
+                float* o = &l->v[size_t(i) * 4];
+                for (int c = 0; c < 4; ++c) o[c] = acc[c];
+            }
+            return l->v.data();
+        };
+        std::vector<float> yw;
+        std::vector<const float*> rows;
+        for (int y = y0; y < y1; ++y) {
+            const double den = swap ? IM.b : IM.d;
+            int first;
+            if (!areaTaps((y - IM.f) / den, (y + 1 - IM.f) / den, !swap, lw, lh, first, yw)) continue;
+            // as many slots as this row's lines (grown before any is fetched: no pointer moves after)
+            while (lines.size() < std::max<size_t>(4, yw.size())) lines.emplace_back();
+            rows.assign(yw.size(), nullptr);
+            for (size_t k = 0; k < yw.size(); ++k) rows[k] = line(first + int(k));
+            uint32_t* row = rowAt(y);
+            const uint8_t* mrow = mk ? mk + size_t(y - Y0_) * W_ : nullptr;
+            const size_t ny = yw.size();
+            for (int i = 0; i < n; ++i) {
+                if (xFirst[size_t(i)] < 0) continue;
+                float acc[4] = {0, 0, 0, 0};
+                for (size_t k = 0; k < ny; ++k) {
+                    const float* p = rows[k] + size_t(i) * 4;
+                    const float w = yw[k];
+                    for (int c = 0; c < 4; ++c) acc[c] += w * p[c];
+                }
+                const float a = acc[3];
+                if (a <= 0) continue;
+                float cov = a * (1.f / 255.f) * galpha;
+                if (mrow) cov *= mrow[x0 + i] * (1.f / 255.f);
+                if (cov <= kMinCov) continue;
+                const float ia = 1.f / a;
+                const uint32_t col = stencil ? fill
+                                             : uint32_t(std::min(255.f, acc[0] * ia + .5f)) |
+                                                   uint32_t(std::min(255.f, acc[1] * ia + .5f)) << 8 |
+                                                   uint32_t(std::min(255.f, acc[2] * ia + .5f)) << 16;
+                put(row[x0 + i], col, std::min(1.f, cov));
+            }
+        }
     }
 
     template <bool Simple, class Axis>
@@ -4367,6 +4666,10 @@ private:
     int meshY0_ = -1;
     Mat meshM_;
     std::vector<int32_t> cx0_, cx1_;  // axis-aligned image column tables
+    struct AreaLine { int idx = -1; uint64_t used = 0; std::vector<uint16_t> v; };
+    AreaLine areaLines_[4];               // imageAreaFast: lines reduced along x
+    std::vector<rk::AreaTap> areaTaps_;
+    std::vector<uint32_t> areaCols_;
     std::vector<uint16_t> cfx_;
     int nest_ = 0;
     std::vector<LayerState> layerStack_;

@@ -6,16 +6,24 @@
 constexpr float kMinCov = 1.f / 256.f;  // coverage below this paints nothing
 
 // Source-over of straight colour c with alpha a onto an opaque destination (the page).
+// One channel of d over by c at ai/256, rounded to the nearest; but a paint that changes the channel moves it
+// at least one level toward c, so paint repeated at partial coverage reaches its colour instead of stopping
+// where one step is under half a level.
+inline uint32_t blendChannel(uint32_t d, uint32_t c, uint32_t ai, uint32_t ia) {
+    uint32_t r = (d * ia + c * ai + 128) >> 8;
+    if (r == d && ai != 0) r += c > d ? 1 : c < d ? uint32_t(-1) : 0;
+    return r;
+}
+
 inline void blendOpaque(uint32_t& d, uint32_t c, float a) {
     if (a >= 0.996f) {
         d = c | 0xff000000u;
         return;
     }
-    uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
-    uint32_t r = ((d & 0xff) * ia + (c & 0xff) * ai) >> 8;
-    uint32_t g = (((d >> 8) & 0xff) * ia + ((c >> 8) & 0xff) * ai) >> 8;
-    uint32_t b = (((d >> 16) & 0xff) * ia + ((c >> 16) & 0xff) * ai) >> 8;
-    d = 0xff000000u | b << 16 | g << 8 | r;
+    const uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
+    uint32_t out = 0xff000000u;
+    for (int k = 0; k < 24; k += 8) out |= blendChannel((d >> k) & 0xff, (c >> k) & 0xff, ai, ia) << k;
+    d = out;
 }
 
 // The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added to the carry) so
@@ -64,5 +72,38 @@ inline void imageRowTail(uint32_t* p, int x, int n, const rk::ImageRow& s) {
                                              ((imageLerp(q00, q10, q01, q11, 8, fx, s.fy) + 32768) >> 16) << 8 |
                                              ((imageLerp(q00, q10, q01, q11, 16, fx, s.fy) + 32768) >> 16) << 16;
         blendOpaque(p[x], col, float(a) * (1.f / (255.f * 65536.f)));
+    }
+}
+
+inline uint32_t div255(uint32_t x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
+
+inline void areaLineTail(uint16_t* o, int x, int n, const rk::AreaTap* t, const uint32_t* line, bool premul) {
+    for (; x < n; ++x) {
+        uint16_t* q = o + size_t(x) * 4;
+        const rk::AreaTap& a = t[x];
+        if (a.first < 0) { q[0] = q[1] = q[2] = q[3] = 0; continue; }
+        const uint32_t* s = line + a.first;
+        uint32_t acc[4] = {0, 0, 0, 0};
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t v = s[k], al = v >> 24;
+            for (int c = 0; c < 4; ++c) {
+                uint32_t ch = (v >> (8 * c)) & 0xff;
+                if (premul && c < 3) ch = div255(ch * al);
+                acc[c] += a.w[k] * ch;
+            }
+        }
+        for (int c = 0; c < 4; ++c) q[c] = uint16_t(acc[c]);
+    }
+}
+
+inline void areaRowTail(uint32_t* p, int x, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0,
+                        uint32_t w1, uint32_t w2) {
+    for (; x < n; ++x) {
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {
+            const size_t i = size_t(x) * 4 + size_t(k);
+            v |= ((w0 * a[i] + w1 * b[i] + w2 * c[i] + 32768u) >> 16) << (8 * k);
+        }
+        p[x] = v;
     }
 }

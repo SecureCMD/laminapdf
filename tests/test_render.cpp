@@ -1377,6 +1377,22 @@ TEST_CASE("render: colours premultiplied against a soft mask's Matte are taken b
     CHECK(near(r.at(75, 50), 255, 127, 127, 10));
 }
 
+TEST_CASE("render: hairlines side by side in one path add up as their areas do") {
+    // Ten lines 0.1 wide every 0.1 in one path: together a band one pixel wide, drawn by coverage. As one union
+    // of lines widened to a pixel it showed the opacity of one line (0.1); each adds its own.
+    RenderSetup cov;
+    cov.thinFull = false;
+    std::string stack = "0 G 0.1 w ";
+    for (int i = 0; i < 10; ++i) stack += std::to_string(50.05 + 0.1 * i) + " 20 m " + std::to_string(50.05 + 0.1 * i) + " 80 l ";
+    Rendered r = render(onePage(stack + "S"), cov);
+    CHECK(r.ok);
+    CHECK(R(r.at(50, 50)) < 120);
+    // One alone keeps its coverage.
+    Rendered one = render(onePage("0 G 0.1 w 50.5 20 m 50.5 80 l S"), cov);
+    CHECK(R(one.at(50, 50)) > 215);
+    CHECK(R(one.at(50, 50)) < 245);
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

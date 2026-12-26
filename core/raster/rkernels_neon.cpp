@@ -346,7 +346,7 @@ void imageRow(uint32_t* p, int n, const ImageRow& s) {
 // Three samples per pixel: the first two in one 8-byte load, the third alone; 16-bit products (each sum is at
 // most 255 * 256).
 inline uint16x8_t premul8(uint16x8_t v) {  // two pixels: colour lanes times their alpha, / 255 rounded
-    const uint16x8_t al = vcombine_u16(vdup_laneq_u16(v, 3), vdup_laneq_u16(v, 7));
+    const uint16x8_t al = vcombine_u16(vdup_lane_u16(vget_low_u16(v), 3), vdup_lane_u16(vget_high_u16(v), 3));
     const uint16x8_t t = vaddq_u16(vmulq_u16(v, al), vdupq_n_u16(128));
     const uint16x8_t q = vshrq_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
     const uint16x8_t amask = vreinterpretq_u16_u64(vdupq_n_u64(0xffff000000000000ull));

@@ -21,6 +21,18 @@ linux:
     - cmake --build build --parallel
     - ctest --test-dir build --output-on-failure
 
+arm-neon:
+  stage: test
+  tags: [docker]
+  before_script:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++-arm-linux-gnueabihf g++-aarch64-linux-gnu >/dev/null
+  script:
+    # The NEON kernels for 32-bit ARM (ARMv7 with NEON) and for arm64, compiled alone.
+    - for f in core/raster/rkernels_neon.cpp core/syntax/inflate_copy_neon.cpp core/function/intloop.cpp core/syntax/crypto.cpp; do
+        arm-linux-gnueabihf-g++ -std=c++20 -march=armv7-a -mfpu=neon -mfloat-abi=hard -Icore -Wall -Wextra -Werror -fsyntax-only "$f" || exit 1;
+        aarch64-linux-gnu-g++ -std=c++20 -Icore -Wall -Wextra -Werror -fsyntax-only "$f" || exit 1;
+      done
+
 sanitizers:
   stage: test
   tags: [ebro]

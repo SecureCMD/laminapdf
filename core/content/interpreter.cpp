@@ -503,7 +503,7 @@ private:
             const Dict* ad = doc_.dictOf(arr.a->v[i]);
             if (!ad) continue;
             int flags = 0;
-            if (const Obj* f = ad->get("F")) flags = int(doc_.resolve(*f).num());
+            if (const Obj* f = ad->get("F")) flags = toInt(doc_.resolve(*f).num());
             const bool shown = opt_.intent == kIntentView ? (flags & (2 | 32)) == 0  // not Hidden or NoView
                                                           : (flags & (2 | 4)) == 4;  // Print, not Hidden
             if (!shown) continue;
@@ -1205,7 +1205,7 @@ private:
         if (const Obj* o = d->get("XStep")) xs = doc_.resolve(*o).num();
         if (const Obj* o = d->get("YStep")) ys = doc_.resolve(*o).num();
         if (!(std::fabs(xs) > 1e-9) || !(std::fabs(ys) > 1e-9) || !std::isfinite(xs) || !std::isfinite(ys)) return 0;
-        int paintType = d->get("PaintType") ? int(doc_.resolve(*d->get("PaintType")).num()) : 1;
+        int paintType = d->get("PaintType") ? toInt(doc_.resolve(*d->get("PaintType")).num()) : 1;
         uint32_t colour = paintType == 2 ? ((fill ? c.gs.paint.fill : c.gs.paint.stroke) | 0xff000000u) : 0;
         Mat pm{m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]};
         Mat full = pm.mul(c.baseCtm);
@@ -1442,7 +1442,7 @@ private:
     // Types 4-7: vertex data -> triangles in shading space. Patches are tessellated on an N x N grid.
     template <class F>
     bool decodeMesh(const Stream* st, const Dict* d, Shading& S, const CSInfo& cs, PdfFunction* fn, F& colorOf) {
-        auto inum = [&](const char* k) { const Obj* o = d->get(k); return o ? int(doc_.resolve(*o).num()) : 0; };
+        auto inum = [&](const char* k) { const Obj* o = d->get(k); return o ? toInt(doc_.resolve(*o).num()) : 0; };
         int bpc = inum("BitsPerCoordinate"), bpcomp = inum("BitsPerComponent"), bpf = inum("BitsPerFlag");
         int nc = fn ? 1 : cs.comps;
         if (bpc < 1 || bpc > 32 || bpcomp < 1 || bpcomp > 16 || nc < 1 || nc > 8) return false;
@@ -1793,7 +1793,7 @@ private:
                 }
             }
         } else {
-            if (const Obj* fc = fd->get("FirstChar")) fi->firstChar = int(doc_.resolve(*fc).num());
+            if (const Obj* fc = fd->get("FirstChar")) fi->firstChar = toInt(doc_.resolve(*fc).num());
             Obj w = fd->get("Widths") ? doc_.resolve(*fd->get("Widths")) : Obj();
             if (w.t == ObjType::Arr)
                 for (auto& e : w.a->v) fi->widths.push_back(float(doc_.resolve(e).num()));

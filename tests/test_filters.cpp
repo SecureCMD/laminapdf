@@ -502,3 +502,15 @@ TEST_CASE("filters: decoded output stops at the limit") {
     CHECK_EQ(out.size(), 4u);
     CHECK(std::string(out.begin(), out.end()) == "----");
 }
+
+TEST_CASE("filters: empty input decodes to nothing") {
+    // An empty buffer's data() may be null: no decoder may do arithmetic on it (undefined behaviour).
+    const std::vector<uint8_t> none;
+    std::vector<uint8_t> out;
+    bool damaged = false;
+    CHECK(!flateDecode(none.data(), none.size(), out, &damaged));
+    CHECK(out.empty());
+    CHECK(!brotliDecode(none.data(), none.size(), out, &damaged));
+    CHECK(out.empty());
+    CHECK_EQ(flateRows(none.data(), none.size(), 8, PredictorParams{}, [](const uint8_t*) { return true; }), 0u);
+}

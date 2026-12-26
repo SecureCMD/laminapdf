@@ -29,6 +29,8 @@ bool inflateWhole(const uint8_t* in, size_t n, std::vector<uint8_t>& out, size_t
     struct Decompressor {
         std::unique_ptr<libdeflate_decompressor, Free> p{libdeflate_alloc_decompressor()};
     };
+    // Nothing to inflate (also: an empty buffer's data() may be null, which the C library must not see).
+    if (!n) return false;
     std::unique_ptr<libdeflate_decompressor, Free>& d = perThread<Decompressor>([] {}).p;
     if (!d) return false;
     const size_t base = out.size();
@@ -132,6 +134,10 @@ bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* d
 }
 
 bool brotliDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
+    if (!n) {  // a stream cut short before it began (and data() of an empty buffer may be null)
+        if (damaged) *damaged = true;
+        return false;
+    }
     BrotliDecoderState* st = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     if (!st) return false;
     const size_t start = out.size();

@@ -943,9 +943,17 @@ private:
             return;
         }
         bool joins = hw > 1.f;
+        // Caps of thin lines are left out (a half-pixel cap is invisible beside a long body), but not on a dash
+        // shorter than the line is wide, where they are most of what it paints (dots of dotted lines).
+        bool caps = hw > 1.f;
+        if (!caps && dash && !closed) {
+            float len = 0;
+            for (size_t i = 0; i + 1 < n && len <= hw; ++i) len += std::hypot(v[i + 1].x - v[i].x, v[i + 1].y - v[i].y);
+            caps = len <= hw;
+        }
         // square caps: lengthen the first and last segment by hw (no extra geometry)
         Pt s0 = v[0], s1 = v[n - 1];
-        bool square = !closed && ss.cap == 2 && hw > 1.f;
+        bool square = !closed && ss.cap == 2 && caps;
         if (square) {
             auto ext = [&](Pt e, Pt from) {
                 float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
@@ -967,7 +975,7 @@ private:
                 join(v[1], v[0], v[0], hw, ss);
                 join(v[0], v[1], v[1], hw, ss);
             }
-        } else if (ss.cap == 1 && hw > 1.f) {  // round caps (thin lines: a half-pixel cap is invisible)
+        } else if (ss.cap == 1 && caps) {  // round caps
             size_t f = 1, l = n - 2;  // first/last distinct neighbours
             while (f + 1 < n && v[f].x == v[0].x && v[f].y == v[0].y) ++f;
             while (l > 0 && v[l].x == v[n - 1].x && v[l].y == v[n - 1].y) --l;

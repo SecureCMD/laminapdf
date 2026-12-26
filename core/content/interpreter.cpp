@@ -1942,6 +1942,7 @@ private:
         const uint32_t p0 = uint32_t(dl.glyphPos.size());
         dl.glyphPos.push_back(0.f);  // run header: matrix index, set below
         float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
+        float reach = 1;  // the furthest any glyph outline reaches from its origin, in em
         Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         Mat run = base.mul(c.tm).mul(g.ctm);  // the 2x2 part is constant within the string
         TextSink* text = opt_.text;
@@ -2009,6 +2010,10 @@ private:
                     }
                 }
             }
+            if (prog) {  // glyphs reaching further than an em from their origin widen the run's box
+                const float* ob = prog->outline(dl.glyphs.back()).bbox;
+                reach = std::max({reach, std::fabs(ob[0]), std::fabs(ob[1]), std::fabs(ob[2]), std::fabs(ob[3])});
+            }
             x0 = std::min(x0, px);
             y0 = std::min(y0, py);
             x1 = std::max(x1, px);
@@ -2052,6 +2057,10 @@ private:
         if (oneBaseline) fl |= kOneBaseline;
         uint32_t fi = g.font ? g.font->pageIdx : 0;
         Cmd cmd{Op::Glyphs, fl, c.ocg, paintIndex(p), g0, n | fi << 16, p0, {}};
+        if (reach > 1) {  // |run v| <= frob |v|, and a bbox corner lies within reach * sqrt 2 of the origin
+            const float frob = float(std::sqrt(run.a * run.a + run.b * run.b + run.c * run.c + run.d * run.d));
+            sz = std::max(sz, frob * reach * 1.4143f);
+        }
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;

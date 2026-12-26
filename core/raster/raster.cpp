@@ -1372,10 +1372,12 @@ private:
             for (uint32_t i = 0; i < n; ++i) {
                 float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
                 Pt o = xf(M, x, y);
-                float r = em * 1.5f + hw;
-                if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
                 const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
                 if (g.verbs.empty()) continue;
+                // within 1.5 em of the origin, or as far as the outline's box reaches
+                const float reach = std::max({std::fabs(g.bbox[0]), std::fabs(g.bbox[1]), std::fabs(g.bbox[2]), std::fabs(g.bbox[3])});
+                float r = std::max(em * 1.5f, frob * reach * 1.4143f) + hw;
+                if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
                     if (!glyphCell(g, G, frob)) emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);

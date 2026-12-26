@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <type_traits>
 
 #include "codec/ccitt.h"
 
@@ -418,6 +419,26 @@ bool decodeGenericArith(MQ& mq, std::vector<uint8_t>& cx, const GenericParams& g
     const int pad = std::max(-minX, maxX) + 1, rw = g.w + 2 * pad, nrows = 1 - minY;
     std::vector<uint8_t> win(size_t(rw) * size_t(nrows), 0);
     std::vector<int> off(static_cast<size_t>(np));
+    // When each template row is a run of consecutive x (the usual templates and AT positions), the context
+    // slides along the row: one register per row takes one new pixel per step, in the same bit order.
+    struct Run { int dy, x1, n, shift; uint32_t mask; };
+    std::vector<Run> runs;
+    bool sliding = true;
+    for (int i = 0; i < np && sliding;) {
+        int j = i;
+        while (j + 1 < np && px[size_t(j + 1)].y == px[size_t(i)].y) {
+            if (px[size_t(j + 1)].x != px[size_t(j)].x + 1) sliding = false;
+            ++j;
+        }
+        const int n = j - i + 1;
+        runs.push_back({px[size_t(i)].y, px[size_t(j)].x, n, 0, n >= 32 ? ~0u : (1u << n) - 1});
+        i = j + 1;
+    }
+    sliding = sliding && !runs.empty() && runs.back().dy == 0 && runs.back().x1 == -1 && np <= 16;
+    for (int k = int(runs.size()) - 1, sh = 0; k >= 0; --k) {
+        runs[size_t(k)].shift = sh;
+        sh += runs[size_t(k)].n;
+    }
     int ltp = 0;
     for (int y = 0; y < g.h; ++y) {
         if (mq.overrun()) break;  // data exhausted: the rest would be decoded from padding
@@ -435,8 +456,44 @@ bool decodeGenericArith(MQ& mq, std::vector<uint8_t>& cx, const GenericParams& g
                 continue;
             }
         }
-        for (int i = 0; i < np; ++i) off[size_t(i)] = px[size_t(i)].y * rw + px[size_t(i)].x;
         uint8_t* orow = &out.d[size_t(y) * out.stride];
+        if (sliding) {
+            const int nr = int(runs.size()) - 1;  // the rows above; the current row's run is last
+            uint32_t reg[8] = {}, cur0 = 0;
+            const uint8_t* rowp[8];
+            for (int k = 0; k < nr && k < 8; ++k) {
+                const Run& r = runs[size_t(k)];
+                rowp[k] = cur + r.dy * rw + r.x1;  // the run's newest pixel at x = 0
+                for (int i = r.n - 1; i >= 0; --i) reg[k] = reg[k] << 1 | rowp[k][-i];
+            }
+            auto row = [&](auto rows) {  // rows: the number of rows above, fixed for the compiler
+                constexpr int NR = decltype(rows)::value;
+                const uint32_t m0 = runs.back().mask;
+                uint32_t sh[8], mk[8];
+                for (int k = 0; k < NR; ++k) { sh[k] = uint32_t(runs[size_t(k)].shift); mk[k] = runs[size_t(k)].mask; }
+                for (int x = 0; x < g.w; ++x) {
+                    uint32_t c = cur0;
+                    for (int k = 0; k < NR; ++k) c |= reg[k] << sh[k];
+                    int b = 0;
+                    if (!(g.skip && g.skip->get(x, y))) {
+                        b = mq.bit(cx[c & 0xffff]);
+                        if (b) { cur[x] = 1; orow[x >> 3] |= uint8_t(0x80 >> (x & 7)); }
+                    }
+                    cur0 = (cur0 << 1 | uint32_t(b)) & m0;
+                    for (int k = 0; k < NR; ++k) reg[k] = (reg[k] << 1 | rowp[k][x + 1]) & mk[k];
+                }
+            };
+            bool done = true;
+            if (nr == 1) row(std::integral_constant<int, 1>{});
+            else if (nr == 2) row(std::integral_constant<int, 2>{});
+            else if (nr == 3) row(std::integral_constant<int, 3>{});
+            else done = false;
+            if (done) {
+                if (mq.overrun()) return y > 0;
+                continue;
+            }
+        }
+        for (int i = 0; i < np; ++i) off[size_t(i)] = px[size_t(i)].y * rw + px[size_t(i)].x;
         for (int x = 0; x < g.w; ++x) {
             if (g.skip && g.skip->get(x, y)) continue;
             uint32_t c = 0;

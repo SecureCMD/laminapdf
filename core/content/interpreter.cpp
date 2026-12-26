@@ -2118,10 +2118,10 @@ private:
             } else {
                 sub = uint32_t(out_.dls.size());
                 out_.dls.emplace_back();
-                if (t.hasBox) {
+                if (t.hasBox) {  // FontBBox is a hint: glyphs drawn beyond the frame are made again (below)
                     float tb[4];
                     transformBox(t.m, bb[0], bb[1], bb[2], bb[3], tb);
-                    const double m = 0.05 * std::max(tb[2] - tb[0], tb[3] - tb[1]);
+                    const double m = 0.5 * std::max(tb[2] - tb[0], tb[3] - tb[1]);
                     out_.dls[sub].setFrame(tb[0] - m, tb[1] - m, tb[2] + m, tb[3] + m);
                 }
                 GState g0 = c.gs;
@@ -2132,13 +2132,30 @@ private:
                 g0.ocgBase = 0;
                 glyphRun_ = true;
                 runForm(so.s, res, sub, g0, c.depth + 1, nullptr, t.m);
+                if (out_.dls[sub].beyondFrame()) {  // drawn far beyond FontBBox: again, framed by what it draws
+                    const float* e = out_.dls[sub].ext;
+                    const double m = 0.25 * std::max(double(e[2]) - e[0], double(e[3]) - e[1]);
+                    const double f[4] = {e[0] - m, e[1] - m, e[2] + m, e[3] + m};
+                    out_.dls[sub] = DL{};
+                    out_.dls[sub].setFrame(f[0], f[1], f[2], f[3]);
+                    runForm(so.s, res, sub, g0, c.depth + 1, nullptr, t.m);
+                }
                 glyphCache_.emplace(ck, sub);
             }
             DL& dl = out_.dls[c.dl];
             Cmd cmd{Op::Instance, 0, c.ocg, 0, matIndex(c.dl, trm), sub, 0, {}};
-            {
+            {   // the box of what the glyph draws (in text space)
+                const DL& g = out_.dls[sub];
+                double x0 = g.ext[0], y0 = g.ext[1], x1 = g.ext[2], y1 = g.ext[3];
+                for (const Cmd& k : g.cmds) {
+                    if (k.op == Op::ClipPush || k.op == Op::ClipPop || k.bb[0] > k.bb[2] || k.bb[1] > k.bb[3]) continue;
+                    const auto b = g.box(k);
+                    x0 = std::min(x0, double(b[0])); y0 = std::min(y0, double(b[1]));
+                    x1 = std::max(x1, double(b[2])); y1 = std::max(y1, double(b[3]));
+                }
                 float tb[4];
-                transformBox(t.m.mul(trm), bb[0], bb[1], bb[2], bb[3], tb);
+                if (x0 <= x1) transformBox(trm, x0, y0, x1, y1, tb);
+                else tb[0] = tb[1] = 1, tb[2] = tb[3] = 0;  // draws nothing
                 dl.setBox(cmd, tb);
             }
             dl.cmds.push_back(cmd);

@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -327,6 +328,12 @@ struct DL {
     // Box frame: command bboxes are int16 steps of fs around (fcx, fcy). Boxes beyond the frame are clamped
     // to it, so the frame must cover everything that can be viewed (page DL: page box with margin; forms: BBox).
     float fcx = 0, fcy = 0, fs = 32.f;
+    // The union of the boxes given to setBox, unclamped (x0 > x1: none).
+    mutable float ext[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+    bool beyondFrame() const {  // some box given lies outside what the frame holds
+        const float h = 32000.f * fs;
+        return ext[0] <= ext[2] && (ext[0] < fcx - h || ext[2] > fcx + h || ext[1] < fcy - h || ext[3] > fcy + h);
+    }
     // Compaction started while interpreting (compactPartial): paths of cmds before the state's mark are already
     // encoded there, the rest are raw. compactDL finishes it; until then gq stays 0 and the DL must not be drawn.
     std::shared_ptr<CompactState> cs;
@@ -341,6 +348,10 @@ struct DL {
     }
     void setBox(Cmd& c, float x0, float y0, float x1, float y1) const {
         if (!(x0 <= x1 && y0 <= y1)) { c.bb[0] = c.bb[1] = 32767; c.bb[2] = c.bb[3] = -32768; return; }
+        if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1)) {
+            ext[0] = std::min(ext[0], x0); ext[1] = std::min(ext[1], y0);
+            ext[2] = std::max(ext[2], x1); ext[3] = std::max(ext[3], y1);
+        }
         auto q = [&](double t) { return int16_t(t == t ? std::clamp(t, -32768.0, 32767.0) : 0.0); };
         auto lo = [&](float v, float cc) { return q(std::floor((double(v) - cc) / fs) - 1); };
         auto hi = [&](float v, float cc) { return q(std::ceil((double(v) - cc) / fs) + 1); };

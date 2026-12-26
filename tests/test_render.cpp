@@ -2792,3 +2792,18 @@ TEST_CASE("render: overprint is simulated only when it can change the page") {
     CHECK(page("/Gold cs 1 scn 0 0 50 50 re f /O gs 0 g 20 20 60 60 re f").overprint);  // a spot ink below
     CHECK(!page("/O gs 0 0 0 1 k 0 0 100 100 re f 0 0 0 0 k 0 0 1 0 k").overprint);   // nothing marks C, M, Y
 }
+
+TEST_CASE("render: a Type 3 glyph is drawn whole beyond its font's FontBBox") {
+    // FontBBox [0 0 1000 1000] (type3Page), the glyph 0 -1000 to 1000 2000: drawn whole at any band height.
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(type3Page("BT /F1 20 Tf 10 40 Td (a) Tj ET", "1000 0 d0 1 0 0 rg 0 -1000 1000 3000 re f"), rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(20, 50), 255, 0, 0));    // inside FontBBox
+        CHECK(near(r.at(20, 75), 255, 0, 0));    // below it
+        CHECK(near(r.at(20, 25), 255, 0, 0));    // above it
+        CHECK(near(r.at(20, 10), 255, 255, 255));
+        CHECK(near(r.at(40, 50), 255, 255, 255));
+    }
+}

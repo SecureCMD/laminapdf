@@ -2905,3 +2905,24 @@ TEST_CASE("render: a JPEG image's Decode array maps its samples") {
     CHECK(R(inv.at(30, 50)) > 160);
     CHECK(R(inv.at(70, 50)) < 90);
 }
+
+TEST_CASE("render: a rotated glyph whose corner reaches beyond an em is drawn whole in short bands") {
+    // The default expert glyph, a square 800 units wide, turned 45 degrees at 80 units: its top corner lies
+    // 1.13 em above the origin (y 5), at y 95.5.
+    const std::string pdf = onePage(
+        "BT /F1 80 Tf 0.7071 0.7071 -0.7071 0.7071 50 5 Tm (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
+         "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", expertCff())});
+    for (int band : {8, 64}) {
+        RenderSetup rs;
+        rs.bandH = band;
+        Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 7), 0, 0, 0, 3));   // near the top corner
+        CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+        CHECK(near(r.at(50, 2), 255, 255, 255, 3));
+    }
+}

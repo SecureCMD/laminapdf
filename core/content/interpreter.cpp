@@ -2057,10 +2057,9 @@ private:
         if (oneBaseline) fl |= kOneBaseline;
         uint32_t fi = g.font ? g.font->pageIdx : 0;
         Cmd cmd{Op::Glyphs, fl, c.ocg, paintIndex(p), g0, n | fi << 16, p0, {}};
-        if (reach > 1) {  // |run v| <= frob |v|, and a bbox corner lies within reach * sqrt 2 of the origin
-            const float frob = float(std::sqrt(run.a * run.a + run.b * run.b + run.c * run.c + run.d * run.d));
-            sz = std::max(sz, frob * reach * 1.4143f);
-        }
+        // Outlines lie within [-reach, reach]^2 em of their origin: their image under run within reach times the
+        // sums of its rows' magnitudes (a rotated glyph's corner reaches further than an em from its origin).
+        sz = std::max(sz, reach * float(std::max(std::fabs(run.a) + std::fabs(run.c), std::fabs(run.b) + std::fabs(run.d))));
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;

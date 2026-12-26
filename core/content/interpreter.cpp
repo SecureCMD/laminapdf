@@ -2449,13 +2449,25 @@ private:
             kind = (f == "AHx" || f == "ASCIIHexDecode") ? 1 : (f == "A85" || f == "ASCII85Decode") ? 2 : 0;
         }
         if (!kind) return nullptr;
+        // The data runs until the end-of-data marker; a byte the filter cannot hold first means there is none
+        // (ascii false: no marker to wait for). In base 85 '~' ends the data even without its '>'.
         ascii = true;
         for (const uint8_t* t = ps.p; t < end; ++t) {
-            if (*t != (kind == 1 ? '>' : '~')) continue;
-            if (kind == 1) return t + 1;
-            const uint8_t* u = t + 1;
-            while (u < end && isWs(*u)) ++u;  // white space is ignored inside base-85 data
-            if (u < end && *u == '>') return u + 1;
+            const uint8_t b = *t;
+            if (isWs(b)) continue;
+            if (kind == 1) {
+                if (b == '>') return t + 1;
+                if ((b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f')) continue;
+            } else {
+                if (b == '~') {
+                    const uint8_t* u = t + 1;
+                    while (u < end && isWs(*u)) ++u;
+                    return u < end && *u == '>' ? u + 1 : t + 1;
+                }
+                if ((b >= '!' && b <= 'u') || b == 'z') continue;
+            }
+            ascii = false;
+            return nullptr;
         }
         return nullptr;
     }

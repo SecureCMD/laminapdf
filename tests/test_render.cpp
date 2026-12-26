@@ -2970,3 +2970,13 @@ TEST_CASE("render: a JPEG 2000 image applies its Decode array when it gives its 
     CHECK(near(own.at(20, 50), 0, 0, 0, 3));
     CHECK(near(own.at(80, 50), 255, 255, 255, 3));
 }
+
+TEST_CASE("render: an inline image in ASCII base-85 whose end-of-data marker lacks its '>'") {
+    // "~" then white space and EI: the image ends there, and the content after it is drawn (a later "~>" in
+    // the content does not count).
+    Rendered r = render(onePage("q 100 0 0 50 0 50 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /A85 ID\nEI(((~ \nEI Q "
+                                "1 0 0 rg 0 0 50 50 re f (~>) pop"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0, 3));  // the square
+    CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));
+}

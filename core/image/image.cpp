@@ -533,6 +533,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             // Box filter f x f while the rows arrive: memory is the output plus one row.
             std::vector<uint32_t> line(static_cast<size_t>(w));
             std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
+            std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
             int y = 0;
             auto emit = [&](int oy, int ny) {
                 uint32_t* o = &px[size_t(oy) * out.w];
@@ -562,6 +563,30 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                         for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
                         const uint32_t zeros = uint32_t(x1 - x0) - ones;
                         for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                    }
+                    return;
+                }
+                if (rgb8 && !keyed && f == 2) {  // the common halving: two pixels a block, in plain loops
+                    const int pairs = w / 2;
+                    pairSum.resize(size_t(pairs) * 3);
+                    // (restrict: the samples are bytes, which may alias anything; told they do not, the compiler
+                    // keeps them in registers and vectorizes)
+                    uint16_t* __restrict ps = pairSum.data();
+                    const uint8_t* __restrict q = r;
+                    for (int i = 0; i < pairs; ++i) {
+                        ps[3 * i] = uint16_t(q[6 * i] + q[6 * i + 3]);
+                        ps[3 * i + 1] = uint16_t(q[6 * i + 1] + q[6 * i + 4]);
+                        ps[3 * i + 2] = uint16_t(q[6 * i + 2] + q[6 * i + 5]);
+                    }
+                    uint32_t* __restrict a = sum.data();
+                    for (int i = 0; i < pairs; ++i) {
+                        a[4 * i] += ps[3 * i]; a[4 * i + 1] += ps[3 * i + 1]; a[4 * i + 2] += ps[3 * i + 2];
+                        a[4 * i + 3] += 510u;
+                    }
+                    a += size_t(pairs) * 4;
+                    if (w & 1) {
+                        const uint8_t* t = q + size_t(pairs) * 6;
+                        a[0] += t[0]; a[1] += t[1]; a[2] += t[2]; a[3] += 255u;
                     }
                     return;
                 }

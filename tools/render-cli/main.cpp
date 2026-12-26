@@ -141,7 +141,7 @@ static int run(int argc, char** argv) {
         else if (a == "--width") width = std::clamp(atoi(v), 1, 32768);
         else if (a == "--zoom") zoom = atof(v);
         else if (a == "--threads") ropt.threads = std::clamp(atoi(v), 1, 256);
-        else if (a == "--band") ropt.bandH = std::clamp(atoi(v), 4, 4096);
+        else if (a == "--band") ropt.bandH = std::clamp(atoi(v), 4, 4096), ropt.bandPixels = 0;
         else if (a == "--repeat") repeat = std::clamp(atoi(v), 1, 1000);
         else if (a == "--out") out = v;
         else if (a == "--password") password = v;

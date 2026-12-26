@@ -2865,3 +2865,25 @@ TEST_CASE("render: an inline image in ASCII base-85 ends at its end-of-data mark
     CHECK(near(r.at(62, 25), 0x45, 0x45, 0x45, 8));
     CHECK(near(r.at(87, 25), 0xd5, 0xd5, 0xd5, 8));
 }
+
+TEST_CASE("render: dotted lines of tiny round-capped dashes on thin strokes") {
+    // 0.5 wide (half a pixel at 100 px), round caps, dashes of 0 / 0.001 / 0.1 every 1.77: the caps are the dots,
+    // so the dots are there whatever the dashes' length.
+    auto ink = [](const std::string& dash, bool thinFull) {
+        RenderSetup rs;
+        rs.width = 200;
+        rs.thinFull = thinFull;
+        Rendered r = render(onePage("0.5 w 1 J [" + dash + " 1.77] 0 d 10 10 80 80 re S"), rs);
+        double sum = 0;
+        for (uint32_t p : r.px) sum += 255 - double(p & 0xff);
+        return sum;
+    };
+    for (bool full : {false, true}) {
+        const double dots = ink("0", full);
+        CHECK(dots > 0);
+        CHECK(std::fabs(ink("0.001", full) - dots) < 0.05 * dots);
+        const double longer = ink("0.1", full);  // dots plus bodies of 0.2 px: about a quarter more
+        CHECK(longer > dots);
+        CHECK(longer < 1.45 * dots);
+    }
+}

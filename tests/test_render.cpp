@@ -934,6 +934,28 @@ TEST_CASE("render: overprint simulated with separations") {
     CHECK(r.at(50, 85) == 0xffffffffu);                    // H: the mode applies only while overprinting
 }
 
+TEST_CASE("render: overprint simulation keeps RGB colours") {
+    // RGB content becomes inks that the page's CMYK conversion turns back into the same colour: (A) a green fill,
+    // (B) a 1 x 1 RGB image, (C) a mid grey, (D) a dark blue; all with an overprinting cyan square elsewhere.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << "
+          "/O << /OP true /op true /OPM 1 >> >> /XObject << /I 5 0 R >> >> >>");
+    b.add(streamObj("", "0.2 0.6 0.3 rg 0 70 30 30 re f q 30 0 0 30 35 70 cm /I Do Q "
+                        "0.5 0.5 0.5 rg 70 70 30 30 re f 0.2 0.25 0.5 rg 0 35 30 30 re f "
+                        "/O gs 1 0 0 0 k 70 0 30 30 re f"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+                    std::string("\xc8\x78\x32", 3)));
+    const Separated r = separate(b.build());
+    CHECK(r.overprint);
+    auto rgb = [](int R, int G, int B) { return 0xff000000u | uint32_t(B) << 16 | uint32_t(G) << 8 | uint32_t(R); };
+    CHECK(near(r.at(15, 15), rgb(51, 153, 77), 4));   // A
+    CHECK(near(r.at(50, 15), rgb(200, 120, 50), 4));  // B
+    CHECK(near(r.at(85, 15), rgb(128, 128, 128), 4)); // C
+    CHECK(near(r.at(15, 50), rgb(51, 64, 128), 4));   // D
+}
+
 TEST_CASE("render: overprint simulated for images") {
     // Cyan squares under a 1 x 1 image: (A) Gold (a spot) overprinted, (B) DeviceCMYK magenta overprinted (images
     // paint every process ink, whatever the overprint mode), (C) an inline Gold image overprinted, (D) an indexed

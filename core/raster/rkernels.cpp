@@ -14,8 +14,16 @@ bool blockMasked(uint32_t*, const uint8_t*, const float*, bool, uint32_t, float)
 bool maskBlock(uint8_t*, const uint8_t*, const float*, bool) { return false; }
 
 void imageRow(uint32_t* p, int n, const ImageRow& s) { imageRowTail(p, 0, n, s); }
+void areaLine(uint16_t* o, int n, const AreaTap* t, const uint32_t* line, bool premul) {
+    areaLineTail(o, 0, n, t, line, premul);
+}
+void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0, uint32_t w1,
+             uint32_t w2) {
+    areaRowTail(p, 0, n, a, b, c, w0, w1, w2);
+}
 
-const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar, imageRow};
+const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar, imageRow,
+                        areaLine, areaRow};
 
 }  // namespace
 

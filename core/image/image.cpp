@@ -259,7 +259,7 @@ void ImageEntry::addMips(size_t base) {
     const ImageLevel* src = levels_[base].get();
     while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
-        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true;
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true; m->opaque = src->opaque;
         const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
         // Columns first, into float rows of the new width; then rows.
         std::vector<float> mid(size_t(m->w) * src->h * 4);
@@ -708,6 +708,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
     }
     (void)boolean;
+    out.opaque = std::all_of(px.begin(), px.end(), [](uint32_t v) { return (v >> 24) == 255; });
     return true;
 }
 

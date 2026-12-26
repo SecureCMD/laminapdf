@@ -24,6 +24,14 @@ struct ImageRow {
     uint32_t fill;
 };
 
+// One pixel of an image line reduced by area: three consecutive samples from 'first', weights in 1/256ths
+// (at most 256 together). first < 0: the pixel is outside the image.
+struct AreaTap {
+    int32_t first;
+    uint16_t w[3];
+    uint16_t sum;
+};
+
 struct Kernels {
     // Constant alpha a over n pixels of an opaque destination.
     void (*spanOpaque)(uint32_t* p, int n, uint32_t c, float a);
@@ -40,6 +48,14 @@ struct Kernels {
     float (*prefix16)(float* row, float s, float* sums);
     // n pixels of an image row onto an opaque destination, normal blend.
     void (*imageRow)(uint32_t* p, int n, const ImageRow& s);
+    // n pixels of a line reduced along it: o[4i + c] = the weighted sum of channel c of the pixel's three
+    // samples of 'line' (0 where first < 0). premul: the colour channels premultiplied by alpha first,
+    // (c a + 128 + ((c a + 128) >> 8)) >> 8.
+    void (*areaLine)(uint16_t* o, int n, const AreaTap* t, const uint32_t* line, bool premul);
+    // n pixels from three reduced lines: channel c of p[i] = (w0 a + w1 b + w2 c + 32768) >> 16 of their sums
+    // (w0 + w1 + w2 <= 256), the four channels.
+    void (*areaRow)(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0,
+                    uint32_t w1, uint32_t w2);
 };
 
 // The build of a level (null when this binary has none for it), the portable one, and the one to use: the

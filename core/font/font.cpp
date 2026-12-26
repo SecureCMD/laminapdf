@@ -539,7 +539,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     // Type 1 / CFF: by glyph name, else the font's built-in encoding.
     if (!nm.empty())
         if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
-    for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_LATIN_1})
+    for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_EXPERT, FT_ENCODING_ADOBE_LATIN_1})
         if (FT_Select_Charmap(f, e) == 0)
             if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
     return 0;

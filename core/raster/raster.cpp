@@ -26,6 +26,7 @@
 #include "image/image.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <bit>
 #include <climits>
 #include <limits>
@@ -398,6 +399,10 @@ public:
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
             loneNow_ = lone_[k] != 0;
+            loneSubBase_ = k < loneSubOf_.size() && loneSubOf_[k] >= 0 && size_t(loneSubOf_[k]) >= bin.size()
+                               ? int32_t(size_t(loneSubOf_[k]) - bin.size())
+                               : -1;
+            loneSubDL_ = loneSubBase_ >= 0 ? &pd_.dls[c.b] : nullptr;
             if (k + 2 < bin.size() && c.op == Op::Path && coversNext(d, d.cmds[bin[k + 1]], d.cmds[bin[k + 2]], M)) {
                 // The next clip is pushed first: where it leaves the page fully visible, the fill after it
                 // paints over everything this one paints.
@@ -417,6 +422,7 @@ public:
             cmd(d, c, M, sc, 0, false);
         }
         loneNow_ = false;
+        loneSubBase_ = -1;
     }
 
     RasterStats st;
@@ -471,7 +477,19 @@ private:
                     break;
                 }
                 size_t depthClips = clips_.size();
-                for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+                if (depth == 0 && &sub == loneSubDL_ && loneSubBase_ >= 0 &&
+                    size_t(loneSubBase_) + sub.cmds.size() <= loneSub_.size()) {
+                    const bool own = loneNow_;
+                    const size_t base = size_t(loneSubBase_);
+                    loneSubBase_ = -1, loneSubDL_ = nullptr;  // for this form only, not for what it draws
+                    for (size_t i = 0; i < sub.cmds.size(); ++i) {
+                        loneNow_ = loneSub_[base + i] != 0;
+                        cmd(sub, sub.cmds[i], M2, sc2, depth + 1, true);
+                    }
+                    loneNow_ = own;
+                } else {
+                    for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+                }
                 clips_.resize(std::max<size_t>(1, std::min(clips_.size(), depthClips)));
                 pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
@@ -1212,7 +1230,7 @@ private:
         ensureMask(int(clips_.size()) - 1, pathCombines(c));
         st.pathsDrawn++;
         if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
-            combining_ = wantSamples(p.fillShade != 0);
+            combining_ = wantSamples(p.fillShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
             sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;  // outlines of thousands of pieces: costly, gain little
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
@@ -1236,7 +1254,7 @@ private:
         if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
-            combining_ = wantSamples(p.strokeShade != 0);
+            combining_ = wantSamples(p.strokeShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
             sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs && !loneNow_;  // drawn wider: samples of no use
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
@@ -1374,7 +1392,9 @@ private:
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         auto pass = [&](bool isStroke) {
             sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
-            if (loneNow_) sampling_ = false;
+            // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
+            // is what combining would give.
+            if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
             float hw = 0.5f * vpx_;
             if (isStroke) {
                 float wdev = p.width * float(M.scale());
@@ -4126,12 +4146,28 @@ private:
     std::vector<uint8_t> lone_;
     std::vector<int32_t> loneCell_;  // per band pixel: -1 no command, -2 several, else its position in the bin
     bool loneNow_ = false;
-    void markLone(const DL& d, const std::vector<uint32_t>& bin, const Mat& M, float sc) {
+    std::vector<int32_t> loneSubOf_;  // per command of the bin: where its form's commands start in loneSub_, or -1
+    std::vector<uint8_t> loneSub_;    // lone, per command of the forms looked into (indices from bin.size())
+    int32_t loneSubBase_ = -1;        // the form being drawn at the top: its commands' place in loneSub_
+    const DL* loneSubDL_ = nullptr;   // and its list
+    void markLone(const DL& top, const std::vector<uint32_t>& bin, const Mat& Mtop, float scTop) {
         lone_.assign(bin.size(), 0);
+        loneSubOf_.assign(bin.size(), -1);
+        loneSub_.clear();
         if (!sharedOpt_ || tileDepth_ != 0 || bin.size() > kLoneMaxCmds) return;
+        // A form drawn straight into the page (no group) is looked into: its commands are tested one by one.
+        size_t total = bin.size();
+        for (size_t k = 0; k < bin.size(); ++k) {
+            const Cmd& c = top.cmds[bin[k]];
+            if (c.op != Op::Instance || (c.flags & kGroup) || c.b >= pd_.dls.size() || c.a >= top.mats.size()) continue;
+            const size_t n = pd_.dls[c.b].cmds.size();
+            if (total + n > kLoneMaxCmds) continue;
+            loneSubOf_[k] = int32_t(total);
+            total += n;
+        }
         struct Box { int k; float x0, y0, x1, y1; bool exact; };
         std::vector<Box> boxes;
-        std::vector<uint8_t> cand(bin.size(), 0);
+        std::vector<uint8_t> cand(total, 0);
         std::vector<uint8_t> clipRect;  // per open clip: rectangular
         // Per open clip: the device box nothing drawn inside it leaves (its geometry's box within its parent's).
         std::vector<DevBox> clipBound{DevBox{-1e30f, -1e30f, 1e30f, 1e30f}};
@@ -4142,8 +4178,8 @@ private:
             if (b.x0 <= b.x1 && b.y0 <= b.y1) boxes.push_back(b);
         };
         int nonRect = 0;
-        for (size_t k = 0; k < bin.size(); ++k) {
-            const Cmd& c = d.cmds[bin[k]];
+        // One command (k: its index among those tested) of list d drawn with M; false: nothing is known alone.
+        auto visit = [&](const DL& d, const Cmd& c, const Mat& M, float sc, size_t k) -> bool {
             if (c.op == Op::ClipPush) {
                 int r[4];
                 const bool rect = !(c.flags & kSoftMask) && rectClip(d, c, M, r);
@@ -4156,7 +4192,7 @@ private:
                         cb = DevBox{std::max(cb.x0, g.x0), std::max(cb.y0, g.y0), std::min(cb.x1, g.x1), std::min(cb.y1, g.y1)};
                 }
                 clipBound.push_back(cb);
-                continue;
+                return true;
             }
             if (c.op == Op::ClipPop) {
                 if (!clipRect.empty()) {
@@ -4164,11 +4200,11 @@ private:
                     clipRect.pop_back();
                     if (clipBound.size() > 1) clipBound.pop_back();
                 }
-                continue;
+                return true;
             }
             if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading)
-                continue;
-            if (pd_.hidden(c, opt_.ocgHidden)) continue;
+                return true;
+            if (pd_.hidden(c, opt_.ocgHidden)) return true;
             const int ki = int(k);
             const Paint* p = c.op == Op::Path ? (c.paint < (*paints_).size() ? &(*paints_)[c.paint] : nullptr)
                              : c.op == Op::Glyphs ? (c.paint < (*glyphPaints_).size() ? &(*glyphPaints_)[c.paint] : nullptr)
@@ -4176,12 +4212,14 @@ private:
             const bool fill = (c.flags & kFill) != 0, stroke = (c.flags & kStroke) != 0;
             const bool plainPaint = p && p->blend == 0 && fill != stroke && !(fill ? p->fillShade : p->strokeShade);
             if (c.op == Op::Glyphs && plainPaint && fill && nonRect == 0) {
+                // Glyph by glyph: runs side by side whose boxes overlap seldom share a pixel of ink.
                 float b[4];
-                if (glyphInkBox(d, c, M, b)) {
+                const size_t before = boxes.size();
+                if (glyphInkBox(d, c, M, b, [&](const float* e) { add({ki, e[0], e[1], e[2], e[3], true}); })) {
                     cand[k] = 1;
-                    if (b[0] <= b[2]) add({ki, b[0], b[1], b[2], b[3], true});
-                    continue;
+                    return true;
                 }
+                boxes.resize(before);
             }
             float r[4];
             if (c.op == Op::Path && plainPaint && fill && (p->fill >> 24) == 255 && nonRect == 0 && rectBox(d, c, M, r)) {
@@ -4190,23 +4228,41 @@ private:
                 add({ki, r[2], r[1], r[2], r[3], false});
                 add({ki, r[0], r[1], r[2], r[1], false});
                 add({ki, r[0], r[3], r[2], r[3], false});
-                continue;
+                return true;
             }
-            if (!validBox(d.box(c))) return;  // anywhere: nothing is known alone
+            if (!validBox(d.box(c))) return false;  // anywhere: nothing is known alone
             float pad = 0;
             if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * std::max(1.f, strokeReach(*p));
-            if (!(pad < 1e6f)) return;
+            if (!(pad < 1e6f)) return false;
             DevBox bx = xfBox(M, d.box(c));
-            if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return;
+            if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return false;
             if (c.op == Op::Instance && c.a < d.mats.size()) {  // a form reaches only as far as what it draws
                 const std::array<float, 4>& ib = inkOf(c.b, 0);
-                if (!(ib[0] <= ib[2])) continue;  // draws nothing
+                if (!(ib[0] <= ib[2])) return true;  // draws nothing
                 const DevBox ix = xfBox(d.mats[c.a].mul(M), ib.data());
                 if (ix.x0 == ix.x0 && ix.x1 == ix.x1 && ix.y0 == ix.y0 && ix.y1 == ix.y1)
                     bx = DevBox{std::max(bx.x0, ix.x0), std::max(bx.y0, ix.y0), std::min(bx.x1, ix.x1), std::min(bx.y1, ix.y1)};
             }
             if (c.op == Op::Path && plainPaint && nonRect == 0) cand[k] = 1;
             add({ki, bx.x0 - pad, bx.y0 - pad, bx.x1 + pad, bx.y1 + pad, false});
+            return true;
+        };
+        for (size_t k = 0; k < bin.size(); ++k) {
+            const Cmd& c = top.cmds[bin[k]];
+            if (loneSubOf_[k] >= 0 && !pd_.hidden(c, opt_.ocgHidden)) {
+                const DL& sub = pd_.dls[c.b];
+                const Mat M2 = top.mats[c.a].mul(Mtop);
+                const float sc2 = float(M2.scale());
+                const size_t clips = clipRect.size();
+                const int nonRect0 = nonRect;
+                for (size_t i = 0; i < sub.cmds.size(); ++i)
+                    if (!visit(sub, sub.cmds[i], M2, sc2, size_t(loneSubOf_[k]) + i)) return;
+                clipRect.resize(std::min(clipRect.size(), clips));  // the form's clips end with it
+                clipBound.resize(clipRect.size() + 1);
+                nonRect = nonRect0;
+                continue;
+            }
+            if (!visit(top, c, Mtop, scTop, k)) return;
         }
         // The band pixels a box may reach: those it touches, and one beyond on every side unless exact.
         struct Px { int x0, r0, x1, r1; };
@@ -4236,10 +4292,12 @@ private:
         };
         for (const Box& b : boxes)
             cells(b, [&](int32_t& o) { o = (o == -1 || o == b.k) ? b.k : -2; });
-        std::vector<uint8_t> shared(bin.size(), 0);
+        std::vector<uint8_t> shared(total, 0);
         for (const Box& b : boxes)
             if (!shared[size_t(b.k)]) cells(b, [&](int32_t& o) { if (o != b.k) shared[size_t(b.k)] = 1; });
         for (size_t k = 0; k < bin.size(); ++k) lone_[k] = cand[k] && !shared[k];
+        loneSub_.resize(total - bin.size());
+        for (size_t k = bin.size(); k < total; ++k) loneSub_[k - bin.size()] = cand[k] && !shared[k];
     }
     // The box, in its own space, of what a display list draws: the union of its drawing commands' boxes (empty:
     // x0 > x1; everywhere when one of them has none). Kept per list.
@@ -4274,7 +4332,9 @@ private:
     std::vector<std::pair<bool, std::array<float, 4>>> inkMemo_;
 
     // The device box of the ink of a run of glyphs (empty: x0 > x1), from their outlines' boxes.
-    bool glyphInkBox(const DL& d, const Cmd& c, const Mat& M, float b[4]) {
+    // each: when given, called with every glyph's box in the band instead (b is still the union).
+    template <class Each = std::nullptr_t>
+    bool glyphInkBox(const DL& d, const Cmd& c, const Mat& M, float b[4], Each&& each = nullptr) {
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;
         if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return false;
         if (size_t(c.c) + 1 > d.glyphPos.size()) return false;
@@ -4294,12 +4354,17 @@ private:
             const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
             if (g.verbs.empty()) continue;
             Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
+            float e[4] = {1e30f, 1e30f, -1e30f, -1e30f};
             for (int k = 0; k < 4; ++k) {
                 const Pt q = xf(G, g.bbox[k & 1 ? 2 : 0], g.bbox[k & 2 ? 3 : 1]);
                 if (!(q.x == q.x && q.y == q.y)) return false;
-                b[0] = std::min(b[0], q.x); b[1] = std::min(b[1], q.y);
-                b[2] = std::max(b[2], q.x); b[3] = std::max(b[3], q.y);
+                e[0] = std::min(e[0], q.x); e[1] = std::min(e[1], q.y);
+                e[2] = std::max(e[2], q.x); e[3] = std::max(e[3], q.y);
             }
+            b[0] = std::min(b[0], e[0]); b[1] = std::min(b[1], e[1]);
+            b[2] = std::max(b[2], e[2]); b[3] = std::max(b[3], e[3]);
+            if constexpr (!std::is_same_v<std::decay_t<Each>, std::nullptr_t>)
+                if (e[3] + 2 > float(Y0_) && e[1] - 2 < float(Y1_)) each(e);
         }
         return true;
     }

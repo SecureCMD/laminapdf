@@ -534,6 +534,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             std::vector<uint32_t> line(static_cast<size_t>(w));
             std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
             std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
+            std::vector<uint64_t> lut64;     // (8-bit table path: the table split two channels a word)
             int y = 0;
             auto emit = [&](int oy, int ny) {
                 uint32_t* o = &px[size_t(oy) * out.w];
@@ -563,6 +564,30 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                         for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
                         const uint32_t zeros = uint32_t(x1 - x0) - ones;
                         for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                    }
+                    return;
+                }
+                if (lutPath && bpc == 8) {  // a byte a pixel through the table: block sums straight from it
+                    if (lut64.empty()) {  // two channels a word: two additions a pixel
+                        lut64.resize(512);
+                        for (int v = 0; v < 256; ++v) {
+                            uint32_t p = lut[v];
+                            if (keyed && v >= lo[0] && v <= hi[0]) p &= 0x00ffffffu;
+                            lut64[size_t(v)] = uint64_t(p & 0xff) | uint64_t((p >> 8) & 0xff) << 32;
+                            lut64[size_t(v) + 256] = uint64_t((p >> 16) & 0xff) | uint64_t(p >> 24) << 32;
+                        }
+                    }
+                    const uint64_t* __restrict la = lut64.data();
+                    const uint64_t* __restrict lb = la + 256;
+                    uint32_t* a = sum.data();
+                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                        const int x1 = std::min(w, x0 + f);
+                        uint64_t sa = 0, sb = 0;  // (255 x a block's width stays far below 2^32: no carry between halves)
+                        for (int x = x0; x < x1; ++x) {
+                            sa += la[r[x]];
+                            sb += lb[r[x]];
+                        }
+                        a[0] += uint32_t(sa); a[1] += uint32_t(sa >> 32); a[2] += uint32_t(sb); a[3] += uint32_t(sb >> 32);
                     }
                     return;
                 }

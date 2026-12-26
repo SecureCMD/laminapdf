@@ -63,6 +63,7 @@ inline double parseNumber(const uint8_t*& p, const uint8_t* end, bool& isInt, in
             ++p;
         }
         isInt = false;
+        while (p < end && (*p == '.' || unsigned(*p - '0') < 10)) ++p;  // "1.2.3": one malformed number, 1.2
         double v = double(m) / kPow10[frac];
         if (dropped) v *= std::pow(10.0, dropped);
         return neg ? -v : v;

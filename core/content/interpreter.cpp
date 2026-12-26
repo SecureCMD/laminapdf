@@ -3745,6 +3745,31 @@ private:
         popClips(c, baseClip);
     }
 
+    // Operators taking a fixed count of numbers: that count, else 0.
+    static int numericArity(uint32_t k) {
+        switch (k) {
+            case K("w"): case K("J"): case K("j"): case K("M"): case K("i"): case K("G"): case K("g"):
+            case K("Tc"): case K("Tw"): case K("Tz"): case K("TL"): case K("Ts"): case K("Tr"): return 1;
+            case K("m"): case K("l"): case K("Td"): case K("TD"): case K("d0"): return 2;
+            case K("RG"): case K("rg"): return 3;
+            case K("v"): case K("y"): case K("re"): case K("K"): case K("k"): return 4;
+            case K("c"): case K("cm"): case K("Tm"): case K("d1"): return 6;
+            default: return 0;
+        }
+    }
+    // An operator short of numbers (or given other objects) is skipped; one given more uses the last n.
+    bool takeOperands(int n) {
+        if (nops_ < n) return false;
+        const int from = nops_ - n;
+        for (int i = from; i < nops_; ++i)
+            if (ops_[i].k != 0) return false;
+        if (from > 0) {
+            for (int i = 0; i < n; ++i) ops_[i] = ops_[from + i];
+            nops_ = n;
+        }
+        return true;
+    }
+
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
     LEYENDA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
         if (mode_ != Mode::Normal) {
@@ -3756,6 +3781,11 @@ private:
             if (c.contPath && paints(k)) takeCarry(c);
         }
         out_.st.ops++;
+        if (const int n = numericArity(k); n > 0 && !takeOperands(n)) {
+            problem(kProblemSyntax);
+            nops_ = 0;
+            return;
+        }
         GState& g = c.gs;
         if (c.uncolored)
             switch (k) {

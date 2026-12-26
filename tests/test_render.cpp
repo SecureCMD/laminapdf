@@ -3035,3 +3035,22 @@ TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
         else CHECK(near(r.at(50, 50), 0, 0, 255, 0));
     }
 }
+
+TEST_CASE("render: a caret without an appearance needs its colour") {
+    // Without /C there is nothing to draw it in (as for other markups): the page stays blank, even when its
+    // Rect is the whole page. With /C it is drawn.
+    auto ink = [](const std::string& annot) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add(annot);
+        const Rendered r = render(b.build());
+        int n = 0;
+        for (uint32_t p : r.px) n += R(p) < 200 || G(p) < 200 || B(p) < 200;
+        return n;
+    };
+    CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [0 0 100 100] >>") == 0);
+    CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [40 40 60 60] /C [0 0 1] >>") > 20);
+}

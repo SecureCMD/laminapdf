@@ -223,26 +223,72 @@ size_t ImageEntry::bytes() const {
     return b;
 }
 
+namespace {
+// The weights of a box filter from n source samples to m = ceil(n / 2): output i covers source [i * n / m,
+// (i + 1) * n / m), each source sample weighted by how much of it falls inside. Odd sizes then shrink
+// without stretching: the level spans exactly the image, as the sampler assumes.
+struct BoxTaps {
+    std::vector<int> first;     // first source sample of each output
+    std::vector<float> w;       // 3 weights per output (two samples when n is even, up to three when odd)
+};
+BoxTaps boxTaps(int n, int m) {
+    BoxTaps t;
+    t.first.resize(size_t(m));
+    t.w.assign(size_t(m) * 3, 0.f);
+    const double r = double(n) / m;
+    for (int i = 0; i < m; ++i) {
+        const double a = i * r, b = (i + 1) * r;
+        const int f = int(std::floor(a));
+        t.first[size_t(i)] = f;
+        for (int k = 0; k < 3; ++k) {
+            const int j = f + k;
+            if (j >= n) break;
+            const double ov = std::min(b, double(j + 1)) - std::max(a, double(j));
+            if (ov > 0) t.w[size_t(i) * 3 + size_t(k)] = float(ov / r);
+        }
+    }
+    return t;
+}
+}  // namespace
+
 void ImageEntry::addMips(size_t base) {
-    // Box-filtered halvings down to ~64 px, inserted after 'base' keeping the scale order.
+    // Box-filtered halvings down to 1 px, inserted after 'base' keeping the scale order: an image drawn far
+    // smaller than its samples, however small it is (a bitmap glyph, an icon), is read from a level near its
+    // size rather than point-sampled from its full resolution.
     std::vector<std::unique_ptr<ImageLevel>> mips;
     const ImageLevel* src = levels_[base].get();
-    while (src->w > 64 && src->h > 64) {
+    while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
         m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true;
+        const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
+        // Columns first, into float rows of the new width; then rows.
+        std::vector<float> mid(size_t(m->w) * src->h * 4);
+        for (int y = 0; y < src->h; ++y) {
+            const uint32_t* sr = &src->px[size_t(y) * src->w];
+            float* dr = &mid[size_t(y) * m->w * 4];
+            for (int x = 0; x < m->w; ++x) {
+                float acc[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k) {
+                    const float wt = tx.w[size_t(x) * 3 + size_t(k)];
+                    if (wt <= 0) continue;
+                    const uint32_t q = sr[tx.first[size_t(x)] + k];
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += wt * float((q >> (8 * ch)) & 0xff);
+                }
+                for (int ch = 0; ch < 4; ++ch) dr[x * 4 + ch] = acc[ch];
+            }
+        }
         m->px.resize(size_t(m->w) * m->h);
         for (int y = 0; y < m->h; ++y)
             for (int x = 0; x < m->w; ++x) {
-                int x0 = std::min(2 * x, src->w - 1), x1 = std::min(2 * x + 1, src->w - 1);
-                int y0 = std::min(2 * y, src->h - 1), y1 = std::min(2 * y + 1, src->h - 1);
-                uint32_t p[4] = {src->px[size_t(y0) * src->w + x0], src->px[size_t(y0) * src->w + x1],
-                                 src->px[size_t(y1) * src->w + x0], src->px[size_t(y1) * src->w + x1]};
-                uint32_t o = 0;
-                for (int ch = 0; ch < 4; ++ch) {
-                    uint32_t s = 0;
-                    for (uint32_t q : p) s += (q >> (8 * ch)) & 0xff;
-                    o |= ((s + 2) / 4) << (8 * ch);
+                float acc[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k) {
+                    const float wt = ty.w[size_t(y) * 3 + size_t(k)];
+                    if (wt <= 0) continue;
+                    const float* q = &mid[(size_t(ty.first[size_t(y)] + k) * m->w + size_t(x)) * 4];
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += wt * q[ch];
                 }
+                uint32_t o = 0;
+                for (int ch = 0; ch < 4; ++ch) o |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
                 m->px[size_t(y) * m->w + x] = o;
             }
         mips.push_back(std::move(m));

@@ -1327,6 +1327,21 @@ TEST_CASE("render: content left out at a limit is reported") {
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
 }
 
+TEST_CASE("render: a small image drawn smaller still shows the mean of its samples") {
+    // 40 x 40 one-sample stripes, black and white, drawn at 7.7 px (a bitmap glyph's size): five stripe
+    // pairs per pixel, so the inside is mid grey, not stripes of whatever samples the pixel centres hit.
+    std::string px;
+    for (int y = 0; y < 40; ++y) px += std::string(5, char(0x55));
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ImageMask true "
+                                      "/BitsPerComponent 1", px);
+    Rendered r = render(onePage("q 7.7 0 0 7.7 40.3 40.3 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    int bad = 0;
+    for (int y = 52; y < 59; ++y)  // device rows of 41.3..47 in page space: inside the image
+        for (int x = 41; x < 47; ++x) bad += !near(r.at(x, y), 128, 128, 128, 24);
+    CHECK(bad == 0);
+}
+
 TEST_CASE("render: large Flate image is box-filtered while decoding") {
     // 4800 x 4000 gray (19 M samples, above the whole-decode budget): top half black, bottom half white, with
     // a PNG predictor. Drawn at 100 px it is decoded straight to a reduced level.

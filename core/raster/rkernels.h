@@ -22,6 +22,7 @@ struct ImageRow {
     const uint8_t* m;      // the clip mask of the row (nullptr: none)
     bool stencil;          // paint 'fill' with the image's alpha
     uint32_t fill;
+    bool opaque = false;   // every sample opaque, ga 256, no mask, not a stencil: the samples replace the pixels
 };
 
 // One pixel of an image line reduced by area: three consecutive samples from 'first', weights in 1/256ths

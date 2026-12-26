@@ -3101,3 +3101,36 @@ TEST_CASE("render: a non-knockout group inside a knockout group composites its o
     CHECK(near(r.at(80, 50), 128, 128, 255, 3));  // blue alone
     CHECK(near(r.at(50, 50), 128, 64, 191, 4));   // blue over red over white
 }
+
+TEST_CASE("render kernels: an opaque image row gives what the general row gives, on every CPU level") {
+    // Random opaque samples, some pixels outside the image, every fraction; the result must match the portable
+    // general path byte for byte on each build this CPU runs.
+    uint32_t seed = 12345;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    const int lw = 29, n = 77;
+    std::vector<uint32_t> r0(lw), r1(lw);
+    for (int i = 0; i < lw; ++i) r0[size_t(i)] = rnd() | 0xff000000u, r1[size_t(i)] = rnd() | 0xff000000u;
+    std::vector<int32_t> cx0(n), cx1(n);
+    std::vector<uint16_t> cfx(n);
+    for (int i = 0; i < n; ++i) {
+        const int c = int(rnd() % lw);
+        cx0[size_t(i)] = (i % 11 == 5) ? -1 : c;
+        cx1[size_t(i)] = std::min(c + 1, lw - 1);
+        cfx[size_t(i)] = uint16_t(rnd() % 256);
+    }
+    std::vector<uint32_t> base(n);
+    for (int i = 0; i < n; ++i) base[size_t(i)] = rnd() | 0xff000000u;
+    for (uint32_t fy : {0u, 1u, 100u, 255u}) {
+        rk::ImageRow s{r0.data(), r1.data(), cx0.data(), cx1.data(), cfx.data(), fy, 256, nullptr, false, 0};
+        std::vector<uint32_t> want = base;
+        rk::portable().imageRow(want.data(), n, s);
+        s.opaque = true;
+        for (int l = cpu::kScalar; l <= cpu::kTop; ++l) {
+            const rk::Kernels* k = l == cpu::kScalar ? &rk::portable() : rk::kernels(cpu::Level(l));
+            if (!k || !cpu::supports(cpu::Level(l))) continue;
+            std::vector<uint32_t> got = base;
+            k->imageRow(got.data(), n, s);
+            CHECK(got == want);
+        }
+    }
+}

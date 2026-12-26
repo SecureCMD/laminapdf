@@ -105,7 +105,13 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
         out.w = ow; out.h = oh;
         out.px.resize(size_t(ow) * oh);
         const CSInfo* cs = jpegCS_;
-        const uint32_t inv = jpegInvert_ ? 255u : 0u;
+        static const std::array<std::array<uint8_t, 256>, 4> kIdentity = [] {
+            std::array<std::array<uint8_t, 256>, 4> t{};
+            for (auto& c : t)
+                for (int v = 0; v < 256; ++v) c[size_t(v)] = uint8_t(v);
+            return t;
+        }();
+        const auto& map = jpegMap_ ? *jpegMap_ : kIdentity;
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
@@ -114,7 +120,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
                 const CmykGrid& g = color_->cmykFor(cs);
                 for (size_t i = 0; ok && i < out.px.size(); ++i)
-                    out.px[i] = g.toRGBA(inv ^ buf[i * 4], inv ^ buf[i * 4 + 1], inv ^ buf[i * 4 + 2], inv ^ buf[i * 4 + 3]);
+                    out.px[i] = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]], map[3][buf[i * 4 + 3]]);
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
                 uint32_t lastIn = ~0u, lastOut = 0;
                 for (size_t i = 0; ok && i < out.px.size(); ++i) {
@@ -122,7 +128,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     memcpy(&key, &buf[i * 4], 4);
                     if (key != lastIn) {
                         float v[4];
-                        for (int k = 0; k < 4; ++k) v[k] = float(inv ^ buf[i * 4 + size_t(k)]) / 255.f;
+                        for (int k = 0; k < 4; ++k) v[k] = float(map[size_t(k)][buf[i * 4 + size_t(k)]]) / 255.f;
                         lastIn = key; lastOut = color_->toRGBA(cs, v);
                     }
                     out.px[i] = lastOut;
@@ -133,12 +139,17 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             std::vector<uint8_t> buf(size_t(ow) * oh);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
             uint32_t lut[256];
-            for (int v = 0; v < 256; ++v) { float f = float(int(inv) ^ v) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
+            for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
             for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
         } else {
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
-            if (ok && jpegInvert_)
-                for (uint32_t& q : out.px) q ^= 0x00ffffffu;
+            if (ok && jpegMap_) {  // gray: the one component's map on all three
+                const auto& m0 = map[0];
+                const auto& m1 = jcs == TJCS_GRAY ? map[0] : map[1];
+                const auto& m2 = jcs == TJCS_GRAY ? map[0] : map[2];
+                for (uint32_t& q : out.px)
+                    q = (q & 0xff000000u) | uint32_t(m2[q >> 16 & 0xff]) << 16 | uint32_t(m1[q >> 8 & 0xff]) << 8 | m0[q & 0xff];
+            }
             if (ok && (jcs != TJCS_GRAY || color_->planeIndex() >= 0)) color_->applyIccRGBA(cs, out.px.data(), out.px.size());
         }
     }
@@ -881,8 +892,21 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     if (e->jpeg_)
         if (const Obj* dec = d->get("Decode")) {
             Obj a = doc.resolve(*dec);
-            if (a.t == ObjType::Arr && a.a->v.size() >= 2)
-                e->jpegInvert_ = doc.resolve(a.a->v[0]).num() > doc.resolve(a.a->v[1]).num();
+            if (a.t == ObjType::Arr && a.a->v.size() >= 2) {
+                auto m = std::make_shared<std::array<std::array<uint8_t, 256>, 4>>();
+                bool identity = true;
+                for (size_t c = 0; c < 4; ++c) {
+                    // components beyond the array's pairs repeat the last pair
+                    const size_t k = std::min(c, a.a->v.size() / 2 - 1);
+                    const double lo = doc.resolve(a.a->v[2 * k]).num(0), hi = doc.resolve(a.a->v[2 * k + 1]).num(1);
+                    for (int v = 0; v < 256; ++v) {
+                        const double x = std::clamp(lo + v / 255.0 * (hi - lo), 0.0, 1.0);
+                        (*m)[c][size_t(v)] = uint8_t(std::lround(x * 255));
+                        identity = identity && (*m)[c][size_t(v)] == v;
+                    }
+                }
+                if (!identity) e->jpegMap_ = std::move(m);
+            }
         }
     e->unsupported = e->w <= 0 || e->h <= 0;
     e->nativeW = e->w;
@@ -900,7 +924,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
                 auto c = std::make_unique<ImageEntry>();
                 c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_;
                 c->w = c->nativeW = e->w; c->h = c->nativeH = e->h;
-                c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->jpegInvert_ = e->jpegInvert_;
+                c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->jpegMap_ = e->jpegMap_;
                 c->noMask_ = true;
                 e->colour_ = std::move(c);
                 e->w = int(mw);

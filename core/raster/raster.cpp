@@ -1659,8 +1659,8 @@ private:
         }
         if (xa >= xb) return;
         const int ga = int(galpha * 256.f + .5f);
-        if (simple_) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
-        else axisRows<false>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis);
+        if (simple_) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis, opaque);
+        else axisRows<false>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis, opaque);
     }
 
     // The level samples a device pixel's footprint covers along one axis, each with the share of the footprint it
@@ -1950,7 +1950,7 @@ private:
 
     template <bool Simple, class Axis>
     void axisRows(const Mat& IM, const uint32_t* src, int lw, int lh, int x0, int y0, int y1, int xa, int xb, bool swap,
-                  bool stencil, uint32_t fill, int ga, const uint8_t* mk, Axis& axis) {
+                  bool stencil, uint32_t fill, int ga, const uint8_t* mk, Axis& axis, bool opaque) {
         (void)lw; (void)lh;
         // raw restrict pointers: pixel stores (uint32_t) may otherwise alias the int32 tables
         const int32_t* __restrict cx0 = cx0_.data();
@@ -1968,7 +1968,7 @@ private:
             if constexpr (Simple) {
                 const size_t o = size_t(xa - x0);
                 const rk::ImageRow s{r0, r1, cx0 + o, cx1 + o, cfx + o, fy, uint32_t(ga), mrow ? mrow + xa : nullptr,
-                                     stencil, fill};
+                                     stencil, fill, opaque && !stencil && ga >= 256 && !mrow};
                 k_->imageRow(row + xa, xb - xa, s);
                 continue;
             }

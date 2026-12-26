@@ -928,6 +928,7 @@ bool Document::repair() {
     constexpr size_t kTrailerWindow = size_t(1) << 16;
     constexpr int kTrailerTries = 1024;
     int tries = 0;
+    uint64_t trailerOff = 0;  // where that trailer is: a cross-reference stream after it replaces it
     for (const uint8_t* q = size_ >= 7 ? e - 7 : data_; size_ >= 7 && tries < kTrailerTries; --q) {
         if ((uint64_t(e - q) & (kBlock - 1)) == 0 &&
             !repairProgress(uint64_t(e - q), size_, scanSpan, trailerSpan))
@@ -941,6 +942,7 @@ bool Document::repair() {
                 Obj t = tp.parse();
                 if (t.t == ObjType::Dct && t.d->get("Root")) {
                     trailer_ = t;
+                    trailerOff = uint64_t(q - data_);
                     break;
                 }
             }
@@ -949,7 +951,8 @@ bool Document::repair() {
     }
     resetCaches();
     {
-        uint64_t bestXrefOff = 0;
+        // The last in the file wins: a classic trailer, or a cross-reference stream after it.
+        uint64_t bestXrefOff = trailer_.isNull() ? 0 : trailerOff + 1;
         const size_t top = xref_.size();
         for (uint32_t n = 1; n < top; ++n) {
             if ((n & 4095) == 0 && !repairProgress(n, top, scanSpan + trailerSpan, objectSpan)) return false;

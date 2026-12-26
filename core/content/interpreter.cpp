@@ -2146,6 +2146,7 @@ private:
                     const double m = 0.25 * std::max(double(e[2]) - e[0], double(e[3]) - e[1]);
                     const double f[4] = {e[0] - m, e[1] - m, e[2] + m, e[3] + m};
                     out_.dls[sub] = DL{};
+                    if (sub < matSlots_.size()) matSlots_[sub].fill(0);  // its matrices are gone
                     out_.dls[sub].setFrame(f[0], f[1], f[2], f[3]);
                     runForm(so.s, res, sub, g0, c.depth + 1, nullptr, t.m);
                 }

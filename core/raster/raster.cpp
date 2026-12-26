@@ -2877,8 +2877,15 @@ private:
         const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
         const float extent = std::max(qx1 - qx0, qy1 - qy0);
         if (!(extent < kInstanceTileBelow * vpx_)) return false;
-        // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
-        if (!(extent < kInstanceTextureBelow * vpx_) && !paintsSeveral(dl)) return false;
+        if (!(extent < kInstanceTextureBelow * vpx_)) {
+            // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
+            if (!paintsSeveral(dl)) return false;
+            // A tile is drawn over transparency: right for an isolated group, and for content that paints
+            // with Normal only. Blend modes inside a non-isolated group or a plain form act on what is below
+            // it, and a knockout group's shapes replace each other.
+            if (gi && gi->knockout) return false;
+            if (!(gi && gi->isolated) && instanceBlend(dl, nullptr) != kBlendNormal) return false;
+        }
         const int blend = instanceBlend(dl, gi);
         if (blend < 0) return false;
         Mat inv;

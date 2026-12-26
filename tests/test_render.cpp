@@ -1346,6 +1346,20 @@ TEST_CASE("render: a stroke that turns straight back has its join there") {
     CHECK(near(mj.at(76, 50), 255, 255, 255, 8));
 }
 
+TEST_CASE("render: blend modes inside a small reused form act on what is below it") {
+    // A non-isolated group of two Multiply fills, drawn twice at 10 px over yellow: green x yellow = green,
+    // blue x yellow = black. Composited from a tile drawn over transparency it would show blue.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> "
+                                       "/Resources << /ExtGState << /M << /BM /Multiply >> >> >>",
+                                       "/M gs 0 1 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f");
+    Rendered r = render(onePage("1 1 0 rg 0 0 100 100 re f q 0.12 0 0 0.12 20 40 cm /F Do Q q 0.12 0 0 0.12 60 40 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    CHECK(near(r.at(23, 54), 0, 255, 0, 24));  // left half of the first copy
+    CHECK(near(r.at(29, 54), 0, 0, 0, 24));    // right half
+    CHECK(near(r.at(69, 54), 0, 0, 0, 24));
+}
+
 TEST_CASE("render: a small image drawn smaller still shows the mean of its samples") {
     // 40 x 40 one-sample stripes, black and white, drawn at 7.7 px (a bitmap glyph's size): five stripe
     // pairs per pixel, so the inside is mid grey, not stripes of whatever samples the pixel centres hit.

@@ -857,8 +857,15 @@ private:
         if (!pen_ && (p.y + hw * ss.miter <= Y0_ || p.y - hw * ss.miter >= Y1_)) return;
         d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2;
         float cr = d1x * d2y - d1y * d2x;
+        const float dot = d1x * d2x + d1y * d2y;
         // nearly straight on (flattened curves): the outer gap between the quads is < 0.2 px
-        if (d1x * d2x + d1y * d2y > 0 && hw * std::fabs(cr) < 0.2f) return;
+        if (dot > 0 && hw * std::fabs(cr) < 0.2f) return;
+        // Turning exactly back (the outer side is undefined): a round join is the half disc beyond the vertex;
+        // a miter that long always passes the limit, and a bevel there has no area.
+        if (dot < 0 && std::fabs(cr) < 1e-6f) {
+            if (ss.join == 1) capAt(p, a, hw, 1);
+            return;
+        }
         float side = cr > 0 ? -1.f : 1.f;   // outer side
         float n1x = -d1y * side, n1y = d1x * side, n2x = -d2y * side, n2y = d2x * side;
         Pt q[4] = {p, {p.x + n1x * hw, p.y + n1y * hw}, {0, 0}, {p.x + n2x * hw, p.y + n2y * hw}};
@@ -949,6 +956,9 @@ private:
             if (joins && n > 2) {
                 join(v[n - 1], v[n - 2], v[0], hw, ss);
                 join(v[0], v[n - 1], v[1], hw, ss);
+            } else if (joins) {  // closed over two points: it turns back at both (joins there, not caps)
+                join(v[1], v[0], v[0], hw, ss);
+                join(v[0], v[1], v[1], hw, ss);
             }
         } else if (ss.cap == 1 && hw > 1.f) {  // round caps (thin lines: a half-pixel cap is invisible)
             size_t f = 1, l = n - 2;  // first/last distinct neighbours
@@ -1217,15 +1227,15 @@ private:
             float phase = 0;
             if (p.dash && p.dash <= pd_.dashes.size()) {
                 const DashPattern& dp = pd_.dashes[p.dash - 1];
-                float period = 0, onLen = 0;
-                for (size_t k = 0; k < dp.len.size(); ++k) { period += dp.len[k]; if (!(k & 1)) onLen += dp.len[k]; }
+                float period = 0;
+                for (float l : dp.len) period += l;
                 if (period * sc >= 2.f * vpx_) {  // dashes visible: generate them in device space
                     dashDev_.resize(dp.len.size());
                     for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
                     dash = &dashDev_;
                     phase = dp.phase * sc;
-                } else if (period > 0) {  // sub-2-px period: solid at the duty-cycle coverage
-                    alpha *= std::clamp(onLen / period, 0.f, 1.f);
+                } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
+                    alpha *= dashCoverage(dp.len, period, p.width, p.cap);
                 }
             }
             const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
@@ -1397,6 +1407,35 @@ private:
         bw[b0 >> 6] |= 1ull << (b0 & 63);
         bw[b1 >> 6] |= 1ull << (b1 & 63);
         return true;
+    }
+
+    // The share of a stroke's area that dashes too fine to draw cover: one minus what each gap leaves
+    // uncovered once the caps of the dashes on either side reach into it (square: half the width each, round:
+    // half discs; ISO 32000-1 8.4.3.3). Dashes as fine as a hairline with square caps make a solid line.
+    static float dashCoverage(const std::vector<float>& len, float period, float width, int cap) {
+        const size_t n = len.size();
+        if (n == 0 || !(period > 0)) return 1.f;
+        const float w = std::max(width, 0.f), r = 0.5f * w;
+        float open = 0;  // uncovered gap length, as a share of the stroke's width
+        for (size_t k = 1; k < (n % 2 ? 2 * n : n); k += 2) {  // the gaps (an odd array repeats)
+            const float g = std::max(len[k % n], 0.f);
+            if (cap == 2) {
+                open += std::max(0.f, g - w);
+            } else if (cap == 1 && r > 0) {
+                // Mean over the width of the gap left between two half discs: g - 2 sqrt(r^2 - y^2).
+                constexpr int kN = 16;
+                float sum = 0;
+                for (int i = 0; i < kN; ++i) {
+                    const float y = r * (2.f * (i + 0.5f) / kN - 1.f);
+                    sum += std::max(0.f, g - 2.f * std::sqrt(std::max(0.f, r * r - y * y)));
+                }
+                open += sum / kN;
+            } else {
+                open += g;
+            }
+        }
+        if (n % 2) open *= 0.5f;  // the doubled array spans two periods
+        return std::clamp(1.f - open / period, 0.f, 1.f);
     }
 
     // ---- images -------------------------------------------------------------------------------
@@ -2838,8 +2877,15 @@ private:
         const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
         const float extent = std::max(qx1 - qx0, qy1 - qy0);
         if (!(extent < kInstanceTileBelow * vpx_)) return false;
-        // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
-        if (!(extent < kInstanceTextureBelow * vpx_) && !paintsSeveral(dl)) return false;
+        if (!(extent < kInstanceTextureBelow * vpx_)) {
+            // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
+            if (!paintsSeveral(dl)) return false;
+            // A tile is drawn over transparency: right for an isolated group, and for content that paints
+            // with Normal only. Blend modes inside a non-isolated group or a plain form act on what is below
+            // it, and a knockout group's shapes replace each other.
+            if (gi && gi->knockout) return false;
+            if (!(gi && gi->isolated) && instanceBlend(dl, nullptr) != kBlendNormal) return false;
+        }
         const int blend = instanceBlend(dl, gi);
         if (blend < 0) return false;
         Mat inv;

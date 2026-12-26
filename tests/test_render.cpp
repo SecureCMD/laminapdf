@@ -1327,6 +1327,89 @@ TEST_CASE("render: content left out at a limit is reported") {
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
 }
 
+TEST_CASE("render: the graphics state can set the font") {
+    // ExtGState /Font [font size] sets them as Tf does, the font by reference, with no /Font resource.
+    const std::string helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    Rendered a = render(onePage("/G gs BT 10 40 Td (HHH) Tj ET", "/ExtGState << /G << /Font [5 0 R 30] >> >>", "", {helv}));
+    Rendered b = render(onePage("BT /F1 30 Tf 10 40 Td (HHH) Tj ET", "/Font << /F1 5 0 R >>", "", {helv}));
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+    int ink = 0;
+    for (uint32_t p : a.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
+TEST_CASE("render: a non-embedded CID font draws the scripts its substitute lacks") {
+    // Times New Roman, not embedded, Identity-H with a ToUnicode to Cyrillic: the letters come from a second
+    // substitute when the first has no Cyrillic.
+    const std::string cmap =
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def\n"
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        "3 beginbfchar <0244> <0414> <0245> <0430> <0246> <0442> endbfchar\n"
+        "endcmap CMapName currentdict /CMap defineresource pop end end";
+    Rendered r = render(onePage(
+        "BT /F1 40 Tf 10 40 Td <024402450246> Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type0 /BaseFont /TimesNewRoman /Encoding /Identity-H /DescendantFonts [6 0 R] "
+         "/ToUnicode 8 0 R >>",
+         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TimesNewRoman /CIDSystemInfo << /Registry (Adobe) "
+         "/Ordering (Identity) /Supplement 0 >> /DW 500 /FontDescriptor 7 0 R >>",
+         "<< /Type /FontDescriptor /FontName /TimesNewRoman /Flags 34 /FontBBox [-568 -216 2046 693] /ItalicAngle 0 "
+         "/Ascent 891 /Descent -216 /CapHeight 693 /StemV 80 >>",
+         streamObj("", cmap)}));
+    CHECK(r.ok);
+    int ink = 0;
+    for (uint32_t p : r.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
+TEST_CASE("render: colours premultiplied against a soft mask's Matte are taken back out") {
+    // Red under a half alpha, stored premultiplied against black (128 0 0): drawn over white it is red at half,
+    // not dark red at half.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /SMask 6 0 R",
+                                      std::string("\xff\x00\x00\x80\x00\x00", 6));
+    const std::string mask = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray "
+                                       "/BitsPerComponent 8 /Matte [0 0 0]",
+                                       std::string("\xff\x80", 2));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img, mask}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 0, 0, 8));
+    CHECK(near(r.at(75, 50), 255, 127, 127, 10));
+}
+
+TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
+    // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
+    // line is solid; with butt caps it is half covered.
+    Rendered sq = render(onePage("0 0 0 RG 20 w 2 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    Rendered bt = render(onePage("0 0 0 RG 20 w 0 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    CHECK(near(sq.at(50, 50), 0, 0, 0, 8));
+    CHECK(near(bt.at(50, 50), 128, 128, 128, 16));
+}
+
+TEST_CASE("render: a stroke that turns straight back has its join there") {
+    // m A l B h: closed over two points, it turns back at B and at A. With round joins those ends are half
+    // discs (joins, not caps: butt caps do not cut them); with miter joins, flat.
+    Rendered rj = render(onePage("0 0 0 RG 20 w 0 J 1 j 30 50 m 70 50 l h S"));
+    Rendered mj = render(onePage("0 0 0 RG 20 w 0 J 0 j 30 50 m 70 50 l h S"));
+    CHECK(near(rj.at(76, 50), 0, 0, 0, 8));
+    CHECK(near(rj.at(23, 50), 0, 0, 0, 8));
+    CHECK(near(mj.at(76, 50), 255, 255, 255, 8));
+}
+
+TEST_CASE("render: blend modes inside a small reused form act on what is below it") {
+    // A non-isolated group of two Multiply fills, drawn twice at 10 px over yellow: green x yellow = green,
+    // blue x yellow = black. Composited from a tile drawn over transparency it would show blue.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> "
+                                       "/Resources << /ExtGState << /M << /BM /Multiply >> >> >>",
+                                       "/M gs 0 1 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f");
+    Rendered r = render(onePage("1 1 0 rg 0 0 100 100 re f q 0.12 0 0 0.12 20 40 cm /F Do Q q 0.12 0 0 0.12 60 40 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    CHECK(near(r.at(23, 54), 0, 255, 0, 24));  // left half of the first copy
+    CHECK(near(r.at(29, 54), 0, 0, 0, 24));    // right half
+    CHECK(near(r.at(69, 54), 0, 0, 0, 24));
+}
+
 TEST_CASE("render: a small image drawn smaller still shows the mean of its samples") {
     // 40 x 40 one-sample stripes, black and white, drawn at 7.7 px (a bitmap glyph's size): five stripe
     // pairs per pixel, so the inside is mid grey, not stripes of whatever samples the pixel centres hit.

@@ -88,8 +88,8 @@ public:
     int planeIndex() const { return plane_; }  // -1: an ordinary store
     ColorStore& plain() { return base_ ? *base_ : *this; }
     const std::vector<std::string>* spots() const { return spots_.get(); }
-    // An sRGB colour as ink amounts (PDF 10.4.2.3, black generation and full undercolour removal).
-    static void rgbToCmyk(float r, float g, float b, float* cmyk);
+    // sRGB to the inks that the document's CMYK conversion turns back into it.
+    void rgbToCmyk(float r, float g, float b, float* cmyk) const;
 
 private:
     uint32_t planeGray(const CSInfo* cs, const float* v) const;

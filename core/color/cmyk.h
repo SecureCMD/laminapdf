@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace leyenda {
@@ -29,6 +30,11 @@ public:
     uint32_t toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const;
     // Float inputs in [0,1] (clamped).
     uint32_t toRGBAf(float c, float m, float y, float k) const;
+    // The inverse: inks in [0,1] that this conversion turns back into the given sRGB colour (0..1), the
+    // nearest it can reach when out of gamut, with as little black as reaches it. From a table built on first use.
+    void fromRGB(float r, float g, float b, float* cmyk) const;
+    // One ink (0 C .. 3 K) of the same, for 8-bit sRGB (0xAABBGGRR); 0..255, 0 = no ink.
+    uint32_t inkFromRGB(uint32_t rgba, int ink) const;
 
     explicit CmykGrid(const uint8_t* nodes) : g_(nodes) {}
     explicit CmykGrid(std::vector<uint8_t> nodes) : own_(std::move(nodes)), g_(own_.data()) {}
@@ -36,6 +42,10 @@ public:
 private:
     std::vector<uint8_t> own_;
     const uint8_t* g_;
+    mutable std::once_flag invOnce_;
+    mutable std::vector<float> inv_;  // kInvN^3 nodes x 4 inks, R slowest
+    mutable std::vector<uint8_t> inv8_;  // the same in bytes
+    void buildInverse() const;
 };
 
 // Built-in reference conversion (kept for code without a ColorStore).

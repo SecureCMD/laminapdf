@@ -432,11 +432,15 @@ void ColorStore::defaultDecode(const CSInfo* cs, int bpc, int c, float& dmin, fl
 void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
     if (plane_ >= 0) {  // decoded RGB (or grey) samples: to sRGB, then to this plane
         if (cs && cs->comps == 3) base_->applyIccRGBA(cs, px, n);
+        const CmykGrid& grid = *base_->cmyk_;
+        uint32_t lastIn = ~0u, lastG = 255;  // photographs repeat neighbouring colours
         for (size_t i = 0; i < n; ++i) {
-            float k[4];
-            rgbToCmyk(float(px[i] & 0xff) / 255.f, float(px[i] >> 8 & 0xff) / 255.f, float(px[i] >> 16 & 0xff) / 255.f, k);
-            const uint32_t g = plane_ < 4 ? uint32_t(std::lround((1 - k[plane_]) * 255)) : 255u;
-            px[i] = (px[i] & 0xff000000u) | g | g << 8 | g << 16;
+            const uint32_t in = px[i] & 0xffffffu;
+            if (in != lastIn && plane_ < 4) {
+                lastIn = in;
+                lastG = 255 - grid.inkFromRGB(in, plane_);
+            }
+            px[i] = (px[i] & 0xff000000u) | lastG | lastG << 8 | lastG << 16;
         }
         return;
     }
@@ -449,13 +453,8 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
 
 // ---------------------------------------------------------------- separations
 
-void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) {
-    const float c = 1 - std::clamp(r, 0.f, 1.f), m = 1 - std::clamp(g, 0.f, 1.f), y = 1 - std::clamp(b, 0.f, 1.f);
-    const float k = std::min(c, std::min(m, y));
-    k4[0] = c - k;
-    k4[1] = m - k;
-    k4[2] = y - k;
-    k4[3] = k;
+void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) const {
+    (base_ ? base_ : this)->cmyk_->fromRGB(r, g, b, k4);
 }
 
 namespace {

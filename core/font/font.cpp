@@ -399,8 +399,15 @@ void* FontProgram::faceOf(uint32_t& gid) const {
 }
 
 uint32_t FontProgram::cidFor(uint32_t code) const {
-    if (!enc_ || !enc_->hasCid()) return code;
-    return enc_->cid(code);
+    if (!enc_) return code;
+    bool found = false;
+    const uint32_t cid = enc_->hasCid() ? enc_->cid(code, &found) : code;
+    if (found) return cid;
+    // bfchar / bfrange in an encoding CMap (ToUnicode syntax, but writers use it there): its two-byte
+    // destination is the CID, as other readers take it.
+    char32_t u[2];
+    if (enc_->hasUnicode() && enc_->unicode(code, u, 2) == 1 && u[0] <= 0xffff) return uint32_t(u[0]);
+    return cid;
 }
 
 uint32_t FontProgram::gidForCid(uint32_t cid) const {

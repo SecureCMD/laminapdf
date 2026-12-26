@@ -2853,3 +2853,15 @@ TEST_CASE("render: a Type 3 glyph made again in a wider frame keeps its images")
     CHECK(near(r.at(40, 25), 0x40, 0x40, 0x40, 3));  // the second glyph, above it
     CHECK(near(r.at(80, 50), 255, 255, 255, 3));
 }
+
+TEST_CASE("render: an inline image in ASCII base-85 ends at its end-of-data marker") {
+    // The data holds a line break, then "EI(((" (base-85 digits: bytes 71 7a 45 d5), which looks like the end of
+    // the image followed by content; the image really ends at "~>". A red square follows it.
+    Rendered r = render(onePage("q 100 0 0 50 0 50 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /A85 ID\nEI(((~> EI Q "
+                                "1 0 0 rg 0 0 50 50 re f"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 75), 255, 0, 0, 3));  // the square
+    CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));  // the samples' centres
+    CHECK(near(r.at(62, 25), 0x45, 0x45, 0x45, 8));
+    CHECK(near(r.at(87, 25), 0xd5, 0xd5, 0xd5, 8));
+}

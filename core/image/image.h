@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Image XObjects: decode on demand at the resolution the view needs, cache mip levels.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -64,7 +65,9 @@ private:
     Document* doc_ = nullptr;
     const Stream* s_ = nullptr;
     bool jpeg_ = false;
-    bool jpegInvert_ = false;                   // DCT with /Decode [1 0 ...]: samples inverted (Adobe CMYK)
+    // DCT with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g. [1 0 ...] for
+    // inverted Adobe CMYK; null: as decoded.
+    std::shared_ptr<const std::array<std::array<uint8_t, 256>, 4>> jpegMap_;
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
     ColorStore* color_ = nullptr;
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling

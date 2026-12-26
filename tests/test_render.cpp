@@ -2887,3 +2887,21 @@ TEST_CASE("render: dotted lines of tiny round-capped dashes on thin strokes") {
         CHECK(longer < 1.45 * dots);
     }
 }
+
+TEST_CASE("render: a JPEG image's Decode array maps its samples") {
+    auto draw = [](const std::string& decode) {
+        return render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray "
+                                         "/BitsPerComponent 8 /Filter /DCTDecode /Decode " + decode, kGradJpeg)}));
+    };
+    checkGradient(draw("[0 1]"));
+    Rendered flat = draw("[.2 .3]");  // dark and flat: 51 to 77
+    CHECK(flat.ok);
+    for (int x : {30, 50, 70}) {
+        CHECK(R(flat.at(x, 50)) >= 49);
+        CHECK(R(flat.at(x, 50)) <= 79);
+    }
+    Rendered inv = draw("[1 0]");
+    CHECK(R(inv.at(30, 50)) > 160);
+    CHECK(R(inv.at(70, 50)) < 90);
+}

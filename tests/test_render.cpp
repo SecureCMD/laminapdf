@@ -80,6 +80,7 @@ struct RenderSetup {
     bool index = true;             // through a page index
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
+    bool strictJpx = false;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -110,6 +111,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.strictJpx = rs.strictJpx;
     ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
@@ -2925,4 +2927,46 @@ TEST_CASE("render: a rotated glyph whose corner reaches beyond an em is drawn wh
         CHECK(near(r.at(50, 50), 0, 0, 0, 3));
         CHECK(near(r.at(50, 2), 255, 255, 255, 3));
     }
+}
+
+TEST_CASE("render: a JPEG 2000 image applies its Decode array when it gives its colour space") {
+    auto pdfWith = [](const std::string& dict) {
+        return onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                       {streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 "
+                                  "/Filter /JPXDecode " + dict, kHalfJ2k)});
+    };
+    // One page drawn by default, to the letter of the standard, and by default again (the same image entry).
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdfWith("/ColorSpace /DeviceGray /Decode [1 0]")), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    PageDL pd;
+    interpretPage(*doc, doc->page(0), pd, io);
+    Viewport vp = fitViewport(pd, 0, 100, 0);
+    auto draw = [&](bool strict) {
+        std::vector<uint32_t> px(size_t(vp.w) * vp.h, 0xffffffffu);
+        RasterOptions ro;
+        ro.strictJpx = strict;
+        rasterize(pd, vp, px.data(), ro, nullptr, nullptr);
+        return px;
+    };
+    auto at = [&](const std::vector<uint32_t>& px, int x, int y) { return px[size_t(y) * vp.w + x] & 0xff; };
+    const auto inv = draw(false), strict = draw(true), again = draw(false);
+    CHECK(at(inv, 20, 50) > 250);
+    CHECK(at(inv, 80, 50) < 5);
+    CHECK(at(strict, 20, 50) < 5);
+    CHECK(at(strict, 80, 50) > 250);
+    CHECK(again == inv);
+    // Without /ColorSpace the codestream's colours are used as they are.
+    Rendered own = render(pdfWith("/Decode [1 0]"));
+    CHECK(near(own.at(20, 50), 0, 0, 0, 3));
+    CHECK(near(own.at(80, 50), 255, 255, 255, 3));
 }

@@ -4,7 +4,7 @@
 //
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
-//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]
+//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx]
 //                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]
 #include <zlib.h>
 
@@ -86,7 +86,7 @@ int usage() {
     fprintf(stderr,
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint]\n"
+            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx]\n"
             "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]\n");
     return 2;
 }
@@ -124,6 +124,7 @@ static int run(int argc, char** argv) {
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
         if (a == "--overprint") { overprint = true; continue; }
+        if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
         if (a == "--no-gpu") {
             leyenda::gpu::setEnabled(false);

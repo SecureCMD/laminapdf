@@ -467,6 +467,7 @@ typedef struct lp_render_params {
                           /* A view keeps its own reference: the profile may be destroyed after the call. */
     int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
                           /* do on press (pages that set no overprint are drawn as usual either way)        */
+    int jpx_decode;       /* LP_JPX_DECODE_*: whether JPEG 2000 images apply their Decode array            */
 } lp_render_params;
 
 enum {
@@ -483,6 +484,10 @@ enum {
     LP_OVERPRINT_AUTO = 0, /* simulated in PDF/X documents (default)                                       */
     LP_OVERPRINT_ON = 1,   /* simulated in every document                                                  */
     LP_OVERPRINT_OFF = 2   /* never simulated                                                              */
+};
+enum {
+    LP_JPX_DECODE_AUTO = 0,  /* applied when the image gives its colour space, as most readers do (default)  */
+    LP_JPX_DECODE_STRICT = 1 /* ignored, as ISO 32000-1 7.4.9 reads (image masks excepted)                   */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */

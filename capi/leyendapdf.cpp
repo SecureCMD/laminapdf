@@ -1972,6 +1972,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         return fail(LP_ERR_ARGUMENT, "unknown night_images");
     if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
     if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
+    if (p->jpx_decode != LP_JPX_DECODE_AUTO && p->jpx_decode != LP_JPX_DECODE_STRICT) return fail(LP_ERR_ARGUMENT, "unknown jpx_decode");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -2050,6 +2051,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     RasterOptions ro;
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
     ro.thinFull = p->thin_lines == 0;
+    ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
     ro.stride = int(dst->stride / 4);
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
     std::vector<uint8_t> hidden;

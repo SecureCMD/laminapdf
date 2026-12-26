@@ -37,6 +37,10 @@ public:
     // decoded before. Thread-safe; the returned level stays valid.
     const ImageLevel* level(float need);
     size_t bytes() const;
+    // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
+    // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
+    ImageEntry* strictJpx();
+    using DecodeMap = std::vector<std::array<uint8_t, 256>>;  // per component: code -> code
 
     // Tiled mode: when the needed resolution of a DCT image exceeds kWholeMaxPx, only the visible
     // tiles are decoded (crop + DCT scaling) and cached. Tile size is kTile samples of the scaled grid.
@@ -65,9 +69,10 @@ private:
     Document* doc_ = nullptr;
     const Stream* s_ = nullptr;
     bool jpeg_ = false;
-    // DCT with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g. [1 0 ...] for
-    // inverted Adobe CMYK; null: as decoded.
-    std::shared_ptr<const std::array<std::array<uint8_t, 256>, 4>> jpegMap_;
+    // DCT or JPX with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g.
+    // [1 0 ...] for inverted CMYK; null: as decoded.
+    std::shared_ptr<const DecodeMap> decodeMap_;
+    std::unique_ptr<ImageEntry> strict_;        // strictJpx(), made on first use
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
     ColorStore* color_ = nullptr;
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling

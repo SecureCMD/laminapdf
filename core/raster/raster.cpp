@@ -1481,7 +1481,7 @@ private:
             st.problems |= kProblemImage;
             return;
         }
-        ImageEntry& ie = *pd_.images[c.b];
+        ImageEntry& ie = opt_.strictJpx ? *pd_.images[c.b]->strictJpx() : *pd_.images[c.b];
         const Clip& cl0 = clips_.back();
         if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return;
         ensureMask(int(clips_.size()) - 1);
@@ -4959,7 +4959,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (uint32_t i : bin) {
                 const Cmd& c = d.cmds[i];
                 if (c.op != Op::Image || c.b >= pd.images.size() || !pd.images[c.b]) continue;
-                ImageEntry* ie = pd.images[c.b];
+                ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
                 Mat IM = d.mats[c.a].mul(vp.m);
                 float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
                 int denom = ie->denomFor(need);

@@ -28,6 +28,7 @@ struct RasterOptions {
     // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
     // false = 1 px with width-proportional alpha.
     bool thinFull = true;
+    bool strictJpx = false;  // JPX images ignore their Decode array (ImageEntry::strictJpx)
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
     // leave no seam (false: each shape blended on its own by its coverage, a little faster).
     bool sharedEdges = true;

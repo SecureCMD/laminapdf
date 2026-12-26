@@ -2741,3 +2741,31 @@ TEST_CASE("render: a Symbol bracket piece spans its standard extent, so that sta
     CHECK(std::abs(top - 34) <= 1);
     CHECK(std::abs(bottom - 83) <= 1);
 }
+
+TEST_CASE("render: a large run-length coded indexed image, reduced, with a colour key") {
+    // 1600 x 800 samples (over the size from which reduced images stream their rows), Flate over RunLength:
+    // the left half index 0 (black), the right half index 1 (white), keyed out over a red page.
+    const int w = 1600, h = 800;
+    std::string runs;
+    auto run = [&](uint8_t v, int n) {
+        for (; n > 0; n -= 128) {
+            const int k = std::min(n, 128);
+            runs += char(257 - k);
+            runs += char(v);
+        }
+    };
+    for (int y = 0; y < h; ++y) {
+        run(0, w / 2);
+        run(1, w / 2);
+    }
+    runs += char(128);
+    Rendered r = render(onePage(
+        "1 0 0 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " + std::to_string(h) +
+                       " /ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>] /BitsPerComponent 8 /Mask [1 1] "
+                       "/Filter [/FlateDecode /RunLengthDecode]",
+                   zlibCompress(runs))}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 0, 0, 0, 3));
+    CHECK(near(r.at(75, 50), 255, 0, 0, 3));
+}

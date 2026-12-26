@@ -489,6 +489,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         const bool lutPath = stencil || (comps == 1 && bpc <= 8);
         uint32_t lut[256];
         std::vector<uint8_t> codes;
+        std::vector<uint32_t> byteLut;  // lut of each sample of every byte (fewer than 8 bits a sample)
         std::vector<float> fl;
         if (lutPath) {
             // One table over the 2^bpc codes (gray, Separation, Indexed, ICC gray, stencil).
@@ -498,6 +499,12 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 lut[k] = stencil ? (v < 0.5f ? 0xffffffffu : 0x00ffffffu) : color_->toRGBA(cs, &v);  // stencil: sample 0 paints
             }
             codes.resize(size_t(w));
+            if (bpc < 8) {  // every byte's 8 / bpc samples at once
+                const int per = 8 / bpc, mask = (1 << bpc) - 1;
+                byteLut.resize(size_t(256) * size_t(per));
+                for (int v = 0; v < 256; ++v)
+                    for (int i = 0; i < per; ++i) byteLut[size_t(v) * per + size_t(i)] = lut[(v >> (8 - bpc * (i + 1))) & mask];
+            }
         } else if (!rgb8 && !cmyk8) {
             fl.resize(size_t(w) * comps);
         }
@@ -517,7 +524,11 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
         // One row of samples to RGBA.
         auto convert = [&](const uint8_t* r, uint32_t* o) {
-            if (lutPath) {
+            if (lutPath && !byteLut.empty()) {
+                const int per = 8 / bpc, whole = w / per;
+                for (int k = 0; k < whole; ++k) memcpy(o + size_t(k) * per, &byteLut[size_t(r[k]) * per], size_t(per) * 4);
+                for (int x = whole * per; x < w; ++x) o[x] = byteLut[size_t(r[whole]) * per + size_t(x - whole * per)];
+            } else if (lutPath) {
                 unpackCodes(r, w, bpc, codes.data());
                 for (int x = 0; x < w; ++x) o[x] = lut[codes[size_t(x)]];
             } else if (rgb8) {

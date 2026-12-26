@@ -23,6 +23,7 @@ Viewport fitViewport(const PageDL& pd, int rotate, int width, double zoom);
 struct RasterOptions {
     int threads = 1;
     int bandH = 64;  // rows per band: taller bands repeat less per-path work, shorter ones fit caches better
+    int bandPixels = 65536;  // at most this many pixels per band (but at least 8 rows); 0: bandH rows always
     float tolerance = 0.25f;  // curve flattening, device pixels
     // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
     // false = 1 px with width-proportional alpha.

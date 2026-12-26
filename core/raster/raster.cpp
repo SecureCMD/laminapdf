@@ -4871,7 +4871,16 @@ private:
 
 }  // namespace
 
+static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
+               const PageIndex* ix);
 void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
+               const PageIndex* ix) {
+    if (opt.bandPixels <= 0 || vp.w <= 0 || opt.bandPixels / vp.w >= opt.bandH) return rasterizeImpl(pd, vp, pixels, opt, st, ix);
+    RasterOptions o = opt;  // wide pages: shorter bands, so that the bands drawn at once share the caches better
+    o.bandH = std::max(std::min(8, opt.bandH), opt.bandPixels / vp.w);
+    rasterizeImpl(pd, vp, pixels, o, st, ix);
+}
+static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
                const PageIndex* ix) {
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();

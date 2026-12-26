@@ -983,6 +983,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
+    // A standard Adobe CJK font named without a collection to go by: the one it is made for.
+    if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
         // The name decides (Latin words, or the ideographs in Shift-JIS, GBK or Big5); the flags only when it does not.
         std::string low = P.name_;

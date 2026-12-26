@@ -71,8 +71,39 @@ Collection collectionOfCMap(std::string_view name) {
     return e ? fromOrdering(e->ordering) : Collection::None;
 }
 
+// Text some writers store as its hex digits (encrypted that way, so never decoded on reading).
+static std::string unhex(std::string_view s) {
+    if (s.empty() || s.size() % 2) return std::string(s);
+    std::string r;
+    for (size_t i = 0; i < s.size(); i += 2) {
+        auto v = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+        const int a = v(s[i]), b = v(s[i + 1]);
+        if (a < 0 || b < 0) return std::string(s);
+        r.push_back(char(a << 4 | b));
+    }
+    return r;
+}
+
 Collection collectionOf(std::string_view registry, std::string_view ordering) {
-    return registry == "Adobe" ? fromOrdering(ordering) : Collection::None;
+    if (registry == "Adobe") return fromOrdering(ordering);
+    return unhex(registry) == "Adobe" ? fromOrdering(unhex(ordering)) : Collection::None;
+}
+
+Collection collectionOfFontName(std::string_view name) {
+    if (const size_t plus = name.find('+'); plus == 6) name.remove_prefix(7);  // subset tag
+    struct Known { const char* prefix; Collection c; };
+    static constexpr Known kKnown[] = {
+        {"Ryumin", Collection::Japan1},      {"GothicBBB", Collection::Japan1}, {"HeiseiMin", Collection::Japan1},
+        {"HeiseiKakuGo", Collection::Japan1}, {"KozMin", Collection::Japan1},   {"KozGo", Collection::Japan1},
+        {"MS-Mincho", Collection::Japan1},   {"MS-Gothic", Collection::Japan1}, {"MS-PMincho", Collection::Japan1},
+        {"MS-PGothic", Collection::Japan1},  {"STSong", Collection::GB1},       {"STHeiti", Collection::GB1},
+        {"STKaiti", Collection::GB1},        {"AdobeSongStd", Collection::GB1}, {"AdobeHeitiStd", Collection::GB1},
+        {"MSung", Collection::CNS1},         {"MHei", Collection::CNS1},        {"AdobeMingStd", Collection::CNS1},
+        {"HYSMyeongJo", Collection::Korea1}, {"HYGoThic", Collection::Korea1},  {"AdobeMyungjoStd", Collection::Korea1},
+    };
+    for (const Known& k : kKnown)
+        if (name.substr(0, std::strlen(k.prefix)) == k.prefix) return k.c;
+    return Collection::None;
 }
 
 char32_t cidUnicode(Collection c, uint32_t cid) {

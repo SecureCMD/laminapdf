@@ -21,6 +21,8 @@ std::shared_ptr<const CMap> predefinedCMap(std::string_view name);
 Collection collectionOfCMap(std::string_view name);
 // The collection a CIDSystemInfo names (Registry Adobe); None for others (such as Identity).
 Collection collectionOf(std::string_view registry, std::string_view ordering);
+// The collection of the standard Adobe CJK fonts by name (Ryumin-Light, STSong-Light...); None for others.
+Collection collectionOfFontName(std::string_view name);
 // The Unicode of a CID of a collection; 0 when it has none. Thread-safe.
 char32_t cidUnicode(Collection c, uint32_t cid);
 

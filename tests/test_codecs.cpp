@@ -226,3 +226,152 @@ TEST_CASE("ccitt: lines wider than a filter's are decoded when the caller allows
     CHECK_EQ(int(rows[kWhite / 8 - 1]), 0);
     CHECK_EQ(int(rows[kWhite / 8]), 0xff);  // 1100000 is a multiple of 8: the black run fills one byte
 }
+
+namespace {
+
+// MQ arithmetic encoder (T.88 Annex E.2), to make generic regions the decoder must read back exactly.
+struct MqEncoder {
+    struct Qe { uint16_t qe; uint8_t nmps, nlps, sw; };
+    static constexpr Qe kQe[47] = {
+        {0x5601, 1, 1, 1},  {0x3401, 2, 6, 0},   {0x1801, 3, 9, 0},   {0x0AC1, 4, 12, 0},  {0x0521, 5, 29, 0},
+        {0x0221, 38, 33, 0}, {0x5601, 7, 6, 1},  {0x5401, 8, 14, 0},  {0x4801, 9, 14, 0},  {0x3801, 10, 14, 0},
+        {0x3001, 11, 17, 0}, {0x2401, 12, 18, 0}, {0x1C01, 13, 20, 0}, {0x1601, 29, 21, 0}, {0x5601, 15, 14, 1},
+        {0x5401, 16, 14, 0}, {0x5101, 17, 15, 0}, {0x4801, 18, 16, 0}, {0x3801, 19, 17, 0}, {0x3401, 20, 18, 0},
+        {0x3001, 21, 19, 0}, {0x2801, 22, 19, 0}, {0x2401, 23, 20, 0}, {0x2201, 24, 21, 0}, {0x1C01, 25, 22, 0},
+        {0x1801, 26, 23, 0}, {0x1601, 27, 24, 0}, {0x1401, 28, 25, 0}, {0x1201, 29, 26, 0}, {0x1101, 30, 27, 0},
+        {0x0AC1, 31, 28, 0}, {0x09C1, 32, 29, 0}, {0x08A1, 33, 30, 0}, {0x0521, 34, 31, 0}, {0x0441, 35, 32, 0},
+        {0x02A1, 36, 33, 0}, {0x0221, 37, 34, 0}, {0x0141, 38, 35, 0}, {0x0111, 39, 36, 0}, {0x0085, 40, 37, 0},
+        {0x0049, 41, 38, 0}, {0x0025, 42, 39, 0}, {0x0015, 43, 40, 0}, {0x0009, 44, 41, 0}, {0x0005, 45, 42, 0},
+        {0x0001, 45, 43, 0}, {0x5601, 46, 46, 0},
+    };
+    uint32_t a = 0x8000, c = 0;
+    int ct = 12;
+    int b = -1;  // the byte not yet written (-1: none, the one before the first)
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> cx = std::vector<uint8_t>(65536, 0);  // index << 1 | mps
+
+    void emit() {
+        if (b >= 0) out.push_back(uint8_t(b));
+    }
+    void byteOut() {
+        if (b == 0xff) {
+            emit(); b = int(c >> 20); c &= 0xfffff; ct = 7;
+        } else if (c < 0x8000000) {
+            emit(); b = int(c >> 19); c &= 0x7ffff; ct = 8;
+        } else {
+            ++b;
+            if (b == 0xff) { c &= 0x7ffffff; emit(); b = int(c >> 20); c &= 0xfffff; ct = 7; }
+            else { emit(); b = int(c >> 19); c &= 0x7ffff; ct = 8; }
+        }
+    }
+    void renorm() {
+        do {
+            a <<= 1; c <<= 1;
+            if (--ct == 0) byteOut();
+        } while (!(a & 0x8000));
+    }
+    void encode(uint32_t context, int d) {
+        uint8_t& s = cx[context];
+        int idx = s >> 1, mps = s & 1;
+        const uint32_t qe = kQe[idx].qe;
+        a -= qe;
+        if (d == mps) {
+            if (a & 0x8000) { c += qe; return; }
+            if (a < qe) a = qe; else c += qe;
+            idx = kQe[idx].nmps;
+        } else {
+            if (a < qe) c += qe; else a = qe;
+            if (kQe[idx].sw) mps = 1 - mps;
+            idx = kQe[idx].nlps;
+        }
+        s = uint8_t(idx << 1 | mps);
+        renorm();
+    }
+    std::vector<uint8_t> finish() {
+        const uint32_t t = c + a;
+        c |= 0xffff;
+        if (c >= t) c -= 0x8000;
+        c <<= ct; byteOut();
+        c <<= ct; byteOut();
+        emit();
+        out.push_back(0xff); out.push_back(0xac);
+        return out;
+    }
+};
+
+struct GenTemplate { int tmpl; std::vector<std::pair<int, int>> at; };
+
+// A page holding 'bits' (w x h, one byte per pixel) as an arithmetic generic region.
+std::vector<uint8_t> jbig2Arith(const std::vector<uint8_t>& bits, int w, int h, const GenTemplate& t, bool tpgdon) {
+    static const std::vector<std::pair<int, int>> kBase[4] = {
+        {{-1, -2}, {0, -2}, {1, -2}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {2, -1}, {-4, 0}, {-3, 0}, {-2, 0}, {-1, 0}},
+        {{-1, -2}, {0, -2}, {1, -2}, {2, -2}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {2, -1}, {-3, 0}, {-2, 0}, {-1, 0}},
+        {{-1, -2}, {0, -2}, {1, -2}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-2, 0}, {-1, 0}},
+        {{-3, -1}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-4, 0}, {-3, 0}, {-2, 0}, {-1, 0}},
+    };
+    static const uint32_t kSltp[4] = {0x9B25, 0x0795, 0x00E5, 0x0195};
+    auto px = kBase[t.tmpl];
+    px.insert(px.end(), t.at.begin(), t.at.end());
+    std::stable_sort(px.begin(), px.end(), [](auto p, auto q) { return p.second != q.second ? p.second < q.second : p.first < q.first; });
+    auto at = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h ? bits[size_t(y) * w + x] : 0; };
+    MqEncoder e;
+    int ltp = 0;
+    for (int y = 0; y < h; ++y) {
+        if (tpgdon) {
+            bool same = true;
+            for (int x = 0; x < w && same; ++x) same = at(x, y) == at(x, y - 1);
+            e.encode(kSltp[t.tmpl], int(same) ^ ltp);
+            ltp = same;
+            if (same) continue;
+        }
+        for (int x = 0; x < w; ++x) {
+            uint32_t c = 0;
+            for (auto [dx, dy] : px) c = c << 1 | at(x + dx, y + dy);
+            e.encode(c & 0xffff, at(x, y));
+        }
+    }
+    std::vector<uint8_t> page, region, out;
+    put32(page, uint32_t(w)); put32(page, uint32_t(h)); put32(page, 0); put32(page, 0);
+    page.push_back(0); page.push_back(0); page.push_back(0);
+    segment(out, 0, 48, page);
+    put32(region, uint32_t(w)); put32(region, uint32_t(h)); put32(region, 0); put32(region, 0);
+    region.push_back(0);
+    region.push_back(uint8_t(t.tmpl << 1 | (tpgdon ? 8 : 0)));
+    for (auto [dx, dy] : t.at) { region.push_back(uint8_t(int8_t(dx))); region.push_back(uint8_t(int8_t(dy))); }
+    auto data = e.finish();
+    region.insert(region.end(), data.begin(), data.end());
+    segment(out, 1, 38, region);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("jbig2: arithmetic generic regions read back exactly, every template") {
+    const int w = 203, h = 61;
+    std::vector<uint8_t> bits(size_t(w) * h);
+    uint32_t rnd = 12345;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            rnd = rnd * 1103515245u + 12345u;
+            const bool shape = (x - 100) * (x - 100) / 4 + (y - 30) * (y - 30) < 500 && (x / 7 + y / 5) % 3 != 0;
+            bits[size_t(y) * w + x] = uint8_t(shape ^ ((rnd >> 16) % 23 == 0));
+        }
+    for (int y = 40; y < 46; ++y) std::copy_n(&bits[size_t(39) * w], w, &bits[size_t(y) * w]);  // repeated rows
+    std::vector<uint8_t> expect(size_t((w + 7) / 8) * h, 0xff);  // as PDF samples: 0 black
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (bits[size_t(y) * w + x]) expect[size_t(y) * ((w + 7) / 8) + size_t(x >> 3)] &= uint8_t(~(0x80 >> (x & 7)));
+    const GenTemplate cases[] = {
+        {0, {{3, -1}, {-3, -1}, {2, -2}, {-2, -2}}},   // the usual positions: rows of consecutive pixels
+        {0, {{5, -1}, {-3, -1}, {2, -2}, {-7, -4}}},   // a gap in a row
+        {0, {{1, -1}, {-3, -1}, {2, -2}, {-2, -2}}},   // a pixel twice
+        {1, {{3, -1}}}, {2, {{2, -1}}}, {3, {{2, -1}}}, {3, {{-5, 0}}},
+    };
+    for (const auto& t : cases)
+        for (bool tp : {false, true}) {
+            auto s = jbig2Arith(bits, w, h, t, tp);
+            std::vector<uint8_t> out;
+            CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, w, h, out));
+            CHECK(out == expect);
+        }
+}

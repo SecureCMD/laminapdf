@@ -150,9 +150,20 @@ public:
         const Obj* fo = d->get("Functions");
         if (!fo) return false;
         Obj fa = doc.resolve(*fo);
-        if (fa.t != ObjType::Arr || fa.a->v.empty() || fa.a->v.size() > 1024) return false;
+        // The standard sets no limit on the pieces. Each object is read once, however many pieces refer to it.
+        if (fa.t != ObjType::Arr || fa.a->v.empty() || fa.a->v.size() > kMaxPieces) return false;
+        std::unordered_map<uint64_t, std::shared_ptr<PdfFunction>> seen;
         for (const Obj& e : fa.a->v) {
-            auto f = PdfFunction::parse(doc, doc.resolve(e), depth + 1);
+            std::shared_ptr<PdfFunction> f;
+            const uint64_t key = e.t == ObjType::Ref ? (uint64_t(e.ref.num) << 32 | e.ref.gen) : 0;
+            if (key) {
+                auto it = seen.find(key);
+                if (it != seen.end()) f = it->second;
+            }
+            if (!f) {
+                f = PdfFunction::parse(doc, doc.resolve(e), depth + 1);
+                if (key) seen.emplace(key, f);
+            }
             if (!f || f->nIn != 1) return false;
             fns.push_back(std::move(f));
         }
@@ -162,13 +173,18 @@ public:
         bounds = nums(doc, d->get("Bounds"));
         encode = nums(doc, d->get("Encode"));
         if (bounds.size() + 1 != fns.size() || encode.size() < 2 * fns.size()) return false;
+        sorted = std::is_sorted(bounds.begin(), bounds.end());
         return true;
     }
     void eval(const float* in, float* out) const override {
         float x;
         clipIn(in, &x);
         size_t k = 0;
-        while (k < bounds.size() && x >= bounds[k]) ++k;
+        if (sorted) {
+            k = size_t(std::upper_bound(bounds.begin(), bounds.end(), x) - bounds.begin());
+        } else {  // out of order: the first bound above the value, as read
+            while (k < bounds.size() && x >= bounds[k]) ++k;
+        }
         float lo = k == 0 ? domain[0] : bounds[k - 1], hi = k == bounds.size() ? domain[1] : bounds[k];
         float e0 = encode[2 * k], e1 = encode[2 * k + 1];
         float t = hi > lo ? e0 + (x - lo) * (e1 - e0) / (hi - lo) : e0;
@@ -177,8 +193,10 @@ public:
     }
 
 private:
-    std::vector<std::unique_ptr<PdfFunction>> fns;
+    static constexpr size_t kMaxPieces = size_t(1) << 20;
+    std::vector<std::shared_ptr<PdfFunction>> fns;
     std::vector<float> bounds, encode;
+    bool sorted = true;
 };
 
 // ---- type 4: PostScript calculator ----------------------------------------------------------

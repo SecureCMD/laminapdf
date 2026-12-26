@@ -765,6 +765,10 @@ private:
         Mat tm, tlm;
         std::vector<uint16_t> mc;  // marked content stack (ocg index or 0)
         std::vector<int32_t> mcids;  // marked content stack: MCID or -1
+        // Per level, what holds inside it: the nested optional content (from the base it was built on) and
+        // the innermost MCID, so EMC does not walk the whole stack.
+        std::vector<uint16_t> mcOcg, mcBase;
+        std::vector<int32_t> mcEff;
         int32_t mcid = -1;           // innermost MCID
         bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
         bool contPath = false;     // Worker: the path being built began in earlier segments (see takeCarry)
@@ -885,8 +889,12 @@ private:
             return;
         }
         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
-        dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
-        dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
+        const bool knock = (flags & kFill) && (flags & kStroke) &&
+                           ((c.gs.paint.stroke >> 24) < 255 || c.gs.paint.blend != kBlendNormal);
+        if (!knock || c.clipPending) {  // a knockout pair keeps its geometry in its own list
+            dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
+            dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
+        }
         float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
         for (size_t i = 0; i + 1 < c.pts.size(); i += 2) {
             x0 = std::min(x0, c.pts[i]);
@@ -923,25 +931,62 @@ private:
                 double smax;
                 if (p.pen && anisotropic(c.gs.ctm, &smax)) hw *= float(smax / c.gs.ctm.scale());  // the pen's longest axis
             }
-            Cmd cmd{Op::Path, flags, c.ocg, paintIndex(p), v0, uint32_t(c.verbs.size()), p0, {}};
-            dl.setBox(cmd, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
-            dl.cmds.push_back(cmd);
-            out_.st.paths++;
+            if (knock) {
+                // Fill and stroke are one object (ISO 32000 11.7.4.4): a non-isolated knockout group, so where
+                // the stroke falls it is drawn over the backdrop, not over the fill.
+                const uint32_t sub = uint32_t(out_.dls.size());
+                out_.dls.emplace_back();
+                DL& sd = out_.dls[sub];
+                sd.verbs = c.verbs;
+                sd.pts = c.pts;
+                Paint pf = p, ps = p;
+                pf.stroke = 0;
+                pf.width = 0;
+                pf.cap = pf.join = 0;
+                pf.miter = 10;
+                pf.dash = 0;
+                pf.pen = 0;
+                pf.strokeShade = 0;
+                ps.fill = 0;
+                ps.fillShade = 0;
+                const uint32_t nv = uint32_t(c.verbs.size());
+                Cmd fc{Op::Path, uint8_t(flags & ~kStroke), 0, paintIndex(pf), 0, nv, 0, {}};
+                sd.setBox(fc, x0, y0, x1, y1);
+                Cmd sc{Op::Path, uint8_t(flags & ~(kFill | kEvenOdd | kPatternFill)), 0, paintIndex(ps), 0, nv, 0, {}};
+                sd.setBox(sc, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
+                sd.cmds.push_back(fc);
+                sd.cmds.push_back(sc);
+                GroupInfo gi;
+                gi.knockout = 1;
+                out_.groups.push_back(gi);
+                DL& pdl = out_.dls[c.dl];
+                Cmd ic{Op::Instance, uint8_t(kGroup), c.ocg, uint32_t(out_.groups.size()), matIndex(c.dl, Mat{}), sub, 0, {}};
+                pdl.setBox(ic, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
+                pdl.cmds.push_back(ic);
+                out_.st.paths += 2;
+                out_.st.instances++;
+            } else {
+                Cmd cmd{Op::Path, flags, c.ocg, paintIndex(p), v0, uint32_t(c.verbs.size()), p0, {}};
+                dl.setBox(cmd, x0 - hw, y0 - hw, x1 + hw, y1 + hw);
+                dl.cmds.push_back(cmd);
+                out_.st.paths++;
+            }
             out_.st.segments += segs;
             out_.st.curves += curves;
         }
         if (c.clipPending) {
+            DL& cdl = out_.dls[c.dl];  // the list of lists may have grown above
             const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0));
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
-            dl.setBox(cmd, x0, y0, x1, y1);
-            dl.cmds.push_back(cmd);
+            cdl.setBox(cmd, x0, y0, x1, y1);
+            cdl.cmds.push_back(cmd);
             c.gs.clipDepth++;
             out_.st.clips++;
             c.clipPending = false;
         }
         c.verbs.clear();
         c.pts.clear();
-        if (opt_.compact && c.dl == 0 && dl.pts.size() >= opt_.compactBatchPts) compactPartial(dl);
+        if (opt_.compact && c.dl == 0 && out_.dls[0].pts.size() >= opt_.compactBatchPts) compactPartial(out_.dls[0]);
     }
 
     static constexpr size_t kMaxClipTextPts = size_t(1) << 24;
@@ -1662,6 +1707,10 @@ private:
             problem(kProblemResource);
             return nullptr;
         }
+        return fontOf(fd);
+    }
+    // The font of a font dictionary, loaded on first use.
+    FontInfo* fontOf(const Dict* fd) {
         if (mode_ == Mode::Worker) {  // the copies its segment was given
             auto it = segFonts_->find(fd);
             if (it == segFonts_->end()) {
@@ -3898,29 +3947,38 @@ private:
             }
             // ---- marked content
             case K("BMC"):
-                c.mc.push_back(0);
-                c.mcids.push_back(-1);
+                pushMarked(c, 0, -1);
                 break;
             case K("BDC"): {
                 uint16_t o = 0;
                 if (nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC") o = ocgFor(c, ops_[1]);
-                c.mc.push_back(o);
-                c.ocg = ocgNest(c.ocg, o);
                 const int32_t id = nops_ >= 2 ? mcidFor(c, ops_[1]) : -1;
-                c.mcids.push_back(id);
+                pushMarked(c, o, id);
                 if (id >= 0) setMcid(c, id);
                 break;
             }
             case K("EMC"): {
-                if (!c.mc.empty()) c.mc.pop_back();
-                c.ocg = c.gs.ocgBase;
-                for (uint16_t m : c.mc) c.ocg = ocgNest(c.ocg, m);
+                if (!c.mc.empty()) {
+                    c.mc.pop_back();
+                    c.mcOcg.pop_back();
+                    c.mcBase.pop_back();
+                }
+                if (c.mc.empty()) {
+                    c.ocg = c.gs.ocgBase;
+                } else if (c.mcBase.back() == c.gs.ocgBase) {
+                    c.ocg = c.mcOcg.back();
+                } else {  // the base changed inside: build again from it
+                    c.ocg = c.gs.ocgBase;
+                    for (size_t i = 0; i < c.mc.size(); ++i) {
+                        c.ocg = ocgNest(c.ocg, c.mc[i]);
+                        c.mcOcg[i] = c.ocg;
+                        c.mcBase[i] = c.gs.ocgBase;
+                    }
+                }
                 if (!c.mcids.empty()) {
                     c.mcids.pop_back();
-                    int32_t id = -1;
-                    for (int32_t v : c.mcids)
-                        if (v >= 0) id = v;
-                    setMcid(c, id);
+                    c.mcEff.pop_back();
+                    setMcid(c, c.mcEff.empty() ? -1 : c.mcEff.back());
                 }
                 break;
             }
@@ -3930,6 +3988,26 @@ private:
             case K("d0"): break;
             default: otherOperator(k); break;
         }
+    }
+
+    void pushMarked(Ctx& c, uint16_t o, int32_t id) {
+        const uint16_t base = c.mcBase.empty() ? c.gs.ocgBase : c.mcBase.back();
+        if (c.mc.empty() || base == c.gs.ocgBase) {
+            if (o) c.ocg = ocgNest(c.ocg, o);
+        } else {  // the base changed since the levels below were built
+            c.ocg = c.gs.ocgBase;
+            for (size_t i = 0; i < c.mc.size(); ++i) {
+                c.ocg = ocgNest(c.ocg, c.mc[i]);
+                c.mcOcg[i] = c.ocg;
+                c.mcBase[i] = c.gs.ocgBase;
+            }
+            c.ocg = ocgNest(c.ocg, o);
+        }
+        c.mc.push_back(o);
+        c.mcOcg.push_back(c.ocg);
+        c.mcBase.push_back(c.gs.ocgBase);
+        c.mcids.push_back(id);
+        c.mcEff.push_back(id >= 0 ? id : (c.mcEff.empty() ? -1 : c.mcEff.back()));
     }
 
     uint8_t blendMode(const Obj& v) {
@@ -4089,6 +4167,16 @@ private:
             }
             if (k == "OPM") {
                 g.opm = v.num(0) != 0 ? 1 : 0;
+                continue;
+            }
+            if (k == "Font") {  // [font size], as Tf sets them (ISO 32000-1 table 58), by reference
+                if (v.t == ObjType::Arr && v.a->v.size() >= 2)
+                    if (const Dict* fd = doc_.dictOf(v.a->v[0])) {
+                        if (FontInfo* f = fontOf(fd)) {
+                            g.font = f;
+                            g.fs = float(doc_.resolve(v.a->v[1]).num(0));
+                        }
+                    }
                 continue;
             }
             if (k == "LW") g.lineWidthUser = float(v.num(1));

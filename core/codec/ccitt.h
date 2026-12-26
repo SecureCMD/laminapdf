@@ -18,6 +18,7 @@ struct CcittParams {
     bool blackIs1 = false;      // output polarity
     bool exactRows = false;     // JBIG2 MMR: stop after 'rows' rows (several bitmaps share one stream)
     int maxRows = 0;            // > 0: never produce more rows (the image /Height: extra rows are never shown)
+    int maxColumns = 1 << 20;   // wider lines are refused (JBIG2 symbol strips may be wider than a filter's)
 };
 
 // Decodes to packed rows of ceil(columns / 8) bytes, MSB first. Black pixels are written as 1 when

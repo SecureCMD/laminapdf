@@ -3,6 +3,9 @@
 #include "raster/separations.h"
 
 #include <algorithm>
+#include <memory>
+#include <thread>
+#include <vector>
 
 namespace leyenda {
 
@@ -45,15 +48,29 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     if (w <= 0 || h <= 0) return;
     const size_t n = size_t(w) * size_t(h);
     const size_t planes = s.planes.size();
-    std::vector<uint8_t> ink(planes * n);
-    std::vector<uint32_t> buf(n);
+    // Splits [0, count) across threads, in pieces of at least 'grain'.
+    auto parallel = [&](size_t count, size_t grain, auto&& fn) {
+        const int nt = int(std::clamp<size_t>(std::min<size_t>(size_t(std::max(1, opt.threads)), count / grain), 1, 64));
+        std::vector<std::thread> ts;
+        const size_t piece = (count + size_t(nt) - 1) / size_t(nt);
+        for (int t = 1; t < nt; ++t) {
+            const size_t a = size_t(t) * piece, b = std::min(count, a + piece);
+            if (a < b) ts.emplace_back([=, &fn] { fn(a, b); });
+        }
+        fn(0, std::min(count, piece));
+        for (auto& t : ts) t.join();
+    };
+    // Every byte is written before it is read: no initial fill.
+    std::unique_ptr<uint8_t[]> ink(new uint8_t[planes * n]);
+    std::unique_ptr<uint32_t[]> buf(new uint32_t[n]);
     RasterOptions ro = opt;
     ro.stride = w;
     ro.recolor = nullptr;
     for (size_t p = 0; p < planes; ++p) {
-        std::fill(buf.begin(), buf.end(), 0xffffffffu);  // no ink
+        uint32_t* const b = buf.get();
+        parallel(n, 1 << 18, [b](size_t i0, size_t i1) { std::fill(b + i0, b + i1, 0xffffffffu); });  // no ink
         RasterStats ps;
-        rasterize(s.planes[p], vp, buf.data(), ro, &ps, &s.index[p]);
+        rasterize(s.planes[p], vp, b, ro, &ps, &s.index[p]);
         if (st) {
             st->dropped |= ps.dropped;
             st->problems |= ps.problems;
@@ -65,30 +82,46 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
             if (st) st->cancelled = true;
             return;
         }
-        uint8_t* to = ink.data() + p * n;
-        for (size_t i = 0; i < n; ++i) to[i] = uint8_t(255 - (buf[i] & 0xff));
+        uint8_t* const to = ink.get() + p * n;
+        parallel(n, 1 << 18, [to, b](size_t i0, size_t i1) {
+            for (size_t i = i0; i < i1; ++i) to[i] = uint8_t(255 - (b[i] & 0xff));
+        });
     }
     const int stride = opt.stride > 0 ? opt.stride : w;
-    for (int y = 0; y < h; ++y) {
-        uint32_t* row = pixels + size_t(y) * size_t(stride);
-        for (int x = 0; x < w; ++x) {
-            const size_t i = size_t(y) * size_t(w) + size_t(x);
-            uint32_t c[4];
-            for (int k = 0; k < 4; ++k) c[k] = ink[size_t(k) * n + i];
-            for (size_t sp = 4; sp < planes; ++sp) {
-                const uint32_t t = ink[sp * n + i];
-                if (!t) continue;
-                const uint8_t* e = s.spotCmyk[sp - 4].data() + size_t(t) * 4;
-                for (int k = 0; k < 4; ++k) c[k] = 255 - ((255 - c[k]) * (255 - e[k]) + 127) / 255;  // inks add up
+    // Inks to the page colour, rows split across threads; runs of one ink combination (most of a page) convert
+    // once.
+    auto rows = [&](int y0, int y1) {
+        uint32_t lastKey = 0, lastRgb = toRGB.toRGBA(0, 0, 0, 0);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = pixels + size_t(y) * size_t(stride);
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * size_t(w) + size_t(x);
+                uint32_t c[4];
+                for (int k = 0; k < 4; ++k) c[k] = ink[size_t(k) * n + i];
+                for (size_t sp = 4; sp < planes; ++sp) {
+                    const uint32_t t = ink[sp * n + i];
+                    if (!t) continue;
+                    const uint8_t* e = s.spotCmyk[sp - 4].data() + size_t(t) * 4;
+                    for (int k = 0; k < 4; ++k) c[k] = 255 - ((255 - c[k]) * (255 - e[k]) + 127) / 255;  // inks add up
+                }
+                const uint32_t key = c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;
+                if (key != lastKey) {
+                    lastKey = key;
+                    lastRgb = toRGB.toRGBA(c[0], c[1], c[2], c[3]);
+                }
+                const uint32_t rgb = lastRgb, bg = row[x];
+                if ((rgb & 0xffffffu) == 0xffffffu) {  // no ink: the page as it is
+                    row[x] = bg | 0xff000000u;
+                    continue;
+                }
+                uint32_t o = 0xff000000u;
+                for (int k = 0; k < 24; k += 8)
+                    o |= (((rgb >> k & 0xff) * (bg >> k & 0xff) + 127) / 255) << k;
+                row[x] = o;
             }
-            const uint32_t rgb = toRGB.toRGBA(c[0], c[1], c[2], c[3]);
-            const uint32_t bg = row[x];
-            uint32_t o = 0xff000000u;
-            for (int k = 0; k < 24; k += 8)
-                o |= (((rgb >> k & 0xff) * (bg >> k & 0xff) + 127) / 255) << k;
-            row[x] = o;
         }
-    }
+    };
+    parallel(size_t(h), std::max<size_t>(1, (1u << 18) / size_t(w)), [&](size_t y0, size_t y1) { rows(int(y0), int(y1)); });
 }
 
 bool isPdfX(Document& doc) {

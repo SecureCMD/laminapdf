@@ -1167,6 +1167,25 @@ TEST_CASE("text: predefined Japanese CMaps, and a CMap that uses one") {
     lp_text_close(t);
 }
 
+TEST_CASE("text: the collection of a CID font written as hex digits, or known by the font's name") {
+    // CID 843 is あ in Adobe-Japan1. F1 names it in CIDSystemInfo as hex digits; F2, a standard Japanese font
+    // not embedded, names no collection it could use (Identity).
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [<< /Type "
+        "/Font /Subtype /CIDFontType0 /BaseFont /X /DW 1000 /CIDSystemInfo << /Registry (41646f6265) /Ordering "
+        "(4a6170616e31) /Supplement 2 >> >>] >> /F2 << /Type /Font /Subtype /Type0 /BaseFont /Ryumin-Light-Identity-H "
+        "/Encoding /Identity-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Ryumin-Light /DW 1000 "
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >> >>";
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <034B> Tj ET BT /F2 20 Tf 72 650 Td <034B> Tj ET"}, resources));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    int n = 0;
+    for (int at = find(t, "\xE3\x81\x82", nullptr, 0); at >= 0; at = find(t, "\xE3\x81\x82", nullptr, at + 1)) ++n;
+    CHECK_EQ(n, 2);
+    lp_text_close(t);
+}
+
 TEST_CASE("text: vertical writing") {
     // UniJIS-UTF16-V: あいう down a column from (300, 700); W2 gives い a vertical advance of 500 units.
     const std::string resources =

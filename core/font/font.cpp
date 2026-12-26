@@ -455,6 +455,8 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         if (unicode(code, u, 2) < 1) return 0;
         FT_Select_Charmap(f, FT_ENCODING_UNICODE);
         const uint32_t g = FT_Get_Char_Index(f, u[0]);
+        if (!g && face2_ && FT_Select_Charmap(FT_Face(face2_), FT_ENCODING_UNICODE) == 0)  // what the substitute lacks
+            if (FT_UInt g2 = FT_Get_Char_Index(FT_Face(face2_), u[0])) return g2 | kFallbackGid;
         if (!vertical()) return g;
         if (!vertLoaded_) {
             vertLoaded_ = true;
@@ -647,10 +649,19 @@ void measureChords(GlyphOutline& g) {
 
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY) {
     FT_Face f = FT_Face(faceOf(gid));
-    if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
+    float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
+    if (FT_IS_TRICKY(f) && f->units_per_EM) {
+        // Glyphs that their instructions assemble (parts placed by hinting): loaded unscaled they come apart.
+        // Hinted at one font unit a pixel instead, in 26.6 units.
+        if (FT_Set_Pixel_Sizes(f, f->units_per_EM, f->units_per_EM) != 0 ||
+            FT_Load_Glyph(f, gid, FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT) != 0)
+            return;
+        upem *= 64.f;
+    } else if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) {
+        return;
+    }
     if (f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
     FT_Outline_Funcs fn{moveTo, lineTo, conicTo, cubicTo, 0, 0};
-    float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
     Decomp d{&out, 1.f / upem, sx};
     d.dx = dx;
     if (fitY) {  // the glyph's vertical extent mapped onto [fitY[0], fitY[1]] em
@@ -972,6 +983,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
+    // A standard Adobe CJK font named without a collection to go by: the one it is made for.
+    if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
         // The name decides (Latin words, or the ideographs in Shift-JIS, GBK or Big5); the flags only when it does not.
         std::string low = P.name_;
@@ -1002,8 +1015,10 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             P.truetype_ = true;
         }
     }
+    std::string subName;
     if (!face) {  // substitute (non-embedded or unreadable program)
-        const auto& buf = substituteData(substituteName(P.name_, flags));
+        subName = substituteName(P.name_, flags);
+        const auto& buf = substituteData(subName);
         if (!buf->empty()) {
             P.data_ = buf;
             FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
@@ -1016,6 +1031,14 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         const auto& b2 = substituteData(P.builtin_->fallback);
         FT_Face f2 = nullptr;
         if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
+            P.data2_ = b2;
+            P.face2_ = f2;
+        }
+    } else if (P.substituted_ && subName.rfind("texgyre", 0) == 0) {  // the scripts it lacks (Cyrillic, Greek...)
+        const auto& b2 = substituteData(liberationFallback(subName));
+        FT_Face f2 = nullptr;
+        if (!b2->empty() && b2 != P.data_ &&
+            FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
             P.data2_ = b2;
             P.face2_ = f2;
         }

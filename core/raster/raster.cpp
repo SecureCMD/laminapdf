@@ -340,6 +340,51 @@ public:
     }
 
     void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
+        // The page is an isolated group that starts transparent; the paper goes under it at the end (ISO 32000
+        // 11.4.7). Only blend modes painted onto the page itself can tell: then the page is drawn in a layer.
+        if (!pageBlends() || nest_ >= kMaxNest) {
+            runTopIn(bin, M);
+            return;
+        }
+        uint32_t* L = beginLayer(0, Y0_, W_, Y1_);
+        runTopIn(bin, M);
+        endLayer();
+        for (int y = Y0_; y < Y1_; ++y) {
+            const uint32_t* src = L + size_t(y - Y0_) * W_;
+            uint32_t* dst = rowAt(y);
+            for (int x = 0; x < W_; ++x) {
+                const uint32_t sv = src[x], sa = sv >> 24;
+                if (sa == 0) continue;
+                uint32_t c = 0;
+                for (int k = 0; k < 3; ++k) c |= std::min(255u, (((sv >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
+                put(dst[x], c, sa / 255.f);
+            }
+        }
+    }
+
+    // Does the page's own content blend with what is under it (a blend mode outside isolated groups)?
+    bool pageBlends() {
+        if (pageBlends_ < 0) {
+            pageBlends_ = 0;
+            for (const Cmd& c : pd_.dls[0].cmds) {
+                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) &&
+                    c.paint < (*paints_).size() && (*paints_)[c.paint].blend != kBlendNormal) {
+                    pageBlends_ = 1;
+                    break;
+                }
+                if (c.op != Op::Instance) continue;
+                const GroupInfo* gi =
+                    (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
+                if (gi ? gi->blend != kBlendNormal || (!gi->isolated && blendInside(c.b)) : blendInside(c.b)) {
+                    pageBlends_ = 1;
+                    break;
+                }
+            }
+        }
+        return pageBlends_ != 0;
+    }
+
+    void runTopIn(const std::vector<uint32_t>& bin, const Mat& M) {
         const DL& d = pd_.dls[0];
         float sc = float(M.scale());
         markLone(d, bin, M, sc);
@@ -370,6 +415,7 @@ public:
     RasterStats st;
 
 private:
+    int pageBlends_ = -1;
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
@@ -811,8 +857,15 @@ private:
         if (!pen_ && (p.y + hw * ss.miter <= Y0_ || p.y - hw * ss.miter >= Y1_)) return;
         d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2;
         float cr = d1x * d2y - d1y * d2x;
+        const float dot = d1x * d2x + d1y * d2y;
         // nearly straight on (flattened curves): the outer gap between the quads is < 0.2 px
-        if (d1x * d2x + d1y * d2y > 0 && hw * std::fabs(cr) < 0.2f) return;
+        if (dot > 0 && hw * std::fabs(cr) < 0.2f) return;
+        // Turning exactly back (the outer side is undefined): a round join is the half disc beyond the vertex;
+        // a miter that long always passes the limit, and a bevel there has no area.
+        if (dot < 0 && std::fabs(cr) < 1e-6f) {
+            if (ss.join == 1) capAt(p, a, hw, 1);
+            return;
+        }
         float side = cr > 0 ? -1.f : 1.f;   // outer side
         float n1x = -d1y * side, n1y = d1x * side, n2x = -d2y * side, n2y = d2x * side;
         Pt q[4] = {p, {p.x + n1x * hw, p.y + n1y * hw}, {0, 0}, {p.x + n2x * hw, p.y + n2y * hw}};
@@ -903,6 +956,9 @@ private:
             if (joins && n > 2) {
                 join(v[n - 1], v[n - 2], v[0], hw, ss);
                 join(v[0], v[n - 1], v[1], hw, ss);
+            } else if (joins) {  // closed over two points: it turns back at both (joins there, not caps)
+                join(v[1], v[0], v[0], hw, ss);
+                join(v[0], v[1], v[1], hw, ss);
             }
         } else if (ss.cap == 1 && hw > 1.f) {  // round caps (thin lines: a half-pixel cap is invisible)
             size_t f = 1, l = n - 2;  // first/last distinct neighbours
@@ -1076,6 +1132,7 @@ private:
                     for (Pt& q : poly_) q = penInv(q);
                 if (dash) dashPoly(poly_, closed, hw, ss, *dash, phase);
                 else strokePoly(poly_, closed, hw, ss);
+                if (perSub_ && capture_ != kMeasure) composite(false, subColor_, subAlpha_);
             }
             poly_.clear();
             seg = false;
@@ -1171,18 +1228,29 @@ private:
             float phase = 0;
             if (p.dash && p.dash <= pd_.dashes.size()) {
                 const DashPattern& dp = pd_.dashes[p.dash - 1];
-                float period = 0, onLen = 0;
-                for (size_t k = 0; k < dp.len.size(); ++k) { period += dp.len[k]; if (!(k & 1)) onLen += dp.len[k]; }
+                float period = 0;
+                for (float l : dp.len) period += l;
                 if (period * sc >= 2.f * vpx_) {  // dashes visible: generate them in device space
                     dashDev_.resize(dp.len.size());
                     for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
                     dash = &dashDev_;
                     phase = dp.phase * sc;
-                } else if (period > 0) {  // sub-2-px period: solid at the duty-cycle coverage
-                    alpha *= std::clamp(onLen / period, 0.f, 1.f);
+                } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
+                    alpha *= dashCoverage(dp.len, period, p.width, p.cap);
                 }
             }
             const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
+            // Lines thinner than a pixel drawn by their coverage are widened to a pixel at that opacity: as one
+            // union, lines packed side by side (thick rules made of hairlines, hatching) would keep the opacity of
+            // one. Each subpath is composited on its own instead, so that they add up as their areas do; a
+            // subpath keeps its union (its joins overlap its segments). Not where shapes replace each other.
+            perSub_ = !thinFull_ && wdev > 0.f && wdev < 1.f && c.b < kDenseMinVerbs && !p.strokeShade &&
+                      mode_ == kBlendNormal && !knocking();
+            if (perSub_) {
+                subColor_ = p.stroke;
+                subAlpha_ = alpha;
+                wideOp_ = true;
+            }
             if (wholeBlock()) {
                 startCapture(c.b);
                 emitStroke(d, c, M, hw, ss, dash, phase);
@@ -1224,6 +1292,12 @@ private:
             }
             pen_ = false;
             densify(false);
+            if (perSub_) {  // composited subpath by subpath
+                perSub_ = false;
+                wideOp_ = false;
+                sampling_ = combining_ = false;
+                return;
+            }
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
             composite(false, p.stroke, alpha);
@@ -1351,6 +1425,35 @@ private:
         bw[b0 >> 6] |= 1ull << (b0 & 63);
         bw[b1 >> 6] |= 1ull << (b1 & 63);
         return true;
+    }
+
+    // The share of a stroke's area that dashes too fine to draw cover: one minus what each gap leaves
+    // uncovered once the caps of the dashes on either side reach into it (square: half the width each, round:
+    // half discs; ISO 32000-1 8.4.3.3). Dashes as fine as a hairline with square caps make a solid line.
+    static float dashCoverage(const std::vector<float>& len, float period, float width, int cap) {
+        const size_t n = len.size();
+        if (n == 0 || !(period > 0)) return 1.f;
+        const float w = std::max(width, 0.f), r = 0.5f * w;
+        float open = 0;  // uncovered gap length, as a share of the stroke's width
+        for (size_t k = 1; k < (n % 2 ? 2 * n : n); k += 2) {  // the gaps (an odd array repeats)
+            const float g = std::max(len[k % n], 0.f);
+            if (cap == 2) {
+                open += std::max(0.f, g - w);
+            } else if (cap == 1 && r > 0) {
+                // Mean over the width of the gap left between two half discs: g - 2 sqrt(r^2 - y^2).
+                constexpr int kN = 16;
+                float sum = 0;
+                for (int i = 0; i < kN; ++i) {
+                    const float y = r * (2.f * (i + 0.5f) / kN - 1.f);
+                    sum += std::max(0.f, g - 2.f * std::sqrt(std::max(0.f, r * r - y * y)));
+                }
+                open += sum / kN;
+            } else {
+                open += g;
+            }
+        }
+        if (n % 2) open *= 0.5f;  // the doubled array spans two periods
+        return std::clamp(1.f - open / period, 0.f, 1.f);
     }
 
     // ---- images -------------------------------------------------------------------------------
@@ -2329,12 +2432,23 @@ private:
             return o;
         }
         bool useGrid = false;  // type 1: the domain covers so few pixels that the sampled grid is as fine
+        // The cells under the pixel's footprint (gfx x gfy cells about it, set by setupType1), averaged.
+        float gfx = 1, gfy = 1;
         uint32_t gridAt(double u, double v) const {
             const Shading& s = *S;
             constexpr int G = Shading::kGrid;
-            int gx = std::clamp(int((u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G), 0, G - 1);
-            int gy = std::clamp(int((v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G), 0, G - 1);
-            return s.func->grid(s.domain)[size_t(gy) * G + gx] | 0xff000000u;
+            const uint32_t* g = s.func->grid(s.domain);
+            const double fx = (u - s.domain[0]) / (s.domain[1] - s.domain[0]) * G;
+            const double fy = (v - s.domain[2]) / (s.domain[3] - s.domain[2]) * G;
+            if (gfx <= 1 && gfy <= 1) {
+                const int gx = std::clamp(int(fx), 0, G - 1), gy = std::clamp(int(fy), 0, G - 1);
+                return g[size_t(gy) * G + gx] | 0xff000000u;
+            }
+            const int gx0 = std::clamp(int(std::floor(fx - gfx * 0.5 + 0.5)), 0, G - 1);
+            const int gy0 = std::clamp(int(std::floor(fy - gfy * 0.5 + 0.5)), 0, G - 1);
+            const int gx1 = std::clamp(gx0 + std::max(1, int(gfx + 0.5)), gx0 + 1, G);
+            const int gy1 = std::clamp(gy0 + std::max(1, int(gfy + 0.5)), gy0 + 1, G);
+            return s.func->gridMean(gx0, gy0, gx1, gy1);
         }
         // Type 1, pixel x of the row at device y (its centre): true when the colour is the function's at
         // in[0..1], false with the colour in *out.
@@ -2678,17 +2792,24 @@ private:
         }
     }
 
-    // ---- tiny form instances ---------------------------------------------------------------------
-    // A form whose content spans less than kInstanceTileBelow px per side is drawn once into a small tile
-    // (kInstanceTile px over its content box) and every instance at that scale is composited from it,
-    // sampled through the instance's own transform, with its opacity and blend mode. The tile is drawn as the
-    // form would be at that size (thin lines, small symbols: see vpx_); forms nested in it that are small
-    // there come from tiles in turn. Thousands of nested forms shrinking below a pixel (a fractal) then cost
-    // one small drawing each, and keep their structure down to the pixel for blend modes and masks.
-    static constexpr double kInstanceTileBelow = 4;
-    static constexpr int kInstanceTile = 32;
+    // ---- small form instances --------------------------------------------------------------------
+    // A form drawn more than once whose content spans less than kInstanceTileBelow px per side (and paints
+    // several things, unless it is below kInstanceTextureBelow) is drawn once into a tile over its content
+    // box, at kInstanceSuper tile px per device px or more (kInstanceTileMin to kInstanceTileMax px), and
+    // every instance at that scale is composited from it, sampled through the instance's own transform, with
+    // its opacity and blend mode. The tile is drawn as the form would be at that size (thin lines, small
+    // symbols: see vpx_); forms nested in it that are small there come from tiles in turn. Thousands of
+    // nested forms shrinking below a pixel (a fractal) then cost one small drawing each. Drawn finer than the
+    // page, the shapes inside a tile overlap as their areas do: drawn directly, shapes sharing a pixel would
+    // be composited each with its own coverage, as if they did not overlap, and a group of many small shapes
+    // would come out lighter than it is.
+    static constexpr double kInstanceTileBelow = 32;
+    static constexpr double kInstanceTextureBelow = 4;  // below this, copies make a texture (drawInstanceTile)
+    static constexpr int kInstanceTileMin = 32, kInstanceTileMax = 128;
+    static constexpr double kInstanceSuper = 4;
     struct InstanceTile {
         float box[4] = {0, 0, 0, 0};
+        int n = kInstanceTileMin;      // tile side, px
         double k = 0, ox = 0, oy = 0;  // form units -> tile px: (u - box) * k + o
         std::vector<uint32_t> px;      // premultiplied
         std::vector<uint16_t> lit;     // (N + 1)^2 summed counts of pixels with alpha: lit[y][x] over [0, y) x [0, x)
@@ -2697,8 +2818,23 @@ private:
     // Per form and scale (eighths of an octave): the policies for thin lines depend on the size in pixels.
     std::unordered_map<uint64_t, InstanceTile> instTiles_;
     std::unordered_map<uint32_t, int> instBlend_;
+    std::unordered_map<uint32_t, bool> instSeveral_;
     std::vector<uint32_t> instRefs_;                 // Instance commands naming each DL, counted on first need
-    static constexpr size_t kMaxInstanceTiles = 1024;  // per thread: 4 MB of tiles
+    size_t instTileBytes_ = 0;
+    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
+
+    // Whether a form paints more than one thing (or holds forms): only then can its shapes share pixels.
+    bool paintsSeveral(uint32_t dl) {
+        Band& owner = cacheOwner();
+        if (auto it = owner.instSeveral_.find(dl); it != owner.instSeveral_.end()) return it->second;
+        int n = 0;
+        for (const Cmd& c : pd_.dls[dl].cmds) {
+            if (c.op == Op::Instance) { n = 2; break; }
+            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading)
+                if (++n > 1) break;
+        }
+        return owner.instSeveral_[dl] = n > 1;
+    }
 
     // Only forms drawn more than once are worth a tile: a form used once is cheaper to draw.
     bool reused(uint32_t dl) {
@@ -2746,7 +2882,7 @@ private:
         const uint64_t key = uint64_t(dl) << 32 | uint32_t(bin);
         auto it = owner.instTiles_.find(key);
         if (it == owner.instTiles_.end()) {
-            if (owner.instTiles_.size() >= kMaxInstanceTiles || !reused(dl)) return false;
+            if (owner.instTileBytes_ >= kMaxInstanceTileBytes || !reused(dl)) return false;
             InstanceTile t;
             if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
             it = owner.instTiles_.emplace(key, std::move(t)).first;
@@ -2757,7 +2893,17 @@ private:
         const Pt p0 = xf(M2, b[0], b[1]), p1 = xf(M2, b[2], b[1]), p2 = xf(M2, b[2], b[3]), p3 = xf(M2, b[0], b[3]);
         const float qx0 = std::min({p0.x, p1.x, p2.x, p3.x}), qx1 = std::max({p0.x, p1.x, p2.x, p3.x});
         const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
-        if (!(std::max(qx1 - qx0, qy1 - qy0) < kInstanceTileBelow * vpx_)) return false;
+        const float extent = std::max(qx1 - qx0, qy1 - qy0);
+        if (!(extent < kInstanceTileBelow * vpx_)) return false;
+        if (!(extent < kInstanceTextureBelow * vpx_)) {
+            // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
+            if (!paintsSeveral(dl)) return false;
+            // A tile is drawn over transparency: right for an isolated group, and for content that paints
+            // with Normal only. Blend modes inside a non-isolated group or a plain form act on what is below
+            // it, and a knockout group's shapes replace each other.
+            if (gi && gi->knockout) return false;
+            if (!(gi && gi->isolated) && instanceBlend(dl, nullptr) != kBlendNormal) return false;
+        }
         const int blend = instanceBlend(dl, gi);
         if (blend < 0) return false;
         Mat inv;
@@ -2769,7 +2915,8 @@ private:
             drawInstanceTile(dl, t, std::exp2(bin / 8.0));
             t.busy = false;
             t.valid = true;
-            const int n = kInstanceTile;
+            const int n = t.n;
+            owner.instTileBytes_ += size_t(n) * n * 6;
             t.lit.assign(size_t(n + 1) * (n + 1), 0);
             for (int y = 0; y < n; ++y)
                 for (int x = 0; x < n; ++x)
@@ -2789,7 +2936,7 @@ private:
         const float alpha = elementAlpha(gi ? gi->alpha : 1.f);
         // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
         const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
-        const int N = kInstanceTile;
+        const int N = t.n;
         const float inv2 = 1.f / float(S * S);
         double off[8];  // the sample offsets within a pixel
         for (int i = 0; i < S; ++i) off[i] = (i + 0.5) / S;
@@ -2828,7 +2975,7 @@ private:
     // for that margin to hold say no.
     static bool clearUnder(const InstanceTile& t, const Mat& inv, const float* b, const double* off, int S, int x,
                            int y) {
-        const int N = kInstanceTile;
+        const int N = t.n;
         double tx0 = 1e300, tx1 = -1e300, ty0 = 1e300, ty1 = -1e300;
         for (int j : {0, S - 1})
             for (int i : {0, S - 1}) {
@@ -2852,12 +2999,14 @@ private:
         return L[(r1 + 1) * w + c1 + 1] - L[r0 * w + c1 + 1] - L[(r1 + 1) * w + c0] + L[r0 * w + c0] == 0;
     }
 
-    // Draws a form's content box into t at kInstanceTile px, as it would be drawn at 'scale' device pixels per
-    // unit: thin lines, dashes and small symbols follow the policies of that size.
+    // Draws a form's content box into t, as it would be drawn at 'scale' device pixels per unit: thin lines,
+    // dashes and small symbols follow the policies of that size.
     void drawInstanceTile(uint32_t dl, InstanceTile& t, double scale) {
-        const int N = kInstanceTile;
-        t.px.assign(size_t(N) * N, 0);
         const double bw = t.box[2] - t.box[0], bh = t.box[3] - t.box[1];
+        const double devPx = std::max(bw, bh) * scale;  // the form's size on the page
+        t.n = std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+        const int N = t.n;
+        t.px.assign(size_t(N) * N, 0);
         t.k = N / std::max(bw, bh);  // the same along both axes
         t.ox = (N - bw * t.k) / 2;
         t.oy = (N - bh * t.k) / 2;
@@ -2869,8 +3018,9 @@ private:
         tb->stackTop_ = stackTop_;
         tb->vpx_ = float(t.k / scale);
         // Copies this small make a texture, as pattern cells do: a thin line widened to a pixel in each of
-        // them would cover the whole area, so thin lines keep their true coverage.
-        tb->thinFull_ = false;
+        // them would cover the whole area, so thin lines keep their true coverage. Larger ones are drawn as
+        // they would be directly.
+        if (devPx < kInstanceTextureBelow) tb->thinFull_ = false;
         tb->avgMode_ = avgMode_;
         tb->updateSimple();
         const DL& sub = pd_.dls[dl];
@@ -2988,6 +3138,11 @@ private:
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
         o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
+        if (o.useGrid) {  // a pixel's extent in cells, along each axis of the domain
+            const double cw = (S.domain[1] - S.domain[0]) / Shading::kGrid, ch = (S.domain[3] - S.domain[2]) / Shading::kGrid;
+            o.gfx = float((std::fabs(o.inv2.a) + std::fabs(o.inv2.c)) / cw);
+            o.gfy = float((std::fabs(o.inv2.b) + std::fabs(o.inv2.d)) / ch);
+        }
         return true;
     }
 
@@ -3804,6 +3959,9 @@ private:
         return n == 0 || std::fabs(float(n) / 64.f - cv) > 0.25f ? 0 : *mask;
     }
     bool wideOp_ = false;  // the shape being composited is drawn wider than it is: no usable samples
+    bool perSub_ = false;  // thin stroke composited subpath by subpath (see the stroke setup)
+    uint32_t subColor_ = 0;
+    float subAlpha_ = 1.f;
     std::vector<int16_t> cells_;       // 8 sample rows x 128 columns per touched block, zero while free
     std::vector<uint16_t> touched_;    // per cell and sample row: the pixels whose columns hold a delta
     std::vector<int32_t> cellOf_;      // band row x block: index in cells_ / kCellSize, -1 none

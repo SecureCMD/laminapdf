@@ -1272,6 +1272,35 @@ TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh sto
     CHECK(plain.px == flate.px);
 }
 
+TEST_CASE("render: blend modes see an unpainted page as transparent") {
+    // The page starts transparent and the paper goes under it at the end: Difference over the left half,
+    // painted, mixes; over the right half, never painted, the colour shows as it is.
+    Rendered r = render(onePage("0.8 0.2 0.4 rg 0 0 50 100 re f /D gs 0.2 0.6 0.1 rg 0 0 100 100 re f",
+                                "/ExtGState << /D << /BM /Difference >> >>"));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 153, 102, 77));  // |0.8 - 0.2|, |0.2 - 0.6|, |0.4 - 0.1|
+    CHECK(near(r.at(75, 50), 51, 153, 26));   // the colour, not inverted against white
+    // A page painted with Normal only is drawn as before.
+    Rendered n = render(onePage("0.2 0.6 0.1 rg 0 0 100 50 re f"));
+    CHECK(near(n.at(50, 75), 51, 153, 26, 0));
+    CHECK(near(n.at(50, 25), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: fill and stroke with transparency are one object") {
+    // B with a translucent stroke: where the stroke falls it is drawn over the backdrop, not over the fill.
+    Rendered r = render(onePage("0.9 0.85 0.25 rg 0 0 100 100 re f /GS gs 0.1 0.25 0.8 rg 0.85 0.25 0.35 RG 20 w "
+                                "20 20 60 60 re B",
+                                "/ExtGState << /GS << /CA 0.4 /ca 0.9 >> >>"));
+    CHECK(r.ok);
+    auto mix = [](double b, double c, double a) { return int(std::lround(255 * (b + a * (c - b)))); };
+    // Inside the rectangle, under the inner half of the stroke: the stroke at 0.4 over the yellow.
+    CHECK(near(r.at(25, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
+    // The middle, fill only: the fill at 0.9 over the yellow.
+    CHECK(near(r.at(50, 50), mix(0.9, 0.1, 0.9), mix(0.85, 0.25, 0.9), mix(0.25, 0.8, 0.9)));
+    // Outside the rectangle, under the outer half of the stroke.
+    CHECK(near(r.at(15, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
+}
+
 TEST_CASE("render: shadings use the blend mode of the graphics state") {
     // Red under a green shading: Multiply gives black, Normal gives green.
     const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
@@ -1296,6 +1325,120 @@ TEST_CASE("render: content left out at a limit is reported") {
     CHECK(droppedNames(kDropMeshSize | kDropGroupDepth) == "mesh-size,group-depth");
     Rendered ok = render(onePage("0 0 1 1 re f"));
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
+}
+
+TEST_CASE("render: the graphics state can set the font") {
+    // ExtGState /Font [font size] sets them as Tf does, the font by reference, with no /Font resource.
+    const std::string helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    Rendered a = render(onePage("/G gs BT 10 40 Td (HHH) Tj ET", "/ExtGState << /G << /Font [5 0 R 30] >> >>", "", {helv}));
+    Rendered b = render(onePage("BT /F1 30 Tf 10 40 Td (HHH) Tj ET", "/Font << /F1 5 0 R >>", "", {helv}));
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+    int ink = 0;
+    for (uint32_t p : a.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
+TEST_CASE("render: a non-embedded CID font draws the scripts its substitute lacks") {
+    // Times New Roman, not embedded, Identity-H with a ToUnicode to Cyrillic: the letters come from a second
+    // substitute when the first has no Cyrillic.
+    const std::string cmap =
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def\n"
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        "3 beginbfchar <0244> <0414> <0245> <0430> <0246> <0442> endbfchar\n"
+        "endcmap CMapName currentdict /CMap defineresource pop end end";
+    Rendered r = render(onePage(
+        "BT /F1 40 Tf 10 40 Td <024402450246> Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type0 /BaseFont /TimesNewRoman /Encoding /Identity-H /DescendantFonts [6 0 R] "
+         "/ToUnicode 8 0 R >>",
+         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TimesNewRoman /CIDSystemInfo << /Registry (Adobe) "
+         "/Ordering (Identity) /Supplement 0 >> /DW 500 /FontDescriptor 7 0 R >>",
+         "<< /Type /FontDescriptor /FontName /TimesNewRoman /Flags 34 /FontBBox [-568 -216 2046 693] /ItalicAngle 0 "
+         "/Ascent 891 /Descent -216 /CapHeight 693 /StemV 80 >>",
+         streamObj("", cmap)}));
+    CHECK(r.ok);
+    int ink = 0;
+    for (uint32_t p : r.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
+TEST_CASE("render: colours premultiplied against a soft mask's Matte are taken back out") {
+    // Red under a half alpha, stored premultiplied against black (128 0 0): drawn over white it is red at half,
+    // not dark red at half.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /SMask 6 0 R",
+                                      std::string("\xff\x00\x00\x80\x00\x00", 6));
+    const std::string mask = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray "
+                                       "/BitsPerComponent 8 /Matte [0 0 0]",
+                                       std::string("\xff\x80", 2));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I Do Q", "/XObject << /I 5 0 R >>", "", {img, mask}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 0, 0, 8));
+    CHECK(near(r.at(75, 50), 255, 127, 127, 10));
+}
+
+TEST_CASE("render: hairlines side by side in one path add up as their areas do") {
+    // Ten lines 0.1 wide every 0.1 in one path: together a band one pixel wide, drawn by coverage. As one union
+    // of lines widened to a pixel it showed the opacity of one line (0.1); each adds its own.
+    RenderSetup cov;
+    cov.thinFull = false;
+    std::string stack = "0 G 0.1 w ";
+    for (int i = 0; i < 10; ++i) stack += std::to_string(50.05 + 0.1 * i) + " 20 m " + std::to_string(50.05 + 0.1 * i) + " 80 l ";
+    Rendered r = render(onePage(stack + "S"), cov);
+    CHECK(r.ok);
+    CHECK(R(r.at(50, 50)) < 120);
+    // One alone keeps its coverage.
+    Rendered one = render(onePage("0 G 0.1 w 50.5 20 m 50.5 80 l S"), cov);
+    CHECK(R(one.at(50, 50)) > 215);
+    CHECK(R(one.at(50, 50)) < 245);
+}
+
+TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
+    // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
+    // line is solid; with butt caps it is half covered.
+    Rendered sq = render(onePage("0 0 0 RG 20 w 2 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    Rendered bt = render(onePage("0 0 0 RG 20 w 0 J [0.001 0.001] 0 d 10 50 m 90 50 l S"));
+    CHECK(near(sq.at(50, 50), 0, 0, 0, 8));
+    CHECK(near(bt.at(50, 50), 128, 128, 128, 16));
+}
+
+TEST_CASE("render: a stroke that turns straight back has its join there") {
+    // m A l B h: closed over two points, it turns back at B and at A. With round joins those ends are half
+    // discs (joins, not caps: butt caps do not cut them); with miter joins, flat.
+    Rendered rj = render(onePage("0 0 0 RG 20 w 0 J 1 j 30 50 m 70 50 l h S"));
+    Rendered mj = render(onePage("0 0 0 RG 20 w 0 J 0 j 30 50 m 70 50 l h S"));
+    CHECK(near(rj.at(76, 50), 0, 0, 0, 8));
+    CHECK(near(rj.at(23, 50), 0, 0, 0, 8));
+    CHECK(near(mj.at(76, 50), 255, 255, 255, 8));
+}
+
+TEST_CASE("render: blend modes inside a small reused form act on what is below it") {
+    // A non-isolated group of two Multiply fills, drawn twice at 10 px over yellow: green x yellow = green,
+    // blue x yellow = black. Composited from a tile drawn over transparency it would show blue.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> "
+                                       "/Resources << /ExtGState << /M << /BM /Multiply >> >> >>",
+                                       "/M gs 0 1 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f");
+    Rendered r = render(onePage("1 1 0 rg 0 0 100 100 re f q 0.12 0 0 0.12 20 40 cm /F Do Q q 0.12 0 0 0.12 60 40 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    CHECK(near(r.at(23, 54), 0, 255, 0, 24));  // left half of the first copy
+    CHECK(near(r.at(29, 54), 0, 0, 0, 24));    // right half
+    CHECK(near(r.at(69, 54), 0, 0, 0, 24));
+}
+
+TEST_CASE("render: a small image drawn smaller still shows the mean of its samples") {
+    // 40 x 40 one-sample stripes, black and white, drawn at 7.7 px (a bitmap glyph's size): five stripe
+    // pairs per pixel, so the inside is mid grey, not stripes of whatever samples the pixel centres hit.
+    std::string px;
+    for (int y = 0; y < 40; ++y) px += std::string(5, char(0x55));
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ImageMask true "
+                                      "/BitsPerComponent 1", px);
+    Rendered r = render(onePage("q 7.7 0 0 7.7 40.3 40.3 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    int bad = 0;
+    for (int y = 52; y < 59; ++y)  // device rows of 41.3..47 in page space: inside the image
+        for (int x = 41; x < 47; ++x) bad += !near(r.at(x, y), 128, 128, 128, 24);
+    CHECK(bad == 0);
 }
 
 TEST_CASE("render: large Flate image is box-filtered while decoding") {
@@ -1576,6 +1719,38 @@ TEST_CASE("render: a function-based shading is evaluated at every pixel") {
             bad += !near(r.at(x, y), want, want, want, 1);
         }
     CHECK(bad == 0);
+}
+
+TEST_CASE("render: a function-based shading finer than its pixels shows their mean") {
+    // A 200 x 200 checkerboard over 50 x 50 px: four cells per pixel each way, so every pixel is half black.
+    const std::string fn = streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]",
+                                     "{ 200 mul floor exch 200 mul floor add 2 mod }");
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {fn, "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 1 0 1] "
+                                     "/Matrix [50 0 0 50 25 25] /Function 5 0 R >>"}));
+    CHECK(r.ok);
+    int bad = 0;
+    for (int y = 27; y < 73; ++y)
+        for (int x = 27; x < 73; ++x) bad += !near(r.at(x, y), 128, 128, 128, 40);
+    CHECK(bad == 0);
+}
+
+TEST_CASE("render: small shapes sharing pixels cover them as their areas do") {
+    // A form of 16 x 16 abutting black squares, drawn twice at 10 px: squares of 0.625 px, their seams
+    // inside pixels. Together they cover the form's box, so its inside is black, not grey at the seams.
+    std::string squares;
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+            squares += std::to_string(i * 6.25) + " " + std::to_string(j * 6.25) + " 6.25 6.25 re f ";
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", squares);
+    Rendered r = render(onePage("q 0.1 0 0 0.1 20.3 40.3 cm /F Do Q q 0.1 0 0 0.1 60.7 40.7 cm /F Do Q",
+                                "/XObject << /F 5 0 R >>", "", {form}));
+    CHECK(r.ok);
+    int worst = 0;
+    for (int x0 : {21, 62})
+        for (int y = 51; y < 58; ++y)  // device y runs down: the form spans rows 49.7..59.7 (and 49.3..59.3)
+            for (int x = x0; x < x0 + 8; ++x) worst = std::max(worst, int(r.at(x, y) & 0xff));
+    CHECK(worst <= 8);
 }
 
 TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
@@ -2076,6 +2251,29 @@ TEST_CASE("render: a membership dictionary naming one group by itself") {
     Rendered r = render(b.build());
     CHECK(r.ok);
     CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+}
+
+TEST_CASE("render: deeply nested marked content") {
+    // A million marked-content levels inside a hidden group: what is drawn inside stays hidden, and what
+    // follows the group's EMC is drawn. Closing each level must not look through all the open ones.
+    constexpr int kLevels = 1000000;
+    std::string ops = "1 0 0 rg /OC /M BDC ";
+    ops.reserve(size_t(kLevels) * 10 + 200);
+    for (int k = 0; k < kLevels; ++k) ops += "/a BMC ";
+    ops += "0 0 100 50 re f ";
+    for (int k = 0; k < kLevels; ++k) ops += "EMC ";
+    ops += "0 50 100 50 re f EMC 0 0 1 rg 0 50 100 50 re f";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /Properties << /M 5 0 R >> >> >>");
+    b.add(streamObj("", ops));
+    b.add("<< /Type /OCG /Name (Hidden) >>");
+    Rendered r = render(b.build());
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 75), 255, 255, 255, 0));  // the bottom half, drawn inside the hidden group
+    CHECK(near(r.at(50, 25), 0, 0, 255, 0));      // the top half, drawn after it
 }
 
 TEST_CASE("render: lines stroked under a non-uniform transform") {

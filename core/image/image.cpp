@@ -223,26 +223,72 @@ size_t ImageEntry::bytes() const {
     return b;
 }
 
+namespace {
+// The weights of a box filter from n source samples to m = ceil(n / 2): output i covers source [i * n / m,
+// (i + 1) * n / m), each source sample weighted by how much of it falls inside. Odd sizes then shrink
+// without stretching: the level spans exactly the image, as the sampler assumes.
+struct BoxTaps {
+    std::vector<int> first;     // first source sample of each output
+    std::vector<float> w;       // 3 weights per output (two samples when n is even, up to three when odd)
+};
+BoxTaps boxTaps(int n, int m) {
+    BoxTaps t;
+    t.first.resize(size_t(m));
+    t.w.assign(size_t(m) * 3, 0.f);
+    const double r = double(n) / m;
+    for (int i = 0; i < m; ++i) {
+        const double a = i * r, b = (i + 1) * r;
+        const int f = int(std::floor(a));
+        t.first[size_t(i)] = f;
+        for (int k = 0; k < 3; ++k) {
+            const int j = f + k;
+            if (j >= n) break;
+            const double ov = std::min(b, double(j + 1)) - std::max(a, double(j));
+            if (ov > 0) t.w[size_t(i) * 3 + size_t(k)] = float(ov / r);
+        }
+    }
+    return t;
+}
+}  // namespace
+
 void ImageEntry::addMips(size_t base) {
-    // Box-filtered halvings down to ~64 px, inserted after 'base' keeping the scale order.
+    // Box-filtered halvings down to 1 px, inserted after 'base' keeping the scale order: an image drawn far
+    // smaller than its samples, however small it is (a bitmap glyph, an icon), is read from a level near its
+    // size rather than point-sampled from its full resolution.
     std::vector<std::unique_ptr<ImageLevel>> mips;
     const ImageLevel* src = levels_[base].get();
-    while (src->w > 64 && src->h > 64) {
+    while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
         m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true;
+        const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
+        // Columns first, into float rows of the new width; then rows.
+        std::vector<float> mid(size_t(m->w) * src->h * 4);
+        for (int y = 0; y < src->h; ++y) {
+            const uint32_t* sr = &src->px[size_t(y) * src->w];
+            float* dr = &mid[size_t(y) * m->w * 4];
+            for (int x = 0; x < m->w; ++x) {
+                float acc[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k) {
+                    const float wt = tx.w[size_t(x) * 3 + size_t(k)];
+                    if (wt <= 0) continue;
+                    const uint32_t q = sr[tx.first[size_t(x)] + k];
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += wt * float((q >> (8 * ch)) & 0xff);
+                }
+                for (int ch = 0; ch < 4; ++ch) dr[x * 4 + ch] = acc[ch];
+            }
+        }
         m->px.resize(size_t(m->w) * m->h);
         for (int y = 0; y < m->h; ++y)
             for (int x = 0; x < m->w; ++x) {
-                int x0 = std::min(2 * x, src->w - 1), x1 = std::min(2 * x + 1, src->w - 1);
-                int y0 = std::min(2 * y, src->h - 1), y1 = std::min(2 * y + 1, src->h - 1);
-                uint32_t p[4] = {src->px[size_t(y0) * src->w + x0], src->px[size_t(y0) * src->w + x1],
-                                 src->px[size_t(y1) * src->w + x0], src->px[size_t(y1) * src->w + x1]};
-                uint32_t o = 0;
-                for (int ch = 0; ch < 4; ++ch) {
-                    uint32_t s = 0;
-                    for (uint32_t q : p) s += (q >> (8 * ch)) & 0xff;
-                    o |= ((s + 2) / 4) << (8 * ch);
+                float acc[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k) {
+                    const float wt = ty.w[size_t(y) * 3 + size_t(k)];
+                    if (wt <= 0) continue;
+                    const float* q = &mid[(size_t(ty.first[size_t(y)] + k) * m->w + size_t(x)) * 4];
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += wt * q[ch];
                 }
+                uint32_t o = 0;
+                for (int ch = 0; ch < 4; ++ch) o |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
                 m->px[size_t(y) * m->w + x] = o;
             }
         mips.push_back(std::move(m));
@@ -266,21 +312,29 @@ const ImageLevel* ImageEntry::level(float need) {
             if (l->from == denom && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
         return best;
     };
-    if (const ImageLevel* l = pick()) return touch(l);
-    auto lv = std::make_unique<ImageLevel>();
-    if (!decodeAt(denom, *lv)) {
-        unsupported = true;
-        return nullptr;
-    }
-    lv->from = denom;
-    levels_.push_back(std::move(lv));
-    std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
-    for (size_t i = 0; i < levels_.size(); ++i)
-        if (levels_[i]->from == denom && !levels_[i]->mip) {
-            addMips(i);
-            break;
+    const ImageLevel* l = pick();
+    if (!l) {
+        auto lv = std::make_unique<ImageLevel>();
+        if (!decodeAt(denom, *lv)) {
+            unsupported = true;
+            return nullptr;
         }
-    return touch(pick());
+        lv->from = denom;
+        levels_.push_back(std::move(lv));
+        std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
+        l = pick();
+    }
+    // The halvings once the image is drawn at half the decode or smaller: drawn at its size or larger (zoomed
+    // in), a large scan never needs them.
+    if (l && !l->mip && !l->halved && need * 0.999f <= l->scale * 0.5f)
+        for (size_t i = 0; i < levels_.size(); ++i)
+            if (levels_[i].get() == l) {
+                levels_[i]->halved = true;
+                addMips(i);
+                l = pick();
+                break;
+            }
+    return l ? touch(l) : nullptr;
 }
 
 
@@ -574,6 +628,34 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
         if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
+        // /Matte: the colours were premultiplied by the mask against this colour (ISO 32000-1 11.6.5.3),
+        // c' = m + a (c - m); taken back out once the alpha is known.
+        bool matte = false;
+        uint32_t mrgb = 0;
+        if (!explicitMask)
+            if (const Obj* mo = ms->dict->get("Matte")) {
+                const Obj ma = doc.resolve(*mo);
+                if (ma.t == ObjType::Arr && int(ma.a->v.size()) == cs->comps && cs->comps <= 32) {
+                    float v[32];
+                    for (int i = 0; i < cs->comps; ++i) v[i] = float(doc.resolve(ma.a->v[size_t(i)]).num(0));
+                    mrgb = color_->toRGBA(cs, v);
+                    matte = true;
+                }
+            }
+        auto setAlpha = [&](uint32_t& q, uint32_t a) {
+            const uint32_t na = (q >> 24) * a / 255;
+            if (matte && a < 255) {
+                uint32_t rgb = 0;
+                for (int k = 0; k < 24; k += 8) {
+                    const int m = int(mrgb >> k & 0xff), c = int(q >> k & 0xff);
+                    const int u = a ? std::clamp(m + ((c - m) * 255 + int(a) / 2) / int(a), 0, 255) : m;
+                    rgb |= uint32_t(u) << k;
+                }
+                q = rgb | (na << 24);
+            } else {
+                q = (q & 0x00ffffffu) | (na << 24);
+            }
+        };
         auto maskAt = [&](int mx, int my) {
             uint32_t m = ml.px[size_t(my) * ml.w + mx];
             return explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
@@ -595,8 +677,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                     }
                     const uint32_t cnt = uint32_t((sy1 - sy0) * (sx1 - sx0));
                     const uint32_t a = (sum + cnt / 2) / cnt;
-                    uint32_t& q = px[size_t(y) * out.w + x];
-                    q = (q & 0x00ffffffu) | (((q >> 24) * a / 255) << 24);
+                    setAlpha(px[size_t(y) * out.w + x], a);
                 }
             }
             return;
@@ -607,8 +688,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 int mx = std::min(ml.w - 1, int((x + 0.5f) * ml.w / out.w));
                 uint32_t m = ml.px[size_t(my) * ml.w + mx];
                 uint32_t a = explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
-                uint32_t& p = px[size_t(y) * out.w + x];
-                p = (p & 0x00ffffffu) | (((p >> 24) * a / 255) << 24);
+                setAlpha(px[size_t(y) * out.w + x], a);
             }
         }
     };

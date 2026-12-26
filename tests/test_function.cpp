@@ -84,6 +84,35 @@ TEST_CASE("function: exponential and stitching") {
     CHECK(near(out[0], 0.25f));
 }
 
+TEST_CASE("function: stitching with many pieces") {
+    // The standard sets no limit on the pieces: 3000 alternating pieces, each referring to one of two
+    // functions, the value found by its bounds.
+    constexpr int kPieces = 3000;
+    std::string fns, bounds, encode;
+    for (int k = 0; k < kPieces; ++k) {
+        fns += k % 2 ? "5 0 R " : "4 0 R ";
+        encode += "0 1 ";
+        if (k) bounds += std::to_string(double(k) / kPieces) + " ";
+    }
+    Fixture fx(withFunctions({
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>",  // 4: rising
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>",  // 5: falling
+        "<< /FunctionType 3 /Domain [0 1] /Functions [" + fns + "] /Bounds [" + bounds + "] /Encode [" + encode + "] >>",
+    }));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto s = fx.fn(6);
+    CHECK(s != nullptr);
+    if (!s) return;
+    float out = 0;
+    float in = (2.f + 0.25f) / kPieces;  // a quarter into piece 2 (rising)
+    s->eval(&in, &out);
+    CHECK(std::fabs(out - 0.25f) < 0.01f);
+    in = (2999.f + 0.25f) / kPieces;  // a quarter into the last piece (falling)
+    s->eval(&in, &out);
+    CHECK(std::fabs(out - 0.75f) < 0.01f);
+}
+
 TEST_CASE("function: PostScript calculator") {
     Fixture fx(withFunctions({
         streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1]",

@@ -1132,6 +1132,7 @@ private:
                     for (Pt& q : poly_) q = penInv(q);
                 if (dash) dashPoly(poly_, closed, hw, ss, *dash, phase);
                 else strokePoly(poly_, closed, hw, ss);
+                if (perSub_ && capture_ != kMeasure) composite(false, subColor_, subAlpha_);
             }
             poly_.clear();
             seg = false;
@@ -1239,6 +1240,17 @@ private:
                 }
             }
             const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
+            // Lines thinner than a pixel drawn by their coverage are widened to a pixel at that opacity: as one
+            // union, lines packed side by side (thick rules made of hairlines, hatching) would keep the opacity of
+            // one. Each subpath is composited on its own instead, so that they add up as their areas do; a
+            // subpath keeps its union (its joins overlap its segments). Not where shapes replace each other.
+            perSub_ = !thinFull_ && wdev > 0.f && wdev < 1.f && c.b < kDenseMinVerbs && !p.strokeShade &&
+                      mode_ == kBlendNormal && !knocking();
+            if (perSub_) {
+                subColor_ = p.stroke;
+                subAlpha_ = alpha;
+                wideOp_ = true;
+            }
             if (wholeBlock()) {
                 startCapture(c.b);
                 emitStroke(d, c, M, hw, ss, dash, phase);
@@ -1280,6 +1292,12 @@ private:
             }
             pen_ = false;
             densify(false);
+            if (perSub_) {  // composited subpath by subpath
+                perSub_ = false;
+                wideOp_ = false;
+                sampling_ = combining_ = false;
+                return;
+            }
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
             composite(false, p.stroke, alpha);
@@ -3941,6 +3959,9 @@ private:
         return n == 0 || std::fabs(float(n) / 64.f - cv) > 0.25f ? 0 : *mask;
     }
     bool wideOp_ = false;  // the shape being composited is drawn wider than it is: no usable samples
+    bool perSub_ = false;  // thin stroke composited subpath by subpath (see the stroke setup)
+    uint32_t subColor_ = 0;
+    float subAlpha_ = 1.f;
     std::vector<int16_t> cells_;       // 8 sample rows x 128 columns per touched block, zero while free
     std::vector<uint16_t> touched_;    // per cell and sample row: the pixels whose columns hold a delta
     std::vector<int32_t> cellOf_;      // band row x block: index in cells_ / kCellSize, -1 none

@@ -312,21 +312,29 @@ const ImageLevel* ImageEntry::level(float need) {
             if (l->from == denom && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
         return best;
     };
-    if (const ImageLevel* l = pick()) return touch(l);
-    auto lv = std::make_unique<ImageLevel>();
-    if (!decodeAt(denom, *lv)) {
-        unsupported = true;
-        return nullptr;
-    }
-    lv->from = denom;
-    levels_.push_back(std::move(lv));
-    std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
-    for (size_t i = 0; i < levels_.size(); ++i)
-        if (levels_[i]->from == denom && !levels_[i]->mip) {
-            addMips(i);
-            break;
+    const ImageLevel* l = pick();
+    if (!l) {
+        auto lv = std::make_unique<ImageLevel>();
+        if (!decodeAt(denom, *lv)) {
+            unsupported = true;
+            return nullptr;
         }
-    return touch(pick());
+        lv->from = denom;
+        levels_.push_back(std::move(lv));
+        std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
+        l = pick();
+    }
+    // The halvings once the image is drawn at half the decode or smaller: drawn at its size or larger (zoomed
+    // in), a large scan never needs them.
+    if (l && !l->mip && !l->halved && need * 0.999f <= l->scale * 0.5f)
+        for (size_t i = 0; i < levels_.size(); ++i)
+            if (levels_[i].get() == l) {
+                levels_[i]->halved = true;
+                addMips(i);
+                l = pick();
+                break;
+            }
+    return l ? touch(l) : nullptr;
 }
 
 

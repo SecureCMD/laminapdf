@@ -1327,6 +1327,18 @@ TEST_CASE("render: content left out at a limit is reported") {
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
 }
 
+TEST_CASE("render: the graphics state can set the font") {
+    // ExtGState /Font [font size] sets them as Tf does, the font by reference, with no /Font resource.
+    const std::string helv = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    Rendered a = render(onePage("/G gs BT 10 40 Td (HHH) Tj ET", "/ExtGState << /G << /Font [5 0 R 30] >> >>", "", {helv}));
+    Rendered b = render(onePage("BT /F1 30 Tf 10 40 Td (HHH) Tj ET", "/Font << /F1 5 0 R >>", "", {helv}));
+    CHECK(a.ok && b.ok);
+    CHECK(a.px == b.px);
+    int ink = 0;
+    for (uint32_t p : a.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 100);
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

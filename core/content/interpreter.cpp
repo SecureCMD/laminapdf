@@ -1707,6 +1707,10 @@ private:
             problem(kProblemResource);
             return nullptr;
         }
+        return fontOf(fd);
+    }
+    // The font of a font dictionary, loaded on first use.
+    FontInfo* fontOf(const Dict* fd) {
         if (mode_ == Mode::Worker) {  // the copies its segment was given
             auto it = segFonts_->find(fd);
             if (it == segFonts_->end()) {
@@ -4163,6 +4167,16 @@ private:
             }
             if (k == "OPM") {
                 g.opm = v.num(0) != 0 ? 1 : 0;
+                continue;
+            }
+            if (k == "Font") {  // [font size], as Tf sets them (ISO 32000-1 table 58), by reference
+                if (v.t == ObjType::Arr && v.a->v.size() >= 2)
+                    if (const Dict* fd = doc_.dictOf(v.a->v[0])) {
+                        if (FontInfo* f = fontOf(fd)) {
+                            g.font = f;
+                            g.fs = float(doc_.resolve(v.a->v[1]).num(0));
+                        }
+                    }
                 continue;
             }
             if (k == "LW") g.lineWidthUser = float(v.num(1));

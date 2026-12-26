@@ -1617,18 +1617,21 @@ private:
     }
 
     // The level samples a device pixel's footprint covers along one axis, each with the share of the footprint it
-    // takes: shares add up to the part of the footprint inside the image (an edge pixel is partly covered). t0, t1:
+    // takes. Image edges follow pixel centres, as when sampling (no seams between images that touch): a pixel
+    // whose centre is inside is drawn whole, from the part of its footprint inside; shares add up to 1. t0, t1:
     // the pixel's edges in the image's unit square; isV: the axis runs along the source rows (v, flipped). False
     // when the footprint misses the image.
     static bool areaTaps(double t0, double t1, bool isV, int lw, int lh, int& first, std::vector<float>& w) {
         double a = isV ? (1 - t0) * lh : t0 * lw, b = isV ? (1 - t1) * lh : t1 * lw;
         if (a > b) std::swap(a, b);
-        const double lim = isV ? lh : lw, len = b - a;
+        const double lim = isV ? lh : lw;
         w.clear();
-        if (!(len > 0) || b <= 0 || a >= lim) return false;
+        const double mid = (a + b) * 0.5;
+        if (!(b - a > 0) || !(mid >= 0 && mid < lim)) return false;  // the pixel's centre outside the image
         a = std::max(a, 0.0);
         b = std::min(b, lim);
         if (b <= a) return false;
+        const double len = b - a;  // edge pixels: the mean of the part inside
         first = int(std::floor(a));
         const int last = std::min(int(lim) - 1, std::max(first, int(std::ceil(b)) - 1));
         for (int i = first; i <= last; ++i) w.push_back(float((std::min(b, double(i + 1)) - std::max(a, double(i))) / len));
@@ -1636,18 +1639,19 @@ private:
     }
 
     // areaTaps in 1/256ths for imageAreaFast, without allocating: three weights from t.first, the cumulative
-    // shares rounded (they sum to the covered part, 256 inside the image), shifted back to keep the three inside. 1: done (t.first -1 when nothing is covered), 0: more than
-    // three samples, or fewer than three in all.
+    // shares rounded (they sum to 256), shifted back to keep the three inside. 1: done (t.first -1 when the
+    // pixel is outside), 0: more than three samples, or fewer than three in all.
     static int areaTap3(double t0, double t1, bool isV, int lw, int lh, rk::AreaTap& t) {
-        t.first = -1;
+        t = rk::AreaTap{-1, {0, 0, 0}, 0};  // (the table is reused: nothing left from an earlier image)
         double a = isV ? (1 - t0) * lh : t0 * lw, b = isV ? (1 - t1) * lh : t1 * lw;
         if (a > b) std::swap(a, b);
         const int lim = isV ? lh : lw;
-        const double len = b - a;
-        if (!(len > 0) || b <= 0 || a >= lim) return 1;
+        const double mid = (a + b) * 0.5;
+        if (!(b - a > 0) || !(mid >= 0 && mid < lim)) return 1;  // the pixel's centre outside the image
         a = std::max(a, 0.0);
         b = std::min(b, double(lim));
         if (b <= a) return 1;
+        const double len = b - a;
         int first = int(std::floor(a));
         const int last = std::min(lim - 1, std::max(first, int(std::ceil(b)) - 1));
         if (last - first >= 3) return 0;

@@ -224,21 +224,72 @@ FetchContent_Declare(liberation_fonts
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   SOURCE_SUBDIR do-not-add)
 FetchContent_MakeAvailable(liberation_fonts)
-# TeX Gyre Termes and Heros (GUST Font License, an LPPL 1.3c instance): substitutes shaped like Times and
-# Helvetica. Data only.
-FetchContent_Declare(tex_gyre_fonts
-  URL https://www.gust.org.pl/projects/e-foundry/tex-gyre/whole/tg2_501otf.zip
-  URL_HASH SHA256=d7f8be5317bec4e644cf16c5abf876abeeb83c43dbec0ccb4eee4516b73b1bbe
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
-  SOURCE_SUBDIR do-not-add)
-FetchContent_MakeAvailable(tex_gyre_fonts)
-# TeX Gyre Termes Math (GUST Font License): the mathematical symbols of a non-embedded Symbol font. Data only.
-FetchContent_Declare(tex_gyre_math
-  URL https://www.gust.org.pl/projects/e-foundry/tg-math/download/texgyretermes-math-1543.zip
-  URL_HASH SHA256=5875b39d3987cbe4258e5933a2292fbece870177053c5a8f495492769e2d4bb2
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
-  SOURCE_SUBDIR do-not-add)
-FetchContent_MakeAvailable(tex_gyre_math)
+# TeX Gyre Termes, Heros and Heros Cn (GUST Font License, an LPPL 1.3c instance): substitutes shaped like
+# Times and Helvetica; TeX Gyre Termes Math: the mathematical symbols of a non-embedded Symbol font. Data only.
+# Each file comes from CTAN, checked against its hash; if any is missing, from the foundry's archives.
+set(_tg_dir ${CMAKE_BINARY_DIR}/_deps/tex-gyre)
+set(_tg_files
+  texgyretermes-regular.otf cc3fe7c707b81428d23d54df3eadd9228a2bf6a4d43125d94df56f5f63134659
+  texgyretermes-bold.otf 2fb3e952065fa153c7e4e64e04b98b9d79225739b6025aa3f0f0782d299ff61e
+  texgyretermes-italic.otf 6dd103a1672e50568cd2f8a706ccd48443d44d7d073a59d2286f4e6f746575d6
+  texgyretermes-bolditalic.otf 1bf6af99cb0e26c12951317032d79b96ae009551e59ccf02a5b24f325ecfec87
+  texgyreheros-regular.otf 6ae1a09d5a940367b7aaaa91ee8bd8a2c333bfe193e7096e23f931357d62081f
+  texgyreheros-bold.otf b170162835f4efc288886dd4231406dc47e19b614cf4416836635599d44a7d60
+  texgyreheros-italic.otf 6473df7fa107b3fb4be38973710afe22b0640c2ac076d5337cf126bed9aa108c
+  texgyreheros-bolditalic.otf 166fc6d068d9c9974281555cb3d730365537a9b676ab269bb5163f5a75496505
+  texgyreheroscn-regular.otf 1ecf653e4245d8e95e913fa43e3cf7cc8f25e2ff03ba16df7db1a9e83a401a7a
+  texgyreheroscn-bold.otf ba3b1a5915994b4186d0debe81ed0a45f482fde1750a7bc59b4649f505e4c627
+  texgyreheroscn-italic.otf bbafd5028dd4631d5320ee8c3caafccf34548dff79496f5373596ef164ada288
+  texgyreheroscn-bolditalic.otf af68d9d2e51c756a7b3ea05bbfc8501d561cbab7efd1c57da4202daf92b693e9
+  texgyretermes-math.otf e5ce42b4fe826b7ea4c0874359decf0b294439355c511a4794107a9924e2cd5a)
+set(_tg_ok ON)
+set(_tg_paths)
+list(LENGTH _tg_files _tg_n)
+math(EXPR _tg_last "${_tg_n} - 1")
+foreach(_i RANGE 0 ${_tg_last} 2)
+  math(EXPR _j "${_i} + 1")
+  list(GET _tg_files ${_i} _f)
+  list(GET _tg_files ${_j} _h)
+  if(_f STREQUAL "texgyretermes-math.otf")
+    set(_u https://mirrors.ctan.org/fonts/tex-gyre-math/opentype/${_f})
+  else()
+    set(_u https://mirrors.ctan.org/fonts/tex-gyre/opentype/${_f})
+  endif()
+  set(_have "")
+  if(EXISTS ${_tg_dir}/${_f})
+    file(SHA256 ${_tg_dir}/${_f} _have)
+  endif()
+  if(NOT _have STREQUAL _h)
+    file(DOWNLOAD ${_u} ${_tg_dir}/${_f} TIMEOUT 120 INACTIVITY_TIMEOUT 30 STATUS _st)
+    list(GET _st 0 _code)
+    set(_have "")
+    if(_code EQUAL 0)
+      file(SHA256 ${_tg_dir}/${_f} _have)
+    endif()
+  endif()
+  if(_have STREQUAL _h)
+    list(APPEND _tg_paths ${_tg_dir}/${_f})
+  else()
+    set(_tg_ok OFF)
+  endif()
+endforeach()
+if(NOT _tg_ok)
+  message(STATUS "TeX Gyre from CTAN incomplete: using the foundry's archives")
+  FetchContent_Declare(tex_gyre_fonts
+    URL https://www.gust.org.pl/projects/e-foundry/tex-gyre/whole/tg2_501otf.zip
+    URL_HASH SHA256=d7f8be5317bec4e644cf16c5abf876abeeb83c43dbec0ccb4eee4516b73b1bbe
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    SOURCE_SUBDIR do-not-add)
+  FetchContent_MakeAvailable(tex_gyre_fonts)
+  FetchContent_Declare(tex_gyre_math
+    URL https://www.gust.org.pl/projects/e-foundry/tg-math/download/texgyretermes-math-1543.zip
+    URL_HASH SHA256=5875b39d3987cbe4258e5933a2292fbece870177053c5a8f495492769e2d4bb2
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    SOURCE_SUBDIR do-not-add)
+  FetchContent_MakeAvailable(tex_gyre_math)
+  file(GLOB _tg_paths ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
+    ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf ${tex_gyre_math_SOURCE_DIR}/opentype/texgyretermes-math.otf)
+endif()
 # Noto Sans Symbols 2 and Noto Sans Symbols (SIL OFL 1.1, one licence): the dingbats of a non-embedded
 # ZapfDingbats, the second for the few the first lacks. Data only.
 set(_noto_ofl https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl)
@@ -252,10 +303,8 @@ file(DOWNLOAD ${_noto_ofl}/notosanssymbols2/OFL.txt ${_noto_dir}/NotoSansSymbols
 # The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
 set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
 file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
-  ${tex_gyre_fonts_SOURCE_DIR}/texgyretermes-*.otf ${tex_gyre_fonts_SOURCE_DIR}/texgyreheros-*.otf
-  ${tex_gyre_fonts_SOURCE_DIR}/texgyreheroscn-*.otf ${_noto_dir}/NotoSansSymbols2-Regular.ttf
-  ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt
-  ${tex_gyre_math_SOURCE_DIR}/opentype/texgyretermes-math.otf)
+  ${_noto_dir}/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt)
+list(APPEND _subst_files ${_tg_paths})
 file(COPY ${_subst_files} DESTINATION ${_subst_dir})
 configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)
 set(LEYENDA_SUBSTITUTE_FONT_DIR ${_subst_dir} CACHE INTERNAL "")

@@ -800,9 +800,9 @@ static void fit_content(void) {
     }
     lp_page_close(pg);
     /* the content's corners on the page drawn 1000 px wide, rotated */
-    const int W = 1000;
+    const int fitW = 1000;
     double m[6], x0 = 1e300, y0 = 1e300, x1 = -1e300;
-    lp_fit_matrix(&b, W, 1, m);
+    lp_fit_matrix(&b, fitW, 1, m);
     for (int i = 0; i < 4; ++i) {
         const double x = cb[i & 1 ? 2 : 0], y = cb[i & 2 ? 3 : 1];
         const double px = m[0] * x + m[2] * y + m[4], py = m[1] * x + m[3] * y + m[5];
@@ -811,8 +811,8 @@ static void fit_content(void) {
     int ww, wh;
     window_px(&ww, &wh);
     const double pad = 8;
-    V.page_px = SDL_clamp(W * (ww - 2 * pad) / (x1 - x0), MIN_PAGE_PX, MAX_PAGE_PX);
-    const double k = V.page_px / W;
+    V.page_px = SDL_clamp(fitW * (ww - 2 * pad) / (x1 - x0), MIN_PAGE_PX, MAX_PAGE_PX);
+    const double k = V.page_px / fitW;
     V.ox = pad - x0 * k;
     V.oy = pad - y0 * k;
     V.fit = FIT_NONE;

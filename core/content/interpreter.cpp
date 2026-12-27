@@ -2838,14 +2838,20 @@ private:
             if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
                 bool isInt;
                 int64_t iv;
+                const uint8_t* const at = p;
                 double v = parseNumber(p, end, isInt, iv);
-                if (nops_ < 64) {
-                    ops_[nops_].k = 0;
-                    ops_[nops_].s = {};
-                    ops_[nops_].n = v;
-                    ++nops_;
+                // A number run into other characters ("1.2.3", "12l"): one token, an unknown operator (below).
+                if (malformedNumber(at, p, end)) [[unlikely]] {
+                    p = at;
+                } else {
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 0;
+                        ops_[nops_].s = {};
+                        ops_[nops_].n = v;
+                        ++nops_;
+                    }
+                    continue;
                 }
-                continue;
             }
             switch (ch) {
                 case '/': {

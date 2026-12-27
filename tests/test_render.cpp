@@ -2391,6 +2391,20 @@ TEST_CASE("render: a Separation whose alternate is its colorant's name takes the
     CHECK(B(cmyk) - R(cmyk) > 80);
 }
 
+TEST_CASE("render: a number run into other characters is one bad token, which drops the operands before it") {
+    // Each damaged line would end near the bottom left corner if read as numbers.
+    for (const char* bad : {"2 2.5.5 l", "2 3l 2 l", "4 2.5 2.5.5 l"}) {
+        Rendered r = render(onePage("4 w 10 50 m 90 50 l " + std::string(bad) + " 90 90 l S"));
+        CHECK(r.ok);
+        CHECK(R(r.at(50, 50)) < 64);  // the line before
+        CHECK(R(r.at(90, 30)) < 64);  // the one after, from where the path was
+        int stray = 0;
+        for (int y = 60; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) stray += R(r.at(x, y)) < 128;
+        CHECK(stray == 0);
+    }
+}
+
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
     // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
     // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the
@@ -2996,8 +3010,8 @@ TEST_CASE("render: a glyph reaching far beyond an em from its origin is drawn wh
 
 TEST_CASE("render: malformed operands skip their operator") {
     // c with two numbers is skipped (no curve to the origin); m with four uses the last two; "0.5.9" is one
-    // malformed number (0.5), not two operands for the next operator.
-    Rendered r = render(onePage("0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
+    // malformed token, not two operands for the next operator: the g it precedes is skipped.
+    Rendered r = render(onePage("0.5 g 0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
                                 "0 1 0 rg 0 0 1 RG 20 20 m 1 2 3 4 5 6 7 8 30 30 l 40 x 20 l S"));
     CHECK(r.ok);
     CHECK(near(r.at(50, 25), 128, 128, 128, 3));   // the grey rectangle

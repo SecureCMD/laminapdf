@@ -341,6 +341,28 @@ public final class Page: @unchecked Sendable {
         return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
     }
 
+    /// The page fitted to its content, for a view to show as a crop (`View.setCrops`): on a scanned page, the box
+    /// of what is printed or written on it, leaving out the scanner's borders and whatever else touches the page's
+    /// edge, punch holes and the shadow of the spine; other pages as `contentBox` finds them. Page units; the whole
+    /// crop box when the page shows nothing.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at; at most 4096 pixels a side.
+    ///   - minSize: page units: rows and columns with less ink count as margin.
+    ///   - margin: page units added around the content, within the crop box.
+    public func scanCrop(resolution: Double = 1.5, minSize: Double = 2, margin: Double = 12,
+                         cancel: CancelToken? = nil) throws -> PageRect {
+        var o = scanCropOptions(resolution: resolution, minSize: minSize, margin: margin)
+        let page = try handle.get()
+        var r = [Double](repeating: 0, count: 4)
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = r.withUnsafeMutableBufferPointer { lp_page_scan_crop(page, &o, $0.baseAddress!) }
+            o.cancel = nil
+            try check(status)
+        }
+        return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
+    }
+
     /// The lines and words of text the page shows as it is drawn, found from its shapes without recognising them:
     /// for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
     /// drawn (with its rotation), slanted by at most about 14 degrees. Page units.
@@ -447,4 +469,13 @@ extension ImageTextLines {
         }
         self.init(lines: lines, words: words)
     }
+}
+
+func scanCropOptions(resolution: Double, minSize: Double, margin: Double) -> lp_scan_crop_options {
+    var o = lp_scan_crop_options()
+    lp_scan_crop_options_init(&o)
+    o.resolution = resolution
+    o.min_size = minSize
+    o.margin = margin
+    return o
 }

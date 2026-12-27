@@ -48,6 +48,7 @@
 #include "nav/markup.h"
 #include "nav/xml.h"
 #include "scan/clean.h"
+#include "scan/crop.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -1999,6 +2000,145 @@ lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options*
     out[2] = std::min(b.x1, b.x0 + (c1 + 1) / r);
     out[1] = std::max(b.y0, b.y1 - (r1 + 1) / r);
     out[3] = std::min(b.y1, b.y1 - r0 / r);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_scan_crop_options_init(lp_scan_crop_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 1.5;
+    o->min_size = 2;
+    o->margin = 12;
+}
+
+extern "C++" {
+namespace {
+
+// The content box of a page in page units (crop box when none, flagged by 'found'), without the margin.
+lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, double out[4], bool& found) {
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return fail(LP_ERR_ARGUMENT, "no page box");
+    out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    found = false;
+    if (!isScan(page)) {
+        lp_content_box_options co;
+        lp_content_box_options_init(&co);
+        co.resolution = o->resolution;
+        co.min_size = o->min_size;
+        co.cancel = o->cancel;
+        double c[4];
+        if (lp_status st = lp_page_content_box(page, &co, c); st != LP_OK) return st;
+        if (c[2] > c[0] && c[3] > c[1]) std::copy(c, c + 4, out), found = true;
+        return LP_OK;
+    }
+    const bool turned = b.rotate % 180 != 0;
+    const double across = turned ? b.y1 - b.y0 : b.x1 - b.x0, down = turned ? b.x1 - b.x0 : b.y1 - b.y0;
+    if (!(across > 0 && down > 0)) return LP_OK;
+    const double r = std::min(o->resolution, 4096 / std::max(across, down));
+    const int w = std::max(1, int(std::ceil(across * r)));
+    double m[6];
+    const int h = lp_region_matrix(&b, b.x0, b.y0, b.x1, b.y1, w, m);
+    if (h <= 0) return LP_OK;
+    std::vector<uint32_t> px(size_t(w) * size_t(h), 0xffffffffu), bw(px.size());
+    lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.cancel = o->cancel;
+    if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+    leyenda::scan::cleanBW(px.data(), w, h, w, 0, r, bw.data(), w);
+    std::vector<unsigned char> ink(px.size());
+    for (size_t i = 0; i < px.size(); ++i) ink[i] = (bw[i] & 0xff) == 0;
+    int box[4];
+    if (!leyenda::scan::scanContent(ink.data(), w, h, r, o->min_size, box)) return LP_OK;
+    // pixels back to page units: the box of the mapped corners
+    const double det = m[0] * m[3] - m[1] * m[2];
+    if (!(std::fabs(det) > 0)) return LP_OK;
+    const double ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int k = 0; k < 4; ++k) {
+        const double X = (k & 1 ? box[2] : box[0]) - m[4], Y = (k & 2 ? box[3] : box[1]) - m[5];
+        const double u = ia * X + ic * Y, v = ib * X + id * Y;
+        x0 = std::min(x0, u), y0 = std::min(y0, v), x1 = std::max(x1, u), y1 = std::max(y1, v);
+    }
+    out[0] = std::max(b.x0, x0), out[1] = std::max(b.y0, y0), out[2] = std::min(b.x1, x1), out[3] = std::min(b.y1, y1);
+    found = out[2] > out[0] && out[3] > out[1];
+    if (!found) out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    return LP_OK;
+}
+
+bool scanCropValid(const lp_scan_crop_options* o) {
+    return o->resolution > 0 && std::isfinite(o->resolution) && o->min_size >= 0 && std::isfinite(o->min_size) &&
+           o->margin >= 0 && std::isfinite(o->margin);
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_page_scan_crop(const lp_page* page, const lp_scan_crop_options* o, double out[4]) {
+    lp_scan_crop_options def;
+    lp_scan_crop_options_init(&def);
+    if (!o) o = &def;
+    if (!page || !out || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!scanCropValid(o)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0, min_size and margin >= 0");
+    LP_GUARD_BEGIN
+    bool found = false;
+    if (lp_status st = scanContentOf(page, o, out, found); st != LP_OK) return st;
+    if (found) {
+        const double* bx = page->pd.box;
+        out[0] = std::max(bx[0], out[0] - o->margin), out[1] = std::max(bx[1], out[1] - o->margin);
+        out[2] = std::min(bx[2], out[2] + o->margin), out[3] = std::min(bx[3], out[3] + o->margin);
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_scan_crop_options* o, double* out) {
+    lp_scan_crop_options def;
+    lp_scan_crop_options_init(&def);
+    if (!o) o = &def;
+    if (!d || !out || count <= 0 || first < 0 || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or empty range");
+    if (!scanCropValid(o)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0, min_size and margin >= 0");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    d->doc->completePages();
+    if (size_t(first) + size_t(count) > d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page range out of range");
+    struct One {
+        double c[4], box[4];
+        bool found;
+    };
+    std::vector<One> pages(static_cast<size_t>(count));
+    double cw = 0, ch = 0;
+    for (int i = 0; i < count; ++i) {
+        lp_load_options lo;
+        lp_load_options_init(&lo);
+        lo.text = 0;
+        lo.cancel = o->cancel;
+        lp_page* pg = nullptr;
+        if (lp_status st = lp_page_load(d, first + i, &lo, &pg); st != LP_OK) return st;
+        std::unique_ptr<lp_page, void (*)(lp_page*)> hold(pg, lp_page_close);
+        One& p = pages[size_t(i)];
+        if (lp_status st = scanContentOf(pg, o, p.c, p.found); st != LP_OK) return st;
+        std::copy(pg->pd.box, pg->pd.box + 4, p.box);
+        if (p.found) cw = std::max(cw, p.c[2] - p.c[0]), ch = std::max(ch, p.c[3] - p.c[1]);
+    }
+    const double W = cw + 2 * o->margin, H = ch + 2 * o->margin;
+    for (int i = 0; i < count; ++i) {
+        const One& p = pages[size_t(i)];
+        double* r = out + 4 * i;
+        if (!p.found) {
+            std::copy(p.box, p.box + 4, r);
+            continue;
+        }
+        // centred across, tops lined up; moved back inside the crop box, cut only if larger than it
+        double x0 = 0.5 * (p.c[0] + p.c[2]) - 0.5 * W, y1 = p.c[3] + o->margin;
+        x0 = std::min(x0, p.box[2] - W), x0 = std::max(x0, p.box[0]);
+        y1 = std::max(y1, p.box[1] + H), y1 = std::min(y1, p.box[3]);
+        r[0] = x0, r[2] = std::min(p.box[2], x0 + W), r[3] = y1, r[1] = std::max(p.box[1], y1 - H);
+    }
     return LP_OK;
     LP_GUARD_END
 }

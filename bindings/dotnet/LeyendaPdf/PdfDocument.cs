@@ -372,6 +372,32 @@ public sealed class PdfDocument : IDisposable
         return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
     }
 
+    /// <summary>
+    /// Crops of the same size for <paramref name="count"/> pages from <paramref name="first"/>, as
+    /// <see cref="PdfPage.ScanCrop"/> finds them, for the pages of a book: the largest content plus the margins, each
+    /// placed around its page's content with the tops lined up, and kept within its crop box. Pages that show nothing
+    /// get their whole crop box.
+    /// </summary>
+    /// <exception cref="LeyendaException">An empty or out-of-range page range, or options out of range
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe PageRect[] ScanCrops(int first, int count, double resolution = 1.5, double minSize = 2, double margin = 12,
+                                       CancelToken? cancel = null)
+    {
+        if (count <= 0 || count > int.MaxValue / 4)
+            throw new LeyendaException(Status.Argument, "count out of range");
+        ScanCropOptionsNative o = PdfPage.ScanCropOptions(resolution, minSize, margin);
+        var r = new double[count * 4];
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            fixed (double* p = r) LeyendaException.Check(Native.lp_document_scan_crops(Handle, first, count, ref o, p));
+        }
+        GC.KeepAlive(this);
+        var crops = new PageRect[count];
+        for (int i = 0; i < count; ++i) crops[i] = new PageRect(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+        return crops;
+    }
+
     /// <summary>The size in pixels of the thumbnail image the file stores for a page, without loading the page;
     /// null when the page stores none.</summary>
     public (int Width, int Height)? ThumbnailSize(int index)

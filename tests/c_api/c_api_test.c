@@ -333,6 +333,16 @@ int main(void) {
             CHECK(lp_page_scan_skew(page, &skew) == LP_OK && skew == 0);
             CHECK(lp_page_scan_skew(page, NULL) == LP_ERR_ARGUMENT);
             lp_clean_scan_options_init(&cs);
+            {
+                lp_scan_crop_options so;
+                double sc[4];
+                lp_scan_crop_options_init(&so);
+                CHECK(so.resolution == 1.5 && so.margin == 12 && so.min_size == 2);
+                CHECK(lp_page_scan_crop(page, NULL, sc) == LP_OK && sc[2] > sc[0] && sc[3] > sc[1]);
+                CHECK(lp_document_scan_crops(doc, 0, 1, &so, sc) == LP_OK && sc[2] > sc[0]);
+                CHECK(lp_document_scan_crops(doc, 0, 0, &so, sc) == LP_ERR_ARGUMENT);
+                CHECK(lp_view_set_crops(NULL, sc, 1) == LP_ERR_ARGUMENT);
+            }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }
         {   /* content box: the red half */

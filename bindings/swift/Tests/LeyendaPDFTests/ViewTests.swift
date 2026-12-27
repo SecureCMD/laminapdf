@@ -50,6 +50,15 @@ final class ViewTests: XCTestCase {
         return view
     }
 
+    func testViewCrops() throws {
+        let context = try Context()
+        let document = try Document(context: context, data: Self.pdf)
+        let view = try makeView(document)
+        try view.setCrops([])
+        try view.setCrops([PageRect(x0: 100, y0: 100, x1: 500, y1: 700), nil])
+        try settle(view, Viewport(x: 0, y: 0, width: 300, height: 820, scale: 1))
+    }
+
     func testViewSettles() throws {
         let context = try Context()
         let document = try Document(context: context, data: Self.pdf)

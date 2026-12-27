@@ -257,6 +257,24 @@ class View private constructor(handle: Long) : NativeObject(handle, "View") {
     }
 
     /**
+     * Pages shown cropped: page i shows the region [boxes] holds for it (page units, for example from
+     * [Document.scanCrops]) stretched to its layout rectangle, which should have the region's proportions; null,
+     * and pages from boxes.size on, show their whole crop box. Tiles of pages whose region changed are evicted.
+     */
+    fun setCrops(boxes: List<PageRect?>) {
+        val flat = DoubleArray(boxes.size * 4)
+        boxes.forEachIndexed { i, b ->
+            if (b != null) {
+                flat[4 * i] = b.x0
+                flat[4 * i + 1] = b.y0
+                flat[4 * i + 2] = b.x1
+                flat[4 * i + 3] = b.y1
+            }
+        }
+        call { Native.viewSetCrops(it, flat) }
+    }
+
+    /**
      * How pages are drawn: [RenderOptions.background], thinLines, layers, looks, paper, textDarken, contrast,
      * levels and dither; the other options are the view's. A change evicts every tile. [RenderOptions.layers] are
      * kept open until the view is closed; after changing their state, call setRender again.

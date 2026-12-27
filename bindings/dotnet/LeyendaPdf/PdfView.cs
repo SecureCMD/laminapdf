@@ -302,6 +302,27 @@ public sealed class PdfView : IDisposable
         }
     }
 
+    /// <summary>Pages shown cropped: page i shows the region <c>boxes[i]</c> (page units, for example from
+    /// <see cref="PdfDocument.ScanCrops"/>) stretched to its layout rectangle, which should have the region's
+    /// proportions; null, and pages from <c>boxes.Length</c> on, show their whole crop box. Tiles of pages whose region
+    /// changed are evicted.</summary>
+    public unsafe void SetCrops(ReadOnlySpan<PageRect?> boxes)
+    {
+        var flat = new double[checked(boxes.Length * 4)];
+        for (int i = 0; i < boxes.Length; ++i)
+        {
+            if (boxes[i] is not { } b) continue;
+            flat[4 * i] = b.X0;
+            flat[4 * i + 1] = b.Y0;
+            flat[4 * i + 2] = b.X1;
+            flat[4 * i + 3] = b.Y1;
+        }
+        lock (gate)
+        {
+            fixed (double* p = flat) LeyendaException.Check(Native.lp_view_set_crops(handle, p, boxes.Length));
+        }
+    }
+
     /// <summary>How pages are drawn: the background and the options' layers, thin lines and look. The view chooses the
     /// threads and the dither origin itself. A change evicts every tile. The layers are used as they change, until another
     /// call replaces them.</summary>

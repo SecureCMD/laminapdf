@@ -873,6 +873,21 @@ else
     using (PdfPage empty = doc.LoadPage(1))
         Check(empty.ContentBox() is null);
 }
+// ---- scan crops
+{
+    using var doc = PdfDocument.Open(ctx, tmp);
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        PageBox b = page.Box;
+        PageRect c = page.ScanCrop();
+        Check(c.X1 > c.X0 && c.Y1 > c.Y0 && c.X0 >= b.X0 && c.Y0 >= b.Y0 && c.X1 <= b.X1 && c.Y1 <= b.Y1, $"{c} {b}");
+        Check(Throws<LeyendaException>(() => page.ScanCrop(margin: -1))?.Status == Status.Argument);
+    }
+    PageRect[] crops = doc.ScanCrops(0, 1);
+    Check(crops.Length == 1 && crops[0].X1 > crops[0].X0 && crops[0].Y1 > crops[0].Y0);
+    Check(Throws<LeyendaException>(() => doc.ScanCrops(0, 0))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.ScanCrops(0, doc.PageCount + 1))?.Status == Status.Argument);
+}
 
 // ---- measurement
 {
@@ -1598,6 +1613,7 @@ else
         doc.Dispose();  // the view keeps the document open
         Check(view.Document == doc);
         view.SetLayout(layout);
+        view.SetCrops([]);
         view.SetRender(0xFFFFFFFF, new RenderOptions());
         view.Update(viewport);
         var (held, list) = Settle(view, signal);

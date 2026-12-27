@@ -190,6 +190,10 @@ internal object Native {
     @JvmStatic external fun linesData(handle: Long): DoubleArray
     @JvmStatic external fun linesClose(handle: Long)
     @JvmStatic external fun pageScanSkew(handle: Long): Double
+    @JvmStatic external fun pageScanCrop(handle: Long, resolution: Double, minSize: Double, margin: Double, cancel: Long, out: DoubleArray)
+    @JvmStatic external fun documentScanCrops(
+        handle: Long, first: Int, count: Int, resolution: Double, minSize: Double, margin: Double, cancel: Long,
+    ): DoubleArray
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int
@@ -232,6 +236,7 @@ internal object Native {
     ): Long
     @JvmStatic external fun viewDestroy(handle: Long)
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
+    @JvmStatic external fun viewSetCrops(handle: Long, boxes: DoubleArray)
     @JvmStatic external fun viewSetRender(
         handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
     )

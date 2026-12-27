@@ -281,6 +281,20 @@ final class LeyendaPDFTests: XCTestCase {
         assertThrows(.argument) { try page.renderRegion(x0: 10, y0: 10, x1: 10, y1: 50, width: 80) }
     }
 
+    func testScanCrop() throws {
+        let page = try document.page(0)
+        let b = page.box
+        let crop = try page.scanCrop()
+        XCTAssertTrue(crop.x1 > crop.x0 && crop.y1 > crop.y0)
+        XCTAssertTrue(crop.x0 >= b.x0 && crop.y0 >= b.y0 && crop.x1 <= b.x1 && crop.y1 <= b.y1, "\(crop)")
+        assertThrows(.argument) { try page.scanCrop(margin: -1) }
+        let crops = try document.scanCrops(first: 0, count: 1)
+        XCTAssertEqual(crops.count, 1)
+        XCTAssertTrue(crops[0].width > 0 && crops[0].height > 0)
+        assertThrows(.argument) { try document.scanCrops(first: 0, count: 0) }
+        assertThrows(.argument) { try document.scanCrops(first: 1, count: 5) }
+    }
+
     func testCleanScan() throws {
         let page = try document.page(0)
         XCTAssertEqual(try page.scanSkew, 0)

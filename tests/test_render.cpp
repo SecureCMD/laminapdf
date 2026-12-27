@@ -2454,6 +2454,31 @@ TEST_CASE("render: substitutes for standard fonts keep their glyphs' widths, oth
     CHECK(inkWidth("FooSans", 300) < 2 * 12 + 22);  // fitted: half as wide at most
 }
 
+TEST_CASE("render: text outlines stroked under a pixel wide take their share of one") {
+    // Black text filled, then its outline stroked in white (Tr 1) at width w: ink left inside the glyphs.
+    auto ink = [](const std::string& tr, const std::string& w, bool full) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage("BT /F1 14 Tf 0 g 5 40 Td (mmmm) Tj " + tr + " Tr 1 G " + w + " w 0 0 Td (mmmm) Tj ET",
+                                    "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"}),
+                            rs);
+        CHECK(r.ok);
+        long sum = 0;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) sum += 255 - R(r.at(x, y));
+        return sum;
+    };
+    for (bool full : {true, false}) {
+        const long filled = ink("3", "1", full);  // the second run invisible
+        CHECK(filled > 0);
+        CHECK(ink("1", "0", full) == filled);           // width 0 on glyphs: nothing
+        CHECK(ink("1", "0.1", full) > filled * 3 / 4);  // a tenth of a pixel: a tenth of one pixel's cover
+        CHECK(ink("1", "0.1", full) < filled);
+        CHECK(ink("1", "3", full) < filled / 4);        // wide enough to cover the strokes
+    }
+}
+
 TEST_CASE("render: image masks under a pixel across keep one pixel") {
     // A 1 x 1 stencil stretched into a rule 0.4 px tall (device rows 49.0 to 49.4: no pixel centre inside), and
     // turned into a column 0.4 px wide, upside down as TeX draws its rules.

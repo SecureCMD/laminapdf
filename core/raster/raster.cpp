@@ -1452,10 +1452,17 @@ private:
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
-            float hw = 0.5f * vpx_;
+            float hw = 0.5f * vpx_, thinAlpha = 1.f;
             if (isStroke) {
+                // Outlines stroked thinner than a pixel: one pixel with alpha in proportion to the width (none
+                // for width 0), as glyphs are small enough that an opaque pixel would eat their shapes.
                 float wdev = p.width * float(M.scale());
                 if (wdev >= vpx_) hw = wdev * 0.5f;
+                else thinAlpha = std::max(wdev, 0.f) / vpx_;
+                if (thinAlpha <= 0.f) {
+                    sampling_ = combining_ = false;
+                    return;
+                }
             }
             for (uint32_t i = 0; i < n; ++i) {
                 float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
@@ -1486,7 +1493,7 @@ private:
             }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
-            composite(false, isStroke ? p.stroke : p.fill, 1.f);
+            composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
             sampling_ = combining_ = false;
             shade_ = nullptr;
         };

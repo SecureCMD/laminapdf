@@ -605,6 +605,15 @@ private:
             A.d = bh > 1e-9 ? (rect[3] - rect[1]) / bh : 1;
             A.e = rect[0] - tb[0] * A.a;
             A.f = rect[1] - tb[1] * A.d;
+            // NoRotate on a turned page: the page's turn undone about the Rect's upper-left corner (12.5.3).
+            int flags = 0;
+            if (const Obj* f = ad->get("F")) flags = toInt(doc_.resolve(*f).num());
+            if (const int rot = ((pg.rotate % 360) + 360) % 360 / 90 * 90; rot && (flags & 16)) {
+                const double cs = rot == 180 ? -1 : 0, sn = rot == 90 ? 1 : rot == 270 ? -1 : 0;  // counter-clockwise
+                const double px = rect[0], py = rect[3];
+                const Mat R{cs, sn, -sn, cs, px - cs * px + sn * py, py - sn * px - cs * py};
+                A = A.mul(R);
+            }
             Ctx c;
             c.dl = 0;
             c.res = pg.resources;

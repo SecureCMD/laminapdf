@@ -854,6 +854,28 @@ TEST_CASE("render: XFA documents show their static fallback") {
     }
 }
 
+TEST_CASE("render: NoRotate annotations stay upright on turned pages, about their upper-left corner") {
+    for (int flags : {16, 0}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add("<< /Type /Annot /Subtype /Square /F " + std::to_string(flags) +
+              " /Rect [10 20 50 30] /AP << /N 6 0 R >> >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 10]", "1 0 0 rg 0 0 40 10 re f"));
+        const Rendered r = render(b.build());
+        CHECK(r.ok);
+        int x0 = 100, y0 = 100, x1 = -1, y1 = -1;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x)
+                if (R(r.at(x, y)) > 200 && G(r.at(x, y)) < 60) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        // The Rect's upper-left corner (10, 30) is at (30, 10) on the turned page.
+        if (flags) CHECK((x0 == 30 && y0 == 10 && x1 == 69 && y1 == 19));  // 40 across, 10 down
+        else CHECK((x0 == 20 && y0 == 10 && x1 == 29 && y1 == 49));        // turned with the page
+    }
+}
+
 namespace {
 
 // A page drawn as separations (overprint simulated), 100 x 100 px, y down.

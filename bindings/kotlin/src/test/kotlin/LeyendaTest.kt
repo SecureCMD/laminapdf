@@ -39,6 +39,7 @@ import com.securecmd.leyendapdf.InkShape
 import com.securecmd.leyendapdf.InkShapeKind
 import com.securecmd.leyendapdf.InkStroke
 import com.securecmd.leyendapdf.InkStyle
+import com.securecmd.leyendapdf.InkWord
 import com.securecmd.leyendapdf.LeyendaException
 import com.securecmd.leyendapdf.LeyendaPdf
 import com.securecmd.leyendapdf.Layers
@@ -2278,6 +2279,28 @@ private fun testErasers(ctx: Context) {
     check(!InkStroke.isScribble(floatArrayOf(0f, 0f, 40f, 0f)), "a line is not a scribble")
 }
 
+private fun testInkText(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f))))
+        fun quad(x: Double) = Quad(x, 410.0, x + 50, 410.0, x, 390.0, x + 50, 390.0)
+        doc.setInkText(0, id, listOf(InkWord("Café", quad(100.0)), InkWord("con", quad(160.0)),
+            InkWord("leche", quad(220.0))))
+        val a = annotsOf(doc, 0)[0]
+        check(a.contents == "Café con leche", "ink text is the comment: ${a.contents}")
+        check(a.inkWords.size == 3 && a.inkWords[2] == InkWord("leche", quad(220.0)), "ink words: ${a.inkWords}")
+        doc.loadPage(0).use { page ->
+            val found = page.findInInk("cafe con")
+            check(found.size == 1 && found[0].annotation == 0 && found[0].firstWord == 0 && found[0].wordCount == 2,
+                "found in ink: $found")
+            check(page.findInInk("cafe", SearchOptions(matchDiacritics = true)).isEmpty(), "diacritics kept apart")
+        }
+        doc.setInkText(0, id, emptyList())
+        check(doc.loadPage(0).use { it.findInInk("cafe con") }.isEmpty(), "ink text cleared")
+        val sq = doc.addMarkup(0, Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0))
+        expectStatus(Status.ARGUMENT, "ink text on a square") { doc.setInkText(0, sq, listOf(InkWord("x", quad(100.0)))) }
+    }
+}
+
 private fun testInkShapes(ctx: Context) {
     val line = InkShape.fit(listOf(InkStroke(floatArrayOf(10f, 10f, 50f, 30f, 90f, 50f))))
     check(line?.kind == InkShapeKind.LINE && line.points.size == 4, "straight stroke is a line: $line")
@@ -2632,6 +2655,7 @@ fun main(args: Array<String>) {
             testAnnotationGeometry(ctx)
             testErasers(ctx)
             testInkShapes(ctx)
+            testInkText(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

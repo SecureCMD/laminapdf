@@ -481,6 +481,25 @@ extension Document {
         return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
+    /// Stores the words a recogniser read in the ink annotation `id` of page `page`, replacing earlier ones, as its
+    /// comment and searchable words (`Annotations.find`); an empty list takes them away. A comment that did not
+    /// come from here is kept. One undo step. Throws `.argument` when the annotation is not ink.
+    public func setInkText(page: Int, id: String, words: [InkWord]) throws {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        let n = try cInt(words.count, "words")
+        try withCStrings(words.map(\.text)) { texts in
+            var w0 = lp_ink_word()
+            lp_ink_word_init(&w0)
+            var cw = [lp_ink_word](repeating: w0, count: words.count)
+            for i in words.indices {
+                cw[i].text = texts[i]
+                cw[i].quad = words[i].quad.c
+            }
+            try check(lp_document_set_ink_text(d, p, id, cw, n))
+        }
+    }
+
     /// Adds `shape` to page `page` as the markup that stores it: a line with its arrow heads, a square or circle when
     /// level, otherwise a polygon or polyline; nil `color`, `width` and `opacity` take the line markup's defaults.
     /// Returns its id (`Annotation.name`).

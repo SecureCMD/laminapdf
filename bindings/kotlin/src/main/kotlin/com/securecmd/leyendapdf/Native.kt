@@ -134,6 +134,12 @@ internal object Native {
     @JvmStatic external fun documentRestyleAnnots(
         handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,
     )
+    @JvmStatic external fun documentSetInkText(
+        handle: Long, page: Int, id: ByteArray, texts: Array<ByteArray>, quads: DoubleArray,
+    )
+    @JvmStatic external fun pageAnnotsFind(
+        handle: Long, query: ByteArray, matchCase: Boolean, matchDiacritics: Boolean, wholeWord: Boolean,
+    ): DoubleArray
     @JvmStatic external fun pageAnnotsLasso(handle: Long, polygon: DoubleArray, fraction: Double): IntArray
     @JvmStatic external fun textLasso(handle: Long, polygon: DoubleArray): IntArray
     @JvmStatic external fun documentAddMarkup(

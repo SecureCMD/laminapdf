@@ -652,6 +652,23 @@ internal unsafe struct InkStrokeNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct InkWordNative
+{
+    public uint size;
+    public byte* text;
+    public QuadNative quad;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct InkMatchNative
+{
+    public uint size;
+    public int annot;
+    public int first_word, word_count;
+    public QuadNative quad;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ShapeNative
 {
     public uint size;
@@ -1152,6 +1169,13 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_delete_annot(DocumentHandle doc, int page, string id);
     [LibraryImport(Lib)] internal static partial void lp_markup_init(ref MarkupNative markup, int kind);
     [LibraryImport(Lib)] internal static partial void lp_shape_init(ref ShapeNative shape);
+    [LibraryImport(Lib)] internal static partial void lp_ink_word_init(ref InkWordNative word);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_set_ink_text(DocumentHandle doc, int page, string id, InkWordNative* words, int count);
+    [LibraryImport(Lib)] internal static partial int lp_annots_ink_words(AnnotsHandle annots, int index, InkWordNative* words, int cap);
+    [LibraryImport(Lib)] internal static partial void lp_ink_match_init(ref InkMatchNative match);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int lp_annots_find(AnnotsHandle annots, string query, ref SearchOptionsNative options, InkMatchNative* matches, int cap);
     [LibraryImport(Lib)]
     internal static partial Status lp_fit_shape(InkStrokeNative* strokes, int count, double tolerance, ref ShapeNative shape);
     [LibraryImport(Lib)] internal static partial Status lp_shape_markup(ShapeNative* shape, ref MarkupNative markup);
@@ -1370,6 +1394,8 @@ internal static unsafe partial class Native
         Probe<InkStyleNative>(&lp_ink_style_init, nameof(InkStyleNative), bad);
         Probe<MarkupNative>(&MarkupInit, nameof(MarkupNative), bad);
         Probe<ShapeNative>(&lp_shape_init, nameof(ShapeNative), bad);
+        Probe<InkWordNative>(&lp_ink_word_init, nameof(InkWordNative), bad);
+        Probe<InkMatchNative>(&lp_ink_match_init, nameof(InkMatchNative), bad);
         Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);
         Probe<FontNative>(&lp_font_init, nameof(FontNative), bad);
         Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);

@@ -620,6 +620,20 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         return withHandle { Native.pageAnnotsLasso(it, polygon, fraction) }.toList()
     }
 
+    /**
+     * The matches of [query] in the handwritten notes of the page ([Annotation.inkWords]), in annotation and word
+     * order, matched as text search matches.
+     */
+    fun findInInk(query: String, options: SearchOptions = SearchOptions()): List<InkMatch> {
+        val q = query.cString()
+        val v = withHandle { Native.pageAnnotsFind(it, q, options.matchCase, options.matchDiacritics, options.wholeWord) }
+        return List(v.size / 11) {
+            val d = 11 * it
+            InkMatch(v[d].toInt(), v[d + 1].toInt(), v[d + 2].toInt(),
+                Quad(v[d + 3], v[d + 4], v[d + 5], v[d + 6], v[d + 7], v[d + 8], v[d + 9], v[d + 10]))
+        }
+    }
+
     /** Every annotation as data, in drawing order, whatever the page was loaded to draw. */
     fun annotations(): List<Annotation> = withHandle { Native.pageAnnots(it) }.list { annotation() }
 

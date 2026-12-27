@@ -37,6 +37,8 @@ struct AnnotInfo {
     float opacity = 1;
     std::vector<double> quads;  // /QuadPoints, 8 numbers per quadrilateral
     std::vector<double> points; // x, y pairs: an ink's strokes (/InkList), a line's ends (/L), vertices (/Vertices)
+    std::vector<std::string> inkWords;  // handwriting read by the app's recogniser (/LPInkWords)
+    std::vector<double> inkQuads;       // 8 numbers per word
     bool hasFile = false;  // a file attachment annotation
     EmbeddedFile file;
     std::string layer;     // the /Name of its optional content group (/OC); empty when none

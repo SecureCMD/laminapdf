@@ -1345,6 +1345,36 @@ LP_API lp_status lp_fit_shape(const lp_ink_stroke* strokes, int count, double to
    Square or Circle when level, otherwise a Polygon or PolyLine. markup->points points into shape. */
 LP_API lp_status lp_shape_markup(const lp_shape* shape, lp_markup* markup);
 
+/* Handwritten notes made searchable: the text the app's recogniser read in an ink annotation, stored with it (as
+   its comment, /Contents, and each word's place in a private entry), and found by lp_annots_find. */
+typedef struct lp_ink_word {
+    uint32_t size;
+    const char* text;        /* UTF-8; copied when stored                                                    */
+    lp_quad quad;            /* where the word lies, page units, as lp_text gives quads                     */
+} lp_ink_word;
+
+LP_API void lp_ink_word_init(lp_ink_word* word);
+/* Stores the recognised words of an ink annotation, replacing earlier ones; count 0 takes them away. A comment
+   the annotation had that did not come from here is kept. One undo step. */
+LP_API lp_status lp_document_set_ink_text(lp_document* doc, int page, const char* id, const lp_ink_word* words,
+                                          int count);
+/* The recognised words of annotation 'index': writes the first cap to out (text valid while annots is open);
+   returns how many it has. */
+LP_API int lp_annots_ink_words(const lp_annots* annots, int index, lp_ink_word* out, int cap);
+
+typedef struct lp_ink_match {
+    uint32_t size;
+    int annot;               /* lp_annots index                                                              */
+    int first_word, word_count; /* the words it covers (lp_annots_ink_words)                                 */
+    lp_quad quad;            /* covering those words                                                          */
+} lp_ink_match;
+
+LP_API void lp_ink_match_init(lp_ink_match* match);
+/* Matches of query (UTF-8, as lp_text_find matches) in the handwritten notes of the page, in annotation and word
+   order: writes the first cap to out; returns how many there are. options may be NULL. */
+LP_API int lp_annots_find(const lp_annots* annots, const char* query, const lp_search_options* options,
+                          lp_ink_match* out, int cap);
+
 /* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
    RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they
    are. */

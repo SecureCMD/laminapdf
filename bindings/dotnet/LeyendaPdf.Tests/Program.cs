@@ -902,6 +902,33 @@ else
     for (int i = 0; i < 10; ++i) (zigzag[2 * i], zigzag[2 * i + 1]) = (i % 2 * 40, i);
     Check(InkStroke.IsScribble(zigzag) && !InkStroke.IsScribble([0, 0, 40, 0]));
 }
+// ---- ink text
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400 })]);
+    static Quad At(double x) => new(x, 410, x + 50, 410, x, 390, x + 50, 390);
+    doc.SetInkText(0, id, [new InkWord("Café", At(100)), new InkWord("con", At(160)), new InkWord("leche", At(220))]);
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+    {
+        Check(list[0].Contents == "Café con leche");
+        Check(list[0].InkWords.Count == 3 && list[0].InkWords[2] == new InkWord("leche", At(220)));
+        var found = list.Find("cafe con");
+        Check(found.Count == 1 && found[0].Annotation == 0 && found[0].FirstWord == 0 && found[0].WordCount == 2);
+        Check(list.Find("cafe", new SearchOptions { MatchDiacritics = true }).Count == 0);
+    }
+    doc.SetInkText(0, id, []);
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+        Check(list.Find("cafe con").Count == 0);
+    string sq = doc.AddMarkup(0, new Markup(MarkupKind.Square) { X0 = 100, Y0 = 100, X1 = 200, Y1 = 150 });
+    Check(Throws<LeyendaException>(() => doc.SetInkText(0, sq, [new InkWord("x", At(100))]))?.Status == Status.Argument);
+}
+
 // ---- ink shapes
 {
     InkShape? line = InkShape.Fit([new InkStroke(new float[] { 10, 10, 50, 30, 90, 50 })]);

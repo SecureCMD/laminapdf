@@ -142,6 +142,16 @@ std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
                 const size_t n = v.a->v.size() & ~size_t(1);
                 for (size_t k = 0; k < n; ++k) x.points.push_back(num(doc, v.a->v[k], 0));
             };
+            if (const Obj* iw = a->get("LPInkWords")) {
+                const Obj words = doc.resolve(*iw);
+                if (words.t == ObjType::Arr && words.a->v.size() <= 2 * 65536)
+                    for (size_t k = 0; k + 1 < words.a->v.size(); k += 2) {
+                        const Obj t = doc.resolve(words.a->v[k]), q = doc.resolve(words.a->v[k + 1]);
+                        if ((t.t != ObjType::Str && t.t != ObjType::HexStr) || q.t != ObjType::Arr || q.a->v.size() != 8) continue;
+                        x.inkWords.push_back(textString(t));
+                        for (const Obj& v : q.a->v) x.inkQuads.push_back(num(doc, v, 0));
+                    }
+            }
             if (const Obj* il = a->get("InkList")) flat(*il, 0, flat);
             else if (const Obj* l = a->get("L")) flat(*l, 1, flat);
             else if (const Obj* vs = a->get("Vertices")) flat(*vs, 1, flat);

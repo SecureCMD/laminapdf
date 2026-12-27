@@ -8962,3 +8962,163 @@ lp_status lp_shape_markup(const lp_shape* s, lp_markup* m) {
     }
     return LP_OK;
 }
+
+// ---- handwritten notes made searchable ---------------------------------------------------------------------------
+
+void lp_ink_word_init(lp_ink_word* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+}
+
+void lp_ink_match_init(lp_ink_match* m) {
+    if (!m) return;
+    std::memset(m, 0, sizeof *m);
+    m->size = sizeof *m;
+}
+
+lp_status lp_document_set_ink_text(lp_document* d, int page, const char* id, const lp_ink_word* words, int count) {
+    if (!d || !id || count < 0 || (count > 0 && !words)) return fail(LP_ERR_ARGUMENT, "null argument or negative count");
+    for (int i = 0; i < count; ++i) {
+        if (words[i].size < sizeof(lp_ink_word) || !words[i].text) return fail(LP_ERR_ARGUMENT, "a word without text or size");
+        const double* q = &words[i].quad.x0;
+        for (int k = 0; k < 8; ++k)
+            if (!std::isfinite(q[k])) return fail(LP_ERR_ARGUMENT, "quad corners must be finite");
+    }
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName("Ink")) return fail(LP_ERR_ARGUMENT, "not an ink annotation");
+        std::pmr::memory_resource* mr = doc.arena();
+        Dict* nd = newDict(mr);
+        auto drop = [&](std::string_view key) {
+            nd->v.erase(std::remove_if(nd->v.begin(), nd->v.end(), [&](const auto& kv) { return kv.first == key; }), nd->v.end());
+        };
+        nd->v.assign(ad->v.begin(), ad->v.end());
+        const Obj* ours = ad->get("LPInkText");
+        const bool commentOurs = ours && doc.resolve(*ours).t == ObjType::Bool && doc.resolve(*ours).b;
+        const Obj* contents = ad->get("Contents");
+        const bool hasComment = contents && !textString(doc.resolve(*contents)).empty();
+        if (count == 0) {
+            drop("LPInkWords");
+            if (commentOurs) drop("Contents");
+            drop("LPInkText");
+        } else {
+            Array* arr = newArray(mr);
+            std::string joined;
+            for (int i = 0; i < count; ++i) {
+                arr->v.push_back(textObj(words[i].text, mr));
+                const lp_quad& q = words[i].quad;
+                arr->v.push_back(numArray({q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3}, mr));
+                if (!joined.empty()) joined += ' ';
+                joined += words[i].text;
+            }
+            dictSet(*nd, "LPInkWords", makeArray(arr));
+            if (!hasComment || commentOurs) {
+                dictSet(*nd, "Contents", textObj(joined, mr));
+                dictSet(*nd, "LPInkText", makeBool(true));
+            }
+        }
+        dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+        doc.setObject(ref.ref.num, makeDict(nd));
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_annots_ink_words(const lp_annots* a, int i, lp_ink_word* out, int cap) {
+    if (!a || i < 0 || size_t(i) >= a->a.size() || cap < 0 || (cap > 0 && !out)) return 0;
+    const AnnotInfo& x = a->a[size_t(i)];
+    const int n = int(x.inkWords.size());
+    for (int k = 0; k < std::min(n, cap); ++k) {
+        if (out[k].size < sizeof(lp_ink_word)) continue;
+        out[k].text = x.inkWords[size_t(k)].c_str();
+        std::memcpy(&out[k].quad, &x.inkQuads[size_t(k) * 8], sizeof(lp_quad));
+    }
+    return n;
+}
+
+int lp_annots_find(const lp_annots* a, const char* query, const lp_search_options* o, lp_ink_match* out, int cap) {
+    if (!a || !query || (o && !sized(o)) || cap < 0 || (cap > 0 && !out)) return 0;
+    try {
+        const bool matchCase = o && o->match_case, diacritics = o && o->match_diacritics, whole = o && o->whole_word;
+        auto fold = [&](char32_t c) {
+            if (!matchCase) c = foldCase(c);
+            if (!diacritics) c = foldDiacritic(c);
+            return c;
+        };
+        auto space = [](char32_t c) { return c == U' ' || c == U'\t' || c == U'\n' || c == U'\r' || c == 0xa0; };
+        auto letter = [&](char32_t c) { return !space(c) && !(c < 128 && !std::isalnum(int(c))); };
+        // the query folded, white space runs as one space, trimmed
+        std::u32string q;
+        for (char32_t c : utf8ToUtf32(query, std::strlen(query))) {
+            if (space(c)) {
+                if (!q.empty() && q.back() != U' ') q += U' ';
+            } else {
+                q += fold(c);
+            }
+        }
+        while (!q.empty() && q.back() == U' ') q.pop_back();
+        if (q.empty()) return 0;
+        int found = 0;
+        for (size_t i = 0; i < a->a.size(); ++i) {
+            const AnnotInfo& x = a->a[i];
+            if (x.inkWords.empty()) continue;
+            std::u32string s;
+            std::vector<int> wordOf;
+            for (size_t w = 0; w < x.inkWords.size(); ++w) {
+                if (!s.empty()) s += U' ', wordOf.push_back(-1);
+                for (char32_t c : utf8ToUtf32(x.inkWords[w].data(), x.inkWords[w].size())) {
+                    s += space(c) ? U' ' : fold(c);
+                    wordOf.push_back(int(w));
+                }
+            }
+            for (size_t at = 0; at + q.size() <= s.size();) {
+                if (s.compare(at, q.size(), q) != 0 ||
+                    (whole && ((at > 0 && letter(s[at - 1])) || (at + q.size() < s.size() && letter(s[at + q.size()]))))) {
+                    ++at;
+                    continue;
+                }
+                int w0 = -1, w1 = -1;
+                for (size_t k = at; k < at + q.size(); ++k)
+                    if (wordOf[k] >= 0) {
+                        if (w0 < 0) w0 = wordOf[k];
+                        w1 = wordOf[k];
+                    }
+                if (w0 >= 0) {
+                    if (found < cap && out[found].size >= sizeof(lp_ink_match)) {
+                        lp_ink_match& m = out[found];
+                        m.annot = int(i), m.first_word = w0, m.word_count = w1 - w0 + 1;
+                        double bx[4] = {1e300, 1e300, -1e300, -1e300};
+                        for (int w = w0; w <= w1; ++w)
+                            for (int k = 0; k < 4; ++k) {
+                                const double px = x.inkQuads[size_t(w) * 8 + size_t(2 * k)], py = x.inkQuads[size_t(w) * 8 + size_t(2 * k + 1)];
+                                bx[0] = std::min(bx[0], px), bx[1] = std::min(bx[1], py), bx[2] = std::max(bx[2], px), bx[3] = std::max(bx[3], py);
+                            }
+                        m.quad = lp_quad{bx[0], bx[1], bx[2], bx[1], bx[2], bx[3], bx[0], bx[3]};
+                    }
+                    ++found;
+                }
+                at += q.size();
+            }
+        }
+        return found;
+    } catch (...) {
+        return 0;
+    }
+}

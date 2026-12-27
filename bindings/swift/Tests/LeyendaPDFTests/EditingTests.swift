@@ -40,6 +40,35 @@ final class EditingTests: XCTestCase {
         XCTAssertFalse(InkStroke.isScribble([0, 0, 40, 0]))
     }
 
+    func testInkTextStoredAndFound() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [10, 50, 90, 50])], style: InkStyle(width: 2))
+        func quad(_ x: Double) -> Quad { Quad(x0: x, y0: 55, x1: x + 20, y1: 55, x2: x, y2: 45, x3: x + 20, y3: 45) }
+        try doc.setInkText(page: 0, id: id, words: [InkWord(text: "Café", quad: quad(10)),
+                                                    InkWord(text: "con", quad: quad(35)),
+                                                    InkWord(text: "leche", quad: quad(60))])
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(list.first?.contents, "Café con leche")
+        XCTAssertEqual(list.first?.inkWords.count, 3)
+        XCTAssertEqual(list.first?.inkWords.last, InkWord(text: "leche", quad: quad(60)))
+        let found = try list.find("cafe con")
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.annotation, 0)
+        XCTAssertEqual(found.first?.firstWord, 0)
+        XCTAssertEqual(found.first?.wordCount, 2)
+        XCTAssertEqual(try list.find("cafe", options: SearchOptions(matchDiacritics: true)), [])
+
+        try doc.setInkText(page: 0, id: id, words: [])
+        XCTAssertEqual(try doc.page(0).annotations().find("cafe con"), [])
+
+        var square = Markup(kind: .square)
+        square.rect = PageRect(x0: 10, y0: 10, x1: 40, y1: 40)
+        let sq = try doc.addMarkup(page: 0, square)
+        XCTAssertThrowsError(try doc.setInkText(page: 0, id: sq, words: [InkWord(text: "x", quad: quad(10))])) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+    }
+
     func testInkShapes() throws {
         let line = try XCTUnwrap(try InkShape.fit([InkStroke(points: [10, 10, 50, 30, 90, 50])]))
         XCTAssertEqual(line.kind, .line)

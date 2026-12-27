@@ -25,6 +25,7 @@ package com.securecmd.leyendapdf
  * @property layer the layer (optional content) it is in; "" when none
  * @property markupKind the kind [Document.setMarkup] takes for it ([MarkupKind.TAPE] for tape,
  *   [MarkupKind.REPLACE] for a caret with struck-out text grouped with it); null for other annotations
+ * @property inkWords the words read in an ink annotation ([Document.setInkText])
  */
 data class Annotation(
     val type: String,
@@ -53,6 +54,7 @@ data class Annotation(
     val fileSize: Long,
     val layer: String = "",
     val markupKind: MarkupKind? = null,
+    val inkWords: List<InkWord> = emptyList(),
 ) {
     companion object {
         const val HIDDEN = 2
@@ -436,12 +438,25 @@ internal fun Packed.annotation(): Annotation {
     val quads = quads()
     val layer = string()
     val markupKind = MarkupKind.ofCode(int())
+    val inkWords = list { InkWord(string(), quad()) }
     return Annotation(
         type, x0, y0, x1, y1, contents, author, subject, name, modified, created, state, stateModel, inReplyTo,
         replyIsGroup, popup, parent, flags, if (hasColor) color else null, opacity, quads, hasFile, fileName, fileSize,
-        layer, markupKind,
+        layer, markupKind, inkWords,
     )
 }
+
+/** A word read in handwriting, and where it lies (page units, as the text API gives quads). */
+data class InkWord(val text: String, val quad: Quad)
+
+/**
+ * A match found by [Page.findInInk] in the handwritten notes of a page.
+ *
+ * @property annotation the annotation's index in [Page.annotations]
+ * @property firstWord the words it covers, as indices of the annotation's [Annotation.inkWords] (also [wordCount])
+ * @property quad covering those words
+ */
+data class InkMatch(val annotation: Int, val firstWord: Int, val wordCount: Int, val quad: Quad)
 
 internal fun Packed.attachment(): Attachment =
     Attachment(string(), string(), string(), string(), string(), long())

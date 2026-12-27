@@ -170,12 +170,28 @@ public final class Page: @unchecked Sendable {
                 hasFile: flag(a.has_file), fileName: string(a.file_name),
                 fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil,
                 layer: string(lp_annots_layer(out, i)),
-                markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i))))
+                markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i)),
+                inkWords: inkWords(out, i)))
         }
         return Annotations(handle: list, items: items)
     }
 
     // MARK: - Private
+
+    private func inkWords(_ list: OpaquePointer?, _ index: Int32) -> [InkWord] {
+        var n = lp_annots_ink_words(list, index, nil, 0)
+        while n > 0 {
+            var init0 = lp_ink_word()
+            lp_ink_word_init(&init0)
+            var buf = [lp_ink_word](repeating: init0, count: Int(n))
+            let got = lp_annots_ink_words(list, index, &buf, n)
+            if got <= n {
+                return buf.prefix(Int(max(got, 0))).map { InkWord(text: string($0.text), quad: Quad($0.quad)) }
+            }
+            n = got
+        }
+        return []
+    }
 
     private func renderParams(background: UInt32, threads: Int32, thinLinesByCoverage: Bool,
                               look: RenderLook) throws -> lp_render_params {

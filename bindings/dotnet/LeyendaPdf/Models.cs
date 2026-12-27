@@ -762,7 +762,21 @@ public sealed record Annotation(string Type, double X0, double Y0, double X1, do
     /// tape, <see cref="LeyendaPdf.MarkupKind.Replace"/> for a caret with struck-out text grouped with it); null for
     /// other annotations.</summary>
     public MarkupKind? MarkupKind { get; init; }
+    /// <summary>The words read in an ink annotation (<see cref="PdfDocument.SetInkText"/>).</summary>
+    public IReadOnlyList<InkWord> InkWords { get; init; } = [];
 }
+
+/// <summary>A word read in handwriting, and where it lies.</summary>
+/// <param name="Text">The word.</param>
+/// <param name="Quad">Where it lies, page units, as <see cref="PdfText"/> gives quads.</param>
+public sealed record InkWord(string Text, Quad Quad);
+
+/// <summary>A match found by <see cref="PdfAnnotations.Find"/> in the handwritten notes of a page.</summary>
+/// <param name="Annotation">The annotation's index in the list.</param>
+/// <param name="FirstWord">The first word it covers, an index of the annotation's <see cref="Annotation.InkWords"/>.</param>
+/// <param name="WordCount">The words it covers.</param>
+/// <param name="Quad">Covering those words.</param>
+public readonly record struct InkMatch(int Annotation, int FirstWord, int WordCount, Quad Quad);
 
 /// <summary>A file attached to the document.</summary>
 /// <param name="Name">Its file name.</param>

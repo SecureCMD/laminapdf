@@ -2604,3 +2604,113 @@ TEST_CASE("edit: shapes from ink") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("edit: handwritten notes made searchable") {
+    const std::string pdf = twoPages(false);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    char ink[LP_ANNOT_ID_MAX], other[LP_ANNOT_ID_MAX];
+    const float a[] = {10, 60, 30, 62, 50, 58, 70, 61};
+    lp_ink_stroke s{a, nullptr, 4};
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, ink, sizeof ink) == LP_OK);
+    const float b[] = {10, 20, 60, 22};
+    lp_ink_stroke s2{b, nullptr, 2};
+    CHECK(lp_document_add_ink(doc, 0, &s2, 1, &st, other, sizeof other) == LP_OK);
+    CHECK(lp_document_set_annot_contents(doc, 0, other, "my own comment") == LP_OK);
+    // "Café con leche" over the first, "milk" over the second
+    lp_ink_word w[3];
+    const char* texts[3] = {"Café", "con", "leche"};
+    for (int i = 0; i < 3; ++i) {
+        lp_ink_word_init(&w[i]);
+        w[i].text = texts[i];
+        const double x0 = 10 + 22 * i, x1 = x0 + 18;
+        w[i].quad = lp_quad{x0, 55, x1, 55, x1, 66, x0, 66};
+    }
+    CHECK(lp_document_set_ink_text(doc, 0, ink, w, 3) == LP_OK);
+    lp_ink_word m1;
+    lp_ink_word_init(&m1);
+    m1.text = "milk";
+    m1.quad = lp_quad{10, 15, 60, 15, 60, 27, 10, 27};
+    CHECK(lp_document_set_ink_text(doc, 0, other, &m1, 1) == LP_OK);
+
+    lp_page* pg = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    lp_annots* an = nullptr;
+    CHECK(lp_page_annots(pg, &an) == LP_OK);
+    // the comment: the words for the first; the second keeps its own
+    int inkAt = -1, otherAt = -1;
+    for (int i = 0; i < lp_annots_count(an); ++i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(an, i, &x);
+        if (std::string(x.name) == ink) {
+            inkAt = i;
+            CHECK(std::string(x.contents) == "Café con leche");
+        }
+        if (std::string(x.name) == other) {
+            otherAt = i;
+            CHECK(std::string(x.contents) == "my own comment");
+        }
+    }
+    lp_ink_word back[4];
+    for (auto& x : back) lp_ink_word_init(&x);
+    CHECK(lp_annots_ink_words(an, inkAt, back, 4) == 3);
+    CHECK(std::string(back[2].text) == "leche");
+    CHECK(std::fabs(back[2].quad.x0 - 54) < 1e-6);
+    // found as lp_text_find finds: case and accents folded, spaces across words
+    lp_ink_match mt[4];
+    for (auto& x : mt) lp_ink_match_init(&x);
+    CHECK(lp_annots_find(an, "cafe CON", nullptr, mt, 4) == 1);
+    CHECK(mt[0].annot == inkAt && mt[0].first_word == 0 && mt[0].word_count == 2);
+    CHECK(std::fabs(mt[0].quad.x0 - 10) < 1e-6 && std::fabs(mt[0].quad.x2 - 50) < 1e-6);
+    CHECK(lp_annots_find(an, "milk", nullptr, mt, 4) == 1);
+    CHECK(mt[0].annot == otherAt);
+    lp_search_options so;
+    lp_search_options_init(&so);
+    so.match_diacritics = 1;
+    CHECK(lp_annots_find(an, "cafe", &so, mt, 4) == 0);
+    so.match_diacritics = 0;
+    so.whole_word = 1;
+    CHECK(lp_annots_find(an, "lech", &so, mt, 4) == 0);
+    CHECK(lp_annots_find(an, "e", nullptr, mt, 0) == 3);  // Café, and leche twice: counted beyond cap
+    lp_annots_close(an);
+    lp_page_close(pg);
+
+    // cleared: words and the comment they made go; the other's comment stays
+    CHECK(lp_document_set_ink_text(doc, 0, ink, nullptr, 0) == LP_OK);
+    CHECK(lp_document_set_ink_text(doc, 0, other, nullptr, 0) == LP_OK);
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    CHECK(lp_page_annots(pg, &an) == LP_OK);
+    CHECK(lp_annots_find(an, "milk", nullptr, mt, 4) == 0);
+    for (int i = 0; i < lp_annots_count(an); ++i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(an, i, &x);
+        if (std::string(x.name) == ink) CHECK((!x.contents || !*x.contents));
+        if (std::string(x.name) == other) CHECK(std::string(x.contents) == "my own comment");
+    }
+    lp_annots_close(an);
+    lp_page_close(pg);
+    // undo brings the words back
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    CHECK(lp_page_annots(pg, &an) == LP_OK);
+    CHECK(lp_annots_find(an, "leche", nullptr, mt, 4) == 1);
+    lp_annots_close(an);
+    lp_page_close(pg);
+    // only ink
+    lp_markup sq;
+    lp_markup_init(&sq, LP_MARKUP_SQUARE);
+    sq.x0 = 10, sq.y0 = 10, sq.x1 = 20, sq.y1 = 20;
+    char sid[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 1, &sq, sid, sizeof sid) == LP_OK);
+    CHECK(lp_document_set_ink_text(doc, 1, sid, &m1, 1) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

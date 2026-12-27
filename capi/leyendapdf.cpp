@@ -116,6 +116,7 @@ struct lp_context {
     int threads = 1;
     std::string fontDir;
     std::string fontsId;  // the substitute fonts as found at creation: names, sizes and times
+    bool systemFonts = false;  // lp_context_options.system_fonts
     size_t budget = 0;
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
@@ -375,6 +376,7 @@ struct lp_fonts {
     std::vector<FontInfo> f;
     std::vector<std::string> substitute;  // per font
     std::vector<uint8_t> available;       // per font
+    std::vector<uint8_t> installed;       // per font: the substitute is an installed font
 };
 
 struct lp_layers {
@@ -452,6 +454,7 @@ lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const cha
     auto d = std::make_unique<lp_document>();
     d->ctx = ctx;
     d->fonts = std::make_unique<FontStore>(ctx->fontDir);
+    if (ctx->systemFonts) d->fonts->setSystemFonts(platformFontSource());
     d->color = std::make_unique<ColorStore>(*doc);
     d->images = std::make_unique<ImageStore>();
     d->images->color = d->color.get();
@@ -1111,6 +1114,7 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
     const int cores = int(std::max(1u, std::thread::hardware_concurrency()));
     c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
     if (o && o->font_dir) c->fontDir = o->font_dir;
+    c->systemFonts = o && o->system_fonts != 0;
     {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -1127,6 +1131,7 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
         }
         std::sort(files.begin(), files.end());
         for (const std::string& f : files) c->fontsId += f + "\n";
+        if (c->systemFonts) c->fontsId += "installed fonts\n";  // pages cached with them are not reused without
     }
     if (o) c->budget = o->cache_budget;
     if (o && o->disk_cache_dir && *o->disk_cache_dir)
@@ -7324,10 +7329,17 @@ lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
     r->f = std::move(fc.fonts());
     r->substitute.resize(r->f.size());
     r->available.resize(r->f.size(), 0);
+    r->installed.resize(r->f.size(), 0);
     for (size_t i = 0; i < r->f.size(); ++i) {
         const FontInfo& x = r->f[i];
         if (x.embedded) continue;
         const bool latinText = !x.composite && !x.encoding.empty() && (x.flags & 32) != 0;
+        std::string inst = d->fonts->installedFor(x.baseName, x.flags);
+        if (!inst.empty()) {
+            r->substitute[i] = std::move(inst);
+            r->available[i] = r->installed[i] = 1;
+            continue;
+        }
         r->substitute[i] = FontStore::substituteName(x.baseName, x.flags, false, !latinText);
         r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
     }
@@ -7354,6 +7366,7 @@ lp_status lp_fonts_get(const lp_fonts* f, int i, lp_font* out) {
     out->embedded = x.embedded;
     out->substitute = f->substitute[size_t(i)].c_str();
     out->substitute_available = f->available[size_t(i)];
+    out->substitute_installed = f->installed[size_t(i)];
     out->encoding = x.encoding.c_str();
     out->page = x.page;
     return LP_OK;

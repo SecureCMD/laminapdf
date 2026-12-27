@@ -91,12 +91,15 @@ public sealed class LeyendaContext : IDisposable
     /// <param name="diskCacheDirectory">A folder where views (<see cref="PdfView"/>) keep page images between runs, created
     /// if missing; null for none. Best in a folder the system may clear and does not back up.</param>
     /// <param name="diskCacheLimit">Bytes the disk cache may use; 0 for 1 GB. The least recently used images go first.</param>
+    /// <param name="systemFonts">Draw a font that is not embedded with the same font installed on the device when there
+    /// is one, before the substitutes; off, the output is the same on every device.</param>
     public LeyendaContext(int threads = 0, string? fontDirectory = null, long cacheBudget = 0, string? diskCacheDirectory = null,
-                         long diskCacheLimit = 0)
+                         long diskCacheLimit = 0, bool systemFonts = false)
     {
         ContextOptions o = default;
         Native.lp_context_options_init(ref o);
         o.threads = threads;
+        o.system_fonts = systemFonts ? 1 : 0;
         o.cache_budget = (nuint)Math.Max(0, cacheBudget);
         o.disk_cache_limit = (ulong)Math.Max(0, diskCacheLimit);
         IntPtr dir = fontDirectory is null ? IntPtr.Zero : Marshal.StringToCoTaskMemUTF8(fontDirectory);

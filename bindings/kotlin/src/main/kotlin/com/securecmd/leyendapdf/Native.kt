@@ -48,6 +48,7 @@ internal object Native {
 
     @JvmStatic external fun contextCreate(
         threads: Int, fontDir: ByteArray?, cacheBudget: Long, diskCacheDir: ByteArray?, diskCacheLimit: Long,
+        systemFonts: Boolean,
     ): Long
     @JvmStatic external fun contextDestroy(handle: Long)
     @JvmStatic external fun contextTrim(handle: Long, targetBytes: Long)

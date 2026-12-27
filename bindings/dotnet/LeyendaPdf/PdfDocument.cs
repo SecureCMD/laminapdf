@@ -685,7 +685,7 @@ public sealed class PdfDocument : IDisposable
                 LeyendaException.Check(Native.lp_fonts_get(list, i, ref f));
                 fonts.Add(new DocumentFont(Native.Utf8(f.name) ?? "", f.subset != 0, (FontType)f.type, f.composite != 0,
                                            f.embedded != 0, Native.Utf8(f.substitute) ?? "", f.substitute_available != 0,
-                                           Native.Utf8(f.encoding) ?? "", f.page));
+                                           Native.Utf8(f.encoding) ?? "", f.page, f.substitute_installed != 0));
             }
             return fonts;
         }

@@ -167,6 +167,44 @@ TEST_CASE("fonts: substitutes that are not available, a composite font without a
     CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));  // fixed pitch by its flags
 }
 
+TEST_CASE("fonts: installed fonts only when the context asks for them") {
+    // Helvetica is installed on Apple systems; elsewhere installed fonts are not looked up yet.
+    const std::string pdf = fontsPdf();
+    for (int on : {0, 1}) {
+        lp_context_options o;
+        lp_context_options_init(&o);
+        o.font_dir = LEYENDA_TEST_FONT_DIR;
+        o.system_fonts = on;
+        lp_context* ctx = nullptr;
+        lp_document* doc = nullptr;
+        CHECK(lp_context_create(&o, &ctx) == LP_OK);
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_fonts* fonts = nullptr;
+        CHECK(lp_document_fonts(doc, nullptr, &fonts) == LP_OK);
+        if (!fonts) return;
+        bool seen = false;
+        for (int i = 0; i < lp_fonts_count(fonts); ++i) {
+            lp_font f;
+            lp_font_init(&f);
+            if (lp_fonts_get(fonts, i, &f) != LP_OK || std::string(f.name) != "Helvetica") continue;
+            seen = true;
+#if defined(__APPLE__)
+            const bool installed = on == 1;
+#else
+            const bool installed = false;
+#endif
+            CHECK_EQ(f.substitute_installed, installed ? 1 : 0);
+            CHECK(f.substitute_available);
+            if (installed) CHECK_EQ(std::string(f.substitute).rfind("Helvetica", 0), size_t(0));
+            else CHECK_EQ(std::string(f.substitute), std::string("texgyreheros-regular"));
+        }
+        CHECK(seen);
+        lp_fonts_close(fonts);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+    }
+}
+
 TEST_CASE("fonts: codes WinAnsiEncoding leaves unused show a bullet") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");

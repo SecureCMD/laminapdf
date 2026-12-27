@@ -30,6 +30,7 @@ add_library(leyenda_core STATIC
   font/cjk.cpp
   font/cmap.cpp
   font/font.cpp
+  font/system_fonts.cpp
   text/bidi.cpp
   text/text.cpp
   text/layout.cpp
@@ -80,7 +81,8 @@ endif()
 if(APPLE)
   target_sources(leyenda_core PRIVATE gpu/gpu_metal.mm)
   set_source_files_properties(gpu/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-  target_link_libraries(leyenda_core PUBLIC "-framework Metal" "-framework Foundation")
+  target_link_libraries(leyenda_core PUBLIC "-framework Metal" "-framework Foundation" "-framework CoreText"
+                      "-framework CoreFoundation")
 else()
   # Vulkan is loaded at run time; only its headers are needed to build.
   option(LEYENDA_GPU "Use the GPU (Vulkan) where it gives the same result" ON)

@@ -809,7 +809,8 @@ public struct DocumentFont: Sendable, Equatable {
     public var composite: Bool
     /// The font program is in the file; always for Type3 fonts.
     public var embedded: Bool
-    /// Not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; "" when embedded.
+    /// Not embedded: the font the engine draws it with, e.g. "texgyreheros-bold", or an installed font's
+    /// PostScript name; "" when embedded.
     public var substitute: String
     /// The substitute was found in the context's font directory; when not, the font's text is not drawn.
     public var substituteAvailable: Bool
@@ -818,6 +819,8 @@ public struct DocumentFont: Sendable, Equatable {
     public var encoding: String
     /// The first page that refers to it; nil when only the form's default resources do.
     public var page: Int?
+    /// The substitute is a font installed on the device (`Context(systemFonts: true)`).
+    public var substituteInstalled: Bool = false
 }
 
 // MARK: - Forms

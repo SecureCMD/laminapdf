@@ -91,6 +91,7 @@ private:
     CMap toUnicode_;
     char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)
     std::unordered_map<uint32_t, char32_t> gidUni_;  // CID fonts without ToUnicode: from the font's cmap
+    bool cidUni_ = false;            // CID fonts without ToUnicode or cmap whose CIDToGIDMap is keyed by Unicode
     float ascent_ = 0.8f, descent_ = -0.2f;
     uint8_t style_ = 0;
     uint32_t gidForCid(uint32_t cid) const;
@@ -127,7 +128,8 @@ public:
     // The substitute font for a font that is not embedded, by its base name (subset prefix removed) and its
     // font descriptor's /Flags: a font file name without extension, e.g. "texgyreheros-bold". 'heavy': the
     // descriptor says bold some other way (its weight or its stems).
-    static std::string substituteName(const std::string& baseName, int flags, bool heavy = false);
+    // builtin: a Symbol or ZapfDingbats name stands for that font (not for a nonsymbolic font with an encoding).
+    static std::string substituteName(const std::string& baseName, int flags, bool heavy = false, bool builtin = true);
     // Whether the substitute font 'name' (from substituteName) can be loaded from the substitute directory.
     bool hasSubstitute(const std::string& name);
 

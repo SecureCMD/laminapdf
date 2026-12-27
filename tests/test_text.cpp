@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,10 +48,11 @@ struct Doc {
     lp_context* ctx = nullptr;
     lp_document* doc = nullptr;
     std::string bytes;
-    explicit Doc(std::string pdf) : bytes(std::move(pdf)) {
+    // fonts: with the substitutes for fonts that are not embedded.
+    explicit Doc(std::string pdf, bool fonts = true) : bytes(std::move(pdf)) {
         lp_context_options co;
         lp_context_options_init(&co);
-        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.font_dir = fonts ? LEYENDA_TEST_FONT_DIR : nullptr;
         lp_context_create(&co, &ctx);
         if (ctx) lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc);
     }
@@ -1290,6 +1293,126 @@ TEST_CASE("text: Type0 font not embedded, with Identity-H and with a UCS-2 CMap"
     };
     CHECK(ink(80, 106) > 20);   // Ωμ
     CHECK(ink(180, 206) > 20);  // αβ
+}
+
+TEST_CASE("text: Identity CID fonts whose CIDToGIDMap is keyed by the characters") {
+    // No ToUnicode, no font program, no substitute: F1's map sends the space, printable ASCII and r-caron to
+    // glyphs, so its CIDs are the characters; F2's map leaves the space out, so its CIDs say nothing.
+    auto map = [](bool space) {
+        std::string m(2 * 0x160, '\0');
+        for (int c = space ? 0x20 : 0x21; c < 0x7f; ++c) m[size_t(2 * c) + 1] = char(c + 100 - 0x20);
+        m[2 * 0x159] = 1, m[2 * 0x159 + 1] = 44;
+        return streamObj("", m);
+    };
+    auto font = [](const char* tag, int mapObj) {
+        return std::string("/") + tag + " << /Type /Font /Subtype /Type0 /BaseFont /Nowhere /Encoding /Identity-H "
+               "/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Nowhere /DW 600 /CIDToGIDMap " +
+               std::to_string(mapObj) + " 0 R /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 "
+               ">> >>] >>";
+    };
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <0070015900e1006e00ed> Tj ET BT /F2 20 Tf 72 600 Td <00410042> Tj ET"},
+                "/Font << " + font("F1", 5) + " " + font("F2", 6) + " >>", {map(true), map(false)}),
+          false);
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK(s.find("p\xC5\x99\xC3\xA1n\xC3\xAD") != std::string::npos);  // přání
+    CHECK(s.find("AB") == std::string::npos);
+    lp_text_close(t);
+}
+
+TEST_CASE("text: simple TrueType fonts by their encoding, their flags and their glyph names") {
+    auto font = [](const char* tag, const char* name, int flags, const std::string& enc) {
+        return std::string("/") + tag + " << /Type /Font /Subtype /TrueType /BaseFont /" + name + enc +
+               " /FontDescriptor << /Type /FontDescriptor /FontName /" + name + " /Flags " + std::to_string(flags) +
+               " /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >> >>";
+    };
+    // F1: nonsymbolic, no encoding: StandardEncoding (0xF1 ae, 0xF9 oslash). F2: a name with "Symbol" in it,
+    // flagged nonsymbolic, with WinAnsi: Latin text, not the Symbol font's Greek. F3: symbolic, with
+    // Differences naming Latin Extended-A letters, and a ToUnicode that covers another code only.
+    const std::string resources =
+        "/Font << " + font("F1", "ArialMT", 32, "") + " " + font("F2", "SegoeUISymbol", 32, " /Encoding /WinAnsiEncoding") +
+        " " +
+        font("F3", "Subset", 4,
+             " /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [1 /ccaron /uring /Gcedilla] >> /ToUnicode 5 0 R") +
+        " >>";
+    const std::vector<std::string> extra = {streamObj(
+        "", "begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <04> <0058> endbfchar endcmap")};
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td (a\361 o\371) Tj ET BT /F2 20 Tf 72 650 Td (What Do) Tj ET "
+                 "BT /F3 20 Tf 72 600 Td <01020304> Tj ET"},
+                resources, extra));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK_MSG(s.find("a\xC3\xA6 o\xC3\xB8") != std::string::npos, s);  // aæ oø
+    CHECK_MSG(s.find("What Do") != std::string::npos, s);
+    CHECK_MSG(s.find("\xC4\x8D\xC5\xAF\xC4\xA2X") != std::string::npos, s);  // čůĢX
+    lp_text_close(t);
+}
+
+TEST_CASE("text: a symbolic TrueType program with only a Macintosh cmap reads as Mac Roman") {
+    std::ifstream in(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf", std::ios::binary);
+    std::string ttf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto u16 = [&](size_t o) { return size_t(uint8_t(ttf[o])) << 8 | uint8_t(ttf[o + 1]); };
+    auto u32 = [&](size_t o) { return u16(o) << 16 | u16(o + 2); };
+    // Every Unicode table moved to another platform and no glyph names: only (1,0) says what a code is.
+    std::string mac = ttf;
+    size_t kept = 0;
+    for (size_t i = 0, n = u16(4); i < n; ++i) {
+        const size_t rec = 12 + 16 * i, off = u32(rec + 8);
+        if (ttf.compare(rec, 4, "cmap") == 0) {
+            for (size_t k = 0, m = u16(off + 2); k < m; ++k) {
+                const size_t e = off + 4 + 8 * k;
+                if (u16(e) == 1 && u16(e + 2) == 0) ++kept;
+                else mac[e] = 0, mac[e + 1] = 4, mac[e + 2] = 0, mac[e + 3] = 0;  // platform 4: custom
+            }
+        } else if (ttf.compare(rec, 4, "post") == 0) {
+            mac[off] = 0, mac[off + 1] = 3, mac[off + 2] = 0, mac[off + 3] = 0;
+        }
+    }
+    CHECK(kept == 1);
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Sans /FontDescriptor 5 0 R >> >>";
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <41888E> Tj ET"}, resources,
+                {"<< /Type /FontDescriptor /FontName /ABCDEF+Sans /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+                 "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>",
+                 streamObj("/Length1 " + std::to_string(mac.size()), mac)}));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK_MSG(s.find("A\xC3\xA0\xC3\xA9") != std::string::npos, s);  // Aàé
+    lp_text_close(t);
+}
+
+TEST_CASE("text: vertical writing reads down each column, columns from right to left") {
+    // Two columns of an Identity-V font with a ToUnicode: the right one first.
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /Identity-V /ToUnicode 5 0 R "
+        "/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Mincho /DW 1000 "
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >> >>";
+    const std::vector<std::string> extra = {streamObj(
+        "", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange "
+            "5 beginbfchar <0001> <3042> <0002> <3044> <0003> <3046> <0004> <65E5> <0005> <672C> endbfchar endcmap")};
+    Doc d(pages({"BT /F1 20 Tf 300 700 Td <000100020003> Tj ET BT /F1 20 Tf 270 700 Td <00040005> Tj ET"}, resources,
+                extra));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK_MSG(s == "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\n\xE6\x97\xA5\xE6\x9C\xAC", s);  // あいう / 日本
+    lp_text_char c0, c1;
+    lp_text_char_init(&c0);
+    lp_text_char_init(&c1);
+    lp_text_get_char(t, 0, &c0);
+    lp_text_get_char(t, 1, &c1);
+    CHECK(c0.line == c1.line);
+    CHECK(c1.quad.y0 < c0.quad.y0);  // down the column
+    lp_text_close(t);
 }
 
 TEST_CASE("text: a non-embedded ZapfDingbats reads as its Unicode dingbats") {

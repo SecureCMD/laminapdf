@@ -32,6 +32,7 @@
 #endif
 
 #include "disk_cache.h"
+#include "internal.h"
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "cpu/per_thread.h"
@@ -7138,6 +7139,28 @@ lp_status lp_page_annots(const lp_page* pg, lp_annots** out) {
     LP_GUARD_END
 }
 
+bool lpCancelFired(const lp_cancel* c) { return c && c->fired.load(std::memory_order_relaxed); }
+
+// For the tools: a page's annotations without interpreting it (capi/internal.h).
+lp_status lpDocumentPageAnnots(lp_document* d, int index, lp_annots** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    auto a = std::make_unique<lp_annots>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const Page page = d->doc->page(size_t(index));
+        if (!page.dict) return fail(LP_ERR_FORMAT, "page not found");
+        a->a = readAnnots(*d->doc, page.dict);
+    }
+    d->refs.fetch_add(1);
+    a->doc = d;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
 void lp_annots_close(lp_annots* a) { delete a; }
 
 int lp_annots_count(const lp_annots* a) { return a ? int(a->a.size()) : 0; }
@@ -7304,7 +7327,8 @@ lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
     for (size_t i = 0; i < r->f.size(); ++i) {
         const FontInfo& x = r->f[i];
         if (x.embedded) continue;
-        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags);
+        const bool latinText = !x.composite && !x.encoding.empty() && (x.flags & 32) != 0;
+        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags, false, !latinText);
         r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
     }
     *out = r.release();

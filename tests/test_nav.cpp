@@ -768,7 +768,8 @@ TEST_CASE("nav: attachments encrypted on their own unlock with their password") 
 TEST_CASE("nav: unusable page boxes fall back and are reported") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
-    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 7 /MediaBox [0 0 300 400] >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] /Count 10 "
+          "/MediaBox [0 0 300 400] >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] >>");                                 // no area
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 /x 500] >>");                              // a name
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200] >>");                                 // three numbers
@@ -776,12 +777,16 @@ TEST_CASE("nav: unusable page boxes fall back and are reported") {
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [500 500 600 600] >>");  // crop outside
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [50 50 150 150] >>");    // crop clipped
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [(a) 0 100 100] >>");                           // a string
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 18446744073709551615] >>");            // absurdly tall
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [1e30 0 1e30 100] >>");                         // corners afar
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 12608 16806] >>");  // past Annex C, yet real: kept
     Doc d(b.build());
     CHECK(d.doc != nullptr);
     if (!d.doc) return;
-    const double want[7][4] = {{0, 0, 300, 400}, {0, 0, 300, 400}, {0, 0, 300, 400}, {0, 0, 200, 300},
-                               {0, 0, 100, 100}, {50, 50, 100, 100}, {0, 0, 300, 400}};
-    for (int i = 0; i < 7; ++i) {
+    const double want[10][4] = {{0, 0, 300, 400},  {0, 0, 300, 400},   {0, 0, 300, 400}, {0, 0, 200, 300},
+                                {0, 0, 100, 100},  {50, 50, 100, 100}, {0, 0, 300, 400}, {0, 0, 300, 400},
+                                {0, 0, 300, 400}, {0, 0, 12608, 16806}};
+    for (int i = 0; i < 10; ++i) {
         lp_page_box box;
         lp_page_box_init(&box);
         CHECK_EQ(lp_document_page_box(d.doc, i, &box), LP_OK);
@@ -794,7 +799,11 @@ TEST_CASE("nav: unusable page boxes fall back and are reported") {
     int boxes = 0;
     for (int i = 0; i < n && i < 16; ++i)
         if (rep[i].code == LP_REPAIR_PAGE_BOX) boxes = int(rep[i].count);
-    CHECK_EQ(boxes, 5);
+    CHECK_EQ(boxes, 7);
+    lp_page_box tall;  // a bitmap sized from the box stays the page's size
+    lp_page_box_init(&tall);
+    CHECK_EQ(lp_document_page_box(d.doc, 7, &tall), LP_OK);
+    CHECK_EQ(lp_fit_height(&tall, 300), 400);
     // The last page renders at its fallback size.
     lp_page* pg = nullptr;
     CHECK_EQ(lp_page_load(d.doc, 6, nullptr, &pg), LP_OK);

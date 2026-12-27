@@ -2037,7 +2037,13 @@ private:
                 else if (code >= 0x20 && code < 0x7f) u[nu++] = char32_t(code);
                 const double asc = prog ? prog->ascent() : 0.8, des = prog ? prog->descent() : -0.2;
                 const double w = w0 > 0 ? w0 : 0.5;
-                const double xs[4] = {0, w, w, 0}, ys[4] = {des, des, asc, asc};
+                // Written vertically, the text runs down the glyph's cell from its vertical origin, by its vertical
+                // advance; the quad's "up" is then to the right, towards the column read before.
+                const double top = vm.vy / 1000.0, bottom = (vm.vy + vm.w1) / 1000.0;
+                const double hx[4] = {0, w, w, 0}, hy[4] = {des, des, asc, asc};
+                const double vx[4] = {0, 0, w, w}, vy[4] = {top, bottom, bottom, top};
+                const double* xs = vert ? vx : hx;
+                const double* ys = vert ? vy : hy;
                 Quad q;
                 for (int j = 0; j < 4; ++j) {
                     q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);

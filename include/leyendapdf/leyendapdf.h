@@ -1228,6 +1228,29 @@ LP_API void lp_restyle_init(lp_restyle* restyle);
 LP_API lp_status lp_document_restyle_annots(lp_document* doc, int page, const char* const* ids, int count,
                                             const lp_restyle* restyle);
 
+/* Erasers. path: 'points' x, y pairs in page units, the eraser's track (one point for a tap). By stroke: the ink
+   strokes the track touches go, whole; by area: the parts of strokes within 'radius' of the track go, splitting
+   strokes. An ink annotation left without strokes is removed. One step for the whole track. */
+enum { LP_ERASE_STROKE = 0, LP_ERASE_AREA = 1 };
+enum {
+    LP_ERASE_HIGHLIGHTERS = 1, /* only highlighter ink (multiplied over the page)                                */
+    LP_ERASE_ANNOTS = 2        /* by stroke: also other annotations the track crosses (not form fields, links)    */
+};
+typedef struct lp_eraser {
+    uint32_t size;
+    int mode;                  /* LP_ERASE_STROKE or LP_ERASE_AREA                                              */
+    double radius;             /* page units; default 4                                                         */
+    uint32_t flags;            /* LP_ERASE_* bits                                                               */
+} lp_eraser;
+
+LP_API void lp_eraser_init(lp_eraser* eraser);
+/* changed (optional): how many annotations were changed or removed; 0 makes no step. */
+LP_API lp_status lp_document_erase(lp_document* doc, int page, const float* path, int points, const lp_eraser* eraser,
+                                   int* changed);
+/* Scribble-to-erase: 1 when a stroke looks like a scribble (drawn back and forth over something), so the app can
+   erase what it covers (lp_document_erase by stroke along it, with LP_ERASE_ANNOTS) instead of adding it. */
+LP_API int lp_stroke_is_scribble(const float* points, int count);
+
 /* Markup annotations other than ink, with their appearances. */
 enum {
     LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */

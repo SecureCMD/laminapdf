@@ -1198,6 +1198,23 @@ public sealed record InkStroke(ReadOnlyMemory<float> Points, ReadOnlyMemory<floa
 {
     /// <summary>The number of points.</summary>
     public int Count => Points.Length / 2;
+
+    /// <summary>Whether a stroke (x, y pairs) looks like a scribble, drawn back and forth over something, so that the
+    /// app can erase what it covers (<see cref="PdfDocument.Erase"/> by stroke along it, with annotations) instead of
+    /// adding it.</summary>
+    public static unsafe bool IsScribble(ReadOnlySpan<float> points)
+    {
+        fixed (float* p = points) return Native.lp_stroke_is_scribble(p, points.Length / 2) != 0;
+    }
+}
+
+/// <summary>How <see cref="PdfDocument.Erase"/> erases.</summary>
+public enum EraseMode
+{
+    /// <summary>The ink strokes the track touches go, whole.</summary>
+    Stroke = 0,
+    /// <summary>The parts of strokes within the radius of the track go, splitting strokes.</summary>
+    Area = 1,
 }
 
 /// <summary>The kind of a markup annotation (<see cref="Markup"/>).</summary>

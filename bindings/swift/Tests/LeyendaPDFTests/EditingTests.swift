@@ -17,6 +17,29 @@ final class EditingTests: XCTestCase {
         try doc.page(0).render(width: 100).pixel(x: x, y: 99 - y)
     }
 
+    func testErasers() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 80, 50])],
+                                style: InkStyle(red: 1, width: 2))
+        let r0 = try XCTUnwrap(try doc.page(0).annotations().first?.rect)
+        XCTAssertEqual(try doc.erase(page: 0, path: [50, 30, 50, 70], mode: .area), 1)
+        let cut = try doc.page(0).annotations()
+        XCTAssertEqual(cut.count, 1); XCTAssertEqual(cut.first?.name, id)
+        XCTAssertEqual(cut.first?.rect.x0 ?? 0, r0.x0, accuracy: 0.5)
+        XCTAssertEqual(cut.first?.rect.x1 ?? 0, r0.x1, accuracy: 0.5)
+        XCTAssertEqual(try doc.erase(page: 0, path: [10, 50, 90, 50]), 1)
+        XCTAssertEqual(try doc.page(0).annotations().count, 0)
+        _ = try doc.undo()
+        XCTAssertEqual(try doc.page(0).annotations().count, 1)
+        XCTAssertEqual(try doc.erase(page: 0, path: [5, 95]), 0)
+        XCTAssertEqual(try doc.erase(page: 0, path: [10, 50, 90, 50], highlightersOnly: true), 0)
+        XCTAssertThrowsError(try doc.erase(page: 0, path: [50, 50], radius: 0)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        XCTAssertTrue(InkStroke.isScribble((0..<10).flatMap { [Float($0 % 2 * 40), Float($0)] }))
+        XCTAssertFalse(InkStroke.isScribble([0, 0, 40, 0]))
+    }
+
     func testAnnotationsLassoedMovedAndRestyled() throws {
         let doc = try Document(context: try Context(), data: Self.blank)
         let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 50, 50, 80, 50])],

@@ -1030,6 +1030,32 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_restyle_annots(Handle, page, list.Pointer, list.Count, ref r));
     }
 
+    /// <summary>
+    /// Erases ink on a page along <paramref name="path"/> (x, y pairs in page units; one point for a tap) as
+    /// <paramref name="mode"/> says, within <paramref name="radius"/> page units; an ink annotation left without strokes
+    /// is removed. One undo step for the whole track.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="path">The eraser's track.</param>
+    /// <param name="mode">By stroke or by area.</param>
+    /// <param name="radius">Page units; greater than 0.</param>
+    /// <param name="highlightersOnly">Only highlighter ink.</param>
+    /// <param name="annotations">By stroke: also other annotations the track crosses (not form fields or links).</param>
+    /// <returns>How many annotations changed or went; 0 makes no undo step.</returns>
+    public unsafe int Erase(int page, ReadOnlySpan<float> path, EraseMode mode = EraseMode.Stroke, double radius = 4,
+                            bool highlightersOnly = false, bool annotations = false)
+    {
+        if (path.Length % 2 != 0) throw new ArgumentException("The path needs x, y pairs.", nameof(path));
+        EraserNative e = default;
+        Native.lp_eraser_init(ref e);
+        e.mode = (int)mode;
+        e.radius = radius;
+        e.flags = (highlightersOnly ? 1u : 0) | (annotations ? 2u : 0);
+        int changed;
+        fixed (float* p = path) LeyendaException.Check(Native.lp_document_erase(Handle, page, p, path.Length / 2, ref e, out changed));
+        return changed;
+    }
+
     /// <summary>Removes an annotation, with its popup, from a page.</summary>
     /// <param name="page">The annotation's page, from 0.</param>
     /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>

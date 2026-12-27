@@ -29,6 +29,7 @@ import com.securecmd.leyendapdf.TextRecognizer
 import com.securecmd.leyendapdf.DiffKind
 import com.securecmd.leyendapdf.DiffOptions
 import com.securecmd.leyendapdf.DisplayProfile
+import com.securecmd.leyendapdf.EraseMode
 import com.securecmd.leyendapdf.MeasureKind
 import com.securecmd.leyendapdf.Overprint
 import com.securecmd.leyendapdf.PageObject
@@ -2254,6 +2255,27 @@ private fun testSaveCopy(ctx: Context, dir: File) {
 
 private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
 
+private fun testErasers(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val red = InkStyle(Rgb(1f, 0f, 0f), width = 2f)
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f))), red)
+        val r0 = annotsOf(doc, 0)[0]
+        check(doc.erase(0, floatArrayOf(200f, 350f, 200f, 450f), EraseMode.AREA) == 1, "area erase changes the ink")
+        val cut = annotsOf(doc, 0)
+        check(cut.size == 1 && cut[0].name == id, "ink kept: $cut")
+        check(Math.abs(cut[0].x0 - r0.x0) < 0.5 && Math.abs(cut[0].x1 - r0.x1) < 0.5, "ink spans both ends: $cut")
+        check(doc.erase(0, floatArrayOf(90f, 400f, 310f, 400f)) == 1 && annotsOf(doc, 0).isEmpty(), "stroke erase")
+        doc.undo()
+        check(annotsOf(doc, 0).size == 1, "erase undone")
+        check(doc.erase(0, floatArrayOf(10f, 790f)) == 0, "far tap erases nothing")
+        check(doc.erase(0, floatArrayOf(90f, 400f, 310f, 400f), highlightersOnly = true) == 0, "pen is not a highlighter")
+        expectStatus(Status.ARGUMENT, "eraser radius 0") { doc.erase(0, floatArrayOf(200f, 400f), radius = 0.0) }
+    }
+    check(InkStroke.isScribble(FloatArray(20) { if (it % 2 == 0) (it / 2 % 2 * 40).toFloat() else (it / 2).toFloat() }),
+        "zigzag is a scribble")
+    check(!InkStroke.isScribble(floatArrayOf(0f, 0f, 40f, 0f)), "a line is not a scribble")
+}
+
 private fun testAnnotationGeometry(ctx: Context) {
     ctx.open(pages(listOf(""), "")).use { doc ->
         val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))),
@@ -2568,6 +2590,7 @@ fun main(args: Array<String>) {
             testSaveCopy(ctx, dir)
             testCleanScan(ctx, dir)
             testAnnotationGeometry(ctx)
+            testErasers(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

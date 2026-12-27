@@ -945,7 +945,7 @@ static bool have_text(void) { return V.doc && !C.on && V.text && V.text_page == 
 
 static void pen_style(lp_ink_style* st) {
     lp_ink_style_init(st);
-    if (V.pen == 3) { /* the lasso's outline */
+    if (V.pen == 3 || V.pen == 4) { /* the lasso's outline, the eraser's track */
         st->color[0] = st->color[1] = st->color[2] = 0.4f;
         st->width = 1, st->opacity = 0.8f;
     } else if (V.pen == 2) {
@@ -976,6 +976,19 @@ static void pen_commit(void) {
     if (!V.doc || V.stroke_n == 0) return;
     lp_ink_style st;
     pen_style(&st);
+    /* A scribble over something erases it instead (the eraser, P, erases by area). */
+    if (V.pen == 4 || lp_stroke_is_scribble(V.stroke, V.stroke_n)) {
+        lp_eraser e;
+        lp_eraser_init(&e);
+        e.mode = V.pen == 4 ? LP_ERASE_AREA : LP_ERASE_STROKE;
+        e.flags = V.pen == 4 ? 0 : LP_ERASE_ANNOTS;
+        e.radius = V.pen == 4 ? 6 : 2;
+        int changed = 0;
+        if (lp_document_erase(V.doc, V.page, V.stroke, V.stroke_n, &e, &changed) != LP_OK) message(lp_error_message());
+        else if (V.pen != 4 && changed == 0) goto draw; /* nothing under the scribble: it is ink after all */
+        return;
+    }
+draw:;
     lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
     if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
         char m[300];
@@ -1399,11 +1412,12 @@ static void page_op(int op) {
 }
 
 static void pen_toggle(void) {
-    V.pen = (V.pen + 1) % 4;
+    V.pen = (V.pen + 1) % 5;
     lasso_n = 0;
     message(V.pen == 1   ? "Pen: drag to draw (P: highlighter)"
             : V.pen == 2 ? "Highlighter: drag to draw (P: lasso)"
-            : V.pen == 3 ? "Lasso: draw round annotations to select them (P: off)"
+            : V.pen == 3 ? "Lasso: draw round annotations to select them (P: eraser)"
+            : V.pen == 4 ? "Eraser: drag over ink to erase it (P: off)"
                          : "Drawing off");
 }
 
@@ -2767,7 +2781,7 @@ static void draw(void) {
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
-            "P                   draw: pen, highlighter, lasso, off (one page mode)",
+            "P                   draw: pen, highlighter, lasso, eraser, off (scribble over to erase)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
             "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",

@@ -703,6 +703,25 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Erases ink on [page] along [path] (x, y pairs in page units; one point for a tap) as [mode] says, within
+     * [radius] page units; an ink annotation left without strokes is removed. [highlightersOnly]: only highlighter
+     * ink; [annotations]: by stroke, also other annotations the track crosses (not form fields or links). One undo
+     * step for the whole track. Returns how many annotations changed or went (0: no step).
+     */
+    fun erase(
+        page: Int,
+        path: FloatArray,
+        mode: EraseMode = EraseMode.STROKE,
+        radius: Double = 4.0,
+        highlightersOnly: Boolean = false,
+        annotations: Boolean = false,
+    ): Int {
+        require(path.size % 2 == 0) { "path needs x, y pairs" }
+        val flags = (if (highlightersOnly) 1 else 0) or (if (annotations) 2 else 0)
+        return withHandle { Native.documentErase(it, page, path, mode.code, radius, flags) }
+    }
+
+    /**
      * Removes the annotation [id] ([Annotation.name]), with its popup, from [page]. Throws [LeyendaException]
      * with [Status.ARGUMENT] when the page has no annotation with that id.
      */

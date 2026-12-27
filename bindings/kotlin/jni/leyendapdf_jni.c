@@ -1598,6 +1598,47 @@ JNIEXPORT void FN(documentRestyleAnnots)(JNIEnv* env, jclass cls, jlong h, jint 
     free_cstrings(v, n);
 }
 
+/* path: x, y pairs; flags: LP_ERASE_* bits. */
+JNIEXPORT jint FN(documentErase)(JNIEnv* env, jclass cls, jlong h, jint page, jfloatArray path, jint mode,
+                                 jdouble radius, jint flags) {
+    const jsize n = (*env)->GetArrayLength(env, path);
+    lp_eraser e;
+    lp_status s;
+    int changed = 0;
+    float* p = (float*)malloc(n > 0 ? (size_t)n * sizeof(float) : 1);
+    (void)cls;
+    if (!p) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    if (n > 0) (*env)->GetFloatArrayRegion(env, path, 0, n, p);
+    lp_eraser_init(&e);
+    e.mode = mode;
+    e.radius = radius;
+    e.flags = (uint32_t)flags;
+    s = lp_document_erase(PTR(lp_document, h), (int)page, p, (int)(n / 2), &e, &changed);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+    return changed;
+}
+
+JNIEXPORT jboolean FN(strokeIsScribble)(JNIEnv* env, jclass cls, jfloatArray points) {
+    const jsize n = (*env)->GetArrayLength(env, points);
+    float* p;
+    int r;
+    (void)cls;
+    if (n < 2) return JNI_FALSE;
+    p = (float*)malloc((size_t)n * sizeof(float));
+    if (!p) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return JNI_FALSE;
+    }
+    (*env)->GetFloatArrayRegion(env, points, 0, n, p);
+    r = lp_stroke_is_scribble(p, (int)(n / 2));
+    free(p);
+    return r ? JNI_TRUE : JNI_FALSE;
+}
+
 /* A markup and the copies it points into (free with markup_free). */
 typedef struct markup_in {
     lp_markup m;

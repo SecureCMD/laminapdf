@@ -120,6 +120,10 @@ internal object Native {
     ): ByteArray
     @JvmStatic external fun documentSetInkStyle(handle: Long, page: Int, id: ByteArray, style: FloatArray, blend: Int)
     @JvmStatic external fun documentDeleteAnnot(handle: Long, page: Int, id: ByteArray)
+    @JvmStatic external fun documentErase(
+        handle: Long, page: Int, path: FloatArray, mode: Int, radius: Double, flags: Int,
+    ): Int
+    @JvmStatic external fun strokeIsScribble(points: FloatArray): Boolean
     @JvmStatic external fun documentTransformAnnots(handle: Long, page: Int, ids: Array<ByteArray>, matrix: DoubleArray)
     @JvmStatic external fun documentRestyleAnnots(
         handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,

@@ -2363,3 +2363,110 @@ TEST_CASE("edit: text in a lasso") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("edit: erasers by stroke, by area, highlighters only, scribbles") {
+    const std::string pdf = twoPages(false);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    // two black strokes in one annotation (y 20 and y 40), a yellow highlighter across y 70
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.width = 3;
+    const float a[] = {10, 20, 50, 20, 90, 20}, b[] = {10, 40, 90, 40};
+    lp_ink_stroke two[] = {{a, nullptr, 3}, {b, nullptr, 2}};
+    char ink[LP_ANNOT_ID_MAX], hl[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_ink(doc, 0, two, 2, &st, ink, sizeof ink) == LP_OK);
+    lp_ink_style hs;
+    lp_ink_style_init(&hs);
+    hs.color[0] = hs.color[1] = 1, hs.color[2] = 0;
+    hs.width = 10, hs.opacity = 0.5f, hs.blend = LP_INK_MULTIPLY;
+    const float c[] = {10, 70, 90, 70};
+    lp_ink_stroke h{c, nullptr, 2};
+    CHECK(lp_document_add_ink(doc, 0, &h, 1, &hs, hl, sizeof hl) == LP_OK);
+    CHECK(annots(doc, 0).size() == 2);
+
+    lp_eraser e;
+    lp_eraser_init(&e);
+    CHECK(e.mode == LP_ERASE_STROKE && e.radius == 4);
+    int changed = -1;
+    // a tap far from everything: nothing, no step
+    const int undos = lp_document_undo_count(doc);
+    const float far[] = {50, 95};
+    CHECK(lp_document_erase(doc, 0, far, 1, &e, &changed) == LP_OK);
+    CHECK(changed == 0);
+    CHECK(lp_document_undo_count(doc) == undos);
+    // highlighters only: a track down x 30 through everything takes only the highlighter
+    const float down[] = {30, 90, 30, 10};
+    e.flags = LP_ERASE_HIGHLIGHTERS;
+    CHECK(lp_document_erase(doc, 0, down, 2, &e, &changed) == LP_OK);
+    CHECK(changed == 1);
+    CHECK(annots(doc, 0).size() == 1);
+    CHECK(white(pixelAt(doc, 0, 50, 70)));
+    CHECK(pixelAt(doc, 0, 50, 20) == 0xff000000u);
+    // by area along x 50: both strokes split, the ink either side kept
+    e.flags = 0;
+    e.mode = LP_ERASE_AREA;
+    const float mid[] = {50, 90, 50, 10};
+    CHECK(lp_document_erase(doc, 0, mid, 2, &e, &changed) == LP_OK);
+    CHECK(changed == 1);
+    CHECK(white(pixelAt(doc, 0, 50, 20)));
+    CHECK(white(pixelAt(doc, 0, 50, 40)));
+    CHECK(pixelAt(doc, 0, 30, 20) == 0xff000000u);
+    CHECK(pixelAt(doc, 0, 70, 40) == 0xff000000u);
+    CHECK(pixelAt(doc, 0, 42, 40) == 0xff000000u);  // cut close to the radius (4 + half the width)
+    // by stroke: a tap on the right half of the lower stroke takes that piece only
+    e.mode = LP_ERASE_STROKE;
+    const float tap[] = {80, 41};
+    CHECK(lp_document_erase(doc, 0, tap, 1, &e, &changed) == LP_OK);
+    CHECK(changed == 1);
+    CHECK(white(pixelAt(doc, 0, 70, 40)));
+    CHECK(pixelAt(doc, 0, 30, 40) == 0xff000000u);
+    CHECK(pixelAt(doc, 0, 70, 20) == 0xff000000u);
+    // everything left: the annotation goes
+    const float sweep[] = {5, 20, 95, 20, 95, 40, 5, 40};
+    CHECK(lp_document_erase(doc, 0, sweep, 4, &e, &changed) == LP_OK);
+    CHECK(changed == 1);
+    CHECK(annots(doc, 0).empty());
+    // undo brings it back, one step per track
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(annots(doc, 0).size() == 1);
+    CHECK(pixelAt(doc, 0, 30, 40) == 0xff000000u);
+
+    // other annotations go only when asked
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_SQUARE);
+    m.x0 = 60, m.y0 = 60, m.x1 = 90, m.y1 = 90;
+    char sq[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 1, &m, sq, sizeof sq) == LP_OK);
+    const float across[] = {50, 75, 100, 75};
+    CHECK(lp_document_erase(doc, 1, across, 2, &e, &changed) == LP_OK);
+    CHECK(changed == 0);
+    e.flags = LP_ERASE_ANNOTS;
+    CHECK(lp_document_erase(doc, 1, across, 2, &e, &changed) == LP_OK);
+    CHECK(changed == 1);
+    CHECK(annots(doc, 1).empty());
+
+    // scribbles
+    std::vector<float> zig;
+    for (int i = 0; i <= 12; ++i) zig.insert(zig.end(), {float(i % 2 ? 60 : 20), float(30 + i * 1.5)});
+    CHECK(lp_stroke_is_scribble(zig.data(), int(zig.size() / 2)) == 1);
+    std::vector<float> line;
+    for (int i = 0; i <= 12; ++i) line.insert(line.end(), {float(20 + i * 3), float(30 + (i % 2))});
+    CHECK(lp_stroke_is_scribble(line.data(), int(line.size() / 2)) == 0);
+    std::vector<float> circle;
+    for (int i = 0; i <= 40; ++i) circle.insert(circle.end(), {float(50 + 20 * std::cos(i * 0.157)), float(50 + 20 * std::sin(i * 0.157))});
+    CHECK(lp_stroke_is_scribble(circle.data(), int(circle.size() / 2)) == 0);
+    CHECK(lp_stroke_is_scribble(nullptr, 10) == 0);
+    // bad input
+    e.radius = 0;
+    CHECK(lp_document_erase(doc, 0, tap, 1, &e, &changed) == LP_ERR_ARGUMENT);
+    e.radius = 4;
+    e.mode = 7;
+    CHECK(lp_document_erase(doc, 0, tap, 1, &e, &changed) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_erase(doc, 0, tap, 0, nullptr, &changed) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

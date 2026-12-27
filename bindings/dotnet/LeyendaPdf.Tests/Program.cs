@@ -902,6 +902,37 @@ else
     Throws<LeyendaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
 }
 
+// ---- text lines of images
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R >>",
+        Strm("", "1 0 0 rg 0 0 300 400 re f"),
+    ]));
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        Check(page.ImageTextLines().Lines.Count == 0);
+        Check(Throws<LeyendaException>(() => page.ImageTextLines(resolution: 0))?.Status == Status.Argument);
+    }
+    var grey = new byte[400 * 120];
+    Array.Fill(grey, (byte)230);
+    for (int r = 0; r < 3; ++r)  // baselines at rows 30, 65, 100; a space every sixth mark
+        for (int k = 0, x = 10; k < 24; ++k)
+        {
+            int h = k % 5 == 1 ? 18 : 12, wd = 2 + k % 3;
+            for (int y = 30 + 35 * r - h; y < 30 + 35 * r; ++y) grey.AsSpan(y * 400 + x, wd).Fill(20);
+            x += wd + (k % 6 == 5 ? 12 : 3);
+        }
+    var t = ImageTextLines.FromGrey(grey, 400, 120, 400);
+    Check(t.Lines.Count == 3 && t.Words.Count == 12, $"{t.Lines.Count} lines, {t.Words.Count} words");
+    var l = t.Lines[1];
+    Check(l.FirstWord == 4 && l.WordCount == 4 && t.Words[4].Line == 1);
+    Check(l.By0 > 64 && l.By0 < 66 && l.XHeight > 11 && l.XHeight < 13, $"{l}");
+    Check(Throws<LeyendaException>(() => ImageTextLines.FromGrey(grey, 400, 120, 100))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => ImageTextLines.FromGrey(grey, 400, 121, 400))?.Status == Status.Argument);
+}
+
 // ---- loading in pieces
 {
     var big = new StringBuilder("0 0 1 RG ");

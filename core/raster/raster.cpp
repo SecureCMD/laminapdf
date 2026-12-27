@@ -1566,6 +1566,18 @@ private:
         ensureMask(int(clips_.size()) - 1);
         const Clip& cl = clips_.back();
         Mat IM = d.mats[c.a].mul(M);  // unit square -> device
+        // Upright and under a pixel across (a rule drawn as a 1 x 1 stencil): one pixel about its centre, as thin
+        // strokes are (opaque, or with alpha in proportion when thin strokes are drawn so).
+        float thinAlpha = 1.f;
+        auto widen = [&](double& s, double& o) {
+            if (s == 0 || std::fabs(s) >= 1) return;
+            if (!thinFull_) thinAlpha *= float(std::fabs(s));
+            const double mid = o + s / 2;
+            s = std::copysign(1.0, s);
+            o = mid - s / 2;
+        };
+        if (IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
+        else if (IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
         int denom = ie.denomFor(need);
         bool tiled = ie.tiledAt(denom);
@@ -1605,7 +1617,7 @@ private:
         bool stencil = (c.flags & kStencil) != 0;
         float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
         if (galpha <= 0 && !(grp_ && grp_->knockout)) return;
-        galpha = elementAlpha(galpha);
+        galpha = elementAlpha(galpha) * thinAlpha;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         // u = (d*(x-e) - c*(y-f))/det, v = (-b*(x-e) + a*(y-f))/det
         double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;

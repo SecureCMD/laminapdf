@@ -2431,6 +2431,22 @@ TEST_CASE("render: substitutes for standard fonts keep their glyphs' widths, oth
     CHECK(inkWidth("FooSans", 300) < 2 * 12 + 22);  // fitted: half as wide at most
 }
 
+TEST_CASE("render: image masks under a pixel across keep one pixel") {
+    // A 1 x 1 stencil stretched into a rule 0.4 px tall (device rows 49.0 to 49.4: no pixel centre inside), and
+    // turned into a column 0.4 px wide, upside down as TeX draws its rules.
+    const std::string rule = "BI /W 1 /H 1 /IM true /BPC 1 ID \x7f EI";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage("q 80 0 0 -0.4 10 51 cm " + rule + " Q q 0 60 0.4 0 30 20 cm " + rule + " Q"), rs);
+        CHECK(r.ok);
+        const int row = R(r.at(50, 49)), col = R(r.at(30, 50));
+        if (full) CHECK((row < 16 && col < 16));
+        else CHECK((std::abs(row - 153) < 12 && std::abs(col - 153) < 12));  // 0.4 of black
+        CHECK((R(r.at(50, 48)) == 255 && R(r.at(50, 50)) == 255 && R(r.at(29, 50)) == 255 && R(r.at(31, 50)) == 255));
+    }
+}
+
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
     // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
     // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the

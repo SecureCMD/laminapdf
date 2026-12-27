@@ -817,9 +817,29 @@ private:
     }
 
     // 'inside': every point lies inside the band's width (insideWidth), so edges skip line()'s clipping.
-    void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M, bool inside = false) {
+    // 'chords': flatten() would make one piece of every curve, its chord (see glyphCell).
+    void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M, bool inside = false,
+                     bool chords = false) {
+        if (chords && inside) return emitChords(verbs, nv, pts, M);
         if (inside) emitFillEdges<true>(verbs, nv, pts, M);
         else emitFillEdges<false>(verbs, nv, pts, M);
+    }
+    void emitChords(const uint8_t* verbs, uint32_t nv, const float* p, const Mat& M) {
+        Pt start{0, 0}, cur{0, 0};
+        bool open = false;
+        auto closeSub = [&] {
+            if (open && (cur.x != start.x || cur.y != start.y)) lineRaw(cur.x, cur.y, start.x, start.y);
+            cur = start;
+        };
+        for (uint32_t i = 0; i < nv; ++i) {
+            switch (Verb(verbs[i])) {
+                case Verb::Move: closeSub(); start = cur = xf(M, p[0], p[1]); open = true; p += 2; break;
+                case Verb::Line: { const Pt q = xf(M, p[0], p[1]); lineRaw(cur.x, cur.y, q.x, q.y); cur = q; p += 2; break; }
+                case Verb::Cubic: { const Pt q = xf(M, p[4], p[5]); lineRaw(cur.x, cur.y, q.x, q.y); cur = q; p += 6; break; }
+                case Verb::Close: closeSub(); break;
+            }
+        }
+        closeSub();
     }
     template <bool kInside>
     void emitFillEdges(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M) {
@@ -1448,8 +1468,10 @@ private:
                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
-                    if (!glyphCell(g, G, frob))
-                        emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, insideWidth(xfBox(G, g.bbox)));
+                    const bool chords = g.chordKnown && 0.75f * g.curveBend * frob < 0.99f * tol_;
+                    const DevBox gb = xfBox(G, g.bbox);
+                    if (!glyphCell(g, gb, G, chords))
+                        emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, insideWidth(gb), chords);
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };
@@ -1476,15 +1498,11 @@ private:
     // around the outline to the cell right of where they are and take it from the cell itself (each edge adds
     // its height times where it lies across the cell, and the heights of a closed outline cancel); the
     // integral is the glyph's, scaled by the determinant.
-    bool glyphCell(const GlyphOutline& g, const Mat& G, float frob) {
-        if (!g.chordKnown || capture_ != kNoCapture) return false;
-        if (!(0.75f * g.curveBend * frob < 0.99f * tol_)) return false;  // flatten() would split a curve
-        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-        for (int k = 0; k < 4; ++k) {
-            const Pt q = xf(G, g.bbox[k & 1 ? 2 : 0], g.bbox[k & 2 ? 3 : 1]);
-            x0 = std::min(x0, q.x), x1 = std::max(x1, q.x);
-            y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
-        }
+    // 'b': the outline's box in the device; 'chords': its curves flatten to their chords (else flatten() would
+    // split one).
+    bool glyphCell(const GlyphOutline& g, const DevBox& b, const Mat& G, bool chords) {
+        if (!chords || capture_ != kNoCapture) return false;
+        const float x0 = b.x0, y0 = b.y0, x1 = b.x1, y1 = b.y1;
         constexpr float m = 1.f / 64;
         const float cx = std::floor(x0 - m), cy = std::floor(y0 - m);
         if (!(cx == std::floor(x1 + m) && cy == std::floor(y1 + m) && cx >= 0.f && cx + 1.f <= float(W_) &&

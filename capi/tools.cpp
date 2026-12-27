@@ -3,6 +3,7 @@
 // Read-only tools for AI agents over one document (lp_tools_json, lp_tool_call), on the public API.
 #include <leyendapdf/leyendapdf.h>
 #include <zlib.h>
+#include "internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -254,9 +255,39 @@ struct Call {
         out.error = true;
         return false;
     }
-    const char* str(const char* key) const {
-        const Json* v = args.get(key);
-        return v && v->t == Json::Str ? v->s.c_str() : nullptr;
+    // A required string, non-empty and with no NUL character.
+    bool text(const char* key, const char*& v) {
+        const Json* j = args.get(key);
+        if (!j || j->t == Json::Null) return problem("Missing argument \"%s\".", key);
+        if (j->t != Json::Str) return problem("\"%s\" must be a string.", key);
+        if (j->s.empty()) return problem("\"%s\" must not be empty.", key);
+        if (j->s.find('\0') != std::string::npos) return problem("\"%s\" must not contain NUL characters.", key);
+        v = j->s.c_str();
+        return true;
+    }
+    // One of 'names' (index into them), def when absent.
+    bool choice(const char* key, std::initializer_list<const char*> names, int def, int& v) {
+        const Json* j = args.get(key);
+        if (!j || j->t == Json::Null) {
+            v = def;
+            return true;
+        }
+        int i = 0;
+        for (const char* n : names) {
+            if (j->t == Json::Str && j->s == n) {
+                v = i;
+                return true;
+            }
+            ++i;
+        }
+        std::string list;
+        i = 0;
+        for (const char* n : names) {
+            if (i) list += ++i == int(names.size()) ? " or " : ", ";
+            else ++i;
+            list += n;
+        }
+        return problem("\"%s\" must be %s.", key, list.c_str());
     }
     bool flag(const char* key, bool def) const {
         const Json* v = args.get(key);
@@ -287,6 +318,17 @@ struct Call {
             (j->t != Json::Num || !(j->n >= 1 && j->n <= double(n)) || j->n != std::floor(j->n)))
             return problem("\"%s\" must be a page number from 1 to %d.", key, n);
         v = j && j->t == Json::Num ? long(j->n) : def;
+        return true;
+    }
+    // A page that must be given.
+    bool page(const char* key, long& v) {
+        const Json* j = args.get(key);
+        if (!j || j->t == Json::Null) return problem("Missing argument \"%s\".", key);
+        return page(key, 1, v);
+    }
+    // first..last in order.
+    bool ordered(const char* firstKey, long first, const char* lastKey, long last) {
+        if (last < first) return problem("\"%s\" (%ld) must not be before \"%s\" (%ld).", lastKey, last, firstKey, first);
         return true;
     }
 };
@@ -477,12 +519,13 @@ lp_status outline(Call& c) {
 
 lp_status pageText(Call& c) {
     long first = 0, last = 0, max = 0;
-    if (!c.page("page", 1, first) || !c.page("last_page", first, last)) return LP_OK;
-    if (!c.integer("max_chars", 40000, 100, 1000000, max)) return LP_OK;
-    if (last < first) last = first;
+    int format = 0;
+    if (!c.page("page", first) || !c.page("last_page", first, last) || !c.ordered("page", first, "last_page", last))
+        return LP_OK;
+    if (!c.integer("max_chars", 40000, 100, 1000000, max) || !c.choice("format", {"markdown", "text"}, 0, format))
+        return LP_OK;
     if (last - first >= 50) last = first + 49;
-    const char* fmt = c.str("format");
-    const bool plain = fmt && !std::strcmp(fmt, "text");
+    const bool plain = format == 1;
     const uint32_t flags = c.flag("headers_footers", false) ? LP_MARKDOWN_HEADERS_FOOTERS : 0;
     std::string& t = c.out.text;
     for (long p = first; p <= last; ++p) {
@@ -539,10 +582,12 @@ int onHit(void* user, int page, int index, int count, const char* snippet, int o
 }
 
 lp_status search(Call& c) {
-    const char* q = c.str("query");
-    if (!q || !*q) return c.problem("Missing argument \"query\"."), LP_OK;
+    const char* q = nullptr;
+    if (!c.text("query", q)) return LP_OK;
     long first = 0, last = 0, max = 0, context = 0;
-    if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last)) return LP_OK;
+    if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last) ||
+        !c.ordered("first_page", first, "last_page", last))
+        return LP_OK;
     if (!c.integer("max_results", 50, 1, 1000, max) || !c.integer("context", 60, 0, 500, context)) return LP_OK;
     lp_search_options so;
     lp_search_options_init(&so);
@@ -562,7 +607,7 @@ lp_status search(Call& c) {
 
 lp_status pageLayout(Call& c) {
     long p = 0;
-    if (!c.page("page", 1, p)) return LP_OK;
+    if (!c.page("page", p)) return LP_OK;
     Page pg;
     if (const lp_status st = load(c, p, true, pg); st != LP_OK) return c.out.error ? LP_OK : st;
     std::string& t = c.out.text;
@@ -590,7 +635,7 @@ lp_status pageLayout(Call& c) {
 
 lp_status regionImage(Call& c) {
     long p = 0, width = 0;
-    if (!c.page("page", 1, p) || !c.integer("width", 1024, 16, 2048, width)) return LP_OK;
+    if (!c.page("page", p) || !c.integer("width", 1024, 16, 2048, width)) return LP_OK;
     Page pg;
     if (const lp_status st = load(c, p, false, pg); st != LP_OK) return c.out.error ? LP_OK : st;
     lp_page_box box;
@@ -663,7 +708,9 @@ std::string coveredText(const lp_text* text, const std::vector<lp_quad>& quads) 
 
 lp_status annotations(Call& c) {
     long first = 0, last = 0, max = 0;
-    if (!c.page("page", 1, first) || !c.page("last_page", c.args.get("page") ? first : c.pages(), last)) return LP_OK;
+    if (!c.page("page", 1, first) || !c.page("last_page", c.args.get("page") ? first : c.pages(), last) ||
+        !c.ordered("page", first, "last_page", last))
+        return LP_OK;
     if (!c.integer("max_items", 500, 1, 10000, max)) return LP_OK;
     const bool all = c.flag("all", false);
     std::string& t = c.out.text;
@@ -671,10 +718,15 @@ lp_status annotations(Call& c) {
     long count = 0;
     bool more = false;
     for (long p = first; p <= last && !more; ++p) {
+        if (lpCancelFired(c.cancel)) return LP_ERR_CANCELLED;
+        lp_annots* an = nullptr;  // read without the page; it is loaded only for the text under markup
+        if (const lp_status st = lpDocumentPageAnnots(c.doc, int(p) - 1, &an); st != LP_OK) {
+            if (st == LP_ERR_MEMORY) return st;
+            Page pg;
+            if (const lp_status ls = load(c, p, false, pg); ls != LP_OK) return c.out.error ? LP_OK : ls;
+            continue;
+        }
         Page pg;
-        if (const lp_status st = load(c, p, true, pg); st != LP_OK) return c.out.error ? LP_OK : st;
-        lp_annots* an = nullptr;
-        if (lp_page_annots(pg.page, &an) != LP_OK) continue;
         const int n = lp_annots_count(an);
         for (int i = 0; i < n; ++i) {
             lp_annot a;
@@ -700,6 +752,12 @@ lp_status annotations(Call& c) {
                 jstr(t, v);
             }
             if (a.in_reply_to >= 0) printf_(t, ",\"in_reply_to\":%d", a.in_reply_to);
+            if (a.quad_count > 0 && !pg.page) {
+                if (const lp_status st = load(c, p, true, pg); st != LP_OK) {
+                    lp_annots_close(an);
+                    return c.out.error ? LP_OK : st;
+                }
+            }
             if (a.quad_count > 0) {
                 std::vector<lp_quad> q(size_t(a.quad_count));
                 lp_annots_quads(an, i, q.data(), a.quad_count);
@@ -735,12 +793,16 @@ int onChunk(void* user, const lp_chunk* ch) {
 
 lp_status chunks(Call& c) {
     long first = 0, last = 0, maxChars = 0, max = 0;
-    if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last)) return LP_OK;
-    if (!c.integer("max_chars", 2000, 0, 100000, maxChars) || !c.integer("max_chunks", 200, 1, 5000, max)) return LP_OK;
+    int mode = 0;
+    if (!c.page("first_page", 1, first) || !c.page("last_page", c.pages(), last) ||
+        !c.ordered("first_page", first, "last_page", last))
+        return LP_OK;
+    if (!c.integer("max_chars", 2000, 0, 100000, maxChars) || !c.integer("max_chunks", 200, 1, 5000, max) ||
+        !c.choice("mode", {"sections", "blocks"}, 0, mode))
+        return LP_OK;
     lp_chunk_options co;
     lp_chunk_options_init(&co);
-    const char* mode = c.str("mode");
-    co.mode = mode && !std::strcmp(mode, "blocks") ? LP_CHUNK_BLOCKS : LP_CHUNK_SECTIONS;
+    co.mode = mode == 1 ? LP_CHUNK_BLOCKS : LP_CHUNK_SECTIONS;
     co.max_chars = int(maxChars);
     co.markdown = c.flag("markdown", true);
     std::string& t = c.out.text;

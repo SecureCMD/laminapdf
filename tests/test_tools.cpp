@@ -123,6 +123,23 @@ TEST_CASE("tools: problems and failures") {
     CHECK(has(d.call("page_text", "{\"page\":1.5}"), "ERROR:"));
     CHECK(has(d.call("page_text", "{\"page\":\"1\"}"), "ERROR:"));
     CHECK(has(d.call("search", "{}"), "ERROR: Missing argument \"query\""));
+    // Required, typed and ordered arguments are checked, not taken by default.
+    CHECK(has(d.call("page_text", "{}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_text", "{\"page\":null}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_layout", nullptr), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("region_image", "{}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_text", "{\"page\":2,\"last_page\":1}"), "ERROR: \"last_page\" (1) must not be before"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":\"html\"}"), "ERROR: \"format\" must be markdown or text"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":2}"), "ERROR: \"format\""));
+    CHECK(has(d.call("chunks", "{\"mode\":\"words\"}"), "ERROR: \"mode\" must be sections or blocks"));
+    CHECK(has(d.call("chunks", "{\"first_page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("annotations", "{\"page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("search", "{\"query\":\"x\",\"first_page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("search", "{\"query\":12}"), "ERROR: \"query\" must be a string"));
+    CHECK(has(d.call("search", "{\"query\":\"\"}"), "ERROR: \"query\" must not be empty"));
+    CHECK(has(d.call("search", "{\"query\":\"\\u0000gear\"}"), "ERROR: \"query\" must not contain NUL"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":\"text\"}"), "Widgets"));
+    CHECK(has(d.call("chunks", "{\"mode\":\"blocks\"}"), "\"chunks\""));
     CHECK(has(d.call("search", "{\"query\":\"x\",\"max_results\":1e300}"), "ERROR:"));
     CHECK(has(d.call("region_image", "{\"page\":1,\"bbox\":[1,2,3]}"), "ERROR:"));
     CHECK(has(d.call("region_image", "{\"page\":1,\"bbox\":[\"a\",2,3,4]}"), "ERROR:"));

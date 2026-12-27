@@ -32,6 +32,7 @@
 #endif
 
 #include "disk_cache.h"
+#include "internal.h"
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "cpu/per_thread.h"
@@ -7133,6 +7134,28 @@ lp_status lp_page_annots(const lp_page* pg, lp_annots** out) {
     }
     pg->doc->refs.fetch_add(1);
     a->doc = pg->doc;
+    *out = a.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+bool lpCancelFired(const lp_cancel* c) { return c && c->fired.load(std::memory_order_relaxed); }
+
+// For the tools: a page's annotations without interpreting it (capi/internal.h).
+lp_status lpDocumentPageAnnots(lp_document* d, int index, lp_annots** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    auto a = std::make_unique<lp_annots>();
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        const Page page = d->doc->page(size_t(index));
+        if (!page.dict) return fail(LP_ERR_FORMAT, "page not found");
+        a->a = readAnnots(*d->doc, page.dict);
+    }
+    d->refs.fetch_add(1);
+    a->doc = d;
     *out = a.release();
     return LP_OK;
     LP_GUARD_END

@@ -32,9 +32,15 @@ public:
     uint32_t toRGBAf(float c, float m, float y, float k) const;
     // The inverse: inks in [0,1] that this conversion turns back into the given sRGB colour (0..1), the
     // nearest it can reach when out of gamut, with as little black as reaches it. From a table built on first use.
-    void fromRGB(float r, float g, float b, float* cmyk) const;
+    // 'intent': the rendering intent (0 perceptual, 1 relative colorimetric, 2 saturation, 3 absolute
+    // colorimetric), when the inverse comes from a profile (setInverse); otherwise one table serves all.
+    void fromRGB(float r, float g, float b, float* cmyk, int intent = 1) const;
     // One ink (0 C .. 3 K) of the same, for 8-bit sRGB (0xAABBGGRR); 0..255, 0 = no ink.
-    uint32_t inkFromRGB(uint32_t rgba, int ink) const;
+    uint32_t inkFromRGB(uint32_t rgba, int ink, int intent = 1) const;
+    // Takes the inverse from 'fn' (a profile's own conversion, with its black generation) instead of solving
+    // for it: fn(intent, n 16-bit sRGB colours, n 16-bit inks out), called once per intent used, maybe on
+    // another thread, while the grid lives. Before any use of the inverse.
+    void setInverse(std::function<void(int, const uint16_t*, uint16_t*, size_t)> fn) { invFn_ = std::move(fn); }
 
     explicit CmykGrid(const uint8_t* nodes) : g_(nodes) {}
     explicit CmykGrid(std::vector<uint8_t> nodes) : own_(std::move(nodes)), g_(own_.data()) {}
@@ -42,10 +48,17 @@ public:
 private:
     std::vector<uint8_t> own_;
     const uint8_t* g_;
-    mutable std::once_flag invOnce_;
-    mutable std::vector<float> inv_;  // kInvN^3 nodes x 4 inks, R slowest
-    mutable std::vector<uint8_t> inv8_;  // the same in bytes
-    void buildInverse() const;
+    struct Inverse {
+        std::once_flag once;
+        int n = 17;              // nodes per axis
+        std::vector<float> f;    // kInvN^3 nodes x 4 inks, R slowest
+        std::vector<uint8_t> b;  // the same in bytes
+    };
+    mutable Inverse inv_[4];  // by intent; without invFn_ only [1]
+    std::function<void(int, const uint16_t*, uint16_t*, size_t)> invFn_;
+    const Inverse& inverse(int intent) const;
+    void buildInverse(Inverse& to) const;
+    void buildInverse(Inverse& to, int intent) const;
 };
 
 // Built-in reference conversion (kept for code without a ColorStore).

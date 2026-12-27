@@ -134,7 +134,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     out.px[i] = lastOut;
                 }
             }
-        } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && cs->kind != CSKind::Gray) {
+        } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && (cs->kind != CSKind::Gray || color_->grayAsInk())) {
             // Separation, ICC gray, ...: one table over the 256 codes.
             std::vector<uint8_t> buf(size_t(ow) * oh);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
@@ -863,6 +863,18 @@ size_t ImageEntry::evict(const ImageLevel* l) {
 
 // ---------------------------------------------------------------- ImageStore
 size_t ImageStore::trim(size_t budget) {
+    // the stores of masks and of pages with their own colour first, each to an equal share
+    std::vector<ImageStore*> others;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [k, o] : others_) others.push_back(o.get());
+    }
+    size_t keptOthers = 0;
+    for (ImageStore* o : others) keptOthers += o->trim(budget / (others.size() + 1));
+    return keptOthers + trimOwn(budget > keptOthers ? budget - keptOthers : 0);
+}
+
+size_t ImageStore::trimOwn(size_t budget) {
     std::lock_guard<std::mutex> lk(mu_);
     struct Victim {
         uint64_t used;
@@ -927,6 +939,19 @@ ImageEntry* ImageEntry::strictJpx() {
     }
     return strict_.get();
 }
+
+ImageStore* ImageStore::withColor(ColorStore* c) {
+    if (!c || c == color) return this;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_ptr<ImageStore>& o = others_[c];
+    if (!o) {
+        o = std::make_unique<ImageStore>();
+        o->color = c;
+    }
+    return o.get();
+}
+
+ImageStore* ImageStore::forMasks() { return color ? withColor(&color->forMasks()) : this; }
 
 ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -995,6 +1020,7 @@ size_t ImageStore::bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
     size_t b = 0;
     for (auto& [k, e] : images_) b += e->bytes();
+    for (auto& [k, o] : others_) b += o->bytes();
     return b;
 }
 

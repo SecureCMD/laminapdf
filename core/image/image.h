@@ -90,15 +90,21 @@ class ImageStore {
 public:
     ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
     ImageEntry* get(Document& doc, const Stream* s);
+    // The images as soft masks see them (decoded through color->forMasks()): this store when that is 'color'.
+    ImageStore* forMasks();
+    // The images of a page drawn through its own colour store 'c' (made on first use, kept with this store).
+    ImageStore* withColor(ColorStore* c);
     size_t bytes() const;
     // Drops the least recently used levels and tiles until the decoded pixels fit in 'budget' bytes; they are
     // decoded again when next needed. Call between frames only: it invalidates levels returned earlier.
     // Returns the bytes kept.
     size_t trim(size_t budget);
 private:
+    size_t trimOwn(size_t budget);
     mutable std::mutex mu_;
     std::unordered_map<const Stream*, std::unique_ptr<ImageEntry>> images_;
     std::unique_ptr<ColorStore> ownColor_;
+    std::unordered_map<const ColorStore*, std::unique_ptr<ImageStore>> others_;  // forMasks(), withColor()
 };
 
 // A JPEG file's size and colours, read from its header, for an image XObject that keeps the file as it is

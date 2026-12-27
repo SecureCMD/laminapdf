@@ -83,8 +83,9 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
             return;
         }
         uint8_t* const to = ink.get() + p * n;
-        parallel(n, 1 << 18, [to, b](size_t i0, size_t i1) {
-            for (size_t i = i0; i < i1; ++i) to[i] = uint8_t(255 - (b[i] & 0xff));
+        const int shift = p < 3 ? int(8 * p) : 0;  // cyan, magenta and yellow are drawn together, as RGB
+        parallel(n, 1 << 18, [to, b, shift](size_t i0, size_t i1) {
+            for (size_t i = i0; i < i1; ++i) to[i] = uint8_t(255 - (b[i] >> shift & 0xff));
         });
     }
     const int stride = opt.stride > 0 ? opt.stride : w;

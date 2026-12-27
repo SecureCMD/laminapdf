@@ -208,6 +208,10 @@ struct lp_document {
     std::vector<std::unique_ptr<std::atomic<uint64_t>[]>> pageGenArrays;
     std::atomic<bool> dirty{false};
     std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
+    // Colour stores of pages with their own /OutputIntents, by the intent's profile stream (null: no CMYK
+    // profile there). Kept with the document: the image stores made for them refer to them.
+    std::mutex pageColorMu;
+    std::map<const void*, std::unique_ptr<ColorStore>> pageColors;
     // Edits that can be taken back, oldest first, and those taken back that can be made again (under saveMu).
     struct Step {
         std::vector<Document::Prior> priors;
@@ -277,6 +281,9 @@ void pagesChanged(lp_document* d) {
 
 struct lp_page {
     lp_document* doc = nullptr;
+    ColorStore* color = nullptr;   // the document's, or the page's own (its /OutputIntents)
+    ImageStore* imageStore = nullptr;  // decoded through 'color'
+    int pdfx = -1;                 // the page's own intents are PDF/X (1) or not (0); -1: it has none
     int index = 0;
     int intent = LP_INTENT_VIEW;  // from the load options
     bool annotations = true, formsOnly = false;  // from the load options
@@ -310,7 +317,8 @@ struct lp_page {
     mutable std::shared_ptr<const Recolor> look;
     // The page as separations, made on the first render that simulates overprint.
     mutable std::mutex sepMu;
-    mutable std::shared_ptr<const Separations> seps;
+    mutable std::shared_ptr<const Separations> seps;       // overprint simulated
+    mutable std::shared_ptr<const Separations> sepsBlend;  // only for blending in CMYK
 };
 
 struct lp_text {
@@ -1602,6 +1610,34 @@ void lp_load_options_init(lp_load_options* o) {
     o->text = 1;
 }
 
+namespace {
+
+// The colour store a page is drawn with: for a page with its own /OutputIntents (ISO 32000-2 14.11.5) one through
+// that intent's profile (made once per profile and kept with the document), else the document's. 'pdfx': whether
+// the page's own intents are PDF/X, -1 when it has none. Under d->use (shared).
+ColorStore* pageColor(lp_document* d, const Page& page, int& pdfx) {
+    pdfx = -1;
+    const Obj* oi = page.dict ? page.dict->get("OutputIntents") : nullptr;
+    if (!oi) return d->color.get();
+    const Obj a = d->doc->resolve(*oi);
+    if (a.t != ObjType::Arr || a.a->v.empty()) return d->color.get();
+    pdfx = ColorStore::hasPdfX(*d->doc, a) ? 1 : 0;
+    const void* key = nullptr;
+    for (size_t i = 0; i < a.a->v.size() && i < 64 && !key; ++i)
+        if (const Dict* e = d->doc->dictOf(a.a->v[i]))
+            if (const Obj* ps = e->get("DestOutputProfile")) {
+                const Obj r = d->doc->resolve(*ps);
+                if (r.t == ObjType::Strm) key = r.s;
+            }
+    if (!key) return d->color.get();
+    std::lock_guard<std::mutex> lk(d->pageColorMu);
+    auto it = d->pageColors.find(key);
+    if (it == d->pageColors.end()) it = d->pageColors.emplace(key, d->color->forIntents(a)).first;
+    return it->second ? it->second.get() : d->color.get();
+}
+
+}  // namespace
+
 lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_page** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !sized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
@@ -1618,10 +1654,12 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         pg->page = d->doc->page(size_t(index));
         pg->index = index;
         if (!pg->page.dict) return fail(LP_ERR_FORMAT, "page not found");
+        pg->color = pageColor(d, pg->page, pg->pdfx);
+        pg->imageStore = d->images->withColor(pg->color);
         InterpOptions io;
         io.fonts = d->fonts.get();
-        io.images = d->images.get();
-        io.color = d->color.get();
+        io.images = pg->imageStore;
+        io.color = pg->color;
         io.compact = true;
         io.annotations = !o || o->annotations != LP_ANNOTS_NONE;
         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
@@ -2182,10 +2220,13 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     const double skew = cleanScan ? scanSkew(page) : 0;
     const bool clean = cleanScan && !bilevelScan(page);
     // Overprint simulated: the page drawn as separations (built on first use, kept with the page).
+    // Blending in CMYK also needs them, overprint simulated or not.
     std::shared_ptr<const Separations> seps;
+    bool on = false;
     if (page->pd.overprint && p->overprint != LP_OVERPRINT_OFF) {
-        bool on = p->overprint == LP_OVERPRINT_ON;
-        if (!on) {
+        on = p->overprint == LP_OVERPRINT_ON;
+        if (!on && page->pdfx >= 0) on = page->pdfx == 1;  // the page's own intents decide
+        else if (!on) {
             int x = d->pdfx.load();
             if (x < 0) {
                 std::shared_lock<std::shared_mutex> lk(d->use);
@@ -2194,25 +2235,27 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             }
             on = x == 1;
         }
-        if (on) {
-            std::lock_guard<std::mutex> lk(page->sepMu);
-            if (!page->seps) {
-                auto s = std::make_shared<Separations>();
-                InterpOptions io;
-                io.fonts = d->fonts.get();
-                io.images = d->images.get();
-                io.color = d->color.get();
-                io.compact = true;
-                io.annotations = page->annotations;
-                io.formsOnly = page->formsOnly;
-                io.intent = page->intent;
-                io.cancel = p->cancel ? &p->cancel->fired : nullptr;
-                std::shared_lock<std::shared_mutex> ul(d->use);
-                if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
-                page->seps = std::move(s);
-            }
-            seps = page->seps;
+    }
+    if (on || page->pd.cmykBlend) {
+        std::lock_guard<std::mutex> lk(page->sepMu);
+        auto& kept = on ? page->seps : page->sepsBlend;
+        if (!kept) {
+            auto s = std::make_shared<Separations>();
+            InterpOptions io;
+            io.overprint = on;
+            io.fonts = d->fonts.get();
+            io.images = page->imageStore;
+            io.color = page->color;
+            io.compact = true;
+            io.annotations = page->annotations;
+            io.formsOnly = page->formsOnly;
+            io.intent = page->intent;
+            io.cancel = p->cancel ? &p->cancel->fired : nullptr;
+            std::shared_lock<std::shared_mutex> ul(d->use);
+            if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
+            kept = std::move(s);
         }
+        seps = kept;
     }
     // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead;
     // so do they on separations, which are drawn in their own colours.
@@ -2305,7 +2348,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         rb.stride = W2;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
-            if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vb, big.data(), rb, &st);
+            if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vb, big.data(), rb, &st);
             else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
         }
         if (!st.cancelled)
@@ -2335,7 +2378,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         rb.stride = W2;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
-            if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vb, big.data(), rb, &st);
+            if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vb, big.data(), rb, &st);
             else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
         }
         if (!st.cancelled)
@@ -2343,7 +2386,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
                       float(p->scan_bold) / 100.f);
     } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
-        if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
+        if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
         else rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }
     PanelLook panel;

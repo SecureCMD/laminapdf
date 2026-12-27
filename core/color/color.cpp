@@ -93,10 +93,30 @@ struct IccLink {
         if (t8) cmsDeleteTransform(t8);
     }
 
-    static std::shared_ptr<IccLink> create(const uint8_t* data, size_t len, int n) {
+    // 'inverse': a CMYK profile's grid also gets its inverse from the profile (sRGB to its inks, by intent).
+    static std::shared_ptr<IccLink> create(const uint8_t* data, size_t len, int n, bool inverse = false) {
         cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
         if (!p) return nullptr;
-        return fromProfile(p, n);
+        auto L = fromProfile(p, n);
+        if (inverse && L && L->grid) {
+            auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
+            L->grid->setInverse([bytes](int intent, const uint16_t* in, uint16_t* out, size_t n2) {
+                cmsHPROFILE q = cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size()));
+                cmsHPROFILE s = cmsCreate_sRGBProfile();
+                cmsHTRANSFORM t = q && s ? cmsCreateTransform(s, TYPE_RGB_16, q, TYPE_CMYK_16, cmsUInt32Number(intent),
+                                                              cmsFLAGS_NOCACHE)
+                                         : nullptr;
+                if (t) {
+                    cmsDoTransform(t, in, out, cmsUInt32Number(n2));
+                    cmsDeleteTransform(t);
+                } else {  // not in the profile: no ink
+                    std::fill(out, out + 4 * n2, uint16_t(0));
+                }
+                if (s) cmsCloseProfile(s);
+                if (q) cmsCloseProfile(q);
+            });
+        }
+        return L;
     }
 
     // Takes ownership of 'p'.
@@ -139,20 +159,67 @@ ColorStore::ColorStore(Document& doc, const ColorOptions& opt) : doc_(doc), opt_
     } else if (opt_.cmyk == ColorOptions::Cmyk::Profile && !opt_.cmykProfile.empty()) {
         if (auto L = IccLink::create(opt_.cmykProfile.data(), opt_.cmykProfile.size(), 4)) ownCmyk_ = L->grid;
     }
-    if (opt_.outputIntent) {  // PDF/X, PDF/A: /OutputIntents [<< /DestOutputProfile stream >>] in the catalog
-        const Dict* root = doc_.trailer().t == ObjType::Dct && doc_.trailer().d->get("Root") ? doc_.dictOf(*doc_.trailer().d->get("Root")) : nullptr;
-        Obj ois = root && root->get("OutputIntents") ? doc_.resolve(*root->get("OutputIntents")) : Obj();
-        if (ois.t == ObjType::Arr)
-            for (const Obj& e : ois.a->v) {
-                const Dict* oi = doc_.dictOf(e);
-                Obj ps = oi && oi->get("DestOutputProfile") ? doc_.resolve(*oi->get("DestOutputProfile")) : Obj();
-                if (ps.t != ObjType::Strm) continue;
-                std::vector<uint8_t> b;
-                if (!doc_.decode(ps.s, b)) continue;
-                if (auto L = IccLink::create(b.data(), b.size(), 4)) { ownCmyk_ = L->grid; break; }
-            }
-    }
     if (ownCmyk_) cmyk_ = ownCmyk_.get();
+    if (opt_.outputIntent || opt_.pdfxIntent) {  // /OutputIntents [<< /S /GTS_PDFX /DestOutputProfile stream >>]
+        const Dict* root = doc_.catalog();
+        const Obj* ois = root ? root->get("OutputIntents") : nullptr;
+        if (ois) takeIntent(*ois, !opt_.outputIntent);
+    }
+    makeMaskView();
+}
+
+ColorStore::ColorStore(Document& doc, const ColorOptions& opt, ColorStore* base) : doc_(doc), opt_(opt), base_(base) {
+    cmyk_ = base->cmyk_;
+}
+
+bool ColorStore::takeIntent(const Obj& ois0, bool pdfxOnly) {
+    const Obj ois = doc_.resolve(ois0);
+    if (ois.t != ObjType::Arr) return false;
+    for (size_t i = 0; i < ois.a->v.size() && i < 64; ++i) {
+        const Dict* oi = doc_.dictOf(ois.a->v[i]);
+        if (!oi) continue;
+        if (pdfxOnly) {
+            const Obj* sub = oi->get("S");
+            if (!sub || !doc_.resolve(*sub).isName("GTS_PDFX")) continue;
+        }
+        Obj ps = oi->get("DestOutputProfile") ? doc_.resolve(*oi->get("DestOutputProfile")) : Obj();
+        if (ps.t != ObjType::Strm) continue;
+        std::vector<uint8_t> b;
+        if (!doc_.decode(ps.s, b)) continue;
+        if (auto L = IccLink::create(b.data(), b.size(), 4, true); L && L->grid) {
+            ownCmyk_ = L->grid;
+            cmyk_ = ownCmyk_.get();
+            grayAsInk_ = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ColorStore::makeMaskView() {
+    if (!grayAsInk_ || plane_ >= 0) return;
+    maskView_.reset(new ColorStore(doc_, opt_, base_ ? base_ : this));
+    maskView_->cmyk_ = cmyk_;
+}
+
+std::unique_ptr<ColorStore> ColorStore::forIntents(const Obj& outputIntents) {
+    ColorStore& root = base_ ? *base_ : *this;
+    std::unique_ptr<ColorStore> s(new ColorStore(doc_, opt_, &root));
+    if (!s->takeIntent(outputIntents, false)) return nullptr;
+    // a page intent that is not PDF/X sets the CMYK profile only
+    if (!hasPdfX(doc_, outputIntents)) s->grayAsInk_ = false;
+    s->makeMaskView();
+    return s;
+}
+
+bool ColorStore::hasPdfX(Document& doc, const Obj& ois0) {
+    const Obj a = doc.resolve(ois0);
+    if (a.t != ObjType::Arr) return false;
+    for (size_t i = 0; i < a.a->v.size() && i < 64; ++i)
+        if (const Dict* d = doc.dictOf(a.a->v[i]))
+            if (const Obj* sub = d->get("S"))
+                if (doc.resolve(*sub).isName("GTS_PDFX")) return true;
+    return false;
 }
 
 ColorStore::~ColorStore() = default;
@@ -335,7 +402,9 @@ uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
     if (!cs || depth > 4) return pack(0, 0, 0);
     auto cl = [](float x) { return std::clamp(double(x), 0.0, 1.0); };
     switch (cs->kind) {
-        case CSKind::Gray: return pack(cl(v[0]), cl(v[0]), cl(v[0]));
+        case CSKind::Gray:
+            if (grayAsInk_) return cmyk_->toRGBAf(0, 0, 0, float(1 - cl(v[0])));
+            return pack(cl(v[0]), cl(v[0]), cl(v[0]));
         case CSKind::RGB: return pack(cl(v[0]), cl(v[1]), cl(v[2]));
         case CSKind::CMYK: return cmyk_->toRGBAf(v[0], v[1], v[2], v[3]);
         case CSKind::ICC: {
@@ -433,14 +502,20 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
     if (plane_ >= 0) {  // decoded RGB (or grey) samples: to sRGB, then to this plane
         if (cs && cs->comps == 3) base_->applyIccRGBA(cs, px, n);
         const CmykGrid& grid = *base_->cmyk_;
-        uint32_t lastIn = ~0u, lastG = 255;  // photographs repeat neighbouring colours
+        uint32_t lastIn = ~0u, lastG = 0xffffffu;  // photographs repeat neighbouring colours
         for (size_t i = 0; i < n; ++i) {
             const uint32_t in = px[i] & 0xffffffu;
             if (in != lastIn && plane_ < 4) {
                 lastIn = in;
-                lastG = 255 - grid.inkFromRGB(in, plane_);
+                if (plane_ < 3) {
+                    lastG = 0;
+                    for (int k = 0; k < 3; ++k) lastG |= (255 - grid.inkFromRGB(in, k, inkIntent_)) << (8 * k);
+                } else {
+                    const uint32_t g = 255 - grid.inkFromRGB(in, plane_, inkIntent_);
+                    lastG = g | g << 8 | g << 16;
+                }
             }
-            px[i] = (px[i] & 0xff000000u) | lastG | lastG << 8 | lastG << 16;
+            px[i] = (px[i] & 0xff000000u) | lastG;
         }
         return;
     }
@@ -454,7 +529,7 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
 // ---------------------------------------------------------------- separations
 
 void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) const {
-    (base_ ? base_ : this)->cmyk_->fromRGB(r, g, b, k4);
+    (base_ ? base_ : this)->cmyk_->fromRGB(r, g, b, k4, inkIntent_);
 }
 
 namespace {
@@ -559,19 +634,25 @@ uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<st
 uint32_t ColorStore::planeGray(const CSInfo* cs, const float* v) const {
     float o[kMaxPlanes];
     inks(cs, v, *spots_, o, false);
-    const uint32_t g = uint32_t(std::lround((1 - o[plane_]) * 255));
-    return g | g << 8 | g << 16 | 0xff000000u;
+    auto g = [&](int p) { return uint32_t(std::lround((1 - o[p]) * 255)); };
+    if (plane_ < 3) return g(0) | g(1) << 8 | g(2) << 16 | 0xff000000u;
+    const uint32_t k = g(plane_);
+    return k | k << 8 | k << 16 | 0xff000000u;
 }
 
 std::unique_ptr<ColorStore> ColorStore::plane(Document& doc, ColorStore& base,
                                               std::shared_ptr<const std::vector<std::string>> spots, int p) {
-    auto s = std::make_unique<ColorStore>(doc);  // colour kept as it is goes through the base store
+    // colour kept as it is goes through the base store
+    std::unique_ptr<ColorStore> s(new ColorStore(doc, base.opt_, &base));
     s->plane_ = p;
-    s->base_ = &base;
     s->spots_ = std::move(spots);
     s->planeGrid_ = CmykGrid::fromFunction([p](const float* cmyk, uint8_t* rgb) {
-        const uint8_t g = uint8_t(std::lround((1 - (p < 4 ? std::clamp(cmyk[p], 0.f, 1.f) : 0.f)) * 255));
-        rgb[0] = rgb[1] = rgb[2] = g;
+        auto g = [&](int i) { return uint8_t(std::lround((1 - (i < 4 ? std::clamp(cmyk[i], 0.f, 1.f) : 0.f)) * 255)); };
+        if (p < 3) {
+            for (int i = 0; i < 3; ++i) rgb[i] = g(i);
+        } else {
+            rgb[0] = rgb[1] = rgb[2] = g(p);
+        }
     });
     return s;
 }

@@ -483,6 +483,9 @@ struct PageDL {
     // equivalent at 256 tints (C, M, Y, K as 0..255), from its alternate space.
     bool overprint = false;
     uint64_t inkMarks = 0, inkLeaves = 0;
+    // A blend mode other than Normal used where the blending colour space is CMYK (11.3.4): the page group's
+    // or a transparency group's /CS. Such blending is done on the inks, which the separations give.
+    bool cmykBlend = false;
     struct Spot {
         std::string name;
         std::vector<uint8_t> cmyk;  // 256 x 4

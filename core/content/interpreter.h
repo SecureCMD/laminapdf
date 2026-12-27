@@ -27,6 +27,9 @@ struct InterpOptions {
     // ink, and overprinted paint leaves the plane alone. Soft masks keep their colour: their images come from
     // 'plainImages' (the document's store).
     ImageStore* plainImages = nullptr;
+    // Separations: overprinted paint leaves the plane alone. When false, the planes only serve blending in CMYK
+    // and every paint knocks out.
+    bool overprint = true;
     // Compact the display list (compactDL) as it is built: the page's raw path buffers stay small instead of
     // holding every path of the page until the end. The result is compacted either way.
     bool compact = false;

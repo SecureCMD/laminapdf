@@ -396,6 +396,12 @@ struct GState {
     // overprinted, for overprint mode 0 and 1.
     uint64_t fillMarks = 8, strokeMarks = 8;
     uint64_t fillLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)}, strokeLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)};
+    // Rendering intent (ri, /RI; as CmykGrid::fromRGB). Drawing a plane, it picks how colour becomes ink, and the
+    // colours' components (up to 4; count 0: not kept) let a later ri convert them again. Until one is set:
+    // perceptual, as inks are turned back into colour.
+    uint8_t intent = 0;
+    uint8_t fillN = 0, strokeN = 0;
+    float fillV[4] = {0, 0, 0, 0}, strokeV[4] = {0, 0, 0, 0};
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
@@ -424,6 +430,7 @@ public:
         images_ = opt.images;
         plane_ = color_->planeIndex();
         if (plane_ >= 0) spots_ = color_->spots();
+        if (plane_ >= 0) inkStore_ = color_;
     }
 
     bool cancelled() const { return cancelled_; }
@@ -437,6 +444,7 @@ public:
             pageFrame_[2] = pg.box[2] + w; pageFrame_[3] = pg.box[3] + h;
         }
         Mat ctm;  // DL space = PDF user space of the page (y up)
+        if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
         runContents(pg, ctm);
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
@@ -473,6 +481,7 @@ private:
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
+                defaultColour(g);
                 runParallel(std::move(streams), pg.resources, g);
                 inContents_ = false;
                 return;
@@ -487,6 +496,7 @@ private:
             GState g;
             g.ctm = ctm;
             g.fillCS = g.strokeCS = &g_gray;
+            defaultColour(g);
             run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
         inContents_ = false;
@@ -600,6 +610,7 @@ private:
             c.res = pg.resources;
             c.gs.ctm = A.mul(ctm);
             c.gs.fillCS = c.gs.strokeCS = &g_gray;
+            defaultColour(c.gs);
             uint16_t ocg = 0;
             if (const Obj* oc = ad->get("OC")) ocg = ocgForEntry(*oc);
             if (const Obj* oc = sd->get("OC")) ocg = ocgNest(ocg, ocgForEntry(*oc));
@@ -632,6 +643,7 @@ private:
         c.res = pg.resources;
         c.gs.ctm = ctm;
         c.gs.fillCS = c.gs.strokeCS = &g_gray;
+        defaultColour(c.gs);
         c.gs.fillAlpha = c.gs.strokeAlpha = sa.opacity;
         if (sa.multiply) c.gs.paint.blend = kBlendMultiply;
         uint16_t ocg = 0;
@@ -713,6 +725,11 @@ private:
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
     // full colour) the interpreter is.
     int plane_ = -1;
+    bool cmykSpace_ = false;  // the blending colour space in effect is CMYK (see PageDL::cmykBlend)
+    ColorStore* inkStore_ = nullptr;  // the plane's store (color_ changes in soft masks)
+    int inkIntent_ = 0;               // its intent (GState::intent)
+    int lastN_ = 0;           // the components of the colour just set, drawing a plane (see setInks)
+    float lastV_[4] = {0, 0, 0, 0};
     const std::vector<std::string>* spots_ = nullptr;
     int maskDepth_ = 0;
     ImageStore* images_ = nullptr;
@@ -1080,14 +1097,16 @@ private:
     // colorant None, which never marks the page.
     bool skips(uint64_t inks, bool overprint) const {
         if (!planar() || (inks >> plane_ & 1)) return false;
-        return overprint || inks == 0;
+        return (overprint && opt_.overprint) || inks == 0;
     }
     void inkAlpha(GState& g) const {
         if (plane_ < 0) return;
         // The nonzero rule of overprint mode 1 only applies while overprinting: knocked-out 0 0 0 0 paints white.
-        g.paint.fill = withAlpha(g.paint.fill, skips(g.fillInks[g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
-        g.paint.stroke =
-            withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
+        const bool op = opt_.overprint;
+        g.paint.fill =
+            withAlpha(g.paint.fill, skips(g.fillInks[op && g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
+        g.paint.stroke = withAlpha(g.paint.stroke,
+                                   skips(g.strokeInks[op && g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
     }
     // The inks paint in this colour marks with a nonzero value (bits 0-3 process, above: spots, all of them
     // when unsure), and those it leaves as they are below when overprinted. Overprint can only change the page
@@ -1162,12 +1181,41 @@ private:
         uint64_t* to = fill ? g.fillInks : g.strokeInks;
         to[0] = lastInks_[0];
         to[1] = lastInks_[1];
+        (fill ? g.fillN : g.strokeN) = uint8_t(lastN_);
+        std::copy(lastV_, lastV_ + 4, fill ? g.fillV : g.strokeV);
+        lastN_ = 0;
         inkAlpha(g);
+    }
+    // ri and /RI: the intent, and drawing a plane, the current colours converted with it.
+    void setIntent(GState& g, std::string_view name) {
+        const int i = name == "Perceptual" ? 0 : name == "Saturation" ? 2 : name == "AbsoluteColorimetric" ? 3 : 1;
+        if (i == g.intent) return;
+        g.intent = uint8_t(i);
+        if (plane_ < 0) return;
+        syncIntent(g);
+        auto again = [&](uint32_t& paint, const CSInfo* cs, const float* v, int n, bool pattern) {
+            if (n && cs && !pattern && maskDepth_ == 0) paint = (paint & 0xff000000u) | (csToRGB(cs, v) & 0xffffffu);
+        };
+        again(g.paint.fill, g.fillCS, g.fillV, g.fillN, g.fillPattern);
+        again(g.paint.stroke, g.strokeCS, g.strokeV, g.strokeN, g.strokePattern);
+    }
+    void syncIntent(const GState& g) {
+        if (g.intent == inkIntent_) return;
+        inkIntent_ = g.intent;
+        inkStore_->setInkIntent(inkIntent_);
     }
     // g, rg, G, RG drawing a plane: through the plane's colour store.
     uint32_t deviceColor(const CSInfo* cs, double alpha) {
         bool pat;
         return colorFromOperands(cs, alpha, pat);
+    }
+    // The initial colour, black in DeviceGray: as ink when gray is painted as ink.
+    void defaultColour(GState& g) const {
+        if (plane_ >= 0 || !color_->grayAsInk()) return;
+        const float zero = 0;
+        const uint32_t k = color_->toRGBA(&g_gray, &zero);
+        g.paint.fill = (g.paint.fill & 0xff000000u) | (k & 0xffffffu);
+        g.paint.stroke = (g.paint.stroke & 0xff000000u) | (k & 0xffffffu);
     }
     uint64_t shadeInks(uint16_t shade) const {
         return shade && size_t(shade - 1u) < shadeInks_.size() ? shadeInks_[shade - 1u] : ~uint64_t(0);
@@ -1315,6 +1363,7 @@ private:
         }
         GState g0;  // a pattern starts from the default graphics state (not the current one)
         g0.fillCS = g0.strokeCS = &g_gray;
+        defaultColour(g0);
         if (paintType == 2) {
             g0.paint.fill = g0.paint.stroke = colour;
         }
@@ -1766,6 +1815,8 @@ private:
         if (planar()) {
             lastInks_[0] = inksOf(cs, fv, false);
             lastInks_[1] = inksOf(cs, fv, true);
+            lastN_ = nn <= 4 && nn == cs->comps ? nn : 0;
+            std::copy(fv, fv + 4, lastV_);
         }
         return withAlpha(csToRGB(cs, fv), alpha);
     }
@@ -2317,7 +2368,13 @@ private:
             if (const Dict* rd = doc_.dictOf(*r)) fres = rd;
         bool group = false;
         GroupInfo gi;
+        struct KeepSpace {
+            bool& at;
+            bool was;
+            ~KeepSpace() { at = was; }
+        } keepSpace{cmykSpace_, cmykSpace_};
         if (const Dict* gd = sd->get("Group") ? doc_.dictOf(*sd->get("Group")) : nullptr) {
+            cmykSpace_ = cmykGroup(gd, cmykSpace_);
             const Obj* s = gd->get("S");
             group = s && doc_.resolve(*s).isName("Transparency");
             if (group) {
@@ -3147,7 +3204,7 @@ private:
     struct Placed {
         Stats st;
         uint32_t problems = 0, dropped = 0;
-        bool overprint = false;
+        bool overprint = false, cmykBlend = false;
         uint64_t inkMarks = 0, inkLeaves = 0;
     } placed_;
     // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
@@ -3285,6 +3342,7 @@ private:
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
+        out_.cmykBlend |= placed_.cmykBlend;
         out_.inkMarks |= placed_.inkMarks;
         out_.inkLeaves |= placed_.inkLeaves;
         placed_ = Placed{};
@@ -3377,6 +3435,7 @@ private:
         w.curSeg_ = &s;
         w.segFonts_ = &s.fonts;
         w.compat_ = s.compat;
+        w.cmykSpace_ = cmykSpace_;
         memcpy(w.pageFrame_, pageFrame_, sizeof pageFrame_);
         Ctx c = s.start;
         const auto mine = [&s](FontInfo* f) -> FontInfo* {
@@ -3532,6 +3591,7 @@ private:
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
+        placed_.cmykBlend |= f.cmykBlend;
         placed_.inkMarks |= f.inkMarks;
         placed_.inkLeaves |= f.inkLeaves;
         if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
@@ -3860,6 +3920,7 @@ private:
             return;
         }
         GState& g = c.gs;
+        if (plane_ >= 0 && g.intent != inkIntent_) syncIntent(g);
         if (c.uncolored)
             switch (k) {
                 case K("CS"): case K("cs"): case K("SC"): case K("SCN"): case K("sc"): case K("scn"):
@@ -3991,6 +4052,8 @@ private:
             }
             case K("M"): g.paint.miter = std::max(1.f, float(num(0))); break;
             case K("ri"):
+                if (nops_ > 0 && ops_[0].k == 1) setIntent(g, ops_[0].s);
+                break;
             case K("i"): break;
             case K("gs"): extGState(c, nops_ > 0 ? ops_[0].s : std::string_view()); break;
             // ---- color
@@ -4037,7 +4100,8 @@ private:
             case K("G"):
                 g.strokePattern = false;
                 g.strokeCS = &g_gray;
-                g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.strokeAlpha) : deviceColor(&g_gray, g.strokeAlpha);
+                g.paint.stroke = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.strokeAlpha)
+                                                                     : deviceColor(&g_gray, g.strokeAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4047,7 +4111,8 @@ private:
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
-                g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.fillAlpha) : deviceColor(&g_gray, g.fillAlpha);
+                g.paint.fill = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.fillAlpha)
+                                                                 : deviceColor(&g_gray, g.fillAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4266,6 +4331,22 @@ private:
         c.mcEff.push_back(id >= 0 ? id : (c.mcEff.empty() ? -1 : c.mcEff.back()));
     }
 
+    // Whether transparency group 'gd' blends in CMYK: its /CS, or without one 'outer' (the enclosing space).
+    bool cmykGroup(const Dict* gd, bool outer) {
+        const Obj* s = gd ? gd->get("S") : nullptr;
+        if (!s || !doc_.resolve(*s).isName("Transparency")) return outer;
+        const Obj* cso = gd->get("CS");
+        if (!cso) return outer;
+        Obj cs = doc_.resolve(*cso);
+        if (cs.isName("DeviceCMYK")) return true;
+        if (cs.t == ObjType::Arr && cs.a->v.size() >= 2 && doc_.resolve(cs.a->v[0]).isName("ICCBased")) {
+            Obj st = doc_.resolve(cs.a->v[1]);
+            const Obj* n = st.t == ObjType::Strm && st.s->dict ? st.s->dict->get("N") : nullptr;
+            return n && doc_.resolve(*n).num() == 4;
+        }
+        return false;
+    }
+
     uint8_t blendMode(const Obj& v) {
         static const char* names[] = {"Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge",
                                       "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue",
@@ -4370,6 +4451,11 @@ private:
             color_ = &color_->plain();
             if (opt_.plainImages) images_ = opt_.plainImages;
         }
+        // gray as given, not as ink: a mask's luminosity is that of its colours
+        if (&color_->forMasks() != color_) {
+            color_ = &color_->forMasks();
+            if (images_) images_ = images_->forMasks();
+        }
         ++maskDepth_;
         runForm(gs.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, full);
         --maskDepth_;
@@ -4444,8 +4530,11 @@ private:
             } else if (k == "ca") {
                 g.fillAlpha = v.num(1);
                 g.paint.fill = withAlpha(g.paint.fill, g.fillAlpha);
+            } else if (k == "RI" && v.t == ObjType::Name) {
+                setIntent(g, v.str());
             } else if (k == "BM") {
                 g.paint.blend = blendMode(v);
+                if (g.paint.blend != kBlendNormal && cmykSpace_) out_.cmykBlend = true;
             } else if (k == "SMask") {
                 softMask(c, v);
             } else if (k == "D" && v.t == ObjType::Arr && v.a->v.size() >= 2) {

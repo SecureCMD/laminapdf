@@ -53,6 +53,7 @@ add_library(leyenda_core STATIC
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp
+  scan/tinycnn.cpp
   scan/handwriting.cpp
   image/image.cpp
   image/jpx.cpp

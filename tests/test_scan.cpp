@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "check.h"
+#include "scan/tinycnn.h"
 #include "pdf_builder.h"
 
 using namespace leyenda::test;
@@ -946,4 +947,37 @@ TEST_CASE("lines: ink that fits the lines of an image of text") {
     CHECK_EQ(lp_snap_ink_lines(gl, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
     CHECK(s.kind == LP_MARKUP_UNDERLINE && s.first == 1 && s.count == 1);
     lp_lines_close(gl);
+}
+
+TEST_CASE("scan: the small network's gradients match finite differences") {
+    using leyenda::scan::TinyCnn;
+    // weights and an input from a fixed sequence; every weight compared at a few hundred spots
+    uint32_t seed = 12345;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return float(seed >> 8) / float(1u << 24) - 0.5f;
+    };
+    std::vector<float> w(TinyCnn::kParams), in(TinyCnn::kIn * TinyCnn::kIn);
+    for (float& v : w) v = 0.4f * rnd();
+    for (float& v : in) v = rnd() + 0.5f;
+    TinyCnn::Trace t;
+    const float out = TinyCnn::forward(w.data(), in.data(), &t);
+    CHECK(std::isfinite(out));
+    CHECK(std::fabs(out - TinyCnn::forward(w.data(), in.data())) < 1e-6f);
+    std::vector<float> g(w.size(), 0.f);
+    TinyCnn::backward(w.data(), t, 1.f, g.data());
+    int bad = 0, tried = 0;
+    for (size_t i = 0; i < w.size(); i += 1 + w.size() / 400) {
+        const float keep = w[i], e = 1e-2f;
+        w[i] = keep + e;
+        const double up = TinyCnn::forward(w.data(), in.data());
+        w[i] = keep - e;
+        const double dn = TinyCnn::forward(w.data(), in.data());
+        w[i] = keep;
+        const double num = (up - dn) / (2 * e);
+        ++tried;
+        if (std::fabs(num - g[i]) > 2e-3 + 0.05 * std::fabs(num)) ++bad;  // ReLU and pooling kinks may land in between
+    }
+    CHECK(tried > 300);
+    CHECK(bad <= tried / 50);
 }

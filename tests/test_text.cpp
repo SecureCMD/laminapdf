@@ -183,6 +183,25 @@ TEST_CASE("text: lines, blocks, spaces and quads") {
     lp_text_close(t);
 }
 
+TEST_CASE("text: standard fonts advance by their standard widths with no substitute at hand") {
+    // Without a font folder there is no program to draw with, but the glyphs still move by the standard metrics:
+    // "Wi" at 100 pt puts the i at W's width (Helvetica 944, Times-Bold 1000, Courier 600, Helvetica-Narrow 774).
+    const std::string font = "/Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /BaseFont /";
+    for (const auto& [name, w] : std::vector<std::pair<std::string, double>>{
+             {"Helvetica", 94.4}, {"Times-Bold", 100}, {"Courier", 60}, {"Helvetica-Narrow", 77.4}, {"Arial,Italic", 94.4}}) {
+        Doc d(pages({"BT /F1 100 Tf 10 300 Td (Wi) Tj ET"}, "/Font << /F1 << " + font + name + " >> >>"), false);
+        lp_text* t = d.text(0);
+        CHECK(t);
+        if (!t) continue;
+        CHECK_EQ(lp_text_count(t), 2);
+        lp_text_char c;
+        lp_text_char_init(&c);
+        lp_text_get_char(t, 1, &c);
+        CHECK(std::abs(c.quad.x0 - (10 + w)) < 0.05);
+        lp_text_close(t);
+    }
+}
+
 TEST_CASE("text: narrow word gaps on tight lines") {
     // Words 0.16 em apart and letters set close: an OCR layer. Kerning, and one narrow gap alone, are no spaces.
     Doc d(pages({"BT /F1 12 Tf 72 700 Td [(bois) -160 (furent) -160 (etablis) -160 (sur) -160 (le) -160 (sol)] TJ ET "

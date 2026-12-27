@@ -473,6 +473,7 @@ private:
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
+                defaultColour(g);
                 runParallel(std::move(streams), pg.resources, g);
                 inContents_ = false;
                 return;
@@ -487,6 +488,7 @@ private:
             GState g;
             g.ctm = ctm;
             g.fillCS = g.strokeCS = &g_gray;
+            defaultColour(g);
             run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
         inContents_ = false;
@@ -600,6 +602,7 @@ private:
             c.res = pg.resources;
             c.gs.ctm = A.mul(ctm);
             c.gs.fillCS = c.gs.strokeCS = &g_gray;
+            defaultColour(c.gs);
             uint16_t ocg = 0;
             if (const Obj* oc = ad->get("OC")) ocg = ocgForEntry(*oc);
             if (const Obj* oc = sd->get("OC")) ocg = ocgNest(ocg, ocgForEntry(*oc));
@@ -632,6 +635,7 @@ private:
         c.res = pg.resources;
         c.gs.ctm = ctm;
         c.gs.fillCS = c.gs.strokeCS = &g_gray;
+        defaultColour(c.gs);
         c.gs.fillAlpha = c.gs.strokeAlpha = sa.opacity;
         if (sa.multiply) c.gs.paint.blend = kBlendMultiply;
         uint16_t ocg = 0;
@@ -1169,6 +1173,14 @@ private:
         bool pat;
         return colorFromOperands(cs, alpha, pat);
     }
+    // The initial colour, black in DeviceGray: as ink when gray is painted as ink.
+    void defaultColour(GState& g) const {
+        if (plane_ >= 0 || !color_->grayAsInk()) return;
+        const float zero = 0;
+        const uint32_t k = color_->toRGBA(&g_gray, &zero);
+        g.paint.fill = (g.paint.fill & 0xff000000u) | (k & 0xffffffu);
+        g.paint.stroke = (g.paint.stroke & 0xff000000u) | (k & 0xffffffu);
+    }
     uint64_t shadeInks(uint16_t shade) const {
         return shade && size_t(shade - 1u) < shadeInks_.size() ? shadeInks_[shade - 1u] : ~uint64_t(0);
     }
@@ -1315,6 +1327,7 @@ private:
         }
         GState g0;  // a pattern starts from the default graphics state (not the current one)
         g0.fillCS = g0.strokeCS = &g_gray;
+        defaultColour(g0);
         if (paintType == 2) {
             g0.paint.fill = g0.paint.stroke = colour;
         }
@@ -4037,7 +4050,8 @@ private:
             case K("G"):
                 g.strokePattern = false;
                 g.strokeCS = &g_gray;
-                g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.strokeAlpha) : deviceColor(&g_gray, g.strokeAlpha);
+                g.paint.stroke = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.strokeAlpha)
+                                                                     : deviceColor(&g_gray, g.strokeAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4047,7 +4061,8 @@ private:
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
-                g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.fillAlpha) : deviceColor(&g_gray, g.fillAlpha);
+                g.paint.fill = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.fillAlpha)
+                                                                 : deviceColor(&g_gray, g.fillAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4369,6 +4384,11 @@ private:
         if (plane_ >= 0) {
             color_ = &color_->plain();
             if (opt_.plainImages) images_ = opt_.plainImages;
+        }
+        // gray as given, not as ink: a mask's luminosity is that of its colours
+        if (&color_->forMasks() != color_) {
+            color_ = &color_->forMasks();
+            if (images_) images_ = images_->forMasks();
         }
         ++maskDepth_;
         runForm(gs.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, full);

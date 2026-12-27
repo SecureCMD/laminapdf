@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1033,5 +1034,104 @@ TEST_CASE("view: pages shown cropped") {
         lp_view_destroy(v);
     }
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+namespace {
+
+// A CMYK output profile unlike any press: cyan turns red, black ink darkens fast (L* = 100 (1 - K)^2).
+std::vector<uint8_t> oddCmykProfile() {
+    cmsHPROFILE p = cmsCreateProfilePlaceholder(nullptr);
+    cmsSetProfileVersion(p, 2.1);
+    cmsSetDeviceClass(p, cmsSigOutputClass);
+    cmsSetColorSpace(p, cmsSigCmykData);
+    cmsSetPCS(p, cmsSigLabData);
+    cmsWriteTag(p, cmsSigMediaWhitePointTag, cmsD50_XYZ());
+    cmsStage* clut = cmsStageAllocCLut16bit(nullptr, 5, 4, 3, nullptr);
+    cmsStageSampleCLut16bit(
+        clut,
+        [](const cmsUInt16Number in[], cmsUInt16Number out[], void*) -> cmsInt32Number {
+            const double c = in[0] / 65535.0, k = in[3] / 65535.0;
+            const double L = 100 * (1 - k) * (1 - k) * (1 - 0.3 * c), a = 60 * c, b = 0;
+            out[0] = cmsUInt16Number(L / 100 * 65535 + 0.5);
+            out[1] = cmsUInt16Number((a + 128) * 257 + 0.5);
+            out[2] = cmsUInt16Number((b + 128) * 257 + 0.5);
+            return 1;
+        },
+        nullptr, 0);
+    cmsPipeline* a2b = cmsPipelineAlloc(nullptr, 4, 3);
+    cmsPipelineInsertStage(a2b, cmsAT_END, clut);
+    cmsWriteTag(p, cmsSigAToB0Tag, a2b);
+    cmsPipelineFree(a2b);
+    cmsUInt32Number n = 0;
+    cmsSaveProfileToMem(p, nullptr, &n);
+    std::vector<uint8_t> out(n);
+    cmsSaveProfileToMem(p, out.data(), &n);
+    cmsCloseProfile(p);
+    return out;
+}
+
+// A 200 x 60 page: cyan, gray 25%, black ink 75%, and a red square under a soft mask drawn in 50% gray (half shown).
+// 'where': where the output intent is ("catalog", "page", or "" for none); 'kind': its /S.
+std::string intentPage(const std::string& where, const std::string& kind, const std::vector<uint8_t>& profile) {
+    const std::string oi = "[<< /Type /OutputIntent /S /" + kind + " /OutputConditionIdentifier (test) /DestOutputProfile 6 0 R >>]";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R" + std::string(where == "catalog" ? " /OutputIntents " + oi : "") + " >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R" +
+          std::string(where == "page" ? " /OutputIntents " + oi : "") +
+          " /Resources << /ExtGState << /M 5 0 R >> >> >>");
+    b.add(streamObj("", "1 0 0 0 k 10 10 30 40 re f 0.25 g 50 10 30 40 re f 0 0 0 0.75 k 90 10 30 40 re f "
+                        "q /M gs 1 0 0 rg 150 10 30 40 re f Q"));
+    b.add("<< /Type /ExtGState /SMask << /S /Luminosity /G 7 0 R >> >>");
+    b.add(streamObj("/N 4", std::string(profile.begin(), profile.end())));
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 60] /Group << /S /Transparency /CS /DeviceGray >>",
+                    "0.5 g 0 0 200 60 re f"));
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("render: output intents of the document and of a page") {
+    const std::vector<uint8_t> prof = oddCmykProfile();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    // pixels at the middle of the four squares
+    auto draw = [&](const std::string& pdf, uint32_t* out) {
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        if (!page) { lp_document_close(doc); return; }
+        std::vector<uint32_t> px(200 * 60, 0);
+        lp_bitmap bm{px.data(), 200, 60, 200 * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 60;
+        CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+        const int xs[4] = {25, 65, 105, 165};
+        for (int i = 0; i < 4; ++i) out[i] = px[size_t(30) * 200 + size_t(xs[i])] & 0xffffffu;
+        lp_page_close(page);
+        lp_document_close(doc);
+    };
+    auto r = [](uint32_t c) { return int(c & 0xff); };
+    auto bl = [](uint32_t c) { return int(c >> 16 & 0xff); };
+    uint32_t none[4] = {}, cat[4] = {}, pg[4] = {}, pga[4] = {};
+    draw(intentPage("", "GTS_PDFX", prof), none);
+    draw(intentPage("catalog", "GTS_PDFX", prof), cat);
+    draw(intentPage("page", "GTS_PDFX", prof), pg);
+    draw(intentPage("page", "GTS_PDFA1", prof), pga);
+    // no intent: cyan is blue-green, gray 25% is gray 25%
+    CHECK(bl(none[0]) > r(none[0]) + 50);
+    CHECK(std::abs(r(none[1]) - 64) <= 2);
+    // a PDF/X intent: cyan through its profile (red), gray as black ink, the same as 75% black
+    CHECK(r(cat[0]) > bl(cat[0]) + 30);
+    CHECK(near(cat[1], cat[2], 2) && r(cat[1]) < 40);
+    // the soft mask drawn in gray masks by that gray, whatever the intent: red half over white
+    CHECK(near(none[3], 0x8080ff, 2) && near(cat[3], none[3], 1));
+    // the page's own intent: as the catalog's
+    for (int i = 0; i < 4; ++i) CHECK(near(pg[i], cat[i], 1));
+    // a page intent that is not PDF/X: its profile for CMYK, gray stays gray
+    CHECK(near(pga[0], cat[0], 1) && std::abs(r(pga[1]) - 64) <= 2);
     lp_context_destroy(ctx);
 }

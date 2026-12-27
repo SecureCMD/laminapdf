@@ -8633,3 +8633,259 @@ lp_status lp_document_restyle_annots(lp_document* d, int page, const char* const
     return LP_OK;
     LP_GUARD_END
 }
+
+// ---- erasers ------------------------------------------------------------------------------------------------------
+
+void lp_eraser_init(lp_eraser* e) {
+    if (!e) return;
+    std::memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+    e->mode = LP_ERASE_STROKE;
+    e->radius = 4;
+}
+
+extern "C++" {
+namespace {
+
+double segDist2(double px, double py, double ax, double ay, double bx, double by) {
+    const double dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    double t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+    t = std::clamp(t, 0.0, 1.0);
+    const double x = ax + t * dx - px, y = ay + t * dy - py;
+    return x * x + y * y;
+}
+
+// Distance squared from a point to the eraser's track (a polyline, or a point).
+double trackDist2(const float* path, int n, double x, double y) {
+    if (n == 1) return (x - path[0]) * (x - path[0]) + (y - path[1]) * (y - path[1]);
+    double best = 1e300;
+    for (int i = 0; i + 1 < n; ++i)
+        best = std::min(best, segDist2(x, y, path[2 * i], path[2 * i + 1], path[2 * i + 2], path[2 * i + 3]));
+    return best;
+}
+
+// Whether two segments come within r of each other (endpoints against the other segment; crossing counts).
+bool segsNear(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy, double r2) {
+    auto cross = [](double ox, double oy, double px, double py, double qx, double qy) {
+        return (px - ox) * (qy - oy) - (py - oy) * (qx - ox);
+    };
+    const double d1 = cross(cx, cy, dx, dy, ax, ay), d2 = cross(cx, cy, dx, dy, bx, by);
+    const double d3 = cross(ax, ay, bx, by, cx, cy), d4 = cross(ax, ay, bx, by, dx, dy);
+    if (((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0))) return true;
+    return segDist2(ax, ay, cx, cy, dx, dy) <= r2 || segDist2(bx, by, cx, cy, dx, dy) <= r2 ||
+           segDist2(cx, cy, ax, ay, bx, by) <= r2 || segDist2(dx, dy, ax, ay, bx, by) <= r2;
+}
+
+bool strokeTouched(const std::vector<float>& xy, double halfWidth, const float* path, int n, double radius) {
+    const double r = radius + halfWidth, r2 = r * r;
+    const size_t m = xy.size() / 2;
+    if (m == 1 || n == 1) {
+        for (size_t i = 0; i < m; ++i)
+            if (trackDist2(path, n, xy[2 * i], xy[2 * i + 1]) <= r2) return true;
+        if (n == 1)
+            for (size_t i = 0; i + 1 < m; ++i)
+                if (segDist2(path[0], path[1], xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3]) <= r2) return true;
+        return false;
+    }
+    for (size_t i = 0; i + 1 < m; ++i)
+        for (int j = 0; j + 1 < n; ++j)
+            if (segsNear(xy[2 * i], xy[2 * i + 1], xy[2 * i + 2], xy[2 * i + 3], path[2 * j], path[2 * j + 1],
+                         path[2 * j + 2], path[2 * j + 3], r2))
+                return true;
+    return false;
+}
+
+// A stroke with what lies within the radius of the track cut away: the pieces left, each of two points or more.
+// Segments are cut where they enter and leave the radius (to within a twentieth of it).
+void cutStroke(const std::vector<float>& xy, const std::vector<float>& w, const float* path, int n, double radius,
+               std::vector<std::vector<float>>& outXy, std::vector<std::vector<float>>& outW) {
+    const double r2 = radius * radius;
+    const double step = std::max(radius / 20, 1e-3);
+    std::vector<float> cx, cw;
+    auto flush = [&] {
+        if (cx.size() >= 4) outXy.push_back(cx), outW.push_back(cw);
+        cx.clear(), cw.clear();
+    };
+    auto put = [&](double x, double y, double wd) {
+        cx.push_back(float(x)), cx.push_back(float(y));
+        if (!w.empty()) cw.push_back(float(wd));
+    };
+    const size_t m = xy.size() / 2;
+    for (size_t i = 0; i < m; ++i) {
+        const double x = xy[2 * i], y = xy[2 * i + 1], wd = w.empty() ? 0 : w[i];
+        if (i > 0) {
+            // the segment from the previous point, sampled for where it crosses the radius
+            const double px = xy[2 * i - 2], py = xy[2 * i - 1], pw = w.empty() ? 0 : w[i - 1];
+            const double len = std::hypot(x - px, y - py);
+            const int k = std::min(10000, int(std::ceil(len / step)));
+            bool prevIn = trackDist2(path, n, px, py) <= r2;
+            for (int s = 1; s < k; ++s) {
+                const double t = double(s) / k, sx = px + t * (x - px), sy = py + t * (y - py), sw = pw + t * (wd - pw);
+                const bool in = trackDist2(path, n, sx, sy) <= r2;
+                if (in && !prevIn) {
+                    put(sx, sy, sw);
+                    flush();
+                } else if (!in && prevIn) {
+                    put(sx, sy, sw);
+                }
+                prevIn = in;
+            }
+        }
+        if (trackDist2(path, n, x, y) <= r2) flush();
+        else put(x, y, wd);
+    }
+    flush();
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_erase(lp_document* d, int page, const float* path, int n, const lp_eraser* e, int* changed) {
+    lp_eraser def;
+    lp_eraser_init(&def);
+    if (!e) e = &def;
+    if (changed) *changed = 0;
+    if (!d || !path || n <= 0 || e->size < sizeof(lp_eraser)) return fail(LP_ERR_ARGUMENT, "null argument or empty track");
+    if (e->mode != LP_ERASE_STROKE && e->mode != LP_ERASE_AREA) return fail(LP_ERR_ARGUMENT, "unknown eraser mode");
+    if (!(e->radius > 0 && e->radius <= 1000)) return fail(LP_ERR_ARGUMENT, "radius is > 0 and at most 1000");
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(path[i])) return fail(LP_ERR_ARGUMENT, "a point is not finite");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    int count = 0;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        // the track's box, grown by the radius, to skip far annotations quickly
+        double tb[4] = {1e300, 1e300, -1e300, -1e300};
+        for (int i = 0; i < n; ++i)
+            tb[0] = std::min(tb[0], double(path[2 * i])), tb[1] = std::min(tb[1], double(path[2 * i + 1])),
+            tb[2] = std::max(tb[2], double(path[2 * i])), tb[3] = std::max(tb[3], double(path[2 * i + 1]));
+        uint32_t arrayNum;
+        const std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        std::vector<uint32_t> gone;  // object numbers of annotations removed
+        for (const Obj& r : refs) {
+            if (r.t != ObjType::Ref) continue;
+            const Dict* ad = doc.dictOf(r);
+            if (!ad) continue;
+            const Obj* sub = ad->get("Subtype");
+            double rect[4];
+            if (!sub || !rectOf(doc, ad->get("Rect"), rect)) continue;
+            if (rect[0] > tb[2] + e->radius || rect[2] < tb[0] - e->radius || rect[1] > tb[3] + e->radius ||
+                rect[3] < tb[1] - e->radius)
+                continue;
+            if (!sub->isName("Ink")) {
+                if (e->mode != LP_ERASE_STROKE || !(e->flags & LP_ERASE_ANNOTS) || (e->flags & LP_ERASE_HIGHLIGHTERS))
+                    continue;
+                if (sub->isName("Popup") || sub->isName("Widget") || sub->isName("Link")) continue;
+                // the track crosses it: a point of the track inside, or a track segment through its rectangle
+                const std::vector<float> box = {float(rect[0]), float(rect[1]), float(rect[2]), float(rect[1]),
+                                                float(rect[2]), float(rect[3]), float(rect[0]), float(rect[3]),
+                                                float(rect[0]), float(rect[1])};
+                bool hit = false;
+                for (int i = 0; i < n && !hit; ++i)
+                    hit = path[2 * i] >= rect[0] && path[2 * i] <= rect[2] && path[2 * i + 1] >= rect[1] && path[2 * i + 1] <= rect[3];
+                if (!hit) hit = strokeTouched(box, 0, path, n, e->radius);
+                if (hit) gone.push_back(r.ref.num);
+                continue;
+            }
+            lp_ink_style st = inkStyleOf(doc, ad);
+            if ((e->flags & LP_ERASE_HIGHLIGHTERS) && st.blend != LP_INK_MULTIPLY) continue;
+            InkPoints pts;
+            if (!inkPointsOf(doc, ad, st.width, pts)) continue;
+            InkPoints left;
+            bool touched = false;
+            for (size_t s = 0; s < pts.xy.size(); ++s) {
+                double half = 0.5 * st.width;
+                for (float v : pts.w[s]) half = std::max(half, 0.5 * double(v));
+                if (!strokeTouched(pts.xy[s], half, path, n, e->radius)) {
+                    left.xy.push_back(pts.xy[s]), left.w.push_back(pts.w[s]);
+                    continue;
+                }
+                touched = true;
+                // by area: the ink within the radius goes, as drawn: the radius grows by the stroke's half width
+                if (e->mode == LP_ERASE_AREA) cutStroke(pts.xy[s], pts.w[s], path, n, e->radius + half, left.xy, left.w);
+            }
+            if (!touched) continue;
+            ++count;
+            if (left.xy.empty()) {
+                gone.push_back(r.ref.num);
+                continue;
+            }
+            const Obj* nm = ad->get("NM");
+            const std::string id = nm ? textString(doc.resolve(*nm)) : "lp-" + randomHex(8);
+            doc.setObject(r.ref.num, makeDict(buildInk(doc, left, st, pref, ad, id)));
+        }
+        if (!gone.empty()) {
+            // removed with their popups and what is grouped with them
+            std::vector<Obj> keep;
+            for (const Obj& r : refs) {
+                bool drop = r.t == ObjType::Ref && std::find(gone.begin(), gone.end(), r.ref.num) != gone.end();
+                if (!drop && r.t == ObjType::Ref)
+                    for (uint32_t g : gone) {
+                        const Dict* gd = doc.dictOf(makeRef(g, 0));
+                        const Obj* popup = gd ? gd->get("Popup") : nullptr;
+                        if ((popup && popup->t == ObjType::Ref && popup->ref.num == r.ref.num) ||
+                            groupedWith(doc, doc.dictOf(r), g)) {
+                            drop = true;
+                            break;
+                        }
+                    }
+                if (!drop) keep.push_back(r);
+            }
+            for (uint32_t g : gone) {
+                const Dict* gd = doc.dictOf(makeRef(g, 0));
+                const Obj* sub = gd ? gd->get("Subtype") : nullptr;
+                if (sub && !sub->isName("Ink")) ++count;
+            }
+            setPageAnnots(doc, pref, pd, arrayNum, keep);
+        }
+        if (count) step.commit();
+    }
+    if (count) edited(d, page);
+    if (changed) *changed = count;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_stroke_is_scribble(const float* p, int n) {
+    if (!p || n < 8) return 0;
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(p[i])) return 0;
+    // the stroke's main direction (principal axis of its points)
+    double mx = 0, my = 0;
+    for (int i = 0; i < n; ++i) mx += p[2 * i], my += p[2 * i + 1];
+    mx /= n, my /= n;
+    double sxx = 0, syy = 0, sxy = 0;
+    for (int i = 0; i < n; ++i) {
+        const double x = p[2 * i] - mx, y = p[2 * i + 1] - my;
+        sxx += x * x, syy += y * y, sxy += x * y;
+    }
+    const double th = 0.5 * std::atan2(2 * sxy, sxx - syy), ux = std::cos(th), uy = std::sin(th);
+    double lo = 1e300, hi = -1e300, length = 0;
+    for (int i = 0; i < n; ++i) {
+        const double t = (p[2 * i] - mx) * ux + (p[2 * i + 1] - my) * uy;
+        lo = std::min(lo, t), hi = std::max(hi, t);
+        if (i) length += std::hypot(p[2 * i] - p[2 * i - 2], p[2 * i + 1] - p[2 * i - 1]);
+    }
+    const double extent = hi - lo;
+    if (!(extent > 1)) return 0;
+    // turns back along it, each after travelling at least a quarter of its extent
+    int turns = 0, dir = 0;
+    double from = (p[0] - mx) * ux + (p[1] - my) * uy, peak = from;
+    for (int i = 1; i < n; ++i) {
+        const double t = (p[2 * i] - mx) * ux + (p[2 * i + 1] - my) * uy;
+        if (dir >= 0 && t > peak) peak = t;
+        if (dir <= 0 && t < peak) peak = t;
+        if (dir == 0 && std::fabs(t - from) > 0.25 * extent) dir = t > from ? 1 : -1, peak = t;
+        else if (dir == 1 && peak - t > 0.25 * extent) ++turns, dir = -1, peak = t;
+        else if (dir == -1 && t - peak > 0.25 * extent) ++turns, dir = 1, peak = t;
+    }
+    return turns >= 4 && length >= 3 * extent ? 1 : 0;
+}

@@ -873,6 +873,35 @@ else
     using (PdfPage empty = doc.LoadPage(1))
         Check(empty.ContentBox() is null);
 }
+// ---- erasers
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400 })],
+                           new InkStyle { Color = new RgbColor(1, 0, 0), Width = 2 });
+    IReadOnlyList<Annotation> Annots()
+    {
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        return list.ToList();
+    }
+    Annotation a0 = Annots()[0];
+    Check(doc.Erase(0, [200, 350, 200, 450], EraseMode.Area) == 1);
+    var cut = Annots();
+    Check(cut.Count == 1 && cut[0].Name == id && Math.Abs(cut[0].X0 - a0.X0) < 0.5 && Math.Abs(cut[0].X1 - a0.X1) < 0.5);
+    Check(doc.Erase(0, [90, 400, 310, 400]) == 1 && Annots().Count == 0);
+    doc.Undo();
+    Check(Annots().Count == 1);
+    Check(doc.Erase(0, [10, 790]) == 0);
+    Check(doc.Erase(0, [90, 400, 310, 400], highlightersOnly: true) == 0);
+    Check(Throws<LeyendaException>(() => doc.Erase(0, [200, 400], radius: 0))?.Status == Status.Argument);
+    var zigzag = new float[20];
+    for (int i = 0; i < 10; ++i) (zigzag[2 * i], zigzag[2 * i + 1]) = (i % 2 * 40, i);
+    Check(InkStroke.IsScribble(zigzag) && !InkStroke.IsScribble([0, 0, 40, 0]));
+}
 // ---- annotation geometry: lasso, transform, restyle
 {
     using var doc = PdfDocument.Open(ctx, Build([

@@ -458,6 +458,15 @@ internal struct ContentBoxOptionsNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct EraserNative
+{
+    public uint size;
+    public int mode;
+    public double radius;
+    public uint flags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct RestyleNative
 {
     public uint size;
@@ -1108,6 +1117,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)]
     internal static partial Status lp_document_transform_annots(DocumentHandle doc, int page, byte** ids, int count, double* m);
     [LibraryImport(Lib)] internal static partial void lp_restyle_init(ref RestyleNative restyle);
+    [LibraryImport(Lib)] internal static partial void lp_eraser_init(ref EraserNative eraser);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_erase(DocumentHandle doc, int page, float* path, int points, ref EraserNative eraser, out int changed);
+    [LibraryImport(Lib)] internal static partial int lp_stroke_is_scribble(float* points, int count);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_restyle_annots(DocumentHandle doc, int page, byte** ids, int count, ref RestyleNative restyle);
     [LibraryImport(Lib)] internal static partial byte* lp_annots_layer(AnnotsHandle annots, int index);
@@ -1318,6 +1331,7 @@ internal static unsafe partial class Native
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
         Probe<ScanCropOptionsNative>(&lp_scan_crop_options_init, nameof(ScanCropOptionsNative), bad);
+        Probe<EraserNative>(&lp_eraser_init, nameof(EraserNative), bad);
         Probe<RestyleNative>(&lp_restyle_init, nameof(RestyleNative), bad);
         Probe<OcrWordNative>(&lp_ocr_word_init, nameof(OcrWordNative), bad);
         Probe<OcrProviderNative>(&lp_ocr_provider_init, nameof(OcrProviderNative), bad);

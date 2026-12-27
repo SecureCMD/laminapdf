@@ -121,6 +121,24 @@ class InkStroke(val points: FloatArray, val widths: FloatArray? = null) {
         get() = points.size / 2
 
     override fun toString() = "InkStroke(points=${points.contentToString()}, widths=${widths?.contentToString()})"
+
+    companion object {
+        /**
+         * Whether a stroke ([points], x, y pairs) looks like a scribble, drawn back and forth over something, so that
+         * the app can erase what it covers ([Document.erase] by stroke along it, with annotations) instead of adding
+         * it.
+         */
+        fun isScribble(points: FloatArray): Boolean = Native.strokeIsScribble(points)
+    }
+}
+
+/** How [Document.erase] erases. */
+enum class EraseMode(internal val code: Int) {
+    /** The ink strokes the track touches go, whole. */
+    STROKE(0),
+
+    /** The parts of strokes within the radius of the track go, splitting strokes. */
+    AREA(1),
 }
 
 /** The kind of a markup annotation ([Markup.kind]), with the defaults a new one of the kind takes. */

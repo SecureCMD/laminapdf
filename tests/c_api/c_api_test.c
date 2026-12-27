@@ -381,6 +381,16 @@ int main(void) {
                 CHECK(lp_document_transform_annots(doc, 0, none, 1, ident) == LP_ERR_ARGUMENT);
                 CHECK(lp_document_restyle_annots(doc, 0, none, 0, &rs) == LP_ERR_ARGUMENT);
             }
+            {   /* erasers: nothing on this page to erase; scribble test */
+                const float track[4] = {0, 0, 10, 10};
+                const float zig[20] = {0, 0, 40, 1, 0, 2, 40, 3, 0, 4, 40, 5, 0, 6, 40, 7, 0, 8, 40, 9};
+                lp_eraser er;
+                int changed = -1;
+                lp_eraser_init(&er);
+                CHECK(er.mode == LP_ERASE_STROKE && er.radius == 4 && er.flags == 0);
+                CHECK(lp_document_erase(doc, 0, track, 2, &er, &changed) == LP_OK && changed == 0);
+                CHECK(lp_stroke_is_scribble(zig, 10) == 1 && lp_stroke_is_scribble(track, 2) == 0);
+            }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }
         {   /* content box: the red half */

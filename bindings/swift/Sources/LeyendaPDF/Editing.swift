@@ -55,6 +55,20 @@ public struct InkStroke: Sendable, Equatable {
         self.points = points
         self.widths = widths
     }
+
+    /// Whether a stroke (x, y pairs) looks like a scribble, drawn back and forth over something, so that the app
+    /// can erase what it covers (`Document.erase` by stroke along it, with `annotations`) instead of adding it.
+    public static func isScribble(_ points: [Float]) -> Bool {
+        lp_stroke_is_scribble(points, Int32(clamping: points.count / 2)) != 0
+    }
+}
+
+/// How `Document.erase` erases.
+public enum EraseMode: Int32, Sendable {
+    /// The ink strokes the track touches go, whole.
+    case stroke = 0
+    /// The parts of strokes within the radius of the track go, splitting strokes.
+    case area = 1
 }
 
 /// The kind of a markup annotation, and which of `Markup`'s fields it uses.
@@ -452,6 +466,25 @@ extension Document {
         try withCStrings(ids) { list in
             try check(lp_document_restyle_annots(d, p, list.baseAddress, Int32(list.count), &r))
         }
+    }
+
+    /// Erases ink on page `page` along `path` (x, y pairs in page units; one point for a tap) as `mode` says, within
+    /// `radius` page units; an ink annotation left without strokes is removed. `highlightersOnly`: only highlighter
+    /// ink; `annotations`: by stroke, also other annotations the track crosses (not form fields or links). One undo
+    /// step for the whole track. Returns how many annotations changed or went (0: no step).
+    @discardableResult
+    public func erase(page: Int, path: [Float], mode: EraseMode = .stroke, radius: Double = 4,
+                      highlightersOnly: Bool = false, annotations: Bool = false) throws -> Int {
+        guard path.count % 2 == 0 else { throw argumentError("path needs x, y pairs") }
+        var e = lp_eraser()
+        lp_eraser_init(&e)
+        e.mode = mode.rawValue
+        e.radius = radius
+        e.flags = (highlightersOnly ? UInt32(LP_ERASE_HIGHLIGHTERS) : 0) | (annotations ? UInt32(LP_ERASE_ANNOTS) : 0)
+        var changed: Int32 = 0
+        try check(lp_document_erase(try handle.get(), try cInt(page, "page"), path, try cInt(path.count / 2, "points"),
+                                    &e, &changed))
+        return Int(changed)
     }
 
     /// Removes the annotation `id` of page `page`, with its popup.

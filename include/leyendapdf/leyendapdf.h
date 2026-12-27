@@ -291,7 +291,8 @@ LP_API lp_status lp_document_viewer_prefs(lp_document* doc, lp_viewer_prefs* out
 
 typedef struct lp_page_box {
     uint32_t size;
-    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch                     */
+    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch; each side at most
+                              1,440,000 (a larger box is taken as damaged and not used)              */
     int rotate;            /* 0, 90, 180 or 270, clockwise                                              */
 } lp_page_box;
 

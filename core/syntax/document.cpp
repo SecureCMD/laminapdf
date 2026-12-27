@@ -39,8 +39,12 @@ namespace leyenda {
 static bool usableBox(double* b, double* out) {
     if (b[0] > b[2]) std::swap(b[0], b[2]);
     if (b[1] > b[3]) std::swap(b[1], b[3]);
-    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || !std::isfinite(b[2] - b[0]) || !std::isfinite(b[3] - b[1]))
-        return false;
+    // Pages beyond the limits of Annex C exist, so only sides far past them (and corners past what a float
+    // holds) count as damage.
+    constexpr double kMaxSide = 100 * 14400.0, kMaxCorner = 1e9;
+    for (int k = 0; k < 4; ++k)
+        if (!(std::fabs(b[k]) <= kMaxCorner)) return false;
+    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || b[2] - b[0] > kMaxSide || b[3] - b[1] > kMaxSide) return false;
     for (int k = 0; k < 4; ++k) out[k] = b[k];
     return true;
 }

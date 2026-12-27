@@ -246,7 +246,7 @@ FittedShape fitShape(const std::vector<std::vector<double>>& strokes, double tol
         }
     }
     const double polyErr = poly.size() >= 3 ? meanDist(m, poly, true) : 1e300;
-    double cx, cy, a, b, th, ellErr = 1e300;
+    double cx = 0, cy = 0, a = 0, b = 0, th = 0, ellErr = 1e300;
     const bool ell = fitEllipse(std::vector<P>(m.begin(), m.end() - (dist(m.front(), m.back()) < 1e-9 ? 1 : 0)), cx, cy,
                                 a, b, th, ellErr);
     const bool polygonFits = poly.size() >= 3 && poly.size() <= 8 && polyErr <= 0.6 * tol;

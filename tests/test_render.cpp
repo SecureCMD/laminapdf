@@ -2456,6 +2456,21 @@ TEST_CASE("render: Indexed and two-colourant JPEG images") {
     }
 }
 
+TEST_CASE("render: four-component JPEG images whose samples are all at full value") {
+    // Every sample 255: plain CMYK is full ink (dark); four colourants into DeviceRGB take the function's colour.
+    // Repeated colours are converted once, and the very first pixel is no exception.
+    const std::string full = jpegOf(16, 16, 4, {255, 255, 255, 255}, JCS_CMYK, JCS_CMYK);
+    const uint32_t ink = drawJpeg(full, "/Width 16 /Height 16 /ColorSpace /DeviceCMYK").at(50, 50);
+    CHECK((ink >> 24 == 255 && R(ink) < 60 && G(ink) < 60 && B(ink) < 60));
+    Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode "
+                                           "/Width 16 /Height 16 /ColorSpace [/DeviceN [/A /B /C /D] /DeviceRGB 6 0 R]", full),
+                                 streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ pop pop pop 0 1 0 }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 255, 0));
+    CHECK(near(r.at(26, 26), 0, 255, 0));
+}
+
 TEST_CASE("render: a three-colourant JPEG image goes through its tint function") {
     // [/Cyan /Magenta /Yellow] into DeviceCMYK, stored as YCbCr: full cyan, then full yellow.
     for (int k : {0, 2}) {

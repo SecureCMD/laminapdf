@@ -113,11 +113,13 @@ struct IccLink {
         if (!cmyk) return nullptr;
         auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
         auto g = CmykGrid::deferred([bytes](uint8_t* nodes) {
-            auto L = fromProfile(cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size())), 4);
-            if (!L || !L->t16) return false;
-            cmsHTRANSFORM t = L->t16;
+            cmsHPROFILE q = cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size()));
+            cmsHTRANSFORM t = q ? cmykTransform(q) : nullptr;
+            if (q) cmsCloseProfile(q);
+            if (!t) return false;
             CmykGrid::fillBatch([t](const uint16_t* in, uint8_t* out, size_t n2) { cmsDoTransform(t, in, out, cmsUInt32Number(n2)); },
                                 nodes);
+            cmsDeleteTransform(t);
             return true;
         });
         g->setInverse(inverseFrom(bytes));
@@ -140,6 +142,16 @@ struct IccLink {
             if (s) cmsCloseProfile(s);
             if (q) cmsCloseProfile(q);
         };
+    }
+
+    // CMYK (16-bit) -> sRGB (8-bit), as fromProfile makes it for a CMYK profile.
+    static cmsHTRANSFORM cmykTransform(cmsHPROFILE p) {
+        cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+        const int intent = iccIntent() == 1 ? INTENT_RELATIVE_COLORIMETRIC : INTENT_PERCEPTUAL;
+        cmsUInt32Number flags = cmsFLAGS_NOCACHE | (iccIntent() == 1 ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
+        cmsHTRANSFORM t = cmsCreateTransform(p, TYPE_CMYK_16, srgb, TYPE_RGB_8, cmsUInt32Number(intent), flags);
+        cmsCloseProfile(srgb);
+        return t;
     }
 
     // Takes ownership of 'p' (null: none).

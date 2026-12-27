@@ -566,6 +566,8 @@ public enum RepairCode: Int, Sendable {
     case encryption = 12
     /// An object found more than once while scanning: the last one is used.
     case duplicateObject = 13
+    /// A page box ignored (not four numbers with an area), or a crop box outside the media box.
+    case pageBox = 14
     /// A code this version of the bindings does not know.
     case unknown = -1
 }

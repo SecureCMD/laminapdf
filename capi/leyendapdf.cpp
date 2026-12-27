@@ -1544,7 +1544,7 @@ lp_status lp_document_thumbnail(lp_document* d, int index, lp_bitmap* dst) {
 
 /* ---- repair report ---- */
 
-static_assert(size_t(LP_REPAIR_DUPLICATE_OBJECT) == kRepairKinds &&
+static_assert(size_t(LP_REPAIR_PAGE_BOX) == kRepairKinds &&
               LP_REPAIR_XREF_REBUILT == 1 + int(Repair::XrefRebuilt) &&
               LP_REPAIR_STREAM_DATA == 1 + int(Repair::StreamData));
 static_assert(uint32_t(LP_PROBLEM_CONTENT_SYNTAX) == kProblemSyntax &&

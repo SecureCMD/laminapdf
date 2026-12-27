@@ -605,3 +605,39 @@ TEST_CASE("nav: a file encrypting only its attachments opens, its attachments st
     CHECK_EQ(lp_attachments_data(at, 0, buf, sizeof buf), -1);  // never the ciphertext
     lp_attachments_close(at);
 }
+
+TEST_CASE("nav: unusable page boxes fall back and are reported") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 7 /MediaBox [0 0 300 400] >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] >>");                                 // no area
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 /x 500] >>");                              // a name
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200] >>");                                 // three numbers
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [200 300 0 0] >>");                             // any corners: fine
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [500 500 600 600] >>");  // crop outside
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /CropBox [50 50 150 150] >>");    // crop clipped
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [(a) 0 100 100] >>");                           // a string
+    Doc d(b.build());
+    CHECK(d.doc != nullptr);
+    if (!d.doc) return;
+    const double want[7][4] = {{0, 0, 300, 400}, {0, 0, 300, 400}, {0, 0, 300, 400}, {0, 0, 200, 300},
+                               {0, 0, 100, 100}, {50, 50, 100, 100}, {0, 0, 300, 400}};
+    for (int i = 0; i < 7; ++i) {
+        lp_page_box box;
+        lp_page_box_init(&box);
+        CHECK_EQ(lp_document_page_box(d.doc, i, &box), LP_OK);
+        CHECK_MSG(box.x0 == want[i][0] && box.y0 == want[i][1] && box.x1 == want[i][2] && box.y1 == want[i][3],
+                  std::to_string(i) + ": " + std::to_string(box.x0) + " " + std::to_string(box.y0) + " " +
+                      std::to_string(box.x1) + " " + std::to_string(box.y1));
+    }
+    lp_repair rep[16];
+    const int n = lp_document_repairs(d.doc, rep, 16);
+    int boxes = 0;
+    for (int i = 0; i < n && i < 16; ++i)
+        if (rep[i].code == LP_REPAIR_PAGE_BOX) boxes = int(rep[i].count);
+    CHECK_EQ(boxes, 5);
+    // The last page renders at its fallback size.
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 6, nullptr, &pg), LP_OK);
+    lp_page_close(pg);
+}

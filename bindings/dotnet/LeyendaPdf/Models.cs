@@ -573,6 +573,8 @@ public enum RepairCode
     Encryption = 12,
     /// <summary>An object found more than once while scanning: the last one is used.</summary>
     DuplicateObject = 13,
+    /// <summary>A page box ignored (not four numbers with an area), or a crop box outside the media box.</summary>
+    PageBox = 14,
 }
 
 /// <summary>A kind of damage and the number of places it was found.</summary>

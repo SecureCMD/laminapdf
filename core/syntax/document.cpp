@@ -35,21 +35,26 @@ namespace leyenda {
 // The crop box as shown: its part inside the media box (14.11.2); the media box when they do not overlap.
 // A page box as read: any two opposite corners (PDF 7.9.5), lower left first. One with no area, or not finite,
 // is ignored: the box keeps what it had (inherited, or the default).
-static void usableBox(double* b, double* out) {
+// Returns false when it is ignored.
+static bool usableBox(double* b, double* out) {
     if (b[0] > b[2]) std::swap(b[0], b[2]);
     if (b[1] > b[3]) std::swap(b[1], b[3]);
-    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || !std::isfinite(b[2] - b[0]) || !std::isfinite(b[3] - b[1])) return;
+    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || !std::isfinite(b[2] - b[0]) || !std::isfinite(b[3] - b[1]))
+        return false;
     for (int k = 0; k < 4; ++k) out[k] = b[k];
+    return true;
 }
 
-static void cropToMedia(double* box, const double* media) {
+// Returns false when the crop box lies outside the media box and the media box is used.
+static bool cropToMedia(double* box, const double* media) {
     const double x0 = std::max(box[0], media[0]), y0 = std::max(box[1], media[1]);
     const double x1 = std::min(box[2], media[2]), y1 = std::min(box[3], media[3]);
     if (x0 < x1 && y0 < y1) {
         box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
-    } else {
-        for (int k = 0; k < 4; ++k) box[k] = media[k];
+        return true;
     }
+    for (int k = 0; k < 4; ++k) box[k] = media[k];
+    return false;
 }
 
 
@@ -2281,17 +2286,19 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
                 }
             }
         }
+        // A box that is not four numbers with an area is ignored, and noted.
         auto readBox = [&](const char* key, double* outBox) {
             if (!d->get(key)) return;
             const Obj a = scratchResolve(*d->get(key));
-            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
-                double b[4];
-                for (int k = 0; k < 4; ++k) {
-                    const Obj& v = a.a->v[size_t(k)];
-                    b[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
-                }
-                usableBox(b, outBox);
+            bool ok = a.t == ObjType::Arr && a.a->v.size() >= 4;
+            double b[4];
+            for (int k = 0; ok && k < 4; ++k) {
+                const Obj& v = a.a->v[size_t(k)];
+                const Obj n = v.t == ObjType::Ref ? scratchResolve(v) : v;
+                ok = n.isNum();
+                b[k] = n.num();
             }
+            if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, self.num);
         };
         readBox("MediaBox", m);
         if (d->get("Rotate")) rot = toInt(scratchResolve(*d->get("Rotate")).num());
@@ -2339,7 +2346,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
         double box[4];
         memcpy(box, m, sizeof(m));
         readBox("CropBox", box);
-        cropToMedia(box, m);
+        if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, self.num);
         out.page = self;
         out.res = res;
         out.resKind = resKind;
@@ -2438,17 +2445,20 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
             }
         }
         double m[4] = {f.box[0], f.box[1], f.box[2], f.box[3]};
+        // A box that is not four numbers with an area is ignored, and noted.
+        const uint64_t boxKey = self.num ? self.num : uint64_t(reinterpret_cast<uintptr_t>(d));
         auto readBox = [&](const char* key, double* outBox) {
             if (!d->get(key)) return;
             Obj a = get(d, key);
-            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
-                double b[4];
-                for (int i = 0; i < 4; ++i) {
-                    const Obj& v = a.a->v[size_t(i)];
-                    b[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
-                }
-                usableBox(b, outBox);
+            bool ok = a.t == ObjType::Arr && a.a->v.size() >= 4;
+            double b[4];
+            for (int i = 0; ok && i < 4; ++i) {
+                const Obj& v = a.a->v[size_t(i)];
+                const Obj n = v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v;
+                ok = n.isNum();
+                b[i] = n.num();
             }
+            if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, boxKey);
         };
         readBox("MediaBox", m);
         int rot = f.rot;
@@ -2477,7 +2487,7 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
                 double box[4];
                 memcpy(box, m, sizeof(m));
                 readBox("CropBox", box);
-                cropToMedia(box, m);
+                if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, boxKey);
                 if (lazy) {
                     PageEntry e;
                     e.page = self;

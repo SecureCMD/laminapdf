@@ -42,8 +42,9 @@ enum class Repair : uint8_t {
     StreamData,       // compressed stream data damaged or cut short: decoded up to the damage
     Encryption,       // an unusable encryption dictionary, ignored
     DuplicateObject,  // an object number found more than once while scanning: the last one is used
+    PageBox,          // a page box that is not four numbers with an area (ignored), or a crop box outside the media box
 };
-constexpr size_t kRepairKinds = size_t(Repair::DuplicateObject) + 1;
+constexpr size_t kRepairKinds = size_t(Repair::PageBox) + 1;
 
 struct Page {
     const Dict* dict = nullptr;

@@ -202,7 +202,10 @@ enum class RepairCode(val code: Int) {
     ENCRYPTION(12),
 
     /** An object found more than once while scanning: the last one is used. */
-    DUPLICATE_OBJECT(13);
+    DUPLICATE_OBJECT(13),
+
+    /** A page box ignored (not four numbers with an area), or a crop box outside the media box. */
+    PAGE_BOX(14);
 
     companion object {
         fun of(code: Int): RepairCode = entries.firstOrNull { it.code == code } ?: UNKNOWN

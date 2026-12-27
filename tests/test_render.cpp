@@ -1979,6 +1979,34 @@ TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of wha
     CHECK(err / n < 6);  // a tile at device resolution, filtered at one point per pixel: about 24
 }
 
+TEST_CASE("render: pattern cells below two pixels inside a turned pattern give their mean tone") {
+    // Cells of 20 px turned 30 degrees, each filled with a pattern of cells of 1.25 px, black on their left half:
+    // too fine to show, so every pixel is the inner cells' mean, half gray, without grain.
+    const double c = std::cos(std::numbers::pi / 6), s = std::sin(std::numbers::pi / 6);
+    char m[96];
+    std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * 2, s * 2, -s * 2, c * 2);
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [" + std::string(m) + "] /Resources << /Pattern << /Q 6 0 R >> >>",
+                                           "/Pattern cs /Q scn 0 0 10 10 re f"),
+                                 streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [0.0625 0 0 0.0625 0 0] /Resources << >>",
+                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")}));
+    CHECK(r.ok);
+    double sum = 0, sq = 0;
+    int n = 0;
+    for (int j = 20; j < 80; ++j)
+        for (int i = 20; i < 80; ++i) {
+            const double g = G(r.at(i, j));
+            sum += g;
+            sq += g * g;
+            ++n;
+        }
+    const double mean = sum / n, sd = std::sqrt(std::max(0.0, sq / n - mean * mean));
+    CHECK(std::fabs(mean - 127.5) < 4);
+    CHECK(sd < 3);
+}
+
 TEST_CASE("render: a tiling pattern that draws itself ends") {
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "

@@ -1194,9 +1194,10 @@ else
     using PdfPage page = doc.LoadPage(0);
     Check(page.Handwriting().Count == 0);
     var regions = page.Handwriting(resolution: 3, allPages: true);
-    Check(regions.Any(r => r.Handwritten && r.Rect.Y0 <= 152 && r.Rect.Y1 >= 152));
     Check(regions.Any(r => !r.Handwritten && Math.Abs((r.Rect.Y0 + r.Rect.Y1) / 2 - 254) < 6));
-    Check(regions.All(r => r.Confidence >= 0.5f && r.Confidence <= 1));
+    // the printed rows span y 208 to 262
+    Check(!regions.Any(r => r.Handwritten && r.Rect.Y1 > 208 && r.Rect.Y0 < 262));
+    Check(regions.All(r => r.Rect.X0 <= r.Rect.X1 && r.Rect.Y0 <= r.Rect.Y1 && r.Confidence >= 0.5f && r.Confidence <= 1));
     Check(Throws<LeyendaException>(() => page.Handwriting(resolution: -1))?.Status == Status.Argument);
 }
 

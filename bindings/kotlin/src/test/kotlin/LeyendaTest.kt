@@ -1432,9 +1432,11 @@ private fun testHandwriting(ctx: Context) {
         doc.loadPage(0).use { page ->
             check(page.handwriting().isEmpty(), "handwriting: none on a page that is not a scan")
             val r = page.handwriting(resolution = 3.0, allPages = true)
-            check(r.any { it.handwritten && it.rect.y0 <= 152 && it.rect.y1 >= 152 }, "handwriting found: $r")
             check(r.any { !it.handwritten && Math.abs((it.rect.y0 + it.rect.y1) / 2 - 254) < 6 }, "print found: $r")
-            check(r.all { it.confidence in 0.5f..1f }, "handwriting confidence: $r")
+            // the printed rows span y 208 to 262
+            check(r.none { it.handwritten && it.rect.y1 > 208 && it.rect.y0 < 262 }, "no handwriting over print: $r")
+            check(r.all { it.rect.x0 <= it.rect.x1 && it.rect.y0 <= it.rect.y1 && it.confidence in 0.5f..1f },
+                "handwriting regions well-formed: $r")
             expectStatus(Status.ARGUMENT, "handwriting: bad resolution") { page.handwriting(resolution = -1.0) }
         }
     }

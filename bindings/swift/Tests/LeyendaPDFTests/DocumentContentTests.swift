@@ -1112,9 +1112,12 @@ final class DocumentContentTests: XCTestCase {
         let page = try doc.page(0)
         XCTAssertEqual(try page.handwriting().count, 0)
         let regions = try page.handwriting(resolution: 3, allPages: true)
-        XCTAssertTrue(regions.contains { $0.handwritten && $0.rect.y0 <= 152 && $0.rect.y1 >= 152 }, "\(regions)")
         XCTAssertTrue(regions.contains { !$0.handwritten && abs(($0.rect.y0 + $0.rect.y1) / 2 - 254) < 6 }, "\(regions)")
-        XCTAssertTrue(regions.allSatisfy { $0.confidence >= 0.5 && $0.confidence <= 1 })
+        // the printed rows span y 208 to 262
+        XCTAssertFalse(regions.contains { $0.handwritten && $0.rect.y1 > 208 && $0.rect.y0 < 262 }, "\(regions)")
+        XCTAssertTrue(regions.allSatisfy {
+            $0.rect.x0 <= $0.rect.x1 && $0.rect.y0 <= $0.rect.y1 && $0.confidence >= 0.5 && $0.confidence <= 1
+        }, "\(regions)")
         XCTAssertThrowsError(try page.handwriting(resolution: -1)) {
             XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
         }

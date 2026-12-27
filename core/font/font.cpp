@@ -261,6 +261,33 @@ uint32_t nameToUnicode(const std::string& n) {
             {"radical", 0x221A}, {"summation", 0x2211}, {"partialdiff", 0x2202}, {"degree", 0xB0}, {"diameter", 0x2300},
             {"product", 0x220F}, {"integral", 0x222B}, {"lozenge", 0x25CA}, {"apple", 0xF8FF}};
         for (auto& e : extra) t.emplace(e.first, e.second);
+        // Latin Extended-A, U+0100 to U+017F in order, and the older names some writers still use.
+        static const char* const kExtA[128] = {
+            "Amacron", "amacron", "Abreve", "abreve", "Aogonek", "aogonek", "Cacute", "cacute", "Ccircumflex",
+            "ccircumflex", "Cdotaccent", "cdotaccent", "Ccaron", "ccaron", "Dcaron", "dcaron", "Dcroat", "dcroat",
+            "Emacron", "emacron", "Ebreve", "ebreve", "Edotaccent", "edotaccent", "Eogonek", "eogonek", "Ecaron",
+            "ecaron", "Gcircumflex", "gcircumflex", "Gbreve", "gbreve", "Gdotaccent", "gdotaccent", "Gcommaaccent",
+            "gcommaaccent", "Hcircumflex", "hcircumflex", "Hbar", "hbar", "Itilde", "itilde", "Imacron", "imacron",
+            "Ibreve", "ibreve", "Iogonek", "iogonek", "Idotaccent", "dotlessi", "IJ", "ij", "Jcircumflex",
+            "jcircumflex", "Kcommaaccent", "kcommaaccent", "kgreenlandic", "Lacute", "lacute", "Lcommaaccent",
+            "lcommaaccent", "Lcaron", "lcaron", "Ldot", "ldot", "Lslash", "lslash", "Nacute", "nacute",
+            "Ncommaaccent", "ncommaaccent", "Ncaron", "ncaron", "napostrophe", "Eng", "eng", "Omacron", "omacron",
+            "Obreve", "obreve", "Ohungarumlaut", "ohungarumlaut", "OE", "oe", "Racute", "racute", "Rcommaaccent",
+            "rcommaaccent", "Rcaron", "rcaron", "Sacute", "sacute", "Scircumflex", "scircumflex", "Scedilla",
+            "scedilla", "Scaron", "scaron", "Tcommaaccent", "tcommaaccent", "Tcaron", "tcaron", "Tbar", "tbar",
+            "Utilde", "utilde", "Umacron", "umacron", "Ubreve", "ubreve", "Uring", "uring", "Uhungarumlaut",
+            "uhungarumlaut", "Uogonek", "uogonek", "Wcircumflex", "wcircumflex", "Ycircumflex", "ycircumflex",
+            "Ydieresis", "Zacute", "zacute", "Zdotaccent", "zdotaccent", "Zcaron", "zcaron", "longs"};
+        for (uint32_t i = 0; i < 128; ++i) t.emplace(kExtA[i], 0x100 + i);
+        const std::pair<const char*, uint32_t> older[] = {
+            {"Cdot", 0x10A},      {"cdot", 0x10B},      {"Dslash", 0x110},    {"dmacron", 0x111},
+            {"Edot", 0x116},      {"edot", 0x117},      {"Gdot", 0x120},      {"gdot", 0x121},
+            {"Gcedilla", 0x122},  {"gcedilla", 0x123},  {"Kcedilla", 0x136},  {"kcedilla", 0x137},
+            {"Lcedilla", 0x13B},  {"lcedilla", 0x13C},  {"Ldotaccent", 0x13F}, {"ldotaccent", 0x140},
+            {"Ncedilla", 0x145},  {"ncedilla", 0x146},  {"Odblacute", 0x150}, {"odblacute", 0x151},
+            {"Rcedilla", 0x156},  {"rcedilla", 0x157},  {"Tcedilla", 0x162},  {"tcedilla", 0x163},
+            {"Udblacute", 0x170}, {"udblacute", 0x171}, {"Zdot", 0x17B},      {"zdot", 0x17C}};
+        for (auto& e : older) t.emplace(e.first, e.second);
         return t;
     }();
     auto it = table.find(n);
@@ -781,11 +808,11 @@ FontStore::~FontStore() {
 }
 
 
-std::string FontStore::substituteName(const std::string& baseName, int flags, bool heavy) {
+std::string FontStore::substituteName(const std::string& baseName, int flags, bool heavy, bool builtin) {
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
-    if (const BuiltinEncoding* b = builtinFor(baseName)) return b->font;
+    if (const BuiltinEncoding* b = builtin ? builtinFor(baseName) : nullptr) return b->font;
     const bool mono = has("courier") || has("mono") || (flags & 1);
     const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
                                  ((flags & 2) && !has("sans")));
@@ -978,22 +1005,25 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (((flags & 2) || has("times") || has("serif")) && !has("sans")) sty |= FontProgram::kSerif;
         P.style_ = sty;
     }
-    // ZapfDingbats or Symbol without its program: its own encoding, drawn from fonts with its characters.
-    P.builtin_ = !P.cid_ && !prog ? builtinFor(P.name_) : nullptr;
+    // ZapfDingbats or Symbol without its program: its own encoding, drawn from fonts with its characters. Not a
+    // font flagged nonsymbolic with an encoding of its own (e.g. "Segoe UI Symbol" with WinAnsi): that is text.
+    const bool latinText = P.baseEnc_ != 0 && (flags & 32) != 0;
+    P.builtin_ = !P.cid_ && !prog && !latinText ? builtinFor(P.name_) : nullptr;
     if (P.builtin_) {
         for (uint32_t c = 0x21; c < 0xFF; ++c)
             if (P.names_[c].empty()) P.names_[c] = P.builtin_->names[c - 0x21];
         if (P.names_[0x20].empty()) P.names_[0x20] = "space";
     } else if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
-        // No base encoding: TrueType reads WinAnsi-like; a non-embedded Type 1 has its built-in encoding, the
-        // StandardEncoding of the Latin standard fonts (9.6.5).
-        if (be == 0 && !P.symbolic_) be = P.truetype_ ? 1 : !prog ? 2 : 0;
+        // No base encoding: StandardEncoding for a nonsymbolic TrueType font (9.6.6.4) and for a non-embedded
+        // Type 1, whose built-in encoding is that of the Latin standard fonts (9.6.5). The codes it leaves unused
+        // draw nothing in a Type 1; a TrueType font finds them by code, as WinAnsi.
+        if (be == 0 && !P.symbolic_) be = P.truetype_ || !prog ? 2 : 0;
         if (be)
             for (uint32_t c = 0; c < 256; ++c)
                 if (P.names_[c].empty()) {
                     P.names_[c] = baseName(be, c);
-                    if (be == 2 && c >= 0x20 && P.names_[c].empty()) P.names_[c] = ".notdef";  // unused: nothing drawn
+                    if (be == 2 && !P.truetype_ && c >= 0x20 && P.names_[c].empty()) P.names_[c] = ".notdef";
                 }
     }
     FT_Face face = nullptr;
@@ -1039,7 +1069,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     std::string subName;
     if (!face) {  // substitute (non-embedded or unreadable program)
-        subName = substituteName(P.name_, flags, heavyStems);
+        subName = substituteName(P.name_, flags, heavyStems, !latinText);
         const auto& buf = substituteData(subName);
         if (!buf->empty()) {
             P.data_ = buf;
@@ -1111,6 +1141,17 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
                     uint32_t gid = P.gidFor(c);
                     auto ru = gid ? rev.find(gid) : rev.end();
                     if (ru != rev.end()) P.uni8_[c] = ru->second;
+                }
+            // A symbolic TrueType program with no encoding and no Unicode table: where the glyph drawn is the one
+            // its Macintosh table (1,0) gives, the code is that table's Mac Roman character.
+            FT_CharMap mac = nullptr;
+            for (int i = 0; P.truetype_ && !P.substituted_ && P.baseEnc_ == 0 && !P.hasDiff_ && i < face->num_charmaps; ++i)
+                if (face->charmaps[i]->platform_id == 1 && face->charmaps[i]->encoding_id == 0) mac = face->charmaps[i];
+            for (uint32_t c = 0x80; mac && c < 256; ++c)
+                if (!P.uni8_[c]) {
+                    const uint32_t gid = P.gidFor(c);
+                    FT_Set_Charmap(face, mac);
+                    if (gid && FT_Get_Char_Index(face, c) == gid) P.uni8_[c] = nameToUnicode(baseName(3, c));
                 }
         }
         for (uint32_t c = 0x20; c < 0x7f; ++c)

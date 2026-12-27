@@ -7327,7 +7327,8 @@ lp_status lp_document_fonts(lp_document* d, lp_cancel* cancel, lp_fonts** out) {
     for (size_t i = 0; i < r->f.size(); ++i) {
         const FontInfo& x = r->f[i];
         if (x.embedded) continue;
-        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags);
+        const bool latinText = !x.composite && !x.encoding.empty() && (x.flags & 32) != 0;
+        r->substitute[i] = FontStore::substituteName(x.baseName, x.flags, false, !latinText);
         r->available[i] = d->fonts->hasSubstitute(r->substitute[i]);
     }
     *out = r.release();

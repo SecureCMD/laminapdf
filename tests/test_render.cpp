@@ -2034,6 +2034,37 @@ TEST_CASE("render: pattern cells below two pixels inside a turned pattern give t
     CHECK(sd < 3);
 }
 
+TEST_CASE("render: a turned pattern nested in a turned pattern is filtered once") {
+    // Cells of 8 units turned 30 degrees, each a red square on stripes from a pattern turned 30 degrees more: drawn at
+    // 200 px, the picture stays near the same page drawn 4 times finer and box-reduced (a nested tile filtered on
+    // its own, then again with its parent, is blurred twice).
+    const std::string page =
+        onePage("/Pattern cs /P1 scn 0 0 100 100 re f", "/Pattern << /P1 5 0 R >>", "",
+                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 8 8] /XStep 8 /YStep 8 "
+                           "/Matrix [1.299038 0.75 -0.75 1.299038 0 0] /Resources << /Pattern << /P2 6 0 R >> >>",
+                           "/Pattern cs /P2 scn 0 0 8 8 re f 1 0 0 rg 0 0 3 3 re f"),
+                 streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 "
+                           "/Matrix [0.866 0.5 -0.5 0.866 0 0] /Resources << >>",
+                           "0 g 0 0 0.5 2 re f 0.5 g 1 0 1 2 re f")});
+    RenderSetup one, fine;
+    one.width = 200;
+    fine.width = 800;
+    const Rendered a = render(page, one), b = render(page, fine);
+    CHECK((a.ok && b.ok && a.w == 200 && b.w == 800));
+    if (!a.ok || !b.ok || a.w != 200 || b.w != 800) return;
+    double diff = 0;
+    for (int y = 0; y < a.h; ++y)
+        for (int x = 0; x < a.w; ++x)
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i) sum += int(b.at(4 * x + i, 4 * y + j) >> (8 * c) & 0xff);
+                diff += std::abs(int(a.at(x, y) >> (8 * c) & 0xff) - (sum + 8) / 16);
+            }
+    diff /= 3.0 * a.w * a.h;
+    CHECK(diff < 7.4);
+}
+
 TEST_CASE("render: a tiling pattern that draws itself ends") {
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "

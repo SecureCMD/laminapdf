@@ -3049,7 +3049,9 @@ private:
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.
         paintCells(S, t, false, cellPx < kTextureBelow);
-        if (t.ss > 1) areaFilter(t, dev);
+        // Filtered once, at the top: a tile nested in a finer tile is read at that tile's pixels, which the top
+        // tile then filters over the device pixel; filtering it on its own as well would blur it twice.
+        if (t.ss > 1 && tileSS_ == 1) areaFilter(t, dev);
         if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
             uint32_t a = q >> 24;
             if (a == 0 || a == 255) continue;

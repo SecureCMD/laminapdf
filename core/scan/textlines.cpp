@@ -195,11 +195,16 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
     // Left to right, each component joins the line it continues: a similar height, its centre near the line's,
     // the gap under 2.5 heights.
     std::vector<Group> groups;
+    std::vector<size_t> live;  // groups a later component may still join (components come left to right)
     for (int i : cand) {
         const Comp& c = comps[size_t(i)];
         int best = -1;
         float bestD = 0;
-        for (size_t k = 0; k < groups.size(); ++k) {
+        size_t keep = 0;
+        for (size_t k : live)
+            if (!(float(c.x0) - groups[k].right > 2.5f * groups[k].h)) live[keep++] = k;
+        live.resize(keep);
+        for (size_t k : live) {
             const Group& g = groups[k];
             const float ch = float(c.h());
             if (ch > 2.2f * g.h || ch < 0.45f * g.h) continue;
@@ -211,6 +216,7 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         }
         if (best < 0) {
             groups.push_back({{i}, float(c.x1), c.cy(), float(c.h()), c.x0, c.y0, c.x1, c.y1});
+            live.push_back(groups.size() - 1);
             continue;
         }
         Group& g = groups[size_t(best)];
@@ -226,16 +232,29 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         return median(v);
     };
     // Pieces of one line split by a wide gap join again: of similar heights, overlapping a lot across, close along.
+    // The first such pair left to right joins, then the search starts over. Median heights are kept with the groups
+    // (they change only when a group grows), and the search along stops where the gaps get too wide to join.
+    std::vector<float> hm(groups.size());
+    for (size_t k = 0; k < groups.size(); ++k) hm[k] = groups[k].comps.size() < 2 ? 0.f : medH(groups[k]);
+    std::vector<size_t> byLeft(groups.size());
     for (bool merged = true; merged;) {
         merged = false;
-        std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.x0 != b.x0 ? a.x0 < b.x0 : a.y0 < b.y0; });
-        for (size_t a = 0; a < groups.size() && !merged; ++a) {
-            if (groups[a].comps.size() < 2) continue;
-            const float ha = medH(groups[a]);
-            for (size_t b = a + 1; b < groups.size() && !merged; ++b) {
-                Group &p = groups[a], &q = groups[b];
+        for (size_t k = 0; k < byLeft.size(); ++k) byLeft[k] = k;
+        std::sort(byLeft.begin(), byLeft.end(), [&](size_t i, size_t j) {
+            const Group &a = groups[i], &b = groups[j];
+            if (a.x0 != b.x0) return a.x0 < b.x0;
+            return a.y0 != b.y0 ? a.y0 < b.y0 : a.comps.front() < b.comps.front();  // the same on every platform
+        });
+        for (size_t ia = 0; ia < byLeft.size() && !merged; ++ia) {
+            Group& p = groups[byLeft[ia]];
+            if (p.comps.size() < 2) continue;
+            const float ha = hm[byLeft[ia]];
+            for (size_t ib = ia + 1; ib < byLeft.size() && !merged; ++ib) {
+                Group& q = groups[byLeft[ib]];
+                // further on they start further away still (heights within 1.6 of each other)
+                if (float(q.x0 - p.x1) > 2.5f * 1.6f * ha) break;
                 if (q.comps.size() < 2) continue;
-                const float hb = medH(q);
+                const float hb = hm[byLeft[ib]];
                 if (hb > 1.6f * ha || ha > 1.6f * hb) continue;
                 const float ov = float(std::min(p.y1, q.y1) - std::max(p.y0, q.y0));
                 const float hmin = float(std::min(p.y1 - p.y0, q.y1 - q.y0));
@@ -243,10 +262,29 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
                 if (ov < 0.6f * hmin || gap > 2.5f * std::max(ha, hb) || gap < -0.5f * float(std::min(p.x1 - p.x0, q.x1 - q.x0))) continue;
                 p.comps.insert(p.comps.end(), q.comps.begin(), q.comps.end());
                 p.x0 = std::min(p.x0, q.x0), p.y0 = std::min(p.y0, q.y0), p.x1 = std::max(p.x1, q.x1), p.y1 = std::max(p.y1, q.y1);
-                groups.erase(groups.begin() + ptrdiff_t(b));
+                hm[byLeft[ia]] = medH(p);
+                const size_t last = groups.size() - 1, gone = byLeft[ib];
+                if (gone != last) groups[gone] = std::move(groups[last]), hm[gone] = hm[last];
+                groups.pop_back();
+                hm.pop_back();
+                byLeft.pop_back();
                 merged = true;
             }
         }
+    }
+    {
+        // left to right for what follows
+        std::vector<size_t> o(groups.size());
+        for (size_t k = 0; k < o.size(); ++k) o[k] = k;
+        std::sort(o.begin(), o.end(), [&](size_t i, size_t j) {
+            const Group &a = groups[i], &b = groups[j];
+            if (a.x0 != b.x0) return a.x0 < b.x0;
+            return a.y0 != b.y0 ? a.y0 < b.y0 : a.comps.front() < b.comps.front();
+        });
+        std::vector<Group> sorted;
+        sorted.reserve(groups.size());
+        for (size_t k : o) sorted.push_back(std::move(groups[k]));
+        groups = std::move(sorted);
     }
     // Baselines: the bottoms of the components, those well below (descenders) left out, fitted three times.
     struct Fit { float a, b, hl; int on; };

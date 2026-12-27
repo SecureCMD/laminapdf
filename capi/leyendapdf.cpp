@@ -317,7 +317,8 @@ struct lp_page {
     mutable std::shared_ptr<const Recolor> look;
     // The page as separations, made on the first render that simulates overprint.
     mutable std::mutex sepMu;
-    mutable std::shared_ptr<const Separations> seps;
+    mutable std::shared_ptr<const Separations> seps;       // overprint simulated
+    mutable std::shared_ptr<const Separations> sepsBlend;  // only for blending in CMYK
 };
 
 struct lp_text {
@@ -2219,9 +2220,11 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     const double skew = cleanScan ? scanSkew(page) : 0;
     const bool clean = cleanScan && !bilevelScan(page);
     // Overprint simulated: the page drawn as separations (built on first use, kept with the page).
+    // Blending in CMYK also needs them, overprint simulated or not.
     std::shared_ptr<const Separations> seps;
+    bool on = false;
     if (page->pd.overprint && p->overprint != LP_OVERPRINT_OFF) {
-        bool on = p->overprint == LP_OVERPRINT_ON;
+        on = p->overprint == LP_OVERPRINT_ON;
         if (!on && page->pdfx >= 0) on = page->pdfx == 1;  // the page's own intents decide
         else if (!on) {
             int x = d->pdfx.load();
@@ -2232,25 +2235,27 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             }
             on = x == 1;
         }
-        if (on) {
-            std::lock_guard<std::mutex> lk(page->sepMu);
-            if (!page->seps) {
-                auto s = std::make_shared<Separations>();
-                InterpOptions io;
-                io.fonts = d->fonts.get();
-                io.images = page->imageStore;
-                io.color = page->color;
-                io.compact = true;
-                io.annotations = page->annotations;
-                io.formsOnly = page->formsOnly;
-                io.intent = page->intent;
-                io.cancel = p->cancel ? &p->cancel->fired : nullptr;
-                std::shared_lock<std::shared_mutex> ul(d->use);
-                if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
-                page->seps = std::move(s);
-            }
-            seps = page->seps;
+    }
+    if (on || page->pd.cmykBlend) {
+        std::lock_guard<std::mutex> lk(page->sepMu);
+        auto& kept = on ? page->seps : page->sepsBlend;
+        if (!kept) {
+            auto s = std::make_shared<Separations>();
+            InterpOptions io;
+            io.overprint = on;
+            io.fonts = d->fonts.get();
+            io.images = page->imageStore;
+            io.color = page->color;
+            io.compact = true;
+            io.annotations = page->annotations;
+            io.formsOnly = page->formsOnly;
+            io.intent = page->intent;
+            io.cancel = p->cancel ? &p->cancel->fired : nullptr;
+            std::shared_lock<std::shared_mutex> ul(d->use);
+            if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
+            kept = std::move(s);
         }
+        seps = kept;
     }
     // On a scanned page, or when images are inverted too, night and paper act on the finished pixels instead;
     // so do they on separations, which are drawn in their own colours.

@@ -96,10 +96,15 @@ public:
     uint64_t inks(const CSInfo* cs, const float* v, const std::vector<std::string>& spots, float* out, bool opm1,
                   int depth = 0) const;
     // A store that converts every colour to the grey of one plane: white without ink, black with full ink.
+    // The stores of planes 0-2 give all three of cyan, magenta and yellow, as red, green and blue, so that
+    // the blend modes that mix components see them together (the plane's own is the one kept).
     // 'base' is used for what must keep its colour (soft masks); it must outlive the store.
     static std::unique_ptr<ColorStore> plane(Document& doc, ColorStore& base,
                                              std::shared_ptr<const std::vector<std::string>> spots, int plane);
     int planeIndex() const { return plane_; }  // -1: an ordinary store
+    // The rendering intent (as CmykGrid::fromRGB) of colour turned into inks from here on; for a plane's store,
+    // which one interpreter uses at a time.
+    void setInkIntent(int intent) { inkIntent_ = intent; }
     ColorStore& plain() { return base_ ? *base_ : *this; }
     const std::vector<std::string>* spots() const { return spots_.get(); }
     // sRGB to the inks that the document's CMYK conversion turns back into it.
@@ -123,6 +128,7 @@ private:
     std::shared_ptr<CmykGrid> ownCmyk_;
     const CmykGrid* cmyk_ = nullptr;
     int plane_ = -1;
+    int inkIntent_ = 0;
     ColorStore* base_ = nullptr;
     std::shared_ptr<const std::vector<std::string>> spots_;
     std::shared_ptr<CmykGrid> planeGrid_;  // DeviceCMYK -> this plane's grey

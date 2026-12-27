@@ -1135,3 +1135,60 @@ TEST_CASE("render: output intents of the document and of a page") {
     CHECK(near(pga[0], cat[0], 1) && std::abs(r(pga[1]) - 64) <= 2);
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A 120 x 40 page of two squares: magenta under black with blend mode Difference, and cyan under 50% magenta
+// with Luminosity; 'cs': the page group's blending colour space ("" for no page group).
+std::string blendPage(const std::string& cs) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 40] /Contents 4 0 R" +
+          std::string(cs.empty() ? "" : " /Group << /S /Transparency /CS /" + cs + " >>") +
+          " /Resources << /ExtGState << /D 5 0 R /L 6 0 R >> >> >>");
+    b.add(streamObj("", "0 1 0 0 k 10 10 30 20 re f q /D gs 0 0 0 1 k 10 10 30 20 re f Q "
+                        "1 0 0 0 k 70 10 30 20 re f q /L gs 0 0.5 0 0 k 70 10 30 20 re f Q"));
+    b.add("<< /Type /ExtGState /BM /Difference >>");
+    b.add("<< /Type /ExtGState /BM /Luminosity >>");
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("render: blend modes in a CMYK blending colour space") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    auto draw = [&](const std::string& pdf, uint32_t* out) {
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        if (!page) { lp_document_close(doc); return; }
+        std::vector<uint32_t> px(120 * 40, 0);
+        lp_bitmap bm{px.data(), 120, 40, 120 * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 40;
+        CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+        out[0] = px[size_t(20) * 120 + 25] & 0xffffffu;
+        out[1] = px[size_t(20) * 120 + 85] & 0xffffffu;
+        lp_page_close(page);
+        lp_document_close(doc);
+    };
+    auto ch = [](uint32_t c, int i) { return int(c >> (8 * i) & 0xff); };
+    uint32_t cmyk[2] = {}, rgb[2] = {}, none[2] = {};
+    draw(blendPage("DeviceCMYK"), cmyk);
+    draw(blendPage("DeviceRGB"), rgb);
+    draw(blendPage(""), none);
+    // on the inks: magenta and black differ in cyan and yellow, which make green
+    CHECK(ch(cmyk[0], 1) > ch(cmyk[0], 0) + 60);
+    CHECK(ch(cmyk[0], 1) > ch(cmyk[0], 2));
+    // the light magenta only lends its lightness, taken from cyan, magenta and yellow together: cyan stays
+    CHECK(ch(cmyk[1], 2) > ch(cmyk[1], 0) + 60);
+    CHECK(ch(cmyk[1], 1) > ch(cmyk[1], 0) + 30);
+    // on RGB colours: magenta and black differ in red and blue
+    CHECK(ch(rgb[0], 0) > ch(rgb[0], 1) + 60);
+    CHECK(near(none[0], rgb[0], 1) && near(none[1], rgb[1], 1));
+    lp_context_destroy(ctx);
+}

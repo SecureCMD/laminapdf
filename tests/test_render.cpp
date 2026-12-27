@@ -988,6 +988,28 @@ TEST_CASE("render: overprint simulated for images") {
     CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
 }
 
+TEST_CASE("color: a CMYK conversion's inverse given by its profile") {
+    std::shared_ptr<CmykGrid> g = CmykGrid::naive();
+    // black generation of its own: black from red, cyan from blue, nothing else
+    // (magenta: the intent, in eighths)
+    g->setInverse([](int intent, const uint16_t* in, uint16_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            out[4 * i] = in[3 * i + 2];
+            out[4 * i + 1] = uint16_t(intent * 65535 / 8);
+            out[4 * i + 2] = 0;
+            out[4 * i + 3] = in[3 * i];
+        }
+    });
+    float k[4];
+    g->fromRGB(0.5f, 0.2f, 0.25f, k);
+    CHECK(std::abs(k[0] - 0.25f) < 0.01f && std::abs(k[1] - 0.125f) < 0.01f && k[2] == 0 && std::abs(k[3] - 0.5f) < 0.01f);
+    CHECK(int(g->inkFromRGB(0xff4000ffu, 0)) == 0x40 && int(g->inkFromRGB(0xff4000ffu, 3)) == 0xff);
+    // each intent its own table
+    g->fromRGB(0.5f, 0.2f, 0.25f, k, 2);
+    CHECK(std::abs(k[1] - 0.25f) < 0.01f);
+    CHECK(int(g->inkFromRGB(0xff4000ffu, 1, 0)) == 0 && int(g->inkFromRGB(0xff4000ffu, 1, 3)) == 0x60);
+}
+
 TEST_CASE("render: hostile content streams") {
     const char* cases[] = {
         "q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q 0 g 0 0 1 1 re f",

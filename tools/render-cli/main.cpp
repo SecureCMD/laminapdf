@@ -199,11 +199,12 @@ static int run(int argc, char** argv) {
     std::vector<double> runs, bins;
     RasterStats st;
     Separations seps;
-    const bool simulate = overprint && pd.overprint;
+    const bool simulate = (overprint && pd.overprint) || pd.cmykBlend;
     if (simulate) {
         auto ts = clk::now();
         InterpOptions so = iopt;
         so.compact = true;
+        so.overprint = overprint && pd.overprint;
         buildSeparations(*doc, pg, pd, so, seps);
         printf("separations: %zu planes (%zu spots)  interpret %.1f ms\n", seps.planes.size(), pd.spots.size(), msSince(ts));
     }

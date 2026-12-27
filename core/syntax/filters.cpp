@@ -458,10 +458,29 @@ void applyPredictor(std::vector<uint8_t>& data, const PredictorParams& pp) {
     if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return;
     const size_t bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(bpc) + 7) / 8);
     const size_t rowLen = (size_t(pp.colors) * size_t(bpc) * size_t(pp.columns) + 7) / 8;
-    if (pp.predictor == 2) {
-        if (bpc != 8) return;
-        for (size_t r = 0; r + rowLen <= data.size(); r += rowLen)
-            for (size_t i = bpp; i < rowLen; ++i) data[r + i] = uint8_t(data[r + i] + data[r + i - bpp]);
+    if (pp.predictor == 2) {  // TIFF: each sample adds the same component of the pixel before, modulo its size
+        const size_t comps = size_t(pp.colors);
+        for (size_t r = 0; r + rowLen <= data.size(); r += rowLen) {
+            uint8_t* row = data.data() + r;
+            if (bpc == 8) {
+                for (size_t i = bpp; i < rowLen; ++i) row[i] = uint8_t(row[i] + row[i - bpp]);
+            } else if (bpc == 16) {  // big-endian samples
+                for (size_t i = 2 * comps; i + 1 < rowLen; i += 2) {
+                    const unsigned v = (unsigned(row[i]) << 8 | row[i + 1]) + (unsigned(row[i - 2 * comps]) << 8 | row[i - 2 * comps + 1]);
+                    row[i] = uint8_t(v >> 8), row[i + 1] = uint8_t(v);
+                }
+            } else {  // 1, 2, 4 bits, packed from the high bits
+                const unsigned mask = (1u << bpc) - 1;
+                const size_t n = comps * size_t(pp.columns);
+                auto get = [&](size_t k) { return unsigned(row[k * bpc / 8] >> (8 - bpc - k * bpc % 8)) & mask; };
+                for (size_t k = comps; k < n; ++k) {
+                    const unsigned v = (get(k) + get(k - comps)) & mask;
+                    const unsigned sh = unsigned(8 - bpc - k * bpc % 8);
+                    uint8_t& b = row[k * bpc / 8];
+                    b = uint8_t((b & ~(mask << sh)) | v << sh);
+                }
+            }
+        }
         return;
     }
     // Rows of 1 + rowLen bytes; a last partial row is padded with zeros and kept whole.

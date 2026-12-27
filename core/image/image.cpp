@@ -103,6 +103,11 @@ struct JpegErr {
 void jpegNoMessage(j_common_ptr, int) {}
 
 // buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say.
+// No object with a destructor lives in this frame (buf is the caller's), so the error longjmp skips none.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4611)
+#endif
 bool jpegLibDecode(const uint8_t* p, size_t n, int denom, int transform, std::vector<uint8_t>& buf, int& w, int& h,
                    int& nc) {
     jpeg_decompress_struct ci;
@@ -147,6 +152,9 @@ bool jpegLibDecode(const uint8_t* p, size_t n, int denom, int transform, std::ve
     jpeg_destroy_decompress(&ci);
     return true;
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 }  // namespace
 
 bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {

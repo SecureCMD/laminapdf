@@ -1185,7 +1185,7 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
         len = size_t(f - q);
     }
     auto* st = new (parse_->allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, q, len};
-    if (dec) {
+    if (dec || lockedParams_) {  // locked attachments need the number for their key
         st->num = uint32_t(num);
         st->gen = uint32_t(gen);
     }
@@ -1408,6 +1408,10 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
 
 // ---------------------------------------------------------------- encryption
 
+struct Document::LockedParams {
+    StandardSecurity::Params p;
+};
+
 bool Document::setupEncryption(const std::string& password, std::string& err) {
     if (trailer_.t != ObjType::Dct) return true;
     const Obj* eo = trailer_.d->get("Encrypt");
@@ -1453,7 +1457,11 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     if (prm.v >= 4) {
         prm.stm = method("StmF");
         prm.str = method("StrF");
+        prm.eff = d->get("EFF") ? method("EFF") : prm.stm;
+    } else {
+        prm.eff = prm.stm;
     }
+    effMethod_ = uint8_t(prm.eff);
     prm.o = bytes("O");
     prm.u = bytes("U");
     prm.oe = bytes("OE");
@@ -1519,8 +1527,13 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     auto sec = StandardSecurity::open(prm, password);
     if (!sec && prm.v >= 4 && prm.stm == StandardSecurity::None && prm.str == StandardSecurity::None) {
         // Strings and streams left unencrypted (Identity), only the attached files locked: the document opens,
-        // its attachments stay closed without the password.
+        // its attachments stay closed without the password (unlockAttachments).
         attachmentsLocked_ = true;
+        lockedParams_ = std::make_unique<LockedParams>(LockedParams{prm});
+        encryptNum_ = eo->t == ObjType::Ref ? eo->ref.num : 0;
+        encryptDict_ = kept;
+        encryptId_ = idArr;
+        resetCaches();  // streams parsed so far lack their object numbers
         return true;
     }
     if (!sec) {
@@ -1614,14 +1627,16 @@ Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool enc
                     r.s = ns;
                     return r;
                 }
+                // attached files have their own method (/EFF)
+                const auto m = isEmbeddedFile(s) ? StandardSecurity::Method(effMethod_) : security_->streamMethod();
                 std::vector<uint8_t> plain;
                 if (s->num != 0 && !clear)
-                    security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
+                    security_->decrypt(m, s->num, s->gen, s->data, s->len, plain);
                 else
                     plain.assign(s->data, s->data + s->len);
                 std::vector<uint8_t> out;
                 if (clear || !encrypt) out = std::move(plain);
-                else security_->encrypt(security_->streamMethod(), num, gen, plain.data(), plain.size(), out);
+                else security_->encrypt(m, num, gen, plain.data(), plain.size(), out);
                 auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(out.size(), 1), 1));
                 if (!out.empty()) std::memcpy(data, out.data(), out.size());
                 const uint32_t sn = encrypt ? num : 0, sg = encrypt ? gen : 0;
@@ -1822,6 +1837,45 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
 }
 
 bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged) {
+    return decodeWith(s, out, stopAtImageFilters, damaged, security_.get(),
+                      security_ ? int(security_->streamMethod()) : 0);
+}
+
+bool Document::unlockAttachments(const std::string& password) {
+    if (!attachmentsLocked_) return true;
+    if (!lockedParams_) return false;
+    auto sec = StandardSecurity::open(lockedParams_->p, password);
+    if (!sec) return false;
+    // Strings and streams are Identity: nothing parsed so far reads differently.
+    security_ = std::move(sec);
+    attachmentsLocked_ = false;
+    return true;
+}
+
+void Document::noteFileSpec(const Dict* d) {
+    if (!d || (!security_ && !lockedParams_)) return;
+    const Obj* ef = d->get("EF");
+    if (!ef || ef->t != ObjType::Dct) return;
+    std::lock_guard<std::mutex> lk(embeddedMu_);
+    for (const auto& kv : ef->d->v)
+        if (kv.second.t == ObjType::Ref) embeddedNums_.insert(kv.second.ref.num);
+}
+
+bool Document::isEmbeddedFile(const Stream* s) const {
+    if (const Obj* ty = s->dict->get("Type"); ty && ty->isName("EmbeddedFile")) return true;
+    if (s->num == 0) return false;
+    std::lock_guard<std::mutex> lk(embeddedMu_);
+    return embeddedNums_.count(s->num) != 0;
+}
+
+bool Document::decodeEmbedded(const Stream* s, std::vector<uint8_t>& out) {
+    out.clear();
+    if (attachmentsLocked_) return false;
+    return decodeWith(s, out, false, nullptr, security_.get(), security_ ? int(effMethod_) : 0);
+}
+
+bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
+                          const StandardSecurity* sec, int method) {
     out.clear();
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
@@ -1836,11 +1890,11 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
         }
     }
     std::vector<uint8_t> cur, next;
-    bool plain = !security_ || s->num == 0;
+    bool plain = !sec || s->num == 0;
     if (!plain) {
         const Obj* ty = s->dict->get("Type");
         if (ty && ty->isName("XRef")) plain = true;
-        if (ty && ty->isName("Metadata") && !security_->encryptMetadata()) plain = true;
+        if (ty && ty->isName("Metadata") && !sec->encryptMetadata()) plain = true;
         if (!chain.empty() && chain.front().first == "Crypt") {  // per-stream crypt filter: Identity only
             const Dict* pd = chain.front().second;
             const Obj* nm = pd ? pd->get("Name") : nullptr;
@@ -1848,7 +1902,7 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
         }
     }
     if (plain) cur.assign(s->data, s->data + s->len);
-    else security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, cur);
+    else sec->decrypt(StandardSecurity::Method(method), s->num, s->gen, s->data, s->len, cur);
 
     auto num = [&](const Dict* pd, const char* k, double def) {
         const Obj* o = pd ? pd->get(k) : nullptr;

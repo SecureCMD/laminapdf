@@ -7229,7 +7229,8 @@ void lp_attachments_close(lp_attachments* a) { delete a; }
 int lp_attachments_count(const lp_attachments* a) { return a ? int(a->f.size()) : 0; }
 
 lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out) {
-    if (!a || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or attachment size too small");
+    if (!a || !out || out->size < offsetof(lp_attachment, locked))
+        return fail(LP_ERR_ARGUMENT, "null argument or attachment size too small");
     if (i < 0 || size_t(i) >= a->f.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
     const EmbeddedFile& f = a->f[size_t(i)];
     out->name = f.name.c_str();
@@ -7238,12 +7239,29 @@ lp_status lp_attachments_get(const lp_attachments* a, int i, lp_attachment* out)
     out->created = f.created.c_str();
     out->modified = f.modified.c_str();
     out->file_size = f.size;
+    if (out->size >= offsetof(lp_attachment, locked) + sizeof out->locked)
+        out->locked = lp_document_attachments_locked(a->doc) && f.stream ? 1 : 0;
     return LP_OK;
 }
 
 int64_t lp_attachments_data(const lp_attachments* a, int i, void* buf, size_t cap) {
     if (!a || i < 0 || size_t(i) >= a->f.size()) return -1;
     return fileData(a->doc, a->f[size_t(i)], buf, cap);
+}
+
+lp_status lp_document_unlock_attachments(lp_document* d, const char* password) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    std::unique_lock<std::shared_mutex> lk(d->use);
+    if (!d->doc->unlockAttachments(password ? password : "")) return fail(LP_ERR_PASSWORD, "wrong password");
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_document_attachments_locked(lp_document* d) {
+    if (!d) return 0;
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    return d->doc->attachmentsLocked() ? 1 : 0;
 }
 
 

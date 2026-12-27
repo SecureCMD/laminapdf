@@ -27,6 +27,10 @@ bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, s
         err = "the document has no catalog";
         return false;
     }
+    if (doc.attachmentsLocked()) {  // their data is keyed to object numbers that change here
+        err = "the attached files are locked: unlock them first";
+        return false;
+    }
     std::pmr::memory_resource* mr = doc.arena();
     const bool encrypted = doc.encrypted();
     const bool keepEnc = encrypted && o.keepEncryption;
@@ -113,6 +117,7 @@ bool rewriteDocument(Document& doc, const RewriteOptions& o, std::string& out, s
                 for (const Obj& e : v.a->v) collect(e, depth + 1);
                 break;
             case ObjType::Dct:
+                doc.noteFileSpec(v.d);
                 for (const auto& kv : v.d->v) collect(kv.second, depth + 1);
                 break;
             case ObjType::Strm: {

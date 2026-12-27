@@ -1375,6 +1375,35 @@ LP_API void lp_ink_match_init(lp_ink_match* match);
 LP_API int lp_annots_find(const lp_annots* annots, const char* query, const lp_search_options* options,
                           lp_ink_match* out, int cap);
 
+/* Handwriting on a page: regions of ink told apart as handwritten or printed (by how letters sit on a straight
+   baseline, how alike their heights are, letters joined into long strokes, ink colour, and ink lying outside any
+   printed line), for example the margin notes and signatures on a scan. Handwriting is never cleaned away nor
+   reflowed by the engine; this lists it. Drawn without annotations unless the page was loaded with them. */
+typedef struct lp_handwriting lp_handwriting;
+
+typedef struct lp_handwriting_options {
+    uint32_t size;
+    double resolution;       /* pixels per page unit looked at; default 2; at most 4096 pixels a side           */
+    lp_cancel* cancel;       /* optional                                                                     */
+    int all_pages;           /* 0: only scanned pages are looked at (others have none); 1: every page        */
+} lp_handwriting_options;
+
+typedef struct lp_writing_region {
+    uint32_t size;
+    double x0, y0, x1, y1;   /* page units                                                                   */
+    int handwritten;         /* 1: handwritten, 0: printed                                                   */
+    float confidence;        /* 0.5-1                                                                        */
+} lp_writing_region;
+
+LP_API void lp_handwriting_options_init(lp_handwriting_options* options);
+LP_API void lp_writing_region_init(lp_writing_region* region);
+/* options may be NULL. out is closed with lp_handwriting_close. */
+LP_API lp_status lp_page_handwriting(const lp_page* page, const lp_handwriting_options* options, lp_handwriting** out);
+LP_API void lp_handwriting_close(lp_handwriting* regions);
+/* Regions top to bottom. */
+LP_API int lp_handwriting_count(const lp_handwriting* regions);
+LP_API lp_status lp_handwriting_get(const lp_handwriting* regions, int index, lp_writing_region* out);
+
 /* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
    RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they
    are. */

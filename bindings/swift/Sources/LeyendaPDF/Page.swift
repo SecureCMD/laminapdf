@@ -404,6 +404,36 @@ public final class Page: @unchecked Sendable {
         return try ImageTextLines(l)
     }
 
+    /// The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin
+    /// notes and signatures on a scan. Drawn without annotations unless the page was loaded with them.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at (2 = 144 dpi); at most 4096 pixels a side.
+    ///   - allPages: look at every page; when false only scanned pages are looked at (others have none).
+    public func handwriting(resolution: Double = 2, allPages: Bool = false,
+                            cancel: CancelToken? = nil) throws -> [WritingRegion] {
+        var o = lp_handwriting_options()
+        lp_handwriting_options_init(&o)
+        o.resolution = resolution
+        o.all_pages = allPages ? 1 : 0
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_handwriting(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let h = out else { throw argumentError("no regions") }
+        defer { lp_handwriting_close(h) }
+        return try (0..<max(0, lp_handwriting_count(h))).map { i in
+            var r = lp_writing_region()
+            lp_writing_region_init(&r)
+            try check(lp_handwriting_get(h, i, &r))
+            return WritingRegion(rect: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1), handwritten: r.handwritten != 0,
+                                 confidence: r.confidence)
+        }
+    }
+
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
                       display: DisplayProfile? = nil, cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }

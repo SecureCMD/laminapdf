@@ -3061,6 +3061,51 @@ JNIEXPORT jlong FN(pageLines)(JNIEnv* env, jclass cls, jlong h, jdoubleArray reg
     return (jlong)(intptr_t)l;
 }
 
+/* Per region: x0, y0, x1, y1, handwritten, confidence. */
+JNIEXPORT jdoubleArray FN(pageHandwriting)(JNIEnv* env, jclass cls, jlong h, jdouble resolution, jboolean all_pages,
+                                           jlong cancel) {
+    lp_handwriting_options o;
+    lp_handwriting* w = NULL;
+    lp_writing_region r;
+    jdoubleArray out = NULL;
+    jdouble* v;
+    lp_status s;
+    int n, k;
+    (void)cls;
+    lp_handwriting_options_init(&o);
+    o.resolution = resolution;
+    o.all_pages = all_pages ? 1 : 0;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_handwriting(PTR(const lp_page, h), &o, &w);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    n = lp_handwriting_count(w);
+    if (n < 0) n = 0;
+    v = (jdouble*)malloc(n > 0 ? (size_t)n * 6 * sizeof *v : 1);
+    if (!v) {
+        lp_handwriting_close(w);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (k = 0; k < n && s == LP_OK; ++k) {
+        lp_writing_region_init(&r);
+        s = lp_handwriting_get(w, k, &r);
+        v[6 * k] = r.x0, v[6 * k + 1] = r.y0, v[6 * k + 2] = r.x1, v[6 * k + 3] = r.y1;
+        v[6 * k + 4] = r.handwritten, v[6 * k + 5] = r.confidence;
+    }
+    lp_handwriting_close(w);
+    if (s != LP_OK) {
+        throw_status(env, s);
+    } else {
+        out = (*env)->NewDoubleArray(env, n * 6);
+        if (out && n > 0) (*env)->SetDoubleArrayRegion(env, out, 0, n * 6, v);
+    }
+    free(v);
+    return out;
+}
+
 JNIEXPORT jlong FN(greyLines)(JNIEnv* env, jclass cls, jbyteArray grey, jint width, jint height, jint stride) {
     lp_lines* l = NULL;
     lp_status s;

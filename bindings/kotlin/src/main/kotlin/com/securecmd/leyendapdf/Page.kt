@@ -99,6 +99,12 @@ class PageDiff internal constructor(
 )
 
 /**
+ * A region of ink on a page ([Page.handwriting]): its [rect] in page units, [handwritten] or printed, with a
+ * [confidence] of 0.5 to 1.
+ */
+data class WritingRegion(val rect: PageRect, val handwritten: Boolean, val confidence: Float)
+
+/**
  * A line of text found in an image ([ImageTextLines]): its ink [quad], the bottom along the lowest descender,
  * turned with the line; the [box] of its ink; the baseline from where the line starts ([bx0], [by0]) to where it
  * ends ([bx1], [by1]); [xHeight] above the baseline; its words, [ImageTextLines.words] from [firstWord], [wordCount]
@@ -580,6 +586,20 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         val r = region?.let { doubleArrayOf(it.x0, it.y0, it.x1, it.y1) } ?: DoubleArray(4)
         val h = withHandle { p -> withCancel(cancel) { c -> Native.pageLines(p, r, resolution, c) } }
         return ImageTextLines.read(h)
+    }
+
+    /**
+     * The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin
+     * notes and signatures on a scan. Drawn without annotations unless the page was loaded with them. [resolution]
+     * is in pixels per page unit (2 = 144 dpi), at most 4096 pixels a side; when [allPages] is false only scanned
+     * pages are looked at (others have none).
+     */
+    fun handwriting(resolution: Double = 2.0, allPages: Boolean = false, cancel: CancelToken? = null): List<WritingRegion> {
+        val v = withHandle { p -> withCancel(cancel) { c -> Native.pageHandwriting(p, resolution, allPages, c) } }
+        return List(v.size / 6) {
+            val d = 6 * it
+            WritingRegion(PageRect(v[d], v[d + 1], v[d + 2], v[d + 3]), v[d + 4] != 0.0, v[d + 5].toFloat())
+        }
     }
 
     /**

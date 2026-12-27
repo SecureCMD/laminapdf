@@ -1082,6 +1082,44 @@ final class DocumentContentTests: XCTestCase {
         XCTAssertThrowsError(try ImageTextLines(grey: grey.prefix(1000), width: 400, height: 120, stride: 400))
     }
 
+    func testHandwriting() throws {
+        // joined-up writing: words of loops (a prolate cycloid) whose heights and baseline wander
+        var seed: UInt32 = 7, x = 40.0
+        func rnd() -> Double { seed = seed &* 1_103_515_245 &+ 12345; return Double((seed >> 16) & 0x7fff) / 32767 }
+        var cursive = "0.1 0.2 0.7 RG 1 w 1 J 1 j "
+        for w in 0..<5 {
+            let loops = 3 + Int(rnd() * 4), drift = (rnd() - 0.5) * 3
+            for i in 0...(loops * 16) {
+                let t = Double(i) * 2 * Double.pi / 16, h = 5 + 3 * sin(t * 0.37 + Double(w)) + 2 * rnd()
+                cursive += String(format: i == 0 ? "%.2f %.2f m " : "%.2f %.2f l ", x + 1.1 * t - 2.2 * sin(t),
+                                  150 + drift * t / (Double(loops) * 6.28) + h * 0.5 * (1 - cos(t)))
+            }
+            cursive += "S "
+            x += 1.1 * Double(loops) * 6.28 + 9
+        }
+        // print in a Type 3 font of stroked letter shapes (drawn without substitute fonts)
+        let lower = "abcdefghijklmnopqrstuvwxyz".map { "bdfhklt".contains($0) ? "/t" : "/x" }.joined(separator: " ")
+        let font = "/F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+            + "/CharProcs << /x 5 0 R /t 6 0 R /sp 7 0 R >> /Encoding << /Type /Encoding /Differences [32 /sp 65 "
+            + Array(repeating: "/t", count: 26).joined(separator: " ") + " 97 \(lower)] >> /FirstChar 32 /LastChar 122 "
+            + "/Widths [\((32...122).map { $0 == 32 ? "280" : "560" }.joined(separator: " "))] >>"
+        let glyphs = [TestPDF.stream("", "560 0 0 0 480 520 d1 60 0 70 520 re f 350 0 70 520 re f 60 450 360 70 re f"),
+                      TestPDF.stream("", "560 0 0 0 480 720 d1 60 0 70 720 re f 350 0 70 520 re f 60 450 360 70 re f"),
+                      TestPDF.stream("", "280 0 d0")]
+        let text = "BT /F1 12 Tf 40 250 Td (The quick brown fox jumps) Tj 0 -20 Td (over the lazy dog again) Tj "
+            + "0 -20 Td (and runs into the woods) Tj ET"
+        let doc = try open(TestPDF.pages([text + " " + cursive], resources: "/Font << \(font) >>", extra: glyphs))
+        let page = try doc.page(0)
+        XCTAssertEqual(try page.handwriting().count, 0)
+        let regions = try page.handwriting(resolution: 3, allPages: true)
+        XCTAssertTrue(regions.contains { $0.handwritten && $0.rect.y0 <= 152 && $0.rect.y1 >= 152 }, "\(regions)")
+        XCTAssertTrue(regions.contains { !$0.handwritten && abs(($0.rect.y0 + $0.rect.y1) / 2 - 254) < 6 }, "\(regions)")
+        XCTAssertTrue(regions.allSatisfy { $0.confidence >= 0.5 && $0.confidence <= 1 })
+        XCTAssertThrowsError(try page.handwriting(resolution: -1)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+    }
+
     func testLoader() throws {
         var big = "0 0 1 RG "
         var i = 0

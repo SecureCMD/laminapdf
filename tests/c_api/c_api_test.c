@@ -403,6 +403,18 @@ int main(void) {
                 CHECK(lp_shape_markup(&sh, &mk) == LP_OK && mk.kind == LP_MARKUP_LINE && mk.point_count == 2);
                 CHECK(lp_fit_shape(&st1, 0, 0, &sh) == LP_ERR_ARGUMENT);
             }
+            {   /* handwriting: options and arguments */
+                lp_handwriting_options ho;
+                lp_writing_region wr;
+                lp_handwriting* hwr = NULL;
+                lp_handwriting_options_init(&ho);
+                lp_writing_region_init(&wr);
+                CHECK(ho.resolution == 2 && ho.all_pages == 0 && wr.handwritten == 0);
+                CHECK(lp_page_handwriting(NULL, NULL, &hwr) == LP_ERR_ARGUMENT && hwr == NULL);
+                CHECK(lp_handwriting_count(NULL) == 0);
+                CHECK(lp_handwriting_get(NULL, 0, &wr) == LP_ERR_ARGUMENT);
+                lp_handwriting_close(NULL);
+            }
             {   /* handwritten notes: argument checks */
                 lp_ink_word iw;
                 lp_ink_match imt;

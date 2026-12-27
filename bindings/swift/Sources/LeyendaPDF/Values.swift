@@ -1311,6 +1311,15 @@ public struct PageDiff: Sendable, Equatable {
     public let mask: Data
 }
 
+/// A region of ink on a page, handwritten or printed (`Page.handwriting(resolution:allPages:cancel:)`).
+public struct WritingRegion: Sendable, Equatable {
+    /// Page units.
+    public var rect: PageRect
+    public var handwritten: Bool
+    /// 0.5 to 1.
+    public var confidence: Float
+}
+
 /// The lines and words of text a page or an image shows, found from their shapes without recognising them
 /// (`Page.imageTextLines(region:resolution:cancel:)`, `init(grey:width:height:stride:)`): for scanned pages and
 /// other images of text. Lines top to bottom, then left to right; words line by line, left to right.

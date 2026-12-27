@@ -774,3 +774,111 @@ TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {
         CHECK_EQ(pageTextOf(d.doc, 0), std::string(""));
     }
 }
+
+namespace {
+
+// Joined-up writing drawn as pen strokes: words of loops (a prolate cycloid) whose heights and baseline wander.
+std::string cursive(double x, double base, int words, unsigned seed) {
+    std::string s = "0.1 0.2 0.7 RG 1 w 1 J 1 j ";
+    auto rnd = [&seed]() { seed = seed * 1103515245u + 12345u; return double((seed >> 16) & 0x7fff) / 32767.0; };
+    char buf[64];
+    for (int w = 0; w < words; ++w) {
+        const int loops = 3 + int(rnd() * 4);
+        const double drift = (rnd() - 0.5) * 3;
+        for (int i = 0; i <= loops * 16; ++i) {
+            const double t = i * 2 * 3.14159265 / 16;
+            const double hgt = 5 + 3 * std::sin(t * 0.37 + w) + 2 * rnd();
+            const double px = x + 1.1 * t - 2.2 * std::sin(t), py = base + drift * t / (loops * 6.28) + hgt * 0.5 * (1 - std::cos(t));
+            std::snprintf(buf, sizeof buf, i ? "%.2f %.2f l " : "%.2f %.2f m ", px, py);
+            s += buf;
+        }
+        s += "S ";
+        x += 1.1 * loops * 6.28 + 9;
+    }
+    return s;
+}
+
+// A signature: a loose scrawl of big loops.
+std::string signature(double x, double y) {
+    std::string s = "0.1 0.2 0.7 RG 1.2 w ";
+    char buf[64];
+    for (int i = 0; i <= 140; ++i) {
+        const double t = i * 0.09;
+        const double px = x + 7 * t + 9 * std::cos(2.3 * t), py = y + 14 * std::sin(1.7 * t) * std::exp(-0.05 * t);
+        std::snprintf(buf, sizeof buf, i ? "%.2f %.2f l " : "%.2f %.2f m ", px, py);
+        s += buf;
+    }
+    return s + "S ";
+}
+
+}  // namespace
+
+TEST_CASE("handwriting: told apart from print") {
+    // the page scanned in grey at 3 px/unit, as a scanner would give it
+    const std::string drawn = page(std::string(kThree) + " " + cursive(40, 150, 5, 7) + cursive(40, 120, 4, 11) + signature(250, 50));
+    int gw = 0, gh = 0;
+    const std::vector<uint8_t> g = grey(drawn, 3, gw, gh);
+    Doc d(imagePage(g, gw, gh));
+    if (!d.pg) { CHECK(false); return; }
+    lp_handwriting* hw = nullptr;
+    lp_handwriting_options o;
+    lp_handwriting_options_init(&o);
+    o.resolution = 3;
+    CHECK(lp_page_handwriting(d.pg, &o, &hw) == LP_OK);
+    if (!hw) return;
+    bool printed[3] = {}, written150 = false, written120 = false, sig = false, wrong = false;
+    std::string all;
+    for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+        lp_writing_region r;
+        lp_writing_region_init(&r);
+        CHECK(lp_handwriting_get(hw, i, &r) == LP_OK);
+        all += std::to_string(r.x0) + "," + std::to_string(r.y0) + "," + std::to_string(r.x1) + "," + std::to_string(r.y1) +
+               (r.handwritten ? " H " : " P ") + std::to_string(r.confidence) + "\n";
+        CHECK(r.confidence >= 0.5f && r.confidence <= 1.0f);
+        const double my = 0.5 * (r.y0 + r.y1);
+        for (int k = 0; k < 3; ++k)
+            if (std::fabs(my - (253 - 20 * k)) < 6) {
+                if (r.handwritten) wrong = true;
+                else printed[k] = true;
+            }
+        if (r.handwritten && r.y0 < 152 && r.y1 > 155 && r.x0 < 60 && r.x1 > 240) written150 = true;  // one row
+        if (r.handwritten && r.y0 < 122 && r.y1 > 125 && r.x0 < 60) written120 = true;
+        if (r.handwritten && r.x0 > 230 && r.y0 < 50 && r.y1 > 55) sig = true;
+        if (!r.handwritten && my < 170) wrong = true;
+    }
+    CHECK_MSG(printed[0] && printed[1] && printed[2], all);
+    CHECK_MSG(written150 && written120, all);
+    CHECK_MSG(sig, all);
+    CHECK_MSG(!wrong, all);
+    lp_writing_region r;
+    lp_writing_region_init(&r);
+    CHECK(lp_handwriting_get(hw, -1, &r) == LP_ERR_ARGUMENT);
+    lp_handwriting_close(hw);
+    // a page that is not a scan has none unless asked; asked, the strokes drawn on it are found too
+    {
+        Doc v(drawn);
+        CHECK(lp_page_handwriting(v.pg, nullptr, &hw) == LP_OK);
+        CHECK(lp_handwriting_count(hw) == 0);
+        lp_handwriting_close(hw);
+        o.all_pages = 1;
+        CHECK(lp_page_handwriting(v.pg, &o, &hw) == LP_OK);
+        int n = 0;
+        for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+            lp_handwriting_get(hw, i, &r);
+            n += r.handwritten;
+        }
+        CHECK(n >= 3);
+        lp_handwriting_close(hw);
+    }
+    // print alone: nothing handwritten
+    const std::vector<uint8_t> g2 = grey(page(kThree), 3, gw, gh);
+    Doc p(imagePage(g2, gw, gh));
+    CHECK(lp_page_handwriting(p.pg, nullptr, &hw) == LP_OK);
+    for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+        lp_handwriting_get(hw, i, &r);
+        CHECK(!r.handwritten);
+    }
+    CHECK(lp_handwriting_count(hw) == 3);
+    lp_handwriting_close(hw);
+    CHECK(lp_page_handwriting(nullptr, nullptr, &hw) == LP_ERR_ARGUMENT);
+}

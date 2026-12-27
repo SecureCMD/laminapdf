@@ -2376,6 +2376,12 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     LP_GUARD_END
 }
 
+extern "C++" {
+namespace leyenda::capi {
+bool pageIsScan(const lp_page* page) { return isScan(page); }
+}  // namespace leyenda::capi
+}
+
 lp_status lp_page_scan_skew(const lp_page* page, double* radians) {
     if (!page || !radians) return fail(LP_ERR_ARGUMENT, "null argument");
     *radians = 0;

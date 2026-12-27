@@ -6,13 +6,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <vector>
 
+#include "scan/handwriting.h"
 #include "scan/textlines.h"
 
 namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
+bool pageIsScan(const lp_page* page);         // images cover the page (see lp_page_scan_skew)
 }
 using leyenda::capi::fail;
 
@@ -201,6 +204,93 @@ lp_status lp_lines_get_word(const lp_lines* l, int i, lp_line_word* out) {
     const uint32_t size = out->size;
     *out = l->words[size_t(i)];
     out->size = size;
+    return LP_OK;
+}
+
+
+// ---- handwriting -------------------------------------------------------------------------------------------------
+
+struct lp_handwriting {
+    std::vector<lp_writing_region> r;
+};
+
+void lp_handwriting_options_init(lp_handwriting_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 2;
+}
+
+void lp_writing_region_init(lp_writing_region* r) {
+    if (!r) return;
+    std::memset(r, 0, sizeof *r);
+    r->size = sizeof *r;
+}
+
+lp_status lp_page_handwriting(const lp_page* page, const lp_handwriting_options* o, lp_handwriting** out) {
+    if (out) *out = nullptr;
+    lp_handwriting_options def;
+    lp_handwriting_options_init(&def);
+    if (!o) o = &def;
+    if (!page || !out || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!(o->resolution > 0) || !std::isfinite(o->resolution)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0");
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return fail(LP_ERR_ARGUMENT, "no page box");
+    try {
+        auto* res = new lp_handwriting;
+        std::unique_ptr<lp_handwriting> hold(res);
+        if (!o->all_pages && !leyenda::capi::pageIsScan(page)) {
+            *out = hold.release();
+            return LP_OK;
+        }
+        const bool turned = b.rotate % 180 != 0;
+        const double across = turned ? b.y1 - b.y0 : b.x1 - b.x0, down = turned ? b.x1 - b.x0 : b.y1 - b.y0;
+        if (across > 0 && down > 0) {
+            const double r = std::min(o->resolution, kMaxSide / std::max(across, down));
+            const int w = std::max(1, int(std::ceil(across * r)));
+            double m[6];
+            const int h = lp_region_matrix(&b, b.x0, b.y0, b.x1, b.y1, w, m);
+            if (h > 0) {
+                std::vector<uint32_t> px(size_t(w) * size_t(h), 0xffffffffu);
+                lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+                lp_render_params rp;
+                lp_render_params_init(&rp);
+                std::memcpy(rp.matrix, m, sizeof m);
+                rp.cancel = o->cancel;
+                if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+                // pixels back to page units
+                const double det = m[0] * m[3] - m[1] * m[2];
+                Affine inv;
+                inv.a = m[3] / det, inv.b = -m[1] / det, inv.c = -m[2] / det, inv.d = m[0] / det;
+                inv.e = -(inv.a * m[4] + inv.c * m[5]), inv.f = -(inv.b * m[4] + inv.d * m[5]);
+                for (const leyenda::scan::InkRegion& ir : leyenda::scan::findInkRegions(px.data(), w, h, w, r)) {
+                    lp_writing_region o2;
+                    lp_writing_region_init(&o2);
+                    boxOf(ir.x0, ir.y0, ir.x1, ir.y1, inv, o2.x0, o2.y0, o2.x1, o2.y1);
+                    o2.handwritten = ir.handwritten;
+                    o2.confidence = ir.confidence;
+                    res->r.push_back(o2);
+                }
+            }
+        }
+        *out = hold.release();
+        return LP_OK;
+    } catch (const std::bad_alloc&) {
+        return fail(LP_ERR_MEMORY, "out of memory");
+    }
+}
+
+void lp_handwriting_close(lp_handwriting* r) { delete r; }
+
+int lp_handwriting_count(const lp_handwriting* r) { return r ? int(r->r.size()) : 0; }
+
+lp_status lp_handwriting_get(const lp_handwriting* r, int i, lp_writing_region* out) {
+    if (!r || !out || out->size < sizeof(lp_writing_region) || i < 0 || size_t(i) >= r->r.size())
+        return fail(LP_ERR_ARGUMENT, "null argument or index out of range");
+    const uint32_t sz = out->size;
+    *out = r->r[size_t(i)];
+    out->size = sz;
     return LP_OK;
 }
 

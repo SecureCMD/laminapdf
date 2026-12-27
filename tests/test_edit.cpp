@@ -2883,3 +2883,54 @@ TEST_CASE("edit: ink that fits the text") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("edit: a region renders the same whatever the page box around it") {
+    // Hatching of thin lines, packed more and more tightly, on a landscape page; the same page with its media box
+    // 20 units taller. The region of the first page renders bit for bit alike on both.
+    std::string content = "0 0 0 RG 0.3 w ";
+    char buf[96];
+    for (int g = 0; g < 60; ++g) {
+        const double x0 = 40 + (g % 10) * 230, y0 = 60 + (g / 10) * 260, gap = 0.6 + 0.37 * g;
+        for (double y = y0; y < y0 + 200; y += gap) {
+            std::snprintf(buf, sizeof buf, "%.3f %.3f m %.3f %.3f l ", x0, y, x0 + 180 + g, y + 7.3);
+            content += buf;
+        }
+        content += "S ";
+    }
+    auto pageWith = [&](const char* media) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [") + media + "] /Contents 4 0 R >>");
+        b.add(streamObj("", content));
+        return b.build();
+    };
+    auto renderTop = [](const std::string& pdf, std::vector<uint32_t>& px) {
+        lp_context* ctx = nullptr;
+        lp_context_create(nullptr, &ctx);
+        lp_document* doc = nullptr;
+        lp_page* pg = nullptr;
+        bool ok = lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK &&
+                  lp_page_load(doc, 0, nullptr, &pg) == LP_OK;
+        const int w = 1200, h = 848;
+        px.assign(size_t(w) * h, 0xffffffffu);
+        if (ok) {
+            lp_bitmap bm{px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+            lp_render_params rp;
+            lp_render_params_init(&rp);
+            const double s = 1200.0 / 2384, m[6] = {s, 0, 0, -s, 0, 1684 * s};
+            std::memcpy(rp.matrix, m, sizeof m);
+            ok = lp_page_render(pg, &rp, &bm) == LP_OK;
+        }
+        lp_page_close(pg);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return ok;
+    };
+    std::vector<uint32_t> a, b;
+    CHECK(renderTop(pageWith("0 0 2384 1684"), a));
+    CHECK(renderTop(pageWith("0 0 2384 1704"), b));
+    size_t differ = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) differ += a[i] != b[i];
+    CHECK_MSG(differ == 0, std::to_string(differ) + " pixels differ");
+}

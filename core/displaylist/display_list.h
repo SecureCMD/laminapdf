@@ -341,10 +341,15 @@ struct DL {
     void setFrame(double x0, double y0, double x1, double y1) {
         double w = std::max(x1 - x0, y1 - y0);
         if (!(w > 0) || !std::isfinite(w)) return;
-        const float cx = float((x0 + x1) * 0.5), cy = float((y0 + y1) * 0.5);
+        // The step a power of two, the centre on a grid of 256 steps (moved by at most 128; the half width is at
+        // most 32500 steps): boxes fall on the same absolute grid whatever the frame's size and place (within a
+        // power of two), so content drawn with a larger page box around it is decided alike.
+        const double step = std::ldexp(1.0, int(std::ceil(std::log2(std::max(w / 65000.0, 1e-7)))));
+        const double g = 256 * step;
+        const double cx = std::round((x0 + x1) * 0.5 / g) * g, cy = std::round((y0 + y1) * 0.5 / g) * g;
         if (!std::isfinite(cx) || !std::isfinite(cy)) return;
-        fcx = cx; fcy = cy;
-        fs = float(std::max(w / 65000.0, 1e-7));
+        fcx = float(cx); fcy = float(cy);
+        fs = float(step);
     }
     void setBox(Cmd& c, float x0, float y0, float x1, float y1) const {
         if (!(x0 <= x1 && y0 <= y1)) { c.bb[0] = c.bb[1] = 32767; c.bb[2] = c.bb[3] = -32768; return; }

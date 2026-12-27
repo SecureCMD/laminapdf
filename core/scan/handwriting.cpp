@@ -9,10 +9,15 @@
 
 #include "scan/clean.h"
 #include "scan/textlines.h"
+#include "scan/tinycnn.h"
 
 namespace leyenda::scan {
 
 namespace {
+
+#include "scan/handwriting_weights.inc"
+
+static_assert(sizeof(kHandwritingWeights) / sizeof(float) == TinyCnn::kParams, "weights of another shape");
 
 struct Comp {
     int x0, y0, x1, y1;  // [x0, x1) x [y0, y1)
@@ -81,6 +86,65 @@ void nearPairs(const std::vector<std::array<double, 4>>& box, double cell, F&& f
 
 }  // namespace
 
+int wordWindows(const uint8_t* grey, int w, int h, const Line& L, const Word& wd, std::vector<float>& out) {
+    out.clear();
+    const double bx0 = L.x0, by0 = double(L.a) + double(L.b) * double(L.x0);
+    const double bx1 = L.x1, by1 = double(L.a) + double(L.b) * double(L.x1);
+    double dx = bx1 - bx0, dy = by1 - by0;
+    const double dl = std::sqrt(dx * dx + dy * dy);
+    if (!(dl > 0) || !(L.xHeight >= 3)) return 0;
+    dx /= dl, dy /= dl;
+    const double nx = -dy, ny = dx;  // y down: below the baseline
+    const double xh = L.xHeight, s = 32.0 / (4 * xh);
+    double u0 = (wd.x0 - bx0) * dx + (wd.y0 - by0) * dy, u1 = (wd.x1 - bx0) * dx + (wd.y1 - by0) * dy;
+    if (u0 > u1) std::swap(u0, u1);
+    u0 -= 0.25 * xh, u1 += 0.25 * xh;
+    const int W = int(std::ceil((u1 - u0) * s));
+    if (W < 8) return 0;
+    const int BW = std::max(W, 32);
+    const double ustart = W < 32 ? (u0 + u1) / 2 - 16 / s : u0;
+    auto sample = [&](float x, float y) -> float {
+        if (x < 0 || y < 0 || x > float(w - 1) || y > float(h - 1)) return 255;
+        const int ix = int(x), iy = int(y);
+        const float fx = x - float(ix), fy = y - float(iy);
+        const int ix1 = ix + 1 < w ? ix + 1 : ix, iy1 = iy + 1 < h ? iy + 1 : iy;
+        const float a = grey[size_t(iy) * size_t(w) + size_t(ix)], b = grey[size_t(iy) * size_t(w) + size_t(ix1)];
+        const float c = grey[size_t(iy1) * size_t(w) + size_t(ix)], d = grey[size_t(iy1) * size_t(w) + size_t(ix1)];
+        return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+    };
+    std::vector<float> band(size_t(32) * size_t(BW));
+    float lo = 255, hi = 0;
+    for (int v = 0; v < 32; ++v)
+        for (int u = 0; u < BW; ++u) {
+            const double uu = ustart + (u + 0.5) / s, vv = (v + 0.5) / s - 2.5 * xh;
+            const float val = sample(float(bx0 + uu * dx + vv * nx), float(by0 + uu * dy + vv * ny));
+            band[size_t(v) * size_t(BW) + size_t(u)] = val;
+            lo = std::min(lo, val), hi = std::max(hi, val);
+        }
+    const float span = hi - lo < 48 ? 48 : hi - lo;
+    int n = 0;
+    for (int x0 = 0; x0 + 32 <= BW; x0 += 16) {
+        for (int v = 0; v < 32; ++v)
+            for (int u = 0; u < 32; ++u) {
+                const float ink = (hi - band[size_t(v) * size_t(BW) + size_t(x0 + u)]) / span;
+                // in steps of 1/255, as the classifier was taught
+                const int q = ink < 0 ? 0 : ink > 1 ? 255 : int(ink * 255 + 0.5f);
+                out.push_back(float(q) / 255.f);
+            }
+        ++n;
+        if (BW - x0 - 16 < 32) break;
+    }
+    return n;
+}
+
+static float wordScore(const uint8_t* grey, int w, int h, const Line& L, const Word& wd, std::vector<float>& buf, bool& any) {
+    const int n = wordWindows(grey, w, h, L, wd, buf);
+    any = n > 0;
+    float sum = 0;
+    for (int i = 0; i < n; ++i) sum += TinyCnn::forward(kHandwritingWeights, buf.data() + size_t(i) * 1024);
+    return n ? sum / float(n) : 0.f;
+}
+
 std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int stride, double scale) {
     std::vector<InkRegion> out;
     if (!rgba || w <= 0 || h <= 0 || stride < w || !(scale > 0)) return out;
@@ -90,8 +154,15 @@ std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int st
     cleanBW(rgba, w, h, stride, 0, scale, bw.data(), w);
     std::vector<uint8_t> grey(N);
     for (size_t i = 0; i < N; ++i) grey[i] = uint8_t(bw[i] & 0xff);
+    // lines and words found on the page as drawn (the classifier was taught on those, not on the cleaned ink)
+    std::vector<uint8_t> luma(N);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint32_t v = rgba[size_t(y) * size_t(stride) + size_t(x)];
+            luma[size_t(y) * size_t(w) + size_t(x)] = uint8_t(((v & 255) * 77 + (v >> 8 & 255) * 150 + (v >> 16 & 255) * 29) >> 8);
+        }
     TextLines tl;
-    findTextLines(grey.data(), w, h, size_t(w), tl);
+    findTextLines(luma.data(), w, h, size_t(w), tl);
 
     // components of the ink, with their colour (chroma of the original pixels)
     std::vector<int> label(N, -1), parent;
@@ -176,100 +247,47 @@ std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int st
         return area > 0 ? chroma / area : 0;  // mean chroma of the ink, 0-255
     };
 
-    // over the ink of components ks inside a box: edge count, edges level or upright, strokes met per pixel row
-    struct StrokeStats {
-        double edges = 0, aligned = 0, oriented = 0, crossings = 0, rows = 0;
-        double level() const { return oriented > 0 ? aligned / oriented : 1; }
-    };
-    auto strokeStats = [&](const std::vector<size_t>& ks, int x0, int y0, int x1, int y1) {
-        StrokeStats r;
-        {
-            std::vector<int> ids;
-            for (size_t k : ks) ids.push_back(int(k));
-            std::sort(ids.begin(), ids.end());
-            auto ours = [&](int x, int y) {
-                if (x < 0 || y < 0 || x >= w || y >= h) return false;
-                const int l = label[size_t(y) * size_t(w) + size_t(x)];
-                return l >= 0 && std::binary_search(ids.begin(), ids.end(), l);
+    // words of the lines: each told apart by the classifier (the mean score of its windows); runs of words of one
+    // kind in a line make a region
+    {
+        std::vector<float> buf;
+        for (const Line& L : tl.lines) {
+            if (inPicture(L.x0, L.y0, L.x1, L.y1)) continue;
+            int runFrom = -1, n = 0;
+            bool runHw = false;
+            float runSum = 0, rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+            auto flush = [&] {
+                if (runFrom < 0) return;
+                const float z = std::fabs(runSum / float(n));
+                out.push_back(InkRegion{rx0, ry0, rx1, ry1, runHw, 1.f / (1.f + std::exp(-z))});
+                runFrom = -1, n = 0, runSum = 0;
             };
-            auto ink = [&](int x, int y) {
-                return x >= 0 && y >= 0 && x < w && y < h && grey[size_t(y) * size_t(w) + size_t(x)] < 128 ? 1.0 : 0.0;
-            };
-            for (int y = y0; y < y1; ++y) {
-                int runs = 0;
-                for (int x = x0; x < x1; ++x) runs += ours(x, y) && !ours(x - 1, y);
-                if (runs) r.crossings += runs, ++r.rows;
+            for (int k = L.firstWord; k < L.firstWord + L.words; ++k) {
+                const Word& wd = tl.words[size_t(k)];
+                bool any = false;
+                const float z = wordScore(luma.data(), w, h, L, wd, buf, any);
+                if (!any) continue;
+                const bool hw = z > 0;
+                if (runFrom >= 0 && hw != runHw) flush();
+                if (runFrom < 0) runFrom = k, runHw = hw, rx0 = wd.x0, ry0 = wd.y0, rx1 = wd.x1, ry1 = wd.y1;
+                rx0 = std::min(rx0, wd.x0), ry0 = std::min(ry0, wd.y0), rx1 = std::max(rx1, wd.x1), ry1 = std::max(ry1, wd.y1);
+                runSum += z, ++n;
             }
-            for (int y = y0; y < y1; ++y)
-                for (int x = x0; x < x1; ++x) {
-                    if (!ours(x, y)) continue;
-                    const double e = (1 - ink(x - 1, y)) + (1 - ink(x + 1, y)) + (1 - ink(x, y - 1)) + (1 - ink(x, y + 1));
-                    if (e == 0) continue;
-                    r.edges += e;
-                    const double gx = ink(x + 1, y - 1) + 2 * ink(x + 1, y) + ink(x + 1, y + 1) - ink(x - 1, y - 1) - 2 * ink(x - 1, y) - ink(x - 1, y + 1);
-                    const double gy = ink(x - 1, y + 1) + 2 * ink(x, y + 1) + ink(x + 1, y + 1) - ink(x - 1, y - 1) - 2 * ink(x, y - 1) - ink(x + 1, y - 1);
-                    if (gx == 0 && gy == 0) continue;
-                    ++r.oriented;
-                    const double ax = std::fabs(gx), ay = std::fabs(gy);
-                    if (std::min(ax, ay) < 0.2 * std::max(ax, ay)) ++r.aligned;  // within about 11 degrees
-                }
+            flush();
         }
-        return r;
-    };
-
-    // lines: how printed they look
-    std::vector<std::vector<size_t>> byLine(tl.lines.size());
-    for (size_t k : keep)
-        if (comps[k].line >= 0) byLine[size_t(comps[k].line)].push_back(k);
-    for (size_t li = 0; li < tl.lines.size(); ++li) {
-        const Line& L = tl.lines[li];
-        const std::vector<size_t>& ks = byLine[li];
-        // below 6 pixels of x-height a pixel's rounding looks like a wandering hand: too small to say
-        if (ks.size() < 2 || !(L.xHeight >= 6)) continue;
-        if (inPicture(L.x0, L.y0, L.x1, L.y1)) continue;
-        std::vector<double> heights, bx, by;  // by: the letters' bottoms at their middles bx
-        int joined = 0, letters = 0;
-        double fill = 0;
-        int wide = 0;  // letters wide enough for their fill to say something (not l, i, 1)
-        for (size_t k : ks) {
-            const Comp& c = comps[k];
-            const double ch = c.y1 - c.y0, cw = c.x1 - c.x0;
-            if (ch < 0.5 * L.xHeight) continue;  // dots, accents, punctuation
-            ++letters;
-            if (std::min(cw, ch) >= 0.6 * L.xHeight) fill += c.area / (cw * ch), ++wide;
-            if (ch <= 1.3 * L.xHeight) bx.push_back(0.5 * (c.x0 + c.x1)), by.push_back(c.y1);  // no descender
-            if (ch <= 1.3 * L.xHeight) heights.push_back(ch / L.xHeight);
-            if (cw > 2.5 * L.xHeight) ++joined;
-        }
-        if (letters < 5 && joined < 3) continue;  // too little to say
-        if (wide >= 3 && fill / wide > 0.6) continue;  // solid shapes (blocks on a map, bullets), not strokes
-        // the line's own baseline (Theil-Sen), not the line finder's: a slanted or bent page leaves print straight
-        // in pieces, and the finder's slope then would make type look wobbly
-        const double res = baselineSpread(bx, by, L.xHeight);
-        if (res < 0) continue;
-        if (res > 0.45) continue;  // letters that do not share a baseline at all: not a line (a column, a table)
-        double mean = 0, var = 0;
-        for (double v : heights) mean += v;
-        mean = heights.empty() ? 1 : mean / double(heights.size());
-        for (double v : heights) var += (v - mean) * (v - mean);
-        // less the spread a pixel's rounding gives
-        const double noise = 0.6 / L.xHeight;
-        const double hcv = heights.size() > 1 ? std::sqrt(std::max(0.0, var / double(heights.size()) / (mean * mean) - noise * noise)) : 0;
-        const double join = double(joined) / letters;
-        // printed type sits on its baseline with alike x-heights in separate letters; handwriting does not
-        const double score = 0.4 * clip01((res - 0.04) / 0.12) + 0.3 * clip01((hcv - 0.08) / 0.2) +
-                             0.5 * clip01((join - 0.1) / 0.3);  // colour says little: print and pictures have it too
-        // edges mostly level or upright: type (CJK above all), rules and dashes rather than a hand
-        const double level = strokeStats(ks, int(L.x0), int(L.y0), int(std::ceil(L.x1)), int(std::ceil(L.y1))).level();
-        InkRegion r{L.x0, L.y0, L.x1, L.y1, score >= 0.45 && level < 0.6, 0};
-        r.confidence = float(0.5 + std::min(0.5, std::fabs(score - 0.45) * 1.2));
-        out.push_back(r);
     }
 
     // ink outside the lines: grouped with its neighbours; writing when it is made of strokes, not a picture
+    // rules, underlines and dots (leaders) are not grouped: they would chain the writing on a form to its labels
     std::vector<size_t> loose;
-    for (size_t k : keep)
-        if (comps[k].line < 0) loose.push_back(k);
+    for (size_t k : keep) {
+        const Comp& c = comps[k];
+        if (c.line >= 0) continue;
+        const int cw = c.x1 - c.x0, ch = c.y1 - c.y0;
+        if (cw >= 8 * ch && ch <= 1.5 * scale) continue;
+        if (std::max(cw, ch) < 1.5 * scale) continue;
+        loose.push_back(k);
+    }
     std::vector<int> group(loose.size());
     for (size_t i = 0; i < loose.size(); ++i) group[i] = int(i);
     const double gap = 3 * scale, gapY = gap;
@@ -330,6 +348,20 @@ std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int st
                 }
             }
         }
+        // the classifier has the last word: the group as one word on a line through its lower part
+        float z = 0;
+        {
+            Line L{};
+            L.x0 = float(x0), L.x1 = float(x1), L.y0 = float(y0), L.y1 = float(y1);
+            L.xHeight = float(bh / 3);
+            L.a = float(y1 - 0.2 * bh), L.b = 0;
+            Word wd{};
+            wd.x0 = float(x0), wd.y0 = float(y0), wd.x1 = float(x1), wd.y1 = float(y1);
+            bool any = false;
+            std::vector<float> buf;
+            z = wordScore(luma.data(), w, h, L, wd, buf, any);
+            if (!any || z <= 0) continue;
+        }
         const double chroma = colour(g);
         const double score = 0.55 + 0.25 * clip01((chroma - 40) / 60) + 0.2 * clip01((longest / scale - 6) / 20);
         out.push_back(InkRegion{float(x0), float(y0), float(x1), float(y1), true, float(std::min(1.0, score))});
@@ -353,6 +385,12 @@ std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int st
             const float overlap = std::min(p.y1, q.y1) - std::max(p.y0, q.y0);
             const float gapX = std::max(p.x0, q.x0) - std::min(p.x1, q.x1);
             if (overlap < 0.6f * std::min(hp, hq) || std::min(hp, hq) < 0.5f * hm || gapX > 3 * hm) return;
+            // not across print between them (a printed label between two filled-in fields)
+            const float gx0 = std::min(p.x1, q.x1), gx1 = std::max(p.x0, q.x0);
+            const float ry0 = std::max(p.y0, q.y0), ry1 = std::min(p.y1, q.y1);
+            for (const InkRegion& o : out)
+                if (!o.handwritten && o.x0 < gx1 && o.x1 > gx0 && std::min(o.y1, ry1) - std::max(o.y0, ry0) > 0.3f * (o.y1 - o.y0))
+                    return;
             const int ra = root(g, int(i)), rb = root(g, int(j));
             if (ra != rb) g[size_t(std::max(ra, rb))] = std::min(ra, rb);
         });

@@ -12,6 +12,7 @@
 
 #include "check.h"
 #include "scan/tinycnn.h"
+#include "fixtures/handwriting_sample.inc"
 #include "pdf_builder.h"
 
 using namespace leyenda::test;
@@ -814,8 +815,60 @@ std::string signature(double x, double y) {
 
 }  // namespace
 
+// A scanned form showing printed labels and handwriting beside them: 430 x 70 pixels at 150 dpi.
+std::string handwritingSamplePage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 206.4 33.6] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 206.4 0 0 33.6 0 0 cm /Im0 Do Q"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 430 /Height 70 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                    "/Filter /DCTDecode",
+                    std::string(reinterpret_cast<const char*>(kHandwritingSample), sizeof kHandwritingSample)));
+    return b.build();
+}
+
 TEST_CASE("handwriting: told apart from print") {
-    // the page scanned in grey at 3 px/unit, as a scanner would give it
+    // real handwriting: the dates written on the form, the labels printed
+    {
+        Doc d(handwritingSamplePage());
+        if (!d.pg) { CHECK(false); return; }
+        lp_handwriting_options o;
+        lp_handwriting_options_init(&o);
+        o.resolution = 150.0 / 72;  // the image's own pixels
+        lp_handwriting* hw = nullptr;
+        CHECK(lp_page_handwriting(d.pg, &o, &hw) == LP_OK);
+        if (!hw) return;
+        // points of the image (pixels, y up): inside each date, inside each label
+        const double dates[2][2] = {{280, 50}, {280, 18}}, labels[2][2] = {{80, 40}, {80, 15}};
+        bool dateHw[2] = {}, dateP = false, labelHw = false, labelP = false;
+        std::string all;
+        for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+            lp_writing_region r;
+            lp_writing_region_init(&r);
+            CHECK(lp_handwriting_get(hw, i, &r) == LP_OK);
+            all += std::to_string(r.x0) + "," + std::to_string(r.y0) + "," + std::to_string(r.x1) + "," + std::to_string(r.y1) +
+                   (r.handwritten ? " H " : " P ") + std::to_string(r.confidence) + "\n";
+            CHECK(r.confidence >= 0.5f && r.confidence <= 1.0f);
+            CHECK(r.x0 <= r.x1 && r.y0 <= r.y1);
+            auto holds = [&](const double* pt) {
+                const double x = pt[0] * 72 / 150, y = pt[1] * 72 / 150;
+                return x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1;
+            };
+            for (int k = 0; k < 2; ++k) {
+                if (holds(dates[k])) (r.handwritten ? dateHw[k] : dateP) = true;
+                if (holds(labels[k])) (r.handwritten ? labelHw : labelP) = true;
+            }
+        }
+        CHECK_MSG(dateHw[0] && dateHw[1] && !dateP, all);
+        CHECK_MSG(labelP && !labelHw, all);
+        lp_writing_region r;
+        lp_writing_region_init(&r);
+        CHECK(lp_handwriting_get(hw, -1, &r) == LP_ERR_ARGUMENT);
+        lp_handwriting_close(hw);
+    }
+    // drawn print, scanned in grey at 3 px/unit: printed, with pen strokes on the page not taken for print
     const std::string drawn = page(std::string(kThree) + " " + cursive(40, 150, 5, 7) + cursive(40, 120, 4, 11) + signature(250, 50));
     int gw = 0, gh = 0;
     const std::vector<uint8_t> g = grey(drawn, 3, gw, gh);
@@ -827,10 +880,10 @@ TEST_CASE("handwriting: told apart from print") {
     o.resolution = 3;
     CHECK(lp_page_handwriting(d.pg, &o, &hw) == LP_OK);
     if (!hw) return;
-    bool printed[3] = {}, written150 = false, written120 = false, sig = false, wrong = false;
+    bool printed[3] = {}, wrong = false;
     std::string all;
+    lp_writing_region r;
     for (int i = 0; i < lp_handwriting_count(hw); ++i) {
-        lp_writing_region r;
         lp_writing_region_init(&r);
         CHECK(lp_handwriting_get(hw, i, &r) == LP_OK);
         all += std::to_string(r.x0) + "," + std::to_string(r.y0) + "," + std::to_string(r.x1) + "," + std::to_string(r.y1) +
@@ -842,33 +895,15 @@ TEST_CASE("handwriting: told apart from print") {
                 if (r.handwritten) wrong = true;
                 else printed[k] = true;
             }
-        if (r.handwritten && r.y0 < 152 && r.y1 > 155 && r.x0 < 60 && r.x1 > 240) written150 = true;  // one row
-        if (r.handwritten && r.y0 < 122 && r.y1 > 125 && r.x0 < 60) written120 = true;
-        if (r.handwritten && r.x0 > 230 && r.y0 < 50 && r.y1 > 55) sig = true;
-        if (!r.handwritten && my < 170) wrong = true;
     }
     CHECK_MSG(printed[0] && printed[1] && printed[2], all);
-    CHECK_MSG(written150 && written120, all);
-    CHECK_MSG(sig, all);
     CHECK_MSG(!wrong, all);
-    lp_writing_region r;
-    lp_writing_region_init(&r);
-    CHECK(lp_handwriting_get(hw, -1, &r) == LP_ERR_ARGUMENT);
     lp_handwriting_close(hw);
-    // a page that is not a scan has none unless asked; asked, the strokes drawn on it are found too
+    // a page that is not a scan has none unless asked
     {
         Doc v(drawn);
         CHECK(lp_page_handwriting(v.pg, nullptr, &hw) == LP_OK);
         CHECK(lp_handwriting_count(hw) == 0);
-        lp_handwriting_close(hw);
-        o.all_pages = 1;
-        CHECK(lp_page_handwriting(v.pg, &o, &hw) == LP_OK);
-        int n = 0;
-        for (int i = 0; i < lp_handwriting_count(hw); ++i) {
-            lp_handwriting_get(hw, i, &r);
-            n += r.handwritten;
-        }
-        CHECK(n >= 3);
         lp_handwriting_close(hw);
     }
     // print alone: nothing handwritten

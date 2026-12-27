@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using Microsoft.Win32.SafeHandles;
 
 namespace LeyendaPdf;
@@ -1378,6 +1379,75 @@ public sealed class PdfDocument : IDisposable
         o.cancel = c.Pointer;
         LeyendaException.Check(Native.lp_document_save_clean_scans(Handle, path, ref o));
     }
+
+    /// <summary>
+    /// Recognises <paramref name="count"/> pages from <paramref name="first"/> with <paramref name="recognizer"/> and
+    /// writes the words it finds as invisible text over each page: search, selection, copy and text extraction then work
+    /// as on any page. The layer carries its provenance (<see cref="OcrInfo"/>): <paramref name="name"/> (not empty),
+    /// <paramref name="version"/> and whether the recogniser is <paramref name="deterministic"/>; it is replaced when the
+    /// page is recognised again. Each page is one undo step; <see cref="Save"/> writes the layers as an incremental
+    /// update. <paramref name="resolution"/> is in pixels per page unit of the images (72 to 600 dpi);
+    /// <paramref name="languages"/> are passed to the recogniser, for example "es,en"; <paramref name="clean"/>: the
+    /// images in the clean scan look, black and white and level; words below <paramref name="minConfidence"/> are left
+    /// out; pages done before <paramref name="cancel"/> fires stay done. Returns the pages that got a layer.
+    /// </summary>
+    /// <exception cref="LeyendaException">No name, a bad page range or options out of range
+    /// (<see cref="Status.Argument"/>); what the recogniser throws is thrown.</exception>
+    public unsafe int Ocr(int first, int count, TextRecognizer recognizer, string name, string? version = null,
+                          bool deterministic = false, double resolution = 300.0 / 72, string? languages = null,
+                          OcrPages pages = OcrPages.Scans, bool clean = true, float minConfidence = 0,
+                          CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(recognizer);
+        ArgumentNullException.ThrowIfNull(name);
+        using var r = new OcrRef(recognizer, languages, cancel);
+        using var c = new CancelRef(cancel);
+        byte* n = Utf8StringMarshaller.ConvertToUnmanaged(name);
+        byte* v = Utf8StringMarshaller.ConvertToUnmanaged(version);
+        byte* l = Utf8StringMarshaller.ConvertToUnmanaged(languages);
+        try
+        {
+            OcrProviderNative p = default;
+            Native.lp_ocr_provider_init(ref p);
+            p.name = n;
+            p.version = v;
+            p.deterministic = deterministic ? 1 : 0;
+            p.recognise = r.Function;
+            p.user = r.User;
+            OcrOptionsNative o = default;
+            Native.lp_ocr_options_init(ref o);
+            o.resolution = resolution;
+            o.languages = l;
+            o.pages = (int)pages;
+            o.clean = clean ? 1 : 0;
+            o.min_confidence = minConfidence;
+            o.cancel = c.Pointer;
+            Status s = Native.lp_document_ocr(Handle, first, count, ref p, ref o, out int done);
+            r.Rethrow();
+            LeyendaException.Check(s);
+            return done;
+        }
+        finally
+        {
+            Utf8StringMarshaller.Free(n);
+            Utf8StringMarshaller.Free(v);
+            Utf8StringMarshaller.Free(l);
+        }
+    }
+
+    /// <summary>The provenance of a page's text layer from <see cref="Ocr"/>; null when it has none.</summary>
+    public unsafe OcrInfo? OcrInfo(int page)
+    {
+        OcrInfoNative i = default;
+        Native.lp_ocr_info_init(ref i);
+        LeyendaException.Check(Native.lp_document_ocr_info(Handle, page, ref i));
+        if (i.present == 0) return null;
+        return new LeyendaPdf.OcrInfo(Native.Utf8(i.provider), Native.Utf8(i.version), Native.Utf8(i.languages),
+                                      Native.Utf8(i.date), i.deterministic != 0, i.words);
+    }
+
+    /// <summary>Removes a page's text layer from <see cref="Ocr"/>, one undo step; nothing when it has none.</summary>
+    public void RemoveOcr(int page) => LeyendaException.Check(Native.lp_document_remove_ocr(Handle, page));
 
     /// <summary>
     /// The pages become <paramref name="order"/>: indices of the current pages in their new order. A page not listed

@@ -23,6 +23,11 @@ internal fun interface ProgressSink {
 internal fun ProgressListener?.sink(): ProgressSink? =
     this?.let { l -> ProgressSink { stage, done, total -> l.onProgress(Stage.of(stage), done, total) } }
 
+/** Words of one page image: texts (UTF-8), 8 corners each, confidences (< 0: not said); see [Document.ocr]. */
+internal fun interface OcrSink {
+    fun recognize(pixels: ByteArray, width: Int, height: Int): Array<Any>
+}
+
 internal fun interface ToolSink {
     fun result(text: ByteArray, isError: Boolean, image: ByteArray?, mime: ByteArray?)
 }
@@ -130,6 +135,13 @@ internal object Native {
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
     @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
+    @JvmStatic external fun documentOcr(
+        handle: Long, first: Int, count: Int, sink: OcrSink, name: ByteArray, version: ByteArray?,
+        deterministic: Boolean, resolution: Double, languages: ByteArray?, pages: Int, clean: Boolean,
+        minConfidence: Float, cancel: Long,
+    ): Int
+    @JvmStatic external fun documentOcrInfo(handle: Long, page: Int, ints: IntArray): Array<ByteArray>?
+    @JvmStatic external fun documentRemoveOcr(handle: Long, page: Int)
     @JvmStatic external fun documentArrangePages(handle: Long, order: IntArray)
     @JvmStatic external fun documentRotatePages(handle: Long, pages: IntArray, degrees: Int)
     @JvmStatic external fun documentExtractPages(handle: Long, order: IntArray, path: ByteArray, decrypt: Boolean)

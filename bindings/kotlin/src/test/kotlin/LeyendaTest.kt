@@ -23,6 +23,9 @@ import com.securecmd.leyendapdf.FreeTextAlignment
 import com.securecmd.leyendapdf.FreeTextIntent
 import com.securecmd.leyendapdf.ImageSize
 import com.securecmd.leyendapdf.ImageTextLines
+import com.securecmd.leyendapdf.OcrPages
+import com.securecmd.leyendapdf.OcrWord
+import com.securecmd.leyendapdf.TextRecognizer
 import com.securecmd.leyendapdf.DiffKind
 import com.securecmd.leyendapdf.DiffOptions
 import com.securecmd.leyendapdf.DisplayProfile
@@ -1298,6 +1301,40 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testOcr(ctx: Context) {
+    fun word(text: String, x0: Double, x1: Double) = OcrWord(text, Quad(x0, 10.0, x1, 10.0, x1, 25.0, x0, 25.0), 0.9f)
+    var seen = ""
+    val fake = TextRecognizer { image, languages, _ ->
+        seen = "${image.width}x${image.height} ${image.pixels.size} $languages"
+        listOf(word("Zebra", 10.0, 60.0), word("Quokka", 70.0, 130.0))
+    }
+    ctx.open(samplePdf()).use { doc ->
+        val b = doc.pageBox(0)
+        check(doc.ocrInfo(0) == null, "no OCR layer at first")
+        val done = doc.ocr(0, 1, fake, "Fake", "1.0", resolution = 1.0, languages = "en", pages = OcrPages.ALL)
+        val w = Math.ceil(b.width).toInt()
+        check(done == 1 && seen.startsWith("${w}x") && seen.endsWith(" en"), "OCR done $done, image $seen")
+        doc.loadPage(0).use { page ->
+            page.text().use { t -> check(t.string().contains("Zebra") && t.string().contains("Quokka"), "OCR text") }
+        }
+        val info = doc.ocrInfo(0)
+        check(info != null && info.provider == "Fake" && info.version == "1.0" && info.words == 2 &&
+            info.languages == "en" && !info.deterministic, "OCR info $info")
+        doc.removeOcr(0)
+        check(doc.ocrInfo(0) == null, "OCR layer removed")
+
+        expectThrows<ArithmeticException>("OCR: recogniser throws") {
+            doc.ocr(0, 1, { _, _, _ -> throw ArithmeticException("no") }, "Fake", resolution = 1.0, pages = OcrPages.ALL)
+        }
+        expectStatus(Status.UNSUPPORTED, "OCR: recogniser fails") {
+            doc.ocr(0, 1, { _, _, _ -> throw LeyendaException(Status.UNSUPPORTED, "no") }, "Fake", resolution = 1.0,
+                pages = OcrPages.ALL)
+        }
+        check(doc.ocrInfo(0) == null, "no OCR layer after failures")
+        expectStatus(Status.ARGUMENT, "OCR: no name") { doc.ocr(0, 1, fake, "", pages = OcrPages.ALL) }
+    }
+}
+
 private fun testScanCrop(ctx: Context) {
     ctx.open(samplePdf()).use { doc ->
         doc.loadPage(0).use { page ->
@@ -2481,6 +2518,7 @@ fun main(args: Array<String>) {
             testImages(ctx)
             testContentBox(ctx)
             testScanCrop(ctx)
+            testOcr(ctx)
             testObjectAt(ctx)
             testSnap(ctx)
             testMeasurement(ctx)

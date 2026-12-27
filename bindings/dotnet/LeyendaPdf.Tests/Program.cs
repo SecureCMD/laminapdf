@@ -873,6 +873,34 @@ else
     using (PdfPage empty = doc.LoadPage(1))
         Check(empty.ContentBox() is null);
 }
+// ---- OCR
+{
+    using var doc = PdfDocument.Open(ctx, tmp);
+    string seen = "";
+    OcrWord Word(string text, double x0, double x1) => new(text, new Quad(x0, 10, x1, 10, x1, 25, x0, 25), 0.9f);
+    IReadOnlyList<OcrWord> Fake(RenderedImage image, string? languages, CancelToken? cancel)
+    {
+        seen = $"{image.Width}x{image.Height} {image.Rgba.Length} {languages}";
+        return [Word("Zebra", 10, 60), Word("Quokka", 70, 130)];
+    }
+    Check(doc.OcrInfo(0) is null);
+    int done = doc.Ocr(0, 1, Fake, "Fake", "1.0", resolution: 1, languages: "en", pages: OcrPages.All);
+    int w = (int)Math.Ceiling(doc.PageBox(0).X1 - doc.PageBox(0).X0);
+    Check(done == 1 && seen.StartsWith($"{w}x") && seen.EndsWith(" en"), $"{done} {seen}");
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfText text = page.Text())
+        Check(text.ToString().Contains("Zebra") && text.ToString().Contains("Quokka"), text.ToString());
+    Check(doc.OcrInfo(0) is { Provider: "Fake", Version: "1.0", Words: 2, Languages: "en", Deterministic: false },
+          $"{doc.OcrInfo(0)}");
+    doc.RemoveOcr(0);
+    Check(doc.OcrInfo(0) is null);
+    Check(Throws<ArithmeticException>(() => doc.Ocr(0, 1, (_, _, _) => throw new ArithmeticException(), "Fake",
+                                                    resolution: 1, pages: OcrPages.All)) is not null);
+    Check(Throws<LeyendaException>(() => doc.Ocr(0, 1, (_, _, _) => throw new LeyendaException(Status.Unsupported, "no"),
+                                                 "Fake", resolution: 1, pages: OcrPages.All))?.Status == Status.Unsupported);
+    Check(doc.OcrInfo(0) is null);
+    Check(Throws<LeyendaException>(() => doc.Ocr(0, 1, Fake, "", pages: OcrPages.All))?.Status == Status.Argument);
+}
 // ---- scan crops
 {
     using var doc = PdfDocument.Open(ctx, tmp);

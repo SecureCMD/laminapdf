@@ -34,6 +34,7 @@ static struct {
     jmethodID reader_read;
     jmethodID reader_close;
     jmethodID progress;
+    jmethodID ocr_recognize;
     jmethodID wake;
 #ifndef _WIN32
     pthread_key_t detach_key; /* set on render threads attached by view_wake; detaches them when they end */
@@ -84,8 +85,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     g.reader_close = method_of(env, "com/securecmd/leyendapdf/DocumentReader", "close", "()V");
     g.wake = method_of(env, "com/securecmd/leyendapdf/WakeListener", "wake", "()V");
     g.progress = method_of(env, "com/securecmd/leyendapdf/ProgressSink", "progress", "(IJJ)V");
+    g.ocr_recognize = method_of(env, "com/securecmd/leyendapdf/OcrSink", "recognize", "([BII)[Ljava/lang/Object;");
     if (!g.exception_init || !g.packed_init || !g.search_hit || !g.chunk_found || !g.tool_result || !g.reader_read ||
-        !g.reader_close || !g.wake || !g.progress)
+        !g.reader_close || !g.wake || !g.progress || !g.ocr_recognize)
         return JNI_ERR;
 #ifndef _WIN32
     g.detach_key_ok = pthread_key_create(&g.detach_key, detach_thread) == 0;
@@ -1782,6 +1784,165 @@ JNIEXPORT void FN(documentSaveCleanScans)(JNIEnv* env, jclass cls, jlong h, jbyt
     o.cancel = PTR(lp_cancel, cancel);
     s = lp_document_save_clean_scans(PTR(lp_document, h), p, &o);
     free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* ---- OCR ---------------------------------------------------------------------------------------------- */
+
+/* An OcrSink called on the calling thread. What it throws is kept and is what the call throws when it returns. */
+typedef struct ocr_sink {
+    JNIEnv* env;
+    jobject sink;
+    jthrowable error; /* global reference */
+} ocr_sink;
+
+/* The words of one page's OcrSink result: Object[] { byte[][] texts, double[] quads, float[] confidences }. */
+static lp_status ocr_words(JNIEnv* env, jobjectArray result, lp_ocr_sink* sink) {
+    jobjectArray texts;
+    jdoubleArray quads;
+    jfloatArray confidences;
+    jsize n, k;
+    if (!result || (*env)->GetArrayLength(env, result) != 3) return LP_ERR_ARGUMENT;
+    texts = (jobjectArray)(*env)->GetObjectArrayElement(env, result, 0);
+    quads = (jdoubleArray)(*env)->GetObjectArrayElement(env, result, 1);
+    confidences = (jfloatArray)(*env)->GetObjectArrayElement(env, result, 2);
+    if (!texts || !quads || !confidences) return LP_ERR_ARGUMENT;
+    n = (*env)->GetArrayLength(env, texts);
+    if ((*env)->GetArrayLength(env, quads) != 8 * n || (*env)->GetArrayLength(env, confidences) != n)
+        return LP_ERR_ARGUMENT;
+    for (k = 0; k < n; ++k) {
+        lp_ocr_word w;
+        lp_status s;
+        int failed = 0;
+        jbyteArray t = (jbyteArray)(*env)->GetObjectArrayElement(env, texts, k);
+        char* text = t ? cstring(env, t, &failed) : NULL;
+        if (t) (*env)->DeleteLocalRef(env, t);
+        if (failed) return LP_ERR_MEMORY;
+        lp_ocr_word_init(&w);
+        w.text = text;
+        (*env)->GetDoubleArrayRegion(env, quads, 8 * k, 8, w.quad);
+        (*env)->GetFloatArrayRegion(env, confidences, k, 1, &w.confidence);
+        s = lp_ocr_sink_add_word(sink, &w);
+        free(text);
+        if (s != LP_OK) return s;
+    }
+    return LP_OK;
+}
+
+static lp_status ocr_recognise(void* user, const lp_bitmap* image, const char* languages, lp_ocr_sink* sink,
+                               lp_cancel* cancel) {
+    ocr_sink* o = (ocr_sink*)user;
+    JNIEnv* env = o->env;
+    const jsize row = image->width * 4;
+    jbyteArray pixels;
+    jobjectArray result;
+    lp_status s;
+    int y;
+    (void)languages;
+    (void)cancel;
+    if (o->error || (*env)->ExceptionCheck(env)) return LP_ERR_ARGUMENT;
+    if ((jlong)row * image->height > INT_MAX) return LP_ERR_MEMORY;
+    if ((*env)->PushLocalFrame(env, 16) != 0) {
+        (*env)->ExceptionClear(env);
+        return LP_ERR_MEMORY;
+    }
+    pixels = (*env)->NewByteArray(env, row * image->height);
+    if (!pixels) {
+        (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+        return LP_ERR_MEMORY;
+    }
+    for (y = 0; y < image->height; ++y)
+        (*env)->SetByteArrayRegion(env, pixels, y * row, row,
+                                   (const jbyte*)((const char*)image->pixels + (size_t)y * image->stride));
+    result = (jobjectArray)(*env)->CallObjectMethod(env, o->sink, g.ocr_recognize, pixels, (jint)image->width,
+                                                    (jint)image->height);
+    if ((*env)->ExceptionCheck(env)) {
+        jthrowable e = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        o->error = (jthrowable)(*env)->NewGlobalRef(env, e);
+        (*env)->PopLocalFrame(env, NULL);
+        return LP_ERR_IO;
+    }
+    s = ocr_words(env, result, sink);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return s;
+}
+
+JNIEXPORT jint FN(documentOcr)(JNIEnv* env, jclass cls, jlong h, jint first, jint count, jobject sink,
+                               jbyteArray name, jbyteArray version, jboolean deterministic, jdouble resolution,
+                               jbyteArray languages, jint pages, jboolean clean, jfloat min_confidence,
+                               jlong cancel) {
+    lp_ocr_provider p;
+    lp_ocr_options o;
+    ocr_sink os;
+    lp_status s;
+    int failed = 0, done = 0;
+    char* nm = cstring(env, name, &failed);
+    char* ver = failed ? NULL : cstring(env, version, &failed);
+    char* langs = failed ? NULL : cstring(env, languages, &failed);
+    (void)cls;
+    if (!failed) {
+        os.env = env;
+        os.sink = sink;
+        os.error = NULL;
+        lp_ocr_provider_init(&p);
+        p.name = nm;
+        p.version = ver;
+        p.deterministic = deterministic ? 1 : 0;
+        p.recognise = ocr_recognise;
+        p.user = &os;
+        lp_ocr_options_init(&o);
+        o.resolution = resolution;
+        o.languages = langs;
+        o.pages = pages;
+        o.clean = clean ? 1 : 0;
+        o.min_confidence = min_confidence;
+        o.cancel = PTR(lp_cancel, cancel);
+        s = lp_document_ocr(PTR(lp_document, h), first, count, &p, &o, &done);
+        if (os.error) {
+            (*env)->Throw(env, os.error);
+            (*env)->DeleteGlobalRef(env, os.error);
+        } else if (s != LP_OK) {
+            throw_status(env, s);
+        }
+    }
+    free(nm);
+    free(ver);
+    free(langs);
+    return done;
+}
+
+/* ints: deterministic, words; the strings provider, version, languages, date; NULL when the page has no layer. */
+JNIEXPORT jobjectArray FN(documentOcrInfo)(JNIEnv* env, jclass cls, jlong h, jint page, jintArray ints) {
+    lp_ocr_info i;
+    lp_status s;
+    jobjectArray out;
+    jint v[2];
+    (void)cls;
+    lp_ocr_info_init(&i);
+    s = lp_document_ocr_info(PTR(lp_document, h), page, &i);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    if (!i.present) return NULL;
+    v[0] = i.deterministic;
+    v[1] = i.words;
+    (*env)->SetIntArrayRegion(env, ints, 0, 2, v);
+    out = (*env)->NewObjectArray(env, 4, g.byte_array, NULL);
+    if (!out) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, string_of(env, i.provider));
+    (*env)->SetObjectArrayElement(env, out, 1, string_of(env, i.version));
+    (*env)->SetObjectArrayElement(env, out, 2, string_of(env, i.languages));
+    (*env)->SetObjectArrayElement(env, out, 3, string_of(env, i.date));
+    return out;
+}
+
+JNIEXPORT void FN(documentRemoveOcr)(JNIEnv* env, jclass cls, jlong h, jint page) {
+    lp_status s = lp_document_remove_ocr(PTR(lp_document, h), page);
+    (void)cls;
     if (s != LP_OK) throw_status(env, s);
 }
 

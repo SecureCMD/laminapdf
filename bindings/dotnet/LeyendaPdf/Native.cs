@@ -458,6 +458,51 @@ internal struct ContentBoxOptionsNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcrWordNative
+{
+    public uint size;
+    public byte* text;
+    public fixed double quad[8];
+    public float confidence;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcrProviderNative
+{
+    public uint size;
+    public byte* name;
+    public byte* version;
+    public int deterministic;
+    public delegate* unmanaged[Cdecl]<void*, BitmapNative*, byte*, IntPtr, IntPtr, Status> recognise;
+    public void* user;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcrOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public byte* languages;
+    public int pages;
+    public int clean;
+    public float min_confidence;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OcrInfoNative
+{
+    public uint size;
+    public int present;
+    public fixed byte provider[64];
+    public fixed byte version[32];
+    public fixed byte languages[32];
+    public fixed byte date[32];
+    public int deterministic;
+    public int words;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct CleanScanOptionsNative
 {
     public uint size;
@@ -1074,6 +1119,16 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
     [LibraryImport(Lib)] internal static partial void lp_clean_scan_options_init(ref CleanScanOptionsNative options);
+    [LibraryImport(Lib)] internal static partial void lp_ocr_word_init(ref OcrWordNative word);
+    [LibraryImport(Lib)] internal static partial Status lp_ocr_sink_add_word(IntPtr sink, ref OcrWordNative word);
+    [LibraryImport(Lib)] internal static partial void lp_ocr_provider_init(ref OcrProviderNative provider);
+    [LibraryImport(Lib)] internal static partial void lp_ocr_options_init(ref OcrOptionsNative options);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_ocr(DocumentHandle doc, int first, int count, ref OcrProviderNative provider,
+                                                   ref OcrOptionsNative options, out int done);
+    [LibraryImport(Lib)] internal static partial void lp_ocr_info_init(ref OcrInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_document_ocr_info(DocumentHandle doc, int page, ref OcrInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_document_remove_ocr(DocumentHandle doc, int page);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save_clean_scans(DocumentHandle doc, string path, ref CleanScanOptionsNative options);
     [LibraryImport(Lib)]
@@ -1245,6 +1300,10 @@ internal static unsafe partial class Native
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
         Probe<ScanCropOptionsNative>(&lp_scan_crop_options_init, nameof(ScanCropOptionsNative), bad);
+        Probe<OcrWordNative>(&lp_ocr_word_init, nameof(OcrWordNative), bad);
+        Probe<OcrProviderNative>(&lp_ocr_provider_init, nameof(OcrProviderNative), bad);
+        Probe<OcrOptionsNative>(&lp_ocr_options_init, nameof(OcrOptionsNative), bad);
+        Probe<OcrInfoNative>(&lp_ocr_info_init, nameof(OcrInfoNative), bad);
         Probe<CleanScanOptionsNative>(&lp_clean_scan_options_init, nameof(CleanScanOptionsNative), bad);
         Probe<LinesOptionsNative>(&lp_lines_options_init, nameof(LinesOptionsNative), bad);
         Probe<LineNative>(&lp_line_init, nameof(LineNative), bad);

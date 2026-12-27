@@ -1400,6 +1400,84 @@ typedef struct lp_clean_scan_options {
 LP_API void lp_clean_scan_options_init(lp_clean_scan_options* options);
 LP_API lp_status lp_document_save_clean_scans(lp_document* doc, const char* path, const lp_clean_scan_options* options);
 
+/* ---- OCR: an invisible text layer on scanned pages --------------------------------------------------------- */
+
+/* The engine draws each page, hands the image to a recogniser the app provides (for example the system's), and
+   writes the words it finds as invisible text over the page: search, selection, copy and text extraction then
+   work as on any page. The layer carries its provenance (recogniser, version, languages, date) and is replaced
+   when the page is recognised again. Each page is one step lp_document_undo takes back; lp_document_save writes
+   it as an incremental update. */
+
+/* A word found in the image: its text and where it lies, in image pixels (y down). */
+typedef struct lp_ocr_word {
+    uint32_t size;
+    const char* text;      /* UTF-8; copied                                                                    */
+    double quad[8];        /* corners along the text's direction: top left, top right, bottom right, bottom left */
+    float confidence;      /* 0-1; < 0 when the recogniser does not say                                       */
+} lp_ocr_word;
+
+LP_API void lp_ocr_word_init(lp_ocr_word* word);
+
+/* Where the recogniser puts what it finds, valid during the recognise call only. */
+typedef struct lp_ocr_sink lp_ocr_sink;
+LP_API lp_status lp_ocr_sink_add_word(lp_ocr_sink* sink, const lp_ocr_word* word);
+
+/* image: RGBA8, rows top to bottom, valid during the call; languages: as lp_ocr_options gave them (may be NULL).
+   Return LP_OK, LP_ERR_CANCELLED when cancel fired, or another status to stop with that error. Called on the
+   thread that called lp_document_ocr, one page after another. */
+typedef lp_status (*lp_ocr_recognise)(void* user, const lp_bitmap* image, const char* languages, lp_ocr_sink* sink,
+                                       lp_cancel* cancel);
+
+typedef struct lp_ocr_provider {
+    uint32_t size;
+    const char* name;           /* recorded with the layer, for example "Apple Vision"; required          */
+    const char* version;        /* optional                                                             */
+    int deterministic;          /* 1 when the same image always gives the same words; recorded            */
+    lp_ocr_recognise recognise; /* required                                                             */
+    void* user;
+} lp_ocr_provider;
+
+LP_API void lp_ocr_provider_init(lp_ocr_provider* provider);
+
+enum {
+    LP_OCR_SCANS = 0,       /* scanned pages without text of their own, and pages recognised before (default) */
+    LP_OCR_NO_TEXT = 1,     /* any page without text of its own                                              */
+    LP_OCR_ALL = 2          /* every page                                                                    */
+};
+
+typedef struct lp_ocr_options {
+    uint32_t size;
+    double resolution;      /* pixels per page unit of the image; default 300/72; 72/72 to 600/72              */
+    const char* languages;  /* passed to the recogniser, for example "es,en"; optional                       */
+    int pages;              /* LP_OCR_SCANS, LP_OCR_NO_TEXT or LP_OCR_ALL                                   */
+    int clean;              /* 1 (default): the image in the clean scan look, black and white and level      */
+    float min_confidence;   /* words below are left out; default 0                                          */
+    lp_cancel* cancel;      /* optional; pages done stay done                                                */
+} lp_ocr_options;
+
+LP_API void lp_ocr_options_init(lp_ocr_options* options);
+/* Recognises 'count' pages from 'first'; options may be NULL. done (optional): the pages that got a layer. */
+LP_API lp_status lp_document_ocr(lp_document* doc, int first, int count, const lp_ocr_provider* provider,
+                                 const lp_ocr_options* options, int* done);
+
+/* The provenance of a page's text layer, when it has one from lp_document_ocr. */
+typedef struct lp_ocr_info {
+    uint32_t size;
+    int present;            /* 0: the page has no such layer, the rest is empty                              */
+    char provider[64];
+    char version[32];
+    char languages[32];
+    char date[32];          /* PDF date                                                                      */
+    int deterministic;
+    int words;
+} lp_ocr_info;
+
+LP_API void lp_ocr_info_init(lp_ocr_info* info);
+/* The page's layer, if any (info->present). */
+LP_API lp_status lp_document_ocr_info(lp_document* doc, int page, lp_ocr_info* info);
+/* Removes the page's text layer, one undo step; nothing when it has none. */
+LP_API lp_status lp_document_remove_ocr(lp_document* doc, int page);
+
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;
 

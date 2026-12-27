@@ -547,3 +547,230 @@ TEST_CASE("scan crop: uniform margins for a book") {
     CHECK_EQ(lp_document_scan_crops(d.doc, 2, 2, &o, c), LP_ERR_ARGUMENT);
     CHECK_EQ(lp_document_scan_crops(d.doc, 0, 0, &o, c), LP_ERR_ARGUMENT);
 }
+
+namespace {
+
+const char* const kThreeWords[] = {"The",  "quick", "brown", "fox",  "jumps", "over", "the",  "lazy",  "dog",
+                                   "again", "and",  "pack",  "my",   "box",   "with", "five", "dozen"};
+
+// A recogniser for tests: finds the words with lp_grey_lines and names them in order from kThreeWords.
+struct FakeOcr {
+    int calls = 0, words = 0;
+    int width = 0;
+    std::string languages;
+    static lp_status recognise(void* user, const lp_bitmap* im, const char* lang, lp_ocr_sink* sink, lp_cancel*) {
+        FakeOcr* f = static_cast<FakeOcr*>(user);
+        ++f->calls;
+        f->width = im->width;
+        f->languages = lang ? lang : "";
+        std::vector<uint8_t> g(size_t(im->width) * size_t(im->height));
+        for (int y = 0; y < im->height; ++y)
+            for (int x = 0; x < im->width; ++x)
+                g[size_t(y) * size_t(im->width) + size_t(x)] =
+                    uint8_t(static_cast<const uint32_t*>(im->pixels)[size_t(y) * im->stride / 4 + size_t(x)] & 0xff);
+        lp_lines* l = nullptr;
+        if (lp_grey_lines(g.data(), im->width, im->height, size_t(im->width), &l) != LP_OK) return LP_ERR_FORMAT;
+        const int n = lp_lines_word_count(l);
+        for (int i = 0; i < n && i < 17; ++i) {
+            lp_line_word lw;
+            lp_line_word_init(&lw);
+            lp_lines_get_word(l, i, &lw);
+            lp_ocr_word w;
+            lp_ocr_word_init(&w);
+            w.text = kThreeWords[i];
+            // lp_quad: bottom left, bottom right, top right, top left; the sink: top left, top right, bottom right, bottom left
+            const double q[8] = {lw.quad.x3, lw.quad.y3, lw.quad.x2, lw.quad.y2, lw.quad.x1, lw.quad.y1, lw.quad.x0, lw.quad.y0};
+            std::memcpy(w.quad, q, sizeof q);
+            w.confidence = 0.9f;
+            if (lp_ocr_sink_add_word(sink, &w) != LP_OK) return LP_ERR_ARGUMENT;
+            ++f->words;
+        }
+        lp_lines_close(l);
+        return LP_OK;
+    }
+    lp_ocr_provider provider() {
+        lp_ocr_provider p;
+        lp_ocr_provider_init(&p);
+        p.name = "Test recogniser";
+        p.version = "1.2";
+        p.deterministic = 1;
+        p.recognise = recognise;
+        p.user = this;
+        return p;
+    }
+};
+
+std::string pageTextOf(lp_document* doc, int index, lp_text_char* first = nullptr) {
+    lp_page* pg = nullptr;
+    if (lp_page_load(doc, index, nullptr, &pg) != LP_OK) return "?";
+    lp_text* t = nullptr;
+    lp_page_text(pg, &t);
+    std::string s(size_t(lp_text_count(t)) * 4 + 1, '\0');
+    s.resize(lp_text_utf8(t, 0, lp_text_count(t), s.data(), s.size()));
+    if (first) {
+        lp_text_char_init(first);
+        lp_text_get_char(t, 0, first);
+    }
+    lp_text_close(t);
+    lp_page_close(pg);
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("ocr: an invisible text layer from the recogniser, with its provenance") {
+    int w = 0, h = 0;
+    const std::vector<uint8_t> g = grey(page(kThree), 2, w, h);
+    Doc d(imagePage(g, w, h));
+    CHECK_EQ(pageTextOf(d.doc, 0), std::string(""));
+    FakeOcr f;
+    const lp_ocr_provider p = f.provider();
+    lp_ocr_options o;
+    lp_ocr_options_init(&o);
+    CHECK(std::fabs(o.resolution - 300.0 / 72) < 1e-9);
+    o.resolution = 2;
+    o.languages = "en";
+    int done = -1;
+    CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, &done), LP_OK);
+    CHECK_EQ(done, 1);
+    CHECK_EQ(f.words, 17);
+    CHECK_EQ(f.width, 800);
+    CHECK_EQ(f.languages, std::string("en"));
+    lp_text_char c0;
+    const std::string text = pageTextOf(d.doc, 0, &c0);
+    CHECK_EQ(text, std::string("The quick brown fox jumps\nover the lazy dog again and\npack my box with five dozen"));
+    // where the words are: "The" from x 40, its line on y 250, invisible
+    CHECK(c0.flags & LP_CHAR_INVISIBLE);
+    CHECK_MSG(std::fabs(c0.quad.x0 - 40) < 3, std::to_string(c0.quad.x0));
+    CHECK_MSG(c0.quad.y0 < 250 && c0.quad.y3 > 255, std::to_string(c0.quad.y0) + " " + std::to_string(c0.quad.y3));
+    // the page looks the same
+    {
+        Doc again(d.bytes);
+        int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+        lp_page* pg = nullptr;
+        CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+        const std::vector<uint32_t> a = renderLook(pg, 1, 0, w1, h1), b = renderLook(again.pg, 1, 0, w2, h2);
+        CHECK(a == b);
+        lp_page_close(pg);
+    }
+    lp_ocr_info info;
+    lp_ocr_info_init(&info);
+    CHECK_EQ(lp_document_ocr_info(d.doc, 0, &info), LP_OK);
+    CHECK_EQ(info.present, 1);
+    CHECK_EQ(std::string(info.provider), std::string("Test recogniser"));
+    CHECK_EQ(std::string(info.version), std::string("1.2"));
+    CHECK_EQ(std::string(info.languages), std::string("en"));
+    CHECK_EQ(info.deterministic, 1);
+    CHECK_EQ(info.words, 17);
+    CHECK(std::string(info.date).rfind("D:", 0) == 0);
+
+    // again: replaced, not added
+    CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, &done), LP_OK);
+    CHECK_EQ(done, 1);
+    CHECK_EQ(pageTextOf(d.doc, 0), text);
+    // undo takes the second layer back, then the first
+    CHECK_EQ(lp_document_undo(d.doc, nullptr), LP_OK);
+    CHECK_EQ(pageTextOf(d.doc, 0), text);
+    CHECK_EQ(lp_document_undo(d.doc, nullptr), LP_OK);
+    CHECK_EQ(pageTextOf(d.doc, 0), std::string(""));
+    CHECK_EQ(lp_document_redo(d.doc, nullptr), LP_OK);
+    CHECK_EQ(pageTextOf(d.doc, 0), text);
+
+    // saved and opened again
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/ocr-layer.pdf";
+    CHECK_EQ(lp_document_save_copy(d.doc, path.c_str(), 0), LP_OK);
+    lp_document* out = nullptr;
+    CHECK_EQ(lp_document_open_file(d.ctx, path.c_str(), nullptr, &out), LP_OK);
+    CHECK_EQ(pageTextOf(out, 0), text);
+    lp_ocr_info_init(&info);
+    CHECK_EQ(lp_document_ocr_info(out, 0, &info), LP_OK);
+    CHECK_EQ(info.words, 17);
+    // removed
+    CHECK_EQ(lp_document_remove_ocr(out, 0), LP_OK);
+    CHECK_EQ(pageTextOf(out, 0), std::string(""));
+    lp_ocr_info_init(&info);
+    CHECK_EQ(lp_document_ocr_info(out, 0, &info), LP_OK);
+    CHECK_EQ(info.present, 0);
+    const int undos = lp_document_undo_count(out);
+    CHECK_EQ(lp_document_remove_ocr(out, 0), LP_OK);  // nothing to take away: no step
+    CHECK_EQ(lp_document_undo_count(out), undos);
+    lp_document_close(out);
+}
+
+TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {
+    FakeOcr f;
+    lp_ocr_provider p = f.provider();
+    lp_ocr_options o;
+    lp_ocr_options_init(&o);
+    o.resolution = 2;
+    int done = -1;
+    // a page with text of its own is left alone unless every page is asked for
+    {
+        Doc t(page(kThree));
+        CHECK_EQ(lp_document_ocr(t.doc, 0, 1, &p, &o, &done), LP_OK);
+        CHECK_EQ(done, 0);
+        o.pages = LP_OCR_NO_TEXT;
+        CHECK_EQ(lp_document_ocr(t.doc, 0, 1, &p, &o, &done), LP_OK);
+        CHECK_EQ(done, 0);
+        CHECK_EQ(f.calls, 0);
+        o.pages = LP_OCR_ALL;
+        CHECK_EQ(lp_document_ocr(t.doc, 0, 1, &p, &o, &done), LP_OK);
+        CHECK_EQ(done, 1);
+        o.pages = LP_OCR_SCANS;
+    }
+    // a skewed scan: recognised straightened, the words land on the page's slanted lines
+    {
+        Doc s(skewedScan());
+        f.words = 0;
+        CHECK_EQ(lp_document_ocr(s.doc, 0, 1, &p, &o, &done), LP_OK);
+        CHECK_EQ(done, 1);
+        CHECK_EQ(f.words, 17);
+        lp_text_char c0;
+        const std::string text = pageTextOf(s.doc, 0, &c0);
+        CHECK(text.rfind("The quick brown fox jumps", 0) == 0);
+        // kThree turned 2 degrees about (200, 150): "The" starts near (40, 250) turned
+        const double a = 2 * 3.14159265358979 / 180;
+        const double ex = 200 + (40 - 200) * std::cos(a) - (250 - 150) * std::sin(a);
+        const double ey = 150 + (40 - 200) * std::sin(a) + (250 - 150) * std::cos(a);
+        CHECK_MSG(std::hypot(c0.quad.x0 - ex, c0.quad.y0 - ey) < 5,
+                  std::to_string(c0.quad.x0) + "," + std::to_string(c0.quad.y0) + " vs " + std::to_string(ex) + "," +
+                      std::to_string(ey));
+        // the baseline slopes up by about 2 degrees
+        CHECK_MSG(std::fabs(std::atan2(c0.quad.y1 - c0.quad.y0, c0.quad.x1 - c0.quad.x0) - a) < 0.02,
+                  std::to_string(c0.quad.y1 - c0.quad.y0));
+    }
+    // a recogniser that fails, or is cancelled: the error, nothing written
+    {
+        int w = 0, h = 0;
+        Doc d(imagePage(grey(page(kThree), 2, w, h), w, h));
+        lp_ocr_provider bad = p;
+        bad.recognise = [](void*, const lp_bitmap*, const char*, lp_ocr_sink*, lp_cancel*) { return LP_ERR_IO; };
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &bad, &o, &done), LP_ERR_IO);
+        CHECK_EQ(done, 0);
+        bad.recognise = [](void*, const lp_bitmap*, const char*, lp_ocr_sink*, lp_cancel*) { return LP_ERR_CANCELLED; };
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &bad, &o, &done), LP_ERR_CANCELLED);
+        CHECK_EQ(lp_document_undo_count(d.doc), 0);
+        // arguments
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 2, &p, &o, &done), LP_ERR_ARGUMENT);
+        lp_ocr_provider none = p;
+        none.name = nullptr;
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &none, &o, &done), LP_ERR_ARGUMENT);
+        none = p;
+        none.recognise = nullptr;
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &none, &o, &done), LP_ERR_ARGUMENT);
+        o.resolution = 9;
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, &done), LP_ERR_ARGUMENT);
+        o.resolution = 2;
+        o.pages = 3;
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, &done), LP_ERR_ARGUMENT);
+        lp_ocr_word wd;
+        lp_ocr_word_init(&wd);
+        CHECK_EQ(lp_ocr_sink_add_word(nullptr, &wd), LP_ERR_ARGUMENT);
+        // low confidence left out
+        o.pages = LP_OCR_SCANS;
+        o.min_confidence = 0.95f;
+        CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, &done), LP_OK);
+        CHECK_EQ(done, 1);
+        CHECK_EQ(pageTextOf(d.doc, 0), std::string(""));
+    }
+}

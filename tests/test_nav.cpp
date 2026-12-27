@@ -614,7 +614,8 @@ namespace {
 
 // A file with standard security revision 4 (128-bit key) that encrypts only its attached file, with the given
 // method ("V2": RC4, "AESV2"); user password "secret", owner "owner". /O and /U by ISO 32000-2 algorithms 3, 5.
-std::string attachmentsOnly(const std::string& cfm, const std::string& plain) {
+// topLength: the dictionary's own /Length 128 (else only the crypt filter's /Length 16, in bytes).
+std::string attachmentsOnly(const std::string& cfm, const std::string& plain, bool topLength = true) {
     using namespace leyenda;
     static const uint8_t kPad[32] = {0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E,
                                      0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68,
@@ -679,7 +680,7 @@ std::string attachmentsOnly(const std::string& cfm, const std::string& plain) {
     b.add(streamObj("", "0 0 1 rg 0 0 100 100 re f"));
     b.add("<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>");
     b.add(streamObj("", std::string(enc.begin(), enc.end())));  // no /Type: it is optional
-    b.add("<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O <" + hex(o) + "> /U <" + hex(u) +
+    b.add(std::string("<< /Filter /Standard /V 4 /R 4") + (topLength ? " /Length 128" : "") + " /P -4 /O <" + hex(o) + "> /U <" + hex(u) +
           "> /CF << /StdCF << /AuthEvent /EFOpen /CFM /" + cfm +
           " /Length 16 >> >> /StmF /Identity /StrF /Identity /EFF /StdCF >>");
     b.trailerExtra = "/Encrypt 7 0 R /ID [<" + hex(id) + "> <" + hex(id) + ">]";
@@ -699,6 +700,17 @@ std::string attachmentText(lp_document* d, int* locked = nullptr) {
 }
 
 }  // namespace
+
+TEST_CASE("nav: a crypt filter's /Length in bytes gives the key length") {
+    const std::string text = "the attached text";
+    for (const char* cfm : {"V2", "AESV2"}) {
+        Doc d(attachmentsOnly(cfm, text, false));
+        CHECK(d.doc != nullptr);
+        if (!d.doc) continue;
+        CHECK_EQ(lp_document_unlock_attachments(d.doc, "secret"), LP_OK);
+        CHECK(attachmentText(d.doc) == text);
+    }
+}
 
 TEST_CASE("nav: attachments encrypted on their own unlock with their password") {
     const std::string text = "the attached text";

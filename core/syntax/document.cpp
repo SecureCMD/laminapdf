@@ -1462,6 +1462,22 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
         prm.stm = method("StmF");
         prm.str = method("StrF");
         prm.eff = d->get("EFF") ? method("EFF") : prm.stm;
+        // The key length is the crypt filter's: AESV2 always 128 bits; for V2 its /Length in bits, or in bytes
+        // as some writers put it (a value that times 8 lands in 40-128).
+        if (prm.stm == StandardSecurity::AESV2 || prm.str == StandardSecurity::AESV2 || prm.eff == StandardSecurity::AESV2) {
+            prm.lengthBits = 128;
+        } else if (const Dict* cf = d->get("CF") ? dictOf(*d->get("CF")) : nullptr) {
+            const Obj* sf = d->get(prm.stm != StandardSecurity::None ? "StmF" : prm.str != StandardSecurity::None ? "StrF" : "EFF");
+            const std::string_view name = sf ? resolve(*sf).str() : std::string_view();
+            const Dict* filt = cf->get(name) ? dictOf(*cf->get(name)) : nullptr;
+            if (const Obj* l = filt ? filt->get("Length") : nullptr) {
+                const int n = toInt(resolve(*l).num(0));
+                if (n >= 5 && n <= 16) prm.lengthBits = 8 * n;
+                else if (n >= 40 && n <= 128) prm.lengthBits = n;
+            } else if (!d->get("Length")) {
+                prm.lengthBits = 128;
+            }
+        }
     } else {
         prm.eff = prm.stm;
     }

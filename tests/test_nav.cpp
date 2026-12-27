@@ -5,13 +5,17 @@
 
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <vector>
 #include <string>
 
 #include "check.h"
 #include "nav/nav.h"
 #include "pdf_builder.h"
+#include "syntax/crypto.h"
 #include "syntax/object.h"
+#include "syntax/security.h"
 
 using namespace leyenda;
 using namespace leyenda::test;
@@ -604,6 +608,161 @@ TEST_CASE("nav: a file encrypting only its attachments opens, its attachments st
     char buf[64];
     CHECK_EQ(lp_attachments_data(at, 0, buf, sizeof buf), -1);  // never the ciphertext
     lp_attachments_close(at);
+}
+
+namespace {
+
+// A file with standard security revision 4 (128-bit key) that encrypts only its attached file, with the given
+// method ("V2": RC4, "AESV2"); user password "secret", owner "owner". /O and /U by ISO 32000-2 algorithms 3, 5.
+std::string attachmentsOnly(const std::string& cfm, const std::string& plain) {
+    using namespace leyenda;
+    static const uint8_t kPad[32] = {0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E,
+                                     0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68,
+                                     0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
+    auto padded = [&](const std::string& pw) {
+        std::vector<uint8_t> v(pw.begin(), pw.end());
+        v.resize(std::min<size_t>(v.size(), 32));
+        for (size_t i = v.size(), k = 0; i < 32; ++i, ++k) v.push_back(kPad[k]);
+        return v;
+    };
+    const std::vector<uint8_t> id(16, 0x42);
+    const int32_t perms = -4;
+    // O: RC4 of the padded user password with a key from the owner password, then 19 more passes
+    uint8_t h[16];
+    std::vector<uint8_t> op = padded("owner");
+    crypto::md5(op.data(), op.size(), h);
+    for (int i = 0; i < 50; ++i) crypto::md5(h, 16, h);
+    std::vector<uint8_t> o = padded("secret");
+    for (int i = 0; i < 20; ++i) {
+        uint8_t k[16];
+        for (int j = 0; j < 16; ++j) k[j] = uint8_t(h[j] ^ i);
+        crypto::rc4(k, 16, o.data(), o.size());
+    }
+    // file key: padded user password, O, P, ID; 50 more MD5 passes
+    std::vector<uint8_t> in = padded("secret");
+    in.insert(in.end(), o.begin(), o.end());
+    for (int i = 0; i < 4; ++i) in.push_back(uint8_t(uint32_t(perms) >> (8 * i)));
+    in.insert(in.end(), id.begin(), id.end());
+    uint8_t key[16];
+    crypto::md5(in.data(), in.size(), key);
+    for (int i = 0; i < 50; ++i) crypto::md5(key, 16, key);
+    // U: MD5 of the padding and ID, RC4 with the key and 19 more passes, then 16 arbitrary bytes
+    std::vector<uint8_t> ui(kPad, kPad + 32);
+    ui.insert(ui.end(), id.begin(), id.end());
+    std::vector<uint8_t> u(16);
+    crypto::md5(ui.data(), ui.size(), u.data());
+    for (int i = 0; i < 20; ++i) {
+        uint8_t k[16];
+        for (int j = 0; j < 16; ++j) k[j] = uint8_t(key[j] ^ i);
+        crypto::rc4(k, 16, u.data(), u.size());
+    }
+    u.resize(32, 0);
+    // the attached file encrypted as object 6, by the handler those values open
+    StandardSecurity::Params prm;
+    prm.v = 4, prm.r = 4, prm.lengthBits = 128, prm.p = perms, prm.o = o, prm.u = u, prm.id0 = id;
+    const auto m = cfm == "V2" ? StandardSecurity::RC4 : StandardSecurity::AESV2;
+    prm.stm = prm.str = StandardSecurity::None;
+    prm.eff = m;
+    auto sec = StandardSecurity::open(prm, "secret");
+    std::vector<uint8_t> enc;
+    if (sec) sec->encrypt(m, 6, 0, reinterpret_cast<const uint8_t*>(plain.data()), plain.size(), enc);
+    auto hex = [](const std::vector<uint8_t>& v) {
+        std::string t;
+        char b2[3];
+        for (uint8_t c : v) std::snprintf(b2, sizeof b2, "%02x", c), t += b2;
+        return t;
+    };
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 5 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+    b.add(streamObj("", "0 0 1 rg 0 0 100 100 re f"));
+    b.add("<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>");
+    b.add(streamObj("", std::string(enc.begin(), enc.end())));  // no /Type: it is optional
+    b.add("<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O <" + hex(o) + "> /U <" + hex(u) +
+          "> /CF << /StdCF << /AuthEvent /EFOpen /CFM /" + cfm +
+          " /Length 16 >> >> /StmF /Identity /StrF /Identity /EFF /StdCF >>");
+    b.trailerExtra = "/Encrypt 7 0 R /ID [<" + hex(id) + "> <" + hex(id) + ">]";
+    return b.build();
+}
+
+std::string attachmentText(lp_document* d, int* locked = nullptr) {
+    lp_attachments* at = nullptr;
+    if (lp_document_attachments(d, &at) != LP_OK) return "(none)";
+    char buf[64] = {0};
+    const int64_t n = lp_attachments_data(at, 0, buf, sizeof buf - 1);
+    lp_attachment a;
+    lp_attachment_init(&a);
+    if (locked && lp_attachments_get(at, 0, &a) == LP_OK) *locked = a.locked;
+    lp_attachments_close(at);
+    return n < 0 ? "(locked)" : std::string(buf, size_t(n));
+}
+
+}  // namespace
+
+TEST_CASE("nav: attachments encrypted on their own unlock with their password") {
+    const std::string text = "the attached text";
+    for (const char* cfm : {"V2", "AESV2"}) {
+        const std::string pdf = attachmentsOnly(cfm, text);
+        {
+            Doc d(pdf);  // no password: the page opens, the attachment does not
+            CHECK(d.doc != nullptr);
+            if (!d.doc) continue;
+            int locked = -1;
+            CHECK(attachmentText(d.doc, &locked) == "(locked)");
+            CHECK(locked == 1 && lp_document_attachments_locked(d.doc) == 1);
+            CHECK_EQ(lp_document_unlock_attachments(d.doc, "wrong"), LP_ERR_PASSWORD);
+            CHECK(lp_document_attachments_locked(d.doc) == 1);
+            CHECK_EQ(lp_document_unlock_attachments(d.doc, "secret"), LP_OK);
+            CHECK(attachmentText(d.doc, &locked) == text);
+            CHECK(locked == 0 && lp_document_attachments_locked(d.doc) == 0);
+            CHECK_EQ(lp_document_unlock_attachments(d.doc, "anything"), LP_OK);  // nothing left locked
+        }
+        {   // saved: locked, no rewrite (the data is keyed to object numbers); unlocked, kept encrypted or not
+            Doc d(pdf);
+            if (!d.doc) continue;
+            const std::string dir = LEYENDA_TEST_TMP_DIR, enc = dir + "/attach-enc.pdf", dec = dir + "/attach-dec.pdf";
+            CHECK_EQ(lp_document_save_copy(d.doc, enc.c_str(), 0), LP_ERR_FORMAT);
+            CHECK_EQ(lp_document_unlock_attachments(d.doc, "secret"), LP_OK);
+            CHECK_EQ(lp_document_save_copy(d.doc, enc.c_str(), 0), LP_OK);
+            CHECK_EQ(lp_document_save_copy(d.doc, dec.c_str(), LP_SAVE_DECRYPT), LP_OK);
+            auto bytes = [](const std::string& path) {
+                std::ifstream f(path, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(f), {});
+            };
+            Doc e(bytes(enc));
+            CHECK(e.doc != nullptr);
+            if (e.doc) {
+                CHECK(attachmentText(e.doc) == "(locked)");
+                CHECK_EQ(lp_document_unlock_attachments(e.doc, "secret"), LP_OK);
+                CHECK(attachmentText(e.doc) == text);
+            }
+            const std::string plain = bytes(dec);
+            CHECK(plain.find("/Encrypt") == std::string::npos);
+            Doc p(plain);
+            CHECK(p.doc != nullptr);
+            if (p.doc) CHECK(lp_document_attachments_locked(p.doc) == 0);
+            if (p.doc) CHECK(attachmentText(p.doc) == text);
+        }
+        {
+            Doc d(pdf);
+            if (d.doc) CHECK_EQ(lp_document_unlock_attachments(d.doc, "owner"), LP_OK);
+            if (d.doc) CHECK(attachmentText(d.doc) == text);
+        }
+        {   // opened with the password: decrypted with the attachments' own method, not the streams' (none)
+            lp_context* ctx = nullptr;
+            lp_context_create(nullptr, &ctx);
+            lp_open_options oo;
+            lp_open_options_init(&oo);
+            oo.password = "secret";
+            lp_document* doc = nullptr;
+            CHECK_EQ(lp_document_open_memory(ctx, pdf.data(), pdf.size(), &oo, nullptr, nullptr, &doc), LP_OK);
+            if (doc) CHECK(attachmentText(doc) == text);
+            if (doc) CHECK(lp_document_attachments_locked(doc) == 0);
+            lp_document_close(doc);
+            lp_context_destroy(ctx);
+        }
+    }
 }
 
 TEST_CASE("nav: unusable page boxes fall back and are reported") {

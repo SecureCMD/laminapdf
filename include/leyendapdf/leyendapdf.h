@@ -1681,6 +1681,8 @@ typedef struct lp_attachment {
     const char* created;
     const char* modified;
     int64_t file_size;     /* as declared; -1 when not given                                              */
+    int locked;            /* the file is encrypted and its password not given yet: see
+                              lp_document_unlock_attachments                                               */
 } lp_attachment;
 
 LP_API lp_status lp_document_attachments(lp_document* doc, lp_attachments** out);
@@ -1690,6 +1692,12 @@ LP_API void lp_attachment_init(lp_attachment* attachment);
 LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index, lp_attachment* out);
 /* Like lp_annots_file. */
 LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
+/* A document may encrypt only its attached files: it opens without a password, and its attachments (and file
+   attachment annotations) cannot be read until their password, user or owner, is given here. LP_OK when it is
+   right or nothing is locked, LP_ERR_PASSWORD when it is wrong. lp_document_attachments_locked tells whether
+   they are locked. */
+LP_API lp_status lp_document_unlock_attachments(lp_document* doc, const char* password);
+LP_API int lp_document_attachments_locked(lp_document* doc);
 
 /* ---- fonts ------------------------------------------------------------------------------------------ */
 

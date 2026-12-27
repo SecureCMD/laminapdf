@@ -900,6 +900,34 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
     return buf;
 }
 
+void* FontStore::openInstalled(const SystemFace& f) {
+    // The face in the file that bears the PostScript name (a collection holds several), with a Unicode map.
+    FT_Long count = 1;
+    for (FT_Long i = 0; i < count && i < 256; ++i) {
+        FT_Face face = nullptr;
+        if (FT_New_Face(FT_Library(lib_.get()), f.path.c_str(), i, &face) != 0) return nullptr;
+        count = face->num_faces;
+        const char* ps = FT_Get_Postscript_Name(face);
+        if (ps && f.psName == ps && FT_IS_SCALABLE(face) && FT_Select_Charmap(face, FT_ENCODING_UNICODE) == 0)
+            return face;
+        FT_Done_Face(face);
+    }
+    return nullptr;
+}
+
+std::string FontStore::installedFor(const std::string& baseName, int flags) {
+    if (!system_ || baseName.empty() || builtinFor(baseName)) return {};
+    std::string low = baseName;
+    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+    auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
+    const bool bold = (flags & (1 << 18)) || has("bold") || has("black") || has("heavy") || has("demi") || has("impact");
+    const bool italic = (flags & 64) || has("italic") || has("oblique");
+    const FontQuery q = parseFontName(baseName, bold, italic);
+    const std::vector<SystemFace> faces = system_->candidates(q);
+    const SystemFace* sf = pickFace(faces, q);
+    return sf ? sf->psName : std::string();
+}
+
 bool FontStore::hasSubstitute(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     return !substituteData(name)->empty();
@@ -1087,6 +1115,19 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
+    // The font itself, installed on the device, when the store may use installed fonts. Not Symbol or
+    // ZapfDingbats drawn from their own encodings (their codes are no text).
+    if (!face && system_ && !P.builtin_ && !P.name_.empty()) {
+        const FontQuery q = parseFontName(P.name_, (P.style_ & FontProgram::kBold) != 0,
+                                          (P.style_ & FontProgram::kItalic) != 0);
+        const std::vector<SystemFace> faces = system_->candidates(q);
+        if (const SystemFace* sf = pickFace(faces, q))
+            if ((face = FT_Face(openInstalled(*sf))) != nullptr) {
+                P.substituted_ = true;
+                P.truetype_ = true;
+                P.installed_ = sf->psName;
+            }
+    }
     // A standard Adobe CJK font named without a collection to go by: the one it is made for.
     if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
@@ -1135,6 +1176,13 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     if (!face && !P.cid_) P.stdWidths_ = int8_t(std14For(subName));
     if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
         const auto& b2 = substituteData(P.builtin_->fallback);
+        FT_Face f2 = nullptr;
+        if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
+            P.data2_ = b2;
+            P.face2_ = f2;
+        }
+    } else if (!P.installed_.empty()) {  // what the installed face lacks, from the bundled substitute
+        const auto& b2 = substituteData(substituteName(P.name_, flags, heavyStems, false));
         FT_Face f2 = nullptr;
         if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
             P.data2_ = b2;

@@ -928,8 +928,9 @@ public enum FontType
 /// <param name="SubstituteAvailable">The substitute was found in the context's font folder; when not, the font's text is not drawn.</param>
 /// <param name="Encoding">"WinAnsiEncoding", "Identity-H", a CMap name, …; "custom" for one with differences; "" for the font's own.</param>
 /// <param name="Page">The first page that refers to it; -1 when only the form's default resources do.</param>
+/// <param name="SubstituteInstalled">The substitute is a font installed on the device (its PostScript name).</param>
 public sealed record DocumentFont(string Name, bool Subset, FontType Type, bool Composite, bool Embedded, string Substitute,
-                                  bool SubstituteAvailable, string Encoding, int Page);
+                                  bool SubstituteAvailable, string Encoding, int Page, bool SubstituteInstalled = false);
 
 /// <summary>The XFA form of a document.</summary>
 public enum XfaForm

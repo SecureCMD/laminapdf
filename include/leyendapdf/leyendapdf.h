@@ -82,6 +82,10 @@ typedef struct lp_context_options {
     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
     uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
+    int system_fonts;     /* 1: a font that is not embedded is drawn with the same font installed on the     */
+                          /* device when there is one (same name and style), before the substitutes in       */
+                          /* font_dir. 0 (default): substitutes only, the same output on every device.       */
+                          /* Installed fonts are found on Apple systems; elsewhere this changes nothing yet. */
 } lp_context_options;
 
 LP_API void lp_context_options_init(lp_context_options* options);
@@ -1728,13 +1732,16 @@ typedef struct lp_font {
     lp_font_type type;
     int composite;            /* a Type0 font                                                                */
     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"  */
+                              /* (or an installed font's PostScript name, e.g. "Arial-BoldMT");             */
                               /* "" when embedded                                                            */
     int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
                               /* text is not drawn                                                           */
     const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
                               /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
     int page;                 /* the first page that refers to it; -1 when only the form's default resources */
+    int substitute_installed; /* substitute names a font installed on the device (system_fonts), not one    */
+                              /* from font_dir                                                               */
 } lp_font;
 
 /* Reads the resources of every page, without loading the pages: run it on a worker. LP_ERR_CANCELLED when

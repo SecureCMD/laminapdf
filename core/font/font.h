@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "font/cmap.h"
+#include "font/system_fonts.h"
 #include "syntax/document.h"
 
 namespace leyenda {
@@ -40,6 +41,7 @@ public:
         return blocks_[slot >> kBlockBits].load(std::memory_order_acquire)[slot & (kBlock - 1)];
     }
     bool valid() const { return face_ != nullptr; }
+    const std::string& installed() const { return installed_; }  // the installed face drawn with, "" none
     // Advance width of a simple font's code in 1/1000 em, from the font program; 0 when unknown.
     float advance(uint32_t code);
     // Type0: splits the next character code off a string by the encoding CMap's codespace (two bytes
@@ -79,6 +81,7 @@ private:
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool standardName_ = false;  // a standard 14 font's name or a common alias: its substitute is not stretched
+    std::string installed_;      // drawn with this installed face (PostScript name), "" when not
     int8_t stdWidths_ = -1;      // no program at all: the standard metrics it falls back to (std14Width), -1 none
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
@@ -134,6 +137,11 @@ public:
     static std::string substituteName(const std::string& baseName, int flags, bool heavy = false, bool builtin = true);
     // Whether the substitute font 'name' (from substituteName) can be loaded from the substitute directory.
     bool hasSubstitute(const std::string& name);
+    // Installed fonts to try before the substitutes (null: none, the default). Set before the first get().
+    void setSystemFonts(std::shared_ptr<SystemFontSource> source) { system_ = std::move(source); }
+    bool systemFonts() const { return system_ != nullptr; }
+    // The PostScript name of the installed face a non-embedded font is drawn with, "" for none.
+    std::string installedFor(const std::string& baseName, int flags);
 
 private:
     const std::shared_ptr<std::vector<uint8_t>>& substituteData(const std::string& name);  // under mu_
@@ -150,6 +158,8 @@ private:
     size_t bytes_ = 0;  // all fonts kept
     uint64_t clock_ = 0;
     std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> subst_;
+    std::shared_ptr<SystemFontSource> system_;
+    void* openInstalled(const SystemFace& f);  // FT_Face of an installed face, null when unusable; under mu_
 };
 
 }  // namespace leyenda

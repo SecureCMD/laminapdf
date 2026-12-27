@@ -123,6 +123,7 @@ internal struct ContextOptions
     public nuint cache_budget;
     public IntPtr disk_cache_dir;
     public ulong disk_cache_limit;
+    public int system_fonts;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -769,6 +770,7 @@ internal struct FontNative
     public int substitute_available;
     public IntPtr encoding;
     public int page;
+    public int substitute_installed;
 }
 
 [StructLayout(LayoutKind.Sequential)]

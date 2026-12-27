@@ -168,6 +168,7 @@ enum class FontType {
  * @property encoding "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom" for an encoding
  *   with /Differences or an unnamed CMap; "" for the font's own
  * @property page the first page that refers to it; null when only the form's default resources do
+ * @property substituteInstalled the substitute is a font installed on the device (its PostScript name)
  */
 data class Font(
     val name: String,
@@ -179,6 +180,7 @@ data class Font(
     val substituteAvailable: Boolean,
     val encoding: String,
     val page: Int?,
+    val substituteInstalled: Boolean = false,
 )
 
 internal fun Packed.font(): Font {
@@ -191,5 +193,6 @@ internal fun Packed.font(): Font {
     val embedded = bool()
     val available = bool()
     val page = int().takeIf { it >= 0 }
-    return Font(name, subset, type, composite, embedded, substitute, available, encoding, page)
+    val installed = bool()
+    return Font(name, subset, type, composite, embedded, substitute, available, encoding, page, installed)
 }

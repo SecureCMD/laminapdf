@@ -84,6 +84,7 @@ struct RenderSetup {
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
     bool strictJpx = false;
+    std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -92,6 +93,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
     FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    fonts.setSystemFonts(rs.systemFonts);
     ColorStore color(*doc, rs.color);
     ImageStore ownImages;
     ImageStore& images = rs.images ? *rs.images : ownImages;
@@ -2477,6 +2479,68 @@ TEST_CASE("render: text outlines stroked under a pixel wide take their share of 
         CHECK(ink("1", "0.1", full) < filled);
         CHECK(ink("1", "3", full) < filled / 4);        // wide enough to cover the strokes
     }
+}
+
+TEST_CASE("fonts: installed fonts by PostScript name, then family and style") {
+    auto q = [](const char* n, bool b = false, bool i = false) { return parseFontName(n, b, i); };
+    CHECK_EQ(q("Arial,BoldItalic").familyKey, std::string("arial"));
+    CHECK_EQ(q("Arial-BoldMT").familyKey, std::string("arial"));
+    CHECK_EQ(q("ArialMT").familyKey, std::string("arial"));
+    CHECK_EQ(q("ArialBold").familyKey, std::string("arial"));
+    CHECK_EQ(q("TimesNewRomanPS-ItalicMT").familyKey, std::string("timesnewroman"));
+    CHECK_EQ(q("TimesNewRoman,Bold").familyKey, std::string("timesnewroman"));
+    CHECK_EQ(q("Arial-Black").psKey, std::string("arialblack"));
+    const std::vector<SystemFace> faces = {{"a", "Arial-Black", "Arial Black", true, false},
+                                           {"b", "Arial-BoldMT", "Arial", true, false},
+                                           {"c", "ArialMT", "Arial", false, false}};
+    auto pick = [&](const FontQuery& x) { const SystemFace* f = pickFace(faces, x); return f ? f->path : std::string(); };
+    CHECK_EQ(pick(q("Arial-Black", true)), std::string("a"));  // the PostScript name first
+    CHECK_EQ(pick(q("Arial,Bold", true)), std::string("b"));
+    CHECK_EQ(pick(q("Arial", false)), std::string("c"));
+    CHECK_EQ(pick(q("Arial,Italic", false, true)), std::string());  // no italic installed: none, not the upright
+    CHECK_EQ(pick(q("Helvetica")), std::string());
+
+    // Drawn through a store that may use installed fonts: here the fonts of a folder stand for them.
+    auto installed = [](const std::string& name, int flags, bool on) {
+        RenderSetup rs;
+        if (on) rs.systemFonts = folderFontSource(LEYENDA_TEST_FONT_DIR);
+        Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (Hg) Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /TrueType /BaseFont /" + name +
+                                     " /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                                     "<< /Type /FontDescriptor /FontName /" + name + " /Flags " + std::to_string(flags) +
+                                     " /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 "
+                                     "/CapHeight 700 /StemV 80 >>"}),
+                            rs);
+        CHECK(r.ok);
+        int ink = 0;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) ink += R(r.at(x, y)) < 128;
+        CHECK(ink > 100);  // drawn either way
+        return r.pd.fonts.size() == 1 && r.pd.fonts[0] ? r.pd.fonts[0]->installed() : std::string("?");
+    };
+    CHECK_EQ(installed("LiberationSerif-Bold", 2, true), std::string("LiberationSerif-Bold"));
+    CHECK_EQ(installed("LiberationSans,BoldItalic", 32 | 64, true), std::string("LiberationSans-BoldItalic"));
+    CHECK_EQ(installed("LiberationMono", 1, true), std::string("LiberationMono"));
+    CHECK_EQ(installed("FooSans", 32, true), std::string());               // not installed: the substitute
+    CHECK_EQ(installed("LiberationSerif-Bold", 2, false), std::string());  // installed fonts off
+}
+
+TEST_CASE("fonts: this platform's installed fonts answer by name") {
+    // Whatever is installed: every face offered for a name bears it, and its file opens as that face.
+    const std::shared_ptr<SystemFontSource> src = platformFontSource();
+    CHECK(src);
+    if (!src) return;
+    int found = 0;
+    for (const char* name : {"Helvetica", "Arial", "ArialMT", "TimesNewRoman", "DejaVuSans", "LiberationSans", "Roboto",
+                             "NotoSans-Regular"}) {
+        const FontQuery q = parseFontName(name, false, false);
+        for (const SystemFace& f : src->candidates(q)) {
+            CHECK((normName(f.psName) == q.psKey || normName(f.family) == q.familyKey));
+            CHECK(!f.path.empty());
+            ++found;
+        }
+    }
+    std::printf("  installed fonts: %d faces for common names\n", found);
 }
 
 TEST_CASE("render: image masks under a pixel across keep one pixel") {

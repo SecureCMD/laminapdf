@@ -33,6 +33,8 @@ interface DocumentReader : AutoCloseable {
  * @param diskCacheDir a folder where views keep page images between runs, created if missing; null = none. Best
  *   in a folder the system may clear and does not back up (on Android, Context.getCacheDir())
  * @param diskCacheLimit bytes the disk cache may use; 0 = 1 GB. The least recently used images go first
+ * @param systemFonts draw a font that is not embedded with the same font installed on the device when there is
+ *   one, before the substitutes; off, the output is the same on every device
  */
 class Context(
     threads: Int = 0,
@@ -40,8 +42,9 @@ class Context(
     cacheBudget: Long = 0,
     diskCacheDir: String? = null,
     diskCacheLimit: Long = 0,
+    systemFonts: Boolean = false,
 ) : NativeObject(
-    Native.contextCreate(threads, fontDir?.cString(), cacheBudget, diskCacheDir?.cString(), diskCacheLimit),
+    Native.contextCreate(threads, fontDir?.cString(), cacheBudget, diskCacheDir?.cString(), diskCacheLimit, systemFonts),
     "Context",
 ) {
 

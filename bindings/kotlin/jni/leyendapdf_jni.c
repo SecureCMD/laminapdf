@@ -406,7 +406,7 @@ JNIEXPORT jbyteArray FN(toolsJson)(JNIEnv* env, jclass cls) {
 /* ---- context ------------------------------------------------------------------------------------------ */
 
 JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteArray font_dir, jlong cache_budget,
-                                  jbyteArray disk_cache_dir, jlong disk_cache_limit) {
+                                  jbyteArray disk_cache_dir, jlong disk_cache_limit, jboolean system_fonts) {
     lp_context_options o;
     lp_context* ctx = NULL;
     lp_status s;
@@ -424,6 +424,7 @@ JNIEXPORT jlong FN(contextCreate)(JNIEnv* env, jclass cls, jint threads, jbyteAr
     o.cache_budget = cache_budget > 0 ? (size_t)cache_budget : 0;
     o.disk_cache_dir = disk;
     o.disk_cache_limit = disk_cache_limit > 0 ? (uint64_t)disk_cache_limit : 0;
+    o.system_fonts = system_fonts ? 1 : 0;
     s = lp_context_create(&o, &ctx);
     free(dir);
     free(disk);
@@ -1145,6 +1146,7 @@ JNIEXPORT jobject FN(documentFonts)(JNIEnv* env, jclass cls, jlong h, jlong canc
         pack_int(&p, x.embedded != 0);
         pack_int(&p, x.substitute_available != 0);
         pack_int(&p, x.page);
+        pack_int(&p, x.substitute_installed != 0);
     }
     if (s != LP_OK) {
         pack_free(&p);

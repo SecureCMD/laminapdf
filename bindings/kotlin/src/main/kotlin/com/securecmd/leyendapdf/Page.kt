@@ -583,6 +583,19 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
     }
 
     /**
+     * [Text.snapInk] against the lines of text the page shows as drawn ([imageTextLines]): for scans without a text
+     * layer. [InkSnap.first] and [InkSnap.count] are word indices of [imageTextLines] at [resolution]; the quads run
+     * from the lowest descender to the tallest letter of the words covered.
+     */
+    fun snapInkToImageText(
+        points: FloatArray, options: InkSnapOptions = InkSnapOptions(), resolution: Double = 2.0,
+        cancel: CancelToken? = null,
+    ): InkSnap? {
+        val v = withHandle { p -> withCancel(cancel) { c -> Native.pageSnapInkLines(p, points, options.values(), resolution, c) } }
+        return InkSnap.read(v)
+    }
+
+    /**
      * The turn [Look.CLEAN_SCAN] gives the page about its crop box's centre, in radians, anticlockwise in page
      * units: 0 for pages that are not scans or whose lines already run level.
      */

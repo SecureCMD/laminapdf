@@ -133,6 +133,7 @@ public sealed class PdfAnnotations : IReadOnlyList<Annotation>, IDisposable
                 Layer = Native.Utf8(Native.lp_annots_layer(handle, i)) ?? "",
                 MarkupKind = Native.lp_annots_markup_kind(handle, i) is int k and > 0 ? (MarkupKind)k : null,
                 InkWords = InkWords(handle, i),
+                Snapped = Native.lp_annots_snapped(handle, i) != 0,
             };
         }
     }

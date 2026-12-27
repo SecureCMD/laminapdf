@@ -669,6 +669,27 @@ internal struct InkMatchNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct InkSnapOptionsNative
+{
+    public uint size;
+    public int tool;
+    public double width;
+    public double max_angle;
+    public int by_char;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct InkSnapNative
+{
+    public uint size;
+    public int kind;
+    public int first, count;
+    public fixed double quads[16 * 8];
+    public int quad_count;
+    public double margin;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ShapeNative
 {
     public uint size;
@@ -1169,6 +1190,17 @@ internal static unsafe partial class Native
     internal static partial Status lp_document_delete_annot(DocumentHandle doc, int page, string id);
     [LibraryImport(Lib)] internal static partial void lp_markup_init(ref MarkupNative markup, int kind);
     [LibraryImport(Lib)] internal static partial void lp_shape_init(ref ShapeNative shape);
+    [LibraryImport(Lib)] internal static partial void lp_ink_snap_options_init(ref InkSnapOptionsNative options);
+    [LibraryImport(Lib)] internal static partial void lp_ink_snap_init(ref InkSnapNative snap);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_snap_ink_text(TextHandle text, float* points, int count, ref InkSnapOptionsNative options, ref InkSnapNative snap);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_snap_ink_lines(IntPtr lines, float* points, int count, ref InkSnapOptionsNative options, ref InkSnapNative snap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_snap_ink(DocumentHandle doc, int page, string inkId, ref InkSnapNative snap, byte* id, nuint cap);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_document_unsnap_ink(DocumentHandle doc, int page, string id, byte* inkId, nuint cap);
+    [LibraryImport(Lib)] internal static partial int lp_annots_snapped(AnnotsHandle annots, int index);
     [LibraryImport(Lib)] internal static partial void lp_ink_word_init(ref InkWordNative word);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_set_ink_text(DocumentHandle doc, int page, string id, InkWordNative* words, int count);
@@ -1394,6 +1426,8 @@ internal static unsafe partial class Native
         Probe<InkStyleNative>(&lp_ink_style_init, nameof(InkStyleNative), bad);
         Probe<MarkupNative>(&MarkupInit, nameof(MarkupNative), bad);
         Probe<ShapeNative>(&lp_shape_init, nameof(ShapeNative), bad);
+        Probe<InkSnapOptionsNative>(&lp_ink_snap_options_init, nameof(InkSnapOptionsNative), bad);
+        Probe<InkSnapNative>(&lp_ink_snap_init, nameof(InkSnapNative), bad);
         Probe<InkWordNative>(&lp_ink_word_init, nameof(InkWordNative), bad);
         Probe<InkMatchNative>(&lp_ink_match_init, nameof(InkMatchNative), bad);
         Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);

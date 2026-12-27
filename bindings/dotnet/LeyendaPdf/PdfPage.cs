@@ -272,6 +272,40 @@ public sealed class PdfPage : IDisposable
         return LeyendaPdf.ImageTextLines.Read(l);
     }
 
+    /// <summary>
+    /// <see cref="PdfText.SnapInk"/> against the lines of text the page shows as drawn (<see cref="ImageTextLines"/>): for
+    /// scans without a text layer. <see cref="InkSnap.First"/> and <see cref="InkSnap.Count"/> are word indices of
+    /// <see cref="ImageTextLines"/> at the same resolution; the quads run from the lowest descender to the tallest letter
+    /// of the words covered.
+    /// </summary>
+    /// <param name="points">The stroke: x, y pairs in page units.</param>
+    /// <param name="options">How to match; null for the defaults.</param>
+    /// <param name="resolution">Pixels per page unit looked at (2 = 144 dpi).</param>
+    /// <param name="cancel">Stops the work early.</param>
+    public unsafe InkSnap? SnapInkToImageText(ReadOnlySpan<float> points, InkSnapOptions? options = null, double resolution = 2,
+                                              CancelToken? cancel = null)
+    {
+        LinesOptionsNative o = default;
+        Native.lp_lines_options_init(ref o);
+        o.resolution = resolution;
+        IntPtr l;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_lines(Handle, ref o, out l));
+        }
+        GC.KeepAlive(this);
+        try
+        {
+            return InkSnap.Run(points, options, (float* p, int n, ref InkSnapOptionsNative so, ref InkSnapNative s) =>
+                Native.lp_snap_ink_lines(l, p, n, ref so, ref s));
+        }
+        finally
+        {
+            Native.lp_lines_close(l);
+        }
+    }
+
     /// <summary>Content that damage in the file kept from being read completely, from loading and from every render so
     /// far: the page is drawn without it.</summary>
     public PageProblems Problems => (PageProblems)Native.lp_page_problems(Handle);
@@ -483,6 +517,15 @@ public sealed class PdfText : IDisposable
         int n = Native.lp_text_word(Handle, index, out int first);
         return n > 0 ? (first, n) : null;
     }
+
+    /// <summary>A hand-drawn underline, strike-through or highlight stroke, shaky or crooked, matched to the line of text
+    /// it targets and clipped to whole words (or characters); null when it is not drawn along one line, or two lines
+    /// could claim it about equally (keep the ink).</summary>
+    /// <param name="points">The stroke: x, y pairs in page units.</param>
+    /// <param name="options">How to match; null for the defaults.</param>
+    public unsafe InkSnap? SnapInk(ReadOnlySpan<float> points, InkSnapOptions? options = null) =>
+        InkSnap.Run(points, options, (float* p, int n, ref InkSnapOptionsNative o, ref InkSnapNative s) =>
+            Native.lp_snap_ink_text(Handle, p, n, ref o, ref s));
 
     /// <summary>The characters whose centres lie inside <paramref name="polygon"/> (x, y pairs in page units, closed), as
     /// runs.</summary>

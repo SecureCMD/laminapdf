@@ -734,6 +734,8 @@ public struct Annotation: Sendable, Equatable {
     public var markupKind: MarkupKind? = nil
     /// The words read in an ink annotation (`Document.setInkText`).
     public var inkWords: [InkWord] = []
+    /// A markup made from ink by `Document.snapInk` (`Document.unsnapInk` turns it back).
+    public var snapped: Bool = false
 }
 
 /// A word read in handwriting, and where it lies.

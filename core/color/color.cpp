@@ -129,7 +129,11 @@ struct IccLink {
         if (pc == 3) {
             char desc[256] = {0};
             cmsGetProfileInfoASCII(p, cmsInfoDescription, "en", "US", desc, sizeof desc);
-            L->identity = strstr(desc, "sRGB") != nullptr;
+            // "sRGB" as a word ("sRGB IEC61966-2.1", "... colour space - sRGB"), not e-sRGB or the like, in a
+            // matrix/curves profile.
+            for (const char* q = desc; (q = strstr(q, "sRGB")) != nullptr; q += 4)
+                if (q == desc || q[-1] == ' ' || q[-1] == '(') L->identity = true;
+            L->identity = L->identity && cmsIsMatrixShaper(p);
         }
         if (!L->identity) {
             cmsHPROFILE srgb = cmsCreate_sRGBProfile();

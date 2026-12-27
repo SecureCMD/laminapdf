@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <jpeglib.h>
+#include <lcms2.h>
 
 #include "check.h"
 #include "color/color.h"
@@ -2467,6 +2468,36 @@ TEST_CASE("render: image masks under a pixel across keep one pixel") {
         else CHECK((std::abs(row - 153) < 12 && std::abs(col - 153) < 12));  // 0.4 of black
         CHECK((R(r.at(50, 48)) == 255 && R(r.at(50, 50)) == 255 && R(r.at(29, 50)) == 255 && R(r.at(31, 50)) == 255));
     }
+}
+
+TEST_CASE("render: only an sRGB profile by name goes unconverted, not e-sRGB") {
+    // A linear-light RGB profile with sRGB's primaries: 0.5 is sRGB's 188. Named e-sRGB it is converted; named
+    // sRGB it is taken as sRGB itself.
+    auto fill = [](const char* name) {
+        cmsCIExyY white = {0.3127, 0.3290, 1.0};
+        cmsCIExyYTRIPLE prim = {{0.640, 0.330, 1}, {0.300, 0.600, 1}, {0.150, 0.060, 1}};
+        cmsToneCurve* c = cmsBuildGamma(nullptr, 1.0);
+        cmsToneCurve* tc[3] = {c, c, c};
+        cmsHPROFILE p = cmsCreateRGBProfile(&white, &prim, tc);
+        cmsFreeToneCurve(c);
+        cmsMLU* d = cmsMLUalloc(nullptr, 1);
+        cmsMLUsetASCII(d, "en", "US", name);
+        cmsWriteTag(p, cmsSigProfileDescriptionTag, d);
+        cmsMLUfree(d);
+        cmsUInt32Number n = 0;
+        cmsSaveProfileToMem(p, nullptr, &n);
+        std::string icc(n, '\0');
+        cmsSaveProfileToMem(p, icc.data(), &n);
+        cmsCloseProfile(p);
+        Rendered r = render(onePage("/CS0 cs 0.5 0.5 0.5 sc 0 0 100 100 re f", "/ColorSpace << /CS0 [/ICCBased 5 0 R] >>",
+                                    "", {streamObj("/N 3", icc)}));
+        CHECK(r.ok);
+        return R(r.at(50, 50));
+    };
+    CHECK(std::abs(fill("e-sRGB") - 188) <= 3);
+    CHECK(std::abs(fill("Linear RGB") - 188) <= 3);
+    CHECK(std::abs(fill("sRGB IEC61966-2.1") - 128) <= 1);
+    CHECK(std::abs(fill("IEC 61966-2.1 Default RGB colour space - sRGB") - 128) <= 1);
 }
 
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {

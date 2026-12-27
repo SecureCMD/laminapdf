@@ -1389,6 +1389,32 @@ TEST_CASE("text: a symbolic TrueType program with only a Macintosh cmap reads as
     lp_text_close(t);
 }
 
+TEST_CASE("text: vertical writing reads down each column, columns from right to left") {
+    // Two columns of an Identity-V font with a ToUnicode: the right one first.
+    const std::string resources =
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /Identity-V /ToUnicode 5 0 R "
+        "/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Mincho /DW 1000 "
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >> >>";
+    const std::vector<std::string> extra = {streamObj(
+        "", "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange "
+            "5 beginbfchar <0001> <3042> <0002> <3044> <0003> <3046> <0004> <65E5> <0005> <672C> endbfchar endcmap")};
+    Doc d(pages({"BT /F1 20 Tf 300 700 Td <000100020003> Tj ET BT /F1 20 Tf 270 700 Td <00040005> Tj ET"}, resources,
+                extra));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK_MSG(s == "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86\n\xE6\x97\xA5\xE6\x9C\xAC", s);  // あいう / 日本
+    lp_text_char c0, c1;
+    lp_text_char_init(&c0);
+    lp_text_char_init(&c1);
+    lp_text_get_char(t, 0, &c0);
+    lp_text_get_char(t, 1, &c1);
+    CHECK(c0.line == c1.line);
+    CHECK(c1.quad.y0 < c0.quad.y0);  // down the column
+    lp_text_close(t);
+}
+
 TEST_CASE("text: a non-embedded ZapfDingbats reads as its Unicode dingbats") {
     // Codes by the font's own encoding (4 is the heavy check mark, l the black circle), and a glyph name of
     // its own through Differences.

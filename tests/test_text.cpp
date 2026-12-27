@@ -202,6 +202,24 @@ TEST_CASE("text: standard fonts advance by their standard widths with no substit
     }
 }
 
+TEST_CASE("text: a drawn tab character reads as a space") {
+    // The tab (mapped to U+0009 by the font's ToUnicode) has its advance taken back by the TJ adjustment, as
+    // writers hide whitespace: still two words.
+    const std::string cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange "
+                             "<00> <FF> endcodespacerange 1 beginbfrange <09> <7E> <0009> endbfrange endcmap end end";
+    std::string widths = "278";  // the tab, then 500 for codes 10-126
+    for (int c = 10; c <= 126; ++c) widths += " 500";
+    Doc d(pages({"BT /F1 24 Tf 40 700 Td [(Hello\t) 278 (World)] TJ ET"}, "/Font << /F1 5 0 R >>",
+                {"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 9 "
+                 "/LastChar 126 /Widths [" + widths + "] /ToUnicode 6 0 R >>",
+                 streamObj("", cmap)}));
+    lp_text* t = d.text(0);
+    CHECK(t);
+    if (!t) return;
+    CHECK(all(t).find("Hello World") != std::string::npos);
+    lp_text_close(t);
+}
+
 TEST_CASE("text: narrow word gaps on tight lines") {
     // Words 0.16 em apart and letters set close: an OCR layer. Kerning, and one narrow gap alone, are no spaces.
     Doc d(pages({"BT /F1 12 Tf 72 700 Td [(bois) -160 (furent) -160 (etablis) -160 (sur) -160 (le) -160 (sol)] TJ ET "

@@ -53,9 +53,9 @@
 /* ------------------------------------------------------------------------------------------------ */
 /* Render worker                                                                                     */
 
-/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel. */
-enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
-static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
+/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel, scans in clean black and white. */
+enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_CLEAN, LOOK_COUNT };
+static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper", "clean"};
 
 static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
 static const char* const overprint_names[3] = {"automatic (PDF/X)", "on", "off"};
@@ -64,6 +64,7 @@ static void set_look(lp_render_params* rp, int look, int night_images, int overp
     rp->night_images = night_images;
     rp->overprint = overprint;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
+    if (look == LOOK_CLEAN) rp->look = LP_LOOK_CLEAN_SCAN;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
         rp->text_darken = 60;
@@ -793,7 +794,10 @@ static void fit_content(void) {
     double cb[4];
     lp_page_box b;
     lp_page_box_init(&b);
-    if (lp_page_content_box(pg, NULL, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
+    lp_scan_crop_options so; /* scans without the scanner's borders and punch holes */
+    lp_scan_crop_options_init(&so);
+    so.margin = 0;
+    if (lp_page_scan_crop(pg, &so, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
         message("No content on this page");
         lp_page_close(pg);
         return;
@@ -2621,7 +2625,7 @@ static void draw(void) {
             if (V.shown.load_ms > 0) SDL_snprintf(load, sizeof load, "load %.0f ms  ", V.shown.load_ms);
             SDL_snprintf(l1, sizeof l1, "%srender %.0f ms  %dx%d%s%s", load, V.shown.ms, V.shown.w,
                          V.shown.h, V.thin_lines ? "  thin lines" : "", busy ? "  ..." : "");
-            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : "  e-paper",
+            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : V.look == LOOK_CLEAN ? "  clean scans" : "  e-paper",
                                     sizeof l1);
         }
         else
@@ -2699,7 +2703,7 @@ static void draw(void) {
             "Z                   measure: clicks add points; length and area in the page's scale",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
-            "V                   look: normal, night, sepia, e-paper",
+            "V                   look: normal, night, sepia, e-paper, clean scans",
             "K                   images at night: scans inverted, all inverted, kept",
             "Shift+V             overprint: automatic (PDF/X), on, off",
             "I                   page information",

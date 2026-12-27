@@ -36,6 +36,7 @@ struct AnnotInfo {
     float color[3] = {0, 0, 0};
     float opacity = 1;
     std::vector<double> quads;  // /QuadPoints, 8 numbers per quadrilateral
+    std::vector<double> points; // x, y pairs: an ink's strokes (/InkList), a line's ends (/L), vertices (/Vertices)
     bool hasFile = false;  // a file attachment annotation
     EmbeddedFile file;
     std::string layer;     // the /Name of its optional content group (/OC); empty when none

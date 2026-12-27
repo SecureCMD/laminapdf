@@ -131,6 +131,21 @@ std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
             if (qa.t == ObjType::Arr && qa.a->v.size() % 8 == 0 && qa.a->v.size() <= 8 * 4096)
                 for (const Obj& v : qa.a->v) x.quads.push_back(num(doc, v, 0));
         }
+        {
+            auto flat = [&](const Obj& o, int depth, auto& self) -> void {
+                const Obj v = doc.resolve(o);
+                if (v.t != ObjType::Arr || x.points.size() > 2 * 65536) return;
+                if (depth == 0 && !v.a->v.empty() && doc.resolve(v.a->v[0]).t == ObjType::Arr) {
+                    for (const Obj& s1 : v.a->v) self(s1, 1, self);
+                    return;
+                }
+                const size_t n = v.a->v.size() & ~size_t(1);
+                for (size_t k = 0; k < n; ++k) x.points.push_back(num(doc, v.a->v[k], 0));
+            };
+            if (const Obj* il = a->get("InkList")) flat(*il, 0, flat);
+            else if (const Obj* l = a->get("L")) flat(*l, 1, flat);
+            else if (const Obj* vs = a->get("Vertices")) flat(*vs, 1, flat);
+        }
         if (const Obj* oc = a->get("OC"))
             if (const Dict* g = doc.dictOf(*oc)) {
                 // A membership dictionary: its first group.

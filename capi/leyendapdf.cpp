@@ -3357,6 +3357,30 @@ Dict* buildInk(Document& doc, const InkPoints& pts, const lp_ink_style& st, RefI
     return d;
 }
 
+// An ink annotation's strokes, widths absolute for 'width' (pen pressure is stored relative to /BS /W). False when
+// it is no ink annotation with points.
+bool inkPointsOf(Document& doc, const Dict* ad, float width, InkPoints& pts) {
+    const Obj* sub = ad->get("Subtype");
+    const Obj list = ad->get("InkList") ? doc.resolve(*ad->get("InkList")) : Obj();
+    if (!sub || !sub->isName("Ink") || list.t != ObjType::Arr) return false;
+    const Obj wl = ad->get("LPWidths") ? doc.resolve(*ad->get("LPWidths")) : Obj();
+    for (size_t i = 0; i < list.a->v.size(); ++i) {
+        const Obj sv = doc.resolve(list.a->v[i]);
+        if (sv.t != ObjType::Arr) continue;
+        std::vector<float> xy;
+        for (const Obj& v : sv.a->v) xy.push_back(float(doc.resolve(v).num()));
+        if (xy.size() < 2) continue;
+        xy.resize(xy.size() & ~size_t(1));
+        std::vector<float> w;
+        const Obj wv = wl.t == ObjType::Arr && i < wl.a->v.size() ? doc.resolve(wl.a->v[i]) : Obj();
+        if (wv.t == ObjType::Arr && wv.a->v.size() == xy.size() / 2)
+            for (const Obj& v : wv.a->v) w.push_back(float(doc.resolve(v).num()) * width);
+        pts.xy.push_back(std::move(xy));
+        pts.w.push_back(std::move(w));
+    }
+    return !pts.xy.empty();
+}
+
 bool validStyle(const lp_ink_style* st) {
     return st && st->size >= sizeof(lp_ink_style) && st->width > 0 && std::isfinite(st->width) &&
            std::isfinite(st->opacity) && std::isfinite(st->color[0]) && std::isfinite(st->color[1]) &&
@@ -3491,25 +3515,9 @@ lp_status lp_document_set_ink_style(lp_document* d, int page, const char* id, co
         if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
         if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
         const Obj* sub = ad->get("Subtype");
-        const Obj list = ad->get("InkList") ? doc.resolve(*ad->get("InkList")) : Obj();
-        if (!sub || !sub->isName("Ink") || list.t != ObjType::Arr) return fail(LP_ERR_ARGUMENT, "not an ink annotation");
-        const Obj wl = ad->get("LPWidths") ? doc.resolve(*ad->get("LPWidths")) : Obj();
+        if (!sub || !sub->isName("Ink")) return fail(LP_ERR_ARGUMENT, "not an ink annotation");
         InkPoints pts;
-        for (size_t i = 0; i < list.a->v.size(); ++i) {
-            const Obj sv = doc.resolve(list.a->v[i]);
-            if (sv.t != ObjType::Arr) continue;
-            std::vector<float> xy;
-            for (const Obj& v : sv.a->v) xy.push_back(float(doc.resolve(v).num()));
-            if (xy.size() < 2) continue;
-            xy.resize(xy.size() & ~size_t(1));
-            std::vector<float> w;
-            const Obj wv = wl.t == ObjType::Arr && i < wl.a->v.size() ? doc.resolve(wl.a->v[i]) : Obj();
-            if (wv.t == ObjType::Arr && wv.a->v.size() == xy.size() / 2)
-                for (const Obj& v : wv.a->v) w.push_back(float(doc.resolve(v).num()) * style->width);
-            pts.xy.push_back(std::move(xy));
-            pts.w.push_back(std::move(w));
-        }
-        if (pts.xy.empty()) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
+        if (!inkPointsOf(doc, ad, style->width, pts)) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
         doc.setObject(ref.ref.num, makeDict(buildInk(doc, pts, *style, pref, ad, id)));
         step.commit();
     }
@@ -8293,6 +8301,335 @@ lp_status lp_document_remove_ocr(lp_document* d, int page) {
             if (lp_status st = writeLayer(d, page, nullptr, nullptr, nullptr, none); st != LP_OK) return st;
     }
     if (had) edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+// ---- lasso selection, transforms and restyling of annotations ----------------------------------------------------
+
+extern "C++" {
+namespace {
+
+// Even-odd rule.
+bool insidePolygon(const double* poly, int n, double x, double y) {
+    bool in = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        const double xi = poly[2 * i], yi = poly[2 * i + 1], xj = poly[2 * j], yj = poly[2 * j + 1];
+        if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) in = !in;
+    }
+    return in;
+}
+
+bool polygonOk(const double* poly, int n) {
+    if (!poly || n < 3) return false;
+    for (int i = 0; i < 2 * n; ++i)
+        if (!std::isfinite(poly[i])) return false;
+    return true;
+}
+
+void mapPoint(const double m[6], double x, double y, double& ox, double& oy) {
+    ox = m[0] * x + m[2] * y + m[4];
+    oy = m[1] * x + m[3] * y + m[5];
+}
+
+// The numbers of an array value mapped as x, y pairs; null when the value is no array of an even count.
+Obj mappedPairs(Document& doc, const Obj& v, const double m[6], std::pmr::memory_resource* mr) {
+    const Obj a = doc.resolve(v);
+    if (a.t != ObjType::Arr || a.a->v.size() % 2) return Obj();
+    Array* out = newArray(mr);
+    for (size_t k = 0; k + 1 < a.a->v.size(); k += 2) {
+        double x, y;
+        mapPoint(m, doc.resolve(a.a->v[k]).num(), doc.resolve(a.a->v[k + 1]).num(), x, y);
+        out->v.push_back(makeReal(x));
+        out->v.push_back(makeReal(y));
+    }
+    return makeArray(out);
+}
+
+// The box of rectangle r mapped by m.
+void mappedBox(const double m[6], const double r[4], double out[4]) {
+    out[0] = out[1] = 1e300, out[2] = out[3] = -1e300;
+    for (int k = 0; k < 4; ++k) {
+        double x, y;
+        mapPoint(m, r[k & 1 ? 2 : 0], r[k & 2 ? 3 : 1], x, y);
+        out[0] = std::min(out[0], x), out[1] = std::min(out[1], y), out[2] = std::max(out[2], x), out[3] = std::max(out[3], y);
+    }
+}
+
+bool rectOf(Document& doc, const Obj* v, double r[4]) {
+    if (!v) return false;
+    const Obj a = doc.resolve(*v);
+    if (a.t != ObjType::Arr || a.a->v.size() != 4) return false;
+    double t[4];
+    for (int k = 0; k < 4; ++k) t[k] = doc.resolve(a.a->v[size_t(k)]).num();
+    r[0] = std::min(t[0], t[2]), r[2] = std::max(t[0], t[2]), r[1] = std::min(t[1], t[3]), r[3] = std::max(t[1], t[3]);
+    return true;
+}
+
+// An appearance stream wrapped so that it shows carried by m: a new form over 'box' (page units) drawing the old
+// one where it showed (its BBox through its Matrix onto 'rect', 12.5.5) and then by m.
+Obj wrapAppearance(Document& doc, const Obj& ref, const double rect[4], const double box[4], const double m[6]) {
+    std::pmr::memory_resource* mr = doc.arena();
+    const Dict* fd = doc.dictOf(ref);
+    double bb[4];
+    if (!fd || ref.t != ObjType::Ref || !rectOf(doc, fd->get("BBox"), bb)) return ref;
+    double fm[6] = {1, 0, 0, 1, 0, 0};
+    if (const Obj* mo = fd->get("Matrix")) {
+        const Obj a = doc.resolve(*mo);
+        if (a.t == ObjType::Arr && a.a->v.size() == 6)
+            for (int k = 0; k < 6; ++k) fm[k] = doc.resolve(a.a->v[size_t(k)]).num();
+    }
+    double tb[4];
+    mappedBox(fm, bb, tb);
+    if (!(tb[2] > tb[0] && tb[3] > tb[1])) return ref;
+    const double sx = (rect[2] - rect[0]) / (tb[2] - tb[0]), sy = (rect[3] - rect[1]) / (tb[3] - tb[1]);
+    const double A[6] = {sx, 0, 0, sy, rect[0] - sx * tb[0], rect[1] - sy * tb[1]};
+    std::string content = "q ";
+    for (double v : {m[0], m[1], m[2], m[3], m[4], m[5]}) putNum(content, v);
+    content += "cm ";
+    for (double v : A) putNum(content, v);
+    content += "cm /A Do Q";
+    Dict* xo = newDict(mr);
+    dictSet(*xo, "A", ref);
+    Dict* res = newDict(mr);
+    dictSet(*res, "XObject", makeDict(xo));
+    Dict* form = newDict(mr);
+    dictSet(*form, "Type", makeName("XObject", mr));
+    dictSet(*form, "Subtype", makeName("Form", mr));
+    dictSet(*form, "BBox", numArray({box[0], box[1], box[2], box[3]}, mr));
+    dictSet(*form, "Resources", makeDict(res));
+    auto* b = static_cast<uint8_t*>(mr->allocate(content.size(), 1));
+    std::memcpy(b, content.data(), content.size());
+    const uint32_t n = doc.newObjectNumber();
+    doc.setObject(n, makeStream(form, b, content.size(), mr));
+    return makeRef(n, 0);
+}
+
+// The ink annotation's style as drawn: colour, width, opacity and blend mode (from its appearance's graphics state).
+lp_ink_style inkStyleOf(Document& doc, const Dict* ad) {
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    if (const Obj* c = ad->get("C")) {
+        const Obj a = doc.resolve(*c);
+        if (a.t == ObjType::Arr && a.a->v.size() == 3)
+            for (int k = 0; k < 3; ++k) st.color[k] = float(std::clamp(doc.resolve(a.a->v[size_t(k)]).num(), 0.0, 1.0));
+    }
+    if (const Obj* bs = ad->get("BS"))
+        if (const Dict* bd = doc.dictOf(*bs))
+            if (const Obj* w = bd->get("W")) {
+                const double v = doc.resolve(*w).num();
+                if (v > 0 && std::isfinite(v)) st.width = float(v);
+            }
+    if (const Obj* ca = ad->get("CA")) st.opacity = float(std::clamp(doc.resolve(*ca).num(), 0.0, 1.0));
+    // the blend mode: /AP /N /Resources /ExtGState /G /BM
+    if (const Obj* ap = ad->get("AP"))
+        if (const Dict* apd = doc.dictOf(*ap))
+            if (const Obj* n = apd->get("N"))
+                if (const Dict* nd = doc.dictOf(*n))
+                    if (const Obj* r = nd->get("Resources"))
+                        if (const Dict* rd = doc.dictOf(*r))
+                            if (const Obj* e = rd->get("ExtGState"))
+                                if (const Dict* ed = doc.dictOf(*e))
+                                    if (const Obj* g = ed->get("G"))
+                                        if (const Dict* gd = doc.dictOf(*g))
+                                            if (const Obj* bm = gd->get("BM"))
+                                                if (doc.resolve(*bm).isName("Multiply")) st.blend = LP_INK_MULTIPLY;
+    return st;
+}
+
+}  // namespace
+}  // extern "C++"
+
+int lp_annots_lasso(const lp_annots* a, const double* poly, int n, double fraction, int* out, int cap) {
+    if (!a || !polygonOk(poly, n) || cap < 0 || (cap > 0 && !out)) return 0;
+    if (!(fraction > 0 && fraction <= 1)) fraction = 0.5;
+    int found = 0;
+    for (size_t i = 0; i < a->a.size(); ++i) {
+        const AnnotInfo& x = a->a[i];
+        if (x.type == "Popup") continue;
+        size_t in = 0, all = 0;
+        if (x.points.size() >= 2) {
+            for (size_t k = 0; k + 1 < x.points.size(); k += 2, ++all) in += insidePolygon(poly, n, x.points[k], x.points[k + 1]);
+        } else {
+            for (int gy = 0; gy < 3; ++gy)
+                for (int gx = 0; gx < 3; ++gx, ++all)
+                    in += insidePolygon(poly, n, x.rect[0] + 0.5 * gx * (x.rect[2] - x.rect[0]),
+                                        x.rect[1] + 0.5 * gy * (x.rect[3] - x.rect[1]));
+        }
+        if (all && double(in) >= fraction * double(all) - 1e-9) {
+            if (found < cap) out[found] = int(i);
+            ++found;
+        }
+    }
+    return found;
+}
+
+int lp_text_lasso(const lp_text* t, const double* poly, int n, int* runs, int cap) {
+    if (!t || !polygonOk(poly, n) || cap < 0 || (cap > 0 && !runs)) return 0;
+    const int count = lp_text_count(t);
+    int found = 0, start = -1;
+    auto close = [&](int end) {
+        if (start < 0) return;
+        if (found < cap) runs[2 * found] = start, runs[2 * found + 1] = end - start;
+        ++found;
+        start = -1;
+    };
+    for (int i = 0; i < count; ++i) {
+        lp_text_char c;
+        lp_text_char_init(&c);
+        if (lp_text_get_char(t, i, &c) != LP_OK) continue;
+        const double cx = 0.25 * (c.quad.x0 + c.quad.x1 + c.quad.x2 + c.quad.x3);
+        const double cy = 0.25 * (c.quad.y0 + c.quad.y1 + c.quad.y2 + c.quad.y3);
+        const bool synthetic = (c.flags & LP_CHAR_SYNTHETIC) != 0;
+        const bool in = insidePolygon(poly, n, cx, cy);
+        if (in && start < 0 && !synthetic) start = i;
+        else if (!in && start >= 0 && !synthetic) close(i);
+    }
+    // a run ends on its last character inside, not on a break after it
+    if (start >= 0) close(count);
+    for (int r = 0; r < std::min(found, cap); ++r) {
+        int& len = runs[2 * r + 1];
+        while (len > 0) {
+            lp_text_char c;
+            lp_text_char_init(&c);
+            if (lp_text_get_char(t, runs[2 * r] + len - 1, &c) != LP_OK || !(c.flags & LP_CHAR_SYNTHETIC)) break;
+            --len;
+        }
+    }
+    return found;
+}
+
+lp_status lp_document_transform_annots(lp_document* d, int page, const char* const* ids, int count, const double m[6]) {
+    if (!d || !ids || count <= 0 || !m) return fail(LP_ERR_ARGUMENT, "null argument or no ids");
+    for (int k = 0; k < 6; ++k)
+        if (!std::isfinite(m[k]) || std::fabs(m[k]) > 1e6) return fail(LP_ERR_ARGUMENT, "the matrix must be finite");
+    const double det = m[0] * m[3] - m[1] * m[2];
+    if (!(std::fabs(det) > 1e-9)) return fail(LP_ERR_ARGUMENT, "the matrix is singular");
+    for (int k = 0; k < count; ++k)
+        if (!ids[k]) return fail(LP_ERR_ARGUMENT, "null id");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        std::pmr::memory_resource* mr = doc.arena();
+        const double scale = std::sqrt(std::fabs(det));
+        for (int k = 0; k < count; ++k) {
+            Obj ref;
+            const Dict* ad;
+            if (!findAnnot(doc, pd, ids[k], ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+            if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+            const Obj* sub = ad->get("Subtype");
+            if (sub && sub->isName("Popup")) return fail(LP_ERR_ARGUMENT, "a popup moves with its annotation");
+            InkPoints pts;
+            if (sub && sub->isName("Ink")) {
+                lp_ink_style st = inkStyleOf(doc, ad);
+                if (!inkPointsOf(doc, ad, st.width, pts)) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
+                for (auto& xy : pts.xy)
+                    for (size_t i = 0; i + 1 < xy.size(); i += 2) {
+                        double x, y;
+                        mapPoint(m, xy[i], xy[i + 1], x, y);
+                        xy[i] = float(x), xy[i + 1] = float(y);
+                    }
+                for (auto& w : pts.w)
+                    for (float& v : w) v = float(v * scale);
+                st.width = float(std::max(1e-3, st.width * scale));
+                doc.setObject(ref.ref.num, makeDict(buildInk(doc, pts, st, pref, ad, ids[k])));
+                continue;
+            }
+            double rect[4], box[4];
+            if (!rectOf(doc, ad->get("Rect"), rect)) return fail(LP_ERR_FORMAT, "the annotation has no rectangle");
+            mappedBox(m, rect, box);
+            Dict* nd = newDict(mr);
+            nd->v.assign(ad->v.begin(), ad->v.end());
+            dictSet(*nd, "Rect", numArray({box[0], box[1], box[2], box[3]}, mr));
+            for (const char* key : {"QuadPoints", "L", "Vertices", "CL"})
+                if (const Obj* v = ad->get(key)) {
+                    const Obj mv = mappedPairs(doc, *v, m, mr);
+                    if (mv.t != ObjType::Null) dictSet(*nd, key, mv);
+                }
+            if (const Obj* ap = ad->get("AP"))
+                if (const Dict* apd = doc.dictOf(*ap)) {
+                    Dict* nap = newDict(mr);
+                    for (const auto& [key, v] : apd->v) {
+                        const Obj rv = doc.resolve(v);
+                        if (v.t == ObjType::Ref && rv.t == ObjType::Strm) {
+                            dictSet(*nap, key, wrapAppearance(doc, v, rect, box, m));
+                        } else if (rv.t == ObjType::Dct) {  // appearance states
+                            Dict* states = newDict(mr);
+                            for (const auto& [sk2, sv] : rv.d->v) dictSet(*states, sk2, wrapAppearance(doc, sv, rect, box, m));
+                            dictSet(*nap, key, makeDict(states));
+                        } else {
+                            dictSet(*nap, key, v);
+                        }
+                    }
+                    dictSet(*nd, "AP", makeDict(nap));
+                }
+            dictSet(*nd, "M", makeString(pdfDateNow(), mr));
+            doc.setObject(ref.ref.num, makeDict(nd));
+        }
+        step.commit();
+    }
+    edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_restyle_init(lp_restyle* r) {
+    if (!r) return;
+    std::memset(r, 0, sizeof *r);
+    r->size = sizeof *r;
+    r->width = 1;
+    r->opacity = 1;
+}
+
+lp_status lp_document_restyle_annots(lp_document* d, int page, const char* const* ids, int count, const lp_restyle* r) {
+    if (!d || !ids || count <= 0 || !r || r->size < sizeof(lp_restyle)) return fail(LP_ERR_ARGUMENT, "null argument or no ids");
+    if ((r->what & LP_RESTYLE_WIDTH) && !(r->width > 0 && std::isfinite(r->width))) return fail(LP_ERR_ARGUMENT, "width must be > 0");
+    if ((r->what & LP_RESTYLE_OPACITY) && !(r->opacity >= 0 && r->opacity <= 1)) return fail(LP_ERR_ARGUMENT, "opacity is 0..1");
+    if (r->what & LP_RESTYLE_COLOR)
+        for (float c : r->color)
+            if (!(c >= 0 && c <= 1)) return fail(LP_ERR_ARGUMENT, "colour components are 0..1");
+    for (int k = 0; k < count; ++k)
+        if (!ids[k]) return fail(LP_ERR_ARGUMENT, "null id");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        for (int k = 0; k < count; ++k) {
+            Obj ref;
+            const Dict* ad;
+            if (!findAnnot(doc, pd, ids[k], ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+            if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+            const Obj* sub = ad->get("Subtype");
+            if (!sub || !sub->isName("Ink")) return fail(LP_ERR_UNSUPPORTED, "only ink is restyled this way");
+            lp_ink_style st = inkStyleOf(doc, ad);
+            const float oldWidth = st.width;
+            if (r->what & LP_RESTYLE_COLOR) std::copy(r->color, r->color + 3, st.color);
+            if (r->what & LP_RESTYLE_WIDTH) st.width = r->width;
+            if (r->what & LP_RESTYLE_OPACITY) st.opacity = r->opacity;
+            InkPoints pts;
+            if (!inkPointsOf(doc, ad, oldWidth, pts)) return fail(LP_ERR_FORMAT, "the ink annotation has no points");
+            for (auto& w : pts.w)
+                for (float& v : w) v = v / oldWidth * st.width;
+            doc.setObject(ref.ref.num, makeDict(buildInk(doc, pts, st, pref, ad, ids[k])));
+        }
+        step.commit();
+    }
+    edited(d, page);
     return LP_OK;
     LP_GUARD_END
 }

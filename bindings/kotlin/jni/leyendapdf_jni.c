@@ -1527,6 +1527,77 @@ JNIEXPORT void FN(documentDeleteAnnot)(JNIEnv* env, jclass cls, jlong h, jint pa
     if (s != LP_OK) throw_status(env, s);
 }
 
+/* C copies of an array of UTF-8 byte arrays (free with free_cstrings); NULL with *failed set and an exception
+   thrown when out of memory. */
+static char** cstrings(JNIEnv* env, jobjectArray a, jsize* count, int* failed) {
+    jsize n = a ? (*env)->GetArrayLength(env, a) : 0, i;
+    char** v = (char**)calloc(n > 0 ? (size_t)n : 1, sizeof(char*));
+    *count = 0;
+    if (!v) {
+        *failed = 1;
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        jbyteArray s = (jbyteArray)(*env)->GetObjectArrayElement(env, a, i);
+        v[i] = cstring(env, s, failed);
+        if (s) (*env)->DeleteLocalRef(env, s);
+        if (*failed) break;
+        *count = i + 1;
+    }
+    return v;
+}
+
+static void free_cstrings(char** v, jsize count) {
+    jsize i;
+    if (!v) return;
+    for (i = 0; i < count; ++i) free(v[i]);
+    free(v);
+}
+
+JNIEXPORT void FN(documentTransformAnnots)(JNIEnv* env, jclass cls, jlong h, jint page, jobjectArray ids,
+                                           jdoubleArray matrix) {
+    lp_status s;
+    int failed = 0;
+    jsize n = 0;
+    double m[6];
+    char** v;
+    (void)cls;
+    if ((*env)->GetArrayLength(env, matrix) != 6) {
+        throw_message(env, LP_ERR_ARGUMENT, "matrix needs 6 values");
+        return;
+    }
+    (*env)->GetDoubleArrayRegion(env, matrix, 0, 6, m);
+    v = cstrings(env, ids, &n, &failed);
+    if (!failed) {
+        s = lp_document_transform_annots(PTR(lp_document, h), (int)page, (const char* const*)v, (int)n, m);
+        if (s != LP_OK) throw_status(env, s);
+    }
+    free_cstrings(v, n);
+}
+
+/* what: LP_RESTYLE_* bits; color: 3 floats. */
+JNIEXPORT void FN(documentRestyleAnnots)(JNIEnv* env, jclass cls, jlong h, jint page, jobjectArray ids, jint what,
+                                         jfloatArray color, jfloat width, jfloat opacity) {
+    lp_restyle r;
+    lp_status s;
+    int failed = 0;
+    jsize n = 0;
+    char** v;
+    (void)cls;
+    lp_restyle_init(&r);
+    r.what = (uint32_t)what;
+    (*env)->GetFloatArrayRegion(env, color, 0, 3, r.color);
+    r.width = width;
+    r.opacity = opacity;
+    v = cstrings(env, ids, &n, &failed);
+    if (!failed) {
+        s = lp_document_restyle_annots(PTR(lp_document, h), (int)page, (const char* const*)v, (int)n, &r);
+        if (s != LP_OK) throw_status(env, s);
+    }
+    free_cstrings(v, n);
+}
+
 /* A markup and the copies it points into (free with markup_free). */
 typedef struct markup_in {
     lp_markup m;
@@ -3040,6 +3111,55 @@ JNIEXPORT jobject FN(pageLinks)(JNIEnv* env, jclass cls, jlong h) {
     return r;
 }
 
+/* The polygon's x, y pairs as a C array (free it); NULL with an exception thrown when out of memory. */
+static double* polygon_of(JNIEnv* env, jdoubleArray polygon, int* points) {
+    const jsize n = (*env)->GetArrayLength(env, polygon);
+    double* p = (double*)malloc(n > 0 ? (size_t)n * sizeof(double) : 1);
+    *points = (int)(n / 2);
+    if (!p) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    if (n > 0) (*env)->GetDoubleArrayRegion(env, polygon, 0, n, p);
+    return p;
+}
+
+/* An int array of the first n values of v. */
+static jintArray ints_of(JNIEnv* env, const int* v, int n) {
+    jintArray a = (*env)->NewIntArray(env, n);
+    if (a && n > 0) (*env)->SetIntArrayRegion(env, a, 0, n, (const jint*)v);
+    return a;
+}
+
+JNIEXPORT jintArray FN(pageAnnotsLasso)(JNIEnv* env, jclass cls, jlong h, jdoubleArray polygon, jdouble fraction) {
+    lp_annots* a = NULL;
+    lp_status s = lp_page_annots(PTR(lp_page, h), &a);
+    int points, n, m;
+    int* out;
+    double* p;
+    jintArray r = NULL;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    p = polygon_of(env, polygon, &points);
+    if (p) {
+        n = lp_annots_lasso(a, p, points, fraction, NULL, 0);
+        out = (int*)malloc(n > 0 ? (size_t)n * sizeof(int) : 1);
+        if (!out) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+        } else {
+            m = n > 0 ? lp_annots_lasso(a, p, points, fraction, out, n) : 0;
+            r = ints_of(env, out, m > n ? n : (m > 0 ? m : 0));
+            free(out);
+        }
+        free(p);
+    }
+    lp_annots_close(a);
+    return r;
+}
+
 JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
     lp_annots* a = NULL;
     lp_status s = lp_page_annots(PTR(lp_page, h), &a);
@@ -3622,6 +3742,30 @@ JNIEXPORT jint FN(textWord)(JNIEnv* env, jclass cls, jlong h, jint index, jintAr
 }
 
 /* 8 values per quadrilateral. */
+/* Runs as start, count pairs. */
+JNIEXPORT jintArray FN(textLasso)(JNIEnv* env, jclass cls, jlong h, jdoubleArray polygon) {
+    const lp_text* t = PTR(const lp_text, h);
+    int points, n, m;
+    int* runs;
+    jintArray a;
+    double* p = polygon_of(env, polygon, &points);
+    (void)cls;
+    if (!p) return NULL;
+    n = lp_text_lasso(t, p, points, NULL, 0);
+    runs = (int*)malloc(n > 0 ? (size_t)n * 2 * sizeof(int) : 1);
+    if (!runs) {
+        free(p);
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    m = n > 0 ? lp_text_lasso(t, p, points, runs, n) : 0;
+    if (m > n) m = n;
+    a = ints_of(env, runs, 2 * (m > 0 ? m : 0));
+    free(runs);
+    free(p);
+    return a;
+}
+
 JNIEXPORT jdoubleArray FN(textSelection)(JNIEnv* env, jclass cls, jlong h, jint index, jint count) {
     const lp_text* t = PTR(lp_text, h);
     lp_quad local[8];

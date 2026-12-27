@@ -978,6 +978,58 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_set_ink_style(Handle, page, id, ref st));
     }
 
+    /// <summary>
+    /// Moves, resizes or turns annotations of a page by <paramref name="matrix"/> (page units to page units, as a, b, c,
+    /// d, e, f), one undo step for all of them. Ink is drawn again from its moved points, its width scaled with the
+    /// area; other kinds keep their appearance, carried along, and their geometry is moved with it.
+    /// </summary>
+    /// <param name="page">The annotations' page, from 0.</param>
+    /// <param name="ids">Their ids (<see cref="Annotation.Name"/>).</param>
+    /// <param name="matrix">Six values.</param>
+    public unsafe void TransformAnnotations(int page, IReadOnlyList<string> ids, ReadOnlySpan<double> matrix)
+    {
+        if (matrix.Length != 6) throw new ArgumentException("The matrix needs 6 values.", nameof(matrix));
+        using var list = new Utf8List(ids);
+        fixed (double* m = matrix)
+            LeyendaException.Check(Native.lp_document_transform_annots(Handle, page, list.Pointer, list.Count, m));
+    }
+
+    /// <summary>
+    /// Recolours, changes the width (page units) or the opacity (0-1) of ink annotations of a page, one undo step for
+    /// all of them; what is null stays as it is.
+    /// </summary>
+    /// <param name="page">The annotations' page, from 0.</param>
+    /// <param name="ids">Their ids (<see cref="Annotation.Name"/>).</param>
+    /// <param name="color">The new colour.</param>
+    /// <param name="width">The new width.</param>
+    /// <param name="opacity">The new opacity.</param>
+    /// <exception cref="LeyendaException">Nothing given (<see cref="Status.Argument"/>); one is not ink, and nothing
+    /// changes (<see cref="Status.Unsupported"/>).</exception>
+    public unsafe void RestyleAnnotations(int page, IReadOnlyList<string> ids, RgbColor? color = null, float? width = null,
+                                          float? opacity = null)
+    {
+        RestyleNative r = default;
+        Native.lp_restyle_init(ref r);
+        if (color is { } c)
+        {
+            r.what |= 1;
+            r.color[0] = c.R; r.color[1] = c.G; r.color[2] = c.B;
+        }
+        if (width is { } w)
+        {
+            r.what |= 2;
+            r.width = w;
+        }
+        if (opacity is { } o)
+        {
+            r.what |= 4;
+            r.opacity = o;
+        }
+        if (r.what == 0) throw new LeyendaException(Status.Argument, "nothing to restyle");
+        using var list = new Utf8List(ids);
+        LeyendaException.Check(Native.lp_document_restyle_annots(Handle, page, list.Pointer, list.Count, ref r));
+    }
+
     /// <summary>Removes an annotation, with its popup, from a page.</summary>
     /// <param name="page">The annotation's page, from 0.</param>
     /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
@@ -1620,4 +1672,37 @@ public sealed class PdfDocument : IDisposable
 
     /// <inheritdoc/>
     public void Dispose() => Handle.Dispose();
+}
+
+// UTF-8 copies of strings in native memory, for a const char* const* argument.
+internal sealed unsafe class Utf8List : IDisposable
+{
+    public byte** Pointer { get; private set; }
+    public int Count { get; }
+
+    public Utf8List(IReadOnlyList<string> strings)
+    {
+        ArgumentNullException.ThrowIfNull(strings);
+        Count = strings.Count;
+        Pointer = (byte**)NativeMemory.AllocZeroed((nuint)Math.Max(Count, 1), (nuint)sizeof(byte*));
+        try
+        {
+            for (int i = 0; i < Count; ++i)
+                Pointer[i] = Utf8StringMarshaller.ConvertToUnmanaged(
+                    strings[i] ?? throw new ArgumentException("Strings must not be null.", nameof(strings)));
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Pointer == null) return;
+        for (int i = 0; i < Count; ++i) Utf8StringMarshaller.Free(Pointer[i]);
+        NativeMemory.Free(Pointer);
+        Pointer = null;
+    }
 }

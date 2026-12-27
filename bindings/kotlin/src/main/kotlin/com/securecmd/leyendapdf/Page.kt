@@ -610,6 +610,16 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         Link(double(), double(), double(), double(), quads(), action())
     }
 
+    /**
+     * The indices in [annotations] of those inside [polygon] (x, y pairs in page units, closed): with at least
+     * [fraction] of their points inside (an ink's stroke points, a line's ends, a polygon's vertices, otherwise its
+     * rectangle's corners, edge middles and centre). Popups are left out.
+     */
+    fun lassoAnnotations(polygon: DoubleArray, fraction: Double = 0.5): List<Int> {
+        require(polygon.size % 2 == 0) { "polygon needs x, y pairs" }
+        return withHandle { Native.pageAnnotsLasso(it, polygon, fraction) }.toList()
+    }
+
     /** Every annotation as data, in drawing order, whatever the page was loaded to draw. */
     fun annotations(): List<Annotation> = withHandle { Native.pageAnnots(it) }.list { annotation() }
 

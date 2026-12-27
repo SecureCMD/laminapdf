@@ -873,6 +873,47 @@ else
     using (PdfPage empty = doc.LoadPage(1))
         Check(empty.ContentBox() is null);
 }
+// ---- annotation geometry: lasso, transform, restyle
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400, 500, 400 })],
+                           new InkStyle { Color = new RgbColor(1, 0, 0), Width = 4 });
+    Annotation Ink()
+    {
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        return list[0];
+    }
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+    {
+        Check(list.Lasso([50, 350, 550, 350, 550, 450, 50, 450]) is [0]);
+        Check(list.Lasso([0, 0, 10, 0, 10, 10]).Count == 0);
+    }
+    Annotation a0 = Ink();
+    doc.TransformAnnotations(0, [id], [1, 0, 0, 1, 5, -10]);
+    Annotation a1 = Ink();
+    Check(Math.Abs(a1.X0 - a0.X0 - 5) < 0.01 && Math.Abs(a1.Y0 - a0.Y0 + 10) < 0.01 && Math.Abs(a1.X1 - a0.X1 - 5) < 0.01 &&
+          Math.Abs(a1.Y1 - a0.Y1 + 10) < 0.01, $"{a1.X0} {a1.Y0} from {a0.X0} {a0.Y0}");
+    doc.Undo();
+    Check(Ink() is var back && back.X0 == a0.X0 && back.Y1 == a0.Y1);
+    doc.RestyleAnnotations(0, [id], color: new RgbColor(0, 0, 1), width: 8);
+    Annotation a2 = Ink();
+    Check(a2.Color == new RgbColor(0, 0, 1) && a2.Y1 - a2.Y0 > a0.Y1 - a0.Y0, $"{a2.Color} {a2.Y1 - a2.Y0}");
+    Check(Throws<LeyendaException>(() => doc.RestyleAnnotations(0, [id]))?.Status == Status.Argument);
+    string line = doc.AddMarkup(0, new Markup(MarkupKind.Line) { Points = new float[] { 10, 10, 90, 90 } });
+    Check(Throws<LeyendaException>(() => doc.RestyleAnnotations(0, [id, line], opacity: 0.5f))?.Status == Status.Unsupported);
+
+    using var textDoc = PdfDocument.Open(ctx, tmp);
+    using PdfPage textPage = textDoc.LoadPage(0);
+    using PdfText text = textPage.Text();
+    PageBox b = textPage.Box;
+    Check(text.Lasso([b.X0, b.Y0, b.X1, b.Y0, b.X1, b.Y1, b.X0, b.Y1]).Count >= 1);
+}
 // ---- OCR
 {
     using var doc = PdfDocument.Open(ctx, tmp);

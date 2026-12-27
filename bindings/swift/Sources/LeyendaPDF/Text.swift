@@ -164,6 +164,21 @@ public final class Text {
         return Int(first)..<Int(first + n)
     }
 
+    /// The characters whose centres lie inside `polygon` (x, y pairs in page units, closed), as runs.
+    public func lasso(_ polygon: [Double]) throws -> [Range<Int>] {
+        let t = try handle.get()
+        guard polygon.count % 2 == 0 else { throw argumentError("polygon needs x, y pairs") }
+        let points = try cInt(polygon.count / 2, "points")
+        var runs = [Int32](repeating: 0, count: 32)
+        while true {
+            let n = lp_text_lasso(t, polygon, points, &runs, Int32(runs.count / 2))
+            if 2 * Int(n) <= runs.count {
+                return (0..<Int(max(n, 0))).map { Int(runs[2 * $0])..<Int(runs[2 * $0] + runs[2 * $0 + 1]) }
+            }
+            runs = [Int32](repeating: 0, count: 2 * Int(n))
+        }
+    }
+
     /// Quadrilaterals covering the characters in `range`: one per line, or one per piece of a line where
     /// right-to-left and left-to-right text mix.
     public func selection(_ range: Range<Int>) throws -> [Quad] {

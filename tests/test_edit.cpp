@@ -2219,3 +2219,147 @@ TEST_CASE("edit: XFDF replacing an annotation of a later generation") {
     CHECK(update.find("/Parent 4 1 R") != std::string::npos);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("edit: lasso selection, transforms and restyling") {
+    const std::string pdf = twoPages(false);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    // a black stroke along y 20, a red line from (60, 60) to (90, 60)
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.width = 4;
+    const float pts[] = {10, 20, 25, 20, 40, 20};
+    lp_ink_stroke s{pts, nullptr, 3};
+    char ink[LP_ANNOT_ID_MAX], line[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_ink(doc, 0, &s, 1, &st, ink, sizeof ink) == LP_OK);
+    lp_markup m;
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    const float ends[] = {60, 60, 90, 60};
+    m.points = ends;
+    m.point_count = 2;
+    m.width = 2;
+    CHECK(lp_document_add_markup(doc, 0, &m, line, sizeof line) == LP_OK);
+    CHECK(pixelAt(doc, 0, 25, 20) == 0xff000000u);
+    CHECK(reddish(pixelAt(doc, 0, 62, 60)));
+
+    // the lasso: around the stroke only, then around both
+    lp_page* pg = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    lp_annots* an = nullptr;
+    CHECK(lp_page_annots(pg, &an) == LP_OK);
+    const double around[] = {5, 10, 45, 10, 45, 30, 5, 30};
+    int sel[4] = {-1, -1, -1, -1};
+    CHECK(lp_annots_lasso(an, around, 4, 0, sel, 4) == 1);
+    lp_annot a0;
+    lp_annot_init(&a0);
+    CHECK(lp_annots_get(an, sel[0], &a0) == LP_OK);
+    CHECK(std::string(a0.name) == ink);
+    const double half[] = {5, 10, 30, 10, 30, 30, 5, 30};  // a third of the stroke's points... two of three
+    CHECK(lp_annots_lasso(an, half, 4, 0.9, sel, 4) == 0);
+    CHECK(lp_annots_lasso(an, half, 4, 0.5, sel, 4) == 1);
+    const double all[] = {0, 0, 100, 0, 100, 100, 0, 100};
+    CHECK(lp_annots_lasso(an, all, 4, 1, sel, 4) == 2);
+    CHECK(lp_annots_lasso(an, all, 4, 1, sel, 1) == 2);  // counts beyond cap
+    CHECK(lp_annots_lasso(an, all, 2, 1, sel, 4) == 0);  // not a polygon
+    lp_annots_close(an);
+    lp_page_close(pg);
+
+    // moved up by 30, one step for both
+    const char* both[] = {ink, line};
+    const double up[6] = {1, 0, 0, 1, 0, 30};
+    CHECK(lp_document_transform_annots(doc, 0, both, 2, up) == LP_OK);
+    CHECK(white(pixelAt(doc, 0, 25, 20)));
+    CHECK(pixelAt(doc, 0, 25, 50) == 0xff000000u);
+    CHECK(reddish(pixelAt(doc, 0, 62, 90)));
+    CHECK(white(pixelAt(doc, 0, 62, 60)));
+    const int undos = lp_document_undo_count(doc);
+    CHECK(lp_document_undo(doc, nullptr) == LP_OK);
+    CHECK(pixelAt(doc, 0, 25, 20) == 0xff000000u);
+    CHECK(reddish(pixelAt(doc, 0, 62, 60)));
+    CHECK(lp_document_undo_count(doc) == undos - 1);
+
+    // the line turned a quarter about its middle: upright through (75, 60)
+    const double c = 0, sn = 1, cx = 75, cy = 60;
+    const double turn[6] = {c, sn, -sn, c, cx - c * cx + sn * cy, cy - sn * cx - c * cy};
+    CHECK(lp_document_transform_annots(doc, 0, &both[1], 1, turn) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 0, 75, 50)));
+    CHECK(reddish(pixelAt(doc, 0, 75, 70)));
+    CHECK(white(pixelAt(doc, 0, 62, 60)));
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    CHECK(lp_page_annots(pg, &an) == LP_OK);
+    for (int i = 0; i < lp_annots_count(an); ++i) {
+        lp_annot x;
+        lp_annot_init(&x);
+        lp_annots_get(an, i, &x);
+        if (std::string(x.name) == line) CHECK_MSG(x.x1 - x.x0 < 12 && x.y1 - x.y0 > 29, std::to_string(x.x1 - x.x0));
+    }
+    // the moved line is selected where it is now
+    const double upright[] = {70, 40, 80, 40, 80, 80, 70, 80};
+    CHECK(lp_annots_lasso(an, upright, 4, 1, sel, 4) == 1);
+    lp_annots_close(an);
+    lp_page_close(pg);
+    // ink scaled by 2 about the origin: wider and twice as far
+    const double twice[6] = {2, 0, 0, 2, 0, 0};
+    CHECK(lp_document_transform_annots(doc, 0, &both[0], 1, twice) == LP_OK);
+    CHECK(pixelAt(doc, 0, 50, 40) == 0xff000000u);
+    CHECK(pixelAt(doc, 0, 50, 43) == 0xff000000u);  // width 8 now
+    CHECK(white(pixelAt(doc, 0, 25, 20)));
+
+    // restyled: red and thinner; anything but ink refused, nothing changed
+    lp_restyle r;
+    lp_restyle_init(&r);
+    r.what = LP_RESTYLE_COLOR | LP_RESTYLE_WIDTH;
+    r.color[0] = 1, r.color[1] = 0, r.color[2] = 0;
+    r.width = 2;
+    CHECK(lp_document_restyle_annots(doc, 0, both, 2, &r) == LP_ERR_UNSUPPORTED);
+    CHECK(pixelAt(doc, 0, 50, 40) == 0xff000000u);
+    CHECK(lp_document_restyle_annots(doc, 0, both, 1, &r) == LP_OK);
+    CHECK(reddish(pixelAt(doc, 0, 50, 40)));
+    CHECK(white(pixelAt(doc, 0, 50, 43)));
+    // bad input
+    const double flat[6] = {1, 0, 0, 0, 0, 0};
+    CHECK(lp_document_transform_annots(doc, 0, both, 2, flat) == LP_ERR_ARGUMENT);
+    const char* nobody[] = {"nope"};
+    CHECK(lp_document_transform_annots(doc, 0, nobody, 1, up) == LP_ERR_ARGUMENT);
+    r.width = 0;
+    CHECK(lp_document_restyle_annots(doc, 0, both, 1, &r) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: text in a lasso") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
+    b.add(streamObj("", "BT /F 20 Tf 10 50 Td (Hello world) Tj ET BT /F 20 Tf 10 20 Td (second line) Tj ET"));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    lp_page* pg = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    lp_text* t = nullptr;
+    CHECK(lp_page_text(pg, &t) == LP_OK);
+    // "world" and "second": a run on each line
+    const double poly[] = {68, 10, 200, 10, 200, 75, 68, 75};
+    int runs[8];
+    const int n = lp_text_lasso(t, poly, 4, runs, 4);
+    CHECK(n == 2);
+    char buf[64];
+    lp_text_utf8(t, runs[0], runs[1], buf, sizeof buf);
+    CHECK_MSG(std::string(buf) == "world", buf);
+    lp_text_utf8(t, runs[2], runs[3], buf, sizeof buf);
+    CHECK_MSG(std::string(buf).find("line") != std::string::npos, buf);
+    CHECK(lp_text_lasso(t, poly, 2, runs, 4) == 0);
+    lp_text_close(t);
+    lp_page_close(pg);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

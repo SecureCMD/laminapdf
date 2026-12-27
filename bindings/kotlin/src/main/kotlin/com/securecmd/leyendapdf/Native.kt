@@ -120,6 +120,12 @@ internal object Native {
     ): ByteArray
     @JvmStatic external fun documentSetInkStyle(handle: Long, page: Int, id: ByteArray, style: FloatArray, blend: Int)
     @JvmStatic external fun documentDeleteAnnot(handle: Long, page: Int, id: ByteArray)
+    @JvmStatic external fun documentTransformAnnots(handle: Long, page: Int, ids: Array<ByteArray>, matrix: DoubleArray)
+    @JvmStatic external fun documentRestyleAnnots(
+        handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,
+    )
+    @JvmStatic external fun pageAnnotsLasso(handle: Long, polygon: DoubleArray, fraction: Double): IntArray
+    @JvmStatic external fun textLasso(handle: Long, polygon: DoubleArray): IntArray
     @JvmStatic external fun documentAddMarkup(
         handle: Long, page: Int, ints: IntArray, quads: DoubleArray, points: FloatArray, rect: DoubleArray,
         floats: FloatArray, text: ByteArray?, contents: ByteArray?, author: ByteArray?,

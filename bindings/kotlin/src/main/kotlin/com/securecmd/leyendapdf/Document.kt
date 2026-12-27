@@ -673,6 +673,36 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Moves, resizes or turns the annotations [ids] of [page] by [matrix] (page units to page units, as
+     * [a, b, c, d, e, f]), one undo step for all of them. Ink is drawn again from its moved points, its width scaled
+     * with the area; other kinds keep their appearance, carried along, and their geometry is moved with it.
+     */
+    fun transformAnnotations(page: Int, ids: List<String>, matrix: DoubleArray) {
+        require(matrix.size == 6) { "matrix needs 6 values" }
+        val i = Array(ids.size) { ids[it].cString() }
+        withHandle { Native.documentTransformAnnots(it, page, i, matrix) }
+    }
+
+    /**
+     * Recolours, changes the [width] (page units) or the [opacity] (0-1) of the ink annotations [ids] of [page], one
+     * undo step for all of them; what is null stays as it is. Throws [LeyendaException] with [Status.UNSUPPORTED],
+     * changing nothing, when one is not ink.
+     */
+    fun restyleAnnotations(
+        page: Int,
+        ids: List<String>,
+        color: Rgb? = null,
+        width: Float? = null,
+        opacity: Float? = null,
+    ) {
+        val what = (if (color != null) 1 else 0) or (if (width != null) 2 else 0) or (if (opacity != null) 4 else 0)
+        if (what == 0) throw LeyendaException(Status.ARGUMENT, "nothing to restyle")
+        val c = color?.let { floatArrayOf(it.r, it.g, it.b) } ?: FloatArray(3)
+        val i = Array(ids.size) { ids[it].cString() }
+        withHandle { Native.documentRestyleAnnots(it, page, i, what, c, width ?: 0f, opacity ?: 0f) }
+    }
+
+    /**
      * Removes the annotation [id] ([Annotation.name]), with its popup, from [page]. Throws [LeyendaException]
      * with [Status.ARGUMENT] when the page has no annotation with that id.
      */

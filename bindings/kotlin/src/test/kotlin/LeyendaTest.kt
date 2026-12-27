@@ -2254,6 +2254,38 @@ private fun testSaveCopy(ctx: Context, dir: File) {
 
 private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
 
+private fun testAnnotationGeometry(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))),
+            InkStyle(Rgb(1f, 0f, 0f), width = 4f))
+        doc.loadPage(0).use { page ->
+            check(page.lassoAnnotations(doubleArrayOf(50.0, 350.0, 550.0, 350.0, 550.0, 450.0, 50.0, 450.0)) == listOf(0),
+                "lasso around the ink")
+            check(page.lassoAnnotations(doubleArrayOf(0.0, 0.0, 10.0, 0.0, 10.0, 10.0)).isEmpty(), "lasso far away")
+        }
+        val r0 = annotsOf(doc, 0)[0]
+        doc.transformAnnotations(0, listOf(id), doubleArrayOf(1.0, 0.0, 0.0, 1.0, 5.0, -10.0))
+        val r1 = annotsOf(doc, 0)[0]
+        check(Math.abs(r1.x0 - r0.x0 - 5) < 0.01 && Math.abs(r1.y0 - r0.y0 + 10) < 0.01 &&
+            Math.abs(r1.x1 - r0.x1 - 5) < 0.01 && Math.abs(r1.y1 - r0.y1 + 10) < 0.01, "moved: $r1 from $r0")
+        doc.undo()
+        check(annotsOf(doc, 0)[0].let { it.x0 == r0.x0 && it.y1 == r0.y1 }, "move undone")
+        doc.restyleAnnotations(0, listOf(id), color = Rgb(0f, 0f, 1f), width = 8f)
+        val r2 = annotsOf(doc, 0)[0]
+        check(r2.color == Rgb(0f, 0f, 1f) && r2.y1 - r2.y0 > r0.y1 - r0.y0, "restyled: $r2")
+        expectStatus(Status.ARGUMENT, "restyle nothing") { doc.restyleAnnotations(0, listOf(id)) }
+        val line = doc.addMarkup(0, Markup.of(MarkupKind.LINE).copy(points = floatArrayOf(10f, 10f, 90f, 90f)))
+        expectStatus(Status.UNSUPPORTED, "restyle a line") { doc.restyleAnnotations(0, listOf(id, line), opacity = 0.5f) }
+    }
+    ctx.open(samplePdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.box
+            val runs = page.text().use { it.lasso(doubleArrayOf(b.x0, b.y0, b.x1, b.y0, b.x1, b.y1, b.x0, b.y1)) }
+            check(runs.isNotEmpty(), "text lasso over the page")
+        }
+    }
+}
+
 private fun testMarkup(ctx: Context) {
     // Defaults per kind.
     check(Markup.of(MarkupKind.HIGHLIGHT).color == Rgb(1f, 0.9f, 0.2f) && Markup.of(MarkupKind.HIGHLIGHT).width == 1f,
@@ -2535,6 +2567,7 @@ fun main(args: Array<String>) {
             testEditing(ctx, dir)
             testSaveCopy(ctx, dir)
             testCleanScan(ctx, dir)
+            testAnnotationGeometry(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

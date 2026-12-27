@@ -576,7 +576,14 @@ private:
     void emitFill(const DL& d, const Cmd& c, const Mat& M) {
         PathData pd = pathOf(d, c, M, 1.f);
         if (thinFull_ && thinFill(pd, M)) return;
-        emitFillRaw(pd.verbs, pd.nv, pd.pts, M);
+        // The box holds every point, control points too (so every flattened one), unless it was clamped.
+        const bool clamped = c.bb[0] == -32768 || c.bb[1] == -32768 || c.bb[2] == 32767 || c.bb[3] == 32767;
+        emitFillRaw(pd.verbs, pd.nv, pd.pts, M, !clamped && validBox(d.box(c)) && insideWidth(xfBox(M, d.box(c))));
+    }
+
+    // A device box well inside the band's width, where line() would clip nothing.
+    bool insideWidth(const DevBox& b) const {
+        return b.x0 >= 1.f && b.x1 <= float(W_) - 1.f && std::isfinite(b.y0) && std::isfinite(b.y1);
     }
 
     // A fill of a few straight edges, thinner than a pixel across one of the pixel axes and a few pixels long
@@ -809,17 +816,27 @@ private:
         }
     }
 
-    void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M) {
+    // 'inside': every point lies inside the band's width (insideWidth), so edges skip line()'s clipping.
+    void emitFillRaw(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M, bool inside = false) {
+        if (inside) emitFillEdges<true>(verbs, nv, pts, M);
+        else emitFillEdges<false>(verbs, nv, pts, M);
+    }
+    template <bool kInside>
+    void emitFillEdges(const uint8_t* verbs, uint32_t nv, const float* pts, const Mat& M) {
         Pt start{0, 0}, cur{0, 0};
         bool open = false;
+        auto edge = [this](float x0, float y0, float x1, float y1) {
+            if constexpr (kInside) lineRaw(x0, y0, x1, y1);
+            else line(x0, y0, x1, y1);
+        };
         auto closeSub = [&] {
-            if (open && (cur.x != start.x || cur.y != start.y)) line(cur.x, cur.y, start.x, start.y);
+            if (open && (cur.x != start.x || cur.y != start.y)) edge(cur.x, cur.y, start.x, start.y);
             cur = start;
         };
         walkRaw(
             verbs, nv, pts, M, 0,
             [&](Pt p) { closeSub(); start = cur = p; open = true; },
-            [&](Pt p) { line(cur.x, cur.y, p.x, p.y); cur = p; },
+            [&](Pt p) { edge(cur.x, cur.y, p.x, p.y); cur = p; },
             [&] { closeSub(); });
         closeSub();
     }
@@ -1209,6 +1226,14 @@ private:
     bool wholeBlock() const { return Y0_ == blockY0() && Y1_ == blockY1(); }
     // Emits through 'emit' over the band's whole block, totalling crossings and stroke length without
     // accumulating; returns whether the outline is dense there (meaningful for kDenseMinVerbs verbs or more).
+    // A guess (it only orders the passes): more verbs than twice the device pixels of the path's box.
+    bool likelyDense(const DL& d, const Cmd& c, const Mat& M) const {
+        if (!validBox(d.box(c))) return false;
+        const DevBox b = xfBox(M, d.box(c));
+        const double area = std::max(1.0, double(b.x1 - b.x0)) * std::max(1.0, double(b.y1 - b.y0));
+        return double(c.b) >= 2.0 * area;
+    }
+
     template <class F>
     bool measure(F&& emit) {
         const int y0 = Y0_, y1 = Y1_, h = H_, r0 = rmin_, r1 = rmax_;
@@ -1287,7 +1312,19 @@ private:
                 subAlpha_ = alpha;
                 wideOp_ = true;
             }
-            if (wholeBlock()) {
+            // A line likely dense is measured first (a pass that accumulates nothing), so that a dense one is not
+            // also drawn widened only to be thrown away; the decision is the same either way.
+            const bool tryDense = wholeBlock() && wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
+                                  W_ < (1 << (30 - kDenseShift)) && likelyDense(d, c, M) &&
+                                  measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+            if (tryDense) {
+                discard();
+                startCapture(c.b, kStore);
+                hw = wdev * 0.5f * vpx_;
+                sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
+                if (!thinFull_) alpha /= wdev;
+                emitStroke(d, c, M, hw, ss, dash, phase);
+            } else if (wholeBlock()) {
                 startCapture(c.b);
                 emitStroke(d, c, M, hw, ss, dash, phase);
                 if (wdev > 0.f && wdev < 1.f && captureDense()) {
@@ -1411,7 +1448,8 @@ private:
                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
-                    if (!glyphCell(g, G, frob)) emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
+                    if (!glyphCell(g, G, frob))
+                        emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, insideWidth(xfBox(G, g.bbox)));
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };

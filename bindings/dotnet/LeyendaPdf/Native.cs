@@ -539,6 +539,24 @@ internal struct LinesOptionsNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct HandwritingOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public IntPtr cancel;
+    public int all_pages;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct WritingRegionNative
+{
+    public uint size;
+    public double x0, y0, x1, y1;
+    public int handwritten;
+    public float confidence;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct LineNative
 {
     public uint size;
@@ -1109,6 +1127,12 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_page_lines(PageHandle page, ref LinesOptionsNative options, out IntPtr lines);
     [LibraryImport(Lib)] internal static partial Status lp_grey_lines(byte* grey, int width, int height, nuint stride, out IntPtr lines);
     [LibraryImport(Lib)] internal static partial void lp_lines_close(IntPtr lines);
+    [LibraryImport(Lib)] internal static partial void lp_handwriting_options_init(ref HandwritingOptionsNative options);
+    [LibraryImport(Lib)] internal static partial void lp_writing_region_init(ref WritingRegionNative region);
+    [LibraryImport(Lib)] internal static partial Status lp_page_handwriting(PageHandle page, ref HandwritingOptionsNative options, out IntPtr regions);
+    [LibraryImport(Lib)] internal static partial void lp_handwriting_close(IntPtr regions);
+    [LibraryImport(Lib)] internal static partial int lp_handwriting_count(IntPtr regions);
+    [LibraryImport(Lib)] internal static partial Status lp_handwriting_get(IntPtr regions, int index, ref WritingRegionNative region);
     [LibraryImport(Lib)] internal static partial int lp_lines_count(IntPtr lines);
     [LibraryImport(Lib)] internal static partial int lp_lines_word_count(IntPtr lines);
     [LibraryImport(Lib)] internal static partial void lp_line_init(ref LineNative line);
@@ -1412,6 +1436,8 @@ internal static unsafe partial class Native
         Probe<OcrInfoNative>(&lp_ocr_info_init, nameof(OcrInfoNative), bad);
         Probe<CleanScanOptionsNative>(&lp_clean_scan_options_init, nameof(CleanScanOptionsNative), bad);
         Probe<LinesOptionsNative>(&lp_lines_options_init, nameof(LinesOptionsNative), bad);
+        Probe<HandwritingOptionsNative>(&lp_handwriting_options_init, nameof(HandwritingOptionsNative), bad);
+        Probe<WritingRegionNative>(&lp_writing_region_init, nameof(WritingRegionNative), bad);
         Probe<LineNative>(&lp_line_init, nameof(LineNative), bad);
         Probe<LineWordNative>(&lp_line_word_init, nameof(LineWordNative), bad);
         Probe<ObjectInfoNative>(&lp_object_info_init, nameof(ObjectInfoNative), bad);

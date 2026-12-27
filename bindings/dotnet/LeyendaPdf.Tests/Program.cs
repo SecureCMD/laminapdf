@@ -1150,6 +1150,57 @@ else
     Throws<LeyendaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
 }
 
+// ---- handwriting
+{
+    // joined-up writing: words of loops (a prolate cycloid) whose heights and baseline wander
+    uint seed = 7;
+    double Rnd()
+    {
+        seed = unchecked(seed * 1103515245 + 12345);
+        return ((seed >> 16) & 0x7fff) / 32767.0;
+    }
+    var cursive = new System.Text.StringBuilder("0.1 0.2 0.7 RG 1 w 1 J 1 j ");
+    double x = 40;
+    for (int w = 0; w < 5; ++w)
+    {
+        int loops = 3 + (int)(Rnd() * 4);
+        double drift = (Rnd() - 0.5) * 3;
+        for (int i = 0; i <= loops * 16; ++i)
+        {
+            double t = i * 2 * Math.PI / 16, h = 5 + 3 * Math.Sin(t * 0.37 + w) + 2 * Rnd();
+            cursive.Append(string.Format(System.Globalization.CultureInfo.InvariantCulture, i == 0 ? "{0:F2} {1:F2} m " : "{0:F2} {1:F2} l ",
+                x + 1.1 * t - 2.2 * Math.Sin(t), 150 + drift * t / (loops * 6.28) + h * 0.5 * (1 - Math.Cos(t))));
+        }
+        cursive.Append("S ");
+        x += 1.1 * loops * 6.28 + 9;
+    }
+    // print in a Type 3 font of stroked letter shapes (drawn without substitute fonts)
+    string lower = string.Join(" ", "abcdefghijklmnopqrstuvwxyz".Select(ch => "bdfhklt".Contains(ch) ? "/t" : "/x"));
+    string font = "/F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] " +
+                  "/CharProcs << /x 5 0 R /t 6 0 R /sp 7 0 R >> /Encoding << /Type /Encoding /Differences [32 /sp 65 " +
+                  string.Join(" ", Enumerable.Repeat("/t", 26)) + $" 97 {lower}] >> /FirstChar 32 /LastChar 122 " +
+                  $"/Widths [{string.Join(" ", Enumerable.Range(32, 91).Select(c => c == 32 ? "280" : "560"))}] >>";
+    string text = "BT /F1 12 Tf 40 250 Td (The quick brown fox jumps) Tj 0 -20 Td (over the lazy dog again) Tj " +
+                  "0 -20 Td (and runs into the woods) Tj ET";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << {font} >> >> >>",
+        Strm("", $"{text} {cursive}"),
+        Strm("", "560 0 0 0 480 520 d1 60 0 70 520 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        Strm("", "560 0 0 0 480 720 d1 60 0 70 720 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        Strm("", "280 0 d0"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    Check(page.Handwriting().Count == 0);
+    var regions = page.Handwriting(resolution: 3, allPages: true);
+    Check(regions.Any(r => !r.Handwritten && Math.Abs((r.Rect.Y0 + r.Rect.Y1) / 2 - 254) < 6));
+    // the printed rows span y 208 to 262
+    Check(!regions.Any(r => r.Handwritten && r.Rect.Y1 > 208 && r.Rect.Y0 < 262));
+    Check(regions.All(r => r.Rect.X0 <= r.Rect.X1 && r.Rect.Y0 <= r.Rect.Y1 && r.Confidence >= 0.5f && r.Confidence <= 1));
+    Check(Throws<LeyendaException>(() => page.Handwriting(resolution: -1))?.Status == Status.Argument);
+}
+
 // ---- text lines of images
 {
     using var doc = PdfDocument.Open(ctx, Build([

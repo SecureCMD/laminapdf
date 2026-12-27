@@ -1394,6 +1394,54 @@ private fun testDiff(ctx: Context) {
     }
 }
 
+private fun testHandwriting(ctx: Context) {
+    // joined-up writing: words of loops (a prolate cycloid) whose heights and baseline wander
+    var seed = 7
+    fun rnd(): Double {
+        seed = seed * 1103515245 + 12345
+        return ((seed ushr 16) and 0x7fff) / 32767.0
+    }
+    val cursive = StringBuilder("0.1 0.2 0.7 RG 1 w 1 J 1 j ")
+    var x = 40.0
+    for (w in 0 until 5) {
+        val loops = 3 + (rnd() * 4).toInt()
+        val drift = (rnd() - 0.5) * 3
+        for (i in 0..loops * 16) {
+            val t = i * 2 * Math.PI / 16
+            val h = 5 + 3 * Math.sin(t * 0.37 + w) + 2 * rnd()
+            cursive.append(String.format(java.util.Locale.ROOT, if (i == 0) "%.2f %.2f m " else "%.2f %.2f l ",
+                x + 1.1 * t - 2.2 * Math.sin(t), 150 + drift * t / (loops * 6.28) + h * 0.5 * (1 - Math.cos(t))))
+        }
+        cursive.append("S ")
+        x += 1.1 * loops * 6.28 + 9
+    }
+    // print in a Type 3 font of stroked letter shapes (drawn without substitute fonts)
+    val lower = "abcdefghijklmnopqrstuvwxyz".map { if (it in "bdfhklt") "/t" else "/x" }.joinToString(" ")
+    val font = "/F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] " +
+        "/CharProcs << /x 5 0 R /t 6 0 R /sp 7 0 R >> /Encoding << /Type /Encoding /Differences [32 /sp 65 " +
+        List(26) { "/t" }.joinToString(" ") + " 97 $lower] >> /FirstChar 32 /LastChar 122 " +
+        "/Widths [${(32..122).joinToString(" ") { if (it == 32) "280" else "560" }}] >>"
+    val glyphs = listOf<Any>(
+        stream("", "560 0 0 0 480 520 d1 60 0 70 520 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        stream("", "560 0 0 0 480 720 d1 60 0 70 720 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        stream("", "280 0 d0"),
+    )
+    val text = "BT /F1 12 Tf 40 250 Td (The quick brown fox jumps) Tj 0 -20 Td (over the lazy dog again) Tj " +
+        "0 -20 Td (and runs into the woods) Tj ET"
+    ctx.open(pages(listOf("$text $cursive"), "/Font << $font >>", glyphs)).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.handwriting().isEmpty(), "handwriting: none on a page that is not a scan")
+            val r = page.handwriting(resolution = 3.0, allPages = true)
+            check(r.any { !it.handwritten && Math.abs((it.rect.y0 + it.rect.y1) / 2 - 254) < 6 }, "print found: $r")
+            // the printed rows span y 208 to 262
+            check(r.none { it.handwritten && it.rect.y1 > 208 && it.rect.y0 < 262 }, "no handwriting over print: $r")
+            check(r.all { it.rect.x0 <= it.rect.x1 && it.rect.y0 <= it.rect.y1 && it.confidence in 0.5f..1f },
+                "handwriting regions well-formed: $r")
+            expectStatus(Status.ARGUMENT, "handwriting: bad resolution") { page.handwriting(resolution = -1.0) }
+        }
+    }
+}
+
 private fun testImageTextLines(ctx: Context) {
     ctx.open(pages(listOf("1 0 0 rg 0 0 300 400 re f"), "")).use { doc ->
         doc.loadPage(0).use { page ->
@@ -2671,6 +2719,7 @@ fun main(args: Array<String>) {
             testDisplayProfile(ctx)
             testDiff(ctx)
             testImageTextLines(ctx)
+            testHandwriting(ctx)
             testLoader(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)

@@ -137,6 +137,12 @@ public readonly record struct DiffRegion(double X0, double Y0, double X1, double
 public sealed record PageDiff(int Width, int Height, double Resolution, double X0, double Y1, double Dx, double Dy,
                               long Pixels, IReadOnlyList<DiffRegion> Regions, byte[] Mask);
 
+/// <summary>A region of ink on a page (<see cref="PdfPage.Handwriting"/>).</summary>
+/// <param name="Rect">Page units.</param>
+/// <param name="Handwritten">Handwritten; false: printed.</param>
+/// <param name="Confidence">0.5 to 1.</param>
+public readonly record struct WritingRegion(PageRect Rect, bool Handwritten, float Confidence);
+
 /// <summary>A line of text found in an image (<see cref="ImageTextLines"/>).</summary>
 /// <param name="Quad">Its ink, the bottom along the lowest descender, turned with the line.</param>
 /// <param name="Box">The box of its ink.</param>

@@ -228,6 +228,7 @@ internal object Native {
     @JvmStatic external fun pageObjectAt(handle: Long, x: Double, y: Double, tolerance: Double, ints: IntArray, doubles: DoubleArray, strings: Array<String?>)
     @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)
     @JvmStatic external fun pageLines(handle: Long, region: DoubleArray, resolution: Double, cancel: Long): Long
+    @JvmStatic external fun pageHandwriting(handle: Long, resolution: Double, allPages: Boolean, cancel: Long): DoubleArray
     @JvmStatic external fun greyLines(grey: ByteArray, width: Int, height: Int, stride: Int): Long
     @JvmStatic external fun linesData(handle: Long): DoubleArray
     @JvmStatic external fun linesClose(handle: Long)

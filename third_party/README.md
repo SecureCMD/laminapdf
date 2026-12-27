@@ -31,4 +31,12 @@ of Adobe's CMap resources, Copyright 1990-2022 Adobe, BSD-3-Clause; its licence 
 `core/font/font.cpp` holds the glyph names and advance widths of the ZapfDingbats and Symbol standard fonts, as in Adobe's
 Core 14 font metrics (which may be used, copied and distributed for any purpose).
 
-Test fixtures are synthetic: generated bitmaps and hand-written PDF files.
+`core/scan/handwriting_weights.inc` holds the weights of a small classifier telling handwriting from print. They
+were trained on the [NAF dataset](https://github.com/herobd/NAF_dataset) (Community Data License Agreement -
+Permissive 1.0), on the [READ dataset Bozen](https://doi.org/10.5281/zenodo.218236) of the ICFHR 2016 handwritten text recognition
+competition (J. A. Sánchez, V. Romero, A. H. Toselli, E. Vidal; [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and on
+rendered printed pages. The weights are a result of that training; they hold none of the images.
+
+Test fixtures are synthetic (generated bitmaps and hand-written PDF files), except
+`tests/fixtures/handwriting_sample.inc`: a part of a scanned form from the NAF dataset, scaled down, under the
+Community Data License Agreement - Permissive 1.0 ([text](../tests/fixtures/CDLA-Permissive-1.0.txt)).

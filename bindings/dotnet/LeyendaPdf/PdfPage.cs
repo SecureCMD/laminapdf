@@ -273,6 +273,45 @@ public sealed class PdfPage : IDisposable
     }
 
     /// <summary>
+    /// The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin notes
+    /// and signatures on a scan. Drawn without annotations unless the page was loaded with them.
+    /// </summary>
+    /// <param name="resolution">Pixels per page unit looked at (2 = 144 dpi), at most 4096 pixels a side.</param>
+    /// <param name="allPages">Look at every page; false: only scanned pages are looked at (others have none).</param>
+    /// <param name="cancel">Stops the work early.</param>
+    /// <exception cref="LeyendaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public IReadOnlyList<WritingRegion> Handwriting(double resolution = 2, bool allPages = false, CancelToken? cancel = null)
+    {
+        HandwritingOptionsNative o = default;
+        Native.lp_handwriting_options_init(ref o);
+        o.resolution = resolution;
+        o.all_pages = allPages ? 1 : 0;
+        IntPtr h;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_handwriting(Handle, ref o, out h));
+        }
+        GC.KeepAlive(this);
+        try
+        {
+            var list = new WritingRegion[Math.Max(0, Native.lp_handwriting_count(h))];
+            for (int i = 0; i < list.Length; ++i)
+            {
+                WritingRegionNative r = default;
+                Native.lp_writing_region_init(ref r);
+                LeyendaException.Check(Native.lp_handwriting_get(h, i, ref r));
+                list[i] = new WritingRegion(new PageRect(r.x0, r.y0, r.x1, r.y1), r.handwritten != 0, r.confidence);
+            }
+            return list;
+        }
+        finally
+        {
+            Native.lp_handwriting_close(h);
+        }
+    }
+
+    /// <summary>
     /// <see cref="PdfText.SnapInk"/> against the lines of text the page shows as drawn (<see cref="ImageTextLines"/>): for
     /// scans without a text layer. <see cref="InkSnap.First"/> and <see cref="InkSnap.Count"/> are word indices of
     /// <see cref="ImageTextLines"/> at the same resolution; the quads run from the lowest descender to the tallest letter

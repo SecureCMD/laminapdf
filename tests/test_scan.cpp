@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "check.h"
+#include "scan/tinycnn.h"
+#include "fixtures/handwriting_sample.inc"
 #include "pdf_builder.h"
 
 using namespace leyenda::test;
@@ -775,6 +777,148 @@ TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {
     }
 }
 
+namespace {
+
+// Joined-up writing drawn as pen strokes: words of loops (a prolate cycloid) whose heights and baseline wander.
+std::string cursive(double x, double base, int words, unsigned seed) {
+    std::string s = "0.1 0.2 0.7 RG 1 w 1 J 1 j ";
+    auto rnd = [&seed]() { seed = seed * 1103515245u + 12345u; return double((seed >> 16) & 0x7fff) / 32767.0; };
+    char buf[64];
+    for (int w = 0; w < words; ++w) {
+        const int loops = 3 + int(rnd() * 4);
+        const double drift = (rnd() - 0.5) * 3;
+        for (int i = 0; i <= loops * 16; ++i) {
+            const double t = i * 2 * 3.14159265 / 16;
+            const double hgt = 5 + 3 * std::sin(t * 0.37 + w) + 2 * rnd();
+            const double px = x + 1.1 * t - 2.2 * std::sin(t), py = base + drift * t / (loops * 6.28) + hgt * 0.5 * (1 - std::cos(t));
+            std::snprintf(buf, sizeof buf, i ? "%.2f %.2f l " : "%.2f %.2f m ", px, py);
+            s += buf;
+        }
+        s += "S ";
+        x += 1.1 * loops * 6.28 + 9;
+    }
+    return s;
+}
+
+// A signature: a loose scrawl of big loops.
+std::string signature(double x, double y) {
+    std::string s = "0.1 0.2 0.7 RG 1.2 w ";
+    char buf[64];
+    for (int i = 0; i <= 140; ++i) {
+        const double t = i * 0.09;
+        const double px = x + 7 * t + 9 * std::cos(2.3 * t), py = y + 14 * std::sin(1.7 * t) * std::exp(-0.05 * t);
+        std::snprintf(buf, sizeof buf, i ? "%.2f %.2f l " : "%.2f %.2f m ", px, py);
+        s += buf;
+    }
+    return s + "S ";
+}
+
+}  // namespace
+
+// A scanned form showing printed labels and handwriting beside them: 430 x 70 pixels at 150 dpi.
+std::string handwritingSamplePage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 206.4 33.6] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 206.4 0 0 33.6 0 0 cm /Im0 Do Q"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width 430 /Height 70 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                    "/Filter /DCTDecode",
+                    std::string(reinterpret_cast<const char*>(kHandwritingSample), sizeof kHandwritingSample)));
+    return b.build();
+}
+
+TEST_CASE("handwriting: told apart from print") {
+    // real handwriting: the dates written on the form, the labels printed
+    {
+        Doc d(handwritingSamplePage());
+        if (!d.pg) { CHECK(false); return; }
+        lp_handwriting_options o;
+        lp_handwriting_options_init(&o);
+        o.resolution = 150.0 / 72;  // the image's own pixels
+        lp_handwriting* hw = nullptr;
+        CHECK(lp_page_handwriting(d.pg, &o, &hw) == LP_OK);
+        if (!hw) return;
+        // points of the image (pixels, y up): inside each date, inside each label
+        const double dates[2][2] = {{280, 50}, {280, 18}}, labels[2][2] = {{80, 40}, {80, 15}};
+        bool dateHw[2] = {}, dateP = false, labelHw = false, labelP = false;
+        std::string all;
+        for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+            lp_writing_region r;
+            lp_writing_region_init(&r);
+            CHECK(lp_handwriting_get(hw, i, &r) == LP_OK);
+            all += std::to_string(r.x0) + "," + std::to_string(r.y0) + "," + std::to_string(r.x1) + "," + std::to_string(r.y1) +
+                   (r.handwritten ? " H " : " P ") + std::to_string(r.confidence) + "\n";
+            CHECK(r.confidence >= 0.5f && r.confidence <= 1.0f);
+            CHECK(r.x0 <= r.x1 && r.y0 <= r.y1);
+            auto holds = [&](const double* pt) {
+                const double x = pt[0] * 72 / 150, y = pt[1] * 72 / 150;
+                return x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1;
+            };
+            for (int k = 0; k < 2; ++k) {
+                if (holds(dates[k])) (r.handwritten ? dateHw[k] : dateP) = true;
+                if (holds(labels[k])) (r.handwritten ? labelHw : labelP) = true;
+            }
+        }
+        CHECK_MSG(dateHw[0] && dateHw[1] && !dateP, all);
+        CHECK_MSG(labelP && !labelHw, all);
+        lp_writing_region r;
+        lp_writing_region_init(&r);
+        CHECK(lp_handwriting_get(hw, -1, &r) == LP_ERR_ARGUMENT);
+        lp_handwriting_close(hw);
+    }
+    // drawn print, scanned in grey at 3 px/unit: printed, with pen strokes on the page not taken for print
+    const std::string drawn = page(std::string(kThree) + " " + cursive(40, 150, 5, 7) + cursive(40, 120, 4, 11) + signature(250, 50));
+    int gw = 0, gh = 0;
+    const std::vector<uint8_t> g = grey(drawn, 3, gw, gh);
+    Doc d(imagePage(g, gw, gh));
+    if (!d.pg) { CHECK(false); return; }
+    lp_handwriting* hw = nullptr;
+    lp_handwriting_options o;
+    lp_handwriting_options_init(&o);
+    o.resolution = 3;
+    CHECK(lp_page_handwriting(d.pg, &o, &hw) == LP_OK);
+    if (!hw) return;
+    bool printed[3] = {}, wrong = false;
+    std::string all;
+    lp_writing_region r;
+    for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+        lp_writing_region_init(&r);
+        CHECK(lp_handwriting_get(hw, i, &r) == LP_OK);
+        all += std::to_string(r.x0) + "," + std::to_string(r.y0) + "," + std::to_string(r.x1) + "," + std::to_string(r.y1) +
+               (r.handwritten ? " H " : " P ") + std::to_string(r.confidence) + "\n";
+        CHECK(r.confidence >= 0.5f && r.confidence <= 1.0f);
+        const double my = 0.5 * (r.y0 + r.y1);
+        for (int k = 0; k < 3; ++k)
+            if (std::fabs(my - (253 - 20 * k)) < 6) {
+                if (r.handwritten) wrong = true;
+                else printed[k] = true;
+            }
+    }
+    CHECK_MSG(printed[0] && printed[1] && printed[2], all);
+    CHECK_MSG(!wrong, all);
+    lp_handwriting_close(hw);
+    // a page that is not a scan has none unless asked
+    {
+        Doc v(drawn);
+        CHECK(lp_page_handwriting(v.pg, nullptr, &hw) == LP_OK);
+        CHECK(lp_handwriting_count(hw) == 0);
+        lp_handwriting_close(hw);
+    }
+    // print alone: nothing handwritten
+    const std::vector<uint8_t> g2 = grey(page(kThree), 3, gw, gh);
+    Doc p(imagePage(g2, gw, gh));
+    CHECK(lp_page_handwriting(p.pg, nullptr, &hw) == LP_OK);
+    for (int i = 0; i < lp_handwriting_count(hw); ++i) {
+        lp_handwriting_get(hw, i, &r);
+        CHECK(!r.handwritten);
+    }
+    CHECK(lp_handwriting_count(hw) == 3);
+    lp_handwriting_close(hw);
+    CHECK(lp_page_handwriting(nullptr, nullptr, &hw) == LP_ERR_ARGUMENT);
+}
+
 TEST_CASE("lines: ink that fits the lines of an image of text") {
     Doc d(page(kThree));
     lp_lines_options lo;
@@ -838,4 +982,37 @@ TEST_CASE("lines: ink that fits the lines of an image of text") {
     CHECK_EQ(lp_snap_ink_lines(gl, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
     CHECK(s.kind == LP_MARKUP_UNDERLINE && s.first == 1 && s.count == 1);
     lp_lines_close(gl);
+}
+
+TEST_CASE("scan: the small network's gradients match finite differences") {
+    using leyenda::scan::TinyCnn;
+    // weights and an input from a fixed sequence; every weight compared at a few hundred spots
+    uint32_t seed = 12345;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return float(seed >> 8) / float(1u << 24) - 0.5f;
+    };
+    std::vector<float> w(TinyCnn::kParams), in(TinyCnn::kIn * TinyCnn::kIn);
+    for (float& v : w) v = 0.4f * rnd();
+    for (float& v : in) v = rnd() + 0.5f;
+    TinyCnn::Trace t;
+    const float out = TinyCnn::forward(w.data(), in.data(), &t);
+    CHECK(std::isfinite(out));
+    CHECK(std::fabs(out - TinyCnn::forward(w.data(), in.data())) < 1e-6f);
+    std::vector<float> g(w.size(), 0.f);
+    TinyCnn::backward(w.data(), t, 1.f, g.data());
+    int bad = 0, tried = 0;
+    for (size_t i = 0; i < w.size(); i += 1 + w.size() / 400) {
+        const float keep = w[i], e = 1e-2f;
+        w[i] = keep + e;
+        const double up = TinyCnn::forward(w.data(), in.data());
+        w[i] = keep - e;
+        const double dn = TinyCnn::forward(w.data(), in.data());
+        w[i] = keep;
+        const double num = (up - dn) / (2 * e);
+        ++tried;
+        if (std::fabs(num - g[i]) > 2e-3 + 0.05 * std::fabs(num)) ++bad;  // ReLU and pooling kinks may land in between
+    }
+    CHECK(tried > 300);
+    CHECK(bad <= tried / 50);
 }

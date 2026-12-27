@@ -78,6 +78,7 @@ private:
     std::shared_ptr<const std::vector<uint8_t>> data_;  // font program bytes (must outlive the face)
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
+    bool standardName_ = false;  // a standard 14 font's name or a common alias: its substitute is not stretched
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
     const struct BuiltinEncoding* builtin_ = nullptr;  // ZapfDingbats or Symbol without its program

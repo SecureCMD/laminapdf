@@ -566,7 +566,7 @@ TEST_CASE("render: glyphs smaller than a pixel keep their ink wherever they fall
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
     const std::string res =
-        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /SansTest /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
     auto inkIn = [](const Rendered& r, int x0, int y0, int x1, int y1) {
         int n = 0;
         for (int y = y0; y < y1; ++y)
@@ -2403,6 +2403,32 @@ TEST_CASE("render: a number run into other characters is one bad token, which dr
             for (int x = 0; x < 100; ++x) stray += R(r.at(x, y)) < 128;
         CHECK(stray == 0);
     }
+}
+
+TEST_CASE("render: substitutes for standard fonts keep their glyphs' widths, others fit /Widths") {
+    // "mmm" at 40 pt with every advance 300: ink width of the run (its last glyph shows the glyph's own width).
+    auto inkWidth = [](const std::string& name, int width) {
+        std::string widths;
+        for (int i = 32; i <= 126; ++i) widths += std::to_string(width) + " ";
+        Rendered r = render(onePage("BT /F1 40 Tf 5 30 Td (mmm) Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /TrueType /BaseFont /" + name +
+                                     " /FirstChar 32 /LastChar 126 /Widths [" + widths +
+                                     "] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                                     "<< /Type /FontDescriptor /FontName /" + name +
+                                     " /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 "
+                                     "/CapHeight 700 /StemV 80 >>"}));
+        CHECK(r.ok);
+        int x0 = 100, x1 = -1;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x)
+                if (R(r.at(x, y)) < 128) x0 = std::min(x0, x), x1 = std::max(x1, x);
+        return x1 - x0;
+    };
+    const int natural = inkWidth("Helvetica", 833);  // m's own advance
+    CHECK(natural > 80);
+    for (const char* name : {"Helvetica", "Arial,Bold", "TimesNewRomanPSMT", "ABCDEF+Helvetica"})
+        CHECK(inkWidth(name, 300) > 2 * 12 + 25);  // two advances of 12 px, then a glyph of its own ~33 px
+    CHECK(inkWidth("FooSans", 300) < 2 * 12 + 22);  // fitted: half as wide at most
 }
 
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {

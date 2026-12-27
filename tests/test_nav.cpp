@@ -765,6 +765,31 @@ TEST_CASE("nav: attachments encrypted on their own unlock with their password") 
     }
 }
 
+TEST_CASE("nav: CropBox is inherited through the page tree") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 3 /MediaBox [0 0 612 792] /CropBox [72 54 540 738] >>");
+    b.add("<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>");
+    b.add("<< /Type /Page /Parent 3 0 R >>");                                // the root's crop
+    b.add("<< /Type /Page /Parent 3 0 R /CropBox [100 100 200 200] >>");     // its own
+    b.add("<< /Type /Page /Parent 3 0 R /CropBox [0 0 0 0] >>");             // unusable: the inherited one
+    for (bool all : {false, true}) {
+        Doc d(b.build());
+        CHECK(d.doc != nullptr);
+        if (!d.doc) return;
+        if (all) lp_document_complete_pages(d.doc);
+        const double want[3][4] = {{72, 54, 540, 738}, {100, 100, 200, 200}, {72, 54, 540, 738}};
+        for (int i = 0; i < 3; ++i) {
+            lp_page_box box;
+            lp_page_box_init(&box);
+            CHECK_EQ(lp_document_page_box(d.doc, i, &box), LP_OK);
+            CHECK_MSG(box.x0 == want[i][0] && box.y0 == want[i][1] && box.x1 == want[i][2] && box.y1 == want[i][3],
+                      std::to_string(i) + ": " + std::to_string(box.x0) + " " + std::to_string(box.y0) + " " +
+                          std::to_string(box.x1) + " " + std::to_string(box.y1));
+        }
+    }
+}
+
 TEST_CASE("nav: unusable page boxes fall back and are reported") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");

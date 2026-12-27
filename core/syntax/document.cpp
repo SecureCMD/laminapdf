@@ -2001,6 +2001,8 @@ struct Document::WalkState {
         const Dict* resDict;  // eager mode
         double box[4];
         int rot;
+        double crop[4];  // an inherited CropBox, when hasCrop
+        bool hasCrop;
     };
     Obj root;
     std::vector<Frame> stack;
@@ -2034,7 +2036,7 @@ void Document::loadPages() {
     walk_->root = *pagesObj;
     walkPool_ = std::make_unique<std::pmr::monotonic_buffer_resource>(size_t(16) << 20, systemPages());
     walk_->expanded.assign(xref_.size(), 0);
-    walk_->stack.push_back({*pagesObj, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    walk_->stack.push_back({*pagesObj, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0, {0, 0, 0, 0}, false});
     {
         std::pmr::memory_resource* saved = parse_;
         parse_ = &walk_->scratch;
@@ -2320,7 +2322,8 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
     Obj node = walk_->root;
     RefId res{0, 0};
     uint8_t resKind = 0;
-    double m[4] = {0, 0, 612, 792};
+    double m[4] = {0, 0, 612, 792}, crop[4] = {0, 0, 0, 0};
+    bool hasCrop = false;
     int rot = 0;
     size_t skip = i;
     std::vector<uint32_t> path;
@@ -2359,6 +2362,13 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
             if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, self.num);
         };
         readBox("MediaBox", m);
+        if (d->get("CropBox")) {  // inherited like MediaBox
+            double c[4];
+            memcpy(c, crop, sizeof(c));
+            readBox("CropBox", c);
+            hasCrop = hasCrop || memcmp(c, crop, sizeof(c)) != 0;
+            memcpy(crop, c, sizeof(c));
+        }
         if (d->get("Rotate")) rot = toInt(scratchResolve(*d->get("Rotate")).num());
         const Obj* kids = d->get("Kids");
         const Obj k = kids ? scratchResolve(*kids) : Obj();
@@ -2402,8 +2412,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
         const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
         if (!isPage || skip != 0) return false;
         double box[4];
-        memcpy(box, m, sizeof(m));
-        readBox("CropBox", box);
+        memcpy(box, hasCrop ? crop : m, sizeof(m));
         if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, self.num);
         out.page = self;
         out.res = res;
@@ -2426,7 +2435,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
 void Document::walkPagesEager(const Obj& root) {
     WalkState w;
     w.expanded.assign(xref_.size(), 0);
-    w.stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    w.stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0, {0, 0, 0, 0}, false});
     walkRun(w, false, SIZE_MAX);
 }
 
@@ -2519,6 +2528,16 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
             if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, boxKey);
         };
         readBox("MediaBox", m);
+        // CropBox is inherited like MediaBox (ISO 32000-1 table 30).
+        double crop[4] = {f.crop[0], f.crop[1], f.crop[2], f.crop[3]};
+        bool hasCrop = f.hasCrop;
+        if (d->get("CropBox")) {
+            double c[4];
+            memcpy(c, crop, sizeof(c));
+            readBox("CropBox", c);
+            hasCrop = hasCrop || memcmp(c, crop, sizeof(c)) != 0;  // unchanged: unusable, noted
+            memcpy(crop, c, sizeof(c));
+        }
         int rot = f.rot;
         if (d->get("Rotate")) rot = toInt(get(d, "Rotate").num());
         const Obj* kids = d->get("Kids");
@@ -2537,14 +2556,15 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
                 continue;
             }
             const auto& v = k.a->v;
-            for (size_t i = v.size(); i-- > 0;) stack.push_back({v[i], res, resKind, resDict, {m[0], m[1], m[2], m[3]}, rot});
+            for (size_t i = v.size(); i-- > 0;)
+                stack.push_back({v[i], res, resKind, resDict, {m[0], m[1], m[2], m[3]}, rot,
+                                 {crop[0], crop[1], crop[2], crop[3]}, hasCrop});
         } else {
             const bool isPage =
                 typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
             if (isPage) {
                 double box[4];
-                memcpy(box, m, sizeof(m));
-                readBox("CropBox", box);
+                memcpy(box, hasCrop ? crop : m, sizeof(m));
                 if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, boxKey);
                 if (lazy) {
                     PageEntry e;

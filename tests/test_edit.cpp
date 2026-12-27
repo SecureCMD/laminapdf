@@ -2714,3 +2714,223 @@ TEST_CASE("edit: handwritten notes made searchable") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A page with two lines of 20-unit text (baselines at 80 and 50; every character 10 wide) and a line turned upright
+// at x = 250.
+std::string snapPage() {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
+    b.add(streamObj("", "BT /F 20 Tf 10 80 Td (Hello brave world) Tj ET BT /F 20 Tf 10 50 Td (second line here) Tj ET "
+                        "BT /F 20 Tf 0 1 -1 0 250 20 Tm (upright) Tj ET"));
+    std::string w = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [";
+    for (int c = 32; c <= 126; ++c) w += " 500";
+    b.add(w + " ] >>");
+    return b.build();
+}
+
+// A shaky stroke from (x0, y0) to (x1, y1): 'n' points with a deterministic wobble across it.
+std::vector<float> shaky(double x0, double y0, double x1, double y1, double wobble, int n = 40, double waves = 0) {
+    std::vector<float> p;
+    const double len = std::hypot(x1 - x0, y1 - y0), nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+    for (int i = 0; i < n; ++i) {
+        const double t = double(i) / (n - 1);
+        const double off = waves > 0 ? wobble * std::sin(t * waves * 2 * 3.14159265358979) : wobble * std::sin(i * 2.3) * 0.5;
+        p.push_back(float(x0 + t * (x1 - x0) + off * nx));
+        p.push_back(float(y0 + t * (y1 - y0) + off * ny));
+    }
+    return p;
+}
+
+std::string snapped(lp_text* t, const std::vector<float>& p, const lp_ink_snap_options* o, int* kind) {
+    lp_ink_snap s;
+    lp_ink_snap_init(&s);
+    *kind = -1;
+    if (lp_snap_ink_text(t, p.data(), int(p.size() / 2), o, &s) != LP_OK) return "(error)";
+    *kind = s.kind;
+    if (!s.kind) return "";
+    char buf[64];
+    lp_text_utf8(t, s.first, s.count, buf, sizeof buf);
+    return buf;
+}
+
+}  // namespace
+
+TEST_CASE("edit: ink that fits the text") {
+    const std::string pdf = snapPage();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    lp_page* pg = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &pg) == LP_OK);
+    lp_text* t = nullptr;
+    CHECK(lp_page_text(pg, &t) == LP_OK);
+    if (!t) return;
+    int kind = 0;
+    // A shaky underline under "brave", running a little into "world": the whole of brave, none of world.
+    std::string got = snapped(t, shaky(72, 77.5, 135, 78.5, 1.2), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_UNDERLINE && got == "brave", got);
+    // Drawn the other way round, slightly crooked: the same.
+    got = snapped(t, shaky(135, 79, 72, 76.5, 1.2), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_UNDERLINE && got == "brave", got);
+    // Through the middle of "world": struck out.
+    got = snapped(t, shaky(132, 86, 178, 86.5, 1), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_STRIKEOUT && got == "world", got);
+    // A wavy line under "Hello": squiggly.
+    got = snapped(t, shaky(12, 77, 58, 77, 1.5, 80, 7), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_SQUIGGLY && got == "Hello", got);
+    // A highlighter across "second", a pen as wide as the letters too.
+    lp_ink_snap_options o;
+    lp_ink_snap_options_init(&o);
+    o.tool = LP_INK_SNAP_HIGHLIGHTER;
+    got = snapped(t, shaky(12, 57, 68, 58, 1), &o, &kind);
+    CHECK_MSG(kind == LP_MARKUP_HIGHLIGHT && got == "second", got);
+    lp_ink_snap_options_init(&o);
+    o.width = 14;
+    got = snapped(t, shaky(12, 57, 68, 58, 1), &o, &kind);
+    CHECK_MSG(kind == LP_MARKUP_HIGHLIGHT && got == "second", got);
+    // Clipped to characters instead of words.
+    lp_ink_snap_options_init(&o);
+    o.by_char = 1;
+    got = snapped(t, shaky(70, 78, 92, 78, 0.6), &o, &kind);
+    CHECK_MSG(kind == LP_MARKUP_UNDERLINE && got == "bra", got);
+    got = snapped(t, shaky(70, 78, 92, 78, 0.6), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_UNDERLINE && got == "brave", got);
+    // Upright text: a stroke along it, just right of its baseline (the text's "below").
+    got = snapped(t, shaky(252, 22, 252.5, 80, 0.8), nullptr, &kind);
+    CHECK_MSG(kind == LP_MARKUP_UNDERLINE && got == "upright", got);
+    // Kept as ink: between the lines, across them, too steep, a scribble, away from any text.
+    CHECK(snapped(t, shaky(12, 66, 160, 66, 0.5), nullptr, &kind).empty() && kind == 0);
+    CHECK(snapped(t, shaky(40, 40, 40, 95, 0.5), nullptr, &kind).empty() && kind == 0);
+    CHECK(snapped(t, shaky(72, 70, 135, 90, 0.5), nullptr, &kind).empty() && kind == 0);
+    const std::vector<float> scribble = {70, 78, 130, 79, 72, 78, 131, 80, 71, 79, 129, 78};
+    CHECK(snapped(t, scribble, nullptr, &kind).empty() && kind == 0);
+    CHECK(snapped(t, shaky(20, 150, 200, 150, 0.5), nullptr, &kind).empty() && kind == 0);
+    // Bad arguments.
+    lp_ink_snap s;
+    lp_ink_snap_init(&s);
+    const float one[] = {1, 2};
+    CHECK(lp_snap_ink_text(t, one, 1, nullptr, &s) == LP_ERR_ARGUMENT);
+    CHECK(lp_snap_ink_text(nullptr, one, 1, nullptr, &s) == LP_ERR_ARGUMENT);
+    lp_ink_snap_options_init(&o);
+    o.max_angle = 95;
+    const std::vector<float> line = shaky(72, 78, 118, 78, 0.5);
+    CHECK(lp_snap_ink_text(t, line.data(), int(line.size() / 2), &o, &s) == LP_ERR_ARGUMENT);
+
+    // Into the document: the ink becomes an underline in its colour, in its place; undone back to the same ink.
+    lp_ink_style st;
+    lp_ink_style_init(&st);
+    st.color[0] = 0, st.color[1] = 0, st.color[2] = 1;
+    char before[LP_ANNOT_ID_MAX], ink[LP_ANNOT_ID_MAX], after[LP_ANNOT_ID_MAX], mk[LP_ANNOT_ID_MAX], back[LP_ANNOT_ID_MAX];
+    const float dot[] = {5, 5, 8, 8};
+    lp_ink_stroke sd{dot, nullptr, 2};
+    CHECK(lp_document_add_ink(doc, 0, &sd, 1, &st, before, sizeof before) == LP_OK);
+    lp_ink_stroke sk{line.data(), nullptr, int(line.size() / 2)};
+    CHECK(lp_document_add_ink(doc, 0, &sk, 1, &st, ink, sizeof ink) == LP_OK);
+    CHECK(lp_document_add_ink(doc, 0, &sd, 1, &st, after, sizeof after) == LP_OK);
+    lp_ink_snap_init(&s);
+    CHECK(lp_snap_ink_text(t, line.data(), int(line.size() / 2), nullptr, &s) == LP_OK);
+    CHECK(s.kind == LP_MARKUP_UNDERLINE && s.quad_count == 1 && s.margin > 0.15);
+    CHECK(lp_document_snap_ink(doc, 0, ink, &s, mk, sizeof mk) == LP_OK);
+    auto list = annots(doc, 0);
+    CHECK(list.size() == 3 && list[1].first == "Underline" && list[1].second == mk && list[2].second == after);
+    {
+        lp_page* p2 = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &p2) == LP_OK);
+        lp_annots* an = nullptr;
+        CHECK(lp_page_annots(p2, &an) == LP_OK);
+        lp_annot x;
+        lp_annot_init(&x);
+        CHECK(lp_annots_get(an, 1, &x) == LP_OK);
+        CHECK(x.quad_count == 1 && x.has_color && x.color[2] > 0.99f && x.color[0] < 0.01f);
+        CHECK(lp_annots_snapped(an, 1) == 1 && lp_annots_snapped(an, 0) == 0 && lp_annots_snapped(an, 9) == 0);
+        lp_annots_close(an);
+        lp_page_close(p2);
+    }
+    // Only a markup from ink unsnaps; kind 0 does not snap.
+    CHECK(lp_document_unsnap_ink(doc, 0, before, back, sizeof back) == LP_ERR_ARGUMENT);
+    lp_ink_snap none;
+    lp_ink_snap_init(&none);
+    CHECK(lp_document_snap_ink(doc, 0, before, &none, back, sizeof back) == LP_ERR_ARGUMENT);
+    // Saved and opened again, the ink still inside.
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-snap.pdf";
+    CHECK(lp_document_save_copy(doc, path.c_str(), 0) == LP_OK);
+    lp_document* again = nullptr;
+    CHECK(lp_document_open_file(ctx, path.c_str(), nullptr, &again) == LP_OK);
+    if (again) {
+        CHECK(lp_document_unsnap_ink(again, 0, mk, back, sizeof back) == LP_OK);
+        CHECK(std::string(back) == ink);
+        list = annots(again, 0);
+        CHECK(list.size() == 3 && list[1].first == "Ink" && list[1].second == ink);
+        lp_document_close(again);
+    }
+    // Undo takes the snap back; redo makes it again.
+    int up = -1;
+    CHECK(lp_document_undo(doc, &up) == LP_OK && up == 0);
+    list = annots(doc, 0);
+    CHECK(list.size() == 3 && list[1].first == "Ink" && list[1].second == ink);
+    CHECK(lp_document_redo(doc, &up) == LP_OK);
+    CHECK(annots(doc, 0)[1].first == "Underline");
+    CHECK(lp_document_unsnap_ink(doc, 0, mk, back, sizeof back) == LP_OK && std::string(back) == ink);
+    CHECK(annots(doc, 0)[1].first == "Ink");
+    lp_text_close(t);
+    lp_page_close(pg);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("edit: a region renders the same whatever the page box around it") {
+    // Hatching of thin lines, packed more and more tightly, on a landscape page; the same page with its media box
+    // 20 units taller. The region of the first page renders bit for bit alike on both.
+    std::string content = "0 0 0 RG 0.3 w ";
+    char buf[96];
+    for (int g = 0; g < 60; ++g) {
+        const double x0 = 40 + (g % 10) * 230, y0 = 60 + (g / 10) * 260, gap = 0.6 + 0.37 * g;
+        for (double y = y0; y < y0 + 200; y += gap) {
+            std::snprintf(buf, sizeof buf, "%.3f %.3f m %.3f %.3f l ", x0, y, x0 + 180 + g, y + 7.3);
+            content += buf;
+        }
+        content += "S ";
+    }
+    auto pageWith = [&](const char* media) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [") + media + "] /Contents 4 0 R >>");
+        b.add(streamObj("", content));
+        return b.build();
+    };
+    auto renderTop = [](const std::string& pdf, std::vector<uint32_t>& px) {
+        lp_context* ctx = nullptr;
+        lp_context_create(nullptr, &ctx);
+        lp_document* doc = nullptr;
+        lp_page* pg = nullptr;
+        bool ok = lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK &&
+                  lp_page_load(doc, 0, nullptr, &pg) == LP_OK;
+        const int w = 1200, h = 848;
+        px.assign(size_t(w) * h, 0xffffffffu);
+        if (ok) {
+            lp_bitmap bm{px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+            lp_render_params rp;
+            lp_render_params_init(&rp);
+            const double s = 1200.0 / 2384, m[6] = {s, 0, 0, -s, 0, 1684 * s};
+            std::memcpy(rp.matrix, m, sizeof m);
+            ok = lp_page_render(pg, &rp, &bm) == LP_OK;
+        }
+        lp_page_close(pg);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return ok;
+    };
+    std::vector<uint32_t> a, b;
+    CHECK(renderTop(pageWith("0 0 2384 1684"), a));
+    CHECK(renderTop(pageWith("0 0 2384 1704"), b));
+    size_t differ = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) differ += a[i] != b[i];
+    CHECK_MSG(differ == 0, std::to_string(differ) + " pixels differ");
+}

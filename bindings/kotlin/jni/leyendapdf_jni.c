@@ -1576,6 +1576,56 @@ JNIEXPORT void FN(documentTransformAnnots)(JNIEnv* env, jclass cls, jlong h, jin
     free_cstrings(v, n);
 }
 
+/* ints: kind, first, count; quads: 8 corners each, at most 16. */
+JNIEXPORT jbyteArray FN(documentSnapInk)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray ink_id,
+                                         jintArray ints, jdoubleArray quads, jdouble margin) {
+    lp_ink_snap sn;
+    jint iv[3];
+    char id[LP_ANNOT_ID_MAX];
+    const jsize nq = (*env)->GetArrayLength(env, quads);
+    lp_status s;
+    int failed = 0;
+    char* ink;
+    (void)cls;
+    if ((*env)->GetArrayLength(env, ints) != 3 || nq % 8 || nq > 16 * 8) {
+        throw_message(env, LP_ERR_ARGUMENT, "at most 16 quads");
+        return NULL;
+    }
+    ink = cstring(env, ink_id, &failed);
+    if (failed) return NULL;
+    (*env)->GetIntArrayRegion(env, ints, 0, 3, iv);
+    lp_ink_snap_init(&sn);
+    sn.kind = iv[0], sn.first = iv[1], sn.count = iv[2];
+    (*env)->GetDoubleArrayRegion(env, quads, 0, nq, (jdouble*)sn.quads);
+    sn.quad_count = nq / 8;
+    sn.margin = margin;
+    id[0] = 0;
+    s = lp_document_snap_ink(PTR(lp_document, h), (int)page, ink, &sn, id, sizeof id);
+    free(ink);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
+JNIEXPORT jbyteArray FN(documentUnsnapInk)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id) {
+    char ink[LP_ANNOT_ID_MAX];
+    lp_status s;
+    int failed = 0;
+    char* i = cstring(env, id, &failed);
+    (void)cls;
+    if (failed) return NULL;
+    ink[0] = 0;
+    s = lp_document_unsnap_ink(PTR(lp_document, h), (int)page, i, ink, sizeof ink);
+    free(i);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, ink);
+}
+
 /* quads: 8 corners per word. */
 JNIEXPORT void FN(documentSetInkText)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
                                       jobjectArray texts, jdoubleArray quads) {
@@ -3489,6 +3539,7 @@ JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
         pack_string(&p, lp_annots_layer(a, i));
         pack_int(&p, lp_annots_markup_kind(a, i));
         pack_ink_words(&p, a, i);
+        pack_int(&p, lp_annots_snapped(a, i) != 0);
     }
     if (s != LP_OK) {
         pack_free(&p);
@@ -4024,6 +4075,97 @@ JNIEXPORT jint FN(textWord)(JNIEnv* env, jclass cls, jlong h, jint index, jintAr
 
 /* 8 values per quadrilateral. */
 /* Runs as start, count pairs. */
+/* options: tool, width, max angle, by char. */
+static int ink_snap_options_in(JNIEnv* env, jdoubleArray options, lp_ink_snap_options* o) {
+    jdouble v[4];
+    if ((*env)->GetArrayLength(env, options) != 4) {
+        throw_message(env, LP_ERR_ARGUMENT, "snap options need 4 values");
+        return 0;
+    }
+    (*env)->GetDoubleArrayRegion(env, options, 0, 4, v);
+    lp_ink_snap_options_init(o);
+    o->tool = (int)v[0], o->width = v[1], o->max_angle = v[2], o->by_char = v[3] != 0;
+    return 1;
+}
+
+/* kind, first, count, quad count, margin, then 8 corners per quad. */
+static jdoubleArray ink_snap_out(JNIEnv* env, const lp_ink_snap* s) {
+    const int n = s->quad_count < 0 ? 0 : (s->quad_count > 16 ? 16 : s->quad_count);
+    jdouble v[5 + 16 * 8];
+    jdoubleArray r;
+    v[0] = s->kind, v[1] = s->first, v[2] = s->count, v[3] = n, v[4] = s->margin;
+    memcpy(v + 5, s->quads, (size_t)n * sizeof(lp_quad));
+    r = (*env)->NewDoubleArray(env, 5 + 8 * n);
+    if (r) (*env)->SetDoubleArrayRegion(env, r, 0, 5 + 8 * n, v);
+    return r;
+}
+
+/* A stroke as C floats (free it); NULL with an exception thrown when it is not x, y pairs. */
+static float* stroke_of(JNIEnv* env, jfloatArray points, int* count) {
+    const jsize n = (*env)->GetArrayLength(env, points);
+    float* p;
+    if (n < 2 || n % 2) {
+        throw_message(env, LP_ERR_ARGUMENT, "a stroke needs x, y pairs");
+        return NULL;
+    }
+    p = (float*)malloc((size_t)n * sizeof *p);
+    if (!p) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    (*env)->GetFloatArrayRegion(env, points, 0, n, p);
+    *count = (int)(n / 2);
+    return p;
+}
+
+JNIEXPORT jdoubleArray FN(textSnapInk)(JNIEnv* env, jclass cls, jlong h, jfloatArray points, jdoubleArray options) {
+    lp_ink_snap_options o;
+    lp_ink_snap out;
+    lp_status s;
+    int n = 0;
+    float* p;
+    (void)cls;
+    if (!ink_snap_options_in(env, options, &o)) return NULL;
+    p = stroke_of(env, points, &n);
+    if (!p) return NULL;
+    lp_ink_snap_init(&out);
+    s = lp_snap_ink_text(PTR(const lp_text, h), p, n, &o, &out);
+    free(p);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return ink_snap_out(env, &out);
+}
+
+JNIEXPORT jdoubleArray FN(pageSnapInkLines)(JNIEnv* env, jclass cls, jlong h, jfloatArray points,
+                                            jdoubleArray options, jdouble resolution, jlong cancel) {
+    lp_ink_snap_options o;
+    lp_lines_options lo;
+    lp_lines* l = NULL;
+    lp_ink_snap out;
+    lp_status s;
+    int n = 0;
+    float* p;
+    (void)cls;
+    if (!ink_snap_options_in(env, options, &o)) return NULL;
+    p = stroke_of(env, points, &n);
+    if (!p) return NULL;
+    lp_lines_options_init(&lo);
+    lo.resolution = resolution;
+    lo.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_lines(PTR(const lp_page, h), &lo, &l);
+    lp_ink_snap_init(&out);
+    if (s == LP_OK) s = lp_snap_ink_lines(l, p, n, &o, &out);
+    lp_lines_close(l);
+    free(p);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return ink_snap_out(env, &out);
+}
+
 JNIEXPORT jintArray FN(textLasso)(JNIEnv* env, jclass cls, jlong h, jdoubleArray polygon) {
     const lp_text* t = PTR(const lp_text, h);
     int points, n, m;

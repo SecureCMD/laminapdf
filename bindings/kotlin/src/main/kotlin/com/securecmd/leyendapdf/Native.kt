@@ -134,6 +134,14 @@ internal object Native {
     @JvmStatic external fun documentRestyleAnnots(
         handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,
     )
+    @JvmStatic external fun textSnapInk(handle: Long, points: FloatArray, options: DoubleArray): DoubleArray
+    @JvmStatic external fun pageSnapInkLines(
+        handle: Long, points: FloatArray, options: DoubleArray, resolution: Double, cancel: Long,
+    ): DoubleArray
+    @JvmStatic external fun documentSnapInk(
+        handle: Long, page: Int, inkId: ByteArray, ints: IntArray, quads: DoubleArray, margin: Double,
+    ): ByteArray
+    @JvmStatic external fun documentUnsnapInk(handle: Long, page: Int, id: ByteArray): ByteArray
     @JvmStatic external fun documentSetInkText(
         handle: Long, page: Int, id: ByteArray, texts: Array<ByteArray>, quads: DoubleArray,
     )

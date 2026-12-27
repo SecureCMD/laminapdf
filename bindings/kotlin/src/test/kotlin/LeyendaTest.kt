@@ -37,6 +37,7 @@ import com.securecmd.leyendapdf.SnapPoint
 import com.securecmd.leyendapdf.InkBlend
 import com.securecmd.leyendapdf.InkShape
 import com.securecmd.leyendapdf.InkShapeKind
+import com.securecmd.leyendapdf.InkSnap
 import com.securecmd.leyendapdf.InkStroke
 import com.securecmd.leyendapdf.InkStyle
 import com.securecmd.leyendapdf.InkWord
@@ -2325,6 +2326,34 @@ private fun testErasers(ctx: Context) {
     check(!InkStroke.isScribble(floatArrayOf(0f, 0f, 40f, 0f)), "a line is not a scribble")
 }
 
+private fun testInkSnap(ctx: Context) {
+    // every character 10 units wide: "brave" spans x 70 to 120
+    val font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [" +
+        List(95) { "500" }.joinToString(" ") + "] >>"
+    val stroke = FloatArray(48) { if (it % 2 == 0) 72f + it else 78f + (if (it / 2 % 2 == 0) 0.4f else -0.4f) }
+    ctx.open(pages(listOf("BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"), "/Font << $font >>")).use { doc ->
+        val snap: InkSnap
+        doc.loadPage(0).use { page ->
+            page.text().use { text ->
+                val s = text.snapInk(stroke)
+                check(s?.kind == MarkupKind.UNDERLINE && s.quads.size == 1, "stroke under a word: $s")
+                snap = s!!
+                check(text.string(snap.first, snap.count) == "brave", "snapped to: ${text.string(snap.first, snap.count)}")
+                check(text.snapInk(floatArrayOf(200f, 400f, 260f, 400f)) == null, "stroke far from text")
+            }
+            check(page.snapInkToImageText(floatArrayOf(200f, 400f, 260f, 400f)) == null, "no image text to snap to")
+        }
+        val ink = doc.addInk(0, listOf(InkStroke(stroke)), InkStyle(Rgb(1f, 0f, 0f), width = 1f))
+        val id = doc.snapInk(0, ink, snap)
+        val a = annotsOf(doc, 0)
+        check(a.size == 1 && a[0].type == "Underline" && a[0].name == id && a[0].snapped, "snapped markup: $a")
+        check(doc.unsnapInk(0, id) == ink, "unsnapped to the ink")
+        val b = annotsOf(doc, 0)
+        check(b.size == 1 && b[0].type == "Ink" && !b[0].snapped, "ink back: $b")
+        expectStatus(Status.ARGUMENT, "unsnap of ink") { doc.unsnapInk(0, ink) }
+    }
+}
+
 private fun testInkText(ctx: Context) {
     ctx.open(pages(listOf(""), "")).use { doc ->
         val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f))))
@@ -2703,6 +2732,7 @@ fun main(args: Array<String>) {
             testErasers(ctx)
             testInkShapes(ctx)
             testInkText(ctx)
+            testInkSnap(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

@@ -566,6 +566,8 @@ public enum RepairCode: Int, Sendable {
     case encryption = 12
     /// An object found more than once while scanning: the last one is used.
     case duplicateObject = 13
+    /// A page box ignored (not four numbers with an area), or a crop box outside the media box.
+    case pageBox = 14
     /// A code this version of the bindings does not know.
     case unknown = -1
 }
@@ -734,6 +736,8 @@ public struct Annotation: Sendable, Equatable {
     public var markupKind: MarkupKind? = nil
     /// The words read in an ink annotation (`Document.setInkText`).
     public var inkWords: [InkWord] = []
+    /// A markup made from ink by `Document.snapInk` (`Document.unsnapInk` turns it back).
+    public var snapped: Bool = false
 }
 
 /// A word read in handwriting, and where it lies.

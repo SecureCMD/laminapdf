@@ -152,6 +152,7 @@ std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
                         for (const Obj& v : q.a->v) x.inkQuads.push_back(num(doc, v, 0));
                     }
             }
+            if (const Obj* src = a->get("LPSrcInk")) x.snapped = doc.dictOf(*src) != nullptr;
             if (const Obj* il = a->get("InkList")) flat(*il, 0, flat);
             else if (const Obj* l = a->get("L")) flat(*l, 1, flat);
             else if (const Obj* vs = a->get("Vertices")) flat(*vs, 1, flat);

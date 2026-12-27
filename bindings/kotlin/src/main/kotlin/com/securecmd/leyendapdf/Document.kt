@@ -202,7 +202,10 @@ enum class RepairCode(val code: Int) {
     ENCRYPTION(12),
 
     /** An object found more than once while scanning: the last one is used. */
-    DUPLICATE_OBJECT(13);
+    DUPLICATE_OBJECT(13),
+
+    /** A page box ignored (not four numbers with an area), or a crop box outside the media box. */
+    PAGE_BOX(14);
 
     companion object {
         fun of(code: Int): RepairCode = entries.firstOrNull { it.code == code } ?: UNKNOWN
@@ -745,6 +748,31 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
             )
         }
         return id.utf8()
+    }
+
+    /**
+     * Replaces the ink annotation [inkId] of [page] with the markup of [snap] (the ink's colour and opacity), in its
+     * place among the page's annotations; the ink is kept inside it for [unsnapInk]. One undo step. Returns the
+     * markup's id.
+     */
+    fun snapInk(page: Int, inkId: String, snap: InkSnap): String {
+        require(snap.quads.size <= 16) { "at most 16 quads" }
+        val i = inkId.cString()
+        val quads = DoubleArray(8 * snap.quads.size)
+        snap.quads.forEachIndexed { k, q ->
+            doubleArrayOf(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3).copyInto(quads, 8 * k)
+        }
+        val ints = intArrayOf(snap.kind.code, snap.first, snap.count)
+        return withHandle { Native.documentSnapInk(it, page, i, ints, quads, snap.margin) }.utf8()
+    }
+
+    /**
+     * Turns the markup [id] of [page] made by [snapInk] back into the ink it came from; returns the ink's id. Throws
+     * [LeyendaException] with [Status.ARGUMENT] when the markup did not come from ink. One undo step.
+     */
+    fun unsnapInk(page: Int, id: String): String {
+        val i = id.cString()
+        return withHandle { Native.documentUnsnapInk(it, page, i) }.utf8()
     }
 
     /**

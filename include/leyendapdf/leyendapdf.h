@@ -321,7 +321,9 @@ typedef enum lp_repair_code {
     LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
     LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
     LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
-    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+    LP_REPAIR_DUPLICATE_OBJECT = 13, /* an object found more than once while scanning: the last one is used     */
+    LP_REPAIR_PAGE_BOX = 14         /* a page box ignored (not four numbers with an area: the inherited one or  */
+                                    /* US Letter), or a crop box outside the media box (the media box shown)     */
 } lp_repair_code;
 
 typedef struct lp_repair {
@@ -1403,6 +1405,49 @@ LP_API void lp_handwriting_close(lp_handwriting* regions);
 /* Regions top to bottom. */
 LP_API int lp_handwriting_count(const lp_handwriting* regions);
 LP_API lp_status lp_handwriting_get(const lp_handwriting* regions, int index, lp_writing_region* out);
+
+/* Ink that fits the text: a hand-drawn underline, strike-through or highlight stroke, shaky or crooked, matched to
+   the line of text it targets, clipped to whole words and given as a text markup (Underline, StrikeOut, Squiggly
+   for a wavy line, Highlight) with quads under the glyphs. A stroke that is not drawn along one line, or that two
+   lines could claim about equally, gives kind 0: keep it as ink. Deterministic. */
+enum { LP_INK_SNAP_PEN = 0, LP_INK_SNAP_HIGHLIGHTER = 1 };
+
+typedef struct lp_ink_snap_options {
+    uint32_t size;
+    int tool;                /* LP_INK_SNAP_PEN (underlines and strikes) or LP_INK_SNAP_HIGHLIGHTER (covers)            */
+    double width;            /* the pen's width, page units; a pen as wide as half the letters highlights      */
+    double max_angle;        /* degrees between the stroke and the line; default 10                             */
+    int by_char;             /* clip to characters (text) rather than whole words; default 0                    */
+} lp_ink_snap_options;
+
+typedef struct lp_ink_snap {
+    uint32_t size;
+    int kind;                /* LP_MARKUP_UNDERLINE, _STRIKEOUT, _SQUIGGLY or _HIGHLIGHT; 0: keep the ink       */
+    int first, count;        /* lp_snap_ink_text: the characters (lp_text indices); lp_snap_ink_lines: the words */
+    lp_quad quads[16];       /* for lp_markup.quads: one per line, or per piece of a line mixing directions     */
+    int quad_count;
+    double margin;           /* how clearly the line won over the next reading, 0..1                            */
+} lp_ink_snap;
+
+LP_API void lp_ink_snap_options_init(lp_ink_snap_options* options);
+LP_API void lp_ink_snap_init(lp_ink_snap* snap);
+/* A stroke ('points' x, y pairs in page units) against the page's text. options may be NULL. */
+LP_API lp_status lp_snap_ink_text(const lp_text* text, const float* points, int count,
+                                  const lp_ink_snap_options* options, lp_ink_snap* out);
+/* The same against the lines of an image of text (lp_page_lines; scans without a text layer): the quads run from
+   the lowest descender to the tallest letter of the words covered. */
+LP_API lp_status lp_snap_ink_lines(const lp_lines* lines, const float* points, int count,
+                                   const lp_ink_snap_options* options, lp_ink_snap* out);
+/* Replaces ink annotation ink_id with the markup of snap (the ink's colour and opacity; a highlight multiplied
+   over the page), in its place among the page's annotations; the ink is kept inside it so the snap can be undone.
+   The markup's id is written to 'id'. One undo step. */
+LP_API lp_status lp_document_snap_ink(lp_document* doc, int page, const char* ink_id, const lp_ink_snap* snap,
+                                      char* id, size_t cap);
+/* Turns a markup made by lp_document_snap_ink back into the ink it came from, whose id (the one it had) is
+   written to ink_id. LP_ERR_ARGUMENT when the markup did not come from ink. One undo step. */
+LP_API lp_status lp_document_unsnap_ink(lp_document* doc, int page, const char* id, char* ink_id, size_t cap);
+/* 1 when annotation 'index' is a markup made from ink by lp_document_snap_ink. */
+LP_API int lp_annots_snapped(const lp_annots* annots, int index);
 
 /* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
    RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they

@@ -7767,3 +7767,532 @@ DiskCache* diskCacheOf(lp_document* d) { return d->ctx->disk.get(); }
 const std::string& fontDirOf(lp_document* d) { return d->ctx->fontDir; }
 const std::string& fontsIdOf(lp_document* d) { return d->ctx->fontsId; }
 }  // namespace leyenda::capi
+
+// ---- OCR text layer ---------------------------------------------------------------------------------------------
+
+struct lp_ocr_sink {
+    struct Word {
+        std::string text;
+        double q[8];
+        float confidence;
+    };
+    std::vector<Word> words;
+};
+
+void lp_ocr_word_init(lp_ocr_word* w) {
+    if (!w) return;
+    std::memset(w, 0, sizeof *w);
+    w->size = sizeof *w;
+    w->confidence = -1;
+}
+
+void lp_ocr_provider_init(lp_ocr_provider* p) {
+    if (!p) return;
+    std::memset(p, 0, sizeof *p);
+    p->size = sizeof *p;
+}
+
+void lp_ocr_options_init(lp_ocr_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 300.0 / 72;
+    o->pages = LP_OCR_SCANS;
+    o->clean = 1;
+}
+
+void lp_ocr_info_init(lp_ocr_info* i) {
+    if (!i) return;
+    std::memset(i, 0, sizeof *i);
+    i->size = sizeof *i;
+}
+
+lp_status lp_ocr_sink_add_word(lp_ocr_sink* s, const lp_ocr_word* w) {
+    if (!s || !w || w->size < sizeof(lp_ocr_word) || !w->text) return fail(LP_ERR_ARGUMENT, "null argument or word size too small");
+    for (double v : w->quad)
+        if (!std::isfinite(v) || std::fabs(v) > 1e7) return fail(LP_ERR_ARGUMENT, "quad corners must be finite");
+    LP_GUARD_BEGIN
+    lp_ocr_sink::Word x;
+    x.text = w->text;
+    if (x.text.size() > 4096) return fail(LP_ERR_ARGUMENT, "word longer than 4096 bytes");
+    std::memcpy(x.q, w->quad, sizeof x.q);
+    x.confidence = std::isfinite(w->confidence) ? w->confidence : -1.f;
+    s->words.push_back(std::move(x));
+    return LP_OK;
+    LP_GUARD_END
+}
+
+extern "C++" {
+namespace {
+
+constexpr const char* kOcrFont = "LPOcr";
+
+// UTF-8 to UTF-16 code units; invalid bytes become U+FFFD.
+std::u16string utf16Of(const std::string& s) {
+    std::u16string out;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0xfffd;
+        int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (n == 0 || i + size_t(n) > s.size()) {
+            ++i;
+        } else {
+            cp = n == 1 ? c : n == 2 ? c & 0x1f : n == 3 ? c & 0x0f : c & 0x07;
+            bool ok = true;
+            for (int k = 1; k < n; ++k) {
+                const unsigned char d = static_cast<unsigned char>(s[i + size_t(k)]);
+                ok = ok && (d >> 6) == 2;
+                cp = (cp << 6) | (d & 0x3f);
+            }
+            if (!ok || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000)) cp = 0xfffd;
+            i += ok ? size_t(n) : 1;
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out += char16_t(0xd800 + (cp >> 10));
+            out += char16_t(0xdc00 + (cp & 0x3ff));
+        } else if (cp >= 0x20 || cp == 0x09) {
+            out += char16_t(cp);
+        }
+    }
+    return out;
+}
+
+void putNum(std::string& out, double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.3f", std::fabs(v) < 5e-4 ? 0.0 : v);
+    std::string t = b;
+    while (!t.empty() && t.back() == '0') t.pop_back();
+    if (!t.empty() && t.back() == '.') t.pop_back();
+    out += t;
+    out += ' ';
+}
+
+Obj flateStream(const std::string& data, std::pmr::memory_resource* mr) {
+    struct Free {
+        void operator()(libdeflate_compressor* c) const { libdeflate_free_compressor(c); }
+    };
+    std::unique_ptr<libdeflate_compressor, Free> c(libdeflate_alloc_compressor(6));
+    if (!c) throw std::bad_alloc();
+    const size_t bound = libdeflate_zlib_compress_bound(c.get(), data.size());
+    auto* buf = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(bound, 1), 1));
+    const size_t n = libdeflate_zlib_compress(c.get(), data.data(), data.size(), buf, bound);
+    Dict* d = newDict(mr);
+    if (n == 0) {
+        std::memcpy(buf, data.data(), data.size());
+        return makeStream(d, buf, data.size(), mr);
+    }
+    dictSet(*d, "Filter", makeName("FlateDecode", mr));
+    return makeStream(d, buf, n, mr);
+}
+
+// The layer's font: no glyph of its own (the text is invisible), every code two bytes, the code its UTF-16 unit.
+uint32_t ocrFont(Document& doc) {
+    std::pmr::memory_resource* mr = doc.arena();
+    std::string cmap =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+    for (int block = 0; block < 256; block += 100) {
+        const int n = std::min(100, 256 - block);
+        cmap += std::to_string(n) + " beginbfrange\n";
+        for (int k = block; k < block + n; ++k) {
+            char b[40];
+            std::snprintf(b, sizeof b, "<%02X00> <%02XFF> <%02X00>\n", k, k, k);
+            cmap += b;
+        }
+        cmap += "endbfrange\n";
+    }
+    cmap += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+    const uint32_t cmapNum = doc.newObjectNumber();
+    doc.setObject(cmapNum, flateStream(cmap, mr));
+
+    Dict* fd = newDict(mr);
+    dictSet(*fd, "Type", makeName("FontDescriptor", mr));
+    dictSet(*fd, "FontName", makeName("LeyendaOcrGlyphless", mr));
+    dictSet(*fd, "Flags", makeInt(4));
+    dictSet(*fd, "FontBBox", numArray({0, -200, 500, 800}, mr));
+    dictSet(*fd, "ItalicAngle", makeInt(0));
+    dictSet(*fd, "Ascent", makeInt(800));
+    dictSet(*fd, "Descent", makeInt(-200));
+    dictSet(*fd, "CapHeight", makeInt(700));
+    dictSet(*fd, "StemV", makeInt(80));
+    const uint32_t fdNum = doc.newObjectNumber();
+    doc.setObject(fdNum, makeDict(fd));
+
+    Dict* si = newDict(mr);
+    dictSet(*si, "Registry", makeString("Adobe", mr));
+    dictSet(*si, "Ordering", makeString("Identity", mr));
+    dictSet(*si, "Supplement", makeInt(0));
+    Dict* cid = newDict(mr);
+    dictSet(*cid, "Type", makeName("Font", mr));
+    dictSet(*cid, "Subtype", makeName("CIDFontType2", mr));
+    dictSet(*cid, "BaseFont", makeName("LeyendaOcrGlyphless", mr));
+    dictSet(*cid, "CIDSystemInfo", makeDict(si));
+    dictSet(*cid, "FontDescriptor", makeRef(fdNum, 0));
+    dictSet(*cid, "DW", makeInt(500));
+    dictSet(*cid, "CIDToGIDMap", makeName("Identity", mr));
+    Array* desc = newArray(mr);
+    desc->v.push_back(makeDict(cid));
+
+    Dict* f = newDict(mr);
+    dictSet(*f, "Type", makeName("Font", mr));
+    dictSet(*f, "Subtype", makeName("Type0", mr));
+    dictSet(*f, "BaseFont", makeName("LeyendaOcrGlyphless", mr));
+    dictSet(*f, "Encoding", makeName("Identity-H", mr));
+    dictSet(*f, "DescendantFonts", makeArray(desc));
+    dictSet(*f, "ToUnicode", makeRef(cmapNum, 0));
+    const uint32_t n = doc.newObjectNumber();
+    doc.setObject(n, makeDict(f));
+    return n;
+}
+
+// The page's layer record: /PieceInfo /LeyendaPDF /Private /OCR; null when none.
+const Dict* ocrRecord(Document& doc, const Dict* page) {
+    const Obj* pi = page ? page->get("PieceInfo") : nullptr;
+    const Dict* pid = pi ? doc.dictOf(*pi) : nullptr;
+    const Obj* app = pid ? pid->get("LeyendaPDF") : nullptr;
+    const Dict* ad = app ? doc.dictOf(*app) : nullptr;
+    const Obj* pr = ad ? ad->get("Private") : nullptr;
+    const Dict* prd = pr ? doc.dictOf(*pr) : nullptr;
+    const Obj* o = prd ? prd->get("OCR") : nullptr;
+    return o ? doc.dictOf(*o) : nullptr;
+}
+
+// A copy of the page dictionary as it was before its layer: /Contents and /Resources put back, the record taken
+// out of /PieceInfo. The page itself when it has no layer.
+Dict* pageWithoutLayer(Document& doc, const Dict* page) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Dict* nd = newDict(mr);
+    nd->v.assign(page->v.begin(), page->v.end());
+    const Dict* rec = ocrRecord(doc, page);
+    if (!rec) return nd;
+    auto drop = [&](std::string_view key) {
+        nd->v.erase(std::remove_if(nd->v.begin(), nd->v.end(), [&](const auto& kv) { return kv.first == key; }),
+                    nd->v.end());
+    };
+    drop("Contents");
+    drop("Resources");
+    if (const Obj* c = rec->get("Contents")) dictSet(*nd, "Contents", *c);
+    if (const Obj* r = rec->get("Resources")) dictSet(*nd, "Resources", *r);
+    // /PieceInfo without our entry
+    const Obj* pi = page->get("PieceInfo");
+    const Dict* pid = pi ? doc.dictOf(*pi) : nullptr;
+    drop("PieceInfo");
+    if (pid) {
+        Dict* np = newDict(mr);
+        for (const auto& kv : pid->v)
+            if (kv.first != "LeyendaPDF") np->v.push_back(kv);
+        if (!np->v.empty()) dictSet(*nd, "PieceInfo", makeDict(np));
+    }
+    return nd;
+}
+
+struct OcrPlaced {
+    std::u16string text;
+    double tm[6];
+    double cy, x, h;  // in the image: centre height, left, height (for reading order)
+};
+
+// Words in reading order: lines top to bottom (centres within half a line height), left to right within each.
+void readingOrder(std::vector<OcrPlaced>& w) {
+    std::sort(w.begin(), w.end(), [](const OcrPlaced& a, const OcrPlaced& b) { return a.cy < b.cy; });
+    size_t i = 0;
+    while (i < w.size()) {
+        size_t j = i + 1;
+        double sum = w[i].cy, hs = w[i].h;
+        while (j < w.size()) {
+            const double mean = sum / double(j - i), mh = hs / double(j - i);
+            if (w[j].cy - mean > 0.5 * mh) break;
+            sum += w[j].cy, hs += w[j].h, ++j;
+        }
+        std::sort(w.begin() + long(i), w.begin() + long(j), [](const OcrPlaced& a, const OcrPlaced& b) { return a.x < b.x; });
+        i = j;
+    }
+}
+
+// Writes the layer of one page; with words empty, takes the layer away. Edit lock and saveMu held by the caller.
+lp_status writeLayer(lp_document* d, int page, const std::vector<OcrPlaced>* words, const lp_ocr_provider* prov,
+                     const lp_ocr_options* o, uint32_t& fontNum) {
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::pmr::memory_resource* mr = doc.arena();
+    if (!words && !ocrRecord(doc, pd)) return LP_OK;
+    EditStep step(d, {page});
+    step.tree = true;  // the page's resources are indexed with the page tree
+    Dict* nd = pageWithoutLayer(doc, pd);
+    if (words) {
+        const Obj* origContents = nd->get("Contents");
+        const Obj* origRes = nd->get("Resources");
+        // the resources the page draws with now (its own or inherited), with the font added
+        const Dict* base = origRes ? doc.dictOf(*origRes) : doc.page(size_t(page)).resources;
+        Dict* res = newDict(mr);
+        if (base) res->v.assign(base->v.begin(), base->v.end());
+        Dict* fonts = newDict(mr);
+        if (const Obj* f = base ? base->get("Font") : nullptr)
+            if (const Dict* fd = doc.dictOf(*f)) fonts->v.assign(fd->v.begin(), fd->v.end());
+        std::string fname = kOcrFont;
+        for (int k = 1; fonts->get(fname); ++k) fname = kOcrFont + std::to_string(k);
+        if (!fontNum) fontNum = ocrFont(doc);
+        dictSet(*fonts, makeKey(fname, mr), makeRef(fontNum, 0));
+        dictSet(*res, "Font", makeDict(fonts));
+
+        std::string text = "Q\nBT\n3 Tr\n/" + fname + " 1 Tf\n";
+        for (const OcrPlaced& w : *words) {
+            for (double v : w.tm) putNum(text, v);
+            text += "Tm <";
+            char b[8];
+            for (char16_t u : w.text) {
+                std::snprintf(b, sizeof b, "%04X", unsigned(u));
+                text += b;
+            }
+            text += "> Tj\n";
+        }
+        text += "ET\n";
+        const uint32_t before = doc.newObjectNumber();
+        static const char kQ[] = "q\n";
+        Dict* qd = newDict(mr);
+        auto* qb = static_cast<uint8_t*>(mr->allocate(2, 1));
+        std::memcpy(qb, kQ, 2);
+        doc.setObject(before, makeStream(qd, qb, 2, mr));
+        const uint32_t layer = doc.newObjectNumber();
+        doc.setObject(layer, flateStream(text, mr));
+        Array* contents = newArray(mr);
+        contents->v.push_back(makeRef(before, 0));
+        if (origContents) {
+            const Obj c = doc.resolve(*origContents);
+            if (c.t == ObjType::Arr) contents->v.insert(contents->v.end(), c.a->v.begin(), c.a->v.end());
+            else if (origContents->t == ObjType::Ref) contents->v.push_back(*origContents);
+        }
+        contents->v.push_back(makeRef(layer, 0));
+
+        Dict* rec = newDict(mr);
+        dictSet(*rec, "Contents", origContents ? *origContents : makeArray(newArray(mr)));
+        if (origRes) dictSet(*rec, "Resources", *origRes);
+        dictSet(*rec, "Layer", makeRef(layer, 0));
+        dictSet(*rec, "Provider", textObj(prov->name, mr));
+        if (prov->version && *prov->version) dictSet(*rec, "Version", textObj(prov->version, mr));
+        if (o->languages && *o->languages) dictSet(*rec, "Languages", textObj(o->languages, mr));
+        const std::string now = pdfDateNow();
+        dictSet(*rec, "Date", makeString(now, mr));
+        dictSet(*rec, "Deterministic", makeBool(prov->deterministic != 0));
+        dictSet(*rec, "Words", makeInt(int64_t(words->size())));
+        dictSet(*rec, "Engine", makeString(std::string("LeyendaPDF ") + lp_version_string(), mr));
+        Dict* priv = newDict(mr);
+        dictSet(*priv, "OCR", makeDict(rec));
+        Dict* app = newDict(mr);
+        dictSet(*app, "LastModified", makeString(now, mr));
+        dictSet(*app, "Private", makeDict(priv));
+        Dict* pi = newDict(mr);
+        if (const Obj* old = nd->get("PieceInfo"))
+            if (const Dict* od = doc.dictOf(*old)) pi->v.assign(od->v.begin(), od->v.end());
+        dictSet(*pi, "LeyendaPDF", makeDict(app));
+
+        dictSet(*nd, "Contents", makeArray(contents));
+        dictSet(*nd, "Resources", makeDict(res));
+        dictSet(*nd, "PieceInfo", makeDict(pi));
+        dictSet(*nd, "LastModified", makeString(now, mr));
+    }
+    doc.setObject(pref.num, makeDict(nd));
+    doc.reindexPages();
+    step.commit();
+    return LP_OK;
+}
+
+bool pageHasOwnText(lp_page* pg) {
+    lp_text* t = nullptr;
+    if (lp_page_text(pg, &t) != LP_OK || !t) return false;
+    const int n = lp_text_count(t);
+    lp_text_close(t);
+    return n > 0;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_ocr(lp_document* d, int first, int count, const lp_ocr_provider* prov, const lp_ocr_options* o,
+                          int* done) {
+    lp_ocr_options def;
+    lp_ocr_options_init(&def);
+    if (!o) o = &def;
+    if (done) *done = 0;
+    if (!d || !prov || prov->size < sizeof(lp_ocr_provider) || !prov->recognise || !prov->name || !*prov->name ||
+        !sized(o) || count < 0 || first < 0)
+        return fail(LP_ERR_ARGUMENT, "null argument, no recogniser or name, or bad page range");
+    if (!(o->resolution >= 1 - 1e-9 && o->resolution <= 600.0 / 72 + 1e-9))
+        return fail(LP_ERR_ARGUMENT, "resolution is 72 to 600 dpi");
+    if (o->pages < LP_OCR_SCANS || o->pages > LP_OCR_ALL) return fail(LP_ERR_ARGUMENT, "unknown pages choice");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    if (const char* why = notEditable(d, kMayModify)) return fail(LP_ERR_READ_ONLY, why);
+    d->doc->completePages();
+    if (size_t(first) + size_t(count) > d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page range out of range");
+    uint32_t fontNum = 0;
+    for (int i = first; i < first + count; ++i) {
+        if (o->cancel && o->cancel->fired.load(std::memory_order_relaxed)) return fail(LP_ERR_CANCELLED, "cancelled");
+        lp_load_options lo;
+        lp_load_options_init(&lo);
+        lo.cancel = o->cancel;
+        lp_page* pg = nullptr;
+        if (lp_status st = lp_page_load(d, i, &lo, &pg); st != LP_OK) return st;
+        std::unique_ptr<lp_page, void (*)(lp_page*)> hold(pg, lp_page_close);
+        bool before;
+        {
+            std::shared_lock<std::shared_mutex> use(d->use);
+            RefId pref;
+            before = d->doc->pageRef(size_t(i), pref) && ocrRecord(*d->doc, d->doc->dictOf(makeRef(pref.num, pref.gen)));
+        }
+        const bool scan = isScan(pg);
+        if (!before && o->pages != LP_OCR_ALL) {
+            if (o->pages == LP_OCR_SCANS && !scan) continue;
+            if (pageHasOwnText(pg)) continue;
+        }
+        // the image
+        lp_page_box b;
+        lp_page_box_init(&b);
+        if (lp_page_get_box(pg, &b) != LP_OK) continue;
+        const bool turned = b.rotate % 180 != 0;
+        const double across = turned ? b.y1 - b.y0 : b.x1 - b.x0, down = turned ? b.x1 - b.x0 : b.y1 - b.y0;
+        if (!(across > 0 && down > 0)) continue;
+        const double r = std::min(o->resolution, 10000 / std::max(across, down));
+        const int w = std::max(1, int(std::ceil(across * r)));
+        double m[6];
+        const int h = lp_region_matrix(&b, b.x0, b.y0, b.x1, b.y1, w, m);
+        if (h <= 0) continue;
+        std::vector<uint32_t> px(size_t(w) * size_t(h), 0xffffffffu);
+        lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        std::memcpy(rp.matrix, m, sizeof m);
+        rp.cancel = o->cancel;
+        double skew = 0;
+        if (o->clean && scan) {
+            rp.look = LP_LOOK_CLEAN_SCAN;
+            skew = scanSkew(pg);
+        }
+        if (lp_status st = lp_page_render(pg, &rp, &bm); st != LP_OK) return st;
+        // page units to image pixels, as drawn (turned as the clean look turns it)
+        double E[6] = {m[0], m[1], m[2], m[3], m[4], m[5]};
+        if (skew != 0) {
+            const double* bx = pg->pd.box;
+            const double cx = 0.5 * (bx[0] + bx[2]), cy = 0.5 * (bx[1] + bx[3]);
+            const double ph = std::atan(skew), co = std::cos(ph), si = std::sin(ph);
+            const double tx = cx - co * cx + si * cy, ty = cy - si * cx - co * cy;
+            E[0] = m[0] * co + m[2] * si, E[1] = m[1] * co + m[3] * si;
+            E[2] = -m[0] * si + m[2] * co, E[3] = -m[1] * si + m[3] * co;
+            E[4] = m[0] * tx + m[2] * ty + m[4], E[5] = m[1] * tx + m[3] * ty + m[5];
+        }
+        const double det = E[0] * E[3] - E[1] * E[2];
+        if (!(std::fabs(det) > 0)) continue;
+        auto toPage = [&](double X, double Y, double& u, double& v) {
+            X -= E[4], Y -= E[5];
+            u = (E[3] * X - E[2] * Y) / det;
+            v = (-E[1] * X + E[0] * Y) / det;
+        };
+        lp_ocr_sink sink;
+        const lp_status rs = prov->recognise(prov->user, &bm, o->languages, &sink, o->cancel);
+        if (rs == LP_ERR_CANCELLED) return fail(LP_ERR_CANCELLED, "cancelled");
+        if (rs != LP_OK) return fail(rs, "the recogniser failed");
+        px.clear();
+        px.shrink_to_fit();
+        std::vector<OcrPlaced> placed;
+        for (const lp_ocr_sink::Word& sw : sink.words) {
+            if (sw.confidence >= 0 && sw.confidence < o->min_confidence) continue;
+            OcrPlaced p;
+            p.text = utf16Of(sw.text);
+            while (!p.text.empty() && (p.text.back() == u' ' || p.text.back() == u'\t')) p.text.pop_back();
+            if (p.text.empty()) continue;
+            double tl[2], tr[2], br[2], bl[2];
+            toPage(sw.q[0], sw.q[1], tl[0], tl[1]);
+            toPage(sw.q[2], sw.q[3], tr[0], tr[1]);
+            toPage(sw.q[4], sw.q[5], br[0], br[1]);
+            toPage(sw.q[6], sw.q[7], bl[0], bl[1]);
+            const double ux = br[0] - bl[0], uy = br[1] - bl[1], vx = tl[0] - bl[0], vy = tl[1] - bl[1];
+            if (!(std::hypot(ux, uy) > 1e-3 && std::hypot(vx, vy) > 1e-3)) continue;
+            const double k = 2.0 / double(p.text.size());  // each glyph advances half an em
+            p.tm[0] = ux * k, p.tm[1] = uy * k, p.tm[2] = vx, p.tm[3] = vy;
+            p.tm[4] = bl[0] + 0.2 * vx, p.tm[5] = bl[1] + 0.2 * vy;
+            const double ys[4] = {sw.q[1], sw.q[3], sw.q[5], sw.q[7]}, xs[4] = {sw.q[0], sw.q[2], sw.q[4], sw.q[6]};
+            p.cy = 0.25 * (ys[0] + ys[1] + ys[2] + ys[3]);
+            p.x = std::min({xs[0], xs[1], xs[2], xs[3]});
+            p.h = std::max(1.0, std::max({ys[0], ys[1], ys[2], ys[3]}) - std::min({ys[0], ys[1], ys[2], ys[3]}));
+            placed.push_back(std::move(p));
+        }
+        readingOrder(placed);
+        hold.reset();
+        {
+            std::lock_guard<std::mutex> sk(d->saveMu);
+            std::unique_lock<std::shared_mutex> use(d->use);
+            auto lk = d->doc->editLock();
+            if (lp_status st = writeLayer(d, i, &placed, prov, o, fontNum); st != LP_OK) return st;
+        }
+        edited(d, i);
+        if (done) ++*done;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_ocr_info(lp_document* d, int page, lp_ocr_info* info) {
+    if (!d || !info || info->size < sizeof(lp_ocr_info)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    if (page < 0 || size_t(page) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+    const uint32_t sz = info->size;
+    std::memset(info, 0, sizeof *info);
+    info->size = sz;
+    std::shared_lock<std::shared_mutex> use(d->use);
+    Document& doc = *d->doc;
+    RefId pref;
+    if (!doc.pageRef(size_t(page), pref)) return LP_OK;
+    const Dict* rec = ocrRecord(doc, doc.dictOf(makeRef(pref.num, pref.gen)));
+    if (!rec) return LP_OK;
+    info->present = 1;
+    auto put = [&](const char* key, char* out, size_t cap) {
+        const Obj* v = rec->get(key);
+        if (!v) return;
+        const Obj r = doc.resolve(*v);
+        if (r.t != ObjType::Str && r.t != ObjType::HexStr) return;
+        const std::string s = textString(r);
+        size_t n = std::min(cap - 1, s.size());
+        while (n > 0 && n < s.size() && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80) --n;  // whole characters
+        std::memcpy(out, s.data(), n);
+        out[n] = 0;
+    };
+    put("Provider", info->provider, sizeof info->provider);
+    put("Version", info->version, sizeof info->version);
+    put("Languages", info->languages, sizeof info->languages);
+    put("Date", info->date, sizeof info->date);
+    if (const Obj* v = rec->get("Deterministic")) info->deterministic = doc.resolve(*v).t == ObjType::Bool && doc.resolve(*v).b;
+    if (const Obj* v = rec->get("Words")) {
+        const Obj r = doc.resolve(*v);
+        if (r.t == ObjType::Int) info->words = int(std::clamp<int64_t>(r.i, 0, INT32_MAX));
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_remove_ocr(lp_document* d, int page) {
+    if (!d) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    if (const char* why = notEditable(d, kMayModify)) return fail(LP_ERR_READ_ONLY, why);
+    bool had;
+    {
+        std::lock_guard<std::mutex> sk(d->saveMu);
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = d->doc->editLock();
+        RefId pref;
+        if (page < 0 || size_t(page) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
+        had = d->doc->pageRef(size_t(page), pref) && ocrRecord(*d->doc, d->doc->dictOf(makeRef(pref.num, pref.gen)));
+        uint32_t none = 0;
+        if (had)
+            if (lp_status st = writeLayer(d, page, nullptr, nullptr, nullptr, none); st != LP_OK) return st;
+    }
+    if (had) edited(d, page);
+    return LP_OK;
+    LP_GUARD_END
+}

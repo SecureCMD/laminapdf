@@ -913,6 +913,52 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Recognises [count] pages from [first] with [recognizer] and writes the words it finds as invisible text over
+     * each page: search, selection, copy and text extraction then work as on any page. The layer carries its
+     * provenance ([ocrInfo]): [name] (not empty), [version] and whether the recogniser is [deterministic]; it is
+     * replaced when the page is recognised again. Each page is one undo step; [save] writes the layers as an
+     * incremental update. [resolution] is in pixels per page unit of the images (72 to 600 dpi); [languages] are
+     * passed to the recogniser, for example "es,en"; [clean]: the images in the clean scan look, black and white and
+     * level; words below [minConfidence] are left out; pages done before [cancel] fires stay done. Returns the pages
+     * that got a layer.
+     */
+    fun ocr(
+        first: Int,
+        count: Int,
+        recognizer: TextRecognizer,
+        name: String,
+        version: String? = null,
+        deterministic: Boolean = false,
+        resolution: Double = 300.0 / 72,
+        languages: String? = null,
+        pages: OcrPages = OcrPages.SCANS,
+        clean: Boolean = true,
+        minConfidence: Float = 0f,
+        cancel: CancelToken? = null,
+    ): Int {
+        val n = name.cString()
+        val v = version?.cString()
+        val l = languages?.cString()
+        val sink = ocrSink(recognizer, languages, cancel)
+        return withHandle { h ->
+            withCancel(cancel) { c ->
+                Native.documentOcr(h, first, count, sink, n, v, deterministic, resolution, l, pages.code, clean,
+                    minConfidence, c)
+            }
+        }
+    }
+
+    /** The provenance of [page]'s text layer from [ocr]; null when it has none. */
+    fun ocrInfo(page: Int): OcrInfo? {
+        val i = IntArray(2)
+        val s = withHandle { Native.documentOcrInfo(it, page, i) } ?: return null
+        return OcrInfo(s[0].utf8(), s[1].utf8(), s[2].utf8(), s[3].utf8(), i[0] != 0, i[1])
+    }
+
+    /** Removes [page]'s text layer from [ocr], one undo step; nothing when it has none. */
+    fun removeOcr(page: Int) = withHandle { Native.documentRemoveOcr(it, page) }
+
+    /**
      * The pages become [order]: indices of the current pages in their new order. A page not listed is deleted, a
      * page listed elsewhere moves, and a page listed again is copied there with its annotations (not form fields'
      * widgets). Links, outline items and the open action that lead to a deleted page lose that target; page labels

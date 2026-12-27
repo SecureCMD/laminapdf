@@ -147,6 +147,12 @@ static size_t readFail(void* user, uint64_t offset, void* dst, size_t n) {
     return 0;
 }
 
+static lp_status never_called(void* user, const lp_bitmap* image, const char* languages, lp_ocr_sink* sink,
+                              lp_cancel* cancel) {
+    (void)user, (void)image, (void)languages, (void)sink, (void)cancel;
+    return LP_ERR_UNSUPPORTED;
+}
+
 int main(void) {
     lp_context* ctx = NULL;
     lp_document* doc = NULL;
@@ -342,6 +348,25 @@ int main(void) {
                 CHECK(lp_document_scan_crops(doc, 0, 1, &so, sc) == LP_OK && sc[2] > sc[0]);
                 CHECK(lp_document_scan_crops(doc, 0, 0, &so, sc) == LP_ERR_ARGUMENT);
                 CHECK(lp_view_set_crops(NULL, sc, 1) == LP_ERR_ARGUMENT);
+            }
+            {   /* OCR: this page has text of its own, so the recogniser is not called; options and info */
+                lp_ocr_provider op;
+                lp_ocr_options oo;
+                lp_ocr_info oi;
+                lp_ocr_word ow;
+                int odone = -1;
+                lp_ocr_provider_init(&op);
+                lp_ocr_options_init(&oo);
+                lp_ocr_info_init(&oi);
+                lp_ocr_word_init(&ow);
+                CHECK(oo.pages == LP_OCR_SCANS && oo.clean == 1 && ow.confidence < 0);
+                CHECK(lp_document_ocr(doc, 0, 1, &op, &oo, &odone) == LP_ERR_ARGUMENT); /* no recogniser */
+                op.name = "none";
+                op.recognise = never_called;
+                CHECK(lp_document_ocr(doc, 0, 1, &op, NULL, &odone) == LP_OK && odone == 0);
+                CHECK(lp_document_ocr_info(doc, 0, &oi) == LP_OK && oi.present == 0);
+                CHECK(lp_document_remove_ocr(doc, 0) == LP_OK);
+                CHECK(lp_ocr_sink_add_word(NULL, &ow) == LP_ERR_ARGUMENT);
             }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }

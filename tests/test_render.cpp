@@ -2402,6 +2402,24 @@ TEST_CASE("render: Indexed and two-colourant JPEG images") {
     }
 }
 
+TEST_CASE("render: a three-colourant JPEG image goes through its tint function") {
+    // [/Cyan /Magenta /Yellow] into DeviceCMYK, stored as YCbCr: full cyan, then full yellow.
+    for (int k : {0, 2}) {
+        std::vector<uint8_t> px(3, 0);
+        px[size_t(k)] = 255;
+        const std::string jpg = jpegOf(16, 16, 3, px, JCS_RGB, JCS_YCbCr);
+        Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode "
+                                               "/Width 16 /Height 16 /ColorSpace [/DeviceN [/Cyan /Magenta /Yellow] "
+                                               "/DeviceCMYK 6 0 R]", jpg),
+                                     streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1]", "{ 0 }")}));
+        CHECK(r.ok);
+        const uint32_t c = r.at(50, 50);
+        if (k == 0) CHECK((R(c) < 80 && B(c) > 180));  // cyan
+        else CHECK((B(c) < 80 && R(c) > 200 && G(c) > 200));  // yellow
+    }
+}
+
 TEST_CASE("render: a Separation whose alternate is its colorant's name takes the function's output space") {
     auto fill = [](const std::string& c0, const std::string& c1) {
         Rendered r = render(onePage("/CS0 cs 1 scn 0 0 100 100 re f",
@@ -2556,6 +2574,20 @@ TEST_CASE("render: image masks under a pixel across keep one pixel") {
         if (full) CHECK((row < 16 && col < 16));
         else CHECK((std::abs(row - 153) < 12 && std::abs(col - 153) < 12));  // 0.4 of black
         CHECK((R(r.at(50, 48)) == 255 && R(r.at(50, 50)) == 255 && R(r.at(29, 50)) == 255 && R(r.at(31, 50)) == 255));
+    }
+    // An image cut into abutting strips 0.4 px high (as some writers draw them) fills its rows solidly: the strips
+    // with a pixel centre are sampled, not each widened at its own opacity.
+    std::string strips;
+    for (int i = 0; i < 100; ++i) strips += "q 80 0 0 -0.4 10 " + std::to_string(70 - 0.4 * i) + " cm " + rule + " Q ";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage(strips), rs);
+        CHECK(r.ok);
+        int light = 0;
+        for (int y = 32; y < 68; ++y)
+            for (int x = 12; x < 88; ++x) light += R(r.at(x, y)) > 8;
+        CHECK_EQ(light, 0);
     }
 }
 

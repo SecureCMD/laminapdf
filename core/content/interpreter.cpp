@@ -3257,7 +3257,7 @@ private:
     struct Placed {
         Stats st;
         uint32_t problems = 0, dropped = 0;
-        bool overprint = false, cmykBlend = false;
+        bool overprint = false, cmykBlend = false, rgbBlend = false;
         uint64_t inkMarks = 0, inkLeaves = 0;
     } placed_;
     // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
@@ -3396,6 +3396,7 @@ private:
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
         out_.cmykBlend |= placed_.cmykBlend;
+        out_.rgbBlend |= placed_.rgbBlend;
         out_.inkMarks |= placed_.inkMarks;
         out_.inkLeaves |= placed_.inkLeaves;
         placed_ = Placed{};
@@ -3645,6 +3646,7 @@ private:
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
         placed_.cmykBlend |= f.cmykBlend;
+        placed_.rgbBlend |= f.rgbBlend;
         placed_.inkMarks |= f.inkMarks;
         placed_.inkLeaves |= f.inkLeaves;
         if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
@@ -4641,7 +4643,7 @@ private:
                 setIntent(g, v.str());
             } else if (k == "BM") {
                 g.paint.blend = blendMode(v);
-                if (g.paint.blend != kBlendNormal && cmykSpace_) out_.cmykBlend = true;
+                if (g.paint.blend != kBlendNormal) (cmykSpace_ ? out_.cmykBlend : out_.rgbBlend) = true;
             } else if (k == "SMask") {
                 softMask(c, v);
             } else if (k == "D" && v.t == ObjType::Arr && v.a->v.size() >= 2) {

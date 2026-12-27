@@ -2242,7 +2242,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
             on = x == 1;
         }
     }
-    if (on || page->pd.cmykBlend) {
+    if (on || (page->pd.cmykBlend && !page->pd.rgbBlend)) {
         std::lock_guard<std::mutex> lk(page->sepMu);
         auto& kept = on ? page->seps : page->sepsBlend;
         if (!kept) {

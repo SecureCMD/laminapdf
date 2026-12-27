@@ -201,7 +201,7 @@ static int run(int argc, char** argv) {
     std::vector<double> runs, bins;
     RasterStats st;
     Separations seps;
-    const bool simulate = (overprint && pd.overprint) || pd.cmykBlend;
+    const bool simulate = (overprint && pd.overprint) || (pd.cmykBlend && !pd.rgbBlend);
     if (simulate) {
         auto ts = clk::now();
         InterpOptions so = iopt;

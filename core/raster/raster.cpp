@@ -1574,11 +1574,17 @@ private:
         const Clip& cl = clips_.back();
         Mat IM = d.mats[c.a].mul(M);  // unit square -> device
         // Upright and under a pixel across (a rule drawn as a 1 x 1 stencil): one pixel about its centre, as thin
-        // strokes are (opaque, or with alpha in proportion when thin strokes are drawn so).
+        // strokes are (opaque, or with alpha in proportion when thin strokes are drawn so). Drawn by coverage, only
+        // when no pixel centre falls inside: images cut into abutting strips under a pixel high are sampled as they
+        // are, as each strip widened at its own alpha would wash the others out.
         float thinAlpha = 1.f;
         auto widen = [&](double& s, double& o) {
             if (s == 0 || std::fabs(s) >= 1) return;
-            if (!thinFull_) thinAlpha *= float(std::fabs(s));
+            if (!thinFull_) {
+                const double lo = std::min(o, o + s), hi = std::max(o, o + s);
+                if (std::ceil(lo - 0.5) < hi - 0.5) return;  // a centre k + 0.5 with lo <= it < hi
+                thinAlpha *= float(std::fabs(s));
+            }
             const double mid = o + s / 2;
             s = std::copysign(1.0, s);
             o = mid - s / 2;

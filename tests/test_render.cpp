@@ -2377,6 +2377,20 @@ TEST_CASE("render: Indexed and two-colourant JPEG images") {
     }
 }
 
+TEST_CASE("render: a Separation whose alternate is its colorant's name takes the function's output space") {
+    auto fill = [](const std::string& c0, const std::string& c1) {
+        Rendered r = render(onePage("/CS0 cs 1 scn 0 0 100 100 re f",
+                                    "/ColorSpace << /CS0 [/Separation /Spot /Spot << /FunctionType 2 /Domain [0 1] "
+                                    "/C0 " + c0 + " /C1 " + c1 + " /N 1 >>] >>"));
+        CHECK(r.ok);
+        return r.at(50, 50);
+    };
+    CHECK(near(fill("[1 1 1]", "[0 0 1]"), 0, 0, 255));  // three outputs: RGB
+    CHECK(near(fill("[1]", "[0.25]"), 64, 64, 64, 2));  // one: gray
+    const uint32_t cmyk = fill("[0 0 0 0]", "[1 0.5 0 0]");  // four: CMYK, a blue
+    CHECK(B(cmyk) - R(cmyk) > 80);
+}
+
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
     // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
     // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the

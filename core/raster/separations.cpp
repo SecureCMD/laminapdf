@@ -25,6 +25,8 @@ bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const I
     const int planes = int(std::min<size_t>(4 + spots->size(), ColorStore::kMaxPlanes));
     out.planes.resize(size_t(planes));
     out.index.resize(size_t(planes));
+    // Planes differ in what they knock out only when overprint is simulated.
+    out.cmyOnce = !base.overprint;
     for (int p = 0; p < planes; ++p) {
         out.colors.push_back(ColorStore::plane(doc, *plain, out.spots, p));
         auto is = std::make_unique<ImageStore>();
@@ -35,6 +37,7 @@ bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const I
         io.images = out.images.back().get();
         io.plainImages = base.images;
         io.text = nullptr;
+        if (out.cmyOnce && (p == 1 || p == 2)) continue;
         if (!interpretPage(doc, page, out.planes[size_t(p)], io)) return false;
         buildIndex(out.planes[size_t(p)], out.index[size_t(p)]);
     }
@@ -68,9 +71,11 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     ro.recolor = nullptr;
     for (size_t p = 0; p < planes; ++p) {
         uint32_t* const b = buf.get();
-        parallel(n, 1 << 18, [b](size_t i0, size_t i1) { std::fill(b + i0, b + i1, 0xffffffffu); });  // no ink
         RasterStats ps;
-        rasterize(s.planes[p], vp, b, ro, &ps, &s.index[p]);
+        if (!(s.cmyOnce && (p == 1 || p == 2))) {  // else: the inks drawn with plane 0, still in buf
+            parallel(n, 1 << 18, [b](size_t i0, size_t i1) { std::fill(b + i0, b + i1, 0xffffffffu); });  // no ink
+            rasterize(s.planes[p], vp, b, ro, &ps, &s.index[p]);
+        }
         if (st) {
             st->dropped |= ps.dropped;
             st->problems |= ps.problems;

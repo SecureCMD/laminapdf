@@ -902,6 +902,53 @@ else
     for (int i = 0; i < 10; ++i) (zigzag[2 * i], zigzag[2 * i + 1]) = (i % 2 * 40, i);
     Check(InkStroke.IsScribble(zigzag) && !InkStroke.IsScribble([0, 0, 40, 0]));
 }
+// ---- ink shapes
+{
+    InkShape? line = InkShape.Fit([new InkStroke(new float[] { 10, 10, 50, 30, 90, 50 })]);
+    Check(line is { Kind: InkShapeKind.Line } && line.Points.Length == 4);
+
+    float[][] corners = [[20, 20], [80, 20], [80, 60], [20, 60]];
+    var xy = new List<float>();
+    for (int c = 0; c < 4; ++c)
+    {
+        float[] a = corners[c], b = corners[(c + 1) % 4];
+        for (int i = 0; i < 20; ++i)
+        {
+            float t = i / 20f, w = i % 2 == 0 ? 0.75f : -0.75f;
+            xy.Add(a[0] + (b[0] - a[0]) * t + (a[1] == b[1] ? 0 : w));
+            xy.Add(a[1] + (b[1] - a[1]) * t + (a[1] == b[1] ? w : 0));
+        }
+    }
+    xy.Add(20);
+    xy.Add(20);
+    InkShape? rect = InkShape.Fit([new InkStroke(xy.ToArray())]);
+    Check(rect is { Kind: InkShapeKind.Rectangle, Level: true });
+    if (rect is not null)
+    {
+        Check(Math.Abs(rect.Box.X0 - 20) < 3 && Math.Abs(rect.Box.Y0 - 20) < 3 && Math.Abs(rect.Box.X1 - 80) < 3 &&
+              Math.Abs(rect.Box.Y1 - 60) < 3);
+        using var doc = PdfDocument.Open(ctx, Build([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ]));
+        string id = doc.AddShape(0, rect, new RgbColor(0, 0, 1), 2);
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        Check(list.Count == 1 && list[0].Name == id && list[0].Type == "Square");
+    }
+
+    uint seed = 12345;
+    var scrawl = new float[80];
+    for (int i = 0; i < scrawl.Length; ++i)
+    {
+        seed = unchecked(seed * 1103515245 + 12345);
+        scrawl[i] = (seed >> 16) % 100;
+    }
+    Check(InkShape.Fit([new InkStroke(scrawl)]) is null);
+    Check(Throws<ArgumentException>(() => InkShape.Fit([])) is not null);
+}
+
 // ---- annotation geometry: lasso, transform, restyle
 {
     using var doc = PdfDocument.Open(ctx, Build([

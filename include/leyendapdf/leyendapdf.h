@@ -1313,6 +1313,38 @@ LP_API void lp_markup_init(lp_markup* markup, int kind);
 LP_API const char* lp_standard_stamp(int index);
 LP_API int lp_markup_init_stamp(lp_markup* markup, const char* name);
 
+/* Shapes from ink: hand-drawn strokes recognised as a line, an arrow, a rectangle, an ellipse, a polygon or a
+   polyline by geometric fitting (for example when the pen is held still at the end of a stroke), to be stored
+   as the markup lp_shape_markup gives. */
+enum {
+    LP_SHAPE_NONE = 0,
+    LP_SHAPE_LINE = 1,
+    LP_SHAPE_ARROW = 2,      /* a line with a head drawn at one end (or both)                                    */
+    LP_SHAPE_RECTANGLE = 3,  /* points: its 4 corners                                                            */
+    LP_SHAPE_ELLIPSE = 4,    /* points: 32 around it                                                             */
+    LP_SHAPE_POLYGON = 5,    /* closed, 3 to 8 corners                                                           */
+    LP_SHAPE_POLYLINE = 6    /* open, 3 to 8 vertices                                                            */
+};
+
+typedef struct lp_shape {
+    uint32_t size;
+    int kind;                /* LP_SHAPE_*                                                                       */
+    float points[64];        /* x, y pairs, page units: line ends (tail first), corners, vertices                */
+    int point_count;
+    double x0, y0, x1, y1;   /* a level rectangle or ellipse: its box; otherwise the points' box                */
+    int level;               /* a rectangle or ellipse with its sides along the page's axes (within 10 degrees) */
+    int arrow_start, arrow_end;
+    double error;            /* mean distance of the ink from the shape, as a fraction of its size              */
+} lp_shape;
+
+LP_API void lp_shape_init(lp_shape* shape);
+/* tolerance: how far the ink may stray, as a fraction of the shape's size; 0: 0.06. kind LP_SHAPE_NONE when
+   nothing fits (keep the ink). */
+LP_API lp_status lp_fit_shape(const lp_ink_stroke* strokes, int count, double tolerance, lp_shape* out);
+/* The markup that stores the shape (after lp_markup_init's defaults for its kind): a Line with an arrow end, a
+   Square or Circle when level, otherwise a Polygon or PolyLine. markup->points points into shape. */
+LP_API lp_status lp_shape_markup(const lp_shape* shape, lp_markup* markup);
+
 /* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
    RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they
    are. */

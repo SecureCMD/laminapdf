@@ -2470,3 +2470,137 @@ TEST_CASE("edit: erasers by stroke, by area, highlighters only, scribbles") {
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// A hand-drawn stroke: the points of a path, with a small wobble.
+std::vector<float> wobbly(const std::vector<std::pair<double, double>>& corners, bool closed, int perSide, double wobble,
+                          uint32_t seed) {
+    std::vector<float> out;
+    auto rnd = [&] { return ((seed = seed * 1664525u + 1013904223u) >> 8) / double(1u << 24) - 0.5; };
+    const size_t n = corners.size(), sides = closed ? n : n - 1;
+    for (size_t s = 0; s < sides; ++s) {
+        const auto [x0, y0] = corners[s];
+        const auto [x1, y1] = corners[(s + 1) % n];
+        for (int i = 0; i < perSide; ++i) {
+            const double t = double(i) / perSide;
+            out.push_back(float(x0 + t * (x1 - x0) + wobble * rnd()));
+            out.push_back(float(y0 + t * (y1 - y0) + wobble * rnd()));
+        }
+    }
+    const auto [ex, ey] = closed ? corners[0] : corners[n - 1];
+    out.push_back(float(ex + wobble * rnd()));
+    out.push_back(float(ey + wobble * rnd()));
+    return out;
+}
+
+lp_shape fit(const std::vector<float>& a, const std::vector<float>* b = nullptr) {
+    lp_ink_stroke s[2] = {{a.data(), nullptr, int(a.size() / 2)}, {b ? b->data() : nullptr, nullptr, b ? int(b->size() / 2) : 0}};
+    lp_shape sh;
+    lp_shape_init(&sh);
+    CHECK(lp_fit_shape(s, b ? 2 : 1, 0, &sh) == LP_OK);
+    return sh;
+}
+
+}  // namespace
+
+TEST_CASE("edit: shapes from ink") {
+    // a line, slightly wobbly
+    lp_shape s = fit(wobbly({{10, 10}, {90, 40}}, false, 30, 1.5, 1));
+    CHECK(s.kind == LP_SHAPE_LINE);
+    CHECK(s.point_count == 2);
+    CHECK(std::fabs(s.points[0] - 10) < 2 && std::fabs(s.points[3] - 40) < 2);
+    // an arrow: a line and a head drawn on in the same stroke
+    s = fit(wobbly({{10, 50}, {90, 50}, {80, 58}, {90, 50}, {80, 42}}, false, 12, 0.8, 2));
+    CHECK(s.kind == LP_SHAPE_ARROW);
+    CHECK(s.arrow_end == 1);
+    CHECK(s.arrow_start == 0);
+    // an arrow whose head is a second stroke, at the start
+    {
+        const std::vector<float> shaft = wobbly({{20, 20}, {80, 80}}, false, 20, 0.8, 3);
+        const std::vector<float> head = wobbly({{30, 20}, {20, 20}, {20, 30}}, false, 6, 0.4, 4);
+        s = fit(shaft, &head);
+        CHECK(s.kind == LP_SHAPE_ARROW);
+        CHECK(s.arrow_start == 1);
+    }
+    // a rectangle drawn level: its box
+    s = fit(wobbly({{20, 20}, {80, 20}, {80, 60}, {20, 60}}, true, 20, 1.5, 5));
+    CHECK(s.kind == LP_SHAPE_RECTANGLE);
+    CHECK(s.level == 1);
+    CHECK_MSG(std::fabs(s.x0 - 20) < 3 && std::fabs(s.x1 - 80) < 3 && std::fabs(s.y0 - 20) < 3 && std::fabs(s.y1 - 60) < 3,
+              std::to_string(s.x0) + " " + std::to_string(s.y0) + " " + std::to_string(s.x1) + " " + std::to_string(s.y1));
+    // a rectangle turned 30 degrees: four corners, not level
+    {
+        std::vector<std::pair<double, double>> c;
+        const double a = 30 * 3.14159265358979 / 180;
+        for (auto [u, v] : std::vector<std::pair<double, double>>{{-30, -15}, {30, -15}, {30, 15}, {-30, 15}})
+            c.push_back({50 + u * std::cos(a) - v * std::sin(a), 50 + u * std::sin(a) + v * std::cos(a)});
+        s = fit(wobbly(c, true, 20, 1, 6));
+        CHECK(s.kind == LP_SHAPE_RECTANGLE);
+        CHECK(s.level == 0);
+        CHECK(s.point_count == 4);
+    }
+    // an ellipse
+    {
+        std::vector<std::pair<double, double>> c;
+        for (int i = 0; i < 48; ++i) c.push_back({50 + 35 * std::cos(i * 6.2831853 / 48), 50 + 20 * std::sin(i * 6.2831853 / 48)});
+        s = fit(wobbly(c, true, 2, 1.2, 7));
+        CHECK(s.kind == LP_SHAPE_ELLIPSE);
+        CHECK(s.level == 1);
+        CHECK_MSG(std::fabs(s.x0 - 15) < 3 && std::fabs(s.x1 - 85) < 3 && std::fabs(s.y0 - 30) < 3 && std::fabs(s.y1 - 70) < 3,
+                  std::to_string(s.x0) + " " + std::to_string(s.y0) + " " + std::to_string(s.x1) + " " + std::to_string(s.y1));
+    }
+    // a triangle and an open zigzag
+    s = fit(wobbly({{50, 90}, {15, 20}, {85, 20}}, true, 20, 1, 8));
+    CHECK(s.kind == LP_SHAPE_POLYGON);
+    CHECK(s.point_count == 3);
+    s = fit(wobbly({{10, 20}, {40, 70}, {70, 20}, {95, 70}}, false, 15, 0.8, 9));
+    CHECK(s.kind == LP_SHAPE_POLYLINE);
+    CHECK(s.point_count == 4);
+    // a scrawl: nothing
+    {
+        std::vector<float> w;
+        uint32_t seed = 10;
+        auto rnd = [&] { return ((seed = seed * 1664525u + 1013904223u) >> 8) % 100; };
+        for (int i = 0; i < 40; ++i) w.insert(w.end(), {float(rnd()), float(rnd())});
+        CHECK(fit(w).kind == LP_SHAPE_NONE);
+    }
+
+    // stored: a level rectangle as a Square, a line with its arrow, a turned rectangle as a polygon
+    const std::string pdf = twoPages(false);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    lp_markup m;
+    std::memset(&m, 0, sizeof m);
+    m.size = sizeof m;
+    s = fit(wobbly({{20, 20}, {80, 20}, {80, 60}, {20, 60}}, true, 20, 1.5, 5));
+    CHECK(lp_shape_markup(&s, &m) == LP_OK);
+    CHECK(m.kind == LP_MARKUP_SQUARE);
+    char id[LP_ANNOT_ID_MAX];
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+    {
+        bool red = false;  // the top side, somewhere about y 20
+        for (int y = 16; y <= 24 && !red; ++y) red = reddish(pixelAt(doc, 0, 50, y));
+        CHECK(red);
+    }
+    s = fit(wobbly({{10, 80}, {90, 80}, {80, 88}, {90, 80}, {80, 72}}, false, 12, 0.8, 2));
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    m.color[0] = 0, m.color[2] = 1;  // the caller's colour is kept
+    CHECK(lp_shape_markup(&s, &m) == LP_OK);
+    CHECK(m.kind == LP_MARKUP_LINE && m.line_end == LP_LINE_END_OPEN_ARROW && m.color[2] == 1);
+    CHECK(lp_document_add_markup(doc, 0, &m, id, sizeof id) == LP_OK);
+    {
+        bool blue = false;
+        for (int y = 76; y <= 84 && !blue; ++y) blue = bluish(pixelAt(doc, 0, 50, y));
+        CHECK(blue);
+    }
+    lp_shape none;
+    lp_shape_init(&none);
+    CHECK(lp_shape_markup(&none, &m) == LP_ERR_ARGUMENT);
+    CHECK(lp_fit_shape(nullptr, 1, 0, &none) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

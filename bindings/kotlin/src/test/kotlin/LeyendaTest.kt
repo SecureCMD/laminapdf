@@ -35,6 +35,8 @@ import com.securecmd.leyendapdf.Overprint
 import com.securecmd.leyendapdf.PageObject
 import com.securecmd.leyendapdf.SnapPoint
 import com.securecmd.leyendapdf.InkBlend
+import com.securecmd.leyendapdf.InkShape
+import com.securecmd.leyendapdf.InkShapeKind
 import com.securecmd.leyendapdf.InkStroke
 import com.securecmd.leyendapdf.InkStyle
 import com.securecmd.leyendapdf.LeyendaException
@@ -2276,6 +2278,44 @@ private fun testErasers(ctx: Context) {
     check(!InkStroke.isScribble(floatArrayOf(0f, 0f, 40f, 0f)), "a line is not a scribble")
 }
 
+private fun testInkShapes(ctx: Context) {
+    val line = InkShape.fit(listOf(InkStroke(floatArrayOf(10f, 10f, 50f, 30f, 90f, 50f))))
+    check(line?.kind == InkShapeKind.LINE && line.points.size == 4, "straight stroke is a line: $line")
+
+    val corners = arrayOf(floatArrayOf(20f, 20f), floatArrayOf(80f, 20f), floatArrayOf(80f, 60f), floatArrayOf(20f, 60f))
+    val xy = ArrayList<Float>()
+    for (c in 0 until 4) {
+        val a = corners[c]
+        val b = corners[(c + 1) % 4]
+        for (i in 0 until 20) {
+            val t = i / 20f
+            val w = if (i % 2 == 0) 0.75f else -0.75f
+            xy += a[0] + (b[0] - a[0]) * t + (if (a[1] == b[1]) 0f else w)
+            xy += a[1] + (b[1] - a[1]) * t + (if (a[1] == b[1]) w else 0f)
+        }
+    }
+    xy += 20f
+    xy += 20f
+    val rect = InkShape.fit(listOf(InkStroke(xy.toFloatArray())))
+    check(rect?.kind == InkShapeKind.RECTANGLE && rect.level, "wobbly box is a level rectangle: $rect")
+    val box = rect!!.box
+    check(Math.abs(box.x0 - 20) < 3 && Math.abs(box.y0 - 20) < 3 && Math.abs(box.x1 - 80) < 3 &&
+        Math.abs(box.y1 - 60) < 3, "rectangle box: $box")
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addShape(0, rect, Rgb(0f, 0f, 1f), 2f)
+        val list = annotsOf(doc, 0)
+        check(list.size == 1 && list[0].name == id && list[0].type == "Square", "shape stored as a square: $list")
+    }
+
+    var seed = 12345
+    val scrawl = FloatArray(80) {
+        seed = seed * 1103515245 + 12345
+        ((seed ushr 16) % 100).toFloat()
+    }
+    check(InkShape.fit(listOf(InkStroke(scrawl))) == null, "scrawl fits nothing")
+    expectStatus(Status.ARGUMENT, "no strokes to fit") { InkShape.fit(emptyList()) }
+}
+
 private fun testAnnotationGeometry(ctx: Context) {
     ctx.open(pages(listOf(""), "")).use { doc ->
         val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))),
@@ -2591,6 +2631,7 @@ fun main(args: Array<String>) {
             testCleanScan(ctx, dir)
             testAnnotationGeometry(ctx)
             testErasers(ctx)
+            testInkShapes(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

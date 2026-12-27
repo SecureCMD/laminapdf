@@ -391,6 +391,18 @@ int main(void) {
                 CHECK(lp_document_erase(doc, 0, track, 2, &er, &changed) == LP_OK && changed == 0);
                 CHECK(lp_stroke_is_scribble(zig, 10) == 1 && lp_stroke_is_scribble(track, 2) == 0);
             }
+            {   /* shapes: a straight stroke is a line, stored as a Line markup */
+                const float pts[6] = {10, 10, 50, 30, 90, 50};
+                lp_ink_stroke st1;
+                lp_shape sh;
+                lp_markup mk;
+                st1.points = pts, st1.widths = NULL, st1.count = 3;
+                lp_shape_init(&sh);
+                CHECK(lp_fit_shape(&st1, 1, 0, &sh) == LP_OK && sh.kind == LP_SHAPE_LINE && sh.point_count == 2);
+                lp_markup_init(&mk, LP_MARKUP_LINE);
+                CHECK(lp_shape_markup(&sh, &mk) == LP_OK && mk.kind == LP_MARKUP_LINE && mk.point_count == 2);
+                CHECK(lp_fit_shape(&st1, 0, 0, &sh) == LP_ERR_ARGUMENT);
+            }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }
         {   /* content box: the red half */

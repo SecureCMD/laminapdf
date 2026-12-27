@@ -652,6 +652,19 @@ internal unsafe struct InkStrokeNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ShapeNative
+{
+    public uint size;
+    public int kind;
+    public fixed float points[64];
+    public int point_count;
+    public double x0, y0, x1, y1;
+    public int level;
+    public int arrow_start, arrow_end;
+    public double error;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct MarkupNative
 {
     public uint size;
@@ -1138,6 +1151,10 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_delete_annot(DocumentHandle doc, int page, string id);
     [LibraryImport(Lib)] internal static partial void lp_markup_init(ref MarkupNative markup, int kind);
+    [LibraryImport(Lib)] internal static partial void lp_shape_init(ref ShapeNative shape);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_fit_shape(InkStrokeNative* strokes, int count, double tolerance, ref ShapeNative shape);
+    [LibraryImport(Lib)] internal static partial Status lp_shape_markup(ShapeNative* shape, ref MarkupNative markup);
     [LibraryImport(Lib)]
     internal static partial Status lp_document_add_markup(DocumentHandle doc, int page, ref MarkupNative markup, byte* id, nuint cap);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
@@ -1352,6 +1369,7 @@ internal static unsafe partial class Native
         Probe<AnnotNative>(&lp_annot_init, nameof(AnnotNative), bad);
         Probe<InkStyleNative>(&lp_ink_style_init, nameof(InkStyleNative), bad);
         Probe<MarkupNative>(&MarkupInit, nameof(MarkupNative), bad);
+        Probe<ShapeNative>(&lp_shape_init, nameof(ShapeNative), bad);
         Probe<AttachmentNative>(&lp_attachment_init, nameof(AttachmentNative), bad);
         Probe<FontNative>(&lp_font_init, nameof(FontNative), bad);
         Probe<FormInfoNative>(&lp_form_info_init, nameof(FormInfoNative), bad);

@@ -1622,6 +1622,86 @@ JNIEXPORT jint FN(documentErase)(JNIEnv* env, jclass cls, jlong h, jint page, jf
     return changed;
 }
 
+/* out: x, y pairs (64 floats); returns kind, point count, level, arrow start, arrow end, x0, y0, x1, y1, error. */
+JNIEXPORT jdoubleArray FN(fitShape)(JNIEnv* env, jclass cls, jobjectArray points, jobjectArray widths,
+                                    jdouble tolerance, jfloatArray out) {
+    const jsize n = (*env)->GetArrayLength(env, points);
+    lp_ink_stroke* strokes;
+    lp_shape sh;
+    float* data;
+    jdouble r[10];
+    jdoubleArray result;
+    lp_status s;
+    (void)cls;
+    if (n <= 0 || (*env)->GetArrayLength(env, widths) != n || (*env)->GetArrayLength(env, out) < 64) {
+        throw_message(env, LP_ERR_ARGUMENT, "no strokes");
+        return NULL;
+    }
+    strokes = (lp_ink_stroke*)calloc((size_t)n, sizeof *strokes);
+    if (!strokes) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    data = ink_strokes_in(env, points, widths, strokes, n);
+    if (!data) {
+        free(strokes);
+        return NULL;
+    }
+    lp_shape_init(&sh);
+    s = lp_fit_shape(strokes, (int)n, tolerance, &sh);
+    free(data);
+    free(strokes);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    (*env)->SetFloatArrayRegion(env, out, 0, 64, sh.points);
+    r[0] = sh.kind, r[1] = sh.point_count, r[2] = sh.level, r[3] = sh.arrow_start, r[4] = sh.arrow_end;
+    r[5] = sh.x0, r[6] = sh.y0, r[7] = sh.x1, r[8] = sh.y1, r[9] = sh.error;
+    result = (*env)->NewDoubleArray(env, 10);
+    if (result) (*env)->SetDoubleArrayRegion(env, result, 0, 10, r);
+    return result;
+}
+
+/* ints: kind, point count, level, arrow start, arrow end; box: x0, y0, x1, y1, error; style: r, g, b, width,
+   opacity. */
+JNIEXPORT jbyteArray FN(documentAddShape)(JNIEnv* env, jclass cls, jlong h, jint page, jintArray ints,
+                                          jfloatArray points, jdoubleArray box, jfloatArray style) {
+    lp_shape sh;
+    lp_markup m;
+    jint iv[5];
+    jdouble b[5];
+    jfloat st[5];
+    char id[LP_ANNOT_ID_MAX];
+    const jsize np = (*env)->GetArrayLength(env, points);
+    lp_status s;
+    (void)cls;
+    if ((*env)->GetArrayLength(env, ints) < 5 || (*env)->GetArrayLength(env, box) < 5 ||
+        (*env)->GetArrayLength(env, style) < 5 || np > 64 || np % 2) {
+        throw_message(env, LP_ERR_ARGUMENT, "bad shape");
+        return NULL;
+    }
+    (*env)->GetIntArrayRegion(env, ints, 0, 5, iv);
+    (*env)->GetDoubleArrayRegion(env, box, 0, 5, b);
+    (*env)->GetFloatArrayRegion(env, style, 0, 5, st);
+    lp_shape_init(&sh);
+    (*env)->GetFloatArrayRegion(env, points, 0, np, sh.points);
+    sh.kind = iv[0];
+    sh.point_count = iv[1] < np / 2 ? iv[1] : np / 2;
+    sh.level = iv[2], sh.arrow_start = iv[3], sh.arrow_end = iv[4];
+    sh.x0 = b[0], sh.y0 = b[1], sh.x1 = b[2], sh.y1 = b[3], sh.error = b[4];
+    lp_markup_init(&m, LP_MARKUP_LINE);
+    m.color[0] = st[0], m.color[1] = st[1], m.color[2] = st[2], m.width = st[3], m.opacity = st[4];
+    s = lp_shape_markup(&sh, &m);
+    id[0] = 0;
+    if (s == LP_OK) s = lp_document_add_markup(PTR(lp_document, h), (int)page, &m, id, sizeof id);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    return string_of(env, id);
+}
+
 JNIEXPORT jboolean FN(strokeIsScribble)(JNIEnv* env, jclass cls, jfloatArray points) {
     const jsize n = (*env)->GetArrayLength(env, points);
     float* p;

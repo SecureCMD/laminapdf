@@ -63,6 +63,88 @@ public struct InkStroke: Sendable, Equatable {
     }
 }
 
+/// A shape fitted to hand-drawn ink (`InkShape.fit`), to be stored as a markup annotation
+/// (`Document.addShape`).
+public struct InkShape: Sendable, Equatable {
+    public enum Kind: Int32, Sendable {
+        case line = 1
+        /// A line with a head drawn at one end (or both).
+        case arrow = 2
+        /// `points`: its 4 corners.
+        case rectangle = 3
+        /// `points`: 32 around it.
+        case ellipse = 4
+        /// Closed, 3 to 8 corners.
+        case polygon = 5
+        /// Open, 3 to 8 vertices.
+        case polyline = 6
+    }
+
+    public var kind: Kind
+    /// x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points.
+    public var points: [Float]
+    /// A level rectangle or ellipse: its box; otherwise the points' box.
+    public var box: PageRect
+    /// A rectangle or ellipse with its sides along the page's axes (within 10 degrees).
+    public var level: Bool
+    public var arrowStart: Bool
+    public var arrowEnd: Bool
+    /// The mean distance of the ink from the shape, as a fraction of its size.
+    public var error: Double
+
+    public init(kind: Kind, points: [Float], box: PageRect, level: Bool = false, arrowStart: Bool = false,
+                arrowEnd: Bool = false, error: Double = 0) {
+        self.kind = kind
+        self.points = points
+        self.box = box
+        self.level = level
+        self.arrowStart = arrowStart
+        self.arrowEnd = arrowEnd
+        self.error = error
+    }
+
+    /// The line, arrow, rectangle, ellipse, polygon or polyline `strokes` draw, by geometric fitting (for
+    /// example when the pen is held still at the end of a stroke); nil when nothing fits (keep the ink).
+    /// `tolerance`: how far the ink may stray, as a fraction of the shape's size; 0 for the default.
+    public static func fit(_ strokes: [InkStroke], tolerance: Double = 0) throws -> InkShape? {
+        guard !strokes.isEmpty else { throw argumentError("no strokes") }
+        for s in strokes where s.points.count < 2 || s.points.count % 2 != 0 {
+            throw argumentError("a stroke needs x, y pairs")
+        }
+        var out = lp_shape()
+        lp_shape_init(&out)
+        try withStrokes(strokes.map(\.points), strokes.map(\.widths)) { cs in
+            try check(lp_fit_shape(cs.baseAddress, Int32(cs.count), tolerance, &out))
+        }
+        guard let kind = Kind(rawValue: out.kind) else { return nil }
+        let n = Int(max(0, min(out.point_count, 32)))
+        let points = withUnsafeBytes(of: out.points) { Array($0.bindMemory(to: Float.self).prefix(2 * n)) }
+        return InkShape(kind: kind, points: points, box: PageRect(x0: out.x0, y0: out.y0, x1: out.x1, y1: out.y1),
+                        level: out.level != 0, arrowStart: out.arrow_start != 0, arrowEnd: out.arrow_end != 0,
+                        error: out.error)
+    }
+
+    var c: lp_shape {
+        get throws {
+            guard points.count % 2 == 0, points.count <= 64 else { throw argumentError("at most 32 x, y pairs") }
+            var s = lp_shape()
+            lp_shape_init(&s)
+            s.kind = kind.rawValue
+            withUnsafeMutableBytes(of: &s.points) { raw in
+                let f = raw.bindMemory(to: Float.self)
+                for (i, v) in points.enumerated() { f[i] = v }
+            }
+            s.point_count = Int32(points.count / 2)
+            s.x0 = box.x0; s.y0 = box.y0; s.x1 = box.x1; s.y1 = box.y1
+            s.level = level ? 1 : 0
+            s.arrow_start = arrowStart ? 1 : 0
+            s.arrow_end = arrowEnd ? 1 : 0
+            s.error = error
+            return s
+        }
+    }
+}
+
 /// How `Document.erase` erases.
 public enum EraseMode: Int32, Sendable {
     /// The ink strokes the track touches go, whole.
@@ -396,6 +478,28 @@ extension Document {
         let p = try cInt(page, "page")
         var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
         try markup.withC { m in try check(lp_document_add_markup(d, p, m, &id, id.count)) }
+        return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    /// Adds `shape` to page `page` as the markup that stores it: a line with its arrow heads, a square or circle when
+    /// level, otherwise a polygon or polyline; nil `color`, `width` and `opacity` take the line markup's defaults.
+    /// Returns its id (`Annotation.name`).
+    @discardableResult
+    public func addShape(page: Int, _ shape: InkShape, color: RGBColor? = nil, width: Float? = nil,
+                         opacity: Float? = nil) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var s = try shape.c
+        var m = lp_markup()
+        lp_markup_init(&m, MarkupKind.line.rawValue)
+        if let color { m.color = (color.red, color.green, color.blue) }
+        if let width { m.width = width }
+        if let opacity { m.opacity = opacity }
+        var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        try withUnsafePointer(to: &s) { sp in
+            try check(lp_shape_markup(sp, &m))
+            try check(lp_document_add_markup(d, p, &m, &id, id.count))
+        }
         return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 

@@ -66,7 +66,7 @@ endif()
   elseif(UNIX)
     set(LEYENDA_PKG_SYSLIBS "stdc++;m;${CMAKE_DL_LIBS}")
   else()
-    set(LEYENDA_PKG_SYSLIBS "")
+    set(LEYENDA_PKG_SYSLIBS "dwrite")
   endif()
 endif()
 

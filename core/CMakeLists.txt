@@ -95,6 +95,12 @@ else()
     target_sources(leyenda_core PRIVATE gpu/gpu_none.cpp)
   endif()
 endif()
+# Installed fonts: DirectWrite on Windows; fontconfig loaded at run time on Linux.
+if(WIN32)
+  target_link_libraries(leyenda_core PUBLIC dwrite)
+elseif(UNIX AND NOT APPLE AND NOT ANDROID)
+  target_link_libraries(leyenda_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
 target_include_directories(leyenda_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(leyenda_core PRIVATE libdeflate::libdeflate_static Leyenda::zlib freetype Leyenda::lcms2
                                           Leyenda::openjp2 Leyenda::brotli Leyenda::turbojpeg)

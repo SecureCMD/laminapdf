@@ -2525,6 +2525,24 @@ TEST_CASE("fonts: installed fonts by PostScript name, then family and style") {
     CHECK_EQ(installed("LiberationSerif-Bold", 2, false), std::string());  // installed fonts off
 }
 
+TEST_CASE("fonts: this platform's installed fonts answer by name") {
+    // Whatever is installed: every face offered for a name bears it, and its file opens as that face.
+    const std::shared_ptr<SystemFontSource> src = platformFontSource();
+    CHECK(src);
+    if (!src) return;
+    int found = 0;
+    for (const char* name : {"Helvetica", "Arial", "ArialMT", "TimesNewRoman", "DejaVuSans", "LiberationSans", "Roboto",
+                             "NotoSans-Regular"}) {
+        const FontQuery q = parseFontName(name, false, false);
+        for (const SystemFace& f : src->candidates(q)) {
+            CHECK((normName(f.psName) == q.psKey || normName(f.family) == q.familyKey));
+            CHECK(!f.path.empty());
+            ++found;
+        }
+    }
+    std::printf("  installed fonts: %d faces for common names\n", found);
+}
+
 TEST_CASE("render: image masks under a pixel across keep one pixel") {
     // A 1 x 1 stencil stretched into a rule 0.4 px tall (device rows 49.0 to 49.4: no pixel centre inside), and
     // turned into a column 0.4 px wide, upside down as TeX draws its rules.

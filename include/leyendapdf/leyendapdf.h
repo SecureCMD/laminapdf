@@ -321,7 +321,9 @@ typedef enum lp_repair_code {
     LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
     LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
     LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
-    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+    LP_REPAIR_DUPLICATE_OBJECT = 13, /* an object found more than once while scanning: the last one is used     */
+    LP_REPAIR_PAGE_BOX = 14         /* a page box ignored (not four numbers with an area: the inherited one or  */
+                                    /* US Letter), or a crop box outside the media box (the media box shown)     */
 } lp_repair_code;
 
 typedef struct lp_repair {

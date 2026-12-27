@@ -1139,18 +1139,23 @@ TEST_CASE("render: output intents of the document and of a page") {
 namespace {
 
 // A 120 x 40 page of two squares: magenta under black with blend mode Difference, and cyan under 50% magenta
-// with Luminosity; 'cs': the page group's blending colour space ("" for no page group).
-std::string blendPage(const std::string& cs) {
+// with Luminosity; 'cs': the page group's blending colour space ("" for no page group). 'mixed': also a CMYK
+// group in a corner, blending inside on its own.
+std::string blendPage(const std::string& cs, bool mixed = false) {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
     b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 40] /Contents 4 0 R" +
           std::string(cs.empty() ? "" : " /Group << /S /Transparency /CS /" + cs + " >>") +
-          " /Resources << /ExtGState << /D 5 0 R /L 6 0 R >> >> >>");
+          " /Resources << /ExtGState << /D 5 0 R /L 6 0 R >> /XObject << /G 7 0 R >> >> >>");
     b.add(streamObj("", "0 1 0 0 k 10 10 30 20 re f q /D gs 0 0 0 1 k 10 10 30 20 re f Q "
-                        "1 0 0 0 k 70 10 30 20 re f q /L gs 0 0.5 0 0 k 70 10 30 20 re f Q"));
+                        "1 0 0 0 k 70 10 30 20 re f q /L gs 0 0.5 0 0 k 70 10 30 20 re f Q" +
+                        std::string(mixed ? " /G Do" : "")));
     b.add("<< /Type /ExtGState /BM /Difference >>");
     b.add("<< /Type /ExtGState /BM /Luminosity >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency /CS /DeviceCMYK >> "
+                    "/Resources << /ExtGState << /D 5 0 R >> >>",
+                    "1 0 0 0 k 0 0 5 5 re f /D gs 0 1 0 0 k 0 0 5 5 re f"));
     return b.build();
 }
 
@@ -1177,10 +1182,11 @@ TEST_CASE("render: blend modes in a CMYK blending colour space") {
         lp_document_close(doc);
     };
     auto ch = [](uint32_t c, int i) { return int(c >> (8 * i) & 0xff); };
-    uint32_t cmyk[2] = {}, rgb[2] = {}, none[2] = {};
+    uint32_t cmyk[2] = {}, rgb[2] = {}, none[2] = {}, mixed[2] = {};
     draw(blendPage("DeviceCMYK"), cmyk);
     draw(blendPage("DeviceRGB"), rgb);
     draw(blendPage(""), none);
+    draw(blendPage("", true), mixed);
     // on the inks: magenta and black differ in cyan and yellow, which make green
     CHECK(ch(cmyk[0], 1) > ch(cmyk[0], 0) + 60);
     CHECK(ch(cmyk[0], 1) > ch(cmyk[0], 2));
@@ -1190,5 +1196,7 @@ TEST_CASE("render: blend modes in a CMYK blending colour space") {
     // on RGB colours: magenta and black differ in red and blue
     CHECK(ch(rgb[0], 0) > ch(rgb[0], 1) + 60);
     CHECK(near(none[0], rgb[0], 1) && near(none[1], rgb[1], 1));
+    // blending in colour on the page and on the inks in a group: the page is blended in colour throughout
+    CHECK(near(mixed[0], rgb[0], 1) && near(mixed[1], rgb[1], 1));
     lp_context_destroy(ctx);
 }

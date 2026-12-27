@@ -486,6 +486,9 @@ struct PageDL {
     // A blend mode other than Normal used where the blending colour space is CMYK (11.3.4): the page group's
     // or a transparency group's /CS. Such blending is done on the inks, which the separations give.
     bool cmykBlend = false;
+    // And one used where it is not (the page's default space, or an RGB or grey group's): the page then mixes
+    // both, which the separations cannot, and is blended in colour throughout.
+    bool rgbBlend = false;
     struct Spot {
         std::string name;
         std::vector<uint8_t> cmyk;  // 256 x 4

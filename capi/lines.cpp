@@ -9,10 +9,14 @@
 #include <new>
 #include <vector>
 
+#include "nav/snap.h"
 #include "scan/textlines.h"
 
 namespace leyenda::capi {
 lp_status fail(lp_status s, const char* msg);  // sets lp_error_message
+lp_status snapArgs(const float* points, int count, const lp_ink_snap_options* o, lp_ink_snap* out,
+                   leyenda::ink::SnapOptions& so);
+int snapKind(leyenda::ink::SnapKind k);
 }
 using leyenda::capi::fail;
 
@@ -205,3 +209,76 @@ lp_status lp_lines_get_word(const lp_lines* l, int i, lp_line_word* out) {
 }
 
 }  // extern "C"
+
+lp_status lp_snap_ink_lines(const lp_lines* lines, const float* points, int count, const lp_ink_snap_options* o,
+                            lp_ink_snap* out) {
+    leyenda::ink::SnapOptions so;
+    if (!lines) return fail(LP_ERR_ARGUMENT, "null lines");
+    if (lp_status st = leyenda::capi::snapArgs(points, count, o, out, so); st != LP_OK) return st;
+    try {
+        std::vector<leyenda::ink::SnapLine> ls;
+        std::vector<int> lineOf;
+        for (size_t li = 0; li < lines->lines.size(); ++li) {
+            const lp_line& l = lines->lines[li];
+            const double dx = l.bx1 - l.bx0, dy = l.by1 - l.by0, dl = std::hypot(dx, dy);
+            if (!(dl > 0) || l.words <= 0) continue;
+            leyenda::ink::SnapLine L;
+            L.dx = dx / dl, L.dy = dy / dl;
+            // Up the letters: from the quad's bottom edge to its top, square to the baseline.
+            const double ux = l.quad.x3 - l.quad.x0, uy = l.quad.y3 - l.quad.y0, along = ux * L.dx + uy * L.dy;
+            const double nx = ux - along * L.dx, ny = uy - along * L.dy, nl = std::hypot(nx, ny);
+            if (!(nl > 0)) continue;
+            L.nx = nx / nl, L.ny = ny / nl;
+            L.ox = l.bx0, L.oy = l.by0;
+            L.em = l.x_height > 0 ? 2 * l.x_height : nl / 1.2;
+            auto v = [&](double x, double y) { return (x - L.ox) * L.nx + (y - L.oy) * L.ny; };
+            auto u = [&](double x, double y) { return (x - L.ox) * L.dx + (y - L.oy) * L.dy; };
+            double vlo = 1e300, vhi = -1e300;
+            for (int w = l.first_word; w < l.first_word + l.words && size_t(w) < lines->words.size(); ++w) {
+                const lp_quad& q = lines->words[size_t(w)].quad;
+                const double xs[4] = {q.x0, q.x1, q.x2, q.x3}, ys[4] = {q.y0, q.y1, q.y2, q.y3};
+                double lo = 1e300, hi = -1e300;
+                for (int k = 0; k < 4; ++k) {
+                    lo = std::min(lo, u(xs[k], ys[k])), hi = std::max(hi, u(xs[k], ys[k]));
+                    vlo = std::min(vlo, v(xs[k], ys[k])), vhi = std::max(vhi, v(xs[k], ys[k]));
+                }
+                L.u0.push_back(lo), L.u1.push_back(hi), L.word.push_back(w);
+            }
+            if (L.u0.empty()) continue;
+            L.descent = std::min(-0.1, vlo / L.em), L.ascent = std::max(0.5, vhi / L.em);
+            ls.push_back(std::move(L));
+            lineOf.push_back(int(li));
+        }
+        const leyenda::ink::SnapResult r = leyenda::ink::snapStroke(points, count, ls, so);
+        out->kind = leyenda::capi::snapKind(r.kind);
+        if (!out->kind) return LP_OK;
+        const lp_line& l = lines->lines[size_t(lineOf[size_t(r.line)])];
+        const leyenda::ink::SnapLine& L = ls[size_t(r.line)];
+        out->first = l.first_word + r.first;
+        out->count = r.count;
+        out->margin = r.margin;
+        // One quad over the words covered, from their lowest descender to their tallest letter.
+        double u0 = 1e300, u1 = -1e300, v0 = 1e300, v1 = -1e300;
+        for (int w = out->first; w < out->first + out->count; ++w) {
+            const lp_quad& q = lines->words[size_t(w)].quad;
+            const double xs[4] = {q.x0, q.x1, q.x2, q.x3}, ys[4] = {q.y0, q.y1, q.y2, q.y3};
+            for (int k = 0; k < 4; ++k) {
+                const double uu = (xs[k] - L.ox) * L.dx + (ys[k] - L.oy) * L.dy;
+                const double vv = (xs[k] - L.ox) * L.nx + (ys[k] - L.oy) * L.ny;
+                u0 = std::min(u0, uu), u1 = std::max(u1, uu), v0 = std::min(v0, vv), v1 = std::max(v1, vv);
+            }
+        }
+        auto at = [&](double uu, double vv, double& x, double& y) {
+            x = L.ox + uu * L.dx + vv * L.nx, y = L.oy + uu * L.dy + vv * L.ny;
+        };
+        lp_quad& q = out->quads[0];
+        at(u0, v0, q.x0, q.y0);
+        at(u1, v0, q.x1, q.y1);
+        at(u1, v1, q.x2, q.y2);
+        at(u0, v1, q.x3, q.y3);
+        out->quad_count = 1;
+        return LP_OK;
+    } catch (const std::bad_alloc&) {
+        return fail(LP_ERR_MEMORY, "out of memory");
+    }
+}

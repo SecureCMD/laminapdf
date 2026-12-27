@@ -1102,6 +1102,39 @@ public sealed class PdfDocument : IDisposable
         fixed (byte* p = id) return Native.Utf8(p);
     }
 
+    /// <summary>Replaces an ink annotation with the markup of a snap (the ink's colour and opacity), in its place among
+    /// the page's annotations; the ink is kept inside it for <see cref="UnsnapInk"/>. One undo step. Returns the markup's
+    /// id.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="inkId">The ink annotation's id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="snap">The snap (<see cref="PdfText.SnapInk"/>).</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a bad snap (<see cref="Status.Argument"/>).</exception>
+    public unsafe string SnapInk(int page, string inkId, InkSnap snap)
+    {
+        ArgumentNullException.ThrowIfNull(inkId);
+        ArgumentNullException.ThrowIfNull(snap);
+        InkSnapNative s = snap.ToNative();
+        byte* id = stackalloc byte[Native.AnnotIdMax];
+        id[0] = 0;
+        LeyendaException.Check(Native.lp_document_snap_ink(Handle, page, inkId, ref s, id, Native.AnnotIdMax));
+        return Native.Utf8(id) ?? "";
+    }
+
+    /// <summary>Turns a markup made by <see cref="SnapInk"/> back into the ink it came from; returns the ink's id. One undo
+    /// step.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="id">The markup's id.</param>
+    /// <exception cref="LeyendaException">The markup did not come from ink (<see cref="Status.Argument"/>).</exception>
+    public unsafe string UnsnapInk(int page, string id)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        byte* ink = stackalloc byte[Native.AnnotIdMax];
+        ink[0] = 0;
+        LeyendaException.Check(Native.lp_document_unsnap_ink(Handle, page, id, ink, Native.AnnotIdMax));
+        return Native.Utf8(ink) ?? "";
+    }
+
     /// <summary>Stores the words a recogniser read in an ink annotation, replacing earlier ones, as its comment and
     /// searchable words (<see cref="PdfAnnotations.Find"/>); an empty list takes them away. A comment that did not come
     /// from here is kept. One undo step.</summary>

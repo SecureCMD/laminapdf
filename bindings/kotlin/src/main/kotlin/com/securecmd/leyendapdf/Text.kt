@@ -177,6 +177,14 @@ class Text internal constructor(handle: Long) : NativeObject(handle, "Text") {
     fun hit(x: Double, y: Double, tolerance: Double = 0.0): Int? =
         withHandle { Native.textHit(it, x, y, tolerance) }.takeIf { it >= 0 }
 
+    /**
+     * A hand-drawn underline, strike-through or highlight stroke ([points]: x, y pairs in page units), shaky or
+     * crooked, matched to the line of text it targets and clipped to whole words (or characters); null when it is
+     * not drawn along one line, or two lines could claim it about equally (keep the ink).
+     */
+    fun snapInk(points: FloatArray, options: InkSnapOptions = InkSnapOptions()): InkSnap? =
+        InkSnap.read(withHandle { Native.textSnapInk(it, points, options.values()) })
+
     /** The characters whose centres lie inside [polygon] (x, y pairs in page units, closed), as runs. */
     fun lasso(polygon: DoubleArray): List<TextRange> {
         require(polygon.size % 2 == 0) { "polygon needs x, y pairs" }

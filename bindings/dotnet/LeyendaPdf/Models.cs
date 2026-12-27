@@ -764,6 +764,94 @@ public sealed record Annotation(string Type, double X0, double Y0, double X1, do
     public MarkupKind? MarkupKind { get; init; }
     /// <summary>The words read in an ink annotation (<see cref="PdfDocument.SetInkText"/>).</summary>
     public IReadOnlyList<InkWord> InkWords { get; init; } = [];
+    /// <summary>A markup made from ink by <see cref="PdfDocument.SnapInk"/> (<see cref="PdfDocument.UnsnapInk"/> turns it
+    /// back).</summary>
+    public bool Snapped { get; init; }
+}
+
+/// <summary>The tool a stroke was drawn with (<see cref="InkSnapOptions.Tool"/>).</summary>
+public enum InkSnapTool
+{
+    /// <summary>Underlines and strike-throughs.</summary>
+    Pen = 0,
+    /// <summary>Covers: highlights.</summary>
+    Highlighter = 1,
+}
+
+/// <summary>How a stroke is matched to text (<see cref="PdfText.SnapInk"/>, <see cref="PdfPage.SnapInkToImageText"/>).</summary>
+public sealed record InkSnapOptions
+{
+    /// <summary>The tool.</summary>
+    public InkSnapTool Tool { get; init; }
+    /// <summary>The pen's width, page units; a pen as wide as half the letters highlights.</summary>
+    public double Width { get; init; } = 1;
+    /// <summary>Degrees between the stroke and the line.</summary>
+    public double MaxAngle { get; init; } = 10;
+    /// <summary>Clip to characters rather than whole words (text only).</summary>
+    public bool ByChar { get; init; }
+
+    internal InkSnapOptionsNative ToNative()
+    {
+        InkSnapOptionsNative o = default;
+        Native.lp_ink_snap_options_init(ref o);
+        o.tool = (int)Tool;
+        o.width = Width;
+        o.max_angle = MaxAngle;
+        o.by_char = ByChar ? 1 : 0;
+        return o;
+    }
+}
+
+/// <summary>A hand-drawn stroke matched to the line of text it targets, as a text markup
+/// (<see cref="PdfDocument.SnapInk"/>).</summary>
+/// <param name="Kind"><see cref="MarkupKind.Underline"/>, <see cref="MarkupKind.StrikeOut"/>,
+/// <see cref="MarkupKind.Squiggly"/> or <see cref="MarkupKind.Highlight"/>.</param>
+/// <param name="First">The first character covered (<see cref="PdfText.SnapInk"/>: a text index) or word
+/// (<see cref="PdfPage.SnapInkToImageText"/>).</param>
+/// <param name="Count">The characters or words covered.</param>
+/// <param name="Quads">One per line, or per piece of a line mixing directions; at most 16.</param>
+/// <param name="Margin">How clearly the line won over the next reading, 0 to 1.</param>
+public sealed record InkSnap(MarkupKind Kind, int First, int Count, IReadOnlyList<Quad> Quads, double Margin = 1)
+{
+    internal unsafe delegate Status SnapCall(float* points, int count, ref InkSnapOptionsNative options, ref InkSnapNative snap);
+
+    // Runs a snap call on a stroke; null for kind 0 (keep the ink).
+    internal static unsafe InkSnap? Run(ReadOnlySpan<float> points, InkSnapOptions? options, SnapCall call)
+    {
+        if (points.Length < 2 || points.Length % 2 != 0)
+            throw new ArgumentException("A stroke needs x, y pairs.", nameof(points));
+        InkSnapOptionsNative o = (options ?? new InkSnapOptions()).ToNative();
+        InkSnapNative s = default;
+        Native.lp_ink_snap_init(ref s);
+        fixed (float* p = points) LeyendaException.Check(call(p, points.Length / 2, ref o, ref s));
+        if (s.kind == 0) return null;
+        var quads = new Quad[Math.Clamp(s.quad_count, 0, 16)];
+        for (int i = 0; i < quads.Length; ++i)
+        {
+            double* q = s.quads + 8 * i;
+            quads[i] = new Quad(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+        }
+        return new InkSnap((MarkupKind)s.kind, s.first, s.count, quads, s.margin);
+    }
+
+    internal unsafe InkSnapNative ToNative()
+    {
+        if (Quads.Count > 16) throw new ArgumentException("At most 16 quads.", nameof(Quads));
+        InkSnapNative s = default;
+        Native.lp_ink_snap_init(ref s);
+        s.kind = (int)Kind;
+        s.first = First;
+        s.count = Count;
+        for (int i = 0; i < Quads.Count; ++i)
+        {
+            Quad q = Quads[i];
+            double* d = s.quads + 8 * i;
+            (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]) = (q.X0, q.Y0, q.X1, q.Y1, q.X2, q.Y2, q.X3, q.Y3);
+        }
+        s.quad_count = Quads.Count;
+        s.margin = Margin;
+        return s;
+    }
 }
 
 /// <summary>A word read in handwriting, and where it lies.</summary>

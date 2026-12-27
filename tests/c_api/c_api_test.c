@@ -221,6 +221,21 @@ int main(void) {
         so.whole_word = 1;
         CHECK(lp_text_find(text, "abc", &so, 0, &mi, &mc) == 0);
         CHECK(lp_text_find(NULL, "abc", NULL, 0, &mi, &mc) == 0);
+        {   /* ink that fits the text: no text here, so the stroke stays ink */
+            const float line[8] = {10, 50, 40, 50.5f, 70, 49.5f, 100, 50};
+            lp_ink_snap_options sop;
+            lp_ink_snap sn;
+            lp_ink_snap_options_init(&sop);
+            CHECK(sop.tool == LP_INK_SNAP_PEN && sop.max_angle == 10 && sop.by_char == 0);
+            lp_ink_snap_init(&sn);
+            CHECK(lp_snap_ink_text(text, line, 4, &sop, &sn) == LP_OK && sn.kind == 0 && sn.quad_count == 0);
+            CHECK(lp_snap_ink_text(NULL, line, 4, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_snap_ink_text(text, line, 1, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_snap_ink_lines(NULL, line, 4, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_document_snap_ink(doc, 0, "none", &sn, NULL, 0) == LP_ERR_ARGUMENT);
+            CHECK(lp_document_unsnap_ink(doc, 0, "none", NULL, 0) == LP_ERR_ARGUMENT);
+            CHECK(lp_annots_snapped(NULL, 0) == 0);
+        }
         lp_text_close(text);
         lp_text_close(NULL);
     }

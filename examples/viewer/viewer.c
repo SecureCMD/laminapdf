@@ -1003,11 +1003,24 @@ draw:;
         }
     }
     lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
-    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
+    char ink[LP_ANNOT_ID_MAX];
+    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, ink, sizeof ink) != LP_OK) {
         char m[300];
         SDL_snprintf(m, sizeof m, "Cannot draw here: %s", lp_error_message());
         message(m);
         return;
+    }
+    /* A stroke along a line of text becomes an underline, strike-through or highlight of its words (Ctrl+Z: the
+       ink again). */
+    if (have_text()) {
+        lp_ink_snap_options so;
+        lp_ink_snap_options_init(&so);
+        so.tool = V.pen == 2 ? LP_INK_SNAP_HIGHLIGHTER : LP_INK_SNAP_PEN;
+        so.width = st.width;
+        lp_ink_snap sn;
+        lp_ink_snap_init(&sn);
+        if (lp_snap_ink_text(V.text, V.stroke, V.stroke_n, &so, &sn) == LP_OK && sn.kind)
+            lp_document_snap_ink(V.doc, V.page, ink, &sn, NULL, 0);
     }
 }
 
@@ -2795,7 +2808,8 @@ static void draw(void) {
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
             "P                   draw: pen, highlighter, lasso, eraser, off (scribble over to erase,",
-            "                    Shift as the pen lifts: a line, arrow, rectangle, ellipse or polygon)",
+            "                    Shift as the pen lifts: a line, arrow, rectangle, ellipse or polygon;",
+            "                    along a line of text: underline, strike-through, highlight)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
             "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",

@@ -69,6 +69,37 @@ final class EditingTests: XCTestCase {
         }
     }
 
+    func testInkSnappedToText() throws {
+        // every character 10 units wide: "brave" spans x 70 to 120
+        let font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths ["
+            + Array(repeating: "500", count: 95).joined(separator: " ") + "] >>"
+        let doc = try Document(context: try Context(), data: TestPDF.pages(["BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"],
+                                                                         resources: "/Font << \(font) >>"))
+        let stroke: [Float] = (0...23).flatMap { i -> [Float] in [72 + Float(i) * 2, 78 + (i % 2 == 0 ? 0.4 : -0.4)] }
+        let text = try doc.page(0).text()
+        let snap = try XCTUnwrap(try text.snapInk(stroke))
+        XCTAssertEqual(snap.kind, .underline)
+        XCTAssertEqual(try text.string(snap.first..<snap.first + snap.count), "brave")
+        XCTAssertEqual(snap.quads.count, 1)
+        XCTAssertNil(try text.snapInk([200, 400, 260, 400]))
+
+        let ink = try doc.addInk(page: 0, strokes: [InkStroke(points: stroke)], style: InkStyle(red: 1, width: 1))
+        let id = try doc.snapInk(page: 0, inkID: ink, snap: snap)
+        var list = try doc.page(0).annotations()
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(list.first?.type, "Underline")
+        XCTAssertEqual(list.first?.name, id)
+        XCTAssertEqual(list.first?.snapped, true)
+        XCTAssertEqual(try doc.unsnapInk(page: 0, id: id), ink)
+        list = try doc.page(0).annotations()
+        XCTAssertEqual(list.first?.type, "Ink")
+        XCTAssertEqual(list.first?.snapped, false)
+        XCTAssertThrowsError(try doc.unsnapInk(page: 0, id: ink)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        XCTAssertNil(try doc.page(0).snapInkToImageText([200, 400, 260, 400]))
+    }
+
     func testInkShapes() throws {
         let line = try XCTUnwrap(try InkShape.fit([InkStroke(points: [10, 10, 50, 30, 90, 50])]))
         XCTAssertEqual(line.kind, .line)

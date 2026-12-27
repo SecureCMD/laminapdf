@@ -171,7 +171,7 @@ public final class Page: @unchecked Sendable {
                 fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil,
                 layer: string(lp_annots_layer(out, i)),
                 markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i)),
-                inkWords: inkWords(out, i)))
+                inkWords: inkWords(out, i), snapped: lp_annots_snapped(out, i) != 0))
         }
         return Annotations(handle: list, items: items)
     }
@@ -402,6 +402,27 @@ public final class Page: @unchecked Sendable {
         guard let l = out else { throw argumentError("no lines") }
         defer { lp_lines_close(l) }
         return try ImageTextLines(l)
+    }
+
+    /// `Text.snapInk` against the lines of text the page shows as drawn (`imageTextLines`): for scans without a text
+    /// layer. `InkSnap.first` and `count` are word indices of `imageTextLines(resolution:)`; the quads run from the
+    /// lowest descender to the tallest letter of the words covered.
+    public func snapInkToImageText(_ points: [Float], options: InkSnapOptions = InkSnapOptions(), resolution: Double = 2,
+                                   cancel: CancelToken? = nil) throws -> InkSnap? {
+        var o = lp_lines_options()
+        lp_lines_options_init(&o)
+        o.resolution = resolution
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_lines(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        return try snapStroke(points, options) { lp_snap_ink_lines(l, $0, $1, $2, $3) }
     }
 
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,

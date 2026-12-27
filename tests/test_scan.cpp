@@ -774,3 +774,68 @@ TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {
         CHECK_EQ(pageTextOf(d.doc, 0), std::string(""));
     }
 }
+
+TEST_CASE("lines: ink that fits the lines of an image of text") {
+    Doc d(page(kThree));
+    lp_lines_options lo;
+    lp_lines_options_init(&lo);
+    lo.resolution = 3;
+    lp_lines* l = nullptr;
+    CHECK_EQ(lp_page_lines(d.pg, &lo, &l), LP_OK);
+    if (!l) return;
+    const std::vector<lp_line> v = linesOf(l);
+    CHECK_EQ(v.size(), size_t(3));
+    if (v.size() != 3) return;
+    lp_line_word quick, lazy;
+    lp_line_word_init(&quick);
+    lp_line_word_init(&lazy);
+    lp_lines_get_word(l, 1, &quick);
+    lp_lines_get_word(l, 7, &lazy);
+    auto stroke = [](double x0, double x1, double y) {
+        std::vector<float> p;
+        for (int i = 0; i < 30; ++i) {
+            const double t = i / 29.0;
+            p.push_back(float(x0 + t * (x1 - x0)));
+            p.push_back(float(y + 0.3 * std::sin(i * 2.1)));
+        }
+        return p;
+    };
+    // Under "quick" (just below the baseline): that word, its quad over its letters.
+    std::vector<float> p = stroke(quick.x0 + 1, quick.x1 - 1, v[0].by0 - 1.5);
+    lp_ink_snap s;
+    lp_ink_snap_init(&s);
+    CHECK_EQ(lp_snap_ink_lines(l, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
+    CHECK(s.kind == LP_MARKUP_UNDERLINE && s.first == 1 && s.count == 1 && s.quad_count == 1);
+    CHECK(std::fabs(s.quads[0].x0 - quick.x0) < 1 && std::fabs(s.quads[0].x1 - quick.x1) < 1);
+    CHECK(s.quads[0].y0 < v[0].by0 && s.quads[0].y3 > v[0].by0 + v[0].x_height);
+    // Through the middle of "lazy": struck out.
+    p = stroke(lazy.x0, lazy.x1, v[1].by0 + 0.5 * v[1].x_height);
+    lp_ink_snap_init(&s);
+    CHECK_EQ(lp_snap_ink_lines(l, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
+    CHECK(s.kind == LP_MARKUP_STRIKEOUT && s.first == 7 && s.count == 1);
+    // Between two lines, nothing.
+    p = stroke(40, 160, 0.5 * (v[0].by0 + v[1].by0) + 1);
+    lp_ink_snap_init(&s);
+    CHECK_EQ(lp_snap_ink_lines(l, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
+    CHECK_EQ(s.kind, 0);
+    CHECK_EQ(lp_snap_ink_lines(nullptr, p.data(), int(p.size() / 2), nullptr, &s), LP_ERR_ARGUMENT);
+    lp_lines_close(l);
+
+    // Pixels, y down: under a word is a larger y.
+    int w = 0, h = 0;
+    const std::vector<uint8_t> g = grey(page(kThree), 3, w, h);
+    lp_lines* gl = nullptr;
+    CHECK_EQ(lp_grey_lines(g.data(), w, h, size_t(w), &gl), LP_OK);
+    if (!gl) return;
+    lp_line first;
+    lp_line_init(&first);
+    lp_line_word wd;
+    lp_line_word_init(&wd);
+    lp_lines_get(gl, 0, &first);
+    lp_lines_get_word(gl, 1, &wd);
+    p = stroke(wd.x0 + 2, wd.x1 - 2, first.by0 + 4);
+    lp_ink_snap_init(&s);
+    CHECK_EQ(lp_snap_ink_lines(gl, p.data(), int(p.size() / 2), nullptr, &s), LP_OK);
+    CHECK(s.kind == LP_MARKUP_UNDERLINE && s.first == 1 && s.count == 1);
+    lp_lines_close(gl);
+}

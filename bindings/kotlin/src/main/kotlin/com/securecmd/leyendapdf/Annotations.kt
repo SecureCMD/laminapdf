@@ -26,6 +26,7 @@ package com.securecmd.leyendapdf
  * @property markupKind the kind [Document.setMarkup] takes for it ([MarkupKind.TAPE] for tape,
  *   [MarkupKind.REPLACE] for a caret with struck-out text grouped with it); null for other annotations
  * @property inkWords the words read in an ink annotation ([Document.setInkText])
+ * @property snapped a markup made from ink by [Document.snapInk] ([Document.unsnapInk] turns it back)
  */
 data class Annotation(
     val type: String,
@@ -55,6 +56,7 @@ data class Annotation(
     val layer: String = "",
     val markupKind: MarkupKind? = null,
     val inkWords: List<InkWord> = emptyList(),
+    val snapped: Boolean = false,
 ) {
     companion object {
         const val HIDDEN = 2
@@ -439,11 +441,60 @@ internal fun Packed.annotation(): Annotation {
     val layer = string()
     val markupKind = MarkupKind.ofCode(int())
     val inkWords = list { InkWord(string(), quad()) }
+    val snapped = bool()
     return Annotation(
         type, x0, y0, x1, y1, contents, author, subject, name, modified, created, state, stateModel, inReplyTo,
         replyIsGroup, popup, parent, flags, if (hasColor) color else null, opacity, quads, hasFile, fileName, fileSize,
-        layer, markupKind, inkWords,
+        layer, markupKind, inkWords, snapped,
     )
+}
+
+/** The tool a stroke was drawn with ([InkSnapOptions.tool]). */
+enum class InkSnapTool {
+    /** Underlines and strike-throughs. */
+    PEN,
+
+    /** Covers: highlights. */
+    HIGHLIGHTER,
+}
+
+/**
+ * How a stroke is matched to text ([Text.snapInk], [Page.snapInkToImageText]).
+ *
+ * @property width the pen's width, page units; a pen as wide as half the letters highlights
+ * @property maxAngle degrees between the stroke and the line
+ * @property byChar clip to characters rather than whole words (text only)
+ */
+data class InkSnapOptions(
+    val tool: InkSnapTool = InkSnapTool.PEN,
+    val width: Double = 1.0,
+    val maxAngle: Double = 10.0,
+    val byChar: Boolean = false,
+) {
+    internal fun values() = doubleArrayOf(tool.ordinal.toDouble(), width, maxAngle, if (byChar) 1.0 else 0.0)
+}
+
+/**
+ * A hand-drawn stroke matched to the line of text it targets, as a text markup ([Document.snapInk]).
+ *
+ * @property kind [MarkupKind.UNDERLINE], [MarkupKind.STRIKE_OUT], [MarkupKind.SQUIGGLY] or [MarkupKind.HIGHLIGHT]
+ * @property first the characters covered ([Text.snapInk]: text indices) or the words ([Page.snapInkToImageText]),
+ *   [count] of them
+ * @property quads one per line, or per piece of a line mixing directions; at most 16
+ * @property margin how clearly the line won over the next reading, 0 to 1
+ */
+data class InkSnap(val kind: MarkupKind, val first: Int, val count: Int, val quads: List<Quad>, val margin: Double = 1.0) {
+    internal companion object {
+        // null for kind 0 (keep the ink)
+        fun read(v: DoubleArray): InkSnap? {
+            val kind = MarkupKind.ofCode(v[0].toInt()) ?: return null
+            val quads = List(v[3].toInt()) {
+                val d = 5 + 8 * it
+                Quad(v[d], v[d + 1], v[d + 2], v[d + 3], v[d + 4], v[d + 5], v[d + 6], v[d + 7])
+            }
+            return InkSnap(kind, v[1].toInt(), v[2].toInt(), quads, v[4])
+        }
+    }
 }
 
 /** A word read in handwriting, and where it lies (page units, as the text API gives quads). */

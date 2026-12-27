@@ -902,6 +902,50 @@ else
     for (int i = 0; i < 10; ++i) (zigzag[2 * i], zigzag[2 * i + 1]) = (i % 2 * 40, i);
     Check(InkStroke.IsScribble(zigzag) && !InkStroke.IsScribble([0, 0, 40, 0]));
 }
+// ---- ink snapped to text
+{
+    // every character 10 units wide: "brave" spans x 70 to 120
+    string font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [" +
+                  string.Join(" ", Enumerable.Repeat("500", 95)) + "] >>";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << {font} >> >> >>",
+        Strm("", "BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"),
+    ]));
+    var stroke = new float[48];
+    for (int i = 0; i < 24; ++i) (stroke[2 * i], stroke[2 * i + 1]) = (72 + 2 * i, 78 + (i % 2 == 0 ? 0.4f : -0.4f));
+    InkSnap? snap;
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        using (PdfText text = page.Text())
+        {
+            snap = text.SnapInk(stroke);
+            Check(snap is { Kind: MarkupKind.Underline } && snap.Quads.Count == 1);
+            Check(snap is not null && text.Range(snap.First, snap.Count) == "brave");
+            Check(text.SnapInk([200, 400, 260, 400]) is null);
+        }
+        Check(page.SnapInkToImageText([200, 400, 260, 400]) is null);
+    }
+    if (snap is not null)
+    {
+        string ink = doc.AddInk(0, [new InkStroke(stroke)], new InkStyle { Color = new RgbColor(1, 0, 0), Width = 1 });
+        string id = doc.SnapInk(0, ink, snap);
+        IReadOnlyList<Annotation> Annots()
+        {
+            using PdfPage page = doc.LoadPage(0);
+            using PdfAnnotations list = page.Annotations();
+            return list.ToList();
+        }
+        var a = Annots();
+        Check(a.Count == 1 && a[0].Type == "Underline" && a[0].Name == id && a[0].Snapped);
+        Check(doc.UnsnapInk(0, id) == ink);
+        var b = Annots();
+        Check(b.Count == 1 && b[0].Type == "Ink" && !b[0].Snapped);
+        Check(Throws<LeyendaException>(() => doc.UnsnapInk(0, ink))?.Status == Status.Argument);
+    }
+}
+
 // ---- ink text
 {
     using var doc = PdfDocument.Open(ctx, Build([

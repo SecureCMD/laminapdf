@@ -2937,9 +2937,11 @@ private:
         Tile& t = owner.tiles_[key];
         t.ox = S.bbox[0]; t.oy = S.bbox[1];
         const double cellPx = std::min(ax * kx, ay * ky) / tileSS_;  // in device px, also inside a finer tile
-        if (avgMode_ || cellPx * tileSS_ < kAverageBelow) {
-            // A cell of a pixel or two shows only its average colour. This also ends patterns nested in
-            // ever smaller patterns: the average is computed once per pattern.
+        if (avgMode_ || cellPx < kAverageBelow) {
+            // A cell of a pixel or two shows only its average colour: a period under two device pixels cannot
+            // be shown, only aliased (measured in device pixels also inside a finer tile, whose pixels would let
+            // such cells through as grain). This also ends patterns nested in ever smaller patterns: the
+            // average is computed once per pattern.
             t.tw = t.th = 1;
             t.spanX = float(ax); t.spanY = float(ay);
             t.px.assign(1, averageOf(S, ref));

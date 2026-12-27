@@ -177,6 +177,13 @@ class Text internal constructor(handle: Long) : NativeObject(handle, "Text") {
     fun hit(x: Double, y: Double, tolerance: Double = 0.0): Int? =
         withHandle { Native.textHit(it, x, y, tolerance) }.takeIf { it >= 0 }
 
+    /** The characters whose centres lie inside [polygon] (x, y pairs in page units, closed), as runs. */
+    fun lasso(polygon: DoubleArray): List<TextRange> {
+        require(polygon.size % 2 == 0) { "polygon needs x, y pairs" }
+        val r = withHandle { Native.textLasso(it, polygon) }
+        return List(r.size / 2) { TextRange(r[2 * it], r[2 * it + 1]) }
+    }
+
     /** The word around character [index]; null when it is not in a word. */
     fun word(index: Int): TextRange? {
         val first = IntArray(1)

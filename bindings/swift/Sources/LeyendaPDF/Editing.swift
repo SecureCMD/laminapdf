@@ -415,6 +415,45 @@ extension Document {
         try withOptionalCString(layer) { l in try check(lp_document_set_annot_layer(d, p, id, l)) }
     }
 
+    /// Moves, resizes or turns the annotations `ids` of page `page` by `matrix` (page units to page units), one undo
+    /// step for all of them. Ink is drawn again from its moved points, its width scaled with the area; other kinds
+    /// keep their appearance, carried along, and their geometry is moved with it.
+    public func transformAnnotations(page: Int, ids: [String], matrix: Matrix) throws {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        let m = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f]
+        try withCStrings(ids) { list in
+            try check(lp_document_transform_annots(d, p, list.baseAddress, Int32(list.count), m))
+        }
+    }
+
+    /// Recolours, changes the width (page units) or the opacity (0...1) of the ink annotations `ids` of page `page`,
+    /// one undo step for all of them; what is nil stays as it is. Throws `.unsupported`, changing nothing, when one
+    /// is not ink.
+    public func restyleAnnotations(page: Int, ids: [String], color: RGBColor? = nil, width: Float? = nil,
+                                   opacity: Float? = nil) throws {
+        var r = lp_restyle()
+        lp_restyle_init(&r)
+        if let color {
+            r.what |= UInt32(LP_RESTYLE_COLOR)
+            r.color = (color.red, color.green, color.blue)
+        }
+        if let width {
+            r.what |= UInt32(LP_RESTYLE_WIDTH)
+            r.width = width
+        }
+        if let opacity {
+            r.what |= UInt32(LP_RESTYLE_OPACITY)
+            r.opacity = opacity
+        }
+        guard r.what != 0 else { throw argumentError("nothing to restyle") }
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        try withCStrings(ids) { list in
+            try check(lp_document_restyle_annots(d, p, list.baseAddress, Int32(list.count), &r))
+        }
+    }
+
     /// Removes the annotation `id` of page `page`, with its popup.
     public func deleteAnnotation(page: Int, id: String) throws {
         try check(lp_document_delete_annot(try handle.get(), try cInt(page, "page"), id))
@@ -804,4 +843,13 @@ extension Document {
                                 fieldsSkipped: Int(r.fields_skipped),
                                 sameDocument: r.same_document < 0 ? nil : r.same_document == 1)
     }
+}
+
+/// Runs `body` with C copies of `strings`, valid during the call.
+func withCStrings<R>(_ strings: [String], _ body: (UnsafeBufferPointer<UnsafePointer<CChar>?>) throws -> R) throws -> R {
+    let copies = strings.map { strdup($0) }
+    defer { copies.forEach { free($0) } }
+    guard !copies.contains(where: { $0 == nil }) else { throw LeyendaError(status: .memory, message: "out of memory") }
+    let list = copies.map { UnsafePointer($0) }
+    return try list.withUnsafeBufferPointer { try body($0) }
 }

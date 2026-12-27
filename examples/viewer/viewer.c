@@ -945,7 +945,10 @@ static bool have_text(void) { return V.doc && !C.on && V.text && V.text_page == 
 
 static void pen_style(lp_ink_style* st) {
     lp_ink_style_init(st);
-    if (V.pen == 2) {
+    if (V.pen == 3) { /* the lasso's outline */
+        st->color[0] = st->color[1] = st->color[2] = 0.4f;
+        st->width = 1, st->opacity = 0.8f;
+    } else if (V.pen == 2) {
         st->color[0] = 1, st->color[1] = 0.85f, st->color[2] = 0;
         st->width = 14, st->opacity = 0.45f, st->blend = LP_INK_MULTIPLY;
     } else {
@@ -1121,9 +1124,94 @@ static void add_free_text(int intent, const char* text) {
     }
 }
 
+/* Lasso (P, fourth press): the annotations inside the outline drawn, moved with the arrows (Shift: farther),
+   turned with , and . (15 degrees about their middle), ink recoloured with /. */
+#define LASSO_MAX 64
+static char lasso_ids[LASSO_MAX][LP_ANNOT_ID_MAX];
+static int lasso_n, lasso_page = -1, lasso_colour;
+static double lasso_cx, lasso_cy;
+
+static void lasso_select(void) {
+    lasso_n = 0;
+    if (!V.doc || V.stroke_n < 3) return;
+    lp_page* pg = NULL;
+    if (lp_page_load(V.doc, V.page, NULL, &pg) != LP_OK) return;
+    lp_annots* a = NULL;
+    if (lp_page_annots(pg, &a) == LP_OK) {
+        double* poly = (double*)SDL_malloc((size_t)V.stroke_n * 2 * sizeof(double));
+        int idx[LASSO_MAX];
+        if (poly) {
+            for (int i = 0; i < 2 * V.stroke_n; ++i) poly[i] = V.stroke[i];
+            const int n = SDL_min(LASSO_MAX, lp_annots_lasso(a, poly, V.stroke_n, 0.5, idx, LASSO_MAX));
+            double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+            for (int i = 0; i < n; ++i) {
+                lp_annot an;
+                lp_annot_init(&an);
+                if (lp_annots_get(a, idx[i], &an) != LP_OK || !an.name || !an.name[0]) continue;
+                SDL_strlcpy(lasso_ids[lasso_n++], an.name, LP_ANNOT_ID_MAX);
+                x0 = SDL_min(x0, an.x0), y0 = SDL_min(y0, an.y0), x1 = SDL_max(x1, an.x1), y1 = SDL_max(y1, an.y1);
+            }
+            lasso_cx = 0.5 * (x0 + x1), lasso_cy = 0.5 * (y0 + y1);
+            SDL_free(poly);
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(pg);
+    lasso_page = V.page;
+    char m[160];
+    SDL_snprintf(m, sizeof m, lasso_n ? "%d selected: arrows move, , . turn, / recolours ink" : "Nothing inside", lasso_n);
+    message(m);
+}
+
+static void lasso_transform(const double t[6]) {
+    const char* ids[LASSO_MAX];
+    for (int i = 0; i < lasso_n; ++i) ids[i] = lasso_ids[i];
+    if (lp_document_transform_annots(V.doc, V.page, ids, lasso_n, t) != LP_OK) {
+        message(lp_error_message());
+        return;
+    }
+    const double x = lasso_cx, y = lasso_cy;
+    lasso_cx = t[0] * x + t[2] * y + t[4], lasso_cy = t[1] * x + t[3] * y + t[5];
+}
+
+/* Keys for a lasso selection; true when taken. */
+static bool lasso_key(const SDL_KeyboardEvent* k) {
+    if (V.pen != 3 || lasso_n == 0 || lasso_page != V.page || !V.doc) return false;
+    const double step = (k->mod & SDL_KMOD_SHIFT) ? 10 : 2;
+    double t[6] = {1, 0, 0, 1, 0, 0};
+    switch (k->key) {
+    case SDLK_LEFT: t[4] = -step; break;
+    case SDLK_RIGHT: t[4] = step; break;
+    case SDLK_UP: t[5] = step; break;
+    case SDLK_DOWN: t[5] = -step; break;
+    case SDLK_COMMA: case SDLK_PERIOD: {
+        const double a = (k->key == SDLK_COMMA ? 15 : -15) * SDL_PI_D / 180, c = SDL_cos(a), s = SDL_sin(a);
+        t[0] = c, t[1] = s, t[2] = -s, t[3] = c;
+        t[4] = lasso_cx - c * lasso_cx + s * lasso_cy, t[5] = lasso_cy - s * lasso_cx - c * lasso_cy;
+        break;
+    }
+    case SDLK_SLASH: {
+        static const float colours[3][3] = {{0.85f, 0.1f, 0.1f}, {0.1f, 0.25f, 0.85f}, {0, 0, 0}};
+        const char* ids[LASSO_MAX];
+        for (int i = 0; i < lasso_n; ++i) ids[i] = lasso_ids[i];
+        lp_restyle r;
+        lp_restyle_init(&r);
+        r.what = LP_RESTYLE_COLOR;
+        lasso_colour = (lasso_colour + 1) % 3;
+        SDL_memcpy(r.color, colours[lasso_colour], sizeof r.color);
+        if (lp_document_restyle_annots(V.doc, V.page, ids, lasso_n, &r) != LP_OK) message(lp_error_message());
+        return true;
+    }
+    default: return false;
+    }
+    lasso_transform(t);
+    return true;
+}
+
 static void pen_end(void) {
     V.drawing = false;
-    pen_commit();
+    if (V.pen == 3) lasso_select();
+    else pen_commit();
     V.stroke_n = 0;
 }
 
@@ -1311,8 +1399,12 @@ static void page_op(int op) {
 }
 
 static void pen_toggle(void) {
-    V.pen = (V.pen + 1) % 3;
-    message(V.pen == 1 ? "Pen: drag to draw (P: highlighter)" : V.pen == 2 ? "Highlighter: drag to draw (P: off)" : "Drawing off");
+    V.pen = (V.pen + 1) % 4;
+    lasso_n = 0;
+    message(V.pen == 1   ? "Pen: drag to draw (P: highlighter)"
+            : V.pen == 2 ? "Highlighter: drag to draw (P: lasso)"
+            : V.pen == 3 ? "Lasso: draw round annotations to select them (P: off)"
+                         : "Drawing off");
 }
 
 static void save_edits(void) {
@@ -2675,7 +2767,7 @@ static void draw(void) {
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
-            "P                   draw: pen, highlighter, off (one page mode)",
+            "P                   draw: pen, highlighter, lasso, off (one page mode)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
             "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",
@@ -2871,6 +2963,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
             return true;
         }
     }
+    if (lasso_key(k)) return true;
     if (k->key == SDLK_LEFTBRACKET || k->key == SDLK_RIGHTBRACKET) {
         page_op(k->key == SDLK_LEFTBRACKET ? PAGE_EARLIER : PAGE_LATER);
         return true;

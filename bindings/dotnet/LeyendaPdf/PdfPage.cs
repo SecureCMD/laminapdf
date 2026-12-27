@@ -484,6 +484,31 @@ public sealed class PdfText : IDisposable
         return n > 0 ? (first, n) : null;
     }
 
+    /// <summary>The characters whose centres lie inside <paramref name="polygon"/> (x, y pairs in page units, closed), as
+    /// runs.</summary>
+    public unsafe IReadOnlyList<(int Index, int Count)> Lasso(ReadOnlySpan<double> polygon)
+    {
+        if (polygon.Length % 2 != 0) throw new ArgumentException("The polygon needs x, y pairs.", nameof(polygon));
+        fixed (double* p = polygon)
+        {
+            int n = Native.lp_text_lasso(Handle, p, polygon.Length / 2, null, 0);
+            while (true)
+            {
+                if (n <= 0) return [];
+                var buf = new int[2 * n];
+                int again;
+                fixed (int* o = buf) again = Native.lp_text_lasso(Handle, p, polygon.Length / 2, o, n);
+                if (again <= n)
+                {
+                    var runs = new (int, int)[Math.Max(again, 0)];
+                    for (int i = 0; i < runs.Length; ++i) runs[i] = (buf[2 * i], buf[2 * i + 1]);
+                    return runs;
+                }
+                n = again;
+            }
+        }
+    }
+
     /// <summary>Quads covering the characters [index, index + count): one per line, or one per piece of a line where
     /// right-to-left and left-to-right text mix.</summary>
     public unsafe IReadOnlyList<Quad> Selection(int index, int count)

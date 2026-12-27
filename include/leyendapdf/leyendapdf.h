@@ -1195,6 +1195,39 @@ LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const cha
 /* Removes an annotation, with its popup, from a page. */
 LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
 
+/* Lasso selection. polygon: 'points' x, y pairs in page units, closed. An annotation is in when at least
+   'fraction' (0 < fraction <= 1; 0 or less: one half) of its points lie inside: an ink's stroke points, a line's
+   ends, a polygon's vertices, otherwise its rectangle's corners, edge middles and centre. Popups are left out.
+   Writes the first cap indices (lp_annots order) to out; returns how many are in. */
+LP_API int lp_annots_lasso(const lp_annots* annots, const double* polygon, int points, double fraction, int* out,
+                           int cap);
+/* Text inside the polygon: the characters whose centres lie inside, as runs of start, count pairs (two ints a
+   run, lp_text indices). Writes the first cap runs; returns how many there are. */
+LP_API int lp_text_lasso(const lp_text* text, const double* polygon, int points, int* runs, int cap);
+
+/* Moves, resizes or turns annotations by matrix m (page units to page units), one step for all of them. Ink is
+   drawn again from its moved points, its width scaled by the square root of the matrix's area scale; other kinds
+   keep their appearance, carried along by the matrix, and their geometry (/Rect, /QuadPoints, /L, /Vertices,
+   /CL) is moved with it. */
+LP_API lp_status lp_document_transform_annots(lp_document* doc, int page, const char* const* ids, int count,
+                                              const double m[6]);
+
+/* What lp_document_restyle_annots changes. */
+enum { LP_RESTYLE_COLOR = 1, LP_RESTYLE_WIDTH = 2, LP_RESTYLE_OPACITY = 4 };
+typedef struct lp_restyle {
+    uint32_t size;
+    uint32_t what;           /* LP_RESTYLE_* bits                                                            */
+    float color[3];          /* RGB 0..1                                                                     */
+    float width;             /* page units, > 0; pen pressure kept, relative to it                           */
+    float opacity;           /* 0..1                                                                         */
+} lp_restyle;
+
+LP_API void lp_restyle_init(lp_restyle* restyle);
+/* Recolours, changes the width or the opacity of ink annotations, one step for all of them; anything else among
+   ids: LP_ERR_UNSUPPORTED and nothing changes. */
+LP_API lp_status lp_document_restyle_annots(lp_document* doc, int page, const char* const* ids, int count,
+                                            const lp_restyle* restyle);
+
 /* Markup annotations other than ink, with their appearances. */
 enum {
     LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */

@@ -17,6 +17,40 @@ final class EditingTests: XCTestCase {
         try doc.page(0).render(width: 100).pixel(x: x, y: 99 - y)
     }
 
+    func testAnnotationsLassoedMovedAndRestyled() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 50, 50, 80, 50])],
+                                style: InkStyle(red: 1, width: 4))
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(try list.lasso([10, 40, 90, 40, 90, 60, 10, 60]), [0])
+        XCTAssertEqual(try list.lasso([0, 0, 5, 0, 5, 5]), [])
+        let r0 = try XCTUnwrap(list.first?.rect)
+
+        try doc.transformAnnotations(page: 0, ids: [id], matrix: Matrix(a: 1, b: 0, c: 0, d: 1, e: 5, f: -10))
+        let r1 = try XCTUnwrap(try doc.page(0).annotations().first?.rect)
+        XCTAssertEqual(r1.x0, r0.x0 + 5, accuracy: 0.01); XCTAssertEqual(r1.y0, r0.y0 - 10, accuracy: 0.01)
+        XCTAssertEqual(r1.x1, r0.x1 + 5, accuracy: 0.01); XCTAssertEqual(r1.y1, r0.y1 - 10, accuracy: 0.01)
+        _ = try doc.undo()
+        XCTAssertEqual(try doc.page(0).annotations().first?.rect, r0)
+
+        try doc.restyleAnnotations(page: 0, ids: [id], color: RGBColor(red: 0, green: 0, blue: 1), width: 8)
+        let restyled = try XCTUnwrap(try doc.page(0).annotations().first)
+        XCTAssertEqual(restyled.color, RGBColor(red: 0, green: 0, blue: 1))
+        XCTAssertGreaterThan(restyled.rect.height, r0.height)
+        XCTAssertThrowsError(try doc.restyleAnnotations(page: 0, ids: [id])) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        var line = Markup(kind: .line)
+        line.points = [10, 10, 90, 90]
+        let lid = try doc.addMarkup(page: 0, line)
+        XCTAssertThrowsError(try doc.restyleAnnotations(page: 0, ids: [id, lid], opacity: 0.5)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .unsupported)
+        }
+
+        let text = try Document(context: try Context(), data: TestPDF.twoPages()).page(0).text()
+        XCTAssertGreaterThanOrEqual(try text.lasso([0, 0, 300, 0, 300, 200, 0, 200]).count, 1)
+    }
+
     func testInkAddedSavedRestyledAndRemoved() throws {
         let context = try Context()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-edit-\(UUID().uuidString).pdf")

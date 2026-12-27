@@ -136,6 +136,27 @@ public sealed class PdfAnnotations : IReadOnlyList<Annotation>, IDisposable
         }
     }
 
+    /// <summary>The indices of the annotations inside <paramref name="polygon"/> (x, y pairs in page units, closed): those
+    /// with at least <paramref name="fraction"/> of their points inside (an ink's stroke points, a line's ends, a
+    /// polygon's vertices, otherwise its rectangle's corners, edge middles and centre). Popups are left out.</summary>
+    public unsafe IReadOnlyList<int> Lasso(ReadOnlySpan<double> polygon, double fraction = 0.5)
+    {
+        if (polygon.Length % 2 != 0) throw new ArgumentException("The polygon needs x, y pairs.", nameof(polygon));
+        fixed (double* p = polygon)
+        {
+            int n = Native.lp_annots_lasso(Handle, p, polygon.Length / 2, fraction, null, 0);
+            while (true)
+            {
+                if (n <= 0) return [];
+                var buf = new int[n];
+                int again;
+                fixed (int* o = buf) again = Native.lp_annots_lasso(Handle, p, polygon.Length / 2, fraction, o, n);
+                if (again <= n) return again == n ? buf : buf[..Math.Max(again, 0)];
+                n = again;
+            }
+        }
+    }
+
     /// <summary>The contents of the file an annotation attaches; null when it has none or it cannot be read.</summary>
     public unsafe byte[]? FileData(int index) => Lists.Bytes((b, n) => Native.lp_annots_file(Handle, index, b, n));
 

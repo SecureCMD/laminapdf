@@ -458,6 +458,16 @@ internal struct ContentBoxOptionsNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct RestyleNative
+{
+    public uint size;
+    public uint what;
+    public fixed float color[3];
+    public float width;
+    public float opacity;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct OcrWordNative
 {
     public uint size;
@@ -1092,6 +1102,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_annots_get(AnnotsHandle annots, int index, ref AnnotNative annot);
     [LibraryImport(Lib)] internal static partial int lp_annots_quads(AnnotsHandle annots, int index, QuadNative* quads, int cap);
     [LibraryImport(Lib)] internal static partial long lp_annots_file(AnnotsHandle annots, int index, byte* buf, nuint cap);
+    [LibraryImport(Lib)]
+    internal static partial int lp_annots_lasso(AnnotsHandle annots, double* polygon, int points, double fraction, int* output, int cap);
+    [LibraryImport(Lib)] internal static partial int lp_text_lasso(TextHandle text, double* polygon, int points, int* runs, int cap);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_transform_annots(DocumentHandle doc, int page, byte** ids, int count, double* m);
+    [LibraryImport(Lib)] internal static partial void lp_restyle_init(ref RestyleNative restyle);
+    [LibraryImport(Lib)]
+    internal static partial Status lp_document_restyle_annots(DocumentHandle doc, int page, byte** ids, int count, ref RestyleNative restyle);
     [LibraryImport(Lib)] internal static partial byte* lp_annots_layer(AnnotsHandle annots, int index);
     [LibraryImport(Lib)] internal static partial int lp_annots_markup_kind(AnnotsHandle annots, int index);
 
@@ -1300,6 +1318,7 @@ internal static unsafe partial class Native
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
         Probe<ScanCropOptionsNative>(&lp_scan_crop_options_init, nameof(ScanCropOptionsNative), bad);
+        Probe<RestyleNative>(&lp_restyle_init, nameof(RestyleNative), bad);
         Probe<OcrWordNative>(&lp_ocr_word_init, nameof(OcrWordNative), bad);
         Probe<OcrProviderNative>(&lp_ocr_provider_init, nameof(OcrProviderNative), bad);
         Probe<OcrOptionsNative>(&lp_ocr_options_init, nameof(OcrOptionsNative), bad);

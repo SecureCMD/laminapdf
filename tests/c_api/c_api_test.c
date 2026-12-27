@@ -368,6 +368,19 @@ int main(void) {
                 CHECK(lp_document_remove_ocr(doc, 0) == LP_OK);
                 CHECK(lp_ocr_sink_add_word(NULL, &ow) == LP_ERR_ARGUMENT);
             }
+            {   /* lasso, transforms, restyle: argument checks */
+                const double tri[6] = {0, 0, 10, 0, 0, 10};
+                const double ident[6] = {1, 0, 0, 1, 0, 0};
+                const char* none[1] = {"none"};
+                lp_restyle rs;
+                int sel = -1;
+                lp_restyle_init(&rs);
+                CHECK(rs.width == 1 && rs.opacity == 1 && rs.what == 0);
+                CHECK(lp_annots_lasso(NULL, tri, 3, 0, &sel, 1) == 0);
+                CHECK(lp_text_lasso(NULL, tri, 3, &sel, 1) == 0);
+                CHECK(lp_document_transform_annots(doc, 0, none, 1, ident) == LP_ERR_ARGUMENT);
+                CHECK(lp_document_restyle_annots(doc, 0, none, 0, &rs) == LP_ERR_ARGUMENT);
+            }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }
         {   /* content box: the red half */

@@ -28,8 +28,10 @@ Applications that do not want this data can select the formula-based or ICC-base
 of Adobe's CMap resources, Copyright 1990-2022 Adobe, BSD-3-Clause; its licence is in
 [adobe-cmaps/LICENSE](adobe-cmaps/LICENSE).
 
-`core/font/font.cpp` holds the glyph names and advance widths of the ZapfDingbats and Symbol standard fonts, as in Adobe's
-Core 14 font metrics (which may be used, copied and distributed for any purpose).
+`core/font/font.cpp` holds the glyph names and advance widths of the ZapfDingbats and Symbol standard fonts, and
+`core/font/std14_widths.inc` those of the Helvetica, Times and Courier families, as in Adobe's Core 14 font
+metrics, Copyright 1985-1997 Adobe Systems Incorporated (which may be used, copied and distributed for any purpose);
+the notice is in [adobe-core14/LICENSE](adobe-core14/LICENSE).
 
 `core/scan/handwriting_weights.inc` holds the weights of a small classifier telling handwriting from print. They
 were trained on the [NAF dataset](https://github.com/herobd/NAF_dataset) (Community Data License Agreement -

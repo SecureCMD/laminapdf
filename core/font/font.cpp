@@ -24,6 +24,7 @@ namespace leyenda {
 namespace {
 
 #include "font/glyph_order.inc"
+#include "font/std14_widths.inc"
 
 // ---------------------------------------------------------------- encodings
 // WinAnsiEncoding glyph names for 0x20..0xFF. Codes it leaves unused show a bullet (ISO 32000-2 Annex D.2).
@@ -419,6 +420,32 @@ struct BuiltinEncoding {
 };
 
 namespace {
+// The standard advance of a glyph name in one of the Latin standard fonts: tables 0-5 of kStd14Widths
+// (Helvetica, Helvetica-Bold, Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic), 6 Courier, 7 and 8
+// Helvetica-Narrow and its bold (Helvetica's widths at 82 %); 0 unknown.
+float std14Width(int font, const std::string& name) {
+    if (name.empty()) return 0;
+    const char* const* end = kStd14Names + std::size(kStd14Names);
+    const char* const* it =
+        std::lower_bound(kStd14Names, end, name, [](const char* a, const std::string& b) { return a < std::string_view(b); });
+    if (it == end || name != *it) return 0;
+    if (font == 6) return 600.f;
+    if (font >= 7) return std::round(float(kStd14Widths[font - 7][it - kStd14Names]) * 0.82f);
+    return float(kStd14Widths[font][it - kStd14Names]);
+}
+
+// The standard metrics for a substitute's name (as substituteName gives it), -1 for none.
+int std14For(const std::string& sub) {
+    auto is = [&](const char* p) { return sub.rfind(p, 0) == 0; };
+    const bool bold = sub.find("bold") != std::string::npos || sub.find("Bold") != std::string::npos;
+    const bool italic = sub.find("italic") != std::string::npos || sub.find("Italic") != std::string::npos;
+    if (is("LiberationMono")) return 6;
+    if (is("texgyreheroscn")) return bold ? 8 : 7;
+    if (is("texgyreheros") || is("LiberationSans")) return bold ? 1 : 0;
+    if (is("texgyretermes") || is("LiberationSerif")) return bold ? (italic ? 5 : 3) : (italic ? 4 : 2);
+    return -1;
+}
+
 const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
                                 "NotoSansSymbols-Regular"};
 const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
@@ -752,11 +779,12 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, c
 
 float FontProgram::advance(uint32_t code) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!face_ || cid_) return 0;
+    if (cid_) return 0;
     if (builtin_ && code < 256) {  // the standard metrics, not the substitute's
         if (names_[code] == "space") return builtin_->spaceWidth;
         if (const uint32_t c = builtin_->code(names_[code])) return builtin_->widths[c - 0x21];
     }
+    if (!face_) return stdWidths_ >= 0 && code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
     uint32_t gid = gidFor(code);
     FT_Face f = FT_Face(faceOf(gid));
     if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
@@ -1103,6 +1131,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
+    // No substitute to be had (no font directory): the text still advances by the standard fonts' metrics.
+    if (!face && !P.cid_) P.stdWidths_ = int8_t(std14For(subName));
     if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
         const auto& b2 = substituteData(P.builtin_->fallback);
         FT_Face f2 = nullptr;

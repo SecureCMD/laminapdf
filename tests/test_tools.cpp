@@ -31,8 +31,8 @@ std::string toolsPdf() {
     b.add("<< /Title (Tool test) /Author (Leyenda) >>");                                               // 8
     b.add("<< /Type /Outlines /First 10 0 R /Last 10 0 R /Count 1 >>");                               // 9
     b.add("<< /Title (Gears) /Parent 9 0 R /Dest [5 0 R /Fit] >>");                                   // 10
-    // "crank" spans about x 128-155 at 10 pt Helvetica from x 20
-    b.add("<< /Type /Annot /Subtype /Highlight /Rect [120 115 160 132] /QuadPoints [120 132 160 132 120 115 160 115] "
+    // "crank" spans x 113.4-137.8 at 10 pt Helvetica from x 20
+    b.add("<< /Type /Annot /Subtype /Highlight /Rect [112 115 139 132] /QuadPoints [112 132 139 132 112 115 139 115] "
           "/Contents (Check this) /T (Ana) /C [1 1 0] >>");                                           // 11
     b.add("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /IRT 11 0 R /Contents (Done) /T (Ben) >>");  // 12
     b.trailerExtra = "/Info 8 0 R";

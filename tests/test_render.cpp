@@ -2557,6 +2557,20 @@ TEST_CASE("render: image masks under a pixel across keep one pixel") {
         else CHECK((std::abs(row - 153) < 12 && std::abs(col - 153) < 12));  // 0.4 of black
         CHECK((R(r.at(50, 48)) == 255 && R(r.at(50, 50)) == 255 && R(r.at(29, 50)) == 255 && R(r.at(31, 50)) == 255));
     }
+    // An image cut into abutting strips 0.4 px high (as some writers draw them) fills its rows solidly: the strips
+    // with a pixel centre are sampled, not each widened at its own opacity.
+    std::string strips;
+    for (int i = 0; i < 100; ++i) strips += "q 80 0 0 -0.4 10 " + std::to_string(70 - 0.4 * i) + " cm " + rule + " Q ";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage(strips), rs);
+        CHECK(r.ok);
+        int light = 0;
+        for (int y = 32; y < 68; ++y)
+            for (int x = 12; x < 88; ++x) light += R(r.at(x, y)) > 8;
+        CHECK_EQ(light, 0);
+    }
 }
 
 TEST_CASE("render: only an sRGB profile by name goes unconverted, not e-sRGB") {

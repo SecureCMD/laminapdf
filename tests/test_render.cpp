@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <jpeglib.h>
+
 #include "check.h"
 #include "color/color.h"
 #include "content/interpreter.h"
@@ -2279,6 +2281,100 @@ TEST_CASE("render: JPEG images after stray bytes, or slightly off the standard")
     checkGradient(render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
                                  {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace "
                                             "/DeviceGray /BitsPerComponent 8 /Filter /DCTDecode", odd)})));
+}
+
+namespace {
+
+// A baseline JPEG of w x h pixels, nc samples each (all equal to `sample`), stored in colour space `stored`
+// (from `given`); quality 100. JPEG markers as libjpeg writes them for that space.
+std::string jpegOf(int w, int h, int nc, const std::vector<uint8_t>& sample, J_COLOR_SPACE given, J_COLOR_SPACE stored) {
+    jpeg_compress_struct ci;
+    jpeg_error_mgr je;
+    ci.err = jpeg_std_error(&je);
+    jpeg_create_compress(&ci);
+    unsigned char* mem = nullptr;
+    unsigned long size = 0;
+    jpeg_mem_dest(&ci, &mem, &size);
+    ci.image_width = JDIMENSION(w);
+    ci.image_height = JDIMENSION(h);
+    ci.input_components = nc;
+    ci.in_color_space = given;
+    jpeg_set_defaults(&ci);
+    jpeg_set_colorspace(&ci, stored);
+    jpeg_set_quality(&ci, 100, TRUE);
+    jpeg_start_compress(&ci, TRUE);
+    std::vector<uint8_t> row(size_t(w) * size_t(nc));
+    for (size_t i = 0; i < row.size(); ++i) row[i] = sample[i % size_t(nc)];
+    while (ci.next_scanline < ci.image_height) {
+        JSAMPROW r = row.data();
+        jpeg_write_scanlines(&ci, &r, 1);
+    }
+    jpeg_finish_compress(&ci);
+    std::string out(reinterpret_cast<const char*>(mem), size);
+    jpeg_destroy_compress(&ci);
+    free(mem);
+    return out;
+}
+
+Rendered drawJpeg(const std::string& jpeg, const std::string& dict) {
+    return render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                          {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode " + dict,
+                                     jpeg)}));
+}
+
+}  // namespace
+
+TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {
+    std::string j = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    size_t sof = j.find("\xff\xc0");
+    CHECK(sof != std::string::npos);
+    if (sof == std::string::npos) return;
+    CHECK((uint8_t(j[sof + 5]) == 0 && uint8_t(j[sof + 6]) == 16));
+    for (int tall : {0xFFFF, 40}) {
+        std::string t = j;
+        t[sof + 5] = char(tall >> 8), t[sof + 6] = char(tall & 0xFF);
+        Rendered r = drawJpeg(t, "/Width 16 /Height 16 /ColorSpace /DeviceGray");
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 30), 60, 60, 60));
+        CHECK(near(r.at(50, 70), 60, 60, 60));
+    }
+}
+
+TEST_CASE("render: JPEG images by their /ColorTransform") {
+    const std::string ycc = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_YCbCr);  // JFIF: YCbCr
+    const std::string rgb = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_RGB);    // Adobe marker: no transform
+    const std::string rgbSpace = "/Width 16 /Height 16 /ColorSpace /DeviceRGB";
+    CHECK(near(drawJpeg(ycc, rgbSpace).at(50, 50), 200, 30, 30));
+    CHECK(near(drawJpeg(rgb, rgbSpace).at(50, 50), 200, 30, 30));
+    CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50), 200, 30, 30));
+    // 0: the samples are the colour as stored: the YCbCr values of (200, 30, 30)
+    CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 0 >>").at(50, 50), 81, 99, 213));
+    // 1 over RGB samples: read as YCbCr
+    const uint32_t asYcc = drawJpeg(rgb, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50);
+    CHECK(!near(asYcc, 200, 30, 30, 20));
+    CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms [<< /ColorTransform 0 >>]").at(50, 50), 200, 30, 30));
+}
+
+TEST_CASE("render: Indexed and two-colourant JPEG images") {
+    // Indexed: each sample is an index into the palette.
+    const std::string idx = jpegOf(16, 16, 1, {1}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    CHECK(near(drawJpeg(idx, "/Width 16 /Height 16 /ColorSpace [/Indexed /DeviceRGB 2 <FFFFFF FF0000 0000FF>]")
+                   .at(50, 50), 255, 0, 0, 0));
+    CHECK(near(drawJpeg(idx, "/Width 16 /Height 16 /ColorSpace [/Indexed /DeviceRGB 2 <FFFFFF FF0000 0000FF>] "
+                             "/Decode [0 255]").at(50, 50), 255, 0, 0, 0));
+    // Two colourants into DeviceRGB: (a, b) -> (1 - b, 1 - a, 1 - a).
+    const std::string fn = "{ exch 1 exch sub dup 3 -1 roll 1 exch sub 3 1 roll }";
+    const std::string space = "/Width 16 /Height 16 /ColorSpace [/DeviceN [/A /B] /DeviceRGB 6 0 R]";
+    for (int a : {0, 1}) {
+        const std::string two = jpegOf(16, 16, 2, {uint8_t(255 * a), uint8_t(255 * (1 - a))}, JCS_UNKNOWN, JCS_UNKNOWN);
+        Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter "
+                                               "/DCTDecode " + space, two),
+                                     streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", fn)}));
+        CHECK(r.ok);
+        if (a) CHECK(near(r.at(50, 50), 255, 0, 0));
+        else CHECK(near(r.at(50, 50), 0, 255, 255));
+    }
 }
 
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {

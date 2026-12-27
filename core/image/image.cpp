@@ -7,6 +7,8 @@
 #include "color/color.h"
 
 #include <turbojpeg.h>
+#include <jpeglib.h>
+#include <csetjmp>
 
 #include <cstdio>
 #include <cstdlib>
@@ -77,16 +79,95 @@ size_t jpegStart(const uint8_t* data, size_t size) {
         if (data[i] == 0xFF && data[i + 1] == 0xD8) return i;
     return 0;
 }
+
+// Where the frame header (SOF) gives its height: the offset of its two bytes, or 0 when not found.
+size_t sofHeightAt(const uint8_t* d, size_t n) {
+    for (size_t i = 2; i + 9 < n && d[i] == 0xFF;) {
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }  // fill byte
+        if (m == 0xDA || m == 0xD9) break;
+        const size_t len = size_t(d[i + 2]) << 8 | d[i + 3];
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) return i + 5;
+        i += 2 + len;
+    }
+    return 0;
+}
+
+// libjpeg's own interface, for what turbojpeg's cannot do: a colour transform the PDF sets against the
+// markers (/ColorTransform) and component counts other than 1, 3 and 4. Errors jump back here.
+struct JpegErr {
+    jpeg_error_mgr pub;
+    std::jmp_buf jb;
+};
+[[noreturn]] void jpegErrExit(j_common_ptr c) { std::longjmp(reinterpret_cast<JpegErr*>(c->err)->jb, 1); }
+void jpegNoMessage(j_common_ptr, int) {}
+
+// buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say.
+bool jpegLibDecode(const uint8_t* p, size_t n, int denom, int transform, std::vector<uint8_t>& buf, int& w, int& h,
+                   int& nc) {
+    jpeg_decompress_struct ci;
+    JpegErr je;
+    ci.err = jpeg_std_error(&je.pub);
+    je.pub.error_exit = jpegErrExit;
+    je.pub.emit_message = jpegNoMessage;
+    jpeg_create_decompress(&ci);
+    if (setjmp(je.jb)) {
+        jpeg_destroy_decompress(&ci);
+        return false;
+    }
+    jpeg_mem_src(&ci, p, static_cast<unsigned long>(n));
+    jpeg_read_header(&ci, TRUE);
+    nc = ci.num_components;
+    if (nc == 3) {
+        if (transform >= 0) ci.jpeg_color_space = transform ? JCS_YCbCr : JCS_RGB;
+        ci.out_color_space = JCS_RGB;
+    } else if (nc == 4) {
+        if (transform >= 0) ci.jpeg_color_space = transform ? JCS_YCCK : JCS_CMYK;
+        ci.out_color_space = JCS_CMYK;
+    } else if (nc == 1) {
+        ci.out_color_space = JCS_GRAYSCALE;
+    } else {
+        ci.jpeg_color_space = JCS_UNKNOWN;
+        ci.out_color_space = JCS_UNKNOWN;
+    }
+    ci.scale_num = 1;
+    ci.scale_denom = static_cast<unsigned>(denom);
+    jpeg_start_decompress(&ci);
+    w = int(ci.output_width), h = int(ci.output_height);
+    if (w <= 0 || h <= 0 || int64_t(w) * h * nc > (int64_t(1) << 31)) {
+        jpeg_destroy_decompress(&ci);
+        return false;
+    }
+    buf.assign(size_t(w) * size_t(h) * size_t(nc), 0);
+    while (ci.output_scanline < ci.output_height) {
+        JSAMPROW row = buf.data() + size_t(ci.output_scanline) * size_t(w) * size_t(nc);
+        jpeg_read_scanlines(&ci, &row, 1);
+    }
+    jpeg_abort_decompress(&ci);
+    jpeg_destroy_decompress(&ci);
+    return true;
+}
 }  // namespace
 
 bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx, int cy, int cw, int ch, ImageLevel& out) {
     const size_t at = jpegStart(whole.data(), whole.size());
-    const struct {
+    struct {
         const uint8_t* p;
         size_t n;
         const uint8_t* data() const { return p; }
         size_t size() const { return n; }
     } raw{whole.data() + at, whole.size() - at};
+    // A frame taller than the image (0xFFFF for a height given later in a DNL marker, or just larger): the
+    // image's /Height rows, as the dictionary says.
+    std::vector<uint8_t> patched;
+    if (const size_t hp = sofHeightAt(raw.data(), raw.size()); hp && nativeH > 0) {
+        const int sofH = int(raw.data()[hp]) << 8 | raw.data()[hp + 1];
+        if (sofH == 0 || sofH > nativeH) {
+            patched.assign(raw.data(), raw.data() + raw.size());
+            patched[hp] = uint8_t(nativeH >> 8), patched[hp + 1] = uint8_t(nativeH);
+            raw = {patched.data(), patched.size()};
+        }
+    }
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     if (!tj) return false;
     bool ok = tjOk(tj, tj3DecompressHeader(tj, raw.data(), raw.size()));
@@ -94,6 +175,13 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
     ok = ok && tj3SetScalingFactor(tj, sf) == 0;
     int jw = tj3Get(tj, TJPARAM_JPEGWIDTH), jh = tj3Get(tj, TJPARAM_JPEGHEIGHT);
     int jcs = tj3Get(tj, TJPARAM_COLORSPACE);
+    // /ColorTransform against what the markers say, or a component count turbojpeg does not take: libjpeg.
+    const bool against = (colorTransform_ == 0 && (jcs == TJCS_YCbCr || jcs == TJCS_YCCK)) ||
+                         (colorTransform_ == 1 && (jcs == TJCS_RGB || jcs == TJCS_CMYK));
+    if (!ok || jcs < 0 || against) {
+        tj3Destroy(tj);
+        return decodeJpegLib(raw.data(), raw.size(), denom, cx, cy, cw, ch, out);
+    }
     int ow = TJSCALED(jw, sf), oh = TJSCALED(jh, sf);
     if (ok && cw > 0) {
         cw = std::min(cw, ow - cx); ch = std::min(ch, oh - cy);
@@ -139,7 +227,8 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             std::vector<uint8_t> buf(size_t(ow) * oh);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
             uint32_t lut[256];
-            for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) / 255.f; lut[v] = color_->toRGBA(cs, &f); }
+            const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
+            for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
             for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
         } else {
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
@@ -155,6 +244,56 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
     }
     tj3Destroy(tj);
     return ok;
+}
+
+bool ImageEntry::decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch,
+                               ImageLevel& out) {
+    std::vector<uint8_t> buf;
+    int dw = 0, dh = 0, nc = 0;
+    if (!jpegLibDecode(data, size, denom, colorTransform_, buf, dw, dh, nc) || nc < 1 || nc > 32) return false;
+    const CSInfo* cs = jpegCS_;
+    if (cs && cs->comps != nc) cs = nullptr;
+    if (!cs && nc != 1 && nc != 3 && nc != 4) return false;
+    if (!cs && nc == 4) cs = &g_cmyk;
+    // The region asked for, from the whole decoded image.
+    int x0 = 0, y0 = 0, ow = dw, oh = dh;
+    if (cw > 0) {
+        x0 = std::min(cx, dw), y0 = std::min(cy, dh);
+        ow = std::min(cw, dw - x0), oh = std::min(ch, dh - y0);
+        if (ow <= 0 || oh <= 0) return false;
+    }
+    out.w = ow, out.h = oh;
+    out.px.assign(size_t(ow) * size_t(oh), 0xff000000u);
+    auto code = [&](int k, uint8_t v) {
+        return decodeMap_ && decodeMap_->size() > size_t(k) ? (*decodeMap_)[size_t(k)][v] : v;
+    };
+    uint64_t lastIn = ~0ull;
+    uint32_t lastOut = 0;
+    for (int y = 0; y < oh; ++y)
+        for (int x = 0; x < ow; ++x) {
+            const uint8_t* s = &buf[(size_t(y0 + y) * size_t(dw) + size_t(x0 + x)) * size_t(nc)];
+            uint32_t& d = out.px[size_t(y) * size_t(ow) + size_t(x)];
+            if (!cs && nc == 3) {
+                d = 0xff000000u | uint32_t(code(2, s[2])) << 16 | uint32_t(code(1, s[1])) << 8 | code(0, s[0]);
+                continue;
+            }
+            if (!cs && nc == 1) {
+                const uint32_t g = code(0, s[0]);
+                d = 0xff000000u | g << 16 | g << 8 | g;
+                continue;
+            }
+            uint64_t key = 0;
+            for (int k = 0; k < nc && k < 8; ++k) key = key << 8 | s[k];
+            if (nc > 8 || key != lastIn) {
+                float v[32];
+                const float unit = cs && cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;
+                for (int k = 0; k < nc; ++k) v[k] = float(code(k, s[k])) * unit;
+                lastIn = key;
+                lastOut = color_->toRGBA(cs, v);
+            }
+            d = lastOut;
+        }
+    return true;
 }
 
 int ImageEntry::denomFor(float need) const {
@@ -909,7 +1048,8 @@ size_t ImageStore::trimOwn(size_t budget) {
 namespace {
 // A Decode array (8.9.5.2) as a 256-entry map per component, components beyond its pairs repeating the last pair;
 // null when it maps every code to itself or is not an array of pairs.
-std::shared_ptr<const ImageEntry::DecodeMap> decodeMapOf(Document& doc, const Obj& a, size_t comps) {
+// index: an Indexed image's samples, whose decoded values are palette indices (0..255), not fractions.
+std::shared_ptr<const ImageEntry::DecodeMap> decodeMapOf(Document& doc, const Obj& a, size_t comps, bool index = false) {
     if (a.t != ObjType::Arr || a.a->v.size() < 2) return nullptr;
     auto m = std::make_shared<ImageEntry::DecodeMap>(comps);
     bool identity = true;
@@ -917,8 +1057,8 @@ std::shared_ptr<const ImageEntry::DecodeMap> decodeMapOf(Document& doc, const Ob
         const size_t k = std::min(c, a.a->v.size() / 2 - 1);
         const double lo = doc.resolve(a.a->v[2 * k]).num(0), hi = doc.resolve(a.a->v[2 * k + 1]).num(1);
         for (int v = 0; v < 256; ++v) {
-            const double x = std::clamp(lo + v / 255.0 * (hi - lo), 0.0, 1.0);
-            (*m)[c][size_t(v)] = uint8_t(std::lround(x * 255));
+            const double x = lo + v / 255.0 * (hi - lo);
+            (*m)[c][size_t(v)] = uint8_t(index ? std::lround(std::clamp(x, 0.0, 255.0)) : std::lround(std::clamp(x, 0.0, 1.0) * 255));
             identity = identity && (*m)[c][size_t(v)] == v;
         }
     }
@@ -974,10 +1114,21 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     std::string_view f = lastFilter(doc, d);
     e->jpeg_ = f == "DCTDecode" || f == "DCT";
     e->jpx_ = f == "JPXDecode";
+    if (e->jpeg_) {  // the DCT filter's /ColorTransform: the last of DecodeParms when an array
+        Obj dp = d->get("DecodeParms") ? doc.resolve(*d->get("DecodeParms")) : Obj();
+        if (dp.t == ObjType::Arr && !dp.a->v.empty()) dp = doc.resolve(dp.a->v.back());
+        if (const Dict* pd = dp.t == ObjType::Dct ? dp.d : nullptr)
+            if (const Obj* ct = pd->get("ColorTransform")) {
+                const Obj v = doc.resolve(*ct);
+                if (v.isNum()) e->colorTransform_ = v.num() != 0 ? 1 : 0;
+            }
+    }
     if (e->jpeg_)
         if (const Obj* dec = d->get("Decode")) {
             Obj a = doc.resolve(*dec);
-            e->decodeMap_ = decodeMapOf(doc, a, 4);
+            const Obj* c = d->get("ColorSpace");
+            const CSInfo* cs = c && !e->stencil ? e->color_->resolve(*c) : nullptr;
+            e->decodeMap_ = decodeMapOf(doc, a, 4, cs && cs->kind == CSKind::Indexed);
         }
     if (e->jpx_ && !e->stencil)
         if (const Obj* dec = d->get("Decode"))

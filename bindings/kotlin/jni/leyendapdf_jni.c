@@ -2740,6 +2740,57 @@ JNIEXPORT jdouble FN(pageScanSkew)(JNIEnv* env, jclass cls, jlong h) {
     return r;
 }
 
+JNIEXPORT void FN(pageScanCrop)(JNIEnv* env, jclass cls, jlong h, jdouble resolution, jdouble min_size,
+                                jdouble margin, jlong cancel, jdoubleArray out) {
+    lp_scan_crop_options o;
+    double r[4];
+    lp_status s;
+    (void)cls;
+    lp_scan_crop_options_init(&o);
+    o.resolution = resolution;
+    o.min_size = min_size;
+    o.margin = margin;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_page_scan_crop(PTR(const lp_page, h), &o, r);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, 4, r);
+}
+
+JNIEXPORT jdoubleArray FN(documentScanCrops)(JNIEnv* env, jclass cls, jlong h, jint first, jint count,
+                                             jdouble resolution, jdouble min_size, jdouble margin, jlong cancel) {
+    lp_scan_crop_options o;
+    double* r;
+    jdoubleArray out = NULL;
+    lp_status s;
+    (void)cls;
+    if (count <= 0 || count > (1 << 28)) {
+        throw_message(env, LP_ERR_ARGUMENT, "count out of range");
+        return NULL;
+    }
+    r = (double*)malloc((size_t)count * 4 * sizeof(double));
+    if (!r) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_scan_crop_options_init(&o);
+    o.resolution = resolution;
+    o.min_size = min_size;
+    o.margin = margin;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_document_scan_crops(PTR(lp_document, h), first, count, &o, r);
+    if (s != LP_OK) {
+        throw_status(env, s);
+    } else {
+        out = (*env)->NewDoubleArray(env, count * 4);
+        if (out) (*env)->SetDoubleArrayRegion(env, out, 0, count * 4, r);
+    }
+    free(r);
+    return out;
+}
+
 JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;
@@ -3554,6 +3605,21 @@ JNIEXPORT void FN(viewSetLayout)(JNIEnv* env, jclass cls, jlong h, jdoubleArray 
     if (n > 0) (*env)->GetDoubleArrayRegion(env, rects, 0, n, r);
     s = lp_view_set_layout(VIEW(h), r, (int)(n / 4));
     free(r);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(viewSetCrops)(JNIEnv* env, jclass cls, jlong h, jdoubleArray boxes) {
+    const jsize n = (*env)->GetArrayLength(env, boxes);
+    double* b = (double*)malloc(n > 0 ? (size_t)n * sizeof(double) : 1);
+    lp_status s;
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return;
+    }
+    if (n > 0) (*env)->GetDoubleArrayRegion(env, boxes, 0, n, b);
+    s = lp_view_set_crops(VIEW(h), b, (int)(n / 4));
+    free(b);
     if (s != LP_OK) throw_status(env, s);
 }
 

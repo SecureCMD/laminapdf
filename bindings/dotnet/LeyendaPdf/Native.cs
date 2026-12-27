@@ -495,6 +495,16 @@ internal struct LineWordNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct ScanCropOptionsNative
+{
+    public uint size;
+    public double resolution;
+    public double min_size;
+    public double margin;
+    public IntPtr cancel;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct PageImageNative
 {
     public uint size;
@@ -968,6 +978,9 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_page_snap(PageHandle page, double x, double y, double radius, uint kinds, ref SnapNative snap);
     [LibraryImport(Lib)] internal static partial Status lp_page_object_at(PageHandle page, double x, double y, double tolerance, ref ObjectInfoNative info);
     [LibraryImport(Lib)] internal static partial Status lp_page_content_box(PageHandle page, ref ContentBoxOptionsNative options, double* box);
+    [LibraryImport(Lib)] internal static partial void lp_scan_crop_options_init(ref ScanCropOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_page_scan_crop(PageHandle page, ref ScanCropOptionsNative options, double* box);
+    [LibraryImport(Lib)] internal static partial Status lp_document_scan_crops(DocumentHandle doc, int first, int count, ref ScanCropOptionsNative options, double* boxes);
     [LibraryImport(Lib)] internal static partial void lp_diff_options_init(ref DiffOptionsNative options);
     [LibraryImport(Lib)] internal static partial Status lp_page_diff(PageHandle a, PageHandle b, ref DiffOptionsNative options, out IntPtr diff);
     [LibraryImport(Lib)] internal static partial void lp_diff_close(IntPtr diff);
@@ -1178,6 +1191,7 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_view_create(DocumentHandle doc, ref ViewOptionsNative options, out ViewHandle view);
     [LibraryImport(Lib)] internal static partial void lp_view_destroy(IntPtr view);
     [LibraryImport(Lib)] internal static partial Status lp_view_set_layout(ViewHandle view, double* rects, int count);
+    [LibraryImport(Lib)] internal static partial Status lp_view_set_crops(ViewHandle view, double* boxes, int count);
     [LibraryImport(Lib)] internal static partial Status lp_view_set_render(ViewHandle view, ref RenderParams p);
     [LibraryImport(Lib)] internal static partial void lp_viewport_init(ref ViewportNative viewport);
     [LibraryImport(Lib)] internal static partial Status lp_view_update(ViewHandle view, ref ViewportNative viewport);
@@ -1230,6 +1244,7 @@ internal static unsafe partial class Native
         Probe<PageBoxNative>(&lp_page_box_init, nameof(PageBoxNative), bad);
         Probe<PageImageNative>(&lp_page_image_init, nameof(PageImageNative), bad);
         Probe<ContentBoxOptionsNative>(&lp_content_box_options_init, nameof(ContentBoxOptionsNative), bad);
+        Probe<ScanCropOptionsNative>(&lp_scan_crop_options_init, nameof(ScanCropOptionsNative), bad);
         Probe<CleanScanOptionsNative>(&lp_clean_scan_options_init, nameof(CleanScanOptionsNative), bad);
         Probe<LinesOptionsNative>(&lp_lines_options_init, nameof(LinesOptionsNative), bad);
         Probe<LineNative>(&lp_line_init, nameof(LineNative), bad);

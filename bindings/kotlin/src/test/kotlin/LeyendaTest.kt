@@ -1298,6 +1298,22 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testScanCrop(ctx: Context) {
+    ctx.open(samplePdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.box
+            val c = page.scanCrop()
+            check(c.x1 > c.x0 && c.y1 > c.y0 && c.x0 >= b.x0 && c.y0 >= b.y0 && c.x1 <= b.x1 && c.y1 <= b.y1,
+                "scan crop $c in $b")
+            expectStatus(Status.ARGUMENT, "scan crop: negative margin") { page.scanCrop(margin = -1.0) }
+        }
+        val crops = doc.scanCrops(0, 1)
+        check(crops.size == 1 && crops[0].x1 > crops[0].x0 && crops[0].y1 > crops[0].y0, "scan crops $crops")
+        expectStatus(Status.ARGUMENT, "scan crops: none") { doc.scanCrops(0, 0) }
+        expectStatus(Status.ARGUMENT, "scan crops: out of range") { doc.scanCrops(0, doc.pageCount + 1) }
+    }
+}
+
 private fun testContentBox(ctx: Context) {
     val bytes = pages(listOf("0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f", "0.9 g 0 0 600 800 re f"), "")
     ctx.open(bytes).use { doc ->
@@ -1880,6 +1896,7 @@ private fun testView(ctx: Context) {
     val view = app.view
     expectThrows<IllegalArgumentException>("layout of 3 values") { view.setLayout(DoubleArray(3)) }
     view.setLayout(viewColumn)
+    view.setCrops(emptyList())
     view.setRender(RenderOptions(layers = layers))
     layers.close() // kept open while the view uses it
     view.update(Viewport(0.0, 0.0, 600.0, 1000.0, scale = 0.5))
@@ -2463,6 +2480,7 @@ fun main(args: Array<String>) {
             testStructure(ctx)
             testImages(ctx)
             testContentBox(ctx)
+            testScanCrop(ctx)
             testObjectAt(ctx)
             testSnap(ctx)
             testMeasurement(ctx)

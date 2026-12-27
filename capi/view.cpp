@@ -153,6 +153,7 @@ struct lp_view {
 
     // Layout and drawing parameters.
     std::vector<Rect> rects;
+    std::vector<std::array<double, 4>> crops;  // per page: the region shown (page units); all 0: the crop box
     std::vector<uint64_t> pageGen;  // bumped when a page's tiles become stale
     std::vector<uint64_t> editGen;  // the document's page generations last seen
     uint64_t docGen = 0;
@@ -434,6 +435,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     DiskCache* disk = nullptr;
     uint64_t dkey = 0;
     int active = 1;
+    std::array<double, 4> crop{};
     {
         std::lock_guard<std::mutex> lk(v->m);
         if (!valid(v, key)) {  // the page went while the job waited
@@ -451,10 +453,17 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         display = v->display;  // alive while this tile is drawn
         active = v->active;
         box = boxOf(v, key.page);
+        if (size_t(key.page) < v->crops.size()) crop = v->crops[size_t(key.page)];
         if (v->disk && v->diskParams && v->editGen[size_t(key.page)] == 0 &&
             (v->opt.disk_cache & (preview ? LP_VIEW_DISK_PREVIEWS : LP_VIEW_DISK_SCREEN))) {
             disk = v->disk;
             dkey = diskKey(v, key, fw, fh);
+            if (crop[2] > crop[0]) {  // the region shown is part of what the pixels are
+                Hasher hc;
+                hc.add(dkey);
+                for (double c : crop) hc.add(c);
+                dkey = hc.h;
+            }
         }
     }
     dropped.clear();
@@ -501,8 +510,13 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
     if (st == LP_OK && !fromDisk) {
         // The page's box fitted to the full image (fw x fh, stretched if the layout says so), shifted to the tile.
         double m[6];
-        lp_fit_matrix(&box, fw, 1, m);
-        const int fitH = std::max(1, lp_fit_height(&box, fw));
+        int fitH = 0;
+        if (crop[2] > crop[0] && crop[3] > crop[1]) fitH = lp_region_matrix(&box, crop[0], crop[1], crop[2], crop[3], fw, m);
+        if (fitH <= 0) {
+            lp_fit_matrix(&box, fw, 1, m);
+            fitH = lp_fit_height(&box, fw);
+        }
+        fitH = std::max(1, fitH);
         const double k = double(fh) / fitH;
         m[1] *= k;
         m[3] *= k;
@@ -877,6 +891,36 @@ lp_status lp_view_set_layout(lp_view* v, const double* rects, int count) {
             }
         }
         v->rects = std::move(next);
+        schedule(v);
+    } catch (const std::bad_alloc&) {
+        return fail(LP_ERR_MEMORY, "out of memory");
+    }
+    v->cv.notify_all();
+    return LP_OK;
+}
+
+lp_status lp_view_set_crops(lp_view* v, const double* boxes, int count) {
+    if (!v || (count > 0 && !boxes) || count < 0) return fail(LP_ERR_ARGUMENT, "null argument or negative count");
+    count = std::min(count, v->pageCount);
+    try {
+        std::lock_guard<std::mutex> lk(v->m);
+        std::vector<std::array<double, 4>> next(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            std::array<double, 4> c{boxes[4 * i], boxes[4 * i + 1], boxes[4 * i + 2], boxes[4 * i + 3]};
+            bool ok = true;
+            for (double x : c) ok = ok && std::isfinite(x);
+            if (!ok || !(c[2] > c[0] && c[3] > c[1])) c = {};
+            next[size_t(i)] = c;
+        }
+        for (int i = 0; i < v->pageCount; ++i) {
+            const std::array<double, 4> old = size_t(i) < v->crops.size() ? v->crops[size_t(i)] : std::array<double, 4>{};
+            const std::array<double, 4> now = i < count ? next[size_t(i)] : std::array<double, 4>{};
+            if (old != now) {
+                ++v->pageGen[size_t(i)];
+                evictPage(v, i);
+            }
+        }
+        v->crops = std::move(next);
         schedule(v);
     } catch (const std::bad_alloc&) {
         return fail(LP_ERR_MEMORY, "out of memory");

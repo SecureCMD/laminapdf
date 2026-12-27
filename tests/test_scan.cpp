@@ -453,3 +453,97 @@ TEST_CASE("clean scan: baked into a new file") {
     o.resolution = 100;
     CHECK_EQ(lp_document_save_clean_scans(d.doc, path.c_str(), &o), LP_ERR_ARGUMENT);
 }
+
+namespace {
+
+// kThree moved by (dx, dy), drawn at 2 px/unit as a scan: a dark scanner border along the left and bottom
+// edges, a punch hole near the left edge, uneven paper.
+std::vector<uint8_t> borderedScan(int dx, int dy, int& w, int& h) {
+    char cm[64];
+    std::snprintf(cm, sizeof cm, "q 1 0 0 1 %d %d cm ", dx, dy);
+    std::vector<uint8_t> g = grey(page(std::string(cm) + kThree + " Q"), 2, w, h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t& p = g[size_t(y) * size_t(w) + size_t(x)];
+            int v = p * (190 + 50 * y / h) / 255;
+            if (x < 10 || y >= h - 14) v = 30 + (x + y) % 20;                         // the scanner's border
+            if ((x - 44) * (x - 44) + (y - 300) * (y - 300) <= 19 * 19) v = 15;       // a hole, 19 units across
+            p = uint8_t(std::clamp(v, 0, 255));
+        }
+    return g;
+}
+
+// A document of grey scans, 400 x 300 units each.
+std::string scanDoc(const std::vector<std::vector<uint8_t>>& pages, int w, int h) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids;
+    for (size_t i = 0; i < pages.size(); ++i) kids += std::to_string(3 + 3 * i) + " 0 R ";
+    b.add("<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(pages.size()) + " >>");
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const size_t o = 3 + 3 * i;
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents " + std::to_string(o + 1) +
+              " 0 R /Resources << /XObject << /Im0 " + std::to_string(o + 2) + " 0 R >> >> >>");
+        b.add(streamObj("", "q 400 0 0 300 0 0 cm /Im0 Do Q"));
+        b.add(streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " + std::to_string(h) +
+                            " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                        zlibCompress(std::string(pages[i].begin(), pages[i].end()))));
+    }
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("scan crop: the content, without the scanner's border and punch holes") {
+    int w = 0, h = 0;
+    const std::vector<uint8_t> g = borderedScan(0, 0, w, h);
+    Doc d(imagePage(g, w, h));
+    lp_scan_crop_options o;
+    lp_scan_crop_options_init(&o);
+    CHECK(o.resolution == 1.5);
+    CHECK(o.margin == 12);
+    o.margin = 0;
+    double c[4];
+    CHECK_EQ(lp_page_scan_crop(d.pg, &o, c), LP_OK);
+    // the text: x from 40, three lines from about 207 to 259
+    CHECK_MSG(std::fabs(c[0] - 40) < 3, std::to_string(c[0]));
+    CHECK_MSG(c[2] > 180 && c[2] < 215, std::to_string(c[2]));
+    CHECK_MSG(std::fabs(c[1] - 207) < 4, std::to_string(c[1]));
+    CHECK_MSG(std::fabs(c[3] - 259) < 4, std::to_string(c[3]));
+    o.margin = 12;
+    double m[4];
+    CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_OK);
+    CHECK(std::fabs(m[0] - (c[0] - 12)) < 0.01 && std::fabs(m[3] - (c[3] + 12)) < 0.01);
+    // a page that is no scan: its content box; an empty page: the crop box
+    Doc t(page(kThree));
+    CHECK_EQ(lp_page_scan_crop(t.pg, nullptr, m), LP_OK);
+    CHECK(m[0] > 20 && m[0] < 40 && m[2] < 230);
+    Doc e(page(""));
+    CHECK_EQ(lp_page_scan_crop(e.pg, nullptr, m), LP_OK);
+    CHECK(m[0] == 0 && m[1] == 0 && m[2] == 400 && m[3] == 300);
+    CHECK_EQ(lp_page_scan_crop(d.pg, &o, nullptr), LP_ERR_ARGUMENT);
+    o.margin = -1;
+    CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_ERR_ARGUMENT);
+}
+
+TEST_CASE("scan crop: uniform margins for a book") {
+    int w = 0, h = 0;
+    std::vector<std::vector<uint8_t>> pages;
+    pages.push_back(borderedScan(0, 0, w, h));
+    pages.push_back(borderedScan(60, -40, w, h));
+    pages.push_back(std::vector<uint8_t>(size_t(w) * size_t(h), 235));  // blank paper
+    Doc d(scanDoc(pages, w, h));
+    lp_scan_crop_options o;
+    lp_scan_crop_options_init(&o);
+    double c[12];
+    CHECK_EQ(lp_document_scan_crops(d.doc, 0, 3, &o, c), LP_OK);
+    // the same size, each around its own text with the margins
+    CHECK(std::fabs((c[2] - c[0]) - (c[6] - c[4])) < 0.01);
+    CHECK(std::fabs((c[3] - c[1]) - (c[7] - c[5])) < 0.01);
+    CHECK_MSG(c[0] < 40 - 10 && c[2] > 190, std::to_string(c[0]) + " " + std::to_string(c[2]));
+    CHECK_MSG(c[4] < 100 - 10 && c[6] > 250, std::to_string(c[4]) + " " + std::to_string(c[6]));
+    CHECK(std::fabs(c[3] - (c[7] + 40)) < 3);  // tops lined up on the text
+    CHECK(c[8] == 0 && c[9] == 0 && c[10] == 400 && c[11] == 300);
+    CHECK_EQ(lp_document_scan_crops(d.doc, 2, 2, &o, c), LP_ERR_ARGUMENT);
+    CHECK_EQ(lp_document_scan_crops(d.doc, 0, 0, &o, c), LP_ERR_ARGUMENT);
+}

@@ -551,6 +551,25 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
     }
 
     /**
+     * The page fitted to its content, for a view to show as a crop ([View.setCrops]): on a scanned page, the box of
+     * what is printed or written on it, leaving out the scanner's borders and whatever else touches the page's
+     * edge, punch holes and the shadow of the spine; other pages as [contentBox] finds them. Page units; the whole
+     * crop box when the page shows nothing. [resolution] is in pixels per page unit, at most 4096 pixels a side;
+     * rows and columns with less ink than [minSize] page units count as margin; [margin] page units are added
+     * around the content, within the crop box.
+     */
+    fun scanCrop(
+        resolution: Double = 1.5,
+        minSize: Double = 2.0,
+        margin: Double = 12.0,
+        cancel: CancelToken? = null,
+    ): PageRect {
+        val v = DoubleArray(4)
+        withHandle { h -> withCancel(cancel) { c -> Native.pageScanCrop(h, resolution, minSize, margin, c, v) } }
+        return PageRect(v[0], v[1], v[2], v[3])
+    }
+
+    /**
      * The lines and words of text the page shows as it is drawn, found from its shapes without recognising them:
      * for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
      * drawn (with its rotation), slanted by at most about 14 degrees. Page units. [region] is the part of the page

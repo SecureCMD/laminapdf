@@ -414,6 +414,25 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Crops of the same size for [count] pages from [first], as [Page.scanCrop] finds them, for the pages of a book:
+     * the largest content plus the margins, each placed around its page's content with the tops lined up, and kept
+     * within its crop box. Pages that show nothing get their whole crop box.
+     */
+    fun scanCrops(
+        first: Int,
+        count: Int,
+        resolution: Double = 1.5,
+        minSize: Double = 2.0,
+        margin: Double = 12.0,
+        cancel: CancelToken? = null,
+    ): List<PageRect> {
+        val v = withHandle { h ->
+            withCancel(cancel) { c -> Native.documentScanCrops(h, first, count, resolution, minSize, margin, c) }
+        }
+        return List(v.size / 4) { PageRect(v[4 * it], v[4 * it + 1], v[4 * it + 2], v[4 * it + 3]) }
+    }
+
+    /**
      * The size in pixels of the thumbnail image the file stores for a page, without loading the page; null when
      * the page stores none.
      */

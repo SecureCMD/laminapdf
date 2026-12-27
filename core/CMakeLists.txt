@@ -50,6 +50,7 @@ add_library(leyenda_core STATIC
   nav/measure.cpp
   scan/textlines.cpp
   scan/clean.cpp
+  scan/crop.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

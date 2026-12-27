@@ -665,6 +665,27 @@ LP_API void lp_content_box_options_init(lp_content_box_options* options);
    fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
 LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
 
+/* Scans fitted to their content: on a scanned page, the box of what is printed or written on it, leaving out the
+   scanner's borders and whatever else touches the page's edge, punch holes, and the shadow of the spine (the paper
+   is evened out first); other pages as lp_page_content_box finds them. For the view to show as a crop
+   (lp_view_set_crops); the file does not change. */
+typedef struct lp_scan_crop_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit looked at; default 1.5; at most 4096 pixels a side            */
+    double min_size;    /* page units: rows and columns with less ink count as margin; default 2           */
+    double margin;      /* page units added around the content, within the crop box; default 12           */
+    lp_cancel* cancel;  /* optional                                                                     */
+} lp_scan_crop_options;
+
+LP_API void lp_scan_crop_options_init(lp_scan_crop_options* options);
+/* x0, y0, x1, y1 in page units; the whole crop box when the page shows nothing. options may be NULL. */
+LP_API lp_status lp_page_scan_crop(const lp_page* page, const lp_scan_crop_options* options, double out[4]);
+/* Uniform margins for the pages of a book: crops for 'count' pages from 'first' (4 doubles each into out), all of
+   the same size, the largest content plus the margins, each placed around its page's content with the tops
+   lined up, and kept within its crop box. Pages that show nothing get their whole crop box. */
+LP_API lp_status lp_document_scan_crops(lp_document* doc, int first, int count, const lp_scan_crop_options* options,
+                                        double* out);
+
 /* ---- visual diff ------------------------------------------------------------------------------------ */
 
 /* Two pages compared as drawn: both rendered at the same scale without their rotation, crop boxes aligned at
@@ -1817,6 +1838,11 @@ LP_API void lp_view_destroy(lp_view* view);
    arranged (lp_document_arrange_pages), the next lp_view_update takes the new page count: lay the pages out
    again. */
 LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
+/* Pages shown cropped: page i shows the region boxes[4i .. 4i+3] (x0, y0, x1, y1 in page units, for example from
+   lp_document_scan_crops) stretched to its layout rectangle, which should have the region's proportions; a region
+   of zeros, and pages from count on, show their whole crop box. The tiles of pages whose region changed are
+   evicted. */
+LP_API lp_status lp_view_set_crops(lp_view* view, const double* boxes, int count);
 /* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
    (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. Previews
    draw lines thinner than a pixel by coverage whatever thin_lines asks, since they are shown enlarged. A change

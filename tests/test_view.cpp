@@ -982,3 +982,56 @@ TEST_CASE("view: a preview draws lines thinner than its pixels by their share, n
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("view: pages shown cropped") {
+    // Left half red, right half blue; the view shows only the left half, stretched to its rectangle.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 100 300 re f 0 0 1 rg 100 0 100 300 re f"));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    lp_document* doc = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    if (!doc) return;
+    App app;
+    lp_view* v = makeView(doc, app, size_t(64) << 20);
+    if (v) {
+        CHECK(lp_view_set_crops(v, nullptr, 1) == LP_ERR_ARGUMENT);
+        CHECK(lp_view_set_crops(nullptr, nullptr, 0) == LP_ERR_ARGUMENT);
+        const double crop[4] = {0, 0, 100, 300};
+        CHECK(lp_view_set_crops(v, crop, 1) == LP_OK);
+        const double rect[4] = {0, 0, 100, 300};
+        CHECK(lp_view_set_layout(v, rect, 1) == LP_OK);
+        lp_viewport vp;
+        lp_viewport_init(&vp);
+        vp.x = 0, vp.y = 0, vp.width = 100, vp.height = 300;
+        vp.scale = 1;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        uint32_t state = 0;
+        app.settle(v, &state, 0);
+        size_t tiles = 0, blue = 0;
+        for (const auto& [id, h] : app.held) {
+            ++tiles;
+            for (size_t i = 0; i + 3 < h.px.size(); i += 4) blue += h.px[i + 2] > 128;
+        }
+        CHECK(tiles > 0);
+        CHECK_MSG(blue == 0, std::to_string(blue));
+        // all zeros: the whole page again, in a rectangle of its size
+        const double none[4] = {0, 0, 0, 0}, whole[4] = {0, 0, 200, 300};
+        CHECK(lp_view_set_crops(v, none, 1) == LP_OK);
+        CHECK(lp_view_set_layout(v, whole, 1) == LP_OK);
+        vp.width = 200;
+        CHECK(lp_view_update(v, &vp) == LP_OK);
+        app.settle(v, &state, 0);
+        blue = 0;
+        for (const auto& [id, h] : app.held)
+            for (size_t i = 0; i + 3 < h.px.size(); i += 4) blue += h.px[i + 2] > 128;
+        CHECK(blue > 0);
+        lp_view_destroy(v);
+    }
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

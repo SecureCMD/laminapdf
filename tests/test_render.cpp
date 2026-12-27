@@ -3369,7 +3369,7 @@ TEST_CASE("render: a caret without an appearance needs its colour") {
     CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [40 40 60 60] /C [0 0 1] >>") > 20);
 }
 
-TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unless they interpolate") {
+TEST_CASE("render: enlarged images and masks keep sharp sample edges unless they interpolate") {
     // A 4 x 4 checkerboard (rows 0xA0 / 0x50) drawn 25 px per sample, as a mask, as a 1-bit image, and turned
     // a little: within the samples, more than a pixel from their edges, only black or white.
     const std::string bits("\xA0\x50\xA0\x50", 4);
@@ -3391,6 +3391,21 @@ TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unl
     CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true"), true) == 0);
     CHECK(midTones(draw("100 0 0 100 0 0", "/ColorSpace /DeviceGray /BitsPerComponent 1"), true) == 0);
     CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true /Interpolate true"), true) > 1000);
+    // The same checkerboard in 8-bit grey and in RGB: smoothed only when told to.
+    std::string grey, rgb;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const char v = (x + y) % 2 ? '\x01' : '\xfe';
+            grey += v;
+            rgb += std::string(3, v);
+        }
+    auto drawData = [&](const std::string& dict, const std::string& data) {
+        return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 " + dict, data)}));
+    };
+    CHECK(midTones(drawData("/ColorSpace /DeviceGray", grey), true) == 0);
+    CHECK(midTones(drawData("/ColorSpace /DeviceRGB /Interpolate false", rgb), true) == 0);
+    CHECK(midTones(drawData("/ColorSpace /DeviceGray /Interpolate true", grey), true) > 1000);
     // Turned: edges are no longer on the pixel grid, but the blend still spans about one pixel per edge.
     const Rendered turned = draw("99.5 10 -10 99.5 5 -5", "/ImageMask true");
     CHECK(midTones(turned, false) < 900);

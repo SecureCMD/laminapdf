@@ -1109,7 +1109,8 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     {
         bool interpolate = false;
         if (const Obj* ip = d->get("Interpolate")) { Obj r = doc.resolve(*ip); interpolate = r.t == ObjType::Bool && r.b; }
-        e->crisp = !interpolate && (e->stencil || num("BitsPerComponent") == 1);
+        e->bilevel = e->stencil || num("BitsPerComponent") == 1;
+        e->crisp = !interpolate;
     }
     std::string_view f = lastFilter(doc, d);
     e->jpeg_ = f == "DCTDecode" || f == "DCT";

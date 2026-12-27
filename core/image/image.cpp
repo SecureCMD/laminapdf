@@ -238,6 +238,20 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
             for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
             for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
+        } else if (jcs != TJCS_GRAY && cs && cs->comps == 3 && cs->kind == CSKind::N) {
+            // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
+            std::vector<uint8_t> buf(size_t(ow) * oh * 3);
+            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_RGB));
+            uint32_t lastIn = ~0u, lastOut = 0;
+            for (size_t i = 0; ok && i < out.px.size(); ++i) {
+                const uint32_t key = uint32_t(buf[i * 3]) | uint32_t(buf[i * 3 + 1]) << 8 | uint32_t(buf[i * 3 + 2]) << 16;
+                if (key != lastIn) {
+                    float v[3];
+                    for (int k = 0; k < 3; ++k) v[k] = float(map[size_t(k)][buf[i * 3 + size_t(k)]]) / 255.f;
+                    lastIn = key, lastOut = color_->toRGBA(cs, v);
+                }
+                out.px[i] = lastOut;
+            }
         } else {
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
             if (ok && decodeMap_) {  // gray: the one component's map on all three

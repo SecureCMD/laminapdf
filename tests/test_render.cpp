@@ -2402,6 +2402,24 @@ TEST_CASE("render: Indexed and two-colourant JPEG images") {
     }
 }
 
+TEST_CASE("render: a three-colourant JPEG image goes through its tint function") {
+    // [/Cyan /Magenta /Yellow] into DeviceCMYK, stored as YCbCr: full cyan, then full yellow.
+    for (int k : {0, 2}) {
+        std::vector<uint8_t> px(3, 0);
+        px[size_t(k)] = 255;
+        const std::string jpg = jpegOf(16, 16, 3, px, JCS_RGB, JCS_YCbCr);
+        Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode "
+                                               "/Width 16 /Height 16 /ColorSpace [/DeviceN [/Cyan /Magenta /Yellow] "
+                                               "/DeviceCMYK 6 0 R]", jpg),
+                                     streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1]", "{ 0 }")}));
+        CHECK(r.ok);
+        const uint32_t c = r.at(50, 50);
+        if (k == 0) CHECK((R(c) < 80 && B(c) > 180));  // cyan
+        else CHECK((B(c) < 80 && R(c) > 200 && G(c) > 200));  // yellow
+    }
+}
+
 TEST_CASE("render: a Separation whose alternate is its colorant's name takes the function's output space") {
     auto fill = [](const std::string& c0, const std::string& c1) {
         Rendered r = render(onePage("/CS0 cs 1 scn 0 0 100 100 re f",

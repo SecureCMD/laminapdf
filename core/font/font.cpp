@@ -314,6 +314,27 @@ uint32_t codeNameToUnicode(const std::string& n) {
     return winAnsiUnicode(v);
 }
 
+// The standard 14 fonts and the names commonly used for them: their substitutes have their metrics.
+bool standardFontName(std::string_view n) {
+    static constexpr std::string_view kNames[] = {
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Courier,Bold", "Courier,Italic",
+        "Courier,BoldItalic", "CourierNew", "CourierNewPS", "CourierNewPSMT", "CourierNew,Bold", "CourierNew-Bold",
+        "CourierNewPS-BoldMT", "CourierNew,Italic", "CourierNew-Italic", "CourierNewPS-ItalicMT",
+        "CourierNew,BoldItalic", "CourierNew-BoldItalic", "CourierNewPS-BoldItalicMT", "Helvetica", "Helvetica-Bold",
+        "Helvetica-Oblique", "Helvetica-BoldOblique", "Helvetica,Bold", "Helvetica,Italic", "Helvetica,BoldItalic",
+        "Helvetica-Italic", "Helvetica-BoldItalic", "Arial", "ArialMT", "Arial,Bold", "Arial-Bold", "Arial-BoldMT",
+        "Arial,Italic", "Arial-Italic", "Arial-ItalicMT", "Arial,BoldItalic", "Arial-BoldItalic",
+        "Arial-BoldItalicMT", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Times", "Times,Bold",
+        "Times,Italic", "Times,BoldItalic", "TimesNewRoman", "TimesNewRomanPS", "TimesNewRomanPSMT",
+        "TimesNewRoman,Bold", "TimesNewRoman-Bold", "TimesNewRomanPS-Bold", "TimesNewRomanPS-BoldMT",
+        "TimesNewRoman,Italic", "TimesNewRoman-Italic", "TimesNewRomanPS-Italic", "TimesNewRomanPS-ItalicMT",
+        "TimesNewRoman,BoldItalic", "TimesNewRoman-BoldItalic", "TimesNewRomanPS-BoldItalic",
+        "TimesNewRomanPS-BoldItalicMT", "Symbol", "Symbol,Bold", "Symbol,Italic", "Symbol,BoldItalic", "ZapfDingbats"};
+    for (std::string_view k : kNames)
+        if (n == k) return true;
+    return false;
+}
+
 std::string stripSubset(std::string_view n) {
     if (n.size() > 7 && n[6] == '+') n.remove_prefix(7);
     return std::string(n);
@@ -755,7 +776,9 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     }
     uint32_t gid = gidFor(code);
     float sx = 1.f, dx = 0.f;
-    if (substituted_ && pdfWidth > 0) {  // stretch to the PDF's advance width, as other readers do
+    // Stretched to the PDF's advance width, as other readers do; not a simple font named as a standard one, whose
+    // widths are its own (where they differ, the advances follow them and the glyphs keep their shape).
+    if (substituted_ && (!standardName_ || cid_) && pdfWidth > 0) {
         uint32_t g = gid;
         FT_Face f = FT_Face(faceOf(g));
         if (FT_Load_Glyph(f, g, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && f->glyph->metrics.horiAdvance > 0) {
@@ -896,6 +919,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     const Dict* desc = nullptr;
     const Dict* cidFont = nullptr;
     if (const Obj* bf = fd->get("BaseFont")) P.name_ = stripSubset(doc.resolve(*bf).str());
+    P.standardName_ = standardFontName(P.name_);
     if (st && st->isName("Type0")) {
         P.cid_ = true;
         if (const Obj* df = fd->get("DescendantFonts")) {

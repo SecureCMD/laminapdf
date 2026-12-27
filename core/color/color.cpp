@@ -129,7 +129,11 @@ struct IccLink {
         if (pc == 3) {
             char desc[256] = {0};
             cmsGetProfileInfoASCII(p, cmsInfoDescription, "en", "US", desc, sizeof desc);
-            L->identity = strstr(desc, "sRGB") != nullptr;
+            // "sRGB" as a word ("sRGB IEC61966-2.1", "... colour space - sRGB"), not e-sRGB or the like, in a
+            // matrix/curves profile.
+            for (const char* q = desc; (q = strstr(q, "sRGB")) != nullptr; q += 4)
+                if (q == desc || q[-1] == ' ' || q[-1] == '(') L->identity = true;
+            L->identity = L->identity && cmsIsMatrixShaper(p);
         }
         if (!L->identity) {
             cmsHPROFILE srgb = cmsCreate_sRGBProfile();
@@ -382,7 +386,15 @@ void ColorStore::tintOf(const std::pmr::vector<Obj>& v, size_t k, CSInfo& info, 
     auto alt = std::make_shared<CSInfo>();
     describe(v[k], *alt, depth + 1);
     auto fn = PdfFunction::parse(doc_, v[k + 1]);
-    if (!fn || fn->nIn != info.comps || fn->nOut < alt->comps) return;
+    if (!fn || fn->nIn != info.comps) return;
+    // An alternate that is no colour space (the colorant's name again): the device space of the function's outputs.
+    if (const Obj a = doc_.resolve(v[k]); a.t == ObjType::Name) {
+        const std::string_view n = a.str();
+        const bool known = n == "DeviceRGB" || n == "DeviceCMYK" || n == "DeviceGray" || n == "CalRGB" ||
+                           n == "CalGray" || n == "RGB" || n == "CMYK" || n == "G";
+        if (!known) *alt = fn->nOut >= 4 ? g_cmyk : fn->nOut == 3 ? g_rgb : g_gray;
+    }
+    if (fn->nOut < alt->comps) return;
     info.tint = std::move(fn);
     info.alt = std::move(alt);
 }

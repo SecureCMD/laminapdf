@@ -209,12 +209,17 @@ void ParallelLexer::lex(Chunk& ch, size_t) {
         if (unsigned(c - '0') < 10 || c == '-' || c == '+' || c == '.') {
             bool isInt;
             int64_t iv;
+            const uint8_t* const at = p;
             const double v = parseNumber(p, end, isInt, iv);
-            if (nops < 64) {
-                tok(number(v), 0);
-                ++nops;
+            if (malformedNumber(at, p, end)) [[unlikely]] {  // run into other characters: an operator token (below)
+                p = at;
+            } else {
+                if (nops < 64) {
+                    tok(number(v), 0);
+                    ++nops;
+                }
+                continue;
             }
-            continue;
         }
         switch (c) {
             case '/': {

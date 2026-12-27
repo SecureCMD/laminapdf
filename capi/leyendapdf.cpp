@@ -595,7 +595,7 @@ bool bilevelScan(const lp_page* cp) {
         const double a = std::fabs(u.m.a * u.m.d - u.m.b * u.m.c);
         if (a > best) best = a, e = u.entry;
     }
-    return e && e->crisp;
+    return e && e->bilevel;
 }
 
 // The slope of a scanned page's text lines as shown (y down, with the page's rotation), worked out once from a

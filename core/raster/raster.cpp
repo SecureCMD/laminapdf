@@ -1452,10 +1452,17 @@ private:
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
-            float hw = 0.5f * vpx_;
+            float hw = 0.5f * vpx_, thinAlpha = 1.f;
             if (isStroke) {
+                // Outlines stroked thinner than a pixel: one pixel with alpha in proportion to the width (none
+                // for width 0), as glyphs are small enough that an opaque pixel would eat their shapes.
                 float wdev = p.width * float(M.scale());
                 if (wdev >= vpx_) hw = wdev * 0.5f;
+                else thinAlpha = std::max(wdev, 0.f) / vpx_;
+                if (thinAlpha <= 0.f) {
+                    sampling_ = combining_ = false;
+                    return;
+                }
             }
             for (uint32_t i = 0; i < n; ++i) {
                 float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
@@ -1486,7 +1493,7 @@ private:
             }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
-            composite(false, isStroke ? p.stroke : p.fill, 1.f);
+            composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
             sampling_ = combining_ = false;
             shade_ = nullptr;
         };
@@ -1566,6 +1573,18 @@ private:
         ensureMask(int(clips_.size()) - 1);
         const Clip& cl = clips_.back();
         Mat IM = d.mats[c.a].mul(M);  // unit square -> device
+        // Upright and under a pixel across (a rule drawn as a 1 x 1 stencil): one pixel about its centre, as thin
+        // strokes are (opaque, or with alpha in proportion when thin strokes are drawn so).
+        float thinAlpha = 1.f;
+        auto widen = [&](double& s, double& o) {
+            if (s == 0 || std::fabs(s) >= 1) return;
+            if (!thinFull_) thinAlpha *= float(std::fabs(s));
+            const double mid = o + s / 2;
+            s = std::copysign(1.0, s);
+            o = mid - s / 2;
+        };
+        if (IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
+        else if (IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
         int denom = ie.denomFor(need);
         bool tiled = ie.tiledAt(denom);
@@ -1605,7 +1624,7 @@ private:
         bool stencil = (c.flags & kStencil) != 0;
         float galpha = c.paint < (*paints_).size() ? (p.fill >> 24) / 255.f : 1.f;
         if (galpha <= 0 && !(grp_ && grp_->knockout)) return;
-        galpha = elementAlpha(galpha);
+        galpha = elementAlpha(galpha) * thinAlpha;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         // u = (d*(x-e) - c*(y-f))/det, v = (-b*(x-e) + a*(y-f))/det
         double ia = IM.d / det, ic = -IM.c / det, ib = -IM.b / det, id = IM.a / det;

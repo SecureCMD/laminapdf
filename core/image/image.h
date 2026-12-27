@@ -32,8 +32,9 @@ public:
     int nativeW = 0, nativeH = 0;  // the image's own samples
     bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
     bool unsupported = false;   // undecodable (damaged data, unknown filter)
-    // Enlarged with sharp sample edges (8.9.5.3): one bit per sample or an image mask, without /Interpolate.
+    // Enlarged with sharp sample edges (8.9.5.3): any image without /Interpolate true.
     bool crisp = false;
+    bool bilevel = false;       // one bit per sample (or an image mask)
     // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
     // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
     // decoded before. Thread-safe; the returned level stays valid.
@@ -63,6 +64,7 @@ private:
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
     bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
+    bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
     bool decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLevel& out);  // tiles: JPEG or JPX
     std::vector<uint8_t> raw_;                  // encoded DCT data, kept for tile decoding
@@ -71,6 +73,7 @@ private:
     Document* doc_ = nullptr;
     const Stream* s_ = nullptr;
     bool jpeg_ = false;
+    int colorTransform_ = -1;                   // DCT: /DecodeParms /ColorTransform (-1 absent)
     // DCT or JPX with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g.
     // [1 0 ...] for inverted CMYK; null: as decoded.
     std::shared_ptr<const DecodeMap> decodeMap_;

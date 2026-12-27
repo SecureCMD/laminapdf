@@ -162,6 +162,16 @@ TEST_CASE("filters: PNG and TIFF predictors") {
     std::vector<uint8_t> tiff = {10, 1, 1, 1};
     applyPredictor(tiff, {2, 1, 8, 4});
     CHECK(tiff == (std::vector<uint8_t>{10, 11, 12, 13}));
+    // TIFF on 16-bit samples (big-endian, carried across the byte), two components, rows apart.
+    std::vector<uint8_t> t16 = {0x00, 0xFF, 0x10, 0x00, 0x00, 0x02, 0x01, 0x00,  //
+                                0xFF, 0xFF, 0x00, 0x01, 0x00, 0x02, 0xFF, 0xFF};
+    applyPredictor(t16, {2, 2, 16, 2});
+    CHECK(t16 == (std::vector<uint8_t>{0x00, 0xFF, 0x10, 0x00, 0x01, 0x01, 0x11, 0x00,  //
+                                       0xFF, 0xFF, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00}));
+    // and on 4-bit samples, modulo 16
+    std::vector<uint8_t> t4 = {0x31, 0x2F};
+    applyPredictor(t4, {2, 1, 4, 4});
+    CHECK(t4 == (std::vector<uint8_t>{0x34, 0x65}));
     // Hostile parameters leave data untouched instead of overflowing.
     std::vector<uint8_t> keep = {1, 2, 3};
     applyPredictor(keep, {15, 1000, 8, 1 << 30});

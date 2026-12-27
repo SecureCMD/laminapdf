@@ -100,7 +100,9 @@ TEST_CASE("tools: calls") {
     r = d.call("search", "{\"query\":\"WIDGET\",\"match_case\":true}");
     CHECK(has(r, "\"count\":0"));
     r = d.call("page_layout", "{\"page\":1}");
-    CHECK(has(r, "\"blocks\"") && has(r, "\"heading\"") && has(r, "\"images\":[]"));
+    CHECK(has(r, "{\"page\":1,") && has(r, "\"blocks\"") && has(r, "\"heading\"") && has(r, "\"images\":[]"));
+    r = d.call("page_layout", "{\"page\":2}");
+    CHECK(has(r, "{\"page\":2,") && has(r, "Gears"));  // counted from 1, as the argument
     size_t png = 0;
     r = d.call("region_image", "{\"page\":1,\"bbox\":[0,100,300,200],\"width\":300}", &png);
     CHECK(has(r, "300 x 100 pixels") && png > 100);

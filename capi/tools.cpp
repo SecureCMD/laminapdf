@@ -568,6 +568,13 @@ lp_status pageLayout(Call& c) {
     std::string& t = c.out.text;
     t = sized([&](char* b, size_t n) { return lp_text_json(pg.text, b, n); });
     if (t.empty() || t.back() != '}') return LP_OK;
+    // The layout counts pages from 0; tools count them from 1.
+    const std::string head = "{\"page\":";
+    if (const size_t comma = t.find(','); t.compare(0, head.size(), head) == 0 && comma != std::string::npos) {
+        std::string page;
+        printf_(page, "%s%ld", head.c_str(), p);
+        t.replace(0, comma, page);
+    }
     t.pop_back();
     t += ",\"images\":[";
     for (int i = 0; i < lp_page_image_count(pg.page); ++i) {

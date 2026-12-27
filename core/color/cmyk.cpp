@@ -31,7 +31,8 @@ struct AxisTable {
 const AxisTable kAxis;
 
 uint32_t CmykGrid::toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const {
-    auto node = [this](int off) { return g_ + off; };
+    const uint8_t* g = nodes();
+    auto node = [g](int off) { return g + off; };
     c = std::min(c, 255u); m = std::min(m, 255u); y = std::min(y, 255u); k = std::min(k, 255u);
     const int base = kAxis.cell[c] * kStride[0] + kAxis.cell[m] * kStride[1] + kAxis.cell[y] * kStride[2] + kAxis.cell[k] * kStride[3];
     // (fraction << 8 | axis): sorting the packed keys sorts by fraction and keeps the axis.
@@ -81,9 +82,20 @@ std::shared_ptr<CmykGrid> CmykGrid::fromFunction(const std::function<void(const 
 }
 
 std::shared_ptr<CmykGrid> CmykGrid::fromBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn) {
+    std::vector<uint8_t> nodes(kBytes);
+    fillBatch(fn, nodes.data());
+    return std::make_shared<CmykGrid>(std::move(nodes));
+}
+
+std::shared_ptr<CmykGrid> CmykGrid::deferred(std::function<bool(uint8_t*)> build) {
+    std::shared_ptr<CmykGrid> g(new CmykGrid());
+    g->build_ = std::move(build);
+    return g;
+}
+
+void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes) {
     const size_t n = kBytes / 3;
     std::vector<uint16_t> in(n * 4);
-    std::vector<uint8_t> nodes(kBytes);
     size_t o = 0;
     auto b = [](int i) { return uint16_t((i * 65535 + 8) / 16); };
     for (int c = 0; c < kN; ++c)
@@ -92,8 +104,7 @@ std::shared_ptr<CmykGrid> CmykGrid::fromBatch(const std::function<void(const uin
                 for (int k = 0; k < kN; ++k, o += 4) {
                     in[o] = b(c); in[o + 1] = b(m); in[o + 2] = b(y); in[o + 3] = b(k);
                 }
-    fn(in.data(), nodes.data(), n);
-    return std::make_shared<CmykGrid>(std::move(nodes));
+    fn(in.data(), nodes, n);
 }
 
 std::shared_ptr<CmykGrid> CmykGrid::naive() {
@@ -213,7 +224,7 @@ void CmykGrid::buildInverse(Inverse& to) const {
     std::vector<float>& f = to.f;
     std::vector<uint8_t>& f8 = to.b;
     f.resize(size_t(kInvN) * kInvN * kInvN * 4);
-    if (g_ == kCmykGrid) {  // the built-in table: its inverse is built in too
+    if (nodes() == kCmykGrid) {  // the built-in table: its inverse is built in too
         for (size_t i = 0; i < f.size(); ++i) f[i] = float(kCmykInverse[i]) / 255.f;
         f8.assign(kCmykInverse, kCmykInverse + f.size());
         return;

@@ -1015,6 +1015,29 @@ TEST_CASE("render: overprint simulated for images") {
     CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
 }
 
+TEST_CASE("color: a CMYK grid made on first use") {
+    auto fn = [](const uint16_t* in, uint8_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i)
+            for (int k = 0; k < 3; ++k) out[3 * i + k] = uint8_t(((65535 - in[4 * i + k]) >> 8) * (65535 - in[4 * i + 3]) / 65535);
+    };
+    std::shared_ptr<CmykGrid> now = CmykGrid::fromBatch(fn);
+    int calls = 0;
+    std::shared_ptr<CmykGrid> later = CmykGrid::deferred([&](uint8_t* nodes) {
+        ++calls;
+        CmykGrid::fillBatch(fn, nodes);
+        return true;
+    });
+    CHECK(calls == 0);  // nothing made until asked
+    bool same = true;
+    for (uint32_t v = 0; v < 256; v += 17) same = same && later->toRGBA(v, 255 - v, v / 2, 40) == now->toRGBA(v, 255 - v, v / 2, 40);
+    CHECK(same);
+    CHECK(later->toRGBAf(0.3f, 0.1f, 0.7f, 0.2f) == now->toRGBAf(0.3f, 0.1f, 0.7f, 0.2f));
+    CHECK(calls == 1);
+    // a conversion that fails: the built-in table
+    std::shared_ptr<CmykGrid> failed = CmykGrid::deferred([](uint8_t*) { return false; });
+    CHECK(failed->toRGBA(10, 200, 30, 0) == CmykGrid::reference().toRGBA(10, 200, 30, 0));
+}
+
 TEST_CASE("color: a CMYK conversion's inverse given by its profile") {
     std::shared_ptr<CmykGrid> g = CmykGrid::naive();
     // black generation of its own: black from red, cyan from blue, nothing else

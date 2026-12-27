@@ -25,6 +25,11 @@ public:
     static std::shared_ptr<CmykGrid> fromFunction(const std::function<void(const float*, uint8_t*)>& fn);
     // Same, with the nodes converted in one batch (cmyk: 4 x 16-bit per node, rgb: 3 bytes per node).
     static std::shared_ptr<CmykGrid> fromBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn);
+    // A grid whose nodes are made on first use: build(nodes) fills the kBytes of nodes, at most once, maybe on
+    // another thread. Returns false to take the built-in table's nodes instead.
+    static std::shared_ptr<CmykGrid> deferred(std::function<bool(uint8_t*)> build);
+    // The batch of nodes fromBatch converts (16-bit C, M, Y, K per node, K fastest): fn converts it into 'nodes'.
+    static void fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes);
 
     // Inputs 0..255 (0 = no ink); returns 0xAABBGGRR, opaque.
     uint32_t toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const;
@@ -46,8 +51,20 @@ public:
     explicit CmykGrid(std::vector<uint8_t> nodes) : own_(std::move(nodes)), g_(own_.data()) {}
 
 private:
-    std::vector<uint8_t> own_;
-    const uint8_t* g_;
+    CmykGrid() : g_(nullptr) {}
+    const uint8_t* nodes() const {
+        if (build_) std::call_once(built_, [this] {
+                own_.resize(kBytes);
+                g_ = build_(own_.data()) ? own_.data() : nullptr;
+                if (!g_) own_.clear();
+                if (!g_) g_ = reference().g_;
+            });
+        return g_;
+    }
+    mutable std::vector<uint8_t> own_;
+    mutable const uint8_t* g_;
+    std::function<bool(uint8_t*)> build_;  // deferred: set before the grid is shared, never changed
+    mutable std::once_flag built_;
     struct Inverse {
         std::once_flag once;
         int n = 17;              // nodes per axis

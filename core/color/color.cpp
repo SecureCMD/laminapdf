@@ -98,29 +98,53 @@ struct IccLink {
         cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
         if (!p) return nullptr;
         auto L = fromProfile(p, n);
-        if (inverse && L && L->grid) {
-            auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
-            L->grid->setInverse([bytes](int intent, const uint16_t* in, uint16_t* out, size_t n2) {
-                cmsHPROFILE q = cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size()));
-                cmsHPROFILE s = cmsCreate_sRGBProfile();
-                cmsHTRANSFORM t = q && s ? cmsCreateTransform(s, TYPE_RGB_16, q, TYPE_CMYK_16, cmsUInt32Number(intent),
-                                                              cmsFLAGS_NOCACHE)
-                                         : nullptr;
-                if (t) {
-                    cmsDoTransform(t, in, out, cmsUInt32Number(n2));
-                    cmsDeleteTransform(t);
-                } else {  // not in the profile: no ink
-                    std::fill(out, out + 4 * n2, uint16_t(0));
-                }
-                if (s) cmsCloseProfile(s);
-                if (q) cmsCloseProfile(q);
-            });
-        }
+        if (inverse && L && L->grid) L->grid->setInverse(inverseFrom(std::make_shared<std::vector<uint8_t>>(data, data + len)));
         return L;
     }
 
-    // Takes ownership of 'p'.
+    // A CMYK profile's grid, with its inverse, made on first use (the conversion costs tens of milliseconds, and
+    // many documents carry an output intent they never use): null when the data is not a CMYK profile. The same
+    // grid as create(data, len, 4, true) gives, or the built-in table's should the profile then fail to convert.
+    static std::shared_ptr<CmykGrid> deferredCmyk(const uint8_t* data, size_t len) {
+        cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
+        if (!p) return nullptr;
+        const bool cmyk = cmsGetColorSpace(p) == cmsSigCmykData;
+        cmsCloseProfile(p);
+        if (!cmyk) return nullptr;
+        auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
+        auto g = CmykGrid::deferred([bytes](uint8_t* nodes) {
+            auto L = fromProfile(cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size())), 4);
+            if (!L || !L->t16) return false;
+            cmsHTRANSFORM t = L->t16;
+            CmykGrid::fillBatch([t](const uint16_t* in, uint8_t* out, size_t n2) { cmsDoTransform(t, in, out, cmsUInt32Number(n2)); },
+                                nodes);
+            return true;
+        });
+        g->setInverse(inverseFrom(bytes));
+        return g;
+    }
+
+    static std::function<void(int, const uint16_t*, uint16_t*, size_t)> inverseFrom(std::shared_ptr<std::vector<uint8_t>> bytes) {
+        return [bytes](int intent, const uint16_t* in, uint16_t* out, size_t n2) {
+            cmsHPROFILE q = cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size()));
+            cmsHPROFILE s = cmsCreate_sRGBProfile();
+            cmsHTRANSFORM t = q && s ? cmsCreateTransform(s, TYPE_RGB_16, q, TYPE_CMYK_16, cmsUInt32Number(intent),
+                                                          cmsFLAGS_NOCACHE)
+                                     : nullptr;
+            if (t) {
+                cmsDoTransform(t, in, out, cmsUInt32Number(n2));
+                cmsDeleteTransform(t);
+            } else {  // not in the profile: no ink
+                std::fill(out, out + 4 * n2, uint16_t(0));
+            }
+            if (s) cmsCloseProfile(s);
+            if (q) cmsCloseProfile(q);
+        };
+    }
+
+    // Takes ownership of 'p' (null: none).
     static std::shared_ptr<IccLink> fromProfile(cmsHPROFILE p, int n) {
+        if (!p) return nullptr;
         cmsColorSpaceSignature sig = cmsGetColorSpace(p);
         int pc = sig == cmsSigGrayData ? 1 : sig == cmsSigRgbData ? 3 : sig == cmsSigCmykData ? 4 : 0;
         if (pc == 0 || (n > 0 && pc != n)) { cmsCloseProfile(p); return nullptr; }
@@ -190,8 +214,8 @@ bool ColorStore::takeIntent(const Obj& ois0, bool pdfxOnly) {
         if (ps.t != ObjType::Strm) continue;
         std::vector<uint8_t> b;
         if (!doc_.decode(ps.s, b)) continue;
-        if (auto L = IccLink::create(b.data(), b.size(), 4, true); L && L->grid) {
-            ownCmyk_ = L->grid;
+        if (auto g = IccLink::deferredCmyk(b.data(), b.size())) {
+            ownCmyk_ = std::move(g);
             cmyk_ = ownCmyk_.get();
             grayAsInk_ = true;
             return true;

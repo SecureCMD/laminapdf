@@ -95,6 +95,16 @@ public final class Page: @unchecked Sendable {
         get throws { PageProblems(rawValue: lp_page_problems(try handle.get())) }
     }
 
+    /// The turn `Look.cleanScan` gives the page about its crop box's centre, in radians, anticlockwise in page
+    /// units: 0 for pages that are not scans or whose lines already run level.
+    public var scanSkew: Double {
+        get throws {
+            var r = 0.0
+            try check(lp_page_scan_skew(try handle.get(), &r))
+            return r
+        }
+    }
+
     /// The images the page draws, in drawing order, each time it draws one. Hidden layers are left out.
     public func images() throws -> [PageImage] {
         let p = try handle.get()

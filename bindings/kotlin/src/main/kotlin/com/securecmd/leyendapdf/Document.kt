@@ -883,6 +883,17 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Writes a new file at [path] where scanned pages (those [Look.CLEAN_SCAN] changes) become one 1-bit image
+     * each, drawn as that look draws them; other pages are copied. The outline, form fields, logical structure and
+     * the scanned pages' text layers are left out. [resolution] is in pixels per page unit (300 dpi by default, at
+     * most 600 dpi). Needs the document's permission to copy its content.
+     */
+    fun saveCleanScans(path: String, resolution: Double = 300.0 / 72, cancel: CancelToken? = null) {
+        val p = path.cString()
+        withHandle { h -> withCancel(cancel) { c -> Native.documentSaveCleanScans(h, p, resolution, c) } }
+    }
+
+    /**
      * The pages become [order]: indices of the current pages in their new order. A page not listed is deleted, a
      * page listed elsewhere moves, and a page listed again is copied there with its annotations (not form fields'
      * widgets). Links, outline items and the open action that lead to a deleted page lose that target; page labels

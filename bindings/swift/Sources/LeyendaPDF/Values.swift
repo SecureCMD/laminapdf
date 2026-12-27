@@ -294,6 +294,9 @@ public struct Look: OptionSet, Sendable {
     public static let night = Look(rawValue: UInt32(LP_LOOK_NIGHT))
     /// A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.
     public static let colorPanel = Look(rawValue: UInt32(LP_LOOK_COLOR_PANEL))
+    /// Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by up to
+    /// 8 degrees about its centre: `Page.scanSkew`), specks removed; other pages unchanged.
+    public static let cleanScan = Look(rawValue: UInt32(LP_LOOK_CLEAN_SCAN))
 }
 
 /// How colours between levels of `RenderLook.levels` are drawn.

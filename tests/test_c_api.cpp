@@ -759,7 +759,7 @@ TEST_CASE("c api: night mode, paper tint, levels and dither") {
 
     CHECK(renderLook(page, [](lp_render_params& p) { p.levels = 1; }).status == LP_ERR_ARGUMENT);
     CHECK(renderLook(page, [](lp_render_params& p) { p.levels = 257; }).status == LP_ERR_ARGUMENT);
-    CHECK(renderLook(page, [](lp_render_params& p) { p.look = 4; }).status == LP_ERR_ARGUMENT);
+    CHECK(renderLook(page, [](lp_render_params& p) { p.look = 8; }).status == LP_ERR_ARGUMENT);
     CHECK(renderLook(page, [](lp_render_params& p) { p.contrast = 101; }).status == LP_ERR_ARGUMENT);
     CHECK(renderLook(page, [](lp_render_params& p) { p.text_darken = -1; }).status == LP_ERR_ARGUMENT);
     CHECK(renderLook(page, [](lp_render_params& p) { p.dither = 2; }).status == LP_ERR_ARGUMENT);

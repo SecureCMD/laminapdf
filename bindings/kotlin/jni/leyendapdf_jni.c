@@ -1769,6 +1769,22 @@ JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray
     if (s != LP_OK) throw_status(env, s);
 }
 
+JNIEXPORT void FN(documentSaveCleanScans)(JNIEnv* env, jclass cls, jlong h, jbyteArray path, jdouble resolution,
+                                          jlong cancel) {
+    lp_clean_scan_options o;
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    (void)cls;
+    if (failed) return;
+    lp_clean_scan_options_init(&o);
+    o.resolution = resolution;
+    o.cancel = PTR(lp_cancel, cancel);
+    s = lp_document_save_clean_scans(PTR(lp_document, h), p, &o);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
 /* ---- organising pages --------------------------------------------------------------------------------- */
 
 JNIEXPORT void FN(documentArrangePages)(JNIEnv* env, jclass cls, jlong h, jintArray order) {
@@ -2714,6 +2730,14 @@ JNIEXPORT void FN(linesClose)(JNIEnv* env, jclass cls, jlong h) {
     (void)env;
     (void)cls;
     lp_lines_close(PTR(lp_lines, h));
+}
+
+JNIEXPORT jdouble FN(pageScanSkew)(JNIEnv* env, jclass cls, jlong h) {
+    double r = 0;
+    lp_status s = lp_page_scan_skew(PTR(const lp_page, h), &r);
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+    return r;
 }
 
 JNIEXPORT jlong FN(pageGeneration)(JNIEnv* env, jclass cls, jlong h) {

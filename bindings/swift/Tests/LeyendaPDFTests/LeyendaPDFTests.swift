@@ -281,6 +281,17 @@ final class LeyendaPDFTests: XCTestCase {
         assertThrows(.argument) { try page.renderRegion(x0: 10, y0: 10, x1: 10, y1: 50, width: 80) }
     }
 
+    func testCleanScan() throws {
+        let page = try document.page(0)
+        XCTAssertEqual(try page.scanSkew, 0)
+        XCTAssertEqual(try page.render(width: 300, look: RenderLook(look: .cleanScan)), try page.render(width: 300))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-clean-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try document.saveCleanScans(to: url)
+        XCTAssertEqual(try Document(context: context, url: url).info().pageCount, try document.info().pageCount)
+        assertThrows(.argument) { try document.saveCleanScans(to: url, resolution: 100) }
+    }
+
     func testRenderLook() throws {
         let page = try document.page(0)
         XCTAssertEqual(try page.render(width: 300, look: RenderLook()), try page.render(width: 300))

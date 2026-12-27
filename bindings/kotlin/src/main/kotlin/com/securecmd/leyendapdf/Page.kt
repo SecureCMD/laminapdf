@@ -367,6 +367,12 @@ enum class Look(internal val bit: Int) {
 
     /** A colour e-paper panel: stronger colours, colour at half resolution, [RenderOptions.levels] per channel. */
     COLOR_PANEL(2),
+
+    /**
+     * Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by up to
+     * 8 degrees about its centre: [Page.scanSkew]), specks removed; other pages unchanged.
+     */
+    CLEAN_SCAN(4),
 }
 
 /** How colours between [RenderOptions.levels] are drawn. */
@@ -556,6 +562,13 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         val h = withHandle { p -> withCancel(cancel) { c -> Native.pageLines(p, r, resolution, c) } }
         return ImageTextLines.read(h)
     }
+
+    /**
+     * The turn [Look.CLEAN_SCAN] gives the page about its crop box's centre, in radians, anticlockwise in page
+     * units: 0 for pages that are not scans or whose lines already run level.
+     */
+    val scanSkew: Double
+        get() = withHandle { Native.pageScanSkew(it) }
 
     /** The page's edit generation when it was loaded (see [Document.pageGeneration]). */
     val generation: Long

@@ -327,6 +327,14 @@ int main(void) {
             lp_lines_close(ls);
             CHECK(lp_grey_lines(img, 400, 120, 100, &ls) == LP_ERR_ARGUMENT && ls == NULL);
         }
+        {   /* clean scans: this page is no scan, so nothing changes; options */
+            lp_clean_scan_options cs;
+            double skew = 1;
+            CHECK(lp_page_scan_skew(page, &skew) == LP_OK && skew == 0);
+            CHECK(lp_page_scan_skew(page, NULL) == LP_ERR_ARGUMENT);
+            lp_clean_scan_options_init(&cs);
+            CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];
@@ -370,6 +378,15 @@ int main(void) {
     CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
     CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
     CHECK(is(px(&bmp, 150, 50), 0, 0, 0));
+    rp.look = 0;
+
+    /* clean scans: a page that is no scan is drawn as usual */
+    rp.look = LP_LOOK_CLEAN_SCAN;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+    CHECK(is(px(&bmp, 150, 50), 255, 255, 255));
+    rp.look = 8;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_ARGUMENT);
     rp.look = 0;
 
     /* BGRA */

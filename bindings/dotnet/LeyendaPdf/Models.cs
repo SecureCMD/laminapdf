@@ -1217,6 +1217,57 @@ public enum EraseMode
     Area = 1,
 }
 
+/// <summary>What an <see cref="InkShape"/> is.</summary>
+public enum InkShapeKind
+{
+    /// <summary>A line: its two ends, tail first.</summary>
+    Line = 1,
+    /// <summary>A line with a head drawn at one end (or both).</summary>
+    Arrow = 2,
+    /// <summary>A rectangle: its 4 corners.</summary>
+    Rectangle = 3,
+    /// <summary>An ellipse: 32 points around it.</summary>
+    Ellipse = 4,
+    /// <summary>A closed shape, 3 to 8 corners.</summary>
+    Polygon = 5,
+    /// <summary>An open shape, 3 to 8 vertices.</summary>
+    PolyLine = 6,
+}
+
+/// <summary>A shape fitted to hand-drawn ink (<see cref="Fit"/>), to be stored as a markup annotation
+/// (<see cref="PdfDocument.AddShape"/>).</summary>
+/// <param name="Kind">What it is.</param>
+/// <param name="Points">x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points.</param>
+/// <param name="Box">A level rectangle or ellipse: its box; otherwise the points' box.</param>
+/// <param name="Level">A rectangle or ellipse with its sides along the page's axes (within 10 degrees).</param>
+/// <param name="ArrowStart">A head at the line's start.</param>
+/// <param name="ArrowEnd">A head at the line's end.</param>
+/// <param name="Error">The mean distance of the ink from the shape, as a fraction of its size.</param>
+public sealed record InkShape(InkShapeKind Kind, ReadOnlyMemory<float> Points, PageRect Box, bool Level = false,
+                              bool ArrowStart = false, bool ArrowEnd = false, double Error = 0)
+{
+    /// <summary>The line, arrow, rectangle, ellipse, polygon or polyline strokes draw, by geometric fitting (for
+    /// example when the pen is held still at the end of a stroke); null when nothing fits (keep the ink).</summary>
+    /// <param name="strokes">The ink.</param>
+    /// <param name="tolerance">How far the ink may stray, as a fraction of the shape's size; 0 for the default.</param>
+    /// <exception cref="ArgumentException">No strokes, a stroke without points, an odd number of coordinates, or
+    /// widths whose count is not the stroke's point count.</exception>
+    /// <exception cref="LeyendaException">A point that is not finite or a bad tolerance (<see cref="Status.Argument"/>).</exception>
+    public static unsafe InkShape? Fit(IReadOnlyList<InkStroke> strokes, double tolerance = 0)
+    {
+        PdfDocument.CheckStrokes(strokes);
+        ShapeNative s = default;
+        Native.lp_shape_init(ref s);
+        ShapeNative* sp = &s;
+        PdfDocument.WithStrokes(strokes, (p, n) => Native.lp_fit_shape(p, n, tolerance, ref *sp));
+        if (s.kind < (int)InkShapeKind.Line || s.kind > (int)InkShapeKind.PolyLine) return null;
+        var points = new float[2 * Math.Clamp(s.point_count, 0, 32)];
+        for (int i = 0; i < points.Length; ++i) points[i] = s.points[i];
+        return new InkShape((InkShapeKind)s.kind, points, new PageRect(s.x0, s.y0, s.x1, s.y1), s.level != 0,
+                            s.arrow_start != 0, s.arrow_end != 0, s.error);
+    }
+}
+
 /// <summary>The kind of a markup annotation (<see cref="Markup"/>).</summary>
 public enum MarkupKind
 {

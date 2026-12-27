@@ -124,6 +124,12 @@ internal object Native {
         handle: Long, page: Int, path: FloatArray, mode: Int, radius: Double, flags: Int,
     ): Int
     @JvmStatic external fun strokeIsScribble(points: FloatArray): Boolean
+    @JvmStatic external fun fitShape(
+        points: Array<FloatArray>, widths: Array<FloatArray?>, tolerance: Double, out: FloatArray,
+    ): DoubleArray
+    @JvmStatic external fun documentAddShape(
+        handle: Long, page: Int, ints: IntArray, points: FloatArray, box: DoubleArray, style: FloatArray,
+    ): ByteArray
     @JvmStatic external fun documentTransformAnnots(handle: Long, page: Int, ids: Array<ByteArray>, matrix: DoubleArray)
     @JvmStatic external fun documentRestyleAnnots(
         handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,

@@ -989,6 +989,19 @@ static void pen_commit(void) {
         return;
     }
 draw:;
+    /* Shift held when the pen lifts: the stroke straightened into the shape it looks like, if any. */
+    if (V.pen == 1 && (SDL_GetModState() & SDL_KMOD_SHIFT)) {
+        lp_ink_stroke one = {V.stroke, NULL, V.stroke_n};
+        lp_shape sh;
+        lp_shape_init(&sh);
+        if (lp_fit_shape(&one, 1, 0, &sh) == LP_OK && sh.kind != LP_SHAPE_NONE) {
+            lp_markup m;
+            lp_markup_init(&m, LP_MARKUP_LINE);
+            SDL_memcpy(m.color, st.color, sizeof m.color);
+            m.width = st.width;
+            if (lp_shape_markup(&sh, &m) == LP_OK && lp_document_add_markup(V.doc, V.page, &m, NULL, 0) == LP_OK) return;
+        }
+    }
     lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
     if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
         char m[300];
@@ -2781,7 +2794,8 @@ static void draw(void) {
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
-            "P                   draw: pen, highlighter, lasso, eraser, off (scribble over to erase)",
+            "P                   draw: pen, highlighter, lasso, eraser, off (scribble over to erase,",
+            "                    Shift as the pen lifts: a line, arrow, rectangle, ellipse or polygon)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
             "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",

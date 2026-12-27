@@ -141,6 +141,62 @@ enum class EraseMode(internal val code: Int) {
     AREA(1),
 }
 
+/** What an [InkShape] is. */
+enum class InkShapeKind(internal val code: Int) {
+    LINE(1),
+
+    /** A line with a head drawn at one end (or both). */
+    ARROW(2),
+
+    /** [InkShape.points]: its 4 corners. */
+    RECTANGLE(3),
+
+    /** [InkShape.points]: 32 around it. */
+    ELLIPSE(4),
+
+    /** Closed, 3 to 8 corners. */
+    POLYGON(5),
+
+    /** Open, 3 to 8 vertices. */
+    POLYLINE(6),
+}
+
+/**
+ * A shape fitted to hand-drawn ink ([InkShape.fit]), to be stored as a markup annotation ([Document.addShape]).
+ *
+ * @property points x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points
+ * @property box a level rectangle or ellipse: its box; otherwise the points' box
+ * @property level a rectangle or ellipse with its sides along the page's axes (within 10 degrees)
+ * @property error the mean distance of the ink from the shape, as a fraction of its size
+ */
+data class InkShape(
+    val kind: InkShapeKind,
+    val points: FloatArray,
+    val box: PageRect,
+    val level: Boolean = false,
+    val arrowStart: Boolean = false,
+    val arrowEnd: Boolean = false,
+    val error: Double = 0.0,
+) {
+    companion object {
+        /**
+         * The line, arrow, rectangle, ellipse, polygon or polyline [strokes] draw, by geometric fitting (for example
+         * when the pen is held still at the end of a stroke); null when nothing fits (keep the ink). [tolerance]:
+         * how far the ink may stray, as a fraction of the shape's size; 0 for the default.
+         */
+        fun fit(strokes: List<InkStroke>, tolerance: Double = 0.0): InkShape? {
+            if (strokes.isEmpty()) throw LeyendaException(Status.ARGUMENT, "no strokes")
+            val xy = FloatArray(64)
+            val r = Native.fitShape(Array(strokes.size) { strokes[it].points }, Array(strokes.size) { strokes[it].widths },
+                tolerance, xy)
+            val kind = InkShapeKind.entries.firstOrNull { it.code == r[0].toInt() } ?: return null
+            val n = r[1].toInt().coerceIn(0, 32)
+            return InkShape(kind, xy.copyOf(2 * n), PageRect(r[5], r[6], r[7], r[8]), r[2] != 0.0, r[3] != 0.0,
+                r[4] != 0.0, r[9])
+        }
+    }
+}
+
 /** The kind of a markup annotation ([Markup.kind]), with the defaults a new one of the kind takes. */
 enum class MarkupKind(
     internal val code: Int,

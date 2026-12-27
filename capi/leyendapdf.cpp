@@ -53,6 +53,7 @@
 #include "nav/layers.h"
 #include "nav/structure.h"
 #include "nav/nav.h"
+#include "nav/shapes.h"
 #include "raster/separations.h"
 #include "nav/measure.h"
 #include "nav/pages.h"
@@ -8888,4 +8889,76 @@ int lp_stroke_is_scribble(const float* p, int n) {
         else if (dir == -1 && t - peak > 0.25 * extent) ++turns, dir = 1, peak = t;
     }
     return turns >= 4 && length >= 3 * extent ? 1 : 0;
+}
+
+// ---- shapes from ink ---------------------------------------------------------------------------------------------
+
+void lp_shape_init(lp_shape* s) {
+    if (!s) return;
+    std::memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
+}
+
+lp_status lp_fit_shape(const lp_ink_stroke* strokes, int count, double tolerance, lp_shape* out) {
+    if (!strokes || count <= 0 || !out || out->size < sizeof(lp_shape)) return fail(LP_ERR_ARGUMENT, "null argument or no strokes");
+    if (!(tolerance >= 0 && tolerance < 1)) return fail(LP_ERR_ARGUMENT, "tolerance is 0 to 1");
+    LP_GUARD_BEGIN
+    std::vector<std::vector<double>> ss;
+    for (int i = 0; i < count; ++i) {
+        if (!strokes[i].points || strokes[i].count <= 0) return fail(LP_ERR_ARGUMENT, "a stroke without points");
+        ss.emplace_back(strokes[i].points, strokes[i].points + 2 * size_t(strokes[i].count));
+    }
+    const leyenda::ink::FittedShape f = leyenda::ink::fitShape(ss, tolerance);
+    const uint32_t sz = out->size;
+    std::memset(out, 0, sizeof *out);
+    out->size = sz;
+    using leyenda::ink::Shape;
+    switch (f.kind) {
+    case Shape::None: out->kind = LP_SHAPE_NONE; break;
+    case Shape::Line: out->kind = LP_SHAPE_LINE; break;
+    case Shape::Arrow: out->kind = LP_SHAPE_ARROW; break;
+    case Shape::Rectangle: out->kind = LP_SHAPE_RECTANGLE; break;
+    case Shape::Ellipse: out->kind = LP_SHAPE_ELLIPSE; break;
+    case Shape::Polygon: out->kind = LP_SHAPE_POLYGON; break;
+    case Shape::Polyline: out->kind = LP_SHAPE_POLYLINE; break;
+    }
+    if (out->kind == LP_SHAPE_NONE) return LP_OK;
+    const size_t n = std::min<size_t>(f.points.size(), 64);
+    for (size_t i = 0; i < n; ++i) out->points[i] = float(f.points[i]);
+    out->point_count = int(n / 2);
+    out->x0 = f.box[0], out->y0 = f.box[1], out->x1 = f.box[2], out->y1 = f.box[3];
+    out->level = f.level;
+    out->arrow_start = f.arrowStart, out->arrow_end = f.arrowEnd;
+    out->error = f.error;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_shape_markup(const lp_shape* s, lp_markup* m) {
+    if (!s || !m || s->size < sizeof(lp_shape) || m->size < sizeof(lp_markup)) return fail(LP_ERR_ARGUMENT, "null argument");
+    int kind = 0;
+    switch (s->kind) {
+    case LP_SHAPE_LINE: case LP_SHAPE_ARROW: kind = LP_MARKUP_LINE; break;
+    case LP_SHAPE_RECTANGLE: kind = s->level ? LP_MARKUP_SQUARE : LP_MARKUP_POLYGON; break;
+    case LP_SHAPE_ELLIPSE: kind = s->level ? LP_MARKUP_CIRCLE : LP_MARKUP_POLYGON; break;
+    case LP_SHAPE_POLYGON: kind = LP_MARKUP_POLYGON; break;
+    case LP_SHAPE_POLYLINE: kind = LP_MARKUP_POLYLINE; break;
+    default: return fail(LP_ERR_ARGUMENT, "no shape");
+    }
+    const float color[3] = {m->color[0], m->color[1], m->color[2]};
+    const float width = m->width, opacity = m->opacity;
+    const bool keep = m->kind != 0;  // the caller's colour, width and opacity, when it set up a markup before
+    lp_markup_init(m, kind);
+    if (keep) std::copy(color, color + 3, m->color), m->width = width, m->opacity = opacity;
+    if (kind == LP_MARKUP_SQUARE || kind == LP_MARKUP_CIRCLE) {
+        m->x0 = s->x0, m->y0 = s->y0, m->x1 = s->x1, m->y1 = s->y1;
+    } else {
+        m->points = s->points;
+        m->point_count = s->point_count;
+        if (kind == LP_MARKUP_LINE) {
+            m->line_start = s->arrow_start ? LP_LINE_END_OPEN_ARROW : LP_LINE_END_NONE;
+            m->line_end = s->arrow_end ? LP_LINE_END_OPEN_ARROW : LP_LINE_END_NONE;
+        }
+    }
+    return LP_OK;
 }

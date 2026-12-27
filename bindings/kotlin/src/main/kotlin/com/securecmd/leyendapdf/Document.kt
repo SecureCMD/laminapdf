@@ -748,6 +748,22 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Adds [shape] to [page] as the markup that stores it: a line with its arrow heads, a square or circle when
+     * level, otherwise a polygon or polyline; returns its id.
+     */
+    fun addShape(
+        page: Int, shape: InkShape, color: Rgb = MarkupKind.LINE.defaultColor,
+        width: Float = MarkupKind.LINE.defaultWidth, opacity: Float = 1f,
+    ): String {
+        require(shape.points.size % 2 == 0 && shape.points.size <= 64) { "at most 32 x, y pairs" }
+        val ints = intArrayOf(shape.kind.code, shape.points.size / 2, if (shape.level) 1 else 0,
+            if (shape.arrowStart) 1 else 0, if (shape.arrowEnd) 1 else 0)
+        val box = doubleArrayOf(shape.box.x0, shape.box.y0, shape.box.x1, shape.box.y1, shape.error)
+        val style = floatArrayOf(color.r, color.g, color.b, width, opacity)
+        return withHandle { Native.documentAddShape(it, page, ints, shape.points, box, style) }.utf8()
+    }
+
+    /**
      * Adds a stamp showing [image] stretched over the rectangle ([x0], [y0])-([x1], [y1]) of [page] and returns its
      * id. Throws [LeyendaException] with [Status.ARGUMENT] for an empty rectangle or an image that will not do.
      */

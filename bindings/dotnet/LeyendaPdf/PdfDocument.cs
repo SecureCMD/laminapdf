@@ -924,22 +924,25 @@ public sealed class PdfDocument : IDisposable
     /// range, a point that is not finite or a bad style (<see cref="Status.Argument"/>).</exception>
     public unsafe string AddInk(int page, IReadOnlyList<InkStroke> strokes, InkStyle? style = null)
     {
-        ArgumentNullException.ThrowIfNull(strokes);
-        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
-        for (int i = 0; i < strokes.Count; ++i)
-        {
-            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
-            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
-                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
-            if (k.Widths is { } w && w.Length != k.Count)
-                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
-        }
+        CheckStrokes(strokes);
         InkStyleNative st = (style ?? new InkStyle()).ToNative();
+        byte[] id = new byte[Native.AnnotIdMax];
+        WithStrokes(strokes, (p, n) =>
+        {
+            fixed (byte* q = id) return Native.lp_document_add_ink(Handle, page, p, n, ref st, q, Native.AnnotIdMax);
+        });
+        fixed (byte* q = id) return Native.Utf8(q);
+    }
+
+    internal unsafe delegate Status StrokesCall(InkStrokeNative* strokes, int count);
+
+    // The strokes as native structs, their arrays pinned for the duration of the call.
+    internal static unsafe void WithStrokes(IReadOnlyList<InkStroke> strokes, StrokesCall call)
+    {
         var natives = new InkStrokeNative[strokes.Count];
         var pins = new MemoryHandle[strokes.Count * 2];
         try
         {
-            // pinned for the duration of the call
             for (int i = 0; i < strokes.Count; ++i)
             {
                 InkStroke k = strokes[i];
@@ -952,15 +955,26 @@ public sealed class PdfDocument : IDisposable
                 }
                 natives[i].count = k.Count;
             }
-            byte* id = stackalloc byte[Native.AnnotIdMax];
-            id[0] = 0;
-            fixed (InkStrokeNative* p = natives)
-                LeyendaException.Check(Native.lp_document_add_ink(Handle, page, p, natives.Length, ref st, id, Native.AnnotIdMax));
-            return Native.Utf8(id);
+            fixed (InkStrokeNative* p = natives) LeyendaException.Check(call(p, natives.Length));
         }
         finally
         {
             foreach (MemoryHandle h in pins) h.Dispose();
+        }
+    }
+
+    // Checks strokes for AddInk and InkShape.Fit.
+    internal static void CheckStrokes(IReadOnlyList<InkStroke> strokes)
+    {
+        ArgumentNullException.ThrowIfNull(strokes);
+        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
+        for (int i = 0; i < strokes.Count; ++i)
+        {
+            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
+            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
+                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
+            if (k.Widths is { } w && w.Length != k.Count)
+                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
         }
     }
 
@@ -1086,6 +1100,52 @@ public sealed class PdfDocument : IDisposable
             fixed (byte* p = id) return Native.lp_document_add_markup(Handle, page, ref *m, p, Native.AnnotIdMax);
         });
         fixed (byte* p = id) return Native.Utf8(p);
+    }
+
+    /// <summary>Adds a fitted shape to a page as the markup that stores it: a line with its arrow heads, a square or
+    /// circle when level, otherwise a polygon or polyline; returns its id.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="shape">The shape (<see cref="InkShape.Fit"/>).</param>
+    /// <param name="color">Its colour; null for the line markup's default.</param>
+    /// <param name="width">Its line width, page units; null for the default.</param>
+    /// <param name="opacity">0..1; null for opaque.</param>
+    /// <exception cref="ArgumentException">More than 32 points or an odd number of coordinates.</exception>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range or a shape the kind does not take (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddShape(int page, InkShape shape, RgbColor? color = null, float? width = null, float? opacity = null)
+    {
+        ArgumentNullException.ThrowIfNull(shape);
+        ReadOnlySpan<float> pts = shape.Points.Span;
+        if (pts.Length % 2 != 0 || pts.Length > 64)
+            throw new ArgumentException("Points must be x, y pairs, at most 32.", nameof(shape));
+        ShapeNative s = default;
+        Native.lp_shape_init(ref s);
+        s.kind = (int)shape.Kind;
+        for (int i = 0; i < pts.Length; ++i) s.points[i] = pts[i];
+        s.point_count = pts.Length / 2;
+        s.x0 = shape.Box.X0;
+        s.y0 = shape.Box.Y0;
+        s.x1 = shape.Box.X1;
+        s.y1 = shape.Box.Y1;
+        s.level = shape.Level ? 1 : 0;
+        s.arrow_start = shape.ArrowStart ? 1 : 0;
+        s.arrow_end = shape.ArrowEnd ? 1 : 0;
+        s.error = shape.Error;
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)MarkupKind.Line);
+        if (color is { } c)
+        {
+            m.r = c.R;
+            m.g = c.G;
+            m.b = c.B;
+        }
+        if (width is { } w) m.width = w;
+        if (opacity is { } o) m.opacity = o;
+        byte* id = stackalloc byte[Native.AnnotIdMax];
+        id[0] = 0;
+        LeyendaException.Check(Native.lp_shape_markup(&s, ref m));
+        LeyendaException.Check(Native.lp_document_add_markup(Handle, page, ref m, id, Native.AnnotIdMax));
+        return Native.Utf8(id);
     }
 
     /// <summary>Adds a stamp showing an image stretched over a rectangle of a page and returns its id.</summary>

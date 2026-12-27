@@ -40,6 +40,43 @@ final class EditingTests: XCTestCase {
         XCTAssertFalse(InkStroke.isScribble([0, 0, 40, 0]))
     }
 
+    func testInkShapes() throws {
+        let line = try XCTUnwrap(try InkShape.fit([InkStroke(points: [10, 10, 50, 30, 90, 50])]))
+        XCTAssertEqual(line.kind, .line)
+        XCTAssertEqual(line.points.count, 4)
+
+        var xy: [Float] = []
+        let corners: [(Float, Float)] = [(20, 20), (80, 20), (80, 60), (20, 60), (20, 20)]
+        for c in 0..<4 {
+            for i in 0..<20 {
+                let t = Float(i) / 20, w: Float = i % 2 == 0 ? 0.75 : -0.75
+                let (ax, ay) = corners[c], (bx, by) = corners[c + 1]
+                xy += [ax + (bx - ax) * t + (ay == by ? 0 : w), ay + (by - ay) * t + (ay == by ? w : 0)]
+            }
+        }
+        xy += [20, 20]
+        let rect = try XCTUnwrap(try InkShape.fit([InkStroke(points: xy)]))
+        XCTAssertEqual(rect.kind, .rectangle)
+        XCTAssertTrue(rect.level)
+        XCTAssertEqual(rect.box.x0, 20, accuracy: 3); XCTAssertEqual(rect.box.y0, 20, accuracy: 3)
+        XCTAssertEqual(rect.box.x1, 80, accuracy: 3); XCTAssertEqual(rect.box.y1, 60, accuracy: 3)
+
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addShape(page: 0, rect, color: RGBColor(red: 0, green: 0, blue: 1), width: 2)
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(list.first?.name, id)
+        XCTAssertEqual(list.first?.type, "Square")
+
+        var seed: UInt32 = 12345
+        let scrawl: [Float] = (0..<80).map { _ in
+            seed = seed &* 1_103_515_245 &+ 12345
+            return Float((seed >> 16) % 100)
+        }
+        XCTAssertNil(try InkShape.fit([InkStroke(points: scrawl)]))
+        XCTAssertThrowsError(try InkShape.fit([])) { XCTAssertEqual(($0 as? LeyendaError)?.status, .argument) }
+    }
+
     func testAnnotationsLassoedMovedAndRestyled() throws {
         let doc = try Document(context: try Context(), data: Self.blank)
         let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 50, 50, 80, 50])],

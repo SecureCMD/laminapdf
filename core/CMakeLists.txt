@@ -43,6 +43,7 @@ add_library(leyenda_core STATIC
   nav/fonts.cpp
   nav/structure.cpp
   nav/ink.cpp
+  nav/shapes.cpp
   nav/markup.cpp
   nav/xml.cpp
   nav/synth.cpp

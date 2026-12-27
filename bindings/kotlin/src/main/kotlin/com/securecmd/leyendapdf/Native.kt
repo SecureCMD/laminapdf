@@ -129,6 +129,7 @@ internal object Native {
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
+    @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
     @JvmStatic external fun documentArrangePages(handle: Long, order: IntArray)
     @JvmStatic external fun documentRotatePages(handle: Long, pages: IntArray, degrees: Int)
     @JvmStatic external fun documentExtractPages(handle: Long, order: IntArray, path: ByteArray, decrypt: Boolean)
@@ -188,6 +189,7 @@ internal object Native {
     @JvmStatic external fun greyLines(grey: ByteArray, width: Int, height: Int, stride: Int): Long
     @JvmStatic external fun linesData(handle: Long): DoubleArray
     @JvmStatic external fun linesClose(handle: Long)
+    @JvmStatic external fun pageScanSkew(handle: Long): Double
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int

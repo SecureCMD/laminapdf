@@ -1335,6 +1335,25 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Writes a new file where scanned pages (those <see cref="Look.CleanScan"/> changes) become one 1-bit image each,
+    /// drawn as that look draws them; other pages are copied. The outline, form fields, logical structure and the
+    /// scanned pages' text layers are left out. <paramref name="resolution"/> is in pixels per page unit (300 dpi by
+    /// default, at most 600 dpi). Needs the document's permission to copy its content.
+    /// </summary>
+    /// <exception cref="LeyendaException">Resolution out of range (<see cref="Status.Argument"/>); the file cannot be
+    /// written (<see cref="Status.IO"/>).</exception>
+    public void SaveCleanScans(string path, double resolution = 300.0 / 72, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        CleanScanOptionsNative o = default;
+        Native.lp_clean_scan_options_init(ref o);
+        o.resolution = resolution;
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LeyendaException.Check(Native.lp_document_save_clean_scans(Handle, path, ref o));
+    }
+
+    /// <summary>
     /// The pages become <paramref name="order"/>: indices of the current pages in their new order. A page not listed
     /// is deleted, a page listed elsewhere moves, and a page listed again is copied there with its annotations (not
     /// form fields' widgets). Links, outline items and the open action that lead to a deleted page lose that target;

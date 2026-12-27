@@ -460,6 +460,23 @@ extension Document {
         try check(lp_document_save_copy(try handle.get(), url.path, decrypt ? UInt32(LP_SAVE_DECRYPT) : 0))
     }
 
+    /// Writes a new file where scanned pages (those `Look.cleanScan` changes) become one 1-bit image each, drawn as
+    /// that look draws them; other pages are copied. The outline, form fields, logical structure and the scanned
+    /// pages' text layers are left out. `resolution` is in pixels per page unit (300 dpi by default, at most
+    /// 600 dpi). Needs the document's permission to copy its content.
+    public func saveCleanScans(to url: URL, resolution: Double = 300.0 / 72, cancel: CancelToken? = nil) throws {
+        var o = lp_clean_scan_options()
+        lp_clean_scan_options_init(&o)
+        o.resolution = resolution
+        let d = try handle.get()
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_document_save_clean_scans(d, url.path, &o)
+            o.cancel = nil
+            try check(status)
+        }
+    }
+
     // MARK: - Organising pages
 
     /// The pages become `order`: indices of the current pages in their new order. A page not listed is deleted,

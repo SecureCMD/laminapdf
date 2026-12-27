@@ -49,6 +49,7 @@ add_library(leyenda_core STATIC
   nav/fieldap.cpp
   nav/measure.cpp
   scan/textlines.cpp
+  scan/clean.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp

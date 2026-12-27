@@ -472,8 +472,12 @@ typedef struct lp_render_params {
 
 enum {
     LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
-    LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
+    LP_LOOK_COLOR_PANEL = 2, /* a colour e-paper panel: stronger colours, colour at half resolution,         */
                              /* levels per channel                                                         */
+    LP_LOOK_CLEAN_SCAN = 4   /* scanned pages as clean black and white: paper evened out, text lines drawn    */
+                             /* level (the page turned by up to 8 degrees about its centre, so that it no     */
+                             /* longer matches page units exactly: lp_page_scan_skew), specks removed;        */
+                             /* other pages unchanged. The same pixels in tiles as in one bitmap.             */
 };
 enum {
     LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
@@ -506,6 +510,9 @@ LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+/* The turn LP_LOOK_CLEAN_SCAN gives the page about its crop box's centre, in radians, anticlockwise in page units:
+   0 for pages that are not scans or whose lines already run level. Worked out on first use. */
+LP_API lp_status lp_page_scan_skew(const lp_page* page, double* radians);
 /* Draws the thumbnail image the file stores for a page (lp_document_thumbnail_size), scaled to fill dst, on
    white, without loading the page. LP_ERR_FORMAT when the page has none or it cannot be read. */
 LP_API lp_status lp_document_thumbnail(lp_document* doc, int index, lp_bitmap* dst);
@@ -1357,6 +1364,20 @@ LP_API lp_status lp_document_page_margins(lp_document* doc, int page, double mar
    passwords and permissions unless 'flags' has LP_SAVE_DECRYPT. The document keeps standing for the file it
    was opened from, with its edits unsaved there. */
 LP_API lp_status lp_document_save_copy(lp_document* doc, const char* path, uint32_t flags);
+
+/* Clean black and white baked into a new file: scanned pages (those LP_LOOK_CLEAN_SCAN changes) become pages of
+   their size as shown, each one image of 1 bit per pixel drawn as that look draws it (straightened); other pages
+   are copied as lp_document_insert_pages copies them. The outline, form fields, logical structure and the
+   scanned pages' text layers (OCR) are left out. Drawn in strips: memory stays bounded whatever the page size.
+   options may be NULL. Needs the document's permission to copy its content. */
+typedef struct lp_clean_scan_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit of the images; default 300 dpi (4.1667); at most 600 dpi   */
+    lp_cancel* cancel;  /* optional                                                                     */
+} lp_clean_scan_options;
+
+LP_API void lp_clean_scan_options_init(lp_clean_scan_options* options);
+LP_API lp_status lp_document_save_clean_scans(lp_document* doc, const char* path, const lp_clean_scan_options* options);
 
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;

@@ -3,6 +3,7 @@
 // The C API over the engine. No exception crosses it: every entry point catches and maps to lp_status.
 #include "leyendapdf/leyendapdf.h"
 
+#include <libdeflate.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -46,6 +47,7 @@
 #include "syntax/rewrite.h"
 #include "nav/markup.h"
 #include "nav/xml.h"
+#include "scan/clean.h"
 #include "nav/signatures.h"
 #include "nav/layers.h"
 #include "nav/structure.h"
@@ -295,6 +297,8 @@ struct lp_page {
     std::vector<ImageUse> images;
     std::once_flag scanOnce;
     bool scan = false;  // isScan, once worked out
+    std::once_flag skewOnce;
+    double skew = 0;  // scanSkew, once worked out
     mutable std::once_flag viewportsOnce;
     mutable std::vector<MeasureViewport> viewports;
     // The paints recoloured for the last look rendered with (shared: a render in flight keeps its own).
@@ -566,6 +570,52 @@ bool isScan(const lp_page* cp) {
         }
     });
     return page->scan;
+}
+
+// A scan already in black and white: its largest image has one bit per sample. LP_LOOK_CLEAN_SCAN then only
+// straightens it; thresholding it again, as drawn smaller, would thicken its strokes.
+bool bilevelScan(const lp_page* cp) {
+    lp_page* page = const_cast<lp_page*>(cp);
+    double best = 0;
+    const ImageEntry* e = nullptr;
+    for (const lp_page::ImageUse& u : imagesOf(page)) {
+        if (u.stencil || !u.entry) continue;
+        const double a = std::fabs(u.m.a * u.m.d - u.m.b * u.m.c);
+        if (a > best) best = a, e = u.entry;
+    }
+    return e && e->crisp;
+}
+
+// The slope of a scanned page's text lines as shown (y down, with the page's rotation), worked out once from a
+// rendering about 2 pixels per unit.
+double scanSkew(const lp_page* cp) {
+    lp_page* page = const_cast<lp_page*>(cp);
+    std::call_once(page->skewOnce, [page] {
+        lp_page_box b;
+        lp_page_box_init(&b);
+        if (lp_page_get_box(page, &b) != LP_OK) return;
+        const bool turned = b.rotate % 180 != 0;
+        const double across = turned ? b.y1 - b.y0 : b.x1 - b.x0, down = turned ? b.x1 - b.x0 : b.y1 - b.y0;
+        if (!(across > 0 && down > 0)) return;
+        const double r = std::min(2.0, 2400 / std::max(across, down));
+        const int w = std::max(1, int(std::ceil(across * r)));
+        double m[6];
+        const int h = lp_region_matrix(&b, b.x0, b.y0, b.x1, b.y1, w, m);
+        if (h <= 0) return;
+        std::vector<uint32_t> px(size_t(w) * size_t(h), 0xffffffffu);
+        lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        std::memcpy(rp.matrix, m, sizeof m);
+        if (lp_page_render(page, &rp, &bm) != LP_OK) return;
+        std::vector<uint8_t> g(px.size());
+        for (size_t i = 0; i < px.size(); ++i) {
+            const uint32_t c = px[i];
+            g[i] = uint8_t((299 * (c & 0xff) + 587 * (c >> 8 & 0xff) + 114 * (c >> 16 & 0xff) + 500) / 1000);
+        }
+        page->skew = leyenda::scan::skewOf(g.data(), w, h, size_t(w));
+    });
+    return page->skew;
 }
 
 // ---- what is drawn at a point
@@ -1963,7 +2013,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
         return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
-    if (p->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL)) return fail(LP_ERR_ARGUMENT, "unknown look");
+    if (p->look & ~uint32_t(LP_LOOK_NIGHT | LP_LOOK_COLOR_PANEL | LP_LOOK_CLEAN_SCAN))
+        return fail(LP_ERR_ARGUMENT, "unknown look");
     if (p->text_darken < 0 || p->text_darken > 100 || p->contrast < 0 || p->contrast > 100)
         return fail(LP_ERR_ARGUMENT, "text_darken and contrast are 0-100");
     if (p->levels != 0 && (p->levels < 2 || p->levels > 256)) return fail(LP_ERR_ARGUMENT, "levels is 0 or 2-256");
@@ -1984,6 +2035,10 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     look.night = (p->look & LP_LOOK_NIGHT) != 0;
     look.paper = p->paper & 0xffffffu;
     look.textDarken = float(p->text_darken) / 100.f;
+    // Clean black and white for scans: drawn straightened, then thresholded with a margin (below).
+    const bool cleanScan = (p->look & LP_LOOK_CLEAN_SCAN) && isScan(page);
+    const double skew = cleanScan ? scanSkew(page) : 0;
+    const bool clean = cleanScan && !bilevelScan(page);
     // Overprint simulated: the page drawn as separations (built on first use, kept with the page).
     std::shared_ptr<const Separations> seps;
     if (page->pd.overprint && p->overprint != LP_OVERPRINT_OFF) {
@@ -2048,6 +2103,17 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     vp.w = w;
     vp.h = h;
     vp.m = Mat{p->matrix[0], p->matrix[1], p->matrix[2], p->matrix[3], p->matrix[4], p->matrix[5]};
+    if (skew != 0) {
+        // Turned about the crop box's centre so that the lines run level: a turn by -atan(skew) as shown is one
+        // by +atan(skew) in page units, which run the other way up.
+        const double* bx = page->pd.box;
+        const double cx = 0.5 * (bx[0] + bx[2]), cy = 0.5 * (bx[1] + bx[3]);
+        const double ph = std::atan(skew), co = std::cos(ph), si = std::sin(ph);
+        const Mat m = vp.m;
+        const double tx = cx - co * cx + si * cy, ty = cy - si * cx - co * cy;
+        vp.m = Mat{m.a * co + m.c * si, m.b * co + m.d * si, -m.a * si + m.c * co, -m.b * si + m.d * co,
+                   m.a * tx + m.c * ty + m.e, m.b * tx + m.d * ty + m.f};
+    }
     RasterOptions ro;
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
     ro.thinFull = p->thin_lines == 0;
@@ -2083,7 +2149,30 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
         ro.recolor = recolored.get();
     }
     RasterStats st;
-    if (bold) {
+    if (clean) {
+        // Drawn on white with the margin the threshold and the speck test look across, so that tiles agree.
+        const double scale = std::sqrt(std::fabs(vp.m.a * vp.m.d - vp.m.b * vp.m.c));
+        const int M = leyenda::scan::cleanMargin(scale), W2 = w + 2 * M, H2 = h + 2 * M;
+        std::vector<uint32_t> big(size_t(W2) * size_t(H2), 0xffffffffu);
+        Viewport vb = vp;
+        vb.w = W2;
+        vb.h = H2;
+        vb.m.e += M;
+        vb.m.f += M;
+        RasterOptions rb = ro;
+        rb.stride = W2;
+        {
+            std::shared_lock<std::shared_mutex> lk(d->use);
+            if (seps) drawSeparations(*seps, d->color->deviceCmyk(), vb, big.data(), rb, &st);
+            else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
+        }
+        if (!st.cancelled)
+        {
+            const double toSrc[6] = {vb.m.a, vb.m.b, vb.m.c, vb.m.d, vb.m.e, vb.m.f};
+            leyenda::scan::cleanBW(big.data(), W2, H2, W2, M, scale, reinterpret_cast<uint32_t*>(base),
+                                   int(dst->stride / 4), skew != 0 ? toSrc : nullptr, page->pd.box);
+        }
+    } else if (bold) {
         // Drawn with a pixel of margin, so that the widening sees the same neighbours in every tile.
         const int W2 = w + 2, H2 = h + 2;
         std::vector<uint32_t> big(size_t(W2) * size_t(H2));
@@ -2143,6 +2232,170 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     }
     if (st.cancelled) return fail(LP_ERR_CANCELLED, "cancelled");
     return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_page_scan_skew(const lp_page* page, double* radians) {
+    if (!page || !radians) return fail(LP_ERR_ARGUMENT, "null argument");
+    *radians = 0;
+    LP_GUARD_BEGIN
+    if (isScan(page)) *radians = std::atan(scanSkew(page));
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_clean_scan_options_init(lp_clean_scan_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->resolution = 300.0 / 72;
+}
+
+extern "C++" {
+namespace {
+
+// One scanned page as a page of a new file: its size as shown, one 1-bit image drawn in strips.
+lp_status cleanPageObjects(lp_page* page, double r, lp_cancel* cancel, std::string& pageDict, std::string& content,
+                           std::string& image) {
+    lp_page_box b;
+    lp_page_box_init(&b);
+    if (lp_page_get_box(page, &b) != LP_OK) return fail(LP_ERR_ARGUMENT, "no page box");
+    const bool turned = b.rotate % 180 != 0;
+    const double across = turned ? b.y1 - b.y0 : b.x1 - b.x0, down = turned ? b.x1 - b.x0 : b.y1 - b.y0;
+    const int w = std::max(1, int(std::ceil(across * r)));
+    double m[6];
+    const int h = lp_region_matrix(&b, b.x0, b.y0, b.x1, b.y1, w, m);
+    if (h <= 0) return fail(LP_ERR_ARGUMENT, "empty page");
+    const size_t rowBytes = (size_t(w) + 7) / 8;
+    std::vector<uint8_t> bits(rowBytes * size_t(h), 0);
+    constexpr int kStrip = 256;
+    std::vector<uint32_t> px(size_t(w) * kStrip);
+    for (int y0 = 0; y0 < h; y0 += kStrip) {
+        const int sh = std::min(kStrip, h - y0);
+        lp_bitmap bm = {px.data(), w, sh, size_t(w) * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        std::memcpy(rp.matrix, m, sizeof m);
+        rp.matrix[5] -= y0;
+        rp.dither_y = y0;
+        rp.look = LP_LOOK_CLEAN_SCAN;
+        rp.cancel = cancel;
+        if (lp_status st = lp_page_render(page, &rp, &bm); st != LP_OK) return st;
+        for (int y = 0; y < sh; ++y) {
+            uint8_t* row = bits.data() + size_t(y0 + y) * rowBytes;
+            const uint32_t* src = px.data() + size_t(y) * size_t(w);
+            for (int x = 0; x < w; ++x)
+                if (src[x] & 0x80) row[x >> 3] |= uint8_t(0x80 >> (x & 7));  // 1: white
+        }
+    }
+    struct Free {
+        void operator()(libdeflate_compressor* c) const { libdeflate_free_compressor(c); }
+    };
+    std::unique_ptr<libdeflate_compressor, Free> c(libdeflate_alloc_compressor(9));
+    if (!c) throw std::bad_alloc();
+    image.resize(libdeflate_zlib_compress_bound(c.get(), bits.size()));
+    image.resize(libdeflate_zlib_compress(c.get(), bits.data(), bits.size(), image.data(), image.size()));
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "q %.4f 0 0 %.4f 0 0 cm /Im0 Do Q", across, down);
+    content = buf;
+    std::snprintf(buf, sizeof buf,
+                  "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray "
+                  "/BitsPerComponent 1 /Filter /FlateDecode /Length %zu >>",
+                  w, h, image.size());
+    pageDict = buf;  // the image's dictionary; the page's is written with it
+    std::snprintf(buf, sizeof buf, "%.4f %.4f", across, down);
+    pageDict += '\n';
+    pageDict += buf;
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_save_clean_scans(lp_document* d, const char* path, const lp_clean_scan_options* o) {
+    lp_clean_scan_options def;
+    lp_clean_scan_options_init(&def);
+    if (!o) o = &def;
+    if (!d || !path || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or options size too small");
+    if (!(o->resolution > 0 && o->resolution <= 600.0 / 72 + 1e-9)) return fail(LP_ERR_ARGUMENT, "resolution is out of range");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    constexpr uint32_t kMayCopy = 1u << 4;
+    if (!(uint32_t(d->doc->permissions()) & kMayCopy))
+        return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow copying its content");
+    d->doc->completePages();
+    const int n = int(d->doc->pageCount());
+    // The scanned pages first, as a small file of their own.
+    std::vector<char> scan(size_t(n), 0);
+    std::vector<std::string> objs = {"<< /Type /Catalog /Pages 2 0 R >>", ""};
+    std::vector<std::string> streams(2);  // raw stream data per object, "" for none
+    std::string kids;
+    int pages = 0;
+    for (int i = 0; i < n; ++i) {
+        lp_page* pg = nullptr;
+        lp_load_options lo;
+        lp_load_options_init(&lo);
+        lo.text = 0;
+        if (lp_status st = lp_page_load(d, i, &lo, &pg); st != LP_OK) return st;
+        std::unique_ptr<lp_page, void (*)(lp_page*)> hold(pg, lp_page_close);
+        if (!isScan(pg)) continue;
+        std::string dict, content, image;
+        if (lp_status st = cleanPageObjects(pg, o->resolution, o->cancel, dict, content, image); st != LP_OK) return st;
+        const size_t nl = dict.find('\n');
+        const int num = int(objs.size()) + 1;  // page, content, image
+        char buf[256];
+        std::snprintf(buf, sizeof buf,
+                      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s] /Contents %d 0 R "
+                      "/Resources << /XObject << /Im0 %d 0 R >> >> >>",
+                      dict.substr(nl + 1).c_str(), num + 1, num + 2);
+        objs.push_back(buf);
+        streams.emplace_back();
+        objs.push_back("<< /Length " + std::to_string(content.size()) + " >>");
+        streams.push_back(content);
+        objs.push_back(dict.substr(0, nl));
+        streams.push_back(std::move(image));
+        kids += std::to_string(num) + " 0 R ";
+        scan[size_t(i)] = 1;
+        ++pages;
+    }
+    if (!pages) return lp_document_save_copy(d, path, 0);
+    objs[1] = "<< /Type /Pages /Kids [" + kids + "] /Count " + std::to_string(pages) + " >>";
+    auto* file = new std::string("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    std::vector<size_t> at;
+    for (size_t k = 0; k < objs.size(); ++k) {
+        at.push_back(file->size());
+        *file += std::to_string(k + 1) + " 0 obj\n" + objs[k];
+        if (!streams[k].empty()) *file += "\nstream\n" + streams[k] + "\nendstream";
+        *file += "\nendobj\n";
+    }
+    const size_t xref = file->size();
+    *file += "xref\n0 " + std::to_string(objs.size() + 1) + "\n0000000000 65535 f \n";
+    for (size_t off : at) {
+        char e[24];
+        std::snprintf(e, sizeof e, "%010zu 00000 n \n", off);
+        *file += e;
+    }
+    *file += "trailer\n<< /Size " + std::to_string(objs.size() + 1) + " /Root 1 0 R >>\nstartxref\n" +
+             std::to_string(xref) + "\n%%EOF\n";
+    lp_document* out = nullptr;
+    if (lp_status st = lp_document_open_memory(d->ctx, file->data(), file->size(), nullptr,
+                                               [](void* u) { delete static_cast<std::string*>(u); }, file, &out);
+        st != LP_OK)
+        return st;
+    std::unique_ptr<lp_document, void (*)(lp_document*)> hold(out, lp_document_close);
+    // The other pages copied in between, run by run.
+    int pos = 0;
+    for (int i = 0; i < n;) {
+        if (scan[size_t(i)]) {
+            ++pos, ++i;
+            continue;
+        }
+        std::vector<int> run;
+        for (; i < n && !scan[size_t(i)]; ++i) run.push_back(i);
+        if (lp_status st = lp_document_insert_pages(out, pos, d, run.data(), int(run.size())); st != LP_OK) return st;
+        pos += int(run.size());
+    }
+    return lp_document_save_copy(out, path, 0);
     LP_GUARD_END
 }
 

@@ -25,6 +25,18 @@ public sealed class PdfPage : IDisposable
     /// <see cref="PdfDocument.PageGeneration"/>, the page was edited since: load it again to show the edits.</summary>
     public ulong Generation => Native.lp_page_generation(Handle);
 
+    /// <summary>The turn <see cref="Look.CleanScan"/> gives the page about its crop box's centre, in radians,
+    /// anticlockwise in page units: 0 for pages that are not scans or whose lines already run level.</summary>
+    public double ScanSkew
+    {
+        get
+        {
+            LeyendaException.Check(Native.lp_page_scan_skew(Handle, out double r));
+            GC.KeepAlive(this);
+            return r;
+        }
+    }
+
     /// <summary>The page's visible area and rotation.</summary>
     public PageBox Box
     {

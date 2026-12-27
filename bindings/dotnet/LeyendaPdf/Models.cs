@@ -519,6 +519,9 @@ public enum Look
     Night = 1,
     /// <summary>A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.</summary>
     ColorPanel = 2,
+    /// <summary>Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by
+    /// up to 8 degrees about its centre: <see cref="PdfPage.ScanSkew"/>), specks removed; other pages unchanged.</summary>
+    CleanScan = 4,
 }
 
 /// <summary>Which images night mode and the paper tint act on (<see cref="RenderOptions.NightImages"/>).</summary>

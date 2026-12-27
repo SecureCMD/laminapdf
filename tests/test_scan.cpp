@@ -258,3 +258,198 @@ TEST_CASE("lines: arguments") {
     CHECK_EQ(lp_lines_get(l, 0, &line), LP_ERR_ARGUMENT);
     lp_lines_close(l);
 }
+
+// ---- clean black and white for scans ------------------------------------------------------------------------
+
+namespace {
+
+// A page of one grey image, 400 x 300 units, from w x h samples.
+std::string imagePage(const std::vector<uint8_t>& g, int w, int h, int bpc = 8) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R "
+          "/Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 400 0 0 300 0 0 cm /Im0 Do Q"));
+    b.add(streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " + std::to_string(h) +
+                        " /ColorSpace /DeviceGray /BitsPerComponent " + std::to_string(bpc) + " /Filter /FlateDecode",
+                    zlibCompress(std::string(g.begin(), g.end()))));
+    return b.build();
+}
+
+// kThree turned 2 degrees anticlockwise about the page's centre, drawn at 2 px/unit on uneven paper with
+// noise and specks, as a scan.
+std::string skewedScan() {
+    const double a = 2 * 3.14159265358979 / 180;
+    char cm[160];
+    std::snprintf(cm, sizeof cm, "q %.6f %.6f %.6f %.6f %.4f %.4f cm ", std::cos(a), std::sin(a), -std::sin(a),
+                  std::cos(a), 200 - 200 * std::cos(a) + 150 * std::sin(a), 150 - 200 * std::sin(a) - 150 * std::cos(a));
+    int w = 0, h = 0;
+    std::vector<uint8_t> g = grey(page(std::string(cm) + kThree + " Q"), 2, w, h);
+    uint32_t seed = 777;
+    auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t& p = g[size_t(y) * size_t(w) + size_t(x)];
+            int v = p * (150 + 80 * x / w) / 255 + int(rnd() % 21) - 10;
+            if (y > h / 2 && rnd() % 700 == 0) v = 20;  // specks below the text
+            p = uint8_t(std::clamp(v, 0, 255));
+        }
+    return imagePage(g, w, h);
+}
+
+std::vector<uint32_t> renderLook(lp_page* pg, double r, uint32_t look, int& w, int& h, int tx = 0, int ty = 0,
+                                 int tw = 0, int th = 0) {
+    lp_page_box b;
+    lp_page_box_init(&b);
+    lp_page_get_box(pg, &b);
+    w = int(std::ceil((b.x1 - b.x0) * r)), h = int(std::ceil((b.y1 - b.y0) * r));
+    if (tw) w = tw, h = th;
+    std::vector<uint32_t> px(size_t(w) * size_t(h));
+    lp_bitmap bm = {px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {r, 0, 0, -r, -b.x0 * r - tx, b.y1 * r - ty};
+    std::memcpy(rp.matrix, m, sizeof m);
+    rp.look = look;
+    rp.dither_x = tx, rp.dither_y = ty;
+    CHECK_EQ(lp_page_render(pg, &rp, &bm), LP_OK);
+    return px;
+}
+
+}  // namespace
+
+TEST_CASE("clean scan: black and white, straightened, paper evened, specks gone") {
+    Doc d(skewedScan());
+    double sk = 1;
+    CHECK_EQ(lp_page_scan_skew(d.pg, &sk), LP_OK);
+    CHECK_MSG(std::fabs(sk + 2 * 3.14159265358979 / 180) < 0.004, std::to_string(sk));
+    int w = 0, h = 0;
+    const std::vector<uint32_t> px = renderLook(d.pg, 2, LP_LOOK_CLEAN_SCAN, w, h);
+    size_t black = 0;
+    bool bw = true;
+    for (uint32_t c : px) {
+        bw = bw && (c == 0xff000000u || c == 0xffffffffu);
+        black += c == 0xff000000u;
+    }
+    CHECK(bw);
+    CHECK(black > 2000);
+    // the lines run level now
+    std::vector<uint8_t> g(px.size());
+    for (size_t i = 0; i < px.size(); ++i) g[i] = uint8_t(px[i] & 0xff);
+    lp_lines* l = nullptr;
+    CHECK_EQ(lp_grey_lines(g.data(), w, h, size_t(w), &l), LP_OK);
+    const std::vector<lp_line> v = linesOf(l);
+    lp_lines_close(l);
+    CHECK_EQ(v.size(), size_t(3));
+    for (const lp_line& ln : v) CHECK_MSG(std::fabs((ln.by1 - ln.by0) / (ln.bx1 - ln.bx0)) < 0.004, std::to_string(ln.by1 - ln.by0));
+    // below the text (page y < 150, rows > 300): paper and specks, all white now
+    size_t below = 0;
+    for (int y = 320; y < h - 20; ++y)
+        for (int x = 20; x < w - 20; ++x) below += px[size_t(y) * size_t(w) + size_t(x)] != 0xffffffffu;
+    CHECK_MSG(below == 0, std::to_string(below));
+}
+
+TEST_CASE("clean scan: tiles match the whole page") {
+    Doc d(skewedScan());
+    int w = 0, h = 0;
+    const std::vector<uint32_t> whole = renderLook(d.pg, 2.5, LP_LOOK_CLEAN_SCAN, w, h);
+    size_t diff = 0;
+    for (int ty = 0; ty < h; ty += 300)
+        for (int tx = 0; tx < w; tx += 300) {
+            const int tw = std::min(300, w - tx), th = std::min(300, h - ty);
+            int a = 0, b = 0;
+            const std::vector<uint32_t> t = renderLook(d.pg, 2.5, LP_LOOK_CLEAN_SCAN, a, b, tx, ty, tw, th);
+            for (int y = 0; y < th; ++y)
+                for (int x = 0; x < tw; ++x)
+                    diff += t[size_t(y) * size_t(tw) + size_t(x)] != whole[size_t(ty + y) * size_t(w) + size_t(tx + x)];
+        }
+    CHECK_EQ(diff, size_t(0));
+}
+
+TEST_CASE("clean scan: other pages and black and white scans") {
+    {  // a page of text: unchanged
+        Doc d(page(kThree));
+        double sk = 1;
+        CHECK_EQ(lp_page_scan_skew(d.pg, &sk), LP_OK);
+        CHECK(sk == 0);
+        int w = 0, h = 0;
+        CHECK(renderLook(d.pg, 2, 0, w, h) == renderLook(d.pg, 2, LP_LOOK_CLEAN_SCAN, w, h));
+    }
+    {  // one bit per sample, level: drawn as it is
+        int w = 0, h = 0;
+        const std::vector<uint8_t> g = grey(page(kThree), 2, w, h);
+        const size_t row = (size_t(w) + 7) / 8;
+        std::vector<uint8_t> bits(row * size_t(h), 0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if (g[size_t(y) * size_t(w) + size_t(x)] >= 128) bits[size_t(y) * row + size_t(x / 8)] |= uint8_t(0x80 >> (x % 8));
+        Doc d(imagePage(bits, w, h, 1));
+        int a = 0, b = 0;
+        CHECK(renderLook(d.pg, 1.5, 0, a, b) == renderLook(d.pg, 1.5, LP_LOOK_CLEAN_SCAN, a, b));
+    }
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    rp.look = 8;
+    Doc d(page(kThree));
+    uint32_t px[4];
+    lp_bitmap bm = {px, 2, 2, 8, LP_RGBA8};
+    CHECK_EQ(lp_page_render(d.pg, &rp, &bm), LP_ERR_ARGUMENT);
+    CHECK_EQ(lp_page_scan_skew(nullptr, nullptr), LP_ERR_ARGUMENT);
+}
+
+TEST_CASE("clean scan: baked into a new file") {
+    // a scan, then a page of text
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>");
+    b.add(streamObj("", "q 400 0 0 300 0 0 cm /Im0 Do Q"));
+    {
+        Doc s(skewedScan());
+        // the scan's image object, copied: the fifth object of skewedScan()
+        const std::string& bytes = s.bytes;
+        const size_t at = bytes.find("5 0 obj\n") + 8, end = bytes.find("\nendobj", at);
+        b.add(bytes.substr(at, end - at));
+    }
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 7 0 R /Resources << /Font << /F1 8 0 R >> >> >>");
+    b.add(streamObj("", kThree));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    Doc d(b.build());
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/clean-scans.pdf";
+    lp_clean_scan_options o;
+    lp_clean_scan_options_init(&o);
+    o.resolution = 2;
+    CHECK_EQ(lp_document_save_clean_scans(d.doc, path.c_str(), &o), LP_OK);
+    lp_document* out = nullptr;
+    CHECK_EQ(lp_document_open_file(d.ctx, path.c_str(), nullptr, &out), LP_OK);
+    lp_document_info info;
+    lp_document_info_init(&info);
+    CHECK_EQ(lp_document_get_info(out, &info), LP_OK);
+    CHECK_EQ(info.page_count, 2);
+    lp_page* p0 = nullptr;
+    CHECK_EQ(lp_page_load(out, 0, nullptr, &p0), LP_OK);
+    lp_page_box bx;
+    lp_page_box_init(&bx);
+    lp_page_get_box(p0, &bx);
+    CHECK(std::fabs(bx.x1 - bx.x0 - 400) < 0.01 && std::fabs(bx.y1 - bx.y0 - 300) < 0.01);
+    // drawn as the look draws the original
+    int w = 0, h = 0;
+    const std::vector<uint32_t> baked = renderLook(p0, 2, 0, w, h), look = renderLook(d.pg, 2, LP_LOOK_CLEAN_SCAN, w, h);
+    size_t diff = 0;
+    for (size_t i = 0; i < baked.size(); ++i) diff += (baked[i] & 0xffffff) != (look[i] & 0xffffff);
+    CHECK_MSG(diff < baked.size() / 200, std::to_string(diff));
+    lp_page_close(p0);
+    lp_page* p1 = nullptr;
+    CHECK_EQ(lp_page_load(out, 1, nullptr, &p1), LP_OK);
+    lp_text* t = nullptr;
+    CHECK_EQ(lp_page_text(p1, &t), LP_OK);
+    char buf[16];
+    lp_text_utf8(t, 0, 9, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), std::string("The quick"));
+    lp_text_close(t);
+    lp_page_close(p1);
+    lp_document_close(out);
+    o.resolution = 100;
+    CHECK_EQ(lp_document_save_clean_scans(d.doc, path.c_str(), &o), LP_ERR_ARGUMENT);
+}

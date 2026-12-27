@@ -459,8 +459,25 @@ else
     Check(Draw(new RenderOptions { TextDarken = 100, Contrast = 100, DitherX = 3, DitherY = 7, Levels = 16 }).Length == 20 * 10 * 4);
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Levels = 1 }))?.Status == Status.Argument);
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Contrast = 101 }))?.Status == Status.Argument);
-    Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Look = (Look)4 }))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Look = (Look)8 }))?.Status == Status.Argument);
+    Check(page.ScanSkew == 0 && Draw(new RenderOptions { Look = Look.CleanScan }).SequenceEqual(plain));
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Dither = (Dither)2 }))?.Status == Status.Argument);
+}
+{
+    // clean scans baked into a new file
+    using var doc = PdfDocument.Open(ctx, tmp);
+    string path = Path.Combine(Path.GetTempPath(), $"leyenda-clean-{Guid.NewGuid():N}.pdf");
+    try
+    {
+        doc.SaveCleanScans(path);
+        using var clean = PdfDocument.Open(ctx, path);
+        Check(clean.PageCount == doc.PageCount);
+        Check(Throws<LeyendaException>(() => doc.SaveCleanScans(path, resolution: 100))?.Status == Status.Argument);
+    }
+    finally
+    {
+        File.Delete(path);
+    }
 }
 {
     // overprint: cyan, then magenta overprinted in mode 1 (blue on press)

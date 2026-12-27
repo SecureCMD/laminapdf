@@ -2126,6 +2126,24 @@ private fun testEditing(ctx: Context, dir: File) {
     }
 }
 
+private fun testCleanScan(ctx: Context, dir: File) {
+    ctx.open(looksPdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.scanSkew == 0.0, "scan skew of a vector page")
+            val clean = looksRow(page, RenderOptions(looks = setOf(Look.CLEAN_SCAN)))
+            check(clean.contentEquals(looksRow(page, RenderOptions())), "clean look leaves a vector page as it is")
+        }
+    }
+    val out = File(dir, "kotlin-clean.pdf")
+    out.delete()
+    ctx.open(samplePdf()).use { doc ->
+        doc.saveCleanScans(out.path)
+        ctx.open(out.path).use { check(it.pageCount == doc.pageCount, "clean scans: page count") }
+        expectStatus(Status.ARGUMENT, "clean scans: resolution too high") { doc.saveCleanScans(out.path, 100.0) }
+    }
+    out.delete()
+}
+
 private fun testSaveCopy(ctx: Context, dir: File) {
     val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
     val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
@@ -2460,6 +2478,7 @@ fun main(args: Array<String>) {
             testFileState(ctx, dir)
             testEditing(ctx, dir)
             testSaveCopy(ctx, dir)
+            testCleanScan(ctx, dir)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

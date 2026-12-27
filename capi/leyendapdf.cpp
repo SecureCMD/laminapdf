@@ -54,6 +54,7 @@
 #include "nav/structure.h"
 #include "nav/nav.h"
 #include "nav/shapes.h"
+#include "nav/snap.h"
 #include "raster/separations.h"
 #include "nav/measure.h"
 #include "nav/pages.h"
@@ -9121,4 +9122,238 @@ int lp_annots_find(const lp_annots* a, const char* query, const lp_search_option
     } catch (...) {
         return 0;
     }
+}
+
+// ---- ink that fits the text --------------------------------------------------------------------------------------
+
+void lp_ink_snap_options_init(lp_ink_snap_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->tool = LP_INK_SNAP_PEN;
+    o->max_angle = 10;
+}
+
+void lp_ink_snap_init(lp_ink_snap* s) {
+    if (!s) return;
+    std::memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
+}
+
+extern "C++" {
+namespace leyenda::capi {
+
+// Checks the arguments shared by both snaps and turns the options into the core's.
+lp_status snapArgs(const float* points, int count, const lp_ink_snap_options* o, lp_ink_snap* out,
+                   leyenda::ink::SnapOptions& so) {
+    if (!points || count < 2 || !out || out->size < sizeof(lp_ink_snap) || (o && o->size < sizeof(lp_ink_snap_options)))
+        return fail(LP_ERR_ARGUMENT, "null argument or fewer than two points");
+    if (o && (!(o->width >= 0) || !(o->max_angle >= 0 && o->max_angle < 90)))
+        return fail(LP_ERR_ARGUMENT, "width must be 0 or more and max_angle 0 to 90");
+    so = {};
+    if (o) so.highlighter = o->tool == LP_INK_SNAP_HIGHLIGHTER, so.width = o->width, so.byPiece = o->by_char != 0;
+    if (o && o->max_angle > 0) so.maxAngle = o->max_angle;
+    const uint32_t sz = out->size;
+    std::memset(out, 0, sizeof *out);
+    out->size = sz;
+    return LP_OK;
+}
+
+int snapKind(leyenda::ink::SnapKind k) {
+    using leyenda::ink::SnapKind;
+    switch (k) {
+    case SnapKind::Underline: return LP_MARKUP_UNDERLINE;
+    case SnapKind::StrikeOut: return LP_MARKUP_STRIKEOUT;
+    case SnapKind::Squiggly: return LP_MARKUP_SQUIGGLY;
+    case SnapKind::Highlight: return LP_MARKUP_HIGHLIGHT;
+    default: return 0;
+    }
+}
+
+}  // namespace leyenda::capi
+}  // extern "C++"
+
+lp_status lp_snap_ink_text(const lp_text* text, const float* points, int count, const lp_ink_snap_options* o,
+                           lp_ink_snap* out) {
+    leyenda::ink::SnapOptions so;
+    if (!text) return fail(LP_ERR_ARGUMENT, "null text");
+    if (lp_status st = leyenda::capi::snapArgs(points, count, o, out, so); st != LP_OK) return st;
+    LP_GUARD_BEGIN
+    const TextPage& tp = *text->t;
+    const auto& chars = tp.chars();
+    std::vector<leyenda::ink::SnapLine> lines;
+    std::vector<uint32_t> firstOf;
+    for (const TextPage::Line& ln : tp.lines()) {
+        // The line's direction and the way up its letters, from its glyphs' quads.
+        double dx = 0, dy = 0, ux = 0, uy = 0;
+        std::vector<double> sizes, heights;
+        for (uint32_t i = ln.first; i < ln.first + ln.count && i < chars.size(); ++i) {
+            const TextPage::Char& c = chars[i];
+            if ((c.flags & kTextSynthetic) || c.u == U' ' || c.u == U'\t') continue;
+            const float* p = c.q.p;
+            dx += p[2] - p[0], dy += p[3] - p[1], ux += p[6] - p[0], uy += p[7] - p[1];
+            sizes.push_back(c.size);
+        }
+        const double dl = std::hypot(dx, dy);
+        if (sizes.empty() || !(dl > 0)) continue;
+        leyenda::ink::SnapLine L;
+        L.dx = dx / dl, L.dy = dy / dl;
+        const double along = ux * L.dx + uy * L.dy;
+        double nx = ux - along * L.dx, ny = uy - along * L.dy;
+        const double nl = std::hypot(nx, ny);
+        if (!(nl > 0)) continue;
+        L.nx = nx / nl, L.ny = ny / nl;
+        std::nth_element(sizes.begin(), sizes.begin() + long(sizes.size() / 2), sizes.end());
+        L.em = sizes[sizes.size() / 2];
+        if (!(L.em > 0)) continue;
+        const float* p0 = chars[ln.first].q.p;
+        L.ox = p0[0], L.oy = p0[1];
+        std::vector<double> bottoms;
+        int word = 0;
+        bool inWord = false;
+        for (uint32_t i = ln.first; i < ln.first + ln.count && i < chars.size(); ++i) {
+            const TextPage::Char& c = chars[i];
+            double lo = 1e300, hi = -1e300, vlo = 1e300, vhi = -1e300;
+            for (int k = 0; k < 4; ++k) {
+                const double x = c.q.p[2 * k] - L.ox, y = c.q.p[2 * k + 1] - L.oy;
+                const double u = x * L.dx + y * L.dy, v = x * L.nx + y * L.ny;
+                lo = std::min(lo, u), hi = std::max(hi, u), vlo = std::min(vlo, v), vhi = std::max(vhi, v);
+            }
+            const bool space = (c.flags & kTextSynthetic) || c.u == U' ' || c.u == U'\t' || c.u == U'\n';
+            if (!space) bottoms.push_back(vlo), heights.push_back(vhi - vlo);
+            if (space) inWord = false;
+            else if (!inWord) inWord = true, ++word;
+            L.u0.push_back(lo), L.u1.push_back(hi), L.word.push_back(space ? -1 : word);
+        }
+        // Quads run from the font's descent to its ascent, about a fifth and four fifths of their height.
+        std::nth_element(bottoms.begin(), bottoms.begin() + long(bottoms.size() / 2), bottoms.end());
+        std::nth_element(heights.begin(), heights.begin() + long(heights.size() / 2), heights.end());
+        const double h = heights[heights.size() / 2], base = bottoms[bottoms.size() / 2] + 0.2 * h;
+        L.ox += base * L.nx, L.oy += base * L.ny;
+        L.descent = -0.2 * h / L.em, L.ascent = 0.8 * h / L.em;
+        lines.push_back(std::move(L));
+        firstOf.push_back(ln.first);
+    }
+    const leyenda::ink::SnapResult r = leyenda::ink::snapStroke(points, count, lines, so);
+    out->kind = leyenda::capi::snapKind(r.kind);
+    if (!out->kind) return LP_OK;
+    out->first = int(firstOf[size_t(r.line)]) + r.first;
+    out->count = r.count;
+    out->margin = r.margin;
+    std::vector<Quad> q;
+    tp.selection(size_t(out->first), size_t(out->count), q);
+    for (size_t k = 0; k < q.size() && k < 16; ++k) toQuad(q[k], &out->quads[k]);
+    out->quad_count = int(std::min<size_t>(q.size(), 16));
+    if (!out->quad_count) out->kind = 0;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_snap_ink(lp_document* d, int page, const char* inkId, const lp_ink_snap* snap, char* id,
+                               size_t idCap) {
+    if (!d || !inkId || !snap || snap->size < sizeof(lp_ink_snap)) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (snap->kind != LP_MARKUP_UNDERLINE && snap->kind != LP_MARKUP_STRIKEOUT && snap->kind != LP_MARKUP_SQUIGGLY &&
+        snap->kind != LP_MARKUP_HIGHLIGHT)
+        return fail(LP_ERR_ARGUMENT, "nothing to snap to (kind 0: keep the ink)");
+    if (snap->quad_count <= 0 || snap->quad_count > 16) return fail(LP_ERR_ARGUMENT, "no quads");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, inkId, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        if (ref.t != ObjType::Ref) return fail(LP_ERR_UNSUPPORTED, "the annotation is not an indirect object");
+        const Obj* sub = ad->get("Subtype");
+        if (!sub || !sub->isName("Ink")) return fail(LP_ERR_ARGUMENT, "not an ink annotation");
+        lp_markup m;
+        lp_markup_init(&m, snap->kind);
+        m.quads = snap->quads;
+        m.quad_count = snap->quad_count;
+        if (const Obj* c = ad->get("C")) {
+            const Obj ca = doc.resolve(*c);
+            if (ca.t == ObjType::Arr && ca.a->v.size() == 3)
+                for (int i = 0; i < 3; ++i) m.color[i] = float(std::clamp(doc.resolve(ca.a->v[size_t(i)]).num(0), 0.0, 1.0));
+        }
+        if (const Obj* ca = ad->get("CA")) m.opacity = float(std::clamp(doc.resolve(*ca).num(1), 0.0, 1.0));
+        MarkupSpec spec;
+        const KindInfo* info = nullptr;
+        if (!toSpec(&m, spec, info)) return fail(LP_ERR_ARGUMENT, "bad quads");
+        Obj r;
+        const Dict* found;
+        do name = "lp-" + randomHex(8);
+        while (findAnnot(doc, pd, name.c_str(), r, found));
+        Dict* nd = buildMarkup(doc, spec, *info, m, pref, nullptr, name);
+        if (!nd) return fail(LP_ERR_ARGUMENT, "the quads cannot be drawn");
+        if (const Obj* t = ad->get("T")) dictSet(*nd, "T", *t);
+        dictSet(*nd, "LPSrcInk", ref);  // the ink object stays, out of the page's annotations, for undo
+        const uint32_t an = doc.newObjectNumber();
+        doc.setObject(an, makeDict(nd));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        for (Obj& o : refs)
+            if (o.t == ObjType::Ref && o.ref.num == ref.ref.num) o = makeRef(an, 0);
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (id && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(id, name.data(), k);
+        id[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_document_unsnap_ink(lp_document* d, int page, const char* id, char* inkId, size_t idCap) {
+    if (!d || !id) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    RefId pref;
+    const Dict* pd;
+    if (lp_status st = editTarget(d, page, pref, pd); st != LP_OK) return st;
+    Document& doc = *d->doc;
+    std::string name;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        EditStep step(d, {page});
+        Obj ref;
+        const Dict* ad;
+        if (!findAnnot(doc, pd, id, ref, ad)) return fail(LP_ERR_ARGUMENT, "no annotation with that id on the page");
+        const Obj* src = ad->get("LPSrcInk");
+        const Dict* ink = src && src->t == ObjType::Ref ? doc.dictOf(*src) : nullptr;
+        const Obj* sub = ink ? ink->get("Subtype") : nullptr;
+        if (!ink || !sub || !sub->isName("Ink")) return fail(LP_ERR_ARGUMENT, "the annotation was not made from ink");
+        if (const Obj* nm = ink->get("NM")) name = textString(doc.resolve(*nm));
+        uint32_t arrayNum;
+        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
+        for (Obj& o : refs)
+            if (ref.t == ObjType::Ref ? (o.t == ObjType::Ref && o.ref.num == ref.ref.num) : doc.dictOf(o) == ad) o = *src;
+        setPageAnnots(doc, pref, pd, arrayNum, refs);
+        step.commit();
+    }
+    edited(d, page);
+    if (inkId && idCap) {
+        const size_t k = std::min(idCap - 1, name.size());
+        std::memcpy(inkId, name.data(), k);
+        inkId[k] = 0;
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_annots_snapped(const lp_annots* a, int i) {
+    if (!a || i < 0 || size_t(i) >= a->a.size()) return 0;
+    return a->a[size_t(i)].snapped ? 1 : 0;
 }

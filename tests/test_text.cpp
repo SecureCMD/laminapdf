@@ -46,10 +46,11 @@ struct Doc {
     lp_context* ctx = nullptr;
     lp_document* doc = nullptr;
     std::string bytes;
-    explicit Doc(std::string pdf) : bytes(std::move(pdf)) {
+    // fonts: with the substitutes for fonts that are not embedded.
+    explicit Doc(std::string pdf, bool fonts = true) : bytes(std::move(pdf)) {
         lp_context_options co;
         lp_context_options_init(&co);
-        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.font_dir = fonts ? LEYENDA_TEST_FONT_DIR : nullptr;
         lp_context_create(&co, &ctx);
         if (ctx) lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc);
     }
@@ -1290,6 +1291,33 @@ TEST_CASE("text: Type0 font not embedded, with Identity-H and with a UCS-2 CMap"
     };
     CHECK(ink(80, 106) > 20);   // Ωμ
     CHECK(ink(180, 206) > 20);  // αβ
+}
+
+TEST_CASE("text: Identity CID fonts whose CIDToGIDMap is keyed by the characters") {
+    // No ToUnicode, no font program, no substitute: F1's map sends the space, printable ASCII and r-caron to
+    // glyphs, so its CIDs are the characters; F2's map leaves the space out, so its CIDs say nothing.
+    auto map = [](bool space) {
+        std::string m(2 * 0x160, '\0');
+        for (int c = space ? 0x20 : 0x21; c < 0x7f; ++c) m[size_t(2 * c) + 1] = char(c + 100 - 0x20);
+        m[2 * 0x159] = 1, m[2 * 0x159 + 1] = 44;
+        return streamObj("", m);
+    };
+    auto font = [](const char* tag, int mapObj) {
+        return std::string("/") + tag + " << /Type /Font /Subtype /Type0 /BaseFont /Nowhere /Encoding /Identity-H "
+               "/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Nowhere /DW 600 /CIDToGIDMap " +
+               std::to_string(mapObj) + " 0 R /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 "
+               ">> >>] >>";
+    };
+    Doc d(pages({"BT /F1 20 Tf 72 700 Td <0070015900e1006e00ed> Tj ET BT /F2 20 Tf 72 600 Td <00410042> Tj ET"},
+                "/Font << " + font("F1", 5) + " " + font("F2", 6) + " >>", {map(true), map(false)}),
+          false);
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const std::string s = all(t);
+    CHECK(s.find("p\xC5\x99\xC3\xA1n\xC3\xAD") != std::string::npos);  // přání
+    CHECK(s.find("AB") == std::string::npos);
+    lp_text_close(t);
 }
 
 TEST_CASE("text: a non-embedded ZapfDingbats reads as its Unicode dingbats") {

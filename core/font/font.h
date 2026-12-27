@@ -91,6 +91,7 @@ private:
     CMap toUnicode_;
     char32_t uni8_[256] = {};           // simple fonts: Unicode per code without ToUnicode (0 unknown)
     std::unordered_map<uint32_t, char32_t> gidUni_;  // CID fonts without ToUnicode: from the font's cmap
+    bool cidUni_ = false;            // CID fonts without ToUnicode or cmap whose CIDToGIDMap is keyed by Unicode
     float ascent_ = 0.8f, descent_ = -0.2f;
     uint8_t style_ = 0;
     uint32_t gidForCid(uint32_t cid) const;

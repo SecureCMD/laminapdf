@@ -454,6 +454,13 @@ int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
             return 1;
         }
     }
+    if (cidUni_) {
+        const uint32_t cid = cidFor(code);
+        if (cid >= 0x20 && !(cid >= 0xD800 && cid < 0xE000)) {
+            out[0] = char32_t(cid);
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1130,6 +1137,20 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             for (uint16_t g = 3; g < n; ++g)
                 if (kWindowsCoreOrder[g]) P.gidUni_.emplace(g, char32_t(kWindowsCoreOrder[g]));
         }
+    }
+    // Nothing else gives the characters: some writers key the CIDToGIDMap by the characters themselves. Their
+    // map then sends the space and printable code points, not a run from 0, to other glyph ids.
+    if (P.cid_ && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
+        P.cidToGid_.size() > 0x20 && P.cidToGid_[0x20] != 0) {
+        size_t used = 0, printable = 0, moved = 0;
+        for (size_t cid = 1; cid < P.cidToGid_.size(); ++cid) {
+            const uint16_t g = P.cidToGid_[cid];
+            if (!g) continue;
+            ++used;
+            printable += cid >= 0x20 && !(cid >= 0xD800 && cid < 0xF900);
+            moved += g != cid;
+        }
+        P.cidUni_ = used > 0 && printable * 10 >= used * 9 && moved * 2 >= used;
     }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);

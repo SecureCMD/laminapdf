@@ -1102,6 +1102,34 @@ public sealed class PdfDocument : IDisposable
         fixed (byte* p = id) return Native.Utf8(p);
     }
 
+    /// <summary>Stores the words a recogniser read in an ink annotation, replacing earlier ones, as its comment and
+    /// searchable words (<see cref="PdfAnnotations.Find"/>); an empty list takes them away. A comment that did not come
+    /// from here is kept. One undo step.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="words">The words, in reading order.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a corner that is not finite (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetInkText(int page, string id, IReadOnlyList<InkWord> words)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(words);
+        var texts = new string[words.Count];
+        for (int i = 0; i < texts.Length; ++i)
+            texts[i] = (words[i] ?? throw new ArgumentNullException(nameof(words), "A word is null.")).Text;
+        using var list = new Utf8List(texts);
+        var natives = new InkWordNative[words.Count];
+        for (int i = 0; i < natives.Length; ++i)
+        {
+            Native.lp_ink_word_init(ref natives[i]);
+            natives[i].text = list.Pointer[i];
+            Quad q = words[i].Quad;
+            natives[i].quad = new QuadNative { x0 = q.X0, y0 = q.Y0, x1 = q.X1, y1 = q.Y1, x2 = q.X2, y2 = q.Y2, x3 = q.X3, y3 = q.Y3 };
+        }
+        fixed (InkWordNative* p = natives)
+            LeyendaException.Check(Native.lp_document_set_ink_text(Handle, page, id, p, natives.Length));
+    }
+
     /// <summary>Adds a fitted shape to a page as the markup that stores it: a line with its arrow heads, a square or
     /// circle when level, otherwise a polygon or polyline; returns its id.</summary>
     /// <param name="page">The page, from 0.</param>

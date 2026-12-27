@@ -748,6 +748,23 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Stores the words a recogniser read in the ink annotation [id] of [page], replacing earlier ones, as its
+     * comment and searchable words ([Page.findInInk]); an empty list takes them away. A comment that did not come
+     * from here is kept. One undo step. Throws [LeyendaException] with [Status.ARGUMENT] when the annotation is not
+     * ink.
+     */
+    fun setInkText(page: Int, id: String, words: List<InkWord>) {
+        val i = id.cString()
+        val texts = Array(words.size) { words[it].text.cString() }
+        val quads = DoubleArray(8 * words.size)
+        words.forEachIndexed { k, w ->
+            val q = w.quad
+            doubleArrayOf(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3).copyInto(quads, 8 * k)
+        }
+        withHandle { Native.documentSetInkText(it, page, i, texts, quads) }
+    }
+
+    /**
      * Adds [shape] to [page] as the markup that stores it: a line with its arrow heads, a square or circle when
      * level, otherwise a polygon or polyline; returns its id.
      */

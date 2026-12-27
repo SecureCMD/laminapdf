@@ -1576,6 +1576,48 @@ JNIEXPORT void FN(documentTransformAnnots)(JNIEnv* env, jclass cls, jlong h, jin
     free_cstrings(v, n);
 }
 
+/* quads: 8 corners per word. */
+JNIEXPORT void FN(documentSetInkText)(JNIEnv* env, jclass cls, jlong h, jint page, jbyteArray id,
+                                      jobjectArray texts, jdoubleArray quads) {
+    lp_ink_word* w = NULL;
+    double* d = NULL;
+    lp_status s;
+    int failed = 0;
+    jsize n = 0, k;
+    char** v;
+    char* i = cstring(env, id, &failed);
+    (void)cls;
+    if (failed) return;
+    v = cstrings(env, texts, &n, &failed);
+    if (!failed && (*env)->GetArrayLength(env, quads) != 8 * n) {
+        throw_message(env, LP_ERR_ARGUMENT, "one quad per word");
+        failed = 1;
+    }
+    if (!failed && n > 0) {
+        w = (lp_ink_word*)malloc((size_t)n * sizeof *w);
+        d = (double*)malloc((size_t)n * 8 * sizeof *d);
+        if (!w || !d) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            failed = 1;
+        } else {
+            (*env)->GetDoubleArrayRegion(env, quads, 0, 8 * n, d);
+            for (k = 0; k < n; ++k) {
+                lp_ink_word_init(&w[k]);
+                w[k].text = v[k];
+                memcpy(&w[k].quad, d + 8 * k, 8 * sizeof(double));
+            }
+        }
+    }
+    if (!failed) {
+        s = lp_document_set_ink_text(PTR(lp_document, h), (int)page, i, w, (int)n);
+        if (s != LP_OK) throw_status(env, s);
+    }
+    free(w);
+    free(d);
+    free_cstrings(v, n);
+    free(i);
+}
+
 /* what: LP_RESTYLE_* bits; color: 3 floats. */
 JNIEXPORT void FN(documentRestyleAnnots)(JNIEnv* env, jclass cls, jlong h, jint page, jobjectArray ids, jint what,
                                          jfloatArray color, jfloat width, jfloat opacity) {
@@ -3281,6 +3323,78 @@ JNIEXPORT jintArray FN(pageAnnotsLasso)(JNIEnv* env, jclass cls, jlong h, jdoubl
     return r;
 }
 
+/* The ink words of annotation index: their count, then text and quad each (texts valid while the list is open). */
+static void pack_ink_words(pack* p, const lp_annots* a, int index) {
+    lp_ink_word* w;
+    int n = lp_annots_ink_words(a, index, NULL, 0), m, k;
+    if (n <= 0) {
+        pack_int(p, 0);
+        return;
+    }
+    w = (lp_ink_word*)malloc((size_t)n * sizeof *w);
+    if (!w) {
+        p->failed = 1;
+        return;
+    }
+    for (k = 0; k < n; ++k) lp_ink_word_init(&w[k]);
+    m = lp_annots_ink_words(a, index, w, n);
+    if (m > n) m = n;
+    pack_int(p, m);
+    for (k = 0; k < m; ++k) {
+        pack_string(p, w[k].text);
+        pack_quads(p, &w[k].quad, 1);
+    }
+    free(w);
+}
+
+/* Matches in the page's handwritten notes: annotation, first word, word count and quad corners, 11 values each. */
+JNIEXPORT jdoubleArray FN(pageAnnotsFind)(JNIEnv* env, jclass cls, jlong h, jbyteArray query, jboolean match_case,
+                                          jboolean diacritics, jboolean whole_word) {
+    lp_annots* a = NULL;
+    lp_search_options o;
+    lp_ink_match* m = NULL;
+    double* v = NULL;
+    jdoubleArray r = NULL;
+    int failed = 0, n, got = 0, k;
+    char* q = cstring(env, query, &failed);
+    lp_status s;
+    (void)cls;
+    if (failed) return NULL;
+    s = lp_page_annots(PTR(lp_page, h), &a);
+    if (s != LP_OK) {
+        free(q);
+        throw_status(env, s);
+        return NULL;
+    }
+    search_options(&o, match_case, diacritics, whole_word);
+    n = lp_annots_find(a, q ? q : "", &o, NULL, 0);
+    if (n > 0) {
+        m = (lp_ink_match*)malloc((size_t)n * sizeof *m);
+        v = (double*)malloc((size_t)n * 11 * sizeof *v);
+        if (m && v) {
+            for (k = 0; k < n; ++k) lp_ink_match_init(&m[k]);
+            got = lp_annots_find(a, q ? q : "", &o, m, n);
+            if (got > n) got = n;
+            for (k = 0; k < got; ++k) {
+                double* d = v + 11 * k;
+                d[0] = m[k].annot, d[1] = m[k].first_word, d[2] = m[k].word_count;
+                memcpy(d + 3, &m[k].quad, 8 * sizeof(double));
+            }
+        }
+    }
+    if (n > 0 && (!m || !v)) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+    } else {
+        r = (*env)->NewDoubleArray(env, got * 11);
+        if (r && got > 0) (*env)->SetDoubleArrayRegion(env, r, 0, got * 11, v);
+    }
+    free(m);
+    free(v);
+    free(q);
+    lp_annots_close(a);
+    return r;
+}
+
 JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
     lp_annots* a = NULL;
     lp_status s = lp_page_annots(PTR(lp_page, h), &a);
@@ -3329,6 +3443,7 @@ JNIEXPORT jobject FN(pageAnnots)(JNIEnv* env, jclass cls, jlong h) {
         pack_list_quads(&p, annot_quads, a, i);
         pack_string(&p, lp_annots_layer(a, i));
         pack_int(&p, lp_annots_markup_kind(a, i));
+        pack_ink_words(&p, a, i);
     }
     if (s != LP_OK) {
         pack_free(&p);

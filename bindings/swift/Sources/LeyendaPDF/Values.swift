@@ -732,6 +732,31 @@ public struct Annotation: Sendable, Equatable {
     /// The kind `Document.setMarkup` takes for it (`.tape` for tape, `.replace` for a caret with struck-out text
     /// grouped with it); nil when it is not markup of those kinds.
     public var markupKind: MarkupKind? = nil
+    /// The words read in an ink annotation (`Document.setInkText`).
+    public var inkWords: [InkWord] = []
+}
+
+/// A word read in handwriting, and where it lies.
+public struct InkWord: Sendable, Equatable {
+    public var text: String
+    /// Page units, as `Text` gives quads.
+    public var quad: Quad
+
+    public init(text: String, quad: Quad) {
+        self.text = text
+        self.quad = quad
+    }
+}
+
+/// A match found by `Annotations.find` in the handwritten notes of a page.
+public struct InkMatch: Sendable, Equatable {
+    /// The annotation's index in the list.
+    public var annotation: Int
+    /// The words it covers, as indices of the annotation's `inkWords`.
+    public var firstWord: Int
+    public var wordCount: Int
+    /// Covering those words.
+    public var quad: Quad
 }
 
 /// A file attached to the document.

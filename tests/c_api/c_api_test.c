@@ -403,6 +403,16 @@ int main(void) {
                 CHECK(lp_shape_markup(&sh, &mk) == LP_OK && mk.kind == LP_MARKUP_LINE && mk.point_count == 2);
                 CHECK(lp_fit_shape(&st1, 0, 0, &sh) == LP_ERR_ARGUMENT);
             }
+            {   /* handwritten notes: argument checks */
+                lp_ink_word iw;
+                lp_ink_match imt;
+                lp_ink_word_init(&iw);
+                lp_ink_match_init(&imt);
+                CHECK(iw.text == NULL && imt.annot == 0);
+                CHECK(lp_document_set_ink_text(doc, 0, "none", NULL, 0) == LP_ERR_ARGUMENT);
+                CHECK(lp_annots_find(NULL, "x", NULL, &imt, 1) == 0);
+                CHECK(lp_annots_ink_words(NULL, 0, &iw, 1) == 0);
+            }
             CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
         }
         {   /* content box: the red half */

@@ -378,6 +378,21 @@ struct FontInfo {
 };
 
 
+// A clip pushed above a soft mask, kept to be pushed again (replaceBuriedMask).
+struct ClipCopy {
+    uint32_t gen = 0;  // when it was pushed: newer than the soft mask's to be of use
+    uint8_t flags = 0;
+    uint16_t ocg = 0;
+    float box[4] = {0, 0, 0, 0};
+    std::vector<uint8_t> verbs;
+    std::vector<float> pts;
+};
+struct ClipRebuild {
+    int from = 0;              // the clip depth to pop to
+    Cmd smask{};               // then this soft mask (at from + 1)
+    std::vector<ClipCopy> clips;  // and these
+};
+
 struct GState {
     Mat ctm;
     Paint paint;
@@ -408,6 +423,10 @@ struct GState {
     int clipLevel = 0;   // clipDepth at the last q (or the start of the content)
     int smaskDepth = 0;  // clipDepth at which the active soft-mask clip was pushed (0: none)
     Cmd smaskCmd{};      // that clip, to push again
+    uint32_t smaskGen = 0;  // when it was pushed (ClipCopy::gen)
+    // Saved by q, then made stale by a soft mask replaced under later clips (replaceBuriedMask): the clips this
+    // state had from clipDepth 'from' up, pushed again at its Q.
+    std::shared_ptr<const ClipRebuild> rebuild;
     float tc = 0, tw = 0, th = 1, tl = 0, ts = 0, fs = 0;
     int tr = 0;
     FontInfo* font = nullptr;
@@ -764,6 +783,7 @@ private:
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
     int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
+    uint32_t clipGen_ = 0;  // counts clips pushed, for ClipCopy::gen
     // Parallel interpretation of very large page contents (runParallel). The interpreting thread scans: it
     // follows the graphics state and cuts the contents into segments; other threads run each segment from the
     // state it starts in into a display list of its own, joined to the page's in order.
@@ -790,6 +810,8 @@ private:
 
     // per-run state (saved/restored around recursion)
     struct Ctx {
+        std::vector<ClipCopy> clipCopies;  // by clip depth - 1: the clips pushed above a soft mask
+        int baseClip = 0;                  // the clip depth this content started at
         uint32_t dl;
         const Dict* res;
         std::vector<GState> stack;
@@ -1022,6 +1044,16 @@ private:
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             cdl.setBox(cmd, x0, y0, x1, y1);
             cdl.cmds.push_back(cmd);
+            if (c.gs.smaskDepth > 0 && mode_ == Mode::Normal) {  // above a soft mask: kept to be pushed again
+                if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
+                ClipCopy& k = c.clipCopies[size_t(c.gs.clipDepth)];
+                k.gen = ++clipGen_;
+                k.flags = cf;
+                k.ocg = c.ocg;
+                k.box[0] = x0, k.box[1] = y0, k.box[2] = x1, k.box[3] = y1;
+                k.verbs.assign(c.verbs.begin(), c.verbs.end());
+                k.pts.assign(c.pts.begin(), c.pts.end());
+            }
             c.gs.clipDepth++;
             out_.st.clips++;
             c.clipPending = false;
@@ -3856,6 +3888,7 @@ private:
         c.baseCtm = g0.ctm;
         c.ocg = g0.ocgBase;
         c.depth = depth;
+        c.baseClip = baseClip;
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
@@ -4050,6 +4083,15 @@ private:
                 break;
             case K("Q"):
                 if (!c.stack.empty()) {
+                    if (const auto rb = c.stack.back().rebuild) {  // the clips it had, below which a mask was replaced
+                        popClips(c, rb->from);
+                        DL& dl = out_.dls[c.dl];
+                        dl.cmds.push_back(rb->smask);
+                        out_.st.clips++;
+                        c.gs.clipDepth = rb->from + 1;
+                        for (const ClipCopy& cp : rb->clips) pushCopy(c, cp);
+                        c.stack.back().rebuild = nullptr;
+                    }
                     popClips(c, c.stack.back().clipDepth);
                     c.gs = c.stack.back();
                     c.stack.pop_back();
@@ -4389,6 +4431,48 @@ private:
 
     // ExtGState /SMask: /None ends the active soft mask; a mask dictionary renders its group into a
     // sub-DL and pushes a soft-mask clip, popped by Q like any clip (11.6.5.2).
+    // A clip kept by ClipCopy, pushed again.
+    void pushCopy(Ctx& c, const ClipCopy& k) {
+        DL& dl = out_.dls[c.dl];
+        const uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
+        dl.verbs.insert(dl.verbs.end(), k.verbs.begin(), k.verbs.end());
+        dl.pts.insert(dl.pts.end(), k.pts.begin(), k.pts.end());
+        Cmd cmd{Op::ClipPush, k.flags, k.ocg, 0, v0, uint32_t(k.verbs.size()), p0, {}};
+        dl.setBox(cmd, k.box[0], k.box[1], k.box[2], k.box[3]);
+        dl.cmds.push_back(cmd);
+        if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
+        if (&c.clipCopies[size_t(c.gs.clipDepth)] != &k) c.clipCopies[size_t(c.gs.clipDepth)] = k;
+        c.gs.clipDepth++;
+        out_.st.clips++;
+    }
+
+    // A soft mask set while the one it replaces has clips pushed after it (q, W n, then gs): the old mask is
+    // taken out of the clip stack, those clips pushed again, so that the two masks are not combined. States
+    // saved since keep what they had, pushed again at their Q. Left as it is where that cannot be done.
+    void replaceBuriedMask(Ctx& c) {
+        GState& g = c.gs;
+        const int S = g.smaskDepth, D = g.clipDepth;
+        if (mode_ != Mode::Normal || S <= 0 || S >= D || S <= c.baseClip || c.clipCopies.size() < size_t(D)) return;
+        for (int k = S; k < D; ++k)
+            if (c.clipCopies[size_t(k)].gen <= g.smaskGen) return;  // pushed in a way not kept
+        // (a state rebuilt from the same depth already stays right: what is below it does not change)
+        for (const GState& e : c.stack)
+            if (e.clipDepth >= S && ((e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S || e.smaskGen != g.smaskGen))
+                return;
+        for (GState& e : c.stack) {
+            if (e.clipDepth < S || e.rebuild) continue;
+            auto rb = std::make_shared<ClipRebuild>();
+            rb->from = S - 1;
+            rb->smask = e.smaskCmd;
+            rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
+            e.rebuild = std::move(rb);
+        }
+        std::vector<ClipCopy> above(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
+        popClips(c, S - 1);
+        for (const ClipCopy& k : above) pushCopy(c, k);
+        g.smaskDepth = 0;
+    }
+
     void softMask(Ctx& c, const Obj& v) {
         GState& g = c.gs;
         auto endActive = [&] {
@@ -4408,6 +4492,7 @@ private:
             return;
         }
         if (key && std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;
+        replaceBuriedMask(c);
         endActive();
         const Dict* gd = gs.s->dict;
         SoftMask sm;
@@ -4499,6 +4584,7 @@ private:
         }
         dl.cmds.push_back(cmd);
         g.smaskCmd = cmd;
+        g.smaskGen = ++clipGen_;
         g.clipDepth++;
         g.smaskDepth = g.clipDepth;
         out_.st.clips++;

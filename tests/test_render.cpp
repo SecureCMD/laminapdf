@@ -2500,6 +2500,26 @@ TEST_CASE("render: only an sRGB profile by name goes unconverted, not e-sRGB") {
     CHECK(std::abs(fill("IEC 61966-2.1 Default RGB colour space - sRGB") - 128) <= 1);
 }
 
+TEST_CASE("render: a soft mask set after a clip replaces the one before it, which Q brings back") {
+    // GS A lets the left half through, GS B the right half (luminosity over a black backdrop). A is set, then
+    // after q and a clip B: the fill shows on the right only, not where both meet (nowhere). After Q, A again.
+    auto mask = [](const char* rect) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                         std::string("1 g ") + rect + " re f");
+    };
+    for (const char* clip : {"5 5 90 90 re W n", "5 5 m 95 5 l 95 95 l 5 95 l h W n"}) {
+        const std::string res = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R /BC [0 0 0] >> >> "
+                                "/B << /SMask << /S /Luminosity /G 6 0 R /BC [0 0 0] >> >> >>";
+        Rendered r = render(onePage("/A gs q " + std::string(clip) + " /B gs 1 0 0 rg 0 0 100 100 re f Q "
+                                    "0 0 1 rg 0 0 100 30 re f", res, "", {mask("0 0 50 100"), mask("50 0 50 100")}));
+        CHECK(r.ok);
+        CHECK((R(r.at(75, 40)) > 200 && G(r.at(75, 40)) < 60));   // red on the right, inside the clip
+        CHECK(R(r.at(25, 40)) == 255);                             // not on the left
+        CHECK((B(r.at(25, 85)) > 200 && R(r.at(25, 85)) < 60));   // after Q: blue on the left
+        CHECK((G(r.at(75, 85)) < 60 && R(r.at(75, 85)) > 200));   // and the red, not blue, on the right
+    }
+}
+
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
     // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
     // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the

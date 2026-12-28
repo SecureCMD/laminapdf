@@ -27,7 +27,8 @@ bool readAt(const uint8_t* p, const uint8_t* e, Tlv& t, bool strict, int depth) 
         }
         if (strict && n < 31) return false;
         if (n > 0xffffff) return false;
-        t.tag = uint32_t(id & 0xe0) << 24 | n;
+        // numbers under 31 written in the long form are the same tags as in the short form
+        t.tag = n < 31 ? uint32_t(id & 0xe0) | n : uint32_t(id & 0xe0) << 24 | n;
     } else {
         t.tag = id;
     }
@@ -433,7 +434,13 @@ void Writer::endSetOf(size_t mark) {
         items.emplace_back(t.start, t.next);
         p = t.next;
     }
-    std::sort(items.begin(), items.end());
+    // by their encodings as octet strings, a shorter one first when it is a prefix
+    std::sort(items.begin(), items.end(), [](const Bytes& a, const Bytes& b) {
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i)
+            if (a[i] != b[i]) return a[i] < b[i];
+        return a.size() < b.size();
+    });
     out_.resize(mark);
     for (const Bytes& b : items) out_.insert(out_.end(), b.begin(), b.end());
     end(mark);

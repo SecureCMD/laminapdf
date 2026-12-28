@@ -14,28 +14,26 @@ using Bytes = std::vector<uint8_t>;
 
 // Identifier octets of the tags used here; context tags are kContext | n, with kConstructed when they hold
 // other elements.
-enum : uint32_t {
-    kBoolean = 0x01,
-    kInteger = 0x02,
-    kBitString = 0x03,
-    kOctetString = 0x04,
-    kNull = 0x05,
-    kOid = 0x06,
-    kEnumerated = 0x0a,
-    kUtf8String = 0x0c,
-    kPrintableString = 0x13,
-    kT61String = 0x14,
-    kIa5String = 0x16,
-    kUtcTime = 0x17,
-    kGeneralizedTime = 0x18,
-    kVisibleString = 0x1a,
-    kUniversalString = 0x1c,
-    kBmpString = 0x1e,
-    kSequence = 0x30,
-    kSet = 0x31,
-    kConstructed = 0x20,
-    kContext = 0x80,
-};
+inline constexpr uint32_t kBoolean = 0x01;
+inline constexpr uint32_t kInteger = 0x02;
+inline constexpr uint32_t kBitString = 0x03;
+inline constexpr uint32_t kOctetString = 0x04;
+inline constexpr uint32_t kNull = 0x05;
+inline constexpr uint32_t kOid = 0x06;
+inline constexpr uint32_t kEnumerated = 0x0a;
+inline constexpr uint32_t kUtf8String = 0x0c;
+inline constexpr uint32_t kPrintableString = 0x13;
+inline constexpr uint32_t kT61String = 0x14;
+inline constexpr uint32_t kIa5String = 0x16;
+inline constexpr uint32_t kUtcTime = 0x17;
+inline constexpr uint32_t kGeneralizedTime = 0x18;
+inline constexpr uint32_t kVisibleString = 0x1a;
+inline constexpr uint32_t kUniversalString = 0x1c;
+inline constexpr uint32_t kBmpString = 0x1e;
+inline constexpr uint32_t kSequence = 0x30;
+inline constexpr uint32_t kSet = 0x31;
+inline constexpr uint32_t kConstructed = 0x20;
+inline constexpr uint32_t kContext = 0x80;
 
 // A context-specific tag: [n] IMPLICIT primitive, or constructed for [n] EXPLICIT and implicit SEQUENCE/SET.
 constexpr uint32_t context(uint32_t n, bool constructed) {

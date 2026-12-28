@@ -119,6 +119,12 @@ TEST_CASE("der: strict reading refuses BER forms; lenient reading takes them") {
     // high tag numbers
     CHECK(der::read(unhex("9f1f0100"), t) && t.tag == der::context(31, false) && t.size() == 1);
     CHECK(!der::read(unhex("9f1e0100"), t, true));  // numbers under 31 must use the short form
+    // read leniently, they are the short-form tag, and re-encode as DER
+    const der::Bytes longForm = unhex("3f0003020105");
+    CHECK(der::read(longForm, t) && t.tag == 0x20);
+    const der::Bytes c = der::canonical(t);
+    der::Tlv s;
+    CHECK(der::read(c, s, true) && hex(c) == "2003020105");
 }
 
 TEST_CASE("der: SET OF is sorted by encoding; strings and times decode") {

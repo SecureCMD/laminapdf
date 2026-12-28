@@ -93,8 +93,9 @@ Obj Parser::parse(int depth) {
         case '/': {
             const uint8_t* s = ++p;
             while (p < end && isRegular(*p)) ++p;
+            const std::string_view nm = keptName(s, p, mr);
             o.t = ObjType::Name;
-            o.sv = {reinterpret_cast<const char*>(s), uint32_t(p - s)};
+            o.sv = {nm.data(), uint32_t(nm.size())};
             return o;
         }
         case '(': {
@@ -127,7 +128,7 @@ Obj Parser::parse(int depth) {
                     }
                     const uint8_t* s = ++p;
                     while (p < end && isRegular(*p)) ++p;
-                    std::string_view key(reinterpret_cast<const char*>(s), size_t(p - s));
+                    const std::string_view key = keptName(s, p, mr);
                     Obj val = parse(depth + 1);
                     d->v.emplace_back(key, val);
                 }
@@ -212,6 +213,33 @@ void decodeLiteral(std::string_view raw, std::string& out) {
                 }
         }
     }
+}
+
+std::string_view keptName(const uint8_t* s, const uint8_t* e, std::pmr::memory_resource* mr) {
+    const size_t n = size_t(e - s);
+    const auto* h = static_cast<const uint8_t*>(n ? std::memchr(s, '#', n) : nullptr);
+    if (!h) return {reinterpret_cast<const char*>(s), n};
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    char* out = static_cast<char*>(mr->allocate(n, 1));
+    size_t k = size_t(h - s);
+    std::memcpy(out, s, k);
+    for (const uint8_t* q = h; q < e; ++q) {
+        int hi, lo;
+        if (*q != '#' || e - q < 3 || (hi = hexValue(char(q[1]))) < 0 || (lo = hexValue(char(q[2]))) < 0) {
+            out[k++] = char(*q);
+            continue;
+        }
+        const auto c = uint8_t(hi << 4 | lo);
+        if (c < 0x21 || c > 0x7e || c == '#' || !isRegular(c)) {
+            out[k++] = '#';
+            out[k++] = kHex[hi];
+            out[k++] = kHex[lo];
+        } else {
+            out[k++] = char(c);
+        }
+        q += 2;
+    }
+    return {out, k};
 }
 
 int hexValue(char c) {

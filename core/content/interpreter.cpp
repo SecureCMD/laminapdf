@@ -2909,7 +2909,7 @@ private:
                     while (p < end && isRegular(*p)) ++p;
                     if (nops_ < 64) {
                         ops_[nops_].k = 1;
-                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                        ops_[nops_].s = keptName(s, p, &tmp_);
                         ++nops_;
                     }
                     continue;
@@ -3001,7 +3001,7 @@ private:
                             while (p < end && isRegular(*p)) ++p;
                             Operand o{};
                             o.k = 1;
-                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                            o.s = keptName(s, p, &tmp_);
                             arr_.push_back(o);
                         } else if (e == '%') {  // a comment, up to the end of the line
                             while (p < end && *p != '\n' && *p != '\r') ++p;
@@ -3851,6 +3851,10 @@ private:
         auto view = [base](PL::Tok t) {
             return std::string_view(reinterpret_cast<const char*>(base + PL::offOf(t)), PL::lenOf(t));
         };
+        auto name = [&](PL::Tok t) {
+            const uint8_t* s = base + PL::offOf(t);
+            return keptName(s, s + PL::lenOf(t), &tmp_);
+        };
         arr_.clear();
         for (uint32_t i = 0; i < g.tn; ++i) {
             const PL::Tok t = ch.toks[g.t0 + i];
@@ -3869,7 +3873,7 @@ private:
                         Operand eo{};
                         eo.k = ch.elemKinds[e];
                         if (eo.k == 0) eo.n = ch.elems[e].n;
-                        else eo.s = view(ch.elems[e]);
+                        else eo.s = eo.k == 1 ? name(ch.elems[e]) : view(ch.elems[e]);
                         arr_.push_back(eo);
                     }
                     break;
@@ -3879,6 +3883,9 @@ private:
                     o.obj = ps.parse();
                     break;
                 }
+                case 1:
+                    o.s = name(t);
+                    break;
                 default:
                     o.s = view(t);
                     break;

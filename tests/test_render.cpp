@@ -3650,6 +3650,30 @@ TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps
     }
 }
 
+TEST_CASE("render: names written with escapes are the names they spell") {
+    // The same page written with plain names and with #xx escapes in content operands (Do, Tf, gs, cs), in
+    // resource keys and in an image's filter and colour space.
+    const std::string data("\x78\x9c\x73\x70\x70\x70\x00\x00\x02\x84\x01\x01", 12);  // zlib of 4 x 0x40
+    auto page = [&](bool esc) {
+        auto n = [esc](const char* plain, const char* escaped) { return std::string(esc ? escaped : plain); };
+        const std::string img = "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace " +
+                                n("/DeviceGray", "/DeviceGr#61y") + " /Filter " + n("/FlateDecode", "/Fl#61teDecode") +
+                                " /Length " + std::to_string(data.size()) + " >>\nstream\n" + data + "\nendstream";
+        return render(onePage("q 60 0 0 60 10 10 cm " + n("/Im1", "/I#6d1") + " Do Q " + n("/GS", "/G#53") +
+                                  " gs " + n("/DeviceRGB", "/Devic#65RGB") +
+                                  " cs 0 0 1 sc 70 10 20 20 re f BT " + n("/F1", "/#461") + " 20 Tf 10 75 Td (Ab) Tj ET",
+                              "/XObject << " + n("/Im1", "/#49m1") + " 5 0 R >> /ExtGState << /GS << /ca 0.5 >> >> "
+                              "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+                              "", {img}));
+    };
+    Rendered plain = page(false), esc = page(true);
+    CHECK(plain.ok);
+    CHECK(esc.ok);
+    CHECK(near(plain.at(40, 60), 0x40, 0x40, 0x40, 2));  // the image
+    CHECK(near(plain.at(80, 80), 0x80, 0x80, 255, 3));   // the square at half opacity
+    CHECK(esc.px == plain.px);
+}
+
 TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
     // A form XObject whose /OC is a direct OCMD over a group that is off: hidden. One over a group that is
     // on: drawn.

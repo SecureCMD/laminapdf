@@ -831,6 +831,7 @@ internal struct AttachmentNative
     public IntPtr created;
     public IntPtr modified;
     public long file_size;
+    public int locked;
 }
 
 [StructLayout(LayoutKind.Sequential)]

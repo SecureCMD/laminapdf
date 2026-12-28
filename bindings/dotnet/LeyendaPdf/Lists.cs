@@ -238,7 +238,8 @@ public sealed class PdfAttachments : IReadOnlyList<Attachment>, IDisposable
             Native.lp_attachment_init(ref a);
             LeyendaException.Check(Native.lp_attachments_get(handle, i, ref a));
             items[i] = new Attachment(Native.Utf8(a.name) ?? "", Native.Utf8(a.description) ?? "", Native.Utf8(a.mime) ?? "",
-                                      Native.Utf8(a.created) ?? "", Native.Utf8(a.modified) ?? "", a.file_size);
+                                      Native.Utf8(a.created) ?? "", Native.Utf8(a.modified) ?? "", a.file_size,
+                                      a.locked != 0);
         }
     }
 

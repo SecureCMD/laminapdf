@@ -881,7 +881,9 @@ public readonly record struct InkMatch(int Annotation, int FirstWord, int WordCo
 /// <param name="Created">Date as written.</param>
 /// <param name="Modified">Date as written.</param>
 /// <param name="FileSize">As declared; -1 when not given.</param>
-public sealed record Attachment(string Name, string Description, string MimeType, string Created, string Modified, long FileSize);
+/// <param name="Locked">The file is encrypted and its password has not been given yet.</param>
+public sealed record Attachment(string Name, string Description, string MimeType, string Created, string Modified, long FileSize,
+                                bool Locked = false);
 
 /// <summary>A layer (optional content group).</summary>
 /// <param name="Name">Its name.</param>

@@ -85,7 +85,8 @@ typedef struct lp_context_options {
     int system_fonts;     /* 1: a font that is not embedded is drawn with the same font installed on the     */
                           /* device when there is one (same name and style), before the substitutes in       */
                           /* font_dir. 0 (default): substitutes only, the same output on every device.       */
-                          /* Installed fonts are found on Apple systems; elsewhere this changes nothing yet. */
+                          /* Installed fonts are found on Apple systems, Windows, Linux (fontconfig) and     */
+                          /* Android; elsewhere this changes nothing.                                        */
 } lp_context_options;
 
 LP_API void lp_context_options_init(lp_context_options* options);

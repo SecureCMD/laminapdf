@@ -405,6 +405,7 @@ void undoPartial(DL& d, CompactState& s) {
     pts.insert(pts.end(), d.pts.begin(), d.pts.end());
     d.verbs.swap(verbs);
     d.pts.swap(pts);
+    d.rawReplaced();
     d.cs.reset();
 }
 
@@ -448,6 +449,7 @@ void compactPartial(DL& d) {
     s.batchPts.swap(d.pts);
     d.verbs.clear();
     d.pts.clear();
+    d.rawReplaced();
     CompactState* sp = &s;  // lives as long as the DL holds it, and its destructor waits for the thread
     const float fs = d.fs;
     s.job = std::thread([sp, fs] {
@@ -491,6 +493,7 @@ bool appendPiece(DL& d, CompactPiece& p) {
         encodeRange(d, s);
         d.verbs.clear();
         d.pts.clear();
+        d.rawReplaced();
     }
     const uint32_t base = uint32_t(s.g.size());
     s.g.insert(s.g.end(), p.s->g.begin(), p.s->g.end());
@@ -565,6 +568,7 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
         d.cs.reset();
         DL::Vec<uint8_t>().swap(d.verbs);
         DL::Vec<float>().swap(d.pts);
+        d.rawReplaced();
     }
     pd.paints.shrink_to_fit();
     pd.st.dedupPaths = dedup;

@@ -279,7 +279,7 @@ internal sealed class ValidationHandle() : SafeHandle(IntPtr.Zero, true)
 internal struct SignCheckNative
 {
     public uint size;
-    public int certified, may_sign, may_certify, signed_count, digest_mismatches, first_digest_mismatch, unchecked,
+    public int certified, may_sign, may_certify, signed_count, digest_mismatches, first_digest_mismatch, @unchecked,
         not_allowed, first_not_allowed, content_changed, first_content_changed, uncovered, first_uncovered,
         value_failures, first_value_failure, values_unchecked;
 }

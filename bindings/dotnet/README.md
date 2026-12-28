@@ -6,7 +6,8 @@ paper tint, darker text, contrast, grey levels with dither, colour e-paper panel
 testing, selection, fonts), Markdown, page layout, search with snippets, outline, links, named destinations, page
 labels, metadata, viewer preferences, annotations, attachments, form fields, layers, the logical structure, images, fonts,
 repair reports and chunks for indexing; tell whether a document's file changed; add, restyle and delete ink
-annotations and save them as an incremental update; show documents in a scrolling, zooming
+annotations and save them as an incremental update; sign documents (PAdES baseline B-B in two steps, B-T, B-LT and B-LTA, the AGE
+signature policy, certification and visible signatures, checks before signing) and read what a certificate says about its holder; show documents in a scrolling, zooming
 viewer through tiled views rendered in the background, with page previews and a disk cache; and a catalogue of read-only
 tools for AI agents. The native library is included for each
 supported platform (`runtimes/<rid>/native`).

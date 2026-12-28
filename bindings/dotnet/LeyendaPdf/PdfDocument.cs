@@ -789,7 +789,8 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
-    /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
+    /// <summary>The document's digital signatures: their data, and whether each one's digest and value still hold (not
+    /// whether its certificate is trusted, in force or revoked).</summary>
     public SignatureReport Signatures()
     {
         LeyendaException.Check(Native.lp_document_signatures(Handle, out IntPtr sigs));
@@ -817,7 +818,14 @@ public sealed class PdfDocument : IDisposable
                                              Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
                                              s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
                                              s.covers_revision != 0, (SignatureChanges)s.changes,
-                                             (SignatureVerdict)s.verdict, widgets));
+                                             (SignatureVerdict)s.verdict, widgets)
+                {
+                    Certificates = CertificatesOf(sigs, i),
+                    Timestamped = s.timestamped != 0,
+                    Digest = (CheckResult)s.digest,
+                    Value = (CheckResult)s.value,
+                    SigningCertificate = (CheckResult)s.signing_certificate,
+                });
             }
             return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
         }
@@ -825,6 +833,20 @@ public sealed class PdfDocument : IDisposable
         {
             Native.lp_signatures_close(sigs);
         }
+    }
+
+    private static unsafe List<byte[]> CertificatesOf(IntPtr sigs, int i)
+    {
+        var list = new List<byte[]>();
+        for (int k = 0; ; ++k)
+        {
+            long n = Native.lp_signatures_certificate(sigs, i, k, null, 0);
+            if (n < 0) break;
+            var b = new byte[n];
+            fixed (byte* p = b) Native.lp_signatures_certificate(sigs, i, k, p, (nuint)b.Length);
+            list.Add(b);
+        }
+        return list;
     }
 
     /// <summary>The document's revisions, oldest first: the original and one per incremental update. Empty when the
@@ -1547,6 +1569,65 @@ public sealed class PdfDocument : IDisposable
     {
         ArgumentNullException.ThrowIfNull(path);
         LeyendaException.Check(Native.lp_document_save(Handle, path));
+    }
+
+    /// <summary>
+    /// Prepares a signature (PAdES baseline B-B) in two steps, the key staying wherever it is: the session gives the
+    /// bytes to be signed, takes the signature value and writes the signed file. The document must have no unsaved
+    /// edits, and stays as it is until the session writes.
+    /// </summary>
+    /// <exception cref="LeyendaException">Unsaved edits, a signed field or a bad option (<see cref="Status.Argument"/>);
+    /// a certificate that cannot be read (<see cref="Status.Format"/>); an encrypted document
+    /// (<see cref="Status.Unsupported"/>).</exception>
+    public SigningSession PrepareSignature(SigningOptions options) => SigningSession.Prepare(Handle, options);
+
+    /// <summary>
+    /// Prepares a document time-stamp (PAdES B-LTA) in an invisible field: send <see cref="SigningSession.TimestampRequest"/>,
+    /// give the reply to <see cref="SigningSession.SetTimestamp"/>, then <see cref="SigningSession.Write"/>. Same conditions
+    /// as <see cref="PrepareSignature"/>.
+    /// </summary>
+    public unsafe SigningSession PrepareTimestamp(string? field = null, SignatureDigest digest = SignatureDigest.Sha256,
+                                                  long reserve = 0, string? policy = null)
+    {
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? f = Z(field), p = Z(policy);
+        TimestampOptionsNative o = default;
+        Native.lp_timestamp_options_init(ref o);
+        o.digest = (int)digest;
+        o.reserve = (nuint)Math.Max(reserve, 0);
+        fixed (byte* pf = f, pp = p)
+        {
+            o.field = pf;
+            o.policy = pp;
+            LeyendaException.Check(Native.lp_document_timestamp_prepare(Handle, ref o, out SignSessionHandle h));
+            return new SigningSession(h);
+        }
+    }
+
+    /// <summary>What the signatures need for a validation without the network (PAdES B-LT); see
+    /// <see cref="LeyendaPdf.ValidationData"/>.</summary>
+    public ValidationData GetValidationData()
+    {
+        LeyendaException.Check(Native.lp_document_validation_begin(Handle, out ValidationHandle h));
+        return new ValidationData(h);
+    }
+
+    /// <summary>What to know before signing (see <see cref="SigningCheck"/>).</summary>
+    public LeyendaPdf.SigningCheck SigningCheck()
+    {
+        SignCheckNative c = default;
+        Native.lp_sign_check_init(ref c);
+        LeyendaException.Check(Native.lp_document_sign_check(Handle, ref c));
+        static int? Index(int i) => i < 0 ? null : i;
+        return new LeyendaPdf.SigningCheck(c.certified == 0 ? null : (Certification)c.certified, c.may_sign != 0, c.may_certify != 0,
+                                c.signed_count, c.digest_mismatches, Index(c.first_digest_mismatch), c.unchecked,
+                                c.not_allowed, Index(c.first_not_allowed), c.content_changed, Index(c.first_content_changed),
+                                c.uncovered, Index(c.first_uncovered))
+        {
+            ValueFailures = c.value_failures,
+            FirstValueFailure = Index(c.first_value_failure),
+            ValuesUnchecked = c.values_unchecked,
+        };
     }
 
     /// <summary>

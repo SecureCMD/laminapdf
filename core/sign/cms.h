@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// CMS SignedData (RFC 5652) read from DER or BER, and written in DER for detached signatures with the signed
+// attributes of CAdES baseline signatures (ETSI EN 319 122-1): content-type, message-digest,
+// signing-certificate-v2 (RFC 5035) and, optionally, signature-policy-identifier.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "sign/der.h"
+#include "sign/x509.h"
+#include "syntax/crypto.h"
+
+namespace leyenda::cms {
+
+namespace oid {
+inline constexpr std::string_view kData = "1.2.840.113549.1.7.1";
+inline constexpr std::string_view kSignedData = "1.2.840.113549.1.7.2";
+inline constexpr std::string_view kContentType = "1.2.840.113549.1.9.3";
+inline constexpr std::string_view kMessageDigest = "1.2.840.113549.1.9.4";
+inline constexpr std::string_view kSigningTime = "1.2.840.113549.1.9.5";
+inline constexpr std::string_view kSigningCertificate = "1.2.840.113549.1.9.16.2.12";
+inline constexpr std::string_view kSigningCertificateV2 = "1.2.840.113549.1.9.16.2.47";
+inline constexpr std::string_view kSignaturePolicyId = "1.2.840.113549.1.9.16.2.15";
+inline constexpr std::string_view kSignatureTimeStamp = "1.2.840.113549.1.9.16.2.14";
+inline constexpr std::string_view kContentTimeStamp = "1.2.840.113549.1.9.16.2.20";
+inline constexpr std::string_view kCommitmentType = "1.2.840.113549.1.9.16.2.16";
+inline constexpr std::string_view kTstInfo = "1.2.840.113549.1.9.16.1.4";
+inline constexpr std::string_view kSpUri = "1.2.840.113549.1.9.16.5.1";
+}  // namespace oid
+
+// A digest algorithm by OID, and the other way round.
+std::optional<crypto::Hash::Algorithm> hashOf(std::string_view oid);
+std::string_view hashOid(crypto::Hash::Algorithm a);
+der::Bytes digest(crypto::Hash::Algorithm a, const uint8_t* p, size_t n);
+
+struct Attribute {
+    std::string oid;
+    std::vector<der::Bytes> values;  // each value's encoding
+};
+
+struct SignerInfo {
+    int version = 1;
+    // Signer identifier: issuer and serial number, or subject key identifier.
+    x509::Name issuer;
+    der::Bytes serial;
+    der::Bytes subjectKeyId;
+    x509::AlgorithmId digestAlgorithm;
+    std::vector<Attribute> signedAttrs;
+    bool hasSignedAttrs = false;
+    der::Bytes signedAttrsDer;  // the signed attributes as the signature covers them: a DER SET OF
+    x509::AlgorithmId signatureAlgorithm;
+    der::Bytes signature;
+    std::vector<Attribute> unsignedAttrs;
+
+    const Attribute* signedAttr(std::string_view oid) const;
+    const Attribute* unsignedAttr(std::string_view oid) const;
+    // Decoded signed attributes; empty or false when absent or malformed.
+    der::Bytes messageDigest() const;
+    std::string contentType() const;
+    bool signingTime(int64_t& out) const;
+    // signing-certificate-v2 (or v1, SHA-1): the hash of the first certificate named and its algorithm.
+    bool signingCertificateHash(crypto::Hash::Algorithm& algo, der::Bytes& hash) const;
+    // Whether this signer is identified as 'cert'.
+    bool identifies(const x509::Certificate& cert) const;
+};
+
+struct SignedData {
+    int version = 1;
+    std::vector<x509::AlgorithmId> digestAlgorithms;
+    std::string contentType;          // eContentType
+    std::optional<der::Bytes> content;  // eContent; absent for detached signatures
+    std::vector<std::shared_ptr<const x509::Certificate>> certificates;
+    std::vector<der::Bytes> crls;     // each revocation entry's encoding
+    std::vector<SignerInfo> signers;
+
+    // The certificate a signer names, or null.
+    std::shared_ptr<const x509::Certificate> signerCertificate(const SignerInfo& s) const;
+};
+
+// A ContentInfo holding SignedData; false when it is not one or cannot be read. Trailing bytes after the
+// ContentInfo (the zero padding of a signature's /Contents) are ignored.
+bool parseSignedData(const uint8_t* p, size_t n, SignedData& out);
+
+// ---- writing ------------------------------------------------------------------------------------------
+
+struct SignaturePolicy {
+    std::string oid;
+    crypto::Hash::Algorithm hashAlgorithm = crypto::Hash::Sha1;
+    der::Bytes hash;
+    std::string uri;  // optional SPuri qualifier
+};
+
+struct SignedAttributesInput {
+    crypto::Hash::Algorithm digestAlgorithm = crypto::Hash::Sha256;
+    der::Bytes messageDigest;     // the digest of the signed content (for PDF, of the byte range)
+    der::Bytes signerCertificate;  // the signer's certificate encoding
+    std::optional<SignaturePolicy> policy;
+    std::string contentType = std::string(oid::kData);
+};
+// The DER SET OF signed attributes: the bytes whose digest is signed.
+der::Bytes signedAttributes(const SignedAttributesInput& in);
+
+enum class KeyType { Rsa, RsaPss, Ecdsa };
+// The signatureAlgorithm a SignerInfo names for a key type and digest (PSS with MGF1 of the same digest and a
+// salt as long as the digest).
+x509::AlgorithmId signatureAlgorithm(KeyType key, crypto::Hash::Algorithm digest);
+// An ECDSA signature given as r and s of equal length, as key stores return it, in the DER form CMS wants;
+// empty when the input is not two halves.
+der::Bytes ecdsaRawToDer(const uint8_t* p, size_t n);
+// What the key signs when the key store expects a digest wrapped for PKCS#1 v1.5 (DigestInfo).
+der::Bytes digestInfo(crypto::Hash::Algorithm a, const der::Bytes& digest);
+
+struct SignedDataInput {
+    crypto::Hash::Algorithm digestAlgorithm = crypto::Hash::Sha256;
+    der::Bytes signedAttrs;  // from signedAttributes()
+    x509::AlgorithmId signatureAlgorithm;
+    der::Bytes signature;
+    der::Bytes signerCertificate;
+    std::vector<der::Bytes> chain;  // further certificates to embed, in order
+    std::vector<Attribute> unsignedAttrs;
+};
+// A ContentInfo with a detached SignedData and one signer, identified by issuer and serial number.
+// Empty when the signer's certificate cannot be read.
+der::Bytes signedData(const SignedDataInput& in);
+// The same SignedData with one unsigned attribute added to its signer (a signature time-stamp, for example).
+// Empty when it cannot be read.
+der::Bytes addUnsignedAttribute(const uint8_t* p, size_t n, const Attribute& attr);
+
+}  // namespace leyenda::cms

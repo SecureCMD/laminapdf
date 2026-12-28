@@ -33,6 +33,10 @@ The bindings cover the whole C API:
   (hidden and shown), files attached at a point, annotations in layers, bookmarks added, changed, moved and deleted, comments and form values as XFDF,
   undo and redo, edit generations, and
   incremental saves to a path or a descriptor.
+- Signing: PAdES baseline B-B in two steps (the bytes to sign out, the signature value in), B-T time-stamps,
+  B-LT validation data and B-LTA document time-stamps (requests out, replies in), sessions stored
+  and resumed, the AGE signature policy, certification signatures, visible signatures (text from a template,
+  image, rotation, chosen pages or a page added), checks before signing; certificate summaries (holder, tax identifier, validity, key, uses).
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.
 - The tools for AI agents.

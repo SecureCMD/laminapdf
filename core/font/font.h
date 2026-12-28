@@ -65,6 +65,8 @@ public:
     }
     enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
     uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
+    // Unique among the font programs of the process, never reused: names this one in caches that outlive it.
+    uint64_t serial() const { return serial_; }
 
 private:
     friend class FontStore;
@@ -99,6 +101,11 @@ private:
     bool cidUni_ = false;            // CID fonts without ToUnicode or cmap whose CIDToGIDMap is keyed by Unicode
     float ascent_ = 0.8f, descent_ = -0.2f;
     uint8_t style_ = 0;
+    const uint64_t serial_ = nextSerial();
+    static uint64_t nextSerial() {
+        static std::atomic<uint64_t> n{0};
+        return n.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
     uint32_t gidForCid(uint32_t cid) const;
     std::mutex mu_;
     // code -> slot+1 (0 = unresolved), readable without the lock by any page thread.

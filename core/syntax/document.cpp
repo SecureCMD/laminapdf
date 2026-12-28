@@ -143,7 +143,8 @@ void Document::resetCaches() {
 
 uint32_t Document::newObjectNumber() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (nextNum_ == 0) nextNum_ = std::max<uint32_t>(uint32_t(xref_.size()), 1);
+    // never a number in use: objects set since (an update read in, for one) may be beyond the last one given
+    nextNum_ = std::max<uint32_t>({nextNum_, uint32_t(xref_.size()), 1});
     if (trailer_.t == ObjType::Dct)
         if (const Obj* sz = trailer_.d->get("Size"); sz && sz->isNum() && sz->num() > nextNum_ && sz->num() < 1e9)
             nextNum_ = uint32_t(sz->num());
@@ -195,6 +196,7 @@ Document::Prior Document::capture(uint32_t num) {
     if (auto it = edits_.find(num); it != edits_.end()) {
         p.kind = 0;
         p.value = it->second;
+        p.unsaved = std::find(unsaved_.begin(), unsaved_.end(), num) != unsaved_.end();
     } else if (num < xref_.size() && (xref_[num].type == 1 || xref_[num].type == 2)) {
         p.kind = 1;
         p.value = resolveRef(RefId{num, 0});
@@ -227,8 +229,11 @@ std::vector<Document::Prior> Document::restore(const std::vector<Prior>& priors)
         if (p.num == 0) continue;
         now.push_back(capture(p.num));
         if (p.kind == 0 || p.saves != saves_) {
-            // An edit's value, or the file was written since: the value goes in the next save.
+            // An edit's value, or the file was written since: the value goes in the next save, unless it is an
+            // edit's value that was saved and the file was not written since.
             put(p.num, p.kind == 2 ? Obj() : p.value);
+            if (p.kind == 0 && p.saves == saves_ && !p.unsaved)
+                unsaved_.erase(std::remove(unsaved_.begin(), unsaved_.end(), p.num), unsaved_.end());
             continue;
         }
         // As the file has it, or had nothing: the edit is forgotten.

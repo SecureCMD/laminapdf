@@ -501,6 +501,18 @@ public sealed record RenderOptions
     public DisplayProfile? Display { get; init; }
     /// <summary>Whether inks set to overprint mix with those below them, as they do on press.</summary>
     public Overprint Overprint { get; init; }
+    /// <summary>Precision or speed in drawing text.</summary>
+    public Glyphs Glyphs { get; init; }
+}
+
+/// <summary>Precision or speed in drawing text (<see cref="RenderOptions.Glyphs"/>).</summary>
+public enum Glyphs
+{
+    /// <summary>Every glyph drawn at its exact position.</summary>
+    Exact = 0,
+    /// <summary>Glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph drawn once is reused
+    /// wherever it appears again, by this and later renders of the context: faster on text-heavy pages.</summary>
+    Fast = 1,
 }
 
 /// <summary>When overprint is simulated (<see cref="RenderOptions.Overprint"/>); pages that set no overprint look the
@@ -1118,7 +1130,32 @@ public readonly record struct SignatureWidget(int? Page, double X0, double Y0, d
 public sealed record Signature(SignatureKind Kind, SignatureSource Source, string FieldName, bool IsSigned, string Signer,
                                string Time, string Reason, string Location, string Contact, string Filter, string SubFilter,
                                int MdpLevel, int? Revision, bool ByteRangeOk, bool CoversRevision, SignatureChanges Changes,
-                               SignatureVerdict Verdict, IReadOnlyList<SignatureWidget> Widgets);
+                               SignatureVerdict Verdict, IReadOnlyList<SignatureWidget> Widgets)
+{
+    /// <summary>The certificates the signature embeds, DER, the signer's first (see <see cref="CertificateInfo"/>).</summary>
+    public IReadOnlyList<byte[]> Certificates { get; init; } = [];
+    /// <summary>Its CMS holds a signature time-stamp (PAdES B-T).</summary>
+    public bool Timestamped { get; init; }
+    /// <summary>The bytes its byte range covers still have the digest it signed.</summary>
+    public CheckResult Digest { get; init; }
+    /// <summary>Its value verifies with the public key of the signer's certificate (RSA PKCS#1 v1.5, RSA-PSS, ECDSA
+    /// P-256/P-384/P-521). Whether that certificate is trusted is not checked.</summary>
+    public CheckResult Value { get; init; }
+    /// <summary>The signing-certificate attribute names that certificate; <see cref="CheckResult.NotDone"/> when the
+    /// signature has none.</summary>
+    public CheckResult SigningCertificate { get; init; }
+}
+
+/// <summary>The outcome of a check of a signature.</summary>
+public enum CheckResult
+{
+    /// <summary>What the check needs is missing, or uses an algorithm not handled.</summary>
+    NotDone = 0,
+    /// <summary>Passed.</summary>
+    Passed = 1,
+    /// <summary>Failed.</summary>
+    Failed = 2,
+}
 
 /// <summary>The digital signatures of a document.</summary>
 /// <param name="RevisionCount">Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.</param>

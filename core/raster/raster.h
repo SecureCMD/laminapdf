@@ -4,6 +4,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "displaylist/display_list.h"
@@ -19,6 +20,26 @@ struct Viewport {
 
 // Fit the (rotated) page to 'width' pixels; zoom > 1 shows the page centre at zoom x fit.
 Viewport fitViewport(const PageDL& pd, int rotate, int width, double zoom);
+
+// Filled glyphs drawn once and reused (GlyphPhase::kQuarter), by every band, thread and call given the same
+// cache; any thread.
+// Bounded: past its budget a part of it is forgotten and filled again.
+class GlyphCache {
+public:
+    explicit GlyphCache(size_t budgetBytes = size_t(32) << 20);
+    ~GlyphCache();
+    GlyphCache(const GlyphCache&) = delete;
+    GlyphCache& operator=(const GlyphCache&) = delete;
+    void clear();
+    size_t bytes() const;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Where glyphs are drawn: kExact at their exact position, each drawn anew; kQuarter with their origin rounded
+// to a quarter pixel each way (up to 1/8 px off), so that a glyph is drawn at most 16 ways at one size and
+// the glyph cache serves nearly all of them.
+enum class GlyphPhase : uint8_t { kExact, kQuarter };
 
 struct RasterOptions {
     int threads = 1;
@@ -43,12 +64,15 @@ struct RasterOptions {
     const std::vector<uint8_t>* ocgHidden = nullptr;
     // Paints, shadings and group blend modes recoloured for a look (looks.h); null: the page's own.
     const Recolor* recolor = nullptr;
+    GlyphCache* glyphCache = nullptr;  // optional, for GlyphPhase::kQuarter
+    GlyphPhase glyphPhase = GlyphPhase::kExact;
 };
 
 struct RasterStats {
     uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
+    uint64_t glyphHits = 0, glyphMisses = 0;  // glyphs found in / added to the glyph cache
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)

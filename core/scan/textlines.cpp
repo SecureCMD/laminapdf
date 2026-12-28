@@ -12,9 +12,12 @@ namespace {
 
 // ---- binarisation ---------------------------------------------------------------------------------------
 // Sauvola's threshold, T = m (1 + k (s / R - 1)) over a window of about 5 x 5 blocks of 16 px, from block sums
-// (memory a few bytes per block); each pixel's threshold interpolated between the blocks' centres.
+// (memory a few bytes per block); each pixel's threshold interpolated between the blocks' centres. R, the
+// spread of black ink on white paper (128), is taken from the window's own contrast when that is lower (half
+// its darkest to lightest range), so that light ink on paper is found as dark ink is: what counts is contrast
+// with the paper, not darkness.
 constexpr int kBlock = 16, kRadius = 2;
-constexpr float kK = 0.3f, kR = 128.f;
+constexpr float kK = 0.3f, kR = 128.f, kMinR = 16.f;
 
 struct Run {
     int x0, x1, y;  // [x0, x1) on row y
@@ -39,15 +42,22 @@ int darkRuns(const uint8_t* g, int w, int h, size_t stride, std::vector<Run>& ru
     const int gw = (w + kBlock - 1) / kBlock, gh = (h + kBlock - 1) / kBlock;
     // integral sums over blocks
     std::vector<double> S(size_t(gw + 1) * size_t(gh + 1), 0), Q(S.size(), 0), N(S.size(), 0);
+    std::vector<uint8_t> lo(size_t(gw) * size_t(gh)), hi(lo.size());  // each block's darkest and lightest
     auto at = [&](std::vector<double>& v, int bx, int by) -> double& { return v[size_t(by) * size_t(gw + 1) + size_t(bx)]; };
     for (int by = 0; by < gh; ++by)
         for (int bx = 0; bx < gw; ++bx) {
             double s = 0, q = 0;
+            uint8_t mn = 255, mx = 0;
             const int x1 = std::min(w, (bx + 1) * kBlock), y1 = std::min(h, (by + 1) * kBlock);
             for (int y = by * kBlock; y < y1; ++y) {
                 const uint8_t* r = g + size_t(y) * stride;
-                for (int x = bx * kBlock; x < x1; ++x) s += r[x], q += double(r[x]) * r[x];
+                for (int x = bx * kBlock; x < x1; ++x) {
+                    s += r[x], q += double(r[x]) * r[x];
+                    mn = std::min(mn, r[x]), mx = std::max(mx, r[x]);
+                }
             }
+            lo[size_t(by) * size_t(gw) + size_t(bx)] = mn;
+            hi[size_t(by) * size_t(gw) + size_t(bx)] = mx;
             const double n = double(x1 - bx * kBlock) * double(y1 - by * kBlock);
             at(S, bx + 1, by + 1) = s + at(S, bx, by + 1) + at(S, bx + 1, by) - at(S, bx, by);
             at(Q, bx + 1, by + 1) = q + at(Q, bx, by + 1) + at(Q, bx + 1, by) - at(Q, bx, by);
@@ -60,7 +70,14 @@ int darkRuns(const uint8_t* g, int w, int h, size_t stride, std::vector<Run>& ru
             const int cx = std::min(gw, bx + kRadius + 1), cy = std::min(gh, by + kRadius + 1);
             auto box = [&](std::vector<double>& v) { return at(v, cx, cy) - at(v, ax, cy) - at(v, cx, ay) + at(v, ax, ay); };
             const double n = box(N), m = box(S) / n, var = std::max(0.0, box(Q) / n - m * m);
-            T[size_t(by) * size_t(gw) + size_t(bx)] = float(m * (1 + kK * (std::sqrt(var) / kR - 1)));
+            int mn = 255, mx = 0;
+            for (int yy = ay; yy < cy; ++yy)
+                for (int xx = ax; xx < cx; ++xx) {
+                    mn = std::min<int>(mn, lo[size_t(yy) * size_t(gw) + size_t(xx)]);
+                    mx = std::max<int>(mx, hi[size_t(yy) * size_t(gw) + size_t(xx)]);
+                }
+            const float R = std::clamp(kR * float(mx - mn) / 255.f, kMinR, kR);
+            T[size_t(by) * size_t(gw) + size_t(bx)] = float(m * (1 + kK * (std::sqrt(var) / R - 1)));
         }
     // Per row: the thresholds interpolated between block centres, then the runs below them.
     std::vector<float> row(static_cast<size_t>(w));
@@ -161,14 +178,7 @@ Quad quadOf(const std::vector<float>& px, const std::vector<float>& py, float b)
     return q;
 }
 
-}  // namespace
-
-void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& out) {
-    out.lines.clear();
-    out.words.clear();
-    if (!grey || w <= 0 || h <= 0 || stride < size_t(w)) return;
-    std::vector<Run> runs;
-    const int n = darkRuns(grey, w, h, stride, runs);
+std::vector<Comp> compsOf(const std::vector<Run>& runs, int n, int w, int h) {
     std::vector<Comp> comps(size_t(n), Comp{w, h, -1, -1, 0, 0});
     for (const Run& u : runs) {
         Comp& c = comps[size_t(u.label)];
@@ -177,10 +187,14 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         c.area += u.x1 - u.x0;
         ++c.runs;
     }
-    // Candidates: not specks, not rules (long and thin), not larger than a fifth of the image.
+    return comps;
+}
+
+// Candidates for letters: not specks, not rules (long and thin), not larger than a fifth of the image.
+std::vector<int> candidatesOf(const std::vector<Comp>& comps, int w, int h) {
     const int maxH = std::max(8, h / 5);
     std::vector<int> cand;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < int(comps.size()); ++i) {
         const Comp& c = comps[size_t(i)];
         if (c.area < 3 || c.h() < 2 || c.h() > maxH || c.w() > 20 * c.h() || c.w() > std::max(8, w / 2)) continue;
         // Letters are drawn with strokes thin for their height: the mean dark run across a row (about the
@@ -188,6 +202,44 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         if (c.h() >= 8 && 2 * c.area > c.runs * c.h()) continue;
         cand.push_back(i);
     }
+    return cand;
+}
+
+// The slope of most text: the one along which the bottoms of the letters pile up most (a projection profile
+// over slopes within about 15 degrees, bins a quarter of the usual letter height). 0 without letters.
+float slopeOf(const std::vector<Comp>& comps, const std::vector<int>& cand, int w, int h) {
+    if (cand.size() < 8) return 0;
+    std::vector<float> hs;
+    hs.reserve(cand.size());
+    for (int i : cand) hs.push_back(float(comps[size_t(i)].h()));
+    const float bin = std::max(1.f, 0.25f * median(hs));
+    constexpr float kMax = 0.27f, kStep = 0.004f;
+    const int steps = int(std::lround(kMax / kStep));
+    const float span = float(h) + 2 * kMax * float(w) + 2;  // y - t x + kMax w + 1 for every slope t
+    std::vector<int> count(size_t(span / bin) + 2);
+    float best = 0;
+    double bestScore = -1;
+    for (int k = 0; k <= 2 * steps; ++k) {
+        // 0 first, then outwards: on a tie the flatter slope stays
+        const int j = (k + 1) / 2 * (k % 2 ? 1 : -1);
+        const float t = float(j) * kStep;
+        std::fill(count.begin(), count.end(), 0);
+        double score = 0;
+        for (int i : cand) {
+            const Comp& c = comps[size_t(i)];
+            const float y = float(c.y1) - t * c.cx() + kMax * float(w) + 1;
+            int& m = count[size_t(std::clamp(int(y / bin), 0, int(count.size()) - 1))];
+            score += 2 * m + 1;  // the sum of the squared counts, grown as it goes
+            ++m;
+        }
+        if (score > bestScore) bestScore = score, best = t;
+    }
+    return best;
+}
+
+void linesIn(const uint8_t* grey, int w, int h, size_t stride, const std::vector<Run>& runs, int n,
+             std::vector<Comp>& comps, TextLines& out) {
+    std::vector<int> cand = candidatesOf(comps, w, h);
     std::sort(cand.begin(), cand.end(), [&](int a, int b) {
         const Comp &p = comps[size_t(a)], &q = comps[size_t(b)];
         return p.x0 != q.x0 ? p.x0 < q.x0 : p.y0 < q.y0;
@@ -375,8 +427,23 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         }
         if (m < 0.3 * all) continue;
         const double mean = s / m, sd = std::sqrt(std::max(0.0, q / m - mean * mean));
-        if (mean - ink < 60 || sd > 0.25 * (mean - ink)) continue;
+        if (mean - ink < 40 || sd > 0.25 * (mean - ink)) continue;
         real[k] = 1;
+    }
+    // A few marks no taller than a longer line whose band holds them (the dots of i's, accents, pieces of faint
+    // letters) are part of it, not a line of their own: they join it with the other lone marks below.
+    for (size_t s = 0; s < groups.size(); ++s) {
+        if (!real[s] || groups[s].comps.size() > 6) continue;
+        const Group& g = groups[s];
+        const float cx = 0.5f * float(g.x0 + g.x1), cy = 0.5f * float(g.y0 + g.y1);
+        for (size_t k = 0; k < groups.size(); ++k) {
+            if (k == s || !real[k] || groups[k].comps.size() <= 2 * g.comps.size() || fits[k].hl < fits[s].hl) continue;
+            if (cx < float(groups[k].x0) || cx > float(groups[k].x1)) continue;
+            const float base = fits[k].a + fits[k].b * cx;
+            if (cy < base - 1.6f * fits[k].hl || cy > base + 0.6f * fits[k].hl) continue;
+            real[s] = 0;
+            break;
+        }
     }
     // Leaders and other runs of small marks carry a line on to the rest of it on the same baseline (tables of
     // contents, forms): the marks become the line's, and the line beyond joins it.
@@ -528,6 +595,101 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
         L.quad = quadOf(lx, ly, f.b);
         out.lines.push_back(L);
     }
+}
+
+}  // namespace
+
+void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& out) {
+    out.lines.clear();
+    out.words.clear();
+    if (!grey || w <= 0 || h <= 0 || stride < size_t(w)) return;
+    std::vector<Run> runs;
+    int n = darkRuns(grey, w, h, stride, runs);
+    std::vector<Comp> comps = compsOf(runs, n, w, h);
+    const std::vector<int> cand0 = candidatesOf(comps, w, h);
+    const float b0 = slopeOf(comps, cand0, w, h);
+    if (std::fabs(b0) < 0.026f) {  // within 1.5 degrees the lines are followed as they are
+        linesIn(grey, w, h, stride, runs, n, comps, out);
+        return;
+    }
+    // Slanted text is found in an image whose columns are moved up or down to level it (y' = y - b0 x + C), and
+    // what is found is moved back.
+    const float C = std::max(0.f, b0 * float(w - 1));
+    const int H = h + int(std::ceil(std::fabs(b0) * float(w - 1))) + 1;
+    std::vector<int> shift(static_cast<size_t>(w));
+    for (int x = 0; x < w; ++x) shift[size_t(x)] = int(std::lround(b0 * float(x) - C));  // y = y' + shift
+    std::vector<uint8_t> level(size_t(w) * size_t(H), 255);
+    for (int y = 0; y < H; ++y) {
+        uint8_t* row = &level[size_t(y) * size_t(w)];
+        for (int x = 0; x < w; ++x) {
+            const int sy = y + shift[size_t(x)];
+            if (sy >= 0 && sy < h) row[x] = grey[size_t(sy) * stride + size_t(x)];
+        }
+    }
+    const std::vector<Comp> comps0 = std::move(comps);
+    n = darkRuns(level.data(), w, H, size_t(w), runs);
+    comps = compsOf(runs, n, w, H);
+    linesIn(level.data(), w, H, size_t(w), runs, n, comps, out);
+    auto back = [&](Quad& q, float b, float& x0, float& y0, float& x1, float& y1) {
+        std::vector<float> px(4), py(4);
+        for (int k = 0; k < 4; ++k) px[size_t(k)] = q.x[k], py[size_t(k)] = q.y[k] + b0 * q.x[k] - C;
+        q = quadOf(px, py, b);
+        x0 = y0 = 1e30f, x1 = y1 = -1e30f;
+        for (int k = 0; k < 4; ++k) {
+            x0 = std::min(x0, q.x[k]), x1 = std::max(x1, q.x[k]);
+            y0 = std::min(y0, q.y[k]), y1 = std::max(y1, q.y[k]);
+        }
+        x0 = std::max(0.f, x0), y0 = std::max(0.f, y0), x1 = std::min(float(w), x1), y1 = std::min(float(h), y1);
+    };
+    for (Line& L : out.lines) {
+        L.a -= C;
+        L.b += b0;
+        // The baseline fitted again to the letters of the image itself (the levelled one is a pixel off here and
+        // there): the bottoms of those near it, twice.
+        for (int it = 0; it < 2; ++it) {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0, m = 0, xmin = 1e30, xmax = -1e30;
+            for (int i : cand0) {
+                const Comp& c = comps0[size_t(i)];
+                const float x = c.cx();
+                if (x < L.x0 || x > L.x1 || float(c.h()) > 3 * L.xHeight) continue;
+                if (std::fabs(float(c.y1) - (L.a + L.b * x)) > 0.25f * L.xHeight + 0.5f) continue;
+                sx += x, sy += c.y1, sxx += double(x) * x, sxy += double(x) * c.y1, ++m;
+                xmin = std::min(xmin, double(x)), xmax = std::max(xmax, double(x));
+            }
+            const double den = m * sxx - sx * sx;
+            if (m < 3 || xmax - xmin < 2 * L.xHeight || std::fabs(den) < 1e-9) break;
+            const double bb = (m * sxy - sx * sy) / den;
+            if (std::fabs(bb - L.b) > 0.02) break;
+            L.b = float(bb);
+            L.a = float((sy - bb * sx) / m);
+        }
+        back(L.quad, L.b, L.x0, L.y0, L.x1, L.y1);
+        for (int k = L.firstWord; k < L.firstWord + L.words; ++k) {
+            Word& wd = out.words[size_t(k)];
+            back(wd.quad, L.b, wd.x0, wd.y0, wd.x1, wd.y1);
+        }
+    }
+    // top to bottom by their baselines' middles, then left to right, as found on level text
+    std::vector<size_t> order(out.lines.size());
+    for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+    auto mid = [&](const Line& L) { return L.a + L.b * 0.5f * (L.x0 + L.x1); };
+    std::stable_sort(order.begin(), order.end(), [&](size_t p, size_t q) {
+        const Line &A = out.lines[p], &B = out.lines[q];
+        if (std::fabs(mid(A) - mid(B)) > 0.5f * std::min(A.xHeight, B.xHeight) / 0.6f) return mid(A) < mid(B);
+        return A.x0 < B.x0;
+    });
+    TextLines sorted;
+    for (size_t k : order) {
+        Line L = out.lines[k];
+        const int first = int(sorted.words.size());
+        for (int j = L.firstWord; j < L.firstWord + L.words; ++j) {
+            sorted.words.push_back(out.words[size_t(j)]);
+            sorted.words.back().line = int(sorted.lines.size());
+        }
+        L.firstWord = first;
+        sorted.lines.push_back(L);
+    }
+    out = std::move(sorted);
 }
 
 }  // namespace leyenda::scan

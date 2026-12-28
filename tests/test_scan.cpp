@@ -165,6 +165,37 @@ TEST_CASE("lines: slanted lines") {
     }
 }
 
+TEST_CASE("lines: a paragraph slanted up to 12 degrees, in black or light grey ink") {
+    const char* text[6] = {"Sphinx of black quartz judge my vow", "How vexingly quick daft zebras jump",
+                           "The five boxing wizards jump quickly", "Pack my box with five dozen liquor jugs",
+                           "Jackdaws love my big sphinx of quartz", "Waltz bad nymph for quick jigs vex"};
+    for (const double deg : {-10.0, 0.0, 6.0, 12.0})
+        for (const double ink : {0.0, 0.73}) {
+            const double a = deg * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
+            char cm[160];
+            std::snprintf(cm, sizeof cm, "q %.3f g %.6f %.6f %.6f %.6f 150 150 cm ", ink, c, s, -s, c);
+            std::string content = cm;
+            for (int i = 0; i < 6; ++i)
+                content += "BT /F1 11 Tf -110 " + std::to_string(40 - 16 * i) + " Td (" + text[i] + ") Tj ET ";
+            content += "Q";
+            const std::vector<lp_line> v = pageLines(page(content, "", "0 0 300 300"));
+            const std::string at = std::to_string(deg) + " deg, grey " + std::to_string(ink);
+            CHECK_MSG(v.size() == 6, at + ": " + std::to_string(v.size()) + " lines");
+            for (size_t i = 0; i < v.size(); ++i) {
+                const lp_line& l = v[i];
+                const double slope = (l.by1 - l.by0) / (l.bx1 - l.bx0);
+                CHECK_MSG(std::fabs(slope - std::tan(a)) < 0.01, at + ": slope " + std::to_string(slope));
+                CHECK_MSG(std::hypot(l.bx1 - l.bx0, l.by1 - l.by0) > 150, at);
+                // top to bottom, 16 units apart across the slant
+                if (i) {
+                    const double m0 = 0.5 * (v[i - 1].by0 + v[i - 1].by1), m1 = 0.5 * (l.by0 + l.by1);
+                    const double x0 = 0.5 * (v[i - 1].bx0 + v[i - 1].bx1), x1 = 0.5 * (l.bx0 + l.bx1);
+                    CHECK_MSG(std::fabs((m0 - m1) * c + (x1 - x0) * s - 16) < 1.5, at);
+                }
+            }
+        }
+}
+
 TEST_CASE("lines: rotated page") {
     // shown turned 90 degrees clockwise: text running up the page reads left to right
     const std::string pdf = page("BT /F1 12 Tf 0 1 -1 0 50 40 Tm (The quick brown fox) Tj ET "
@@ -369,6 +400,100 @@ TEST_CASE("clean scan: tiles match the whole page") {
     CHECK_EQ(diff, size_t(0));
 }
 
+TEST_CASE("clean scan: isolated specks up to two units go; full stops, i-dots and accents stay") {
+    // 10 pt text, two paragraphs, drawn at 2.8 px/unit as a grey scan
+    const std::string text =
+        "BT /F1 10 Tf 40 260 Td (Fin. Ii ij. 3.5 i.e. ok; Jos\\351 \\301nimo.) Tj ET "
+        "BT /F1 10 Tf 40 246 Td (mini. iii. j. Mi\\351rcoles: s\\355, d\\355a.) Tj ET "
+        "BT /F1 10 Tf 40 200 Td (Otra frase. Fin.) Tj ET";
+    const double r = 2.8;
+    int w = 0, h = 0;
+    const std::vector<uint8_t> clean0 = grey(page(text), r, w, h);
+    std::vector<uint8_t> specked = clean0;
+    // specks of 3 x 3 and 5 x 5 px (1.1 and 1.8 units) in the margins and between the paragraphs, at least
+    // 6 units from any ink
+    auto farFromInk = [&](int x0, int y0, int n) {
+        const int d = int(6 * r);
+        for (int y = std::max(0, y0 - d); y < std::min(h, y0 + n + d); ++y)
+            for (int x = std::max(0, x0 - d); x < std::min(w, x0 + n + d); ++x)
+                if (clean0[size_t(y) * size_t(w) + size_t(x)] < 200) return false;
+        return true;
+    };
+    struct Speck { int x, y, n; };
+    std::vector<Speck> specks;
+    uint32_t seed = 4242;
+    auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    for (int k = 0; k < 4000 && specks.size() < 120; ++k) {
+        const int n = rnd() % 2 ? 3 : 5;
+        const int x = 30 + int(rnd() % uint32_t(w - 60)), y = 30 + int(rnd() % uint32_t(h - 60));
+        if (!farFromInk(x, y, n)) continue;
+        bool apart = true;
+        for (const Speck& o : specks) apart = apart && (std::abs(o.x - x) > 20 || std::abs(o.y - y) > 20);
+        if (!apart) continue;
+        specks.push_back({x, y, n});
+        for (int yy = y; yy < y + n; ++yy)
+            for (int xx = x; xx < x + n; ++xx) specked[size_t(yy) * size_t(w) + size_t(xx)] = 0;
+    }
+    CHECK(specks.size() >= 60);
+    // the same pages as image pages (the image spans the page at r px/unit)
+    Doc plain(imagePage(clean0, w, h)), noisy(imagePage(specked, w, h));
+    int a = 0, b = 0;
+    const std::vector<uint32_t> cp = renderLook(plain.pg, r, LP_LOOK_CLEAN_SCAN, a, b);
+    const std::vector<uint32_t> cn = renderLook(noisy.pg, r, LP_LOOK_CLEAN_SCAN, a, b);
+    CHECK(a == w && b == h);
+    if (a != w || b != h) return;
+    size_t left = 0;
+    for (const Speck& s : specks)
+        for (int y = s.y; y < s.y + s.n; ++y)
+            for (int x = s.x; x < s.x + s.n; ++x) left += cn[size_t(y) * size_t(w) + size_t(x)] == 0xff000000u;
+    CHECK_MSG(left == 0, std::to_string(left));
+    size_t differ = 0;
+    for (size_t i = 0; i < cp.size(); ++i) differ += cp[i] != cn[i];
+    CHECK_MSG(differ == 0, std::to_string(differ));
+    // every small mark of the text (full stops, i-dots, accents: components up to 2 units across) is kept
+    std::vector<int> lab(clean0.size(), -1);
+    std::vector<std::vector<size_t>> comps;
+    for (size_t i = 0; i < clean0.size(); ++i) {
+        if (clean0[i] >= 128 || lab[i] >= 0) continue;
+        std::vector<size_t> c{i}, stack{i};
+        lab[i] = int(comps.size());
+        while (!stack.empty()) {
+            const size_t j = stack.back();
+            stack.pop_back();
+            const int x = int(j % size_t(w)), y = int(j / size_t(w));
+            const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+            for (int k = 0; k < 4; ++k) {
+                if (nx[k] < 0 || nx[k] >= w || ny[k] < 0 || ny[k] >= h) continue;
+                const size_t q = size_t(ny[k]) * size_t(w) + size_t(nx[k]);
+                if (clean0[q] < 128 && lab[q] < 0) lab[q] = lab[i], stack.push_back(q), c.push_back(q);
+            }
+        }
+        comps.push_back(std::move(c));
+    }
+    int small = 0, kept = 0;
+    for (const auto& c : comps) {
+        if (c.size() > size_t(4 * r * r)) continue;
+        ++small;
+        bool any = false;
+        for (size_t j : c) any = any || cn[j] == 0xff000000u;
+        kept += any;
+    }
+    CHECK(small >= 20);
+    CHECK_MSG(kept == small, std::to_string(kept) + " of " + std::to_string(small));
+    // tiles give the same pixels as the whole page
+    size_t diff = 0;
+    for (int ty = 0; ty < h; ty += 256)
+        for (int tx = 0; tx < w; tx += 256) {
+            const int tw = std::min(256, w - tx), th = std::min(256, h - ty);
+            int c = 0, e = 0;
+            const std::vector<uint32_t> t = renderLook(noisy.pg, r, LP_LOOK_CLEAN_SCAN, c, e, tx, ty, tw, th);
+            for (int y = 0; y < th; ++y)
+                for (int x = 0; x < tw; ++x)
+                    diff += t[size_t(y) * size_t(tw) + size_t(x)] != cn[size_t(ty + y) * size_t(w) + size_t(tx + x)];
+        }
+    CHECK_EQ(diff, size_t(0));
+}
+
 TEST_CASE("clean scan: other pages and black and white scans") {
     {  // a page of text: unchanged
         Doc d(page(kThree));
@@ -528,6 +653,39 @@ TEST_CASE("scan crop: the content, without the scanner's border and punch holes"
     CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_ERR_ARGUMENT);
 }
 
+TEST_CASE("scan crop: the margin stops short of a punch hole level with the text") {
+    for (int shade : {15, 60, 110}) {
+        int w = 0, h = 0;
+        std::vector<uint8_t> g = borderedScan(0, 0, w, h);
+        // a second hole, 18 units across, its right edge 2 units left of the first line (x 40), level with it
+        // (baseline 250, x-height about 5): centre at page (29, 254), so x 20 to 38
+        const double cx = 29 * 2, cy = (300 - 254) * 2, rad = 9 * 2;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad) g[size_t(y) * size_t(w) + size_t(x)] = uint8_t(shade);
+        Doc d(imagePage(g, w, h));
+        lp_scan_crop_options o;
+        lp_scan_crop_options_init(&o);
+        o.margin = 0;
+        double c[4];
+        CHECK_EQ(lp_page_scan_crop(d.pg, &o, c), LP_OK);
+        const std::string at = std::to_string(shade) + ": ";
+        CHECK_MSG(std::fabs(c[0] - 40) < 3, at + std::to_string(c[0]));
+        CHECK_MSG(std::fabs(c[3] - 259) < 4, at + std::to_string(c[3]));
+        // with the usual margin: on the left not into the hole (here, up to the text); elsewhere the whole margin
+        lp_scan_crop_options_init(&o);
+        double m[4];
+        CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_OK);
+        CHECK_MSG(m[0] >= 38 && m[0] <= c[0], at + std::to_string(m[0]));
+        CHECK_MSG(std::fabs(m[3] - (c[3] + 12)) < 0.01 && std::fabs(m[2] - (c[2] + 12)) < 0.01, at + std::to_string(m[2]));
+        // a book of such pages: the common box is moved off the hole when it fits beside it
+        Doc b(scanDoc({g, g}, w, h));
+        double k[8];
+        CHECK_EQ(lp_document_scan_crops(b.doc, 0, 2, &o, k), LP_OK);
+        CHECK_MSG(k[0] >= 38 && k[4] >= 38, at + std::to_string(k[0]));
+    }
+}
+
 TEST_CASE("scan crop: uniform margins for a book") {
     int w = 0, h = 0;
     std::vector<std::vector<uint8_t>> pages;
@@ -559,6 +717,7 @@ const char* const kThreeWords[] = {"The",  "quick", "brown", "fox",  "jumps", "o
 struct FakeOcr {
     int calls = 0, words = 0;
     int width = 0;
+    bool lineBoxes = false;  // every word given its whole line's box, as some recognisers do
     std::string languages;
     static lp_status recognise(void* user, const lp_bitmap* im, const char* lang, lp_ocr_sink* sink, lp_cancel*) {
         FakeOcr* f = static_cast<FakeOcr*>(user);
@@ -573,10 +732,26 @@ struct FakeOcr {
         lp_lines* l = nullptr;
         if (lp_grey_lines(g.data(), im->width, im->height, size_t(im->width), &l) != LP_OK) return LP_ERR_FORMAT;
         const int n = lp_lines_word_count(l);
+        std::vector<lp_line_word> all(size_t(std::max(n, 0)));
+        for (int i = 0; i < n; ++i) {
+            lp_line_word_init(&all[size_t(i)]);
+            lp_lines_get_word(l, i, &all[size_t(i)]);
+        }
         for (int i = 0; i < n && i < 17; ++i) {
-            lp_line_word lw;
-            lp_line_word_init(&lw);
-            lp_lines_get_word(l, i, &lw);
+            lp_line_word lw = all[size_t(i)];
+            if (f->lineBoxes) {  // the box of the first word to the last of its line
+                const lp_line_word* a = &lw;
+                const lp_line_word* b = &lw;
+                for (const lp_line_word& o : all)
+                    if (o.line == lw.line) {
+                        if (o.quad.x0 < a->quad.x0) a = &o;
+                        if (o.quad.x1 > b->quad.x1) b = &o;
+                    }
+                lp_quad q = lw.quad;
+                q.x0 = a->quad.x0, q.y0 = a->quad.y0, q.x3 = a->quad.x3, q.y3 = a->quad.y3;
+                q.x1 = b->quad.x1, q.y1 = b->quad.y1, q.x2 = b->quad.x2, q.y2 = b->quad.y2;
+                lw.quad = q;
+            }
             lp_ocr_word w;
             lp_ocr_word_init(&w);
             w.text = kThreeWords[i];
@@ -697,6 +872,37 @@ TEST_CASE("ocr: an invisible text layer from the recogniser, with its provenance
     CHECK_EQ(lp_document_remove_ocr(out, 0), LP_OK);  // nothing to take away: no step
     CHECK_EQ(lp_document_undo_count(out), undos);
     lp_document_close(out);
+}
+
+TEST_CASE("ocr: words keep their boundaries when the recogniser gives each the whole line's box") {
+    int w = 0, h = 0;
+    const std::vector<uint8_t> g = grey(page(kThree), 2, w, h);
+    Doc d(imagePage(g, w, h));
+    FakeOcr f;
+    f.lineBoxes = true;
+    const lp_ocr_provider p = f.provider();
+    lp_ocr_options o;
+    lp_ocr_options_init(&o);
+    o.resolution = 2;
+    CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, nullptr), LP_OK);
+    CHECK_EQ(f.words, 17);
+    const std::string text = pageTextOf(d.doc, 0);
+    CHECK_MSG(text == "The quick brown fox jumps\nover the lazy dog again and\npack my box with five dozen", text);
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    lp_text* t = nullptr;
+    CHECK_EQ(lp_page_text(pg, &t), LP_OK);
+    int hits = 0;
+    for (const char* word : {"lazy", "dozen", "quick brown"}) {
+        lp_search_options so;
+        lp_search_options_init(&so);
+        so.whole_word = 1;
+        int at = 0, count = 0;
+        hits += lp_text_find(t, word, &so, 0, &at, &count);
+    }
+    CHECK_EQ(hits, 3);
+    lp_text_close(t);
+    lp_page_close(pg);
 }
 
 TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {

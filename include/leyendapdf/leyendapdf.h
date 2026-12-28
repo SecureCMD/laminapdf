@@ -476,6 +476,7 @@ typedef struct lp_render_params {
     int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
                           /* do on press (pages that set no overprint are drawn as usual either way)        */
     int jpx_decode;       /* LP_JPX_DECODE_*: whether JPEG 2000 images apply their Decode array            */
+    int glyphs;           /* LP_GLYPHS_*: precision or speed in drawing text                               */
 } lp_render_params;
 
 enum {
@@ -502,6 +503,12 @@ enum {
     LP_JPX_DECODE_STRICT = 1 /* ignored, as ISO 32000-1 7.4.9 reads (image masks excepted)                   */
 };
 enum {
+    LP_GLYPHS_EXACT = 0, /* every glyph drawn at its exact position (default)                                 */
+    LP_GLYPHS_FAST = 1   /* glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph     */
+                         /* drawn once is reused wherever it appears again, by this and later renders of the  */
+                         /* context: faster on text-heavy pages                                              */
+};
+enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */
     LP_DITHER_DIFFUSION = 1  /* error diffusion: smoother, for whole pages                                  */
 };
@@ -511,6 +518,10 @@ LP_API void lp_render_params_init(lp_render_params* params);
    centre (zoom <= 1: no magnification). The bitmap height for it is lp_fit_height(box, width_px). */
 LP_API void lp_fit_matrix(const lp_page_box* box, int width_px, double zoom, double out_matrix[6]);
 LP_API int lp_fit_height(const lp_page_box* box, int width_px);
+/* The matrix that fills a bitmap of width_px x height_px exactly with the page's rotated box: each side
+   scaled on its own, so a size rounded from the page's proportions keeps them within a pixel on both sides
+   (lp_fit_matrix scales by the width alone, and the height follows it). */
+LP_API void lp_fit_matrix_size(const lp_page_box* box, int width_px, int height_px, double out_matrix[6]);
 /* The matrix that draws the region x0,y0-x1,y1 (page units) of a page width_px pixels wide, with the page's
    rotation. Returns the bitmap height for it; 0 for an empty region. */
 LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double x1, double y1, int width_px,
@@ -856,8 +867,9 @@ typedef struct lp_search_options {
 } lp_search_options;
 
 LP_API void lp_search_options_init(lp_search_options* options);
-/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space and a
-   hyphen that breaks a word across lines is skipped. Returns 1 and the match, or 0. options may be NULL. */
+/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space, a
+   hyphen that breaks a word across lines is skipped, and letter-spaced words ("A N E X O") also match without
+   their spaces. Returns 1 and the match, or 0. options may be NULL. */
 LP_API int lp_text_find(const lp_text* text, const char* query, const lp_search_options* options, int start,
                         int* match_index, int* match_count);
 /* The text around characters [index, index + count) on one line: about context characters on each side,
@@ -913,8 +925,9 @@ LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query
 /* ---- text lines of images ---------------------------------------------------------------------------- */
 
 /* The lines and words of text a page shows as it is drawn, found from its shapes without recognising them:
-   for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
-   drawn (with the page's rotation), slanted by at most about 14 degrees. Deterministic. */
+   for scanned pages and other images of text. Text darker than a light ground (found by its contrast with the
+   paper, so light grey ink as black); lines running across the page as drawn (with the page's rotation),
+   slanted by at most about 14 degrees. Deterministic. */
 typedef struct lp_lines lp_lines;
 
 typedef struct lp_lines_options {
@@ -1525,6 +1538,172 @@ LP_API lp_status lp_document_save(lp_document* doc, const char* path);
 /* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
    size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
 LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Signing (PAdES baseline B-B, ETSI.CAdES.detached) in two steps, so that keys never pass through the library:
+   lp_document_sign_prepare makes the incremental update with room for the signature and gives the bytes to be
+   signed; the signature value, made wherever the key is (a key store, a card, a remote service), completes it.
+   A session can be stored (LP_SIGN_DATA_SESSION) and resumed with lp_sign_session_load, in another process,
+   as long as the file stays the same. Encrypted documents are not signed (LP_ERR_UNSUPPORTED). */
+typedef struct lp_sign_session lp_sign_session;
+enum { LP_SIGN_SHA256 = 0, LP_SIGN_SHA384 = 1, LP_SIGN_SHA512 = 2 };
+enum { LP_SIGN_RSA = 0, LP_SIGN_RSA_PSS = 1, LP_SIGN_ECDSA = 2 };
+typedef struct lp_sign_options {
+    size_t size;
+    /* An unsigned signature field's full name; when no field has it, a new field of that name. NULL: a new
+       field named "Signature1" (or the next number free). */
+    const char* field;
+    int page;                         /* a new field's widget: its page (default 0)                           */
+    float rect[4];                    /* and its rectangle in page space, x0 y0 x1 y1; all 0: invisible       */
+    const char* reason;               /* UTF-8, optional                                                      */
+    const char* location;
+    const char* contact_info;
+    int64_t time;                     /* the signing time (/M), seconds since 1970 UTC; 0: now                */
+    int digest;                       /* LP_SIGN_SHA*                                                         */
+    int key_type;                     /* LP_SIGN_RSA, LP_SIGN_RSA_PSS or LP_SIGN_ECDSA                        */
+    const void* certificate;          /* the signer's certificate, DER                                        */
+    size_t certificate_size;
+    const void* const* chain;         /* further certificates to embed (the issuers), DER                     */
+    const size_t* chain_sizes;
+    int chain_count;
+    size_t reserve;                   /* bytes kept for the signature; 0: enough for it and a time-stamp     */
+    int policy;                       /* LP_SIGN_POLICY_*; with a policy the reason is left out (it may still */
+                                      /* be shown in the field's appearance)                                  */
+    int certify;                      /* 0: an approval signature; 1, 2, 3: a certification signature that   */
+                                      /* allows no changes, form filling and signing, or also annotations    */
+                                      /* (only as the document's first signature)                             */
+    /* What a visible signature shows (a new field with a rectangle, or an existing field's widgets):        */
+    const char* text;                 /* a template: $$SUBJECTCN$$, $$ISSUERCN$$, $$CERTSERIAL$$, $$GIVENNAME$$,*/
+                                      /* $$SURNAME$$, $$ORGANIZATION$$, $$TAXID$$, $$REASON$$, $$LOCATION$$,   */
+                                      /* $$CONTACT$$, $$SIGNDATE=pattern$$ (yyyy MM dd HH hh mm ss a XXX Z,    */
+                                      /* 'text'); '\n' breaks lines; NULL: "$$SUBJECTCN$$\n$$SIGNDATE$$";     */
+                                      /* "": no text                                                          */
+    float font_size;                  /* points; 0: the largest up to 12 that fits                            */
+    float text_color[3];              /* RGB 0..1; default black                                              */
+    const void* font;                 /* a TrueType font for the text, embedded as a subset; NULL: the        */
+    size_t font_bytes;                /* context's Liberation Sans (font_dir), else Helvetica                 */
+    const lp_image_stamp* image;      /* drawn under the text, fitted and centred (its pixels or JPEG only)   */
+    int rotation;                     /* 0, 90, 180 or 270 degrees clockwise                                  */
+    int utc_offset;                   /* minutes east of UTC, for dates shown                                 */
+    int mask_tax_ids;                 /* Spanish DNI/NIE numbers in the text shown as ***4567**              */
+    const int* pages;                 /* a new field's widgets on these pages (one field), instead of 'page'; */
+    int page_count;                   /* -1: on every page                                                    */
+    int new_page;                     /* a blank page like the last appended for the new field's widget       */
+    const char* tsa_policy;           /* the time-stamp policy OID to ask for (LP_SIGN_DATA_TIMESTAMP_REQUEST)  */
+} lp_sign_options;
+/* Signature policies: the Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
+enum { LP_SIGN_POLICY_NONE = 0, LP_SIGN_POLICY_AGE_1_9 = 1 };
+LP_API void lp_sign_options_init(lp_sign_options* options);
+/* The document must have no unsaved edits, and stays as it is until lp_sign_session_write. A document certified
+   with no changes allowed is refused (LP_ERR_READ_ONLY); see lp_document_sign_check for what else to tell the
+   signer first. */
+LP_API lp_status lp_document_sign_prepare(lp_document* doc, const lp_sign_options* options, lp_sign_session** out);
+
+/* What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
+   lp_document_signatures; -1 when none. Digests and signature values are checked against the signer's
+   certificate; whether that certificate is trusted, in force or revoked is not. */
+typedef struct lp_sign_check {
+    uint32_t size;
+    int certified;              /* the certification signature's level (1, 2, 3); 0 when not certified        */
+    int may_sign;               /* a further signature is allowed (not certified with no changes allowed)     */
+    int may_certify;            /* a certification signature is allowed (nothing signed yet)                  */
+    int signed_count;           /* signatures with a value                                                    */
+    int digest_mismatches;      /* signatures whose signed bytes no longer have the digest they signed        */
+    int first_digest_mismatch;
+    int unchecked;              /* signatures whose digest could not be checked                                */
+    int not_allowed;            /* signatures followed by changes they do not allow; with page content       */
+    int first_not_allowed;      /* changed, a possible shadow attack                                           */
+    int content_changed;        /* signatures followed by changes to page contents                            */
+    int first_content_changed;
+    int uncovered;              /* signatures whose byte range does not end where a revision ends             */
+    int first_uncovered;
+    int value_failures;         /* signatures whose value does not verify with the signer's certificate      */
+    int first_value_failure;
+    int values_unchecked;       /* signatures whose value could not be checked (no certificate, an algorithm  */
+                                /* not handled)                                                               */
+} lp_sign_check;
+LP_API void lp_sign_check_init(lp_sign_check* check);
+LP_API lp_status lp_document_sign_check(lp_document* doc, lp_sign_check* out);
+enum {
+    LP_SIGN_DATA_ATTRIBUTES = 0,  /* the DER signed attributes: the message to sign as it is                  */
+    LP_SIGN_DATA_DIGEST = 1,      /* their digest, for keys that sign a digest                                */
+    LP_SIGN_DATA_DIGEST_INFO = 2, /* the digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys (RSA only)      */
+    LP_SIGN_DATA_SESSION = 3,     /* the session, to store and resume with lp_sign_session_load               */
+    LP_SIGN_DATA_SIGNATURE = 4,   /* the CMS signature made by lp_sign_session_set_signature                  */
+    /* An RFC 3161 time-stamp request (DER, application/timestamp-query) to send to a time-stamping authority:
+       for a signature, over its signature value once set (PAdES B-T); for a document time-stamp, over the
+       document. With a nonce of the session's and asking for the authority's certificate. */
+    LP_SIGN_DATA_TIMESTAMP_REQUEST = 5
+};
+/* Copies up to cap bytes of the data and returns its full size; -1 when there is none. */
+LP_API int64_t lp_sign_session_data(const lp_sign_session* session, int what, void* buf, size_t cap);
+LP_API lp_status lp_sign_session_load(const void* data, size_t size, lp_sign_session** out);
+enum { LP_SIGN_ECDSA_RAW = 1 }; /* an ECDSA signature given as r and s, as key stores return it, not in DER */
+/* The signature value of the signed attributes: the CMS signature is made from it. LP_ERR_ARGUMENT when it
+   does not fit the space kept. */
+LP_API lp_status lp_sign_session_set_signature(lp_sign_session* session, const void* signature, size_t size,
+                                               uint32_t flags);
+/* The authority's reply to LP_SIGN_DATA_TIMESTAMP_REQUEST (application/timestamp-reply, or the token alone):
+   added to the signature as its signature time-stamp, or made the document time-stamp. LP_ERR_FORMAT when it is
+   not a reply; LP_ERR_ARGUMENT when it is refused, does not answer the request (digest, nonce), the signature
+   already has one, or it does not fit the space kept. The token's own signature is not checked here. */
+LP_API lp_status lp_sign_session_set_timestamp(lp_sign_session* session, const void* reply, size_t size);
+/* A document time-stamp (PAdES B-LTA, /SubFilter /ETSI.RFC3161): a session like a signature's, an invisible
+   field, whose "signature" is the token of LP_SIGN_DATA_TIMESTAMP_REQUEST given with
+   lp_sign_session_set_timestamp; lp_sign_session_write writes it. Same conditions as lp_document_sign_prepare. */
+typedef struct lp_timestamp_options {
+    size_t size;
+    const char* field;   /* a new field's name; NULL: "Signature1" or the next number free                     */
+    int digest;          /* LP_SIGN_SHA*                                                                    */
+    size_t reserve;      /* bytes kept for the token; 0: 20480                                              */
+    const char* policy;  /* the time-stamp policy OID to ask for; NULL: the authority's                     */
+} lp_timestamp_options;
+LP_API void lp_timestamp_options_init(lp_timestamp_options* options);
+LP_API lp_status lp_document_timestamp_prepare(lp_document* doc, const lp_timestamp_options* options,
+                                               lp_sign_session** out);
+
+/* Validation data (PAdES B-LT): what the signatures need for a later validation without the network, gathered
+   by the application and added as the document security store (/DSS). Begin lists what is missing for the
+   certificates of every signature and time-stamp (and of what is added): an issuer not in the file, and for
+   each certificate but trust anchors its revocation status, by OCSP or by CRL. The application fetches
+   (an issuer from its URL, an OCSP response by POSTing lp_validation_request to the URL, a CRL from its URL)
+   and gives each answer to lp_validation_add; lp_validation_apply then adds the store to the document as an
+   edit (one undo step) to be saved as an incremental update, which leaves the signatures intact. Responses'
+   own signatures are not checked here. */
+typedef struct lp_validation lp_validation;
+enum { LP_NEED_ISSUER = 0, LP_NEED_REVOCATION = 1 };
+typedef struct lp_validation_need {
+    uint32_t size;
+    int kind;              /* LP_NEED_*                                                                       */
+    int certificate;       /* the certificate it is for (lp_validation_certificate)                           */
+    char subject[256];     /* its subject's common name, UTF-8                                                */
+    char ocsp_url[512];    /* LP_NEED_REVOCATION: its OCSP responder, "" when none                            */
+    char crl_url[512];     /* LP_NEED_REVOCATION: its first CRL distribution point, "" when none              */
+    char issuer_url[512];  /* LP_NEED_ISSUER: where the issuer's certificate can be fetched, "" when unknown  */
+} lp_validation_need;
+LP_API void lp_validation_need_init(lp_validation_need* need);
+LP_API lp_status lp_document_validation_begin(lp_document* doc, lp_validation** out);
+/* Certificates known: from the signatures, their time-stamps, the store already in the file and what was added. */
+LP_API int lp_validation_certificate_count(const lp_validation* v);
+LP_API int64_t lp_validation_certificate(const lp_validation* v, int index, void* buf, size_t cap);
+LP_API int lp_validation_need_count(const lp_validation* v);
+LP_API lp_status lp_validation_get_need(const lp_validation* v, int index, lp_validation_need* out);
+/* The OCSP request (DER, application/ocsp-request) for a revocation need; -1 when it has no issuer known. */
+LP_API int64_t lp_validation_request(const lp_validation* v, int index, void* buf, size_t cap);
+/* An answer: a certificate (DER or PEM), an OCSP response or a CRL (DER). LP_ERR_FORMAT when it is none of them;
+   LP_ERR_ARGUMENT when it answers nothing needed (an OCSP response not successful or for other certificates, a
+   CRL of another issuer, a certificate issuing none of those known). Needs change: an issuer added brings its
+   own needs, a revocation answered goes. */
+LP_API lp_status lp_validation_add(lp_validation* v, const void* data, size_t size);
+/* Adds the store (/DSS /Certs /OCSPs /CRLs, kept with what the file has) to the document; LP_ERR_ARGUMENT when
+   there is nothing to add. */
+LP_API lp_status lp_validation_apply(lp_validation* v, lp_document* doc);
+LP_API void lp_validation_close(lp_validation* v);
+
+/* Writes the signed file to 'path', 'doc' standing for the file prepared (LP_ERR_ARGUMENT when its bytes are not
+   those prepared): appended in place when it is the document's file, otherwise the whole file. When 'doc' is the
+   document prepared and was not edited since, it then stands for the file written, like after lp_document_save;
+   otherwise it stays as it was (open the file written to work with the signed document). */
+LP_API lp_status lp_sign_session_write(lp_sign_session* session, lp_document* doc, const char* path);
+LP_API void lp_sign_session_close(lp_sign_session* session);
 /* Organising pages. The document's pages become 'order': 'count' indices of its current pages in their new
    order. A page not listed is deleted, a page listed elsewhere is moved, and a page listed again is copied
    there with its annotations (other than form fields' widgets). Links, outline items and the open action that
@@ -1892,8 +2071,8 @@ LP_API lp_status lp_document_import_xfdf(lp_document* doc, const void* data, siz
 
 /* ---- signatures ------------------------------------------------------------------------------------- */
 
-/* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
-   Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+/* The document's digital signatures: their data, and whether each one's digest and value still hold (not
+   whether its certificate is trusted, in force or revoked). Signatures come from the form's signature fields, from signature widgets on pages that the form does not
    list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
    ordered by the revision they sign; those that sign none come last. */
 typedef struct lp_signatures lp_signatures;
@@ -1926,6 +2105,12 @@ typedef enum lp_signature_verdict {
     LP_SIGNATURE_CHANGED_NOT_ALLOWED
 } lp_signature_verdict;
 
+typedef enum lp_check {
+    LP_CHECK_NOT_DONE = 0,       /* what the check needs is missing, or uses an algorithm not handled       */
+    LP_CHECK_PASSED,
+    LP_CHECK_FAILED
+} lp_check;
+
 typedef struct lp_signature {
     uint32_t size;
     lp_signature_kind kind;
@@ -1947,6 +2132,12 @@ typedef struct lp_signature {
     int covers_revision;       /* byte_range_ok and it ends where a revision ends                          */
     uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
     lp_signature_verdict verdict;
+    int timestamped;           /* its CMS holds a signature time-stamp (PAdES B-T)                          */
+    lp_check digest;           /* the bytes its byte range covers still have the digest it signed           */
+    lp_check value;            /* its value verifies with the public key of the signer's certificate        */
+                               /* (RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256/P-384/P-521)                       */
+    lp_check signing_certificate; /* the signing-certificate attribute names that certificate; not done   */
+                               /* when the signature has none                                               */
 } lp_signature;
 
 typedef struct lp_signature_widget {
@@ -1965,6 +2156,60 @@ LP_API void lp_signature_init(lp_signature* sig);
 LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_signature* out);
 LP_API void lp_signature_widget_init(lp_signature_widget* widget);
 LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
+/* The certificates a signature embeds, the signer's first: the k-th one's DER copied into buf (up to cap bytes);
+   returns its size, or -1 when there is no k-th certificate. */
+LP_API int64_t lp_signatures_certificate(const lp_signatures* sigs, int index, int k, void* buf, size_t cap);
+
+/* ---- certificates ----------------------------------------------------------------------------------- */
+
+typedef struct lp_certificate lp_certificate;
+
+enum {                                    /* key usage bits (RFC 5280)                                      */
+    LP_KEY_USAGE_DIGITAL_SIGNATURE = 1, LP_KEY_USAGE_NON_REPUDIATION = 2, LP_KEY_USAGE_KEY_ENCIPHERMENT = 4,
+    LP_KEY_USAGE_DATA_ENCIPHERMENT = 8, LP_KEY_USAGE_KEY_AGREEMENT = 16, LP_KEY_USAGE_KEY_CERT_SIGN = 32,
+    LP_KEY_USAGE_CRL_SIGN = 64, LP_KEY_USAGE_ENCIPHER_ONLY = 128, LP_KEY_USAGE_DECIPHER_ONLY = 256
+};
+enum { LP_QC_ESIGN = 1, LP_QC_ESEAL = 2, LP_QC_WEB = 4 };  /* qualified certificate types                 */
+typedef enum lp_certificate_profile {
+    LP_CERT_PROFILE_NONE = 0,
+    LP_CERT_PROFILE_PUBLIC_EMPLOYEE,      /* Spanish public sector: public employee                         */
+    LP_CERT_PROFILE_SEAL,                 /* an electronic seal (Spanish public sector, or QC type eseal)   */
+    LP_CERT_PROFILE_WEBSITE               /* a website or electronic office                                  */
+} lp_certificate_profile;
+
+/* Strings live as long as the certificate; "" when absent. */
+typedef struct lp_certificate_info {
+    uint32_t size;
+    const char* subject;             /* RFC 4514: "CN=..., O=..., C=..."                                      */
+    const char* issuer;
+    const char* common_name;
+    const char* issuer_common_name;
+    const char* given_name;
+    const char* surnames;
+    const char* tax_id;              /* the holder's tax or personal number (a Spanish NIF/NIE, for example), */
+                                     /* without its "IDCES-" style prefix                                    */
+    const char* organization;
+    const char* organization_id;     /* the organisation's identifier, without its "VATES-" style prefix     */
+    const char* email;
+    const char* serial;              /* hexadecimal                                                           */
+    int64_t not_before, not_after;   /* seconds since 1970 UTC                                                */
+    int has_key_usage;
+    uint32_t key_usage;              /* LP_KEY_USAGE_* bits                                                   */
+    int is_ca;
+    int self_signed;
+    int key_type;                    /* LP_SIGN_RSA or LP_SIGN_ECDSA; -1 for other keys                       */
+    int key_bits;                    /* RSA modulus or EC curve size; 0 when not known                        */
+    int qualified;                   /* a qualified certificate (EU)                                          */
+    int qscd;                        /* its key is on a qualified signature creation device                    */
+    uint32_t qc_types;               /* LP_QC_* bits                                                          */
+    lp_certificate_profile profile;
+} lp_certificate_info;
+
+/* A certificate from its DER, or PEM ("-----BEGIN CERTIFICATE-----"). */
+LP_API lp_status lp_certificate_open(const void* data, size_t size, lp_certificate** out);
+LP_API void lp_certificate_close(lp_certificate* cert);
+LP_API void lp_certificate_info_init(lp_certificate_info* info);
+LP_API lp_status lp_certificate_get_info(const lp_certificate* cert, lp_certificate_info* out);
 
 /* ---- revisions -------------------------------------------------------------------------------------- */
 

@@ -1328,6 +1328,10 @@ JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
             pack_double(&p, w.x1);
             pack_double(&p, w.y1);
         }
+        pack_int(&p, x.timestamped != 0);
+        pack_int(&p, x.digest);
+        pack_int(&p, x.value);
+        pack_int(&p, x.signing_certificate);
     }
     if (s != LP_OK) {
         pack_free(&p);
@@ -2044,6 +2048,492 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
     lp_status s = lp_document_save_fd(PTR(lp_document, h), (int)fd, append ? LP_SAVE_APPEND : 0u);
     (void)cls;
     if (s != LP_OK) throw_status(env, s);
+}
+
+/* Signing in two steps. */
+JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
+                                jint key_type, jint digest, jbyteArray field, jint page, jfloatArray rect,
+                                jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve,
+                                jint policy, jint certify, jbyteArray text, jfloatArray look, jbyteArray font,
+                                jbyteArray image_rgba, jintArray image_dims, jbyteArray image_jpeg, jintArray ints,
+                                jintArray pages, jbyteArray tsa_policy) {
+    /* look: font size, red, green, blue; ints: rotation, UTC offset, mask tax ids, new page, page count
+       (-1: every page; otherwise the length of pages); image_dims: width, height, stride */
+    lp_sign_options o;
+    lp_image_stamp st;
+    float lk[4] = {0, 0, 0, 0};
+    jint in[5] = {0, 0, 0, 0, 0};
+    jint dm[3] = {0, 0, 0};
+    void *fontBytes = NULL, *img = NULL;
+    jint* pg = NULL;
+    jsize fontLen = font ? (*env)->GetArrayLength(env, font) : 0;
+    jbyteArray imgData = image_jpeg ? image_jpeg : image_rgba;
+    jsize imgLen = imgData ? (*env)->GetArrayLength(env, imgData) : 0;
+    jsize pageLen = pages ? (*env)->GetArrayLength(env, pages) : 0;
+    char* t = NULL;
+    char* tp = NULL;
+    lp_sign_session* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    int failed = 0;
+    jsize i, n = chain ? (*env)->GetArrayLength(env, chain) : 0;
+    jsize cn = (*env)->GetArrayLength(env, certificate);
+    void* cert = malloc((size_t)cn + 1);
+    void** certs = (void**)calloc((size_t)n + 1, sizeof(void*));
+    size_t* sizes = (size_t*)calloc((size_t)n + 1, sizeof(size_t));
+    char* f = cstring(env, field, &failed);
+    char* r = failed ? NULL : cstring(env, reason, &failed);
+    char* l = failed ? NULL : cstring(env, location, &failed);
+    char* c = failed ? NULL : cstring(env, contact, &failed);
+    (void)cls;
+    if (!failed) t = cstring(env, text, &failed);
+    if (!failed) tp = cstring(env, tsa_policy, &failed);
+    if (failed || !cert || !certs || !sizes) goto done;
+    if (look && (*env)->GetArrayLength(env, look) == 4) (*env)->GetFloatArrayRegion(env, look, 0, 4, lk);
+    if (ints && (*env)->GetArrayLength(env, ints) == 5) (*env)->GetIntArrayRegion(env, ints, 0, 5, in);
+    if (image_dims && (*env)->GetArrayLength(env, image_dims) == 3) (*env)->GetIntArrayRegion(env, image_dims, 0, 3, dm);
+    if (font) {
+        if (!(fontBytes = malloc((size_t)fontLen + 1))) goto done;
+        (*env)->GetByteArrayRegion(env, font, 0, fontLen, (jbyte*)fontBytes);
+    }
+    if (imgData) {
+        if (!image_jpeg && (dm[0] < 1 || dm[1] < 1 || dm[2] < 0 ||
+                            (jlong)dm[2] * (dm[1] - 1) + (jlong)dm[0] * 4 > (jlong)imgLen)) {
+            s = LP_ERR_ARGUMENT;
+            goto done;
+        }
+        if (!(img = malloc((size_t)imgLen + 1))) goto done;
+        (*env)->GetByteArrayRegion(env, imgData, 0, imgLen, (jbyte*)img);
+    }
+    if (pages) {
+        if (!(pg = (jint*)malloc(((size_t)pageLen + 1) * sizeof(jint)))) goto done;
+        (*env)->GetIntArrayRegion(env, pages, 0, pageLen, pg);
+    }
+    (*env)->GetByteArrayRegion(env, certificate, 0, cn, (jbyte*)cert);
+    for (i = 0; i < n; ++i) {
+        jbyteArray a = (jbyteArray)(*env)->GetObjectArrayElement(env, chain, i);
+        jsize an = a ? (*env)->GetArrayLength(env, a) : 0;
+        certs[i] = malloc((size_t)an + 1);
+        if (!certs[i]) goto done;
+        if (a) (*env)->GetByteArrayRegion(env, a, 0, an, (jbyte*)certs[i]);
+        sizes[i] = (size_t)an;
+        if (a) (*env)->DeleteLocalRef(env, a);
+    }
+    lp_sign_options_init(&o);
+    o.certificate = cert;
+    o.certificate_size = (size_t)cn;
+    o.chain = (const void* const*)certs;
+    o.chain_sizes = sizes;
+    o.chain_count = (int)n;
+    o.key_type = key_type;
+    o.digest = digest;
+    o.field = f;
+    o.page = page;
+    if (rect && (*env)->GetArrayLength(env, rect) == 4) (*env)->GetFloatArrayRegion(env, rect, 0, 4, o.rect);
+    o.reason = r;
+    o.location = l;
+    o.contact_info = c;
+    o.time = (int64_t)time;
+    o.reserve = reserve > 0 ? (size_t)reserve : 0;
+    o.policy = policy;
+    o.certify = certify;
+    o.text = t;
+    o.font_size = lk[0];
+    o.text_color[0] = lk[1], o.text_color[1] = lk[2], o.text_color[2] = lk[3];
+    o.font = fontBytes;
+    o.font_bytes = (size_t)fontLen;
+    if (img) {
+        lp_image_stamp_init(&st);
+        if (image_jpeg) {
+            st.jpeg = img, st.jpeg_size = (size_t)imgLen;
+        } else {
+            st.rgba = (const uint8_t*)img, st.width = dm[0], st.height = dm[1], st.stride = (size_t)dm[2];
+        }
+        o.image = &st;
+    }
+    o.rotation = in[0];
+    o.utc_offset = in[1];
+    o.mask_tax_ids = in[2];
+    o.new_page = in[3];
+    o.page_count = in[4] < 0 ? -1 : (pg ? (int)pageLen : 0);
+    o.pages = (const int*)pg;
+    o.tsa_policy = tp;
+    s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
+done:
+    free(t);
+    free(tp);
+    free(fontBytes);
+    free(img);
+    free(pg);
+    if (certs)
+        for (i = 0; i < n; ++i) free(certs[i]);
+    free(certs);
+    free(sizes);
+    free(cert);
+    free(f);
+    free(r);
+    free(l);
+    free(c);
+    if (failed) return 0;
+    if (s == LP_ERR_MEMORY && !out) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jbyteArray FN(signSessionData)(JNIEnv* env, jclass cls, jlong h, jint what) {
+    int64_t n = lp_sign_session_data(PTR(lp_sign_session, h), what, NULL, 0);
+    char* b;
+    jbyteArray a;
+    (void)cls;
+    if (n < 0) return NULL;
+    b = (char*)malloc((size_t)n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_sign_session_data(PTR(lp_sign_session, h), what, b, (size_t)n);
+    a = bytes_of(env, b, (size_t)n);
+    free(b);
+    return a;
+}
+
+JNIEXPORT jlong FN(signSessionLoad)(JNIEnv* env, jclass cls, jbyteArray data) {
+    jsize n = (*env)->GetArrayLength(env, data);
+    lp_sign_session* out = NULL;
+    lp_status s;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte*)b);
+    s = lp_sign_session_load(b, (size_t)n, &out);
+    free(b);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(signSessionSetSignature)(JNIEnv* env, jclass cls, jlong h, jbyteArray value, jboolean raw) {
+    jsize n = (*env)->GetArrayLength(env, value);
+    lp_status s;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return;
+    }
+    (*env)->GetByteArrayRegion(env, value, 0, n, (jbyte*)b);
+    s = lp_sign_session_set_signature(PTR(lp_sign_session, h), b, (size_t)n, raw ? LP_SIGN_ECDSA_RAW : 0u);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* Copies a Java byte array into a new buffer (one byte more); NULL after an exception. */
+static void* copy_bytes(JNIEnv* env, jbyteArray a, jsize* n) {
+    void* b;
+    *n = (*env)->GetArrayLength(env, a);
+    b = malloc((size_t)*n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, a, 0, *n, (jbyte*)b);
+    return b;
+}
+
+JNIEXPORT void FN(signSessionSetTimestamp)(JNIEnv* env, jclass cls, jlong h, jbyteArray reply) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, reply, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_sign_session_set_timestamp(PTR(lp_sign_session, h), b, (size_t)n);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlong FN(timestampPrepare)(JNIEnv* env, jclass cls, jlong doc, jbyteArray field, jint digest, jlong reserve,
+                                     jbyteArray policy) {
+    lp_timestamp_options o;
+    lp_sign_session* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    int failed = 0;
+    char* f = cstring(env, field, &failed);
+    char* p = failed ? NULL : cstring(env, policy, &failed);
+    (void)cls;
+    if (!failed) {
+        lp_timestamp_options_init(&o);
+        o.field = f;
+        o.digest = digest;
+        o.reserve = reserve > 0 ? (size_t)reserve : 0;
+        o.policy = p;
+        s = lp_document_timestamp_prepare(PTR(lp_document, doc), &o, &out);
+    }
+    free(f);
+    free(p);
+    if (failed) return 0;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+/* ---- validation data ---------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(validationBegin)(JNIEnv* env, jclass cls, jlong doc) {
+    lp_validation* out = NULL;
+    lp_status s = lp_document_validation_begin(PTR(lp_document, doc), &out);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(validationClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_validation_close(PTR(lp_validation, h));
+}
+
+JNIEXPORT jobjectArray FN(validationCertificates)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_validation* v = PTR(lp_validation, h);
+    int i, n = lp_validation_certificate_count(v);
+    jclass bc = (*env)->FindClass(env, "[B");
+    jobjectArray out;
+    (void)cls;
+    if (!bc) return NULL;
+    out = (*env)->NewObjectArray(env, n, bc, NULL);
+    for (i = 0; out && i < n; ++i) {
+        int64_t len = lp_validation_certificate(v, i, NULL, 0);
+        size_t m = (size_t)(len > 0 ? len : 0);
+        char* b = (char*)malloc(m + 1);
+        jbyteArray a;
+        if (!b) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+        lp_validation_certificate(v, i, b, m);
+        a = bytes_of(env, b, m);
+        free(b);
+        if (!a) return NULL;
+        (*env)->SetObjectArrayElement(env, out, i, a);
+        (*env)->DeleteLocalRef(env, a);
+    }
+    return out;
+}
+
+JNIEXPORT jint FN(validationNeedCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_validation_need_count(PTR(lp_validation, h));
+}
+
+/* kind, certificate, then subject, OCSP URL, CRL URL and issuer URL. */
+JNIEXPORT jobject FN(validationNeed)(JNIEnv* env, jclass cls, jlong h, jint i) {
+    lp_validation_need n;
+    pack p;
+    lp_status s;
+    (void)cls;
+    lp_validation_need_init(&n);
+    s = lp_validation_get_need(PTR(lp_validation, h), i, &n);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n.kind);
+    pack_int(&p, n.certificate);
+    pack_string(&p, n.subject);
+    pack_string(&p, n.ocsp_url);
+    pack_string(&p, n.crl_url);
+    pack_string(&p, n.issuer_url);
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT jbyteArray FN(validationRequest)(JNIEnv* env, jclass cls, jlong h, jint i) {
+    int64_t n = lp_validation_request(PTR(lp_validation, h), i, NULL, 0);
+    char* b;
+    jbyteArray a;
+    (void)cls;
+    if (n < 0) return NULL;
+    b = (char*)malloc((size_t)n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_validation_request(PTR(lp_validation, h), i, b, (size_t)n);
+    a = bytes_of(env, b, (size_t)n);
+    free(b);
+    return a;
+}
+
+JNIEXPORT void FN(validationAdd)(JNIEnv* env, jclass cls, jlong h, jbyteArray data) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, data, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_validation_add(PTR(lp_validation, h), b, (size_t)n);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(validationApply)(JNIEnv* env, jclass cls, jlong h, jlong doc) {
+    lp_status s = lp_validation_apply(PTR(lp_validation, h), PTR(lp_document, doc));
+    (void)cls;
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(signSessionWrite)(JNIEnv* env, jclass cls, jlong h, jlong doc, jbyteArray path) {
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    (void)cls;
+    if (failed) return;
+    s = lp_sign_session_write(PTR(lp_sign_session, h), PTR(lp_document, doc), p);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(signSessionClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_sign_session_close(PTR(lp_sign_session, h));
+}
+
+/* The certificates of each signature, in the order of lp_signatures_get, each signature's list ended by a null. */
+JNIEXPORT jobjectArray FN(documentSignatureCertificates)(JNIEnv* env, jclass cls, jlong h) {
+    lp_signatures* sg = NULL;
+    lp_status s = lp_document_signatures(PTR(lp_document, h), &sg);
+    jclass bytes;
+    jobjectArray out;
+    int i, k, n, total = 0, at = 0;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    n = lp_signatures_count(sg);
+    for (i = 0; i < n; ++i, ++total)
+        for (k = 0; lp_signatures_certificate(sg, i, k, NULL, 0) >= 0; ++k) ++total;
+    bytes = (*env)->FindClass(env, "[B");
+    out = bytes ? (*env)->NewObjectArray(env, total, bytes, NULL) : NULL;
+    for (i = 0; out && i < n; ++i, ++at) {
+        int64_t len;
+        for (k = 0; (len = lp_signatures_certificate(sg, i, k, NULL, 0)) >= 0; ++k) {
+            char* b = (char*)malloc((size_t)len + 1);
+            jbyteArray a;
+            if (!b) {
+                throw_message(env, LP_ERR_MEMORY, "out of memory");
+                lp_signatures_close(sg);
+                return NULL;
+            }
+            lp_signatures_certificate(sg, i, k, b, (size_t)len);
+            a = bytes_of(env, b, (size_t)len);
+            free(b);
+            (*env)->SetObjectArrayElement(env, out, at++, a);
+            (*env)->DeleteLocalRef(env, a);
+        }
+    }
+    lp_signatures_close(sg);
+    return out;
+}
+
+JNIEXPORT jintArray FN(signCheck)(JNIEnv* env, jclass cls, jlong h) {
+    lp_sign_check c;
+    jint v[16];
+    jintArray a;
+    lp_status s;
+    (void)cls;
+    lp_sign_check_init(&c);
+    s = lp_document_sign_check(PTR(lp_document, h), &c);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = c.certified;
+    v[1] = c.may_sign;
+    v[2] = c.may_certify;
+    v[3] = c.signed_count;
+    v[4] = c.digest_mismatches;
+    v[5] = c.first_digest_mismatch;
+    v[6] = c.unchecked;
+    v[7] = c.not_allowed;
+    v[8] = c.first_not_allowed;
+    v[9] = c.content_changed;
+    v[10] = c.first_content_changed;
+    v[11] = c.uncovered;
+    v[12] = c.first_uncovered;
+    v[13] = c.value_failures;
+    v[14] = c.first_value_failure;
+    v[15] = c.values_unchecked;
+    a = (*env)->NewIntArray(env, 16);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 16, v);
+    return a;
+}
+
+JNIEXPORT jobject FN(certificateInfo)(JNIEnv* env, jclass cls, jbyteArray data) {
+    jsize n = (*env)->GetArrayLength(env, data);
+    lp_certificate* c = NULL;
+    lp_certificate_info i;
+    lp_status s;
+    pack p;
+    jobject r;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte*)b);
+    s = lp_certificate_open(b, (size_t)n, &c);
+    free(b);
+    lp_certificate_info_init(&i);
+    if (s == LP_OK) s = lp_certificate_get_info(c, &i);
+    if (s != LP_OK) {
+        lp_certificate_close(c);
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_string(&p, i.subject);
+    pack_string(&p, i.issuer);
+    pack_string(&p, i.common_name);
+    pack_string(&p, i.issuer_common_name);
+    pack_string(&p, i.given_name);
+    pack_string(&p, i.surnames);
+    pack_string(&p, i.tax_id);
+    pack_string(&p, i.organization);
+    pack_string(&p, i.organization_id);
+    pack_string(&p, i.email);
+    pack_string(&p, i.serial);
+    pack_long(&p, i.not_before);
+    pack_long(&p, i.not_after);
+    pack_int(&p, i.has_key_usage != 0);
+    pack_int(&p, (int32_t)i.key_usage);
+    pack_int(&p, i.is_ca != 0);
+    pack_int(&p, i.self_signed != 0);
+    pack_int(&p, i.key_type);
+    pack_int(&p, i.key_bits);
+    pack_int(&p, i.qualified != 0);
+    pack_int(&p, i.qscd != 0);
+    pack_int(&p, (int32_t)i.qc_types);
+    pack_int(&p, i.profile);
+    r = pack_finish(env, &p);
+    lp_certificate_close(c);
+    return r;
 }
 
 JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray path, jboolean decrypt) {
@@ -3633,14 +4123,14 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 }
 
 /* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x,
-   dither_y, night_images, scan_bold and overprint. */
+   dither_y, night_images, scan_bold, overprint and glyphs. */
 static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
                       jlong layers, jlong display) {
-    jint v[11];
+    jint v[12];
     lp_render_params_init(p);
     p->background = (uint32_t)background;
     p->thin_lines = thin_lines ? 1 : 0;
-    (*env)->GetIntArrayRegion(env, look, 0, 11, v);
+    (*env)->GetIntArrayRegion(env, look, 0, 12, v);
     p->look = (uint32_t)v[0];
     p->paper = (uint32_t)v[1];
     p->text_darken = v[2];
@@ -3652,6 +4142,7 @@ static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolea
     p->night_images = v[8];
     p->scan_bold = v[9];
     p->overprint = v[10];
+    p->glyphs = v[11];
     p->layers = PTR(const lp_layers, layers);
     p->display = PTR(const lp_display_profile, display);
 }

@@ -13,6 +13,8 @@
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "nav/structure.h"
+#include "scan/clean.h"
+#include "scan/textlines.h"
 #include "text/chunk.h"
 #include "text/layout.h"
 #include "text/text.h"
@@ -101,6 +103,9 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             (void)tp.hit(10, 10, 5);
             size_t f, k;
             (void)tp.search(U"e a", SearchOptions{}, 0, f, k);
+            SearchOptions whole;
+            whole.wholeWord = true;
+            (void)tp.search(U"abc", whole, tp.chars().size() / 4, f, k);  // letter-spaced words too
             (void)tp.utf8(0, 64);
             size_t at = 0, len = 0;
             (void)tp.snippet(tp.chars().size() / 2, 3, 20, at, len);
@@ -128,6 +133,24 @@ void renderPages(Document& doc, size_t maxPages, int width) {
         ro.threads = 1;
         ro.thinFull = (i & 1) == 0;
         rasterize(pd, vp, px.data(), ro, nullptr, &ix);
+        {   // fast glyphs, twice: drawn into a small cache, then from it
+            GlyphCache cache(64 * 1024);
+            RasterOptions rf = ro;
+            rf.glyphPhase = GlyphPhase::kQuarter;
+            rf.glyphCache = &cache;
+            std::vector<uint32_t> fx(px.size(), 0xffffffffu);
+            rasterize(pd, vp, fx.data(), rf, nullptr, &ix);
+            rf.bandH = 8;
+            rasterize(pd, vp, fx.data(), rf, nullptr, &ix);
+        }
+        {   // the text lines and skew of the page as drawn, as for a scan
+            std::vector<uint8_t> grey(px.size());
+            for (size_t k = 0; k < px.size(); ++k)
+                grey[k] = uint8_t(((px[k] & 0xff) * 77 + (px[k] >> 8 & 0xff) * 150 + (px[k] >> 16 & 0xff) * 29) >> 8);
+            scan::TextLines tl;
+            scan::findTextLines(grey.data(), vp.w, vp.h, size_t(vp.w), tl);
+            (void)scan::skewOf(grey.data(), vp.w, vp.h, size_t(vp.w));
+        }
         if (i == 0) {  // the same page in night mode with darker text, then levels and dither
             ColorLook look;
             look.night = true;

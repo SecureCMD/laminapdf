@@ -317,6 +317,15 @@ public enum NightImages: Int, Sendable {
     case keep = 2
 }
 
+/// Precision or speed in drawing text.
+public enum Glyphs: Int, Sendable {
+    /// Every glyph drawn at its exact position.
+    case exact = 0
+    /// Glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph drawn once is reused
+    /// wherever it appears again, by this and later renders of the context: faster on text-heavy pages.
+    case fast = 1
+}
+
 /// When overprint is simulated: inks set to overprint mixed with those below them, as on press. Pages that set
 /// no overprint look the same either way.
 public enum Overprint: Int, Sendable {
@@ -352,10 +361,11 @@ public struct RenderLook: Sendable, Equatable {
     /// on the dark page keeps its weight.
     public var scanBold: Int
     public var overprint: Overprint
+    public var glyphs: Glyphs
 
     public init(look: Look = [], paper: UInt32 = 0xFF_FFFF, textDarken: Int = 0, contrast: Int = 0, levels: Int = 0,
                 dither: Dither = .ordered, ditherX: Int = 0, ditherY: Int = 0, nightImages: NightImages = .auto,
-                scanBold: Int = 50, overprint: Overprint = .auto) {
+                scanBold: Int = 50, overprint: Overprint = .auto, glyphs: Glyphs = .exact) {
         self.look = look
         self.paper = paper
         self.textDarken = textDarken
@@ -367,6 +377,7 @@ public struct RenderLook: Sendable, Equatable {
         self.nightImages = nightImages
         self.scanBold = scanBold
         self.overprint = overprint
+        self.glyphs = glyphs
     }
 
     func apply(to p: inout lp_render_params) throws {
@@ -381,6 +392,7 @@ public struct RenderLook: Sendable, Equatable {
         p.night_images = Int32(nightImages.rawValue)
         p.scan_bold = try cInt(scanBold, "scanBold")
         p.overprint = Int32(overprint.rawValue)
+        p.glyphs = Int32(glyphs.rawValue)
     }
 }
 
@@ -1013,10 +1025,29 @@ public struct Signature: Sendable, Equatable {
     public var changes: SignatureChanges
     public var verdict: SignatureVerdict
     public var widgets: [SignatureWidget]
+    /// The certificates the signature embeds, DER, the signer's first (see `CertificateInfo`).
+    public var certificates: [Data] = []
+    /// Its CMS holds a signature time-stamp (PAdES B-T).
+    public var timestamped: Bool = false
+    /// The bytes its byte range covers still have the digest it signed.
+    public var digest: CheckResult = .notDone
+    /// Its value verifies with the public key of the signer's certificate (RSA PKCS#1 v1.5, RSA-PSS, ECDSA
+    /// P-256/P-384/P-521). Whether that certificate is trusted is not checked.
+    public var value: CheckResult = .notDone
+    /// The signing-certificate attribute names that certificate; `.notDone` when the signature has none.
+    public var signingCertificate: CheckResult = .notDone
 }
 
-/// The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
-/// Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+/// The outcome of a check of a signature.
+public enum CheckResult: Int, Sendable {
+    /// What the check needs is missing, or uses an algorithm not handled.
+    case notDone = 0
+    case passed
+    case failed
+}
+
+/// The document's digital signatures: their data, and whether each one's digest and value still hold (not
+/// whether its certificate is trusted, in force or revoked). Signatures come from the form's signature fields, from signature widgets on pages that the form does not
 /// list, and from the catalog's /Perms. They are ordered by the revision they sign; unsigned fields come last.
 public struct SignatureReport: Sendable, Equatable {
     /// Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.

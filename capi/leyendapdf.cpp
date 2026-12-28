@@ -62,6 +62,14 @@
 #include "display_profile.h"
 #include "raster/raster.h"
 #include "raster/looks.h"
+#include "sign/cms.h"
+#include "sign/der.h"
+#include "sign/x509.h"
+#include "sign/appearance.h"
+#include "sign/certinfo.h"
+#include "sign/ocsp.h"
+#include "sign/tsp.h"
+#include "font/subset.h"
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
@@ -121,6 +129,7 @@ struct lp_context {
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
     std::unique_ptr<leyenda::capi::DiskCache> disk;
+    leyenda::GlyphCache glyphs;  // drawn glyphs, shared by every render of the context
 };
 
 namespace {
@@ -366,6 +375,7 @@ struct lp_form {
 
 struct lp_signatures {
     SignatureReport r;
+    std::vector<SignatureCheck> checks;  // per signature; empty when the bytes could not be read
 };
 
 struct lp_revisions {
@@ -1180,6 +1190,7 @@ void lp_context_trim(lp_context* ctx, size_t target) {
             d->fonts->trim(target);
             docRelease(d);
         }
+        ctx->glyphs.clear();
     } catch (...) {
     }
 }
@@ -1727,6 +1738,24 @@ void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
     m[0] = v.a, m[1] = v.b, m[2] = v.c, m[3] = v.d, m[4] = v.e, m[5] = v.f;
 }
 
+void lp_fit_matrix_size(const lp_page_box* b, int width, int height, double m[6]) {
+    if (!b || !m || width <= 0 || height <= 0) return;
+    const double x0 = std::min(b->x0, b->x1), x1 = std::max(b->x0, b->x1);
+    const double y0 = std::min(b->y0, b->y1), y1 = std::max(b->y0, b->y1);
+    const double pw = std::max(1e-9, x1 - x0), ph = std::max(1e-9, y1 - y0);
+    const int rot = ((b->rotate % 360) + 360) % 360;
+    const bool side = rot == 90 || rot == 270;
+    const double sx = width / (side ? ph : pw), sy = height / (side ? pw : ph);
+    double v[6];
+    switch (rot) {
+        case 90: v[0] = 0, v[1] = sy, v[2] = sx, v[3] = 0, v[4] = -y0 * sx, v[5] = -x0 * sy; break;
+        case 180: v[0] = -sx, v[1] = 0, v[2] = 0, v[3] = sy, v[4] = x1 * sx, v[5] = -y0 * sy; break;
+        case 270: v[0] = 0, v[1] = -sy, v[2] = -sx, v[3] = 0, v[4] = y1 * sx, v[5] = x1 * sy; break;
+        default: v[0] = sx, v[1] = 0, v[2] = 0, v[3] = -sy, v[4] = -x0 * sx, v[5] = y1 * sy; break;
+    }
+    std::memcpy(m, v, sizeof v);
+}
+
 int lp_region_matrix(const lp_page_box* b, double x0, double y0, double x1, double y1, int width, double m[6]) {
     if (!b || !m || width <= 0) return 0;
     if (x0 > x1) std::swap(x0, x1);
@@ -2062,12 +2091,15 @@ void lp_scan_crop_options_init(lp_scan_crop_options* o) {
 extern "C++" {
 namespace {
 
-// The content box of a page in page units (crop box when none, flagged by 'found'), without the margin.
-lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, double out[4], bool& found) {
+// The content box of a page in page units (crop box when none, flagged by 'found'), without the margin; and in
+// 'limit' how far a margin may reach (the crop box, or short of a punch hole or border level with the content).
+lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, double out[4], bool& found,
+                        double limit[4]) {
     lp_page_box b;
     lp_page_box_init(&b);
     if (lp_page_get_box(page, &b) != LP_OK) return fail(LP_ERR_ARGUMENT, "no page box");
     out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    limit[0] = b.x0, limit[1] = b.y0, limit[2] = b.x1, limit[3] = b.y1;
     found = false;
     if (!isScan(page)) {
         lp_content_box_options co;
@@ -2098,21 +2130,30 @@ lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, doub
     leyenda::scan::cleanBW(px.data(), w, h, w, 0, r, bw.data(), w);
     std::vector<unsigned char> ink(px.size());
     for (size_t i = 0; i < px.size(); ++i) ink[i] = (bw[i] & 0xff) == 0;
-    int box[4];
-    if (!leyenda::scan::scanContent(ink.data(), w, h, r, o->min_size, box)) return LP_OK;
+    int box[4], lim[4];
+    if (!leyenda::scan::scanContent(ink.data(), w, h, r, o->min_size, box, lim)) return LP_OK;
     // pixels back to page units: the box of the mapped corners
     const double det = m[0] * m[3] - m[1] * m[2];
     if (!(std::fabs(det) > 0)) return LP_OK;
     const double ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
-    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
-    for (int k = 0; k < 4; ++k) {
-        const double X = (k & 1 ? box[2] : box[0]) - m[4], Y = (k & 2 ? box[3] : box[1]) - m[5];
-        const double u = ia * X + ic * Y, v = ib * X + id * Y;
-        x0 = std::min(x0, u), y0 = std::min(y0, v), x1 = std::max(x1, u), y1 = std::max(y1, v);
-    }
-    out[0] = std::max(b.x0, x0), out[1] = std::max(b.y0, y0), out[2] = std::min(b.x1, x1), out[3] = std::min(b.y1, y1);
+    auto toPage = [&](const int* p, double* q) {
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (int k = 0; k < 4; ++k) {
+            const double X = (k & 1 ? p[2] : p[0]) - m[4], Y = (k & 2 ? p[3] : p[1]) - m[5];
+            const double u = ia * X + ic * Y, v = ib * X + id * Y;
+            x0 = std::min(x0, u), y0 = std::min(y0, v), x1 = std::max(x1, u), y1 = std::max(y1, v);
+        }
+        q[0] = std::max(b.x0, x0), q[1] = std::max(b.y0, y0), q[2] = std::min(b.x1, x1), q[3] = std::min(b.y1, y1);
+    };
+    toPage(box, out);
     found = out[2] > out[0] && out[3] > out[1];
-    if (!found) out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    if (!found) {
+        out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+        return LP_OK;
+    }
+    toPage(lim, limit);
+    limit[0] = std::min(limit[0], out[0]), limit[1] = std::min(limit[1], out[1]);
+    limit[2] = std::max(limit[2], out[2]), limit[3] = std::max(limit[3], out[3]);
     return LP_OK;
 }
 
@@ -2132,11 +2173,11 @@ lp_status lp_page_scan_crop(const lp_page* page, const lp_scan_crop_options* o, 
     if (!scanCropValid(o)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0, min_size and margin >= 0");
     LP_GUARD_BEGIN
     bool found = false;
-    if (lp_status st = scanContentOf(page, o, out, found); st != LP_OK) return st;
+    double lim[4];
+    if (lp_status st = scanContentOf(page, o, out, found, lim); st != LP_OK) return st;
     if (found) {
-        const double* bx = page->pd.box;
-        out[0] = std::max(bx[0], out[0] - o->margin), out[1] = std::max(bx[1], out[1] - o->margin);
-        out[2] = std::min(bx[2], out[2] + o->margin), out[3] = std::min(bx[3], out[3] + o->margin);
+        out[0] = std::max(lim[0], out[0] - o->margin), out[1] = std::max(lim[1], out[1] - o->margin);
+        out[2] = std::min(lim[2], out[2] + o->margin), out[3] = std::min(lim[3], out[3] + o->margin);
     }
     return LP_OK;
     LP_GUARD_END
@@ -2153,7 +2194,7 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
     d->doc->completePages();
     if (size_t(first) + size_t(count) > d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page range out of range");
     struct One {
-        double c[4], box[4];
+        double c[4], box[4], lim[4];
         bool found;
     };
     std::vector<One> pages(static_cast<size_t>(count));
@@ -2167,7 +2208,7 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
         if (lp_status st = lp_page_load(d, first + i, &lo, &pg); st != LP_OK) return st;
         std::unique_ptr<lp_page, void (*)(lp_page*)> hold(pg, lp_page_close);
         One& p = pages[size_t(i)];
-        if (lp_status st = scanContentOf(pg, o, p.c, p.found); st != LP_OK) return st;
+        if (lp_status st = scanContentOf(pg, o, p.c, p.found, p.lim); st != LP_OK) return st;
         std::copy(pg->pd.box, pg->pd.box + 4, p.box);
         if (p.found) cw = std::max(cw, p.c[2] - p.c[0]), ch = std::max(ch, p.c[3] - p.c[1]);
     }
@@ -2183,6 +2224,11 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
         double x0 = 0.5 * (p.c[0] + p.c[2]) - 0.5 * W, y1 = p.c[3] + o->margin;
         x0 = std::min(x0, p.box[2] - W), x0 = std::max(x0, p.box[0]);
         y1 = std::max(y1, p.box[1] + H), y1 = std::min(y1, p.box[3]);
+        // moved off a punch hole or border level with the content, where the box fits beside it
+        if (x0 < p.lim[0] && p.lim[0] + W <= p.lim[2]) x0 = p.lim[0];
+        else if (x0 + W > p.lim[2] && p.lim[2] - W >= p.lim[0]) x0 = p.lim[2] - W;
+        if (y1 > p.lim[3] && p.lim[3] - H >= p.lim[1]) y1 = p.lim[3];
+        else if (y1 - H < p.lim[1] && p.lim[1] + H <= p.lim[3]) y1 = p.lim[1] + H;
         r[0] = x0, r[2] = std::min(p.box[2], x0 + W), r[3] = y1, r[1] = std::max(p.box[1], y1 - H);
     }
     return LP_OK;
@@ -2210,6 +2256,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
     if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
     if (p->jpx_decode != LP_JPX_DECODE_AUTO && p->jpx_decode != LP_JPX_DECODE_STRICT) return fail(LP_ERR_ARGUMENT, "unknown jpx_decode");
+    if (p->glyphs != LP_GLYPHS_EXACT && p->glyphs != LP_GLYPHS_FAST) return fail(LP_ERR_ARGUMENT, "unknown glyphs");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -2309,6 +2356,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
     ro.thinFull = p->thin_lines == 0;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
+    ro.glyphCache = &d->ctx->glyphs;
+    ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;
     ro.stride = int(dst->stride / 4);
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
     std::vector<uint8_t> hidden;
@@ -6224,15 +6273,12 @@ bool writeWhole(lp_document* d, int fd, const std::string& update) {
 }  // namespace
 }  // extern "C++"
 
-lp_status lp_document_save(lp_document* d, const char* path) {
-    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
-    LP_GUARD_BEGIN
-    LP_REQUIRE_WHOLE(d);
-    std::lock_guard<std::mutex> sk(d->saveMu);
-    std::string update;
-    uint64_t xref = 0;
-    bool xs = false;
-    if (lp_status st = buildSave(d, update, xref, xs); st != LP_OK) return st;
+extern "C++" {
+namespace {
+
+// Writes the file with 'update' appended to 'path': appended in place when it is the file the document was
+// opened from (which must not have changed), otherwise the whole file. Called with saveMu held.
+lp_status writeUpdate(lp_document* d, const char* path, const std::string& update) {
     const uint64_t base = d->doc->source().size() + d->tail.size();
 #ifdef _WIN32
     namespace fs = std::filesystem;
@@ -6291,8 +6337,11 @@ lp_status lp_document_save(lp_document* d, const char* path) {
         }
     }
 #endif
-    saved(d, update, xref, xs);
-    // The document now stands for the file written.
+    return LP_OK;
+}
+
+// After a save to 'path': the document stands for the file written.
+void standFor(lp_document* d, const char* path) {
     FileStamp stamp;
     stamp.kind = FileStamp::Path;
     stamp.path = path;
@@ -6302,9 +6351,1106 @@ lp_status lp_document_save(lp_document* d, const char* path) {
 #endif
         d->file = std::move(stamp);
     }
+}
+
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_save(lp_document* d, const char* path) {
+    if (!d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    std::string update;
+    uint64_t xref = 0;
+    bool xs = false;
+    if (lp_status st = buildSave(d, update, xref, xs); st != LP_OK) return st;
+    if (lp_status st = writeUpdate(d, path, update); st != LP_OK) return st;
+    saved(d, update, xref, xs);
+    standFor(d, path);
     return LP_OK;
     LP_GUARD_END
 }
+
+// Signing in two steps: the session prepared, what to sign, the signature value and the file written.
+struct lp_sign_session {
+    crypto::Hash::Algorithm digest = crypto::Hash::Sha256;
+    cms::KeyType key = cms::KeyType::Rsa;
+    uint64_t baseSize = 0;      // bytes of the file the update is appended to
+    std::string update;         // the incremental update, /Contents a run of zeros and /ByteRange filled in
+    uint64_t contentsAt = 0;    // the first hex digit of /Contents in 'update'
+    uint64_t contentsLen = 0;   // its hex digits
+    der::Bytes messageDigest;   // of the byte range
+    der::Bytes signedAttrs;
+    der::Bytes certificate;
+    std::vector<der::Bytes> chain;
+    der::Bytes signature;       // the CMS, once the signature value is set
+    // For a document to stand for the file written: where each object of the update starts in it (but the
+    // cross-reference stream), its newest cross-reference section, the pages of the field's widgets, and
+    // whether the update changes the page tree (a page appended).
+    std::vector<std::pair<uint32_t, uint64_t>> objects;
+    uint64_t xref = 0;
+    bool xrefStream = false;
+    std::vector<int> pages;
+    bool pageTree = false;
+    // Time-stamps: a document time-stamp's session (no signer: its "signature" is the token), the policy and the
+    // nonce of the request.
+    bool docTimestamp = false;
+    std::string tsaPolicy;
+    der::Bytes nonce;
+};
+
+extern "C++" {
+namespace {
+
+constexpr int64_t kRangePlaceholder = 9999999999;  // as wide as any offset written in its place
+constexpr size_t kMaxSignPages = 16384;            // pages with a widget of one signature
+constexpr char kSessionMagic[8] = {'L', 'P', 'S', 'I', 'G', 'N', 2, '\n'};
+
+bool signDigest(int v, crypto::Hash::Algorithm& a) {
+    switch (v) {
+        case LP_SIGN_SHA256: a = crypto::Hash::Sha256; return true;
+        case LP_SIGN_SHA384: a = crypto::Hash::Sha384; return true;
+        case LP_SIGN_SHA512: a = crypto::Hash::Sha512; return true;
+        default: return false;
+    }
+}
+
+std::string pdfDateOf(int64_t t) {
+    int y, mo, d, h, mi, s;
+    der::civilFromSeconds(t, y, mo, d, h, mi, s);
+    char b[64];
+    std::snprintf(b, sizeof b, "D:%04d%02d%02d%02d%02d%02dZ", std::clamp(y, 0, 9999), mo, d, h, mi, s);
+    return b;
+}
+
+// The digest of the file prepared: the document's bytes and the update, without /Contents' value.
+der::Bytes rangeDigest(lp_document* d, const lp_sign_session& s) {
+    crypto::Hash h(s.digest);
+    const ByteSource& src = d->doc->source();
+    h.update(src.data(), src.size());
+    h.update(reinterpret_cast<const uint8_t*>(d->tail.data()), d->tail.size());
+    const uint8_t* u = reinterpret_cast<const uint8_t*>(s.update.data());
+    h.update(u, size_t(s.contentsAt - 1));
+    const size_t after = size_t(s.contentsAt + s.contentsLen + 1);
+    h.update(u + after, s.update.size() - after);
+    der::Bytes out(crypto::Hash::size(s.digest));
+    h.finish(out.data());
+    return out;
+}
+
+der::Bytes digestOf(crypto::Hash::Algorithm a, const der::Bytes& b) {
+    crypto::Hash h(a);
+    h.update(b.data(), b.size());
+    der::Bytes out(crypto::Hash::size(a));
+    h.finish(out.data());
+    return out;
+}
+
+void putU64(std::string& o, uint64_t v) {
+    for (int i = 0; i < 8; ++i) o += char(v >> (8 * i) & 0xff);
+}
+
+void putBlob(std::string& o, const void* p, size_t n) {
+    putU64(o, n);
+    o.append(static_cast<const char*>(p), n);
+}
+
+struct SessionReader {
+    const uint8_t* p;
+    const uint8_t* e;
+    bool ok = true;
+    uint64_t u64() {
+        if (e - p < 8) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i);
+        p += 8;
+        return v;
+    }
+    template <class T>
+    void blob(T& out) {
+        const uint64_t n = u64();
+        if (!ok || n > uint64_t(e - p)) {
+            ok = false;
+            return;
+        }
+        out.assign(reinterpret_cast<const typename T::value_type*>(p), reinterpret_cast<const typename T::value_type*>(p + n));
+        p += n;
+    }
+};
+
+std::string serialise(const lp_sign_session& s) {
+    std::string o(kSessionMagic, sizeof kSessionMagic);
+    o += char(s.digest);
+    o += char(s.key);
+    putU64(o, s.baseSize);
+    putU64(o, s.contentsAt);
+    putU64(o, s.contentsLen);
+    putBlob(o, s.update.data(), s.update.size());
+    putBlob(o, s.messageDigest.data(), s.messageDigest.size());
+    putBlob(o, s.signedAttrs.data(), s.signedAttrs.size());
+    putBlob(o, s.certificate.data(), s.certificate.size());
+    putU64(o, s.chain.size());
+    for (const der::Bytes& c : s.chain) putBlob(o, c.data(), c.size());
+    putBlob(o, s.signature.data(), s.signature.size());
+    putU64(o, s.xref);
+    putU64(o, s.xrefStream);
+    putU64(o, s.pages.size());
+    for (int p : s.pages) putU64(o, uint64_t(p));
+    putU64(o, s.pageTree);
+    putU64(o, s.objects.size());
+    for (const auto& [num, at] : s.objects) {
+        putU64(o, num);
+        putU64(o, at);
+    }
+    putU64(o, s.docTimestamp);
+    putBlob(o, s.tsaPolicy.data(), s.tsaPolicy.size());
+    putBlob(o, s.nonce.data(), s.nonce.size());
+    return o;
+}
+
+// A request's nonce: 8 bytes from the system's random source, a positive INTEGER's contents.
+der::Bytes newNonce() {
+    std::random_device rd;
+    der::Bytes n(8);
+    for (size_t i = 0; i < n.size(); i += 4) {
+        const uint32_t v = rd();
+        for (size_t k = 0; k < 4; ++k) n[i + k] = uint8_t(v >> (8 * k));
+    }
+    n[0] = uint8_t((n[0] & 0x7f) | 0x40);  // positive, and no leading zero to strip
+    return n;
+}
+
+// The time-stamp request a session asks for: over the signature value, or for a document time-stamp over
+// the byte range. False when there is nothing to time-stamp yet.
+bool timestampRequest(const lp_sign_session& s, tsp::Request& r) {
+    r.hashAlgorithm = s.digest;
+    r.policy = s.tsaPolicy;
+    r.nonce = s.nonce;
+    r.certReq = true;
+    if (s.docTimestamp) {
+        r.imprint = s.messageDigest;
+        return true;
+    }
+    cms::SignedData sd;
+    if (s.signature.empty() || !cms::parseSignedData(s.signature.data(), s.signature.size(), sd) || sd.signers.empty())
+        return false;
+    r.imprint = digestOf(s.digest, sd.signers[0].signature);
+    return true;
+}
+
+// The session's update is one prepare could have made: /Contents a run of zeros between its delimiters.
+bool consistent(const lp_sign_session& s) {
+    if (s.contentsAt < 1 || s.contentsLen < 2 || s.contentsLen % 2 || s.contentsAt + s.contentsLen + 1 > s.update.size())
+        return false;
+    if (s.update[size_t(s.contentsAt - 1)] != '<' || s.update[size_t(s.contentsAt + s.contentsLen)] != '>') return false;
+    for (size_t i = size_t(s.contentsAt); i < size_t(s.contentsAt + s.contentsLen); ++i)
+        if (s.update[i] != '0') return false;
+    for (const auto& o : s.objects)
+        if (o.first == 0 || o.second >= s.update.size()) return false;
+    return s.messageDigest.size() == crypto::Hash::size(s.digest) && s.signedAttrs.empty() == s.docTimestamp &&
+           s.signature.size() * 2 <= s.contentsLen && s.nonce.size() <= 32 && s.tsaPolicy.size() <= 256;
+}
+
+lp_status checkedCertificate(const void* p, size_t n, der::Bytes& out) {
+    if (!p || !n || n > (size_t(1) << 20)) return fail(LP_ERR_ARGUMENT, "a certificate is missing or over 1 MiB");
+    out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+    if (!x509::parseCertificate(out.data(), out.size())) return fail(LP_ERR_FORMAT, "a certificate cannot be read");
+    return LP_OK;
+}
+
+// The signature dictionary, the field (a new widget on 'page', or the existing one given /V) and the form,
+// set in the document. Called with the edit lock held, in an edit step that is rolled back.
+Obj stampImage(Document& doc, const lp_image_stamp& st, const char*& err);
+
+// What a visible signature shows.
+struct SignLook {
+    std::string text;                 // the template expanded
+    const ttf::Face* face = nullptr;  // the font, embedded as a subset; null: Helvetica
+    std::vector<int> pages;           // the new field's widgets; empty: o->page
+    bool newPage = false;             // a blank page appended for the widget
+};
+
+// The font of the appearances: a Type0 font over the subset of 'face' (Identity-H, glyph ids as codes) with the
+// widths and characters of the glyphs used, or Helvetica.
+Obj appearanceFont(Document& doc, const ttf::Face* face, const std::map<uint16_t, char32_t>& used) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto put = [&](Obj o) {
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, o);
+        return makeRef(n, 0);
+    };
+    auto stream = [&](Dict* dict, const std::string& data, bool flate) {
+        std::string bytes = data;
+        if (flate) {
+            uLongf zn = compressBound(uLong(data.size()));
+            std::string z(zn, '\0');
+            if (compress2(reinterpret_cast<Bytef*>(z.data()), &zn, reinterpret_cast<const Bytef*>(data.data()),
+                          uLong(data.size()), 6) == Z_OK) {
+                z.resize(zn);
+                bytes = z;
+                dictSet(*dict, "Filter", makeName("FlateDecode", mr));
+            }
+        }
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(bytes.size(), 1), 1));
+        std::memcpy(b, bytes.data(), bytes.size());
+        return put(makeStream(dict, b, bytes.size(), mr));
+    };
+    Dict* font = newDict(mr);
+    dictSet(*font, "Type", makeName("Font", mr));
+    if (!face) {
+        dictSet(*font, "Subtype", makeName("Type1", mr));
+        dictSet(*font, "BaseFont", makeName("Helvetica", mr));
+        dictSet(*font, "Encoding", makeName("WinAnsiEncoding", mr));
+        return put(makeDict(font));
+    }
+    std::set<uint16_t> glyphs;
+    uint32_t h = 2166136261u;
+    for (const auto& [g, ch] : used) glyphs.insert(g), h = (h ^ g) * 16777619u;
+    std::string tag;
+    for (int i = 0; i < 6; ++i) tag += char('A' + (h >> (i * 5)) % 26);
+    const std::string base = tag + "+" + (face->postScriptName.empty() ? std::string("Font") : face->postScriptName);
+    const double k = 1000.0 / face->unitsPerEm;
+    Dict* ff = newDict(mr);
+    const std::string program = ttf::subset(*face, glyphs);
+    dictSet(*ff, "Length1", makeInt(int64_t(program.size())));
+    const Obj file = stream(ff, program, true);
+    Dict* fd = newDict(mr);
+    dictSet(*fd, "Type", makeName("FontDescriptor", mr));
+    dictSet(*fd, "FontName", makeName(base, mr));
+    dictSet(*fd, "Flags", makeInt(32));
+    dictSet(*fd, "FontBBox", numArray({face->xMin * k, face->yMin * k, face->xMax * k, face->yMax * k}, mr));
+    dictSet(*fd, "ItalicAngle", makeReal(face->italicAngle));
+    dictSet(*fd, "Ascent", makeReal(face->ascent * k));
+    dictSet(*fd, "Descent", makeReal(face->descent * k));
+    dictSet(*fd, "CapHeight", makeReal(face->capHeight * k));
+    dictSet(*fd, "StemV", makeInt(80));
+    dictSet(*fd, "FontFile2", file);
+    Array* w = newArray(mr);
+    for (uint16_t g : glyphs) {
+        Array* one = newArray(mr);
+        one->v.push_back(makeReal(std::round(face->advance(g) * k)));
+        w->v.push_back(makeInt(g));
+        w->v.push_back(makeArray(one));
+    }
+    Dict* info = newDict(mr);
+    dictSet(*info, "Registry", makeString("Adobe", mr));
+    dictSet(*info, "Ordering", makeString("Identity", mr));
+    dictSet(*info, "Supplement", makeInt(0));
+    Dict* cid = newDict(mr);
+    dictSet(*cid, "Type", makeName("Font", mr));
+    dictSet(*cid, "Subtype", makeName("CIDFontType2", mr));
+    dictSet(*cid, "BaseFont", makeName(base, mr));
+    dictSet(*cid, "CIDSystemInfo", makeDict(info));
+    dictSet(*cid, "FontDescriptor", put(makeDict(fd)));
+    dictSet(*cid, "W", makeArray(w));
+    dictSet(*cid, "CIDToGIDMap", makeName("Identity", mr));
+    // the characters of the glyphs, for copying and searching
+    std::string cmap =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) "
+        "/Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+    std::vector<std::pair<uint16_t, char32_t>> pairs(used.begin(), used.end());
+    for (size_t i = 0; i < pairs.size(); i += 100) {
+        const size_t n = std::min<size_t>(100, pairs.size() - i);
+        cmap += std::to_string(n) + " beginbfchar\n";
+        for (size_t j = i; j < i + n; ++j) {
+            char b[32];
+            const char32_t u = pairs[j].second;
+            if (u >= 0x10000)
+                std::snprintf(b, sizeof b, "<%04X> <%04X%04X>\n", pairs[j].first, unsigned(0xD800 + ((u - 0x10000) >> 10)),
+                              unsigned(0xDC00 + ((u - 0x10000) & 0x3ff)));
+            else
+                std::snprintf(b, sizeof b, "<%04X> <%04X>\n", pairs[j].first, unsigned(u));
+            cmap += b;
+        }
+        cmap += "endbfchar\n";
+    }
+    cmap += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+    Array* desc = newArray(mr);
+    desc->v.push_back(put(makeDict(cid)));
+    dictSet(*font, "Subtype", makeName("Type0", mr));
+    dictSet(*font, "BaseFont", makeName(base, mr));
+    dictSet(*font, "Encoding", makeName("Identity-H", mr));
+    dictSet(*font, "DescendantFonts", makeArray(desc));
+    dictSet(*font, "ToUnicode", stream(newDict(mr), cmap, true));
+    return put(makeDict(font));
+}
+
+// The appearance streams of widgets of these sizes: the image and the text fitted in each, one font for all.
+// An empty size gives an empty appearance. Null on a bad image ('err').
+std::vector<Obj> appearances(Document& doc, const lp_sign_options* o, const SignLook& look,
+                             const std::vector<std::pair<double, double>>& sizes, const char*& err) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Obj image;
+    int iw = 0, ih = 0;
+    bool anyVisible = false;
+    for (const auto& [w, h] : sizes) anyVisible |= w > 0 && h > 0;
+    if (anyVisible && o->image) {
+        image = stampImage(doc, *o->image, err);
+        if (image.t == ObjType::Null) return {};
+        if (image.t == ObjType::Strm) {
+            const Obj* ow = image.s->dict->get("Width");
+            const Obj* oh = image.s->dict->get("Height");
+            iw = ow && ow->isNum() ? int(ow->num()) : 0;
+            ih = oh && oh->isNum() ? int(oh->num()) : 0;
+        }
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, image);
+        image = makeRef(n, 0);
+    }
+    float rgb[3];
+    for (int i = 0; i < 3; ++i) rgb[i] = std::isfinite(o->text_color[i]) ? std::clamp(o->text_color[i], 0.f, 1.f) : 0.f;
+    std::vector<sign::BoxText> boxes;
+    std::map<uint16_t, char32_t> used;
+    for (const auto& [w, h] : sizes) {
+        boxes.push_back(w > 0 && h > 0 ? sign::boxText(look.text, w, h, o->font_size > 0 ? o->font_size : 0, look.face,
+                                                       rgb, image.t == ObjType::Ref, iw, ih, o->rotation)
+                                       : sign::BoxText());
+        used.insert(boxes.back().used.begin(), boxes.back().used.end());
+    }
+    Obj font;
+    if (anyVisible && !look.text.empty()) font = appearanceFont(doc, look.face, used);
+    std::vector<Obj> out;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto [w, h] = sizes[i];
+        Dict* res = newDict(mr);
+        if (font.t == ObjType::Ref) {
+            Dict* fonts = newDict(mr);
+            dictSet(*fonts, "F1", font);
+            dictSet(*res, "Font", makeDict(fonts));
+        }
+        if (image.t == ObjType::Ref) {
+            Dict* xo = newDict(mr);
+            dictSet(*xo, "Im", image);
+            dictSet(*res, "XObject", makeDict(xo));
+        }
+        Dict* ap = newDict(mr);
+        dictSet(*ap, "Type", makeName("XObject", mr));
+        dictSet(*ap, "Subtype", makeName("Form", mr));
+        dictSet(*ap, "BBox", numArray({0, 0, w, h}, mr));
+        dictSet(*ap, "Resources", makeDict(res));
+        const std::string& content = boxes[i].content;
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(content.size(), 1), 1));
+        std::memcpy(b, content.data(), content.size());
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, makeStream(ap, b, w > 0 && h > 0 ? content.size() : 0, mr));
+        Dict* apd = newDict(mr);
+        dictSet(*apd, "N", makeRef(n, 0));
+        out.push_back(makeDict(apd));
+    }
+    return out;
+}
+
+lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* target, const std::string& name,
+                   RefId pageRef, size_t reserve, const std::string& when, const SignLook& look, bool docTimestamp,
+                   uint32_t& sigNum) {
+    Document& doc = *d->doc;
+    std::pmr::memory_resource* mr = doc.arena();
+    const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+    const Dict* cat = doc.catalog();
+    if (!cat || !rootRef || rootRef->t != ObjType::Ref) return fail(LP_ERR_FORMAT, "the document has no catalog");
+    Dict* sig = newDict(mr);
+    dictSet(*sig, "Type", makeName(docTimestamp ? "DocTimeStamp" : "Sig", mr));
+    dictSet(*sig, "Filter", makeName("Adobe.PPKLite", mr));
+    dictSet(*sig, "SubFilter", makeName(docTimestamp ? "ETSI.RFC3161" : "ETSI.CAdES.detached", mr));
+    Array* range = newArray(mr);
+    range->v.push_back(makeInt(0));
+    for (int i = 0; i < 3; ++i) range->v.push_back(makeInt(kRangePlaceholder));
+    dictSet(*sig, "ByteRange", makeArray(range));
+    dictSet(*sig, "Contents", makeHexString(std::string(reserve, '\0'), mr));
+    if (!docTimestamp) dictSet(*sig, "M", makeString(when, mr));  // a document time-stamp's time is its token's
+    // with a signature policy the reason is not in the signature dictionary (EN 319 142-1)
+    if (o->reason && *o->reason && o->policy == LP_SIGN_POLICY_NONE) dictSet(*sig, "Reason", textObj(o->reason, mr));
+    if (o->location && *o->location) dictSet(*sig, "Location", textObj(o->location, mr));
+    if (o->contact_info && *o->contact_info) dictSet(*sig, "ContactInfo", textObj(o->contact_info, mr));
+    if (o->certify) {
+        // ISO 32000-2 12.8.2.2: the DocMDP transform, referred to from the catalog's /Perms
+        Dict* tp = newDict(mr);
+        dictSet(*tp, "Type", makeName("TransformParams", mr));
+        dictSet(*tp, "P", makeInt(o->certify));
+        dictSet(*tp, "V", makeName("1.2", mr));
+        Dict* ref = newDict(mr);
+        dictSet(*ref, "Type", makeName("SigRef", mr));
+        dictSet(*ref, "TransformMethod", makeName("DocMDP", mr));
+        dictSet(*ref, "TransformParams", makeDict(tp));
+        Array* refs = newArray(mr);
+        refs->v.push_back(makeDict(ref));
+        dictSet(*sig, "Reference", makeArray(refs));
+    }
+    sigNum = doc.newObjectNumber();
+    doc.setObject(sigNum, makeDict(sig));
+    Obj field;
+    const char* err = "the image could not be stored";
+    if (target) {
+        const Dict* old = doc.dictOf(target->ref);
+        if (!old) return fail(LP_ERR_FORMAT, "field not found");
+        Dict* fd = newDict(mr);
+        fd->v.assign(old->v.begin(), old->v.end());
+        dictSet(*fd, "V", makeRef(sigNum, 0));
+        // the field's widgets show the signature
+        std::vector<std::pair<double, double>> sizes;
+        std::vector<const FormField::Widget*> shown;
+        for (const FormField::Widget& w : target->widgets) {
+            const double ww = std::fabs(w.rect[2] - w.rect[0]), wh = std::fabs(w.rect[3] - w.rect[1]);
+            if (w.ref.t != ObjType::Ref || ww <= 0 || wh <= 0 || ww > 14400 || wh > 14400) continue;
+            sizes.emplace_back(ww, wh);
+            shown.push_back(&w);
+        }
+        const std::vector<Obj> aps = appearances(doc, o, look, sizes, err);
+        if (aps.size() != sizes.size()) return fail(LP_ERR_ARGUMENT, err);
+        for (size_t i = 0; i < shown.size(); ++i) {
+            if (shown[i]->ref.ref.num == target->ref.ref.num) {
+                dictSet(*fd, "AP", aps[i]);
+                continue;
+            }
+            const Dict* wd = doc.dictOf(shown[i]->ref);
+            if (!wd) continue;
+            Dict* nw = newDict(mr);
+            nw->v.assign(wd->v.begin(), wd->v.end());
+            dictSet(*nw, "AP", aps[i]);
+            doc.setObject(shown[i]->ref.ref.num, makeDict(nw));
+        }
+        doc.setObject(target->ref.ref.num, makeDict(fd));
+    } else {
+        // the widgets' pages: a page appended, a list, or the one page
+        std::vector<int> pages = look.pages;
+        if (look.newPage) {
+            const size_t count = doc.pageCount();
+            NewPage np;
+            double box[4];
+            int rotate = 0;
+            if (count && doc.pageBox(count - 1, box, rotate)) {
+                double w = std::fabs(box[2] - box[0]), h = std::fabs(box[3] - box[1]);
+                if (rotate % 180) std::swap(w, h);  // as the page shows
+                if (w >= 3 && w <= 14400 && h >= 3 && h <= 14400) np.width = w, np.height = h;
+            }
+            ArrangeResult res;
+            std::string why;
+            if (!insertBlankPages(doc, int(count), 1, np, res, why)) return fail(LP_ERR_UNSUPPORTED, why.c_str());
+            pages = {int(count)};
+        }
+        std::vector<RefId> refs;
+        if (pages.empty()) {
+            refs.push_back(pageRef);
+        } else {
+            for (int p : pages) {
+                RefId r;
+                if (p < 0 || size_t(p) >= doc.pageCount() || !doc.pageRef(size_t(p), r))
+                    return fail(LP_ERR_ARGUMENT, "page index out of range");
+                refs.push_back(r);
+            }
+        }
+        const bool visible = o->rect[0] != o->rect[2] && o->rect[1] != o->rect[3];
+        const double x0 = visible ? std::min(o->rect[0], o->rect[2]) : 0, y0 = visible ? std::min(o->rect[1], o->rect[3]) : 0;
+        const double x1 = visible ? std::max(o->rect[0], o->rect[2]) : 0, y1 = visible ? std::max(o->rect[1], o->rect[3]) : 0;
+        // the appearance: what the signature shows, or empty when invisible (a widget without one is not
+        // allowed in PDF/A and PDF 2.0)
+        const std::vector<Obj> aps = appearances(doc, o, look, {{x1 - x0, y1 - y0}}, err);
+        if (aps.size() != 1) return fail(LP_ERR_ARGUMENT, err);
+        const bool merged = refs.size() == 1;
+        uint32_t fieldNum = 0;
+        Array* kids = newArray(mr);
+        if (!merged) fieldNum = doc.newObjectNumber();
+        for (const RefId& pr : refs) {
+            Dict* w = newDict(mr);
+            dictSet(*w, "Type", makeName("Annot", mr));
+            dictSet(*w, "Subtype", makeName("Widget", mr));
+            if (merged) {
+                dictSet(*w, "FT", makeName("Sig", mr));
+                dictSet(*w, "T", textObj(name, mr));
+                dictSet(*w, "V", makeRef(sigNum, 0));
+            } else {
+                dictSet(*w, "Parent", makeRef(fieldNum, 0));
+            }
+            dictSet(*w, "F", makeInt(132));  // print, locked
+            dictSet(*w, "Rect", numArray({x0, y0, x1, y1}, mr));
+            dictSet(*w, "P", makeRef(pr.num, pr.gen));
+            dictSet(*w, "AP", aps[0]);
+            const uint32_t wn = doc.newObjectNumber();
+            doc.setObject(wn, makeDict(w));
+            kids->v.push_back(makeRef(wn, 0));
+            const Dict* pd = doc.dictOf(makeRef(pr.num, pr.gen));
+            if (!pd) return fail(LP_ERR_FORMAT, "page not found");
+            uint32_t arrayNum;
+            std::vector<Obj> annots = pageAnnots(doc, pd, arrayNum);
+            annots.push_back(makeRef(wn, 0));
+            setPageAnnots(doc, pr, pd, arrayNum, annots);
+        }
+        if (merged) {
+            field = kids->v[0];
+        } else {
+            Dict* fd = newDict(mr);
+            dictSet(*fd, "FT", makeName("Sig", mr));
+            dictSet(*fd, "T", textObj(name, mr));
+            dictSet(*fd, "V", makeRef(sigNum, 0));
+            dictSet(*fd, "Kids", makeArray(kids));
+            doc.setObject(fieldNum, makeDict(fd));
+            field = makeRef(fieldNum, 0);
+        }
+        cat = doc.catalog();
+    }
+    // The form: lists a new field, and says that it has signatures and is only to be appended to.
+    const Obj* afo = cat->get("AcroForm");
+    const Dict* af = afo ? doc.dictOf(*afo) : nullptr;
+    Dict* naf = newDict(mr);
+    if (af) naf->v.assign(af->v.begin(), af->v.end());
+    if (!target) {
+        const Obj* fo = naf->get("Fields");
+        const Obj fa = fo ? doc.resolve(*fo) : Obj();
+        Array* nf = newArray(mr);
+        if (fa.t == ObjType::Arr) nf->v.assign(fa.a->v.begin(), fa.a->v.end());
+        nf->v.push_back(field);
+        if (fo && fo->t == ObjType::Ref && fa.t == ObjType::Arr) doc.setObject(fo->ref.num, makeArray(nf));
+        else dictSet(*naf, "Fields", makeArray(nf));
+    }
+    int64_t flags = 0;
+    if (const Obj* sf = naf->get("SigFlags")) {
+        const Obj v = doc.resolve(*sf);
+        if (v.isNum() && v.num() >= 0 && v.num() < 1e9) flags = int64_t(v.num());
+    }
+    dictSet(*naf, "SigFlags", makeInt(flags | 3));
+    const bool formRef = afo && afo->t == ObjType::Ref;
+    if (formRef) doc.setObject(afo->ref.num, makeDict(naf));
+    if (!formRef || o->certify) {
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        if (!formRef) dictSet(*c, "AcroForm", makeDict(naf));
+        if (o->certify) {
+            const Obj* po = cat->get("Perms");
+            const Dict* perms = po ? doc.dictOf(*po) : nullptr;
+            Dict* np = newDict(mr);
+            if (perms) np->v.assign(perms->v.begin(), perms->v.end());
+            dictSet(*np, "DocMDP", makeRef(sigNum, 0));
+            dictSet(*c, "Perms", makeDict(np));
+        }
+        doc.setObject(rootRef->ref.num, makeDict(c));
+    }
+    return LP_OK;
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_sign_options_init(lp_sign_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->digest = LP_SIGN_SHA256;
+    o->key_type = LP_SIGN_RSA;
+}
+
+extern "C++" {
+namespace {
+lp_status prepareSession(lp_document* d, const lp_sign_options* o, bool docTimestamp, lp_sign_session** out);
+}  // namespace
+}  // extern "C++"
+
+lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_sign_session** out) {
+    if (out) *out = nullptr;
+    if (!d || !o || !out || o->size < sizeof(lp_sign_options))
+        return fail(LP_ERR_ARGUMENT, "null argument or uninitialised options");
+    return prepareSession(d, o, false, out);
+}
+
+void lp_timestamp_options_init(lp_timestamp_options* o) {
+    if (!o) return;
+    std::memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->digest = LP_SIGN_SHA256;
+}
+
+lp_status lp_document_timestamp_prepare(lp_document* d, const lp_timestamp_options* t, lp_sign_session** out) {
+    if (out) *out = nullptr;
+    if (!d || !t || !out || t->size < sizeof(lp_timestamp_options))
+        return fail(LP_ERR_ARGUMENT, "null argument or uninitialised options");
+    lp_sign_options o;
+    lp_sign_options_init(&o);
+    o.field = t->field;
+    o.digest = t->digest;
+    o.reserve = t->reserve ? t->reserve : 20480;
+    o.tsa_policy = t->policy;
+    return prepareSession(d, &o, true, out);
+}
+
+extern "C++" {
+namespace {
+lp_status prepareSession(lp_document* d, const lp_sign_options* o, bool docTimestamp, lp_sign_session** out) {
+    crypto::Hash::Algorithm alg;
+    if (!signDigest(o->digest, alg) || o->key_type < LP_SIGN_RSA || o->key_type > LP_SIGN_ECDSA)
+        return fail(LP_ERR_ARGUMENT, "unknown digest or key type");
+    if (o->chain_count < 0 || o->chain_count > 64 || (o->chain_count && (!o->chain || !o->chain_sizes)))
+        return fail(LP_ERR_ARGUMENT, "bad certificate chain");
+    for (float v : o->rect)
+        if (!std::isfinite(v) || std::fabs(v) > 14400) return fail(LP_ERR_ARGUMENT, "bad rectangle");
+    if (o->reserve > (size_t(1) << 24)) return fail(LP_ERR_ARGUMENT, "more than 16 MiB reserved");
+    if (o->policy != LP_SIGN_POLICY_NONE && o->policy != LP_SIGN_POLICY_AGE_1_9)
+        return fail(LP_ERR_ARGUMENT, "unknown signature policy");
+    if (o->certify < 0 || o->certify > 3) return fail(LP_ERR_ARGUMENT, "certification level not 0 to 3");
+    if (o->rotation != 0 && o->rotation != 90 && o->rotation != 180 && o->rotation != 270)
+        return fail(LP_ERR_ARGUMENT, "rotation not 0, 90, 180 or 270");
+    if (o->page_count < -1 || size_t(std::max(o->page_count, 0)) > kMaxSignPages || (o->page_count > 0 && !o->pages))
+        return fail(LP_ERR_ARGUMENT, "bad page list");
+    if (o->utc_offset < -24 * 60 || o->utc_offset > 24 * 60) return fail(LP_ERR_ARGUMENT, "UTC offset out of range");
+    if (!std::isfinite(o->font_size) || o->font_size < 0 || o->font_size > 1000)
+        return fail(LP_ERR_ARGUMENT, "bad font size");
+    if (o->image && o->image->size < sizeof(lp_image_stamp)) return fail(LP_ERR_ARGUMENT, "uninitialised image");
+    if (o->font && (!o->font_bytes || o->font_bytes > (size_t(64) << 20))) return fail(LP_ERR_ARGUMENT, "bad font");
+    auto validOid = [](const char* v) {
+        // two arcs or more, the first 0, 1 or 2, digits without leading zeros
+        int arcs = 0;
+        for (const char* q = v; *q; ++arcs) {
+            if (*q < '0' || *q > '9' || (*q == '0' && q[1] >= '0' && q[1] <= '9')) return false;
+            if (arcs == 0 && (*q > '2' || (q[1] >= '0' && q[1] <= '9'))) return false;
+            while (*q >= '0' && *q <= '9') ++q;
+            if (*q == '.' && !*++q) return false;
+            if (*q && (*q < '0' || *q > '9')) return false;
+        }
+        return arcs >= 2;
+    };
+    if (o->tsa_policy && (std::strlen(o->tsa_policy) > 256 || !validOid(o->tsa_policy)))
+        return fail(LP_ERR_ARGUMENT, "the time-stamp policy is not an OID");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto s = std::make_unique<lp_sign_session>();
+    s->digest = alg;
+    s->key = o->key_type == LP_SIGN_RSA ? cms::KeyType::Rsa : o->key_type == LP_SIGN_RSA_PSS ? cms::KeyType::RsaPss : cms::KeyType::Ecdsa;
+    s->docTimestamp = docTimestamp;
+    s->tsaPolicy = o->tsa_policy ? o->tsa_policy : "";
+    s->nonce = newNonce();
+    if (!docTimestamp)
+        if (lp_status st = checkedCertificate(o->certificate, o->certificate_size, s->certificate); st != LP_OK) return st;
+    size_t certBytes = s->certificate.size();
+    for (int i = 0; i < o->chain_count; ++i) {
+        s->chain.emplace_back();
+        if (lp_status st = checkedCertificate(o->chain[i], o->chain_sizes[i], s->chain.back()); st != LP_OK) return st;
+        certBytes += s->chain.back().size();
+    }
+    // The CMS: certificates, signed attributes, a signature of up to 8192 bits, and room for a time-stamp token.
+    const size_t reserve = o->reserve ? o->reserve : (certBytes + 2048 + 1024 + 16384 + 1023) / 1024 * 1024;
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    Document& doc = *d->doc;
+    if (doc.encrypted()) return fail(LP_ERR_UNSUPPORTED, "encrypted documents are not signed");
+    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    if (!doc.unsavedObjects().empty()) return fail(LP_ERR_ARGUMENT, "the document has unsaved edits: save it first");
+    std::vector<FormField> form;
+    std::vector<std::string> pageSignatures;  // signature widgets on pages that the form does not list
+    {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        form = readForm(doc);
+        bool anySigned = false;
+        int certified = 0;
+        for (const SignatureInfo& x : readSignatures(doc).signatures) {
+            if (x.source == SignatureInfo::PageWidget) pageSignatures.push_back(x.field);
+            anySigned |= x.isSigned;
+            if (x.isSigned && x.kind == SignatureInfo::Certification && !certified) certified = x.mdp;
+        }
+        if (certified == 1) return fail(LP_ERR_READ_ONLY, "the document is certified with no changes allowed");
+        if (o->certify && anySigned) return fail(LP_ERR_ARGUMENT, "only a document's first signature certifies it");
+    }
+    const FormField* target = nullptr;
+    std::string name;
+    auto used = [&](const std::string& n) {
+        for (const FormField& f : form)
+            if (f.name == n || f.name.compare(0, n.size() + 1, n + ".") == 0) return &f;
+        return static_cast<const FormField*>(nullptr);
+    };
+    auto taken = [&](const std::string& n) {
+        return used(n) || std::find(pageSignatures.begin(), pageSignatures.end(), n) != pageSignatures.end();
+    };
+    if (o->field && *o->field) {
+        name = o->field;
+        target = used(name);
+        if (target && (target->name != name || target->type != FormField::Signature || target->isSigned ||
+                       target->ref.t != ObjType::Ref))
+            return fail(LP_ERR_ARGUMENT, "the field is not an unsigned signature field");
+        if (!target && name.find('.') != std::string::npos)
+            return fail(LP_ERR_ARGUMENT, "a new field's name has no '.'");
+        if (!target && taken(name)) return fail(LP_ERR_ARGUMENT, "a signature not in the form has that name");
+    } else {
+        for (int n = 1; name.empty() || taken(name); ++n) name = "Signature" + std::to_string(n);
+    }
+    // where the widgets go
+    SignLook look;
+    RefId pref{};
+    if (target) {
+        if (o->new_page || o->page_count) return fail(LP_ERR_ARGUMENT, "an existing field keeps its widgets' pages");
+        for (const FormField::Widget& w : target->widgets)
+            if (w.page >= 0) s->pages.push_back(w.page);
+    } else if (o->new_page) {
+        if (o->page_count) return fail(LP_ERR_ARGUMENT, "a page list and a new page together");
+        if (const uint32_t p = uint32_t(doc.permissions()); !(p & (kMayModify | kMayAssemble)))
+            return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow adding a page");
+        doc.completePages();
+        look.newPage = true;
+        s->pageTree = true;
+        s->pages.push_back(int(doc.pageCount()));
+    } else {
+        doc.completePages();
+        if (o->page_count == -1)
+            for (size_t i = 0; i < doc.pageCount() && i < kMaxSignPages; ++i) look.pages.push_back(int(i));
+        else
+            look.pages.assign(o->pages, o->pages + std::max(o->page_count, 0));
+        std::vector<int> sorted = look.pages;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+            return fail(LP_ERR_ARGUMENT, "a page listed twice");
+        const Dict* pd;
+        for (int p : look.pages)
+            if (lp_status st = editTarget(d, p, pref, pd); st != LP_OK) return st;
+        if (lp_status st = editTarget(d, look.pages.empty() ? o->page : look.pages[0], pref, pd); st != LP_OK) return st;
+        s->pages = look.pages.empty() ? std::vector<int>{o->page} : look.pages;
+    }
+    // what it shows: the template with the certificate's values, in the font given, the context's sans serif
+    // substitute, or Helvetica
+    const int64_t signTime = o->time ? o->time : int64_t(std::time(nullptr));
+    std::string fontFile;
+    ttf::Face face;
+    {
+        sign::TemplateValues tv;
+        if (docTimestamp) {
+        } else if (auto cert = x509::parseCertificate(s->certificate.data(), s->certificate.size())) {
+            tv.cert = x509::summarize(*cert);
+        }
+        tv.reason = o->reason ? o->reason : "";
+        tv.location = o->location ? o->location : "";
+        tv.contact = o->contact_info ? o->contact_info : "";
+        tv.time = signTime;
+        tv.utcOffsetMinutes = o->utc_offset;
+        tv.maskTaxIds = o->mask_tax_ids != 0;
+        look.text = sign::expandTemplate(o->text ? o->text : "$$SUBJECTCN$$\n$$SIGNDATE$$", tv);
+        if (o->font) {
+            fontFile.assign(static_cast<const char*>(o->font), o->font_bytes);
+            if (!ttf::parse(reinterpret_cast<const uint8_t*>(fontFile.data()), fontFile.size(), face))
+                return fail(LP_ERR_ARGUMENT, "the font is not a TrueType font");
+            look.face = &face;
+        } else if (!docTimestamp && !d->ctx->fontDir.empty()) {
+            std::ifstream f(d->ctx->fontDir + "/LiberationSans-Regular.ttf", std::ios::binary);
+            fontFile.assign(std::istreambuf_iterator<char>(f), {});
+            if (ttf::parse(reinterpret_cast<const uint8_t*>(fontFile.data()), fontFile.size(), face)) look.face = &face;
+        }
+    }
+    const std::string when = pdfDateOf(signTime);
+    uint32_t sigNum = 0;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        lp_status st = LP_OK;
+        {
+            EditStep step(d, {});  // not committed: the edit is taken back once the update is made
+            st = signEdit(d, o, target, name, pref, reserve, when, look, docTimestamp, sigNum);
+            if (st == LP_OK) st = buildSave(d, s->update, s->xref, s->xrefStream);
+            if (st == LP_OK)
+                for (uint32_t n : doc.unsavedObjects()) s->objects.emplace_back(n, 0);
+        }
+        if (look.newPage) doc.reindexPages();  // the page appended is taken back too
+        if (st != LP_OK) return st;
+    }
+    // Where each object starts: the first "num gen obj" at the start of a line.
+    auto objectAt = [&](uint32_t num) {
+        const std::string head = std::to_string(num) + " " + std::to_string(doc.objectGeneration(num)) + " obj";
+        size_t at = 0;
+        while ((at = s->update.find(head, at)) != std::string::npos && at && s->update[at - 1] != '\n' &&
+               s->update[at - 1] != '\r')
+            ++at;
+        return at;
+    };
+    for (auto& obj : s->objects)
+        if ((obj.second = objectAt(obj.first)) == std::string::npos) return fail(LP_ERR_FORMAT, "cannot write the update");
+    // The placeholders, in the signature dictionary.
+    const size_t at = objectAt(sigNum);
+    const size_t end = at == std::string::npos ? at : s->update.find("endobj", at);
+    const std::string ph = std::to_string(kRangePlaceholder);
+    const std::string phRange = "[0 " + ph + " " + ph + " " + ph + "]";
+    const size_t rangeAt = end == std::string::npos ? end : s->update.find(phRange, at);
+    const size_t contentsAt = end == std::string::npos ? end : s->update.find("<" + std::string(2 * reserve, '0') + ">", at);
+    if (rangeAt == std::string::npos || contentsAt == std::string::npos || rangeAt > end || contentsAt > end)
+        return fail(LP_ERR_FORMAT, "cannot write the signature dictionary");
+    s->baseSize = doc.source().size() + d->tail.size();
+    s->contentsAt = contentsAt + 1;
+    s->contentsLen = 2 * reserve;
+    const uint64_t a1 = s->baseSize + contentsAt, a2 = a1 + s->contentsLen + 2;
+    std::string range = "[0 " + std::to_string(a1) + " " + std::to_string(a2) + " " +
+                        std::to_string(s->baseSize + s->update.size() - a2) + "]";
+    if (range.size() > phRange.size()) return fail(LP_ERR_ARGUMENT, "the file is too large to sign");
+    range.insert(range.size() - 1, phRange.size() - range.size(), ' ');
+    s->update.replace(rangeAt, phRange.size(), range);
+    s->messageDigest = rangeDigest(d, *s);
+    if (docTimestamp) {
+        *out = s.release();
+        return LP_OK;
+    }
+    cms::SignedAttributesInput ai;
+    ai.digestAlgorithm = alg;
+    ai.messageDigest = s->messageDigest;
+    ai.signerCertificate = s->certificate;
+    if (o->policy == LP_SIGN_POLICY_AGE_1_9) {
+        // the policy document's SHA-1 as the policy gives it, "G7roucf600+f03r/o0bAOQ6WAs0=" in Base64
+        static const uint8_t kAgeHash[20] = {0x1b, 0xba, 0xe8, 0xb9, 0xc7, 0xfa, 0xd3, 0x4f, 0x9f, 0xd3,
+                                             0x7a, 0xff, 0xa3, 0x46, 0xc0, 0x39, 0x0e, 0x96, 0x02, 0xcd};
+        cms::SignaturePolicy pol;
+        pol.oid = "2.16.724.1.3.1.1.2.1.9";
+        pol.hashAlgorithm = crypto::Hash::Sha1;
+        pol.hash.assign(kAgeHash, kAgeHash + sizeof kAgeHash);
+        pol.uri = "https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
+        ai.policy = pol;
+    }
+    s->signedAttrs = cms::signedAttributes(ai);
+    if (s->signedAttrs.empty()) return fail(LP_ERR_FORMAT, "the certificate cannot be read");
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+}  // namespace
+}  // extern "C++"
+
+int64_t lp_sign_session_data(const lp_sign_session* s, int what, void* buf, size_t cap) {
+    if (!s) return -1;
+    try {
+        der::Bytes b;
+        std::string ser;
+        const uint8_t* p = nullptr;
+        size_t n = 0;
+        if (s->docTimestamp && what != LP_SIGN_DATA_SESSION && what != LP_SIGN_DATA_SIGNATURE &&
+            what != LP_SIGN_DATA_TIMESTAMP_REQUEST)
+            return -1;  // nothing to sign
+        switch (what) {
+            case LP_SIGN_DATA_TIMESTAMP_REQUEST: {
+                tsp::Request r;
+                if (!timestampRequest(*s, r)) return -1;
+                b = tsp::request(r);
+                break;
+            }
+            case LP_SIGN_DATA_ATTRIBUTES: p = s->signedAttrs.data(); n = s->signedAttrs.size(); break;
+            case LP_SIGN_DATA_DIGEST: b = digestOf(s->digest, s->signedAttrs); break;
+            case LP_SIGN_DATA_DIGEST_INFO:
+                if (s->key != cms::KeyType::Rsa) return -1;
+                b = cms::digestInfo(s->digest, digestOf(s->digest, s->signedAttrs));
+                break;
+            case LP_SIGN_DATA_SESSION: ser = serialise(*s); p = reinterpret_cast<const uint8_t*>(ser.data()); n = ser.size(); break;
+            case LP_SIGN_DATA_SIGNATURE:
+                if (s->signature.empty()) return -1;
+                p = s->signature.data();
+                n = s->signature.size();
+                break;
+            default: return -1;
+        }
+        if (!p) {
+            p = b.data();
+            n = b.size();
+        }
+        if (buf && cap) std::memcpy(buf, p, std::min(cap, n));
+        return int64_t(n);
+    } catch (...) {
+        return -1;
+    }
+}
+
+lp_status lp_sign_session_load(const void* data, size_t size, lp_sign_session** out) {
+    if (out) *out = nullptr;
+    if (!data || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    if (size < sizeof kSessionMagic + 2 || std::memcmp(p, kSessionMagic, sizeof kSessionMagic) != 0)
+        return fail(LP_ERR_FORMAT, "not a signing session");
+    auto s = std::make_unique<lp_sign_session>();
+    const uint8_t dg = p[sizeof kSessionMagic], key = p[sizeof kSessionMagic + 1];
+    if (dg < crypto::Hash::Sha256 || dg > crypto::Hash::Sha512 || key > uint8_t(cms::KeyType::Ecdsa))
+        return fail(LP_ERR_FORMAT, "not a signing session");
+    s->digest = crypto::Hash::Algorithm(dg);
+    s->key = cms::KeyType(key);
+    SessionReader r{p + sizeof kSessionMagic + 2, p + size};
+    s->baseSize = r.u64();
+    s->contentsAt = r.u64();
+    s->contentsLen = r.u64();
+    r.blob(s->update);
+    r.blob(s->messageDigest);
+    r.blob(s->signedAttrs);
+    r.blob(s->certificate);
+    const uint64_t chains = r.u64();
+    if (chains > 64) r.ok = false;
+    for (uint64_t i = 0; r.ok && i < chains; ++i) {
+        s->chain.emplace_back();
+        r.blob(s->chain.back());
+    }
+    r.blob(s->signature);
+    s->xref = r.u64();
+    s->xrefStream = r.u64() != 0;
+    const uint64_t pages = r.u64();
+    if (pages > kMaxSignPages) r.ok = false;
+    for (uint64_t i = 0; r.ok && i < pages; ++i) {
+        const uint64_t pg = r.u64();
+        if (pg > INT32_MAX) r.ok = false;
+        s->pages.push_back(int(pg));
+    }
+    s->pageTree = r.u64() != 0;
+    const uint64_t objs = r.u64();
+    if (objs > 4 * kMaxSignPages + 64) r.ok = false;
+    for (uint64_t i = 0; r.ok && i < objs; ++i) {
+        const uint64_t num = r.u64(), at = r.u64();
+        if (num > UINT32_MAX) r.ok = false;
+        s->objects.emplace_back(uint32_t(num), at);
+    }
+    s->docTimestamp = r.u64() != 0;
+    r.blob(s->tsaPolicy);
+    r.blob(s->nonce);
+    if (!r.ok || r.p != r.e || !consistent(*s) ||
+        (!s->docTimestamp && !x509::parseCertificate(s->certificate.data(), s->certificate.size())))
+        return fail(LP_ERR_FORMAT, "not a signing session, or a damaged one");
+    *out = s.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_sign_session_set_timestamp(lp_sign_session* s, const void* reply, size_t size) {
+    if (!s || !reply || !size || size > (size_t(1) << 20)) return fail(LP_ERR_ARGUMENT, "null argument or no reply");
+    LP_GUARD_BEGIN
+    tsp::Request req;
+    if (!timestampRequest(*s, req)) return fail(LP_ERR_ARGUMENT, "no signature value set yet");
+    const uint8_t* p = static_cast<const uint8_t*>(reply);
+    tsp::Response resp;
+    if (!tsp::parseResponse(p, size, resp)) {
+        // the token alone
+        resp = tsp::Response();
+        if (!tsp::parseToken(p, size, resp.signedData, resp.info)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
+        resp.status = 0;
+        der::Tlv t;
+        if (!der::read(p, p + size, t)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
+        resp.token.assign(p, t.next);
+    }
+    switch (tsp::check(resp, req)) {
+        case tsp::Check::Ok: break;
+        case tsp::Check::NotGranted:
+            return fail(LP_ERR_ARGUMENT, resp.statusText.empty() ? "the authority refused the request"
+                                                                 : ("the authority refused: " + resp.statusText).c_str());
+        case tsp::Check::NoToken:
+        case tsp::Check::WrongContent: return fail(LP_ERR_FORMAT, "the reply holds no time-stamp token");
+        case tsp::Check::WrongImprint: return fail(LP_ERR_ARGUMENT, "the time-stamp is not for this signature");
+        case tsp::Check::WrongNonce: return fail(LP_ERR_ARGUMENT, "the time-stamp answers another request");
+    }
+    der::Bytes out;
+    if (s->docTimestamp) {
+        if (!s->signature.empty()) return fail(LP_ERR_ARGUMENT, "the document time-stamp is already set");
+        out = resp.token;
+    } else {
+        cms::SignedData sd;
+        if (!cms::parseSignedData(s->signature.data(), s->signature.size(), sd) || sd.signers.empty())
+            return fail(LP_ERR_ARGUMENT, "no signature value set yet");
+        if (sd.signers[0].unsignedAttr(cms::oid::kSignatureTimeStamp))
+            return fail(LP_ERR_ARGUMENT, "the signature already has a time-stamp");
+        out = cms::addUnsignedAttribute(s->signature.data(), s->signature.size(),
+                                        cms::Attribute{std::string(cms::oid::kSignatureTimeStamp), {resp.token}});
+        if (out.empty()) return fail(LP_ERR_FORMAT, "cannot add the time-stamp");
+    }
+    if (out.size() * 2 > s->contentsLen)
+        return fail(LP_ERR_ARGUMENT, "the time-stamp does not fit the space kept: prepare with a larger reserve");
+    s->signature = std::move(out);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_sign_session_set_signature(lp_sign_session* s, const void* signature, size_t size, uint32_t flags) {
+    if (!s || !signature || !size || size > 65536 || (flags & ~uint32_t(LP_SIGN_ECDSA_RAW)))
+        return fail(LP_ERR_ARGUMENT, "null argument, no signature, or unknown flags");
+    if (s->docTimestamp) return fail(LP_ERR_ARGUMENT, "a document time-stamp is set with lp_sign_session_set_timestamp");
+    LP_GUARD_BEGIN
+    const uint8_t* p = static_cast<const uint8_t*>(signature);
+    cms::SignedDataInput in;
+    in.digestAlgorithm = s->digest;
+    in.signedAttrs = s->signedAttrs;
+    in.signatureAlgorithm = cms::signatureAlgorithm(s->key, s->digest);
+    if (flags & LP_SIGN_ECDSA_RAW) {
+        if (s->key != cms::KeyType::Ecdsa) return fail(LP_ERR_ARGUMENT, "the raw form is for ECDSA signatures");
+        in.signature = cms::ecdsaRawToDer(p, size);
+        if (in.signature.empty()) return fail(LP_ERR_ARGUMENT, "not an ECDSA signature as r and s");
+    } else {
+        in.signature.assign(p, p + size);
+    }
+    in.signerCertificate = s->certificate;
+    in.chain = s->chain;
+    der::Bytes cmsBytes = cms::signedData(in);
+    if (cmsBytes.empty()) return fail(LP_ERR_FORMAT, "cannot make the signature");
+    if (cmsBytes.size() * 2 > s->contentsLen)
+        return fail(LP_ERR_ARGUMENT, "the signature does not fit the space kept: prepare with a larger reserve");
+    s->signature = std::move(cmsBytes);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+lp_status lp_sign_session_write(lp_sign_session* s, lp_document* d, const char* path) {
+    if (!s || !d || !path || !*path) return fail(LP_ERR_ARGUMENT, "null argument");
+    if (s->signature.empty()) return fail(LP_ERR_ARGUMENT, "no signature value set");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    Document& doc = *d->doc;
+    if (doc.source().size() + d->tail.size() != s->baseSize || rangeDigest(d, *s) != s->messageDigest)
+        return fail(LP_ERR_ARGUMENT, "the document is not the one prepared");
+    static const char hex[] = "0123456789ABCDEF";
+    std::string update = s->update;
+    for (size_t i = 0; i < s->signature.size(); ++i) {
+        update[size_t(s->contentsAt) + 2 * i] = hex[s->signature[i] >> 4];
+        update[size_t(s->contentsAt) + 2 * i + 1] = hex[s->signature[i] & 15];
+    }
+    if (lp_status st = writeUpdate(d, path, update); st != LP_OK) return st;
+    // The document, without edits of its own, stands for the file written: the update's objects read into it.
+    if (!doc.encrypted() && doc.unsavedObjects().empty()) {
+        bool ok = true;
+        {
+            std::unique_lock<std::shared_mutex> use(d->use);
+            auto lk = doc.editLock();
+            std::pmr::memory_resource* mr = doc.arena();
+            uint8_t* copy = static_cast<uint8_t*>(mr->allocate(update.size(), 1));
+            std::memcpy(copy, update.data(), update.size());
+            std::vector<std::pair<uint32_t, Obj>> read;
+            for (const auto& [num, at] : s->objects) {
+                Parser ps{copy + at, copy + update.size(), mr};
+                int64_t n, g;
+                if (!ps.readInt(n) || !ps.readInt(g) || !ps.keyword("obj") || n != int64_t(num)) {
+                    ok = false;
+                    break;
+                }
+                Obj v = ps.parse();
+                if (v.t == ObjType::Dct && ps.keyword("stream")) {
+                    const Obj* len = v.d->get("Length");
+                    const uint8_t* data = ps.p;
+                    if (data < ps.end && *data == '\r') ++data;
+                    if (data < ps.end && *data == '\n') ++data;
+                    if (!len || !len->isNum() || len->num() < 0 || len->num() > double(ps.end - data)) {
+                        ok = false;
+                        break;
+                    }
+                    v = makeStream(v.d, data, size_t(len->num()), mr);
+                }
+                read.emplace_back(num, v);
+            }
+            if (ok)
+                for (const auto& [num, v] : read) doc.setObject(num, v);
+        }
+        if (ok) {
+            saved(d, update, s->xref, s->xrefStream);
+            if (s->pageTree) {
+                {
+                    std::unique_lock<std::shared_mutex> use(d->use);
+                    doc.reindexPages();
+                    setPageCount(d, doc.pageCount());
+                }
+                pagesChanged(d);
+            }
+            for (int p : s->pages)
+                if (std::atomic<uint64_t>* g = genOf(d, p)) g->fetch_add(1, std::memory_order_acq_rel);
+            d->gen.fetch_add(1, std::memory_order_acq_rel);
+            standFor(d, path);
+        }
+    }
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_sign_session_close(lp_sign_session* s) { delete s; }
 
 extern "C++" {
 namespace {
@@ -7495,14 +8641,39 @@ static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t
                   uint32_t(LP_SIGNATURE_CHANGED_CONTENT) == kSigChangedContent && uint32_t(LP_SIGNATURE_CHANGED_OTHER) == kSigChangedOther,
               "signature change bits");
 
+// After saves (signing among them) the file is longer than the bytes opened: the file as it now is, read anew
+// from 'whole'; null when nothing was saved (or the document is encrypted).
+static const auto documentAsSaved = [](lp_document* d, std::string& whole) -> std::unique_ptr<Document> {
+    {
+        std::lock_guard<std::mutex> sk(d->saveMu);
+        if (!d->tail.empty() && !d->doc->encrypted()) {
+            const ByteSource& src = d->doc->source();
+            whole.reserve(src.size() + d->tail.size());
+            whole.assign(reinterpret_cast<const char*>(src.data()), src.size());
+            whole += d->tail;
+        }
+    }
+    std::string err;
+    return whole.empty() ? nullptr
+                         : Document::openMemory(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), err);
+};
+
 lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
     if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_signatures>();
-    {
+    std::string whole;
+    std::unique_ptr<Document> file = documentAsSaved(d, whole);
+    if (file) {
+        s->r = readSignatures(*file);
+        s->checks = checkSignatures(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), s->r);
+    } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
         s->r = readSignatures(*d->doc);
+        const ByteSource& src = d->doc->source();
+        // an encrypted document's strings are read encrypted: nothing is checked
+        if (!d->doc->encrypted()) s->checks = checkSignatures(src.data(), src.size(), s->r);
     }
     *out = s.release();
     return LP_OK;
@@ -7544,6 +8715,11 @@ lp_status lp_signatures_get(const lp_signatures* s, int i, lp_signature* out) {
     out->covers_revision = x.coversRevision;
     out->changes = x.changes;
     out->verdict = lp_signature_verdict(x.verdict);
+    out->timestamped = x.timestamped;
+    const SignatureCheck c = size_t(i) < s->checks.size() ? s->checks[size_t(i)] : SignatureCheck();
+    out->digest = lp_check(c.digest);
+    out->value = lp_check(c.value);
+    out->signing_certificate = lp_check(c.signingCertificate);
     return LP_OK;
 }
 
@@ -7565,6 +8741,483 @@ lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signatur
     out->visible = x.visible;
     return LP_OK;
 }
+
+int64_t lp_signatures_certificate(const lp_signatures* s, int i, int k, void* buf, size_t cap) {
+    if (!s || i < 0 || size_t(i) >= s->r.signatures.size()) return -1;
+    const auto& c = s->r.signatures[size_t(i)].certificates;
+    if (k < 0 || size_t(k) >= c.size()) return -1;
+    const std::string& e = c[size_t(k)];
+    if (buf && cap) std::memcpy(buf, e.data(), std::min(cap, e.size()));
+    return int64_t(e.size());
+}
+
+void lp_sign_check_init(lp_sign_check* c) {
+    if (!c) return;
+    std::memset(c, 0, sizeof *c);
+    c->size = sizeof *c;
+    c->first_digest_mismatch = c->first_not_allowed = c->first_content_changed = c->first_uncovered =
+        c->first_value_failure = -1;
+}
+
+lp_status lp_document_sign_check(lp_document* d, lp_sign_check* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or check size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    const uint32_t size = out->size;
+    lp_sign_check_init(out);
+    out->size = size;
+    std::string whole;
+    std::unique_ptr<Document> file = documentAsSaved(d, whole);
+    SignatureReport r;
+    std::vector<SignatureCheck> checks;
+    if (file) {
+        r = readSignatures(*file);
+        checks = checkSignatures(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), r);
+    } else {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        r = readSignatures(*d->doc);
+        const ByteSource& src = d->doc->source();
+        // an encrypted document's strings are read encrypted: digests are left unchecked
+        if (!d->doc->encrypted()) checks = checkSignatures(src.data(), src.size(), r);
+    }
+    auto note = [](int& count, int& first, int i) {
+        if (!count++) first = i;
+    };
+    for (size_t k = 0; k < r.signatures.size(); ++k) {
+        const SignatureInfo& s = r.signatures[k];
+        const int i = int(k);
+        if (!s.isSigned) continue;
+        ++out->signed_count;
+        if (s.kind == SignatureInfo::Certification && !out->certified) out->certified = s.mdp;
+        const SignatureCheck c = k < checks.size() ? checks[k] : SignatureCheck();
+        if (c.digest == Check::Failed) note(out->digest_mismatches, out->first_digest_mismatch, i);
+        if (c.digest == Check::Unchecked) ++out->unchecked;
+        if (c.value == Check::Failed) note(out->value_failures, out->first_value_failure, i);
+        if (c.value == Check::Unchecked) ++out->values_unchecked;
+        if (s.verdict == SignatureInfo::NotAllowed) note(out->not_allowed, out->first_not_allowed, i);
+        if (s.changes & kSigChangedContent) note(out->content_changed, out->first_content_changed, i);
+        if (!s.coversRevision) note(out->uncovered, out->first_uncovered, i);
+    }
+    out->may_sign = out->certified != 1;
+    out->may_certify = out->signed_count == 0;
+    return LP_OK;
+    LP_GUARD_END
+}
+
+// ---------------------------------------------------------------- certificates
+
+struct lp_certificate {
+    x509::Summary s;
+};
+
+// The DER inside a PEM certificate block; empty when there is none or it is damaged. (A lambda: this part of
+// the file has C linkage.)
+static const auto pemCertificate = [](std::string_view t) -> std::string {
+    static constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----", kEnd = "-----END CERTIFICATE-----";
+    const size_t b = t.find(kBegin);
+    const size_t e = b == std::string_view::npos ? b : t.find(kEnd, b);
+    if (e == std::string_view::npos) return {};
+    std::string out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char ch : t.substr(b + kBegin.size(), e - b - kBegin.size())) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '+') v = 62;
+        else if (ch == '/') v = 63;
+        else if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+        else return {};
+        acc = (acc << 6) | uint32_t(v);
+        if ((bits += 6) >= 8) out += char((acc >> (bits -= 8)) & 0xff);
+    }
+    return out;
+};
+
+lp_status lp_certificate_open(const void* data, size_t size, lp_certificate** out) {
+    if (!out) return fail(LP_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!data || !size) return fail(LP_ERR_ARGUMENT, "no certificate");
+    LP_GUARD_BEGIN
+    std::string_view t(static_cast<const char*>(data), size);
+    std::string pem;
+    if (t.find("-----BEGIN CERTIFICATE-----") != std::string_view::npos) {
+        pem = pemCertificate(t);
+        t = pem;
+    }
+    auto c = x509::parseCertificate(reinterpret_cast<const uint8_t*>(t.data()), t.size());
+    if (!c) return fail(LP_ERR_FORMAT, "not a certificate");
+    auto r = std::make_unique<lp_certificate>();
+    r->s = x509::summarize(*c);
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_certificate_close(lp_certificate* c) { delete c; }
+
+void lp_certificate_info_init(lp_certificate_info* info) {
+    if (!info) return;
+    std::memset(info, 0, sizeof *info);
+    info->size = sizeof *info;
+    info->key_type = -1;
+}
+
+lp_status lp_certificate_get_info(const lp_certificate* c, lp_certificate_info* o) {
+    if (!c || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    const x509::Summary& s = c->s;
+    o->subject = s.subject.c_str();
+    o->issuer = s.issuer.c_str();
+    o->common_name = s.commonName.c_str();
+    o->issuer_common_name = s.issuerCommonName.c_str();
+    o->given_name = s.givenName.c_str();
+    o->surnames = s.surnames.c_str();
+    o->tax_id = s.taxId.c_str();
+    o->organization = s.organization.c_str();
+    o->organization_id = s.organizationId.c_str();
+    o->email = s.email.c_str();
+    o->serial = s.serial.c_str();
+    o->not_before = s.notBefore, o->not_after = s.notAfter;
+    o->has_key_usage = s.hasKeyUsage;
+    o->key_usage = s.keyUsage;
+    o->is_ca = s.isCa;
+    o->self_signed = s.selfSigned;
+    o->key_type = s.key == x509::Summary::Rsa ? LP_SIGN_RSA : s.key == x509::Summary::Ec ? LP_SIGN_ECDSA : -1;
+    o->key_bits = s.keyBits;
+    o->qualified = s.qualified;
+    o->qscd = s.qscd;
+    o->qc_types = s.qcTypes;
+    o->profile = lp_certificate_profile(s.profile);
+    return LP_OK;
+}
+
+// ---------------------------------------------------------------- validation data (PAdES B-LT)
+
+struct lp_validation {
+    struct Cert {
+        std::shared_ptr<const x509::Certificate> c;
+        bool inFile = false;  // already in the document's security store
+    };
+    std::vector<Cert> certs;
+    struct Ocsp {
+        std::shared_ptr<ocsp::Response> r;
+        bool inFile = false;
+    };
+    std::vector<Ocsp> ocsps;
+    struct Crl {
+        std::shared_ptr<const x509::Crl> c;
+        bool inFile = false;
+    };
+    std::vector<Crl> crls;
+    struct Need {
+        int kind;
+        int cert;
+    };
+    std::vector<Need> needs;
+};
+
+extern "C++" {
+namespace {
+
+constexpr size_t kMaxValidationItems = 1024;
+constexpr std::string_view kOcspNoCheck = "1.3.6.1.5.5.7.48.1.5";
+
+// Adds a certificate unless known; its index, or -1 when there is no room.
+int addValidationCert(lp_validation& v, std::shared_ptr<const x509::Certificate> c, bool inFile) {
+    for (size_t i = 0; i < v.certs.size(); ++i)
+        if (v.certs[i].c->encoding == c->encoding) {
+            v.certs[i].inFile |= inFile;
+            return int(i);
+        }
+    if (v.certs.size() >= kMaxValidationItems) return -1;
+    v.certs.push_back({std::move(c), inFile});
+    return int(v.certs.size() - 1);
+}
+
+int issuerOf(const lp_validation& v, size_t i) {
+    const x509::Certificate& c = *v.certs[i].c;
+    for (size_t j = 0; j < v.certs.size(); ++j) {
+        const x509::Certificate& k = *v.certs[j].c;
+        if (j == i || !(k.subject == c.issuer)) continue;
+        if (!c.authorityKeyId.empty() && !k.subjectKeyId.empty() && c.authorityKeyId != k.subjectKeyId) continue;
+        return int(j);
+    }
+    return -1;
+}
+
+// Whether the store has the revocation status of certificate i (its issuer j, or -1).
+bool revocationKnown(const lp_validation& v, size_t i, int j) {
+    const x509::Certificate& c = *v.certs[i].c;
+    for (const auto& o : v.ocsps)
+        for (const ocsp::SingleResponse& r : o.r->responses)
+            if (j >= 0 ? r.id.names(c, *v.certs[size_t(j)].c) : r.id.serial == c.serial) return true;
+    for (const auto& l : v.crls)
+        if (l.c->issuer == c.issuer) return true;
+    return false;
+}
+
+void computeNeeds(lp_validation& v) {
+    v.needs.clear();
+    for (size_t i = 0; i < v.certs.size(); ++i) {
+        const x509::Certificate& c = *v.certs[i].c;
+        if (c.selfIssued()) continue;  // a trust anchor
+        const int j = issuerOf(v, i);
+        if (j < 0) v.needs.push_back({LP_NEED_ISSUER, int(i)});
+        if (!c.extension(kOcspNoCheck) && !revocationKnown(v, i, j)) v.needs.push_back({LP_NEED_REVOCATION, int(i)});
+    }
+}
+
+// What 'data' is, added: LP_OK, LP_ERR_FORMAT when it is not a certificate, OCSP response or CRL, LP_ERR_ARGUMENT
+// when it answers nothing needed (with 'inFile', from the store: always kept).
+lp_status addValidationItem(lp_validation& v, const uint8_t* p, size_t n, bool inFile) {
+    std::string pem;
+    if (n > 10 && std::string_view(reinterpret_cast<const char*>(p), n).find("-----BEGIN CERTIFICATE-----") !=
+                      std::string_view::npos) {
+        pem = pemCertificate(std::string_view(reinterpret_cast<const char*>(p), n));
+        p = reinterpret_cast<const uint8_t*>(pem.data());
+        n = pem.size();
+    }
+    if (auto c = x509::parseCertificate(p, n)) {
+        if (!inFile) {
+            // useful when it issues a certificate known and is not known itself
+            bool issues = false;
+            for (const auto& k : v.certs)
+                issues |= k.c->issuer == c->subject && k.c->encoding != c->encoding &&
+                          (k.c->authorityKeyId.empty() || c->subjectKeyId.empty() || k.c->authorityKeyId == c->subjectKeyId);
+            for (const auto& k : v.certs)
+                if (k.c->encoding == c->encoding) issues = false;
+            if (!issues) return fail(LP_ERR_ARGUMENT, "the certificate issues none of those needed");
+        }
+        if (addValidationCert(v, std::move(c), inFile) < 0) return fail(LP_ERR_ARGUMENT, "too many certificates");
+        return LP_OK;
+    }
+    auto o = std::make_shared<ocsp::Response>();
+    if (ocsp::parseResponse(p, n, *o) || (inFile && ocsp::parseResponse(p, n, *o, true))) {
+        if (o->status != 0 || o->basic.empty() || o->responses.empty())
+            return fail(LP_ERR_ARGUMENT, "the OCSP response is not a successful one");
+        if (!inFile) {
+            bool answers = false;
+            for (const lp_validation::Need& nd : v.needs)
+                if (nd.kind == LP_NEED_REVOCATION) {
+                    const int j = issuerOf(v, size_t(nd.cert));
+                    for (const ocsp::SingleResponse& r : o->responses)
+                        answers |= j >= 0 ? r.id.names(*v.certs[size_t(nd.cert)].c, *v.certs[size_t(j)].c)
+                                          : r.id.serial == v.certs[size_t(nd.cert)].c->serial;
+                }
+            if (!answers) return fail(LP_ERR_ARGUMENT, "the OCSP response is for other certificates");
+        }
+        if (v.ocsps.size() >= kMaxValidationItems) return fail(LP_ERR_ARGUMENT, "too many OCSP responses");
+        for (const auto& c : o->certificates) addValidationCert(v, c, inFile);  // the responder's
+        v.ocsps.push_back({std::move(o), inFile});
+        return LP_OK;
+    }
+    if (auto l = x509::parseCrl(p, n)) {
+        if (!inFile) {
+            bool answers = false;
+            for (const lp_validation::Need& nd : v.needs)
+                answers |= nd.kind == LP_NEED_REVOCATION && v.certs[size_t(nd.cert)].c->issuer == l->issuer;
+            if (!answers) return fail(LP_ERR_ARGUMENT, "the CRL is from another issuer");
+        }
+        for (const auto& k : v.crls)
+            if (k.c->encoding == l->encoding) return LP_OK;
+        if (v.crls.size() >= kMaxValidationItems) return fail(LP_ERR_ARGUMENT, "too many CRLs");
+        v.crls.push_back({std::move(l), inFile});
+        return LP_OK;
+    }
+    return fail(LP_ERR_FORMAT, "not a certificate, an OCSP response or a CRL");
+}
+
+void copyField(char* dst, size_t cap, const std::string& v) {
+    size_t k = std::min(cap - 1, v.size());
+    while (k > 0 && k < v.size() && (uint8_t(v[k]) & 0xc0) == 0x80) --k;  // whole UTF-8 sequences
+    std::memcpy(dst, v.data(), k);
+    dst[k] = 0;
+}
+
+}  // namespace
+}  // extern "C++"
+
+void lp_validation_need_init(lp_validation_need* n) {
+    if (!n) return;
+    std::memset(n, 0, sizeof *n);
+    n->size = sizeof *n;
+    n->certificate = -1;
+}
+
+lp_status lp_document_validation_begin(lp_document* d, lp_validation** out) {
+    if (out) *out = nullptr;
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto v = std::make_unique<lp_validation>();
+    std::shared_lock<std::shared_mutex> lk(d->use);
+    Document& doc = *d->doc;
+    // the store already in the file
+    if (const Dict* cat = doc.catalog())
+        if (const Obj* dso = cat->get("DSS"))
+            if (const Dict* dss = doc.dictOf(*dso))
+                for (const char* key : {"Certs", "OCSPs", "CRLs"}) {
+                    const Obj* ao = dss->get(key);
+                    const Obj a = ao ? doc.resolve(*ao) : Obj();
+                    if (a.t != ObjType::Arr) continue;
+                    for (size_t i = 0; i < a.a->v.size() && i < kMaxValidationItems; ++i) {
+                        const Obj st = doc.resolve(a.a->v[i]);
+                        std::vector<uint8_t> b;
+                        if (st.t != ObjType::Strm || !doc.decode(st.s, b) || b.empty()) continue;
+                        (void)addValidationItem(*v, b.data(), b.size(), true);
+                    }
+                }
+    for (const SignatureInfo& x : readSignatures(doc).signatures) {
+        if (!x.isSigned) continue;
+        for (const auto* list : {&x.certificates, &x.timestampCertificates})
+            for (const std::string& e : *list)
+                if (auto c = x509::parseCertificate(reinterpret_cast<const uint8_t*>(e.data()), e.size()))
+                    addValidationCert(*v, std::move(c), false);
+    }
+    computeNeeds(*v);
+    *out = v.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+int lp_validation_certificate_count(const lp_validation* v) { return v ? int(v->certs.size()) : 0; }
+
+int64_t lp_validation_certificate(const lp_validation* v, int i, void* buf, size_t cap) {
+    if (!v || i < 0 || size_t(i) >= v->certs.size()) return -1;
+    const der::Bytes& e = v->certs[size_t(i)].c->encoding;
+    if (buf && cap) std::memcpy(buf, e.data(), std::min(cap, e.size()));
+    return int64_t(e.size());
+}
+
+int lp_validation_need_count(const lp_validation* v) { return v ? int(v->needs.size()) : 0; }
+
+lp_status lp_validation_get_need(const lp_validation* v, int i, lp_validation_need* out) {
+    if (!v || !out || out->size < sizeof *out) return fail(LP_ERR_ARGUMENT, "null argument or need size too small");
+    if (i < 0 || size_t(i) >= v->needs.size()) return fail(LP_ERR_ARGUMENT, "index out of range");
+    const lp_validation::Need& n = v->needs[size_t(i)];
+    const x509::Certificate& c = *v->certs[size_t(n.cert)].c;
+    out->kind = n.kind;
+    out->certificate = n.cert;
+    std::string cn = c.subject.get("2.5.4.3");
+    if (cn.empty()) cn = c.subject.toString();
+    copyField(out->subject, sizeof out->subject, cn);
+    auto first = [](const std::vector<std::string>& urls) {
+        for (const std::string& u : urls)
+            if (u.compare(0, 7, "http://") == 0 || u.compare(0, 8, "https://") == 0) return u;
+        return std::string();
+    };
+    copyField(out->ocsp_url, sizeof out->ocsp_url, n.kind == LP_NEED_REVOCATION ? first(c.ocspUrls) : "");
+    copyField(out->crl_url, sizeof out->crl_url, n.kind == LP_NEED_REVOCATION ? first(c.crlUrls) : "");
+    copyField(out->issuer_url, sizeof out->issuer_url, n.kind == LP_NEED_ISSUER ? first(c.caIssuerUrls) : "");
+    return LP_OK;
+}
+
+int64_t lp_validation_request(const lp_validation* v, int i, void* buf, size_t cap) {
+    if (!v || i < 0 || size_t(i) >= v->needs.size() || v->needs[size_t(i)].kind != LP_NEED_REVOCATION) return -1;
+    try {
+        const size_t c = size_t(v->needs[size_t(i)].cert);
+        const int j = issuerOf(*v, c);
+        if (j < 0) return -1;
+        const der::Bytes r = ocsp::request({ocsp::certId(*v->certs[c].c, *v->certs[size_t(j)].c)});
+        if (buf && cap) std::memcpy(buf, r.data(), std::min(cap, r.size()));
+        return int64_t(r.size());
+    } catch (...) {
+        return -1;
+    }
+}
+
+lp_status lp_validation_add(lp_validation* v, const void* data, size_t size) {
+    if (!v || !data || !size || size > (size_t(16) << 20)) return fail(LP_ERR_ARGUMENT, "null argument or no data");
+    LP_GUARD_BEGIN
+    lp_status st = addValidationItem(*v, static_cast<const uint8_t*>(data), size, false);
+    if (st == LP_OK) computeNeeds(*v);
+    return st;
+    LP_GUARD_END
+}
+
+lp_status lp_validation_apply(lp_validation* v, lp_document* d) {
+    if (!v || !d) return fail(LP_ERR_ARGUMENT, "null argument");
+    bool any = false;
+    for (const auto& c : v->certs) any |= !c.inFile;
+    for (const auto& o : v->ocsps) any |= !o.inFile;
+    for (const auto& l : v->crls) any |= !l.inFile;
+    if (!any) return fail(LP_ERR_ARGUMENT, "nothing to add to the document's security store");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    std::lock_guard<std::mutex> sk(d->saveMu);
+    if (const char* why = notEditable(d)) return fail(LP_ERR_READ_ONLY, why);
+    Document& doc = *d->doc;
+    {
+        std::unique_lock<std::shared_mutex> use(d->use);
+        auto lk = doc.editLock();
+        const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
+        const Dict* cat = doc.catalog();
+        if (!cat || !rootRef || rootRef->t != ObjType::Ref) return fail(LP_ERR_FORMAT, "the document has no catalog");
+        EditStep step(d, {});
+        std::pmr::memory_resource* mr = doc.arena();
+        const Obj* dso = cat->get("DSS");
+        const Dict* old = dso ? doc.dictOf(*dso) : nullptr;
+        Dict* dss = newDict(mr);
+        if (old) dss->v.assign(old->v.begin(), old->v.end());
+        dictSet(*dss, "Type", makeName("DSS", mr));
+        auto append = [&](const char* key, const std::vector<const der::Bytes*>& items) {
+            if (items.empty()) return;
+            Array* a = newArray(mr);
+            if (const Obj* ao = old ? old->get(key) : nullptr) {
+                const Obj prev = doc.resolve(*ao);
+                if (prev.t == ObjType::Arr) a->v.assign(prev.a->v.begin(), prev.a->v.end());
+            }
+            for (const der::Bytes* b : items) {
+                Dict* sd = newDict(mr);
+                auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(b->size(), 1), 1));
+                std::memcpy(data, b->data(), b->size());
+                const uint32_t n = doc.newObjectNumber();
+                doc.setObject(n, makeStream(sd, data, b->size(), mr));
+                a->v.push_back(makeRef(n, 0));
+            }
+            dictSet(*dss, key, makeArray(a));
+        };
+        std::vector<const der::Bytes*> certs, ocsps, crls;
+        for (const auto& c : v->certs)
+            if (!c.inFile) certs.push_back(&c.c->encoding);
+        for (const auto& o : v->ocsps)
+            if (!o.inFile) ocsps.push_back(&o.r->encoding);
+        for (const auto& l : v->crls)
+            if (!l.inFile) crls.push_back(&l.c->encoding);
+        append("Certs", certs);
+        append("OCSPs", ocsps);
+        append("CRLs", crls);
+        const uint32_t dssNum = doc.newObjectNumber();
+        doc.setObject(dssNum, makeDict(dss));
+        Dict* c = newDict(mr);
+        c->v.assign(cat->v.begin(), cat->v.end());
+        dictSet(*c, "DSS", makeRef(dssNum, 0));
+        // the PAdES extension (ISO 32000-1 documents; ETSI EN 319 142-1 5.4.2)
+        const Obj* eo = cat->get("Extensions");
+        const Dict* ext = eo ? doc.dictOf(*eo) : nullptr;
+        if (!ext || !ext->get("ESIC")) {
+            Dict* ne = newDict(mr);
+            if (ext) ne->v.assign(ext->v.begin(), ext->v.end());
+            Dict* esic = newDict(mr);
+            dictSet(*esic, "BaseVersion", makeName("1.7", mr));
+            dictSet(*esic, "ExtensionLevel", makeInt(5));
+            dictSet(*ne, "ESIC", makeDict(esic));
+            dictSet(*c, "Extensions", makeDict(ne));
+        }
+        doc.setObject(rootRef->ref.num, makeDict(c));
+        step.commit();
+    }
+    for (auto& c : v->certs) c.inFile = true;
+    for (auto& o : v->ocsps) o.inFile = true;
+    for (auto& l : v->crls) l.inFile = true;
+    d->gen.fetch_add(1, std::memory_order_acq_rel);
+    d->dirty.store(true, std::memory_order_release);
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_validation_close(lp_validation* v) { delete v; }
 
 // ---------------------------------------------------------------- revisions
 
@@ -8227,6 +9880,50 @@ bool pageHasOwnText(lp_page* pg) {
 }  // namespace
 }  // extern "C++"
 
+// Words given one box between them (some recognisers give every word its whole line's box): each is given its
+// share of that box along the line, by its length and a space after it, so that the words keep their order and
+// the gaps between them. Words in a row whose boxes overlap by more than half the narrower one, across and
+// along, share a box.
+static void spreadSharedBoxes(std::vector<lp_ocr_sink::Word>& w) {
+    auto span = [](const double* q, int axis, double& lo, double& hi) {
+        lo = std::min({q[axis], q[2 + axis], q[4 + axis], q[6 + axis]});
+        hi = std::max({q[axis], q[2 + axis], q[4 + axis], q[6 + axis]});
+    };
+    auto shared = [&](const double* a, const double* b) {
+        for (int axis = 0; axis < 2; ++axis) {
+            double a0, a1, b0, b1;
+            span(a, axis, a0, a1);
+            span(b, axis, b0, b1);
+            const double over = std::min(a1, b1) - std::max(a0, b0), narrow = std::min(a1 - a0, b1 - b0);
+            if (!(narrow > 0 && over > 0.5 * narrow)) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < w.size();) {
+        size_t j = i + 1;
+        while (j < w.size() && shared(w[i].q, w[j].q)) ++j;
+        if (j - i > 1) {
+            double tl[2], tr[2], br[2], bl[2];  // the group's box: the first word's
+            const double* q = w[i].q;
+            tl[0] = q[0], tl[1] = q[1], tr[0] = q[2], tr[1] = q[3], br[0] = q[4], br[1] = q[5], bl[0] = q[6], bl[1] = q[7];
+            double total = 0;
+            for (size_t k = i; k < j; ++k) total += double(utf16Of(w[k].text).size()) + (k + 1 < j ? 1.0 : 0.0);
+            double at = 0;
+            for (size_t k = i; k < j; ++k) {
+                const double len = double(utf16Of(w[k].text).size());
+                const double t0 = total > 0 ? at / total : 0, t1 = total > 0 ? (at + len) / total : 1;
+                at += len + 1;
+                auto lerp = [](const double* a, const double* b, double t, double* out) {
+                    out[0] = a[0] + (b[0] - a[0]) * t, out[1] = a[1] + (b[1] - a[1]) * t;
+                };
+                double* r = w[k].q;
+                lerp(tl, tr, t0, r + 0), lerp(tl, tr, t1, r + 2), lerp(bl, br, t1, r + 4), lerp(bl, br, t0, r + 6);
+            }
+        }
+        i = j;
+    }
+}
+
 lp_status lp_document_ocr(lp_document* d, int first, int count, const lp_ocr_provider* prov, const lp_ocr_options* o,
                           int* done) {
     lp_ocr_options def;
@@ -8313,6 +10010,7 @@ lp_status lp_document_ocr(lp_document* d, int first, int count, const lp_ocr_pro
         px.clear();
         px.shrink_to_fit();
         std::vector<OcrPlaced> placed;
+        spreadSharedBoxes(sink.words);
         for (const lp_ocr_sink::Word& sw : sink.words) {
             if (sw.confidence >= 0 && sw.confidence < o->min_confidence) continue;
             OcrPlaced p;

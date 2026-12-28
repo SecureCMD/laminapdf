@@ -23,7 +23,7 @@ int root(std::vector<int>& p, int i) {
 
 }  // namespace
 
-bool scanContent(const unsigned char* ink, int w, int h, double scale, double minSize, int box[4]) {
+bool scanContent(const unsigned char* ink, int w, int h, double scale, double minSize, int box[4], int limit[4]) {
     if (!ink || w <= 0 || h <= 0 || !(scale > 0)) return false;
     const size_t N = size_t(w) * size_t(h);
     std::vector<int> label(N, -1), parent;
@@ -58,7 +58,7 @@ bool scanContent(const unsigned char* ink, int w, int h, double scale, double mi
     const int edge = std::max(1, int(std::lround(4 * scale)));
     const double thin = 2.5 * scale;
     const double holeMin = 8.5 * scale, holeMax = 34 * scale;
-    std::vector<char> drop(blobs.size(), 0);
+    std::vector<char> drop(blobs.size(), 0);  // 1: clutter a margin should keep out of; 2: a speck
     for (size_t k = 0; k < blobs.size(); ++k) {
         const Blob& b = blobs[k];
         if (b.area == 0) continue;
@@ -68,7 +68,7 @@ bool scanContent(const unsigned char* ink, int w, int h, double scale, double mi
         }
         const double bw = b.x1 - b.x0, bh = b.y1 - b.y0, d = std::max(bw, bh);
         if (d < 2 * scale) {  // specks: summed down a whole column they would pass for content
-            drop[k] = 1;
+            drop[k] = 2;
             continue;
         }
         if ((bw <= thin && bh >= 0.3 * h && (b.x1 < 0.08 * w || b.x0 > 0.92 * w)) ||
@@ -101,6 +101,21 @@ bool scanContent(const unsigned char* ink, int w, int h, double scale, double mi
     const int x0 = first(cols), y0 = first(rows);
     if (x0 < 0 || y0 < 0) return false;
     box[0] = x0, box[1] = y0, box[2] = last(cols) + 1, box[3] = last(rows) + 1;
+    if (limit) {
+        // 1.5 units of paper kept between the margin and what was left out beside the content: at the coarse
+        // resolution used here an edge is found up to a pixel short
+        const int gap = std::max(1, int(std::lround(1.5 * scale)));
+        limit[0] = 0, limit[1] = 0, limit[2] = w, limit[3] = h;
+        for (size_t k = 0; k < blobs.size(); ++k) {
+            const Blob& b = blobs[k];
+            if (drop[k] != 1) continue;
+            const bool level = b.y0 < box[3] && b.y1 > box[1], beside = b.x0 < box[2] && b.x1 > box[0];
+            if (level && b.x1 <= box[0]) limit[0] = std::max(limit[0], std::min(box[0], b.x1 + gap));
+            if (level && b.x0 >= box[2]) limit[2] = std::min(limit[2], std::max(box[2], b.x0 - gap));
+            if (beside && b.y1 <= box[1]) limit[1] = std::max(limit[1], std::min(box[1], b.y1 + gap));
+            if (beside && b.y0 >= box[3]) limit[3] = std::min(limit[3], std::max(box[3], b.y0 - gap));
+        }
+    }
     return true;
 }
 

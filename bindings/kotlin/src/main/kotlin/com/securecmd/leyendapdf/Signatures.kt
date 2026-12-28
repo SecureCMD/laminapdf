@@ -88,6 +88,19 @@ data class Signature(
     val changes: Int,
     val verdict: SignatureVerdict,
     val widgets: List<SignatureWidget>,
+    /** The certificates the signature embeds, DER, the signer's first (see [CertificateInfo.of]). */
+    val certificates: List<ByteArray> = emptyList(),
+    /** Its CMS holds a signature time-stamp (PAdES B-T). */
+    val timestamped: Boolean = false,
+    /** The bytes its byte range covers still have the digest it signed. */
+    val digest: CheckResult = CheckResult.NOT_DONE,
+    /**
+     * Its value verifies with the public key of the signer's certificate (RSA PKCS#1 v1.5, RSA-PSS, ECDSA
+     * P-256/P-384/P-521). Whether that certificate is trusted is not checked.
+     */
+    val value: CheckResult = CheckResult.NOT_DONE,
+    /** The signing-certificate attribute names that certificate; [CheckResult.NOT_DONE] when it has none. */
+    val signingCertificate: CheckResult = CheckResult.NOT_DONE,
 ) {
     companion object {
         /** Field values, fields added or removed. */
@@ -106,6 +119,14 @@ data class Signature(
         const val CHANGED_CONTENT = 16
         const val CHANGED_OTHER = 32
     }
+}
+
+/** The outcome of a check of a signature. */
+enum class CheckResult {
+    /** What the check needs is missing, or uses an algorithm not handled. */
+    NOT_DONE,
+    PASSED,
+    FAILED,
 }
 
 /**
@@ -141,9 +162,15 @@ internal fun Packed.signatureReport(): SignatureReport {
             val visible = bool()
             SignatureWidget(page, double(), double(), double(), double(), visible)
         }
+        val timestamped = bool()
+        val check = { CheckResult.entries.getOrElse(int()) { CheckResult.NOT_DONE } }
+        val digest = check()
+        val value = check()
+        val signingCertificate = check()
         Signature(
             kind, source, fieldName, isSigned, signer, time, reason, location, contact, filter, subFilter, mdpLevel,
-            revision, byteRangeOk, coversRevision, changes, verdict, widgets,
+            revision, byteRangeOk, coversRevision, changes, verdict, widgets, timestamped = timestamped,
+            digest = digest, value = value, signingCertificate = signingCertificate,
         )
     }
     return SignatureReport(revisionCount, signatures)

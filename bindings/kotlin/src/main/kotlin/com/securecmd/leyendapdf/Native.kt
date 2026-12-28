@@ -165,6 +165,30 @@ internal object Native {
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
+    @JvmStatic external fun signPrepare(handle: Long, certificate: ByteArray, chain: Array<ByteArray>, keyType: Int, digest: Int,
+                                        field: ByteArray?, page: Int, rect: FloatArray?, reason: ByteArray?,
+                                        location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long, policy: Int,
+                                        certify: Int, text: ByteArray?, look: FloatArray, font: ByteArray?,
+                                        imageRgba: ByteArray?, imageDims: IntArray, imageJpeg: ByteArray?, ints: IntArray,
+                                        pages: IntArray?, tsaPolicy: ByteArray?): Long
+    @JvmStatic external fun signSessionSetTimestamp(handle: Long, reply: ByteArray)
+    @JvmStatic external fun timestampPrepare(document: Long, field: ByteArray?, digest: Int, reserve: Long, policy: ByteArray?): Long
+    @JvmStatic external fun validationBegin(document: Long): Long
+    @JvmStatic external fun validationClose(handle: Long)
+    @JvmStatic external fun validationCertificates(handle: Long): Array<ByteArray>
+    @JvmStatic external fun validationNeedCount(handle: Long): Int
+    @JvmStatic external fun validationNeed(handle: Long, index: Int): Packed
+    @JvmStatic external fun validationRequest(handle: Long, index: Int): ByteArray?
+    @JvmStatic external fun validationAdd(handle: Long, data: ByteArray)
+    @JvmStatic external fun validationApply(handle: Long, document: Long)
+    @JvmStatic external fun signSessionData(handle: Long, what: Int): ByteArray?
+    @JvmStatic external fun signSessionLoad(data: ByteArray): Long
+    @JvmStatic external fun signSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)
+    @JvmStatic external fun signSessionWrite(handle: Long, document: Long, path: ByteArray)
+    @JvmStatic external fun signSessionClose(handle: Long)
+    @JvmStatic external fun documentSignatureCertificates(handle: Long): Array<ByteArray?>
+    @JvmStatic external fun certificateInfo(data: ByteArray): Packed
+    @JvmStatic external fun signCheck(handle: Long): IntArray
     @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
     @JvmStatic external fun documentOcr(
         handle: Long, first: Int, count: Int, sink: OcrSink, name: ByteArray, version: ByteArray?,

@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../fixtures/sign_pki.inc"
+
 static int g_failed = 0, g_checks = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
@@ -198,6 +200,12 @@ int main(void) {
     CHECK(lp_document_page_box(doc, 1, &box) == LP_OK);
     CHECK(box.rotate == 90 && box.x1 == 200 && box.y1 == 100);
     CHECK(lp_fit_height(&box, 100) == 200); /* rotated: 100 wide, 200 tall */
+    {
+        double fm[6];
+        lp_fit_matrix_size(&box, 101, 199, fm); /* each side on its own: (200, 0) lands on (101, 199) */
+        CHECK(fm[1] * 200 + fm[3] * 0 + fm[5] == 199.0 && fm[0] * 200 + fm[2] * 0 + fm[4] == 0.0);
+        CHECK(fm[2] * 100 + fm[4] == 101.0);
+    }
     CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
     CHECK(box.rotate == 0 && lp_fit_height(&box, 200) == 100);
 
@@ -1120,6 +1128,12 @@ int main(void) {
         orp.jpx_decode = 2;
         CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
         orp.jpx_decode = LP_JPX_DECODE_AUTO;
+        CHECK(orp.glyphs == LP_GLYPHS_EXACT);
+        orp.glyphs = LP_GLYPHS_FAST;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        orp.glyphs = 2;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        orp.glyphs = LP_GLYPHS_EXACT;
         lp_page_close(op);
         lp_document_close(doc);
         CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);
@@ -1205,6 +1219,117 @@ int main(void) {
         lp_annots_close(annots);
         lp_page_close(mpage);
         lp_document_close(mdoc);
+    }
+
+    /* signing in two steps: prepared, stored, resumed and written */
+    {
+        lp_document* sdoc = NULL;
+        lp_document* again = NULL;
+        lp_signatures* sigs = NULL;
+        lp_sign_session* ses = NULL;
+        lp_sign_session* back = NULL;
+        lp_sign_options so;
+        const void* chain[1];
+        size_t sizes[1];
+        unsigned char rs[64];
+        unsigned char* stored;
+        int64_t n;
+        const char* out = "c99-signed.pdf";
+        lp_certificate* cert = NULL;
+        lp_certificate_info ci;
+        lp_certificate_info_init(&ci);
+        CHECK(ci.size == sizeof ci && ci.key_type == -1);
+        CHECK(lp_certificate_open(kPkiLeaf, sizeof kPkiLeaf, &cert) == LP_OK && cert != NULL);
+        CHECK(lp_certificate_get_info(cert, &ci) == LP_OK);
+        CHECK(strcmp(ci.tax_id, "12345678Z") == 0 && strcmp(ci.given_name, "Ana") == 0);
+        CHECK(ci.key_type == LP_SIGN_ECDSA && ci.key_bits == 256 && ci.qualified && ci.qscd && ci.qc_types == LP_QC_ESIGN);
+        CHECK(ci.key_usage == (LP_KEY_USAGE_DIGITAL_SIGNATURE | LP_KEY_USAGE_NON_REPUDIATION) && !ci.is_ca);
+        lp_certificate_close(cert);
+        CHECK(lp_certificate_open(kPkiLeaf, 10, &cert) == LP_ERR_FORMAT && cert == NULL);
+        chain[0] = kPkiRoot;
+        sizes[0] = sizeof kPkiRoot;
+        memset(rs, 0x31, sizeof rs);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &sdoc) == LP_OK);
+        lp_sign_options_init(&so);
+        CHECK(so.size == sizeof so && so.digest == LP_SIGN_SHA256 && so.key_type == LP_SIGN_RSA && so.page == 0);
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT && ses == NULL); /* no certificate */
+        so.certificate = kPkiLeaf;
+        so.certificate_size = sizeof kPkiLeaf;
+        so.chain = chain;
+        so.chain_sizes = sizes;
+        so.chain_count = 1;
+        so.key_type = LP_SIGN_ECDSA;
+        so.reason = "c99";
+        so.policy = 9;
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT); /* unknown policy */
+        so.policy = LP_SIGN_POLICY_AGE_1_9;
+        CHECK(so.text == NULL && so.font_size == 0 && so.rotation == 0 && so.pages == NULL && so.new_page == 0);
+        so.rect[0] = 10, so.rect[1] = 10, so.rect[2] = 90, so.rect[3] = 40;
+        so.text = "$$SUBJECTCN$$ $$SIGNDATE=dd/MM/yyyy$$";
+        so.mask_tax_ids = 1;
+        so.rotation = 30;
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT); /* rotation */
+        so.rotation = 180;
+        so.page_count = -1;
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_OK && ses != NULL);
+        CHECK(lp_sign_session_data(ses, LP_SIGN_DATA_DIGEST, NULL, 0) == 32);
+        n = lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, NULL, 0);
+        CHECK(n > 0);
+        stored = (unsigned char*)malloc((size_t)n);
+        CHECK(stored && lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, stored, (size_t)n) == n);
+        lp_sign_session_close(ses);
+        CHECK(lp_sign_session_load(stored, (size_t)n, &back) == LP_OK && back != NULL);
+        free(stored);
+        CHECK(lp_sign_session_set_signature(back, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK);
+        CHECK(lp_sign_session_data(back, LP_SIGN_DATA_SIGNATURE, NULL, 0) > 0);
+        CHECK(lp_sign_session_write(back, sdoc, out) == LP_OK);
+        lp_sign_session_close(back);
+        lp_sign_session_close(NULL);
+        lp_document_close(sdoc);
+        CHECK(lp_document_open_file(ctx, out, NULL, &again) == LP_OK);
+        CHECK(again && lp_document_signatures(again, &sigs) == LP_OK && lp_signatures_count(sigs) == 1);
+        {
+            /* the bytes hold; the value given is not a signature of them */
+            lp_signature sg;
+            lp_sign_check sc;
+            lp_signature_init(&sg);
+            CHECK(sg.digest == LP_CHECK_NOT_DONE && sg.value == LP_CHECK_NOT_DONE);
+            CHECK(lp_signatures_get(sigs, 0, &sg) == LP_OK);
+            CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED && sg.signing_certificate == LP_CHECK_PASSED);
+            lp_sign_check_init(&sc);
+            CHECK(sc.first_value_failure == -1 && sc.value_failures == 0);
+            CHECK(lp_document_sign_check(again, &sc) == LP_OK);
+            CHECK(sc.value_failures == 1 && sc.first_value_failure == 0 && sc.values_unchecked == 0);
+        }
+        lp_signatures_close(sigs);
+        {
+            /* validation data: the signer needs its status, the root does not */
+            lp_validation* val = NULL;
+            lp_validation_need need;
+            lp_timestamp_options tso;
+            lp_sign_session* tss = NULL;
+            unsigned char ocspReq[512];
+            int64_t qn;
+            CHECK(lp_document_validation_begin(again, &val) == LP_OK && val != NULL);
+            CHECK(lp_validation_certificate_count(val) == 2 && lp_validation_need_count(val) == 1);
+            lp_validation_need_init(&need);
+            CHECK(lp_validation_get_need(val, 0, &need) == LP_OK && need.kind == LP_NEED_REVOCATION);
+            CHECK(strcmp(need.ocsp_url, "http://ocsp.example.test") == 0 && need.certificate >= 0);
+            qn = lp_validation_request(val, 0, ocspReq, sizeof ocspReq);
+            CHECK(qn > 0 && qn <= (int64_t)sizeof ocspReq && ocspReq[0] == 0x30);
+            CHECK(lp_validation_add(val, "x", 1) == LP_ERR_FORMAT);
+            lp_validation_close(val);
+            lp_validation_close(NULL);
+            lp_timestamp_options_init(&tso);
+            CHECK(tso.size == sizeof tso && tso.digest == LP_SIGN_SHA256 && tso.reserve == 0);
+            CHECK(lp_document_timestamp_prepare(again, &tso, &tss) == LP_OK && tss != NULL);
+            CHECK(lp_sign_session_data(tss, LP_SIGN_DATA_DIGEST, NULL, 0) == -1);
+            CHECK(lp_sign_session_data(tss, LP_SIGN_DATA_TIMESTAMP_REQUEST, NULL, 0) > 0);
+            CHECK(lp_sign_session_set_timestamp(tss, "x", 1) == LP_ERR_FORMAT);
+            lp_sign_session_close(tss);
+        }
+        lp_document_close(again);
+        remove(out);
     }
 
     /* trimming with nothing cached, and closing NULL handles, are harmless */

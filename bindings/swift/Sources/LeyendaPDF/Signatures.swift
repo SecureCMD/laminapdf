@@ -6,7 +6,7 @@ import CLeyendaPDF
 import Foundation
 
 extension Document {
-    /// The document's digital signatures as data, without cryptography (see `SignatureReport`).
+    /// The document's digital signatures and their checks (see `SignatureReport`).
     public func signatures() throws -> SignatureReport {
         var s: OpaquePointer?
         try check(lp_document_signatures(try handle.get(), &s))
@@ -35,8 +35,26 @@ extension Document {
                 contact: string(x.contact), filter: string(x.filter), subFilter: string(x.sub_filter),
                 mdpLevel: Int(x.mdp_level), revision: optionalIndex(x.revision), byteRangeOk: flag(x.byte_range_ok),
                 coversRevision: flag(x.covers_revision), changes: SignatureChanges(rawValue: x.changes),
-                verdict: SignatureVerdict(rawValue: Int(x.verdict.rawValue)) ?? .unchanged, widgets: widgets))
+                verdict: SignatureVerdict(rawValue: Int(x.verdict.rawValue)) ?? .unchanged, widgets: widgets,
+                certificates: certificates(s, i), timestamped: flag(x.timestamped),
+                digest: CheckResult(rawValue: Int(x.digest.rawValue)) ?? .notDone,
+                value: CheckResult(rawValue: Int(x.value.rawValue)) ?? .notDone,
+                signingCertificate: CheckResult(rawValue: Int(x.signing_certificate.rawValue)) ?? .notDone))
         }
         return SignatureReport(revisionCount: Int(lp_signatures_revision_count(s)), signatures: out)
+    }
+
+    private func certificates(_ s: OpaquePointer?, _ i: Int32) -> [Data] {
+        var out: [Data] = []
+        var k: Int32 = 0
+        while true {
+            let n = lp_signatures_certificate(s, i, k, nil, 0)
+            if n < 0 { break }
+            var d = Data(count: Int(n))
+            d.withUnsafeMutableBytes { _ = lp_signatures_certificate(s, i, k, $0.baseAddress, Int(n)) }
+            out.append(d)
+            k += 1
+        }
+        return out
     }
 }

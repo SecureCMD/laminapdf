@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
-// Digital signatures (ISO 32000-2 12.8) as data, without cryptography: who signed, when, which revision, and
-// what the document's later updates changed.
+// Digital signatures (ISO 32000-2 12.8): who signed, when, which revision, what the document's later updates
+// changed, and whether the signed bytes and the signature values still hold.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -31,6 +31,9 @@ struct SignatureInfo {
     std::string signer;   // /Name, else the common name of the signing certificate
     std::string time;     // /M as written, else the signing time of the CMS as "D:YYYYMMDDHHmmSSZ"
     std::string reason, location, contact, filter, subFilter;
+    std::vector<std::string> certificates;  // as embedded, DER; the signer's first when it is known
+    bool timestamped = false;               // a signature time-stamp token in the CMS (PAdES B-T)
+    std::vector<std::string> timestampCertificates;  // as that token embeds them, DER
     int mdp = 0;          // certification: DocMDP permission level 1..3
     struct Widget {
         int page = -1;
@@ -40,6 +43,7 @@ struct SignatureInfo {
     std::vector<Widget> widgets;
     int revision = -1;            // the revision whose end the byte range reaches; -1 when none
     bool byteRangeOk = false;     // two ranges around the /Contents string, from the file start
+    int64_t byteRange[4] = {0, 0, 0, 0};  // as written, when byteRangeOk
     bool coversRevision = false;  // byteRangeOk and it reaches the end of a revision
     uint32_t changes = 0;         // SignatureChange bits: what later revisions changed
     Verdict verdict = Unchanged;
@@ -51,5 +55,20 @@ struct SignatureReport {
 };
 
 SignatureReport readSignatures(Document& doc);
+
+// What can be checked of each signature with the file's bytes:
+// - digest: the bytes its byte range covers still have the digest its CMS signed (the signed attributes'
+//   message digest, the content of an adbe.pkcs7.sha1 signature, or a document time-stamp's message imprint);
+// - value: the signature value verifies with the public key of the certificate the CMS names as the signer's;
+// - signingCertificate: the CMS signing-certificate attribute names that certificate (unchecked when absent).
+// Unchecked when the signature or what a check needs is missing, or uses an algorithm not handled.
+enum class Check : uint8_t { Unchecked, Passed, Failed };
+struct SignatureCheck {
+    Check digest = Check::Unchecked;
+    Check value = Check::Unchecked;
+    Check signingCertificate = Check::Unchecked;
+};
+// 'data' is the file the report was read from.
+std::vector<SignatureCheck> checkSignatures(const uint8_t* data, size_t size, const SignatureReport& report);
 
 }  // namespace leyenda

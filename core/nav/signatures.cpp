@@ -9,6 +9,10 @@
 #include <unordered_set>
 
 #include "nav/nav.h"
+#include "sign/cms.h"
+#include "sign/der.h"
+#include "sign/pubkey.h"
+#include "sign/tsp.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
@@ -21,6 +25,7 @@ constexpr size_t kMaxNodes = 1 << 18;
 constexpr size_t kMaxWidgets = 1 << 12;
 constexpr size_t kMaxChanged = 1 << 20;  // objects classified after a signature
 constexpr int kMaxDepth = 64;
+constexpr size_t kMaxCertificates = 64;  // per signature
 
 std::string bytes(const Obj& o) {
     std::string t;
@@ -54,59 +59,16 @@ std::string signerText(const Obj& o) {
 
 // ---- DER (and BER with indefinite lengths), as far as CMS and certificates need it ----------------------
 
-struct Tlv {
-    uint8_t tag = 0;
-    const uint8_t* v = nullptr;   // contents
-    const uint8_t* ve = nullptr;  // end of the contents
-    const uint8_t* next = nullptr;
-};
+using der::Tlv;
 
-bool readTlv(const uint8_t* p, const uint8_t* e, Tlv& t, int depth = 0) {
-    if (depth > 32 || e - p < 2) return false;
-    t.tag = *p++;
-    if ((t.tag & 0x1f) == 0x1f) {  // high tag number
-        int n = 0;
-        while (p < e && (*p & 0x80) && n++ < 4) ++p;
-        if (p >= e) return false;
-        ++p;
-    }
-    if (p >= e) return false;
-    const uint8_t l = *p++;
-    if (l == 0x80) {  // indefinite: constructed contents up to an end-of-contents marker
-        if (!(t.tag & 0x20)) return false;
-        t.v = p;
-        while (true) {
-            if (e - p < 2) return false;
-            if (p[0] == 0 && p[1] == 0) {
-                t.ve = p;
-                t.next = p + 2;
-                return true;
-            }
-            Tlv c;
-            if (!readTlv(p, e, c, depth + 1)) return false;
-            p = c.next;
-        }
-    }
-    size_t len = l;
-    if (l & 0x80) {
-        const int n = l & 0x7f;
-        if (n == 0 || n > 4 || e - p < n) return false;
-        len = 0;
-        for (int i = 0; i < n; ++i) len = (len << 8) | *p++;
-    }
-    if (size_t(e - p) < len) return false;
-    t.v = p;
-    t.ve = p + len;
-    t.next = t.ve;
-    return true;
-}
+bool readTlv(const uint8_t* p, const uint8_t* e, Tlv& t) { return der::read(p, e, t); }
 
-// The children of a constructed element.
-std::vector<Tlv> children(const Tlv& t) {
+// The elements inside an element's contents.
+std::vector<Tlv> kids(const Tlv& t) {
     std::vector<Tlv> out;
     for (const uint8_t* p = t.v; p < t.ve && out.size() < 4096;) {
         Tlv c;
-        if (!readTlv(p, t.ve, c)) break;
+        if (!der::read(p, t.ve, c)) break;
         out.push_back(c);
         p = c.next;
     }
@@ -131,9 +93,9 @@ std::string derString(const Tlv& t) {
 // The common name of an X.501 name, else its organization.
 std::string nameOf(const Tlv& name) {
     std::string cn, org;
-    for (const Tlv& set : children(name))
-        for (const Tlv& atv : children(set)) {
-            const auto kv = children(atv);
+    for (const Tlv& set : kids(name))
+        for (const Tlv& atv : kids(set)) {
+            const auto kv = kids(atv);
             if (kv.size() < 2) continue;
             if (oidIs(kv[0], {0x55, 0x04, 0x03}) && cn.empty()) cn = derString(kv[1]);
             else if (oidIs(kv[0], {0x55, 0x04, 0x0a}) && org.empty()) org = derString(kv[1]);
@@ -153,9 +115,9 @@ struct Cert {
 
 Cert certOf(const Tlv& c) {
     Cert out;
-    const auto top = children(c);
+    const auto top = kids(c);
     if (top.empty() || top[0].tag != 0x30) return out;
-    auto tbs = children(top[0]);
+    auto tbs = kids(top[0]);
     size_t i = !tbs.empty() && tbs[0].tag == 0xa0 ? 1 : 0;  // version
     if (tbs.size() < i + 5) return out;
     out.serial = tbs[i];
@@ -174,44 +136,48 @@ std::string derTime(const Tlv& t) {
     return "D:" + s.substr(0, 14) + "Z";
 }
 
-// The signer's name and the signing time of a CMS SignedData (ISO 32000-2 12.8.3.3).
-void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
+// The signer's name, the signing time and the certificates (the signer's first) of a CMS SignedData
+// (ISO 32000-2 12.8.3.3).
+void cmsInfo(const std::string& der, std::string& signer, std::string& time, std::vector<std::string>& out) {
     const auto* p = reinterpret_cast<const uint8_t*>(der.data());
     Tlv ci;
     if (!readTlv(p, p + der.size(), ci) || ci.tag != 0x30) return;
-    const auto top = children(ci);
+    const auto top = kids(ci);
     if (top.size() < 2 || top[1].tag != 0xa0) return;
-    const auto inner = children(top[1]);
+    const auto inner = kids(top[1]);
     if (inner.empty() || inner[0].tag != 0x30) return;
-    const auto sd = children(inner[0]);
+    const auto sd = kids(inner[0]);
     std::vector<Cert> certs;
+    std::vector<std::string> encodings;
     const Tlv* infos = nullptr;
     for (size_t i = 3; i < sd.size(); ++i) {
         if (sd[i].tag == 0xa0)
-            for (const Tlv& c : children(sd[i]))
-                if (c.tag == 0x30)
-                    if (Cert x = certOf(c); x.ok) certs.push_back(x);
+            for (const Tlv& c : kids(sd[i]))
+                if (c.tag == 0x30 && certs.size() < kMaxCertificates)
+                    if (Cert x = certOf(c); x.ok) certs.push_back(x), encodings.emplace_back(c.encoding());
         if (sd[i].tag == 0x31) infos = &sd[i];
     }
+    out = encodings;
     if (!infos) return;
-    const auto si = children(*infos);
+    const auto si = kids(*infos);
     if (si.empty()) return;
-    const auto f = children(si[0]);
+    const auto f = kids(si[0]);
     if (f.size() < 3) return;
     const Cert* who = nullptr;
     if (f[1].tag == 0x30) {  // issuer and serial number
-        const auto is = children(f[1]);
+        const auto is = kids(f[1]);
         if (is.size() >= 2)
             for (const Cert& c : certs)
                 if (sameBytes(c.serial, is[1]) && sameBytes(c.issuer, is[0])) who = &c;
     }
+    if (who && who != &certs[0]) std::swap(out[0], out[size_t(who - certs.data())]);
     if (!who && !certs.empty()) who = &certs[0];
     if (who && signer.empty()) signer = nameOf(who->subject);
     if (time.empty() && f.size() > 3 && f[3].tag == 0xa0)
-        for (const Tlv& attr : children(f[3])) {
-            const auto kv = children(attr);
+        for (const Tlv& attr : kids(f[3])) {
+            const auto kv = kids(attr);
             if (kv.size() < 2 || !oidIs(kv[0], {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05})) continue;
-            const auto vals = children(kv[1]);
+            const auto vals = kids(kv[1]);
             if (!vals.empty()) time = derTime(vals[0]);
         }
 }
@@ -349,6 +315,8 @@ public:
         }
         if (const Dict* cat = doc.catalog()) {
             if (const Obj* af = cat->get("AcroForm"); af && af->t == ObjType::Ref) acro_ = af->ref.num;
+            if (const Dict* form = cat->get("AcroForm") ? doc.dictOf(*cat->get("AcroForm")) : nullptr)
+                if (const Obj* f = form->get("Fields"); f && f->t == ObjType::Ref) fieldsArray_ = f->ref.num;
             if (const Obj* ds = cat->get("DSS"); ds && ds->t == ObjType::Ref) dss_ = ds->ref.num;
         }
         doc.completePages();
@@ -363,6 +331,7 @@ public:
                         if (e.t == ObjType::Ref) content_.insert(e.ref.num);
             }
             const Obj* an = pd->get("Annots");
+            if (an && an->t == ObjType::Ref) annotsArrays_.insert(an->ref.num);
             const Obj arr = an ? doc.resolve(*an) : Obj();
             if (arr.t != ObjType::Arr) continue;
             for (const Obj& e : arr.a->v) {
@@ -427,6 +396,9 @@ private:
             if (typeIs(cd, "XObject") || (st && (st->isName("Form") || st->isName("Image")))) return kSigChangedContent;
             return kSigChangedOther;
         }
+        // a page's /Annots, or the form's /Fields, as an object of its own
+        if (cur.t == ObjType::Arr && annotsArrays_.count(num)) return annots(&old, &cur);
+        if (cur.t == ObjType::Arr && num == fieldsArray_) return fieldList(&old, &cur);
         if (!cd) return kSigChangedOther;
         if (typeIs(cd, "Page")) return keys(od, cd, [&](std::string_view k, const Obj* a, const Obj* b) -> uint32_t {
             if (k == "Annots") return annots(a, b);
@@ -494,29 +466,35 @@ private:
         return keys(a, b, [&](std::string_view k, const Obj* x, const Obj* y) -> uint32_t {
             if (k == "SigFlags") return kSigChangedSignatures;
             if (k != "Fields") return kSigChangedForm;
-            const Obj xa = x ? doc_.resolve(*x) : Obj(), ya = y ? doc_.resolve(*y) : Obj();
-            std::unordered_set<uint32_t> before;
-            if (xa.t == ObjType::Arr)
-                for (const Obj& e : xa.a->v)
-                    if (e.t == ObjType::Ref) before.insert(e.ref.num);
-            uint32_t bits = 0;
-            size_t kept = 0;
-            if (ya.t == ObjType::Arr)
-                for (const Obj& e : ya.a->v) {
-                    if (e.t == ObjType::Ref && before.count(e.ref.num)) {
-                        ++kept;
-                        continue;
-                    }
-                    bits |= fieldType(doc_, doc_.dictOf(e)) == "Sig" ? kSigChangedSignatures : kSigChangedForm;
-                }
-            if (kept < before.size()) bits |= kSigChangedForm;  // fields removed
-            return bits ? bits : kSigChangedForm;
+            return fieldList(x, y);
         });
+    }
+
+    // Two versions of /Fields: the fields added, and whether any was removed.
+    uint32_t fieldList(const Obj* x, const Obj* y) {
+        const Obj xa = x ? doc_.resolve(*x) : Obj(), ya = y ? doc_.resolve(*y) : Obj();
+        std::unordered_set<uint32_t> before;
+        if (xa.t == ObjType::Arr)
+            for (const Obj& e : xa.a->v)
+                if (e.t == ObjType::Ref) before.insert(e.ref.num);
+        uint32_t bits = 0;
+        size_t kept = 0;
+        if (ya.t == ObjType::Arr)
+            for (const Obj& e : ya.a->v) {
+                if (e.t == ObjType::Ref && before.count(e.ref.num)) {
+                    ++kept;
+                    continue;
+                }
+                bits |= fieldType(doc_, doc_.dictOf(e)) == "Sig" ? kSigChangedSignatures : kSigChangedForm;
+            }
+        if (kept < before.size()) bits |= kSigChangedForm;  // fields removed
+        return bits ? bits : kSigChangedForm;
     }
 
     Document& doc_;
     size_t last_;
-    uint32_t root_ = 0, info_ = 0, acro_ = 0, dss_ = 0;
+    uint32_t root_ = 0, info_ = 0, acro_ = 0, dss_ = 0, fieldsArray_ = 0;
+    std::unordered_set<uint32_t> annotsArrays_;
     std::unordered_set<uint32_t> content_;
     std::unordered_map<uint32_t, uint32_t> appearance_;
     std::unordered_map<size_t, uint32_t> memo_;
@@ -569,10 +547,29 @@ void details(Document& doc, SignatureInfo& s, const Dict* v) {
         const std::string der = bytes(first);
         Tlv t;
         const auto* p = reinterpret_cast<const uint8_t*>(der.data());
-        if (s.signer.empty() && readTlv(p, p + der.size(), t))
-            if (Cert x = certOf(t); x.ok) s.signer = nameOf(x.subject);
-    } else if (const Obj* c = v->get("Contents"); c && (s.signer.empty() || s.time.empty())) {
-        cmsInfo(bytes(doc.resolve(*c)), s.signer, s.time);
+        if (readTlv(p, p + der.size(), t))
+            if (Cert x = certOf(t); x.ok) {
+                if (s.signer.empty()) s.signer = nameOf(x.subject);
+                s.certificates.emplace_back(t.encoding());
+            }
+        if (c.t == ObjType::Arr)
+            for (size_t i = 1; i < c.a->v.size() && s.certificates.size() < kMaxCertificates; ++i)
+                if (std::string e = bytes(doc.resolve(c.a->v[i])); !e.empty()) s.certificates.push_back(std::move(e));
+    } else if (const Obj* c = v->get("Contents")) {
+        const std::string contents = bytes(doc.resolve(*c));
+        cmsInfo(contents, s.signer, s.time, s.certificates);
+        cms::SignedData sd;
+        const auto* cp = reinterpret_cast<const uint8_t*>(contents.data());
+        if (s.kind != SignatureInfo::Timestamp && cms::parseSignedData(cp, contents.size(), sd) && !sd.signers.empty())
+            if (const cms::Attribute* ts = sd.signers[0].unsignedAttr(cms::oid::kSignatureTimeStamp))
+                if (!ts->values.empty()) {
+                    s.timestamped = true;
+                    cms::SignedData token;
+                    if (cms::parseSignedData(ts->values[0].data(), ts->values[0].size(), token))
+                        for (const auto& cert : token.certificates)
+                            if (s.timestampCertificates.size() < kMaxCertificates)
+                                s.timestampCertificates.emplace_back(cert->encoding.begin(), cert->encoding.end());
+                }
     }
     // the byte range: from the file start, around the /Contents string, to a revision's end
     const Obj* br = v->get("ByteRange");
@@ -588,6 +585,7 @@ void details(Document& doc, SignatureInfo& s, const Dict* v) {
     const uint8_t* data = doc.source().data();
     s.byteRangeOk = r[0] == 0 && r[1] > 0 && r[2] > r[1] && r[3] >= 0 && uint64_t(r[2]) + uint64_t(r[3]) <= size &&
                     data[r[1]] == '<' && data[r[2] - 1] == '>';
+    if (s.byteRangeOk) std::copy(r, r + 4, s.byteRange);
     if (!s.byteRangeOk) return;
     const uint64_t end = uint64_t(r[2]) + uint64_t(r[3]);
     const auto& revs = doc.revisions();
@@ -743,6 +741,82 @@ SignatureReport readSignatures(Document& doc) {
         return ra < rb;
     });
     return rep;
+}
+
+std::vector<SignatureCheck> checkSignatures(const uint8_t* data, size_t size, const SignatureReport& report) {
+    std::vector<SignatureCheck> out(report.signatures.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        const SignatureInfo& s = report.signatures[i];
+        const int64_t* r = s.byteRange;
+        if (!s.isSigned || !s.byteRangeOk || s.subFilter == "adbe.x509.rsa_sha1" ||
+            uint64_t(r[2]) + uint64_t(r[3]) > size || r[1] >= r[2])
+            continue;
+        std::string der;
+        decodeHex(std::string_view(reinterpret_cast<const char*>(data) + r[1] + 1, size_t(r[2] - r[1] - 2)), der);
+        cms::SignedData sd;
+        if (!cms::parseSignedData(reinterpret_cast<const uint8_t*>(der.data()), der.size(), sd) || sd.signers.empty())
+            continue;
+        const cms::SignerInfo& si = sd.signers[0];
+        SignatureCheck& c = out[i];
+        auto hashRanges = [&](crypto::Hash::Algorithm a) {
+            crypto::Hash h(a);
+            h.update(data, size_t(r[1]));
+            h.update(data + r[2], size_t(r[3]));
+            der::Bytes d(crypto::Hash::size(a));
+            h.finish(d.data());
+            return d;
+        };
+        const auto alg = cms::hashOf(si.digestAlgorithm.oid);
+        // What the signature value signs: the signed attributes, else the content itself (the byte range, or the
+        // SHA-1 of it an adbe.pkcs7.sha1 signature holds).
+        der::Bytes signedDigest;
+        if (sd.content && sd.contentType == cms::oid::kTstInfo) {
+            // a document time-stamp: the token's message imprint is the digest of the byte range
+            cms::SignedData token;
+            tsp::TstInfo info;
+            const auto ia = tsp::parseToken(reinterpret_cast<const uint8_t*>(der.data()), der.size(), token, info)
+                                ? cms::hashOf(info.hashOid)
+                                : std::nullopt;
+            if (ia && info.imprint.size() == crypto::Hash::size(*ia))
+                c.digest = hashRanges(*ia) == info.imprint ? Check::Passed : Check::Failed;
+            if (alg && si.hasSignedAttrs &&
+                si.messageDigest() != cms::digest(*alg, sd.content->data(), sd.content->size()))
+                c.digest = Check::Failed;
+        } else if (sd.content) {
+            if (sd.content->size() == 20)
+                c.digest = hashRanges(crypto::Hash::Sha1) == *sd.content ? Check::Passed : Check::Failed;
+            if (alg && si.hasSignedAttrs) {
+                const der::Bytes md = si.messageDigest();
+                if (md != cms::digest(*alg, sd.content->data(), sd.content->size())) c.digest = Check::Failed;
+            } else if (alg) {
+                signedDigest = cms::digest(*alg, sd.content->data(), sd.content->size());
+            }
+        } else if (alg) {
+            const der::Bytes ranges = hashRanges(*alg);
+            if (si.hasSignedAttrs) {
+                const der::Bytes md = si.messageDigest();
+                if (md.size() == ranges.size()) c.digest = ranges == md ? Check::Passed : Check::Failed;
+            } else {
+                signedDigest = ranges;  // the value signs the digest itself: checked with it below
+            }
+        }
+        if (!alg) continue;
+        if (si.hasSignedAttrs) signedDigest = cms::digest(*alg, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+        const auto cert = sd.signerCertificate(si);
+        if (!cert) continue;
+        const pubkey::Result v = pubkey::verify(cert->keyAlgorithm, cert->publicKey, si.signatureAlgorithm, *alg,
+                                                signedDigest.data(), signedDigest.size(), si.signature.data(),
+                                                si.signature.size());
+        if (v != pubkey::Result::Unsupported) c.value = v == pubkey::Result::Valid ? Check::Passed : Check::Failed;
+        // without signed attributes a value that fails does not tell whether the bytes changed
+        if (!si.hasSignedAttrs && !sd.content && c.value == Check::Passed) c.digest = Check::Passed;
+        crypto::Hash::Algorithm ha;
+        der::Bytes h;
+        if (si.signingCertificateHash(ha, h))
+            c.signingCertificate =
+                h == cms::digest(ha, cert->encoding.data(), cert->encoding.size()) ? Check::Passed : Check::Failed;
+    }
+    return out;
 }
 
 }  // namespace leyenda

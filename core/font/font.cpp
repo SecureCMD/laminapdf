@@ -559,7 +559,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     if (cid_) {
         uint32_t cid = cidFor(code);
         if (mapCids_) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
-        return cid;  // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself)
+        // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself); no font has a glyph past 65535, and
+        // those bits mark the fallback face's glyphs
+        return cid < kFallbackGid ? cid : 0;
     }
     std::string nm = code < 256 ? names_[code] : std::string();
     if (substituted_) {  // our substitute is a Unicode TrueType font

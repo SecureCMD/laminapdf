@@ -603,6 +603,19 @@ TEST_CASE("render: G, RGB and CMYK name colour-space resources outside inline im
     CHECK(near(render(onePage("/RGB cs 0 1 0 scn 0 0 100 100 re f")).at(50, 50), 0, 255, 0));
 }
 
+TEST_CASE("render: colorant None never marks the page, whatever its tint transform") {
+    const std::string sep = "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0 0] /N 1 >>";
+    const std::string res = "/ColorSpace << /N [/Separation /None /DeviceRGB " + sep + "] /S [/Separation /Spot /DeviceRGB " +
+                            sep + "] >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> >>";
+    Rendered r = render(onePage("/N cs 1 scn 0 0 50 100 re f /S cs 1 scn 50 0 50 100 re f "
+                                "/N CS 1 SCN 10 w 0 20 m 100 20 l S /N cs 1 scn /H gs 0 80 100 10 re f",
+                                res));
+    CHECK(near(r.at(25, 50), 255, 255, 255));
+    CHECK(near(r.at(75, 50), 255, 0, 0));
+    CHECK(near(r.at(25, 80), 255, 255, 255));  // the stroke
+    CHECK(near(r.at(25, 15), 255, 255, 255));  // after a change of opacity
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

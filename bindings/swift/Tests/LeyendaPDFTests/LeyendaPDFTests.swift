@@ -6,6 +6,10 @@ import XCTest
 #if canImport(ImageIO)
 import ImageIO
 #endif
+#if canImport(Vision)
+import CoreGraphics
+import CoreText
+#endif
 
 final class LeyendaPDFTests: XCTestCase {
     var context: Context!
@@ -279,6 +283,131 @@ final class LeyendaPDFTests: XCTestCase {
         let wide = try page.renderRegion(x0: 0, y0: 0, x1: 300, y1: 100, width: 300)
         XCTAssertEqual(wide.height, 100)
         assertThrows(.argument) { try page.renderRegion(x0: 10, y0: 10, x1: 10, y1: 50, width: 80) }
+    }
+
+    func testScanCrop() throws {
+        let page = try document.page(0)
+        let b = page.box
+        let crop = try page.scanCrop()
+        XCTAssertTrue(crop.x1 > crop.x0 && crop.y1 > crop.y0)
+        XCTAssertTrue(crop.x0 >= b.x0 && crop.y0 >= b.y0 && crop.x1 <= b.x1 && crop.y1 <= b.y1, "\(crop)")
+        assertThrows(.argument) { try page.scanCrop(margin: -1) }
+        let crops = try document.scanCrops(first: 0, count: 1)
+        XCTAssertEqual(crops.count, 1)
+        XCTAssertTrue(crops[0].width > 0 && crops[0].height > 0)
+        assertThrows(.argument) { try document.scanCrops(first: 0, count: 0) }
+        assertThrows(.argument) { try document.scanCrops(first: 1, count: 5) }
+    }
+
+    struct FakeRecognizer: TextRecognizer {
+        var name = "Fake"
+        var version: String? = "1.0"
+        var failure: Error?
+        func recognize(_ image: Bitmap, languages: String?, cancel: CancelToken?) throws -> [OCRWord] {
+            if let failure { throw failure }
+            XCTAssertEqual(image.width, 300); XCTAssertEqual(image.height, 200); XCTAssertEqual(languages, "en")
+            func word(_ text: String, _ x0: Double, _ x1: Double) -> OCRWord {
+                OCRWord(text: text, quad: Quad(x0: x0, y0: 170, x1: x1, y1: 170, x2: x1, y2: 185, x3: x0, y3: 185),
+                        confidence: 0.9)
+            }
+            return [word("Zebra", 10, 60), word("Quokka", 70, 130)]
+        }
+    }
+
+    func testOCR() throws {
+        let fake = FakeRecognizer()
+        XCTAssertNil(try document.ocrInfo(0))
+        let done = try document.ocr(first: 0, count: 1, recognizer: fake, resolution: 1, languages: "en", pages: .all)
+        XCTAssertEqual(done, 1)
+        let text = try document.page(0).text().string()
+        XCTAssertTrue(text.contains("Zebra") && text.contains("Quokka"), text)
+        let info = try XCTUnwrap(try document.ocrInfo(0))
+        XCTAssertEqual(info.provider, "Fake"); XCTAssertEqual(info.version, "1.0"); XCTAssertEqual(info.words, 2)
+        XCTAssertEqual(info.languages, "en"); XCTAssertFalse(info.deterministic)
+        try document.removeOCR(0)
+        XCTAssertNil(try document.ocrInfo(0))
+
+        struct Failure: Error {}
+        XCTAssertThrowsError(try document.ocr(first: 0, count: 1, recognizer: FakeRecognizer(failure: Failure()),
+                                              resolution: 1, languages: "en", pages: .all)) { XCTAssertTrue($0 is Failure) }
+        assertThrows(.unsupported) {
+            try document.ocr(first: 0, count: 1,
+                             recognizer: FakeRecognizer(failure: LeyendaError(status: .unsupported, message: "no")),
+                             resolution: 1, pages: .all)
+        }
+        XCTAssertNil(try document.ocrInfo(0))
+        assertThrows(.argument) { try document.ocr(first: 0, count: 1, recognizer: FakeRecognizer(name: ""), pages: .all) }
+    }
+
+#if canImport(Vision)
+    func testVisionRecognizer() throws {
+        // A scanned page: an image of 1200 x 400 grey pixels over 300 x 100 points.
+        let w = 1200, h = 400
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(gray: 0, alpha: 1)
+        let font = CTFontCreateWithName("Helvetica" as CFString, 80, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Introduction to widgets", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
+        ]))
+        ctx.textPosition = CGPoint(x: 40, y: 160)
+        CTLineDraw(line, ctx)
+        let pixels = UnsafeBufferPointer(start: ctx.data!.assumingMemoryBound(to: UInt8.self), count: w * h)
+        let hex = pixels.map { String(format: "%02x", $0) }.joined() + ">"
+        let doc = try Document(context: context, data: TestPDF.build([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Contents 4 0 R "
+                + "/Resources << /XObject << /Im0 5 0 R >> >> >>",
+            TestPDF.stream("", "q 300 0 0 100 0 0 cm /Im0 Do Q"),
+            TestPDF.stream("/Type /XObject /Subtype /Image /Width \(w) /Height \(h) /ColorSpace /DeviceGray "
+                + "/BitsPerComponent 8 /Filter /ASCIIHexDecode", hex),
+        ]))
+
+        final class Recording: TextRecognizer {
+            let inner = VisionRecognizer()
+            var words: [OCRWord] = []
+            var scale = 0.0
+            var name: String { inner.name }
+            var version: String? { inner.version }
+            func recognize(_ image: Bitmap, languages: String?, cancel: CancelToken?) throws -> [OCRWord] {
+                scale = Double(image.width) / 300
+                words = try inner.recognize(image, languages: languages, cancel: cancel)
+                return words
+            }
+        }
+        let recording = Recording()
+        XCTAssertEqual(try doc.ocr(first: 0, count: 1, recognizer: recording, languages: "en-US"), 1)
+        if recording.words.isEmpty { throw XCTSkip("Vision found no words") }
+        let info = try XCTUnwrap(try doc.ocrInfo(0))
+        XCTAssertEqual(info.provider, "Apple Vision"); XCTAssertEqual(info.words, recording.words.count)
+        XCTAssertTrue(try doc.page(0).text().string().lowercased().contains("introduction"))
+        // "Introduction" lies where the image shows it: image pixels (y down) back to page units.
+        let word = try XCTUnwrap(recording.words.first { $0.text.lowercased().hasPrefix("introduction") },
+                                 "\(recording.words.map(\.text))")
+        let q = word.quad, s = recording.scale
+        let cx = (q.x0 + q.x1 + q.x2 + q.x3) / 4 / s, cy = 100 - (q.y0 + q.y1 + q.y2 + q.y3) / 4 / s
+        let bounds = CTLineGetBoundsWithOptions(line, [])
+        let end = Double(CTLineGetOffsetForStringIndex(line, 12, nil))
+        let x0 = 40 / 4.0, x1 = (40 + end) / 4, y0 = (160 + Double(bounds.minY)) / 4, y1 = (160 + Double(bounds.maxY)) / 4
+        XCTAssertTrue(cx > x0 && cx < x1 && cy > y0 && cy < y1, "\(word) at \(cx), \(cy) not in \(x0) \(y0) \(x1) \(y1)")
+        XCTAssertLessThan(q.y0, q.y3)  // top above bottom in the image
+    }
+#endif
+
+    func testCleanScan() throws {
+        let page = try document.page(0)
+        XCTAssertEqual(try page.scanSkew, 0)
+        XCTAssertEqual(try page.render(width: 300, look: RenderLook(look: .cleanScan)), try page.render(width: 300))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-clean-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try document.saveCleanScans(to: url)
+        XCTAssertEqual(try Document(context: context, url: url).info().pageCount, try document.info().pageCount)
+        assertThrows(.argument) { try document.saveCleanScans(to: url, resolution: 100) }
     }
 
     func testRenderLook() throws {

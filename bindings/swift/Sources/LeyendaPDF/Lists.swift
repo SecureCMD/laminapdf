@@ -32,6 +32,43 @@ public struct Annotations: RandomAccessCollection, Sendable {
     public var endIndex: Int { items.count }
     public subscript(position: Int) -> Annotation { items[position] }
 
+    /// The indices of the annotations inside `polygon` (x, y pairs in page units, closed): those with at least
+    /// `fraction` of their points inside (an ink's stroke points, a line's ends, a polygon's vertices, otherwise
+    /// its rectangle's corners, edge middles and centre). Popups are left out.
+    public func lasso(_ polygon: [Double], fraction: Double = 0.5) throws -> [Int] {
+        let p = try handle.get()
+        guard polygon.count % 2 == 0 else { throw argumentError("polygon needs x, y pairs") }
+        let points = try cInt(polygon.count / 2, "points")
+        var out = [Int32](repeating: 0, count: 16)
+        while true {
+            let n = lp_annots_lasso(p, polygon, points, fraction, &out, Int32(out.count))
+            if n <= out.count { return out.prefix(Int(Swift.max(n, 0))).map(Int.init) }
+            out = [Int32](repeating: 0, count: Int(n))
+        }
+    }
+
+    /// The matches of `query` in the handwritten notes of the page (`Annotation.inkWords`), in annotation and word
+    /// order. Matched as `Text.find` matches.
+    public func find(_ query: String, options: SearchOptions = SearchOptions()) throws -> [InkMatch] {
+        let p = try handle.get()
+        var o = options.c
+        var n = lp_annots_find(p, query, &o, nil, 0)
+        while n > 0 {
+            var m0 = lp_ink_match()
+            lp_ink_match_init(&m0)
+            var buf = [lp_ink_match](repeating: m0, count: Int(n))
+            let got = lp_annots_find(p, query, &o, &buf, n)
+            if got <= n {
+                return buf.prefix(Int(Swift.max(got, 0))).map {
+                    InkMatch(annotation: Int($0.annot), firstWord: Int($0.first_word), wordCount: Int($0.word_count),
+                             quad: Quad($0.quad))
+                }
+            }
+            n = got
+        }
+        return []
+    }
+
     /// The contents of the file attached to annotation `index`; nil when it has no file or the file cannot be
     /// read.
     public func fileContents(at index: Int) throws -> Data? {

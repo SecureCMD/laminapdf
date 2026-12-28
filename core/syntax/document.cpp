@@ -35,21 +35,30 @@ namespace leyenda {
 // The crop box as shown: its part inside the media box (14.11.2); the media box when they do not overlap.
 // A page box as read: any two opposite corners (PDF 7.9.5), lower left first. One with no area, or not finite,
 // is ignored: the box keeps what it had (inherited, or the default).
-static void usableBox(double* b, double* out) {
+// Returns false when it is ignored.
+static bool usableBox(double* b, double* out) {
     if (b[0] > b[2]) std::swap(b[0], b[2]);
     if (b[1] > b[3]) std::swap(b[1], b[3]);
-    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || !std::isfinite(b[2] - b[0]) || !std::isfinite(b[3] - b[1])) return;
+    // Pages beyond the limits of Annex C exist, so only sides far past them (and corners past what a float
+    // holds) count as damage.
+    constexpr double kMaxSide = 100 * 14400.0, kMaxCorner = 1e9;
+    for (int k = 0; k < 4; ++k)
+        if (!(std::fabs(b[k]) <= kMaxCorner)) return false;
+    if (!(b[2] - b[0] > 0) || !(b[3] - b[1] > 0) || b[2] - b[0] > kMaxSide || b[3] - b[1] > kMaxSide) return false;
     for (int k = 0; k < 4; ++k) out[k] = b[k];
+    return true;
 }
 
-static void cropToMedia(double* box, const double* media) {
+// Returns false when the crop box lies outside the media box and the media box is used.
+static bool cropToMedia(double* box, const double* media) {
     const double x0 = std::max(box[0], media[0]), y0 = std::max(box[1], media[1]);
     const double x1 = std::min(box[2], media[2]), y1 = std::min(box[3], media[3]);
     if (x0 < x1 && y0 < y1) {
         box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
-    } else {
-        for (int k = 0; k < 4; ++k) box[k] = media[k];
+        return true;
     }
+    for (int k = 0; k < 4; ++k) box[k] = media[k];
+    return false;
 }
 
 
@@ -1180,7 +1189,7 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
         len = size_t(f - q);
     }
     auto* st = new (parse_->allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, q, len};
-    if (dec) {
+    if (dec || lockedParams_) {  // locked attachments need the number for their key
         st->num = uint32_t(num);
         st->gen = uint32_t(gen);
     }
@@ -1403,6 +1412,10 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
 
 // ---------------------------------------------------------------- encryption
 
+struct Document::LockedParams {
+    StandardSecurity::Params p;
+};
+
 bool Document::setupEncryption(const std::string& password, std::string& err) {
     if (trailer_.t != ObjType::Dct) return true;
     const Obj* eo = trailer_.d->get("Encrypt");
@@ -1448,7 +1461,27 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     if (prm.v >= 4) {
         prm.stm = method("StmF");
         prm.str = method("StrF");
+        prm.eff = d->get("EFF") ? method("EFF") : prm.stm;
+        // The key length is the crypt filter's: AESV2 always 128 bits; for V2 its /Length in bits, or in bytes
+        // as some writers put it (a value that times 8 lands in 40-128).
+        if (prm.stm == StandardSecurity::AESV2 || prm.str == StandardSecurity::AESV2 || prm.eff == StandardSecurity::AESV2) {
+            prm.lengthBits = 128;
+        } else if (const Dict* cf = d->get("CF") ? dictOf(*d->get("CF")) : nullptr) {
+            const Obj* sf = d->get(prm.stm != StandardSecurity::None ? "StmF" : prm.str != StandardSecurity::None ? "StrF" : "EFF");
+            const std::string_view name = sf ? resolve(*sf).str() : std::string_view();
+            const Dict* filt = cf->get(name) ? dictOf(*cf->get(name)) : nullptr;
+            if (const Obj* l = filt ? filt->get("Length") : nullptr) {
+                const int n = toInt(resolve(*l).num(0));
+                if (n >= 5 && n <= 16) prm.lengthBits = 8 * n;
+                else if (n >= 40 && n <= 128) prm.lengthBits = n;
+            } else if (!d->get("Length")) {
+                prm.lengthBits = 128;
+            }
+        }
+    } else {
+        prm.eff = prm.stm;
     }
+    effMethod_ = uint8_t(prm.eff);
     prm.o = bytes("O");
     prm.u = bytes("U");
     prm.oe = bytes("OE");
@@ -1514,8 +1547,13 @@ bool Document::setupEncryption(const std::string& password, std::string& err) {
     auto sec = StandardSecurity::open(prm, password);
     if (!sec && prm.v >= 4 && prm.stm == StandardSecurity::None && prm.str == StandardSecurity::None) {
         // Strings and streams left unencrypted (Identity), only the attached files locked: the document opens,
-        // its attachments stay closed without the password.
+        // its attachments stay closed without the password (unlockAttachments).
         attachmentsLocked_ = true;
+        lockedParams_ = std::make_unique<LockedParams>(LockedParams{prm});
+        encryptNum_ = eo->t == ObjType::Ref ? eo->ref.num : 0;
+        encryptDict_ = kept;
+        encryptId_ = idArr;
+        resetCaches();  // streams parsed so far lack their object numbers
         return true;
     }
     if (!sec) {
@@ -1609,14 +1647,16 @@ Obj Document::encryptForWrite(const Obj& v, uint32_t num, uint16_t gen, bool enc
                     r.s = ns;
                     return r;
                 }
+                // attached files have their own method (/EFF)
+                const auto m = isEmbeddedFile(s) ? StandardSecurity::Method(effMethod_) : security_->streamMethod();
                 std::vector<uint8_t> plain;
                 if (s->num != 0 && !clear)
-                    security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, plain);
+                    security_->decrypt(m, s->num, s->gen, s->data, s->len, plain);
                 else
                     plain.assign(s->data, s->data + s->len);
                 std::vector<uint8_t> out;
                 if (clear || !encrypt) out = std::move(plain);
-                else security_->encrypt(security_->streamMethod(), num, gen, plain.data(), plain.size(), out);
+                else security_->encrypt(m, num, gen, plain.data(), plain.size(), out);
                 auto* data = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(out.size(), 1), 1));
                 if (!out.empty()) std::memcpy(data, out.data(), out.size());
                 const uint32_t sn = encrypt ? num : 0, sg = encrypt ? gen : 0;
@@ -1817,6 +1857,45 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
 }
 
 bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged) {
+    return decodeWith(s, out, stopAtImageFilters, damaged, security_.get(),
+                      security_ ? int(security_->streamMethod()) : 0);
+}
+
+bool Document::unlockAttachments(const std::string& password) {
+    if (!attachmentsLocked_) return true;
+    if (!lockedParams_) return false;
+    auto sec = StandardSecurity::open(lockedParams_->p, password);
+    if (!sec) return false;
+    // Strings and streams are Identity: nothing parsed so far reads differently.
+    security_ = std::move(sec);
+    attachmentsLocked_ = false;
+    return true;
+}
+
+void Document::noteFileSpec(const Dict* d) {
+    if (!d || (!security_ && !lockedParams_)) return;
+    const Obj* ef = d->get("EF");
+    if (!ef || ef->t != ObjType::Dct) return;
+    std::lock_guard<std::mutex> lk(embeddedMu_);
+    for (const auto& kv : ef->d->v)
+        if (kv.second.t == ObjType::Ref) embeddedNums_.insert(kv.second.ref.num);
+}
+
+bool Document::isEmbeddedFile(const Stream* s) const {
+    if (const Obj* ty = s->dict->get("Type"); ty && ty->isName("EmbeddedFile")) return true;
+    if (s->num == 0) return false;
+    std::lock_guard<std::mutex> lk(embeddedMu_);
+    return embeddedNums_.count(s->num) != 0;
+}
+
+bool Document::decodeEmbedded(const Stream* s, std::vector<uint8_t>& out) {
+    out.clear();
+    if (attachmentsLocked_) return false;
+    return decodeWith(s, out, false, nullptr, security_.get(), security_ ? int(effMethod_) : 0);
+}
+
+bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
+                          const StandardSecurity* sec, int method) {
     out.clear();
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
@@ -1831,11 +1910,11 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
         }
     }
     std::vector<uint8_t> cur, next;
-    bool plain = !security_ || s->num == 0;
+    bool plain = !sec || s->num == 0;
     if (!plain) {
         const Obj* ty = s->dict->get("Type");
         if (ty && ty->isName("XRef")) plain = true;
-        if (ty && ty->isName("Metadata") && !security_->encryptMetadata()) plain = true;
+        if (ty && ty->isName("Metadata") && !sec->encryptMetadata()) plain = true;
         if (!chain.empty() && chain.front().first == "Crypt") {  // per-stream crypt filter: Identity only
             const Dict* pd = chain.front().second;
             const Obj* nm = pd ? pd->get("Name") : nullptr;
@@ -1843,7 +1922,7 @@ bool Document::decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtIma
         }
     }
     if (plain) cur.assign(s->data, s->data + s->len);
-    else security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, cur);
+    else sec->decrypt(StandardSecurity::Method(method), s->num, s->gen, s->data, s->len, cur);
 
     auto num = [&](const Dict* pd, const char* k, double def) {
         const Obj* o = pd ? pd->get(k) : nullptr;
@@ -1938,6 +2017,8 @@ struct Document::WalkState {
         const Dict* resDict;  // eager mode
         double box[4];
         int rot;
+        double crop[4];  // an inherited CropBox, when hasCrop
+        bool hasCrop;
     };
     Obj root;
     std::vector<Frame> stack;
@@ -1971,7 +2052,7 @@ void Document::loadPages() {
     walk_->root = *pagesObj;
     walkPool_ = std::make_unique<std::pmr::monotonic_buffer_resource>(size_t(16) << 20, systemPages());
     walk_->expanded.assign(xref_.size(), 0);
-    walk_->stack.push_back({*pagesObj, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    walk_->stack.push_back({*pagesObj, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0, {0, 0, 0, 0}, false});
     {
         std::pmr::memory_resource* saved = parse_;
         parse_ = &walk_->scratch;
@@ -2257,7 +2338,8 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
     Obj node = walk_->root;
     RefId res{0, 0};
     uint8_t resKind = 0;
-    double m[4] = {0, 0, 612, 792};
+    double m[4] = {0, 0, 612, 792}, crop[4] = {0, 0, 0, 0};
+    bool hasCrop = false;
     int rot = 0;
     size_t skip = i;
     std::vector<uint32_t> path;
@@ -2281,19 +2363,28 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
                 }
             }
         }
+        // A box that is not four numbers with an area is ignored, and noted.
         auto readBox = [&](const char* key, double* outBox) {
             if (!d->get(key)) return;
             const Obj a = scratchResolve(*d->get(key));
-            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
-                double b[4];
-                for (int k = 0; k < 4; ++k) {
-                    const Obj& v = a.a->v[size_t(k)];
-                    b[k] = (v.t == ObjType::Ref ? scratchResolve(v) : v).num();
-                }
-                usableBox(b, outBox);
+            bool ok = a.t == ObjType::Arr && a.a->v.size() >= 4;
+            double b[4];
+            for (int k = 0; ok && k < 4; ++k) {
+                const Obj& v = a.a->v[size_t(k)];
+                const Obj n = v.t == ObjType::Ref ? scratchResolve(v) : v;
+                ok = n.isNum();
+                b[k] = n.num();
             }
+            if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, self.num);
         };
         readBox("MediaBox", m);
+        if (d->get("CropBox")) {  // inherited like MediaBox
+            double c[4];
+            memcpy(c, crop, sizeof(c));
+            readBox("CropBox", c);
+            hasCrop = hasCrop || memcmp(c, crop, sizeof(c)) != 0;
+            memcpy(crop, c, sizeof(c));
+        }
         if (d->get("Rotate")) rot = toInt(scratchResolve(*d->get("Rotate")).num());
         const Obj* kids = d->get("Kids");
         const Obj k = kids ? scratchResolve(*kids) : Obj();
@@ -2337,9 +2428,8 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
         const bool isPage = typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
         if (!isPage || skip != 0) return false;
         double box[4];
-        memcpy(box, m, sizeof(m));
-        readBox("CropBox", box);
-        cropToMedia(box, m);
+        memcpy(box, hasCrop ? crop : m, sizeof(m));
+        if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, self.num);
         out.page = self;
         out.res = res;
         out.resKind = resKind;
@@ -2361,7 +2451,7 @@ bool Document::jumpTo(size_t i, PageEntry& out) {
 void Document::walkPagesEager(const Obj& root) {
     WalkState w;
     w.expanded.assign(xref_.size(), 0);
-    w.stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0});
+    w.stack.push_back({root, {0, 0}, 0, nullptr, {0, 0, 612, 792}, 0, {0, 0, 0, 0}, false});
     walkRun(w, false, SIZE_MAX);
 }
 
@@ -2438,19 +2528,32 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
             }
         }
         double m[4] = {f.box[0], f.box[1], f.box[2], f.box[3]};
+        // A box that is not four numbers with an area is ignored, and noted.
+        const uint64_t boxKey = self.num ? self.num : uint64_t(reinterpret_cast<uintptr_t>(d));
         auto readBox = [&](const char* key, double* outBox) {
             if (!d->get(key)) return;
             Obj a = get(d, key);
-            if (a.t == ObjType::Arr && a.a->v.size() >= 4) {
-                double b[4];
-                for (int i = 0; i < 4; ++i) {
-                    const Obj& v = a.a->v[size_t(i)];
-                    b[i] = (v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v).num();
-                }
-                usableBox(b, outBox);
+            bool ok = a.t == ObjType::Arr && a.a->v.size() >= 4;
+            double b[4];
+            for (int i = 0; ok && i < 4; ++i) {
+                const Obj& v = a.a->v[size_t(i)];
+                const Obj n = v.t == ObjType::Ref ? (lazy ? scratchResolve(v) : resolve(v)) : v;
+                ok = n.isNum();
+                b[i] = n.num();
             }
+            if (!ok || !usableBox(b, outBox)) noteRepair(Repair::PageBox, boxKey);
         };
         readBox("MediaBox", m);
+        // CropBox is inherited like MediaBox (ISO 32000-1 table 30).
+        double crop[4] = {f.crop[0], f.crop[1], f.crop[2], f.crop[3]};
+        bool hasCrop = f.hasCrop;
+        if (d->get("CropBox")) {
+            double c[4];
+            memcpy(c, crop, sizeof(c));
+            readBox("CropBox", c);
+            hasCrop = hasCrop || memcmp(c, crop, sizeof(c)) != 0;  // unchanged: unusable, noted
+            memcpy(crop, c, sizeof(c));
+        }
         int rot = f.rot;
         if (d->get("Rotate")) rot = toInt(get(d, "Rotate").num());
         const Obj* kids = d->get("Kids");
@@ -2469,15 +2572,16 @@ bool Document::walkRun(WalkState& w, bool lazy, size_t until) {
                 continue;
             }
             const auto& v = k.a->v;
-            for (size_t i = v.size(); i-- > 0;) stack.push_back({v[i], res, resKind, resDict, {m[0], m[1], m[2], m[3]}, rot});
+            for (size_t i = v.size(); i-- > 0;)
+                stack.push_back({v[i], res, resKind, resDict, {m[0], m[1], m[2], m[3]}, rot,
+                                 {crop[0], crop[1], crop[2], crop[3]}, hasCrop});
         } else {
             const bool isPage =
                 typedPage || (!kids && !type) || (type && !type->isName("Pages") && k.t != ObjType::Arr);
             if (isPage) {
                 double box[4];
-                memcpy(box, m, sizeof(m));
-                readBox("CropBox", box);
-                cropToMedia(box, m);
+                memcpy(box, hasCrop ? crop : m, sizeof(m));
+                if (!cropToMedia(box, m)) noteRepair(Repair::PageBox, boxKey);
                 if (lazy) {
                     PageEntry e;
                     e.page = self;

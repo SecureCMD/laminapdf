@@ -55,6 +55,197 @@ public struct InkStroke: Sendable, Equatable {
         self.points = points
         self.widths = widths
     }
+
+    /// Whether a stroke (x, y pairs) looks like a scribble, drawn back and forth over something, so that the app
+    /// can erase what it covers (`Document.erase` by stroke along it, with `annotations`) instead of adding it.
+    public static func isScribble(_ points: [Float]) -> Bool {
+        lp_stroke_is_scribble(points, Int32(clamping: points.count / 2)) != 0
+    }
+}
+
+/// A shape fitted to hand-drawn ink (`InkShape.fit`), to be stored as a markup annotation
+/// (`Document.addShape`).
+public struct InkShape: Sendable, Equatable {
+    public enum Kind: Int32, Sendable {
+        case line = 1
+        /// A line with a head drawn at one end (or both).
+        case arrow = 2
+        /// `points`: its 4 corners.
+        case rectangle = 3
+        /// `points`: 32 around it.
+        case ellipse = 4
+        /// Closed, 3 to 8 corners.
+        case polygon = 5
+        /// Open, 3 to 8 vertices.
+        case polyline = 6
+    }
+
+    public var kind: Kind
+    /// x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points.
+    public var points: [Float]
+    /// A level rectangle or ellipse: its box; otherwise the points' box.
+    public var box: PageRect
+    /// A rectangle or ellipse with its sides along the page's axes (within 10 degrees).
+    public var level: Bool
+    public var arrowStart: Bool
+    public var arrowEnd: Bool
+    /// The mean distance of the ink from the shape, as a fraction of its size.
+    public var error: Double
+
+    public init(kind: Kind, points: [Float], box: PageRect, level: Bool = false, arrowStart: Bool = false,
+                arrowEnd: Bool = false, error: Double = 0) {
+        self.kind = kind
+        self.points = points
+        self.box = box
+        self.level = level
+        self.arrowStart = arrowStart
+        self.arrowEnd = arrowEnd
+        self.error = error
+    }
+
+    /// The line, arrow, rectangle, ellipse, polygon or polyline `strokes` draw, by geometric fitting (for
+    /// example when the pen is held still at the end of a stroke); nil when nothing fits (keep the ink).
+    /// `tolerance`: how far the ink may stray, as a fraction of the shape's size; 0 for the default.
+    public static func fit(_ strokes: [InkStroke], tolerance: Double = 0) throws -> InkShape? {
+        guard !strokes.isEmpty else { throw argumentError("no strokes") }
+        for s in strokes where s.points.count < 2 || s.points.count % 2 != 0 {
+            throw argumentError("a stroke needs x, y pairs")
+        }
+        var out = lp_shape()
+        lp_shape_init(&out)
+        try withStrokes(strokes.map(\.points), strokes.map(\.widths)) { cs in
+            try check(lp_fit_shape(cs.baseAddress, Int32(cs.count), tolerance, &out))
+        }
+        guard let kind = Kind(rawValue: out.kind) else { return nil }
+        let n = Int(max(0, min(out.point_count, 32)))
+        let points = withUnsafeBytes(of: out.points) { Array($0.bindMemory(to: Float.self).prefix(2 * n)) }
+        return InkShape(kind: kind, points: points, box: PageRect(x0: out.x0, y0: out.y0, x1: out.x1, y1: out.y1),
+                        level: out.level != 0, arrowStart: out.arrow_start != 0, arrowEnd: out.arrow_end != 0,
+                        error: out.error)
+    }
+
+    var c: lp_shape {
+        get throws {
+            guard points.count % 2 == 0, points.count <= 64 else { throw argumentError("at most 32 x, y pairs") }
+            var s = lp_shape()
+            lp_shape_init(&s)
+            s.kind = kind.rawValue
+            withUnsafeMutableBytes(of: &s.points) { raw in
+                let f = raw.bindMemory(to: Float.self)
+                for (i, v) in points.enumerated() { f[i] = v }
+            }
+            s.point_count = Int32(points.count / 2)
+            s.x0 = box.x0; s.y0 = box.y0; s.x1 = box.x1; s.y1 = box.y1
+            s.level = level ? 1 : 0
+            s.arrow_start = arrowStart ? 1 : 0
+            s.arrow_end = arrowEnd ? 1 : 0
+            s.error = error
+            return s
+        }
+    }
+}
+
+/// How a stroke is matched to text (`Text.snapInk`, `Page.snapInkToImageText`).
+public struct InkSnapOptions: Sendable, Equatable {
+    public enum Tool: Int32, Sendable {
+        /// Underlines and strike-throughs.
+        case pen = 0
+        /// Covers: highlights.
+        case highlighter = 1
+    }
+
+    public var tool: Tool
+    /// The pen's width, page units; a pen as wide as half the letters highlights.
+    public var width: Double
+    /// Degrees between the stroke and the line.
+    public var maxAngle: Double
+    /// Clip to characters rather than whole words (text only).
+    public var byChar: Bool
+
+    public init(tool: Tool = .pen, width: Double = 1, maxAngle: Double = 10, byChar: Bool = false) {
+        self.tool = tool
+        self.width = width
+        self.maxAngle = maxAngle
+        self.byChar = byChar
+    }
+
+    var c: lp_ink_snap_options {
+        var o = lp_ink_snap_options()
+        lp_ink_snap_options_init(&o)
+        o.tool = tool.rawValue
+        o.width = width
+        o.max_angle = maxAngle
+        o.by_char = byChar ? 1 : 0
+        return o
+    }
+}
+
+/// A hand-drawn stroke matched to the line of text it targets, as a text markup (`Document.snapInk`).
+public struct InkSnap: Sendable, Equatable {
+    /// `.underline`, `.strikeOut`, `.squiggly` or `.highlight`.
+    public var kind: MarkupKind
+    /// The characters covered (`Text.snapInk`: text indices) or the words (`Page.snapInkToImageText`).
+    public var first: Int
+    public var count: Int
+    /// One per line, or per piece of a line mixing directions; at most 16.
+    public var quads: [Quad]
+    /// How clearly the line won over the next reading, 0 to 1.
+    public var margin: Double
+
+    public init(kind: MarkupKind, first: Int, count: Int, quads: [Quad], margin: Double = 1) {
+        self.kind = kind
+        self.first = first
+        self.count = count
+        self.quads = quads
+        self.margin = margin
+    }
+
+    /// nil for kind 0 (keep the ink).
+    init?(_ s: lp_ink_snap) {
+        guard s.kind != 0, let kind = MarkupKind(rawValue: s.kind) else { return nil }
+        let n = Int(max(0, min(s.quad_count, 16)))
+        let quads = withUnsafeBytes(of: s.quads) { Array($0.bindMemory(to: lp_quad.self).prefix(n)).map(Quad.init) }
+        self.init(kind: kind, first: Int(s.first), count: Int(s.count), quads: quads, margin: s.margin)
+    }
+
+    var c: lp_ink_snap {
+        get throws {
+            guard quads.count <= 16 else { throw argumentError("at most 16 quads") }
+            var s = lp_ink_snap()
+            lp_ink_snap_init(&s)
+            s.kind = kind.rawValue
+            s.first = try cInt(first, "first")
+            s.count = try cInt(count, "count")
+            withUnsafeMutableBytes(of: &s.quads) { raw in
+                let q = raw.bindMemory(to: lp_quad.self)
+                for (i, v) in quads.enumerated() { q[i] = v.c }
+            }
+            s.quad_count = Int32(quads.count)
+            s.margin = margin
+            return s
+        }
+    }
+}
+
+/// Runs a snap call on a stroke and its options.
+func snapStroke(_ points: [Float], _ options: InkSnapOptions,
+                _ call: (UnsafePointer<Float>?, Int32, UnsafePointer<lp_ink_snap_options>, UnsafeMutablePointer<lp_ink_snap>) -> lp_status)
+    throws -> InkSnap? {
+    guard points.count >= 2, points.count % 2 == 0 else { throw argumentError("a stroke needs x, y pairs") }
+    let n = try cInt(points.count / 2, "points")
+    var o = options.c
+    var out = lp_ink_snap()
+    lp_ink_snap_init(&out)
+    try check(points.withUnsafeBufferPointer { call($0.baseAddress, n, &o, &out) })
+    return InkSnap(out)
+}
+
+/// How `Document.erase` erases.
+public enum EraseMode: Int32, Sendable {
+    /// The ink strokes the track touches go, whole.
+    case stroke = 0
+    /// The parts of strokes within the radius of the track go, splitting strokes.
+    case area = 1
 }
 
 /// The kind of a markup annotation, and which of `Markup`'s fields it uses.
@@ -385,6 +576,71 @@ extension Document {
         return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
+    /// Stores the words a recogniser read in the ink annotation `id` of page `page`, replacing earlier ones, as its
+    /// comment and searchable words (`Annotations.find`); an empty list takes them away. A comment that did not
+    /// come from here is kept. One undo step. Throws `.argument` when the annotation is not ink.
+    public func setInkText(page: Int, id: String, words: [InkWord]) throws {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        let n = try cInt(words.count, "words")
+        try withCStrings(words.map(\.text)) { texts in
+            var w0 = lp_ink_word()
+            lp_ink_word_init(&w0)
+            var cw = [lp_ink_word](repeating: w0, count: words.count)
+            for i in words.indices {
+                cw[i].text = texts[i]
+                cw[i].quad = words[i].quad.c
+            }
+            try check(lp_document_set_ink_text(d, p, id, cw, n))
+        }
+    }
+
+    /// Replaces the ink annotation `inkID` of page `page` with the markup of `snap` (the ink's colour and opacity),
+    /// in its place among the page's annotations; the ink is kept inside it for `unsnapInk`. One undo step. Returns
+    /// the markup's id (`Annotation.name`).
+    @discardableResult
+    public func snapInk(page: Int, inkID: String, snap: InkSnap) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var s = try snap.c
+        var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        try check(lp_document_snap_ink(d, p, inkID, &s, &id, id.count))
+        return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    /// Turns the markup `id` of page `page` made by `snapInk` back into the ink it came from; returns the ink's id.
+    /// Throws `.argument` when the markup did not come from ink. One undo step.
+    @discardableResult
+    public func unsnapInk(page: Int, id: String) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var ink = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        try check(lp_document_unsnap_ink(d, p, id, &ink, ink.count))
+        return ink.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    /// Adds `shape` to page `page` as the markup that stores it: a line with its arrow heads, a square or circle when
+    /// level, otherwise a polygon or polyline; nil `color`, `width` and `opacity` take the line markup's defaults.
+    /// Returns its id (`Annotation.name`).
+    @discardableResult
+    public func addShape(page: Int, _ shape: InkShape, color: RGBColor? = nil, width: Float? = nil,
+                         opacity: Float? = nil) throws -> String {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        var s = try shape.c
+        var m = lp_markup()
+        lp_markup_init(&m, MarkupKind.line.rawValue)
+        if let color { m.color = (color.red, color.green, color.blue) }
+        if let width { m.width = width }
+        if let opacity { m.opacity = opacity }
+        var id = [CChar](repeating: 0, count: Int(LP_ANNOT_ID_MAX))
+        try withUnsafePointer(to: &s) { sp in
+            try check(lp_shape_markup(sp, &m))
+            try check(lp_document_add_markup(d, p, &m, &id, id.count))
+        }
+        return id.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
     /// Replaces the shape, style and texts of the markup annotation `id` of page `page`. Its kind stays the
     /// same; its id, replies, popup and creation date are kept.
     public func setMarkup(page: Int, id: String, _ markup: Markup) throws {
@@ -413,6 +669,64 @@ extension Document {
         let d = try handle.get()
         let p = try cInt(page, "page")
         try withOptionalCString(layer) { l in try check(lp_document_set_annot_layer(d, p, id, l)) }
+    }
+
+    /// Moves, resizes or turns the annotations `ids` of page `page` by `matrix` (page units to page units), one undo
+    /// step for all of them. Ink is drawn again from its moved points, its width scaled with the area; other kinds
+    /// keep their appearance, carried along, and their geometry is moved with it.
+    public func transformAnnotations(page: Int, ids: [String], matrix: Matrix) throws {
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        let m = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f]
+        try withCStrings(ids) { list in
+            try check(lp_document_transform_annots(d, p, list.baseAddress, Int32(list.count), m))
+        }
+    }
+
+    /// Recolours, changes the width (page units) or the opacity (0...1) of the ink annotations `ids` of page `page`,
+    /// one undo step for all of them; what is nil stays as it is. Throws `.unsupported`, changing nothing, when one
+    /// is not ink.
+    public func restyleAnnotations(page: Int, ids: [String], color: RGBColor? = nil, width: Float? = nil,
+                                   opacity: Float? = nil) throws {
+        var r = lp_restyle()
+        lp_restyle_init(&r)
+        if let color {
+            r.what |= UInt32(LP_RESTYLE_COLOR)
+            r.color = (color.red, color.green, color.blue)
+        }
+        if let width {
+            r.what |= UInt32(LP_RESTYLE_WIDTH)
+            r.width = width
+        }
+        if let opacity {
+            r.what |= UInt32(LP_RESTYLE_OPACITY)
+            r.opacity = opacity
+        }
+        guard r.what != 0 else { throw argumentError("nothing to restyle") }
+        let d = try handle.get()
+        let p = try cInt(page, "page")
+        try withCStrings(ids) { list in
+            try check(lp_document_restyle_annots(d, p, list.baseAddress, Int32(list.count), &r))
+        }
+    }
+
+    /// Erases ink on page `page` along `path` (x, y pairs in page units; one point for a tap) as `mode` says, within
+    /// `radius` page units; an ink annotation left without strokes is removed. `highlightersOnly`: only highlighter
+    /// ink; `annotations`: by stroke, also other annotations the track crosses (not form fields or links). One undo
+    /// step for the whole track. Returns how many annotations changed or went (0: no step).
+    @discardableResult
+    public func erase(page: Int, path: [Float], mode: EraseMode = .stroke, radius: Double = 4,
+                      highlightersOnly: Bool = false, annotations: Bool = false) throws -> Int {
+        guard path.count % 2 == 0 else { throw argumentError("path needs x, y pairs") }
+        var e = lp_eraser()
+        lp_eraser_init(&e)
+        e.mode = mode.rawValue
+        e.radius = radius
+        e.flags = (highlightersOnly ? UInt32(LP_ERASE_HIGHLIGHTERS) : 0) | (annotations ? UInt32(LP_ERASE_ANNOTS) : 0)
+        var changed: Int32 = 0
+        try check(lp_document_erase(try handle.get(), try cInt(page, "page"), path, try cInt(path.count / 2, "points"),
+                                    &e, &changed))
+        return Int(changed)
     }
 
     /// Removes the annotation `id` of page `page`, with its popup.
@@ -458,6 +772,23 @@ extension Document {
     /// copies. An encrypted document stays encrypted unless `decrypt`. The document's own edits stay unsaved.
     public func saveCopy(to url: URL, decrypt: Bool = false) throws {
         try check(lp_document_save_copy(try handle.get(), url.path, decrypt ? UInt32(LP_SAVE_DECRYPT) : 0))
+    }
+
+    /// Writes a new file where scanned pages (those `Look.cleanScan` changes) become one 1-bit image each, drawn as
+    /// that look draws them; other pages are copied. The outline, form fields, logical structure and the scanned
+    /// pages' text layers are left out. `resolution` is in pixels per page unit (300 dpi by default, at most
+    /// 600 dpi). Needs the document's permission to copy its content.
+    public func saveCleanScans(to url: URL, resolution: Double = 300.0 / 72, cancel: CancelToken? = nil) throws {
+        var o = lp_clean_scan_options()
+        lp_clean_scan_options_init(&o)
+        o.resolution = resolution
+        let d = try handle.get()
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_document_save_clean_scans(d, url.path, &o)
+            o.cancel = nil
+            try check(status)
+        }
     }
 
     // MARK: - Organising pages
@@ -612,7 +943,7 @@ private func withOptionalBuffer<R>(_ a: [Float]?, _ body: (UnsafePointer<Float>?
     return try a.withUnsafeBufferPointer { try body($0.baseAddress) }
 }
 
-private extension Quad {
+extension Quad {
     var c: lp_quad { lp_quad(x0: x0, y0: y0, x1: x1, y1: y1, x2: x2, y2: y2, x3: x3, y3: y3) }
 }
 
@@ -787,4 +1118,13 @@ extension Document {
                                 fieldsSkipped: Int(r.fields_skipped),
                                 sameDocument: r.same_document < 0 ? nil : r.same_document == 1)
     }
+}
+
+/// Runs `body` with C copies of `strings`, valid during the call.
+func withCStrings<R>(_ strings: [String], _ body: (UnsafeBufferPointer<UnsafePointer<CChar>?>) throws -> R) throws -> R {
+    let copies = strings.map { strdup($0) }
+    defer { copies.forEach { free($0) } }
+    guard !copies.contains(where: { $0 == nil }) else { throw LeyendaError(status: .memory, message: "out of memory") }
+    let list = copies.map { UnsafePointer($0) }
+    return try list.withUnsafeBufferPointer { try body($0) }
 }

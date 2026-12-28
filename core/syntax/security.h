@@ -19,6 +19,7 @@ public:
     struct Params {
         int v = 0, r = 2, lengthBits = 40;
         Method stm = RC4, str = RC4;  // stream and string methods (V >= 4: from the crypt filters)
+        Method eff = RC4;             // embedded file streams (V >= 4: /EFF, else as streams)
         bool encryptMetadata = true;
         int32_t p = 0;
         std::vector<uint8_t> o, u, oe, ue, id0;

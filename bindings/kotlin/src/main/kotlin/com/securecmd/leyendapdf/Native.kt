@@ -23,6 +23,11 @@ internal fun interface ProgressSink {
 internal fun ProgressListener?.sink(): ProgressSink? =
     this?.let { l -> ProgressSink { stage, done, total -> l.onProgress(Stage.of(stage), done, total) } }
 
+/** Words of one page image: texts (UTF-8), 8 corners each, confidences (< 0: not said); see [Document.ocr]. */
+internal fun interface OcrSink {
+    fun recognize(pixels: ByteArray, width: Int, height: Int): Array<Any>
+}
+
 internal fun interface ToolSink {
     fun result(text: ByteArray, isError: Boolean, image: ByteArray?, mime: ByteArray?)
 }
@@ -43,6 +48,7 @@ internal object Native {
 
     @JvmStatic external fun contextCreate(
         threads: Int, fontDir: ByteArray?, cacheBudget: Long, diskCacheDir: ByteArray?, diskCacheLimit: Long,
+        systemFonts: Boolean,
     ): Long
     @JvmStatic external fun contextDestroy(handle: Long)
     @JvmStatic external fun contextTrim(handle: Long, targetBytes: Long)
@@ -115,6 +121,36 @@ internal object Native {
     ): ByteArray
     @JvmStatic external fun documentSetInkStyle(handle: Long, page: Int, id: ByteArray, style: FloatArray, blend: Int)
     @JvmStatic external fun documentDeleteAnnot(handle: Long, page: Int, id: ByteArray)
+    @JvmStatic external fun documentErase(
+        handle: Long, page: Int, path: FloatArray, mode: Int, radius: Double, flags: Int,
+    ): Int
+    @JvmStatic external fun strokeIsScribble(points: FloatArray): Boolean
+    @JvmStatic external fun fitShape(
+        points: Array<FloatArray>, widths: Array<FloatArray?>, tolerance: Double, out: FloatArray,
+    ): DoubleArray
+    @JvmStatic external fun documentAddShape(
+        handle: Long, page: Int, ints: IntArray, points: FloatArray, box: DoubleArray, style: FloatArray,
+    ): ByteArray
+    @JvmStatic external fun documentTransformAnnots(handle: Long, page: Int, ids: Array<ByteArray>, matrix: DoubleArray)
+    @JvmStatic external fun documentRestyleAnnots(
+        handle: Long, page: Int, ids: Array<ByteArray>, what: Int, color: FloatArray, width: Float, opacity: Float,
+    )
+    @JvmStatic external fun textSnapInk(handle: Long, points: FloatArray, options: DoubleArray): DoubleArray
+    @JvmStatic external fun pageSnapInkLines(
+        handle: Long, points: FloatArray, options: DoubleArray, resolution: Double, cancel: Long,
+    ): DoubleArray
+    @JvmStatic external fun documentSnapInk(
+        handle: Long, page: Int, inkId: ByteArray, ints: IntArray, quads: DoubleArray, margin: Double,
+    ): ByteArray
+    @JvmStatic external fun documentUnsnapInk(handle: Long, page: Int, id: ByteArray): ByteArray
+    @JvmStatic external fun documentSetInkText(
+        handle: Long, page: Int, id: ByteArray, texts: Array<ByteArray>, quads: DoubleArray,
+    )
+    @JvmStatic external fun pageAnnotsFind(
+        handle: Long, query: ByteArray, matchCase: Boolean, matchDiacritics: Boolean, wholeWord: Boolean,
+    ): DoubleArray
+    @JvmStatic external fun pageAnnotsLasso(handle: Long, polygon: DoubleArray, fraction: Double): IntArray
+    @JvmStatic external fun textLasso(handle: Long, polygon: DoubleArray): IntArray
     @JvmStatic external fun documentAddMarkup(
         handle: Long, page: Int, ints: IntArray, quads: DoubleArray, points: FloatArray, rect: DoubleArray,
         floats: FloatArray, text: ByteArray?, contents: ByteArray?, author: ByteArray?,
@@ -129,6 +165,14 @@ internal object Native {
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
+    @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
+    @JvmStatic external fun documentOcr(
+        handle: Long, first: Int, count: Int, sink: OcrSink, name: ByteArray, version: ByteArray?,
+        deterministic: Boolean, resolution: Double, languages: ByteArray?, pages: Int, clean: Boolean,
+        minConfidence: Float, cancel: Long,
+    ): Int
+    @JvmStatic external fun documentOcrInfo(handle: Long, page: Int, ints: IntArray): Array<ByteArray>?
+    @JvmStatic external fun documentRemoveOcr(handle: Long, page: Int)
     @JvmStatic external fun documentArrangePages(handle: Long, order: IntArray)
     @JvmStatic external fun documentRotatePages(handle: Long, pages: IntArray, degrees: Int)
     @JvmStatic external fun documentExtractPages(handle: Long, order: IntArray, path: ByteArray, decrypt: Boolean)
@@ -184,6 +228,16 @@ internal object Native {
     @JvmStatic external fun pageSnap(handle: Long, x: Double, y: Double, radius: Double, kinds: Int, out: DoubleArray): Int
     @JvmStatic external fun pageObjectAt(handle: Long, x: Double, y: Double, tolerance: Double, ints: IntArray, doubles: DoubleArray, strings: Array<String?>)
     @JvmStatic external fun pageContentBox(handle: Long, resolution: Double, threshold: Int, minSize: Double, cancel: Long, out: DoubleArray)
+    @JvmStatic external fun pageLines(handle: Long, region: DoubleArray, resolution: Double, cancel: Long): Long
+    @JvmStatic external fun pageHandwriting(handle: Long, resolution: Double, allPages: Boolean, cancel: Long): DoubleArray
+    @JvmStatic external fun greyLines(grey: ByteArray, width: Int, height: Int, stride: Int): Long
+    @JvmStatic external fun linesData(handle: Long): DoubleArray
+    @JvmStatic external fun linesClose(handle: Long)
+    @JvmStatic external fun pageScanSkew(handle: Long): Double
+    @JvmStatic external fun pageScanCrop(handle: Long, resolution: Double, minSize: Double, margin: Double, cancel: Long, out: DoubleArray)
+    @JvmStatic external fun documentScanCrops(
+        handle: Long, first: Int, count: Int, resolution: Double, minSize: Double, margin: Double, cancel: Long,
+    ): DoubleArray
     @JvmStatic external fun pageGeneration(handle: Long): Long
     @JvmStatic external fun pageDropped(handle: Long): Int
     @JvmStatic external fun pageProblems(handle: Long): Int
@@ -226,6 +280,7 @@ internal object Native {
     ): Long
     @JvmStatic external fun viewDestroy(handle: Long)
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
+    @JvmStatic external fun viewSetCrops(handle: Long, boxes: DoubleArray)
     @JvmStatic external fun viewSetRender(
         handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
     )

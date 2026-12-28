@@ -95,6 +95,16 @@ public final class Page: @unchecked Sendable {
         get throws { PageProblems(rawValue: lp_page_problems(try handle.get())) }
     }
 
+    /// The turn `Look.cleanScan` gives the page about its crop box's centre, in radians, anticlockwise in page
+    /// units: 0 for pages that are not scans or whose lines already run level.
+    public var scanSkew: Double {
+        get throws {
+            var r = 0.0
+            try check(lp_page_scan_skew(try handle.get(), &r))
+            return r
+        }
+    }
+
     /// The images the page draws, in drawing order, each time it draws one. Hidden layers are left out.
     public func images() throws -> [PageImage] {
         let p = try handle.get()
@@ -160,12 +170,28 @@ public final class Page: @unchecked Sendable {
                 hasFile: flag(a.has_file), fileName: string(a.file_name),
                 fileSize: a.file_size >= 0 ? Int(exactly: a.file_size) : nil,
                 layer: string(lp_annots_layer(out, i)),
-                markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i))))
+                markupKind: MarkupKind(rawValue: lp_annots_markup_kind(out, i)),
+                inkWords: inkWords(out, i), snapped: lp_annots_snapped(out, i) != 0))
         }
         return Annotations(handle: list, items: items)
     }
 
     // MARK: - Private
+
+    private func inkWords(_ list: OpaquePointer?, _ index: Int32) -> [InkWord] {
+        var n = lp_annots_ink_words(list, index, nil, 0)
+        while n > 0 {
+            var init0 = lp_ink_word()
+            lp_ink_word_init(&init0)
+            var buf = [lp_ink_word](repeating: init0, count: Int(n))
+            let got = lp_annots_ink_words(list, index, &buf, n)
+            if got <= n {
+                return buf.prefix(Int(max(got, 0))).map { InkWord(text: string($0.text), quad: Quad($0.quad)) }
+            }
+            n = got
+        }
+        return []
+    }
 
     private func renderParams(background: UInt32, threads: Int32, thinLinesByCoverage: Bool,
                               look: RenderLook) throws -> lp_render_params {
@@ -331,6 +357,104 @@ public final class Page: @unchecked Sendable {
         return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
     }
 
+    /// The page fitted to its content, for a view to show as a crop (`View.setCrops`): on a scanned page, the box
+    /// of what is printed or written on it, leaving out the scanner's borders and whatever else touches the page's
+    /// edge, punch holes and the shadow of the spine; other pages as `contentBox` finds them. Page units; the whole
+    /// crop box when the page shows nothing.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at; at most 4096 pixels a side.
+    ///   - minSize: page units: rows and columns with less ink count as margin.
+    ///   - margin: page units added around the content, within the crop box.
+    public func scanCrop(resolution: Double = 1.5, minSize: Double = 2, margin: Double = 12,
+                         cancel: CancelToken? = nil) throws -> PageRect {
+        var o = scanCropOptions(resolution: resolution, minSize: minSize, margin: margin)
+        let page = try handle.get()
+        var r = [Double](repeating: 0, count: 4)
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = r.withUnsafeMutableBufferPointer { lp_page_scan_crop(page, &o, $0.baseAddress!) }
+            o.cancel = nil
+            try check(status)
+        }
+        return PageRect(x0: r[0], y0: r[1], x1: r[2], y1: r[3])
+    }
+
+    /// The lines and words of text the page shows as it is drawn, found from its shapes without recognising them:
+    /// for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
+    /// drawn (with its rotation), slanted by at most about 14 degrees. Page units.
+    /// - Parameters:
+    ///   - region: the part of the page looked at; nil for the whole crop box.
+    ///   - resolution: pixels per page unit looked at (2 = 144 dpi); at most 4096 pixels a side.
+    public func imageTextLines(region: PageRect? = nil, resolution: Double = 2,
+                               cancel: CancelToken? = nil) throws -> ImageTextLines {
+        var o = lp_lines_options()
+        lp_lines_options_init(&o)
+        if let region { o.x0 = region.x0; o.y0 = region.y0; o.x1 = region.x1; o.y1 = region.y1 }
+        o.resolution = resolution
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_lines(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        return try ImageTextLines(l)
+    }
+
+    /// The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin
+    /// notes and signatures on a scan. Drawn without annotations unless the page was loaded with them.
+    /// - Parameters:
+    ///   - resolution: pixels per page unit looked at (2 = 144 dpi); at most 4096 pixels a side.
+    ///   - allPages: look at every page; when false only scanned pages are looked at (others have none).
+    public func handwriting(resolution: Double = 2, allPages: Bool = false,
+                            cancel: CancelToken? = nil) throws -> [WritingRegion] {
+        var o = lp_handwriting_options()
+        lp_handwriting_options_init(&o)
+        o.resolution = resolution
+        o.all_pages = allPages ? 1 : 0
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_handwriting(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let h = out else { throw argumentError("no regions") }
+        defer { lp_handwriting_close(h) }
+        return try (0..<max(0, lp_handwriting_count(h))).map { i in
+            var r = lp_writing_region()
+            lp_writing_region_init(&r)
+            try check(lp_handwriting_get(h, i, &r))
+            return WritingRegion(rect: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1), handwritten: r.handwritten != 0,
+                                 confidence: r.confidence)
+        }
+    }
+
+    /// `Text.snapInk` against the lines of text the page shows as drawn (`imageTextLines`): for scans without a text
+    /// layer. `InkSnap.first` and `count` are word indices of `imageTextLines(resolution:)`; the quads run from the
+    /// lowest descender to the tallest letter of the words covered.
+    public func snapInkToImageText(_ points: [Float], options: InkSnapOptions = InkSnapOptions(), resolution: Double = 2,
+                                   cancel: CancelToken? = nil) throws -> InkSnap? {
+        var o = lp_lines_options()
+        lp_lines_options_init(&o)
+        o.resolution = resolution
+        let page = try handle.get()
+        var out: OpaquePointer?
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = lp_page_lines(page, &o, &out)
+            o.cancel = nil
+            try check(status)
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        return try snapStroke(points, options) { lp_snap_ink_lines(l, $0, $1, $2, $3) }
+    }
+
     private func draw(params: inout lp_render_params, width: Int, height: Int, layers: Layers?,
                       display: DisplayProfile? = nil, cancel: CancelToken?) throws -> Bitmap {
         guard height > 0 else { throw argumentError("empty page") }
@@ -375,3 +499,50 @@ extension Bitmap {
     }
 }
 #endif
+
+extension ImageTextLines {
+    /// The lines and words of text in grey pixels (0 black, 255 white), `width` x `height`, rows `stride` bytes
+    /// apart, top to bottom. Coordinates in pixels from the top left, y down; the quads' bottom edge has the
+    /// larger y.
+    public init(grey: Data, width: Int, height: Int, stride: Int) throws {
+        let w = try cInt(width, "width"), h = try cInt(height, "height")
+        guard width > 0, height > 0, stride >= width else { throw argumentError("bad image size") }
+        let (rows, o1) = stride.multipliedReportingOverflow(by: height - 1)
+        let (need, o2) = rows.addingReportingOverflow(width)
+        guard !o1, !o2, grey.count >= need else { throw argumentError("grey data too short") }
+        var out: OpaquePointer?
+        try grey.withUnsafeBytes { b in
+            try check(lp_grey_lines(b.baseAddress!.assumingMemoryBound(to: UInt8.self), w, h, stride, &out))
+        }
+        guard let l = out else { throw argumentError("no lines") }
+        defer { lp_lines_close(l) }
+        try self.init(l)
+    }
+
+    init(_ l: OpaquePointer) throws {
+        let lines = try (0..<lp_lines_count(l)).map { i -> Line in
+            var r = lp_line()
+            lp_line_init(&r)
+            try check(lp_lines_get(l, i, &r))
+            return Line(quad: Quad(r.quad), box: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1),
+                        bx0: r.bx0, by0: r.by0, bx1: r.bx1, by1: r.by1, xHeight: r.x_height,
+                        firstWord: Int(r.first_word), wordCount: Int(r.words))
+        }
+        let words = try (0..<lp_lines_word_count(l)).map { i -> Word in
+            var r = lp_line_word()
+            lp_line_word_init(&r)
+            try check(lp_lines_get_word(l, i, &r))
+            return Word(quad: Quad(r.quad), box: PageRect(x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1), line: Int(r.line))
+        }
+        self.init(lines: lines, words: words)
+    }
+}
+
+func scanCropOptions(resolution: Double, minSize: Double, margin: Double) -> lp_scan_crop_options {
+    var o = lp_scan_crop_options()
+    lp_scan_crop_options_init(&o)
+    o.resolution = resolution
+    o.min_size = minSize
+    o.margin = margin
+    return o
+}

@@ -25,6 +25,8 @@ package com.securecmd.leyendapdf
  * @property layer the layer (optional content) it is in; "" when none
  * @property markupKind the kind [Document.setMarkup] takes for it ([MarkupKind.TAPE] for tape,
  *   [MarkupKind.REPLACE] for a caret with struck-out text grouped with it); null for other annotations
+ * @property inkWords the words read in an ink annotation ([Document.setInkText])
+ * @property snapped a markup made from ink by [Document.snapInk] ([Document.unsnapInk] turns it back)
  */
 data class Annotation(
     val type: String,
@@ -53,6 +55,8 @@ data class Annotation(
     val fileSize: Long,
     val layer: String = "",
     val markupKind: MarkupKind? = null,
+    val inkWords: List<InkWord> = emptyList(),
+    val snapped: Boolean = false,
 ) {
     companion object {
         const val HIDDEN = 2
@@ -121,6 +125,80 @@ class InkStroke(val points: FloatArray, val widths: FloatArray? = null) {
         get() = points.size / 2
 
     override fun toString() = "InkStroke(points=${points.contentToString()}, widths=${widths?.contentToString()})"
+
+    companion object {
+        /**
+         * Whether a stroke ([points], x, y pairs) looks like a scribble, drawn back and forth over something, so that
+         * the app can erase what it covers ([Document.erase] by stroke along it, with annotations) instead of adding
+         * it.
+         */
+        fun isScribble(points: FloatArray): Boolean = Native.strokeIsScribble(points)
+    }
+}
+
+/** How [Document.erase] erases. */
+enum class EraseMode(internal val code: Int) {
+    /** The ink strokes the track touches go, whole. */
+    STROKE(0),
+
+    /** The parts of strokes within the radius of the track go, splitting strokes. */
+    AREA(1),
+}
+
+/** What an [InkShape] is. */
+enum class InkShapeKind(internal val code: Int) {
+    LINE(1),
+
+    /** A line with a head drawn at one end (or both). */
+    ARROW(2),
+
+    /** [InkShape.points]: its 4 corners. */
+    RECTANGLE(3),
+
+    /** [InkShape.points]: 32 around it. */
+    ELLIPSE(4),
+
+    /** Closed, 3 to 8 corners. */
+    POLYGON(5),
+
+    /** Open, 3 to 8 vertices. */
+    POLYLINE(6),
+}
+
+/**
+ * A shape fitted to hand-drawn ink ([InkShape.fit]), to be stored as a markup annotation ([Document.addShape]).
+ *
+ * @property points x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points
+ * @property box a level rectangle or ellipse: its box; otherwise the points' box
+ * @property level a rectangle or ellipse with its sides along the page's axes (within 10 degrees)
+ * @property error the mean distance of the ink from the shape, as a fraction of its size
+ */
+data class InkShape(
+    val kind: InkShapeKind,
+    val points: FloatArray,
+    val box: PageRect,
+    val level: Boolean = false,
+    val arrowStart: Boolean = false,
+    val arrowEnd: Boolean = false,
+    val error: Double = 0.0,
+) {
+    companion object {
+        /**
+         * The line, arrow, rectangle, ellipse, polygon or polyline [strokes] draw, by geometric fitting (for example
+         * when the pen is held still at the end of a stroke); null when nothing fits (keep the ink). [tolerance]:
+         * how far the ink may stray, as a fraction of the shape's size; 0 for the default.
+         */
+        fun fit(strokes: List<InkStroke>, tolerance: Double = 0.0): InkShape? {
+            if (strokes.isEmpty()) throw LeyendaException(Status.ARGUMENT, "no strokes")
+            val xy = FloatArray(64)
+            val r = Native.fitShape(Array(strokes.size) { strokes[it].points }, Array(strokes.size) { strokes[it].widths },
+                tolerance, xy)
+            val kind = InkShapeKind.entries.firstOrNull { it.code == r[0].toInt() } ?: return null
+            val n = r[1].toInt().coerceIn(0, 32)
+            return InkShape(kind, xy.copyOf(2 * n), PageRect(r[5], r[6], r[7], r[8]), r[2] != 0.0, r[3] != 0.0,
+                r[4] != 0.0, r[9])
+        }
+    }
 }
 
 /** The kind of a markup annotation ([Markup.kind]), with the defaults a new one of the kind takes. */
@@ -362,12 +440,74 @@ internal fun Packed.annotation(): Annotation {
     val quads = quads()
     val layer = string()
     val markupKind = MarkupKind.ofCode(int())
+    val inkWords = list { InkWord(string(), quad()) }
+    val snapped = bool()
     return Annotation(
         type, x0, y0, x1, y1, contents, author, subject, name, modified, created, state, stateModel, inReplyTo,
         replyIsGroup, popup, parent, flags, if (hasColor) color else null, opacity, quads, hasFile, fileName, fileSize,
-        layer, markupKind,
+        layer, markupKind, inkWords, snapped,
     )
 }
+
+/** The tool a stroke was drawn with ([InkSnapOptions.tool]). */
+enum class InkSnapTool {
+    /** Underlines and strike-throughs. */
+    PEN,
+
+    /** Covers: highlights. */
+    HIGHLIGHTER,
+}
+
+/**
+ * How a stroke is matched to text ([Text.snapInk], [Page.snapInkToImageText]).
+ *
+ * @property width the pen's width, page units; a pen as wide as half the letters highlights
+ * @property maxAngle degrees between the stroke and the line
+ * @property byChar clip to characters rather than whole words (text only)
+ */
+data class InkSnapOptions(
+    val tool: InkSnapTool = InkSnapTool.PEN,
+    val width: Double = 1.0,
+    val maxAngle: Double = 10.0,
+    val byChar: Boolean = false,
+) {
+    internal fun values() = doubleArrayOf(tool.ordinal.toDouble(), width, maxAngle, if (byChar) 1.0 else 0.0)
+}
+
+/**
+ * A hand-drawn stroke matched to the line of text it targets, as a text markup ([Document.snapInk]).
+ *
+ * @property kind [MarkupKind.UNDERLINE], [MarkupKind.STRIKE_OUT], [MarkupKind.SQUIGGLY] or [MarkupKind.HIGHLIGHT]
+ * @property first the characters covered ([Text.snapInk]: text indices) or the words ([Page.snapInkToImageText]),
+ *   [count] of them
+ * @property quads one per line, or per piece of a line mixing directions; at most 16
+ * @property margin how clearly the line won over the next reading, 0 to 1
+ */
+data class InkSnap(val kind: MarkupKind, val first: Int, val count: Int, val quads: List<Quad>, val margin: Double = 1.0) {
+    internal companion object {
+        // null for kind 0 (keep the ink)
+        fun read(v: DoubleArray): InkSnap? {
+            val kind = MarkupKind.ofCode(v[0].toInt()) ?: return null
+            val quads = List(v[3].toInt()) {
+                val d = 5 + 8 * it
+                Quad(v[d], v[d + 1], v[d + 2], v[d + 3], v[d + 4], v[d + 5], v[d + 6], v[d + 7])
+            }
+            return InkSnap(kind, v[1].toInt(), v[2].toInt(), quads, v[4])
+        }
+    }
+}
+
+/** A word read in handwriting, and where it lies (page units, as the text API gives quads). */
+data class InkWord(val text: String, val quad: Quad)
+
+/**
+ * A match found by [Page.findInInk] in the handwritten notes of a page.
+ *
+ * @property annotation the annotation's index in [Page.annotations]
+ * @property firstWord the words it covers, as indices of the annotation's [Annotation.inkWords] (also [wordCount])
+ * @property quad covering those words
+ */
+data class InkMatch(val annotation: Int, val firstWord: Int, val wordCount: Int, val quad: Quad)
 
 internal fun Packed.attachment(): Attachment =
     Attachment(string(), string(), string(), string(), string(), long())

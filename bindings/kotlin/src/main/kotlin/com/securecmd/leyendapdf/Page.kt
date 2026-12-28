@@ -98,6 +98,73 @@ class PageDiff internal constructor(
     val mask: ByteArray,
 )
 
+/**
+ * A region of ink on a page ([Page.handwriting]): its [rect] in page units, [handwritten] or printed, with a
+ * [confidence] of 0.5 to 1.
+ */
+data class WritingRegion(val rect: PageRect, val handwritten: Boolean, val confidence: Float)
+
+/**
+ * A line of text found in an image ([ImageTextLines]): its ink [quad], the bottom along the lowest descender,
+ * turned with the line; the [box] of its ink; the baseline from where the line starts ([bx0], [by0]) to where it
+ * ends ([bx1], [by1]); [xHeight] above the baseline; its words, [ImageTextLines.words] from [firstWord], [wordCount]
+ * of them.
+ */
+data class ImageTextLine(
+    val quad: Quad,
+    val box: PageRect,
+    val bx0: Double,
+    val by0: Double,
+    val bx1: Double,
+    val by1: Double,
+    val xHeight: Double,
+    val firstWord: Int,
+    val wordCount: Int,
+)
+
+/** A word of a line found in an image: its [quad], its [box], and the index of its [line] in [ImageTextLines.lines]. */
+data class ImageTextWord(val quad: Quad, val box: PageRect, val line: Int)
+
+/**
+ * The lines and words of text a page or an image shows, found from their shapes without recognising them
+ * ([Page.imageTextLines], [fromGrey]): for scanned pages and other images of text. [lines] top to bottom, then left
+ * to right; [words] line by line, left to right.
+ */
+data class ImageTextLines(val lines: List<ImageTextLine>, val words: List<ImageTextWord>) {
+    companion object {
+        /**
+         * The lines and words of text in [grey] pixels (0 black, 255 white), [width] x [height], rows [stride] bytes
+         * apart, top to bottom. Coordinates in pixels from the top left, y down; the quads' bottom edge has the
+         * larger y.
+         */
+        fun fromGrey(grey: ByteArray, width: Int, height: Int, stride: Int): ImageTextLines =
+            read(Native.greyLines(grey, width, height, stride))
+
+        internal fun read(h: Long): ImageTextLines {
+            try {
+                val d = Native.linesData(h)
+                val n = d[0].toInt()
+                val m = d[1].toInt()
+                fun quad(o: Int) = Quad(d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7])
+                val lines = (0 until n).map { i ->
+                    val o = 2 + 19 * i
+                    ImageTextLine(
+                        quad(o), PageRect(d[o + 8], d[o + 9], d[o + 10], d[o + 11]), d[o + 12], d[o + 13], d[o + 14],
+                        d[o + 15], d[o + 16], d[o + 17].toInt(), d[o + 18].toInt(),
+                    )
+                }
+                val words = (0 until m).map { i ->
+                    val o = 2 + 19 * n + 13 * i
+                    ImageTextWord(quad(o), PageRect(d[o + 8], d[o + 9], d[o + 10], d[o + 11]), d[o + 12].toInt())
+                }
+                return ImageTextLines(lines, words)
+            } finally {
+                Native.linesClose(h)
+            }
+        }
+    }
+}
+
 /** A point to snap to ([Page.snap]), in page units; [distance] from the point asked about. */
 data class SnapPoint(val kind: Kind, val x: Double, val y: Double, val distance: Double) {
     enum class Kind(val code: Int) { ENDPOINT(1), INTERSECTION(2), MIDPOINT(4), ON_PATH(8) }
@@ -306,6 +373,12 @@ enum class Look(internal val bit: Int) {
 
     /** A colour e-paper panel: stronger colours, colour at half resolution, [RenderOptions.levels] per channel. */
     COLOR_PANEL(2),
+
+    /**
+     * Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by up to
+     * 8 degrees about its centre: [Page.scanSkew]), specks removed; other pages unchanged.
+     */
+    CLEAN_SCAN(4),
 }
 
 /** How colours between [RenderOptions.levels] are drawn. */
@@ -483,6 +556,72 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         return if (v[0] == v[2] || v[1] == v[3]) null else PageRect(v[0], v[1], v[2], v[3])
     }
 
+    /**
+     * The page fitted to its content, for a view to show as a crop ([View.setCrops]): on a scanned page, the box of
+     * what is printed or written on it, leaving out the scanner's borders and whatever else touches the page's
+     * edge, punch holes and the shadow of the spine; other pages as [contentBox] finds them. Page units; the whole
+     * crop box when the page shows nothing. [resolution] is in pixels per page unit, at most 4096 pixels a side;
+     * rows and columns with less ink than [minSize] page units count as margin; [margin] page units are added
+     * around the content, within the crop box.
+     */
+    fun scanCrop(
+        resolution: Double = 1.5,
+        minSize: Double = 2.0,
+        margin: Double = 12.0,
+        cancel: CancelToken? = null,
+    ): PageRect {
+        val v = DoubleArray(4)
+        withHandle { h -> withCancel(cancel) { c -> Native.pageScanCrop(h, resolution, minSize, margin, c, v) } }
+        return PageRect(v[0], v[1], v[2], v[3])
+    }
+
+    /**
+     * The lines and words of text the page shows as it is drawn, found from its shapes without recognising them:
+     * for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
+     * drawn (with its rotation), slanted by at most about 14 degrees. Page units. [region] is the part of the page
+     * looked at (null: the whole crop box); [resolution] is in pixels per page unit (2 = 144 dpi), at most 4096
+     * pixels a side.
+     */
+    fun imageTextLines(region: PageRect? = null, resolution: Double = 2.0, cancel: CancelToken? = null): ImageTextLines {
+        val r = region?.let { doubleArrayOf(it.x0, it.y0, it.x1, it.y1) } ?: DoubleArray(4)
+        val h = withHandle { p -> withCancel(cancel) { c -> Native.pageLines(p, r, resolution, c) } }
+        return ImageTextLines.read(h)
+    }
+
+    /**
+     * The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin
+     * notes and signatures on a scan. Drawn without annotations unless the page was loaded with them. [resolution]
+     * is in pixels per page unit (2 = 144 dpi), at most 4096 pixels a side; when [allPages] is false only scanned
+     * pages are looked at (others have none).
+     */
+    fun handwriting(resolution: Double = 2.0, allPages: Boolean = false, cancel: CancelToken? = null): List<WritingRegion> {
+        val v = withHandle { p -> withCancel(cancel) { c -> Native.pageHandwriting(p, resolution, allPages, c) } }
+        return List(v.size / 6) {
+            val d = 6 * it
+            WritingRegion(PageRect(v[d], v[d + 1], v[d + 2], v[d + 3]), v[d + 4] != 0.0, v[d + 5].toFloat())
+        }
+    }
+
+    /**
+     * [Text.snapInk] against the lines of text the page shows as drawn ([imageTextLines]): for scans without a text
+     * layer. [InkSnap.first] and [InkSnap.count] are word indices of [imageTextLines] at [resolution]; the quads run
+     * from the lowest descender to the tallest letter of the words covered.
+     */
+    fun snapInkToImageText(
+        points: FloatArray, options: InkSnapOptions = InkSnapOptions(), resolution: Double = 2.0,
+        cancel: CancelToken? = null,
+    ): InkSnap? {
+        val v = withHandle { p -> withCancel(cancel) { c -> Native.pageSnapInkLines(p, points, options.values(), resolution, c) } }
+        return InkSnap.read(v)
+    }
+
+    /**
+     * The turn [Look.CLEAN_SCAN] gives the page about its crop box's centre, in radians, anticlockwise in page
+     * units: 0 for pages that are not scans or whose lines already run level.
+     */
+    val scanSkew: Double
+        get() = withHandle { Native.pageScanSkew(it) }
+
     /** The page's edit generation when it was loaded (see [Document.pageGeneration]). */
     val generation: Long
         get() = withHandle { Native.pageGeneration(it) }
@@ -502,6 +641,30 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
     /** The link annotations, in drawing order. See [hit] for the link at a point. */
     fun links(): List<Link> = withHandle { Native.pageLinks(it) }.list {
         Link(double(), double(), double(), double(), quads(), action())
+    }
+
+    /**
+     * The indices in [annotations] of those inside [polygon] (x, y pairs in page units, closed): with at least
+     * [fraction] of their points inside (an ink's stroke points, a line's ends, a polygon's vertices, otherwise its
+     * rectangle's corners, edge middles and centre). Popups are left out.
+     */
+    fun lassoAnnotations(polygon: DoubleArray, fraction: Double = 0.5): List<Int> {
+        require(polygon.size % 2 == 0) { "polygon needs x, y pairs" }
+        return withHandle { Native.pageAnnotsLasso(it, polygon, fraction) }.toList()
+    }
+
+    /**
+     * The matches of [query] in the handwritten notes of the page ([Annotation.inkWords]), in annotation and word
+     * order, matched as text search matches.
+     */
+    fun findInInk(query: String, options: SearchOptions = SearchOptions()): List<InkMatch> {
+        val q = query.cString()
+        val v = withHandle { Native.pageAnnotsFind(it, q, options.matchCase, options.matchDiacritics, options.wholeWord) }
+        return List(v.size / 11) {
+            val d = 11 * it
+            InkMatch(v[d].toInt(), v[d + 1].toInt(), v[d + 2].toInt(),
+                Quad(v[d + 3], v[d + 4], v[d + 5], v[d + 6], v[d + 7], v[d + 8], v[d + 9], v[d + 10]))
+        }
     }
 
     /** Every annotation as data, in drawing order, whatever the page was loaded to draw. */

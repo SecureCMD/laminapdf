@@ -459,8 +459,25 @@ else
     Check(Draw(new RenderOptions { TextDarken = 100, Contrast = 100, DitherX = 3, DitherY = 7, Levels = 16 }).Length == 20 * 10 * 4);
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Levels = 1 }))?.Status == Status.Argument);
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Contrast = 101 }))?.Status == Status.Argument);
-    Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Look = (Look)4 }))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Look = (Look)8 }))?.Status == Status.Argument);
+    Check(page.ScanSkew == 0 && Draw(new RenderOptions { Look = Look.CleanScan }).SequenceEqual(plain));
     Check(Throws<LeyendaException>(() => Draw(new RenderOptions { Dither = (Dither)2 }))?.Status == Status.Argument);
+}
+{
+    // clean scans baked into a new file
+    using var doc = PdfDocument.Open(ctx, tmp);
+    string path = Path.Combine(Path.GetTempPath(), $"leyenda-clean-{Guid.NewGuid():N}.pdf");
+    try
+    {
+        doc.SaveCleanScans(path);
+        using var clean = PdfDocument.Open(ctx, path);
+        Check(clean.PageCount == doc.PageCount);
+        Check(Throws<LeyendaException>(() => doc.SaveCleanScans(path, resolution: 100))?.Status == Status.Argument);
+    }
+    finally
+    {
+        File.Delete(path);
+    }
 }
 {
     // overprint: cyan, then magenta overprinted in mode 1 (blue on press)
@@ -856,6 +873,237 @@ else
     using (PdfPage empty = doc.LoadPage(1))
         Check(empty.ContentBox() is null);
 }
+// ---- erasers
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400 })],
+                           new InkStyle { Color = new RgbColor(1, 0, 0), Width = 2 });
+    IReadOnlyList<Annotation> Annots()
+    {
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        return list.ToList();
+    }
+    Annotation a0 = Annots()[0];
+    Check(doc.Erase(0, [200, 350, 200, 450], EraseMode.Area) == 1);
+    var cut = Annots();
+    Check(cut.Count == 1 && cut[0].Name == id && Math.Abs(cut[0].X0 - a0.X0) < 0.5 && Math.Abs(cut[0].X1 - a0.X1) < 0.5);
+    Check(doc.Erase(0, [90, 400, 310, 400]) == 1 && Annots().Count == 0);
+    doc.Undo();
+    Check(Annots().Count == 1);
+    Check(doc.Erase(0, [10, 790]) == 0);
+    Check(doc.Erase(0, [90, 400, 310, 400], highlightersOnly: true) == 0);
+    Check(Throws<LeyendaException>(() => doc.Erase(0, [200, 400], radius: 0))?.Status == Status.Argument);
+    var zigzag = new float[20];
+    for (int i = 0; i < 10; ++i) (zigzag[2 * i], zigzag[2 * i + 1]) = (i % 2 * 40, i);
+    Check(InkStroke.IsScribble(zigzag) && !InkStroke.IsScribble([0, 0, 40, 0]));
+}
+// ---- ink snapped to text
+{
+    // every character 10 units wide: "brave" spans x 70 to 120
+    string font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [" +
+                  string.Join(" ", Enumerable.Repeat("500", 95)) + "] >>";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << {font} >> >> >>",
+        Strm("", "BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"),
+    ]));
+    var stroke = new float[48];
+    for (int i = 0; i < 24; ++i) (stroke[2 * i], stroke[2 * i + 1]) = (72 + 2 * i, 78 + (i % 2 == 0 ? 0.4f : -0.4f));
+    InkSnap? snap;
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        using (PdfText text = page.Text())
+        {
+            snap = text.SnapInk(stroke);
+            Check(snap is { Kind: MarkupKind.Underline } && snap.Quads.Count == 1);
+            Check(snap is not null && text.Range(snap.First, snap.Count) == "brave");
+            Check(text.SnapInk([200, 400, 260, 400]) is null);
+        }
+        Check(page.SnapInkToImageText([200, 400, 260, 400]) is null);
+    }
+    if (snap is not null)
+    {
+        string ink = doc.AddInk(0, [new InkStroke(stroke)], new InkStyle { Color = new RgbColor(1, 0, 0), Width = 1 });
+        string id = doc.SnapInk(0, ink, snap);
+        IReadOnlyList<Annotation> Annots()
+        {
+            using PdfPage page = doc.LoadPage(0);
+            using PdfAnnotations list = page.Annotations();
+            return list.ToList();
+        }
+        var a = Annots();
+        Check(a.Count == 1 && a[0].Type == "Underline" && a[0].Name == id && a[0].Snapped);
+        Check(doc.UnsnapInk(0, id) == ink);
+        var b = Annots();
+        Check(b.Count == 1 && b[0].Type == "Ink" && !b[0].Snapped);
+        Check(Throws<LeyendaException>(() => doc.UnsnapInk(0, ink))?.Status == Status.Argument);
+    }
+}
+
+// ---- ink text
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400 })]);
+    static Quad At(double x) => new(x, 410, x + 50, 410, x, 390, x + 50, 390);
+    doc.SetInkText(0, id, [new InkWord("Café", At(100)), new InkWord("con", At(160)), new InkWord("leche", At(220))]);
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+    {
+        Check(list[0].Contents == "Café con leche");
+        Check(list[0].InkWords.Count == 3 && list[0].InkWords[2] == new InkWord("leche", At(220)));
+        var found = list.Find("cafe con");
+        Check(found.Count == 1 && found[0].Annotation == 0 && found[0].FirstWord == 0 && found[0].WordCount == 2);
+        Check(list.Find("cafe", new SearchOptions { MatchDiacritics = true }).Count == 0);
+    }
+    doc.SetInkText(0, id, []);
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+        Check(list.Find("cafe con").Count == 0);
+    string sq = doc.AddMarkup(0, new Markup(MarkupKind.Square) { X0 = 100, Y0 = 100, X1 = 200, Y1 = 150 });
+    Check(Throws<LeyendaException>(() => doc.SetInkText(0, sq, [new InkWord("x", At(100))]))?.Status == Status.Argument);
+}
+
+// ---- ink shapes
+{
+    InkShape? line = InkShape.Fit([new InkStroke(new float[] { 10, 10, 50, 30, 90, 50 })]);
+    Check(line is { Kind: InkShapeKind.Line } && line.Points.Length == 4);
+
+    float[][] corners = [[20, 20], [80, 20], [80, 60], [20, 60]];
+    var xy = new List<float>();
+    for (int c = 0; c < 4; ++c)
+    {
+        float[] a = corners[c], b = corners[(c + 1) % 4];
+        for (int i = 0; i < 20; ++i)
+        {
+            float t = i / 20f, w = i % 2 == 0 ? 0.75f : -0.75f;
+            xy.Add(a[0] + (b[0] - a[0]) * t + (a[1] == b[1] ? 0 : w));
+            xy.Add(a[1] + (b[1] - a[1]) * t + (a[1] == b[1] ? w : 0));
+        }
+    }
+    xy.Add(20);
+    xy.Add(20);
+    InkShape? rect = InkShape.Fit([new InkStroke(xy.ToArray())]);
+    Check(rect is { Kind: InkShapeKind.Rectangle, Level: true });
+    if (rect is not null)
+    {
+        Check(Math.Abs(rect.Box.X0 - 20) < 3 && Math.Abs(rect.Box.Y0 - 20) < 3 && Math.Abs(rect.Box.X1 - 80) < 3 &&
+              Math.Abs(rect.Box.Y1 - 60) < 3);
+        using var doc = PdfDocument.Open(ctx, Build([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ]));
+        string id = doc.AddShape(0, rect, new RgbColor(0, 0, 1), 2);
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        Check(list.Count == 1 && list[0].Name == id && list[0].Type == "Square");
+    }
+
+    uint seed = 12345;
+    var scrawl = new float[80];
+    for (int i = 0; i < scrawl.Length; ++i)
+    {
+        seed = unchecked(seed * 1103515245 + 12345);
+        scrawl[i] = (seed >> 16) % 100;
+    }
+    Check(InkShape.Fit([new InkStroke(scrawl)]) is null);
+    Check(Throws<ArgumentException>(() => InkShape.Fit([])) is not null);
+}
+
+// ---- annotation geometry: lasso, transform, restyle
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>",
+    ]));
+    string id = doc.AddInk(0, [new InkStroke(new float[] { 100, 400, 300, 400, 500, 400 })],
+                           new InkStyle { Color = new RgbColor(1, 0, 0), Width = 4 });
+    Annotation Ink()
+    {
+        using PdfPage page = doc.LoadPage(0);
+        using PdfAnnotations list = page.Annotations();
+        return list[0];
+    }
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfAnnotations list = page.Annotations())
+    {
+        Check(list.Lasso([50, 350, 550, 350, 550, 450, 50, 450]) is [0]);
+        Check(list.Lasso([0, 0, 10, 0, 10, 10]).Count == 0);
+    }
+    Annotation a0 = Ink();
+    doc.TransformAnnotations(0, [id], [1, 0, 0, 1, 5, -10]);
+    Annotation a1 = Ink();
+    Check(Math.Abs(a1.X0 - a0.X0 - 5) < 0.01 && Math.Abs(a1.Y0 - a0.Y0 + 10) < 0.01 && Math.Abs(a1.X1 - a0.X1 - 5) < 0.01 &&
+          Math.Abs(a1.Y1 - a0.Y1 + 10) < 0.01, $"{a1.X0} {a1.Y0} from {a0.X0} {a0.Y0}");
+    doc.Undo();
+    Check(Ink() is var back && back.X0 == a0.X0 && back.Y1 == a0.Y1);
+    doc.RestyleAnnotations(0, [id], color: new RgbColor(0, 0, 1), width: 8);
+    Annotation a2 = Ink();
+    Check(a2.Color == new RgbColor(0, 0, 1) && a2.Y1 - a2.Y0 > a0.Y1 - a0.Y0, $"{a2.Color} {a2.Y1 - a2.Y0}");
+    Check(Throws<LeyendaException>(() => doc.RestyleAnnotations(0, [id]))?.Status == Status.Argument);
+    string line = doc.AddMarkup(0, new Markup(MarkupKind.Line) { Points = new float[] { 10, 10, 90, 90 } });
+    Check(Throws<LeyendaException>(() => doc.RestyleAnnotations(0, [id, line], opacity: 0.5f))?.Status == Status.Unsupported);
+
+    using var textDoc = PdfDocument.Open(ctx, tmp);
+    using PdfPage textPage = textDoc.LoadPage(0);
+    using PdfText text = textPage.Text();
+    PageBox b = textPage.Box;
+    Check(text.Lasso([b.X0, b.Y0, b.X1, b.Y0, b.X1, b.Y1, b.X0, b.Y1]).Count >= 1);
+}
+// ---- OCR
+{
+    using var doc = PdfDocument.Open(ctx, tmp);
+    string seen = "";
+    OcrWord Word(string text, double x0, double x1) => new(text, new Quad(x0, 10, x1, 10, x1, 25, x0, 25), 0.9f);
+    IReadOnlyList<OcrWord> Fake(RenderedImage image, string? languages, CancelToken? cancel)
+    {
+        seen = $"{image.Width}x{image.Height} {image.Rgba.Length} {languages}";
+        return [Word("Zebra", 10, 60), Word("Quokka", 70, 130)];
+    }
+    Check(doc.OcrInfo(0) is null);
+    int done = doc.Ocr(0, 1, Fake, "Fake", "1.0", resolution: 1, languages: "en", pages: OcrPages.All);
+    int w = (int)Math.Ceiling(doc.PageBox(0).X1 - doc.PageBox(0).X0);
+    Check(done == 1 && seen.StartsWith($"{w}x") && seen.EndsWith(" en"), $"{done} {seen}");
+    using (PdfPage page = doc.LoadPage(0))
+    using (PdfText text = page.Text())
+        Check(text.ToString().Contains("Zebra") && text.ToString().Contains("Quokka"), text.ToString());
+    Check(doc.OcrInfo(0) is { Provider: "Fake", Version: "1.0", Words: 2, Languages: "en", Deterministic: false },
+          $"{doc.OcrInfo(0)}");
+    doc.RemoveOcr(0);
+    Check(doc.OcrInfo(0) is null);
+    Check(Throws<ArithmeticException>(() => doc.Ocr(0, 1, (_, _, _) => throw new ArithmeticException(), "Fake",
+                                                    resolution: 1, pages: OcrPages.All)) is not null);
+    Check(Throws<LeyendaException>(() => doc.Ocr(0, 1, (_, _, _) => throw new LeyendaException(Status.Unsupported, "no"),
+                                                 "Fake", resolution: 1, pages: OcrPages.All))?.Status == Status.Unsupported);
+    Check(doc.OcrInfo(0) is null);
+    Check(Throws<LeyendaException>(() => doc.Ocr(0, 1, Fake, "", pages: OcrPages.All))?.Status == Status.Argument);
+}
+// ---- scan crops
+{
+    using var doc = PdfDocument.Open(ctx, tmp);
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        PageBox b = page.Box;
+        PageRect c = page.ScanCrop();
+        Check(c.X1 > c.X0 && c.Y1 > c.Y0 && c.X0 >= b.X0 && c.Y0 >= b.Y0 && c.X1 <= b.X1 && c.Y1 <= b.Y1, $"{c} {b}");
+        Check(Throws<LeyendaException>(() => page.ScanCrop(margin: -1))?.Status == Status.Argument);
+    }
+    PageRect[] crops = doc.ScanCrops(0, 1);
+    Check(crops.Length == 1 && crops[0].X1 > crops[0].X0 && crops[0].Y1 > crops[0].Y0);
+    Check(Throws<LeyendaException>(() => doc.ScanCrops(0, 0))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => doc.ScanCrops(0, doc.PageCount + 1))?.Status == Status.Argument);
+}
 
 // ---- measurement
 {
@@ -900,6 +1148,88 @@ else
     Check(d.Mask.Count(v => v == (byte)DiffKind.Added) == 3600);
     Check(b.Diff(a).Regions[0].Kind == DiffKind.Removed);
     Throws<LeyendaException>(() => a.Diff(b, new DiffOptions { Threshold = 0 }));
+}
+
+// ---- handwriting
+{
+    // joined-up writing: words of loops (a prolate cycloid) whose heights and baseline wander
+    uint seed = 7;
+    double Rnd()
+    {
+        seed = unchecked(seed * 1103515245 + 12345);
+        return ((seed >> 16) & 0x7fff) / 32767.0;
+    }
+    var cursive = new System.Text.StringBuilder("0.1 0.2 0.7 RG 1 w 1 J 1 j ");
+    double x = 40;
+    for (int w = 0; w < 5; ++w)
+    {
+        int loops = 3 + (int)(Rnd() * 4);
+        double drift = (Rnd() - 0.5) * 3;
+        for (int i = 0; i <= loops * 16; ++i)
+        {
+            double t = i * 2 * Math.PI / 16, h = 5 + 3 * Math.Sin(t * 0.37 + w) + 2 * Rnd();
+            cursive.Append(string.Format(System.Globalization.CultureInfo.InvariantCulture, i == 0 ? "{0:F2} {1:F2} m " : "{0:F2} {1:F2} l ",
+                x + 1.1 * t - 2.2 * Math.Sin(t), 150 + drift * t / (loops * 6.28) + h * 0.5 * (1 - Math.Cos(t))));
+        }
+        cursive.Append("S ");
+        x += 1.1 * loops * 6.28 + 9;
+    }
+    // print in a Type 3 font of stroked letter shapes (drawn without substitute fonts)
+    string lower = string.Join(" ", "abcdefghijklmnopqrstuvwxyz".Select(ch => "bdfhklt".Contains(ch) ? "/t" : "/x"));
+    string font = "/F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] " +
+                  "/CharProcs << /x 5 0 R /t 6 0 R /sp 7 0 R >> /Encoding << /Type /Encoding /Differences [32 /sp 65 " +
+                  string.Join(" ", Enumerable.Repeat("/t", 26)) + $" 97 {lower}] >> /FirstChar 32 /LastChar 122 " +
+                  $"/Widths [{string.Join(" ", Enumerable.Range(32, 91).Select(c => c == 32 ? "280" : "560"))}] >>";
+    string text = "BT /F1 12 Tf 40 250 Td (The quick brown fox jumps) Tj 0 -20 Td (over the lazy dog again) Tj " +
+                  "0 -20 Td (and runs into the woods) Tj ET";
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << {font} >> >> >>",
+        Strm("", $"{text} {cursive}"),
+        Strm("", "560 0 0 0 480 520 d1 60 0 70 520 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        Strm("", "560 0 0 0 480 720 d1 60 0 70 720 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        Strm("", "280 0 d0"),
+    ]));
+    using PdfPage page = doc.LoadPage(0);
+    Check(page.Handwriting().Count == 0);
+    var regions = page.Handwriting(resolution: 3, allPages: true);
+    Check(regions.Any(r => !r.Handwritten && Math.Abs((r.Rect.Y0 + r.Rect.Y1) / 2 - 254) < 6));
+    // the printed rows span y 208 to 262
+    Check(!regions.Any(r => r.Handwritten && r.Rect.Y1 > 208 && r.Rect.Y0 < 262));
+    Check(regions.All(r => r.Rect.X0 <= r.Rect.X1 && r.Rect.Y0 <= r.Rect.Y1 && r.Confidence >= 0.5f && r.Confidence <= 1));
+    Check(Throws<LeyendaException>(() => page.Handwriting(resolution: -1))?.Status == Status.Argument);
+}
+
+// ---- text lines of images
+{
+    using var doc = PdfDocument.Open(ctx, Build([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R >>",
+        Strm("", "1 0 0 rg 0 0 300 400 re f"),
+    ]));
+    using (PdfPage page = doc.LoadPage(0))
+    {
+        Check(page.ImageTextLines().Lines.Count == 0);
+        Check(Throws<LeyendaException>(() => page.ImageTextLines(resolution: 0))?.Status == Status.Argument);
+    }
+    var grey = new byte[400 * 120];
+    Array.Fill(grey, (byte)230);
+    for (int r = 0; r < 3; ++r)  // baselines at rows 30, 65, 100; a space every sixth mark
+        for (int k = 0, x = 10; k < 24; ++k)
+        {
+            int h = k % 5 == 1 ? 18 : 12, wd = 2 + k % 3;
+            for (int y = 30 + 35 * r - h; y < 30 + 35 * r; ++y) grey.AsSpan(y * 400 + x, wd).Fill(20);
+            x += wd + (k % 6 == 5 ? 12 : 3);
+        }
+    var t = ImageTextLines.FromGrey(grey, 400, 120, 400);
+    Check(t.Lines.Count == 3 && t.Words.Count == 12, $"{t.Lines.Count} lines, {t.Words.Count} words");
+    var l = t.Lines[1];
+    Check(l.FirstWord == 4 && l.WordCount == 4 && t.Words[4].Line == 1);
+    Check(l.By0 > 64 && l.By0 < 66 && l.XHeight > 11 && l.XHeight < 13, $"{l}");
+    Check(Throws<LeyendaException>(() => ImageTextLines.FromGrey(grey, 400, 120, 100))?.Status == Status.Argument);
+    Check(Throws<LeyendaException>(() => ImageTextLines.FromGrey(grey, 400, 121, 400))?.Status == Status.Argument);
 }
 
 // ---- loading in pieces
@@ -1550,6 +1880,7 @@ else
         doc.Dispose();  // the view keeps the document open
         Check(view.Document == doc);
         view.SetLayout(layout);
+        view.SetCrops([]);
         view.SetRender(0xFFFFFFFF, new RenderOptions());
         view.Update(viewport);
         var (held, list) = Settle(view, signal);

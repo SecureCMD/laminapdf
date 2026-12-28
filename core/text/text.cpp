@@ -588,6 +588,8 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
             n += l ? l : (buf[n] = c, 1);
         }
         if (!n) buf[n++] = 0xFFFD;
+        for (int k = 0; k < n; ++k)
+            if (buf[k] == '\t') buf[k] = ' ';  // a drawn tab is a space; the other control characters are dropped
         int kept = 0;
         bool rtl = false;
         for (int k = 0; k < n; ++k) {

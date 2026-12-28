@@ -202,7 +202,10 @@ enum class RepairCode(val code: Int) {
     ENCRYPTION(12),
 
     /** An object found more than once while scanning: the last one is used. */
-    DUPLICATE_OBJECT(13);
+    DUPLICATE_OBJECT(13),
+
+    /** A page box ignored (not four numbers with an area), or a crop box outside the media box. */
+    PAGE_BOX(14);
 
     companion object {
         fun of(code: Int): RepairCode = entries.firstOrNull { it.code == code } ?: UNKNOWN
@@ -411,6 +414,25 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         val v = DoubleArray(5)
         withHandle { Native.documentPageBox(it, index, v) }
         return PageBox.of(v)
+    }
+
+    /**
+     * Crops of the same size for [count] pages from [first], as [Page.scanCrop] finds them, for the pages of a book:
+     * the largest content plus the margins, each placed around its page's content with the tops lined up, and kept
+     * within its crop box. Pages that show nothing get their whole crop box.
+     */
+    fun scanCrops(
+        first: Int,
+        count: Int,
+        resolution: Double = 1.5,
+        minSize: Double = 2.0,
+        margin: Double = 12.0,
+        cancel: CancelToken? = null,
+    ): List<PageRect> {
+        val v = withHandle { h ->
+            withCancel(cancel) { c -> Native.documentScanCrops(h, first, count, resolution, minSize, margin, c) }
+        }
+        return List(v.size / 4) { PageRect(v[4 * it], v[4 * it + 1], v[4 * it + 2], v[4 * it + 3]) }
     }
 
     /**
@@ -654,6 +676,55 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     }
 
     /**
+     * Moves, resizes or turns the annotations [ids] of [page] by [matrix] (page units to page units, as
+     * [a, b, c, d, e, f]), one undo step for all of them. Ink is drawn again from its moved points, its width scaled
+     * with the area; other kinds keep their appearance, carried along, and their geometry is moved with it.
+     */
+    fun transformAnnotations(page: Int, ids: List<String>, matrix: DoubleArray) {
+        require(matrix.size == 6) { "matrix needs 6 values" }
+        val i = Array(ids.size) { ids[it].cString() }
+        withHandle { Native.documentTransformAnnots(it, page, i, matrix) }
+    }
+
+    /**
+     * Recolours, changes the [width] (page units) or the [opacity] (0-1) of the ink annotations [ids] of [page], one
+     * undo step for all of them; what is null stays as it is. Throws [LeyendaException] with [Status.UNSUPPORTED],
+     * changing nothing, when one is not ink.
+     */
+    fun restyleAnnotations(
+        page: Int,
+        ids: List<String>,
+        color: Rgb? = null,
+        width: Float? = null,
+        opacity: Float? = null,
+    ) {
+        val what = (if (color != null) 1 else 0) or (if (width != null) 2 else 0) or (if (opacity != null) 4 else 0)
+        if (what == 0) throw LeyendaException(Status.ARGUMENT, "nothing to restyle")
+        val c = color?.let { floatArrayOf(it.r, it.g, it.b) } ?: FloatArray(3)
+        val i = Array(ids.size) { ids[it].cString() }
+        withHandle { Native.documentRestyleAnnots(it, page, i, what, c, width ?: 0f, opacity ?: 0f) }
+    }
+
+    /**
+     * Erases ink on [page] along [path] (x, y pairs in page units; one point for a tap) as [mode] says, within
+     * [radius] page units; an ink annotation left without strokes is removed. [highlightersOnly]: only highlighter
+     * ink; [annotations]: by stroke, also other annotations the track crosses (not form fields or links). One undo
+     * step for the whole track. Returns how many annotations changed or went (0: no step).
+     */
+    fun erase(
+        page: Int,
+        path: FloatArray,
+        mode: EraseMode = EraseMode.STROKE,
+        radius: Double = 4.0,
+        highlightersOnly: Boolean = false,
+        annotations: Boolean = false,
+    ): Int {
+        require(path.size % 2 == 0) { "path needs x, y pairs" }
+        val flags = (if (highlightersOnly) 1 else 0) or (if (annotations) 2 else 0)
+        return withHandle { Native.documentErase(it, page, path, mode.code, radius, flags) }
+    }
+
+    /**
      * Removes the annotation [id] ([Annotation.name]), with its popup, from [page]. Throws [LeyendaException]
      * with [Status.ARGUMENT] when the page has no annotation with that id.
      */
@@ -677,6 +748,64 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
             )
         }
         return id.utf8()
+    }
+
+    /**
+     * Replaces the ink annotation [inkId] of [page] with the markup of [snap] (the ink's colour and opacity), in its
+     * place among the page's annotations; the ink is kept inside it for [unsnapInk]. One undo step. Returns the
+     * markup's id.
+     */
+    fun snapInk(page: Int, inkId: String, snap: InkSnap): String {
+        require(snap.quads.size <= 16) { "at most 16 quads" }
+        val i = inkId.cString()
+        val quads = DoubleArray(8 * snap.quads.size)
+        snap.quads.forEachIndexed { k, q ->
+            doubleArrayOf(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3).copyInto(quads, 8 * k)
+        }
+        val ints = intArrayOf(snap.kind.code, snap.first, snap.count)
+        return withHandle { Native.documentSnapInk(it, page, i, ints, quads, snap.margin) }.utf8()
+    }
+
+    /**
+     * Turns the markup [id] of [page] made by [snapInk] back into the ink it came from; returns the ink's id. Throws
+     * [LeyendaException] with [Status.ARGUMENT] when the markup did not come from ink. One undo step.
+     */
+    fun unsnapInk(page: Int, id: String): String {
+        val i = id.cString()
+        return withHandle { Native.documentUnsnapInk(it, page, i) }.utf8()
+    }
+
+    /**
+     * Stores the words a recogniser read in the ink annotation [id] of [page], replacing earlier ones, as its
+     * comment and searchable words ([Page.findInInk]); an empty list takes them away. A comment that did not come
+     * from here is kept. One undo step. Throws [LeyendaException] with [Status.ARGUMENT] when the annotation is not
+     * ink.
+     */
+    fun setInkText(page: Int, id: String, words: List<InkWord>) {
+        val i = id.cString()
+        val texts = Array(words.size) { words[it].text.cString() }
+        val quads = DoubleArray(8 * words.size)
+        words.forEachIndexed { k, w ->
+            val q = w.quad
+            doubleArrayOf(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3).copyInto(quads, 8 * k)
+        }
+        withHandle { Native.documentSetInkText(it, page, i, texts, quads) }
+    }
+
+    /**
+     * Adds [shape] to [page] as the markup that stores it: a line with its arrow heads, a square or circle when
+     * level, otherwise a polygon or polyline; returns its id.
+     */
+    fun addShape(
+        page: Int, shape: InkShape, color: Rgb = MarkupKind.LINE.defaultColor,
+        width: Float = MarkupKind.LINE.defaultWidth, opacity: Float = 1f,
+    ): String {
+        require(shape.points.size % 2 == 0 && shape.points.size <= 64) { "at most 32 x, y pairs" }
+        val ints = intArrayOf(shape.kind.code, shape.points.size / 2, if (shape.level) 1 else 0,
+            if (shape.arrowStart) 1 else 0, if (shape.arrowEnd) 1 else 0)
+        val box = doubleArrayOf(shape.box.x0, shape.box.y0, shape.box.x1, shape.box.y1, shape.error)
+        val style = floatArrayOf(color.r, color.g, color.b, width, opacity)
+        return withHandle { Native.documentAddShape(it, page, ints, shape.points, box, style) }.utf8()
     }
 
     /**
@@ -881,6 +1010,63 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         val p = path.cString()
         withHandle { Native.documentSaveCopy(it, p, decrypt) }
     }
+
+    /**
+     * Writes a new file at [path] where scanned pages (those [Look.CLEAN_SCAN] changes) become one 1-bit image
+     * each, drawn as that look draws them; other pages are copied. The outline, form fields, logical structure and
+     * the scanned pages' text layers are left out. [resolution] is in pixels per page unit (300 dpi by default, at
+     * most 600 dpi). Needs the document's permission to copy its content.
+     */
+    fun saveCleanScans(path: String, resolution: Double = 300.0 / 72, cancel: CancelToken? = null) {
+        val p = path.cString()
+        withHandle { h -> withCancel(cancel) { c -> Native.documentSaveCleanScans(h, p, resolution, c) } }
+    }
+
+    /**
+     * Recognises [count] pages from [first] with [recognizer] and writes the words it finds as invisible text over
+     * each page: search, selection, copy and text extraction then work as on any page. The layer carries its
+     * provenance ([ocrInfo]): [name] (not empty), [version] and whether the recogniser is [deterministic]; it is
+     * replaced when the page is recognised again. Each page is one undo step; [save] writes the layers as an
+     * incremental update. [resolution] is in pixels per page unit of the images (72 to 600 dpi); [languages] are
+     * passed to the recogniser, for example "es,en"; [clean]: the images in the clean scan look, black and white and
+     * level; words below [minConfidence] are left out; pages done before [cancel] fires stay done. Returns the pages
+     * that got a layer.
+     */
+    fun ocr(
+        first: Int,
+        count: Int,
+        recognizer: TextRecognizer,
+        name: String,
+        version: String? = null,
+        deterministic: Boolean = false,
+        resolution: Double = 300.0 / 72,
+        languages: String? = null,
+        pages: OcrPages = OcrPages.SCANS,
+        clean: Boolean = true,
+        minConfidence: Float = 0f,
+        cancel: CancelToken? = null,
+    ): Int {
+        val n = name.cString()
+        val v = version?.cString()
+        val l = languages?.cString()
+        val sink = ocrSink(recognizer, languages, cancel)
+        return withHandle { h ->
+            withCancel(cancel) { c ->
+                Native.documentOcr(h, first, count, sink, n, v, deterministic, resolution, l, pages.code, clean,
+                    minConfidence, c)
+            }
+        }
+    }
+
+    /** The provenance of [page]'s text layer from [ocr]; null when it has none. */
+    fun ocrInfo(page: Int): OcrInfo? {
+        val i = IntArray(2)
+        val s = withHandle { Native.documentOcrInfo(it, page, i) } ?: return null
+        return OcrInfo(s[0].utf8(), s[1].utf8(), s[2].utf8(), s[3].utf8(), i[0] != 0, i[1])
+    }
+
+    /** Removes [page]'s text layer from [ocr], one undo step; nothing when it has none. */
+    fun removeOcr(page: Int) = withHandle { Native.documentRemoveOcr(it, page) }
 
     /**
      * The pages become [order]: indices of the current pages in their new order. A page not listed is deleted, a

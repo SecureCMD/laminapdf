@@ -24,6 +24,7 @@ namespace leyenda {
 namespace {
 
 #include "font/glyph_order.inc"
+#include "font/std14_widths.inc"
 
 // ---------------------------------------------------------------- encodings
 // WinAnsiEncoding glyph names for 0x20..0xFF. Codes it leaves unused show a bullet (ISO 32000-2 Annex D.2).
@@ -261,6 +262,33 @@ uint32_t nameToUnicode(const std::string& n) {
             {"radical", 0x221A}, {"summation", 0x2211}, {"partialdiff", 0x2202}, {"degree", 0xB0}, {"diameter", 0x2300},
             {"product", 0x220F}, {"integral", 0x222B}, {"lozenge", 0x25CA}, {"apple", 0xF8FF}};
         for (auto& e : extra) t.emplace(e.first, e.second);
+        // Latin Extended-A, U+0100 to U+017F in order, and the older names some writers still use.
+        static const char* const kExtA[128] = {
+            "Amacron", "amacron", "Abreve", "abreve", "Aogonek", "aogonek", "Cacute", "cacute", "Ccircumflex",
+            "ccircumflex", "Cdotaccent", "cdotaccent", "Ccaron", "ccaron", "Dcaron", "dcaron", "Dcroat", "dcroat",
+            "Emacron", "emacron", "Ebreve", "ebreve", "Edotaccent", "edotaccent", "Eogonek", "eogonek", "Ecaron",
+            "ecaron", "Gcircumflex", "gcircumflex", "Gbreve", "gbreve", "Gdotaccent", "gdotaccent", "Gcommaaccent",
+            "gcommaaccent", "Hcircumflex", "hcircumflex", "Hbar", "hbar", "Itilde", "itilde", "Imacron", "imacron",
+            "Ibreve", "ibreve", "Iogonek", "iogonek", "Idotaccent", "dotlessi", "IJ", "ij", "Jcircumflex",
+            "jcircumflex", "Kcommaaccent", "kcommaaccent", "kgreenlandic", "Lacute", "lacute", "Lcommaaccent",
+            "lcommaaccent", "Lcaron", "lcaron", "Ldot", "ldot", "Lslash", "lslash", "Nacute", "nacute",
+            "Ncommaaccent", "ncommaaccent", "Ncaron", "ncaron", "napostrophe", "Eng", "eng", "Omacron", "omacron",
+            "Obreve", "obreve", "Ohungarumlaut", "ohungarumlaut", "OE", "oe", "Racute", "racute", "Rcommaaccent",
+            "rcommaaccent", "Rcaron", "rcaron", "Sacute", "sacute", "Scircumflex", "scircumflex", "Scedilla",
+            "scedilla", "Scaron", "scaron", "Tcommaaccent", "tcommaaccent", "Tcaron", "tcaron", "Tbar", "tbar",
+            "Utilde", "utilde", "Umacron", "umacron", "Ubreve", "ubreve", "Uring", "uring", "Uhungarumlaut",
+            "uhungarumlaut", "Uogonek", "uogonek", "Wcircumflex", "wcircumflex", "Ycircumflex", "ycircumflex",
+            "Ydieresis", "Zacute", "zacute", "Zdotaccent", "zdotaccent", "Zcaron", "zcaron", "longs"};
+        for (uint32_t i = 0; i < 128; ++i) t.emplace(kExtA[i], 0x100 + i);
+        const std::pair<const char*, uint32_t> older[] = {
+            {"Cdot", 0x10A},      {"cdot", 0x10B},      {"Dslash", 0x110},    {"dmacron", 0x111},
+            {"Edot", 0x116},      {"edot", 0x117},      {"Gdot", 0x120},      {"gdot", 0x121},
+            {"Gcedilla", 0x122},  {"gcedilla", 0x123},  {"Kcedilla", 0x136},  {"kcedilla", 0x137},
+            {"Lcedilla", 0x13B},  {"lcedilla", 0x13C},  {"Ldotaccent", 0x13F}, {"ldotaccent", 0x140},
+            {"Ncedilla", 0x145},  {"ncedilla", 0x146},  {"Odblacute", 0x150}, {"odblacute", 0x151},
+            {"Rcedilla", 0x156},  {"rcedilla", 0x157},  {"Tcedilla", 0x162},  {"tcedilla", 0x163},
+            {"Udblacute", 0x170}, {"udblacute", 0x171}, {"Zdot", 0x17B},      {"zdot", 0x17C}};
+        for (auto& e : older) t.emplace(e.first, e.second);
         return t;
     }();
     auto it = table.find(n);
@@ -285,6 +313,27 @@ uint32_t codeNameToUnicode(const std::string& n) {
     uint32_t v = uint32_t(strtoul(n.c_str() + i, nullptr, hex ? 16 : 10));
     if (v < 0x20 || v > 0xFF) return 0;
     return winAnsiUnicode(v);
+}
+
+// The standard 14 fonts and the names commonly used for them: their substitutes have their metrics.
+bool standardFontName(std::string_view n) {
+    static constexpr std::string_view kNames[] = {
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Courier,Bold", "Courier,Italic",
+        "Courier,BoldItalic", "CourierNew", "CourierNewPS", "CourierNewPSMT", "CourierNew,Bold", "CourierNew-Bold",
+        "CourierNewPS-BoldMT", "CourierNew,Italic", "CourierNew-Italic", "CourierNewPS-ItalicMT",
+        "CourierNew,BoldItalic", "CourierNew-BoldItalic", "CourierNewPS-BoldItalicMT", "Helvetica", "Helvetica-Bold",
+        "Helvetica-Oblique", "Helvetica-BoldOblique", "Helvetica,Bold", "Helvetica,Italic", "Helvetica,BoldItalic",
+        "Helvetica-Italic", "Helvetica-BoldItalic", "Arial", "ArialMT", "Arial,Bold", "Arial-Bold", "Arial-BoldMT",
+        "Arial,Italic", "Arial-Italic", "Arial-ItalicMT", "Arial,BoldItalic", "Arial-BoldItalic",
+        "Arial-BoldItalicMT", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Times", "Times,Bold",
+        "Times,Italic", "Times,BoldItalic", "TimesNewRoman", "TimesNewRomanPS", "TimesNewRomanPSMT",
+        "TimesNewRoman,Bold", "TimesNewRoman-Bold", "TimesNewRomanPS-Bold", "TimesNewRomanPS-BoldMT",
+        "TimesNewRoman,Italic", "TimesNewRoman-Italic", "TimesNewRomanPS-Italic", "TimesNewRomanPS-ItalicMT",
+        "TimesNewRoman,BoldItalic", "TimesNewRoman-BoldItalic", "TimesNewRomanPS-BoldItalic",
+        "TimesNewRomanPS-BoldItalicMT", "Symbol", "Symbol,Bold", "Symbol,Italic", "Symbol,BoldItalic", "ZapfDingbats"};
+    for (std::string_view k : kNames)
+        if (n == k) return true;
+    return false;
 }
 
 std::string stripSubset(std::string_view n) {
@@ -371,6 +420,32 @@ struct BuiltinEncoding {
 };
 
 namespace {
+// The standard advance of a glyph name in one of the Latin standard fonts: tables 0-5 of kStd14Widths
+// (Helvetica, Helvetica-Bold, Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic), 6 Courier, 7 and 8
+// Helvetica-Narrow and its bold (Helvetica's widths at 82 %); 0 unknown.
+float std14Width(int font, const std::string& name) {
+    if (name.empty()) return 0;
+    const char* const* end = kStd14Names + std::size(kStd14Names);
+    const char* const* it =
+        std::lower_bound(kStd14Names, end, name, [](const char* a, const std::string& b) { return a < std::string_view(b); });
+    if (it == end || name != *it) return 0;
+    if (font == 6) return 600.f;
+    if (font >= 7) return std::round(float(kStd14Widths[font - 7][it - kStd14Names]) * 0.82f);
+    return float(kStd14Widths[font][it - kStd14Names]);
+}
+
+// The standard metrics for a substitute's name (as substituteName gives it), -1 for none.
+int std14For(const std::string& sub) {
+    auto is = [&](const char* p) { return sub.rfind(p, 0) == 0; };
+    const bool bold = sub.find("bold") != std::string::npos || sub.find("Bold") != std::string::npos;
+    const bool italic = sub.find("italic") != std::string::npos || sub.find("Italic") != std::string::npos;
+    if (is("LiberationMono")) return 6;
+    if (is("texgyreheroscn")) return bold ? 8 : 7;
+    if (is("texgyreheros") || is("LiberationSans")) return bold ? 1 : 0;
+    if (is("texgyretermes") || is("LiberationSerif")) return bold ? (italic ? 5 : 3) : (italic ? 4 : 2);
+    return -1;
+}
+
 const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
                                 "NotoSansSymbols-Regular"};
 const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
@@ -451,6 +526,13 @@ int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
         auto it = gidUni_.find(gidForCid(cidFor(code)));
         if (it != gidUni_.end()) {
             out[0] = it->second;
+            return 1;
+        }
+    }
+    if (cidUni_) {
+        const uint32_t cid = cidFor(code);
+        if (cid >= 0x20 && !(cid >= 0xD800 && cid < 0xE000)) {
+            out[0] = char32_t(cid);
             return 1;
         }
     }
@@ -697,11 +779,12 @@ void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, c
 
 float FontProgram::advance(uint32_t code) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!face_ || cid_) return 0;
+    if (cid_) return 0;
     if (builtin_ && code < 256) {  // the standard metrics, not the substitute's
         if (names_[code] == "space") return builtin_->spaceWidth;
         if (const uint32_t c = builtin_->code(names_[code])) return builtin_->widths[c - 0x21];
     }
+    if (!face_) return stdWidths_ >= 0 && code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
     uint32_t gid = gidFor(code);
     FT_Face f = FT_Face(faceOf(gid));
     if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
@@ -721,7 +804,9 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     }
     uint32_t gid = gidFor(code);
     float sx = 1.f, dx = 0.f;
-    if (substituted_ && pdfWidth > 0) {  // stretch to the PDF's advance width, as other readers do
+    // Stretched to the PDF's advance width, as other readers do; not a simple font named as a standard one, whose
+    // widths are its own (where they differ, the advances follow them and the glyphs keep their shape).
+    if (substituted_ && (!standardName_ || cid_) && pdfWidth > 0) {
         uint32_t g = gid;
         FT_Face f = FT_Face(faceOf(g));
         if (FT_Load_Glyph(f, g, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && f->glyph->metrics.horiAdvance > 0) {
@@ -774,11 +859,11 @@ FontStore::~FontStore() {
 }
 
 
-std::string FontStore::substituteName(const std::string& baseName, int flags, bool heavy) {
+std::string FontStore::substituteName(const std::string& baseName, int flags, bool heavy, bool builtin) {
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
-    if (const BuiltinEncoding* b = builtinFor(baseName)) return b->font;
+    if (const BuiltinEncoding* b = builtin ? builtinFor(baseName) : nullptr) return b->font;
     const bool mono = has("courier") || has("mono") || (flags & 1);
     const bool serif = !mono && (has("times") || has("roman") || has("serif") || has("georgia") || has("garamond") ||
                                  ((flags & 2) && !has("sans")));
@@ -813,6 +898,34 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
         if (buf->empty() && name.rfind("NotoSansSymbols2", 0) == 0) buf = substituteData("texgyreheros-regular");
     }
     return buf;
+}
+
+void* FontStore::openInstalled(const SystemFace& f) {
+    // The face in the file that bears the PostScript name (a collection holds several), with a Unicode map.
+    FT_Long count = 1;
+    for (FT_Long i = 0; i < count && i < 256; ++i) {
+        FT_Face face = nullptr;
+        if (FT_New_Face(FT_Library(lib_.get()), f.path.c_str(), i, &face) != 0) return nullptr;
+        count = face->num_faces;
+        const char* ps = FT_Get_Postscript_Name(face);
+        if (ps && f.psName == ps && FT_IS_SCALABLE(face) && FT_Select_Charmap(face, FT_ENCODING_UNICODE) == 0)
+            return face;
+        FT_Done_Face(face);
+    }
+    return nullptr;
+}
+
+std::string FontStore::installedFor(const std::string& baseName, int flags) {
+    if (!system_ || baseName.empty() || builtinFor(baseName)) return {};
+    std::string low = baseName;
+    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+    auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
+    const bool bold = (flags & (1 << 18)) || has("bold") || has("black") || has("heavy") || has("demi") || has("impact");
+    const bool italic = (flags & 64) || has("italic") || has("oblique");
+    const FontQuery q = parseFontName(baseName, bold, italic);
+    const std::vector<SystemFace> faces = system_->candidates(q);
+    const SystemFace* sf = pickFace(faces, q);
+    return sf ? sf->psName : std::string();
 }
 
 bool FontStore::hasSubstitute(const std::string& name) {
@@ -862,6 +975,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     const Dict* desc = nullptr;
     const Dict* cidFont = nullptr;
     if (const Obj* bf = fd->get("BaseFont")) P.name_ = stripSubset(doc.resolve(*bf).str());
+    P.standardName_ = standardFontName(P.name_);
     if (st && st->isName("Type0")) {
         P.cid_ = true;
         if (const Obj* df = fd->get("DescendantFonts")) {
@@ -971,22 +1085,25 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (((flags & 2) || has("times") || has("serif")) && !has("sans")) sty |= FontProgram::kSerif;
         P.style_ = sty;
     }
-    // ZapfDingbats or Symbol without its program: its own encoding, drawn from fonts with its characters.
-    P.builtin_ = !P.cid_ && !prog ? builtinFor(P.name_) : nullptr;
+    // ZapfDingbats or Symbol without its program: its own encoding, drawn from fonts with its characters. Not a
+    // font flagged nonsymbolic with an encoding of its own (e.g. "Segoe UI Symbol" with WinAnsi): that is text.
+    const bool latinText = P.baseEnc_ != 0 && (flags & 32) != 0;
+    P.builtin_ = !P.cid_ && !prog && !latinText ? builtinFor(P.name_) : nullptr;
     if (P.builtin_) {
         for (uint32_t c = 0x21; c < 0xFF; ++c)
             if (P.names_[c].empty()) P.names_[c] = P.builtin_->names[c - 0x21];
         if (P.names_[0x20].empty()) P.names_[0x20] = "space";
     } else if (!P.cid_) {  // fill names from the base encoding where Differences left gaps
         int be = P.baseEnc_;
-        // No base encoding: TrueType reads WinAnsi-like; a non-embedded Type 1 has its built-in encoding, the
-        // StandardEncoding of the Latin standard fonts (9.6.5).
-        if (be == 0 && !P.symbolic_) be = P.truetype_ ? 1 : !prog ? 2 : 0;
+        // No base encoding: StandardEncoding for a nonsymbolic TrueType font (9.6.6.4) and for a non-embedded
+        // Type 1, whose built-in encoding is that of the Latin standard fonts (9.6.5). The codes it leaves unused
+        // draw nothing in a Type 1; a TrueType font finds them by code, as WinAnsi.
+        if (be == 0 && !P.symbolic_) be = P.truetype_ || !prog ? 2 : 0;
         if (be)
             for (uint32_t c = 0; c < 256; ++c)
                 if (P.names_[c].empty()) {
                     P.names_[c] = baseName(be, c);
-                    if (be == 2 && c >= 0x20 && P.names_[c].empty()) P.names_[c] = ".notdef";  // unused: nothing drawn
+                    if (be == 2 && !P.truetype_ && c >= 0x20 && P.names_[c].empty()) P.names_[c] = ".notdef";
                 }
     }
     FT_Face face = nullptr;
@@ -998,6 +1115,19 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
+    // The font itself, installed on the device, when the store may use installed fonts. Not Symbol or
+    // ZapfDingbats drawn from their own encodings (their codes are no text).
+    if (!face && system_ && !P.builtin_ && !P.name_.empty()) {
+        const FontQuery q = parseFontName(P.name_, (P.style_ & FontProgram::kBold) != 0,
+                                          (P.style_ & FontProgram::kItalic) != 0);
+        const std::vector<SystemFace> faces = system_->candidates(q);
+        if (const SystemFace* sf = pickFace(faces, q))
+            if ((face = FT_Face(openInstalled(*sf))) != nullptr) {
+                P.substituted_ = true;
+                P.truetype_ = true;
+                P.installed_ = sf->psName;
+            }
+    }
     // A standard Adobe CJK font named without a collection to go by: the one it is made for.
     if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
@@ -1032,7 +1162,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     std::string subName;
     if (!face) {  // substitute (non-embedded or unreadable program)
-        subName = substituteName(P.name_, flags, heavyStems);
+        subName = substituteName(P.name_, flags, heavyStems, !latinText);
         const auto& buf = substituteData(subName);
         if (!buf->empty()) {
             P.data_ = buf;
@@ -1042,8 +1172,17 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
+    // No substitute to be had (no font directory): the text still advances by the standard fonts' metrics.
+    if (!face && !P.cid_) P.stdWidths_ = int8_t(std14For(subName));
     if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
         const auto& b2 = substituteData(P.builtin_->fallback);
+        FT_Face f2 = nullptr;
+        if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
+            P.data2_ = b2;
+            P.face2_ = f2;
+        }
+    } else if (!P.installed_.empty()) {  // what the installed face lacks, from the bundled substitute
+        const auto& b2 = substituteData(substituteName(P.name_, flags, heavyStems, false));
         FT_Face f2 = nullptr;
         if (!b2->empty() && FT_New_Memory_Face(FT_Library(lib_.get()), b2->data(), FT_Long(b2->size()), 0, &f2) == 0) {
             P.data2_ = b2;
@@ -1105,6 +1244,17 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
                     auto ru = gid ? rev.find(gid) : rev.end();
                     if (ru != rev.end()) P.uni8_[c] = ru->second;
                 }
+            // A symbolic TrueType program with no encoding and no Unicode table: where the glyph drawn is the one
+            // its Macintosh table (1,0) gives, the code is that table's Mac Roman character.
+            FT_CharMap mac = nullptr;
+            for (int i = 0; P.truetype_ && !P.substituted_ && P.baseEnc_ == 0 && !P.hasDiff_ && i < face->num_charmaps; ++i)
+                if (face->charmaps[i]->platform_id == 1 && face->charmaps[i]->encoding_id == 0) mac = face->charmaps[i];
+            for (uint32_t c = 0x80; mac && c < 256; ++c)
+                if (!P.uni8_[c]) {
+                    const uint32_t gid = P.gidFor(c);
+                    FT_Set_Charmap(face, mac);
+                    if (gid && FT_Get_Char_Index(face, c) == gid) P.uni8_[c] = nameToUnicode(baseName(3, c));
+                }
         }
         for (uint32_t c = 0x20; c < 0x7f; ++c)
             if (!P.uni8_[c] && P.names_[c].empty()) P.uni8_[c] = c;  // unknown encoding: ASCII
@@ -1130,6 +1280,20 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
             for (uint16_t g = 3; g < n; ++g)
                 if (kWindowsCoreOrder[g]) P.gidUni_.emplace(g, char32_t(kWindowsCoreOrder[g]));
         }
+    }
+    // Nothing else gives the characters: some writers key the CIDToGIDMap by the characters themselves. Their
+    // map then sends the space and printable code points, not a run from 0, to other glyph ids.
+    if (P.cid_ && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
+        P.cidToGid_.size() > 0x20 && P.cidToGid_[0x20] != 0) {
+        size_t used = 0, printable = 0, moved = 0;
+        for (size_t cid = 1; cid < P.cidToGid_.size(); ++cid) {
+            const uint16_t g = P.cidToGid_[cid];
+            if (!g) continue;
+            ++used;
+            printable += cid >= 0x20 && !(cid >= 0xD800 && cid < 0xF900);
+            moved += g != cid;
+        }
+        P.cidUni_ = used > 0 && printable * 10 >= used * 9 && moved * 2 >= used;
     }
     P.codeSlotN_ = P.cid_ ? 65536 : 256;
     P.codeSlot_.reset(new std::atomic<uint32_t>[P.codeSlotN_]);

@@ -131,6 +131,32 @@ std::vector<AnnotInfo> readAnnots(Document& doc, const Dict* page) {
             if (qa.t == ObjType::Arr && qa.a->v.size() % 8 == 0 && qa.a->v.size() <= 8 * 4096)
                 for (const Obj& v : qa.a->v) x.quads.push_back(num(doc, v, 0));
         }
+        {
+            auto flat = [&](const Obj& o, int depth, auto& self) -> void {
+                const Obj v = doc.resolve(o);
+                if (v.t != ObjType::Arr || x.points.size() > 2 * 65536) return;
+                if (depth == 0 && !v.a->v.empty() && doc.resolve(v.a->v[0]).t == ObjType::Arr) {
+                    for (const Obj& s1 : v.a->v) self(s1, 1, self);
+                    return;
+                }
+                const size_t n = v.a->v.size() & ~size_t(1);
+                for (size_t k = 0; k < n; ++k) x.points.push_back(num(doc, v.a->v[k], 0));
+            };
+            if (const Obj* iw = a->get("LPInkWords")) {
+                const Obj words = doc.resolve(*iw);
+                if (words.t == ObjType::Arr && words.a->v.size() <= 2 * 65536)
+                    for (size_t k = 0; k + 1 < words.a->v.size(); k += 2) {
+                        const Obj t = doc.resolve(words.a->v[k]), q = doc.resolve(words.a->v[k + 1]);
+                        if ((t.t != ObjType::Str && t.t != ObjType::HexStr) || q.t != ObjType::Arr || q.a->v.size() != 8) continue;
+                        x.inkWords.push_back(textString(t));
+                        for (const Obj& v : q.a->v) x.inkQuads.push_back(num(doc, v, 0));
+                    }
+            }
+            if (const Obj* src = a->get("LPSrcInk")) x.snapped = doc.dictOf(*src) != nullptr;
+            if (const Obj* il = a->get("InkList")) flat(*il, 0, flat);
+            else if (const Obj* l = a->get("L")) flat(*l, 1, flat);
+            else if (const Obj* vs = a->get("Vertices")) flat(*vs, 1, flat);
+        }
         if (const Obj* oc = a->get("OC"))
             if (const Dict* g = doc.dictOf(*oc)) {
                 // A membership dictionary: its first group.
@@ -215,7 +241,7 @@ std::vector<EmbeddedFile> readAttachments(Document& doc) {
 
 bool readEmbeddedFile(Document& doc, const EmbeddedFile& f, std::vector<uint8_t>& out) {
     out.clear();
-    return f.stream && !doc.attachmentsLocked() && doc.decode(f.stream, out, false);
+    return f.stream && !doc.attachmentsLocked() && doc.decodeEmbedded(f.stream, out);
 }
 
 }  // namespace leyenda

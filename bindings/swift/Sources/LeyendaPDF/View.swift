@@ -92,6 +92,18 @@ public final class View: @unchecked Sendable {
         try locked { v in try check(lp_view_set_layout(v, flat, count)) }
     }
 
+    /// Pages shown cropped: page i shows the region `boxes[i]` (page units, for example from
+    /// `Document.scanCrops`) stretched to its layout rectangle, which should have the region's proportions; nil,
+    /// and pages from `boxes.count` on, show their whole crop box. Tiles of pages whose region changed are
+    /// evicted.
+    public func setCrops(_ boxes: [PageRect?]) throws {
+        let count = try cInt(boxes.count, "boxes.count")
+        var flat: [Double] = []
+        flat.reserveCapacity(boxes.count * 4)
+        for b in boxes { flat += b.map { [$0.x0, $0.y0, $0.x1, $0.y1] } ?? [0, 0, 0, 0] }
+        try locked { v in try check(lp_view_set_crops(v, flat, count)) }
+    }
+
     /// How pages are drawn. A change evicts every tile.
     /// - Parameters:
     ///   - background: 0xAARRGGBB painted first; opaque white by default.

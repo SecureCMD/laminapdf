@@ -222,6 +222,25 @@ public final class Document: @unchecked Sendable {
         return PageBox(b)
     }
 
+    /// Crops of the same size for `count` pages from `first`, as `Page.scanCrop` finds them, for the pages of a
+    /// book: the largest content plus the margins, each placed around its page's content with the tops lined up,
+    /// and kept within its crop box. Pages that show nothing get their whole crop box.
+    public func scanCrops(first: Int, count: Int, resolution: Double = 1.5, minSize: Double = 2, margin: Double = 12,
+                          cancel: CancelToken? = nil) throws -> [PageRect] {
+        let f = try cInt(first, "first"), n = try cInt(count, "count")
+        guard count > 0, count <= Int(Int32.max) / 4 else { throw argumentError("count out of range") }
+        var o = scanCropOptions(resolution: resolution, minSize: minSize, margin: margin)
+        let d = try handle.get()
+        var r = [Double](repeating: 0, count: count * 4)
+        try withCancel(cancel) { c in
+            o.cancel = c
+            let status = r.withUnsafeMutableBufferPointer { lp_document_scan_crops(d, f, n, &o, $0.baseAddress!) }
+            o.cancel = nil
+            try check(status)
+        }
+        return (0..<count).map { PageRect(x0: r[4 * $0], y0: r[4 * $0 + 1], x1: r[4 * $0 + 2], y1: r[4 * $0 + 3]) }
+    }
+
     /// The size in pixels of the thumbnail image the file stores for page `index`, without loading the page;
     /// nil when the page stores none.
     public func thumbnailSize(_ index: Int) throws -> (width: Int, height: Int)? {

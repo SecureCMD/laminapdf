@@ -660,6 +660,7 @@ public:
     }
 
     Dict* copyDict(const Dict* d, int depth) {
+        src_.noteFileSpec(d);
         Dict* c = newDict(mr_);
         c->v.reserve(d->v.size());
         for (const auto& [k, e] : d->v) {

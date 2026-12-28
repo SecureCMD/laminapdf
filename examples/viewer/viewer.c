@@ -53,9 +53,9 @@
 /* ------------------------------------------------------------------------------------------------ */
 /* Render worker                                                                                     */
 
-/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel. */
-enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_COUNT };
-static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper"};
+/* How pages look: as the file says, night, sepia paper, a 16-grey e-paper panel, scans in clean black and white. */
+enum { LOOK_NORMAL, LOOK_NIGHT, LOOK_SEPIA, LOOK_EPAPER, LOOK_CLEAN, LOOK_COUNT };
+static const char* const look_names[LOOK_COUNT] = {"normal", "night", "sepia", "epaper", "clean"};
 
 static const char* const night_image_names[3] = {"scans inverted", "all inverted", "kept"};
 static const char* const overprint_names[3] = {"automatic (PDF/X)", "on", "off"};
@@ -64,6 +64,7 @@ static void set_look(lp_render_params* rp, int look, int night_images, int overp
     rp->night_images = night_images;
     rp->overprint = overprint;
     if (look == LOOK_NIGHT) rp->look = LP_LOOK_NIGHT;
+    if (look == LOOK_CLEAN) rp->look = LP_LOOK_CLEAN_SCAN;
     if (look == LOOK_SEPIA) rp->paper = 0xF4ECD8;
     if (look == LOOK_EPAPER) {
         rp->text_darken = 60;
@@ -793,7 +794,10 @@ static void fit_content(void) {
     double cb[4];
     lp_page_box b;
     lp_page_box_init(&b);
-    if (lp_page_content_box(pg, NULL, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
+    lp_scan_crop_options so; /* scans without the scanner's borders and punch holes */
+    lp_scan_crop_options_init(&so);
+    so.margin = 0;
+    if (lp_page_scan_crop(pg, &so, cb) != LP_OK || lp_page_get_box(pg, &b) != LP_OK || cb[2] <= cb[0]) {
         message("No content on this page");
         lp_page_close(pg);
         return;
@@ -941,7 +945,10 @@ static bool have_text(void) { return V.doc && !C.on && V.text && V.text_page == 
 
 static void pen_style(lp_ink_style* st) {
     lp_ink_style_init(st);
-    if (V.pen == 2) {
+    if (V.pen == 3 || V.pen == 4) { /* the lasso's outline, the eraser's track */
+        st->color[0] = st->color[1] = st->color[2] = 0.4f;
+        st->width = 1, st->opacity = 0.8f;
+    } else if (V.pen == 2) {
         st->color[0] = 1, st->color[1] = 0.85f, st->color[2] = 0;
         st->width = 14, st->opacity = 0.45f, st->blend = LP_INK_MULTIPLY;
     } else {
@@ -969,12 +976,51 @@ static void pen_commit(void) {
     if (!V.doc || V.stroke_n == 0) return;
     lp_ink_style st;
     pen_style(&st);
+    /* A scribble over something erases it instead (the eraser, P, erases by area). */
+    if (V.pen == 4 || lp_stroke_is_scribble(V.stroke, V.stroke_n)) {
+        lp_eraser e;
+        lp_eraser_init(&e);
+        e.mode = V.pen == 4 ? LP_ERASE_AREA : LP_ERASE_STROKE;
+        e.flags = V.pen == 4 ? 0 : LP_ERASE_ANNOTS;
+        e.radius = V.pen == 4 ? 6 : 2;
+        int changed = 0;
+        if (lp_document_erase(V.doc, V.page, V.stroke, V.stroke_n, &e, &changed) != LP_OK) message(lp_error_message());
+        else if (V.pen != 4 && changed == 0) goto draw; /* nothing under the scribble: it is ink after all */
+        return;
+    }
+draw:;
+    /* Shift held when the pen lifts: the stroke straightened into the shape it looks like, if any. */
+    if (V.pen == 1 && (SDL_GetModState() & SDL_KMOD_SHIFT)) {
+        lp_ink_stroke one = {V.stroke, NULL, V.stroke_n};
+        lp_shape sh;
+        lp_shape_init(&sh);
+        if (lp_fit_shape(&one, 1, 0, &sh) == LP_OK && sh.kind != LP_SHAPE_NONE) {
+            lp_markup m;
+            lp_markup_init(&m, LP_MARKUP_LINE);
+            SDL_memcpy(m.color, st.color, sizeof m.color);
+            m.width = st.width;
+            if (lp_shape_markup(&sh, &m) == LP_OK && lp_document_add_markup(V.doc, V.page, &m, NULL, 0) == LP_OK) return;
+        }
+    }
     lp_ink_stroke k = {V.stroke, NULL, V.stroke_n};
-    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, NULL, 0) != LP_OK) {
+    char ink[LP_ANNOT_ID_MAX];
+    if (lp_document_add_ink(V.doc, V.page, &k, 1, &st, ink, sizeof ink) != LP_OK) {
         char m[300];
         SDL_snprintf(m, sizeof m, "Cannot draw here: %s", lp_error_message());
         message(m);
         return;
+    }
+    /* A stroke along a line of text becomes an underline, strike-through or highlight of its words (Ctrl+Z: the
+       ink again). */
+    if (have_text()) {
+        lp_ink_snap_options so;
+        lp_ink_snap_options_init(&so);
+        so.tool = V.pen == 2 ? LP_INK_SNAP_HIGHLIGHTER : LP_INK_SNAP_PEN;
+        so.width = st.width;
+        lp_ink_snap sn;
+        lp_ink_snap_init(&sn);
+        if (lp_snap_ink_text(V.text, V.stroke, V.stroke_n, &so, &sn) == LP_OK && sn.kind)
+            lp_document_snap_ink(V.doc, V.page, ink, &sn, NULL, 0);
     }
 }
 
@@ -1117,9 +1163,94 @@ static void add_free_text(int intent, const char* text) {
     }
 }
 
+/* Lasso (P, fourth press): the annotations inside the outline drawn, moved with the arrows (Shift: farther),
+   turned with , and . (15 degrees about their middle), ink recoloured with /. */
+#define LASSO_MAX 64
+static char lasso_ids[LASSO_MAX][LP_ANNOT_ID_MAX];
+static int lasso_n, lasso_page = -1, lasso_colour;
+static double lasso_cx, lasso_cy;
+
+static void lasso_select(void) {
+    lasso_n = 0;
+    if (!V.doc || V.stroke_n < 3) return;
+    lp_page* pg = NULL;
+    if (lp_page_load(V.doc, V.page, NULL, &pg) != LP_OK) return;
+    lp_annots* a = NULL;
+    if (lp_page_annots(pg, &a) == LP_OK) {
+        double* poly = (double*)SDL_malloc((size_t)V.stroke_n * 2 * sizeof(double));
+        int idx[LASSO_MAX];
+        if (poly) {
+            for (int i = 0; i < 2 * V.stroke_n; ++i) poly[i] = V.stroke[i];
+            const int n = SDL_min(LASSO_MAX, lp_annots_lasso(a, poly, V.stroke_n, 0.5, idx, LASSO_MAX));
+            double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+            for (int i = 0; i < n; ++i) {
+                lp_annot an;
+                lp_annot_init(&an);
+                if (lp_annots_get(a, idx[i], &an) != LP_OK || !an.name || !an.name[0]) continue;
+                SDL_strlcpy(lasso_ids[lasso_n++], an.name, LP_ANNOT_ID_MAX);
+                x0 = SDL_min(x0, an.x0), y0 = SDL_min(y0, an.y0), x1 = SDL_max(x1, an.x1), y1 = SDL_max(y1, an.y1);
+            }
+            lasso_cx = 0.5 * (x0 + x1), lasso_cy = 0.5 * (y0 + y1);
+            SDL_free(poly);
+        }
+        lp_annots_close(a);
+    }
+    lp_page_close(pg);
+    lasso_page = V.page;
+    char m[160];
+    SDL_snprintf(m, sizeof m, lasso_n ? "%d selected: arrows move, , . turn, / recolours ink" : "Nothing inside", lasso_n);
+    message(m);
+}
+
+static void lasso_transform(const double t[6]) {
+    const char* ids[LASSO_MAX];
+    for (int i = 0; i < lasso_n; ++i) ids[i] = lasso_ids[i];
+    if (lp_document_transform_annots(V.doc, V.page, ids, lasso_n, t) != LP_OK) {
+        message(lp_error_message());
+        return;
+    }
+    const double x = lasso_cx, y = lasso_cy;
+    lasso_cx = t[0] * x + t[2] * y + t[4], lasso_cy = t[1] * x + t[3] * y + t[5];
+}
+
+/* Keys for a lasso selection; true when taken. */
+static bool lasso_key(const SDL_KeyboardEvent* k) {
+    if (V.pen != 3 || lasso_n == 0 || lasso_page != V.page || !V.doc) return false;
+    const double step = (k->mod & SDL_KMOD_SHIFT) ? 10 : 2;
+    double t[6] = {1, 0, 0, 1, 0, 0};
+    switch (k->key) {
+    case SDLK_LEFT: t[4] = -step; break;
+    case SDLK_RIGHT: t[4] = step; break;
+    case SDLK_UP: t[5] = step; break;
+    case SDLK_DOWN: t[5] = -step; break;
+    case SDLK_COMMA: case SDLK_PERIOD: {
+        const double a = (k->key == SDLK_COMMA ? 15 : -15) * SDL_PI_D / 180, c = SDL_cos(a), s = SDL_sin(a);
+        t[0] = c, t[1] = s, t[2] = -s, t[3] = c;
+        t[4] = lasso_cx - c * lasso_cx + s * lasso_cy, t[5] = lasso_cy - s * lasso_cx - c * lasso_cy;
+        break;
+    }
+    case SDLK_SLASH: {
+        static const float colours[3][3] = {{0.85f, 0.1f, 0.1f}, {0.1f, 0.25f, 0.85f}, {0, 0, 0}};
+        const char* ids[LASSO_MAX];
+        for (int i = 0; i < lasso_n; ++i) ids[i] = lasso_ids[i];
+        lp_restyle r;
+        lp_restyle_init(&r);
+        r.what = LP_RESTYLE_COLOR;
+        lasso_colour = (lasso_colour + 1) % 3;
+        SDL_memcpy(r.color, colours[lasso_colour], sizeof r.color);
+        if (lp_document_restyle_annots(V.doc, V.page, ids, lasso_n, &r) != LP_OK) message(lp_error_message());
+        return true;
+    }
+    default: return false;
+    }
+    lasso_transform(t);
+    return true;
+}
+
 static void pen_end(void) {
     V.drawing = false;
-    pen_commit();
+    if (V.pen == 3) lasso_select();
+    else pen_commit();
     V.stroke_n = 0;
 }
 
@@ -1307,8 +1438,13 @@ static void page_op(int op) {
 }
 
 static void pen_toggle(void) {
-    V.pen = (V.pen + 1) % 3;
-    message(V.pen == 1 ? "Pen: drag to draw (P: highlighter)" : V.pen == 2 ? "Highlighter: drag to draw (P: off)" : "Drawing off");
+    V.pen = (V.pen + 1) % 5;
+    lasso_n = 0;
+    message(V.pen == 1   ? "Pen: drag to draw (P: highlighter)"
+            : V.pen == 2 ? "Highlighter: drag to draw (P: lasso)"
+            : V.pen == 3 ? "Lasso: draw round annotations to select them (P: eraser)"
+            : V.pen == 4 ? "Eraser: drag over ink to erase it (P: off)"
+                         : "Drawing off");
 }
 
 static void save_edits(void) {
@@ -2621,7 +2757,7 @@ static void draw(void) {
             if (V.shown.load_ms > 0) SDL_snprintf(load, sizeof load, "load %.0f ms  ", V.shown.load_ms);
             SDL_snprintf(l1, sizeof l1, "%srender %.0f ms  %dx%d%s%s", load, V.shown.ms, V.shown.w,
                          V.shown.h, V.thin_lines ? "  thin lines" : "", busy ? "  ..." : "");
-            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : "  e-paper",
+            if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : V.look == LOOK_CLEAN ? "  clean scans" : "  e-paper",
                                     sizeof l1);
         }
         else
@@ -2671,7 +2807,9 @@ static void draw(void) {
             "Ctrl+F, N or F3     find, next match",
             "Shift+drag          select text (Ctrl+A: the whole page)",
             "Ctrl+C              copy the selection",
-            "P                   draw: pen, highlighter, off (one page mode)",
+            "P                   draw: pen, highlighter, lasso, eraser, off (scribble over to erase,",
+            "                    Shift as the pen lifts: a line, arrow, rectangle, ellipse or polygon;",
+            "                    along a line of text: underline, strike-through, highlight)",
             "Y  U  X             highlight, underline, strike out the selection",
             "Shift+Y, Shift+I    replace the selection, insert text after it (type it, Enter)",
             "Shift+T, Shift+C    typewriter text, a callout, in the middle of the page",
@@ -2699,7 +2837,7 @@ static void draw(void) {
             "Z                   measure: clicks add points; length and area in the page's scale",
             "Double click        zoom in here / fit page",
             "T                   thin lines: 1 px / by coverage",
-            "V                   look: normal, night, sepia, e-paper",
+            "V                   look: normal, night, sepia, e-paper, clean scans",
             "K                   images at night: scans inverted, all inverted, kept",
             "Shift+V             overprint: automatic (PDF/X), on, off",
             "I                   page information",
@@ -2867,6 +3005,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
             return true;
         }
     }
+    if (lasso_key(k)) return true;
     if (k->key == SDLK_LEFTBRACKET || k->key == SDLK_RIGHTBRACKET) {
         page_op(k->key == SDLK_LEFTBRACKET ? PAGE_EARLIER : PAGE_LATER);
         return true;

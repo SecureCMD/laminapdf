@@ -30,6 +30,7 @@ add_library(leyenda_core STATIC
   font/cjk.cpp
   font/cmap.cpp
   font/font.cpp
+  font/system_fonts.cpp
   text/bidi.cpp
   text/text.cpp
   text/layout.cpp
@@ -43,11 +44,18 @@ add_library(leyenda_core STATIC
   nav/fonts.cpp
   nav/structure.cpp
   nav/ink.cpp
+  nav/shapes.cpp
+  nav/snap.cpp
   nav/markup.cpp
   nav/xml.cpp
   nav/synth.cpp
   nav/fieldap.cpp
   nav/measure.cpp
+  scan/textlines.cpp
+  scan/clean.cpp
+  scan/crop.cpp
+  scan/tinycnn.cpp
+  scan/handwriting.cpp
   image/image.cpp
   image/jpx.cpp
   content/interpreter.cpp
@@ -73,7 +81,8 @@ endif()
 if(APPLE)
   target_sources(leyenda_core PRIVATE gpu/gpu_metal.mm)
   set_source_files_properties(gpu/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-  target_link_libraries(leyenda_core PUBLIC "-framework Metal" "-framework Foundation")
+  target_link_libraries(leyenda_core PUBLIC "-framework Metal" "-framework Foundation" "-framework CoreText"
+                      "-framework CoreFoundation")
 else()
   # Vulkan is loaded at run time; only its headers are needed to build.
   option(LEYENDA_GPU "Use the GPU (Vulkan) where it gives the same result" ON)
@@ -85,6 +94,12 @@ else()
   else()
     target_sources(leyenda_core PRIVATE gpu/gpu_none.cpp)
   endif()
+endif()
+# Installed fonts: DirectWrite on Windows; fontconfig loaded at run time on Linux.
+if(WIN32)
+  target_link_libraries(leyenda_core PUBLIC dwrite)
+elseif(UNIX AND NOT APPLE AND NOT ANDROID)
+  target_link_libraries(leyenda_core PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(leyenda_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(leyenda_core PRIVATE libdeflate::libdeflate_static Leyenda::zlib freetype Leyenda::lcms2

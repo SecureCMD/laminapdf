@@ -132,8 +132,78 @@ public sealed class PdfAnnotations : IReadOnlyList<Annotation>, IDisposable
             {
                 Layer = Native.Utf8(Native.lp_annots_layer(handle, i)) ?? "",
                 MarkupKind = Native.lp_annots_markup_kind(handle, i) is int k and > 0 ? (MarkupKind)k : null,
+                InkWords = InkWords(handle, i),
+                Snapped = Native.lp_annots_snapped(handle, i) != 0,
             };
         }
+    }
+
+    /// <summary>The indices of the annotations inside <paramref name="polygon"/> (x, y pairs in page units, closed): those
+    /// with at least <paramref name="fraction"/> of their points inside (an ink's stroke points, a line's ends, a
+    /// polygon's vertices, otherwise its rectangle's corners, edge middles and centre). Popups are left out.</summary>
+    public unsafe IReadOnlyList<int> Lasso(ReadOnlySpan<double> polygon, double fraction = 0.5)
+    {
+        if (polygon.Length % 2 != 0) throw new ArgumentException("The polygon needs x, y pairs.", nameof(polygon));
+        fixed (double* p = polygon)
+        {
+            int n = Native.lp_annots_lasso(Handle, p, polygon.Length / 2, fraction, null, 0);
+            while (true)
+            {
+                if (n <= 0) return [];
+                var buf = new int[n];
+                int again;
+                fixed (int* o = buf) again = Native.lp_annots_lasso(Handle, p, polygon.Length / 2, fraction, o, n);
+                if (again <= n) return again == n ? buf : buf[..Math.Max(again, 0)];
+                n = again;
+            }
+        }
+    }
+
+    private static unsafe IReadOnlyList<InkWord> InkWords(AnnotsHandle handle, int index)
+    {
+        int n = Native.lp_annots_ink_words(handle, index, null, 0);
+        while (n > 0)
+        {
+            var buf = new InkWordNative[n];
+            for (int k = 0; k < n; ++k) Native.lp_ink_word_init(ref buf[k]);
+            int got;
+            fixed (InkWordNative* p = buf) got = Native.lp_annots_ink_words(handle, index, p, n);
+            if (got <= n)
+            {
+                var words = new InkWord[Math.Max(got, 0)];
+                for (int k = 0; k < words.Length; ++k) words[k] = new InkWord(Native.Utf8(buf[k].text) ?? "", Quad.From(buf[k].quad));
+                return words;
+            }
+            n = got;
+        }
+        return [];
+    }
+
+    /// <summary>The matches of a query in the handwritten notes of the page (<see cref="Annotation.InkWords"/>), in
+    /// annotation and word order, matched as <see cref="PdfText"/> search matches.</summary>
+    /// <param name="query">What to find.</param>
+    /// <param name="options">How to match; null for the defaults.</param>
+    public unsafe IReadOnlyList<InkMatch> Find(string query, SearchOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        SearchOptionsNative o = (options ?? new SearchOptions()).ToNative();
+        int n = Native.lp_annots_find(Handle, query, ref o, null, 0);
+        while (n > 0)
+        {
+            var buf = new InkMatchNative[n];
+            for (int k = 0; k < n; ++k) Native.lp_ink_match_init(ref buf[k]);
+            int got;
+            fixed (InkMatchNative* p = buf) got = Native.lp_annots_find(Handle, query, ref o, p, n);
+            if (got <= n)
+            {
+                var list = new InkMatch[Math.Max(got, 0)];
+                for (int k = 0; k < list.Length; ++k)
+                    list[k] = new InkMatch(buf[k].annot, buf[k].first_word, buf[k].word_count, Quad.From(buf[k].quad));
+                return list;
+            }
+            n = got;
+        }
+        return [];
     }
 
     /// <summary>The contents of the file an annotation attaches; null when it has none or it cannot be read.</summary>

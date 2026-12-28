@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using Microsoft.Win32.SafeHandles;
 
 namespace LeyendaPdf;
@@ -372,6 +373,32 @@ public sealed class PdfDocument : IDisposable
         return new PageBox(b.x0, b.y0, b.x1, b.y1, b.rotate);
     }
 
+    /// <summary>
+    /// Crops of the same size for <paramref name="count"/> pages from <paramref name="first"/>, as
+    /// <see cref="PdfPage.ScanCrop"/> finds them, for the pages of a book: the largest content plus the margins, each
+    /// placed around its page's content with the tops lined up, and kept within its crop box. Pages that show nothing
+    /// get their whole crop box.
+    /// </summary>
+    /// <exception cref="LeyendaException">An empty or out-of-range page range, or options out of range
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe PageRect[] ScanCrops(int first, int count, double resolution = 1.5, double minSize = 2, double margin = 12,
+                                       CancelToken? cancel = null)
+    {
+        if (count <= 0 || count > int.MaxValue / 4)
+            throw new LeyendaException(Status.Argument, "count out of range");
+        ScanCropOptionsNative o = PdfPage.ScanCropOptions(resolution, minSize, margin);
+        var r = new double[count * 4];
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            fixed (double* p = r) LeyendaException.Check(Native.lp_document_scan_crops(Handle, first, count, ref o, p));
+        }
+        GC.KeepAlive(this);
+        var crops = new PageRect[count];
+        for (int i = 0; i < count; ++i) crops[i] = new PageRect(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+        return crops;
+    }
+
     /// <summary>The size in pixels of the thumbnail image the file stores for a page, without loading the page;
     /// null when the page stores none.</summary>
     public (int Width, int Height)? ThumbnailSize(int index)
@@ -658,7 +685,7 @@ public sealed class PdfDocument : IDisposable
                 LeyendaException.Check(Native.lp_fonts_get(list, i, ref f));
                 fonts.Add(new DocumentFont(Native.Utf8(f.name) ?? "", f.subset != 0, (FontType)f.type, f.composite != 0,
                                            f.embedded != 0, Native.Utf8(f.substitute) ?? "", f.substitute_available != 0,
-                                           Native.Utf8(f.encoding) ?? "", f.page));
+                                           Native.Utf8(f.encoding) ?? "", f.page, f.substitute_installed != 0));
             }
             return fonts;
         }
@@ -897,22 +924,25 @@ public sealed class PdfDocument : IDisposable
     /// range, a point that is not finite or a bad style (<see cref="Status.Argument"/>).</exception>
     public unsafe string AddInk(int page, IReadOnlyList<InkStroke> strokes, InkStyle? style = null)
     {
-        ArgumentNullException.ThrowIfNull(strokes);
-        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
-        for (int i = 0; i < strokes.Count; ++i)
-        {
-            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
-            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
-                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
-            if (k.Widths is { } w && w.Length != k.Count)
-                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
-        }
+        CheckStrokes(strokes);
         InkStyleNative st = (style ?? new InkStyle()).ToNative();
+        byte[] id = new byte[Native.AnnotIdMax];
+        WithStrokes(strokes, (p, n) =>
+        {
+            fixed (byte* q = id) return Native.lp_document_add_ink(Handle, page, p, n, ref st, q, Native.AnnotIdMax);
+        });
+        fixed (byte* q = id) return Native.Utf8(q);
+    }
+
+    internal unsafe delegate Status StrokesCall(InkStrokeNative* strokes, int count);
+
+    // The strokes as native structs, their arrays pinned for the duration of the call.
+    internal static unsafe void WithStrokes(IReadOnlyList<InkStroke> strokes, StrokesCall call)
+    {
         var natives = new InkStrokeNative[strokes.Count];
         var pins = new MemoryHandle[strokes.Count * 2];
         try
         {
-            // pinned for the duration of the call
             for (int i = 0; i < strokes.Count; ++i)
             {
                 InkStroke k = strokes[i];
@@ -925,15 +955,26 @@ public sealed class PdfDocument : IDisposable
                 }
                 natives[i].count = k.Count;
             }
-            byte* id = stackalloc byte[Native.AnnotIdMax];
-            id[0] = 0;
-            fixed (InkStrokeNative* p = natives)
-                LeyendaException.Check(Native.lp_document_add_ink(Handle, page, p, natives.Length, ref st, id, Native.AnnotIdMax));
-            return Native.Utf8(id);
+            fixed (InkStrokeNative* p = natives) LeyendaException.Check(call(p, natives.Length));
         }
         finally
         {
             foreach (MemoryHandle h in pins) h.Dispose();
+        }
+    }
+
+    // Checks strokes for AddInk and InkShape.Fit.
+    internal static void CheckStrokes(IReadOnlyList<InkStroke> strokes)
+    {
+        ArgumentNullException.ThrowIfNull(strokes);
+        if (strokes.Count == 0) throw new ArgumentException("At least one stroke is needed.", nameof(strokes));
+        for (int i = 0; i < strokes.Count; ++i)
+        {
+            InkStroke k = strokes[i] ?? throw new ArgumentNullException(nameof(strokes), "A stroke is null.");
+            if (k.Points.Length < 2 || k.Points.Length % 2 != 0)
+                throw new ArgumentException($"Stroke {i}: points must be x, y pairs, at least one.", nameof(strokes));
+            if (k.Widths is { } w && w.Length != k.Count)
+                throw new ArgumentException($"Stroke {i}: {w.Length} widths for {k.Count} points.", nameof(strokes));
         }
     }
 
@@ -949,6 +990,84 @@ public sealed class PdfDocument : IDisposable
         ArgumentNullException.ThrowIfNull(style);
         InkStyleNative st = style.ToNative();
         LeyendaException.Check(Native.lp_document_set_ink_style(Handle, page, id, ref st));
+    }
+
+    /// <summary>
+    /// Moves, resizes or turns annotations of a page by <paramref name="matrix"/> (page units to page units, as a, b, c,
+    /// d, e, f), one undo step for all of them. Ink is drawn again from its moved points, its width scaled with the
+    /// area; other kinds keep their appearance, carried along, and their geometry is moved with it.
+    /// </summary>
+    /// <param name="page">The annotations' page, from 0.</param>
+    /// <param name="ids">Their ids (<see cref="Annotation.Name"/>).</param>
+    /// <param name="matrix">Six values.</param>
+    public unsafe void TransformAnnotations(int page, IReadOnlyList<string> ids, ReadOnlySpan<double> matrix)
+    {
+        if (matrix.Length != 6) throw new ArgumentException("The matrix needs 6 values.", nameof(matrix));
+        using var list = new Utf8List(ids);
+        fixed (double* m = matrix)
+            LeyendaException.Check(Native.lp_document_transform_annots(Handle, page, list.Pointer, list.Count, m));
+    }
+
+    /// <summary>
+    /// Recolours, changes the width (page units) or the opacity (0-1) of ink annotations of a page, one undo step for
+    /// all of them; what is null stays as it is.
+    /// </summary>
+    /// <param name="page">The annotations' page, from 0.</param>
+    /// <param name="ids">Their ids (<see cref="Annotation.Name"/>).</param>
+    /// <param name="color">The new colour.</param>
+    /// <param name="width">The new width.</param>
+    /// <param name="opacity">The new opacity.</param>
+    /// <exception cref="LeyendaException">Nothing given (<see cref="Status.Argument"/>); one is not ink, and nothing
+    /// changes (<see cref="Status.Unsupported"/>).</exception>
+    public unsafe void RestyleAnnotations(int page, IReadOnlyList<string> ids, RgbColor? color = null, float? width = null,
+                                          float? opacity = null)
+    {
+        RestyleNative r = default;
+        Native.lp_restyle_init(ref r);
+        if (color is { } c)
+        {
+            r.what |= 1;
+            r.color[0] = c.R; r.color[1] = c.G; r.color[2] = c.B;
+        }
+        if (width is { } w)
+        {
+            r.what |= 2;
+            r.width = w;
+        }
+        if (opacity is { } o)
+        {
+            r.what |= 4;
+            r.opacity = o;
+        }
+        if (r.what == 0) throw new LeyendaException(Status.Argument, "nothing to restyle");
+        using var list = new Utf8List(ids);
+        LeyendaException.Check(Native.lp_document_restyle_annots(Handle, page, list.Pointer, list.Count, ref r));
+    }
+
+    /// <summary>
+    /// Erases ink on a page along <paramref name="path"/> (x, y pairs in page units; one point for a tap) as
+    /// <paramref name="mode"/> says, within <paramref name="radius"/> page units; an ink annotation left without strokes
+    /// is removed. One undo step for the whole track.
+    /// </summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="path">The eraser's track.</param>
+    /// <param name="mode">By stroke or by area.</param>
+    /// <param name="radius">Page units; greater than 0.</param>
+    /// <param name="highlightersOnly">Only highlighter ink.</param>
+    /// <param name="annotations">By stroke: also other annotations the track crosses (not form fields or links).</param>
+    /// <returns>How many annotations changed or went; 0 makes no undo step.</returns>
+    public unsafe int Erase(int page, ReadOnlySpan<float> path, EraseMode mode = EraseMode.Stroke, double radius = 4,
+                            bool highlightersOnly = false, bool annotations = false)
+    {
+        if (path.Length % 2 != 0) throw new ArgumentException("The path needs x, y pairs.", nameof(path));
+        EraserNative e = default;
+        Native.lp_eraser_init(ref e);
+        e.mode = (int)mode;
+        e.radius = radius;
+        e.flags = (highlightersOnly ? 1u : 0) | (annotations ? 2u : 0);
+        int changed;
+        fixed (float* p = path) LeyendaException.Check(Native.lp_document_erase(Handle, page, p, path.Length / 2, ref e, out changed));
+        return changed;
     }
 
     /// <summary>Removes an annotation, with its popup, from a page.</summary>
@@ -981,6 +1100,113 @@ public sealed class PdfDocument : IDisposable
             fixed (byte* p = id) return Native.lp_document_add_markup(Handle, page, ref *m, p, Native.AnnotIdMax);
         });
         fixed (byte* p = id) return Native.Utf8(p);
+    }
+
+    /// <summary>Replaces an ink annotation with the markup of a snap (the ink's colour and opacity), in its place among
+    /// the page's annotations; the ink is kept inside it for <see cref="UnsnapInk"/>. One undo step. Returns the markup's
+    /// id.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="inkId">The ink annotation's id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="snap">The snap (<see cref="PdfText.SnapInk"/>).</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a bad snap (<see cref="Status.Argument"/>).</exception>
+    public unsafe string SnapInk(int page, string inkId, InkSnap snap)
+    {
+        ArgumentNullException.ThrowIfNull(inkId);
+        ArgumentNullException.ThrowIfNull(snap);
+        InkSnapNative s = snap.ToNative();
+        byte* id = stackalloc byte[Native.AnnotIdMax];
+        id[0] = 0;
+        LeyendaException.Check(Native.lp_document_snap_ink(Handle, page, inkId, ref s, id, Native.AnnotIdMax));
+        return Native.Utf8(id) ?? "";
+    }
+
+    /// <summary>Turns a markup made by <see cref="SnapInk"/> back into the ink it came from; returns the ink's id. One undo
+    /// step.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="id">The markup's id.</param>
+    /// <exception cref="LeyendaException">The markup did not come from ink (<see cref="Status.Argument"/>).</exception>
+    public unsafe string UnsnapInk(int page, string id)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        byte* ink = stackalloc byte[Native.AnnotIdMax];
+        ink[0] = 0;
+        LeyendaException.Check(Native.lp_document_unsnap_ink(Handle, page, id, ink, Native.AnnotIdMax));
+        return Native.Utf8(ink) ?? "";
+    }
+
+    /// <summary>Stores the words a recogniser read in an ink annotation, replacing earlier ones, as its comment and
+    /// searchable words (<see cref="PdfAnnotations.Find"/>); an empty list takes them away. A comment that did not come
+    /// from here is kept. One undo step.</summary>
+    /// <param name="page">The annotation's page, from 0.</param>
+    /// <param name="id">Its id (<see cref="Annotation.Name"/>).</param>
+    /// <param name="words">The words, in reading order.</param>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), no ink annotation
+    /// with that id on the page or a corner that is not finite (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetInkText(int page, string id, IReadOnlyList<InkWord> words)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(words);
+        var texts = new string[words.Count];
+        for (int i = 0; i < texts.Length; ++i)
+            texts[i] = (words[i] ?? throw new ArgumentNullException(nameof(words), "A word is null.")).Text;
+        using var list = new Utf8List(texts);
+        var natives = new InkWordNative[words.Count];
+        for (int i = 0; i < natives.Length; ++i)
+        {
+            Native.lp_ink_word_init(ref natives[i]);
+            natives[i].text = list.Pointer[i];
+            Quad q = words[i].Quad;
+            natives[i].quad = new QuadNative { x0 = q.X0, y0 = q.Y0, x1 = q.X1, y1 = q.Y1, x2 = q.X2, y2 = q.Y2, x3 = q.X3, y3 = q.Y3 };
+        }
+        fixed (InkWordNative* p = natives)
+            LeyendaException.Check(Native.lp_document_set_ink_text(Handle, page, id, p, natives.Length));
+    }
+
+    /// <summary>Adds a fitted shape to a page as the markup that stores it: a line with its arrow heads, a square or
+    /// circle when level, otherwise a polygon or polyline; returns its id.</summary>
+    /// <param name="page">The page, from 0.</param>
+    /// <param name="shape">The shape (<see cref="InkShape.Fit"/>).</param>
+    /// <param name="color">Its colour; null for the line markup's default.</param>
+    /// <param name="width">Its line width, page units; null for the default.</param>
+    /// <param name="opacity">0..1; null for opaque.</param>
+    /// <exception cref="ArgumentException">More than 32 points or an odd number of coordinates.</exception>
+    /// <exception cref="LeyendaException">The document takes no edits (<see cref="Status.ReadOnly"/>), a page out of
+    /// range or a shape the kind does not take (<see cref="Status.Argument"/>).</exception>
+    public unsafe string AddShape(int page, InkShape shape, RgbColor? color = null, float? width = null, float? opacity = null)
+    {
+        ArgumentNullException.ThrowIfNull(shape);
+        ReadOnlySpan<float> pts = shape.Points.Span;
+        if (pts.Length % 2 != 0 || pts.Length > 64)
+            throw new ArgumentException("Points must be x, y pairs, at most 32.", nameof(shape));
+        ShapeNative s = default;
+        Native.lp_shape_init(ref s);
+        s.kind = (int)shape.Kind;
+        for (int i = 0; i < pts.Length; ++i) s.points[i] = pts[i];
+        s.point_count = pts.Length / 2;
+        s.x0 = shape.Box.X0;
+        s.y0 = shape.Box.Y0;
+        s.x1 = shape.Box.X1;
+        s.y1 = shape.Box.Y1;
+        s.level = shape.Level ? 1 : 0;
+        s.arrow_start = shape.ArrowStart ? 1 : 0;
+        s.arrow_end = shape.ArrowEnd ? 1 : 0;
+        s.error = shape.Error;
+        MarkupNative m = default;
+        Native.lp_markup_init(ref m, (int)MarkupKind.Line);
+        if (color is { } c)
+        {
+            m.r = c.R;
+            m.g = c.G;
+            m.b = c.B;
+        }
+        if (width is { } w) m.width = w;
+        if (opacity is { } o) m.opacity = o;
+        byte* id = stackalloc byte[Native.AnnotIdMax];
+        id[0] = 0;
+        LeyendaException.Check(Native.lp_shape_markup(&s, ref m));
+        LeyendaException.Check(Native.lp_document_add_markup(Handle, page, ref m, id, Native.AnnotIdMax));
+        return Native.Utf8(id);
     }
 
     /// <summary>Adds a stamp showing an image stretched over a rectangle of a page and returns its id.</summary>
@@ -1335,6 +1561,94 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Writes a new file where scanned pages (those <see cref="Look.CleanScan"/> changes) become one 1-bit image each,
+    /// drawn as that look draws them; other pages are copied. The outline, form fields, logical structure and the
+    /// scanned pages' text layers are left out. <paramref name="resolution"/> is in pixels per page unit (300 dpi by
+    /// default, at most 600 dpi). Needs the document's permission to copy its content.
+    /// </summary>
+    /// <exception cref="LeyendaException">Resolution out of range (<see cref="Status.Argument"/>); the file cannot be
+    /// written (<see cref="Status.IO"/>).</exception>
+    public void SaveCleanScans(string path, double resolution = 300.0 / 72, CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        CleanScanOptionsNative o = default;
+        Native.lp_clean_scan_options_init(ref o);
+        o.resolution = resolution;
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LeyendaException.Check(Native.lp_document_save_clean_scans(Handle, path, ref o));
+    }
+
+    /// <summary>
+    /// Recognises <paramref name="count"/> pages from <paramref name="first"/> with <paramref name="recognizer"/> and
+    /// writes the words it finds as invisible text over each page: search, selection, copy and text extraction then work
+    /// as on any page. The layer carries its provenance (<see cref="OcrInfo"/>): <paramref name="name"/> (not empty),
+    /// <paramref name="version"/> and whether the recogniser is <paramref name="deterministic"/>; it is replaced when the
+    /// page is recognised again. Each page is one undo step; <see cref="Save"/> writes the layers as an incremental
+    /// update. <paramref name="resolution"/> is in pixels per page unit of the images (72 to 600 dpi);
+    /// <paramref name="languages"/> are passed to the recogniser, for example "es,en"; <paramref name="clean"/>: the
+    /// images in the clean scan look, black and white and level; words below <paramref name="minConfidence"/> are left
+    /// out; pages done before <paramref name="cancel"/> fires stay done. Returns the pages that got a layer.
+    /// </summary>
+    /// <exception cref="LeyendaException">No name, a bad page range or options out of range
+    /// (<see cref="Status.Argument"/>); what the recogniser throws is thrown.</exception>
+    public unsafe int Ocr(int first, int count, TextRecognizer recognizer, string name, string? version = null,
+                          bool deterministic = false, double resolution = 300.0 / 72, string? languages = null,
+                          OcrPages pages = OcrPages.Scans, bool clean = true, float minConfidence = 0,
+                          CancelToken? cancel = null)
+    {
+        ArgumentNullException.ThrowIfNull(recognizer);
+        ArgumentNullException.ThrowIfNull(name);
+        using var r = new OcrRef(recognizer, languages, cancel);
+        using var c = new CancelRef(cancel);
+        byte* n = Utf8StringMarshaller.ConvertToUnmanaged(name);
+        byte* v = Utf8StringMarshaller.ConvertToUnmanaged(version);
+        byte* l = Utf8StringMarshaller.ConvertToUnmanaged(languages);
+        try
+        {
+            OcrProviderNative p = default;
+            Native.lp_ocr_provider_init(ref p);
+            p.name = n;
+            p.version = v;
+            p.deterministic = deterministic ? 1 : 0;
+            p.recognise = r.Function;
+            p.user = r.User;
+            OcrOptionsNative o = default;
+            Native.lp_ocr_options_init(ref o);
+            o.resolution = resolution;
+            o.languages = l;
+            o.pages = (int)pages;
+            o.clean = clean ? 1 : 0;
+            o.min_confidence = minConfidence;
+            o.cancel = c.Pointer;
+            Status s = Native.lp_document_ocr(Handle, first, count, ref p, ref o, out int done);
+            r.Rethrow();
+            LeyendaException.Check(s);
+            return done;
+        }
+        finally
+        {
+            Utf8StringMarshaller.Free(n);
+            Utf8StringMarshaller.Free(v);
+            Utf8StringMarshaller.Free(l);
+        }
+    }
+
+    /// <summary>The provenance of a page's text layer from <see cref="Ocr"/>; null when it has none.</summary>
+    public unsafe OcrInfo? OcrInfo(int page)
+    {
+        OcrInfoNative i = default;
+        Native.lp_ocr_info_init(ref i);
+        LeyendaException.Check(Native.lp_document_ocr_info(Handle, page, ref i));
+        if (i.present == 0) return null;
+        return new LeyendaPdf.OcrInfo(Native.Utf8(i.provider), Native.Utf8(i.version), Native.Utf8(i.languages),
+                                      Native.Utf8(i.date), i.deterministic != 0, i.words);
+    }
+
+    /// <summary>Removes a page's text layer from <see cref="Ocr"/>, one undo step; nothing when it has none.</summary>
+    public void RemoveOcr(int page) => LeyendaException.Check(Native.lp_document_remove_ocr(Handle, page));
+
+    /// <summary>
     /// The pages become <paramref name="order"/>: indices of the current pages in their new order. A page not listed
     /// is deleted, a page listed elsewhere moves, and a page listed again is copied there with its annotations (not
     /// form fields' widgets). Links, outline items and the open action that lead to a deleted page lose that target;
@@ -1505,4 +1819,37 @@ public sealed class PdfDocument : IDisposable
 
     /// <inheritdoc/>
     public void Dispose() => Handle.Dispose();
+}
+
+// UTF-8 copies of strings in native memory, for a const char* const* argument.
+internal sealed unsafe class Utf8List : IDisposable
+{
+    public byte** Pointer { get; private set; }
+    public int Count { get; }
+
+    public Utf8List(IReadOnlyList<string> strings)
+    {
+        ArgumentNullException.ThrowIfNull(strings);
+        Count = strings.Count;
+        Pointer = (byte**)NativeMemory.AllocZeroed((nuint)Math.Max(Count, 1), (nuint)sizeof(byte*));
+        try
+        {
+            for (int i = 0; i < Count; ++i)
+                Pointer[i] = Utf8StringMarshaller.ConvertToUnmanaged(
+                    strings[i] ?? throw new ArgumentException("Strings must not be null.", nameof(strings)));
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Pointer == null) return;
+        for (int i = 0; i < Count; ++i) Utf8StringMarshaller.Free(Pointer[i]);
+        NativeMemory.Free(Pointer);
+        Pointer = null;
+    }
 }

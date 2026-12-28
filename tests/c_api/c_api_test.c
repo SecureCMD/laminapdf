@@ -147,6 +147,12 @@ static size_t readFail(void* user, uint64_t offset, void* dst, size_t n) {
     return 0;
 }
 
+static lp_status never_called(void* user, const lp_bitmap* image, const char* languages, lp_ocr_sink* sink,
+                              lp_cancel* cancel) {
+    (void)user, (void)image, (void)languages, (void)sink, (void)cancel;
+    return LP_ERR_UNSUPPORTED;
+}
+
 int main(void) {
     lp_context* ctx = NULL;
     lp_document* doc = NULL;
@@ -215,6 +221,21 @@ int main(void) {
         so.whole_word = 1;
         CHECK(lp_text_find(text, "abc", &so, 0, &mi, &mc) == 0);
         CHECK(lp_text_find(NULL, "abc", NULL, 0, &mi, &mc) == 0);
+        {   /* ink that fits the text: no text here, so the stroke stays ink */
+            const float line[8] = {10, 50, 40, 50.5f, 70, 49.5f, 100, 50};
+            lp_ink_snap_options sop;
+            lp_ink_snap sn;
+            lp_ink_snap_options_init(&sop);
+            CHECK(sop.tool == LP_INK_SNAP_PEN && sop.max_angle == 10 && sop.by_char == 0);
+            lp_ink_snap_init(&sn);
+            CHECK(lp_snap_ink_text(text, line, 4, &sop, &sn) == LP_OK && sn.kind == 0 && sn.quad_count == 0);
+            CHECK(lp_snap_ink_text(NULL, line, 4, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_snap_ink_text(text, line, 1, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_snap_ink_lines(NULL, line, 4, NULL, &sn) == LP_ERR_ARGUMENT);
+            CHECK(lp_document_snap_ink(doc, 0, "none", &sn, NULL, 0) == LP_ERR_ARGUMENT);
+            CHECK(lp_document_unsnap_ink(doc, 0, "none", NULL, 0) == LP_ERR_ARGUMENT);
+            CHECK(lp_annots_snapped(NULL, 0) == 0);
+        }
         lp_text_close(text);
         lp_text_close(NULL);
     }
@@ -299,6 +320,128 @@ int main(void) {
             lp_diff_close(df);
             CHECK(lp_page_diff(page, NULL, NULL, &df) == LP_ERR_ARGUMENT && df == NULL);
         }
+        {   /* text lines: none on this page (shapes only); three rows of letter-like marks in grey pixels */
+            lp_lines* ls = NULL;
+            lp_lines_options lo;
+            lp_line ln;
+            lp_line_word lw;
+            static unsigned char img[120 * 400];
+            int r, k, x, y;
+            lp_lines_options_init(&lo);
+            CHECK(lo.resolution == 2);
+            CHECK(lp_page_lines(page, &lo, &ls) == LP_OK && ls != NULL && lp_lines_count(ls) == 0);
+            lp_lines_close(ls);
+            memset(img, 230, sizeof img);
+            for (r = 0; r < 3; ++r) /* baselines at rows 30, 65, 100; strokes 2-4 px wide, 12 or 18 high */
+                for (k = 0, x = 10; k < 24; ++k) {
+                    int h = k % 5 == 1 ? 18 : 12, wd = 2 + k % 3;
+                    for (y = 30 + 35 * r - h; y < 30 + 35 * r; ++y) memset(img + y * 400 + x, 20, (size_t)wd);
+                    x += wd + (k % 6 == 5 ? 12 : 3); /* a space every sixth mark */
+                }
+            CHECK(lp_grey_lines(img, 400, 120, 400, &ls) == LP_OK && lp_lines_count(ls) == 3);
+            lp_line_init(&ln);
+            CHECK(lp_lines_get(ls, 1, &ln) == LP_OK && ln.words == 4 && ln.first_word == 4);
+            CHECK(ln.by0 > 64 && ln.by0 < 66 && ln.x_height > 11 && ln.x_height < 13);
+            lp_line_word_init(&lw);
+            CHECK(lp_lines_word_count(ls) == 12 && lp_lines_get_word(ls, 4, &lw) == LP_OK && lw.line == 1);
+            CHECK(lp_lines_get(ls, 3, &ln) == LP_ERR_ARGUMENT);
+            lp_lines_close(ls);
+            CHECK(lp_grey_lines(img, 400, 120, 100, &ls) == LP_ERR_ARGUMENT && ls == NULL);
+        }
+        {   /* clean scans: this page is no scan, so nothing changes; options */
+            lp_clean_scan_options cs;
+            double skew = 1;
+            CHECK(lp_page_scan_skew(page, &skew) == LP_OK && skew == 0);
+            CHECK(lp_page_scan_skew(page, NULL) == LP_ERR_ARGUMENT);
+            lp_clean_scan_options_init(&cs);
+            {
+                lp_scan_crop_options so;
+                double sc[4];
+                lp_scan_crop_options_init(&so);
+                CHECK(so.resolution == 1.5 && so.margin == 12 && so.min_size == 2);
+                CHECK(lp_page_scan_crop(page, NULL, sc) == LP_OK && sc[2] > sc[0] && sc[3] > sc[1]);
+                CHECK(lp_document_scan_crops(doc, 0, 1, &so, sc) == LP_OK && sc[2] > sc[0]);
+                CHECK(lp_document_scan_crops(doc, 0, 0, &so, sc) == LP_ERR_ARGUMENT);
+                CHECK(lp_view_set_crops(NULL, sc, 1) == LP_ERR_ARGUMENT);
+            }
+            {   /* OCR: this page has text of its own, so the recogniser is not called; options and info */
+                lp_ocr_provider op;
+                lp_ocr_options oo;
+                lp_ocr_info oi;
+                lp_ocr_word ow;
+                int odone = -1;
+                lp_ocr_provider_init(&op);
+                lp_ocr_options_init(&oo);
+                lp_ocr_info_init(&oi);
+                lp_ocr_word_init(&ow);
+                CHECK(oo.pages == LP_OCR_SCANS && oo.clean == 1 && ow.confidence < 0);
+                CHECK(lp_document_ocr(doc, 0, 1, &op, &oo, &odone) == LP_ERR_ARGUMENT); /* no recogniser */
+                op.name = "none";
+                op.recognise = never_called;
+                CHECK(lp_document_ocr(doc, 0, 1, &op, NULL, &odone) == LP_OK && odone == 0);
+                CHECK(lp_document_ocr_info(doc, 0, &oi) == LP_OK && oi.present == 0);
+                CHECK(lp_document_remove_ocr(doc, 0) == LP_OK);
+                CHECK(lp_ocr_sink_add_word(NULL, &ow) == LP_ERR_ARGUMENT);
+            }
+            {   /* lasso, transforms, restyle: argument checks */
+                const double tri[6] = {0, 0, 10, 0, 0, 10};
+                const double ident[6] = {1, 0, 0, 1, 0, 0};
+                const char* none[1] = {"none"};
+                lp_restyle rs;
+                int sel = -1;
+                lp_restyle_init(&rs);
+                CHECK(rs.width == 1 && rs.opacity == 1 && rs.what == 0);
+                CHECK(lp_annots_lasso(NULL, tri, 3, 0, &sel, 1) == 0);
+                CHECK(lp_text_lasso(NULL, tri, 3, &sel, 1) == 0);
+                CHECK(lp_document_transform_annots(doc, 0, none, 1, ident) == LP_ERR_ARGUMENT);
+                CHECK(lp_document_restyle_annots(doc, 0, none, 0, &rs) == LP_ERR_ARGUMENT);
+            }
+            {   /* erasers: nothing on this page to erase; scribble test */
+                const float track[4] = {0, 0, 10, 10};
+                const float zig[20] = {0, 0, 40, 1, 0, 2, 40, 3, 0, 4, 40, 5, 0, 6, 40, 7, 0, 8, 40, 9};
+                lp_eraser er;
+                int changed = -1;
+                lp_eraser_init(&er);
+                CHECK(er.mode == LP_ERASE_STROKE && er.radius == 4 && er.flags == 0);
+                CHECK(lp_document_erase(doc, 0, track, 2, &er, &changed) == LP_OK && changed == 0);
+                CHECK(lp_stroke_is_scribble(zig, 10) == 1 && lp_stroke_is_scribble(track, 2) == 0);
+            }
+            {   /* shapes: a straight stroke is a line, stored as a Line markup */
+                const float pts[6] = {10, 10, 50, 30, 90, 50};
+                lp_ink_stroke st1;
+                lp_shape sh;
+                lp_markup mk;
+                st1.points = pts, st1.widths = NULL, st1.count = 3;
+                lp_shape_init(&sh);
+                CHECK(lp_fit_shape(&st1, 1, 0, &sh) == LP_OK && sh.kind == LP_SHAPE_LINE && sh.point_count == 2);
+                lp_markup_init(&mk, LP_MARKUP_LINE);
+                CHECK(lp_shape_markup(&sh, &mk) == LP_OK && mk.kind == LP_MARKUP_LINE && mk.point_count == 2);
+                CHECK(lp_fit_shape(&st1, 0, 0, &sh) == LP_ERR_ARGUMENT);
+            }
+            {   /* handwriting: options and arguments */
+                lp_handwriting_options ho;
+                lp_writing_region wr;
+                lp_handwriting* hwr = NULL;
+                lp_handwriting_options_init(&ho);
+                lp_writing_region_init(&wr);
+                CHECK(ho.resolution == 2 && ho.all_pages == 0 && wr.handwritten == 0);
+                CHECK(lp_page_handwriting(NULL, NULL, &hwr) == LP_ERR_ARGUMENT && hwr == NULL);
+                CHECK(lp_handwriting_count(NULL) == 0);
+                CHECK(lp_handwriting_get(NULL, 0, &wr) == LP_ERR_ARGUMENT);
+                lp_handwriting_close(NULL);
+            }
+            {   /* handwritten notes: argument checks */
+                lp_ink_word iw;
+                lp_ink_match imt;
+                lp_ink_word_init(&iw);
+                lp_ink_match_init(&imt);
+                CHECK(iw.text == NULL && imt.annot == 0);
+                CHECK(lp_document_set_ink_text(doc, 0, "none", NULL, 0) == LP_ERR_ARGUMENT);
+                CHECK(lp_annots_find(NULL, "x", NULL, &imt, 1) == 0);
+                CHECK(lp_annots_ink_words(NULL, 0, &iw, 1) == 0);
+            }
+            CHECK(cs.resolution > 4.16 && cs.resolution < 4.17 && cs.cancel == NULL);
+        }
         {   /* content box: the red half */
             lp_content_box_options cb;
             double cbox[4];
@@ -342,6 +485,15 @@ int main(void) {
     CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
     CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
     CHECK(is(px(&bmp, 150, 50), 0, 0, 0));
+    rp.look = 0;
+
+    /* clean scans: a page that is no scan is drawn as usual */
+    rp.look = LP_LOOK_CLEAN_SCAN;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_OK);
+    CHECK(is(px(&bmp, 10, 50), 255, 0, 0));
+    CHECK(is(px(&bmp, 150, 50), 255, 255, 255));
+    rp.look = 8;
+    CHECK(lp_page_render(page, &rp, &bmp) == LP_ERR_ARGUMENT);
     rp.look = 0;
 
     /* BGRA */

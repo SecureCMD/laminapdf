@@ -78,6 +78,14 @@ inline double parseNumber(const uint8_t*& p, const uint8_t* end, bool& isInt, in
     return double(iv);
 }
 
+// A number token [at, p) as parseNumber read it is malformed: a second point, or other characters run on.
+inline bool malformedNumber(const uint8_t* at, const uint8_t* p, const uint8_t* end) {
+    if (p < end && isRegular(*p)) return true;
+    int dots = 0;
+    for (const uint8_t* q = at; q < p; ++q) dots += *q == '.';
+    return dots > 1;
+}
+
 // Object parser over [p, end). Containers are allocated in 'mr'; names and strings point into the input,
 // which must outlive the parsed objects.
 struct Parser {

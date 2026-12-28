@@ -378,6 +378,21 @@ struct FontInfo {
 };
 
 
+// A clip pushed above a soft mask, kept to be pushed again (replaceBuriedMask).
+struct ClipCopy {
+    uint32_t gen = 0;  // when it was pushed: newer than the soft mask's to be of use
+    uint8_t flags = 0;
+    uint16_t ocg = 0;
+    float box[4] = {0, 0, 0, 0};
+    std::vector<uint8_t> verbs;
+    std::vector<float> pts;
+};
+struct ClipRebuild {
+    int from = 0;              // the clip depth to pop to
+    Cmd smask{};               // then this soft mask (at from + 1)
+    std::vector<ClipCopy> clips;  // and these
+};
+
 struct GState {
     Mat ctm;
     Paint paint;
@@ -396,12 +411,22 @@ struct GState {
     // overprinted, for overprint mode 0 and 1.
     uint64_t fillMarks = 8, strokeMarks = 8;
     uint64_t fillLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)}, strokeLeaves[2] = {~uint64_t(0xf), ~uint64_t(0xf)};
+    // Rendering intent (ri, /RI; as CmykGrid::fromRGB). Drawing a plane, it picks how colour becomes ink, and the
+    // colours' components (up to 4; count 0: not kept) let a later ri convert them again. Until one is set:
+    // perceptual, as inks are turned back into colour.
+    uint8_t intent = 0;
+    uint8_t fillN = 0, strokeN = 0;
+    float fillV[4] = {0, 0, 0, 0}, strokeV[4] = {0, 0, 0, 0};
     uint16_t ocgBase = 0;  // optional content inherited by an inlined form (marked content does not follow q/Q)
     bool fillPattern = false, strokePattern = false;
     int clipDepth = 0;
     int clipLevel = 0;   // clipDepth at the last q (or the start of the content)
     int smaskDepth = 0;  // clipDepth at which the active soft-mask clip was pushed (0: none)
     Cmd smaskCmd{};      // that clip, to push again
+    uint32_t smaskGen = 0;  // when it was pushed (ClipCopy::gen)
+    // Saved by q, then made stale by a soft mask replaced under later clips (replaceBuriedMask): the clips this
+    // state had from clipDepth 'from' up, pushed again at its Q.
+    std::shared_ptr<const ClipRebuild> rebuild;
     float tc = 0, tw = 0, th = 1, tl = 0, ts = 0, fs = 0;
     int tr = 0;
     FontInfo* font = nullptr;
@@ -424,6 +449,7 @@ public:
         images_ = opt.images;
         plane_ = color_->planeIndex();
         if (plane_ >= 0) spots_ = color_->spots();
+        if (plane_ >= 0) inkStore_ = color_;
     }
 
     bool cancelled() const { return cancelled_; }
@@ -437,6 +463,7 @@ public:
             pageFrame_[2] = pg.box[2] + w; pageFrame_[3] = pg.box[3] + h;
         }
         Mat ctm;  // DL space = PDF user space of the page (y up)
+        if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
         runContents(pg, ctm);
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
@@ -473,6 +500,7 @@ private:
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
+                defaultColour(g);
                 runParallel(std::move(streams), pg.resources, g);
                 inContents_ = false;
                 return;
@@ -487,6 +515,7 @@ private:
             GState g;
             g.ctm = ctm;
             g.fillCS = g.strokeCS = &g_gray;
+            defaultColour(g);
             run(p, n, pg.resources, 0, g, 0, 0, false, &chain);
         }
         inContents_ = false;
@@ -595,11 +624,21 @@ private:
             A.d = bh > 1e-9 ? (rect[3] - rect[1]) / bh : 1;
             A.e = rect[0] - tb[0] * A.a;
             A.f = rect[1] - tb[1] * A.d;
+            // NoRotate on a turned page: the page's turn undone about the Rect's upper-left corner (12.5.3).
+            int flags = 0;
+            if (const Obj* f = ad->get("F")) flags = toInt(doc_.resolve(*f).num());
+            if (const int rot = ((pg.rotate % 360) + 360) % 360 / 90 * 90; rot && (flags & 16)) {
+                const double cs = rot == 180 ? -1 : 0, sn = rot == 90 ? 1 : rot == 270 ? -1 : 0;  // counter-clockwise
+                const double px = rect[0], py = rect[3];
+                const Mat R{cs, sn, -sn, cs, px - cs * px + sn * py, py - sn * px - cs * py};
+                A = A.mul(R);
+            }
             Ctx c;
             c.dl = 0;
             c.res = pg.resources;
             c.gs.ctm = A.mul(ctm);
             c.gs.fillCS = c.gs.strokeCS = &g_gray;
+            defaultColour(c.gs);
             uint16_t ocg = 0;
             if (const Obj* oc = ad->get("OC")) ocg = ocgForEntry(*oc);
             if (const Obj* oc = sd->get("OC")) ocg = ocgNest(ocg, ocgForEntry(*oc));
@@ -632,6 +671,7 @@ private:
         c.res = pg.resources;
         c.gs.ctm = ctm;
         c.gs.fillCS = c.gs.strokeCS = &g_gray;
+        defaultColour(c.gs);
         c.gs.fillAlpha = c.gs.strokeAlpha = sa.opacity;
         if (sa.multiply) c.gs.paint.blend = kBlendMultiply;
         uint16_t ocg = 0;
@@ -713,6 +753,11 @@ private:
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
     // full colour) the interpreter is.
     int plane_ = -1;
+    bool cmykSpace_ = false;  // the blending colour space in effect is CMYK (see PageDL::cmykBlend)
+    ColorStore* inkStore_ = nullptr;  // the plane's store (color_ changes in soft masks)
+    int inkIntent_ = 0;               // its intent (GState::intent)
+    int lastN_ = 0;           // the components of the colour just set, drawing a plane (see setInks)
+    float lastV_[4] = {0, 0, 0, 0};
     const std::vector<std::string>* spots_ = nullptr;
     int maskDepth_ = 0;
     ImageStore* images_ = nullptr;
@@ -738,6 +783,7 @@ private:
     std::vector<uint64_t> activeForms_;
     double pageFrame_[4] = {-1e4, -1e4, 1e4, 1e4};
     int compat_ = 0;  // BX/EX nesting: unknown operators are allowed inside
+    uint32_t clipGen_ = 0;  // counts clips pushed, for ClipCopy::gen
     // Parallel interpretation of very large page contents (runParallel). The interpreting thread scans: it
     // follows the graphics state and cuts the contents into segments; other threads run each segment from the
     // state it starts in into a display list of its own, joined to the page's in order.
@@ -764,6 +810,8 @@ private:
 
     // per-run state (saved/restored around recursion)
     struct Ctx {
+        std::vector<ClipCopy> clipCopies;  // by clip depth - 1: the clips pushed above a soft mask
+        int baseClip = 0;                  // the clip depth this content started at
         uint32_t dl;
         const Dict* res;
         std::vector<GState> stack;
@@ -996,6 +1044,16 @@ private:
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             cdl.setBox(cmd, x0, y0, x1, y1);
             cdl.cmds.push_back(cmd);
+            if (c.gs.smaskDepth > 0 && mode_ == Mode::Normal) {  // above a soft mask: kept to be pushed again
+                if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
+                ClipCopy& k = c.clipCopies[size_t(c.gs.clipDepth)];
+                k.gen = ++clipGen_;
+                k.flags = cf;
+                k.ocg = c.ocg;
+                k.box[0] = x0, k.box[1] = y0, k.box[2] = x1, k.box[3] = y1;
+                k.verbs.assign(c.verbs.begin(), c.verbs.end());
+                k.pts.assign(c.pts.begin(), c.pts.end());
+            }
             c.gs.clipDepth++;
             out_.st.clips++;
             c.clipPending = false;
@@ -1080,14 +1138,16 @@ private:
     // colorant None, which never marks the page.
     bool skips(uint64_t inks, bool overprint) const {
         if (!planar() || (inks >> plane_ & 1)) return false;
-        return overprint || inks == 0;
+        return (overprint && opt_.overprint) || inks == 0;
     }
     void inkAlpha(GState& g) const {
         if (plane_ < 0) return;
         // The nonzero rule of overprint mode 1 only applies while overprinting: knocked-out 0 0 0 0 paints white.
-        g.paint.fill = withAlpha(g.paint.fill, skips(g.fillInks[g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
-        g.paint.stroke =
-            withAlpha(g.paint.stroke, skips(g.strokeInks[g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
+        const bool op = opt_.overprint;
+        g.paint.fill =
+            withAlpha(g.paint.fill, skips(g.fillInks[op && g.opm && g.opFill ? 1 : 0], g.opFill) ? 0 : g.fillAlpha);
+        g.paint.stroke = withAlpha(g.paint.stroke,
+                                   skips(g.strokeInks[op && g.opm && g.opStroke ? 1 : 0], g.opStroke) ? 0 : g.strokeAlpha);
     }
     // The inks paint in this colour marks with a nonzero value (bits 0-3 process, above: spots, all of them
     // when unsure), and those it leaves as they are below when overprinted. Overprint can only change the page
@@ -1162,12 +1222,41 @@ private:
         uint64_t* to = fill ? g.fillInks : g.strokeInks;
         to[0] = lastInks_[0];
         to[1] = lastInks_[1];
+        (fill ? g.fillN : g.strokeN) = uint8_t(lastN_);
+        std::copy(lastV_, lastV_ + 4, fill ? g.fillV : g.strokeV);
+        lastN_ = 0;
         inkAlpha(g);
+    }
+    // ri and /RI: the intent, and drawing a plane, the current colours converted with it.
+    void setIntent(GState& g, std::string_view name) {
+        const int i = name == "Perceptual" ? 0 : name == "Saturation" ? 2 : name == "AbsoluteColorimetric" ? 3 : 1;
+        if (i == g.intent) return;
+        g.intent = uint8_t(i);
+        if (plane_ < 0) return;
+        syncIntent(g);
+        auto again = [&](uint32_t& paint, const CSInfo* cs, const float* v, int n, bool pattern) {
+            if (n && cs && !pattern && maskDepth_ == 0) paint = (paint & 0xff000000u) | (csToRGB(cs, v) & 0xffffffu);
+        };
+        again(g.paint.fill, g.fillCS, g.fillV, g.fillN, g.fillPattern);
+        again(g.paint.stroke, g.strokeCS, g.strokeV, g.strokeN, g.strokePattern);
+    }
+    void syncIntent(const GState& g) {
+        if (g.intent == inkIntent_) return;
+        inkIntent_ = g.intent;
+        inkStore_->setInkIntent(inkIntent_);
     }
     // g, rg, G, RG drawing a plane: through the plane's colour store.
     uint32_t deviceColor(const CSInfo* cs, double alpha) {
         bool pat;
         return colorFromOperands(cs, alpha, pat);
+    }
+    // The initial colour, black in DeviceGray: as ink when gray is painted as ink.
+    void defaultColour(GState& g) const {
+        if (plane_ >= 0 || !color_->grayAsInk()) return;
+        const float zero = 0;
+        const uint32_t k = color_->toRGBA(&g_gray, &zero);
+        g.paint.fill = (g.paint.fill & 0xff000000u) | (k & 0xffffffu);
+        g.paint.stroke = (g.paint.stroke & 0xff000000u) | (k & 0xffffffu);
     }
     uint64_t shadeInks(uint16_t shade) const {
         return shade && size_t(shade - 1u) < shadeInks_.size() ? shadeInks_[shade - 1u] : ~uint64_t(0);
@@ -1315,6 +1404,7 @@ private:
         }
         GState g0;  // a pattern starts from the default graphics state (not the current one)
         g0.fillCS = g0.strokeCS = &g_gray;
+        defaultColour(g0);
         if (paintType == 2) {
             g0.paint.fill = g0.paint.stroke = colour;
         }
@@ -1766,6 +1856,8 @@ private:
         if (planar()) {
             lastInks_[0] = inksOf(cs, fv, false);
             lastInks_[1] = inksOf(cs, fv, true);
+            lastN_ = nn <= 4 && nn == cs->comps ? nn : 0;
+            std::copy(fv, fv + 4, lastV_);
         }
         return withAlpha(csToRGB(cs, fv), alpha);
     }
@@ -1986,7 +2078,13 @@ private:
                 else if (code >= 0x20 && code < 0x7f) u[nu++] = char32_t(code);
                 const double asc = prog ? prog->ascent() : 0.8, des = prog ? prog->descent() : -0.2;
                 const double w = w0 > 0 ? w0 : 0.5;
-                const double xs[4] = {0, w, w, 0}, ys[4] = {des, des, asc, asc};
+                // Written vertically, the text runs down the glyph's cell from its vertical origin, by its vertical
+                // advance; the quad's "up" is then to the right, towards the column read before.
+                const double top = vm.vy / 1000.0, bottom = (vm.vy + vm.w1) / 1000.0;
+                const double hx[4] = {0, w, w, 0}, hy[4] = {des, des, asc, asc};
+                const double vx[4] = {0, 0, w, w}, vy[4] = {top, bottom, bottom, top};
+                const double* xs = vert ? vx : hx;
+                const double* ys = vert ? vy : hy;
                 Quad q;
                 for (int j = 0; j < 4; ++j) {
                     q.p[2 * j] = float(trm.a * xs[j] + trm.c * ys[j] + trm.e);
@@ -2317,7 +2415,13 @@ private:
             if (const Dict* rd = doc_.dictOf(*r)) fres = rd;
         bool group = false;
         GroupInfo gi;
+        struct KeepSpace {
+            bool& at;
+            bool was;
+            ~KeepSpace() { at = was; }
+        } keepSpace{cmykSpace_, cmykSpace_};
         if (const Dict* gd = sd->get("Group") ? doc_.dictOf(*sd->get("Group")) : nullptr) {
+            cmykSpace_ = cmykGroup(gd, cmykSpace_);
             const Obj* s = gd->get("S");
             group = s && doc_.resolve(*s).isName("Transparency");
             if (group) {
@@ -2775,14 +2879,20 @@ private:
             if (unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.') {
                 bool isInt;
                 int64_t iv;
+                const uint8_t* const at = p;
                 double v = parseNumber(p, end, isInt, iv);
-                if (nops_ < 64) {
-                    ops_[nops_].k = 0;
-                    ops_[nops_].s = {};
-                    ops_[nops_].n = v;
-                    ++nops_;
+                // A number run into other characters ("1.2.3", "12l"): one token, an unknown operator (below).
+                if (malformedNumber(at, p, end)) [[unlikely]] {
+                    p = at;
+                } else {
+                    if (nops_ < 64) {
+                        ops_[nops_].k = 0;
+                        ops_[nops_].s = {};
+                        ops_[nops_].n = v;
+                        ++nops_;
+                    }
+                    continue;
                 }
-                continue;
             }
             switch (ch) {
                 case '/': {
@@ -3147,7 +3257,7 @@ private:
     struct Placed {
         Stats st;
         uint32_t problems = 0, dropped = 0;
-        bool overprint = false;
+        bool overprint = false, cmykBlend = false, rgbBlend = false;
         uint64_t inkMarks = 0, inkLeaves = 0;
     } placed_;
     // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
@@ -3285,6 +3395,8 @@ private:
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
+        out_.cmykBlend |= placed_.cmykBlend;
+        out_.rgbBlend |= placed_.rgbBlend;
         out_.inkMarks |= placed_.inkMarks;
         out_.inkLeaves |= placed_.inkLeaves;
         placed_ = Placed{};
@@ -3377,6 +3489,7 @@ private:
         w.curSeg_ = &s;
         w.segFonts_ = &s.fonts;
         w.compat_ = s.compat;
+        w.cmykSpace_ = cmykSpace_;
         memcpy(w.pageFrame_, pageFrame_, sizeof pageFrame_);
         Ctx c = s.start;
         const auto mine = [&s](FontInfo* f) -> FontInfo* {
@@ -3532,6 +3645,8 @@ private:
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
+        placed_.cmykBlend |= f.cmykBlend;
+        placed_.rgbBlend |= f.rgbBlend;
         placed_.inkMarks |= f.inkMarks;
         placed_.inkLeaves |= f.inkLeaves;
         if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
@@ -3775,6 +3890,7 @@ private:
         c.baseCtm = g0.ctm;
         c.ocg = g0.ocgBase;
         c.depth = depth;
+        c.baseClip = baseClip;
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
@@ -3860,6 +3976,7 @@ private:
             return;
         }
         GState& g = c.gs;
+        if (plane_ >= 0 && g.intent != inkIntent_) syncIntent(g);
         if (c.uncolored)
             switch (k) {
                 case K("CS"): case K("cs"): case K("SC"): case K("SCN"): case K("sc"): case K("scn"):
@@ -3968,6 +4085,15 @@ private:
                 break;
             case K("Q"):
                 if (!c.stack.empty()) {
+                    if (const auto rb = c.stack.back().rebuild) {  // the clips it had, below which a mask was replaced
+                        popClips(c, rb->from);
+                        DL& dl = out_.dls[c.dl];
+                        dl.cmds.push_back(rb->smask);
+                        out_.st.clips++;
+                        c.gs.clipDepth = rb->from + 1;
+                        for (const ClipCopy& cp : rb->clips) pushCopy(c, cp);
+                        c.stack.back().rebuild = nullptr;
+                    }
                     popClips(c, c.stack.back().clipDepth);
                     c.gs = c.stack.back();
                     c.stack.pop_back();
@@ -3991,6 +4117,8 @@ private:
             }
             case K("M"): g.paint.miter = std::max(1.f, float(num(0))); break;
             case K("ri"):
+                if (nops_ > 0 && ops_[0].k == 1) setIntent(g, ops_[0].s);
+                break;
             case K("i"): break;
             case K("gs"): extGState(c, nops_ > 0 ? ops_[0].s : std::string_view()); break;
             // ---- color
@@ -4037,7 +4165,8 @@ private:
             case K("G"):
                 g.strokePattern = false;
                 g.strokeCS = &g_gray;
-                g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.strokeAlpha) : deviceColor(&g_gray, g.strokeAlpha);
+                g.paint.stroke = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.strokeAlpha)
+                                                                     : deviceColor(&g_gray, g.strokeAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4047,7 +4176,8 @@ private:
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
-                g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(0), num(0), g.fillAlpha) : deviceColor(&g_gray, g.fillAlpha);
+                g.paint.fill = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.fillAlpha)
+                                                                 : deviceColor(&g_gray, g.fillAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
                     useColor(&g_gray, v);
@@ -4266,6 +4396,22 @@ private:
         c.mcEff.push_back(id >= 0 ? id : (c.mcEff.empty() ? -1 : c.mcEff.back()));
     }
 
+    // Whether transparency group 'gd' blends in CMYK: its /CS, or without one 'outer' (the enclosing space).
+    bool cmykGroup(const Dict* gd, bool outer) {
+        const Obj* s = gd ? gd->get("S") : nullptr;
+        if (!s || !doc_.resolve(*s).isName("Transparency")) return outer;
+        const Obj* cso = gd->get("CS");
+        if (!cso) return outer;
+        Obj cs = doc_.resolve(*cso);
+        if (cs.isName("DeviceCMYK")) return true;
+        if (cs.t == ObjType::Arr && cs.a->v.size() >= 2 && doc_.resolve(cs.a->v[0]).isName("ICCBased")) {
+            Obj st = doc_.resolve(cs.a->v[1]);
+            const Obj* n = st.t == ObjType::Strm && st.s->dict ? st.s->dict->get("N") : nullptr;
+            return n && doc_.resolve(*n).num() == 4;
+        }
+        return false;
+    }
+
     uint8_t blendMode(const Obj& v) {
         static const char* names[] = {"Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge",
                                       "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue",
@@ -4287,6 +4433,48 @@ private:
 
     // ExtGState /SMask: /None ends the active soft mask; a mask dictionary renders its group into a
     // sub-DL and pushes a soft-mask clip, popped by Q like any clip (11.6.5.2).
+    // A clip kept by ClipCopy, pushed again.
+    void pushCopy(Ctx& c, const ClipCopy& k) {
+        DL& dl = out_.dls[c.dl];
+        const uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
+        dl.verbs.insert(dl.verbs.end(), k.verbs.begin(), k.verbs.end());
+        dl.pts.insert(dl.pts.end(), k.pts.begin(), k.pts.end());
+        Cmd cmd{Op::ClipPush, k.flags, k.ocg, 0, v0, uint32_t(k.verbs.size()), p0, {}};
+        dl.setBox(cmd, k.box[0], k.box[1], k.box[2], k.box[3]);
+        dl.cmds.push_back(cmd);
+        if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
+        if (&c.clipCopies[size_t(c.gs.clipDepth)] != &k) c.clipCopies[size_t(c.gs.clipDepth)] = k;
+        c.gs.clipDepth++;
+        out_.st.clips++;
+    }
+
+    // A soft mask set while the one it replaces has clips pushed after it (q, W n, then gs): the old mask is
+    // taken out of the clip stack, those clips pushed again, so that the two masks are not combined. States
+    // saved since keep what they had, pushed again at their Q. Left as it is where that cannot be done.
+    void replaceBuriedMask(Ctx& c) {
+        GState& g = c.gs;
+        const int S = g.smaskDepth, D = g.clipDepth;
+        if (mode_ != Mode::Normal || S <= 0 || S >= D || S <= c.baseClip || c.clipCopies.size() < size_t(D)) return;
+        for (int k = S; k < D; ++k)
+            if (c.clipCopies[size_t(k)].gen <= g.smaskGen) return;  // pushed in a way not kept
+        // (a state rebuilt from the same depth already stays right: what is below it does not change)
+        for (const GState& e : c.stack)
+            if (e.clipDepth >= S && ((e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S || e.smaskGen != g.smaskGen))
+                return;
+        for (GState& e : c.stack) {
+            if (e.clipDepth < S || e.rebuild) continue;
+            auto rb = std::make_shared<ClipRebuild>();
+            rb->from = S - 1;
+            rb->smask = e.smaskCmd;
+            rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
+            e.rebuild = std::move(rb);
+        }
+        std::vector<ClipCopy> above(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
+        popClips(c, S - 1);
+        for (const ClipCopy& k : above) pushCopy(c, k);
+        g.smaskDepth = 0;
+    }
+
     void softMask(Ctx& c, const Obj& v) {
         GState& g = c.gs;
         auto endActive = [&] {
@@ -4306,6 +4494,7 @@ private:
             return;
         }
         if (key && std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return;
+        replaceBuriedMask(c);
         endActive();
         const Dict* gd = gs.s->dict;
         SoftMask sm;
@@ -4370,6 +4559,11 @@ private:
             color_ = &color_->plain();
             if (opt_.plainImages) images_ = opt_.plainImages;
         }
+        // gray as given, not as ink: a mask's luminosity is that of its colours
+        if (&color_->forMasks() != color_) {
+            color_ = &color_->forMasks();
+            if (images_) images_ = images_->forMasks();
+        }
         ++maskDepth_;
         runForm(gs.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, full);
         --maskDepth_;
@@ -4392,6 +4586,7 @@ private:
         }
         dl.cmds.push_back(cmd);
         g.smaskCmd = cmd;
+        g.smaskGen = ++clipGen_;
         g.clipDepth++;
         g.smaskDepth = g.clipDepth;
         out_.st.clips++;
@@ -4444,8 +4639,11 @@ private:
             } else if (k == "ca") {
                 g.fillAlpha = v.num(1);
                 g.paint.fill = withAlpha(g.paint.fill, g.fillAlpha);
+            } else if (k == "RI" && v.t == ObjType::Name) {
+                setIntent(g, v.str());
             } else if (k == "BM") {
                 g.paint.blend = blendMode(v);
+                if (g.paint.blend != kBlendNormal) (cmykSpace_ ? out_.cmykBlend : out_.rgbBlend) = true;
             } else if (k == "SMask") {
                 softMask(c, v);
             } else if (k == "D" && v.t == ObjType::Arr && v.a->v.size() >= 2) {

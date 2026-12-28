@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+#include <jpeglib.h>
+#include <lcms2.h>
+
 #include "check.h"
 #include "color/color.h"
 #include "content/interpreter.h"
@@ -81,6 +84,7 @@ struct RenderSetup {
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
     bool strictJpx = false;
+    std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -89,6 +93,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     if (!doc || doc->pageCount() == 0) return r;
     FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    fonts.setSystemFonts(rs.systemFonts);
     ColorStore color(*doc, rs.color);
     ImageStore ownImages;
     ImageStore& images = rs.images ? *rs.images : ownImages;
@@ -564,7 +569,7 @@ TEST_CASE("render: glyphs smaller than a pixel keep their ink wherever they fall
 
 TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
     const std::string res =
-        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /SansTest /FirstChar 72 /LastChar 72 /Widths [500] >> >>";
     auto inkIn = [](const Rendered& r, int x0, int y0, int x1, int y1) {
         int n = 0;
         for (int y = y0; y < y1; ++y)
@@ -852,6 +857,28 @@ TEST_CASE("render: XFA documents show their static fallback") {
     }
 }
 
+TEST_CASE("render: NoRotate annotations stay upright on turned pages, about their upper-left corner") {
+    for (int flags : {16, 0}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 90 /Contents 4 0 R /Annots [5 0 R] >>");
+        b.add(streamObj("", ""));
+        b.add("<< /Type /Annot /Subtype /Square /F " + std::to_string(flags) +
+              " /Rect [10 20 50 30] /AP << /N 6 0 R >> >>");
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 10]", "1 0 0 rg 0 0 40 10 re f"));
+        const Rendered r = render(b.build());
+        CHECK(r.ok);
+        int x0 = 100, y0 = 100, x1 = -1, y1 = -1;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x)
+                if (R(r.at(x, y)) > 200 && G(r.at(x, y)) < 60) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        // The Rect's upper-left corner (10, 30) is at (30, 10) on the turned page.
+        if (flags) CHECK((x0 == 30 && y0 == 10 && x1 == 69 && y1 == 19));  // 40 across, 10 down
+        else CHECK((x0 == 20 && y0 == 10 && x1 == 29 && y1 == 49));        // turned with the page
+    }
+}
+
 namespace {
 
 // A page drawn as separations (overprint simulated), 100 x 100 px, y down.
@@ -986,6 +1013,51 @@ TEST_CASE("render: overprint simulated for images") {
     CHECK(near(r.at(50, 15), g.toRGBA(0, 255, 0, 0)));     // B: magenta replaces the cyan
     CHECK(near(r.at(85, 15), g.toRGBA(255, 77, 255, 0)));  // C: the inline image, as A
     CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
+}
+
+TEST_CASE("color: a CMYK grid made on first use") {
+    auto fn = [](const uint16_t* in, uint8_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i)
+            for (int k = 0; k < 3; ++k) out[3 * i + k] = uint8_t(((65535 - in[4 * i + k]) >> 8) * (65535 - in[4 * i + 3]) / 65535);
+    };
+    std::shared_ptr<CmykGrid> now = CmykGrid::fromBatch(fn);
+    int calls = 0;
+    std::shared_ptr<CmykGrid> later = CmykGrid::deferred([&](uint8_t* nodes) {
+        ++calls;
+        CmykGrid::fillBatch(fn, nodes);
+        return true;
+    });
+    CHECK(calls == 0);  // nothing made until asked
+    bool same = true;
+    for (uint32_t v = 0; v < 256; v += 17) same = same && later->toRGBA(v, 255 - v, v / 2, 40) == now->toRGBA(v, 255 - v, v / 2, 40);
+    CHECK(same);
+    CHECK(later->toRGBAf(0.3f, 0.1f, 0.7f, 0.2f) == now->toRGBAf(0.3f, 0.1f, 0.7f, 0.2f));
+    CHECK(calls == 1);
+    // a conversion that fails: the built-in table
+    std::shared_ptr<CmykGrid> failed = CmykGrid::deferred([](uint8_t*) { return false; });
+    CHECK(failed->toRGBA(10, 200, 30, 0) == CmykGrid::reference().toRGBA(10, 200, 30, 0));
+}
+
+TEST_CASE("color: a CMYK conversion's inverse given by its profile") {
+    std::shared_ptr<CmykGrid> g = CmykGrid::naive();
+    // black generation of its own: black from red, cyan from blue, nothing else
+    // (magenta: the intent, in eighths)
+    g->setInverse([](int intent, const uint16_t* in, uint16_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            out[4 * i] = in[3 * i + 2];
+            out[4 * i + 1] = uint16_t(intent * 65535 / 8);
+            out[4 * i + 2] = 0;
+            out[4 * i + 3] = in[3 * i];
+        }
+    });
+    float k[4];
+    g->fromRGB(0.5f, 0.2f, 0.25f, k);
+    CHECK(std::abs(k[0] - 0.25f) < 0.01f && std::abs(k[1] - 0.125f) < 0.01f && k[2] == 0 && std::abs(k[3] - 0.5f) < 0.01f);
+    CHECK(int(g->inkFromRGB(0xff4000ffu, 0)) == 0x40 && int(g->inkFromRGB(0xff4000ffu, 3)) == 0xff);
+    // each intent its own table
+    g->fromRGB(0.5f, 0.2f, 0.25f, k, 2);
+    CHECK(std::abs(k[1] - 0.25f) < 0.01f);
+    CHECK(int(g->inkFromRGB(0xff4000ffu, 1, 0)) == 0 && int(g->inkFromRGB(0xff4000ffu, 1, 3)) == 0x60);
 }
 
 TEST_CASE("render: hostile content streams") {
@@ -1957,6 +2029,65 @@ TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of wha
     CHECK(err / n < 6);  // a tile at device resolution, filtered at one point per pixel: about 24
 }
 
+TEST_CASE("render: pattern cells below two pixels inside a turned pattern give their mean tone") {
+    // Cells of 20 px turned 30 degrees, each filled with a pattern of cells of 1.25 px, black on their left half:
+    // too fine to show, so every pixel is the inner cells' mean, half gray, without grain.
+    const double c = std::cos(std::numbers::pi / 6), s = std::sin(std::numbers::pi / 6);
+    char m[96];
+    std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * 2, s * 2, -s * 2, c * 2);
+    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [" + std::string(m) + "] /Resources << /Pattern << /Q 6 0 R >> >>",
+                                           "/Pattern cs /Q scn 0 0 10 10 re f"),
+                                 streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                           "/XStep 10 /YStep 10 /Matrix [0.0625 0 0 0.0625 0 0] /Resources << >>",
+                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")}));
+    CHECK(r.ok);
+    double sum = 0, sq = 0;
+    int n = 0;
+    for (int j = 20; j < 80; ++j)
+        for (int i = 20; i < 80; ++i) {
+            const double g = G(r.at(i, j));
+            sum += g;
+            sq += g * g;
+            ++n;
+        }
+    const double mean = sum / n, sd = std::sqrt(std::max(0.0, sq / n - mean * mean));
+    CHECK(std::fabs(mean - 127.5) < 4);
+    CHECK(sd < 3);
+}
+
+TEST_CASE("render: a turned pattern nested in a turned pattern is filtered once") {
+    // Cells of 8 units turned 30 degrees, each a red square on stripes from a pattern turned 30 degrees more: drawn at
+    // 200 px, the picture stays near the same page drawn 4 times finer and box-reduced (a nested tile filtered on
+    // its own, then again with its parent, is blurred twice).
+    const std::string page =
+        onePage("/Pattern cs /P1 scn 0 0 100 100 re f", "/Pattern << /P1 5 0 R >>", "",
+                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 8 8] /XStep 8 /YStep 8 "
+                           "/Matrix [1.299038 0.75 -0.75 1.299038 0 0] /Resources << /Pattern << /P2 6 0 R >> >>",
+                           "/Pattern cs /P2 scn 0 0 8 8 re f 1 0 0 rg 0 0 3 3 re f"),
+                 streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 "
+                           "/Matrix [0.866 0.5 -0.5 0.866 0 0] /Resources << >>",
+                           "0 g 0 0 0.5 2 re f 0.5 g 1 0 1 2 re f")});
+    RenderSetup one, fine;
+    one.width = 200;
+    fine.width = 800;
+    const Rendered a = render(page, one), b = render(page, fine);
+    CHECK((a.ok && b.ok && a.w == 200 && b.w == 800));
+    if (!a.ok || !b.ok || a.w != 200 || b.w != 800) return;
+    double diff = 0;
+    for (int y = 0; y < a.h; ++y)
+        for (int x = 0; x < a.w; ++x)
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i) sum += int(b.at(4 * x + i, 4 * y + j) >> (8 * c) & 0xff);
+                diff += std::abs(int(a.at(x, y) >> (8 * c) & 0xff) - (sum + 8) / 16);
+            }
+    diff /= 3.0 * a.w * a.h;
+    CHECK(diff < 7.4);
+}
+
 TEST_CASE("render: a tiling pattern that draws itself ends") {
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
@@ -2229,6 +2360,354 @@ TEST_CASE("render: JPEG images after stray bytes, or slightly off the standard")
     checkGradient(render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
                                  {streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace "
                                             "/DeviceGray /BitsPerComponent 8 /Filter /DCTDecode", odd)})));
+}
+
+namespace {
+
+// A baseline JPEG of w x h pixels, nc samples each (all equal to `sample`), stored in colour space `stored`
+// (from `given`); quality 100. JPEG markers as libjpeg writes them for that space.
+std::string jpegOf(int w, int h, int nc, const std::vector<uint8_t>& sample, J_COLOR_SPACE given, J_COLOR_SPACE stored) {
+    jpeg_compress_struct ci;
+    jpeg_error_mgr je;
+    ci.err = jpeg_std_error(&je);
+    jpeg_create_compress(&ci);
+    unsigned char* mem = nullptr;
+    unsigned long size = 0;
+    jpeg_mem_dest(&ci, &mem, &size);
+    ci.image_width = JDIMENSION(w);
+    ci.image_height = JDIMENSION(h);
+    ci.input_components = nc;
+    ci.in_color_space = given;
+    jpeg_set_defaults(&ci);
+    jpeg_set_colorspace(&ci, stored);
+    jpeg_set_quality(&ci, 100, TRUE);
+    jpeg_start_compress(&ci, TRUE);
+    std::vector<uint8_t> row(size_t(w) * size_t(nc));
+    for (size_t i = 0; i < row.size(); ++i) row[i] = sample[i % size_t(nc)];
+    while (ci.next_scanline < ci.image_height) {
+        JSAMPROW r = row.data();
+        jpeg_write_scanlines(&ci, &r, 1);
+    }
+    jpeg_finish_compress(&ci);
+    std::string out(reinterpret_cast<const char*>(mem), size);
+    jpeg_destroy_compress(&ci);
+    free(mem);
+    return out;
+}
+
+Rendered drawJpeg(const std::string& jpeg, const std::string& dict) {
+    return render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                          {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode " + dict,
+                                     jpeg)}));
+}
+
+}  // namespace
+
+TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {
+    std::string j = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    size_t sof = j.find("\xff\xc0");
+    CHECK(sof != std::string::npos);
+    if (sof == std::string::npos) return;
+    CHECK((uint8_t(j[sof + 5]) == 0 && uint8_t(j[sof + 6]) == 16));
+    for (int tall : {0xFFFF, 40}) {
+        std::string t = j;
+        t[sof + 5] = char(tall >> 8), t[sof + 6] = char(tall & 0xFF);
+        Rendered r = drawJpeg(t, "/Width 16 /Height 16 /ColorSpace /DeviceGray");
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 30), 60, 60, 60));
+        CHECK(near(r.at(50, 70), 60, 60, 60));
+    }
+}
+
+TEST_CASE("render: JPEG images by their /ColorTransform") {
+    const std::string ycc = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_YCbCr);  // JFIF: YCbCr
+    const std::string rgb = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_RGB);    // Adobe marker: no transform
+    const std::string rgbSpace = "/Width 16 /Height 16 /ColorSpace /DeviceRGB";
+    CHECK(near(drawJpeg(ycc, rgbSpace).at(50, 50), 200, 30, 30));
+    CHECK(near(drawJpeg(rgb, rgbSpace).at(50, 50), 200, 30, 30));
+    CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50), 200, 30, 30));
+    // 0: the samples are the colour as stored: the YCbCr values of (200, 30, 30)
+    CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 0 >>").at(50, 50), 81, 99, 213));
+    // 1 over RGB samples: read as YCbCr
+    const uint32_t asYcc = drawJpeg(rgb, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50);
+    CHECK(!near(asYcc, 200, 30, 30, 20));
+    CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms [<< /ColorTransform 0 >>]").at(50, 50), 200, 30, 30));
+}
+
+TEST_CASE("render: Indexed and two-colourant JPEG images") {
+    // Indexed: each sample is an index into the palette.
+    const std::string idx = jpegOf(16, 16, 1, {1}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    CHECK(near(drawJpeg(idx, "/Width 16 /Height 16 /ColorSpace [/Indexed /DeviceRGB 2 <FFFFFF FF0000 0000FF>]")
+                   .at(50, 50), 255, 0, 0, 0));
+    CHECK(near(drawJpeg(idx, "/Width 16 /Height 16 /ColorSpace [/Indexed /DeviceRGB 2 <FFFFFF FF0000 0000FF>] "
+                             "/Decode [0 255]").at(50, 50), 255, 0, 0, 0));
+    // Two colourants into DeviceRGB: (a, b) -> (1 - b, 1 - a, 1 - a).
+    const std::string fn = "{ exch 1 exch sub dup 3 -1 roll 1 exch sub 3 1 roll }";
+    const std::string space = "/Width 16 /Height 16 /ColorSpace [/DeviceN [/A /B] /DeviceRGB 6 0 R]";
+    for (int a : {0, 1}) {
+        const std::string two = jpegOf(16, 16, 2, {uint8_t(255 * a), uint8_t(255 * (1 - a))}, JCS_UNKNOWN, JCS_UNKNOWN);
+        Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter "
+                                               "/DCTDecode " + space, two),
+                                     streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", fn)}));
+        CHECK(r.ok);
+        if (a) CHECK(near(r.at(50, 50), 255, 0, 0));
+        else CHECK(near(r.at(50, 50), 0, 255, 255));
+    }
+}
+
+TEST_CASE("render: four-component JPEG images whose samples are all at full value") {
+    // Every sample 255: plain CMYK is full ink (dark); four colourants into DeviceRGB take the function's colour.
+    // Repeated colours are converted once, and the very first pixel is no exception.
+    const std::string full = jpegOf(16, 16, 4, {255, 255, 255, 255}, JCS_CMYK, JCS_CMYK);
+    const uint32_t ink = drawJpeg(full, "/Width 16 /Height 16 /ColorSpace /DeviceCMYK").at(50, 50);
+    CHECK((ink >> 24 == 255 && R(ink) < 60 && G(ink) < 60 && B(ink) < 60));
+    Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode "
+                                           "/Width 16 /Height 16 /ColorSpace [/DeviceN [/A /B /C /D] /DeviceRGB 6 0 R]", full),
+                                 streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ pop pop pop 0 1 0 }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 255, 0));
+    CHECK(near(r.at(26, 26), 0, 255, 0));
+}
+
+TEST_CASE("render: a three-colourant JPEG image goes through its tint function") {
+    // [/Cyan /Magenta /Yellow] into DeviceCMYK, stored as YCbCr: full cyan, then full yellow.
+    for (int k : {0, 2}) {
+        std::vector<uint8_t> px(3, 0);
+        px[size_t(k)] = 255;
+        const std::string jpg = jpegOf(16, 16, 3, px, JCS_RGB, JCS_YCbCr);
+        Rendered r = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode "
+                                               "/Width 16 /Height 16 /ColorSpace [/DeviceN [/Cyan /Magenta /Yellow] "
+                                               "/DeviceCMYK 6 0 R]", jpg),
+                                     streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1]", "{ 0 }")}));
+        CHECK(r.ok);
+        const uint32_t c = r.at(50, 50);
+        if (k == 0) CHECK((R(c) < 80 && B(c) > 180));  // cyan
+        else CHECK((B(c) < 80 && R(c) > 200 && G(c) > 200));  // yellow
+    }
+}
+
+TEST_CASE("render: a Separation whose alternate is its colorant's name takes the function's output space") {
+    auto fill = [](const std::string& c0, const std::string& c1) {
+        Rendered r = render(onePage("/CS0 cs 1 scn 0 0 100 100 re f",
+                                    "/ColorSpace << /CS0 [/Separation /Spot /Spot << /FunctionType 2 /Domain [0 1] "
+                                    "/C0 " + c0 + " /C1 " + c1 + " /N 1 >>] >>"));
+        CHECK(r.ok);
+        return r.at(50, 50);
+    };
+    CHECK(near(fill("[1 1 1]", "[0 0 1]"), 0, 0, 255));  // three outputs: RGB
+    CHECK(near(fill("[1]", "[0.25]"), 64, 64, 64, 2));  // one: gray
+    const uint32_t cmyk = fill("[0 0 0 0]", "[1 0.5 0 0]");  // four: CMYK, a blue
+    CHECK(B(cmyk) - R(cmyk) > 80);
+}
+
+TEST_CASE("render: a number run into other characters is one bad token, which drops the operands before it") {
+    // Each damaged line would end near the bottom left corner if read as numbers.
+    for (const char* bad : {"2 2.5.5 l", "2 3l 2 l", "4 2.5 2.5.5 l"}) {
+        Rendered r = render(onePage("4 w 10 50 m 90 50 l " + std::string(bad) + " 90 90 l S"));
+        CHECK(r.ok);
+        CHECK(R(r.at(50, 50)) < 64);  // the line before
+        CHECK(R(r.at(90, 30)) < 64);  // the one after, from where the path was
+        int stray = 0;
+        for (int y = 60; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) stray += R(r.at(x, y)) < 128;
+        CHECK(stray == 0);
+    }
+}
+
+TEST_CASE("render: substitutes for standard fonts keep their glyphs' widths, others fit /Widths") {
+    // "mmm" at 40 pt with every advance 300: ink width of the run (its last glyph shows the glyph's own width).
+    auto inkWidth = [](const std::string& name, int width) {
+        std::string widths;
+        for (int i = 32; i <= 126; ++i) widths += std::to_string(width) + " ";
+        Rendered r = render(onePage("BT /F1 40 Tf 5 30 Td (mmm) Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /TrueType /BaseFont /" + name +
+                                     " /FirstChar 32 /LastChar 126 /Widths [" + widths +
+                                     "] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                                     "<< /Type /FontDescriptor /FontName /" + name +
+                                     " /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 "
+                                     "/CapHeight 700 /StemV 80 >>"}));
+        CHECK(r.ok);
+        int x0 = 100, x1 = -1;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x)
+                if (R(r.at(x, y)) < 128) x0 = std::min(x0, x), x1 = std::max(x1, x);
+        return x1 - x0;
+    };
+    const int natural = inkWidth("Helvetica", 833);  // m's own advance
+    CHECK(natural > 80);
+    for (const char* name : {"Helvetica", "Arial,Bold", "TimesNewRomanPSMT", "ABCDEF+Helvetica"})
+        CHECK(inkWidth(name, 300) > 2 * 12 + 25);  // two advances of 12 px, then a glyph of its own ~33 px
+    CHECK(inkWidth("FooSans", 300) < 2 * 12 + 22);  // fitted: half as wide at most
+}
+
+TEST_CASE("render: text outlines stroked under a pixel wide take their share of one") {
+    // Black text filled, then its outline stroked in white (Tr 1) at width w: ink left inside the glyphs.
+    auto ink = [](const std::string& tr, const std::string& w, bool full) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage("BT /F1 14 Tf 0 g 5 40 Td (mmmm) Tj " + tr + " Tr 1 G " + w + " w 0 0 Td (mmmm) Tj ET",
+                                    "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"}),
+                            rs);
+        CHECK(r.ok);
+        long sum = 0;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) sum += 255 - R(r.at(x, y));
+        return sum;
+    };
+    for (bool full : {true, false}) {
+        const long filled = ink("3", "1", full);  // the second run invisible
+        CHECK(filled > 0);
+        CHECK(ink("1", "0", full) == filled);           // width 0 on glyphs: nothing
+        CHECK(ink("1", "0.1", full) > filled * 3 / 4);  // a tenth of a pixel: a tenth of one pixel's cover
+        CHECK(ink("1", "0.1", full) < filled);
+        CHECK(ink("1", "3", full) < filled / 4);        // wide enough to cover the strokes
+    }
+}
+
+TEST_CASE("fonts: installed fonts by PostScript name, then family and style") {
+    auto q = [](const char* n, bool b = false, bool i = false) { return parseFontName(n, b, i); };
+    CHECK_EQ(q("Arial,BoldItalic").familyKey, std::string("arial"));
+    CHECK_EQ(q("Arial-BoldMT").familyKey, std::string("arial"));
+    CHECK_EQ(q("ArialMT").familyKey, std::string("arial"));
+    CHECK_EQ(q("ArialBold").familyKey, std::string("arial"));
+    CHECK_EQ(q("TimesNewRomanPS-ItalicMT").familyKey, std::string("timesnewroman"));
+    CHECK_EQ(q("TimesNewRoman,Bold").familyKey, std::string("timesnewroman"));
+    CHECK_EQ(q("Arial-Black").psKey, std::string("arialblack"));
+    const std::vector<SystemFace> faces = {{"a", "Arial-Black", "Arial Black", true, false},
+                                           {"b", "Arial-BoldMT", "Arial", true, false},
+                                           {"c", "ArialMT", "Arial", false, false}};
+    auto pick = [&](const FontQuery& x) { const SystemFace* f = pickFace(faces, x); return f ? f->path : std::string(); };
+    CHECK_EQ(pick(q("Arial-Black", true)), std::string("a"));  // the PostScript name first
+    CHECK_EQ(pick(q("Arial,Bold", true)), std::string("b"));
+    CHECK_EQ(pick(q("Arial", false)), std::string("c"));
+    CHECK_EQ(pick(q("Arial,Italic", false, true)), std::string());  // no italic installed: none, not the upright
+    CHECK_EQ(pick(q("Helvetica")), std::string());
+
+    // Drawn through a store that may use installed fonts: here the fonts of a folder stand for them.
+    auto installed = [](const std::string& name, int flags, bool on) {
+        RenderSetup rs;
+        if (on) rs.systemFonts = folderFontSource(LEYENDA_TEST_FONT_DIR);
+        Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (Hg) Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /TrueType /BaseFont /" + name +
+                                     " /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                                     "<< /Type /FontDescriptor /FontName /" + name + " /Flags " + std::to_string(flags) +
+                                     " /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 "
+                                     "/CapHeight 700 /StemV 80 >>"}),
+                            rs);
+        CHECK(r.ok);
+        int ink = 0;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) ink += R(r.at(x, y)) < 128;
+        CHECK(ink > 100);  // drawn either way
+        return r.pd.fonts.size() == 1 && r.pd.fonts[0] ? r.pd.fonts[0]->installed() : std::string("?");
+    };
+    CHECK_EQ(installed("LiberationSerif-Bold", 2, true), std::string("LiberationSerif-Bold"));
+    CHECK_EQ(installed("LiberationSans,BoldItalic", 32 | 64, true), std::string("LiberationSans-BoldItalic"));
+    CHECK_EQ(installed("LiberationMono", 1, true), std::string("LiberationMono"));
+    CHECK_EQ(installed("FooSans", 32, true), std::string());               // not installed: the substitute
+    CHECK_EQ(installed("LiberationSerif-Bold", 2, false), std::string());  // installed fonts off
+}
+
+TEST_CASE("fonts: this platform's installed fonts answer by name") {
+    // Whatever is installed: every face offered for a name bears it, and its file opens as that face.
+    const std::shared_ptr<SystemFontSource> src = platformFontSource();
+    CHECK(src);
+    if (!src) return;
+    int found = 0;
+    for (const char* name : {"Helvetica", "Arial", "ArialMT", "TimesNewRoman", "DejaVuSans", "LiberationSans", "Roboto",
+                             "NotoSans-Regular"}) {
+        const FontQuery q = parseFontName(name, false, false);
+        for (const SystemFace& f : src->candidates(q)) {
+            CHECK((normName(f.psName) == q.psKey || normName(f.family) == q.familyKey));
+            CHECK(!f.path.empty());
+            ++found;
+        }
+    }
+    std::printf("  installed fonts: %d faces for common names\n", found);
+}
+
+TEST_CASE("render: image masks under a pixel across keep one pixel") {
+    // A 1 x 1 stencil stretched into a rule 0.4 px tall (device rows 49.0 to 49.4: no pixel centre inside), and
+    // turned into a column 0.4 px wide, upside down as TeX draws its rules.
+    const std::string rule = "BI /W 1 /H 1 /IM true /BPC 1 ID \x7f EI";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage("q 80 0 0 -0.4 10 51 cm " + rule + " Q q 0 60 0.4 0 30 20 cm " + rule + " Q"), rs);
+        CHECK(r.ok);
+        const int row = R(r.at(50, 49)), col = R(r.at(30, 50));
+        if (full) CHECK((row < 16 && col < 16));
+        else CHECK((std::abs(row - 153) < 12 && std::abs(col - 153) < 12));  // 0.4 of black
+        CHECK((R(r.at(50, 48)) == 255 && R(r.at(50, 50)) == 255 && R(r.at(29, 50)) == 255 && R(r.at(31, 50)) == 255));
+    }
+    // An image cut into abutting strips 0.4 px high (as some writers draw them) fills its rows solidly: the strips
+    // with a pixel centre are sampled, not each widened at its own opacity.
+    std::string strips;
+    for (int i = 0; i < 100; ++i) strips += "q 80 0 0 -0.4 10 " + std::to_string(70 - 0.4 * i) + " cm " + rule + " Q ";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage(strips), rs);
+        CHECK(r.ok);
+        int light = 0;
+        for (int y = 32; y < 68; ++y)
+            for (int x = 12; x < 88; ++x) light += R(r.at(x, y)) > 8;
+        CHECK_EQ(light, 0);
+    }
+}
+
+TEST_CASE("render: only an sRGB profile by name goes unconverted, not e-sRGB") {
+    // A linear-light RGB profile with sRGB's primaries: 0.5 is sRGB's 188. Named e-sRGB it is converted; named
+    // sRGB it is taken as sRGB itself.
+    auto fill = [](const char* name) {
+        cmsCIExyY white = {0.3127, 0.3290, 1.0};
+        cmsCIExyYTRIPLE prim = {{0.640, 0.330, 1}, {0.300, 0.600, 1}, {0.150, 0.060, 1}};
+        cmsToneCurve* c = cmsBuildGamma(nullptr, 1.0);
+        cmsToneCurve* tc[3] = {c, c, c};
+        cmsHPROFILE p = cmsCreateRGBProfile(&white, &prim, tc);
+        cmsFreeToneCurve(c);
+        cmsMLU* d = cmsMLUalloc(nullptr, 1);
+        cmsMLUsetASCII(d, "en", "US", name);
+        cmsWriteTag(p, cmsSigProfileDescriptionTag, d);
+        cmsMLUfree(d);
+        cmsUInt32Number n = 0;
+        cmsSaveProfileToMem(p, nullptr, &n);
+        std::string icc(n, '\0');
+        cmsSaveProfileToMem(p, icc.data(), &n);
+        cmsCloseProfile(p);
+        Rendered r = render(onePage("/CS0 cs 0.5 0.5 0.5 sc 0 0 100 100 re f", "/ColorSpace << /CS0 [/ICCBased 5 0 R] >>",
+                                    "", {streamObj("/N 3", icc)}));
+        CHECK(r.ok);
+        return R(r.at(50, 50));
+    };
+    CHECK(std::abs(fill("e-sRGB") - 188) <= 3);
+    CHECK(std::abs(fill("Linear RGB") - 188) <= 3);
+    CHECK(std::abs(fill("sRGB IEC61966-2.1") - 128) <= 1);
+    CHECK(std::abs(fill("IEC 61966-2.1 Default RGB colour space - sRGB") - 128) <= 1);
+}
+
+TEST_CASE("render: a soft mask set after a clip replaces the one before it, which Q brings back") {
+    // GS A lets the left half through, GS B the right half (luminosity over a black backdrop). A is set, then
+    // after q and a clip B: the fill shows on the right only, not where both meet (nowhere). After Q, A again.
+    auto mask = [](const char* rect) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                         std::string("1 g ") + rect + " re f");
+    };
+    for (const char* clip : {"5 5 90 90 re W n", "5 5 m 95 5 l 95 95 l 5 95 l h W n"}) {
+        const std::string res = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R /BC [0 0 0] >> >> "
+                                "/B << /SMask << /S /Luminosity /G 6 0 R /BC [0 0 0] >> >> >>";
+        Rendered r = render(onePage("/A gs q " + std::string(clip) + " /B gs 1 0 0 rg 0 0 100 100 re f Q "
+                                    "0 0 1 rg 0 0 100 30 re f", res, "", {mask("0 0 50 100"), mask("50 0 50 100")}));
+        CHECK(r.ok);
+        CHECK((R(r.at(75, 40)) > 200 && G(r.at(75, 40)) < 60));   // red on the right, inside the clip
+        CHECK(R(r.at(25, 40)) == 255);                             // not on the left
+        CHECK((B(r.at(25, 85)) > 200 && R(r.at(25, 85)) < 60));   // after Q: blue on the left
+        CHECK((G(r.at(75, 85)) < 60 && R(r.at(75, 85)) > 200));   // and the red, not blue, on the right
+    }
 }
 
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
@@ -2836,8 +3315,8 @@ TEST_CASE("render: a glyph reaching far beyond an em from its origin is drawn wh
 
 TEST_CASE("render: malformed operands skip their operator") {
     // c with two numbers is skipped (no curve to the origin); m with four uses the last two; "0.5.9" is one
-    // malformed number (0.5), not two operands for the next operator.
-    Rendered r = render(onePage("0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
+    // malformed token, not two operands for the next operator: the g it precedes is skipped.
+    Rendered r = render(onePage("0.5 g 0.5.9 g 7 7 10 60 m 90 60 l 5 6 c 90 90 l 10 90 l h f "
                                 "0 1 0 rg 0 0 1 RG 20 20 m 1 2 3 4 5 6 7 8 30 30 l 40 x 20 l S"));
     CHECK(r.ok);
     CHECK(near(r.at(50, 25), 128, 128, 128, 3));   // the grey rectangle
@@ -3055,7 +3534,7 @@ TEST_CASE("render: a caret without an appearance needs its colour") {
     CHECK(ink("<< /Type /Annot /Subtype /Caret /Rect [40 40 60 60] /C [0 0 1] >>") > 20);
 }
 
-TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unless they interpolate") {
+TEST_CASE("render: enlarged images and masks keep sharp sample edges unless they interpolate") {
     // A 4 x 4 checkerboard (rows 0xA0 / 0x50) drawn 25 px per sample, as a mask, as a 1-bit image, and turned
     // a little: within the samples, more than a pixel from their edges, only black or white.
     const std::string bits("\xA0\x50\xA0\x50", 4);
@@ -3077,6 +3556,21 @@ TEST_CASE("render: enlarged one-bit images and masks keep sharp sample edges unl
     CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true"), true) == 0);
     CHECK(midTones(draw("100 0 0 100 0 0", "/ColorSpace /DeviceGray /BitsPerComponent 1"), true) == 0);
     CHECK(midTones(draw("100 0 0 100 0 0", "/ImageMask true /Interpolate true"), true) > 1000);
+    // The same checkerboard in 8-bit grey and in RGB: smoothed only when told to.
+    std::string grey, rgb;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const char v = (x + y) % 2 ? '\x01' : '\xfe';
+            grey += v;
+            rgb += std::string(3, v);
+        }
+    auto drawData = [&](const std::string& dict, const std::string& data) {
+        return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 " + dict, data)}));
+    };
+    CHECK(midTones(drawData("/ColorSpace /DeviceGray", grey), true) == 0);
+    CHECK(midTones(drawData("/ColorSpace /DeviceRGB /Interpolate false", rgb), true) == 0);
+    CHECK(midTones(drawData("/ColorSpace /DeviceGray /Interpolate true", grey), true) > 1000);
     // Turned: edges are no longer on the pixel grid, but the blend still spans about one pixel per edge.
     const Rendered turned = draw("99.5 10 -10 99.5 5 -5", "/ImageMask true");
     CHECK(midTones(turned, false) < 900);

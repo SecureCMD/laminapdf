@@ -294,6 +294,9 @@ public struct Look: OptionSet, Sendable {
     public static let night = Look(rawValue: UInt32(LP_LOOK_NIGHT))
     /// A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.
     public static let colorPanel = Look(rawValue: UInt32(LP_LOOK_COLOR_PANEL))
+    /// Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by up to
+    /// 8 degrees about its centre: `Page.scanSkew`), specks removed; other pages unchanged.
+    public static let cleanScan = Look(rawValue: UInt32(LP_LOOK_CLEAN_SCAN))
 }
 
 /// How colours between levels of `RenderLook.levels` are drawn.
@@ -563,6 +566,8 @@ public enum RepairCode: Int, Sendable {
     case encryption = 12
     /// An object found more than once while scanning: the last one is used.
     case duplicateObject = 13
+    /// A page box ignored (not four numbers with an area), or a crop box outside the media box.
+    case pageBox = 14
     /// A code this version of the bindings does not know.
     case unknown = -1
 }
@@ -729,6 +734,33 @@ public struct Annotation: Sendable, Equatable {
     /// The kind `Document.setMarkup` takes for it (`.tape` for tape, `.replace` for a caret with struck-out text
     /// grouped with it); nil when it is not markup of those kinds.
     public var markupKind: MarkupKind? = nil
+    /// The words read in an ink annotation (`Document.setInkText`).
+    public var inkWords: [InkWord] = []
+    /// A markup made from ink by `Document.snapInk` (`Document.unsnapInk` turns it back).
+    public var snapped: Bool = false
+}
+
+/// A word read in handwriting, and where it lies.
+public struct InkWord: Sendable, Equatable {
+    public var text: String
+    /// Page units, as `Text` gives quads.
+    public var quad: Quad
+
+    public init(text: String, quad: Quad) {
+        self.text = text
+        self.quad = quad
+    }
+}
+
+/// A match found by `Annotations.find` in the handwritten notes of a page.
+public struct InkMatch: Sendable, Equatable {
+    /// The annotation's index in the list.
+    public var annotation: Int
+    /// The words it covers, as indices of the annotation's `inkWords`.
+    public var firstWord: Int
+    public var wordCount: Int
+    /// Covering those words.
+    public var quad: Quad
 }
 
 /// A file attached to the document.
@@ -777,7 +809,8 @@ public struct DocumentFont: Sendable, Equatable {
     public var composite: Bool
     /// The font program is in the file; always for Type3 fonts.
     public var embedded: Bool
-    /// Not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; "" when embedded.
+    /// Not embedded: the font the engine draws it with, e.g. "texgyreheros-bold", or an installed font's
+    /// PostScript name; "" when embedded.
     public var substitute: String
     /// The substitute was found in the context's font directory; when not, the font's text is not drawn.
     public var substituteAvailable: Bool
@@ -786,6 +819,8 @@ public struct DocumentFont: Sendable, Equatable {
     public var encoding: String
     /// The first page that refers to it; nil when only the form's default resources do.
     public var page: Int?
+    /// The substitute is a font installed on the device (`Context(systemFonts: true)`).
+    public var substituteInstalled: Bool = false
 }
 
 // MARK: - Forms
@@ -1281,5 +1316,44 @@ public struct PageDiff: Sendable, Equatable {
     public let regions: [Region]
     /// width x height `Kind` raw values.
     public let mask: Data
+}
+
+/// A region of ink on a page, handwritten or printed (`Page.handwriting(resolution:allPages:cancel:)`).
+public struct WritingRegion: Sendable, Equatable {
+    /// Page units.
+    public var rect: PageRect
+    public var handwritten: Bool
+    /// 0.5 to 1.
+    public var confidence: Float
+}
+
+/// The lines and words of text a page or an image shows, found from their shapes without recognising them
+/// (`Page.imageTextLines(region:resolution:cancel:)`, `init(grey:width:height:stride:)`): for scanned pages and
+/// other images of text. Lines top to bottom, then left to right; words line by line, left to right.
+public struct ImageTextLines: Sendable, Equatable {
+    /// A line of text.
+    public struct Line: Sendable, Equatable {
+        /// Its ink, the bottom along the lowest descender, turned with the line.
+        public let quad: Quad
+        /// The box of its ink.
+        public let box: PageRect
+        /// The baseline, from where the line starts (bx0, by0) to where it ends (bx1, by1).
+        public let bx0, by0, bx1, by1: Double
+        /// Above the baseline.
+        public let xHeight: Double
+        /// Its words: `words[firstWord ..< firstWord + wordCount]`.
+        public let firstWord, wordCount: Int
+    }
+
+    /// A word of a line.
+    public struct Word: Sendable, Equatable {
+        public let quad: Quad
+        public let box: PageRect
+        /// The index of its line in `lines`.
+        public let line: Int
+    }
+
+    public let lines: [Line]
+    public let words: [Word]
 }
 

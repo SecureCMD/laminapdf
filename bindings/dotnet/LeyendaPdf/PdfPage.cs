@@ -25,6 +25,18 @@ public sealed class PdfPage : IDisposable
     /// <see cref="PdfDocument.PageGeneration"/>, the page was edited since: load it again to show the edits.</summary>
     public ulong Generation => Native.lp_page_generation(Handle);
 
+    /// <summary>The turn <see cref="Look.CleanScan"/> gives the page about its crop box's centre, in radians,
+    /// anticlockwise in page units: 0 for pages that are not scans or whose lines already run level.</summary>
+    public double ScanSkew
+    {
+        get
+        {
+            LeyendaException.Check(Native.lp_page_scan_skew(Handle, out double r));
+            GC.KeepAlive(this);
+            return r;
+        }
+    }
+
     /// <summary>The page's visible area and rotation.</summary>
     public PageBox Box
     {
@@ -204,6 +216,133 @@ public sealed class PdfPage : IDisposable
         GC.KeepAlive(this);
         if (r[0] == r[2] || r[1] == r[3]) return null;
         return new PageRect(r[0], r[1], r[2], r[3]);
+    }
+
+    /// <summary>
+    /// The page fitted to its content, for a view to show as a crop (<see cref="PdfView.SetCrops"/>): on a scanned
+    /// page, the box of what is printed or written on it, leaving out the scanner's borders and whatever else touches
+    /// the page's edge, punch holes and the shadow of the spine; other pages as <see cref="ContentBox"/> finds them.
+    /// Page units; the whole crop box when the page shows nothing. <paramref name="resolution"/> is in pixels per page
+    /// unit, at most 4096 pixels a side; rows and columns with less ink than <paramref name="minSize"/> page units
+    /// count as margin; <paramref name="margin"/> page units are added around the content, within the crop box.
+    /// </summary>
+    /// <exception cref="LeyendaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public unsafe PageRect ScanCrop(double resolution = 1.5, double minSize = 2, double margin = 12, CancelToken? cancel = null)
+    {
+        ScanCropOptionsNative o = ScanCropOptions(resolution, minSize, margin);
+        double* r = stackalloc double[4];
+        using var c = new CancelRef(cancel);
+        o.cancel = c.Pointer;
+        LeyendaException.Check(Native.lp_page_scan_crop(Handle, ref o, r));
+        GC.KeepAlive(this);
+        return new PageRect(r[0], r[1], r[2], r[3]);
+    }
+
+    internal static ScanCropOptionsNative ScanCropOptions(double resolution, double minSize, double margin)
+    {
+        ScanCropOptionsNative o = default;
+        Native.lp_scan_crop_options_init(ref o);
+        o.resolution = resolution;
+        o.min_size = minSize;
+        o.margin = margin;
+        return o;
+    }
+
+    /// <summary>
+    /// The lines and words of text the page shows as it is drawn, found from its shapes without recognising them: for
+    /// scanned pages and other images of text. Dark text on a light ground; lines running across the page as drawn
+    /// (with its rotation), slanted by at most about 14 degrees. Page units. <paramref name="region"/> is the part of
+    /// the page looked at (null: the whole crop box); <paramref name="resolution"/> is in pixels per page unit
+    /// (2 = 144 dpi), at most 4096 pixels a side.
+    /// </summary>
+    /// <exception cref="LeyendaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public ImageTextLines ImageTextLines(PageRect? region = null, double resolution = 2, CancelToken? cancel = null)
+    {
+        LinesOptionsNative o = default;
+        Native.lp_lines_options_init(ref o);
+        if (region is { } r) (o.x0, o.y0, o.x1, o.y1) = (r.X0, r.Y0, r.X1, r.Y1);
+        o.resolution = resolution;
+        IntPtr l;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_lines(Handle, ref o, out l));
+        }
+        GC.KeepAlive(this);
+        return LeyendaPdf.ImageTextLines.Read(l);
+    }
+
+    /// <summary>
+    /// The regions of ink on the page told apart as handwritten or printed, top to bottom: for example the margin notes
+    /// and signatures on a scan. Drawn without annotations unless the page was loaded with them.
+    /// </summary>
+    /// <param name="resolution">Pixels per page unit looked at (2 = 144 dpi), at most 4096 pixels a side.</param>
+    /// <param name="allPages">Look at every page; false: only scanned pages are looked at (others have none).</param>
+    /// <param name="cancel">Stops the work early.</param>
+    /// <exception cref="LeyendaException">Options out of range (<see cref="Status.Argument"/>).</exception>
+    public IReadOnlyList<WritingRegion> Handwriting(double resolution = 2, bool allPages = false, CancelToken? cancel = null)
+    {
+        HandwritingOptionsNative o = default;
+        Native.lp_handwriting_options_init(ref o);
+        o.resolution = resolution;
+        o.all_pages = allPages ? 1 : 0;
+        IntPtr h;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_handwriting(Handle, ref o, out h));
+        }
+        GC.KeepAlive(this);
+        try
+        {
+            var list = new WritingRegion[Math.Max(0, Native.lp_handwriting_count(h))];
+            for (int i = 0; i < list.Length; ++i)
+            {
+                WritingRegionNative r = default;
+                Native.lp_writing_region_init(ref r);
+                LeyendaException.Check(Native.lp_handwriting_get(h, i, ref r));
+                list[i] = new WritingRegion(new PageRect(r.x0, r.y0, r.x1, r.y1), r.handwritten != 0, r.confidence);
+            }
+            return list;
+        }
+        finally
+        {
+            Native.lp_handwriting_close(h);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="PdfText.SnapInk"/> against the lines of text the page shows as drawn (<see cref="ImageTextLines"/>): for
+    /// scans without a text layer. <see cref="InkSnap.First"/> and <see cref="InkSnap.Count"/> are word indices of
+    /// <see cref="ImageTextLines"/> at the same resolution; the quads run from the lowest descender to the tallest letter
+    /// of the words covered.
+    /// </summary>
+    /// <param name="points">The stroke: x, y pairs in page units.</param>
+    /// <param name="options">How to match; null for the defaults.</param>
+    /// <param name="resolution">Pixels per page unit looked at (2 = 144 dpi).</param>
+    /// <param name="cancel">Stops the work early.</param>
+    public unsafe InkSnap? SnapInkToImageText(ReadOnlySpan<float> points, InkSnapOptions? options = null, double resolution = 2,
+                                              CancelToken? cancel = null)
+    {
+        LinesOptionsNative o = default;
+        Native.lp_lines_options_init(ref o);
+        o.resolution = resolution;
+        IntPtr l;
+        using (var c = new CancelRef(cancel))
+        {
+            o.cancel = c.Pointer;
+            LeyendaException.Check(Native.lp_page_lines(Handle, ref o, out l));
+        }
+        GC.KeepAlive(this);
+        try
+        {
+            return InkSnap.Run(points, options, (float* p, int n, ref InkSnapOptionsNative so, ref InkSnapNative s) =>
+                Native.lp_snap_ink_lines(l, p, n, ref so, ref s));
+        }
+        finally
+        {
+            Native.lp_lines_close(l);
+        }
     }
 
     /// <summary>Content that damage in the file kept from being read completely, from loading and from every render so
@@ -416,6 +555,40 @@ public sealed class PdfText : IDisposable
     {
         int n = Native.lp_text_word(Handle, index, out int first);
         return n > 0 ? (first, n) : null;
+    }
+
+    /// <summary>A hand-drawn underline, strike-through or highlight stroke, shaky or crooked, matched to the line of text
+    /// it targets and clipped to whole words (or characters); null when it is not drawn along one line, or two lines
+    /// could claim it about equally (keep the ink).</summary>
+    /// <param name="points">The stroke: x, y pairs in page units.</param>
+    /// <param name="options">How to match; null for the defaults.</param>
+    public unsafe InkSnap? SnapInk(ReadOnlySpan<float> points, InkSnapOptions? options = null) =>
+        InkSnap.Run(points, options, (float* p, int n, ref InkSnapOptionsNative o, ref InkSnapNative s) =>
+            Native.lp_snap_ink_text(Handle, p, n, ref o, ref s));
+
+    /// <summary>The characters whose centres lie inside <paramref name="polygon"/> (x, y pairs in page units, closed), as
+    /// runs.</summary>
+    public unsafe IReadOnlyList<(int Index, int Count)> Lasso(ReadOnlySpan<double> polygon)
+    {
+        if (polygon.Length % 2 != 0) throw new ArgumentException("The polygon needs x, y pairs.", nameof(polygon));
+        fixed (double* p = polygon)
+        {
+            int n = Native.lp_text_lasso(Handle, p, polygon.Length / 2, null, 0);
+            while (true)
+            {
+                if (n <= 0) return [];
+                var buf = new int[2 * n];
+                int again;
+                fixed (int* o = buf) again = Native.lp_text_lasso(Handle, p, polygon.Length / 2, o, n);
+                if (again <= n)
+                {
+                    var runs = new (int, int)[Math.Max(again, 0)];
+                    for (int i = 0; i < runs.Length; ++i) runs[i] = (buf[2 * i], buf[2 * i + 1]);
+                    return runs;
+                }
+                n = again;
+            }
+        }
     }
 
     /// <summary>Quads covering the characters [index, index + count): one per line, or one per piece of a line where

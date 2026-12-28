@@ -31,8 +31,8 @@ std::string toolsPdf() {
     b.add("<< /Title (Tool test) /Author (Leyenda) >>");                                               // 8
     b.add("<< /Type /Outlines /First 10 0 R /Last 10 0 R /Count 1 >>");                               // 9
     b.add("<< /Title (Gears) /Parent 9 0 R /Dest [5 0 R /Fit] >>");                                   // 10
-    // "crank" spans about x 128-155 at 10 pt Helvetica from x 20
-    b.add("<< /Type /Annot /Subtype /Highlight /Rect [120 115 160 132] /QuadPoints [120 132 160 132 120 115 160 115] "
+    // "crank" spans x 113.4-137.8 at 10 pt Helvetica from x 20
+    b.add("<< /Type /Annot /Subtype /Highlight /Rect [112 115 139 132] /QuadPoints [112 132 139 132 112 115 139 115] "
           "/Contents (Check this) /T (Ana) /C [1 1 0] >>");                                           // 11
     b.add("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /IRT 11 0 R /Contents (Done) /T (Ben) >>");  // 12
     b.trailerExtra = "/Info 8 0 R";
@@ -100,7 +100,9 @@ TEST_CASE("tools: calls") {
     r = d.call("search", "{\"query\":\"WIDGET\",\"match_case\":true}");
     CHECK(has(r, "\"count\":0"));
     r = d.call("page_layout", "{\"page\":1}");
-    CHECK(has(r, "\"blocks\"") && has(r, "\"heading\"") && has(r, "\"images\":[]"));
+    CHECK(has(r, "{\"page\":1,") && has(r, "\"blocks\"") && has(r, "\"heading\"") && has(r, "\"images\":[]"));
+    r = d.call("page_layout", "{\"page\":2}");
+    CHECK(has(r, "{\"page\":2,") && has(r, "Gears"));  // counted from 1, as the argument
     size_t png = 0;
     r = d.call("region_image", "{\"page\":1,\"bbox\":[0,100,300,200],\"width\":300}", &png);
     CHECK(has(r, "300 x 100 pixels") && png > 100);
@@ -121,6 +123,23 @@ TEST_CASE("tools: problems and failures") {
     CHECK(has(d.call("page_text", "{\"page\":1.5}"), "ERROR:"));
     CHECK(has(d.call("page_text", "{\"page\":\"1\"}"), "ERROR:"));
     CHECK(has(d.call("search", "{}"), "ERROR: Missing argument \"query\""));
+    // Required, typed and ordered arguments are checked, not taken by default.
+    CHECK(has(d.call("page_text", "{}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_text", "{\"page\":null}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_layout", nullptr), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("region_image", "{}"), "ERROR: Missing argument \"page\""));
+    CHECK(has(d.call("page_text", "{\"page\":2,\"last_page\":1}"), "ERROR: \"last_page\" (1) must not be before"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":\"html\"}"), "ERROR: \"format\" must be markdown or text"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":2}"), "ERROR: \"format\""));
+    CHECK(has(d.call("chunks", "{\"mode\":\"words\"}"), "ERROR: \"mode\" must be sections or blocks"));
+    CHECK(has(d.call("chunks", "{\"first_page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("annotations", "{\"page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("search", "{\"query\":\"x\",\"first_page\":2,\"last_page\":1}"), "ERROR:"));
+    CHECK(has(d.call("search", "{\"query\":12}"), "ERROR: \"query\" must be a string"));
+    CHECK(has(d.call("search", "{\"query\":\"\"}"), "ERROR: \"query\" must not be empty"));
+    CHECK(has(d.call("search", "{\"query\":\"\\u0000gear\"}"), "ERROR: \"query\" must not contain NUL"));
+    CHECK(has(d.call("page_text", "{\"page\":1,\"format\":\"text\"}"), "Widgets"));
+    CHECK(has(d.call("chunks", "{\"mode\":\"blocks\"}"), "\"chunks\""));
     CHECK(has(d.call("search", "{\"query\":\"x\",\"max_results\":1e300}"), "ERROR:"));
     CHECK(has(d.call("region_image", "{\"page\":1,\"bbox\":[1,2,3]}"), "ERROR:"));
     CHECK(has(d.call("region_image", "{\"page\":1,\"bbox\":[\"a\",2,3,4]}"), "ERROR:"));

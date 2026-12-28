@@ -82,6 +82,10 @@ typedef struct lp_context_options {
     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
     uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
+    int system_fonts;     /* 1: a font that is not embedded is drawn with the same font installed on the     */
+                          /* device when there is one (same name and style), before the substitutes in       */
+                          /* font_dir. 0 (default): substitutes only, the same output on every device.       */
+                          /* Installed fonts are found on Apple systems; elsewhere this changes nothing yet. */
 } lp_context_options;
 
 LP_API void lp_context_options_init(lp_context_options* options);
@@ -291,7 +295,8 @@ LP_API lp_status lp_document_viewer_prefs(lp_document* doc, lp_viewer_prefs* out
 
 typedef struct lp_page_box {
     uint32_t size;
-    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch                     */
+    double x0, y0, x1, y1; /* the crop box (or media box) in page units, 1/72 inch; each side at most
+                              1,440,000 (a larger box is taken as damaged and not used)              */
     int rotate;            /* 0, 90, 180 or 270, clockwise                                              */
 } lp_page_box;
 
@@ -321,7 +326,9 @@ typedef enum lp_repair_code {
     LP_REPAIR_PAGE_TREE = 10,       /* page tree nodes unreadable or repeated, or a page count that is wrong    */
     LP_REPAIR_STREAM_DATA = 11,     /* compressed stream data damaged or cut short: decoded up to the damage    */
     LP_REPAIR_ENCRYPTION = 12,      /* an unusable encryption dictionary, ignored                               */
-    LP_REPAIR_DUPLICATE_OBJECT = 13 /* an object found more than once while scanning: the last one is used      */
+    LP_REPAIR_DUPLICATE_OBJECT = 13, /* an object found more than once while scanning: the last one is used     */
+    LP_REPAIR_PAGE_BOX = 14         /* a page box ignored (not four numbers with an area: the inherited one or  */
+                                    /* US Letter), or a crop box outside the media box (the media box shown)     */
 } lp_repair_code;
 
 typedef struct lp_repair {
@@ -472,8 +479,12 @@ typedef struct lp_render_params {
 
 enum {
     LP_LOOK_NIGHT = 1,       /* lightness inverted, hue kept: dark page, light text                         */
-    LP_LOOK_COLOR_PANEL = 2  /* a colour e-paper panel: stronger colours, colour at half resolution,         */
+    LP_LOOK_COLOR_PANEL = 2, /* a colour e-paper panel: stronger colours, colour at half resolution,         */
                              /* levels per channel                                                         */
+    LP_LOOK_CLEAN_SCAN = 4   /* scanned pages as clean black and white: paper evened out, text lines drawn    */
+                             /* level (the page turned by up to 8 degrees about its centre, so that it no     */
+                             /* longer matches page units exactly: lp_page_scan_skew), specks removed;        */
+                             /* other pages unchanged. The same pixels in tiles as in one bitmap.             */
 };
 enum {
     LP_NIGHT_IMAGES_AUTO = 0,   /* scanned pages inverted whole, other images kept (default)                  */
@@ -506,6 +517,9 @@ LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double
 /* Draws the page into dst. Pixels outside the page's content keep the background. On LP_ERR_CANCELLED the
    bitmap is partly drawn. */
 LP_API lp_status lp_page_render(const lp_page* page, const lp_render_params* params, lp_bitmap* dst);
+/* The turn LP_LOOK_CLEAN_SCAN gives the page about its crop box's centre, in radians, anticlockwise in page units:
+   0 for pages that are not scans or whose lines already run level. Worked out on first use. */
+LP_API lp_status lp_page_scan_skew(const lp_page* page, double* radians);
 /* Draws the thumbnail image the file stores for a page (lp_document_thumbnail_size), scaled to fill dst, on
    white, without loading the page. LP_ERR_FORMAT when the page has none or it cannot be read. */
 LP_API lp_status lp_document_thumbnail(lp_document* doc, int index, lp_bitmap* dst);
@@ -657,6 +671,27 @@ LP_API void lp_content_box_options_init(lp_content_box_options* options);
    page draws apart from its background, the colour most common along the page's edge: white margins, white
    fills and the paper of a scan are left out. All 0 when the page shows nothing else. options may be NULL. */
 LP_API lp_status lp_page_content_box(const lp_page* page, const lp_content_box_options* options, double out[4]);
+
+/* Scans fitted to their content: on a scanned page, the box of what is printed or written on it, leaving out the
+   scanner's borders and whatever else touches the page's edge, punch holes, and the shadow of the spine (the paper
+   is evened out first); other pages as lp_page_content_box finds them. For the view to show as a crop
+   (lp_view_set_crops); the file does not change. */
+typedef struct lp_scan_crop_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit looked at; default 1.5; at most 4096 pixels a side            */
+    double min_size;    /* page units: rows and columns with less ink count as margin; default 2           */
+    double margin;      /* page units added around the content, within the crop box; default 12           */
+    lp_cancel* cancel;  /* optional                                                                     */
+} lp_scan_crop_options;
+
+LP_API void lp_scan_crop_options_init(lp_scan_crop_options* options);
+/* x0, y0, x1, y1 in page units; the whole crop box when the page shows nothing. options may be NULL. */
+LP_API lp_status lp_page_scan_crop(const lp_page* page, const lp_scan_crop_options* options, double out[4]);
+/* Uniform margins for the pages of a book: crops for 'count' pages from 'first' (4 doubles each into out), all of
+   the same size, the largest content plus the margins, each placed around its page's content with the tops
+   lined up, and kept within its crop box. Pages that show nothing get their whole crop box. */
+LP_API lp_status lp_document_scan_crops(lp_document* doc, int first, int count, const lp_scan_crop_options* options,
+                                        double* out);
 
 /* ---- visual diff ------------------------------------------------------------------------------------ */
 
@@ -873,6 +908,51 @@ typedef int (*lp_search_snippet_found)(void* user, int page, int match_index, in
 LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query, const lp_search_options* options,
                                              int first, int last, int context, lp_search_snippet_found found,
                                              void* user, lp_cancel* cancel);
+
+/* ---- text lines of images ---------------------------------------------------------------------------- */
+
+/* The lines and words of text a page shows as it is drawn, found from its shapes without recognising them:
+   for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
+   drawn (with the page's rotation), slanted by at most about 14 degrees. Deterministic. */
+typedef struct lp_lines lp_lines;
+
+typedef struct lp_lines_options {
+    uint32_t size;
+    double x0, y0, x1, y1; /* the region looked at, page units; all 0 (default) for the whole crop box      */
+    double resolution;     /* pixels per page unit looked at; default 2 (144 dpi); at most 4096 pixels a side*/
+    lp_cancel* cancel;     /* optional                                                                      */
+} lp_lines_options;
+
+typedef struct lp_line {
+    uint32_t size;
+    lp_quad quad;            /* the line's ink, its bottom along the lowest descender, turned with the line */
+    double x0, y0, x1, y1;   /* the box of its ink                                                          */
+    double bx0, by0, bx1, by1; /* the baseline, from where the line starts to where it ends               */
+    double x_height;         /* above the baseline                                                          */
+    int first_word, words;   /* lp_lines_get_word                                                           */
+} lp_line;
+
+typedef struct lp_line_word {
+    uint32_t size;
+    lp_quad quad;
+    double x0, y0, x1, y1;
+    int line;
+} lp_line_word;
+
+LP_API void lp_lines_options_init(lp_lines_options* options);
+/* Coordinates in page units. options may be NULL. out is closed with lp_lines_close. */
+LP_API lp_status lp_page_lines(const lp_page* page, const lp_lines_options* options, lp_lines** out);
+/* The same for grey pixels (0 black, 255 white), width x height, rows 'stride' bytes apart, top to bottom:
+   coordinates in pixels from the top left, y down, the quads' bottom edge the larger y. */
+LP_API lp_status lp_grey_lines(const uint8_t* grey, int width, int height, size_t stride, lp_lines** out);
+LP_API void lp_lines_close(lp_lines* lines);
+/* Lines top to bottom, then left to right; words line by line, left to right. */
+LP_API int lp_lines_count(const lp_lines* lines);
+LP_API int lp_lines_word_count(const lp_lines* lines);
+LP_API void lp_line_init(lp_line* line);
+LP_API void lp_line_word_init(lp_line_word* word);
+LP_API lp_status lp_lines_get(const lp_lines* lines, int index, lp_line* out);
+LP_API lp_status lp_lines_get_word(const lp_lines* lines, int index, lp_line_word* out);
 
 /* ---- navigation ------------------------------------------------------------------------------------- */
 
@@ -1122,6 +1202,62 @@ LP_API lp_status lp_document_set_ink_style(lp_document* doc, int page, const cha
 /* Removes an annotation, with its popup, from a page. */
 LP_API lp_status lp_document_delete_annot(lp_document* doc, int page, const char* id);
 
+/* Lasso selection. polygon: 'points' x, y pairs in page units, closed. An annotation is in when at least
+   'fraction' (0 < fraction <= 1; 0 or less: one half) of its points lie inside: an ink's stroke points, a line's
+   ends, a polygon's vertices, otherwise its rectangle's corners, edge middles and centre. Popups are left out.
+   Writes the first cap indices (lp_annots order) to out; returns how many are in. */
+LP_API int lp_annots_lasso(const lp_annots* annots, const double* polygon, int points, double fraction, int* out,
+                           int cap);
+/* Text inside the polygon: the characters whose centres lie inside, as runs of start, count pairs (two ints a
+   run, lp_text indices). Writes the first cap runs; returns how many there are. */
+LP_API int lp_text_lasso(const lp_text* text, const double* polygon, int points, int* runs, int cap);
+
+/* Moves, resizes or turns annotations by matrix m (page units to page units), one step for all of them. Ink is
+   drawn again from its moved points, its width scaled by the square root of the matrix's area scale; other kinds
+   keep their appearance, carried along by the matrix, and their geometry (/Rect, /QuadPoints, /L, /Vertices,
+   /CL) is moved with it. */
+LP_API lp_status lp_document_transform_annots(lp_document* doc, int page, const char* const* ids, int count,
+                                              const double m[6]);
+
+/* What lp_document_restyle_annots changes. */
+enum { LP_RESTYLE_COLOR = 1, LP_RESTYLE_WIDTH = 2, LP_RESTYLE_OPACITY = 4 };
+typedef struct lp_restyle {
+    uint32_t size;
+    uint32_t what;           /* LP_RESTYLE_* bits                                                            */
+    float color[3];          /* RGB 0..1                                                                     */
+    float width;             /* page units, > 0; pen pressure kept, relative to it                           */
+    float opacity;           /* 0..1                                                                         */
+} lp_restyle;
+
+LP_API void lp_restyle_init(lp_restyle* restyle);
+/* Recolours, changes the width or the opacity of ink annotations, one step for all of them; anything else among
+   ids: LP_ERR_UNSUPPORTED and nothing changes. */
+LP_API lp_status lp_document_restyle_annots(lp_document* doc, int page, const char* const* ids, int count,
+                                            const lp_restyle* restyle);
+
+/* Erasers. path: 'points' x, y pairs in page units, the eraser's track (one point for a tap). By stroke: the ink
+   strokes the track touches go, whole; by area: the parts of strokes within 'radius' of the track go, splitting
+   strokes. An ink annotation left without strokes is removed. One step for the whole track. */
+enum { LP_ERASE_STROKE = 0, LP_ERASE_AREA = 1 };
+enum {
+    LP_ERASE_HIGHLIGHTERS = 1, /* only highlighter ink (multiplied over the page)                                */
+    LP_ERASE_ANNOTS = 2        /* by stroke: also other annotations the track crosses (not form fields, links)    */
+};
+typedef struct lp_eraser {
+    uint32_t size;
+    int mode;                  /* LP_ERASE_STROKE or LP_ERASE_AREA                                              */
+    double radius;             /* page units; default 4                                                         */
+    uint32_t flags;            /* LP_ERASE_* bits                                                               */
+} lp_eraser;
+
+LP_API void lp_eraser_init(lp_eraser* eraser);
+/* changed (optional): how many annotations were changed or removed; 0 makes no step. */
+LP_API lp_status lp_document_erase(lp_document* doc, int page, const float* path, int points, const lp_eraser* eraser,
+                                   int* changed);
+/* Scribble-to-erase: 1 when a stroke looks like a scribble (drawn back and forth over something), so the app can
+   erase what it covers (lp_document_erase by stroke along it, with LP_ERASE_ANNOTS) instead of adding it. */
+LP_API int lp_stroke_is_scribble(const float* points, int count);
+
 /* Markup annotations other than ink, with their appearances. */
 enum {
     LP_MARKUP_HIGHLIGHT = 1, /* text markup: quads                                                         */
@@ -1183,6 +1319,140 @@ LP_API void lp_markup_init(lp_markup* markup, int kind);
    0. The text pointer is the library's or 'name': keep 'name' alive while the markup is used. */
 LP_API const char* lp_standard_stamp(int index);
 LP_API int lp_markup_init_stamp(lp_markup* markup, const char* name);
+
+/* Shapes from ink: hand-drawn strokes recognised as a line, an arrow, a rectangle, an ellipse, a polygon or a
+   polyline by geometric fitting (for example when the pen is held still at the end of a stroke), to be stored
+   as the markup lp_shape_markup gives. */
+enum {
+    LP_SHAPE_NONE = 0,
+    LP_SHAPE_LINE = 1,
+    LP_SHAPE_ARROW = 2,      /* a line with a head drawn at one end (or both)                                    */
+    LP_SHAPE_RECTANGLE = 3,  /* points: its 4 corners                                                            */
+    LP_SHAPE_ELLIPSE = 4,    /* points: 32 around it                                                             */
+    LP_SHAPE_POLYGON = 5,    /* closed, 3 to 8 corners                                                           */
+    LP_SHAPE_POLYLINE = 6    /* open, 3 to 8 vertices                                                            */
+};
+
+typedef struct lp_shape {
+    uint32_t size;
+    int kind;                /* LP_SHAPE_*                                                                       */
+    float points[64];        /* x, y pairs, page units: line ends (tail first), corners, vertices                */
+    int point_count;
+    double x0, y0, x1, y1;   /* a level rectangle or ellipse: its box; otherwise the points' box                */
+    int level;               /* a rectangle or ellipse with its sides along the page's axes (within 10 degrees) */
+    int arrow_start, arrow_end;
+    double error;            /* mean distance of the ink from the shape, as a fraction of its size              */
+} lp_shape;
+
+LP_API void lp_shape_init(lp_shape* shape);
+/* tolerance: how far the ink may stray, as a fraction of the shape's size; 0: 0.06. kind LP_SHAPE_NONE when
+   nothing fits (keep the ink). */
+LP_API lp_status lp_fit_shape(const lp_ink_stroke* strokes, int count, double tolerance, lp_shape* out);
+/* The markup that stores the shape (after lp_markup_init's defaults for its kind): a Line with an arrow end, a
+   Square or Circle when level, otherwise a Polygon or PolyLine. markup->points points into shape. */
+LP_API lp_status lp_shape_markup(const lp_shape* shape, lp_markup* markup);
+
+/* Handwritten notes made searchable: the text the app's recogniser read in an ink annotation, stored with it (as
+   its comment, /Contents, and each word's place in a private entry), and found by lp_annots_find. */
+typedef struct lp_ink_word {
+    uint32_t size;
+    const char* text;        /* UTF-8; copied when stored                                                    */
+    lp_quad quad;            /* where the word lies, page units, as lp_text gives quads                     */
+} lp_ink_word;
+
+LP_API void lp_ink_word_init(lp_ink_word* word);
+/* Stores the recognised words of an ink annotation, replacing earlier ones; count 0 takes them away. A comment
+   the annotation had that did not come from here is kept. One undo step. */
+LP_API lp_status lp_document_set_ink_text(lp_document* doc, int page, const char* id, const lp_ink_word* words,
+                                          int count);
+/* The recognised words of annotation 'index': writes the first cap to out (text valid while annots is open);
+   returns how many it has. */
+LP_API int lp_annots_ink_words(const lp_annots* annots, int index, lp_ink_word* out, int cap);
+
+typedef struct lp_ink_match {
+    uint32_t size;
+    int annot;               /* lp_annots index                                                              */
+    int first_word, word_count; /* the words it covers (lp_annots_ink_words)                                 */
+    lp_quad quad;            /* covering those words                                                          */
+} lp_ink_match;
+
+LP_API void lp_ink_match_init(lp_ink_match* match);
+/* Matches of query (UTF-8, as lp_text_find matches) in the handwritten notes of the page, in annotation and word
+   order: writes the first cap to out; returns how many there are. options may be NULL. */
+LP_API int lp_annots_find(const lp_annots* annots, const char* query, const lp_search_options* options,
+                          lp_ink_match* out, int cap);
+
+/* Handwriting on a page: regions of ink told apart as handwritten or printed (by how letters sit on a straight
+   baseline, how alike their heights are, letters joined into long strokes, ink colour, and ink lying outside any
+   printed line), for example the margin notes and signatures on a scan. Handwriting is never cleaned away nor
+   reflowed by the engine; this lists it. Drawn without annotations unless the page was loaded with them. */
+typedef struct lp_handwriting lp_handwriting;
+
+typedef struct lp_handwriting_options {
+    uint32_t size;
+    double resolution;       /* pixels per page unit looked at; default 2; at most 4096 pixels a side           */
+    lp_cancel* cancel;       /* optional                                                                     */
+    int all_pages;           /* 0: only scanned pages are looked at (others have none); 1: every page        */
+} lp_handwriting_options;
+
+typedef struct lp_writing_region {
+    uint32_t size;
+    double x0, y0, x1, y1;   /* page units                                                                   */
+    int handwritten;         /* 1: handwritten, 0: printed                                                   */
+    float confidence;        /* 0.5-1                                                                        */
+} lp_writing_region;
+
+LP_API void lp_handwriting_options_init(lp_handwriting_options* options);
+LP_API void lp_writing_region_init(lp_writing_region* region);
+/* options may be NULL. out is closed with lp_handwriting_close. */
+LP_API lp_status lp_page_handwriting(const lp_page* page, const lp_handwriting_options* options, lp_handwriting** out);
+LP_API void lp_handwriting_close(lp_handwriting* regions);
+/* Regions top to bottom. */
+LP_API int lp_handwriting_count(const lp_handwriting* regions);
+LP_API lp_status lp_handwriting_get(const lp_handwriting* regions, int index, lp_writing_region* out);
+
+/* Ink that fits the text: a hand-drawn underline, strike-through or highlight stroke, shaky or crooked, matched to
+   the line of text it targets, clipped to whole words and given as a text markup (Underline, StrikeOut, Squiggly
+   for a wavy line, Highlight) with quads under the glyphs. A stroke that is not drawn along one line, or that two
+   lines could claim about equally, gives kind 0: keep it as ink. Deterministic. */
+enum { LP_INK_SNAP_PEN = 0, LP_INK_SNAP_HIGHLIGHTER = 1 };
+
+typedef struct lp_ink_snap_options {
+    uint32_t size;
+    int tool;                /* LP_INK_SNAP_PEN (underlines and strikes) or LP_INK_SNAP_HIGHLIGHTER (covers)            */
+    double width;            /* the pen's width, page units; a pen as wide as half the letters highlights      */
+    double max_angle;        /* degrees between the stroke and the line; default 10                             */
+    int by_char;             /* clip to characters (text) rather than whole words; default 0                    */
+} lp_ink_snap_options;
+
+typedef struct lp_ink_snap {
+    uint32_t size;
+    int kind;                /* LP_MARKUP_UNDERLINE, _STRIKEOUT, _SQUIGGLY or _HIGHLIGHT; 0: keep the ink       */
+    int first, count;        /* lp_snap_ink_text: the characters (lp_text indices); lp_snap_ink_lines: the words */
+    lp_quad quads[16];       /* for lp_markup.quads: one per line, or per piece of a line mixing directions     */
+    int quad_count;
+    double margin;           /* how clearly the line won over the next reading, 0..1                            */
+} lp_ink_snap;
+
+LP_API void lp_ink_snap_options_init(lp_ink_snap_options* options);
+LP_API void lp_ink_snap_init(lp_ink_snap* snap);
+/* A stroke ('points' x, y pairs in page units) against the page's text. options may be NULL. */
+LP_API lp_status lp_snap_ink_text(const lp_text* text, const float* points, int count,
+                                  const lp_ink_snap_options* options, lp_ink_snap* out);
+/* The same against the lines of an image of text (lp_page_lines; scans without a text layer): the quads run from
+   the lowest descender to the tallest letter of the words covered. */
+LP_API lp_status lp_snap_ink_lines(const lp_lines* lines, const float* points, int count,
+                                   const lp_ink_snap_options* options, lp_ink_snap* out);
+/* Replaces ink annotation ink_id with the markup of snap (the ink's colour and opacity; a highlight multiplied
+   over the page), in its place among the page's annotations; the ink is kept inside it so the snap can be undone.
+   The markup's id is written to 'id'. One undo step. */
+LP_API lp_status lp_document_snap_ink(lp_document* doc, int page, const char* ink_id, const lp_ink_snap* snap,
+                                      char* id, size_t cap);
+/* Turns a markup made by lp_document_snap_ink back into the ink it came from, whose id (the one it had) is
+   written to ink_id. LP_ERR_ARGUMENT when the markup did not come from ink. One undo step. */
+LP_API lp_status lp_document_unsnap_ink(lp_document* doc, int page, const char* id, char* ink_id, size_t cap);
+/* 1 when annotation 'index' is a markup made from ink by lp_document_snap_ink. */
+LP_API int lp_annots_snapped(const lp_annots* annots, int index);
 
 /* Images and stickers: a stamp annotation showing an image over its rectangle (stretched to it). The image is
    RGBA pixels (straight alpha; transparent pixels show the page: stickers) or a JPEG file's bytes, kept as they
@@ -1313,6 +1583,98 @@ LP_API lp_status lp_document_page_margins(lp_document* doc, int page, double mar
    was opened from, with its edits unsaved there. */
 LP_API lp_status lp_document_save_copy(lp_document* doc, const char* path, uint32_t flags);
 
+/* Clean black and white baked into a new file: scanned pages (those LP_LOOK_CLEAN_SCAN changes) become pages of
+   their size as shown, each one image of 1 bit per pixel drawn as that look draws it (straightened); other pages
+   are copied as lp_document_insert_pages copies them. The outline, form fields, logical structure and the
+   scanned pages' text layers (OCR) are left out. Drawn in strips: memory stays bounded whatever the page size.
+   options may be NULL. Needs the document's permission to copy its content. */
+typedef struct lp_clean_scan_options {
+    uint32_t size;
+    double resolution;  /* pixels per page unit of the images; default 300 dpi (4.1667); at most 600 dpi   */
+    lp_cancel* cancel;  /* optional                                                                     */
+} lp_clean_scan_options;
+
+LP_API void lp_clean_scan_options_init(lp_clean_scan_options* options);
+LP_API lp_status lp_document_save_clean_scans(lp_document* doc, const char* path, const lp_clean_scan_options* options);
+
+/* ---- OCR: an invisible text layer on scanned pages --------------------------------------------------------- */
+
+/* The engine draws each page, hands the image to a recogniser the app provides (for example the system's), and
+   writes the words it finds as invisible text over the page: search, selection, copy and text extraction then
+   work as on any page. The layer carries its provenance (recogniser, version, languages, date) and is replaced
+   when the page is recognised again. Each page is one step lp_document_undo takes back; lp_document_save writes
+   it as an incremental update. */
+
+/* A word found in the image: its text and where it lies, in image pixels (y down). */
+typedef struct lp_ocr_word {
+    uint32_t size;
+    const char* text;      /* UTF-8; copied                                                                    */
+    double quad[8];        /* corners along the text's direction: top left, top right, bottom right, bottom left */
+    float confidence;      /* 0-1; < 0 when the recogniser does not say                                       */
+} lp_ocr_word;
+
+LP_API void lp_ocr_word_init(lp_ocr_word* word);
+
+/* Where the recogniser puts what it finds, valid during the recognise call only. */
+typedef struct lp_ocr_sink lp_ocr_sink;
+LP_API lp_status lp_ocr_sink_add_word(lp_ocr_sink* sink, const lp_ocr_word* word);
+
+/* image: RGBA8, rows top to bottom, valid during the call; languages: as lp_ocr_options gave them (may be NULL).
+   Return LP_OK, LP_ERR_CANCELLED when cancel fired, or another status to stop with that error. Called on the
+   thread that called lp_document_ocr, one page after another. */
+typedef lp_status (*lp_ocr_recognise)(void* user, const lp_bitmap* image, const char* languages, lp_ocr_sink* sink,
+                                       lp_cancel* cancel);
+
+typedef struct lp_ocr_provider {
+    uint32_t size;
+    const char* name;           /* recorded with the layer, for example "Apple Vision"; required          */
+    const char* version;        /* optional                                                             */
+    int deterministic;          /* 1 when the same image always gives the same words; recorded            */
+    lp_ocr_recognise recognise; /* required                                                             */
+    void* user;
+} lp_ocr_provider;
+
+LP_API void lp_ocr_provider_init(lp_ocr_provider* provider);
+
+enum {
+    LP_OCR_SCANS = 0,       /* scanned pages without text of their own, and pages recognised before (default) */
+    LP_OCR_NO_TEXT = 1,     /* any page without text of its own                                              */
+    LP_OCR_ALL = 2          /* every page                                                                    */
+};
+
+typedef struct lp_ocr_options {
+    uint32_t size;
+    double resolution;      /* pixels per page unit of the image; default 300/72; 72/72 to 600/72              */
+    const char* languages;  /* passed to the recogniser, for example "es,en"; optional                       */
+    int pages;              /* LP_OCR_SCANS, LP_OCR_NO_TEXT or LP_OCR_ALL                                   */
+    int clean;              /* 1 (default): the image in the clean scan look, black and white and level      */
+    float min_confidence;   /* words below are left out; default 0                                          */
+    lp_cancel* cancel;      /* optional; pages done stay done                                                */
+} lp_ocr_options;
+
+LP_API void lp_ocr_options_init(lp_ocr_options* options);
+/* Recognises 'count' pages from 'first'; options may be NULL. done (optional): the pages that got a layer. */
+LP_API lp_status lp_document_ocr(lp_document* doc, int first, int count, const lp_ocr_provider* provider,
+                                 const lp_ocr_options* options, int* done);
+
+/* The provenance of a page's text layer, when it has one from lp_document_ocr. */
+typedef struct lp_ocr_info {
+    uint32_t size;
+    int present;            /* 0: the page has no such layer, the rest is empty                              */
+    char provider[64];
+    char version[32];
+    char languages[32];
+    char date[32];          /* PDF date                                                                      */
+    int deterministic;
+    int words;
+} lp_ocr_info;
+
+LP_API void lp_ocr_info_init(lp_ocr_info* info);
+/* The page's layer, if any (info->present). */
+LP_API lp_status lp_document_ocr_info(lp_document* doc, int page, lp_ocr_info* info);
+/* Removes the page's text layer, one undo step; nothing when it has none. */
+LP_API lp_status lp_document_remove_ocr(lp_document* doc, int page);
+
 /* Files attached to the document itself. */
 typedef struct lp_attachments lp_attachments;
 
@@ -1324,6 +1686,8 @@ typedef struct lp_attachment {
     const char* created;
     const char* modified;
     int64_t file_size;     /* as declared; -1 when not given                                              */
+    int locked;            /* the file is encrypted and its password not given yet: see
+                              lp_document_unlock_attachments                                               */
 } lp_attachment;
 
 LP_API lp_status lp_document_attachments(lp_document* doc, lp_attachments** out);
@@ -1333,6 +1697,12 @@ LP_API void lp_attachment_init(lp_attachment* attachment);
 LP_API lp_status lp_attachments_get(const lp_attachments* attachments, int index, lp_attachment* out);
 /* Like lp_annots_file. */
 LP_API int64_t lp_attachments_data(const lp_attachments* attachments, int index, void* buf, size_t cap);
+/* A document may encrypt only its attached files: it opens without a password, and its attachments (and file
+   attachment annotations) cannot be read until their password, user or owner, is given here. LP_OK when it is
+   right or nothing is locked, LP_ERR_PASSWORD when it is wrong. lp_document_attachments_locked tells whether
+   they are locked. */
+LP_API lp_status lp_document_unlock_attachments(lp_document* doc, const char* password);
+LP_API int lp_document_attachments_locked(lp_document* doc);
 
 /* ---- fonts ------------------------------------------------------------------------------------------ */
 
@@ -1362,13 +1732,16 @@ typedef struct lp_font {
     lp_font_type type;
     int composite;            /* a Type0 font                                                                */
     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"; */
+    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "texgyreheros-bold"  */
+                              /* (or an installed font's PostScript name, e.g. "Arial-BoldMT");             */
                               /* "" when embedded                                                            */
     int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
                               /* text is not drawn                                                           */
     const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
                               /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
     int page;                 /* the first page that refers to it; -1 when only the form's default resources */
+    int substitute_installed; /* substitute names a font installed on the device (system_fonts), not one    */
+                              /* from font_dir                                                               */
 } lp_font;
 
 /* Reads the resources of every page, without loading the pages: run it on a worker. LP_ERR_CANCELLED when
@@ -1751,6 +2124,11 @@ LP_API void lp_view_destroy(lp_view* view);
    arranged (lp_document_arrange_pages), the next lp_view_update takes the new page count: lay the pages out
    again. */
 LP_API lp_status lp_view_set_layout(lp_view* view, const double* rects, int count);
+/* Pages shown cropped: page i shows the region boxes[4i .. 4i+3] (x0, y0, x1, y1 in page units, for example from
+   lp_document_scan_crops) stretched to its layout rectangle, which should have the region's proportions; a region
+   of zeros, and pages from count on, show their whole crop box. The tiles of pages whose region changed are
+   evicted. */
+LP_API lp_status lp_view_set_crops(lp_view* view, const double* boxes, int count);
 /* How pages are drawn: background, thin_lines, layers, look, paper, text_darken, contrast, levels, dither
    (matrix, threads, cancel and dither_x/y are the view's), checked as lp_page_render checks them. Previews
    draw lines thinner than a pixel by coverage whatever thin_lines asks, since they are shown enlarged. A change

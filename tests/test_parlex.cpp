@@ -50,7 +50,7 @@ std::string contents(int part) {
                      std::to_string(x) + " 260 l S [] 0 d\n";
                 break;
             case 5:
-                s += "true false null pop 1.5e2 -.5 +3 --4 0.0 0 0 m 1 1 l h\n";  // long tokens, odd numbers
+                s += "true false null pop 1.5e2 -.5 +3 --4 0.0 0 0 m 1 1 l 2 2.5.5 l 7 3l 4 l h\n";  // long tokens, odd numbers
                 break;
             case 6:
                 s += ") ] } { 0 g " + std::to_string(x) + " 5 3 3 re f\n";  // stray delimiters

@@ -10,51 +10,8 @@ namespace {
 #include "color/cmyk_table.inc"
 #include "color/cmyk_inverse.inc"
 
-constexpr int kN = CmykGrid::kN;
-constexpr int kStride[4] = {kN * kN * kN * 3, kN * kN * 3, kN * 3, 3};  // C, M, Y, K
 
 }  // namespace
-
-// Per input byte: offset of its grid cell along one axis (in cells) and the position inside it (0..256).
-struct AxisTable {
-    uint8_t cell[256];
-    uint16_t frac[256];
-    AxisTable() {
-        for (int v = 0; v < 256; ++v) {
-            int t = v * 16, c = t / 255, f = t % 255;
-            if (c == 16) { c = 15; f = 255; }
-            cell[v] = uint8_t(c);
-            frac[v] = uint16_t((f * 256 + 127) / 255);
-        }
-    }
-};
-const AxisTable kAxis;
-
-uint32_t CmykGrid::toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const {
-    auto node = [this](int off) { return g_ + off; };
-    c = std::min(c, 255u); m = std::min(m, 255u); y = std::min(y, 255u); k = std::min(k, 255u);
-    const int base = kAxis.cell[c] * kStride[0] + kAxis.cell[m] * kStride[1] + kAxis.cell[y] * kStride[2] + kAxis.cell[k] * kStride[3];
-    // (fraction << 8 | axis): sorting the packed keys sorts by fraction and keeps the axis.
-    int key[4] = {kAxis.frac[c] << 8 | 0, kAxis.frac[m] << 8 | 1, kAxis.frac[y] << 8 | 2, kAxis.frac[k] << 8 | 3};
-    auto cs = [&](int a, int b) { if (key[a] < key[b]) std::swap(key[a], key[b]); };
-    cs(0, 1); cs(2, 3); cs(0, 2); cs(1, 3); cs(1, 2);  // descending
-    // Simplex (Kuhn) interpolation: walk the axes by decreasing fraction.
-    const uint8_t* p = node(base);
-    int acc0 = p[0] << 8, acc1 = p[1] << 8, acc2 = p[2] << 8;
-    int off = base;
-    for (int i = 0; i < 4; ++i) {
-        const int f = key[i] >> 8;
-        if (f == 0) break;
-        const uint8_t* q0 = node(off);
-        off += kStride[key[i] & 3];
-        const uint8_t* q1 = node(off);
-        acc0 += (int(q1[0]) - int(q0[0])) * f;
-        acc1 += (int(q1[1]) - int(q0[1])) * f;
-        acc2 += (int(q1[2]) - int(q0[2])) * f;
-    }
-    auto px = [](int a) { return uint32_t(std::clamp((a + 128) >> 8, 0, 255)); };
-    return 0xff000000u | px(acc2) << 16 | px(acc1) << 8 | px(acc0);
-}
 
 uint32_t CmykGrid::toRGBAf(float c, float m, float y, float k) const {
     auto q = [](float v) { return uint32_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f); };
@@ -81,9 +38,20 @@ std::shared_ptr<CmykGrid> CmykGrid::fromFunction(const std::function<void(const 
 }
 
 std::shared_ptr<CmykGrid> CmykGrid::fromBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn) {
+    std::vector<uint8_t> nodes(kBytes);
+    fillBatch(fn, nodes.data());
+    return std::make_shared<CmykGrid>(std::move(nodes));
+}
+
+std::shared_ptr<CmykGrid> CmykGrid::deferred(std::function<bool(uint8_t*)> build) {
+    std::shared_ptr<CmykGrid> g(new CmykGrid());
+    g->build_ = std::move(build);
+    return g;
+}
+
+void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes) {
     const size_t n = kBytes / 3;
     std::vector<uint16_t> in(n * 4);
-    std::vector<uint8_t> nodes(kBytes);
     size_t o = 0;
     auto b = [](int i) { return uint16_t((i * 65535 + 8) / 16); };
     for (int c = 0; c < kN; ++c)
@@ -92,8 +60,7 @@ std::shared_ptr<CmykGrid> CmykGrid::fromBatch(const std::function<void(const uin
                 for (int k = 0; k < kN; ++k, o += 4) {
                     in[o] = b(c); in[o + 1] = b(m); in[o + 2] = b(y); in[o + 3] = b(k);
                 }
-    fn(in.data(), nodes.data(), n);
-    return std::make_shared<CmykGrid>(std::move(nodes));
+    fn(in.data(), nodes, n);
 }
 
 std::shared_ptr<CmykGrid> CmykGrid::naive() {
@@ -173,32 +140,73 @@ void solveInks(const CmykGrid& g, const float* want0, float* best) {
 }
 }  // namespace
 
-void CmykGrid::buildInverse() const {
-    inv_.resize(size_t(kInvN) * kInvN * kInvN * 4);
-    if (g_ == kCmykGrid) {  // the built-in table: its inverse is built in too
-        for (size_t i = 0; i < inv_.size(); ++i) inv_[i] = float(kCmykInverse[i]) / 255.f;
-        inv8_.assign(kCmykInverse, kCmykInverse + inv_.size());
+const CmykGrid::Inverse& CmykGrid::inverse(int intent) const {
+    const int i = invFn_ ? std::clamp(intent, 0, 3) : 1;
+    Inverse& v = inv_[i];
+    std::call_once(v.once, [&] {
+        if (invFn_) buildInverse(v, i);
+        else buildInverse(v);
+    });
+    return v;
+}
+
+// A profile's inverse bends sharply near the edge of its gamut: finer than the solved one.
+constexpr int kProfileInvN = 33;
+
+void CmykGrid::buildInverse(Inverse& to, int intent) const {
+    const int N = kProfileInvN;
+    to.n = N;
+    const size_t nodes = size_t(N) * N * N;
+    std::vector<uint16_t> in(nodes * 3), out(nodes * 4);
+    size_t q = 0;
+    for (int i = 0; i < N; ++i)
+        for (int j = 0; j < N; ++j)
+            for (int l = 0; l < N; ++l) {
+                in[q++] = uint16_t(i * 65535 / (N - 1));
+                in[q++] = uint16_t(j * 65535 / (N - 1));
+                in[q++] = uint16_t(l * 65535 / (N - 1));
+            }
+    invFn_(intent, in.data(), out.data(), nodes);
+    to.f.resize(out.size());
+    to.b.resize(out.size());
+    for (size_t k = 0; k < out.size(); ++k) {
+        to.f[k] = float(out[k]) / 65535.f;
+        to.b[k] = uint8_t((uint32_t(out[k]) * 255 + 32767) / 65535);
+    }
+}
+
+void CmykGrid::buildInverse(Inverse& to) const {
+    to.n = kInvN;
+    std::vector<float>& f = to.f;
+    std::vector<uint8_t>& f8 = to.b;
+    f.resize(size_t(kInvN) * kInvN * kInvN * 4);
+    if (nodes() == kCmykGrid) {  // the built-in table: its inverse is built in too
+        for (size_t i = 0; i < f.size(); ++i) f[i] = float(kCmykInverse[i]) / 255.f;
+        f8.assign(kCmykInverse, kCmykInverse + f.size());
         return;
     }
-    float* o = inv_.data();
+    float* o = f.data();
     for (int i = 0; i < kInvN; ++i)
         for (int j = 0; j < kInvN; ++j)
             for (int l = 0; l < kInvN; ++l, o += 4) {
                 const float want[3] = {float(i) * 255.f / (kInvN - 1), float(j) * 255.f / (kInvN - 1), float(l) * 255.f / (kInvN - 1)};
                 solveInks(*this, want, o);
             }
-    inv8_.resize(inv_.size());
-    for (size_t i = 0; i < inv_.size(); ++i) inv8_[i] = uint8_t(std::lround(std::clamp(inv_[i], 0.f, 1.f) * 255.f));
+    f8.resize(f.size());
+    for (size_t i = 0; i < f.size(); ++i) f8[i] = uint8_t(std::lround(std::clamp(f[i], 0.f, 1.f) * 255.f));
 }
 
-void CmykGrid::fromRGB(float r, float g, float b, float* cmyk) const {
-    std::call_once(invOnce_, [this] { buildInverse(); });
+void CmykGrid::fromRGB(float r, float g, float b, float* cmyk, int intent) const {
+    const Inverse& inv = inverse(intent);
+    const std::vector<float>& tab = inv.f;
+    const int N = inv.n;
     // Trilinear between the eight nodes around the colour.
-    float t[3] = {std::clamp(r, 0.f, 1.f) * (kInvN - 1), std::clamp(g, 0.f, 1.f) * (kInvN - 1), std::clamp(b, 0.f, 1.f) * (kInvN - 1)};
+    float t[3] = {std::clamp(r, 0.f, 1.f) * float(N - 1), std::clamp(g, 0.f, 1.f) * float(N - 1),
+                  std::clamp(b, 0.f, 1.f) * float(N - 1)};
     int c0[3];
     float f[3];
     for (int i = 0; i < 3; ++i) {
-        c0[i] = std::min(int(t[i]), kInvN - 2);
+        c0[i] = std::min(int(t[i]), N - 2);
         f[i] = t[i] - float(c0[i]);
     }
     std::fill(cmyk, cmyk + 4, 0.f);
@@ -208,25 +216,27 @@ void CmykGrid::fromRGB(float r, float g, float b, float* cmyk) const {
         for (int i = 0; i < 3; ++i) {
             const int bit = corner >> (2 - i) & 1;
             w *= bit ? f[i] : 1 - f[i];
-            idx = idx * kInvN + size_t(c0[i] + bit);
+            idx = idx * size_t(N) + size_t(c0[i] + bit);
         }
         if (w == 0) continue;
-        const float* n = inv_.data() + idx * 4;
+        const float* n = tab.data() + idx * 4;
         for (int k = 0; k < 4; ++k) cmyk[k] += w * n[k];
     }
 }
 
-uint32_t CmykGrid::inkFromRGB(uint32_t rgba, int ink) const {
-    std::call_once(invOnce_, [this] { buildInverse(); });
-    // Trilinear in fixed point: 16 cells per axis, 8 bits of position inside each.
+uint32_t CmykGrid::inkFromRGB(uint32_t rgba, int ink, int intent) const {
+    const Inverse& inv = inverse(intent);
+    const std::vector<uint8_t>& tab = inv.b;
+    const int N = inv.n;
+    // Trilinear in fixed point: N - 1 cells per axis, 8 bits of position inside each.
     int c0[3], f[3];
     for (int i = 0; i < 3; ++i) {
-        const int t = int(rgba >> (8 * i) & 0xff) * 16 * 256 / 255;  // 0 .. 4096
-        c0[i] = std::min(t >> 8, kInvN - 2);
+        const int t = int(rgba >> (8 * i) & 0xff) * (N - 1) * 256 / 255;
+        c0[i] = std::min(t >> 8, N - 2);
         f[i] = t - c0[i] * 256;
     }
-    const uint8_t* n = inv8_.data() + ((size_t(c0[0]) * kInvN + size_t(c0[1])) * kInvN + size_t(c0[2])) * 4 + size_t(ink);
-    constexpr size_t sB = 4, sG = kInvN * 4, sR = kInvN * kInvN * 4;
+    const size_t sB = 4, sG = size_t(N) * 4, sR = size_t(N) * size_t(N) * 4;
+    const uint8_t* n = tab.data() + (size_t(c0[0]) * sR + size_t(c0[1]) * sG + size_t(c0[2]) * sB) + size_t(ink);
     auto lerp = [](int a, int b, int t) { return a * 256 + (b - a) * t; };  // x256
     const int g0 = lerp(n[0], n[sB], f[2]), g1 = lerp(n[sG], n[sG + sB], f[2]);
     const int g2 = lerp(n[sR], n[sR + sB], f[2]), g3 = lerp(n[sR + sG], n[sR + sG + sB], f[2]);

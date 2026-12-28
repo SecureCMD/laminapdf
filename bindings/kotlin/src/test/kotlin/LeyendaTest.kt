@@ -22,16 +22,25 @@ import com.securecmd.leyendapdf.FormField
 import com.securecmd.leyendapdf.FreeTextAlignment
 import com.securecmd.leyendapdf.FreeTextIntent
 import com.securecmd.leyendapdf.ImageSize
+import com.securecmd.leyendapdf.ImageTextLines
+import com.securecmd.leyendapdf.OcrPages
+import com.securecmd.leyendapdf.OcrWord
+import com.securecmd.leyendapdf.TextRecognizer
 import com.securecmd.leyendapdf.DiffKind
 import com.securecmd.leyendapdf.DiffOptions
 import com.securecmd.leyendapdf.DisplayProfile
+import com.securecmd.leyendapdf.EraseMode
 import com.securecmd.leyendapdf.MeasureKind
 import com.securecmd.leyendapdf.Overprint
 import com.securecmd.leyendapdf.PageObject
 import com.securecmd.leyendapdf.SnapPoint
 import com.securecmd.leyendapdf.InkBlend
+import com.securecmd.leyendapdf.InkShape
+import com.securecmd.leyendapdf.InkShapeKind
+import com.securecmd.leyendapdf.InkSnap
 import com.securecmd.leyendapdf.InkStroke
 import com.securecmd.leyendapdf.InkStyle
+import com.securecmd.leyendapdf.InkWord
 import com.securecmd.leyendapdf.LeyendaException
 import com.securecmd.leyendapdf.LeyendaPdf
 import com.securecmd.leyendapdf.Layers
@@ -1297,6 +1306,56 @@ private fun testImages(ctx: Context) {
     ctx.open(samplePdf()).use { doc -> doc.loadPage(0).use { check(it.images().isEmpty(), "no images") } }
 }
 
+private fun testOcr(ctx: Context) {
+    fun word(text: String, x0: Double, x1: Double) = OcrWord(text, Quad(x0, 10.0, x1, 10.0, x1, 25.0, x0, 25.0), 0.9f)
+    var seen = ""
+    val fake = TextRecognizer { image, languages, _ ->
+        seen = "${image.width}x${image.height} ${image.pixels.size} $languages"
+        listOf(word("Zebra", 10.0, 60.0), word("Quokka", 70.0, 130.0))
+    }
+    ctx.open(samplePdf()).use { doc ->
+        val b = doc.pageBox(0)
+        check(doc.ocrInfo(0) == null, "no OCR layer at first")
+        val done = doc.ocr(0, 1, fake, "Fake", "1.0", resolution = 1.0, languages = "en", pages = OcrPages.ALL)
+        val w = Math.ceil(b.width).toInt()
+        check(done == 1 && seen.startsWith("${w}x") && seen.endsWith(" en"), "OCR done $done, image $seen")
+        doc.loadPage(0).use { page ->
+            page.text().use { t -> check(t.string().contains("Zebra") && t.string().contains("Quokka"), "OCR text") }
+        }
+        val info = doc.ocrInfo(0)
+        check(info != null && info.provider == "Fake" && info.version == "1.0" && info.words == 2 &&
+            info.languages == "en" && !info.deterministic, "OCR info $info")
+        doc.removeOcr(0)
+        check(doc.ocrInfo(0) == null, "OCR layer removed")
+
+        expectThrows<ArithmeticException>("OCR: recogniser throws") {
+            doc.ocr(0, 1, { _, _, _ -> throw ArithmeticException("no") }, "Fake", resolution = 1.0, pages = OcrPages.ALL)
+        }
+        expectStatus(Status.UNSUPPORTED, "OCR: recogniser fails") {
+            doc.ocr(0, 1, { _, _, _ -> throw LeyendaException(Status.UNSUPPORTED, "no") }, "Fake", resolution = 1.0,
+                pages = OcrPages.ALL)
+        }
+        check(doc.ocrInfo(0) == null, "no OCR layer after failures")
+        expectStatus(Status.ARGUMENT, "OCR: no name") { doc.ocr(0, 1, fake, "", pages = OcrPages.ALL) }
+    }
+}
+
+private fun testScanCrop(ctx: Context) {
+    ctx.open(samplePdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.box
+            val c = page.scanCrop()
+            check(c.x1 > c.x0 && c.y1 > c.y0 && c.x0 >= b.x0 && c.y0 >= b.y0 && c.x1 <= b.x1 && c.y1 <= b.y1,
+                "scan crop $c in $b")
+            expectStatus(Status.ARGUMENT, "scan crop: negative margin") { page.scanCrop(margin = -1.0) }
+        }
+        val crops = doc.scanCrops(0, 1)
+        check(crops.size == 1 && crops[0].x1 > crops[0].x0 && crops[0].y1 > crops[0].y0, "scan crops $crops")
+        expectStatus(Status.ARGUMENT, "scan crops: none") { doc.scanCrops(0, 0) }
+        expectStatus(Status.ARGUMENT, "scan crops: out of range") { doc.scanCrops(0, doc.pageCount + 1) }
+    }
+}
+
 private fun testContentBox(ctx: Context) {
     val bytes = pages(listOf("0.93 0.88 0.72 rg 0 0 600 800 re f 0 g 100 200 50 60 re f", "0.9 g 0 0 600 800 re f"), "")
     ctx.open(bytes).use { doc ->
@@ -1333,6 +1392,80 @@ private fun testDiff(ctx: Context) {
             }
         }
     }
+}
+
+private fun testHandwriting(ctx: Context) {
+    // joined-up writing: words of loops (a prolate cycloid) whose heights and baseline wander
+    var seed = 7
+    fun rnd(): Double {
+        seed = seed * 1103515245 + 12345
+        return ((seed ushr 16) and 0x7fff) / 32767.0
+    }
+    val cursive = StringBuilder("0.1 0.2 0.7 RG 1 w 1 J 1 j ")
+    var x = 40.0
+    for (w in 0 until 5) {
+        val loops = 3 + (rnd() * 4).toInt()
+        val drift = (rnd() - 0.5) * 3
+        for (i in 0..loops * 16) {
+            val t = i * 2 * Math.PI / 16
+            val h = 5 + 3 * Math.sin(t * 0.37 + w) + 2 * rnd()
+            cursive.append(String.format(java.util.Locale.ROOT, if (i == 0) "%.2f %.2f m " else "%.2f %.2f l ",
+                x + 1.1 * t - 2.2 * Math.sin(t), 150 + drift * t / (loops * 6.28) + h * 0.5 * (1 - Math.cos(t))))
+        }
+        cursive.append("S ")
+        x += 1.1 * loops * 6.28 + 9
+    }
+    // print in a Type 3 font of stroked letter shapes (drawn without substitute fonts)
+    val lower = "abcdefghijklmnopqrstuvwxyz".map { if (it in "bdfhklt") "/t" else "/x" }.joinToString(" ")
+    val font = "/F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] " +
+        "/CharProcs << /x 5 0 R /t 6 0 R /sp 7 0 R >> /Encoding << /Type /Encoding /Differences [32 /sp 65 " +
+        List(26) { "/t" }.joinToString(" ") + " 97 $lower] >> /FirstChar 32 /LastChar 122 " +
+        "/Widths [${(32..122).joinToString(" ") { if (it == 32) "280" else "560" }}] >>"
+    val glyphs = listOf<Any>(
+        stream("", "560 0 0 0 480 520 d1 60 0 70 520 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        stream("", "560 0 0 0 480 720 d1 60 0 70 720 re f 350 0 70 520 re f 60 450 360 70 re f"),
+        stream("", "280 0 d0"),
+    )
+    val text = "BT /F1 12 Tf 40 250 Td (The quick brown fox jumps) Tj 0 -20 Td (over the lazy dog again) Tj " +
+        "0 -20 Td (and runs into the woods) Tj ET"
+    ctx.open(pages(listOf("$text $cursive"), "/Font << $font >>", glyphs)).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.handwriting().isEmpty(), "handwriting: none on a page that is not a scan")
+            val r = page.handwriting(resolution = 3.0, allPages = true)
+            check(r.any { !it.handwritten && Math.abs((it.rect.y0 + it.rect.y1) / 2 - 254) < 6 }, "print found: $r")
+            // the printed rows span y 208 to 262
+            check(r.none { it.handwritten && it.rect.y1 > 208 && it.rect.y0 < 262 }, "no handwriting over print: $r")
+            check(r.all { it.rect.x0 <= it.rect.x1 && it.rect.y0 <= it.rect.y1 && it.confidence in 0.5f..1f },
+                "handwriting regions well-formed: $r")
+            expectStatus(Status.ARGUMENT, "handwriting: bad resolution") { page.handwriting(resolution = -1.0) }
+        }
+    }
+}
+
+private fun testImageTextLines(ctx: Context) {
+    ctx.open(pages(listOf("1 0 0 rg 0 0 300 400 re f"), "")).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.imageTextLines().lines.isEmpty(), "image text lines: none on shapes")
+            expectStatus(Status.ARGUMENT, "image text lines: bad resolution") { page.imageTextLines(resolution = 0.0) }
+        }
+    }
+    val grey = ByteArray(400 * 120) { 230.toByte() }
+    for (r in 0 until 3) {  // baselines at rows 30, 65, 100; a space every sixth mark
+        var x = 10
+        for (k in 0 until 24) {
+            val h = if (k % 5 == 1) 18 else 12
+            val wd = 2 + k % 3
+            for (y in 30 + 35 * r - h until 30 + 35 * r) grey.fill(20, y * 400 + x, y * 400 + x + wd)
+            x += wd + if (k % 6 == 5) 12 else 3
+        }
+    }
+    val t = ImageTextLines.fromGrey(grey, 400, 120, 400)
+    check(t.lines.size == 3 && t.words.size == 12, "image text lines: ${t.lines.size} lines, ${t.words.size} words")
+    val l = t.lines[1]
+    check(l.firstWord == 4 && l.wordCount == 4 && t.words[4].line == 1, "image text lines: words of line 1")
+    check(l.by0 > 64 && l.by0 < 66 && l.xHeight > 11 && l.xHeight < 13, "image text lines: baseline $l")
+    expectStatus(Status.ARGUMENT, "image text lines: stride too small") { ImageTextLines.fromGrey(grey, 400, 120, 100) }
+    expectStatus(Status.ARGUMENT, "image text lines: pixels too few") { ImageTextLines.fromGrey(grey, 400, 121, 400) }
 }
 
 private fun testLoader(ctx: Context) {
@@ -1853,6 +1986,7 @@ private fun testView(ctx: Context) {
     val view = app.view
     expectThrows<IllegalArgumentException>("layout of 3 values") { view.setLayout(DoubleArray(3)) }
     view.setLayout(viewColumn)
+    view.setCrops(emptyList())
     view.setRender(RenderOptions(layers = layers))
     layers.close() // kept open while the view uses it
     view.update(Viewport(0.0, 0.0, 600.0, 1000.0, scale = 0.5))
@@ -2099,6 +2233,24 @@ private fun testEditing(ctx: Context, dir: File) {
     }
 }
 
+private fun testCleanScan(ctx: Context, dir: File) {
+    ctx.open(looksPdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            check(page.scanSkew == 0.0, "scan skew of a vector page")
+            val clean = looksRow(page, RenderOptions(looks = setOf(Look.CLEAN_SCAN)))
+            check(clean.contentEquals(looksRow(page, RenderOptions())), "clean look leaves a vector page as it is")
+        }
+    }
+    val out = File(dir, "kotlin-clean.pdf")
+    out.delete()
+    ctx.open(samplePdf()).use { doc ->
+        doc.saveCleanScans(out.path)
+        ctx.open(out.path).use { check(it.pageCount == doc.pageCount, "clean scans: page count") }
+        expectStatus(Status.ARGUMENT, "clean scans: resolution too high") { doc.saveCleanScans(out.path, 100.0) }
+    }
+    out.delete()
+}
+
 private fun testSaveCopy(ctx: Context, dir: File) {
     val line = InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))
     val red = InkStyle(Rgb(1f, 0f, 0f), width = 40f)
@@ -2154,6 +2306,147 @@ private fun testSaveCopy(ctx: Context, dir: File) {
 }
 
 private fun near(a: Double, b: Double) = kotlin.math.abs(a - b) < 0.01
+
+private fun testErasers(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val red = InkStyle(Rgb(1f, 0f, 0f), width = 2f)
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f))), red)
+        val r0 = annotsOf(doc, 0)[0]
+        check(doc.erase(0, floatArrayOf(200f, 350f, 200f, 450f), EraseMode.AREA) == 1, "area erase changes the ink")
+        val cut = annotsOf(doc, 0)
+        check(cut.size == 1 && cut[0].name == id, "ink kept: $cut")
+        check(Math.abs(cut[0].x0 - r0.x0) < 0.5 && Math.abs(cut[0].x1 - r0.x1) < 0.5, "ink spans both ends: $cut")
+        check(doc.erase(0, floatArrayOf(90f, 400f, 310f, 400f)) == 1 && annotsOf(doc, 0).isEmpty(), "stroke erase")
+        doc.undo()
+        check(annotsOf(doc, 0).size == 1, "erase undone")
+        check(doc.erase(0, floatArrayOf(10f, 790f)) == 0, "far tap erases nothing")
+        check(doc.erase(0, floatArrayOf(90f, 400f, 310f, 400f), highlightersOnly = true) == 0, "pen is not a highlighter")
+        expectStatus(Status.ARGUMENT, "eraser radius 0") { doc.erase(0, floatArrayOf(200f, 400f), radius = 0.0) }
+    }
+    check(InkStroke.isScribble(FloatArray(20) { if (it % 2 == 0) (it / 2 % 2 * 40).toFloat() else (it / 2).toFloat() }),
+        "zigzag is a scribble")
+    check(!InkStroke.isScribble(floatArrayOf(0f, 0f, 40f, 0f)), "a line is not a scribble")
+}
+
+private fun testInkSnap(ctx: Context) {
+    // every character 10 units wide: "brave" spans x 70 to 120
+    val font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [" +
+        List(95) { "500" }.joinToString(" ") + "] >>"
+    val stroke = FloatArray(48) { if (it % 2 == 0) 72f + it else 78f + (if (it / 2 % 2 == 0) 0.4f else -0.4f) }
+    ctx.open(pages(listOf("BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"), "/Font << $font >>")).use { doc ->
+        val snap: InkSnap
+        doc.loadPage(0).use { page ->
+            page.text().use { text ->
+                val s = text.snapInk(stroke)
+                check(s?.kind == MarkupKind.UNDERLINE && s.quads.size == 1, "stroke under a word: $s")
+                snap = s!!
+                check(text.string(snap.first, snap.count) == "brave", "snapped to: ${text.string(snap.first, snap.count)}")
+                check(text.snapInk(floatArrayOf(200f, 400f, 260f, 400f)) == null, "stroke far from text")
+            }
+            check(page.snapInkToImageText(floatArrayOf(200f, 400f, 260f, 400f)) == null, "no image text to snap to")
+        }
+        val ink = doc.addInk(0, listOf(InkStroke(stroke)), InkStyle(Rgb(1f, 0f, 0f), width = 1f))
+        val id = doc.snapInk(0, ink, snap)
+        val a = annotsOf(doc, 0)
+        check(a.size == 1 && a[0].type == "Underline" && a[0].name == id && a[0].snapped, "snapped markup: $a")
+        check(doc.unsnapInk(0, id) == ink, "unsnapped to the ink")
+        val b = annotsOf(doc, 0)
+        check(b.size == 1 && b[0].type == "Ink" && !b[0].snapped, "ink back: $b")
+        expectStatus(Status.ARGUMENT, "unsnap of ink") { doc.unsnapInk(0, ink) }
+    }
+}
+
+private fun testInkText(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f))))
+        fun quad(x: Double) = Quad(x, 410.0, x + 50, 410.0, x, 390.0, x + 50, 390.0)
+        doc.setInkText(0, id, listOf(InkWord("Café", quad(100.0)), InkWord("con", quad(160.0)),
+            InkWord("leche", quad(220.0))))
+        val a = annotsOf(doc, 0)[0]
+        check(a.contents == "Café con leche", "ink text is the comment: ${a.contents}")
+        check(a.inkWords.size == 3 && a.inkWords[2] == InkWord("leche", quad(220.0)), "ink words: ${a.inkWords}")
+        doc.loadPage(0).use { page ->
+            val found = page.findInInk("cafe con")
+            check(found.size == 1 && found[0].annotation == 0 && found[0].firstWord == 0 && found[0].wordCount == 2,
+                "found in ink: $found")
+            check(page.findInInk("cafe", SearchOptions(matchDiacritics = true)).isEmpty(), "diacritics kept apart")
+        }
+        doc.setInkText(0, id, emptyList())
+        check(doc.loadPage(0).use { it.findInInk("cafe con") }.isEmpty(), "ink text cleared")
+        val sq = doc.addMarkup(0, Markup(MarkupKind.SQUARE, x0 = 100.0, y0 = 100.0, x1 = 200.0, y1 = 150.0))
+        expectStatus(Status.ARGUMENT, "ink text on a square") { doc.setInkText(0, sq, listOf(InkWord("x", quad(100.0)))) }
+    }
+}
+
+private fun testInkShapes(ctx: Context) {
+    val line = InkShape.fit(listOf(InkStroke(floatArrayOf(10f, 10f, 50f, 30f, 90f, 50f))))
+    check(line?.kind == InkShapeKind.LINE && line.points.size == 4, "straight stroke is a line: $line")
+
+    val corners = arrayOf(floatArrayOf(20f, 20f), floatArrayOf(80f, 20f), floatArrayOf(80f, 60f), floatArrayOf(20f, 60f))
+    val xy = ArrayList<Float>()
+    for (c in 0 until 4) {
+        val a = corners[c]
+        val b = corners[(c + 1) % 4]
+        for (i in 0 until 20) {
+            val t = i / 20f
+            val w = if (i % 2 == 0) 0.75f else -0.75f
+            xy += a[0] + (b[0] - a[0]) * t + (if (a[1] == b[1]) 0f else w)
+            xy += a[1] + (b[1] - a[1]) * t + (if (a[1] == b[1]) w else 0f)
+        }
+    }
+    xy += 20f
+    xy += 20f
+    val rect = InkShape.fit(listOf(InkStroke(xy.toFloatArray())))
+    check(rect?.kind == InkShapeKind.RECTANGLE && rect.level, "wobbly box is a level rectangle: $rect")
+    val box = rect!!.box
+    check(Math.abs(box.x0 - 20) < 3 && Math.abs(box.y0 - 20) < 3 && Math.abs(box.x1 - 80) < 3 &&
+        Math.abs(box.y1 - 60) < 3, "rectangle box: $box")
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addShape(0, rect, Rgb(0f, 0f, 1f), 2f)
+        val list = annotsOf(doc, 0)
+        check(list.size == 1 && list[0].name == id && list[0].type == "Square", "shape stored as a square: $list")
+    }
+
+    var seed = 12345
+    val scrawl = FloatArray(80) {
+        seed = seed * 1103515245 + 12345
+        ((seed ushr 16) % 100).toFloat()
+    }
+    check(InkShape.fit(listOf(InkStroke(scrawl))) == null, "scrawl fits nothing")
+    expectStatus(Status.ARGUMENT, "no strokes to fit") { InkShape.fit(emptyList()) }
+}
+
+private fun testAnnotationGeometry(ctx: Context) {
+    ctx.open(pages(listOf(""), "")).use { doc ->
+        val id = doc.addInk(0, listOf(InkStroke(floatArrayOf(100f, 400f, 300f, 400f, 500f, 400f))),
+            InkStyle(Rgb(1f, 0f, 0f), width = 4f))
+        doc.loadPage(0).use { page ->
+            check(page.lassoAnnotations(doubleArrayOf(50.0, 350.0, 550.0, 350.0, 550.0, 450.0, 50.0, 450.0)) == listOf(0),
+                "lasso around the ink")
+            check(page.lassoAnnotations(doubleArrayOf(0.0, 0.0, 10.0, 0.0, 10.0, 10.0)).isEmpty(), "lasso far away")
+        }
+        val r0 = annotsOf(doc, 0)[0]
+        doc.transformAnnotations(0, listOf(id), doubleArrayOf(1.0, 0.0, 0.0, 1.0, 5.0, -10.0))
+        val r1 = annotsOf(doc, 0)[0]
+        check(Math.abs(r1.x0 - r0.x0 - 5) < 0.01 && Math.abs(r1.y0 - r0.y0 + 10) < 0.01 &&
+            Math.abs(r1.x1 - r0.x1 - 5) < 0.01 && Math.abs(r1.y1 - r0.y1 + 10) < 0.01, "moved: $r1 from $r0")
+        doc.undo()
+        check(annotsOf(doc, 0)[0].let { it.x0 == r0.x0 && it.y1 == r0.y1 }, "move undone")
+        doc.restyleAnnotations(0, listOf(id), color = Rgb(0f, 0f, 1f), width = 8f)
+        val r2 = annotsOf(doc, 0)[0]
+        check(r2.color == Rgb(0f, 0f, 1f) && r2.y1 - r2.y0 > r0.y1 - r0.y0, "restyled: $r2")
+        expectStatus(Status.ARGUMENT, "restyle nothing") { doc.restyleAnnotations(0, listOf(id)) }
+        val line = doc.addMarkup(0, Markup.of(MarkupKind.LINE).copy(points = floatArrayOf(10f, 10f, 90f, 90f)))
+        expectStatus(Status.UNSUPPORTED, "restyle a line") { doc.restyleAnnotations(0, listOf(id, line), opacity = 0.5f) }
+    }
+    ctx.open(samplePdf()).use { doc ->
+        doc.loadPage(0).use { page ->
+            val b = page.box
+            val runs = page.text().use { it.lasso(doubleArrayOf(b.x0, b.y0, b.x1, b.y0, b.x1, b.y1, b.x0, b.y1)) }
+            check(runs.isNotEmpty(), "text lasso over the page")
+        }
+    }
+}
 
 private fun testMarkup(ctx: Context) {
     // Defaults per kind.
@@ -2418,11 +2711,15 @@ fun main(args: Array<String>) {
             testStructure(ctx)
             testImages(ctx)
             testContentBox(ctx)
+            testScanCrop(ctx)
+            testOcr(ctx)
             testObjectAt(ctx)
             testSnap(ctx)
             testMeasurement(ctx)
             testDisplayProfile(ctx)
             testDiff(ctx)
+            testImageTextLines(ctx)
+            testHandwriting(ctx)
             testLoader(ctx)
             testThumbnails(ctx)
             testTextDetails(ctx)
@@ -2432,6 +2729,12 @@ fun main(args: Array<String>) {
             testFileState(ctx, dir)
             testEditing(ctx, dir)
             testSaveCopy(ctx, dir)
+            testCleanScan(ctx, dir)
+            testAnnotationGeometry(ctx)
+            testErasers(ctx)
+            testInkShapes(ctx)
+            testInkText(ctx)
+            testInkSnap(ctx)
             testMarkup(ctx)
             testFormFill(ctx, dir)
             testUndo(ctx, dir)

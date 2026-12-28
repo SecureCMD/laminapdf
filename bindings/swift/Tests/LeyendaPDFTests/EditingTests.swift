@@ -17,6 +17,160 @@ final class EditingTests: XCTestCase {
         try doc.page(0).render(width: 100).pixel(x: x, y: 99 - y)
     }
 
+    func testErasers() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 80, 50])],
+                                style: InkStyle(red: 1, width: 2))
+        let r0 = try XCTUnwrap(try doc.page(0).annotations().first?.rect)
+        XCTAssertEqual(try doc.erase(page: 0, path: [50, 30, 50, 70], mode: .area), 1)
+        let cut = try doc.page(0).annotations()
+        XCTAssertEqual(cut.count, 1); XCTAssertEqual(cut.first?.name, id)
+        XCTAssertEqual(cut.first?.rect.x0 ?? 0, r0.x0, accuracy: 0.5)
+        XCTAssertEqual(cut.first?.rect.x1 ?? 0, r0.x1, accuracy: 0.5)
+        XCTAssertEqual(try doc.erase(page: 0, path: [10, 50, 90, 50]), 1)
+        XCTAssertEqual(try doc.page(0).annotations().count, 0)
+        _ = try doc.undo()
+        XCTAssertEqual(try doc.page(0).annotations().count, 1)
+        XCTAssertEqual(try doc.erase(page: 0, path: [5, 95]), 0)
+        XCTAssertEqual(try doc.erase(page: 0, path: [10, 50, 90, 50], highlightersOnly: true), 0)
+        XCTAssertThrowsError(try doc.erase(page: 0, path: [50, 50], radius: 0)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        XCTAssertTrue(InkStroke.isScribble((0..<10).flatMap { [Float($0 % 2 * 40), Float($0)] }))
+        XCTAssertFalse(InkStroke.isScribble([0, 0, 40, 0]))
+    }
+
+    func testInkTextStoredAndFound() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [10, 50, 90, 50])], style: InkStyle(width: 2))
+        func quad(_ x: Double) -> Quad { Quad(x0: x, y0: 55, x1: x + 20, y1: 55, x2: x, y2: 45, x3: x + 20, y3: 45) }
+        try doc.setInkText(page: 0, id: id, words: [InkWord(text: "Café", quad: quad(10)),
+                                                    InkWord(text: "con", quad: quad(35)),
+                                                    InkWord(text: "leche", quad: quad(60))])
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(list.first?.contents, "Café con leche")
+        XCTAssertEqual(list.first?.inkWords.count, 3)
+        XCTAssertEqual(list.first?.inkWords.last, InkWord(text: "leche", quad: quad(60)))
+        let found = try list.find("cafe con")
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.annotation, 0)
+        XCTAssertEqual(found.first?.firstWord, 0)
+        XCTAssertEqual(found.first?.wordCount, 2)
+        XCTAssertEqual(try list.find("cafe", options: SearchOptions(matchDiacritics: true)), [])
+
+        try doc.setInkText(page: 0, id: id, words: [])
+        XCTAssertEqual(try doc.page(0).annotations().find("cafe con"), [])
+
+        var square = Markup(kind: .square)
+        square.rect = PageRect(x0: 10, y0: 10, x1: 40, y1: 40)
+        let sq = try doc.addMarkup(page: 0, square)
+        XCTAssertThrowsError(try doc.setInkText(page: 0, id: sq, words: [InkWord(text: "x", quad: quad(10))])) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+    }
+
+    func testInkSnappedToText() throws {
+        // every character 10 units wide: "brave" spans x 70 to 120
+        let font = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths ["
+            + Array(repeating: "500", count: 95).joined(separator: " ") + "] >>"
+        let doc = try Document(context: try Context(), data: TestPDF.pages(["BT /F1 20 Tf 10 80 Td (Hello brave world) Tj ET"],
+                                                                         resources: "/Font << \(font) >>"))
+        let stroke: [Float] = (0...23).flatMap { i -> [Float] in [72 + Float(i) * 2, 78 + (i % 2 == 0 ? 0.4 : -0.4)] }
+        let text = try doc.page(0).text()
+        let snap = try XCTUnwrap(try text.snapInk(stroke))
+        XCTAssertEqual(snap.kind, .underline)
+        XCTAssertEqual(try text.string(snap.first..<snap.first + snap.count), "brave")
+        XCTAssertEqual(snap.quads.count, 1)
+        XCTAssertNil(try text.snapInk([200, 400, 260, 400]))
+
+        let ink = try doc.addInk(page: 0, strokes: [InkStroke(points: stroke)], style: InkStyle(red: 1, width: 1))
+        let id = try doc.snapInk(page: 0, inkID: ink, snap: snap)
+        var list = try doc.page(0).annotations()
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(list.first?.type, "Underline")
+        XCTAssertEqual(list.first?.name, id)
+        XCTAssertEqual(list.first?.snapped, true)
+        XCTAssertEqual(try doc.unsnapInk(page: 0, id: id), ink)
+        list = try doc.page(0).annotations()
+        XCTAssertEqual(list.first?.type, "Ink")
+        XCTAssertEqual(list.first?.snapped, false)
+        XCTAssertThrowsError(try doc.unsnapInk(page: 0, id: ink)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        XCTAssertNil(try doc.page(0).snapInkToImageText([200, 400, 260, 400]))
+    }
+
+    func testInkShapes() throws {
+        let line = try XCTUnwrap(try InkShape.fit([InkStroke(points: [10, 10, 50, 30, 90, 50])]))
+        XCTAssertEqual(line.kind, .line)
+        XCTAssertEqual(line.points.count, 4)
+
+        var xy: [Float] = []
+        let corners: [(Float, Float)] = [(20, 20), (80, 20), (80, 60), (20, 60), (20, 20)]
+        for c in 0..<4 {
+            for i in 0..<20 {
+                let t = Float(i) / 20, w: Float = i % 2 == 0 ? 0.75 : -0.75
+                let (ax, ay) = corners[c], (bx, by) = corners[c + 1]
+                xy += [ax + (bx - ax) * t + (ay == by ? 0 : w), ay + (by - ay) * t + (ay == by ? w : 0)]
+            }
+        }
+        xy += [20, 20]
+        let rect = try XCTUnwrap(try InkShape.fit([InkStroke(points: xy)]))
+        XCTAssertEqual(rect.kind, .rectangle)
+        XCTAssertTrue(rect.level)
+        XCTAssertEqual(rect.box.x0, 20, accuracy: 3); XCTAssertEqual(rect.box.y0, 20, accuracy: 3)
+        XCTAssertEqual(rect.box.x1, 80, accuracy: 3); XCTAssertEqual(rect.box.y1, 60, accuracy: 3)
+
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addShape(page: 0, rect, color: RGBColor(red: 0, green: 0, blue: 1), width: 2)
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(list.first?.name, id)
+        XCTAssertEqual(list.first?.type, "Square")
+
+        var seed: UInt32 = 12345
+        let scrawl: [Float] = (0..<80).map { _ in
+            seed = seed &* 1_103_515_245 &+ 12345
+            return Float((seed >> 16) % 100)
+        }
+        XCTAssertNil(try InkShape.fit([InkStroke(points: scrawl)]))
+        XCTAssertThrowsError(try InkShape.fit([])) { XCTAssertEqual(($0 as? LeyendaError)?.status, .argument) }
+    }
+
+    func testAnnotationsLassoedMovedAndRestyled() throws {
+        let doc = try Document(context: try Context(), data: Self.blank)
+        let id = try doc.addInk(page: 0, strokes: [InkStroke(points: [20, 50, 50, 50, 80, 50])],
+                                style: InkStyle(red: 1, width: 4))
+        let list = try doc.page(0).annotations()
+        XCTAssertEqual(try list.lasso([10, 40, 90, 40, 90, 60, 10, 60]), [0])
+        XCTAssertEqual(try list.lasso([0, 0, 5, 0, 5, 5]), [])
+        let r0 = try XCTUnwrap(list.first?.rect)
+
+        try doc.transformAnnotations(page: 0, ids: [id], matrix: Matrix(a: 1, b: 0, c: 0, d: 1, e: 5, f: -10))
+        let r1 = try XCTUnwrap(try doc.page(0).annotations().first?.rect)
+        XCTAssertEqual(r1.x0, r0.x0 + 5, accuracy: 0.01); XCTAssertEqual(r1.y0, r0.y0 - 10, accuracy: 0.01)
+        XCTAssertEqual(r1.x1, r0.x1 + 5, accuracy: 0.01); XCTAssertEqual(r1.y1, r0.y1 - 10, accuracy: 0.01)
+        _ = try doc.undo()
+        XCTAssertEqual(try doc.page(0).annotations().first?.rect, r0)
+
+        try doc.restyleAnnotations(page: 0, ids: [id], color: RGBColor(red: 0, green: 0, blue: 1), width: 8)
+        let restyled = try XCTUnwrap(try doc.page(0).annotations().first)
+        XCTAssertEqual(restyled.color, RGBColor(red: 0, green: 0, blue: 1))
+        XCTAssertGreaterThan(restyled.rect.height, r0.height)
+        XCTAssertThrowsError(try doc.restyleAnnotations(page: 0, ids: [id])) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        var line = Markup(kind: .line)
+        line.points = [10, 10, 90, 90]
+        let lid = try doc.addMarkup(page: 0, line)
+        XCTAssertThrowsError(try doc.restyleAnnotations(page: 0, ids: [id, lid], opacity: 0.5)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .unsupported)
+        }
+
+        let text = try Document(context: try Context(), data: TestPDF.twoPages()).page(0).text()
+        XCTAssertGreaterThanOrEqual(try text.lasso([0, 0, 300, 0, 300, 200, 0, 200]).count, 1)
+    }
+
     func testInkAddedSavedRestyledAndRemoved() throws {
         let context = try Context()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-edit-\(UUID().uuidString).pdf")

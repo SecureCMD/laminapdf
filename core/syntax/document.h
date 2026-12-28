@@ -42,8 +42,9 @@ enum class Repair : uint8_t {
     StreamData,       // compressed stream data damaged or cut short: decoded up to the damage
     Encryption,       // an unusable encryption dictionary, ignored
     DuplicateObject,  // an object number found more than once while scanning: the last one is used
+    PageBox,          // a page box that is not four numbers with an area (ignored), or a crop box outside the media box
 };
-constexpr size_t kRepairKinds = size_t(Repair::DuplicateObject) + 1;
+constexpr size_t kRepairKinds = size_t(Repair::PageBox) + 1;
 
 struct Page {
     const Dict* dict = nullptr;
@@ -78,6 +79,9 @@ public:
     // such a filter is an error. CCITT and JBIG2 are decoded here.
     // 'damaged', when given, is set when the stream's data is damaged (it is then decoded up to the damage).
     bool decode(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters = true, bool* damaged = nullptr);
+    // The same for an attached file's stream (an EmbeddedFile): decrypted with the method for attachments
+    // (/EFF). False while attachments are locked.
+    bool decodeEmbedded(const Stream* s, std::vector<uint8_t>& out);
     // Streams the rows of an image stream whose only filter is FlateDecode (with or without a PNG predictor)
     // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
@@ -116,6 +120,12 @@ public:
     bool encrypted() const { return security_ != nullptr; }
     // Opened without the password of a file that encrypts only its attached files: those cannot be read.
     bool attachmentsLocked() const { return attachmentsLocked_; }
+    // Unlocks them with their password (user or owner): the document is then as if opened with it. False when
+    // it is wrong; true when nothing is locked. Not while other threads use the document.
+    bool unlockAttachments(const std::string& password);
+    // Writers pass every dictionary they reach: the streams a file specification's /EF names are attached
+    // files, written with their own method (their /Type is optional).
+    void noteFileSpec(const Dict* d);
     // Encrypted and opened without the owner password: the /P permission bits that apply; otherwise -1 (all).
     int32_t permissions() const;
     // The encryption dictionary with its entries resolved, and the trailer's /ID, as read to authenticate (raw,
@@ -326,6 +336,15 @@ private:
     bool repaired_ = false;
     std::unique_ptr<StandardSecurity> security_;
     bool attachmentsLocked_ = false;
+    // Attachments: their method, and while locked the parameters to authenticate with later.
+    uint8_t effMethod_ = 0;
+    struct LockedParams;
+    std::unique_ptr<LockedParams> lockedParams_;
+    mutable std::mutex embeddedMu_;
+    std::unordered_set<uint32_t> embeddedNums_;  // object numbers of attached file streams (noteFileSpec)
+    bool isEmbeddedFile(const Stream* s) const;
+    bool decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
+                    const StandardSecurity* sec, int method);
     uint32_t encryptNum_ = 0;
     Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;

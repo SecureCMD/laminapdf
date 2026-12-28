@@ -32,8 +32,9 @@ public:
     int nativeW = 0, nativeH = 0;  // the image's own samples
     bool stencil = false;       // ImageMask: alpha only, painted with the fill colour
     bool unsupported = false;   // undecodable (damaged data, unknown filter)
-    // Enlarged with sharp sample edges (8.9.5.3): one bit per sample or an image mask, without /Interpolate.
+    // Enlarged with sharp sample edges (8.9.5.3): any image without /Interpolate true.
     bool crisp = false;
+    bool bilevel = false;       // one bit per sample (or an image mask)
     // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
     // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
     // decoded before. Thread-safe; the returned level stays valid.
@@ -63,6 +64,7 @@ private:
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
     bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
+    bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
     bool decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLevel& out);  // tiles: JPEG or JPX
     std::vector<uint8_t> raw_;                  // encoded DCT data, kept for tile decoding
@@ -71,6 +73,7 @@ private:
     Document* doc_ = nullptr;
     const Stream* s_ = nullptr;
     bool jpeg_ = false;
+    int colorTransform_ = -1;                   // DCT: /DecodeParms /ColorTransform (-1 absent)
     // DCT or JPX with a /Decode other than the default: each component's 256 codes mapped (8.9.5.2), e.g.
     // [1 0 ...] for inverted CMYK; null: as decoded.
     std::shared_ptr<const DecodeMap> decodeMap_;
@@ -90,15 +93,21 @@ class ImageStore {
 public:
     ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
     ImageEntry* get(Document& doc, const Stream* s);
+    // The images as soft masks see them (decoded through color->forMasks()): this store when that is 'color'.
+    ImageStore* forMasks();
+    // The images of a page drawn through its own colour store 'c' (made on first use, kept with this store).
+    ImageStore* withColor(ColorStore* c);
     size_t bytes() const;
     // Drops the least recently used levels and tiles until the decoded pixels fit in 'budget' bytes; they are
     // decoded again when next needed. Call between frames only: it invalidates levels returned earlier.
     // Returns the bytes kept.
     size_t trim(size_t budget);
 private:
+    size_t trimOwn(size_t budget);
     mutable std::mutex mu_;
     std::unordered_map<const Stream*, std::unique_ptr<ImageEntry>> images_;
     std::unique_ptr<ColorStore> ownColor_;
+    std::unordered_map<const ColorStore*, std::unique_ptr<ImageStore>> others_;  // forMasks(), withColor()
 };
 
 // A JPEG file's size and colours, read from its header, for an image XObject that keeps the file as it is

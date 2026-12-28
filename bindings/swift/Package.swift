@@ -16,7 +16,8 @@ let package = Package(
         .target(
             name: "LeyendaPDF",
             dependencies: ["CLeyendaPDF"],
-            linkerSettings: [.linkedLibrary("c++"), .linkedFramework("Metal"), .linkedFramework("Foundation")]
+            linkerSettings: [.linkedLibrary("c++"), .linkedFramework("Metal"), .linkedFramework("Foundation"),
+                             .linkedFramework("CoreText"), .linkedFramework("CoreFoundation")]
         ),
         .testTarget(name: "LeyendaPDFTests", dependencies: ["LeyendaPDF"]),
     ]

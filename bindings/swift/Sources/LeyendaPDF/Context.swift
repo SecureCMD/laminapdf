@@ -19,10 +19,13 @@ public final class Context: @unchecked Sendable {
     ///     nil for none. Best in a directory the system may clear and does not back up, such as the caches
     ///     directory.
     ///   - diskCacheLimit: bytes the disk cache may use; 0 for 1 GB. The least recently used go first.
+    ///   - systemFonts: draw a font that is not embedded with the same font installed on the device when
+    ///     there is one, before the substitutes; off, the output is the same on every device.
     public init(threads: Int = 0, fontDirectory: String? = nil, cacheBudget: Int = 0,
-                diskCacheDirectory: String? = nil, diskCacheLimit: UInt64 = 0) throws {
+                diskCacheDirectory: String? = nil, diskCacheLimit: UInt64 = 0, systemFonts: Bool = false) throws {
         var options = lp_context_options()
         lp_context_options_init(&options)
+        options.system_fonts = systemFonts ? 1 : 0
         options.threads = try cInt(threads, "threads")
         guard cacheBudget >= 0 else { throw argumentError("cacheBudget must not be negative") }
         options.cache_budget = cacheBudget

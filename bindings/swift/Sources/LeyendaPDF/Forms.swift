@@ -73,7 +73,7 @@ extension Document {
                 name: string(x.name), subset: flag(x.subset), type: FontType(rawValue: Int(x.type.rawValue)) ?? .unknown,
                 composite: flag(x.composite), embedded: flag(x.embedded), substitute: string(x.substitute),
                 substituteAvailable: flag(x.substitute_available), encoding: string(x.encoding),
-                page: optionalIndex(x.page)))
+                page: optionalIndex(x.page), substituteInstalled: flag(x.substitute_installed)))
         }
         return out
     }

@@ -137,6 +137,79 @@ public readonly record struct DiffRegion(double X0, double Y0, double X1, double
 public sealed record PageDiff(int Width, int Height, double Resolution, double X0, double Y1, double Dx, double Dy,
                               long Pixels, IReadOnlyList<DiffRegion> Regions, byte[] Mask);
 
+/// <summary>A region of ink on a page (<see cref="PdfPage.Handwriting"/>).</summary>
+/// <param name="Rect">Page units.</param>
+/// <param name="Handwritten">Handwritten; false: printed.</param>
+/// <param name="Confidence">0.5 to 1.</param>
+public readonly record struct WritingRegion(PageRect Rect, bool Handwritten, float Confidence);
+
+/// <summary>A line of text found in an image (<see cref="ImageTextLines"/>).</summary>
+/// <param name="Quad">Its ink, the bottom along the lowest descender, turned with the line.</param>
+/// <param name="Box">The box of its ink.</param>
+/// <param name="Bx0">The baseline's start (<paramref name="Bx0"/>, <paramref name="By0"/>), where the line starts.</param>
+/// <param name="By0">The baseline's start.</param>
+/// <param name="Bx1">The baseline's end (<paramref name="Bx1"/>, <paramref name="By1"/>), where the line ends.</param>
+/// <param name="By1">The baseline's end.</param>
+/// <param name="XHeight">Above the baseline.</param>
+/// <param name="FirstWord">Its first word in <see cref="ImageTextLines.Words"/>.</param>
+/// <param name="WordCount">Its words.</param>
+public readonly record struct ImageTextLine(Quad Quad, PageRect Box, double Bx0, double By0, double Bx1, double By1,
+                                            double XHeight, int FirstWord, int WordCount);
+
+/// <summary>A word of a line found in an image, with the index of its <paramref name="Line"/> in
+/// <see cref="ImageTextLines.Lines"/>.</summary>
+public readonly record struct ImageTextWord(Quad Quad, PageRect Box, int Line);
+
+/// <summary>The lines and words of text a page or an image shows, found from their shapes without recognising them
+/// (<see cref="PdfPage.ImageTextLines"/>, <see cref="FromGrey"/>): for scanned pages and other images of text.
+/// <see cref="Lines"/> top to bottom, then left to right; <see cref="Words"/> line by line, left to right.</summary>
+public sealed record ImageTextLines(IReadOnlyList<ImageTextLine> Lines, IReadOnlyList<ImageTextWord> Words)
+{
+    /// <summary>The lines and words of text in <paramref name="grey"/> pixels (0 black, 255 white),
+    /// <paramref name="width"/> x <paramref name="height"/>, rows <paramref name="stride"/> bytes apart, top to bottom.
+    /// Coordinates in pixels from the top left, y down; the quads' bottom edge has the larger y.</summary>
+    /// <exception cref="LeyendaException">A bad size, or fewer pixels than it needs (<see cref="Status.Argument"/>).</exception>
+    public static unsafe ImageTextLines FromGrey(ReadOnlySpan<byte> grey, int width, int height, int stride)
+    {
+        if (width < 1 || height < 1 || stride < width || (long)stride * (height - 1) + width > grey.Length)
+            throw new LeyendaException(Status.Argument, "the pixels are fewer than width, height and stride say");
+        IntPtr l;
+        fixed (byte* p = grey)
+            LeyendaException.Check(Native.lp_grey_lines(p, width, height, (nuint)stride, out l));
+        return Read(l);
+    }
+
+    /// <summary>Copies out and closes <paramref name="l"/>.</summary>
+    internal static ImageTextLines Read(IntPtr l)
+    {
+        try
+        {
+            var lines = new ImageTextLine[Native.lp_lines_count(l)];
+            for (int i = 0; i < lines.Length; ++i)
+            {
+                LineNative r = default;
+                Native.lp_line_init(ref r);
+                LeyendaException.Check(Native.lp_lines_get(l, i, ref r));
+                lines[i] = new ImageTextLine(Quad.From(r.quad), new PageRect(r.x0, r.y0, r.x1, r.y1), r.bx0, r.by0, r.bx1,
+                                             r.by1, r.x_height, r.first_word, r.words);
+            }
+            var words = new ImageTextWord[Native.lp_lines_word_count(l)];
+            for (int i = 0; i < words.Length; ++i)
+            {
+                LineWordNative r = default;
+                Native.lp_line_word_init(ref r);
+                LeyendaException.Check(Native.lp_lines_get_word(l, i, ref r));
+                words[i] = new ImageTextWord(Quad.From(r.quad), new PageRect(r.x0, r.y0, r.x1, r.y1), r.line);
+            }
+            return new ImageTextLines(lines, words);
+        }
+        finally
+        {
+            Native.lp_lines_close(l);
+        }
+    }
+}
+
 /// <summary>The kind of object <see cref="PdfPage.ObjectAt"/> finds.</summary>
 public enum PageObjectKind
 {
@@ -452,6 +525,9 @@ public enum Look
     Night = 1,
     /// <summary>A colour e-paper panel: stronger colours, colour at half resolution, levels per channel.</summary>
     ColorPanel = 2,
+    /// <summary>Scanned pages as clean black and white: paper evened out, text lines drawn level (the page turned by
+    /// up to 8 degrees about its centre: <see cref="PdfPage.ScanSkew"/>), specks removed; other pages unchanged.</summary>
+    CleanScan = 4,
 }
 
 /// <summary>Which images night mode and the paper tint act on (<see cref="RenderOptions.NightImages"/>).</summary>
@@ -503,6 +579,8 @@ public enum RepairCode
     Encryption = 12,
     /// <summary>An object found more than once while scanning: the last one is used.</summary>
     DuplicateObject = 13,
+    /// <summary>A page box ignored (not four numbers with an area), or a crop box outside the media box.</summary>
+    PageBox = 14,
 }
 
 /// <summary>A kind of damage and the number of places it was found.</summary>
@@ -692,7 +770,109 @@ public sealed record Annotation(string Type, double X0, double Y0, double X1, do
     /// tape, <see cref="LeyendaPdf.MarkupKind.Replace"/> for a caret with struck-out text grouped with it); null for
     /// other annotations.</summary>
     public MarkupKind? MarkupKind { get; init; }
+    /// <summary>The words read in an ink annotation (<see cref="PdfDocument.SetInkText"/>).</summary>
+    public IReadOnlyList<InkWord> InkWords { get; init; } = [];
+    /// <summary>A markup made from ink by <see cref="PdfDocument.SnapInk"/> (<see cref="PdfDocument.UnsnapInk"/> turns it
+    /// back).</summary>
+    public bool Snapped { get; init; }
 }
+
+/// <summary>The tool a stroke was drawn with (<see cref="InkSnapOptions.Tool"/>).</summary>
+public enum InkSnapTool
+{
+    /// <summary>Underlines and strike-throughs.</summary>
+    Pen = 0,
+    /// <summary>Covers: highlights.</summary>
+    Highlighter = 1,
+}
+
+/// <summary>How a stroke is matched to text (<see cref="PdfText.SnapInk"/>, <see cref="PdfPage.SnapInkToImageText"/>).</summary>
+public sealed record InkSnapOptions
+{
+    /// <summary>The tool.</summary>
+    public InkSnapTool Tool { get; init; }
+    /// <summary>The pen's width, page units; a pen as wide as half the letters highlights.</summary>
+    public double Width { get; init; } = 1;
+    /// <summary>Degrees between the stroke and the line.</summary>
+    public double MaxAngle { get; init; } = 10;
+    /// <summary>Clip to characters rather than whole words (text only).</summary>
+    public bool ByChar { get; init; }
+
+    internal InkSnapOptionsNative ToNative()
+    {
+        InkSnapOptionsNative o = default;
+        Native.lp_ink_snap_options_init(ref o);
+        o.tool = (int)Tool;
+        o.width = Width;
+        o.max_angle = MaxAngle;
+        o.by_char = ByChar ? 1 : 0;
+        return o;
+    }
+}
+
+/// <summary>A hand-drawn stroke matched to the line of text it targets, as a text markup
+/// (<see cref="PdfDocument.SnapInk"/>).</summary>
+/// <param name="Kind"><see cref="MarkupKind.Underline"/>, <see cref="MarkupKind.StrikeOut"/>,
+/// <see cref="MarkupKind.Squiggly"/> or <see cref="MarkupKind.Highlight"/>.</param>
+/// <param name="First">The first character covered (<see cref="PdfText.SnapInk"/>: a text index) or word
+/// (<see cref="PdfPage.SnapInkToImageText"/>).</param>
+/// <param name="Count">The characters or words covered.</param>
+/// <param name="Quads">One per line, or per piece of a line mixing directions; at most 16.</param>
+/// <param name="Margin">How clearly the line won over the next reading, 0 to 1.</param>
+public sealed record InkSnap(MarkupKind Kind, int First, int Count, IReadOnlyList<Quad> Quads, double Margin = 1)
+{
+    internal unsafe delegate Status SnapCall(float* points, int count, ref InkSnapOptionsNative options, ref InkSnapNative snap);
+
+    // Runs a snap call on a stroke; null for kind 0 (keep the ink).
+    internal static unsafe InkSnap? Run(ReadOnlySpan<float> points, InkSnapOptions? options, SnapCall call)
+    {
+        if (points.Length < 2 || points.Length % 2 != 0)
+            throw new ArgumentException("A stroke needs x, y pairs.", nameof(points));
+        InkSnapOptionsNative o = (options ?? new InkSnapOptions()).ToNative();
+        InkSnapNative s = default;
+        Native.lp_ink_snap_init(ref s);
+        fixed (float* p = points) LeyendaException.Check(call(p, points.Length / 2, ref o, ref s));
+        if (s.kind == 0) return null;
+        var quads = new Quad[Math.Clamp(s.quad_count, 0, 16)];
+        for (int i = 0; i < quads.Length; ++i)
+        {
+            double* q = s.quads + 8 * i;
+            quads[i] = new Quad(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+        }
+        return new InkSnap((MarkupKind)s.kind, s.first, s.count, quads, s.margin);
+    }
+
+    internal unsafe InkSnapNative ToNative()
+    {
+        if (Quads.Count > 16) throw new ArgumentException("At most 16 quads.", nameof(Quads));
+        InkSnapNative s = default;
+        Native.lp_ink_snap_init(ref s);
+        s.kind = (int)Kind;
+        s.first = First;
+        s.count = Count;
+        for (int i = 0; i < Quads.Count; ++i)
+        {
+            Quad q = Quads[i];
+            double* d = s.quads + 8 * i;
+            (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]) = (q.X0, q.Y0, q.X1, q.Y1, q.X2, q.Y2, q.X3, q.Y3);
+        }
+        s.quad_count = Quads.Count;
+        s.margin = Margin;
+        return s;
+    }
+}
+
+/// <summary>A word read in handwriting, and where it lies.</summary>
+/// <param name="Text">The word.</param>
+/// <param name="Quad">Where it lies, page units, as <see cref="PdfText"/> gives quads.</param>
+public sealed record InkWord(string Text, Quad Quad);
+
+/// <summary>A match found by <see cref="PdfAnnotations.Find"/> in the handwritten notes of a page.</summary>
+/// <param name="Annotation">The annotation's index in the list.</param>
+/// <param name="FirstWord">The first word it covers, an index of the annotation's <see cref="Annotation.InkWords"/>.</param>
+/// <param name="WordCount">The words it covers.</param>
+/// <param name="Quad">Covering those words.</param>
+public readonly record struct InkMatch(int Annotation, int FirstWord, int WordCount, Quad Quad);
 
 /// <summary>A file attached to the document.</summary>
 /// <param name="Name">Its file name.</param>
@@ -748,8 +928,9 @@ public enum FontType
 /// <param name="SubstituteAvailable">The substitute was found in the context's font folder; when not, the font's text is not drawn.</param>
 /// <param name="Encoding">"WinAnsiEncoding", "Identity-H", a CMap name, …; "custom" for one with differences; "" for the font's own.</param>
 /// <param name="Page">The first page that refers to it; -1 when only the form's default resources do.</param>
+/// <param name="SubstituteInstalled">The substitute is a font installed on the device (its PostScript name).</param>
 public sealed record DocumentFont(string Name, bool Subset, FontType Type, bool Composite, bool Embedded, string Substitute,
-                                  bool SubstituteAvailable, string Encoding, int Page);
+                                  bool SubstituteAvailable, string Encoding, int Page, bool SubstituteInstalled = false);
 
 /// <summary>The XFA form of a document.</summary>
 public enum XfaForm
@@ -1128,6 +1309,74 @@ public sealed record InkStroke(ReadOnlyMemory<float> Points, ReadOnlyMemory<floa
 {
     /// <summary>The number of points.</summary>
     public int Count => Points.Length / 2;
+
+    /// <summary>Whether a stroke (x, y pairs) looks like a scribble, drawn back and forth over something, so that the
+    /// app can erase what it covers (<see cref="PdfDocument.Erase"/> by stroke along it, with annotations) instead of
+    /// adding it.</summary>
+    public static unsafe bool IsScribble(ReadOnlySpan<float> points)
+    {
+        fixed (float* p = points) return Native.lp_stroke_is_scribble(p, points.Length / 2) != 0;
+    }
+}
+
+/// <summary>How <see cref="PdfDocument.Erase"/> erases.</summary>
+public enum EraseMode
+{
+    /// <summary>The ink strokes the track touches go, whole.</summary>
+    Stroke = 0,
+    /// <summary>The parts of strokes within the radius of the track go, splitting strokes.</summary>
+    Area = 1,
+}
+
+/// <summary>What an <see cref="InkShape"/> is.</summary>
+public enum InkShapeKind
+{
+    /// <summary>A line: its two ends, tail first.</summary>
+    Line = 1,
+    /// <summary>A line with a head drawn at one end (or both).</summary>
+    Arrow = 2,
+    /// <summary>A rectangle: its 4 corners.</summary>
+    Rectangle = 3,
+    /// <summary>An ellipse: 32 points around it.</summary>
+    Ellipse = 4,
+    /// <summary>A closed shape, 3 to 8 corners.</summary>
+    Polygon = 5,
+    /// <summary>An open shape, 3 to 8 vertices.</summary>
+    PolyLine = 6,
+}
+
+/// <summary>A shape fitted to hand-drawn ink (<see cref="Fit"/>), to be stored as a markup annotation
+/// (<see cref="PdfDocument.AddShape"/>).</summary>
+/// <param name="Kind">What it is.</param>
+/// <param name="Points">x, y pairs in page units: line ends (tail first), corners or vertices; at most 32 points.</param>
+/// <param name="Box">A level rectangle or ellipse: its box; otherwise the points' box.</param>
+/// <param name="Level">A rectangle or ellipse with its sides along the page's axes (within 10 degrees).</param>
+/// <param name="ArrowStart">A head at the line's start.</param>
+/// <param name="ArrowEnd">A head at the line's end.</param>
+/// <param name="Error">The mean distance of the ink from the shape, as a fraction of its size.</param>
+public sealed record InkShape(InkShapeKind Kind, ReadOnlyMemory<float> Points, PageRect Box, bool Level = false,
+                              bool ArrowStart = false, bool ArrowEnd = false, double Error = 0)
+{
+    /// <summary>The line, arrow, rectangle, ellipse, polygon or polyline strokes draw, by geometric fitting (for
+    /// example when the pen is held still at the end of a stroke); null when nothing fits (keep the ink).</summary>
+    /// <param name="strokes">The ink.</param>
+    /// <param name="tolerance">How far the ink may stray, as a fraction of the shape's size; 0 for the default.</param>
+    /// <exception cref="ArgumentException">No strokes, a stroke without points, an odd number of coordinates, or
+    /// widths whose count is not the stroke's point count.</exception>
+    /// <exception cref="LeyendaException">A point that is not finite or a bad tolerance (<see cref="Status.Argument"/>).</exception>
+    public static unsafe InkShape? Fit(IReadOnlyList<InkStroke> strokes, double tolerance = 0)
+    {
+        PdfDocument.CheckStrokes(strokes);
+        ShapeNative s = default;
+        Native.lp_shape_init(ref s);
+        ShapeNative* sp = &s;
+        PdfDocument.WithStrokes(strokes, (p, n) => Native.lp_fit_shape(p, n, tolerance, ref *sp));
+        if (s.kind < (int)InkShapeKind.Line || s.kind > (int)InkShapeKind.PolyLine) return null;
+        var points = new float[2 * Math.Clamp(s.point_count, 0, 32)];
+        for (int i = 0; i < points.Length; ++i) points[i] = s.points[i];
+        return new InkShape((InkShapeKind)s.kind, points, new PageRect(s.x0, s.y0, s.x1, s.y1), s.level != 0,
+                            s.arrow_start != 0, s.arrow_end != 0, s.error);
+    }
 }
 
 /// <summary>The kind of a markup annotation (<see cref="Markup"/>).</summary>

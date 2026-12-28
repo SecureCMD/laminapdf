@@ -37,11 +37,12 @@ inline constexpr uint32_t kContext = 0x80;
 
 // A context-specific tag: [n] IMPLICIT primitive, or constructed for [n] EXPLICIT and implicit SEQUENCE/SET.
 constexpr uint32_t context(uint32_t n, bool constructed) {
-    return n < 31 ? (kContext | (constructed ? kConstructed : 0) | n) : ((kContext | (constructed ? kConstructed : 0)) << 24 | n);
+    return n < 31 ? (kContext | (constructed ? kConstructed : 0) | n)
+                  : ((kContext | (constructed ? kConstructed : 0) | 0x1f) << 24 | n);
 }
 
 // One element. The tag is the first identifier octet for tag numbers under 31; for larger numbers it is that
-// octet's class and constructed bits shifted to the top byte, with the number below.
+// octet (its low five bits all set) in the top byte, with the number below.
 struct Tlv {
     uint32_t tag = 0;
     const uint8_t* start = nullptr;  // the identifier octets

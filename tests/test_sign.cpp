@@ -118,6 +118,9 @@ TEST_CASE("der: strict reading refuses BER forms; lenient reading takes them") {
     CHECK(!der::read(deep, t));
     // high tag numbers
     CHECK(der::read(unhex("9f1f0100"), t) && t.tag == der::context(31, false) && t.size() == 1);
+    // a universal tag numbered 31 is not the short-form octet 0x1f
+    const der::Bytes u31 = unhex("1f1f0100");
+    CHECK(der::read(u31, t) && t.tag == 0x1f00001fu && hex(der::canonical(t)) == "1f1f0100");
     CHECK(!der::read(unhex("9f1e0100"), t, true));  // numbers under 31 must use the short form
     // read leniently, they are the short-form tag, and re-encode as DER
     const der::Bytes longForm = unhex("3f0003020105");

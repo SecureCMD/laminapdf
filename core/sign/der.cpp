@@ -28,7 +28,7 @@ bool readAt(const uint8_t* p, const uint8_t* e, Tlv& t, bool strict, int depth) 
         if (strict && n < 31) return false;
         if (n > 0xffffff) return false;
         // numbers under 31 written in the long form are the same tags as in the short form
-        t.tag = n < 31 ? uint32_t(id & 0xe0) | n : uint32_t(id & 0xe0) << 24 | n;
+        t.tag = n < 31 ? uint32_t(id & 0xe0) | n : uint32_t(id) << 24 | n;
     } else {
         t.tag = id;
     }
@@ -371,7 +371,7 @@ void putTag(Bytes& out, uint32_t t) {
         out.push_back(uint8_t(t));
         return;
     }
-    out.push_back(uint8_t((t >> 24) | 0x1f));
+    out.push_back(uint8_t(t >> 24));
     const uint32_t n = t & 0xffffff;
     uint8_t tmp[4];
     int k = 0;

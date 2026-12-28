@@ -12,6 +12,7 @@
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/pubkey.h"
+#include "sign/tsp.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
@@ -769,7 +770,19 @@ std::vector<SignatureCheck> checkSignatures(const uint8_t* data, size_t size, co
         // What the signature value signs: the signed attributes, else the content itself (the byte range, or the
         // SHA-1 of it an adbe.pkcs7.sha1 signature holds).
         der::Bytes signedDigest;
-        if (sd.content) {
+        if (sd.content && sd.contentType == cms::oid::kTstInfo) {
+            // a document time-stamp: the token's message imprint is the digest of the byte range
+            cms::SignedData token;
+            tsp::TstInfo info;
+            const auto ia = tsp::parseToken(reinterpret_cast<const uint8_t*>(der.data()), der.size(), token, info)
+                                ? cms::hashOf(info.hashOid)
+                                : std::nullopt;
+            if (ia && info.imprint.size() == crypto::Hash::size(*ia))
+                c.digest = hashRanges(*ia) == info.imprint ? Check::Passed : Check::Failed;
+            if (alg && si.hasSignedAttrs &&
+                si.messageDigest() != cms::digest(*alg, sd.content->data(), sd.content->size()))
+                c.digest = Check::Failed;
+        } else if (sd.content) {
             if (sd.content->size() == 20)
                 c.digest = hashRanges(crypto::Hash::Sha1) == *sd.content ? Check::Passed : Check::Failed;
             if (alg && si.hasSignedAttrs) {

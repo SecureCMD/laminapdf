@@ -58,7 +58,7 @@ SignatureReport readSignatures(Document& doc);
 
 // What can be checked of each signature with the file's bytes:
 // - digest: the bytes its byte range covers still have the digest its CMS signed (the signed attributes'
-//   message digest, or the content of an adbe.pkcs7.sha1 signature);
+//   message digest, the content of an adbe.pkcs7.sha1 signature, or a document time-stamp's message imprint);
 // - value: the signature value verifies with the public key of the certificate the CMS names as the signer's;
 // - signingCertificate: the CMS signing-certificate attribute names that certificate (unchecked when absent).
 // Unchecked when the signature or what a check needs is missing, or uses an algorithm not handled.

@@ -876,7 +876,21 @@ TEST_CASE("signing: a document time-stamp (B-LTA)") {
     REQUIRE(lp_signatures_count(sigs) == 1 && lp_signatures_get(sigs, 0, &sg) == LP_OK);
     CHECK(sg.kind == LP_SIGNATURE_TIMESTAMP && std::strcmp(sg.sub_filter, "ETSI.RFC3161") == 0);
     CHECK(std::strcmp(sg.field_name, "Archive") == 0 && sg.covers_revision && sg.widget_count == 1);
+    // the token's imprint is the digest of the bytes; its value is not the test authority's
+    CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED);
     lp_signatures_close(sigs);
+    {
+        std::string changed = readFile(path);
+        const size_t count = changed.find("/Count 2");
+        REQUIRE(count != std::string::npos);
+        changed[count + 7] = '3';
+        lp_document* d = nullptr;
+        REQUIRE(lp_document_open_memory(ctx, changed.data(), changed.size(), nullptr, nullptr, nullptr, &d) == LP_OK);
+        REQUIRE(lp_document_signatures(d, &sigs) == LP_OK && lp_signatures_get(sigs, 0, &sg) == LP_OK);
+        CHECK(sg.digest == LP_CHECK_FAILED);
+        lp_signatures_close(sigs);
+        lp_document_close(d);
+    }
     const std::string file = readFile(path);
     CHECK(file.find("/Type /DocTimeStamp") != std::string::npos || file.find("/Type/DocTimeStamp") != std::string::npos);
     lp_document_close(doc);

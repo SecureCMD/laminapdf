@@ -832,6 +832,8 @@ else
                             KeyBits: 256, Qualified: true, Qscd: true, QualifiedTypes: QualifiedTypes.ESign,
                             KeyUsage: KeyUsage.DigitalSignature | KeyUsage.NonRepudiation });
             Check(CertificateInfo.Read(root).IsCa);
+            Check(doc.SigningCheck() is { SignedCount: 1, Certified: null, MaySign: true, MayCertify: false, DigestMismatches: 0,
+                                          FirstNotAllowed: null });
             try { CertificateInfo.Read(new byte[] { 0x30, 0 }); Check(false); }
             catch (LeyendaException certError) { Check(certError.Status == Status.Format); }
         }

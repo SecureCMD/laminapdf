@@ -231,6 +231,15 @@ internal unsafe struct SignOptionsNative
     public int chain_count;
     public nuint reserve;
     public int policy;
+    public int certify;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SignCheckNative
+{
+    public uint size;
+    public int certified, may_sign, may_certify, signed_count, digest_mismatches, first_digest_mismatch, unchecked,
+        not_allowed, first_not_allowed, content_changed, first_content_changed, uncovered, first_uncovered;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -1294,6 +1303,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_sign_session_write(SignSessionHandle session, DocumentHandle doc, string path);
     [LibraryImport(Lib)] internal static partial void lp_sign_session_close(IntPtr session);
+    [LibraryImport(Lib)] internal static partial void lp_sign_check_init(ref SignCheckNative check);
+    [LibraryImport(Lib)] internal static partial Status lp_document_sign_check(DocumentHandle doc, ref SignCheckNative check);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
     [LibraryImport(Lib)] internal static partial void lp_clean_scan_options_init(ref CleanScanOptionsNative options);

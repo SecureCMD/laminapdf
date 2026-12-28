@@ -27,6 +27,40 @@ public enum SignaturePolicy: Int32, Sendable {
     case age1_9 = 1
 }
 
+/// What a certification signature allows afterwards.
+public enum Certification: Int32, Sendable {
+    case noChanges = 1
+    case formFilling = 2
+    /// Form filling, signing and annotations.
+    case annotations = 3
+}
+
+/// What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
+/// `Document.signatures()`. Digests are checked, signature values are not.
+public struct SigningCheck: Sendable, Equatable {
+    /// The certification signature's level; nil when the document is not certified.
+    public var certified: Certification?
+    /// A further signature is allowed (not certified with no changes allowed).
+    public var maySign: Bool
+    /// A certification signature is allowed (nothing signed yet).
+    public var mayCertify: Bool
+    public var signedCount: Int
+    /// Signatures whose signed bytes no longer have the digest they signed.
+    public var digestMismatchCount: Int
+    /// Signatures whose digest could not be checked.
+    public var uncheckedCount: Int
+    /// Signatures followed by changes they do not allow; with page content changed, a possible shadow attack.
+    public var notAllowedCount: Int
+    public var firstNotAllowed: Int?
+    /// Signatures followed by changes to page contents.
+    public var contentChangedCount: Int
+    public var firstContentChanged: Int?
+    /// Signatures whose byte range does not end where a revision ends.
+    public var uncoveredCount: Int
+    public var firstUncovered: Int?
+    public var firstDigestMismatch: Int?
+}
+
 /// What a signature is made with and where it goes.
 public struct SigningOptions: Sendable {
     /// The signer's certificate, DER.
@@ -50,11 +84,13 @@ public struct SigningOptions: Sendable {
     public var reserve: Int
     /// The signature policy; with one, the reason is left out of the signature.
     public var policy: SignaturePolicy?
+    /// A certification signature (only as the document's first); nil: an approval signature.
+    public var certify: Certification?
 
     public init(certificate: Data, keyType: SignatureKeyType, chain: [Data] = [], digest: SignatureDigest = .sha256,
                 field: String? = nil, page: Int = 0, rect: PageRect? = nil, reason: String? = nil,
                 location: String? = nil, contactInfo: String? = nil, time: Date? = nil, reserve: Int = 0,
-                policy: SignaturePolicy? = nil) {
+                policy: SignaturePolicy? = nil, certify: Certification? = nil) {
         self.certificate = certificate
         self.keyType = keyType
         self.chain = chain
@@ -68,6 +104,7 @@ public struct SigningOptions: Sendable {
         self.time = time
         self.reserve = reserve
         self.policy = policy
+        self.certify = certify
     }
 }
 
@@ -132,6 +169,20 @@ public final class SigningSession {
 extension Document {
     /// Prepares a signature: the document must have no unsaved edits, and stays as it is until the session
     /// writes the signed file. Encrypted documents are not signed (`.unsupported`).
+    /// What to know before signing (see `SigningCheck`).
+    public func signingCheck() throws -> SigningCheck {
+        var c = lp_sign_check()
+        lp_sign_check_init(&c)
+        try check(lp_document_sign_check(try handle.get(), &c))
+        return SigningCheck(
+            certified: Certification(rawValue: c.certified), maySign: flag(c.may_sign), mayCertify: flag(c.may_certify),
+            signedCount: Int(c.signed_count), digestMismatchCount: Int(c.digest_mismatches),
+            uncheckedCount: Int(c.unchecked), notAllowedCount: Int(c.not_allowed),
+            firstNotAllowed: optionalIndex(c.first_not_allowed), contentChangedCount: Int(c.content_changed),
+            firstContentChanged: optionalIndex(c.first_content_changed), uncoveredCount: Int(c.uncovered),
+            firstUncovered: optionalIndex(c.first_uncovered), firstDigestMismatch: optionalIndex(c.first_digest_mismatch))
+    }
+
     public func prepareSignature(_ options: SigningOptions) throws -> SigningSession {
         let d = try handle.get()
         var o = lp_sign_options()
@@ -143,6 +194,7 @@ extension Document {
         o.key_type = options.keyType.rawValue
         o.reserve = max(options.reserve, 0)
         o.policy = options.policy?.rawValue ?? 0
+        o.certify = options.certify?.rawValue ?? 0
         let chain = options.chain.map { c -> UnsafeMutableRawPointer in
             let p = UnsafeMutableRawPointer.allocate(byteCount: max(c.count, 1), alignment: 1)
             c.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: c.count)

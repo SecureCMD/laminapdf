@@ -28,6 +28,36 @@ public enum SignatureKeyType
     Ecdsa = 2,
 }
 
+/// <summary>What a certification signature allows afterwards.</summary>
+public enum Certification
+{
+    /// <summary>No changes.</summary>
+    NoChanges = 1,
+    /// <summary>Form filling and signing.</summary>
+    FormFilling = 2,
+    /// <summary>Form filling, signing and annotations.</summary>
+    Annotations = 3,
+}
+
+/// <summary>What to know before signing: certification, and whether earlier signatures still hold. Indices are those
+/// of <see cref="PdfDocument.Signatures"/>; null when none. Digests are checked, signature values are not.</summary>
+/// <param name="Certified">The certification signature's level; null when the document is not certified.</param>
+/// <param name="MaySign">A further signature is allowed (not certified with no changes allowed).</param>
+/// <param name="MayCertify">A certification signature is allowed (nothing signed yet).</param>
+/// <param name="SignedCount">Signatures with a value.</param>
+/// <param name="DigestMismatches">Signatures whose signed bytes no longer have the digest they signed.</param>
+/// <param name="FirstDigestMismatch">The first of them.</param>
+/// <param name="Unchecked">Signatures whose digest could not be checked.</param>
+/// <param name="NotAllowed">Signatures followed by changes they do not allow; with page content changed, a possible shadow attack.</param>
+/// <param name="FirstNotAllowed">The first of them.</param>
+/// <param name="ContentChanged">Signatures followed by changes to page contents.</param>
+/// <param name="FirstContentChanged">The first of them.</param>
+/// <param name="Uncovered">Signatures whose byte range does not end where a revision ends.</param>
+/// <param name="FirstUncovered">The first of them.</param>
+public sealed record SigningCheck(Certification? Certified, bool MaySign, bool MayCertify, int SignedCount, int DigestMismatches,
+                                  int? FirstDigestMismatch, int Unchecked, int NotAllowed, int? FirstNotAllowed,
+                                  int ContentChanged, int? FirstContentChanged, int Uncovered, int? FirstUncovered);
+
 /// <summary>A signature policy.</summary>
 public enum SignaturePolicy
 {
@@ -67,6 +97,8 @@ public sealed class SigningOptions(byte[] certificate, SignatureKeyType keyType)
     public DateTimeOffset? Time { get; init; }
     /// <summary>Bytes kept for the signature; 0: enough for it and a time-stamp.</summary>
     public long Reserve { get; init; }
+    /// <summary>A certification signature (only as the document's first); null: an approval signature.</summary>
+    public Certification? Certify { get; init; }
     /// <summary>The signature policy; with one, the reason is left out of the signature.</summary>
     public SignaturePolicy Policy { get; init; }
 }
@@ -162,6 +194,7 @@ public sealed class SigningSession : IDisposable
         n.key_type = (int)o.KeyType;
         n.reserve = (nuint)Math.Max(o.Reserve, 0);
         n.policy = (int)o.Policy;
+        n.certify = (int)(o.Certify ?? 0);
         int count = o.Chain.Count;
         var handles = new System.Runtime.InteropServices.GCHandle[count];
         void** chain = stackalloc void*[Math.Max(count, 1)];

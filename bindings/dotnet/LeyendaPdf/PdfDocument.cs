@@ -1573,6 +1573,19 @@ public sealed class PdfDocument : IDisposable
     /// (<see cref="Status.Unsupported"/>).</exception>
     public SigningSession PrepareSignature(SigningOptions options) => SigningSession.Prepare(Handle, options);
 
+    /// <summary>What to know before signing (see <see cref="SigningCheck"/>).</summary>
+    public LeyendaPdf.SigningCheck SigningCheck()
+    {
+        SignCheckNative c = default;
+        Native.lp_sign_check_init(ref c);
+        LeyendaException.Check(Native.lp_document_sign_check(Handle, ref c));
+        static int? Index(int i) => i < 0 ? null : i;
+        return new LeyendaPdf.SigningCheck(c.certified == 0 ? null : (Certification)c.certified, c.may_sign != 0, c.may_certify != 0,
+                                c.signed_count, c.digest_mismatches, Index(c.first_digest_mismatch), c.unchecked,
+                                c.not_allowed, Index(c.first_not_allowed), c.content_changed, Index(c.first_content_changed),
+                                c.uncovered, Index(c.first_uncovered));
+    }
+
     /// <summary>
     /// Writes the document with its edits as a new file, encrypted as it is unless <paramref name="decrypt"/>; earlier
     /// revisions are not kept. The document still stands for its own file, with the edits unsaved there.

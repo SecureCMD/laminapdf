@@ -17,6 +17,7 @@ import com.securecmd.leyendapdf.SignaturePolicy
 import com.securecmd.leyendapdf.SigningOptions
 import com.securecmd.leyendapdf.SigningSession
 import com.securecmd.leyendapdf.prepareSignature
+import com.securecmd.leyendapdf.signingCheck
 import com.securecmd.leyendapdf.DocumentReader
 import com.securecmd.leyendapdf.FieldType
 import com.securecmd.leyendapdf.FileAttachmentIcon
@@ -1216,6 +1217,9 @@ private fun testSigning(ctx: Context, dir: File) {
             info.keyUsage == (CertificateInfo.KEY_USAGE_DIGITAL_SIGNATURE or CertificateInfo.KEY_USAGE_NON_REPUDIATION),
             "certificate $info")
         check(CertificateInfo.of(rootCertificate).isCa, "root is a CA")
+        val sc = doc.signingCheck()
+        check(sc.signedCount == 1 && sc.certified == null && sc.maySign && !sc.mayCertify && sc.digestMismatches == 0 &&
+            sc.firstNotAllowed == null, "signing check $sc")
         check(runCatching { CertificateInfo.of(byteArrayOf(0x30, 0)) }.isFailure, "not a certificate")
     }
     ctx.open(file.path).use { check(it.signatures().signatures.size == 1, "signed file opened again") }

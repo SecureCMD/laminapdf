@@ -2429,58 +2429,77 @@ private:
         return i;
     }
 
-    // Sweeps of large clip paths, kept to be replayed when the same path is pushed again over another mask.
+    // Sweeps of large clip paths, kept to be replayed when the same path is pushed again over another mask. A
+    // sweep refers to its clip command (the display lists stand while the page is drawn) instead of keeping a copy
+    // of the path.
     struct ClipLog {
         uint64_t hash = 0, used = 0;
         bool ok = false;
-        std::vector<uint8_t> verbs;
-        std::vector<float> pts;
+        const DL* d = nullptr;
+        const Cmd* c = nullptr;
+        uint32_t nv = 0;
         double m[6] = {};
         int key[8] = {};
         std::vector<float> ev;  // 0 row x0 x1 cov (span) | 1 row x cov (pixel) | 2 row x0 sums[16] (block)
     };
     static constexpr size_t kClipLogs = 4;
     static constexpr size_t kClipLogMaxFloats = size_t(1) << 20;  // 4 MB
-    // The kept sweep of clip cl over [sx0, sx1) x [sr0, sr1), if its path, matrix and box are those of one swept
-    // before (*hit); otherwise a slot to record this sweep in (*rec).
-    void clipLog(const Clip& cl, int sx0, int sx1, int sr0, int sr1, ClipLog** hit, ClipLog** rec) {
-        *hit = *rec = nullptr;
-        const PathData pd = pathOf(*cl.d, *cl.c, cl.M, 1.f);
+    static uint32_t pointCount(const PathData& pd) {
         uint32_t np = 0;
         for (uint32_t i = 0; i < pd.nv; ++i) {
             const Verb v = Verb(pd.verbs[i]);
             np += v == Verb::Cubic ? 3 : v == Verb::Close ? 0 : 1;
         }
+        return np;
+    }
+    // The kept sweep of clip cl over [sx0, sx1) x [sr0, sr1), if its path, matrix and box are those of one swept
+    // before (*hit); otherwise a slot to record this sweep in (*rec).
+    void clipLog(const Clip& cl, int sx0, int sx1, int sr0, int sr1, ClipLog** hit, ClipLog** rec) {
+        *hit = *rec = nullptr;
         const bool clamped = cl.c->bb[0] == -32768 || cl.c->bb[1] == -32768 || cl.c->bb[2] == 32767 || cl.c->bb[3] == 32767;
         const bool inside = !clamped && validBox(cl.d->box(*cl.c)) && insideWidth(xfBox(cl.M, cl.d->box(*cl.c)));
-        const int key[8] = {sx0, sx1, sr0, sr1, Y0_, W_, int(cl.c->flags & kClipEvenOdd) | (inside ? 2 : 0), int(np)};
+        const int key[8] = {sx0, sx1, sr0, sr1, Y0_, W_, int(cl.c->flags & (kClipEvenOdd | kChunked)) | (inside ? 2 : 0), 0};
         const double m[6] = {cl.M.a, cl.M.b, cl.M.c, cl.M.d, cl.M.e, cl.M.f};
+        auto same = [&](const ClipLog& L) { return L.ok && !memcmp(L.key, key, sizeof key) && !memcmp(L.m, m, sizeof m); };
+        // The same geometry of the same list: the same path, without reading it.
+        for (ClipLog& L : clipLogs_)
+            if (same(L) && L.d == cl.d && L.c->a == cl.c->a && L.c->b == cl.c->b && L.c->c == cl.c->c) {
+                L.used = ++clipLogTick_;
+                *hit = &L;
+                return;
+            }
+        const PathData pd = pathOf(*cl.d, *cl.c, cl.M, 1.f);
+        const uint32_t np = pointCount(pd);
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](const void* p, size_t n) {
             const uint8_t* b = static_cast<const uint8_t*>(p);
             for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
         };
-        mix(key, sizeof key);
-        mix(m, sizeof m);
         mix(pd.verbs, pd.nv);
         mix(pd.pts, size_t(np) * 2 * sizeof(float));
-        ClipLog* oldest = &clipLogs_[0];
-        for (ClipLog& L : clipLogs_) {
-            if (L.ok && L.hash == h && L.verbs.size() == pd.nv && L.pts.size() == size_t(np) * 2 &&
-                !memcmp(L.key, key, sizeof key) && !memcmp(L.m, m, sizeof m) &&
-                !memcmp(L.verbs.data(), pd.verbs, pd.nv) && !memcmp(L.pts.data(), pd.pts, size_t(np) * 2 * sizeof(float))) {
-                L.used = ++clipLogTick_;
-                *hit = &L;
-                return;
+        // A copy of the path elsewhere: compared point by point with the one swept.
+        for (ClipLog& L : clipLogs_)
+            if (same(L) && L.hash == h && L.nv == pd.nv) {
+                const std::vector<uint8_t> verbs(pd.verbs, pd.verbs + pd.nv);
+                const std::vector<float> pts(pd.pts, pd.pts + size_t(np) * 2);
+                const PathData q = pathOf(*L.d, *L.c, cl.M, 1.f);
+                if (q.nv == pd.nv && !memcmp(q.verbs, verbs.data(), q.nv) &&
+                    !memcmp(q.pts, pts.data(), pts.size() * sizeof(float))) {
+                    L.used = ++clipLogTick_;
+                    *hit = &L;
+                    return;
+                }
             }
+        ClipLog* oldest = &clipLogs_[0];
+        for (ClipLog& L : clipLogs_)
             if (!L.ok || L.used < oldest->used) oldest = &L;
-        }
         ClipLog& L = *oldest;
         L.ok = false;
         L.hash = h;
         L.used = ++clipLogTick_;
-        L.verbs.assign(pd.verbs, pd.verbs + pd.nv);
-        L.pts.assign(pd.pts, pd.pts + size_t(np) * 2);
+        L.d = cl.d;
+        L.c = cl.c;
+        L.nv = pd.nv;
         memcpy(L.key, key, sizeof key);
         memcpy(L.m, m, sizeof m);
         L.ev.clear();

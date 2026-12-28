@@ -3336,6 +3336,22 @@ TEST_CASE("render: a non-embedded ZapfDingbats draws its dingbats at its standar
     CHECK(darkPixels(neg) > 2 * darkPixels(one));
 }
 
+TEST_CASE("render: a code a standard font has no glyph for advances by .notdef, as wide as its space") {
+    // Code 1 has no glyph in Helvetica, Times-Roman or Courier: it moves the next glyph by 278, 250 or 600.
+    const struct {
+        const char* font;
+        const char* by;
+    } fonts[] = {{"Helvetica", "11.12"}, {"Times-Roman", "10"}, {"Courier", "24"}};
+    for (const auto& f : fonts) {
+        const std::string res = std::string("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /") + f.font + " >> >>";
+        Rendered after = render(onePage("BT /F1 40 Tf 5 30 Td (\\001H) Tj ET", res));
+        Rendered moved = render(onePage(std::string("BT /F1 40 Tf 5 30 Td ") + f.by + " 0 Td (H) Tj ET", res));
+        CHECK(after.ok && moved.ok);
+        CHECK(darkPixels(after) > 50);
+        CHECK(after.px == moved.px);
+    }
+}
+
 TEST_CASE("render: a glyph the substitute font lacks draws nothing") {
     // An ideograph named in a non-embedded ZapfDingbats: its substitute has none, and draws no box for it.
     Rendered r = render(onePage("BT /F1 60 Tf 20 20 Td (A) Tj ET",

@@ -786,10 +786,14 @@ float FontProgram::advance(uint32_t code) {
         if (names_[code] == "space") return builtin_->spaceWidth;
         if (const uint32_t c = builtin_->code(names_[code])) return builtin_->widths[c - 0x21];
     }
-    if (!face_) return stdWidths_ >= 0 && code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
-    uint32_t gid = gidFor(code);
-    FT_Face f = FT_Face(faceOf(gid));
-    if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
+    uint32_t gid = face_ ? gidFor(code) : 0;
+    if (!gid && stdWidths_ >= 0) {  // the standard metrics; a code they have no glyph for, .notdef's (their space's) width
+        const float w = code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
+        return w > 0 ? w : std14Width(stdWidths_, "space");
+    }
+    if (!face_) return 0;
+    FT_Face f = FT_Face(faceOf(gid));  // gid 0, a code with no glyph: .notdef's advance, as other readers give
+    if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
     return float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
 }
 
@@ -1174,8 +1178,9 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
-    // No substitute to be had (no font directory): the text still advances by the standard fonts' metrics.
-    if (!face && !P.cid_) P.stdWidths_ = int8_t(std14For(subName));
+    // The standard fonts' metrics behind a substitute, or with no substitute to be had (no font directory): codes
+    // with no glyph advance by them, and with no font at all every code does.
+    if (!P.cid_ && (!face || P.substituted_)) P.stdWidths_ = int8_t(std14For(subName));
     if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
         const auto& b2 = substituteData(P.builtin_->fallback);
         FT_Face f2 = nullptr;

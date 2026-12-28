@@ -2033,6 +2033,45 @@ TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
     CHECK(near(px(-1.9, 1.2), 255, 255, 255));
 }
 
+TEST_CASE("render: an iterated function shading gets each pixel centre's exact domain point") {
+    // 2000 escape-time steps of |x^2 - y^2| + cx, 1.96xy + cy, the count's parity as grey: near the set's edge a
+    // domain point one double ulp away gives another parity. /Matrix turns and moves the domain onto the page,
+    // so float inputs or float constants change many pixels.
+    const std::string step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 1.96 mul 3 -2 roll dup mul exch dup mul exch "
+                             "sub abs 4 index add exch 3 index add 3 2 roll 1 add 3 1 roll } if\n";
+    std::string ps = "{ 0 0 0\n";
+    for (int i = 0; i < 2000; ++i) ps += step;
+    ps += "pop pop 3 1 roll pop pop 2 mod }";
+    const double s = 36.72959670903, e = 48.39858958349, f = 36.84345845883;
+    Rendered r = render(onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "",
+                                {streamObj("/FunctionType 4 /Domain [-1.7195 1.0031 -1.3177 1.4049] /Range [0 1]", ps),
+                                 "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-1.7195 1.0031 -1.3177 1.4049] "
+                                 "/Matrix [0 -36.72959670903 36.72959670903 0 48.39858958349 36.84345845883] /Function 5 0 R >>"}));
+    CHECK(r.ok && r.w == 100 && r.h == 100);
+    int bad = 0, edge = 0;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x) {
+            // page point (x + 0.5, 100 - (y + 0.5)) -> domain: u = (f - py) / s, v = (px - e) / s, exactly, then rounded
+            const long double px = x + 0.5L, py = 100 - (y + 0.5L);
+            const double cx = double((f - py) / s), cy = double((px - e) / s);
+            if (cx < -1.7195 || cx > 1.0031 || cy < -1.3177 || cy > 1.4049) continue;
+            double a = 0, b = 0;
+            int n = 0;
+            for (int i = 0; i < 2000; ++i)
+                if (b * b + a * a < 4) {
+                    const double p = a * b * 1.96, q = std::fabs(a * a - b * b);
+                    a = q + cx, b = p + cy, ++n;
+                }
+            const int want = n % 2 ? 255 : 0;
+            bad += !near(r.at(x, y), want, want, want, 1);
+            edge += n > 20 && n < 2000;
+        }
+    // A double off by an ulp still moves some edge pixels (about 13 % of them here); float constants or float
+    // inputs move about 23 %.
+    CHECK(edge > 500);  // enough pixels near the edge for the test to mean something
+    CHECK(bad * 100 <= edge * 17);
+}
+
 TEST_CASE("render: tiling patterns nested 40 deep") {
     // Each cell is nine tenths the next level's pattern, scaled down tenfold, and one tenth black; the deepest is
     // white. Every level counts: the page's mean is 0.9^40 of white, about 4 / 255.

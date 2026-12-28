@@ -2571,8 +2571,16 @@ private:
             sampling_ = smp;
             ClipLog *hit = nullptr, *rec = nullptr;
             if (!smp && cl.c->b >= kDenseMinVerbs) clipLog(cl, sx0, sx1, sr0, sr1, &hit, &rec);
-            if (!hit) emitFill(*cl.d, *cl.c, cl.M);
             bool eo = (cl.c->flags & kClipEvenOdd) != 0;
+            if (!hit && (cl.c->flags & kClipOpposite)) {  // the seams between its pieces closed as in a fill
+                opposite_ = true;
+                startCapture(cl.c->b, kStore);
+                emitFill(*cl.d, *cl.c, cl.M);
+                densify(eo);
+                opposite_ = false;
+            } else if (!hit) {
+                emitFill(*cl.d, *cl.c, cl.M);
+            }
             uint8_t* m = mb.px.data();
             // Rows are written in order and, within a row, left to right: the bytes between writes are
             // cleared as the cursor passes them, and only where the row's old bytes may be non-zero.

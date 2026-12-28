@@ -1458,7 +1458,8 @@ TEST_CASE("render: the picture does not depend on the band height") {
 TEST_CASE("render: pieces of one fill side by side with opposite orientations leave no seam") {
     // A checkerboard of squares written one by one in one path, every other one the other way round: with either
     // rule the board is one solid fill, as when every square turns the same way (opposite windings meeting inside
-    // a pixel must not cancel). Widths put the squares' edges at every fraction of a pixel and across bands.
+    // a pixel must not cancel), and one solid clip. Widths put the squares' edges at every fraction of a pixel and
+    // across bands.
     auto board = [](bool alternate, const char* op) {
         std::string c = "0 0 1 rg\n";
         char buf[160];
@@ -1473,7 +1474,7 @@ TEST_CASE("render: pieces of one fill side by side with opposite orientations le
             }
         return onePage(c + op);
     };
-    for (const char* op : {"f", "f*"})
+    for (const char* op : {"f", "f*", "W n 0 0 100 100 re f", "W* n 0 0 100 100 re f"})
         for (int width : {100, 173, 400}) {
             RenderSetup rs;
             rs.width = width;

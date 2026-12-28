@@ -49,6 +49,7 @@ enum : uint8_t {
     kStroke = 4,
     kClipEvenOdd = 8,
     kPatternFill = 16,
+    kClipOpposite = 16,  // ClipPush: a clip whose pieces wind both ways side by side (fillWindsBothWays)
     kGroup = 32,     // Instance: transparency group (Cmd::paint = 1 + index into PageDL::groups, 0 = none)
     kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
     kStencil = 64,  // Image: ImageMask painted with the fill paint

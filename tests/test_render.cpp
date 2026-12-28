@@ -3770,11 +3770,15 @@ TEST_CASE("render: soft masks replaced under a large clip draw as set over it") 
         replaced += "q " + std::string(g) + " gs " + fill + "Q ";
         fresh += "q " + clip + g + " gs " + fill + "Q ";
     }
-    RenderSetup rs;
-    rs.bandH = 16;
-    Rendered a = render(onePage(replaced, res, "", masks), rs), b = render(onePage(fresh, res, "", masks), rs);
-    CHECK((a.ok && b.ok));
-    if (!(a.ok && b.ok)) return;
-    CHECK(a.st.clipsReplayed > 0);
-    CHECK(a.px == b.px);
+    for (bool live : {false, true}) {  // compacted at the end, or in batches while interpreting
+        RenderSetup rs;
+        rs.bandH = 16;
+        rs.compactLive = live;
+        rs.compactBatch = 4096;
+        Rendered a = render(onePage(replaced, res, "", masks), rs), b = render(onePage(fresh, res, "", masks), rs);
+        CHECK((a.ok && b.ok));
+        if (!(a.ok && b.ok)) continue;
+        CHECK(a.st.clipsReplayed > 0);
+        CHECK(a.px == b.px);
+    }
 }

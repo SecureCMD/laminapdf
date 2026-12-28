@@ -40,6 +40,18 @@ final class SigningTests: XCTestCase {
         XCTAssertEqual(report.signatures.first?.reason, "")  // left out with a policy
         XCTAssertEqual(report.signatures.first?.time, "D:20270101000000Z")
         XCTAssertTrue(report.signatures.first?.coversRevision ?? false)
+        XCTAssertEqual(report.signatures.first?.certificates, [Self.leaf, Self.root])
+        let info = try CertificateInfo(certificate: Self.leaf)
+        XCTAssertEqual(info.taxId, "12345678Z")
+        XCTAssertEqual(info.givenName, "Ana")
+        XCTAssertEqual(info.surnames, "García Pérez")
+        XCTAssertEqual(info.issuerCommonName, "Leyenda Test Root")
+        XCTAssertEqual(info.keyType, .ecdsa)
+        XCTAssertEqual(info.keyBits, 256)
+        XCTAssertEqual(info.keyUsage, [.digitalSignature, .nonRepudiation])
+        XCTAssertTrue(info.qualified && info.qscd && info.qualifiedTypes == .eSign)
+        XCTAssertTrue(try CertificateInfo(certificate: Self.root).isCA)
+        XCTAssertThrowsError(try CertificateInfo(certificate: Data([0x30, 0x00])))
         XCTAssertThrowsError(try doc.prepareSignature(SigningOptions(certificate: Data([1, 2]), keyType: .rsa))) {
             XCTAssertEqual(($0 as? LeyendaError)?.status, .format)
         }

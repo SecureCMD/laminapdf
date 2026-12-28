@@ -817,7 +817,7 @@ public sealed class PdfDocument : IDisposable
                                              Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
                                              s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
                                              s.covers_revision != 0, (SignatureChanges)s.changes,
-                                             (SignatureVerdict)s.verdict, widgets));
+                                             (SignatureVerdict)s.verdict, widgets) { Certificates = CertificatesOf(sigs, i) });
             }
             return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
         }
@@ -825,6 +825,20 @@ public sealed class PdfDocument : IDisposable
         {
             Native.lp_signatures_close(sigs);
         }
+    }
+
+    private static unsafe List<byte[]> CertificatesOf(IntPtr sigs, int i)
+    {
+        var list = new List<byte[]>();
+        for (int k = 0; ; ++k)
+        {
+            long n = Native.lp_signatures_certificate(sigs, i, k, null, 0);
+            if (n < 0) break;
+            var b = new byte[n];
+            fixed (byte* p = b) Native.lp_signatures_certificate(sigs, i, k, p, (nuint)b.Length);
+            list.Add(b);
+        }
+        return list;
     }
 
     /// <summary>The document's revisions, oldest first: the original and one per incremental update. Empty when the

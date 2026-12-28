@@ -2185,6 +2185,96 @@ JNIEXPORT void FN(signSessionClose)(JNIEnv* env, jclass cls, jlong h) {
     lp_sign_session_close(PTR(lp_sign_session, h));
 }
 
+/* The certificates of each signature, in the order of lp_signatures_get, each signature's list ended by a null. */
+JNIEXPORT jobjectArray FN(documentSignatureCertificates)(JNIEnv* env, jclass cls, jlong h) {
+    lp_signatures* sg = NULL;
+    lp_status s = lp_document_signatures(PTR(lp_document, h), &sg);
+    jclass bytes;
+    jobjectArray out;
+    int i, k, n, total = 0, at = 0;
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    n = lp_signatures_count(sg);
+    for (i = 0; i < n; ++i, ++total)
+        for (k = 0; lp_signatures_certificate(sg, i, k, NULL, 0) >= 0; ++k) ++total;
+    bytes = (*env)->FindClass(env, "[B");
+    out = bytes ? (*env)->NewObjectArray(env, total, bytes, NULL) : NULL;
+    for (i = 0; out && i < n; ++i, ++at) {
+        int64_t len;
+        for (k = 0; (len = lp_signatures_certificate(sg, i, k, NULL, 0)) >= 0; ++k) {
+            char* b = (char*)malloc((size_t)len + 1);
+            jbyteArray a;
+            if (!b) {
+                throw_message(env, LP_ERR_MEMORY, "out of memory");
+                lp_signatures_close(sg);
+                return NULL;
+            }
+            lp_signatures_certificate(sg, i, k, b, (size_t)len);
+            a = bytes_of(env, b, (size_t)len);
+            free(b);
+            (*env)->SetObjectArrayElement(env, out, at++, a);
+            (*env)->DeleteLocalRef(env, a);
+        }
+    }
+    lp_signatures_close(sg);
+    return out;
+}
+
+JNIEXPORT jobject FN(certificateInfo)(JNIEnv* env, jclass cls, jbyteArray data) {
+    jsize n = (*env)->GetArrayLength(env, data);
+    lp_certificate* c = NULL;
+    lp_certificate_info i;
+    lp_status s;
+    pack p;
+    jobject r;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte*)b);
+    s = lp_certificate_open(b, (size_t)n, &c);
+    free(b);
+    lp_certificate_info_init(&i);
+    if (s == LP_OK) s = lp_certificate_get_info(c, &i);
+    if (s != LP_OK) {
+        lp_certificate_close(c);
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_string(&p, i.subject);
+    pack_string(&p, i.issuer);
+    pack_string(&p, i.common_name);
+    pack_string(&p, i.issuer_common_name);
+    pack_string(&p, i.given_name);
+    pack_string(&p, i.surnames);
+    pack_string(&p, i.tax_id);
+    pack_string(&p, i.organization);
+    pack_string(&p, i.organization_id);
+    pack_string(&p, i.email);
+    pack_string(&p, i.serial);
+    pack_long(&p, i.not_before);
+    pack_long(&p, i.not_after);
+    pack_int(&p, i.has_key_usage != 0);
+    pack_int(&p, (int32_t)i.key_usage);
+    pack_int(&p, i.is_ca != 0);
+    pack_int(&p, i.self_signed != 0);
+    pack_int(&p, i.key_type);
+    pack_int(&p, i.key_bits);
+    pack_int(&p, i.qualified != 0);
+    pack_int(&p, i.qscd != 0);
+    pack_int(&p, (int32_t)i.qc_types);
+    pack_int(&p, i.profile);
+    r = pack_finish(env, &p);
+    lp_certificate_close(c);
+    return r;
+}
+
 JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray path, jboolean decrypt) {
     lp_status s;
     int failed = 0;

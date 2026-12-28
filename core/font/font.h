@@ -84,7 +84,7 @@ private:
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool standardName_ = false;  // a standard 14 font's name or a common alias: its substitute is not stretched
     std::string installed_;      // drawn with this installed face (PostScript name), "" when not
-    int8_t stdWidths_ = -1;      // no program at all: the standard metrics it falls back to (std14Width), -1 none
+    int8_t stdWidths_ = -1;      // a substitute or no program at all: the standard metrics behind it (std14Width), -1 none
     bool embeddedDamaged_ = false;
     bool hasDiff_ = false;
     const struct BuiltinEncoding* builtin_ = nullptr;  // ZapfDingbats or Symbol without its program

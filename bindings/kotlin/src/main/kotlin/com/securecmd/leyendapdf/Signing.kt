@@ -71,6 +71,40 @@ enum class SignatureKeyType {
 }
 
 /**
+ * What a visible signature shows (a new field with a rectangle, or an existing field's widgets). [text] is a
+ * template: $$SUBJECTCN$$, $$ISSUERCN$$, $$CERTSERIAL$$, $$GIVENNAME$$, $$SURNAME$$, $$ORGANIZATION$$, $$TAXID$$,
+ * $$REASON$$, $$LOCATION$$, $$CONTACT$$, $$SIGNDATE=pattern$$ (yyyy MM dd HH hh mm ss a XXX Z, 'text'); "\n" breaks
+ * lines; null: the subject's name and the date; "": no text. [fontSize] 0: the largest up to 12 that fits. [font]: a
+ * TrueType font embedded as a subset (null: the context's Liberation Sans, else Helvetica). [image] is drawn under
+ * the text, fitted and centred. [rotation]: 0, 90, 180 or 270 degrees clockwise. [utcOffsetMinutes] for dates shown.
+ * [maskTaxIds]: Spanish DNI/NIE numbers shown as ***4567**.
+ */
+class SignatureAppearance(
+    val text: String? = null,
+    val fontSize: Float = 0f,
+    val textColor: Rgb = Rgb(0f, 0f, 0f),
+    val font: ByteArray? = null,
+    val image: StampImage? = null,
+    val rotation: Int = 0,
+    val utcOffsetMinutes: Int = 0,
+    val maskTaxIds: Boolean = false,
+)
+
+/** The pages a new signature field's widgets go on. */
+sealed class SignaturePages {
+    /** The page of [SigningOptions.page]. */
+    object One : SignaturePages()
+
+    /** These pages, one field with a widget on each. */
+    class List(val pages: IntArray) : SignaturePages()
+
+    object All : SignaturePages()
+
+    /** A blank page like the last, appended. */
+    object NewPage : SignaturePages()
+}
+
+/**
  * What a signature is made with and where it goes: [certificate] is the signer's (DER) and [chain] the further
  * certificates to embed. [field] names an unsigned signature field, or a new field when none has that name; null
  * makes a new field "Signature1" (or the next number free). A new field's widget goes on [page] in [rect]
@@ -94,6 +128,8 @@ class SigningOptions(
     val policy: SignaturePolicy = SignaturePolicy.NONE,
     /** A certification signature (only as the document's first); null: an approval signature. */
     val certify: Certification? = null,
+    val appearance: SignatureAppearance = SignatureAppearance(),
+    val pages: SignaturePages = SignaturePages.One,
 )
 
 /**
@@ -150,11 +186,22 @@ class SigningSession internal constructor(handle: Long) : NativeObject(handle, "
  */
 fun Document.prepareSignature(options: SigningOptions): SigningSession {
     val o = options
+    val a = o.appearance
+    val rgba = a.image as? StampImage.Rgba
+    val jpeg = a.image as? StampImage.Jpeg
+    val pages = o.pages
+    val ints = intArrayOf(
+        a.rotation, a.utcOffsetMinutes, if (a.maskTaxIds) 1 else 0, if (pages is SignaturePages.NewPage) 1 else 0,
+        if (pages is SignaturePages.All) -1 else 0,
+    )
     val handle = withHandle {
         Native.signPrepare(
             it, o.certificate, o.chain.toTypedArray(), o.keyType.ordinal, o.digest.ordinal, o.field?.cString(), o.page,
             o.rect, o.reason?.cString(), o.location?.cString(), o.contactInfo?.cString(), o.time, o.reserve,
-            o.policy.ordinal, o.certify?.level ?: 0,
+            o.policy.ordinal, o.certify?.level ?: 0, a.text?.cString(),
+            floatArrayOf(a.fontSize, a.textColor.r, a.textColor.g, a.textColor.b), a.font, rgba?.pixels,
+            intArrayOf(rgba?.width ?: 0, rgba?.height ?: 0, rgba?.stride ?: 0), jpeg?.bytes, ints,
+            (pages as? SignaturePages.List)?.pages,
         )
     }
     return SigningSession(handle)

@@ -12,7 +12,9 @@ import com.securecmd.leyendapdf.ChunkOptions
 import com.securecmd.leyendapdf.Context
 import com.securecmd.leyendapdf.Dither
 import com.securecmd.leyendapdf.Document
+import com.securecmd.leyendapdf.SignatureAppearance
 import com.securecmd.leyendapdf.SignatureKeyType
+import com.securecmd.leyendapdf.SignaturePages
 import com.securecmd.leyendapdf.SignaturePolicy
 import com.securecmd.leyendapdf.SigningOptions
 import com.securecmd.leyendapdf.SigningSession
@@ -1221,8 +1223,31 @@ private fun testSigning(ctx: Context, dir: File) {
         check(sc.signedCount == 1 && sc.certified == null && sc.maySign && !sc.mayCertify && sc.digestMismatches == 0 &&
             sc.firstNotAllowed == null, "signing check $sc")
         check(runCatching { CertificateInfo.of(byteArrayOf(0x30, 0)) }.isFailure, "not a certificate")
+        // visible, on a new page, with an image and the tax id masked
+        val pagesBefore = doc.pageCount
+        fun clearIds() = Regex("12345678Z").findAll(String(file.readBytes(), Charsets.ISO_8859_1)).count()
+        val idsBefore = clearIds()
+        fun signVisible(rotation: Int) = doc.prepareSignature(
+            SigningOptions(
+                signerCertificate, SignatureKeyType.ECDSA, listOf(rootCertificate), rect = floatArrayOf(10f, 10f, 90f, 40f),
+                appearance = SignatureAppearance(
+                    text = "\$\$SUBJECTCN\$\$", rotation = rotation, maskTaxIds = true, utcOffsetMinutes = 60,
+                    image = StampImage.Rgba(byteArrayOf(-1, 0, 0, -1), 1, 1),
+                ),
+                pages = SignaturePages.NewPage,
+            ),
+        ).use { s ->
+            s.setSignature(ByteArray(64) { 0x21 }, rawEcdsa = true)
+            s.write(doc, file.path)
+        }
+        expectStatus(Status.ARGUMENT, "a rotation of 45") { signVisible(45) }
+        signVisible(270)
+        val visible = doc.signatures().signatures
+        check(doc.pageCount == pagesBefore + 1 && visible.size == 2 && visible[1].widgets.size == 1 &&
+            visible[1].widgets[0].page == pagesBefore, "visible signature on a new page $visible")
+        check(clearIds() == idsBefore, "tax id masked")
     }
-    ctx.open(file.path).use { check(it.signatures().signatures.size == 1, "signed file opened again") }
+    ctx.open(file.path).use { check(it.signatures().signatures.size == 2, "signed file opened again") }
     file.delete()
 }
 

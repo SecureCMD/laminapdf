@@ -168,7 +168,9 @@ internal object Native {
     @JvmStatic external fun signPrepare(handle: Long, certificate: ByteArray, chain: Array<ByteArray>, keyType: Int, digest: Int,
                                         field: ByteArray?, page: Int, rect: FloatArray?, reason: ByteArray?,
                                         location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long, policy: Int,
-                                        certify: Int): Long
+                                        certify: Int, text: ByteArray?, look: FloatArray, font: ByteArray?,
+                                        imageRgba: ByteArray?, imageDims: IntArray, imageJpeg: ByteArray?, ints: IntArray,
+                                        pages: IntArray?): Long
     @JvmStatic external fun signSessionData(handle: Long, what: Int): ByteArray?
     @JvmStatic external fun signSessionLoad(data: ByteArray): Long
     @JvmStatic external fun signSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)

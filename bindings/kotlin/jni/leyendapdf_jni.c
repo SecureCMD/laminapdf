@@ -2050,8 +2050,23 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
 JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
                                 jint key_type, jint digest, jbyteArray field, jint page, jfloatArray rect,
                                 jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve,
-                                jint policy, jint certify) {
+                                jint policy, jint certify, jbyteArray text, jfloatArray look, jbyteArray font,
+                                jbyteArray image_rgba, jintArray image_dims, jbyteArray image_jpeg, jintArray ints,
+                                jintArray pages) {
+    /* look: font size, red, green, blue; ints: rotation, UTC offset, mask tax ids, new page, page count
+       (-1: every page; otherwise the length of pages); image_dims: width, height, stride */
     lp_sign_options o;
+    lp_image_stamp st;
+    float lk[4] = {0, 0, 0, 0};
+    jint in[5] = {0, 0, 0, 0, 0};
+    jint dm[3] = {0, 0, 0};
+    void *fontBytes = NULL, *img = NULL;
+    jint* pg = NULL;
+    jsize fontLen = font ? (*env)->GetArrayLength(env, font) : 0;
+    jbyteArray imgData = image_jpeg ? image_jpeg : image_rgba;
+    jsize imgLen = imgData ? (*env)->GetArrayLength(env, imgData) : 0;
+    jsize pageLen = pages ? (*env)->GetArrayLength(env, pages) : 0;
+    char* t = NULL;
     lp_sign_session* out = NULL;
     lp_status s = LP_ERR_MEMORY;
     int failed = 0;
@@ -2065,7 +2080,28 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     char* l = failed ? NULL : cstring(env, location, &failed);
     char* c = failed ? NULL : cstring(env, contact, &failed);
     (void)cls;
+    if (!failed) t = cstring(env, text, &failed);
     if (failed || !cert || !certs || !sizes) goto done;
+    if (look && (*env)->GetArrayLength(env, look) == 4) (*env)->GetFloatArrayRegion(env, look, 0, 4, lk);
+    if (ints && (*env)->GetArrayLength(env, ints) == 5) (*env)->GetIntArrayRegion(env, ints, 0, 5, in);
+    if (image_dims && (*env)->GetArrayLength(env, image_dims) == 3) (*env)->GetIntArrayRegion(env, image_dims, 0, 3, dm);
+    if (font) {
+        if (!(fontBytes = malloc((size_t)fontLen + 1))) goto done;
+        (*env)->GetByteArrayRegion(env, font, 0, fontLen, (jbyte*)fontBytes);
+    }
+    if (imgData) {
+        if (!image_jpeg && (dm[0] < 1 || dm[1] < 1 || dm[2] < 0 ||
+                            (jlong)dm[2] * (dm[1] - 1) + (jlong)dm[0] * 4 > (jlong)imgLen)) {
+            s = LP_ERR_ARGUMENT;
+            goto done;
+        }
+        if (!(img = malloc((size_t)imgLen + 1))) goto done;
+        (*env)->GetByteArrayRegion(env, imgData, 0, imgLen, (jbyte*)img);
+    }
+    if (pages) {
+        if (!(pg = (jint*)malloc(((size_t)pageLen + 1) * sizeof(jint)))) goto done;
+        (*env)->GetIntArrayRegion(env, pages, 0, pageLen, pg);
+    }
     (*env)->GetByteArrayRegion(env, certificate, 0, cn, (jbyte*)cert);
     for (i = 0; i < n; ++i) {
         jbyteArray a = (jbyteArray)(*env)->GetObjectArrayElement(env, chain, i);
@@ -2094,8 +2130,32 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     o.reserve = reserve > 0 ? (size_t)reserve : 0;
     o.policy = policy;
     o.certify = certify;
+    o.text = t;
+    o.font_size = lk[0];
+    o.text_color[0] = lk[1], o.text_color[1] = lk[2], o.text_color[2] = lk[3];
+    o.font = fontBytes;
+    o.font_bytes = (size_t)fontLen;
+    if (img) {
+        lp_image_stamp_init(&st);
+        if (image_jpeg) {
+            st.jpeg = img, st.jpeg_size = (size_t)imgLen;
+        } else {
+            st.rgba = (const uint8_t*)img, st.width = dm[0], st.height = dm[1], st.stride = (size_t)dm[2];
+        }
+        o.image = &st;
+    }
+    o.rotation = in[0];
+    o.utc_offset = in[1];
+    o.mask_tax_ids = in[2];
+    o.new_page = in[3];
+    o.page_count = in[4] < 0 ? -1 : (pg ? (int)pageLen : 0);
+    o.pages = (const int*)pg;
     s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
 done:
+    free(t);
+    free(fontBytes);
+    free(img);
+    free(pg);
     if (certs)
         for (i = 0; i < n; ++i) free(certs[i]);
     free(certs);

@@ -63,4 +63,38 @@ final class SigningTests: XCTestCase {
             XCTAssertEqual(($0 as? LeyendaError)?.status, .format)
         }
     }
+
+    func testVisibleOnEveryPageAndANewPage() throws {
+        let ctx = try Context()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("leyenda-sign-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try EditingTests.blank.write(to: url)
+        let doc = try Document(context: ctx, path: url.path)
+        var o = SigningOptions(certificate: Self.leaf, keyType: .ecdsa, chain: [Self.root])
+        o.rect = PageRect(x0: 10, y0: 10, x1: 90, y1: 40)
+        o.appearance = SignatureAppearance(text: "$$SUBJECTCN$$ $$SIGNDATE=dd/MM/yyyy$$",
+                                           image: .rgba(Data([255, 0, 0, 255]), width: 1, height: 1, stride: 4),
+                                           rotation: 90, timeZone: TimeZone(secondsFromGMT: 3600)!, maskTaxIds: true)
+        o.pages = .all
+        func sign() throws {
+            let session = try doc.prepareSignature(o)
+            try session.setSignature(Data(repeating: 0x21, count: 64), rawECDSA: true)
+            try session.write(document: doc, to: url)
+        }
+        try sign()
+        var report = try doc.signatures()
+        XCTAssertEqual(report.signatures.first?.widgets.count, try doc.pageCount)
+        o.pages = .newPage
+        o.appearance.rotation = 45
+        XCTAssertThrowsError(try sign()) { XCTAssertEqual(($0 as? LeyendaError)?.status, .argument) }
+        o.appearance.rotation = 0
+        let before = try doc.pageCount
+        try sign()
+        XCTAssertEqual(try doc.pageCount, before + 1)
+        report = try doc.signatures()
+        XCTAssertEqual(report.signatures.last?.widgets.first?.page, before)
+        let file = try Data(contentsOf: url)
+        XCTAssertNotNil(file.range(of: Data("/Im".utf8)))
+        XCTAssertNil(file.range(of: Data("12345678Z) Tj".utf8)))
+    }
 }

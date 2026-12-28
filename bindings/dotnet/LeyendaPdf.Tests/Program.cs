@@ -836,9 +836,30 @@ else
                                           FirstNotAllowed: null });
             try { CertificateInfo.Read(new byte[] { 0x30, 0 }); Check(false); }
             catch (LeyendaException certError) { Check(certError.Status == Status.Format); }
+            // visible, on a new page, with an image and the tax id masked
+            int pagesBefore = doc.PageCount;
+            void SignVisible(int rotation)
+            {
+                using SigningSession v = doc.PrepareSignature(new SigningOptions(leaf, SignatureKeyType.Ecdsa)
+                {
+                    Chain = [root], Rect = (10, 10, 90, 40), NewPage = true,
+                    Appearance = new SignatureAppearance
+                    {
+                        Text = "$$SUBJECTCN$$", Rotation = rotation, MaskTaxIds = true, UtcOffset = TimeSpan.FromHours(1),
+                        Image = new StampImage.Rgba(new byte[] { 255, 0, 0, 255 }, 1, 1, 4),
+                    },
+                });
+                v.SetSignature(Enumerable.Repeat((byte)0x21, 64).ToArray(), rawEcdsa: true);
+                v.Write(doc, path);
+            }
+            Check(Throws<LeyendaException>(() => SignVisible(45))?.Status == Status.Argument);
+            SignVisible(270);
+            var visible = doc.Signatures().Signatures;
+            Check(doc.PageCount == pagesBefore + 1 && visible.Count == 2 && visible[1].Widgets.Count == 1 &&
+                  visible[1].Widgets[0].Page == pagesBefore);
         }
         using var again = PdfDocument.Open(ctx, path);
-        Check(again.Signatures().Signatures.Count == 1);
+        Check(again.Signatures().Signatures.Count == 2);
     }
     finally
     {

@@ -101,6 +101,38 @@ public sealed class SigningOptions(byte[] certificate, SignatureKeyType keyType)
     public Certification? Certify { get; init; }
     /// <summary>The signature policy; with one, the reason is left out of the signature.</summary>
     public SignaturePolicy Policy { get; init; }
+    /// <summary>What a visible signature shows (a new field with a rectangle, or an existing field's widgets).</summary>
+    public SignatureAppearance Appearance { get; init; } = new();
+    /// <summary>A new field's widgets on these pages (one field), instead of <see cref="Page"/>; null: that page.</summary>
+    public IReadOnlyList<int>? Pages { get; init; }
+    /// <summary>A new field's widgets on every page.</summary>
+    public bool AllPages { get; init; }
+    /// <summary>A new field's widget on a blank page like the last, appended.</summary>
+    public bool NewPage { get; init; }
+}
+
+/// <summary>What a visible signature shows.</summary>
+public sealed class SignatureAppearance
+{
+    /// <summary>A template: $$SUBJECTCN$$, $$ISSUERCN$$, $$CERTSERIAL$$, $$GIVENNAME$$, $$SURNAME$$, $$ORGANIZATION$$,
+    /// $$TAXID$$, $$REASON$$, $$LOCATION$$, $$CONTACT$$, $$SIGNDATE=pattern$$ (yyyy MM dd HH hh mm ss a XXX Z, 'text');
+    /// "\n" breaks lines. Null: the subject's name and the date; "": no text.</summary>
+    public string? Text { get; init; }
+    /// <summary>Points; 0: the largest up to 12 that fits.</summary>
+    public float FontSize { get; init; }
+    /// <summary>The text colour.</summary>
+    public RgbColor TextColor { get; init; } = new(0, 0, 0);
+    /// <summary>A TrueType font for the text, embedded as a subset; null: the context's Liberation Sans, else
+    /// Helvetica.</summary>
+    public byte[]? Font { get; init; }
+    /// <summary>Drawn under the text, fitted and centred.</summary>
+    public StampImage? Image { get; init; }
+    /// <summary>0, 90, 180 or 270 degrees clockwise.</summary>
+    public int Rotation { get; init; }
+    /// <summary>For dates shown.</summary>
+    public TimeSpan UtcOffset { get; init; }
+    /// <summary>Spanish DNI/NIE numbers in the text shown as ***4567**.</summary>
+    public bool MaskTaxIds { get; init; }
 }
 
 /// <summary>
@@ -195,6 +227,34 @@ public sealed class SigningSession : IDisposable
         n.reserve = (nuint)Math.Max(o.Reserve, 0);
         n.policy = (int)o.Policy;
         n.certify = (int)(o.Certify ?? 0);
+        SignatureAppearance a = o.Appearance ?? new();
+        byte[]? text = Z(a.Text);
+        n.font_size = a.FontSize;
+        n.text_color[0] = a.TextColor.R;
+        n.text_color[1] = a.TextColor.G;
+        n.text_color[2] = a.TextColor.B;
+        n.rotation = a.Rotation;
+        n.utc_offset = (int)Math.Round(a.UtcOffset.TotalMinutes);
+        n.mask_tax_ids = a.MaskTaxIds ? 1 : 0;
+        n.new_page = o.NewPage ? 1 : 0;
+        int[]? pages = o.Pages is null ? null : [.. o.Pages];
+        n.page_count = o.AllPages ? -1 : pages?.Length ?? 0;
+        byte[] image = a.Image switch
+        {
+            StampImage.Rgba x => x.Pixels.ToArray(),
+            StampImage.Jpeg x => x.Bytes.ToArray(),
+            _ => [],
+        };
+        ImageStampNative st = default;
+        Native.lp_image_stamp_init(ref st);
+        if (a.Image is StampImage.Rgba px)
+        {
+            if (px.Width < 1 || px.Height < 1 || px.Stride < 0 || (long)px.Stride * (px.Height - 1) + (long)px.Width * 4 > image.Length)
+                throw new ArgumentException("the pixels are fewer than width, height and stride say", nameof(o));
+            st.width = px.Width;
+            st.height = px.Height;
+            st.stride = (nuint)px.Stride;
+        }
         int count = o.Chain.Count;
         var handles = new System.Runtime.InteropServices.GCHandle[count];
         void** chain = stackalloc void*[Math.Max(count, 1)];
@@ -209,8 +269,25 @@ public sealed class SigningSession : IDisposable
                 chain[i] = (void*)handles[i].AddrOfPinnedObject();
                 sizes[i] = (nuint)c.Length;
             }
-            fixed (byte* cert = o.Certificate, pf = field, pr = reason, pl = location, pc = contact)
+            fixed (byte* cert = o.Certificate, pf = field, pr = reason, pl = location, pc = contact, pt = text,
+                   pfont = a.Font, pimg = image)
+            fixed (int* pp = pages)
             {
+                n.text = pt;
+                n.font = pfont;
+                n.font_bytes = (nuint)(a.Font?.Length ?? 0);
+                n.pages = pp;
+                if (a.Image is StampImage.Rgba)
+                {
+                    st.rgba = pimg;
+                    n.image = &st;
+                }
+                else if (a.Image is StampImage.Jpeg)
+                {
+                    st.jpeg = pimg;
+                    st.jpeg_size = (nuint)image.Length;
+                    n.image = &st;
+                }
                 n.certificate = cert;
                 n.certificate_size = (nuint)o.Certificate.Length;
                 n.chain = count > 0 ? chain : null;

@@ -1183,6 +1183,15 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
                     e->decodeMap_ = decodeMapOf(doc, doc.resolve(*dec), size_t(cs->comps));
             }
     e->unsupported = e->w <= 0 || e->h <= 0;
+    // A colour space named by anything but a device space: an image XObject cannot name a resource (an inline
+    // image's is looked up as it is interned), and other readers draw nothing rather than guess one.
+    if (!e->stencil)
+        if (const Obj* c = d->get("ColorSpace"); c && doc.resolve(*c).t == ObjType::Name) {
+            const std::string_view n = doc.resolve(*c).str();
+            if (n != "DeviceGray" && n != "DeviceRGB" && n != "DeviceCMYK" && n != "CalGray" && n != "CalRGB" &&
+                n != "G" && n != "RGB" && n != "CMYK")
+                e->unsupported = true;
+        }
     e->nativeW = e->w;
     e->nativeH = e->h;
     // A mask finer than the image (a scan in layers: coarse colour, sharp letter shapes): levels are made on the

@@ -994,6 +994,8 @@ private:
             if (!(flags & kFill) || !c.gs.fillPattern) p.fillShade = 0;
             if (!(flags & kStroke) || !c.gs.strokePattern) p.strokeShade = 0;
             if (flags & kFill && c.gs.fillPattern) flags |= kPatternFill;
+            if ((flags & kFill) && c.verbs.size() >= 6 && fillWindsBothWays(c.verbs.data(), uint32_t(c.verbs.size()), c.pts.data()))
+                flags |= kOpposite;
             float hw = 0.f;
             if (flags & kStroke) {
                 const float sharpest =

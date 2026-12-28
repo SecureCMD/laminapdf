@@ -616,6 +616,25 @@ TEST_CASE("render: colorant None never marks the page, whatever its tint transfo
     CHECK(near(r.at(25, 15), 255, 255, 255));  // after a change of opacity
 }
 
+TEST_CASE("render: a sampled function of thirteen inputs interpolates between its samples") {
+    // DeviceN of 13 inks into DeviceGray; each sample is the share of inks at 1, so 0.5 everywhere gives 0.5.
+    std::string data(size_t(1) << 13, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * __builtin_popcount(unsigned(i)) / 13);
+    std::string names, size, domain, tints;
+    for (int i = 0; i < 13; ++i) {
+        names += " /T" + std::to_string(i);
+        size += " 2";
+        domain += " 0 1";
+        tints += " 0.5";
+    }
+    Rendered r = render(onePage("/C cs" + tints + " scn 0 0 100 100 re f",
+                                "/ColorSpace << /C [/DeviceN [" + names + "] /DeviceGray 5 0 R] >>", "",
+                                {streamObj("/FunctionType 0 /Domain [" + domain + "] /Range [0 1] /Size [" + size +
+                                               "] /BitsPerSample 8",
+                                           data)}));
+    CHECK(near(r.at(50, 50), 128, 128, 128, 4));
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

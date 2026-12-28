@@ -22,6 +22,9 @@ struct Separations {
     std::vector<PageDL> planes;
     std::vector<PageIndex> index;
     std::vector<std::vector<uint8_t>> spotCmyk;  // per spot: process equivalent at 256 tints, C M Y K
+    // Without overprint the cyan, magenta and yellow planes are the same page (each holds all three inks, as
+    // RGB): only plane 0 is interpreted and drawn, and the other two are read from it.
+    bool cmyOnce = false;
 };
 
 // Interprets the page once per plane: the process inks, then the spots 'pd' (the page in full colour) uses.

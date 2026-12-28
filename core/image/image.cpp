@@ -215,10 +215,19 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
                 const CmykGrid& g = color_->cmykFor(cs);
-                for (size_t i = 0; ok && i < out.px.size(); ++i)
-                    out.px[i] = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]], map[3][buf[i * 4 + 3]]);
+                uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+                uint32_t lastOut = 0;  // flat areas repeat one colour
+                for (size_t i = 0; ok && i < out.px.size(); ++i) {
+                    uint32_t key;
+                    memcpy(&key, &buf[i * 4], 4);
+                    if (key != lastIn)
+                        lastIn = key, lastOut = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]],
+                                                         map[3][buf[i * 4 + 3]]);
+                    out.px[i] = lastOut;
+                }
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
-                uint32_t lastIn = ~0u, lastOut = 0;
+                uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+                uint32_t lastOut = 0;
                 for (size_t i = 0; ok && i < out.px.size(); ++i) {
                     uint32_t key;
                     memcpy(&key, &buf[i * 4], 4);
@@ -242,7 +251,8 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
             std::vector<uint8_t> buf(size_t(ow) * oh * 3);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_RGB));
-            uint32_t lastIn = ~0u, lastOut = 0;
+            uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+            uint32_t lastOut = 0;
             for (size_t i = 0; ok && i < out.px.size(); ++i) {
                 const uint32_t key = uint32_t(buf[i * 3]) | uint32_t(buf[i * 3 + 1]) << 8 | uint32_t(buf[i * 3 + 2]) << 16;
                 if (key != lastIn) {
@@ -571,9 +581,14 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
                 o[x] = uint32_t(sample(sp, 0)) | uint32_t(sample(sp, 1)) << 8 | uint32_t(sample(sp, 2)) << 16 | 0xff000000u;
             }
         } else if (cmyk8) {
+            uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+            uint32_t lastOut = 0;
             for (int x = 0; x < ji.w; ++x) {
                 const uint8_t* sp = row + size_t(x) * size_t(sc);
-                o[x] = grid->toRGBA(sample(sp, 0), sample(sp, 1), sample(sp, 2), sample(sp, 3));
+                const uint32_t c = sample(sp, 0), m = sample(sp, 1), yy = sample(sp, 2), k = sample(sp, 3);
+                const uint32_t key = c | m << 8 | yy << 16 | k << 24;
+                if (key != lastIn) lastIn = key, lastOut = grid->toRGBA(c, m, yy, k);
+                o[x] = lastOut;
             }
         } else {
             for (int x = 0; x < ji.w; ++x)
@@ -695,7 +710,14 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             } else if (rgb8) {
                 for (int x = 0; x < w; ++x) o[x] = uint32_t(r[3 * x]) | uint32_t(r[3 * x + 1]) << 8 | uint32_t(r[3 * x + 2]) << 16 | 0xff000000u;
             } else if (cmyk8) {
-                for (int x = 0; x < w; ++x) o[x] = grid->toRGBA(r[4 * x], r[4 * x + 1], r[4 * x + 2], r[4 * x + 3]);
+                uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+                uint32_t lastOut = 0;
+                for (int x = 0; x < w; ++x) {
+                    uint32_t key;
+                    memcpy(&key, r + 4 * x, 4);
+                    if (key != lastIn) lastIn = key, lastOut = grid->toRGBA(r[4 * x], r[4 * x + 1], r[4 * x + 2], r[4 * x + 3]);
+                    o[x] = lastOut;
+                }
             } else {
                 unpackRow(r, w, comps, bpc, dmin, dmax, fl.data());
                 color_->row(cs, fl.data(), w, o);

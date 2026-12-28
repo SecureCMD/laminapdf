@@ -58,7 +58,7 @@ static byte[] BuildPdf()
         "<< /Title (Tool test) /Author (Leyenda) >>",
         "<< /Type /Outlines /First 10 0 R /Last 10 0 R /Count 1 >>",
         "<< /Title (Gears) /Parent 9 0 R /Dest [5 0 R /Fit] >>",
-        "<< /Type /Annot /Subtype /Highlight /Rect [120 115 160 132] /QuadPoints [120 132 160 132 120 115 160 115] /Contents (Check this) /T (Ana) >>",
+        "<< /Type /Annot /Subtype /Highlight /Rect [112 115 139 132] /QuadPoints [112 132 139 132 112 115 139 115] /Contents (Check this) /T (Ana) >>",
         "<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /IRT 11 0 R /Contents (Done) /T (Ben) >>",
     ], "/Info 8 0 R");
 }
@@ -344,7 +344,7 @@ else
         Check(annots.FileData(0) is null);
         Check(annots.Skip(6).Count(x => x.InReplyTo == -1) == 1);  // a reply cycle is cut
     }
-    Check(attachments.Count == 1 && attachments[0] is { Name: "a.txt", Description: "An attachment", MimeType: "application/json", FileSize: -1 });
+    Check(attachments.Count == 1 && attachments[0] is { Name: "a.txt", Description: "An attachment", MimeType: "application/json", FileSize: -1, Locked: false });
     Check(attachments[0].Created == "D:20240101" && attachments[0].Modified == "");
     Check(attachments.Data(0) is { } data && Encoding.ASCII.GetString(data) == "abc");
     Throws<ArgumentOutOfRangeException>(() => _ = attachments[1]);

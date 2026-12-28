@@ -37,7 +37,7 @@ public:
 // weight and slant; null when none matches (no "nearest" font: the bundled substitute is better than a wrong face).
 const SystemFace* pickFace(const std::vector<SystemFace>& faces, const FontQuery& q);
 
-// This platform's installed fonts (CoreText on Apple systems); null where there is no source yet.
+// This platform's installed fonts (CoreText, DirectWrite, fontconfig, Android); null where there is none.
 std::shared_ptr<SystemFontSource> platformFontSource();
 // The fonts in one folder, as if installed (tests, and fonts an app ships beside its substitutes).
 std::shared_ptr<SystemFontSource> folderFontSource(std::string dir);

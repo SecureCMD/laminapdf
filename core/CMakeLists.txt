@@ -104,6 +104,12 @@ else()
     target_sources(leyenda_core PRIVATE gpu/gpu_none.cpp)
   endif()
 endif()
+# Type 1 shadings: each pixel's domain point through /Matrix's inverse as written (ON), or through one composed
+# device-to-domain matrix (OFF). Both are as exact; an iterated function can answer differently an ulp away.
+option(LEYENDA_SHADING_MATRIX_AS_WRITTEN "Map type 1 shading pixels through /Matrix's inverse as written" ON)
+if(NOT LEYENDA_SHADING_MATRIX_AS_WRITTEN)
+  target_compile_definitions(leyenda_core PRIVATE LEYENDA_SHADING_COMPOSED_MATRIX=1)
+endif()
 # Installed fonts: DirectWrite on Windows; fontconfig loaded at run time on Linux.
 if(WIN32)
   target_link_libraries(leyenda_core PUBLIC dwrite)

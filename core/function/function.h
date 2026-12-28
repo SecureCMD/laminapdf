@@ -26,11 +26,18 @@ public:
     virtual double cost() const { return 1; }
     // evalBatch's results computed on the GPU; false (out untouched or partly written) when it cannot.
     virtual bool evalAccel(const float* in, float* out, int n) const { return false; }
+    // The same with inputs in double precision, for points that a float would move (an iterated formula
+    // gives another answer for an input a float ulp away). Functions that compute in float round them.
+    virtual void evalD(const double* in, float* out) const;
+    virtual void evalBatchD(const double* in, float* out, int n) const;
+    virtual bool evalAccelD(const double* in, float* out, int n) const;
     int nIn = 1, nOut = 1;
 
 protected:
     std::vector<float> domain, range;
+    std::vector<double> domainD;  // Domain as written
     void clipIn(const float* in, float* x) const;
+    void clipIn(const double* in, double* x) const;
     void clipOut(float* out) const;
     bool parseCommon(Document& doc, const Dict* d);
 };

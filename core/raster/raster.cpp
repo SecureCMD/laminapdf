@@ -3184,6 +3184,22 @@ private:
         const Shading* S = nullptr;
         Mat inv;   // device -> shading space
         Mat inv2;  // type 1: device -> function domain
+        // type 1: a device point goes to shading space (inv), then to the domain as /Matrix's inverse is written,
+        // (point - translation) times the inverse of its linear part, rather than through one composed matrix with
+        // a translation of its own. Both are as exact; an iterated function answers differently an ulp away, and
+        // this way a pixel's point follows from /Matrix as written.
+        double fa = 1, fb = 0, fc = 0, fd = 1, fe = 0, ff = 0;
+        // LEYENDA_SHADING_MATRIX_AS_WRITTEN=OFF at build time: through the composed matrix inv2 instead.
+        void domainAt(double px, double py, double& u, double& v) const {
+#if defined(LEYENDA_SHADING_COMPOSED_MATRIX)
+            u = inv2.a * px + inv2.c * py + inv2.e;
+            v = inv2.b * px + inv2.d * py + inv2.f;
+#else
+            const double x = inv.a * px + inv.c * py + inv.e - fe, y = inv.b * px + inv.d * py + inv.f - ff;
+            u = fa * x + fc * y;
+            v = fb * x + fd * y;
+#endif
+        }
         float dx = 0, dy = 0, il2 = 0;            // axial
         float ra = 0;                             // radial: dc.dc - dr^2
         const uint32_t* mesh = nullptr;           // band buffer (types 4-7), row r = band row
@@ -3240,18 +3256,19 @@ private:
         }
         // Type 1, pixel x of the row at device y (its centre): true when the colour is the function's at
         // in[0..1], false with the colour in *out.
-        bool type1Point(int x, float y, float* in, uint32_t* out) const {
+        bool type1Point(int x, float y, double* in, uint32_t* out) const {
             const Shading& s = *S;
             const double px = x + 0.5;
-            double u = inv2.a * px + inv2.c * y + inv2.e, v = inv2.b * px + inv2.d * y + inv2.f;
+            double u, v;
+            domainAt(px, y, u, v);
             if (s.hasBBox) {
                 float sx = float(inv.a * px + inv.c * y + inv.e), sy = float(inv.b * px + inv.d * y + inv.f);
                 if (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3]) { *out = 0; return false; }
             }
             if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) { *out = bg; return false; }
             if (useGrid) { *out = gridAt(u, v); return false; }
-            in[0] = float(u);
-            in[1] = float(v);
+            in[0] = u;
+            in[1] = v;
             return true;
         }
         // Type 1 colours of pixels x0..x1-1 of a row at device y (pixel centres): the function is evaluated
@@ -3268,7 +3285,7 @@ private:
             }
             const Shading& s = *S;
             constexpr int kChunk = 256;
-            float in[2 * kChunk];
+            double in[2 * kChunk];
             int idx[kChunk];
             uint32_t got[kChunk];
             for (int xb = x0; xb < x1; xb += kChunk) {
@@ -3291,10 +3308,11 @@ private:
             if (s.hasBBox && (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3])) return 0;
             switch (s.type) {
                 case 1: {
-                    double u = inv2.a * x + inv2.c * y + inv2.e, v = inv2.b * x + inv2.d * y + inv2.f;
+                    double u, v;
+                    domainAt(x, y, u, v);
                     if (!(u >= s.domain[0] && u <= s.domain[1] && v >= s.domain[2] && v <= s.domain[3])) return bg;
                     if (useGrid) return gridAt(u, v);
-                    const float in[2] = {float(u), float(v)};
+                    const double in[2] = {u, v};
                     return s.func->color(in) | 0xff000000u;
                 }
                 case 2: {
@@ -3927,6 +3945,11 @@ private:
     static bool setupType1(const Shading& S, const Mat& dev, ShadeSampler& o) {
         const Mat F = S.fmat.mul(dev);  // domain -> device
         if (!invert(F, o.inv2) || !S.func) return false;
+        const Mat& m = S.fmat;
+        const double det = m.a * m.d - m.b * m.c;
+        if (!(det != 0) || !std::isfinite(det)) return false;
+        o.fa = m.d / det, o.fb = -m.b / det, o.fc = -m.c / det, o.fd = m.a / det;
+        o.fe = m.e, o.ff = m.f;
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
         o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;
@@ -4002,7 +4025,7 @@ public:
             o.bg = S.hasBackground ? (S.background | 0xff000000u) : 0;
             if (!invert(P.dev, o.inv) || !setupType1(S, P.dev, o)) continue;
             const size_t pw = size_t(P.x1 - P.x0);
-            std::vector<float> in;
+            std::vector<double> in;
             std::vector<uint32_t> at, got;
             constexpr int R = ShadePlane::kRows, per = kDecideRows / R;
             static_assert(kDecideRows % R == 0, "blocks within groups");
@@ -4019,7 +4042,7 @@ public:
                 in.clear(), at.clear();
                 for (int y = r0; y < r1; ++y)
                     for (int x = P.x0; x < P.x1; ++x) {
-                        float uv[2];
+                        double uv[2];
                         const size_t k = size_t(y - P.y0) * pw + size_t(x - P.x0);
                         if (o.type1Point(x, float(y) + 0.5f, uv, &P.px[k])) {
                             in.push_back(uv[0]), in.push_back(uv[1]);

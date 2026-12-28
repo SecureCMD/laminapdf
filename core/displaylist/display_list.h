@@ -94,15 +94,16 @@ struct Shading {
     // space -> shading space). A sampled grid would blur detail the function has at any zoom.
     struct Func {
         virtual ~Func() = default;
-        virtual uint32_t color(const float* in) const = 0;  // opaque ABGR; thread-safe
+        // Points in double: a float would move them, and iterated functions answer differently a float ulp away.
+        virtual uint32_t color(const double* in) const = 0;  // opaque ABGR; thread-safe
         // n points (x, y pairs) at once: lets the function work on several in lockstep.
-        virtual void colors(const float* in, int n, uint32_t* out) const {
+        virtual void colors(const double* in, int n, uint32_t* out) const {
             for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
         }
         // Rough work per point, in instructions.
         virtual double cost() const { return 1; }
         // colors() computed on the GPU, with exactly the same result; false when it cannot (out unspecified).
-        virtual bool colorsAccel(const float* in, int n, uint32_t* out) const { return false; }
+        virtual bool colorsAccel(const double* in, int n, uint32_t* out) const { return false; }
         // The function on a kGrid x kGrid grid over the domain, made on first use: each cell the mean of
         // K x K points in it, as a pixel covering the cell shows it (K up to kGridSub, as the function's cost
         // allows). Used where the whole domain covers no more pixels than that; one point per cell would
@@ -114,14 +115,14 @@ struct Shading {
                 while (K > 1 && double(G) * G * K * K * cost() > kGridWork) K /= 2;
                 const int N = G * K;
                 std::vector<uint32_t> row(size_t(N) * K);
-                std::vector<float> at2(size_t(2) * N * K);
+                std::vector<double> at2(size_t(2) * N * K);
                 grid_.resize(size_t(G) * G);
                 for (int y = 0; y < G; ++y) {
                     for (int sy = 0; sy < K; ++sy)
                         for (int x = 0; x < N; ++x) {
                             const size_t i = size_t(2) * (size_t(sy) * N + x);
-                            at2[i] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / N);
-                            at2[i + 1] = float(dom[2] + (dom[3] - dom[2]) * (y * K + sy + 0.5) / N);
+                            at2[i] = dom[0] + (dom[1] - dom[0]) * (x + 0.5) / N;
+                            at2[i + 1] = dom[2] + (dom[3] - dom[2]) * (y * K + sy + 0.5) / N;
                         }
                     colors(at2.data(), N * K, row.data());
                     for (int x = 0; x < G; ++x) {

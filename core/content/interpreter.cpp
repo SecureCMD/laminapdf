@@ -1562,26 +1562,26 @@ private:
                 const ColorStore* store = nullptr;
                 CSInfo cs;
                 std::unique_ptr<PdfFunction> fn;
-                uint32_t color(const float* in) const override {
+                uint32_t color(const double* in) const override {
                     float out[32] = {0};
-                    fn->eval(in, out);
+                    fn->evalD(in, out);
                     return store->toRGBA(&cs, out);
                 }
-                void colors(const float* in, int n, uint32_t* out) const override {
+                void colors(const double* in, int n, uint32_t* out) const override {
                     constexpr int kChunk = 256;
                     float o[kChunk * 32];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {
                         const int m = std::min(kChunk, n - i);
                         std::fill(o, o + m * k, 0.f);
-                        fn->evalBatch(in + 2 * i, o, m);
+                        fn->evalBatchD(in + 2 * i, o, m);
                         for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
                     }
                 }
                 double cost() const override { return fn->cost(); }
-                bool colorsAccel(const float* in, int n, uint32_t* out) const override {
+                bool colorsAccel(const double* in, int n, uint32_t* out) const override {
                     std::vector<float> o(size_t(n) * size_t(fn->nOut), 0.f);
-                    if (!fn->evalAccel(in, o.data(), n)) return false;
+                    if (!fn->evalAccelD(in, o.data(), n)) return false;
                     for (int j = 0; j < n; ++j) out[j] = store->toRGBA(&cs, o.data() + size_t(j) * size_t(fn->nOut));
                     return true;
                 }

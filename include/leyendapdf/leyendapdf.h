@@ -1573,6 +1573,7 @@ typedef struct lp_sign_options {
     const int* pages;                 /* a new field's widgets on these pages (one field), instead of 'page'; */
     int page_count;                   /* -1: on every page                                                    */
     int new_page;                     /* a blank page like the last appended for the new field's widget       */
+    const char* tsa_policy;           /* the time-stamp policy OID to ask for (LP_SIGN_DATA_TIMESTAMP_REQUEST)  */
 } lp_sign_options;
 /* Signature policies: the Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
 enum { LP_SIGN_POLICY_NONE = 0, LP_SIGN_POLICY_AGE_1_9 = 1 };
@@ -1607,7 +1608,11 @@ enum {
     LP_SIGN_DATA_DIGEST = 1,      /* their digest, for keys that sign a digest                                */
     LP_SIGN_DATA_DIGEST_INFO = 2, /* the digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys (RSA only)      */
     LP_SIGN_DATA_SESSION = 3,     /* the session, to store and resume with lp_sign_session_load               */
-    LP_SIGN_DATA_SIGNATURE = 4    /* the CMS signature made by lp_sign_session_set_signature                  */
+    LP_SIGN_DATA_SIGNATURE = 4,   /* the CMS signature made by lp_sign_session_set_signature                  */
+    /* An RFC 3161 time-stamp request (DER, application/timestamp-query) to send to a time-stamping authority:
+       for a signature, over its signature value once set (PAdES B-T); for a document time-stamp, over the
+       document. With a nonce of the session's and asking for the authority's certificate. */
+    LP_SIGN_DATA_TIMESTAMP_REQUEST = 5
 };
 /* Copies up to cap bytes of the data and returns its full size; -1 when there is none. */
 LP_API int64_t lp_sign_session_data(const lp_sign_session* session, int what, void* buf, size_t cap);
@@ -1617,6 +1622,63 @@ enum { LP_SIGN_ECDSA_RAW = 1 }; /* an ECDSA signature given as r and s, as key s
    does not fit the space kept. */
 LP_API lp_status lp_sign_session_set_signature(lp_sign_session* session, const void* signature, size_t size,
                                                uint32_t flags);
+/* The authority's reply to LP_SIGN_DATA_TIMESTAMP_REQUEST (application/timestamp-reply, or the token alone):
+   added to the signature as its signature time-stamp, or made the document time-stamp. LP_ERR_FORMAT when it is
+   not a reply; LP_ERR_ARGUMENT when it is refused, does not answer the request (digest, nonce), the signature
+   already has one, or it does not fit the space kept. The token's own signature is not checked here. */
+LP_API lp_status lp_sign_session_set_timestamp(lp_sign_session* session, const void* reply, size_t size);
+/* A document time-stamp (PAdES B-LTA, /SubFilter /ETSI.RFC3161): a session like a signature's, an invisible
+   field, whose "signature" is the token of LP_SIGN_DATA_TIMESTAMP_REQUEST given with
+   lp_sign_session_set_timestamp; lp_sign_session_write writes it. Same conditions as lp_document_sign_prepare. */
+typedef struct lp_timestamp_options {
+    size_t size;
+    const char* field;   /* a new field's name; NULL: "Signature1" or the next number free                     */
+    int digest;          /* LP_SIGN_SHA*                                                                    */
+    size_t reserve;      /* bytes kept for the token; 0: 20480                                              */
+    const char* policy;  /* the time-stamp policy OID to ask for; NULL: the authority's                     */
+} lp_timestamp_options;
+LP_API void lp_timestamp_options_init(lp_timestamp_options* options);
+LP_API lp_status lp_document_timestamp_prepare(lp_document* doc, const lp_timestamp_options* options,
+                                               lp_sign_session** out);
+
+/* Validation data (PAdES B-LT): what the signatures need for a later validation without the network, gathered
+   by the application and added as the document security store (/DSS). Begin lists what is missing for the
+   certificates of every signature and time-stamp (and of what is added): an issuer not in the file, and for
+   each certificate but trust anchors its revocation status, by OCSP or by CRL. The application fetches
+   (an issuer from its URL, an OCSP response by POSTing lp_validation_request to the URL, a CRL from its URL)
+   and gives each answer to lp_validation_add; lp_validation_apply then adds the store to the document as an
+   edit (one undo step) to be saved as an incremental update, which leaves the signatures intact. Responses'
+   own signatures are not checked here. */
+typedef struct lp_validation lp_validation;
+enum { LP_NEED_ISSUER = 0, LP_NEED_REVOCATION = 1 };
+typedef struct lp_validation_need {
+    uint32_t size;
+    int kind;              /* LP_NEED_*                                                                       */
+    int certificate;       /* the certificate it is for (lp_validation_certificate)                           */
+    char subject[256];     /* its subject's common name, UTF-8                                                */
+    char ocsp_url[512];    /* LP_NEED_REVOCATION: its OCSP responder, "" when none                            */
+    char crl_url[512];     /* LP_NEED_REVOCATION: its first CRL distribution point, "" when none              */
+    char issuer_url[512];  /* LP_NEED_ISSUER: where the issuer's certificate can be fetched, "" when unknown  */
+} lp_validation_need;
+LP_API void lp_validation_need_init(lp_validation_need* need);
+LP_API lp_status lp_document_validation_begin(lp_document* doc, lp_validation** out);
+/* Certificates known: from the signatures, their time-stamps, the store already in the file and what was added. */
+LP_API int lp_validation_certificate_count(const lp_validation* v);
+LP_API int64_t lp_validation_certificate(const lp_validation* v, int index, void* buf, size_t cap);
+LP_API int lp_validation_need_count(const lp_validation* v);
+LP_API lp_status lp_validation_get_need(const lp_validation* v, int index, lp_validation_need* out);
+/* The OCSP request (DER, application/ocsp-request) for a revocation need; -1 when it has no issuer known. */
+LP_API int64_t lp_validation_request(const lp_validation* v, int index, void* buf, size_t cap);
+/* An answer: a certificate (DER or PEM), an OCSP response or a CRL (DER). LP_ERR_FORMAT when it is none of them;
+   LP_ERR_ARGUMENT when it answers nothing needed (an OCSP response not successful or for other certificates, a
+   CRL of another issuer, a certificate issuing none of those known). Needs change: an issuer added brings its
+   own needs, a revocation answered goes. */
+LP_API lp_status lp_validation_add(lp_validation* v, const void* data, size_t size);
+/* Adds the store (/DSS /Certs /OCSPs /CRLs, kept with what the file has) to the document; LP_ERR_ARGUMENT when
+   there is nothing to add. */
+LP_API lp_status lp_validation_apply(lp_validation* v, lp_document* doc);
+LP_API void lp_validation_close(lp_validation* v);
+
 /* Writes the signed file to 'path', 'doc' standing for the file prepared (LP_ERR_ARGUMENT when its bytes are not
    those prepared): appended in place when it is the document's file, otherwise the whole file. When 'doc' is the
    document prepared and was not edited since, it then stands for the file written, like after lp_document_save;
@@ -2045,6 +2107,7 @@ typedef struct lp_signature {
     int covers_revision;       /* byte_range_ok and it ends where a revision ends                          */
     uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
     lp_signature_verdict verdict;
+    int timestamped;           /* its CMS holds a signature time-stamp (PAdES B-T)                          */
 } lp_signature;
 
 typedef struct lp_signature_widget {

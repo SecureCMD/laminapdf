@@ -1277,6 +1277,32 @@ int main(void) {
         CHECK(lp_document_open_file(ctx, out, NULL, &again) == LP_OK);
         CHECK(again && lp_document_signatures(again, &sigs) == LP_OK && lp_signatures_count(sigs) == 1);
         lp_signatures_close(sigs);
+        {
+            /* validation data: the signer needs its status, the root does not */
+            lp_validation* val = NULL;
+            lp_validation_need need;
+            lp_timestamp_options tso;
+            lp_sign_session* tss = NULL;
+            unsigned char ocspReq[512];
+            int64_t qn;
+            CHECK(lp_document_validation_begin(again, &val) == LP_OK && val != NULL);
+            CHECK(lp_validation_certificate_count(val) == 2 && lp_validation_need_count(val) == 1);
+            lp_validation_need_init(&need);
+            CHECK(lp_validation_get_need(val, 0, &need) == LP_OK && need.kind == LP_NEED_REVOCATION);
+            CHECK(strcmp(need.ocsp_url, "http://ocsp.example.test") == 0 && need.certificate >= 0);
+            qn = lp_validation_request(val, 0, ocspReq, sizeof ocspReq);
+            CHECK(qn > 0 && qn <= (int64_t)sizeof ocspReq && ocspReq[0] == 0x30);
+            CHECK(lp_validation_add(val, "x", 1) == LP_ERR_FORMAT);
+            lp_validation_close(val);
+            lp_validation_close(NULL);
+            lp_timestamp_options_init(&tso);
+            CHECK(tso.size == sizeof tso && tso.digest == LP_SIGN_SHA256 && tso.reserve == 0);
+            CHECK(lp_document_timestamp_prepare(again, &tso, &tss) == LP_OK && tss != NULL);
+            CHECK(lp_sign_session_data(tss, LP_SIGN_DATA_DIGEST, NULL, 0) == -1);
+            CHECK(lp_sign_session_data(tss, LP_SIGN_DATA_TIMESTAMP_REQUEST, NULL, 0) > 0);
+            CHECK(lp_sign_session_set_timestamp(tss, "x", 1) == LP_ERR_FORMAT);
+            lp_sign_session_close(tss);
+        }
         lp_document_close(again);
         remove(out);
     }

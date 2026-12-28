@@ -554,7 +554,20 @@ void details(Document& doc, SignatureInfo& s, const Dict* v) {
             for (size_t i = 1; i < c.a->v.size() && s.certificates.size() < kMaxCertificates; ++i)
                 if (std::string e = bytes(doc.resolve(c.a->v[i])); !e.empty()) s.certificates.push_back(std::move(e));
     } else if (const Obj* c = v->get("Contents")) {
-        cmsInfo(bytes(doc.resolve(*c)), s.signer, s.time, s.certificates);
+        const std::string contents = bytes(doc.resolve(*c));
+        cmsInfo(contents, s.signer, s.time, s.certificates);
+        cms::SignedData sd;
+        const auto* cp = reinterpret_cast<const uint8_t*>(contents.data());
+        if (s.kind != SignatureInfo::Timestamp && cms::parseSignedData(cp, contents.size(), sd) && !sd.signers.empty())
+            if (const cms::Attribute* ts = sd.signers[0].unsignedAttr(cms::oid::kSignatureTimeStamp))
+                if (!ts->values.empty()) {
+                    s.timestamped = true;
+                    cms::SignedData token;
+                    if (cms::parseSignedData(ts->values[0].data(), ts->values[0].size(), token))
+                        for (const auto& cert : token.certificates)
+                            if (s.timestampCertificates.size() < kMaxCertificates)
+                                s.timestampCertificates.emplace_back(cert->encoding.begin(), cert->encoding.end());
+                }
     }
     // the byte range: from the file start, around the /Contents string, to a revision's end
     const Obj* br = v->get("ByteRange");

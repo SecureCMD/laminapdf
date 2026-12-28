@@ -665,3 +665,296 @@ TEST_CASE("signing: an existing field shows the signature; Helvetica without fon
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+#include "sign/ocsp.h"
+#include "sign/tsp.h"
+#include "sign/x509.h"
+
+namespace {
+
+// A time-stamp reply as a test authority would make it, for the request given: a token over a TSTInfo with
+// the request's imprint and nonce, the test TSA's certificate, and a signature value that is not checked.
+// 'alone': the token without the reply around it; 'flipNonce' changes the nonce's last byte.
+der::Bytes testTimestampReply(const std::vector<uint8_t>& request, bool alone = false, uint8_t flipNonce = 0) {
+    der::Tlv q;
+    if (!der::read(request.data(), request.data() + request.size(), q)) return {};
+    const auto f = der::children(q);
+    const auto mi = der::children(f[1]);
+    const auto alg = der::children(mi[0]);
+    std::string hashOid;
+    der::toOid(alg[0], hashOid);
+    std::string_view imprint;
+    der::toOctets(mi[1], imprint);
+    der::Bytes nonce;
+    for (size_t i = 2; i < f.size(); ++i)
+        if (f[i].tag == der::kInteger) nonce.assign(f[i].v, f[i].ve);
+    if (!nonce.empty()) nonce.back() ^= flipNonce;
+    auto tsa = x509::parseCertificate(kPkiTsa, sizeof kPkiTsa);
+    der::Writer info;
+    const size_t ti = info.begin(der::kSequence);
+    info.integer(1);
+    info.oid("1.3.6.1.4.1.99999.2.1");
+    const size_t m = info.begin(der::kSequence);
+    const size_t a = info.begin(der::kSequence);
+    info.oid(hashOid);
+    info.end(a);
+    info.octets(imprint);
+    info.end(m);
+    info.integer(77);
+    info.generalizedTime(1798761700);
+    if (!nonce.empty()) info.integerUnsigned(nonce.data(), nonce.size());
+    info.end(ti);
+    const der::Bytes tst = info.take();
+    der::Writer w;
+    const size_t ci = w.begin(der::kSequence);
+    w.oid("1.2.840.113549.1.7.2");
+    const size_t ex = w.begin(0xa0);
+    const size_t sd = w.begin(der::kSequence);
+    w.integer(3);
+    const size_t algs = w.begin(der::kSet);
+    const size_t a1 = w.begin(der::kSequence);
+    w.oid(hashOid);
+    w.end(a1);
+    w.end(algs);
+    const size_t eci = w.begin(der::kSequence);
+    w.oid("1.2.840.113549.1.9.16.1.4");
+    const size_t e0 = w.begin(0xa0);
+    w.octets(tst.data(), tst.size());
+    w.end(e0);
+    w.end(eci);
+    const size_t certs = w.begin(0xa0);
+    w.raw(kPkiTsa, sizeof kPkiTsa);
+    w.end(certs);
+    const size_t sis = w.begin(der::kSet);
+    const size_t si = w.begin(der::kSequence);
+    w.integer(1);
+    const size_t ias = w.begin(der::kSequence);
+    w.raw(tsa->issuer.encoding);
+    w.integerUnsigned(tsa->serial.data(), tsa->serial.size());
+    w.end(ias);
+    const size_t da = w.begin(der::kSequence);
+    w.oid(hashOid);
+    w.end(da);
+    const size_t sa = w.begin(der::kSequence);
+    w.oid("1.2.840.10045.4.3.2");
+    w.end(sa);
+    const uint8_t sig[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    w.octets(sig, sizeof sig);
+    w.end(si);
+    w.end(sis);
+    w.end(sd);
+    w.end(ex);
+    w.end(ci);
+    const der::Bytes token = w.take();
+    if (alone) return token;
+    der::Writer r;
+    const size_t resp = r.begin(der::kSequence);
+    const size_t st = r.begin(der::kSequence);
+    r.integer(0);
+    r.end(st);
+    r.raw(token);
+    r.end(resp);
+    return r.take();
+}
+
+}  // namespace
+
+TEST_CASE("signing: a signature time-stamp (B-T), stored sessions keep the nonce") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-bt.pdf";
+    writeFile(path, twoPages(false, false));
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    o.tsa_policy = "1.2.3.x";
+    lp_sign_session* s = nullptr;
+    CHECK(lp_document_sign_prepare(doc, &o, &s) == LP_ERR_ARGUMENT);
+    o.tsa_policy = "1.3.6.1.4.1.99999.2.1";
+    REQUIRE(lp_document_sign_prepare(doc, &o, &s) == LP_OK);
+    CHECK(lp_sign_session_data(s, LP_SIGN_DATA_TIMESTAMP_REQUEST, nullptr, 0) == -1);  // no signature value yet
+    std::vector<uint8_t> rs(64, 0x42);
+    REQUIRE(lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW) == LP_OK);
+    const std::vector<uint8_t> req = sessionData(s, LP_SIGN_DATA_TIMESTAMP_REQUEST);
+    REQUIRE(!req.empty());
+    tsp::Request expected;
+    {
+        // over the SHA-256 of the signature value, with the policy, a nonce and the certificate asked for
+        const std::vector<uint8_t> cmsBytes = sessionData(s, LP_SIGN_DATA_SIGNATURE);
+        cms::SignedData sd;
+        REQUIRE(cms::parseSignedData(cmsBytes.data(), cmsBytes.size(), sd));
+        expected.imprint = cms::digest(crypto::Hash::Sha256, sd.signers[0].signature.data(), sd.signers[0].signature.size());
+        expected.policy = o.tsa_policy;
+        der::Tlv q;
+        REQUIRE(der::read(req.data(), req.data() + req.size(), q, true));
+        const auto f = der::children(q);
+        REQUIRE(f.size() == 5 && f[3].tag == der::kInteger && f[3].size() == 8);
+        expected.nonce.assign(f[3].v, f[3].ve);
+        CHECK(tsp::request(expected) == der::Bytes(req.begin(), req.end()));
+    }
+    // a session stored and resumed asks the same
+    const std::vector<uint8_t> stored = sessionData(s, LP_SIGN_DATA_SESSION);
+    lp_sign_session* back = nullptr;
+    REQUIRE(lp_sign_session_load(stored.data(), stored.size(), &back) == LP_OK);
+    CHECK(sessionData(back, LP_SIGN_DATA_TIMESTAMP_REQUEST) == req);
+    lp_sign_session_close(back);
+    // replies that do not answer, or are not replies
+    const der::Bytes wrongNonce = testTimestampReply(req, false, 1);
+    CHECK(lp_sign_session_set_timestamp(s, wrongNonce.data(), wrongNonce.size()) == LP_ERR_ARGUMENT);
+    const uint8_t rejected[] = {0x30, 0x09, 0x30, 0x07, 0x02, 0x01, 0x02, 0x03, 0x02, 0x07, 0x80};
+    CHECK(lp_sign_session_set_timestamp(s, rejected, sizeof rejected) == LP_ERR_ARGUMENT);
+    CHECK(lp_sign_session_set_timestamp(s, kPkiLeaf, sizeof kPkiLeaf) == LP_ERR_FORMAT);
+    CHECK(lp_sign_session_set_timestamp(s, kPkiTsr, sizeof kPkiTsr) == LP_ERR_ARGUMENT);  // another imprint
+    const der::Bytes reply = testTimestampReply(req);
+    REQUIRE(lp_sign_session_set_timestamp(s, reply.data(), reply.size()) == LP_OK);
+    CHECK(lp_sign_session_set_timestamp(s, reply.data(), reply.size()) == LP_ERR_ARGUMENT);  // already has one
+    REQUIRE(lp_sign_session_write(s, doc, path.c_str()) == LP_OK);
+    lp_sign_session_close(s);
+    // the token alone works too, on a second signature
+    leafOptions(o, chain, sizes);
+    REQUIRE(lp_document_sign_prepare(doc, &o, &s) == LP_OK);
+    REQUIRE(lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW) == LP_OK);
+    const der::Bytes token = testTimestampReply(sessionData(s, LP_SIGN_DATA_TIMESTAMP_REQUEST), true);
+    REQUIRE(lp_sign_session_set_timestamp(s, token.data(), token.size()) == LP_OK);
+    REQUIRE(lp_sign_session_write(s, doc, path.c_str()) == LP_OK);
+    lp_sign_session_close(s);
+    lp_signatures* sigs = nullptr;
+    REQUIRE(lp_document_signatures(doc, &sigs) == LP_OK);
+    lp_signature sg;
+    lp_signature_init(&sg);
+    CHECK(lp_signatures_count(sigs) == 2);
+    CHECK(lp_signatures_get(sigs, 0, &sg) == LP_OK && sg.timestamped == 1 && sg.verdict != LP_SIGNATURE_CHANGED_NOT_ALLOWED);
+    CHECK(lp_signatures_get(sigs, 1, &sg) == LP_OK && sg.timestamped == 1);
+    lp_signatures_close(sigs);
+    lp_sign_check c = checkOf(doc);
+    CHECK(c.signed_count == 2 && c.digest_mismatches == 0 && c.not_allowed == 0);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("signing: a document time-stamp (B-LTA)") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-lta.pdf";
+    writeFile(path, twoPages(false, false));
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_timestamp_options t;
+    lp_timestamp_options_init(&t);
+    CHECK(t.size == sizeof t && t.digest == LP_SIGN_SHA256);
+    t.digest = 9;
+    lp_sign_session* s = nullptr;
+    CHECK(lp_document_timestamp_prepare(doc, &t, &s) == LP_ERR_ARGUMENT);
+    t.digest = LP_SIGN_SHA384;
+    t.field = "Archive";
+    REQUIRE(lp_document_timestamp_prepare(doc, &t, &s) == LP_OK);
+    CHECK(lp_sign_session_data(s, LP_SIGN_DATA_DIGEST, nullptr, 0) == -1);
+    CHECK(lp_sign_session_data(s, LP_SIGN_DATA_ATTRIBUTES, nullptr, 0) == -1);
+    std::vector<uint8_t> rs(96, 0x42);
+    CHECK(lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW) == LP_ERR_ARGUMENT);
+    CHECK(lp_sign_session_write(s, doc, path.c_str()) == LP_ERR_ARGUMENT);  // no token yet
+    const std::vector<uint8_t> req = sessionData(s, LP_SIGN_DATA_TIMESTAMP_REQUEST);
+    REQUIRE(!req.empty());
+    const std::vector<uint8_t> stored = sessionData(s, LP_SIGN_DATA_SESSION);
+    lp_sign_session_close(s);
+    REQUIRE(lp_sign_session_load(stored.data(), stored.size(), &s) == LP_OK);
+    const der::Bytes reply = testTimestampReply(req);
+    REQUIRE(lp_sign_session_set_timestamp(s, reply.data(), reply.size()) == LP_OK);
+    REQUIRE(lp_sign_session_write(s, doc, path.c_str()) == LP_OK);
+    lp_sign_session_close(s);
+    lp_signatures* sigs = nullptr;
+    REQUIRE(lp_document_signatures(doc, &sigs) == LP_OK);
+    lp_signature sg;
+    lp_signature_init(&sg);
+    REQUIRE(lp_signatures_count(sigs) == 1 && lp_signatures_get(sigs, 0, &sg) == LP_OK);
+    CHECK(sg.kind == LP_SIGNATURE_TIMESTAMP && std::strcmp(sg.sub_filter, "ETSI.RFC3161") == 0);
+    CHECK(std::strcmp(sg.field_name, "Archive") == 0 && sg.covers_revision && sg.widget_count == 1);
+    lp_signatures_close(sigs);
+    const std::string file = readFile(path);
+    CHECK(file.find("/Type /DocTimeStamp") != std::string::npos || file.find("/Type/DocTimeStamp") != std::string::npos);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("signing: validation data (B-LT): needs, answers, the store added and kept") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-lt.pdf";
+    writeFile(path, twoPages(false, false));
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_validation* v = nullptr;
+    REQUIRE(lp_document_validation_begin(doc, &v) == LP_OK);
+    CHECK(lp_validation_certificate_count(v) == 0 && lp_validation_need_count(v) == 0);
+    CHECK(lp_validation_apply(v, doc) == LP_ERR_ARGUMENT);  // nothing to add
+    lp_validation_close(v);
+    // a signature with a time-stamp, then what it needs
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    lp_sign_session* s = nullptr;
+    REQUIRE(lp_document_sign_prepare(doc, &o, &s) == LP_OK);
+    std::vector<uint8_t> rs(64, 0x42);
+    REQUIRE(lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW) == LP_OK);
+    const der::Bytes reply = testTimestampReply(sessionData(s, LP_SIGN_DATA_TIMESTAMP_REQUEST));
+    REQUIRE(lp_sign_session_set_timestamp(s, reply.data(), reply.size()) == LP_OK);
+    REQUIRE(lp_sign_session_write(s, doc, path.c_str()) == LP_OK);
+    lp_sign_session_close(s);
+    REQUIRE(lp_document_validation_begin(doc, &v) == LP_OK);
+    CHECK(lp_validation_certificate_count(v) == 3);  // the signer, the root, the TSA
+    // the signer and the TSA need their status (the root is a trust anchor)
+    REQUIRE(lp_validation_need_count(v) == 2);
+    lp_validation_need n;
+    lp_validation_need_init(&n);
+    int leafNeed = -1;
+    for (int i = 0; i < 2; ++i) {
+        REQUIRE(lp_validation_get_need(v, i, &n) == LP_OK);
+        CHECK(n.kind == LP_NEED_REVOCATION);
+        if (std::strstr(n.subject, "Ana")) {
+            leafNeed = i;
+            CHECK(std::strcmp(n.ocsp_url, "http://ocsp.example.test") == 0);
+            CHECK(std::strcmp(n.crl_url, "http://crl.example.test/root.crl") == 0);
+        }
+    }
+    REQUIRE(leafNeed >= 0);
+    std::vector<uint8_t> req(size_t(lp_validation_request(v, leafNeed, nullptr, 0)));
+    REQUIRE(!req.empty() && lp_validation_request(v, leafNeed, req.data(), req.size()) == int64_t(req.size()));
+    auto leaf = x509::parseCertificate(kPkiLeaf, sizeof kPkiLeaf), root = x509::parseCertificate(kPkiRoot, sizeof kPkiRoot);
+    CHECK(ocsp::request({ocsp::certId(*leaf, *root)}) == der::Bytes(req.begin(), req.end()));
+    // answers
+    const uint8_t junk[] = {1, 2, 3, 4};
+    CHECK(lp_validation_add(v, junk, sizeof junk) == LP_ERR_FORMAT);
+    CHECK(lp_validation_add(v, kPkiLeaf, sizeof kPkiLeaf) == LP_ERR_ARGUMENT);  // issues nothing needed
+    const uint8_t later[] = {0x30, 0x03, 0x0a, 0x01, 0x03};
+    CHECK(lp_validation_add(v, later, sizeof later) == LP_ERR_ARGUMENT);  // try later
+    REQUIRE(lp_validation_add(v, kPkiOcspResponse, sizeof kPkiOcspResponse) == LP_OK);
+    // the responder's certificate came with it; what is left is its status, unless it says not to check
+    for (int i = 0; i < lp_validation_need_count(v); ++i) {
+        REQUIRE(lp_validation_get_need(v, i, &n) == LP_OK);
+        CHECK(std::strstr(n.subject, "OCSP") != nullptr);
+    }
+    if (lp_validation_need_count(v)) REQUIRE(lp_validation_add(v, kPkiCrl, sizeof kPkiCrl) == LP_OK);
+    CHECK(lp_validation_need_count(v) == 0);
+    const int certs = lp_validation_certificate_count(v);
+    REQUIRE(lp_validation_apply(v, doc) == LP_OK);
+    CHECK(lp_validation_apply(v, doc) == LP_ERR_ARGUMENT);  // all in the document now
+    lp_validation_close(v);
+    REQUIRE(lp_document_save(doc, path.c_str()) == LP_OK);
+    lp_document_close(doc);
+    // opened again: the store is read back, the signature is intact
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    REQUIRE(lp_document_validation_begin(doc, &v) == LP_OK);
+    CHECK(lp_validation_certificate_count(v) == certs && lp_validation_need_count(v) == 0);
+    CHECK(lp_validation_apply(v, doc) == LP_ERR_ARGUMENT);
+    lp_validation_close(v);
+    lp_sign_check c = checkOf(doc);
+    CHECK(c.signed_count == 1 && c.digest_mismatches == 0 && c.not_allowed == 0 && c.uncovered == 0);
+    const std::string file = readFile(path);
+    CHECK(file.find("/DSS") != std::string::npos && file.find("/ESIC") != std::string::npos);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

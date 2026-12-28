@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace LeyendaPdf;
+
+/// <summary>The digest a signature is made with.</summary>
+public enum SignatureDigest
+{
+    /// <summary>SHA-256.</summary>
+    Sha256 = 0,
+    /// <summary>SHA-384.</summary>
+    Sha384 = 1,
+    /// <summary>SHA-512.</summary>
+    Sha512 = 2,
+}
+
+/// <summary>The signer's key type.</summary>
+public enum SignatureKeyType
+{
+    /// <summary>RSA PKCS#1 v1.5.</summary>
+    Rsa = 0,
+    /// <summary>RSASSA-PSS, MGF1 and salt with the signature's digest.</summary>
+    RsaPss = 1,
+    /// <summary>ECDSA.</summary>
+    Ecdsa = 2,
+}
+
+/// <summary>What a signature is made with and where it goes.</summary>
+/// <param name="certificate">The signer's certificate, DER.</param>
+/// <param name="keyType">The signer's key type.</param>
+public sealed class SigningOptions(byte[] certificate, SignatureKeyType keyType)
+{
+    /// <summary>The signer's certificate, DER.</summary>
+    public byte[] Certificate { get; } = certificate ?? throw new ArgumentNullException(nameof(certificate));
+    /// <summary>The signer's key type.</summary>
+    public SignatureKeyType KeyType { get; } = keyType;
+    /// <summary>Further certificates to embed (the issuers), DER.</summary>
+    public IReadOnlyList<byte[]> Chain { get; init; } = [];
+    /// <summary>The digest.</summary>
+    public SignatureDigest Digest { get; init; } = SignatureDigest.Sha256;
+    /// <summary>An unsigned signature field's full name; when no field has it, a new field of that name. Null: a new
+    /// field named "Signature1" (or the next number free).</summary>
+    public string? Field { get; init; }
+    /// <summary>A new field's widget: its page.</summary>
+    public int Page { get; init; }
+    /// <summary>And its rectangle in page space; null: invisible.</summary>
+    public (float X0, float Y0, float X1, float Y1)? Rect { get; init; }
+    /// <summary>The reason for signing.</summary>
+    public string? Reason { get; init; }
+    /// <summary>Where it was signed.</summary>
+    public string? Location { get; init; }
+    /// <summary>How to reach the signer.</summary>
+    public string? ContactInfo { get; init; }
+    /// <summary>The signing time; null: now.</summary>
+    public DateTimeOffset? Time { get; init; }
+    /// <summary>Bytes kept for the signature; 0: enough for it and a time-stamp.</summary>
+    public long Reserve { get; init; }
+}
+
+/// <summary>
+/// A signature in progress (PAdES baseline B-B): the document prepared with room for it and the bytes to be signed,
+/// signed wherever the key is. It can be stored (<see cref="Stored"/>) and resumed (<see cref="Load"/>) in another
+/// process, as long as the file stays the same. Not to be used from two threads at once.
+/// </summary>
+public sealed class SigningSession : IDisposable
+{
+    internal readonly SignSessionHandle Handle;
+
+    internal SigningSession(SignSessionHandle handle) => Handle = handle;
+
+    /// <summary>A session stored before.</summary>
+    /// <exception cref="LeyendaException">Not a session (<see cref="Status.Format"/>).</exception>
+    public static unsafe SigningSession Load(ReadOnlySpan<byte> stored)
+    {
+        fixed (byte* p = stored)
+        {
+            LeyendaException.Check(Native.lp_sign_session_load(p, (nuint)stored.Length, out SignSessionHandle h));
+            return new SigningSession(h);
+        }
+    }
+
+    private unsafe byte[]? Data(int what)
+    {
+        long n = Native.lp_sign_session_data(Handle, what, null, 0);
+        if (n < 0) return null;
+        var b = new byte[n];
+        fixed (byte* p = b) Native.lp_sign_session_data(Handle, what, p, (nuint)b.Length);
+        return b;
+    }
+
+    /// <summary>The DER signed attributes: the message to sign as it is.</summary>
+    public byte[] SignedAttributes => Data(0) ?? [];
+    /// <summary>Their digest, for keys that sign a digest.</summary>
+    public byte[] Digest => Data(1) ?? [];
+    /// <summary>The digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys; null for other keys.</summary>
+    public byte[]? DigestInfo => Data(2);
+    /// <summary>The session, to store and resume.</summary>
+    public byte[] Stored => Data(3) ?? [];
+    /// <summary>The CMS signature, once the signature value is set.</summary>
+    public byte[]? Signature => Data(4);
+
+    /// <summary>The signature value of the signed attributes.</summary>
+    /// <param name="value">The signature value.</param>
+    /// <param name="rawEcdsa">An ECDSA signature given as r and s, as key stores return it, not in DER.</param>
+    /// <exception cref="LeyendaException">It does not fit the space kept, or is not r and s
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetSignature(ReadOnlySpan<byte> value, bool rawEcdsa = false)
+    {
+        fixed (byte* p = value)
+            LeyendaException.Check(Native.lp_sign_session_set_signature(Handle, p, (nuint)value.Length, rawEcdsa ? 1u : 0u));
+    }
+
+    /// <summary>
+    /// Writes the signed file to <paramref name="path"/>, <paramref name="document"/> standing for the file prepared:
+    /// appended in place when it is the document's file, otherwise the whole file. When <paramref name="document"/> is
+    /// the one prepared and was not edited since, it then stands for the file written; otherwise open the file written
+    /// to see the signature.
+    /// </summary>
+    /// <exception cref="LeyendaException">No signature value set, or the document is not the one prepared
+    /// (<see cref="Status.Argument"/>); the file cannot be written (<see cref="Status.IO"/>).</exception>
+    public void Write(PdfDocument document, string path)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(path);
+        LeyendaException.Check(Native.lp_sign_session_write(Handle, document.Handle, path));
+    }
+
+    /// <summary>Releases the session.</summary>
+    public void Dispose() => Handle.Dispose();
+
+    internal static unsafe SigningSession Prepare(DocumentHandle doc, SigningOptions o)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        static byte[]? Z(string? s) => s is null ? null : Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? field = Z(o.Field), reason = Z(o.Reason), location = Z(o.Location), contact = Z(o.ContactInfo);
+        SignOptionsNative n = default;
+        Native.lp_sign_options_init(ref n);
+        n.page = o.Page;
+        if (o.Rect is { } r)
+        {
+            n.rect[0] = r.X0;
+            n.rect[1] = r.Y0;
+            n.rect[2] = r.X1;
+            n.rect[3] = r.Y1;
+        }
+        if (o.Time is DateTimeOffset t) n.time = t.ToUnixTimeSeconds();
+        n.digest = (int)o.Digest;
+        n.key_type = (int)o.KeyType;
+        n.reserve = (nuint)Math.Max(o.Reserve, 0);
+        int count = o.Chain.Count;
+        var handles = new System.Runtime.InteropServices.GCHandle[count];
+        void** chain = stackalloc void*[Math.Max(count, 1)];
+        nuint* sizes = stackalloc nuint[Math.Max(count, 1)];
+        try
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                byte[] c = o.Chain[i];
+                ArgumentNullException.ThrowIfNull(c);
+                handles[i] = System.Runtime.InteropServices.GCHandle.Alloc(c, System.Runtime.InteropServices.GCHandleType.Pinned);
+                chain[i] = (void*)handles[i].AddrOfPinnedObject();
+                sizes[i] = (nuint)c.Length;
+            }
+            fixed (byte* cert = o.Certificate, pf = field, pr = reason, pl = location, pc = contact)
+            {
+                n.certificate = cert;
+                n.certificate_size = (nuint)o.Certificate.Length;
+                n.chain = count > 0 ? chain : null;
+                n.chain_sizes = count > 0 ? sizes : null;
+                n.chain_count = count;
+                n.field = pf;
+                n.reason = pr;
+                n.location = pl;
+                n.contact_info = pc;
+                LeyendaException.Check(Native.lp_document_sign_prepare(doc, ref n, out SignSessionHandle h));
+                return new SigningSession(h);
+            }
+        }
+        finally
+        {
+            foreach (var h in handles)
+                if (h.IsAllocated) h.Free();
+        }
+    }
+}

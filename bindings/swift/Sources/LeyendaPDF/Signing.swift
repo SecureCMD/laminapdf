@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+//
+// Signing: a PAdES baseline B-B signature in two steps, the key staying wherever it is.
+import CLeyendaPDF
+import Foundation
+
+/// The digest a signature is made with.
+public enum SignatureDigest: Int32, Sendable {
+    case sha256 = 0
+    case sha384 = 1
+    case sha512 = 2
+}
+
+/// The signer's key type.
+public enum SignatureKeyType: Int32, Sendable {
+    /// RSA PKCS#1 v1.5.
+    case rsa = 0
+    /// RSASSA-PSS, MGF1 and salt with the signature's digest.
+    case rsaPss = 1
+    case ecdsa = 2
+}
+
+/// What a signature is made with and where it goes.
+public struct SigningOptions: Sendable {
+    /// The signer's certificate, DER.
+    public var certificate: Data
+    public var keyType: SignatureKeyType
+    /// Further certificates to embed (the issuers), DER.
+    public var chain: [Data]
+    public var digest: SignatureDigest
+    /// An unsigned signature field's full name; when no field has it, a new field of that name. nil: a new
+    /// field named "Signature1" (or the next number free).
+    public var field: String?
+    /// A new field's widget: its page, and its rectangle there (nil: invisible).
+    public var page: Int
+    public var rect: PageRect?
+    public var reason: String?
+    public var location: String?
+    public var contactInfo: String?
+    /// The signing time; nil: now.
+    public var time: Date?
+    /// Bytes kept for the signature; 0: enough for it and a time-stamp.
+    public var reserve: Int
+
+    public init(certificate: Data, keyType: SignatureKeyType, chain: [Data] = [], digest: SignatureDigest = .sha256,
+                field: String? = nil, page: Int = 0, rect: PageRect? = nil, reason: String? = nil,
+                location: String? = nil, contactInfo: String? = nil, time: Date? = nil, reserve: Int = 0) {
+        self.certificate = certificate
+        self.keyType = keyType
+        self.chain = chain
+        self.digest = digest
+        self.field = field
+        self.page = page
+        self.rect = rect
+        self.reason = reason
+        self.location = location
+        self.contactInfo = contactInfo
+        self.time = time
+        self.reserve = reserve
+    }
+}
+
+/// A signature in progress: the document prepared with room for it, and the bytes to be signed. It can be
+/// stored (`stored`) and resumed (`init(stored:)`) in another process, as long as the file stays the same.
+/// Not to be used from two threads at once.
+public final class SigningSession {
+    let pointer: OpaquePointer
+
+    init(_ pointer: OpaquePointer) {
+        self.pointer = pointer
+    }
+
+    deinit {
+        lp_sign_session_close(pointer)
+    }
+
+    /// A session stored before.
+    public convenience init(stored: Data) throws {
+        var out: OpaquePointer?
+        try stored.withUnsafeBytes { try check(lp_sign_session_load($0.baseAddress, $0.count, &out)) }
+        guard let out else { throw argumentError("no session") }
+        self.init(out)
+    }
+
+    private func data(_ what: Int32) -> Data? {
+        let n = lp_sign_session_data(pointer, what, nil, 0)
+        guard n >= 0 else { return nil }
+        var d = Data(count: Int(n))
+        d.withUnsafeMutableBytes { _ = lp_sign_session_data(pointer, what, $0.baseAddress, $0.count) }
+        return d
+    }
+
+    /// The DER signed attributes: the message to sign as it is.
+    public var signedAttributes: Data { data(Int32(LP_SIGN_DATA_ATTRIBUTES)) ?? Data() }
+    /// Their digest, for keys that sign a digest.
+    public var digest: Data { data(Int32(LP_SIGN_DATA_DIGEST)) ?? Data() }
+    /// The digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys; nil for other keys.
+    public var digestInfo: Data? { data(Int32(LP_SIGN_DATA_DIGEST_INFO)) }
+    /// The session, to store and resume.
+    public var stored: Data { data(Int32(LP_SIGN_DATA_SESSION)) ?? Data() }
+    /// The CMS signature, once the signature value is set.
+    public var signature: Data? { data(Int32(LP_SIGN_DATA_SIGNATURE)) }
+
+    /// The signature value of the signed attributes. `rawECDSA`: an ECDSA signature given as r and s, as key
+    /// stores return it, not in DER.
+    public func setSignature(_ value: Data, rawECDSA: Bool = false) throws {
+        try value.withUnsafeBytes {
+            try check(lp_sign_session_set_signature(pointer, $0.baseAddress, $0.count,
+                                                    rawECDSA ? UInt32(LP_SIGN_ECDSA_RAW) : 0))
+        }
+    }
+
+    /// Writes the signed file to `url`, `document` standing for the file prepared: appended in place when it is
+    /// the document's file, otherwise the whole file. When `document` is the one prepared and was not edited
+    /// since, it then stands for the file written; otherwise open the file written to see the signature.
+    public func write(document: Document, to url: URL) throws {
+        try check(lp_sign_session_write(pointer, try document.handle.get(), url.path))
+    }
+}
+
+extension Document {
+    /// Prepares a signature: the document must have no unsaved edits, and stays as it is until the session
+    /// writes the signed file. Encrypted documents are not signed (`.unsupported`).
+    public func prepareSignature(_ options: SigningOptions) throws -> SigningSession {
+        let d = try handle.get()
+        var o = lp_sign_options()
+        lp_sign_options_init(&o)
+        o.page = try cInt(options.page, "page")
+        if let r = options.rect { o.rect = (Float(r.x0), Float(r.y0), Float(r.x1), Float(r.y1)) }
+        if let t = options.time { o.time = Int64(t.timeIntervalSince1970.rounded(.down)) }
+        o.digest = options.digest.rawValue
+        o.key_type = options.keyType.rawValue
+        o.reserve = max(options.reserve, 0)
+        let chain = options.chain.map { c -> UnsafeMutableRawPointer in
+            let p = UnsafeMutableRawPointer.allocate(byteCount: max(c.count, 1), alignment: 1)
+            c.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: c.count)
+            return p
+        }
+        defer { chain.forEach { $0.deallocate() } }
+        let pointers: [UnsafeRawPointer?] = chain.map { UnsafeRawPointer($0) }
+        let sizes = options.chain.map { $0.count }
+        o.chain_count = try cInt(chain.count, "chain")
+        var out: OpaquePointer?
+        try options.certificate.withUnsafeBytes { cert in
+            o.certificate = cert.baseAddress
+            o.certificate_size = cert.count
+            try pointers.withUnsafeBufferPointer { pp in
+                try sizes.withUnsafeBufferPointer { sp in
+                    o.chain = pp.count > 0 ? pp.baseAddress : nil
+                    o.chain_sizes = sp.count > 0 ? sp.baseAddress : nil
+                    try withOptionalCString(options.field) { field in
+                        try withOptionalCString(options.reason) { reason in
+                            try withOptionalCString(options.location) { location in
+                                try withOptionalCString(options.contactInfo) { contact in
+                                    o.field = field
+                                    o.reason = reason
+                                    o.location = location
+                                    o.contact_info = contact
+                                    try check(lp_document_sign_prepare(d, &o, &out))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard let out else { throw argumentError("no session") }
+        return SigningSession(out)
+    }
+}

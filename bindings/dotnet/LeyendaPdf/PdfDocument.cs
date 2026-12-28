@@ -1550,6 +1550,16 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Prepares a signature (PAdES baseline B-B) in two steps, the key staying wherever it is: the session gives the
+    /// bytes to be signed, takes the signature value and writes the signed file. The document must have no unsaved
+    /// edits, and stays as it is until the session writes.
+    /// </summary>
+    /// <exception cref="LeyendaException">Unsaved edits, a signed field or a bad option (<see cref="Status.Argument"/>);
+    /// a certificate that cannot be read (<see cref="Status.Format"/>); an encrypted document
+    /// (<see cref="Status.Unsupported"/>).</exception>
+    public SigningSession PrepareSignature(SigningOptions options) => SigningSession.Prepare(Handle, options);
+
+    /// <summary>
     /// Writes the document with its edits as a new file, encrypted as it is unless <paramref name="decrypt"/>; earlier
     /// revisions are not kept. The document still stands for its own file, with the edits unsaved there.
     /// </summary>

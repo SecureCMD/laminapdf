@@ -11,6 +11,10 @@ import com.securecmd.leyendapdf.ChunkOptions
 import com.securecmd.leyendapdf.Context
 import com.securecmd.leyendapdf.Dither
 import com.securecmd.leyendapdf.Document
+import com.securecmd.leyendapdf.SignatureKeyType
+import com.securecmd.leyendapdf.SigningOptions
+import com.securecmd.leyendapdf.SigningSession
+import com.securecmd.leyendapdf.prepareSignature
 import com.securecmd.leyendapdf.DocumentReader
 import com.securecmd.leyendapdf.FieldType
 import com.securecmd.leyendapdf.FileAttachmentIcon
@@ -1170,6 +1174,40 @@ private fun testSignatures(ctx: Context) {
         val report = doc.signatures()
         check(report.signatures.isEmpty() && report.revisionCount == 1, "no signatures $report")
     }
+}
+
+// A test signer (ECDSA P-256) and its root, whose keys are not in this repository.
+private val signerCertificate = java.util.Base64.getDecoder().decode("MIIESTCCAzGgAwIBAgIJAKGyw9Tl9gcYMA0GCSqGSIb3DQEBCwUAMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MB4XDTI2MTIyODAwNTMyNFoXDTI5MDkyMzAwNTMyNFowdzELMAkGA1UEBhMCRVMxGDAWBgNVBAUTD0lEQ0VTLTEyMzQ1Njc4WjEMMAoGA1UEKgwDQW5hMRcwFQYDVQQEDA5HYXJjw61hIFDDqXJlejEnMCUGA1UEAwweR2FyY8OtYSBQw6lyZXogQW5hIC0gMTIzNDU2NzhaMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETwcWcr2YDiKlBjJTjpHXTHQxi9Fh5b4ygWE+pqFKV9FHMKkjsCYCIjOpk1pbXavxKKOf55pXz1wK9DIi8aW6mqOCAdgwggHUMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgbAMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdDgQWBBRJkG/q19zzOxHRezHBP2UIubsITjAfBgNVHSMEGDAWgBQQfGlpyM89mgozn8A7g7Z/3v0q9zBwBgNVHREEaTBngRBhbmFAZXhhbXBsZS50ZXN0ggxleGFtcGxlLnRlc3SkKzApMRIwEAYDVQQFEwkxMjM0NTY3OFoxEzARBgNVBAMMCkFuYSBHYXJjaWGgGAYJKwYBBAGsZgEEoAsMCTEyMzQ1Njc4WjBhBggrBgEFBQcBAQRVMFMwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmV4YW1wbGUudGVzdDArBggrBgEFBQcwAoYfaHR0cDovL2NhLmV4YW1wbGUudGVzdC9yb290LmNydDAxBgNVHR8EKjAoMCagJKAihiBodHRwOi8vY3JsLmV4YW1wbGUudGVzdC9yb290LmNybDAhBgNVHSAEGjAYMAkGBwQAi+xAAQIwCwYJKwYBBAGGjR8BMDcGCCsGAQUFBwEDBCswKTAIBgYEAI5GAQEwCAYGBACORgEEMBMGBgQAjkYBBjAJBgcEAI5GAQYBMA0GCSqGSIb3DQEBCwUAA4IBAQAMCK+ExNuqoui8BQrLSr3DdYWaiU0DSgg1Q+HoV7E41G1dR578ekeHzzcaEqUjM1cfxfZN4Ir4b5o+Ulkz4V/DNBd+W9MmfcD8miKBM4BDnyUR/eif+WDiwEuJ6W9BZiReKWJAPPZpEd/6gHoSOgv4gB73wi/WVtHflRZDXIa22QCUhRvdN0lzxli+PuDgd78marT8gsNohxdnvEkB+dm9xISs/pwj2FRTWTbhfjxuM17H+J7VmIqQXA7HEWolyAY4ESsRI+Jy3bH4mh04IGidf3P208MF/6QPp14I4a3zSUpsjm3I/5pEfgyHLH1kFk/15aRyF/zGP2JGzYKEf+BH")
+private val rootCertificate = java.util.Base64.getDecoder().decode("MIIDQDCCAiigAwIBAgIBATANBgkqhkiG9w0BAQsFADBAMQswCQYDVQQGEwJFUzEVMBMGA1UECgwMTGV5ZW5kYSBUZXN0MRowGAYDVQQDDBFMZXllbmRhIFRlc3QgUm9vdDAeFw0yNjEyMjgwMDUzMDVaFw0zNjEyMjUwMDUzMDVaMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuTKOULBMAynw69CexqnLAW3pL/VMDViT3Zx0RlwvnAvK4+lVE1Ameo4u5Z0nWytnC+EHH66sI0hiKW3qI39Ym5tBG33GrLGNU/UspjW4Otl+hDe7h9IpV+NMTFA+WNk/PiEVqVyTNKtOdc41v4Qi2Ffu6XAG82Ra95B3sMxiU2kdZPHM3j+92Pw+pyXlcDmUsNbbA8g4omjLM8fvRJh02B8usuPEhaKWd1cPDqlHM8lKGr0f2kpOVVfmIMW9bclLEtBM/bUV+/OKURvLQzcaMgU0K+axN1rVT3GXBMnrYGTJKfJ4IZaXA88rS89WQlWXTeppuOnpCkexekbN9de/mwIDAQABo0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUEHxpacjPPZoKM5/AO4O2f979KvcwDQYJKoZIhvcNAQELBQADggEBALLGqmXse38CtIC0XzY52BDjJqD8ng6KgDPednMyTKwpkffHaUW6C0/i8l9z0L0zclEyG5gEZExfbDzDjCaCMO37ugJ+50GOnZQhSCxruMRu/S2XZ6Yg9V3gXDtCdbRabTnqsz6KKyaediuuzEddK/KhPx9WFJ7kh1QVLmqS1UtWXCjOhdMJpa2l8JosgTS9NykpygcccYwqYTWPOCuagtuw+FzyrJyyy3p5rFiCkDWONiexidxURxqp6FXYesWhqQ7pE5fwQQuHskddmyMIyfVAV3U68pTgFV6Y7/nEmTovQkrpxUDI+g7dKFyNFNlygWkl+y7ZWrtKBzzt/dl+Xa4=")
+
+private fun testSigning(ctx: Context, dir: File) {
+    val file = File(dir, "kotlin-signing.pdf")
+    file.writeBytes(samplePdf())
+    ctx.open(file.path).use { doc ->
+        expectStatus(Status.FORMAT, "signing with no certificate") {
+            doc.prepareSignature(SigningOptions(byteArrayOf(1, 2), SignatureKeyType.RSA)).close()
+        }
+        val options = SigningOptions(
+            signerCertificate, SignatureKeyType.ECDSA, listOf(rootCertificate), rect = floatArrayOf(10f, 10f, 90f, 40f),
+            reason = "Aprobado", time = 1798761600,
+        )
+        val stored = doc.prepareSignature(options).use { s ->
+            check(s.signedAttributes.isNotEmpty() && s.signedAttributes[0] == 0x31.toByte(), "signed attributes")
+            check(s.digest.size == 32 && s.digestInfo == null && s.signature == null, "session data")
+            s.stored
+        }
+        SigningSession.load(stored).use { s ->
+            expectStatus(Status.ARGUMENT, "raw ECDSA of an odd length") { s.setSignature(ByteArray(63), rawEcdsa = true) }
+            s.setSignature(ByteArray(64) { 0x21 }, rawEcdsa = true)
+            check((s.signature?.size ?: 0) > 1000, "CMS signature")
+            s.write(doc, file.path)
+        }
+        val sig = doc.signatures().signatures
+        check(sig.size == 1 && sig[0].fieldName == "Signature1" && sig[0].subFilter == "ETSI.CAdES.detached" &&
+            sig[0].reason == "Aprobado" && sig[0].time == "D:20270101000000Z" && sig[0].coversRevision, "signed $sig")
+    }
+    ctx.open(file.path).use { check(it.signatures().signatures.size == 1, "signed file opened again") }
+    file.delete()
 }
 
 // A one-page form with an empty text field "Name", and an incremental update that sets it to "Ana".
@@ -2707,6 +2745,7 @@ fun main(args: Array<String>) {
             testForms(ctx)
             testFonts(ctx)
             testSignatures(ctx)
+            testSigning(ctx, dir)
             testRevisions(ctx)
             testStructure(ctx)
             testImages(ctx)

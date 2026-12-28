@@ -2046,6 +2046,143 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
     if (s != LP_OK) throw_status(env, s);
 }
 
+/* Signing in two steps. */
+JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
+                                jint key_type, jint digest, jbyteArray field, jint page, jfloatArray rect,
+                                jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve) {
+    lp_sign_options o;
+    lp_sign_session* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    int failed = 0;
+    jsize i, n = chain ? (*env)->GetArrayLength(env, chain) : 0;
+    jsize cn = (*env)->GetArrayLength(env, certificate);
+    void* cert = malloc((size_t)cn + 1);
+    void** certs = (void**)calloc((size_t)n + 1, sizeof(void*));
+    size_t* sizes = (size_t*)calloc((size_t)n + 1, sizeof(size_t));
+    char* f = cstring(env, field, &failed);
+    char* r = failed ? NULL : cstring(env, reason, &failed);
+    char* l = failed ? NULL : cstring(env, location, &failed);
+    char* c = failed ? NULL : cstring(env, contact, &failed);
+    (void)cls;
+    if (failed || !cert || !certs || !sizes) goto done;
+    (*env)->GetByteArrayRegion(env, certificate, 0, cn, (jbyte*)cert);
+    for (i = 0; i < n; ++i) {
+        jbyteArray a = (jbyteArray)(*env)->GetObjectArrayElement(env, chain, i);
+        jsize an = a ? (*env)->GetArrayLength(env, a) : 0;
+        certs[i] = malloc((size_t)an + 1);
+        if (!certs[i]) goto done;
+        if (a) (*env)->GetByteArrayRegion(env, a, 0, an, (jbyte*)certs[i]);
+        sizes[i] = (size_t)an;
+        if (a) (*env)->DeleteLocalRef(env, a);
+    }
+    lp_sign_options_init(&o);
+    o.certificate = cert;
+    o.certificate_size = (size_t)cn;
+    o.chain = (const void* const*)certs;
+    o.chain_sizes = sizes;
+    o.chain_count = (int)n;
+    o.key_type = key_type;
+    o.digest = digest;
+    o.field = f;
+    o.page = page;
+    if (rect && (*env)->GetArrayLength(env, rect) == 4) (*env)->GetFloatArrayRegion(env, rect, 0, 4, o.rect);
+    o.reason = r;
+    o.location = l;
+    o.contact_info = c;
+    o.time = (int64_t)time;
+    o.reserve = reserve > 0 ? (size_t)reserve : 0;
+    s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
+done:
+    if (certs)
+        for (i = 0; i < n; ++i) free(certs[i]);
+    free(certs);
+    free(sizes);
+    free(cert);
+    free(f);
+    free(r);
+    free(l);
+    free(c);
+    if (failed) return 0;
+    if (s == LP_ERR_MEMORY && !out) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jbyteArray FN(signSessionData)(JNIEnv* env, jclass cls, jlong h, jint what) {
+    int64_t n = lp_sign_session_data(PTR(lp_sign_session, h), what, NULL, 0);
+    char* b;
+    jbyteArray a;
+    (void)cls;
+    if (n < 0) return NULL;
+    b = (char*)malloc((size_t)n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_sign_session_data(PTR(lp_sign_session, h), what, b, (size_t)n);
+    a = bytes_of(env, b, (size_t)n);
+    free(b);
+    return a;
+}
+
+JNIEXPORT jlong FN(signSessionLoad)(JNIEnv* env, jclass cls, jbyteArray data) {
+    jsize n = (*env)->GetArrayLength(env, data);
+    lp_sign_session* out = NULL;
+    lp_status s;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte*)b);
+    s = lp_sign_session_load(b, (size_t)n, &out);
+    free(b);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(signSessionSetSignature)(JNIEnv* env, jclass cls, jlong h, jbyteArray value, jboolean raw) {
+    jsize n = (*env)->GetArrayLength(env, value);
+    lp_status s;
+    void* b = malloc((size_t)n + 1);
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return;
+    }
+    (*env)->GetByteArrayRegion(env, value, 0, n, (jbyte*)b);
+    s = lp_sign_session_set_signature(PTR(lp_sign_session, h), b, (size_t)n, raw ? LP_SIGN_ECDSA_RAW : 0u);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(signSessionWrite)(JNIEnv* env, jclass cls, jlong h, jlong doc, jbyteArray path) {
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, path, &failed);
+    (void)cls;
+    if (failed) return;
+    s = lp_sign_session_write(PTR(lp_sign_session, h), PTR(lp_document, doc), p);
+    free(p);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(signSessionClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_sign_session_close(PTR(lp_sign_session, h));
+}
+
 JNIEXPORT void FN(documentSaveCopy)(JNIEnv* env, jclass cls, jlong h, jbyteArray path, jboolean decrypt) {
     lp_status s;
     int failed = 0;

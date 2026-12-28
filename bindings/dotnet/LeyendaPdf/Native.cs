@@ -207,6 +207,31 @@ internal unsafe struct FileAnnotNative
     public byte* contents, author;
 }
 
+internal sealed class SignSessionHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_sign_session_close(handle); return true; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct SignOptionsNative
+{
+    public nuint size;
+    public byte* field;
+    public int page;
+    public fixed float rect[4];
+    public byte* reason, location, contact_info;
+    public long time;
+    public int digest;
+    public int key_type;
+    public void* certificate;
+    public nuint certificate_size;
+    public void** chain;
+    public nuint* chain_sizes;
+    public int chain_count;
+    public nuint reserve;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct XfdfReportNative
 {
@@ -1246,6 +1271,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save(DocumentHandle doc, string path);
     [LibraryImport(Lib)] internal static partial Status lp_document_save_fd(DocumentHandle doc, int fd, uint flags);
+    [LibraryImport(Lib)] internal static partial void lp_sign_options_init(ref SignOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_document_sign_prepare(DocumentHandle doc, ref SignOptionsNative options, out SignSessionHandle session);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_sign_session_data(SignSessionHandle session, int what, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_sign_session_load(byte* data, nuint size, out SignSessionHandle session);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_sign_session_set_signature(SignSessionHandle session, byte* signature, nuint size, uint flags);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial Status lp_sign_session_write(SignSessionHandle session, DocumentHandle doc, string path);
+    [LibraryImport(Lib)] internal static partial void lp_sign_session_close(IntPtr session);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_document_save_copy(DocumentHandle doc, string path, uint flags);
     [LibraryImport(Lib)] internal static partial void lp_clean_scan_options_init(ref CleanScanOptionsNative options);

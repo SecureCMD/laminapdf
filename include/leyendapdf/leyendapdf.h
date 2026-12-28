@@ -1524,6 +1524,58 @@ LP_API lp_status lp_document_save(lp_document* doc, const char* path);
 /* The same to a descriptor open for writing: with LP_SAVE_APPEND, the file the document was opened from (its
    size must be the document's); otherwise the whole file is written from offset 0. POSIX only. */
 LP_API lp_status lp_document_save_fd(lp_document* doc, int fd, uint32_t flags);
+/* Signing (PAdES baseline B-B, ETSI.CAdES.detached) in two steps, so that keys never pass through the library:
+   lp_document_sign_prepare makes the incremental update with room for the signature and gives the bytes to be
+   signed; the signature value, made wherever the key is (a key store, a card, a remote service), completes it.
+   A session can be stored (LP_SIGN_DATA_SESSION) and resumed with lp_sign_session_load, in another process,
+   as long as the file stays the same. Encrypted documents are not signed (LP_ERR_UNSUPPORTED). */
+typedef struct lp_sign_session lp_sign_session;
+enum { LP_SIGN_SHA256 = 0, LP_SIGN_SHA384 = 1, LP_SIGN_SHA512 = 2 };
+enum { LP_SIGN_RSA = 0, LP_SIGN_RSA_PSS = 1, LP_SIGN_ECDSA = 2 };
+typedef struct lp_sign_options {
+    size_t size;
+    /* An unsigned signature field's full name; when no field has it, a new field of that name. NULL: a new
+       field named "Signature1" (or the next number free). */
+    const char* field;
+    int page;                         /* a new field's widget: its page (default 0)                           */
+    float rect[4];                    /* and its rectangle in page space, x0 y0 x1 y1; all 0: invisible       */
+    const char* reason;               /* UTF-8, optional                                                      */
+    const char* location;
+    const char* contact_info;
+    int64_t time;                     /* the signing time (/M), seconds since 1970 UTC; 0: now                */
+    int digest;                       /* LP_SIGN_SHA*                                                         */
+    int key_type;                     /* LP_SIGN_RSA, LP_SIGN_RSA_PSS or LP_SIGN_ECDSA                        */
+    const void* certificate;          /* the signer's certificate, DER                                        */
+    size_t certificate_size;
+    const void* const* chain;         /* further certificates to embed (the issuers), DER                     */
+    const size_t* chain_sizes;
+    int chain_count;
+    size_t reserve;                   /* bytes kept for the signature; 0: enough for it and a time-stamp     */
+} lp_sign_options;
+LP_API void lp_sign_options_init(lp_sign_options* options);
+/* The document must have no unsaved edits, and stays as it is until lp_sign_session_write. */
+LP_API lp_status lp_document_sign_prepare(lp_document* doc, const lp_sign_options* options, lp_sign_session** out);
+enum {
+    LP_SIGN_DATA_ATTRIBUTES = 0,  /* the DER signed attributes: the message to sign as it is                  */
+    LP_SIGN_DATA_DIGEST = 1,      /* their digest, for keys that sign a digest                                */
+    LP_SIGN_DATA_DIGEST_INFO = 2, /* the digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys (RSA only)      */
+    LP_SIGN_DATA_SESSION = 3,     /* the session, to store and resume with lp_sign_session_load               */
+    LP_SIGN_DATA_SIGNATURE = 4    /* the CMS signature made by lp_sign_session_set_signature                  */
+};
+/* Copies up to cap bytes of the data and returns its full size; -1 when there is none. */
+LP_API int64_t lp_sign_session_data(const lp_sign_session* session, int what, void* buf, size_t cap);
+LP_API lp_status lp_sign_session_load(const void* data, size_t size, lp_sign_session** out);
+enum { LP_SIGN_ECDSA_RAW = 1 }; /* an ECDSA signature given as r and s, as key stores return it, not in DER */
+/* The signature value of the signed attributes: the CMS signature is made from it. LP_ERR_ARGUMENT when it
+   does not fit the space kept. */
+LP_API lp_status lp_sign_session_set_signature(lp_sign_session* session, const void* signature, size_t size,
+                                               uint32_t flags);
+/* Writes the signed file to 'path', 'doc' standing for the file prepared (LP_ERR_ARGUMENT when its bytes are not
+   those prepared): appended in place when it is the document's file, otherwise the whole file. When 'doc' is the
+   document prepared and was not edited since, it then stands for the file written, like after lp_document_save;
+   otherwise it stays as it was (open the file written to work with the signed document). */
+LP_API lp_status lp_sign_session_write(lp_sign_session* session, lp_document* doc, const char* path);
+LP_API void lp_sign_session_close(lp_sign_session* session);
 /* Organising pages. The document's pages become 'order': 'count' indices of its current pages in their new
    order. A page not listed is deleted, a page listed elsewhere is moved, and a page listed again is copied
    there with its annotations (other than form fields' widgets). Links, outline items and the open action that

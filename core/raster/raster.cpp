@@ -2437,6 +2437,64 @@ private:
         const Paint& p = (*paints_)[c.paint];
         return ((c.flags & kFill) && !p.fillShade) || ((c.flags & kStroke) && !p.strokeShade);
     }
+    // Sweeps of large clip paths, kept to be replayed when the same path is pushed again over another mask.
+    struct ClipLog {
+        uint64_t hash = 0, used = 0;
+        bool ok = false;
+        std::vector<uint8_t> verbs;
+        std::vector<float> pts;
+        double m[6] = {};
+        int key[8] = {};
+        std::vector<float> ev;  // 0 row x0 x1 cov (span) | 1 row x cov (pixel) | 2 row x0 sums[16] (block)
+    };
+    static constexpr size_t kClipLogs = 4;
+    static constexpr size_t kClipLogMaxFloats = size_t(1) << 20;  // 4 MB
+    // The kept sweep of clip cl over [sx0, sx1) x [sr0, sr1), if its path, matrix and box are those of one swept
+    // before (*hit); otherwise a slot to record this sweep in (*rec).
+    void clipLog(const Clip& cl, int sx0, int sx1, int sr0, int sr1, ClipLog** hit, ClipLog** rec) {
+        *hit = *rec = nullptr;
+        const PathData pd = pathOf(*cl.d, *cl.c, cl.M, 1.f);
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            np += v == Verb::Cubic ? 3 : v == Verb::Close ? 0 : 1;
+        }
+        const bool clamped = cl.c->bb[0] == -32768 || cl.c->bb[1] == -32768 || cl.c->bb[2] == 32767 || cl.c->bb[3] == 32767;
+        const bool inside = !clamped && validBox(cl.d->box(*cl.c)) && insideWidth(xfBox(cl.M, cl.d->box(*cl.c)));
+        const int key[8] = {sx0, sx1, sr0, sr1, Y0_, W_, int(cl.c->flags & kClipEvenOdd) | (inside ? 2 : 0), int(np)};
+        const double m[6] = {cl.M.a, cl.M.b, cl.M.c, cl.M.d, cl.M.e, cl.M.f};
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](const void* p, size_t n) {
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        };
+        mix(key, sizeof key);
+        mix(m, sizeof m);
+        mix(pd.verbs, pd.nv);
+        mix(pd.pts, size_t(np) * 2 * sizeof(float));
+        ClipLog* oldest = &clipLogs_[0];
+        for (ClipLog& L : clipLogs_) {
+            if (L.ok && L.hash == h && L.verbs.size() == pd.nv && L.pts.size() == size_t(np) * 2 &&
+                !memcmp(L.key, key, sizeof key) && !memcmp(L.m, m, sizeof m) &&
+                !memcmp(L.verbs.data(), pd.verbs, pd.nv) && !memcmp(L.pts.data(), pd.pts, size_t(np) * 2 * sizeof(float))) {
+                L.used = ++clipLogTick_;
+                *hit = &L;
+                return;
+            }
+            if (!L.ok || L.used < oldest->used) oldest = &L;
+        }
+        ClipLog& L = *oldest;
+        L.ok = false;
+        L.hash = h;
+        L.used = ++clipLogTick_;
+        L.verbs.assign(pd.verbs, pd.verbs + pd.nv);
+        L.pts.assign(pd.pts, pd.pts + size_t(np) * 2);
+        memcpy(L.key, key, sizeof key);
+        memcpy(L.m, m, sizeof m);
+        L.ev.clear();
+        *rec = &L;
+    }
+
     // clipSamples: the operation about to draw would combine its shapes, so clips made now keep their samples.
     void ensureMask(int top, bool clipSamples = false) {
         for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
@@ -2486,7 +2544,9 @@ private:
             };
             const bool samplingWas = sampling_;
             sampling_ = smp;
-            emitFill(*cl.d, *cl.c, cl.M);
+            ClipLog *hit = nullptr, *rec = nullptr;
+            if (!smp && cl.c->b >= kDenseMinVerbs) clipLog(cl, sx0, sx1, sr0, sr1, &hit, &rec);
+            if (!hit) emitFill(*cl.d, *cl.c, cl.M);
             bool eo = (cl.c->flags & kClipEvenOdd) != 0;
             uint8_t* m = mb.px.data();
             // Rows are written in order and, within a row, left to right: the bytes between writes are
@@ -2624,7 +2684,43 @@ private:
                 wrote(a, b);
                 return true;
             };
-            sweepAll(eo, span, put, block, sx0, sx1);
+            if (hit) {  // the same calls the sweep made, over this clip's parent
+                st.clipsReplayed++;
+                const float* e = hit->ev.data();
+                const float* end = e + hit->ev.size();
+                while (e < end) {
+                    if (e[0] == 0) span(int(e[1]), int(e[2]), int(e[3]), e[4]), e += 5;
+                    else if (e[0] == 1) put(int(e[1]), int(e[2]), e[3]), e += 4;
+                    else block(int(e[1]), int(e[2]), e + 3), e += 19;
+                }
+            } else if (rec) {
+                std::vector<float>& ev = rec->ev;
+                bool over = false;
+                auto room = [&](size_t n) { return !over && !(over = ev.size() + n > kClipLogMaxFloats); };
+                sweepAll(
+                    eo,
+                    [&](int row, int x0, int x1, float cv) {
+                        if (room(5)) ev.insert(ev.end(), {0.f, float(row), float(x0), float(x1), cv});
+                        span(row, x0, x1, cv);
+                    },
+                    [&](int row, int x, float cv) {
+                        if (room(4)) ev.insert(ev.end(), {1.f, float(row), float(x), cv});
+                        put(row, x, cv);
+                    },
+                    [&](int row, int bx0, const float* sums) {
+                        const bool took = block(row, bx0, sums);
+                        if (took && room(19)) {
+                            ev.insert(ev.end(), {2.f, float(row), float(bx0)});
+                            ev.insert(ev.end(), sums, sums + 16);
+                        }
+                        return took;
+                    },
+                    sx0, sx1);
+                rec->ok = !over;
+                if (over) std::vector<float>().swap(ev);
+            } else {
+                sweepAll(eo, span, put, block, sx0, sx1);
+            }
             sampling_ = samplingWas;
             endRow();
             for (; next < sr1; ++next) {
@@ -5167,6 +5263,8 @@ private:
     std::vector<Clip> clips_;
     int pendingFrom_ = 1;  // clips below this index have their masks
     std::vector<MaskBuf> pool_;
+    ClipLog clipLogs_[kClipLogs];  // see clipLog()
+    uint64_t clipLogTick_ = 0;
     std::vector<Pt> poly_, dash_;
     std::vector<float> dashDev_;
     int maxH_ = 32;
@@ -5514,7 +5612,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->dropped |= s.dropped;
             st->problems |= s.problems;
-            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

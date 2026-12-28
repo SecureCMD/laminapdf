@@ -172,6 +172,18 @@ struct CompactState {
     size_t used = 0;
     size_t dedup = 0, chunked = 0;
     std::vector<uint32_t> subStart, subPt;
+    // The last large paths encoded, as they came in: one met again takes the same encoding without being
+    // encoded again (clips pushed again many times over).
+    struct Recent {
+        std::vector<uint8_t> verbs;
+        std::vector<float> pts;
+        uint32_t off = 0, np = 0;
+        bool chunk = false;
+        uint64_t used = 0;
+    };
+    static constexpr uint32_t kRecentMinVerbs = 4096;
+    Recent recent[4];
+    uint64_t recentTick = 0;
     // The batch being encoded on its own thread while the interpreter goes on (compactPartial): copies of its
     // commands, written back over cmds [batchFrom, ...) once it ends, and the raw buffers it reads. While it
     // runs, the encoder fields above are its own.
@@ -238,6 +250,27 @@ void encodeCmds(Cmd* cmds, uint32_t n, const uint8_t* verbs, const float* pts, f
         }
         size_t start = g.size();
         bool chunk = np >= 2 * kGroupPts && s.subStart.size() >= 2 && s.subStart[0] == 0;
+        CompactState::Recent* again = nullptr;
+        if (c.b >= CompactState::kRecentMinVerbs) {
+            for (CompactState::Recent& r : s.recent)
+                if (r.np == np && r.verbs.size() == c.b && !memcmp(r.verbs.data(), v, c.b) &&
+                    !memcmp(r.pts.data(), pt, size_t(np) * 2 * sizeof(float))) {
+                    again = &r;
+                    break;
+                }
+        }
+        if (again) {
+            again->used = ++s.recentTick;
+            if (again->chunk) {
+                c.flags |= kChunked;
+                s.chunked++;
+            }
+            s.dedup++;
+            c.a = again->off;
+            c.c = np;
+            DL::growBoxIn(c, q, fs);
+            continue;
+        }
         if (!chunk) {
             encodeRun(g, v, c.b, pt, np, q, s.ox, s.oy);
         } else {
@@ -305,6 +338,17 @@ void encodeCmds(Cmd* cmds, uint32_t n, const uint8_t* verbs, const float* pts, f
         c.a = off;
         c.c = np;
         DL::growBoxIn(c, q, fs);
+        if (c.b >= CompactState::kRecentMinVerbs) {
+            CompactState::Recent* r = &s.recent[0];
+            for (CompactState::Recent& e : s.recent)
+                if (e.used < r->used) r = &e;
+            r->verbs.assign(v, v + c.b);
+            r->pts.assign(pt, pt + size_t(np) * 2);
+            r->off = off;
+            r->np = np;
+            r->chunk = chunk;
+            r->used = ++s.recentTick;
+        }
     }
 }
 

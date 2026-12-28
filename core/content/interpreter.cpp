@@ -389,6 +389,10 @@ struct ClipCopy {
     uint16_t ocg = 0;
     float box[4] = {0, 0, 0, 0};
     std::shared_ptr<const ClipPath> path;  // shared by the copies of one clip
+    // Where the path was last written into a DL's raw geometry (DL::raw then, verb and point offsets): pushed
+    // again while that still stands, it refers to those points instead of adding them again.
+    uint64_t raw = 0;
+    uint32_t v0 = 0, p0 = 0;
 };
 struct ClipRebuild {
     int from = 0;              // the clip depth to pop to
@@ -4441,14 +4445,19 @@ private:
     // A clip kept by ClipCopy, pushed again.
     void pushCopy(Ctx& c, const ClipCopy& k) {
         DL& dl = out_.dls[c.dl];
-        const uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
-        dl.verbs.insert(dl.verbs.end(), k.path->verbs.begin(), k.path->verbs.end());
-        dl.pts.insert(dl.pts.end(), k.path->pts.begin(), k.path->pts.end());
-        Cmd cmd{Op::ClipPush, k.flags, k.ocg, 0, v0, uint32_t(k.path->verbs.size()), p0, {}};
-        dl.setBox(cmd, k.box[0], k.box[1], k.box[2], k.box[3]);
+        ClipCopy n = k;
+        const size_t nv = n.path->verbs.size(), np = n.path->pts.size();
+        if (!(dl.raw == n.raw && size_t(n.v0) + nv <= dl.verbs.size() && 2 * size_t(n.p0) + np <= dl.pts.size())) {
+            n.raw = dl.raw.v;
+            n.v0 = uint32_t(dl.verbs.size()), n.p0 = uint32_t(dl.pts.size() / 2);
+            dl.verbs.insert(dl.verbs.end(), n.path->verbs.begin(), n.path->verbs.end());
+            dl.pts.insert(dl.pts.end(), n.path->pts.begin(), n.path->pts.end());
+        }
+        Cmd cmd{Op::ClipPush, n.flags, n.ocg, 0, n.v0, uint32_t(nv), n.p0, {}};
+        dl.setBox(cmd, n.box[0], n.box[1], n.box[2], n.box[3]);
         dl.cmds.push_back(cmd);
         if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
-        if (&c.clipCopies[size_t(c.gs.clipDepth)] != &k) c.clipCopies[size_t(c.gs.clipDepth)] = k;
+        c.clipCopies[size_t(c.gs.clipDepth)] = std::move(n);
         c.gs.clipDepth++;
         out_.st.clips++;
     }

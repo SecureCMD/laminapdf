@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 // Display list: the immutable, resolution-independent result of interpreting a page.
 #pragma once
+
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cfloat>
@@ -338,6 +340,27 @@ struct DL {
     // encoded there, the rest are raw. compactDL finishes it; until then gq stays 0 and the DL must not be drawn.
     std::shared_ptr<CompactState> cs;
     bool noPartial = false;  // coordinates beyond the early quantum: compacted at the end only
+    // Names the raw verbs and points as they stand: unique among DLs, and new each time they are replaced or
+    // emptied (offsets into them taken under an older name no longer hold). Points added keep it.
+    struct RawName {
+        uint64_t v = make();
+        static uint64_t make() {
+            static std::atomic<uint64_t> next{1};
+            return next.fetch_add(1, std::memory_order_relaxed);
+        }
+        RawName() = default;
+        RawName(const RawName&) : v(make()) {}  // a copy grows on its own
+        RawName(RawName&& o) noexcept : v(o.v) { o.v = make(); }
+        RawName& operator=(const RawName&) { v = make(); return *this; }
+        RawName& operator=(RawName&& o) noexcept {
+            v = o.v;
+            o.v = make();
+            return *this;
+        }
+        bool operator==(uint64_t x) const { return v == x; }
+    };
+    RawName raw;
+    void rawReplaced() { raw.v = RawName::make(); }
     void setFrame(double x0, double y0, double x1, double y1) {
         double w = std::max(x1 - x0, y1 - y0);
         if (!(w > 0) || !std::isfinite(w)) return;

@@ -268,6 +268,31 @@ TEST_CASE("text: search options") {
     lp_text_close(t);
 }
 
+TEST_CASE("text: letter-spaced words are found with or without their spaces") {
+    Doc d(pages({"BT /F1 12 Tf 72 700 Td (A N E X O de la I y la O) Tj 0 -14 Td (a b anexo) Tj 0 -14 Td (E X P O N E:) Tj ET"},
+                "/Font << " + kHelv + " >>"));
+    lp_text* t = d.text(0);
+    CHECK(t != nullptr);
+    if (!t) return;
+    int n = 0;
+    CHECK_EQ(find(t, "anexo", &n), 0);
+    CHECK_EQ(n, 9);  // the spaces inside are part of the match
+    CHECK_EQ(find(t, "a n e x o", &n), 0);
+    CHECK_EQ(n, 9);
+    lp_search_options ww;
+    lp_search_options_init(&ww);
+    ww.whole_word = 1;
+    CHECK_EQ(find(t, "anexo", nullptr, 0, &ww), 0);
+    CHECK_EQ(find(t, "nex", nullptr, 0, &ww), -1);
+    // later matches: the plain word on the next line; two one-letter words are not letter-spacing
+    const int second = find(t, "anexo", nullptr, 1);
+    CHECK(second > 20);
+    CHECK_EQ(find(t, "ab"), -1);
+    CHECK_EQ(find(t, "iy"), -1);
+    CHECK(find(t, "expone:") > second);  // punctuation after the last letter
+    lp_text_close(t);
+}
+
 TEST_CASE("text: forms drawn twice, invisible and rotated text") {
     const std::string form =
         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 50] /Resources << /Font << " + kHelv + " >> >>",

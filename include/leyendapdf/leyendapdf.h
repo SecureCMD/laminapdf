@@ -855,8 +855,9 @@ typedef struct lp_search_options {
 } lp_search_options;
 
 LP_API void lp_search_options_init(lp_search_options* options);
-/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space and a
-   hyphen that breaks a word across lines is skipped. Returns 1 and the match, or 0. options may be NULL. */
+/* The first match of query (UTF-8) at or after character start. Spaces match any run of white space, a
+   hyphen that breaks a word across lines is skipped, and letter-spaced words ("A N E X O") also match without
+   their spaces. Returns 1 and the match, or 0. options may be NULL. */
 LP_API int lp_text_find(const lp_text* text, const char* query, const lp_search_options* options, int start,
                         int* match_index, int* match_count);
 /* The text around characters [index, index + count) on one line: about context characters on each side,

@@ -653,6 +653,39 @@ TEST_CASE("scan crop: the content, without the scanner's border and punch holes"
     CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_ERR_ARGUMENT);
 }
 
+TEST_CASE("scan crop: the margin stops short of a punch hole level with the text") {
+    for (int shade : {15, 60, 110}) {
+        int w = 0, h = 0;
+        std::vector<uint8_t> g = borderedScan(0, 0, w, h);
+        // a second hole, 18 units across, its right edge 2 units left of the first line (x 40), level with it
+        // (baseline 250, x-height about 5): centre at page (29, 254), so x 20 to 38
+        const double cx = 29 * 2, cy = (300 - 254) * 2, rad = 9 * 2;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad) g[size_t(y) * size_t(w) + size_t(x)] = uint8_t(shade);
+        Doc d(imagePage(g, w, h));
+        lp_scan_crop_options o;
+        lp_scan_crop_options_init(&o);
+        o.margin = 0;
+        double c[4];
+        CHECK_EQ(lp_page_scan_crop(d.pg, &o, c), LP_OK);
+        const std::string at = std::to_string(shade) + ": ";
+        CHECK_MSG(std::fabs(c[0] - 40) < 3, at + std::to_string(c[0]));
+        CHECK_MSG(std::fabs(c[3] - 259) < 4, at + std::to_string(c[3]));
+        // with the usual margin: on the left not into the hole (here, up to the text); elsewhere the whole margin
+        lp_scan_crop_options_init(&o);
+        double m[4];
+        CHECK_EQ(lp_page_scan_crop(d.pg, &o, m), LP_OK);
+        CHECK_MSG(m[0] >= 38 && m[0] <= c[0], at + std::to_string(m[0]));
+        CHECK_MSG(std::fabs(m[3] - (c[3] + 12)) < 0.01 && std::fabs(m[2] - (c[2] + 12)) < 0.01, at + std::to_string(m[2]));
+        // a book of such pages: the common box is moved off the hole when it fits beside it
+        Doc b(scanDoc({g, g}, w, h));
+        double k[8];
+        CHECK_EQ(lp_document_scan_crops(b.doc, 0, 2, &o, k), LP_OK);
+        CHECK_MSG(k[0] >= 38 && k[4] >= 38, at + std::to_string(k[0]));
+    }
+}
+
 TEST_CASE("scan crop: uniform margins for a book") {
     int w = 0, h = 0;
     std::vector<std::vector<uint8_t>> pages;

@@ -2091,12 +2091,15 @@ void lp_scan_crop_options_init(lp_scan_crop_options* o) {
 extern "C++" {
 namespace {
 
-// The content box of a page in page units (crop box when none, flagged by 'found'), without the margin.
-lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, double out[4], bool& found) {
+// The content box of a page in page units (crop box when none, flagged by 'found'), without the margin; and in
+// 'limit' how far a margin may reach (the crop box, or short of a punch hole or border level with the content).
+lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, double out[4], bool& found,
+                        double limit[4]) {
     lp_page_box b;
     lp_page_box_init(&b);
     if (lp_page_get_box(page, &b) != LP_OK) return fail(LP_ERR_ARGUMENT, "no page box");
     out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    limit[0] = b.x0, limit[1] = b.y0, limit[2] = b.x1, limit[3] = b.y1;
     found = false;
     if (!isScan(page)) {
         lp_content_box_options co;
@@ -2127,21 +2130,30 @@ lp_status scanContentOf(const lp_page* page, const lp_scan_crop_options* o, doub
     leyenda::scan::cleanBW(px.data(), w, h, w, 0, r, bw.data(), w);
     std::vector<unsigned char> ink(px.size());
     for (size_t i = 0; i < px.size(); ++i) ink[i] = (bw[i] & 0xff) == 0;
-    int box[4];
-    if (!leyenda::scan::scanContent(ink.data(), w, h, r, o->min_size, box)) return LP_OK;
+    int box[4], lim[4];
+    if (!leyenda::scan::scanContent(ink.data(), w, h, r, o->min_size, box, lim)) return LP_OK;
     // pixels back to page units: the box of the mapped corners
     const double det = m[0] * m[3] - m[1] * m[2];
     if (!(std::fabs(det) > 0)) return LP_OK;
     const double ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
-    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
-    for (int k = 0; k < 4; ++k) {
-        const double X = (k & 1 ? box[2] : box[0]) - m[4], Y = (k & 2 ? box[3] : box[1]) - m[5];
-        const double u = ia * X + ic * Y, v = ib * X + id * Y;
-        x0 = std::min(x0, u), y0 = std::min(y0, v), x1 = std::max(x1, u), y1 = std::max(y1, v);
-    }
-    out[0] = std::max(b.x0, x0), out[1] = std::max(b.y0, y0), out[2] = std::min(b.x1, x1), out[3] = std::min(b.y1, y1);
+    auto toPage = [&](const int* p, double* q) {
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (int k = 0; k < 4; ++k) {
+            const double X = (k & 1 ? p[2] : p[0]) - m[4], Y = (k & 2 ? p[3] : p[1]) - m[5];
+            const double u = ia * X + ic * Y, v = ib * X + id * Y;
+            x0 = std::min(x0, u), y0 = std::min(y0, v), x1 = std::max(x1, u), y1 = std::max(y1, v);
+        }
+        q[0] = std::max(b.x0, x0), q[1] = std::max(b.y0, y0), q[2] = std::min(b.x1, x1), q[3] = std::min(b.y1, y1);
+    };
+    toPage(box, out);
     found = out[2] > out[0] && out[3] > out[1];
-    if (!found) out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+    if (!found) {
+        out[0] = b.x0, out[1] = b.y0, out[2] = b.x1, out[3] = b.y1;
+        return LP_OK;
+    }
+    toPage(lim, limit);
+    limit[0] = std::min(limit[0], out[0]), limit[1] = std::min(limit[1], out[1]);
+    limit[2] = std::max(limit[2], out[2]), limit[3] = std::max(limit[3], out[3]);
     return LP_OK;
 }
 
@@ -2161,11 +2173,11 @@ lp_status lp_page_scan_crop(const lp_page* page, const lp_scan_crop_options* o, 
     if (!scanCropValid(o)) return fail(LP_ERR_ARGUMENT, "resolution must be > 0, min_size and margin >= 0");
     LP_GUARD_BEGIN
     bool found = false;
-    if (lp_status st = scanContentOf(page, o, out, found); st != LP_OK) return st;
+    double lim[4];
+    if (lp_status st = scanContentOf(page, o, out, found, lim); st != LP_OK) return st;
     if (found) {
-        const double* bx = page->pd.box;
-        out[0] = std::max(bx[0], out[0] - o->margin), out[1] = std::max(bx[1], out[1] - o->margin);
-        out[2] = std::min(bx[2], out[2] + o->margin), out[3] = std::min(bx[3], out[3] + o->margin);
+        out[0] = std::max(lim[0], out[0] - o->margin), out[1] = std::max(lim[1], out[1] - o->margin);
+        out[2] = std::min(lim[2], out[2] + o->margin), out[3] = std::min(lim[3], out[3] + o->margin);
     }
     return LP_OK;
     LP_GUARD_END
@@ -2182,7 +2194,7 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
     d->doc->completePages();
     if (size_t(first) + size_t(count) > d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page range out of range");
     struct One {
-        double c[4], box[4];
+        double c[4], box[4], lim[4];
         bool found;
     };
     std::vector<One> pages(static_cast<size_t>(count));
@@ -2196,7 +2208,7 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
         if (lp_status st = lp_page_load(d, first + i, &lo, &pg); st != LP_OK) return st;
         std::unique_ptr<lp_page, void (*)(lp_page*)> hold(pg, lp_page_close);
         One& p = pages[size_t(i)];
-        if (lp_status st = scanContentOf(pg, o, p.c, p.found); st != LP_OK) return st;
+        if (lp_status st = scanContentOf(pg, o, p.c, p.found, p.lim); st != LP_OK) return st;
         std::copy(pg->pd.box, pg->pd.box + 4, p.box);
         if (p.found) cw = std::max(cw, p.c[2] - p.c[0]), ch = std::max(ch, p.c[3] - p.c[1]);
     }
@@ -2212,6 +2224,11 @@ lp_status lp_document_scan_crops(lp_document* d, int first, int count, const lp_
         double x0 = 0.5 * (p.c[0] + p.c[2]) - 0.5 * W, y1 = p.c[3] + o->margin;
         x0 = std::min(x0, p.box[2] - W), x0 = std::max(x0, p.box[0]);
         y1 = std::max(y1, p.box[1] + H), y1 = std::min(y1, p.box[3]);
+        // moved off a punch hole or border level with the content, where the box fits beside it
+        if (x0 < p.lim[0] && p.lim[0] + W <= p.lim[2]) x0 = p.lim[0];
+        else if (x0 + W > p.lim[2] && p.lim[2] - W >= p.lim[0]) x0 = p.lim[2] - W;
+        if (y1 > p.lim[3] && p.lim[3] - H >= p.lim[1]) y1 = p.lim[3];
+        else if (y1 - H < p.lim[1] && p.lim[1] + H <= p.lim[3]) y1 = p.lim[1] + H;
         r[0] = x0, r[2] = std::min(p.box[2], x0 + W), r[3] = y1, r[1] = std::max(p.box[1], y1 - H);
     }
     return LP_OK;

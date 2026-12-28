@@ -8,7 +8,10 @@ namespace leyenda::scan {
 
 // ink: w x h bytes, 1 for ink (a clean black and white rendering, paper evened out), rows top to bottom; scale:
 // pixels per page unit. Writes the content's pixel box [x0, x1) x [y0, y1) to box; false when there is none.
-// Rows and columns with less than minSize units of ink count as margin.
-bool scanContent(const unsigned char* ink, int w, int h, double scale, double minSize, int box[4]);
+// Rows and columns with less than minSize units of ink count as margin. With limit, also writes how far a margin
+// around the box may reach, [x0, x1) x [y0, y1), without taking in what was left out beside the content (a punch
+// hole, the scanner's border, the paper's edge level with it); the whole image where nothing is.
+bool scanContent(const unsigned char* ink, int w, int h, double scale, double minSize, int box[4],
+                 int limit[4] = nullptr);
 
 }  // namespace leyenda::scan

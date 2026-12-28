@@ -129,6 +129,7 @@ struct lp_context {
     std::mutex mu;
     std::vector<lp_document*> docs;  // open documents, for lp_context_trim
     std::unique_ptr<leyenda::capi::DiskCache> disk;
+    leyenda::GlyphCache glyphs;  // drawn glyphs, shared by every render of the context
 };
 
 namespace {
@@ -1188,6 +1189,7 @@ void lp_context_trim(lp_context* ctx, size_t target) {
             d->fonts->trim(target);
             docRelease(d);
         }
+        ctx->glyphs.clear();
     } catch (...) {
     }
 }
@@ -2236,6 +2238,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (p->scan_bold < 0 || p->scan_bold > 100) return fail(LP_ERR_ARGUMENT, "scan_bold is 0-100");
     if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
     if (p->jpx_decode != LP_JPX_DECODE_AUTO && p->jpx_decode != LP_JPX_DECODE_STRICT) return fail(LP_ERR_ARGUMENT, "unknown jpx_decode");
+    if (p->glyphs != LP_GLYPHS_EXACT && p->glyphs != LP_GLYPHS_FAST) return fail(LP_ERR_ARGUMENT, "unknown glyphs");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -2335,6 +2338,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
     ro.thinFull = p->thin_lines == 0;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
+    ro.glyphCache = &d->ctx->glyphs;
+    ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;
     ro.stride = int(dst->stride / 4);
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
     std::vector<uint8_t> hidden;

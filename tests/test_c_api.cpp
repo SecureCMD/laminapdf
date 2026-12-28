@@ -720,6 +720,62 @@ TEST_CASE("c api: night mode and images, scans with their strokes widened") {
     lp_context_destroy(ctx);
 }
 
+TEST_CASE("c api: text drawn exactly or fast, the same each time") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R "
+          "/Resources << /Font << /F1 5 0 R >> >> >>");
+    b.add(streamObj("", "0 g BT /F1 9.7 Tf 3.3 40.2 Td (Quarter pixels, glyphs met again) Tj 0 -12.1 Td "
+                        "(and again, quarter pixels) Tj ET"));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    const std::string pdf = b.build();
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    if (!page) {
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return;
+    }
+    lp_page_box box;
+    lp_page_box_init(&box);
+    CHECK(lp_page_get_box(page, &box) == LP_OK);
+    auto draw = [&](int glyphs) {
+        std::vector<uint8_t> px(size_t(610) * 183 * 4);
+        lp_bitmap bm{px.data(), 610, 183, size_t(610) * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.glyphs = glyphs;
+        lp_fit_matrix(&box, 610, 1.0, rp.matrix);
+        CHECK(lp_fit_height(&box, 610) == 183);
+        CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+        return px;
+    };
+    const auto exact = draw(LP_GLYPHS_EXACT), fast = draw(LP_GLYPHS_FAST);
+    CHECK(draw(LP_GLYPHS_EXACT) == exact);
+    CHECK(draw(LP_GLYPHS_FAST) == fast);  // glyphs from the context's cache now
+    CHECK(exact != fast);
+    size_t dark = 0, far = 0;
+    for (size_t i = 0; i < exact.size(); i += 4) {
+        dark += exact[i] < 128;
+        far += std::abs(int(exact[i]) - int(fast[i])) > 160;
+    }
+    CHECK(dark > 1000);
+    CHECK(far == 0);  // glyphs at most 1/8 px from where they belong
+    lp_context_trim(ctx, 0);  // forgets the drawn glyphs
+    CHECK(draw(LP_GLYPHS_FAST) == fast);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
 TEST_CASE("c api: night mode, paper tint, levels and dither") {
     const std::string pdf = looksPdf();
     lp_context* ctx = nullptr;

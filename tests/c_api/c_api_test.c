@@ -1128,6 +1128,12 @@ int main(void) {
         orp.jpx_decode = 2;
         CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
         orp.jpx_decode = LP_JPX_DECODE_AUTO;
+        CHECK(orp.glyphs == LP_GLYPHS_EXACT);
+        orp.glyphs = LP_GLYPHS_FAST;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        orp.glyphs = 2;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        orp.glyphs = LP_GLYPHS_EXACT;
         lp_page_close(op);
         lp_document_close(doc);
         CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);

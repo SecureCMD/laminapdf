@@ -133,6 +133,16 @@ void renderPages(Document& doc, size_t maxPages, int width) {
         ro.threads = 1;
         ro.thinFull = (i & 1) == 0;
         rasterize(pd, vp, px.data(), ro, nullptr, &ix);
+        {   // fast glyphs, twice: drawn into a small cache, then from it
+            GlyphCache cache(64 * 1024);
+            RasterOptions rf = ro;
+            rf.glyphPhase = GlyphPhase::kQuarter;
+            rf.glyphCache = &cache;
+            std::vector<uint32_t> fx(px.size(), 0xffffffffu);
+            rasterize(pd, vp, fx.data(), rf, nullptr, &ix);
+            rf.bandH = 8;
+            rasterize(pd, vp, fx.data(), rf, nullptr, &ix);
+        }
         {   // the text lines and skew of the page as drawn, as for a scan
             std::vector<uint8_t> grey(px.size());
             for (size_t k = 0; k < px.size(); ++k)

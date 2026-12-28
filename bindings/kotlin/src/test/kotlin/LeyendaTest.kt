@@ -28,6 +28,7 @@ import com.securecmd.leyendapdf.FieldType
 import com.securecmd.leyendapdf.FileAttachmentIcon
 import com.securecmd.leyendapdf.OutlineItemEdit
 import com.securecmd.leyendapdf.FileState
+import com.securecmd.leyendapdf.Glyphs
 import com.securecmd.leyendapdf.Fit
 import com.securecmd.leyendapdf.FontType
 import com.securecmd.leyendapdf.FormField
@@ -846,6 +847,25 @@ private fun testOverprint(ctx: Context) {
             check((on shr 16) < 100 && (on and 0xFF) > 100, "simulated: cyan and magenta make blue (%06x)".format(on))
         }
     }
+}
+
+// Glyphs are drawn from font programs: the build's substitute fonts (next to the test's directory).
+private fun testGlyphs(dir: File) {
+    val fonts = File(dir.absoluteFile.parentFile?.parentFile, "substitute-fonts")
+    if (!fonts.isDirectory) return
+    val pdf = pages(listOf("0 g BT /F1 31 Tf 40.3 700.2 Td (Quarter pixels again and again) Tj ET"), "/Font << $HELV >>")
+    Context(fontDir = fonts.path).use { ctx -> ctx.open(pdf).use { doc ->
+        doc.loadPage(0).use { page ->
+            val m = doubleArrayOf(0.5, 0.0, 0.0, -0.5, 0.0, 400.0)
+            fun draw(g: Glyphs) = page.render(m, 300, 400, RenderOptions(glyphs = g, format = PixelFormat.RGBA)).argb()
+            val exact = draw(Glyphs.EXACT)
+            val fast = draw(Glyphs.FAST)
+            check(exact.count { (it and 0xFF) < 128 } > 300, "text drawn")
+            check(!exact.contentEquals(fast), "fast glyphs lie on quarter pixels")
+            check(draw(Glyphs.FAST).contentEquals(fast), "fast glyphs again, from the cache")
+            check(draw(Glyphs.EXACT).contentEquals(exact), "exact glyphs again")
+        }
+    } }
 }
 
 // ---- organising pages ---------------------------------------------------------------------------------------
@@ -2801,6 +2821,7 @@ fun main(args: Array<String>) {
             testLayers(ctx)
             testLooks(ctx)
             testOverprint(ctx)
+            testGlyphs(dir)
             testProgress(ctx)
             testPages(ctx)
             testForms(ctx)

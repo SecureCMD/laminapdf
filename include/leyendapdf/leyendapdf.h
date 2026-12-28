@@ -1553,12 +1553,38 @@ typedef struct lp_sign_options {
     size_t reserve;                   /* bytes kept for the signature; 0: enough for it and a time-stamp     */
     int policy;                       /* LP_SIGN_POLICY_*; with a policy the reason is left out (it may still */
                                       /* be shown in the field's appearance)                                  */
+    int certify;                      /* 0: an approval signature; 1, 2, 3: a certification signature that   */
+                                      /* allows no changes, form filling and signing, or also annotations    */
+                                      /* (only as the document's first signature)                             */
 } lp_sign_options;
 /* Signature policies: the Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
 enum { LP_SIGN_POLICY_NONE = 0, LP_SIGN_POLICY_AGE_1_9 = 1 };
 LP_API void lp_sign_options_init(lp_sign_options* options);
-/* The document must have no unsaved edits, and stays as it is until lp_sign_session_write. */
+/* The document must have no unsaved edits, and stays as it is until lp_sign_session_write. A document certified
+   with no changes allowed is refused (LP_ERR_READ_ONLY); see lp_document_sign_check for what else to tell the
+   signer first. */
 LP_API lp_status lp_document_sign_prepare(lp_document* doc, const lp_sign_options* options, lp_sign_session** out);
+
+/* What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
+   lp_document_signatures; -1 when none. Digests are checked, signature values are not. */
+typedef struct lp_sign_check {
+    uint32_t size;
+    int certified;              /* the certification signature's level (1, 2, 3); 0 when not certified        */
+    int may_sign;               /* a further signature is allowed (not certified with no changes allowed)     */
+    int may_certify;            /* a certification signature is allowed (nothing signed yet)                  */
+    int signed_count;           /* signatures with a value                                                    */
+    int digest_mismatches;      /* signatures whose signed bytes no longer have the digest they signed        */
+    int first_digest_mismatch;
+    int unchecked;              /* signatures whose digest could not be checked                                */
+    int not_allowed;            /* signatures followed by changes they do not allow; with page content       */
+    int first_not_allowed;      /* changed, a possible shadow attack                                           */
+    int content_changed;        /* signatures followed by changes to page contents                            */
+    int first_content_changed;
+    int uncovered;              /* signatures whose byte range does not end where a revision ends             */
+    int first_uncovered;
+} lp_sign_check;
+LP_API void lp_sign_check_init(lp_sign_check* check);
+LP_API lp_status lp_document_sign_check(lp_document* doc, lp_sign_check* out);
 enum {
     LP_SIGN_DATA_ATTRIBUTES = 0,  /* the DER signed attributes: the message to sign as it is                  */
     LP_SIGN_DATA_DIGEST = 1,      /* their digest, for keys that sign a digest                                */

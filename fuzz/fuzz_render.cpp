@@ -101,6 +101,9 @@ void renderPages(Document& doc, size_t maxPages, int width) {
             (void)tp.hit(10, 10, 5);
             size_t f, k;
             (void)tp.search(U"e a", SearchOptions{}, 0, f, k);
+            SearchOptions whole;
+            whole.wholeWord = true;
+            (void)tp.search(U"abc", whole, tp.chars().size() / 4, f, k);  // letter-spaced words too
             (void)tp.utf8(0, 64);
             size_t at = 0, len = 0;
             (void)tp.snippet(tp.chars().size() / 2, 3, 20, at, len);

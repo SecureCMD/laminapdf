@@ -13,6 +13,8 @@
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "nav/structure.h"
+#include "scan/clean.h"
+#include "scan/textlines.h"
 #include "text/chunk.h"
 #include "text/layout.h"
 #include "text/text.h"
@@ -128,6 +130,14 @@ void renderPages(Document& doc, size_t maxPages, int width) {
         ro.threads = 1;
         ro.thinFull = (i & 1) == 0;
         rasterize(pd, vp, px.data(), ro, nullptr, &ix);
+        {   // the text lines and skew of the page as drawn, as for a scan
+            std::vector<uint8_t> grey(px.size());
+            for (size_t k = 0; k < px.size(); ++k)
+                grey[k] = uint8_t(((px[k] & 0xff) * 77 + (px[k] >> 8 & 0xff) * 150 + (px[k] >> 16 & 0xff) * 29) >> 8);
+            scan::TextLines tl;
+            scan::findTextLines(grey.data(), vp.w, vp.h, size_t(vp.w), tl);
+            (void)scan::skewOf(grey.data(), vp.w, vp.h, size_t(vp.w));
+        }
         if (i == 0) {  // the same page in night mode with darker text, then levels and dither
             ColorLook look;
             look.night = true;

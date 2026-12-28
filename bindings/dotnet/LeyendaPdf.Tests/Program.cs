@@ -825,6 +825,15 @@ else
             }
             Check(doc.Signatures().Signatures is [{ FieldName: "Signature1", SubFilter: "ETSI.CAdES.detached", Reason: "",
                                                      Time: "D:20270101000000Z", CoversRevision: true }]);
+            var sigCerts = doc.Signatures().Signatures[0].Certificates;
+            Check(sigCerts.Count == 2 && sigCerts[0].AsSpan().SequenceEqual(leaf) && sigCerts[1].AsSpan().SequenceEqual(root));
+            var certInfo = CertificateInfo.Read(leaf);
+            Check(certInfo is { TaxId: "12345678Z", GivenName: "Ana", Surnames: "García Pérez", KeyType: SignatureKeyType.Ecdsa,
+                            KeyBits: 256, Qualified: true, Qscd: true, QualifiedTypes: QualifiedTypes.ESign,
+                            KeyUsage: KeyUsage.DigitalSignature | KeyUsage.NonRepudiation });
+            Check(CertificateInfo.Read(root).IsCa);
+            try { CertificateInfo.Read(new byte[] { 0x30, 0 }); Check(false); }
+            catch (LeyendaException certError) { Check(certError.Status == Status.Format); }
         }
         using var again = PdfDocument.Open(ctx, path);
         Check(again.Signatures().Signatures.Count == 1);

@@ -34,7 +34,7 @@ The bindings cover the whole C API:
   undo and redo, edit generations, and
   incremental saves to a path or a descriptor.
 - Signing: PAdES baseline B-B in two steps (the bytes to sign out, the signature value in), sessions stored
-  and resumed.
+  and resumed, the AGE signature policy; certificate summaries (holder, tax identifier, validity, key, uses).
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.
 - The tools for AI agents.

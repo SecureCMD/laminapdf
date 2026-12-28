@@ -1116,7 +1116,11 @@ public readonly record struct SignatureWidget(int? Page, double X0, double Y0, d
 public sealed record Signature(SignatureKind Kind, SignatureSource Source, string FieldName, bool IsSigned, string Signer,
                                string Time, string Reason, string Location, string Contact, string Filter, string SubFilter,
                                int MdpLevel, int? Revision, bool ByteRangeOk, bool CoversRevision, SignatureChanges Changes,
-                               SignatureVerdict Verdict, IReadOnlyList<SignatureWidget> Widgets);
+                               SignatureVerdict Verdict, IReadOnlyList<SignatureWidget> Widgets)
+{
+    /// <summary>The certificates the signature embeds, DER, the signer's first (see <see cref="CertificateInfo"/>).</summary>
+    public IReadOnlyList<byte[]> Certificates { get; init; } = [];
+}
 
 /// <summary>The digital signatures of a document.</summary>
 /// <param name="RevisionCount">Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.</param>

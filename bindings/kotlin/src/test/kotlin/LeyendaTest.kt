@@ -6,6 +6,7 @@ import com.securecmd.leyendapdf.Annotation
 import com.securecmd.leyendapdf.AnnotationFilter
 import com.securecmd.leyendapdf.BlockKind
 import com.securecmd.leyendapdf.CancelToken
+import com.securecmd.leyendapdf.CertificateInfo
 import com.securecmd.leyendapdf.ChunkMode
 import com.securecmd.leyendapdf.ChunkOptions
 import com.securecmd.leyendapdf.Context
@@ -1206,6 +1207,16 @@ private fun testSigning(ctx: Context, dir: File) {
         val sig = doc.signatures().signatures
         check(sig.size == 1 && sig[0].fieldName == "Signature1" && sig[0].subFilter == "ETSI.CAdES.detached" &&
             sig[0].reason == "" && sig[0].time == "D:20270101000000Z" && sig[0].coversRevision, "signed $sig")
+        check(sig[0].certificates.size == 2 && sig[0].certificates[0].contentEquals(signerCertificate) &&
+            sig[0].certificates[1].contentEquals(rootCertificate), "signature certificates")
+        val info = CertificateInfo.of(signerCertificate)
+        check(info.taxId == "12345678Z" && info.givenName == "Ana" && info.surnames == "García Pérez" &&
+            info.keyType == SignatureKeyType.ECDSA && info.keyBits == 256 && info.qualified && info.qscd &&
+            info.qualifiedTypes == CertificateInfo.QC_ESIGN &&
+            info.keyUsage == (CertificateInfo.KEY_USAGE_DIGITAL_SIGNATURE or CertificateInfo.KEY_USAGE_NON_REPUDIATION),
+            "certificate $info")
+        check(CertificateInfo.of(rootCertificate).isCa, "root is a CA")
+        check(runCatching { CertificateInfo.of(byteArrayOf(0x30, 0)) }.isFailure, "not a certificate")
     }
     ctx.open(file.path).use { check(it.signatures().signatures.size == 1, "signed file opened again") }
     file.delete()

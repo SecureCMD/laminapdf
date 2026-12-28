@@ -360,6 +360,12 @@ TEST_CASE("signing: the AGE signature policy, without a reason in the signature 
     lp_signature sg;
     lp_signature_init(&sg);
     CHECK(lp_signatures_count(sigs) == 1 && lp_signatures_get(sigs, 0, &sg) == LP_OK && std::string(sg.reason).empty());
+    // the certificates it embeds, the signer's first
+    CHECK(lp_signatures_certificate(sigs, 0, 0, nullptr, 0) == int64_t(sizeof kPkiLeaf));
+    std::vector<uint8_t> cert(sizeof kPkiRoot);
+    CHECK(lp_signatures_certificate(sigs, 0, 1, cert.data(), cert.size()) == int64_t(sizeof kPkiRoot));
+    CHECK(std::memcmp(cert.data(), kPkiRoot, sizeof kPkiRoot) == 0);
+    CHECK(lp_signatures_certificate(sigs, 0, 2, nullptr, 0) == -1 && lp_signatures_certificate(sigs, 1, 0, nullptr, 0) == -1);
     lp_signatures_close(sigs);
     lp_document_close(doc);
     lp_context_destroy(ctx);

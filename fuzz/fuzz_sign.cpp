@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "sign/certinfo.h"
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/ocsp.h"
@@ -32,6 +33,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (auto cert = x509::parseCertificate(data, size)) {
         if (cert->tbsStart + cert->tbsLength > cert->encoding.size()) __builtin_trap();
         (void)cert->subject.toString();
+        (void)x509::summarize(*cert);
         cms::SignedAttributesInput in;
         in.messageDigest.assign(32, 1);
         in.signerCertificate = cert->encoding;

@@ -874,6 +874,20 @@ internal struct SignatureWidgetNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct CertificateInfoNative
+{
+    public uint size;
+    public byte* subject, issuer, common_name, issuer_common_name, given_name, surnames, tax_id, organization,
+        organization_id, email, serial;
+    public long not_before, not_after;
+    public int has_key_usage;
+    public uint key_usage;
+    public int is_ca, self_signed, key_type, key_bits, qualified, qscd;
+    public uint qc_types;
+    public int profile;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct RevisionNative
 {
     public uint size;
@@ -1382,6 +1396,12 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_signatures_get(IntPtr sigs, int index, ref SignatureNative sig);
     [LibraryImport(Lib)] internal static partial void lp_signature_widget_init(ref SignatureWidgetNative widget);
     [LibraryImport(Lib)] internal static partial Status lp_signatures_widget(IntPtr sigs, int index, int k, ref SignatureWidgetNative widget);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_signatures_certificate(IntPtr sigs, int index, int k, byte* buf, nuint cap);
+
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_certificate_open(byte* data, nuint size, out IntPtr cert);
+    [LibraryImport(Lib)] internal static partial void lp_certificate_close(IntPtr cert);
+    [LibraryImport(Lib)] internal static partial void lp_certificate_info_init(ref CertificateInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_certificate_get_info(IntPtr cert, ref CertificateInfoNative info);
 
     [LibraryImport(Lib)] internal static partial Status lp_document_revisions(DocumentHandle doc, out IntPtr revs);
     [LibraryImport(Lib)] internal static partial void lp_revisions_close(IntPtr revs);

@@ -22,6 +22,7 @@ constexpr size_t kMaxNodes = 1 << 18;
 constexpr size_t kMaxWidgets = 1 << 12;
 constexpr size_t kMaxChanged = 1 << 20;  // objects classified after a signature
 constexpr int kMaxDepth = 64;
+constexpr size_t kMaxCertificates = 64;  // per signature
 
 std::string bytes(const Obj& o) {
     std::string t;
@@ -132,8 +133,9 @@ std::string derTime(const Tlv& t) {
     return "D:" + s.substr(0, 14) + "Z";
 }
 
-// The signer's name and the signing time of a CMS SignedData (ISO 32000-2 12.8.3.3).
-void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
+// The signer's name, the signing time and the certificates (the signer's first) of a CMS SignedData
+// (ISO 32000-2 12.8.3.3).
+void cmsInfo(const std::string& der, std::string& signer, std::string& time, std::vector<std::string>& out) {
     const auto* p = reinterpret_cast<const uint8_t*>(der.data());
     Tlv ci;
     if (!readTlv(p, p + der.size(), ci) || ci.tag != 0x30) return;
@@ -143,14 +145,16 @@ void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
     if (inner.empty() || inner[0].tag != 0x30) return;
     const auto sd = kids(inner[0]);
     std::vector<Cert> certs;
+    std::vector<std::string> encodings;
     const Tlv* infos = nullptr;
     for (size_t i = 3; i < sd.size(); ++i) {
         if (sd[i].tag == 0xa0)
             for (const Tlv& c : kids(sd[i]))
-                if (c.tag == 0x30)
-                    if (Cert x = certOf(c); x.ok) certs.push_back(x);
+                if (c.tag == 0x30 && certs.size() < kMaxCertificates)
+                    if (Cert x = certOf(c); x.ok) certs.push_back(x), encodings.emplace_back(c.encoding());
         if (sd[i].tag == 0x31) infos = &sd[i];
     }
+    out = encodings;
     if (!infos) return;
     const auto si = kids(*infos);
     if (si.empty()) return;
@@ -163,6 +167,7 @@ void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
             for (const Cert& c : certs)
                 if (sameBytes(c.serial, is[1]) && sameBytes(c.issuer, is[0])) who = &c;
     }
+    if (who && who != &certs[0]) std::swap(out[0], out[size_t(who - certs.data())]);
     if (!who && !certs.empty()) who = &certs[0];
     if (who && signer.empty()) signer = nameOf(who->subject);
     if (time.empty() && f.size() > 3 && f[3].tag == 0xa0)
@@ -539,10 +544,16 @@ void details(Document& doc, SignatureInfo& s, const Dict* v) {
         const std::string der = bytes(first);
         Tlv t;
         const auto* p = reinterpret_cast<const uint8_t*>(der.data());
-        if (s.signer.empty() && readTlv(p, p + der.size(), t))
-            if (Cert x = certOf(t); x.ok) s.signer = nameOf(x.subject);
-    } else if (const Obj* c = v->get("Contents"); c && (s.signer.empty() || s.time.empty())) {
-        cmsInfo(bytes(doc.resolve(*c)), s.signer, s.time);
+        if (readTlv(p, p + der.size(), t))
+            if (Cert x = certOf(t); x.ok) {
+                if (s.signer.empty()) s.signer = nameOf(x.subject);
+                s.certificates.emplace_back(t.encoding());
+            }
+        if (c.t == ObjType::Arr)
+            for (size_t i = 1; i < c.a->v.size() && s.certificates.size() < kMaxCertificates; ++i)
+                if (std::string e = bytes(doc.resolve(c.a->v[i])); !e.empty()) s.certificates.push_back(std::move(e));
+    } else if (const Obj* c = v->get("Contents")) {
+        cmsInfo(bytes(doc.resolve(*c)), s.signer, s.time, s.certificates);
     }
     // the byte range: from the file start, around the /Contents string, to a revision's end
     const Obj* br = v->get("ByteRange");

@@ -65,6 +65,7 @@
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/x509.h"
+#include "sign/certinfo.h"
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
@@ -8156,6 +8157,103 @@ lp_status lp_signatures_widget(const lp_signatures* s, int i, int k, lp_signatur
     out->page = x.page;
     out->x0 = x.rect[0], out->y0 = x.rect[1], out->x1 = x.rect[2], out->y1 = x.rect[3];
     out->visible = x.visible;
+    return LP_OK;
+}
+
+int64_t lp_signatures_certificate(const lp_signatures* s, int i, int k, void* buf, size_t cap) {
+    if (!s || i < 0 || size_t(i) >= s->r.signatures.size()) return -1;
+    const auto& c = s->r.signatures[size_t(i)].certificates;
+    if (k < 0 || size_t(k) >= c.size()) return -1;
+    const std::string& e = c[size_t(k)];
+    if (buf && cap) std::memcpy(buf, e.data(), std::min(cap, e.size()));
+    return int64_t(e.size());
+}
+
+// ---------------------------------------------------------------- certificates
+
+struct lp_certificate {
+    x509::Summary s;
+};
+
+// The DER inside a PEM certificate block; empty when there is none or it is damaged. (A lambda: this part of
+// the file has C linkage.)
+static const auto pemCertificate = [](std::string_view t) -> std::string {
+    static constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----", kEnd = "-----END CERTIFICATE-----";
+    const size_t b = t.find(kBegin);
+    const size_t e = b == std::string_view::npos ? b : t.find(kEnd, b);
+    if (e == std::string_view::npos) return {};
+    std::string out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char ch : t.substr(b + kBegin.size(), e - b - kBegin.size())) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '+') v = 62;
+        else if (ch == '/') v = 63;
+        else if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+        else return {};
+        acc = (acc << 6) | uint32_t(v);
+        if ((bits += 6) >= 8) out += char((acc >> (bits -= 8)) & 0xff);
+    }
+    return out;
+};
+
+lp_status lp_certificate_open(const void* data, size_t size, lp_certificate** out) {
+    if (!out) return fail(LP_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!data || !size) return fail(LP_ERR_ARGUMENT, "no certificate");
+    LP_GUARD_BEGIN
+    std::string_view t(static_cast<const char*>(data), size);
+    std::string pem;
+    if (t.find("-----BEGIN CERTIFICATE-----") != std::string_view::npos) {
+        pem = pemCertificate(t);
+        t = pem;
+    }
+    auto c = x509::parseCertificate(reinterpret_cast<const uint8_t*>(t.data()), t.size());
+    if (!c) return fail(LP_ERR_FORMAT, "not a certificate");
+    auto r = std::make_unique<lp_certificate>();
+    r->s = x509::summarize(*c);
+    *out = r.release();
+    return LP_OK;
+    LP_GUARD_END
+}
+
+void lp_certificate_close(lp_certificate* c) { delete c; }
+
+void lp_certificate_info_init(lp_certificate_info* info) {
+    if (!info) return;
+    std::memset(info, 0, sizeof *info);
+    info->size = sizeof *info;
+    info->key_type = -1;
+}
+
+lp_status lp_certificate_get_info(const lp_certificate* c, lp_certificate_info* o) {
+    if (!c || !sized(o)) return fail(LP_ERR_ARGUMENT, "null argument or info size too small");
+    const x509::Summary& s = c->s;
+    o->subject = s.subject.c_str();
+    o->issuer = s.issuer.c_str();
+    o->common_name = s.commonName.c_str();
+    o->issuer_common_name = s.issuerCommonName.c_str();
+    o->given_name = s.givenName.c_str();
+    o->surnames = s.surnames.c_str();
+    o->tax_id = s.taxId.c_str();
+    o->organization = s.organization.c_str();
+    o->organization_id = s.organizationId.c_str();
+    o->email = s.email.c_str();
+    o->serial = s.serial.c_str();
+    o->not_before = s.notBefore, o->not_after = s.notAfter;
+    o->has_key_usage = s.hasKeyUsage;
+    o->key_usage = s.keyUsage;
+    o->is_ca = s.isCa;
+    o->self_signed = s.selfSigned;
+    o->key_type = s.key == x509::Summary::Rsa ? LP_SIGN_RSA : s.key == x509::Summary::Ec ? LP_SIGN_ECDSA : -1;
+    o->key_bits = s.keyBits;
+    o->qualified = s.qualified;
+    o->qscd = s.qscd;
+    o->qc_types = s.qcTypes;
+    o->profile = lp_certificate_profile(s.profile);
     return LP_OK;
 }
 

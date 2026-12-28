@@ -1013,6 +1013,8 @@ public struct Signature: Sendable, Equatable {
     public var changes: SignatureChanges
     public var verdict: SignatureVerdict
     public var widgets: [SignatureWidget]
+    /// The certificates the signature embeds, DER, the signer's first (see `CertificateInfo`).
+    public var certificates: [Data] = []
 }
 
 /// The document's digital signatures as data, without cryptography: nothing here says a signature is valid.

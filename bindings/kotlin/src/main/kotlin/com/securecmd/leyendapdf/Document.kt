@@ -527,7 +527,17 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
      * The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
      * Ordered by the revision they sign; unsigned fields come last.
      */
-    fun signatures(): SignatureReport = withHandle { Native.documentSignatures(it) }.signatureReport()
+    fun signatures(): SignatureReport = withHandle {
+        val report = Native.documentSignatures(it).signatureReport()
+        val certs = Native.documentSignatureCertificates(it)
+        var at = 0
+        report.copy(signatures = report.signatures.map { s ->
+            val list = mutableListOf<ByteArray>()
+            while (at < certs.size && certs[at] != null) list.add(certs[at++]!!)
+            ++at
+            s.copy(certificates = list)
+        })
+    }
 
     /**
      * The document's revisions, oldest first: the original and one per incremental update. Empty when the

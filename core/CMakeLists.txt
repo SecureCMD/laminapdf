@@ -56,6 +56,7 @@ add_library(leyenda_core STATIC
   sign/cms.cpp
   sign/tsp.cpp
   sign/ocsp.cpp
+  sign/certinfo.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp

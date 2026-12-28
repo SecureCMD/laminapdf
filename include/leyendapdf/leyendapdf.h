@@ -2020,6 +2020,60 @@ LP_API void lp_signature_init(lp_signature* sig);
 LP_API lp_status lp_signatures_get(const lp_signatures* sigs, int index, lp_signature* out);
 LP_API void lp_signature_widget_init(lp_signature_widget* widget);
 LP_API lp_status lp_signatures_widget(const lp_signatures* sigs, int index, int k, lp_signature_widget* out);
+/* The certificates a signature embeds, the signer's first: the k-th one's DER copied into buf (up to cap bytes);
+   returns its size, or -1 when there is no k-th certificate. */
+LP_API int64_t lp_signatures_certificate(const lp_signatures* sigs, int index, int k, void* buf, size_t cap);
+
+/* ---- certificates ----------------------------------------------------------------------------------- */
+
+typedef struct lp_certificate lp_certificate;
+
+enum {                                    /* key usage bits (RFC 5280)                                      */
+    LP_KEY_USAGE_DIGITAL_SIGNATURE = 1, LP_KEY_USAGE_NON_REPUDIATION = 2, LP_KEY_USAGE_KEY_ENCIPHERMENT = 4,
+    LP_KEY_USAGE_DATA_ENCIPHERMENT = 8, LP_KEY_USAGE_KEY_AGREEMENT = 16, LP_KEY_USAGE_KEY_CERT_SIGN = 32,
+    LP_KEY_USAGE_CRL_SIGN = 64, LP_KEY_USAGE_ENCIPHER_ONLY = 128, LP_KEY_USAGE_DECIPHER_ONLY = 256
+};
+enum { LP_QC_ESIGN = 1, LP_QC_ESEAL = 2, LP_QC_WEB = 4 };  /* qualified certificate types                 */
+typedef enum lp_certificate_profile {
+    LP_CERT_PROFILE_NONE = 0,
+    LP_CERT_PROFILE_PUBLIC_EMPLOYEE,      /* Spanish public sector: public employee                         */
+    LP_CERT_PROFILE_SEAL,                 /* an electronic seal (Spanish public sector, or QC type eseal)   */
+    LP_CERT_PROFILE_WEBSITE               /* a website or electronic office                                  */
+} lp_certificate_profile;
+
+/* Strings live as long as the certificate; "" when absent. */
+typedef struct lp_certificate_info {
+    uint32_t size;
+    const char* subject;             /* RFC 4514: "CN=..., O=..., C=..."                                      */
+    const char* issuer;
+    const char* common_name;
+    const char* issuer_common_name;
+    const char* given_name;
+    const char* surnames;
+    const char* tax_id;              /* the holder's tax or personal number (a Spanish NIF/NIE, for example), */
+                                     /* without its "IDCES-" style prefix                                    */
+    const char* organization;
+    const char* organization_id;     /* the organisation's identifier, without its "VATES-" style prefix     */
+    const char* email;
+    const char* serial;              /* hexadecimal                                                           */
+    int64_t not_before, not_after;   /* seconds since 1970 UTC                                                */
+    int has_key_usage;
+    uint32_t key_usage;              /* LP_KEY_USAGE_* bits                                                   */
+    int is_ca;
+    int self_signed;
+    int key_type;                    /* LP_SIGN_RSA or LP_SIGN_ECDSA; -1 for other keys                       */
+    int key_bits;                    /* RSA modulus or EC curve size; 0 when not known                        */
+    int qualified;                   /* a qualified certificate (EU)                                          */
+    int qscd;                        /* its key is on a qualified signature creation device                    */
+    uint32_t qc_types;               /* LP_QC_* bits                                                          */
+    lp_certificate_profile profile;
+} lp_certificate_info;
+
+/* A certificate from its DER, or PEM ("-----BEGIN CERTIFICATE-----"). */
+LP_API lp_status lp_certificate_open(const void* data, size_t size, lp_certificate** out);
+LP_API void lp_certificate_close(lp_certificate* cert);
+LP_API void lp_certificate_info_init(lp_certificate_info* info);
+LP_API lp_status lp_certificate_get_info(const lp_certificate* cert, lp_certificate_info* out);
 
 /* ---- revisions -------------------------------------------------------------------------------------- */
 

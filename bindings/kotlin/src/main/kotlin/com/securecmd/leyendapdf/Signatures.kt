@@ -88,6 +88,8 @@ data class Signature(
     val changes: Int,
     val verdict: SignatureVerdict,
     val widgets: List<SignatureWidget>,
+    /** The certificates the signature embeds, DER, the signer's first (see [CertificateInfo.of]). */
+    val certificates: List<ByteArray> = emptyList(),
 ) {
     companion object {
         /** Field values, fields added or removed. */

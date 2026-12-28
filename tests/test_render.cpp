@@ -3716,3 +3716,65 @@ TEST_CASE("render: grey images of 1, 2 and 4 bits a sample, rows not ending on a
         }
     }
 }
+
+namespace {
+// A clip of many short edges (a star of 6000 points about the centre), so dense that its sweep is kept.
+std::string denseClip() {
+    std::string s;
+    char buf[64];
+    for (int i = 0; i < 6000; ++i) {
+        const double a = 6.283185307179586 * i / 6000, r = i % 2 ? 40.0 : 28.0;
+        snprintf(buf, sizeof buf, "%.3f %.3f %s ", 50 + r * std::cos(a), 50 + r * std::sin(a), i ? "l" : "m");
+        s += buf;
+    }
+    return s + "h W n ";
+}
+}  // namespace
+
+TEST_CASE("render: a large clip pushed again over another mask draws as when pushed the first time") {
+    // The same dense clip over two different path clips: the second push takes the first one's sweep, combined
+    // with its own parent. Each half must come out as the page that draws only that half.
+    const std::string clip = denseClip();
+    const std::string left = "q 10 10 m 90 10 l 50 90 l h W n " + clip + "1 0 0 rg 0 0 50 100 re f Q ";
+    const std::string right = "q 10 90 m 90 90 l 50 10 l h W n " + clip + "0 0 1 rg 50 0 50 100 re f Q ";
+    for (int threads : {1, 2}) {
+        RenderSetup rs;
+        rs.threads = threads;
+        rs.bandH = 16;
+        Rendered both = render(onePage(left + right), rs), l = render(onePage(left), rs), r = render(onePage(right), rs);
+        CHECK((both.ok && l.ok && r.ok));
+        if (!(both.ok && l.ok && r.ok)) continue;
+        CHECK(both.st.clipsReplayed > 0);
+        int bad = 0;
+        for (int y = 0; y < both.h; ++y)
+            for (int x = 0; x < both.w; ++x) bad += both.at(x, y) != (x < 50 ? l.at(x, y) : r.at(x, y));
+        CHECK(bad == 0);
+    }
+}
+
+TEST_CASE("render: soft masks replaced under a large clip draw as set over it") {
+    // The masks are replaced under the clip (each one pushed again over it) and, on the other page, set
+    // after the same clip in a fresh state: the same stack, so the same pixels.
+    auto mask = [](const char* gray) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                         std::string(gray) + " g 0 0 100 100 re f 1 g 0 0 30 100 re f");
+    };
+    const std::string res = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R >> >> "
+                            "/B << /SMask << /S /Luminosity /G 6 0 R >> >> /C << /SMask << /S /Luminosity /G 7 0 R >> >> >>";
+    const std::vector<std::string> masks = {mask("0.8"), mask("0.5"), mask("0.2")};
+    const std::string clip = denseClip();
+    std::string replaced = "/A gs " + clip, fresh;
+    for (int i = 0; i < 6; ++i) {
+        const char* g = i % 2 ? "/C" : "/B";
+        const std::string fill = std::string(i % 3 ? "1 0 0" : "0 0 1") + " rg " + std::to_string(10 + 12 * i) + " 5 14 90 re f ";
+        replaced += "q " + std::string(g) + " gs " + fill + "Q ";
+        fresh += "q " + clip + g + " gs " + fill + "Q ";
+    }
+    RenderSetup rs;
+    rs.bandH = 16;
+    Rendered a = render(onePage(replaced, res, "", masks), rs), b = render(onePage(fresh, res, "", masks), rs);
+    CHECK((a.ok && b.ok));
+    if (!(a.ok && b.ok)) return;
+    CHECK(a.st.clipsReplayed > 0);
+    CHECK(a.px == b.px);
+}

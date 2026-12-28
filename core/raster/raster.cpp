@@ -3176,9 +3176,15 @@ private:
         const Shading* S = nullptr;
         Mat inv;   // device -> shading space
         Mat inv2;  // type 1: device -> function domain
+        // type 1: a device point goes to shading space (inv), then to the domain as /Matrix's inverse is written,
+        // (point - translation) times the inverse of its linear part, rather than through one composed matrix with
+        // a translation of its own. Both are as exact; an iterated function answers differently an ulp away, and
+        // this way a pixel's point follows from /Matrix as written.
+        double fa = 1, fb = 0, fc = 0, fd = 1, fe = 0, ff = 0;
         void domainAt(double px, double py, double& u, double& v) const {
-            u = inv2.a * px + inv2.c * py + inv2.e;
-            v = inv2.b * px + inv2.d * py + inv2.f;
+            const double x = inv.a * px + inv.c * py + inv.e - fe, y = inv.b * px + inv.d * py + inv.f - ff;
+            u = fa * x + fc * y;
+            v = fb * x + fd * y;
         }
         float dx = 0, dy = 0, il2 = 0;            // axial
         float ra = 0;                             // radial: dc.dc - dr^2
@@ -3925,6 +3931,11 @@ private:
     static bool setupType1(const Shading& S, const Mat& dev, ShadeSampler& o) {
         const Mat F = S.fmat.mul(dev);  // domain -> device
         if (!invert(F, o.inv2) || !S.func) return false;
+        const Mat& m = S.fmat;
+        const double det = m.a * m.d - m.b * m.c;
+        if (!(det != 0) || !std::isfinite(det)) return false;
+        o.fa = m.d / det, o.fb = -m.b / det, o.fc = -m.c / det, o.fd = m.a / det;
+        o.fe = m.e, o.ff = m.f;
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
         o.useGrid = wpx <= Shading::kGrid && hpx <= Shading::kGrid;

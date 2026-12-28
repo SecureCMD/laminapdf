@@ -461,6 +461,7 @@ public:
     Band& operator=(const Band&) = delete;
 
     void begin(int y0, int y1) {
+        nestedPx_ = 0;
         shared_ = sharedOpt_ && tileDepth_ == 0;
         if (shared_) startShared(y1 - y0);
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
@@ -3361,6 +3362,21 @@ private:
     // Tiles and average colours are shared by a band and the bands it draws tiles with.
     Band& cacheOwner() { return root_ ? *root_ : *this; }
 
+    // Room for a tile of 'px' pixels drawn two or more levels down (a pattern in a pattern in a pattern). Their
+    // pixels, all levels together, are bounded per band: patterns nested in patterns whose cells do not get smaller
+    // (a pattern drawn in itself through a matrix that enlarges it) never reach an average colour, and would
+    // multiply until the depth limit.
+    bool nestedRoom(int64_t px) {
+        if (tileDepth_ < 2) return true;
+        Band& owner = cacheOwner();
+        if (owner.nestedPx_ + px > kNestedPx) {
+            owner.st.dropped |= kDropPatternDepth;
+            return false;
+        }
+        owner.nestedPx_ += px;
+        return true;
+    }
+
     // The tile of the tiling pattern being painted, drawn the first time a pixel needs it.
     bool ensureTile() {
         ShadeSampler& o = sampler_;
@@ -3427,6 +3443,10 @@ private:
             t.ss = f;
             t.tw *= f;
             t.th *= f;
+        }
+        if (!nestedRoom(int64_t(t.tw) * t.th)) {
+            t.tw = t.th = 0;
+            return nullptr;
         }
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.
@@ -3507,6 +3527,7 @@ private:
         const double ka = std::floor((u0 - bx1) / ax), kb = std::ceil((u1 - bx0) / ax);
         const double la = std::floor((v0 - by1) / ay), lb = std::ceil((v1 - by0) / ay);
         if (!(kb - ka <= 64 && lb - la <= 64)) return nullptr;
+        if (!nestedRoom(int64_t(tw) * th)) return nullptr;
         t.tw = tw; t.th = th;
         t.px.assign(size_t(tw) * th, 0);
         auto tb = std::make_unique<Band>(pd_, tw, tw, t.px.data(), opt_);
@@ -4600,6 +4621,8 @@ private:
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
     static constexpr int kMaxTileDepth = 64;
+    int64_t nestedPx_ = 0;  // pixels of the tiles drawn two or more levels down, for this band
+    static constexpr int64_t kNestedPx = int64_t(1) << 24;
     static constexpr int kTileSS = 6;                // rotated / sheared tiles: samples per device px side
     static constexpr int kTileSSLarge = 2;           // the same for cells of kTextureBelow px or more
     static constexpr double kTileSSMaxPx = 1 << 22;  // and at most this many tile px

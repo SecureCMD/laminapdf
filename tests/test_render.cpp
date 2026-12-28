@@ -3655,6 +3655,21 @@ TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps
     CHECK(far.px == none.px);
 }
 
+TEST_CASE("render: a pattern drawn in itself through a matrix that enlarges it ends") {
+    // Each level's copies are larger than the last, so they are drawn copy by copy and never shrink to an average
+    // colour: the copies are bounded, the rest dropped and reported. The red squares of the outer level are drawn.
+    const std::string pat = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 20 "
+                            "/YStep 20 /Resources 6 0 R /Matrix [1.4 1 -5 0.7 0 0]";
+    Rendered r = render(onePage("/Pattern cs /P1 scn 0 0 100 100 re f", "/Pattern << /P1 5 0 R >>", "",
+                                {streamObj(pat, "1 0 0 rg 0 0 10 10 re f /Pattern cs /P1 scn 0 0 100 100 re f"),
+                                 "<< /Pattern << /P1 5 0 R >> >>"}));
+    CHECK(r.ok);
+    CHECK((r.st.dropped & kDropPatternDepth) != 0);
+    size_t red = 0;
+    for (uint32_t p : r.px) red += R(p) > 200 && G(p) < 60;
+    CHECK(red > 0);
+}
+
 TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
     // A form XObject whose /OC is a direct OCMD over a group that is off: hidden. One over a group that is
     // on: drawn.

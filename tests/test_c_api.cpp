@@ -94,6 +94,65 @@ TEST_CASE("c api: a page fills a bitmap of a given size exactly") {
     CHECK(m[0] == 1);  // untouched on bad arguments
 }
 
+TEST_CASE("c api: tiles drawn with a shifted matrix match the whole page") {
+    // Slanted bars, edges drawn either way round, stroked slanted lines of several widths and hairlines, all
+    // crossing many tiles. Each tile is drawn as a view draws it: the page's matrix moved by the tile's corner.
+    // Scale 1 and whole-pixel moves keep every point exact, so any difference comes from the tile's edges.
+    std::string content = "0 0 0 rg ";
+    char buf[160];
+    for (int i = 0; i < 6; ++i) {  // apart from each other: no two shapes meet
+        const double y = 190 - 24 * i, rise = 1.0 + 1.5 * i, h = 1.0 + 0.5 * i;
+        std::snprintf(buf, sizeof buf, "10 %.2f m 190 %.2f l 190 %.2f l 10 %.2f l h f ", y, y + rise, y + rise + h,
+                      y + h);
+        content += buf;
+        std::snprintf(buf, sizeof buf, "190 %.2f m 10 %.2f l 10 %.2f l 190 %.2f l h f ", y - 8, y - 8 + rise / 3,
+                      y - 6 + rise / 3, y - 6);
+        content += buf;
+    }
+    content += "0.2 0.3 0.8 RG ";
+    const double widths[] = {0, 0.25, 0.75, 1.5, 3, 6};
+    for (int i = 0; i < 6; ++i) {
+        std::snprintf(buf, sizeof buf, "%.2f w 2 %.2f m 198 %.2f l S ", widths[i], 50.0 - 8 * i, 56 - 7.5 * i);
+        content += buf;
+    }
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>");
+    pb.add(streamObj("", content));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    if (!page) return;
+    const int W = 200, H = 200;
+    const double m[6] = {1, 0, 0, -1, 0, 200};
+    const std::vector<uint32_t> whole = render(page, W, H, m, 1);
+    CHECK(whole.size() == size_t(W) * H);
+    for (const int t : {13, 37, 64}) {
+        const int th = t * 2 / 3 + 1;
+        size_t differ = 0;
+        for (int ty = 0; ty < H; ty += th)
+            for (int tx = 0; tx < W; tx += t) {
+                const int w = std::min(t, W - tx), h = std::min(th, H - ty);
+                const double tm[6] = {m[0], m[1], m[2], m[3], m[4] - tx, m[5] - ty};
+                const std::vector<uint32_t> tile = render(page, w, h, tm, 1);
+                CHECK(tile.size() == size_t(w) * h);
+                if (tile.size() != size_t(w) * h || whole.size() != size_t(W) * H) continue;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        differ += tile[size_t(y) * w + x] != whole[size_t(ty + y) * W + tx + x];
+            }
+        CHECK_MSG(differ == 0, std::to_string(t) + " px tiles: " + std::to_string(differ) + " pixels differ");
+    }
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
 TEST_CASE("c api: passwords") {
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);

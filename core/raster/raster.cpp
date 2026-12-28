@@ -2777,7 +2777,15 @@ private:
         if ((x0 < 0) != (x1 < 0)) {  // split at x = 0; the left part becomes vertical at x = 0
             float ym = y0 + (0 - x0) / (x1 - x0) * (y1 - y0);
             if (x0 < 0) { lineRaw(0, y0, 0, ym); x0 = 0; y0 = ym; }
-            else { lineRaw(x0, y0, 0, ym); lineRaw(0, ym, 0, y1); return; }
+            else {
+                if (x0 > w) {  // it also starts right of the band: drop that part as below
+                    y0 = y0 + (w - x0) / (x1 - x0) * (y1 - y0);
+                    x0 = w;
+                }
+                lineRaw(x0, y0, 0, ym);
+                lineRaw(0, ym, 0, y1);
+                return;
+            }
         }
         if ((x0 > w) != (x1 > w)) {  // drop the part right of the band: it cannot affect visible pixels
             float ym = y0 + (w - x0) / (x1 - x0) * (y1 - y0);

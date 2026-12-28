@@ -14,8 +14,10 @@ namespace {
 
 // Radii in page units: the paper's brightness from the lightest pixel within kPaper (wider than the strokes of
 // bold headings), smoothed over as much again; the threshold from the mean and spread within kWindow; specks
-// (smaller than kSpeck across) kept when ink lies within kNear (dots, accents, decimal points).
-constexpr double kPaper = 6, kWindow = 10, kSpeck = 1, kNear = 1.5;
+// (smaller than kSpeck across) kept when ink lies within kNear (dots, accents, decimal points); larger specks,
+// up to kMid across, kept only when other ink lies within kFar (a full stop or an i-dot always has its letters
+// close by; dirt in a margin or between paragraphs does not).
+constexpr double kPaper = 6, kWindow = 10, kSpeck = 1, kNear = 1.5, kMid = 2, kFar = 3;
 constexpr double kK = 0.2, kR = 128;
 constexpr uint32_t kMinPaper = 128;  // grey
 constexpr int kSolid = 96;           // evened grey below this is ink whatever its surroundings
@@ -93,7 +95,8 @@ double skewOf(const uint8_t* grey, int w, int h, size_t stride) {
     return std::clamp(b, -0.14, 0.14);
 }
 
-int cleanMargin(double scale) { return px(kWindow + 2 * kPaper + kNear + kSpeck, scale) + 2; }
+// A pixel's speck, the ink near it, that ink's own extent and what lies around it decide the pixel.
+int cleanMargin(double scale) { return px(kWindow + 2 * kPaper + kSpeck + kNear + kMid + kFar, scale) + 2; }
 
 void cleanBW(const uint32_t* src, int W, int H, int srcStride, int margin, double scale, uint32_t* dst, int dstStride,
              const double* toSrc, const double* box) {
@@ -192,17 +195,38 @@ void cleanBW(const uint32_t* src, int W, int H, int srcStride, int margin, doubl
             label[i] = l;
         }
     area.assign(parent.size(), 0);
-    for (size_t i = 0; i < N; ++i)
-        if (label[i] >= 0) ++area[size_t(label[i] = findRoot(parent, label[i]))];
+    std::vector<int> bx0(parent.size(), W), by0(parent.size(), H), bx1(parent.size(), -1), by1(parent.size(), -1);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const size_t i = size_t(y) * size_t(W) + size_t(x);
+            if (label[i] < 0) continue;
+            const size_t l = size_t(label[i] = findRoot(parent, label[i]));
+            ++area[l];
+            bx0[l] = std::min(bx0[l], x), bx1[l] = std::max(bx1[l], x);
+            by0[l] = std::min(by0[l], y), by1[l] = std::max(by1[l], y);
+        }
+    // Larger specks with no other ink within kFar of their extent: paper.
+    std::vector<uint8_t> isolated(parent.size(), 0);
+    {
+        const int mid = int(std::ceil(kMid * sc)), rf = px(kFar, scale);
+        const std::vector<uint32_t> si = integral<uint32_t>(ink, W, H, false);
+        for (size_t l = 0; l < parent.size(); ++l) {
+            if (area[l] <= speck || bx1[l] - bx0[l] >= mid || by1[l] - by0[l] >= mid) continue;
+            const int x0 = std::max(0, bx0[l] - rf), x1 = std::min(W, bx1[l] + rf + 1);
+            const int y0 = std::max(0, by0[l] - rf), y1 = std::min(H, by1[l] + rf + 1);
+            isolated[l] = boxSum(si, W, x0, y0, x1, y1) == uint32_t(area[l]);
+        }
+    }
     std::vector<uint8_t> big(N, 0);
-    for (size_t i = 0; i < N; ++i) big[i] = label[i] >= 0 && area[size_t(label[i])] > speck;
+    for (size_t i = 0; i < N; ++i)
+        big[i] = label[i] >= 0 && area[size_t(label[i])] > speck && !isolated[size_t(label[i])];
     const int rn = px(kNear, scale);
     const std::vector<uint32_t> sb = integral<uint32_t>(big, W, H, false);
     std::vector<uint8_t> keep(parent.size(), 0);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             const size_t i = size_t(y) * size_t(W) + size_t(x);
-            if (label[i] < 0 || big[i] || keep[size_t(label[i])]) continue;
+            if (label[i] < 0 || big[i] || keep[size_t(label[i])] || isolated[size_t(label[i])]) continue;
             const int x0 = std::max(0, x - rn), x1 = std::min(W, x + rn + 1);
             const int y0 = std::max(0, y - rn), y1 = std::min(H, y + rn + 1);
             if (boxSum(sb, W, x0, y0, x1, y1) > 0) keep[size_t(label[i])] = 1;

@@ -1253,6 +1253,7 @@ private:
         std::vector<std::shared_ptr<Bitmap>> pats;
         for (Segment* r : referred(s, 16)) pats.insert(pats.end(), r->patterns.begin(), r->patterns.end());
         if (pats.empty() || double(gw) * gh > double(int64_t(1) << 28)) return;
+        if (!spend(int64_t(gw) * gh)) return;  // every grid cell is visited, whether or not it shows
         int pw = pats[0]->w, ph = pats[0]->h;
         int bpp = 0;
         while ((size_t(1) << bpp) < pats.size()) ++bpp;
@@ -1313,14 +1314,15 @@ bool jbig2Decode(const uint8_t* data, size_t len, const uint8_t* globals, size_t
     if (globals && globalsLen) parseSegments(globals, globalsLen, segs);
     parseSegments(data, len, segs);
     // Budget: 8 page areas beyond the base. The page is the smaller of the declared JBIG2 page and the
-    // PDF image (anything outside the image is clipped anyway).
+    // PDF image (anything outside the image is clipped anyway); with no image size (a stream outside an image
+    // dictionary) there is nothing to draw into, and the base is all.
     tlBudget = int64_t(1) << 24;  // shared symbol dictionaries and small images
     double area = width > 0 && height > 0 ? double(width) * double(height) : 0;
     for (auto& sg : segs)
-        if (sg.type == 48 && sg.len >= 8) {
+        if (area > 0 && sg.type == 48 && sg.len >= 8) {
             double pw = u32(sg.data), ph = u32(sg.data + 4);
-            if (ph == 0xffffffff) ph = std::max(height, 1);
-            area = area > 0 ? std::min(area, pw * ph) : pw * ph;
+            if (ph == 0xffffffff) ph = height;
+            area = std::min(area, pw * ph);
             break;
         }
     tlBudget += 8 * int64_t(std::min(area, double(int64_t(1) << 33)));

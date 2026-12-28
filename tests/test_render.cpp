@@ -1455,6 +1455,32 @@ TEST_CASE("render: the picture does not depend on the band height") {
     }
 }
 
+TEST_CASE("render: shapes inside a curved clip combine alike whatever draws first in the band") {
+    // A clip that is not a rectangle; a fill at the top, then a shading, then two shapes meeting along a slanted
+    // edge over it. In short bands the shading is the first thing drawn through the clip in the bands of the two
+    // shapes, in tall ones the fill at the top is: both must give the shapes the same edge.
+    const std::string content =
+        "0 0 m 100 0 l 100 100 l 50 110 0 100 c h W n "
+        "0 0 1 rg 10 85 20 5 re f "
+        "q 0 30 100 20 re W n /Sh0 sh Q "
+        "1 0 0 rg 20 32 m 60.3 32 l 40.3 48 l 20 48 l h f 60.3 32 m 80 32 l 80 48 l 40.3 48 l h f ";
+    const std::string res =
+        "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+        "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 1 0] /C1 [0 1 1] /N 1 >> >> >>";
+    RenderSetup base;
+    base.bandH = 64;
+    const Rendered ref = render(onePage(content, res), base);
+    CHECK(ref.ok);
+    for (int band : {4, 16, 20, 100}) {
+        RenderSetup rs = base;
+        rs.bandH = band;
+        const Rendered a = render(onePage(content, res), rs);
+        size_t differ = 0;
+        for (size_t i = 0; i < a.px.size() && i < ref.px.size(); ++i) differ += a.px[i] != ref.px[i];
+        CHECK_MSG(differ == 0, "band " + std::to_string(band) + ": " + std::to_string(differ) + " pixels differ");
+    }
+}
+
 TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     // A G x G lattice over the page, left half red, right half blue. At 100 px the raster uses a coarse level;
     // the page must still be covered with no gaps, and the colours stay where they are.

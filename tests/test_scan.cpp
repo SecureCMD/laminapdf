@@ -590,6 +590,7 @@ const char* const kThreeWords[] = {"The",  "quick", "brown", "fox",  "jumps", "o
 struct FakeOcr {
     int calls = 0, words = 0;
     int width = 0;
+    bool lineBoxes = false;  // every word given its whole line's box, as some recognisers do
     std::string languages;
     static lp_status recognise(void* user, const lp_bitmap* im, const char* lang, lp_ocr_sink* sink, lp_cancel*) {
         FakeOcr* f = static_cast<FakeOcr*>(user);
@@ -604,10 +605,26 @@ struct FakeOcr {
         lp_lines* l = nullptr;
         if (lp_grey_lines(g.data(), im->width, im->height, size_t(im->width), &l) != LP_OK) return LP_ERR_FORMAT;
         const int n = lp_lines_word_count(l);
+        std::vector<lp_line_word> all(size_t(std::max(n, 0)));
+        for (int i = 0; i < n; ++i) {
+            lp_line_word_init(&all[size_t(i)]);
+            lp_lines_get_word(l, i, &all[size_t(i)]);
+        }
         for (int i = 0; i < n && i < 17; ++i) {
-            lp_line_word lw;
-            lp_line_word_init(&lw);
-            lp_lines_get_word(l, i, &lw);
+            lp_line_word lw = all[size_t(i)];
+            if (f->lineBoxes) {  // the box of the first word to the last of its line
+                const lp_line_word* a = &lw;
+                const lp_line_word* b = &lw;
+                for (const lp_line_word& o : all)
+                    if (o.line == lw.line) {
+                        if (o.quad.x0 < a->quad.x0) a = &o;
+                        if (o.quad.x1 > b->quad.x1) b = &o;
+                    }
+                lp_quad q = lw.quad;
+                q.x0 = a->quad.x0, q.y0 = a->quad.y0, q.x3 = a->quad.x3, q.y3 = a->quad.y3;
+                q.x1 = b->quad.x1, q.y1 = b->quad.y1, q.x2 = b->quad.x2, q.y2 = b->quad.y2;
+                lw.quad = q;
+            }
             lp_ocr_word w;
             lp_ocr_word_init(&w);
             w.text = kThreeWords[i];
@@ -728,6 +745,37 @@ TEST_CASE("ocr: an invisible text layer from the recogniser, with its provenance
     CHECK_EQ(lp_document_remove_ocr(out, 0), LP_OK);  // nothing to take away: no step
     CHECK_EQ(lp_document_undo_count(out), undos);
     lp_document_close(out);
+}
+
+TEST_CASE("ocr: words keep their boundaries when the recogniser gives each the whole line's box") {
+    int w = 0, h = 0;
+    const std::vector<uint8_t> g = grey(page(kThree), 2, w, h);
+    Doc d(imagePage(g, w, h));
+    FakeOcr f;
+    f.lineBoxes = true;
+    const lp_ocr_provider p = f.provider();
+    lp_ocr_options o;
+    lp_ocr_options_init(&o);
+    o.resolution = 2;
+    CHECK_EQ(lp_document_ocr(d.doc, 0, 1, &p, &o, nullptr), LP_OK);
+    CHECK_EQ(f.words, 17);
+    const std::string text = pageTextOf(d.doc, 0);
+    CHECK_MSG(text == "The quick brown fox jumps\nover the lazy dog again and\npack my box with five dozen", text);
+    lp_page* pg = nullptr;
+    CHECK_EQ(lp_page_load(d.doc, 0, nullptr, &pg), LP_OK);
+    lp_text* t = nullptr;
+    CHECK_EQ(lp_page_text(pg, &t), LP_OK);
+    int hits = 0;
+    for (const char* word : {"lazy", "dozen", "quick brown"}) {
+        lp_search_options so;
+        lp_search_options_init(&so);
+        so.whole_word = 1;
+        int at = 0, count = 0;
+        hits += lp_text_find(t, word, &so, 0, &at, &count);
+    }
+    CHECK_EQ(hits, 3);
+    lp_text_close(t);
+    lp_page_close(pg);
 }
 
 TEST_CASE("ocr: which pages, straightened scans, failures and arguments") {

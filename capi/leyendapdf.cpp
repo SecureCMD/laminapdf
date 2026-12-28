@@ -9846,6 +9846,50 @@ bool pageHasOwnText(lp_page* pg) {
 }  // namespace
 }  // extern "C++"
 
+// Words given one box between them (some recognisers give every word its whole line's box): each is given its
+// share of that box along the line, by its length and a space after it, so that the words keep their order and
+// the gaps between them. Words in a row whose boxes overlap by more than half the narrower one, across and
+// along, share a box.
+static void spreadSharedBoxes(std::vector<lp_ocr_sink::Word>& w) {
+    auto span = [](const double* q, int axis, double& lo, double& hi) {
+        lo = std::min({q[axis], q[2 + axis], q[4 + axis], q[6 + axis]});
+        hi = std::max({q[axis], q[2 + axis], q[4 + axis], q[6 + axis]});
+    };
+    auto shared = [&](const double* a, const double* b) {
+        for (int axis = 0; axis < 2; ++axis) {
+            double a0, a1, b0, b1;
+            span(a, axis, a0, a1);
+            span(b, axis, b0, b1);
+            const double over = std::min(a1, b1) - std::max(a0, b0), narrow = std::min(a1 - a0, b1 - b0);
+            if (!(narrow > 0 && over > 0.5 * narrow)) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < w.size();) {
+        size_t j = i + 1;
+        while (j < w.size() && shared(w[i].q, w[j].q)) ++j;
+        if (j - i > 1) {
+            double tl[2], tr[2], br[2], bl[2];  // the group's box: the first word's
+            const double* q = w[i].q;
+            tl[0] = q[0], tl[1] = q[1], tr[0] = q[2], tr[1] = q[3], br[0] = q[4], br[1] = q[5], bl[0] = q[6], bl[1] = q[7];
+            double total = 0;
+            for (size_t k = i; k < j; ++k) total += double(utf16Of(w[k].text).size()) + (k + 1 < j ? 1.0 : 0.0);
+            double at = 0;
+            for (size_t k = i; k < j; ++k) {
+                const double len = double(utf16Of(w[k].text).size());
+                const double t0 = total > 0 ? at / total : 0, t1 = total > 0 ? (at + len) / total : 1;
+                at += len + 1;
+                auto lerp = [](const double* a, const double* b, double t, double* out) {
+                    out[0] = a[0] + (b[0] - a[0]) * t, out[1] = a[1] + (b[1] - a[1]) * t;
+                };
+                double* r = w[k].q;
+                lerp(tl, tr, t0, r + 0), lerp(tl, tr, t1, r + 2), lerp(bl, br, t1, r + 4), lerp(bl, br, t0, r + 6);
+            }
+        }
+        i = j;
+    }
+}
+
 lp_status lp_document_ocr(lp_document* d, int first, int count, const lp_ocr_provider* prov, const lp_ocr_options* o,
                           int* done) {
     lp_ocr_options def;
@@ -9932,6 +9976,7 @@ lp_status lp_document_ocr(lp_document* d, int first, int count, const lp_ocr_pro
         px.clear();
         px.shrink_to_fit();
         std::vector<OcrPlaced> placed;
+        spreadSharedBoxes(sink.words);
         for (const lp_ocr_sink::Word& sw : sink.words) {
             if (sw.confidence >= 0 && sw.confidence < o->min_confidence) continue;
             OcrPlaced p;

@@ -1436,7 +1436,9 @@ private:
                 const DashPattern& dp = pd_.dashes[p.dash - 1];
                 float period = 0;
                 for (float l : dp.len) period += l;
-                if (period * sc >= 2.f * vpx_) {  // dashes visible: generate them in device space
+                // dashes visible: generate them in device space (a period of 2 px computed from units and the scale
+                // may come out a rounding error short of it)
+                if (period * sc >= 2.f * vpx_ * (1.f - 1e-4f)) {
                     dashDev_.resize(dp.len.size());
                     for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
                     dash = &dashDev_;

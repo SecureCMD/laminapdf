@@ -1620,7 +1620,7 @@ public sealed class PdfDocument : IDisposable
         LeyendaException.Check(Native.lp_document_sign_check(Handle, ref c));
         static int? Index(int i) => i < 0 ? null : i;
         return new LeyendaPdf.SigningCheck(c.certified == 0 ? null : (Certification)c.certified, c.may_sign != 0, c.may_certify != 0,
-                                c.signed_count, c.digest_mismatches, Index(c.first_digest_mismatch), c.unchecked,
+                                c.signed_count, c.digest_mismatches, Index(c.first_digest_mismatch), c.@unchecked,
                                 c.not_allowed, Index(c.first_not_allowed), c.content_changed, Index(c.first_content_changed),
                                 c.uncovered, Index(c.first_uncovered))
         {

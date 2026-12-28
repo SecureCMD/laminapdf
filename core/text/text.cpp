@@ -1002,20 +1002,69 @@ bool TextPage::search(const std::u32string& query, const SearchOptions& o, size_
             map.push_back(uint32_t(i));
         }
     }
-    size_t k = size_t(std::lower_bound(map.begin(), map.end(), uint32_t(std::min<size_t>(start, UINT32_MAX))) - map.begin());
-    while (k < t.size()) {
-        size_t f = t.find(q, k);
-        if (f == std::u32string::npos) return false;
-        size_t e = f + q.size();
-        bool ok = !o.wholeWord || ((f == 0 || !isWordChar(t[f - 1])) && (e >= t.size() || !isWordChar(t[e])));
-        if (ok) {
-            matchFrom = map[f];
-            matchCount = map[e - 1] - map[f] + 1;
-            return true;
+    // The first match in a normalised text at or after 'start': its first and last characters' indices.
+    auto first = [&](const std::u32string& text, const std::vector<uint32_t>& at, size_t& a, size_t& b) {
+        size_t k = size_t(std::lower_bound(at.begin(), at.end(), uint32_t(std::min<size_t>(start, UINT32_MAX))) - at.begin());
+        while (k < text.size()) {
+            const size_t f = text.find(q, k);
+            if (f == std::u32string::npos) return false;
+            const size_t e = f + q.size();
+            if (!o.wholeWord || ((f == 0 || !isWordChar(text[f - 1])) && (e >= text.size() || !isWordChar(text[e])))) {
+                a = at[f];
+                b = at[e - 1];
+                return true;
+            }
+            k = f + 1;
         }
-        k = f + 1;
+        return false;
+    };
+    size_t a = 0, b = 0;
+    bool found = first(t, map, a, b);
+    // Letter-spaced words ("A N E X O": three or more one-letter words in a row on a line) also match without
+    // their spaces.
+    auto single = [&](size_t i) {
+        return i < t.size() && isWordChar(t[i]) && (i == 0 || !isWordChar(t[i - 1])) &&
+               (i + 1 == t.size() || !isWordChar(t[i + 1]));
+    };
+    std::u32string joined;
+    std::vector<uint32_t> joinedMap;
+    bool any = false;
+    for (size_t i = 0; i < t.size();) {
+        size_t letters = 0, j = i;
+        while (single(j)) {
+            ++letters;
+            if (j + 2 < t.size() && t[j + 1] == ' ' && single(j + 2) && chars_[map[j]].line == chars_[map[j + 2]].line) j += 2;
+            else break;
+        }
+        if (letters >= 3) {
+            if (!any) {
+                joined.assign(t.begin(), t.begin() + ptrdiff_t(i));
+                joinedMap.assign(map.begin(), map.begin() + ptrdiff_t(i));
+                any = true;
+            }
+            for (size_t m = i; m <= j; m += 2) {
+                joined.push_back(t[m]);
+                joinedMap.push_back(map[m]);
+            }
+            i = j + 1;
+            continue;
+        }
+        if (any) {
+            joined.push_back(t[i]);
+            joinedMap.push_back(map[i]);
+        }
+        ++i;
     }
-    return false;
+    size_t ja = 0, jb = 0;
+    if (any && first(joined, joinedMap, ja, jb) && (!found || ja < a || (ja == a && jb < b))) {
+        a = ja;
+        b = jb;
+        found = true;
+    }
+    if (!found) return false;
+    matchFrom = a;
+    matchCount = b - a + 1;
+    return true;
 }
 
 }  // namespace leyenda

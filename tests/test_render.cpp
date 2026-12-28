@@ -1511,6 +1511,34 @@ TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     }
 }
 
+TEST_CASE("render: a patch drawn over thousands of thin patches is not lost") {
+    // 7,000 strips of 0.4 x 100 units sweep the page seven times; one more patch on top covers the middle. Each
+    // strip needs few steps across it: tessellated as finely as its length every way, they would use up the
+    // vertices of the mesh and leave out the last patch.
+    std::string d;
+    auto patch = [&](double x, double y, double w, double h, int r, int g, int b) {
+        static const int t[12][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3},
+                                     {3, 3}, {3, 2}, {3, 1}, {3, 0}, {2, 0}, {1, 0}};
+        d += char(0);
+        for (const auto& q : t) {
+            const unsigned px = unsigned(std::lround((x + w * q[0] / 3) / 100 * 65535));
+            const unsigned py = unsigned(std::lround((y + h * q[1] / 3) / 100 * 65535));
+            d += char(px >> 8); d += char(px & 255); d += char(py >> 8); d += char(py & 255);
+        }
+        for (int k = 0; k < 4; ++k) { d += char(r); d += char(g); d += char(b); }
+    };
+    const int n = 1000;
+    for (int i = 0; i < 7 * n; ++i) patch(100.0 * (i % n) / n, 0, 0.4, 100, 0, 200, 0);
+    patch(30, 30, 40, 40, 220, 20, 60);
+    const std::string sh = streamObj("/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 "
+                                     "/BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /Filter /FlateDecode",
+                                     zlibCompress(d));
+    Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {sh}));
+    CHECK(r.pd.dropped == 0);
+    CHECK(near(r.at(50, 50), 220, 20, 60, 4));
+    CHECK(near(r.at(10, 50), 0, 200, 0, 4));
+}
+
 TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh stored plain") {
     // 12-bit coordinates and 4-bit colours: vertices (and rows) do not fall on byte boundaries, so the window
     // over the inflated data is moved on in the middle of them. About 5 MB of mesh data, noisy colours so that

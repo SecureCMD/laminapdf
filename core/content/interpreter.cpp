@@ -1817,31 +1817,67 @@ private:
 
     template <class P, class E>
     void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, E& emit, Shading& S) {
-        // grid density from the control polygon's extent (DL units after the shading matrix)
+        // grid density from the control polygon's extent (DL units after the shading matrix), the same for every
+        // patch of a size so that neighbours meet; across a patch too narrow to need more than the fewest steps, it
+        // takes those (a long thin patch tessellated as finely as its length would use up the mesh's vertices)
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
-        double ext = std::max(x1 - x0, y1 - y0) * S.m.scale();
-        int N = std::clamp(int(std::sqrt(std::max(0.0, ext)) * 1.5), 2, 24);
+        const double sc = S.m.scale();
+        auto steps = [](double ext) { return std::clamp(int(std::sqrt(std::max(0.0, ext)) * 1.5), 2, 24); };
+        const int N = steps(std::max(x1 - x0, y1 - y0) * sc);
+        double lenU = 0, lenV = 0;
+        for (int k = 0; k < 4; ++k) {
+            float ux0 = 1e30f, uy0 = 1e30f, ux1 = -1e30f, uy1 = -1e30f, vx0 = 1e30f, vy0 = 1e30f, vx1 = -1e30f, vy1 = -1e30f;
+            for (int a = 0; a < 4; ++a) {
+                const P& u = pt[a][k];
+                const P& v = pt[k][a];
+                ux0 = std::min(ux0, u.x); ux1 = std::max(ux1, u.x); uy0 = std::min(uy0, u.y); uy1 = std::max(uy1, u.y);
+                vx0 = std::min(vx0, v.x); vx1 = std::max(vx1, v.x); vy0 = std::min(vy0, v.y); vy1 = std::max(vy1, v.y);
+            }
+            lenU = std::max(lenU, double(std::max(ux1 - ux0, uy1 - uy0)));
+            lenV = std::max(lenV, double(std::max(vx1 - vx0, vy1 - vy0)));
+        }
+        int NU = steps(lenU * sc) == 2 ? 2 : N;
+        int NV = steps(lenV * sc) == 2 ? 2 : N;
+        // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
+        // two triangles.
+        {
+            const double tol = 1e-5 * std::max({lenU, lenV, 1e-30});
+            bool affine = true;
+            for (int a = 0; a < 4 && affine; ++a)
+                for (int b = 0; b < 4 && affine; ++b) {
+                    const double ex = pt[0][0].x + (pt[3][0].x - pt[0][0].x) * a / 3.0 + (pt[0][3].x - pt[0][0].x) * b / 3.0;
+                    const double ey = pt[0][0].y + (pt[3][0].y - pt[0][0].y) * a / 3.0 + (pt[0][3].y - pt[0][0].y) * b / 3.0;
+                    affine = std::abs(ex - pt[a][b].x) <= tol && std::abs(ey - pt[a][b].y) <= tol;
+                }
+            if (affine && std::abs(double(pt[3][3].x) - (pt[3][0].x + pt[0][3].x - pt[0][0].x)) <= tol &&
+                std::abs(double(pt[3][3].y) - (pt[3][0].y + pt[0][3].y - pt[0][0].y)) <= tol) {
+                bool linear = true;
+                for (int k = 0; k < nc && linear; ++k)
+                    linear = col[0][k] + col[2][k] == col[1][k] + col[3][k];
+                if (linear) NU = NV = 1;
+            }
+        }
         auto bern = [](float t, float* b) { float u = 1 - t; b[0] = u * u * u; b[1] = 3 * u * u * t; b[2] = 3 * u * t * t; b[3] = t * t * t; };
         using V = MeshV;
-        std::vector<V> g(size_t((N + 1) * (N + 1)));
-        for (int j = 0; j <= N; ++j)
-            for (int i = 0; i <= N; ++i) {
-                float u = float(i) / N, v = float(j) / N, bu[4], bv[4];
+        std::vector<V> g(size_t((NU + 1) * (NV + 1)));
+        for (int j = 0; j <= NV; ++j)
+            for (int i = 0; i <= NU; ++i) {
+                float u = float(i) / NU, v = float(j) / NV, bu[4], bv[4];
                 bern(u, bu); bern(v, bv);
-                V& o = g[size_t(j * (N + 1) + i)];
+                V& o = g[size_t(j * (NU + 1) + i)];
                 o.x = o.y = 0;
                 for (int a = 0; a < 4; ++a)
                     for (int b = 0; b < 4; ++b) { o.x += pt[a][b].x * bu[a] * bv[b]; o.y += pt[a][b].y * bu[a] * bv[b]; }
                 for (int k = 0; k < nc; ++k)  // bilinear in (u, v): c00 at (0,0), c03 (0,1), c33 (1,1), c30 (1,0)
                     o.c[k] = (1 - u) * (1 - v) * col[0][k] + (1 - u) * v * col[1][k] + u * v * col[2][k] + u * (1 - v) * col[3][k];
             }
-        for (int j = 0; j < N; ++j)
-            for (int i = 0; i < N; ++i) {
-                const V& a = g[size_t(j * (N + 1) + i)];
-                const V& b = g[size_t(j * (N + 1) + i + 1)];
-                const V& c2 = g[size_t((j + 1) * (N + 1) + i)];
-                const V& d2 = g[size_t((j + 1) * (N + 1) + i + 1)];
+        for (int j = 0; j < NV; ++j)
+            for (int i = 0; i < NU; ++i) {
+                const V& a = g[size_t(j * (NU + 1) + i)];
+                const V& b = g[size_t(j * (NU + 1) + i + 1)];
+                const V& c2 = g[size_t((j + 1) * (NU + 1) + i)];
+                const V& d2 = g[size_t((j + 1) * (NU + 1) + i + 1)];
                 emit(a); emit(b); emit(c2);
                 emit(b); emit(d2); emit(c2);
             }

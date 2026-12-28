@@ -1680,6 +1680,31 @@ TEST_CASE("render: hairlines side by side in one path add up as their areas do")
     CHECK(R(one.at(50, 50)) < 245);
 }
 
+TEST_CASE("render: dashes of a pixel with gaps of a pixel stay visible when units do not divide pixels exactly") {
+    // 14.4 units over 992 px: a dash and a gap of one pixel each, written in units, make a period that the scale
+    // turns into 2 px give or take a rounding error. It is drawn dash by dash, not as a solid line at half tone.
+    const double u = 14.4 / 992;
+    char content[160];
+    std::snprintf(content, sizeof content, "0 g %.6f w [%.9f %.9f] 0 d 1 50 m 13 50 l S", 5 * u, u, u);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 14.4 100] /Contents 4 0 R >>");
+    b.add(streamObj("", content));
+    RenderSetup rs;
+    rs.width = 992;
+    const Rendered r = render(b.build(), rs);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    const int y = int(std::lround((100 - 50) / u));
+    int lo = 255, hi = 0;
+    for (int x = 100; x < 140; ++x) {
+        lo = std::min(lo, G(r.at(x, y)));
+        hi = std::max(hi, G(r.at(x, y)));
+    }
+    CHECK_MSG(hi - lo > 150, "darkest " + std::to_string(lo) + ", lightest " + std::to_string(hi));
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

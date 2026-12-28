@@ -200,6 +200,12 @@ int main(void) {
     CHECK(lp_document_page_box(doc, 1, &box) == LP_OK);
     CHECK(box.rotate == 90 && box.x1 == 200 && box.y1 == 100);
     CHECK(lp_fit_height(&box, 100) == 200); /* rotated: 100 wide, 200 tall */
+    {
+        double fm[6];
+        lp_fit_matrix_size(&box, 101, 199, fm); /* each side on its own: (200, 0) lands on (101, 199) */
+        CHECK(fm[1] * 200 + fm[3] * 0 + fm[5] == 199.0 && fm[0] * 200 + fm[2] * 0 + fm[4] == 0.0);
+        CHECK(fm[2] * 100 + fm[4] == 101.0);
+    }
     CHECK(lp_document_page_box(doc, 0, &box) == LP_OK);
     CHECK(box.rotate == 0 && lp_fit_height(&box, 200) == 100);
 

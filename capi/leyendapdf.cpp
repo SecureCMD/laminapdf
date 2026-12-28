@@ -1735,6 +1735,24 @@ void lp_fit_matrix(const lp_page_box* b, int width, double zoom, double m[6]) {
     m[0] = v.a, m[1] = v.b, m[2] = v.c, m[3] = v.d, m[4] = v.e, m[5] = v.f;
 }
 
+void lp_fit_matrix_size(const lp_page_box* b, int width, int height, double m[6]) {
+    if (!b || !m || width <= 0 || height <= 0) return;
+    const double x0 = std::min(b->x0, b->x1), x1 = std::max(b->x0, b->x1);
+    const double y0 = std::min(b->y0, b->y1), y1 = std::max(b->y0, b->y1);
+    const double pw = std::max(1e-9, x1 - x0), ph = std::max(1e-9, y1 - y0);
+    const int rot = ((b->rotate % 360) + 360) % 360;
+    const bool side = rot == 90 || rot == 270;
+    const double sx = width / (side ? ph : pw), sy = height / (side ? pw : ph);
+    double v[6];
+    switch (rot) {
+        case 90: v[0] = 0, v[1] = sy, v[2] = sx, v[3] = 0, v[4] = -y0 * sx, v[5] = -x0 * sy; break;
+        case 180: v[0] = -sx, v[1] = 0, v[2] = 0, v[3] = sy, v[4] = x1 * sx, v[5] = -y0 * sy; break;
+        case 270: v[0] = 0, v[1] = -sy, v[2] = -sx, v[3] = 0, v[4] = y1 * sx, v[5] = x1 * sy; break;
+        default: v[0] = sx, v[1] = 0, v[2] = 0, v[3] = -sy, v[4] = -x0 * sx, v[5] = y1 * sy; break;
+    }
+    std::memcpy(m, v, sizeof v);
+}
+
 int lp_region_matrix(const lp_page_box* b, double x0, double y0, double x1, double y1, int width, double m[6]) {
     if (!b || !m || width <= 0) return 0;
     if (x0 > x1) std::swap(x0, x1);

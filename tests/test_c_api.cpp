@@ -43,6 +43,57 @@ std::vector<uint32_t> render(const lp_page* page, int w, int h, const double m[6
 
 }  // namespace
 
+TEST_CASE("c api: a page fills a bitmap of a given size exactly") {
+    // 150 x 14400 units: 992 px tall makes 10.33 px wide, rounded to 10; the height must stay 992.
+    for (const int rot : {0, 90, 180, 270}) {
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 150 14400] /Rotate " + std::to_string(rot) +
+               " /Contents 4 0 R >>");
+        pb.add(streamObj("", "0 0 1 rg 0 0 150 14400 re f 1 0 0 rg 0 0 150 300 re f"));
+        const std::string pdf = pb.build();
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        if (!page) return;
+        lp_page_box box;
+        lp_page_box_init(&box);
+        lp_page_get_box(page, &box);
+        const bool side = rot == 90 || rot == 270;
+        const int w = side ? 992 : 10, h = side ? 10 : 992;
+        double m[6];
+        lp_fit_matrix_size(&box, w, h, m);
+        // the box's corners land on the bitmap's
+        double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9};
+        for (double x : {0.0, 150.0})
+            for (double y : {0.0, 14400.0}) {
+                const double u = m[0] * x + m[2] * y + m[4], v = m[1] * x + m[3] * y + m[5];
+                lo[0] = std::min(lo[0], u), hi[0] = std::max(hi[0], u), lo[1] = std::min(lo[1], v), hi[1] = std::max(hi[1], v);
+            }
+        CHECK_MSG(std::fabs(lo[0]) < 1e-6 && std::fabs(lo[1]) < 1e-6, std::to_string(rot));
+        CHECK_MSG(std::fabs(hi[0] - w) < 1e-6 && std::fabs(hi[1] - h) < 1e-6, std::to_string(rot));
+        // every pixel is the page's; the red strip at its foot is where the page's rotation puts it
+        const std::vector<uint32_t> px = render(page, w, h, m, 1);
+        CHECK(px.size() == size_t(w) * size_t(h));
+        if (px.size() != size_t(w) * size_t(h)) return;
+        size_t white = 0;
+        for (uint32_t c : px) white += (c & 0xffffff) == 0xffffff;
+        CHECK_MSG(white == 0, std::to_string(rot));
+        const int fx = rot == 90 ? 0 : rot == 270 ? w - 1 : w / 2, fy = rot == 0 ? h - 1 : rot == 180 ? 0 : h / 2;
+        CHECK_MSG((px[size_t(fy) * size_t(w) + size_t(fx)] & 0xffffff) == 0x0000ff, std::to_string(rot));  // RGBA8: red first
+        lp_page_close(page);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+    }
+    double m[6] = {1, 2, 3, 4, 5, 6};
+    lp_fit_matrix_size(nullptr, 10, 10, m);
+    CHECK(m[0] == 1);  // untouched on bad arguments
+}
+
 TEST_CASE("c api: passwords") {
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);

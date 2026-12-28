@@ -511,6 +511,10 @@ LP_API void lp_render_params_init(lp_render_params* params);
    centre (zoom <= 1: no magnification). The bitmap height for it is lp_fit_height(box, width_px). */
 LP_API void lp_fit_matrix(const lp_page_box* box, int width_px, double zoom, double out_matrix[6]);
 LP_API int lp_fit_height(const lp_page_box* box, int width_px);
+/* The matrix that fills a bitmap of width_px x height_px exactly with the page's rotated box: each side
+   scaled on its own, so a size rounded from the page's proportions keeps them within a pixel on both sides
+   (lp_fit_matrix scales by the width alone, and the height follows it). */
+LP_API void lp_fit_matrix_size(const lp_page_box* box, int width_px, int height_px, double out_matrix[6]);
 /* The matrix that draws the region x0,y0-x1,y1 (page units) of a page width_px pixels wide, with the page's
    rotation. Returns the bitmap height for it; 0 for an empty region. */
 LP_API int lp_region_matrix(const lp_page_box* box, double x0, double y0, double x1, double y1, int width_px,

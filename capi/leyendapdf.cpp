@@ -65,7 +65,9 @@
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/x509.h"
+#include "sign/appearance.h"
 #include "sign/certinfo.h"
+#include "font/subset.h"
 #include "syntax/crypto.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
@@ -6341,17 +6343,20 @@ struct lp_sign_session {
     std::vector<der::Bytes> chain;
     der::Bytes signature;       // the CMS, once the signature value is set
     // For a document to stand for the file written: where each object of the update starts in it (but the
-    // cross-reference stream), its newest cross-reference section, and the page of the field's widget.
+    // cross-reference stream), its newest cross-reference section, the pages of the field's widgets, and
+    // whether the update changes the page tree (a page appended).
     std::vector<std::pair<uint32_t, uint64_t>> objects;
     uint64_t xref = 0;
     bool xrefStream = false;
-    int page = -1;
+    std::vector<int> pages;
+    bool pageTree = false;
 };
 
 extern "C++" {
 namespace {
 
 constexpr int64_t kRangePlaceholder = 9999999999;  // as wide as any offset written in its place
+constexpr size_t kMaxSignPages = 16384;            // pages with a widget of one signature
 constexpr char kSessionMagic[8] = {'L', 'P', 'S', 'I', 'G', 'N', 1, '\n'};
 
 bool signDigest(int v, crypto::Hash::Algorithm& a) {
@@ -6445,7 +6450,9 @@ std::string serialise(const lp_sign_session& s) {
     putBlob(o, s.signature.data(), s.signature.size());
     putU64(o, s.xref);
     putU64(o, s.xrefStream);
-    putU64(o, uint64_t(int64_t(s.page)));
+    putU64(o, s.pages.size());
+    for (int p : s.pages) putU64(o, uint64_t(p));
+    putU64(o, s.pageTree);
     putU64(o, s.objects.size());
     for (const auto& [num, at] : s.objects) {
         putU64(o, num);
@@ -6476,8 +6483,189 @@ lp_status checkedCertificate(const void* p, size_t n, der::Bytes& out) {
 
 // The signature dictionary, the field (a new widget on 'page', or the existing one given /V) and the form,
 // set in the document. Called with the edit lock held, in an edit step that is rolled back.
+Obj stampImage(Document& doc, const lp_image_stamp& st, const char*& err);
+
+// What a visible signature shows.
+struct SignLook {
+    std::string text;                 // the template expanded
+    const ttf::Face* face = nullptr;  // the font, embedded as a subset; null: Helvetica
+    std::vector<int> pages;           // the new field's widgets; empty: o->page
+    bool newPage = false;             // a blank page appended for the widget
+};
+
+// The font of the appearances: a Type0 font over the subset of 'face' (Identity-H, glyph ids as codes) with the
+// widths and characters of the glyphs used, or Helvetica.
+Obj appearanceFont(Document& doc, const ttf::Face* face, const std::map<uint16_t, char32_t>& used) {
+    std::pmr::memory_resource* mr = doc.arena();
+    auto put = [&](Obj o) {
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, o);
+        return makeRef(n, 0);
+    };
+    auto stream = [&](Dict* dict, const std::string& data, bool flate) {
+        std::string bytes = data;
+        if (flate) {
+            uLongf zn = compressBound(uLong(data.size()));
+            std::string z(zn, '\0');
+            if (compress2(reinterpret_cast<Bytef*>(z.data()), &zn, reinterpret_cast<const Bytef*>(data.data()),
+                          uLong(data.size()), 6) == Z_OK) {
+                z.resize(zn);
+                bytes = z;
+                dictSet(*dict, "Filter", makeName("FlateDecode", mr));
+            }
+        }
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(bytes.size(), 1), 1));
+        std::memcpy(b, bytes.data(), bytes.size());
+        return put(makeStream(dict, b, bytes.size(), mr));
+    };
+    Dict* font = newDict(mr);
+    dictSet(*font, "Type", makeName("Font", mr));
+    if (!face) {
+        dictSet(*font, "Subtype", makeName("Type1", mr));
+        dictSet(*font, "BaseFont", makeName("Helvetica", mr));
+        dictSet(*font, "Encoding", makeName("WinAnsiEncoding", mr));
+        return put(makeDict(font));
+    }
+    std::set<uint16_t> glyphs;
+    uint32_t h = 2166136261u;
+    for (const auto& [g, ch] : used) glyphs.insert(g), h = (h ^ g) * 16777619u;
+    std::string tag;
+    for (int i = 0; i < 6; ++i) tag += char('A' + (h >> (i * 5)) % 26);
+    const std::string base = tag + "+" + (face->postScriptName.empty() ? std::string("Font") : face->postScriptName);
+    const double k = 1000.0 / face->unitsPerEm;
+    Dict* ff = newDict(mr);
+    const std::string program = ttf::subset(*face, glyphs);
+    dictSet(*ff, "Length1", makeInt(int64_t(program.size())));
+    const Obj file = stream(ff, program, true);
+    Dict* fd = newDict(mr);
+    dictSet(*fd, "Type", makeName("FontDescriptor", mr));
+    dictSet(*fd, "FontName", makeName(base, mr));
+    dictSet(*fd, "Flags", makeInt(32));
+    dictSet(*fd, "FontBBox", numArray({face->xMin * k, face->yMin * k, face->xMax * k, face->yMax * k}, mr));
+    dictSet(*fd, "ItalicAngle", makeReal(face->italicAngle));
+    dictSet(*fd, "Ascent", makeReal(face->ascent * k));
+    dictSet(*fd, "Descent", makeReal(face->descent * k));
+    dictSet(*fd, "CapHeight", makeReal(face->capHeight * k));
+    dictSet(*fd, "StemV", makeInt(80));
+    dictSet(*fd, "FontFile2", file);
+    Array* w = newArray(mr);
+    for (uint16_t g : glyphs) {
+        Array* one = newArray(mr);
+        one->v.push_back(makeReal(std::round(face->advance(g) * k)));
+        w->v.push_back(makeInt(g));
+        w->v.push_back(makeArray(one));
+    }
+    Dict* info = newDict(mr);
+    dictSet(*info, "Registry", makeString("Adobe", mr));
+    dictSet(*info, "Ordering", makeString("Identity", mr));
+    dictSet(*info, "Supplement", makeInt(0));
+    Dict* cid = newDict(mr);
+    dictSet(*cid, "Type", makeName("Font", mr));
+    dictSet(*cid, "Subtype", makeName("CIDFontType2", mr));
+    dictSet(*cid, "BaseFont", makeName(base, mr));
+    dictSet(*cid, "CIDSystemInfo", makeDict(info));
+    dictSet(*cid, "FontDescriptor", put(makeDict(fd)));
+    dictSet(*cid, "W", makeArray(w));
+    dictSet(*cid, "CIDToGIDMap", makeName("Identity", mr));
+    // the characters of the glyphs, for copying and searching
+    std::string cmap =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) "
+        "/Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+    std::vector<std::pair<uint16_t, char32_t>> pairs(used.begin(), used.end());
+    for (size_t i = 0; i < pairs.size(); i += 100) {
+        const size_t n = std::min<size_t>(100, pairs.size() - i);
+        cmap += std::to_string(n) + " beginbfchar\n";
+        for (size_t j = i; j < i + n; ++j) {
+            char b[32];
+            const char32_t u = pairs[j].second;
+            if (u >= 0x10000)
+                std::snprintf(b, sizeof b, "<%04X> <%04X%04X>\n", pairs[j].first, unsigned(0xD800 + ((u - 0x10000) >> 10)),
+                              unsigned(0xDC00 + ((u - 0x10000) & 0x3ff)));
+            else
+                std::snprintf(b, sizeof b, "<%04X> <%04X>\n", pairs[j].first, unsigned(u));
+            cmap += b;
+        }
+        cmap += "endbfchar\n";
+    }
+    cmap += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+    Array* desc = newArray(mr);
+    desc->v.push_back(put(makeDict(cid)));
+    dictSet(*font, "Subtype", makeName("Type0", mr));
+    dictSet(*font, "BaseFont", makeName(base, mr));
+    dictSet(*font, "Encoding", makeName("Identity-H", mr));
+    dictSet(*font, "DescendantFonts", makeArray(desc));
+    dictSet(*font, "ToUnicode", stream(newDict(mr), cmap, true));
+    return put(makeDict(font));
+}
+
+// The appearance streams of widgets of these sizes: the image and the text fitted in each, one font for all.
+// An empty size gives an empty appearance. Null on a bad image ('err').
+std::vector<Obj> appearances(Document& doc, const lp_sign_options* o, const SignLook& look,
+                             const std::vector<std::pair<double, double>>& sizes, const char*& err) {
+    std::pmr::memory_resource* mr = doc.arena();
+    Obj image;
+    int iw = 0, ih = 0;
+    bool anyVisible = false;
+    for (const auto& [w, h] : sizes) anyVisible |= w > 0 && h > 0;
+    if (anyVisible && o->image) {
+        image = stampImage(doc, *o->image, err);
+        if (image.t == ObjType::Null) return {};
+        if (image.t == ObjType::Strm) {
+            const Obj* ow = image.s->dict->get("Width");
+            const Obj* oh = image.s->dict->get("Height");
+            iw = ow && ow->isNum() ? int(ow->num()) : 0;
+            ih = oh && oh->isNum() ? int(oh->num()) : 0;
+        }
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, image);
+        image = makeRef(n, 0);
+    }
+    float rgb[3];
+    for (int i = 0; i < 3; ++i) rgb[i] = std::isfinite(o->text_color[i]) ? std::clamp(o->text_color[i], 0.f, 1.f) : 0.f;
+    std::vector<sign::BoxText> boxes;
+    std::map<uint16_t, char32_t> used;
+    for (const auto& [w, h] : sizes) {
+        boxes.push_back(w > 0 && h > 0 ? sign::boxText(look.text, w, h, o->font_size > 0 ? o->font_size : 0, look.face,
+                                                       rgb, image.t == ObjType::Ref, iw, ih, o->rotation)
+                                       : sign::BoxText());
+        used.insert(boxes.back().used.begin(), boxes.back().used.end());
+    }
+    Obj font;
+    if (anyVisible && !look.text.empty()) font = appearanceFont(doc, look.face, used);
+    std::vector<Obj> out;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto [w, h] = sizes[i];
+        Dict* res = newDict(mr);
+        if (font.t == ObjType::Ref) {
+            Dict* fonts = newDict(mr);
+            dictSet(*fonts, "F1", font);
+            dictSet(*res, "Font", makeDict(fonts));
+        }
+        if (image.t == ObjType::Ref) {
+            Dict* xo = newDict(mr);
+            dictSet(*xo, "Im", image);
+            dictSet(*res, "XObject", makeDict(xo));
+        }
+        Dict* ap = newDict(mr);
+        dictSet(*ap, "Type", makeName("XObject", mr));
+        dictSet(*ap, "Subtype", makeName("Form", mr));
+        dictSet(*ap, "BBox", numArray({0, 0, w, h}, mr));
+        dictSet(*ap, "Resources", makeDict(res));
+        const std::string& content = boxes[i].content;
+        auto* b = static_cast<uint8_t*>(mr->allocate(std::max<size_t>(content.size(), 1), 1));
+        std::memcpy(b, content.data(), content.size());
+        const uint32_t n = doc.newObjectNumber();
+        doc.setObject(n, makeStream(ap, b, w > 0 && h > 0 ? content.size() : 0, mr));
+        Dict* apd = newDict(mr);
+        dictSet(*apd, "N", makeRef(n, 0));
+        out.push_back(makeDict(apd));
+    }
+    return out;
+}
+
 lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* target, const std::string& name,
-                   RefId pageRef, size_t reserve, const std::string& when, uint32_t& sigNum) {
+                   RefId pageRef, size_t reserve, const std::string& when, const SignLook& look, uint32_t& sigNum) {
     Document& doc = *d->doc;
     std::pmr::memory_resource* mr = doc.arena();
     const Obj* rootRef = doc.trailer().t == ObjType::Dct ? doc.trailer().d->get("Root") : nullptr;
@@ -6514,46 +6702,113 @@ lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* ta
     sigNum = doc.newObjectNumber();
     doc.setObject(sigNum, makeDict(sig));
     Obj field;
+    const char* err = "the image could not be stored";
     if (target) {
         const Dict* old = doc.dictOf(target->ref);
         if (!old) return fail(LP_ERR_FORMAT, "field not found");
         Dict* fd = newDict(mr);
         fd->v.assign(old->v.begin(), old->v.end());
         dictSet(*fd, "V", makeRef(sigNum, 0));
+        // the field's widgets show the signature
+        std::vector<std::pair<double, double>> sizes;
+        std::vector<const FormField::Widget*> shown;
+        for (const FormField::Widget& w : target->widgets) {
+            const double ww = std::fabs(w.rect[2] - w.rect[0]), wh = std::fabs(w.rect[3] - w.rect[1]);
+            if (w.ref.t != ObjType::Ref || ww <= 0 || wh <= 0 || ww > 14400 || wh > 14400) continue;
+            sizes.emplace_back(ww, wh);
+            shown.push_back(&w);
+        }
+        const std::vector<Obj> aps = appearances(doc, o, look, sizes, err);
+        if (aps.size() != sizes.size()) return fail(LP_ERR_ARGUMENT, err);
+        for (size_t i = 0; i < shown.size(); ++i) {
+            if (shown[i]->ref.ref.num == target->ref.ref.num) {
+                dictSet(*fd, "AP", aps[i]);
+                continue;
+            }
+            const Dict* wd = doc.dictOf(shown[i]->ref);
+            if (!wd) continue;
+            Dict* nw = newDict(mr);
+            nw->v.assign(wd->v.begin(), wd->v.end());
+            dictSet(*nw, "AP", aps[i]);
+            doc.setObject(shown[i]->ref.ref.num, makeDict(nw));
+        }
         doc.setObject(target->ref.ref.num, makeDict(fd));
     } else {
-        const Dict* pd = doc.dictOf(makeRef(pageRef.num, pageRef.gen));
-        if (!pd) return fail(LP_ERR_FORMAT, "page not found");
+        // the widgets' pages: a page appended, a list, or the one page
+        std::vector<int> pages = look.pages;
+        if (look.newPage) {
+            const size_t count = doc.pageCount();
+            NewPage np;
+            double box[4];
+            int rotate = 0;
+            if (count && doc.pageBox(count - 1, box, rotate)) {
+                double w = std::fabs(box[2] - box[0]), h = std::fabs(box[3] - box[1]);
+                if (rotate % 180) std::swap(w, h);  // as the page shows
+                if (w >= 3 && w <= 14400 && h >= 3 && h <= 14400) np.width = w, np.height = h;
+            }
+            ArrangeResult res;
+            std::string why;
+            if (!insertBlankPages(doc, int(count), 1, np, res, why)) return fail(LP_ERR_UNSUPPORTED, why.c_str());
+            pages = {int(count)};
+        }
+        std::vector<RefId> refs;
+        if (pages.empty()) {
+            refs.push_back(pageRef);
+        } else {
+            for (int p : pages) {
+                RefId r;
+                if (p < 0 || size_t(p) >= doc.pageCount() || !doc.pageRef(size_t(p), r))
+                    return fail(LP_ERR_ARGUMENT, "page index out of range");
+                refs.push_back(r);
+            }
+        }
         const bool visible = o->rect[0] != o->rect[2] && o->rect[1] != o->rect[3];
         const double x0 = visible ? std::min(o->rect[0], o->rect[2]) : 0, y0 = visible ? std::min(o->rect[1], o->rect[3]) : 0;
         const double x1 = visible ? std::max(o->rect[0], o->rect[2]) : 0, y1 = visible ? std::max(o->rect[1], o->rect[3]) : 0;
-        // An empty appearance for now: a widget without one is not allowed in PDF/A and PDF 2.0.
-        Dict* apd = newDict(mr);
-        dictSet(*apd, "Type", makeName("XObject", mr));
-        dictSet(*apd, "Subtype", makeName("Form", mr));
-        dictSet(*apd, "BBox", numArray({0, 0, x1 - x0, y1 - y0}, mr));
-        dictSet(*apd, "Resources", makeDict(newDict(mr)));
-        const uint32_t apNum = doc.newObjectNumber();
-        doc.setObject(apNum, makeStream(apd, nullptr, 0, mr));
-        Dict* ap = newDict(mr);
-        dictSet(*ap, "N", makeRef(apNum, 0));
-        Dict* w = newDict(mr);
-        dictSet(*w, "Type", makeName("Annot", mr));
-        dictSet(*w, "Subtype", makeName("Widget", mr));
-        dictSet(*w, "FT", makeName("Sig", mr));
-        dictSet(*w, "T", textObj(name, mr));
-        dictSet(*w, "V", makeRef(sigNum, 0));
-        dictSet(*w, "F", makeInt(132));  // print, locked
-        dictSet(*w, "Rect", numArray({x0, y0, x1, y1}, mr));
-        dictSet(*w, "P", makeRef(pageRef.num, pageRef.gen));
-        dictSet(*w, "AP", makeDict(ap));
-        const uint32_t wn = doc.newObjectNumber();
-        doc.setObject(wn, makeDict(w));
-        field = makeRef(wn, 0);
-        uint32_t arrayNum;
-        std::vector<Obj> refs = pageAnnots(doc, pd, arrayNum);
-        refs.push_back(field);
-        setPageAnnots(doc, pageRef, pd, arrayNum, refs);
+        // the appearance: what the signature shows, or empty when invisible (a widget without one is not
+        // allowed in PDF/A and PDF 2.0)
+        const std::vector<Obj> aps = appearances(doc, o, look, {{x1 - x0, y1 - y0}}, err);
+        if (aps.size() != 1) return fail(LP_ERR_ARGUMENT, err);
+        const bool merged = refs.size() == 1;
+        uint32_t fieldNum = 0;
+        Array* kids = newArray(mr);
+        if (!merged) fieldNum = doc.newObjectNumber();
+        for (const RefId& pr : refs) {
+            Dict* w = newDict(mr);
+            dictSet(*w, "Type", makeName("Annot", mr));
+            dictSet(*w, "Subtype", makeName("Widget", mr));
+            if (merged) {
+                dictSet(*w, "FT", makeName("Sig", mr));
+                dictSet(*w, "T", textObj(name, mr));
+                dictSet(*w, "V", makeRef(sigNum, 0));
+            } else {
+                dictSet(*w, "Parent", makeRef(fieldNum, 0));
+            }
+            dictSet(*w, "F", makeInt(132));  // print, locked
+            dictSet(*w, "Rect", numArray({x0, y0, x1, y1}, mr));
+            dictSet(*w, "P", makeRef(pr.num, pr.gen));
+            dictSet(*w, "AP", aps[0]);
+            const uint32_t wn = doc.newObjectNumber();
+            doc.setObject(wn, makeDict(w));
+            kids->v.push_back(makeRef(wn, 0));
+            const Dict* pd = doc.dictOf(makeRef(pr.num, pr.gen));
+            if (!pd) return fail(LP_ERR_FORMAT, "page not found");
+            uint32_t arrayNum;
+            std::vector<Obj> annots = pageAnnots(doc, pd, arrayNum);
+            annots.push_back(makeRef(wn, 0));
+            setPageAnnots(doc, pr, pd, arrayNum, annots);
+        }
+        if (merged) {
+            field = kids->v[0];
+        } else {
+            Dict* fd = newDict(mr);
+            dictSet(*fd, "FT", makeName("Sig", mr));
+            dictSet(*fd, "T", textObj(name, mr));
+            dictSet(*fd, "V", makeRef(sigNum, 0));
+            dictSet(*fd, "Kids", makeArray(kids));
+            doc.setObject(fieldNum, makeDict(fd));
+            field = makeRef(fieldNum, 0);
+        }
         cat = doc.catalog();
     }
     // The form: lists a new field, and says that it has signatures and is only to be appended to.
@@ -6621,6 +6876,15 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     if (o->policy != LP_SIGN_POLICY_NONE && o->policy != LP_SIGN_POLICY_AGE_1_9)
         return fail(LP_ERR_ARGUMENT, "unknown signature policy");
     if (o->certify < 0 || o->certify > 3) return fail(LP_ERR_ARGUMENT, "certification level not 0 to 3");
+    if (o->rotation != 0 && o->rotation != 90 && o->rotation != 180 && o->rotation != 270)
+        return fail(LP_ERR_ARGUMENT, "rotation not 0, 90, 180 or 270");
+    if (o->page_count < -1 || size_t(std::max(o->page_count, 0)) > kMaxSignPages || (o->page_count > 0 && !o->pages))
+        return fail(LP_ERR_ARGUMENT, "bad page list");
+    if (o->utc_offset < -24 * 60 || o->utc_offset > 24 * 60) return fail(LP_ERR_ARGUMENT, "UTC offset out of range");
+    if (!std::isfinite(o->font_size) || o->font_size < 0 || o->font_size > 1000)
+        return fail(LP_ERR_ARGUMENT, "bad font size");
+    if (o->image && o->image->size < sizeof(lp_image_stamp)) return fail(LP_ERR_ARGUMENT, "uninitialised image");
+    if (o->font && (!o->font_bytes || o->font_bytes > (size_t(64) << 20))) return fail(LP_ERR_ARGUMENT, "bad font");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_sign_session>();
@@ -6677,23 +6941,78 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     } else {
         for (int n = 1; name.empty() || taken(name); ++n) name = "Signature" + std::to_string(n);
     }
+    // where the widgets go
+    SignLook look;
     RefId pref{};
-    if (!target) {
+    if (target) {
+        if (o->new_page || o->page_count) return fail(LP_ERR_ARGUMENT, "an existing field keeps its widgets' pages");
+        for (const FormField::Widget& w : target->widgets)
+            if (w.page >= 0) s->pages.push_back(w.page);
+    } else if (o->new_page) {
+        if (o->page_count) return fail(LP_ERR_ARGUMENT, "a page list and a new page together");
+        if (const uint32_t p = uint32_t(doc.permissions()); !(p & (kMayModify | kMayAssemble)))
+            return fail(LP_ERR_READ_ONLY, "the document's permissions do not allow adding a page");
+        doc.completePages();
+        look.newPage = true;
+        s->pageTree = true;
+        s->pages.push_back(int(doc.pageCount()));
+    } else {
+        doc.completePages();
+        if (o->page_count == -1)
+            for (size_t i = 0; i < doc.pageCount() && i < kMaxSignPages; ++i) look.pages.push_back(int(i));
+        else
+            look.pages.assign(o->pages, o->pages + std::max(o->page_count, 0));
+        std::vector<int> sorted = look.pages;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+            return fail(LP_ERR_ARGUMENT, "a page listed twice");
         const Dict* pd;
-        if (lp_status st = editTarget(d, o->page, pref, pd); st != LP_OK) return st;
-        s->page = o->page;
-    } else if (!target->widgets.empty()) {
-        s->page = target->widgets[0].page;
+        for (int p : look.pages)
+            if (lp_status st = editTarget(d, p, pref, pd); st != LP_OK) return st;
+        if (lp_status st = editTarget(d, look.pages.empty() ? o->page : look.pages[0], pref, pd); st != LP_OK) return st;
+        s->pages = look.pages.empty() ? std::vector<int>{o->page} : look.pages;
     }
-    const std::string when = pdfDateOf(o->time ? o->time : int64_t(std::time(nullptr)));
+    // what it shows: the template with the certificate's values, in the font given, the context's sans serif
+    // substitute, or Helvetica
+    const int64_t signTime = o->time ? o->time : int64_t(std::time(nullptr));
+    std::string fontFile;
+    ttf::Face face;
+    {
+        sign::TemplateValues tv;
+        if (auto cert = x509::parseCertificate(s->certificate.data(), s->certificate.size())) tv.cert = x509::summarize(*cert);
+        tv.reason = o->reason ? o->reason : "";
+        tv.location = o->location ? o->location : "";
+        tv.contact = o->contact_info ? o->contact_info : "";
+        tv.time = signTime;
+        tv.utcOffsetMinutes = o->utc_offset;
+        tv.maskTaxIds = o->mask_tax_ids != 0;
+        look.text = sign::expandTemplate(o->text ? o->text : "$$SUBJECTCN$$\n$$SIGNDATE$$", tv);
+        if (o->font) {
+            fontFile.assign(static_cast<const char*>(o->font), o->font_bytes);
+            if (!ttf::parse(reinterpret_cast<const uint8_t*>(fontFile.data()), fontFile.size(), face))
+                return fail(LP_ERR_ARGUMENT, "the font is not a TrueType font");
+            look.face = &face;
+        } else if (!d->ctx->fontDir.empty()) {
+            std::ifstream f(d->ctx->fontDir + "/LiberationSans-Regular.ttf", std::ios::binary);
+            fontFile.assign(std::istreambuf_iterator<char>(f), {});
+            if (ttf::parse(reinterpret_cast<const uint8_t*>(fontFile.data()), fontFile.size(), face)) look.face = &face;
+        }
+    }
+    const std::string when = pdfDateOf(signTime);
     uint32_t sigNum = 0;
     {
         std::unique_lock<std::shared_mutex> use(d->use);
         auto lk = doc.editLock();
-        EditStep step(d, {});  // not committed: the edit is taken back once the update is made
-        if (lp_status st = signEdit(d, o, target, name, pref, reserve, when, sigNum); st != LP_OK) return st;
-        if (lp_status st = buildSave(d, s->update, s->xref, s->xrefStream); st != LP_OK) return st;
-        for (uint32_t n : doc.unsavedObjects()) s->objects.emplace_back(n, 0);
+        lp_status st = LP_OK;
+        {
+            EditStep step(d, {});  // not committed: the edit is taken back once the update is made
+            st = signEdit(d, o, target, name, pref, reserve, when, look, sigNum);
+            if (st == LP_OK) st = buildSave(d, s->update, s->xref, s->xrefStream);
+            if (st == LP_OK)
+                for (uint32_t n : doc.unsavedObjects()) s->objects.emplace_back(n, 0);
+        }
+        if (look.newPage) doc.reindexPages();  // the page appended is taken back too
+        if (st != LP_OK) return st;
     }
     // Where each object starts: the first "num gen obj" at the start of a line.
     auto objectAt = [&](uint32_t num) {
@@ -6810,9 +7129,16 @@ lp_status lp_sign_session_load(const void* data, size_t size, lp_sign_session** 
     r.blob(s->signature);
     s->xref = r.u64();
     s->xrefStream = r.u64() != 0;
-    s->page = int(std::clamp<int64_t>(int64_t(r.u64()), -1, INT32_MAX));
+    const uint64_t pages = r.u64();
+    if (pages > kMaxSignPages) r.ok = false;
+    for (uint64_t i = 0; r.ok && i < pages; ++i) {
+        const uint64_t pg = r.u64();
+        if (pg > INT32_MAX) r.ok = false;
+        s->pages.push_back(int(pg));
+    }
+    s->pageTree = r.u64() != 0;
     const uint64_t objs = r.u64();
-    if (objs > 64) r.ok = false;
+    if (objs > 4 * kMaxSignPages + 64) r.ok = false;
     for (uint64_t i = 0; r.ok && i < objs; ++i) {
         const uint64_t num = r.u64(), at = r.u64();
         if (num > UINT32_MAX) r.ok = false;
@@ -6904,7 +7230,17 @@ lp_status lp_sign_session_write(lp_sign_session* s, lp_document* d, const char* 
         }
         if (ok) {
             saved(d, update, s->xref, s->xrefStream);
-            if (std::atomic<uint64_t>* g = genOf(d, s->page)) g->fetch_add(1, std::memory_order_acq_rel);
+            if (s->pageTree) {
+                {
+                    std::unique_lock<std::shared_mutex> use(d->use);
+                    doc.reindexPages();
+                    setPageCount(d, doc.pageCount());
+                }
+                pagesChanged(d);
+            }
+            for (int p : s->pages)
+                if (std::atomic<uint64_t>* g = genOf(d, p)) g->fetch_add(1, std::memory_order_acq_rel);
+            d->gen.fetch_add(1, std::memory_order_acq_rel);
             standFor(d, path);
         }
     }

@@ -1251,6 +1251,14 @@ int main(void) {
         so.policy = 9;
         CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT); /* unknown policy */
         so.policy = LP_SIGN_POLICY_AGE_1_9;
+        CHECK(so.text == NULL && so.font_size == 0 && so.rotation == 0 && so.pages == NULL && so.new_page == 0);
+        so.rect[0] = 10, so.rect[1] = 10, so.rect[2] = 90, so.rect[3] = 40;
+        so.text = "$$SUBJECTCN$$ $$SIGNDATE=dd/MM/yyyy$$";
+        so.mask_tax_ids = 1;
+        so.rotation = 30;
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT); /* rotation */
+        so.rotation = 180;
+        so.page_count = -1;
         CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_OK && ses != NULL);
         CHECK(lp_sign_session_data(ses, LP_SIGN_DATA_DIGEST, NULL, 0) == 32);
         n = lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, NULL, 0);

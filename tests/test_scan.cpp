@@ -165,6 +165,37 @@ TEST_CASE("lines: slanted lines") {
     }
 }
 
+TEST_CASE("lines: a paragraph slanted up to 12 degrees, in black or light grey ink") {
+    const char* text[6] = {"Sphinx of black quartz judge my vow", "How vexingly quick daft zebras jump",
+                           "The five boxing wizards jump quickly", "Pack my box with five dozen liquor jugs",
+                           "Jackdaws love my big sphinx of quartz", "Waltz bad nymph for quick jigs vex"};
+    for (const double deg : {-10.0, 0.0, 6.0, 12.0})
+        for (const double ink : {0.0, 0.73}) {
+            const double a = deg * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
+            char cm[160];
+            std::snprintf(cm, sizeof cm, "q %.3f g %.6f %.6f %.6f %.6f 150 150 cm ", ink, c, s, -s, c);
+            std::string content = cm;
+            for (int i = 0; i < 6; ++i)
+                content += "BT /F1 11 Tf -110 " + std::to_string(40 - 16 * i) + " Td (" + text[i] + ") Tj ET ";
+            content += "Q";
+            const std::vector<lp_line> v = pageLines(page(content, "", "0 0 300 300"));
+            const std::string at = std::to_string(deg) + " deg, grey " + std::to_string(ink);
+            CHECK_MSG(v.size() == 6, at + ": " + std::to_string(v.size()) + " lines");
+            for (size_t i = 0; i < v.size(); ++i) {
+                const lp_line& l = v[i];
+                const double slope = (l.by1 - l.by0) / (l.bx1 - l.bx0);
+                CHECK_MSG(std::fabs(slope - std::tan(a)) < 0.01, at + ": slope " + std::to_string(slope));
+                CHECK_MSG(std::hypot(l.bx1 - l.bx0, l.by1 - l.by0) > 150, at);
+                // top to bottom, 16 units apart across the slant
+                if (i) {
+                    const double m0 = 0.5 * (v[i - 1].by0 + v[i - 1].by1), m1 = 0.5 * (l.by0 + l.by1);
+                    const double x0 = 0.5 * (v[i - 1].bx0 + v[i - 1].bx1), x1 = 0.5 * (l.bx0 + l.bx1);
+                    CHECK_MSG(std::fabs((m0 - m1) * c + (x1 - x0) * s - 16) < 1.5, at);
+                }
+            }
+        }
+}
+
 TEST_CASE("lines: rotated page") {
     // shown turned 90 degrees clockwise: text running up the page reads left to right
     const std::string pdf = page("BT /F1 12 Tf 0 1 -1 0 50 40 Tm (The quick brown fox) Tj ET "

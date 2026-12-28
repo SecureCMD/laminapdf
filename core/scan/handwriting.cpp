@@ -213,10 +213,11 @@ std::vector<InkRegion> findInkRegions(const uint32_t* rgba, int w, int h, int st
         keep.push_back(k);
     }
     // ink inside a picture is part of it (windows, textures, labels on a map): not judged
+    // Pictures no taller than what is judged (solid letters of a bold line) do not count.
     auto inPicture = [&](double x0, double y0, double x1, double y1) {
         const double cx = 0.5 * (x0 + x1), cy = 0.5 * (y0 + y1);
         for (const auto& b : pictures)
-            if (cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]) return true;
+            if (cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] && b[3] - b[1] > y1 - y0) return true;
         return false;
     };
     // each component to the printed-looking line whose band holds its middle (lines indexed by rows of 8 pixels)

@@ -912,8 +912,9 @@ LP_API lp_status lp_document_search_snippets(lp_document* doc, const char* query
 /* ---- text lines of images ---------------------------------------------------------------------------- */
 
 /* The lines and words of text a page shows as it is drawn, found from its shapes without recognising them:
-   for scanned pages and other images of text. Dark text on a light ground; lines running across the page as
-   drawn (with the page's rotation), slanted by at most about 14 degrees. Deterministic. */
+   for scanned pages and other images of text. Text darker than a light ground (found by its contrast with the
+   paper, so light grey ink as black); lines running across the page as drawn (with the page's rotation),
+   slanted by at most about 14 degrees. Deterministic. */
 typedef struct lp_lines lp_lines;
 
 typedef struct lp_lines_options {

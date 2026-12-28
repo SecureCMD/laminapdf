@@ -2573,6 +2573,18 @@ private:
         return false;
     }
 
+    // The last scan of asciiDataEnd over the content being read: from 'from', every byte the filter's up to 'stop'
+    // (its marker, a byte it cannot hold, or the end). Forgotten when the content or its window changes.
+    struct AsciiScan {
+        const uint8_t* end = nullptr;
+        const uint8_t* from = nullptr;
+        const uint8_t* stop = nullptr;
+        const uint8_t* ret = nullptr;
+        int kind = 0;
+        bool ascii = false;
+    };
+    AsciiScan asciiScan_;
+
     // An inline image whose first filter is ASCII hex or ASCII base-85 (from just after BI): its data ends at the
     // filter's end-of-data marker, which may be followed by white space and EI only. Returns that marker's end
     // (null when the filter is another, or the marker is not in [p, end)); 'ascii' tells whether it is one.
@@ -2601,25 +2613,35 @@ private:
         if (!kind) return nullptr;
         // The data runs until the end-of-data marker; a byte the filter cannot hold first means there is none
         // (ascii false: no marker to wait for). In base 85 '~' ends the data even without its '>'.
-        ascii = true;
+        // Content where the filter's bytes run on for long (base 85 holds most operators) would be read again for
+        // every inline image in it: a scan that starts where an earlier one went through ends where that one did.
+        AsciiScan& m = asciiScan_;
+        if (m.end == end && m.kind == kind && m.from <= ps.p && ps.p <= m.stop) {
+            ascii = m.ascii;
+            return m.ret;
+        }
+        auto done = [&](const uint8_t* stop, const uint8_t* ret, bool a) {
+            m = AsciiScan{end, ps.p, stop, ret, kind, a};
+            ascii = a;
+            return ret;
+        };
         for (const uint8_t* t = ps.p; t < end; ++t) {
             const uint8_t b = *t;
             if (isWs(b)) continue;
             if (kind == 1) {
-                if (b == '>') return t + 1;
+                if (b == '>') return done(t, t + 1, true);
                 if ((b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f')) continue;
             } else {
                 if (b == '~') {
                     const uint8_t* u = t + 1;
                     while (u < end && isWs(*u)) ++u;
-                    return u < end && *u == '>' ? u + 1 : t + 1;
+                    return done(t, u < end && *u == '>' ? u + 1 : t + 1, true);
                 }
                 if ((b >= '!' && b <= 'u') || b == 'z') continue;
             }
-            ascii = false;
-            return nullptr;
+            return done(t, nullptr, false);
         }
-        return nullptr;
+        return done(end, nullptr, true);
     }
 
     void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
@@ -2887,6 +2909,11 @@ private:
     // it, the loop does no bookkeeping at all (a separate instance keeps the common case as fast as it can be).
     template <bool kWindow, class Chain = ContentChain>
     void lex(Ctx& c, const uint8_t* p, const uint8_t* end, Chain* chain) {
+        asciiScan_ = {};
+        struct Forget {  // the content read after this (an enclosing stream's) is another
+            AsciiScan& m;
+            ~Forget() { m = {}; }
+        } forget{asciiScan_};
         // start of the token being read and the operands before it
         const uint8_t* tok = p;
         int tokN = nops_;
@@ -2901,6 +2928,7 @@ private:
                 arr_.resize(tokA);
                 const auto w = chain->refill(tok, p, end, size_t(end - p) + ContentChain::kPiece,
                                              nops_ > 0 || !arr_.empty());
+                asciiScan_ = {};
                 tok = w.from, p = w.p, end = w.end;
                 win = chain->partial();
                 continue;
@@ -3085,6 +3113,7 @@ private:
                     bool ascii = false;
                     while (kWindow && win && (!hasEI(p, end) || (!asciiDataEnd(p, end, ascii) && ascii))) {
                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+                        asciiScan_ = {};
                         tok = w.from, p = w.p, end = w.end;
                         win = chain->partial();
                     }
@@ -3115,6 +3144,7 @@ private:
                 // nothing read from the window is pending now: move it on before reaching its end
                 if (size_t(end - p) < ContentChain::kMargin) {
                     const auto w = chain->refill(tok, p, end, ContentChain::kPiece, false);
+                    asciiScan_ = {};
                     tok = w.from, p = w.p, end = w.end;
                     win = chain->partial();
                 }

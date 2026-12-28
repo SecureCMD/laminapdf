@@ -3685,6 +3685,24 @@ TEST_CASE("render: an inline image in ASCII base-85 whose end-of-data marker lac
     CHECK(near(r.at(12, 25), 0x71, 0x71, 0x71, 8));
 }
 
+TEST_CASE("render: inline images in ASCII base-85 without their end-of-data marker, one after another") {
+    // Base 85 holds EI and most of the content after it, so the data of each image runs on to the end of the
+    // content: each image ends at its EI all the same, and every one is drawn as with its marker.
+    auto page = [](const char* eod) {
+        std::string content;
+        for (int i = 0; i < 400; ++i)
+            content += "q 4 0 0 4 " + std::to_string(i % 20 * 5) + " " + std::to_string(i / 20 * 5) +
+                       " cm BI /W 2 /H 2 /BPC 8 /CS /G /F /A85 ID\n" + (i % 2 ? "8Ps5;" : "!!!!!") + eod + "\nEI Q\n";
+        return onePage(content);
+    };
+    Rendered a = render(page("")), b = render(page("~>"));
+    CHECK((a.ok && b.ok));
+    CHECK(a.px == b.px);
+    int dark = 0;
+    for (uint32_t v : a.px) dark += R(v) < 128;
+    CHECK(dark > 1000);
+}
+
 TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps codes to CIDs") {
     const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
     CHECK(ttf.size() > 1000);

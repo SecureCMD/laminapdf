@@ -3393,11 +3393,17 @@ private:
         Tile& t = owner.tiles_[key];
         t.ox = S.bbox[0]; t.oy = S.bbox[1];
         const double cellPx = std::min(ax * kx, ay * ky) / tileSS_;  // in device px, also inside a finer tile
-        if (avgMode_ || cellPx < kAverageBelow) {
-            // A cell of a pixel or two shows only its average colour: a period under two device pixels cannot
-            // be shown, only aliased (measured in device pixels also inside a finer tile, whose pixels would let
-            // such cells through as grain). This also ends patterns nested in ever smaller patterns: the
-            // average is computed once per pattern.
+        // A cell too small to show its period, only alias it, shows its average colour. This also ends patterns
+        // nested in ever smaller patterns: the average is computed once per pattern. Small means under two
+        // samples of the outermost filtered tile, which averages them over each device pixel: a cell of a pixel
+        // or less still changes which colours a pixel's area holds (nested finer tiles add no samples that get
+        // filtered). With LEYENDA_PATTERN_AREA_AVERAGE=OFF at build time, under two device pixels: no moire.
+#if defined(LEYENDA_PATTERN_MEAN_TONE)
+        const double cellSamples = cellPx;
+#else
+        const double cellSamples = cellPx * filterSS_;
+#endif
+        if (avgMode_ || cellSamples < kAverageBelow) {
             t.tw = t.th = 1;
             t.spanX = float(ax); t.spanY = float(ay);
             t.px.assign(1, averageOf(S, ref));
@@ -3413,9 +3419,16 @@ private:
         t.th = int(ny * cy);
         // Axis-aligned patterns (hatches) keep crisp nearest sampling; others are filtered: drawn up to
         // kTileSS times finer, each device pixel the mean of the samples over its own area.
-        t.smooth = std::fabs(dev.b) > 1e-6 * kx || std::fabs(dev.c) > 1e-6 * ky;
-        if (t.smooth) {  // small cells are mostly edges; larger ones still hold the finer patterns nested in them
-            int f = cellPx < kTextureBelow ? kTileSS : kTileSS / 2;
+        const bool turned = std::fabs(dev.b) > 1e-6 * kx || std::fabs(dev.c) > 1e-6 * ky;
+        t.smooth = turned || tileSS_ != 1;
+        if (turned) {  // small cells are mostly edges, as are the finer patterns nested in larger ones
+            bool nested = false;
+            if (!(cellPx < kTextureBelow) && tileSS_ == 1) {
+                std::vector<uint16_t> kids;
+                tilingKids(S, kids);
+                nested = !kids.empty();
+            }
+            int f = cellPx < kTextureBelow || nested ? kTileSS : kTileSSLarge;
             while (f > 1 && double(t.tw) * t.th * f * f > kTileSSMaxPx) f /= 2;
             t.ss = f;
             t.tw *= f;
@@ -3507,6 +3520,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &owner;
         tb->stackTop_ = stackTop_;
+        tb->filterSS_ = filterSS_;
         if (tileSS_ != 1) {  // inside a finer tile
             tb->vpx_ = vpx_;
             tb->tileSS_ = tileSS_;
@@ -3911,6 +3925,7 @@ private:
         // A finer tile: thin lines drawn a pixel wide keep the device pixel's width; with their true coverage
         // they are drawn at the tile's own pixel, nearer their true shape. An average does not depend on where it
         // was first asked for (it is cached per pattern).
+        tb->filterSS_ = tileSS_ == 1 ? std::max(1, t.ss) : filterSS_;
         if (!average && (t.ss > 1 || tileSS_ != 1)) {
             tb->tileSS_ = tileSS_ * t.ss;
             if (tb->thinFull_) tb->vpx_ = float(tb->tileSS_);
@@ -4591,15 +4606,17 @@ private:
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
     static constexpr int kMaxTileDepth = 64;
-    static constexpr int kTileSS = 4;                // rotated / sheared tiles: samples per device px side
+    static constexpr int kTileSS = 6;                // rotated / sheared tiles: samples per device px side
+    static constexpr int kTileSSLarge = 2;           // the same for cells of kTextureBelow px or more
     static constexpr double kTileSSMaxPx = 1 << 22;  // and at most this many tile px
-    static constexpr double kAverageBelow = 2;  // px: smaller pattern cells are drawn in their average colour
+    static constexpr double kAverageBelow = 2;  // samples: smaller pattern cells are drawn in their average colour
     static constexpr int kAverageSide = 32;     // px per side when drawing a cell to average it
     static constexpr double kTextureBelow = 16;  // px: thin lines in smaller cells keep their true coverage
-    static constexpr double kDirectAbove = 2048; // px: larger cells are drawn over the view, not per period
+    static constexpr double kDirectAbove = 512;  // px: larger cells are drawn over the view, not per period
     std::map<std::tuple<uint16_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
     Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
     double tileSS_ = 1;  // tile px per device px from finer tiles (see kTileSS)
+    int filterSS_ = 1;   // samples per device px of the outermost filtered tile this band draws into
 
     // A top-level command whose shapes meet no other command's partial pixels in the band needs no samples:
     // nothing ever reads its masks, and the picture is the same without them. Per pixel, which command may

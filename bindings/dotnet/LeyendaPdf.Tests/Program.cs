@@ -810,6 +810,7 @@ else
             using (SigningSession s = doc.PrepareSignature(new SigningOptions(leaf, SignatureKeyType.Ecdsa)
             {
                 Chain = [root], Rect = (10, 10, 90, 40), Reason = "Aprobado", Time = DateTimeOffset.FromUnixTimeSeconds(1798761600),
+                Policy = SignaturePolicy.Age1_9,
             }))
             {
                 Check(s.SignedAttributes is [0x31, ..] && s.Digest.Length == 32 && s.DigestInfo is null && s.Signature is null);
@@ -822,7 +823,7 @@ else
                 Check(s.Signature is { Length: > 1000 });
                 s.Write(doc, path);
             }
-            Check(doc.Signatures().Signatures is [{ FieldName: "Signature1", SubFilter: "ETSI.CAdES.detached", Reason: "Aprobado",
+            Check(doc.Signatures().Signatures is [{ FieldName: "Signature1", SubFilter: "ETSI.CAdES.detached", Reason: "",
                                                      Time: "D:20270101000000Z", CoversRevision: true }]);
         }
         using var again = PdfDocument.Open(ctx, path);

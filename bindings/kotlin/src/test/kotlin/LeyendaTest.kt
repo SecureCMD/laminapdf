@@ -12,6 +12,7 @@ import com.securecmd.leyendapdf.Context
 import com.securecmd.leyendapdf.Dither
 import com.securecmd.leyendapdf.Document
 import com.securecmd.leyendapdf.SignatureKeyType
+import com.securecmd.leyendapdf.SignaturePolicy
 import com.securecmd.leyendapdf.SigningOptions
 import com.securecmd.leyendapdf.SigningSession
 import com.securecmd.leyendapdf.prepareSignature
@@ -1189,7 +1190,7 @@ private fun testSigning(ctx: Context, dir: File) {
         }
         val options = SigningOptions(
             signerCertificate, SignatureKeyType.ECDSA, listOf(rootCertificate), rect = floatArrayOf(10f, 10f, 90f, 40f),
-            reason = "Aprobado", time = 1798761600,
+            reason = "Aprobado", time = 1798761600, policy = SignaturePolicy.AGE_1_9,
         )
         val stored = doc.prepareSignature(options).use { s ->
             check(s.signedAttributes.isNotEmpty() && s.signedAttributes[0] == 0x31.toByte(), "signed attributes")
@@ -1204,7 +1205,7 @@ private fun testSigning(ctx: Context, dir: File) {
         }
         val sig = doc.signatures().signatures
         check(sig.size == 1 && sig[0].fieldName == "Signature1" && sig[0].subFilter == "ETSI.CAdES.detached" &&
-            sig[0].reason == "Aprobado" && sig[0].time == "D:20270101000000Z" && sig[0].coversRevision, "signed $sig")
+            sig[0].reason == "" && sig[0].time == "D:20270101000000Z" && sig[0].coversRevision, "signed $sig")
     }
     ctx.open(file.path).use { check(it.signatures().signatures.size == 1, "signed file opened again") }
     file.delete()

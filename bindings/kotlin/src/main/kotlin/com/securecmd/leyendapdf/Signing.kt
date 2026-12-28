@@ -5,6 +5,14 @@ package com.securecmd.leyendapdf
 /** The digest a signature is made with. */
 enum class SignatureDigest { SHA256, SHA384, SHA512 }
 
+/** A signature policy. */
+enum class SignaturePolicy {
+    NONE,
+
+    /** The Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
+    AGE_1_9,
+}
+
 /** The signer's key type. */
 enum class SignatureKeyType {
     /** RSA PKCS#1 v1.5. */
@@ -21,7 +29,8 @@ enum class SignatureKeyType {
  * certificates to embed. [field] names an unsigned signature field, or a new field when none has that name; null
  * makes a new field "Signature1" (or the next number free). A new field's widget goes on [page] in [rect]
  * (x0, y0, x1, y1 in page space; null: invisible). [time] is the signing time in seconds since 1970 UTC (0: now);
- * [reserve] the bytes kept for the signature (0: enough for it and a time-stamp).
+ * [reserve] the bytes kept for the signature (0: enough for it and a time-stamp). With a [policy] the reason is left
+ * out of the signature.
  */
 class SigningOptions(
     val certificate: ByteArray,
@@ -36,6 +45,7 @@ class SigningOptions(
     val contactInfo: String? = null,
     val time: Long = 0,
     val reserve: Long = 0,
+    val policy: SignaturePolicy = SignaturePolicy.NONE,
 )
 
 /**
@@ -96,6 +106,7 @@ fun Document.prepareSignature(options: SigningOptions): SigningSession {
         Native.signPrepare(
             it, o.certificate, o.chain.toTypedArray(), o.keyType.ordinal, o.digest.ordinal, o.field?.cString(), o.page,
             o.rect, o.reason?.cString(), o.location?.cString(), o.contactInfo?.cString(), o.time, o.reserve,
+            o.policy.ordinal,
         )
     }
     return SigningSession(handle)

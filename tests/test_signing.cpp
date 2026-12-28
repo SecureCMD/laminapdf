@@ -316,3 +316,51 @@ TEST_CASE("signing: an existing field, a session stored and resumed with another
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("signing: the AGE signature policy, without a reason in the signature dictionary") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    const std::string original = twoPages(false, false);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-policy.pdf";
+    writeFile(path, original);
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    o.reason = "Aprobado";
+    o.policy = 7;
+    lp_sign_session* s = nullptr;
+    CHECK(lp_document_sign_prepare(doc, &o, &s) == LP_ERR_ARGUMENT && !s);
+    o.policy = LP_SIGN_POLICY_AGE_1_9;
+    REQUIRE(lp_document_sign_prepare(doc, &o, &s) == LP_OK);
+    const std::vector<uint8_t> attrs = sessionData(s, LP_SIGN_DATA_ATTRIBUTES);
+    std::vector<uint8_t> rs(64, 0x41);
+    CHECK(lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW) == LP_OK);
+    CHECK(lp_sign_session_write(s, doc, path.c_str()) == LP_OK);
+    lp_sign_session_close(s);
+    const std::string file = readFile(path);
+    checkSigned(file, attrs, 2);
+    CHECK(file.find("/Reason", original.size()) == std::string::npos);
+    // the policy: its OID, the SHA-1 of its document and where it is
+    const size_t lt = file.find('<', file.rfind("/Contents")), gt = file.find('>', lt);
+    std::string bytes;
+    for (size_t i = lt + 1; i + 1 < gt; i += 2) bytes += char(std::strtoul(file.substr(i, 2).c_str(), nullptr, 16));
+    cms::SignedData sd;
+    REQUIRE(cms::parseSignedData(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), sd) && sd.signers.size() == 1);
+    const cms::Attribute* pol = sd.signers[0].signedAttr(cms::oid::kSignaturePolicyId);
+    REQUIRE(pol && pol->values.size() == 1);
+    const std::string v(pol->values[0].begin(), pol->values[0].end());
+    CHECK(v.find("\x06\x0a\x60\x85\x54\x01\x03\x01\x01\x02\x01\x09") != std::string::npos);  // 2.16.724.1.3.1.1.2.1.9
+    CHECK(v.find("\x1b\xba\xe8\xb9\xc7\xfa\xd3\x4f\x9f\xd3\x7a\xff\xa3\x46\xc0\x39\x0e\x96\x02\xcd") != std::string::npos);
+    CHECK(v.find("https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf") != std::string::npos);
+    lp_signatures* sigs = nullptr;
+    REQUIRE(lp_document_signatures(doc, &sigs) == LP_OK);
+    lp_signature sg;
+    lp_signature_init(&sg);
+    CHECK(lp_signatures_count(sigs) == 1 && lp_signatures_get(sigs, 0, &sg) == LP_OK && std::string(sg.reason).empty());
+    lp_signatures_close(sigs);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

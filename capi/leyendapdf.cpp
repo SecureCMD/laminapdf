@@ -6492,7 +6492,8 @@ lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* ta
     dictSet(*sig, "ByteRange", makeArray(range));
     dictSet(*sig, "Contents", makeHexString(std::string(reserve, '\0'), mr));
     dictSet(*sig, "M", makeString(when, mr));
-    if (o->reason && *o->reason) dictSet(*sig, "Reason", textObj(o->reason, mr));
+    // with a signature policy the reason is not in the signature dictionary (EN 319 142-1)
+    if (o->reason && *o->reason && o->policy == LP_SIGN_POLICY_NONE) dictSet(*sig, "Reason", textObj(o->reason, mr));
     if (o->location && *o->location) dictSet(*sig, "Location", textObj(o->location, mr));
     if (o->contact_info && *o->contact_info) dictSet(*sig, "ContactInfo", textObj(o->contact_info, mr));
     sigNum = doc.newObjectNumber();
@@ -6594,6 +6595,8 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     for (float v : o->rect)
         if (!std::isfinite(v) || std::fabs(v) > 14400) return fail(LP_ERR_ARGUMENT, "bad rectangle");
     if (o->reserve > (size_t(1) << 24)) return fail(LP_ERR_ARGUMENT, "more than 16 MiB reserved");
+    if (o->policy != LP_SIGN_POLICY_NONE && o->policy != LP_SIGN_POLICY_AGE_1_9)
+        return fail(LP_ERR_ARGUMENT, "unknown signature policy");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_sign_session>();
@@ -6695,6 +6698,17 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     ai.digestAlgorithm = alg;
     ai.messageDigest = s->messageDigest;
     ai.signerCertificate = s->certificate;
+    if (o->policy == LP_SIGN_POLICY_AGE_1_9) {
+        // the policy document's SHA-1 as the policy gives it, "G7roucf600+f03r/o0bAOQ6WAs0=" in Base64
+        static const uint8_t kAgeHash[20] = {0x1b, 0xba, 0xe8, 0xb9, 0xc7, 0xfa, 0xd3, 0x4f, 0x9f, 0xd3,
+                                             0x7a, 0xff, 0xa3, 0x46, 0xc0, 0x39, 0x0e, 0x96, 0x02, 0xcd};
+        cms::SignaturePolicy pol;
+        pol.oid = "2.16.724.1.3.1.1.2.1.9";
+        pol.hashAlgorithm = crypto::Hash::Sha1;
+        pol.hash.assign(kAgeHash, kAgeHash + sizeof kAgeHash);
+        pol.uri = "https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
+        ai.policy = pol;
+    }
     s->signedAttrs = cms::signedAttributes(ai);
     if (s->signedAttrs.empty()) return fail(LP_ERR_FORMAT, "the certificate cannot be read");
     *out = s.release();

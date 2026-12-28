@@ -21,6 +21,12 @@ public enum SignatureKeyType: Int32, Sendable {
     case ecdsa = 2
 }
 
+/// A signature policy.
+public enum SignaturePolicy: Int32, Sendable {
+    /// The Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9).
+    case age1_9 = 1
+}
+
 /// What a signature is made with and where it goes.
 public struct SigningOptions: Sendable {
     /// The signer's certificate, DER.
@@ -42,10 +48,13 @@ public struct SigningOptions: Sendable {
     public var time: Date?
     /// Bytes kept for the signature; 0: enough for it and a time-stamp.
     public var reserve: Int
+    /// The signature policy; with one, the reason is left out of the signature.
+    public var policy: SignaturePolicy?
 
     public init(certificate: Data, keyType: SignatureKeyType, chain: [Data] = [], digest: SignatureDigest = .sha256,
                 field: String? = nil, page: Int = 0, rect: PageRect? = nil, reason: String? = nil,
-                location: String? = nil, contactInfo: String? = nil, time: Date? = nil, reserve: Int = 0) {
+                location: String? = nil, contactInfo: String? = nil, time: Date? = nil, reserve: Int = 0,
+                policy: SignaturePolicy? = nil) {
         self.certificate = certificate
         self.keyType = keyType
         self.chain = chain
@@ -58,6 +67,7 @@ public struct SigningOptions: Sendable {
         self.contactInfo = contactInfo
         self.time = time
         self.reserve = reserve
+        self.policy = policy
     }
 }
 
@@ -132,6 +142,7 @@ extension Document {
         o.digest = options.digest.rawValue
         o.key_type = options.keyType.rawValue
         o.reserve = max(options.reserve, 0)
+        o.policy = options.policy?.rawValue ?? 0
         let chain = options.chain.map { c -> UnsafeMutableRawPointer in
             let p = UnsafeMutableRawPointer.allocate(byteCount: max(c.count, 1), alignment: 1)
             c.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: c.count)

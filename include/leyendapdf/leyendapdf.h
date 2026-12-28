@@ -1551,7 +1551,11 @@ typedef struct lp_sign_options {
     const size_t* chain_sizes;
     int chain_count;
     size_t reserve;                   /* bytes kept for the signature; 0: enough for it and a time-stamp     */
+    int policy;                       /* LP_SIGN_POLICY_*; with a policy the reason is left out (it may still */
+                                      /* be shown in the field's appearance)                                  */
 } lp_sign_options;
+/* Signature policies: the Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
+enum { LP_SIGN_POLICY_NONE = 0, LP_SIGN_POLICY_AGE_1_9 = 1 };
 LP_API void lp_sign_options_init(lp_sign_options* options);
 /* The document must have no unsaved edits, and stays as it is until lp_sign_session_write. */
 LP_API lp_status lp_document_sign_prepare(lp_document* doc, const lp_sign_options* options, lp_sign_session** out);

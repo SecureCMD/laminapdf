@@ -2590,6 +2590,29 @@ TEST_CASE("render: JPEG images by their /ColorTransform") {
     CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms [<< /ColorTransform 0 >>]").at(50, 50), 200, 30, 30));
 }
 
+TEST_CASE("render: a colour-key /Mask applies to JPEG samples, and a soft mask overrides it") {
+    const std::string red = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_RGB);
+    const std::string rgb = "/Width 16 /Height 16 /ColorSpace /DeviceRGB";
+    CHECK(near(drawJpeg(red, rgb + " /Mask [190 210 20 40 20 40]").at(50, 50), 255, 255, 255));  // keyed out
+    CHECK(near(drawJpeg(red, rgb + " /Mask [0 100 0 255 0 255]").at(50, 50), 200, 30, 30));      // red is outside the key
+    const std::string gray = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    CHECK(near(drawJpeg(gray, "/Width 16 /Height 16 /ColorSpace /DeviceGray /Mask [50 70]").at(50, 50), 255, 255, 255));
+    // An opaque /SMask overrides the key, on a JPEG and on samples given as they are.
+    const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+                                        "/BitsPerComponent 8", std::string(1, '\xff'));
+    Rendered j = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode " + rgb +
+                                               " /Mask [190 210 20 40 20 40] /SMask 6 0 R", red),
+                                 smask}));
+    CHECK(near(j.at(50, 50), 200, 30, 30));
+    Rendered raw = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                  {streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB "
+                                             "/BitsPerComponent 8 /Mask [200 200 30 30 30 30] /SMask 6 0 R",
+                                             std::string("\xc8\x1e\x1e", 3)),
+                                   smask}));
+    CHECK(near(raw.at(50, 50), 200, 30, 30));
+}
+
 TEST_CASE("render: Indexed and two-colourant JPEG images") {
     // Indexed: each sample is an index into the palette.
     const std::string idx = jpegOf(16, 16, 1, {1}, JCS_GRAYSCALE, JCS_GRAYSCALE);

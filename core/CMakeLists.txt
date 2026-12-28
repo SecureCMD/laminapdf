@@ -51,6 +51,11 @@ add_library(leyenda_core STATIC
   nav/synth.cpp
   nav/fieldap.cpp
   nav/measure.cpp
+  sign/der.cpp
+  sign/x509.cpp
+  sign/cms.cpp
+  sign/tsp.cpp
+  sign/ocsp.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp

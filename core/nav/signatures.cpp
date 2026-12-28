@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "nav/nav.h"
+#include "sign/der.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
@@ -54,59 +55,16 @@ std::string signerText(const Obj& o) {
 
 // ---- DER (and BER with indefinite lengths), as far as CMS and certificates need it ----------------------
 
-struct Tlv {
-    uint8_t tag = 0;
-    const uint8_t* v = nullptr;   // contents
-    const uint8_t* ve = nullptr;  // end of the contents
-    const uint8_t* next = nullptr;
-};
+using der::Tlv;
 
-bool readTlv(const uint8_t* p, const uint8_t* e, Tlv& t, int depth = 0) {
-    if (depth > 32 || e - p < 2) return false;
-    t.tag = *p++;
-    if ((t.tag & 0x1f) == 0x1f) {  // high tag number
-        int n = 0;
-        while (p < e && (*p & 0x80) && n++ < 4) ++p;
-        if (p >= e) return false;
-        ++p;
-    }
-    if (p >= e) return false;
-    const uint8_t l = *p++;
-    if (l == 0x80) {  // indefinite: constructed contents up to an end-of-contents marker
-        if (!(t.tag & 0x20)) return false;
-        t.v = p;
-        while (true) {
-            if (e - p < 2) return false;
-            if (p[0] == 0 && p[1] == 0) {
-                t.ve = p;
-                t.next = p + 2;
-                return true;
-            }
-            Tlv c;
-            if (!readTlv(p, e, c, depth + 1)) return false;
-            p = c.next;
-        }
-    }
-    size_t len = l;
-    if (l & 0x80) {
-        const int n = l & 0x7f;
-        if (n == 0 || n > 4 || e - p < n) return false;
-        len = 0;
-        for (int i = 0; i < n; ++i) len = (len << 8) | *p++;
-    }
-    if (size_t(e - p) < len) return false;
-    t.v = p;
-    t.ve = p + len;
-    t.next = t.ve;
-    return true;
-}
+bool readTlv(const uint8_t* p, const uint8_t* e, Tlv& t) { return der::read(p, e, t); }
 
-// The children of a constructed element.
-std::vector<Tlv> children(const Tlv& t) {
+// The elements inside an element's contents.
+std::vector<Tlv> kids(const Tlv& t) {
     std::vector<Tlv> out;
     for (const uint8_t* p = t.v; p < t.ve && out.size() < 4096;) {
         Tlv c;
-        if (!readTlv(p, t.ve, c)) break;
+        if (!der::read(p, t.ve, c)) break;
         out.push_back(c);
         p = c.next;
     }
@@ -131,9 +89,9 @@ std::string derString(const Tlv& t) {
 // The common name of an X.501 name, else its organization.
 std::string nameOf(const Tlv& name) {
     std::string cn, org;
-    for (const Tlv& set : children(name))
-        for (const Tlv& atv : children(set)) {
-            const auto kv = children(atv);
+    for (const Tlv& set : kids(name))
+        for (const Tlv& atv : kids(set)) {
+            const auto kv = kids(atv);
             if (kv.size() < 2) continue;
             if (oidIs(kv[0], {0x55, 0x04, 0x03}) && cn.empty()) cn = derString(kv[1]);
             else if (oidIs(kv[0], {0x55, 0x04, 0x0a}) && org.empty()) org = derString(kv[1]);
@@ -153,9 +111,9 @@ struct Cert {
 
 Cert certOf(const Tlv& c) {
     Cert out;
-    const auto top = children(c);
+    const auto top = kids(c);
     if (top.empty() || top[0].tag != 0x30) return out;
-    auto tbs = children(top[0]);
+    auto tbs = kids(top[0]);
     size_t i = !tbs.empty() && tbs[0].tag == 0xa0 ? 1 : 0;  // version
     if (tbs.size() < i + 5) return out;
     out.serial = tbs[i];
@@ -179,28 +137,28 @@ void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
     const auto* p = reinterpret_cast<const uint8_t*>(der.data());
     Tlv ci;
     if (!readTlv(p, p + der.size(), ci) || ci.tag != 0x30) return;
-    const auto top = children(ci);
+    const auto top = kids(ci);
     if (top.size() < 2 || top[1].tag != 0xa0) return;
-    const auto inner = children(top[1]);
+    const auto inner = kids(top[1]);
     if (inner.empty() || inner[0].tag != 0x30) return;
-    const auto sd = children(inner[0]);
+    const auto sd = kids(inner[0]);
     std::vector<Cert> certs;
     const Tlv* infos = nullptr;
     for (size_t i = 3; i < sd.size(); ++i) {
         if (sd[i].tag == 0xa0)
-            for (const Tlv& c : children(sd[i]))
+            for (const Tlv& c : kids(sd[i]))
                 if (c.tag == 0x30)
                     if (Cert x = certOf(c); x.ok) certs.push_back(x);
         if (sd[i].tag == 0x31) infos = &sd[i];
     }
     if (!infos) return;
-    const auto si = children(*infos);
+    const auto si = kids(*infos);
     if (si.empty()) return;
-    const auto f = children(si[0]);
+    const auto f = kids(si[0]);
     if (f.size() < 3) return;
     const Cert* who = nullptr;
     if (f[1].tag == 0x30) {  // issuer and serial number
-        const auto is = children(f[1]);
+        const auto is = kids(f[1]);
         if (is.size() >= 2)
             for (const Cert& c : certs)
                 if (sameBytes(c.serial, is[1]) && sameBytes(c.issuer, is[0])) who = &c;
@@ -208,10 +166,10 @@ void cmsInfo(const std::string& der, std::string& signer, std::string& time) {
     if (!who && !certs.empty()) who = &certs[0];
     if (who && signer.empty()) signer = nameOf(who->subject);
     if (time.empty() && f.size() > 3 && f[3].tag == 0xa0)
-        for (const Tlv& attr : children(f[3])) {
-            const auto kv = children(attr);
+        for (const Tlv& attr : kids(f[3])) {
+            const auto kv = kids(attr);
             if (kv.size() < 2 || !oidIs(kv[0], {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05})) continue;
-            const auto vals = children(kv[1]);
+            const auto vals = kids(kv[1]);
             if (!vals.empty()) time = derTime(vals[0]);
         }
 }

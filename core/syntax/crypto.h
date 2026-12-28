@@ -22,9 +22,31 @@
 namespace leyenda::crypto {
 
 void md5(const uint8_t* data, size_t len, uint8_t out[16]);
+void sha1(const uint8_t* data, size_t len, uint8_t out[20]);
 void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
 void sha384(const uint8_t* data, size_t len, uint8_t out[48]);
 void sha512(const uint8_t* data, size_t len, uint8_t out[64]);
+
+// A SHA-1 or SHA-2 digest of data given in pieces of any size.
+class Hash {
+public:
+    enum Algorithm : uint8_t { Sha1, Sha256, Sha384, Sha512 };
+    explicit Hash(Algorithm a);
+    void update(const uint8_t* data, size_t len);
+    void finish(uint8_t* out);  // size(algorithm()) bytes; the object is spent
+    Algorithm algorithm() const { return algo_; }
+    static size_t size(Algorithm a);
+
+private:
+    size_t blockSize() const { return algo_ <= Sha256 ? 64 : 128; }
+    void block(const uint8_t* b);
+    Algorithm algo_;
+    uint32_t s32_[8] = {};
+    uint64_t s64_[8] = {};
+    uint8_t buf_[128] = {};
+    size_t fill_ = 0;
+    uint64_t total_ = 0;
+};
 
 // RC4 over 'buf' in place (encryption and decryption are the same).
 void rc4(const uint8_t* key, size_t keyLen, uint8_t* buf, size_t len);

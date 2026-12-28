@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,49 @@ TEST_CASE("crypto: SHA-2 (FIPS 180-4)") {
     CHECK(hex(h, 64) ==
           "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd"
           "454d4423643ce80e2a9ac94fa54ca49f");
+}
+
+TEST_CASE("crypto: SHA-1 (FIPS 180-4)") {
+    uint8_t h[20];
+    crypto::sha1(u8(""), 0, h);
+    CHECK(hex(h, 20) == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    crypto::sha1(u8("abc"), 3, h);
+    CHECK(hex(h, 20) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    const char* two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    crypto::sha1(u8(two), 56, h);
+    CHECK(hex(h, 20) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+}
+
+TEST_CASE("crypto: hashes fed in pieces match the whole") {
+    std::vector<uint8_t> data(1000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 7 + (i >> 3));
+    const crypto::Hash::Algorithm algos[] = {crypto::Hash::Sha1, crypto::Hash::Sha256, crypto::Hash::Sha384,
+                                             crypto::Hash::Sha512};
+    // every length around the block and padding boundaries, fed in uneven pieces
+    for (size_t len : {size_t(0), size_t(1), size_t(55), size_t(56), size_t(63), size_t(64), size_t(65), size_t(111),
+                       size_t(112), size_t(119), size_t(127), size_t(128), size_t(129), size_t(239), size_t(1000)}) {
+        for (auto a : algos) {
+            uint8_t whole[64], parts[64];
+            switch (a) {
+                case crypto::Hash::Sha1: crypto::sha1(data.data(), len, whole); break;
+                case crypto::Hash::Sha256: crypto::sha256(data.data(), len, whole); break;
+                case crypto::Hash::Sha384: crypto::sha384(data.data(), len, whole); break;
+                case crypto::Hash::Sha512: crypto::sha512(data.data(), len, whole); break;
+            }
+            crypto::Hash h(a);
+            for (size_t at = 0, step = 1; at < len; at += step, step = step * 3 % 97 + 1)
+                h.update(data.data() + at, std::min(step, len - at));
+            h.finish(parts);
+            const size_t n = crypto::Hash::size(a);
+            CHECK_MSG(hex(whole, n) == hex(parts, n), "length " + std::to_string(len) + " algorithm " + std::to_string(int(a)));
+        }
+    }
+    uint8_t h[64];
+    crypto::Hash s512(crypto::Hash::Sha512);
+    s512.update(u8("abc"), 3);
+    s512.finish(h);
+    CHECK(hex(h, 64) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
 }
 
 TEST_CASE("crypto: RC4") {

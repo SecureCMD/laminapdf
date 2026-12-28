@@ -109,6 +109,23 @@ if(MSVC)
 endif()
 add_library(Leyenda::brotli ALIAS leyenda_brotli)
 
+# TF-PSA-Crypto from Mbed TLS (Apache-2.0): signature value checks. The sources are kept in third_party/mbedtls,
+# configured by leyenda_crypto_config.h for verification only.
+set(_mb ${PROJECT_SOURCE_DIR}/third_party/mbedtls)
+file(GLOB _mb_srcs ${_mb}/core/*.c ${_mb}/drivers/builtin/src/*.c ${_mb}/extras/*.c ${_mb}/platform/*.c
+     ${_mb}/utilities/*.c)
+add_library(leyenda_mbedcrypto STATIC ${_mb_srcs})
+target_compile_definitions(leyenda_mbedcrypto PUBLIC TF_PSA_CRYPTO_CONFIG_FILE="leyenda_crypto_config.h")
+target_include_directories(leyenda_mbedcrypto ${_leyenda_sys} BEFORE PUBLIC ${_mb} ${_mb}/include
+                           ${_mb}/drivers/builtin/include)
+target_include_directories(leyenda_mbedcrypto PRIVATE ${_mb}/drivers/pqcp/include ${_mb}/core
+                           ${_mb}/drivers/builtin/src ${_mb}/utilities ${_mb}/platform ${_mb}/extras ${_mb}/dispatch)
+set_target_properties(leyenda_mbedcrypto PROPERTIES C_STANDARD 99 C_VISIBILITY_PRESET hidden)
+if(MSVC)
+  target_compile_definitions(leyenda_mbedcrypto PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_library(Leyenda::mbedcrypto ALIAS leyenda_mbedcrypto)
+
 # libjpeg-turbo (BSD-3-Clause, IJG): JPEG decoding with DCT scaling. Built as an external project because
 # its build is not designed to be embedded; SIMD is used where the toolchain supports it.
 include(ExternalProject)

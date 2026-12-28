@@ -1,7 +1,7 @@
 # Third-party components
 
 LaminaPDF is MIT-licensed. The components below are linked into the library; their licences require
-that the notices be shipped with binary distributions. OpenJPEG and Brotli are kept in this folder; the others
+that the notices be shipped with binary distributions. OpenJPEG, Brotli and TF-PSA-Crypto are kept in this folder; the others
 are fetched at build time from pinned upstream releases (verified by SHA-256).
 
 | Component | Version | Licence | Use |
@@ -12,6 +12,7 @@ are fetched at build time from pinned upstream releases (verified by SHA-256).
 | [libjpeg-turbo](https://libjpeg-turbo.org) | 3.1.2 | BSD-3-Clause, IJG | JPEG decoding |
 | [OpenJPEG](https://www.openjpeg.org) | 2.5.4 + fixes, in [openjpeg](openjpeg) | BSD-2-Clause | JPEG 2000 decoding |
 | [Brotli](https://github.com/google/brotli) | 1.2.1, in [brotli](brotli) | MIT | BrotliDecode streams |
+| [TF-PSA-Crypto](https://github.com/Mbed-TLS/mbedtls) (Mbed TLS) | 4.3.0, in [mbedtls](mbedtls) | Apache-2.0 | Signature value checks |
 | [Little-CMS](https://www.littlecms.com) | 2.20 | MIT | ICC colour management |
 | [Liberation fonts](https://github.com/liberationfonts/liberation-fonts) | 2.1.5 | SIL OFL 1.1 | Substitutes for non-embedded fonts (data, not linked) |
 | [TeX Gyre](https://www.gust.org.pl/projects/e-foundry/tex-gyre) Termes, Heros | 2.004 (package 2.501) | GUST Font License (LPPL 1.3c), in [tex-gyre](tex-gyre) | Substitutes for non-embedded fonts (data, not linked) |

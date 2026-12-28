@@ -1136,6 +1136,25 @@ public sealed record Signature(SignatureKind Kind, SignatureSource Source, strin
     public IReadOnlyList<byte[]> Certificates { get; init; } = [];
     /// <summary>Its CMS holds a signature time-stamp (PAdES B-T).</summary>
     public bool Timestamped { get; init; }
+    /// <summary>The bytes its byte range covers still have the digest it signed.</summary>
+    public CheckResult Digest { get; init; }
+    /// <summary>Its value verifies with the public key of the signer's certificate (RSA PKCS#1 v1.5, RSA-PSS, ECDSA
+    /// P-256/P-384/P-521). Whether that certificate is trusted is not checked.</summary>
+    public CheckResult Value { get; init; }
+    /// <summary>The signing-certificate attribute names that certificate; <see cref="CheckResult.NotDone"/> when the
+    /// signature has none.</summary>
+    public CheckResult SigningCertificate { get; init; }
+}
+
+/// <summary>The outcome of a check of a signature.</summary>
+public enum CheckResult
+{
+    /// <summary>What the check needs is missing, or uses an algorithm not handled.</summary>
+    NotDone = 0,
+    /// <summary>Passed.</summary>
+    Passed = 1,
+    /// <summary>Failed.</summary>
+    Failed = 2,
 }
 
 /// <summary>The digital signatures of a document.</summary>

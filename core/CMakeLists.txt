@@ -58,6 +58,7 @@ add_library(leyenda_core STATIC
   sign/tsp.cpp
   sign/ocsp.cpp
   sign/certinfo.cpp
+  sign/pubkey.cpp
   sign/appearance.cpp
   scan/textlines.cpp
   scan/clean.cpp
@@ -111,6 +112,7 @@ elseif(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 target_include_directories(leyenda_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(leyenda_core PRIVATE libdeflate::libdeflate_static Leyenda::zlib freetype Leyenda::lcms2
-                                          Leyenda::openjp2 Leyenda::brotli Leyenda::turbojpeg)
+                                          Leyenda::openjp2 Leyenda::brotli Leyenda::turbojpeg
+                                          Leyenda::mbedcrypto)
 set_target_properties(leyenda_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 leyenda_warnings(leyenda_core)

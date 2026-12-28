@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
-// Digital signatures (ISO 32000-2 12.8) as data, without cryptography: who signed, when, which revision, and
-// what the document's later updates changed.
+// Digital signatures (ISO 32000-2 12.8): who signed, when, which revision, what the document's later updates
+// changed, and whether the signed bytes and the signature values still hold.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -56,10 +56,19 @@ struct SignatureReport {
 
 SignatureReport readSignatures(Document& doc);
 
-// Whether the bytes each signature's byte range covers still have the digest its CMS signed (the signed
-// attributes' message digest, or the content of an adbe.pkcs7.sha1 signature). No public-key check.
-enum class DigestCheck : uint8_t { Unchecked, Match, Mismatch };
+// What can be checked of each signature with the file's bytes:
+// - digest: the bytes its byte range covers still have the digest its CMS signed (the signed attributes'
+//   message digest, the content of an adbe.pkcs7.sha1 signature, or a document time-stamp's message imprint);
+// - value: the signature value verifies with the public key of the certificate the CMS names as the signer's;
+// - signingCertificate: the CMS signing-certificate attribute names that certificate (unchecked when absent).
+// Unchecked when the signature or what a check needs is missing, or uses an algorithm not handled.
+enum class Check : uint8_t { Unchecked, Passed, Failed };
+struct SignatureCheck {
+    Check digest = Check::Unchecked;
+    Check value = Check::Unchecked;
+    Check signingCertificate = Check::Unchecked;
+};
 // 'data' is the file the report was read from.
-std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const SignatureReport& report);
+std::vector<SignatureCheck> checkSignatures(const uint8_t* data, size_t size, const SignatureReport& report);
 
 }  // namespace leyenda

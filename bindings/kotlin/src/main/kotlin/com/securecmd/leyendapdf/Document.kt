@@ -524,8 +524,8 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
     fun structure(): Structure = withHandle { Native.documentStructure(it) }.structure()
 
     /**
-     * The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
-     * Ordered by the revision they sign; unsigned fields come last.
+     * The document's digital signatures: their data, and whether each one's digest and value still hold (not
+     * whether its certificate is trusted, in force or revoked). Ordered by the revision they sign; unsigned fields come last.
      */
     fun signatures(): SignatureReport = withHandle {
         val report = Native.documentSignatures(it).signatureReport()

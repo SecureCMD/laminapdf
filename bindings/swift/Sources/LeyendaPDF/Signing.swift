@@ -36,7 +36,8 @@ public enum Certification: Int32, Sendable {
 }
 
 /// What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
-/// `Document.signatures()`. Digests are checked, signature values are not.
+/// `Document.signatures()`. Digests and signature values are checked against the signer's certificate; whether that
+/// certificate is trusted, in force or revoked is not.
 public struct SigningCheck: Sendable, Equatable {
     /// The certification signature's level; nil when the document is not certified.
     public var certified: Certification?
@@ -59,6 +60,11 @@ public struct SigningCheck: Sendable, Equatable {
     public var uncoveredCount: Int
     public var firstUncovered: Int?
     public var firstDigestMismatch: Int?
+    /// Signatures whose value does not verify with the signer's certificate.
+    public var valueFailureCount: Int = 0
+    public var firstValueFailure: Int?
+    /// Signatures whose value could not be checked (no certificate, an algorithm not handled).
+    public var valuesUncheckedCount: Int = 0
 }
 
 /// What a visible signature shows (a new field with a rectangle, or an existing field's widgets).
@@ -239,7 +245,9 @@ extension Document {
             uncheckedCount: Int(c.unchecked), notAllowedCount: Int(c.not_allowed),
             firstNotAllowed: optionalIndex(c.first_not_allowed), contentChangedCount: Int(c.content_changed),
             firstContentChanged: optionalIndex(c.first_content_changed), uncoveredCount: Int(c.uncovered),
-            firstUncovered: optionalIndex(c.first_uncovered), firstDigestMismatch: optionalIndex(c.first_digest_mismatch))
+            firstUncovered: optionalIndex(c.first_uncovered), firstDigestMismatch: optionalIndex(c.first_digest_mismatch),
+            valueFailureCount: Int(c.value_failures), firstValueFailure: optionalIndex(c.first_value_failure),
+            valuesUncheckedCount: Int(c.values_unchecked))
     }
 
     /// Prepares a signature: the document must have no unsaved edits, and stays as it is until the session

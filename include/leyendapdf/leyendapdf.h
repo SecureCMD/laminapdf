@@ -1598,7 +1598,8 @@ LP_API void lp_sign_options_init(lp_sign_options* options);
 LP_API lp_status lp_document_sign_prepare(lp_document* doc, const lp_sign_options* options, lp_sign_session** out);
 
 /* What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
-   lp_document_signatures; -1 when none. Digests are checked, signature values are not. */
+   lp_document_signatures; -1 when none. Digests and signature values are checked against the signer's
+   certificate; whether that certificate is trusted, in force or revoked is not. */
 typedef struct lp_sign_check {
     uint32_t size;
     int certified;              /* the certification signature's level (1, 2, 3); 0 when not certified        */
@@ -1614,6 +1615,10 @@ typedef struct lp_sign_check {
     int first_content_changed;
     int uncovered;              /* signatures whose byte range does not end where a revision ends             */
     int first_uncovered;
+    int value_failures;         /* signatures whose value does not verify with the signer's certificate      */
+    int first_value_failure;
+    int values_unchecked;       /* signatures whose value could not be checked (no certificate, an algorithm  */
+                                /* not handled)                                                               */
 } lp_sign_check;
 LP_API void lp_sign_check_init(lp_sign_check* check);
 LP_API lp_status lp_document_sign_check(lp_document* doc, lp_sign_check* out);
@@ -2066,8 +2071,8 @@ LP_API lp_status lp_document_import_xfdf(lp_document* doc, const void* data, siz
 
 /* ---- signatures ------------------------------------------------------------------------------------- */
 
-/* The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
-   Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+/* The document's digital signatures: their data, and whether each one's digest and value still hold (not
+   whether its certificate is trusted, in force or revoked). Signatures come from the form's signature fields, from signature widgets on pages that the form does not
    list, and from the catalog's /Perms. Strings live as long as the report; empty strings are "". Signatures are
    ordered by the revision they sign; those that sign none come last. */
 typedef struct lp_signatures lp_signatures;
@@ -2100,6 +2105,12 @@ typedef enum lp_signature_verdict {
     LP_SIGNATURE_CHANGED_NOT_ALLOWED
 } lp_signature_verdict;
 
+typedef enum lp_check {
+    LP_CHECK_NOT_DONE = 0,       /* what the check needs is missing, or uses an algorithm not handled       */
+    LP_CHECK_PASSED,
+    LP_CHECK_FAILED
+} lp_check;
+
 typedef struct lp_signature {
     uint32_t size;
     lp_signature_kind kind;
@@ -2122,6 +2133,11 @@ typedef struct lp_signature {
     uint32_t changes;          /* LP_SIGNATURE_CHANGED_* bits                                              */
     lp_signature_verdict verdict;
     int timestamped;           /* its CMS holds a signature time-stamp (PAdES B-T)                          */
+    lp_check digest;           /* the bytes its byte range covers still have the digest it signed           */
+    lp_check value;            /* its value verifies with the public key of the signer's certificate        */
+                               /* (RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256/P-384/P-521)                       */
+    lp_check signing_certificate; /* the signing-certificate attribute names that certificate; not done   */
+                               /* when the signature has none                                               */
 } lp_signature;
 
 typedef struct lp_signature_widget {

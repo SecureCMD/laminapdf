@@ -280,7 +280,8 @@ internal struct SignCheckNative
 {
     public uint size;
     public int certified, may_sign, may_certify, signed_count, digest_mismatches, first_digest_mismatch, unchecked,
-        not_allowed, first_not_allowed, content_changed, first_content_changed, uncovered, first_uncovered;
+        not_allowed, first_not_allowed, content_changed, first_content_changed, uncovered, first_uncovered,
+        value_failures, first_value_failure, values_unchecked;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -916,6 +917,9 @@ internal struct SignatureNative
     public uint changes;
     public int verdict;
     public int timestamped;
+    public int digest;
+    public int value;
+    public int signing_certificate;
 }
 
 [StructLayout(LayoutKind.Sequential)]

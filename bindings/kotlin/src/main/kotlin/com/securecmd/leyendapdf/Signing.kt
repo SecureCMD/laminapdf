@@ -16,7 +16,8 @@ enum class Certification(internal val level: Int) {
 
 /**
  * What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
- * [Document.signatures]; null when none. Digests are checked, signature values are not.
+ * [Document.signatures]; null when none. Digests and signature values are checked against the signer's
+ * certificate; whether that certificate is trusted, in force or revoked is not.
  *
  * @property maySign a further signature is allowed (not certified with no changes allowed)
  * @property mayCertify a certification signature is allowed (nothing signed yet)
@@ -24,6 +25,8 @@ enum class Certification(internal val level: Int) {
  * @property notAllowed signatures followed by changes they do not allow; with page content changed, a possible
  *   shadow attack
  * @property uncovered signatures whose byte range does not end where a revision ends
+ * @property valueFailures signatures whose value does not verify with the signer's certificate
+ * @property valuesUnchecked signatures whose value could not be checked (no certificate, an algorithm not handled)
  */
 data class SigningCheck(
     val certified: Certification?,
@@ -39,6 +42,9 @@ data class SigningCheck(
     val firstContentChanged: Int?,
     val uncovered: Int,
     val firstUncovered: Int?,
+    val valueFailures: Int = 0,
+    val firstValueFailure: Int? = null,
+    val valuesUnchecked: Int = 0,
 )
 
 /** What to know before signing (see [SigningCheck]). */
@@ -47,7 +53,7 @@ fun Document.signingCheck(): SigningCheck {
     val idx = { i: Int -> v[i].takeIf { it >= 0 } }
     return SigningCheck(
         Certification.entries.firstOrNull { it.level == v[0] }, v[1] != 0, v[2] != 0, v[3], v[4], idx(5), v[6], v[7],
-        idx(8), v[9], idx(10), v[11], idx(12),
+        idx(8), v[9], idx(10), v[11], idx(12), v[13], idx(14), v[15],
     )
 }
 

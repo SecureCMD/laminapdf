@@ -18,7 +18,8 @@ if(BUILD_SHARED_LIBS)
 else()
   set(_parts $<TARGET_FILE:leyendapdf> $<TARGET_FILE:leyenda_core> $<TARGET_FILE:libdeflate_static>
              $<TARGET_FILE:leyenda_zlib> $<TARGET_FILE:freetype> $<TARGET_FILE:leyenda_lcms2>
-             $<TARGET_FILE:leyenda_openjp2> $<TARGET_FILE:leyenda_brotli> ${_tj_lib})
+             $<TARGET_FILE:leyenda_openjp2> $<TARGET_FILE:leyenda_brotli> $<TARGET_FILE:leyenda_mbedcrypto>
+             ${_tj_lib})
   set(_merged ${_pkg}/${CMAKE_STATIC_LIBRARY_PREFIX}leyendapdf${CMAKE_STATIC_LIBRARY_SUFFIX})
   if(APPLE)
     set(_merge_tool libtool)

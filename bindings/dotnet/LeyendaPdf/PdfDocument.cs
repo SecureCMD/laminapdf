@@ -789,7 +789,8 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
-    /// <summary>The document's digital signatures as data. Signatures are not verified: nothing here says one is valid.</summary>
+    /// <summary>The document's digital signatures: their data, and whether each one's digest and value still hold (not
+    /// whether its certificate is trusted, in force or revoked).</summary>
     public SignatureReport Signatures()
     {
         LeyendaException.Check(Native.lp_document_signatures(Handle, out IntPtr sigs));
@@ -821,6 +822,9 @@ public sealed class PdfDocument : IDisposable
                 {
                     Certificates = CertificatesOf(sigs, i),
                     Timestamped = s.timestamped != 0,
+                    Digest = (CheckResult)s.digest,
+                    Value = (CheckResult)s.value,
+                    SigningCertificate = (CheckResult)s.signing_certificate,
                 });
             }
             return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
@@ -1618,7 +1622,12 @@ public sealed class PdfDocument : IDisposable
         return new LeyendaPdf.SigningCheck(c.certified == 0 ? null : (Certification)c.certified, c.may_sign != 0, c.may_certify != 0,
                                 c.signed_count, c.digest_mismatches, Index(c.first_digest_mismatch), c.unchecked,
                                 c.not_allowed, Index(c.first_not_allowed), c.content_changed, Index(c.first_content_changed),
-                                c.uncovered, Index(c.first_uncovered));
+                                c.uncovered, Index(c.first_uncovered))
+        {
+            ValueFailures = c.value_failures,
+            FirstValueFailure = Index(c.first_value_failure),
+            ValuesUnchecked = c.values_unchecked,
+        };
     }
 
     /// <summary>

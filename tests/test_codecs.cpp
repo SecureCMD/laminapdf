@@ -122,6 +122,53 @@ TEST_CASE("jbig2: hostile input is bounded") {
     jbig2Decode(junk.data(), junk.size(), junk.data(), 64, 64, 64, out);  // must not crash
 }
 
+TEST_CASE("jbig2: halftone grid cells count against the work budget, which only an image size enlarges") {
+    // A page, a dictionary of one 1 x 1 pattern and a 64 x 64 halftone region at the origin, black by default,
+    // whose grid of gw x gh cells steps one pixel to the right.
+    auto stream = [](uint32_t pageW, uint32_t pageH, uint32_t gw, uint32_t gh) {
+        std::vector<uint8_t> page, dict = {0, 1, 1, 0, 0, 0, 0, 0, 0}, ht, s;
+        put32(page, pageW);
+        put32(page, pageH);
+        put32(page, 0);
+        put32(page, 0);
+        page.insert(page.end(), {0, 0, 0});
+        segment(s, 0, 48, page);
+        segment(s, 1, 16, dict);  // arithmetic, 1 x 1, gray max 0
+        put32(ht, 64);
+        put32(ht, 64);
+        put32(ht, 0);
+        put32(ht, 0);
+        ht.insert(ht.end(), {0, 0x80});  // OR; arithmetic, no skipping, default pixel 1
+        put32(ht, gw);
+        put32(ht, gh);
+        put32(ht, 0);
+        put32(ht, 0);
+        ht.insert(ht.end(), {1, 0, 0, 0});  // vector (256, 0): one pixel
+        put32(s, 2);
+        s.insert(s.end(), {22, 1 << 5, 1, 1});  // immediate halftone region, referring to segment 1, page 1
+        put32(s, uint32_t(ht.size()));
+        s.insert(s.end(), ht.begin(), ht.end());
+        return s;
+    };
+    std::vector<uint8_t> out;
+    auto s = stream(64, 64, 64, 64);
+    CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, 64, 64, out));
+    CHECK(out.size() == 64 * 64 / 8);
+    CHECK(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0; }));  // the region is drawn
+    // 2^28 cells over 4096 pixels: more work than the page allows, and the region is dropped before it is done.
+    s = stream(64, 64, 16384, 16384);
+    CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, 64, 64, out));
+    CHECK(out.size() == 64 * 64 / 8);
+    CHECK(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xff; }));
+    // 2^25 cells: within 8 areas of a 4096 x 8192 image, past the base budget when no image size is given, whatever
+    // page the stream declares.
+    s = stream(4096, 8192, 4096, 8192);
+    CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, 4096, 8192, out));
+    CHECK((out.size() == 4096 * 8192 / 8 && out[0] == 0));
+    CHECK(jbig2Decode(s.data(), s.size(), nullptr, 0, 0, 0, out));
+    CHECK((out.size() == 4096 * 8192 / 8 && out[0] == 0xff));
+}
+
 namespace {
 
 // 8 x 8 JP2, two components (0 everywhere, 1 everywhere) and a palette (0 red, 1 blue) mapped from component 1.

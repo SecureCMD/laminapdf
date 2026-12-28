@@ -379,13 +379,16 @@ struct FontInfo {
 
 
 // A clip pushed above a soft mask, kept to be pushed again (replaceBuriedMask).
+struct ClipPath {
+    std::vector<uint8_t> verbs;
+    std::vector<float> pts;
+};
 struct ClipCopy {
     uint32_t gen = 0;  // when it was pushed: newer than the soft mask's to be of use
     uint8_t flags = 0;
     uint16_t ocg = 0;
     float box[4] = {0, 0, 0, 0};
-    std::vector<uint8_t> verbs;
-    std::vector<float> pts;
+    std::shared_ptr<const ClipPath> path;  // shared by the copies of one clip
 };
 struct ClipRebuild {
     int from = 0;              // the clip depth to pop to
@@ -1051,8 +1054,10 @@ private:
                 k.flags = cf;
                 k.ocg = c.ocg;
                 k.box[0] = x0, k.box[1] = y0, k.box[2] = x1, k.box[3] = y1;
-                k.verbs.assign(c.verbs.begin(), c.verbs.end());
-                k.pts.assign(c.pts.begin(), c.pts.end());
+                auto path = std::make_shared<ClipPath>();
+                path->verbs.assign(c.verbs.begin(), c.verbs.end());
+                path->pts.assign(c.pts.begin(), c.pts.end());
+                k.path = std::move(path);
             }
             c.gs.clipDepth++;
             out_.st.clips++;
@@ -4437,9 +4442,9 @@ private:
     void pushCopy(Ctx& c, const ClipCopy& k) {
         DL& dl = out_.dls[c.dl];
         const uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
-        dl.verbs.insert(dl.verbs.end(), k.verbs.begin(), k.verbs.end());
-        dl.pts.insert(dl.pts.end(), k.pts.begin(), k.pts.end());
-        Cmd cmd{Op::ClipPush, k.flags, k.ocg, 0, v0, uint32_t(k.verbs.size()), p0, {}};
+        dl.verbs.insert(dl.verbs.end(), k.path->verbs.begin(), k.path->verbs.end());
+        dl.pts.insert(dl.pts.end(), k.path->pts.begin(), k.path->pts.end());
+        Cmd cmd{Op::ClipPush, k.flags, k.ocg, 0, v0, uint32_t(k.path->verbs.size()), p0, {}};
         dl.setBox(cmd, k.box[0], k.box[1], k.box[2], k.box[3]);
         dl.cmds.push_back(cmd);
         if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);

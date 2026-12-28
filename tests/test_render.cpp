@@ -3599,6 +3599,11 @@ TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps
         CHECK(r.ok);
         CHECK(r.px == ref.px);
     }
+    // A CID past 65535 (43 + 65536) names no glyph: drawn as glyph 0, as is a CID the font lacks.
+    Rendered none = page("/Identity-H", "<0000>", "");
+    Rendered far = page("9 0 R", "<0041>", "1 begincidrange <0041> <0041> 65579 endcidrange");
+    CHECK(far.ok);
+    CHECK(far.px == none.px);
 }
 
 TEST_CASE("render: a membership dictionary written directly in an /OC entry") {

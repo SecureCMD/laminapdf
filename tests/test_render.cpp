@@ -3694,6 +3694,23 @@ TEST_CASE("render: names written with escapes are the names they spell") {
     CHECK(esc.px == plain.px);
 }
 
+TEST_CASE("render: an image whose colour space is named by no device space is not drawn") {
+    // A made-up name, and a name the page has as a colour space resource: an image XObject cannot name one. The
+    // same image as DeviceGray is drawn.
+    auto page = [](const std::string& cs) {
+        return render(onePage("q 80 0 0 80 10 10 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >> /ColorSpace << /CS0 /DeviceRGB >>", "",
+                              {streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace " + cs,
+                                         std::string(12, '\x40'))}));
+    };
+    Rendered gray = page("/DeviceGray");
+    CHECK(near(gray.at(50, 50), 0x40, 0x40, 0x40, 2));
+    for (const char* cs : {"/XeviceGray", "/CS0"}) {
+        Rendered r = page(cs);
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 255, 255, 255, 0));
+    }
+}
+
 TEST_CASE("render: a membership dictionary written directly in an /OC entry") {
     // A form XObject whose /OC is a direct OCMD over a group that is off: hidden. One over a group that is
     // on: drawn.

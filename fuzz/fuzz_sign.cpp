@@ -98,9 +98,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         const cms::SignerInfo& si = sd.signers[0];
         if (auto signer = sd.signerCertificate(si)) {
             const auto alg = cms::hashOf(si.digestAlgorithm.oid);
-            const crypto::Hash::Algorithm h = alg ? *alg : crypto::Hash::Sha256;
-            const der::Bytes d = cms::digest(h, si.signedAttrsDer.data(), si.signedAttrsDer.size());
-            (void)pubkey::verify(signer->keyAlgorithm, signer->publicKey, si.signatureAlgorithm, h, d.data(), d.size(),
+            const crypto::Hash::Algorithm da = alg ? *alg : crypto::Hash::Sha256;
+            const der::Bytes d = cms::digest(da, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+            (void)pubkey::verify(signer->keyAlgorithm, signer->publicKey, si.signatureAlgorithm, da, d.data(), d.size(),
                                  si.signature.data(), si.signature.size());
         }
         cms::Attribute attr{std::string(cms::oid::kSignatureTimeStamp), {der::Bytes{0x05, 0x00}}};

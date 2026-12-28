@@ -592,6 +592,17 @@ TEST_CASE("render: form XObject drawn twice") {
     CHECK(near(r.at(30, 70), 255, 255, 255));
 }
 
+TEST_CASE("render: G, RGB and CMYK name colour-space resources outside inline images") {
+    const std::string blue = "[/Separation /Ink /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 1] /N 1 >>]";
+    for (const char* n : {"RGB", "G", "CMYK"}) {
+        Rendered r = render(onePage(std::string("/") + n + " cs 1 scn 0 0 100 100 re f",
+                                    std::string("/ColorSpace << /") + n + " " + blue + " >>"));
+        CHECK(near(r.at(50, 50), 0, 0, 255));
+    }
+    // With no such resource, the abbreviation still stands for its device space.
+    CHECK(near(render(onePage("/RGB cs 0 1 0 scn 0 0 100 100 re f")).at(50, 50), 0, 255, 0));
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

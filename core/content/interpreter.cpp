@@ -1105,17 +1105,22 @@ private:
 
     // ------------------------------------------------------------- color
     CSInfo* colorSpace(const Ctx& c, std::string_view name) {
-        if (name == "DeviceGray" || name == "G" || name == "CalGray") return &g_gray;
-        if (name == "DeviceRGB" || name == "RGB" || name == "CalRGB") return &g_rgb;
-        if (name == "DeviceCMYK" || name == "CMYK") return &g_cmyk;
+        if (name == "DeviceGray") return &g_gray;
+        if (name == "DeviceRGB") return &g_rgb;
+        if (name == "DeviceCMYK") return &g_cmyk;
         if (name == "Pattern") return &g_pattern;
         auto key = std::make_pair(c.res, std::string(name));
         auto it = cs_.find(key);
         if (it != cs_.end()) return it->second.get();
-        auto info = std::make_unique<CSInfo>();
         const Dict* csd = nullptr;
         if (c.res)
             if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.dictOf(*o);
+        if (!csd || !csd->get(name)) {  // abbreviations belong to inline images: elsewhere, only a name no resource has
+            if (name == "G" || name == "CalGray") return &g_gray;
+            if (name == "RGB" || name == "CalRGB") return &g_rgb;
+            if (name == "CMYK") return &g_cmyk;
+        }
+        auto info = std::make_unique<CSInfo>();
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
         if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
@@ -3090,8 +3095,7 @@ private:
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
     // ---- parallel interpretation (see Mode) ------------------------------------------------------------------
     static bool deviceSpaceName(std::string_view n) {
-        return n == "DeviceGray" || n == "G" || n == "CalGray" || n == "DeviceRGB" || n == "RGB" || n == "CalRGB" ||
-               n == "DeviceCMYK" || n == "CMYK";
+        return n == "DeviceGray" || n == "DeviceRGB" || n == "DeviceCMYK";  // abbreviations may name resources
     }
     static bool isDeviceCS(const CSInfo* cs) { return cs == &g_gray || cs == &g_rgb || cs == &g_cmyk; }
     bool nameOperand() const {

@@ -87,7 +87,7 @@ int usage() {
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
-            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]\n");
+            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n");
     return 2;
 }
 
@@ -114,9 +114,11 @@ static int run(int argc, char** argv) {
     double zoom = 0;
     const char* out = nullptr;
     std::string password, fontDir = LEYENDA_DEFAULT_FONT_DIR;
-    bool compact = true, overprint = false, systemFonts = false;
+    bool compact = true, overprint = false, systemFonts = false, coldGlyphs = false;
     RasterOptions ropt;
     ropt.threads = 4;
+    GlyphCache glyphCache;
+    ropt.glyphCache = &glyphCache;
     ColorOptions copt;
     InterpOptions iopt;
     for (int i = 2; i < argc; ++i) {
@@ -127,6 +129,14 @@ static int run(int argc, char** argv) {
         if (a == "--system-fonts") { systemFonts = true; continue; }
         if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
+        if (a == "--no-glyph-cache") { ropt.glyphCache = nullptr; continue; }
+        if (a == "--cold-glyph-cache") { coldGlyphs = true; continue; }
+        if (a == "--glyphs" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v == "fast") ropt.glyphPhase = GlyphPhase::kQuarter;
+            else if (v != "exact") return usage();
+            continue;
+        }
         if (a == "--no-gpu") {
             leyenda::gpu::setEnabled(false);
             continue;
@@ -212,6 +222,7 @@ static int run(int argc, char** argv) {
     }
     for (int r = 0; r < repeat; ++r) {
         std::fill(px.begin(), px.end(), 0xffffffffu);
+        if (coldGlyphs) glyphCache.clear();
         auto ts = clk::now();
         if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
         else rasterize(pd, vp, px.data(), ropt, &st, &index);
@@ -228,6 +239,8 @@ static int run(int argc, char** argv) {
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
+    printf("glyph cache: %llu found, %llu added\n", (unsigned long long)st.glyphHits,
+           (unsigned long long)st.glyphMisses);
     if (const uint32_t dropped = pd.dropped | st.dropped)
         fprintf(stderr, "warning: content left out at engine limits: %s\n", droppedNames(dropped).c_str());
     if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }

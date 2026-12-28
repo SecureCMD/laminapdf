@@ -501,6 +501,18 @@ public sealed record RenderOptions
     public DisplayProfile? Display { get; init; }
     /// <summary>Whether inks set to overprint mix with those below them, as they do on press.</summary>
     public Overprint Overprint { get; init; }
+    /// <summary>Precision or speed in drawing text.</summary>
+    public Glyphs Glyphs { get; init; }
+}
+
+/// <summary>Precision or speed in drawing text (<see cref="RenderOptions.Glyphs"/>).</summary>
+public enum Glyphs
+{
+    /// <summary>Every glyph drawn at its exact position.</summary>
+    Exact = 0,
+    /// <summary>Glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph drawn once is reused
+    /// wherever it appears again, by this and later renders of the context: faster on text-heavy pages.</summary>
+    Fast = 1,
 }
 
 /// <summary>When overprint is simulated (<see cref="RenderOptions.Overprint"/>); pages that set no overprint look the

@@ -476,6 +476,7 @@ typedef struct lp_render_params {
     int overprint;        /* LP_OVERPRINT_*: whether inks set to overprint mix with those below them, as they */
                           /* do on press (pages that set no overprint are drawn as usual either way)        */
     int jpx_decode;       /* LP_JPX_DECODE_*: whether JPEG 2000 images apply their Decode array            */
+    int glyphs;           /* LP_GLYPHS_*: precision or speed in drawing text                               */
 } lp_render_params;
 
 enum {
@@ -500,6 +501,12 @@ enum {
 enum {
     LP_JPX_DECODE_AUTO = 0,  /* applied when the image gives its colour space, as most readers do (default)  */
     LP_JPX_DECODE_STRICT = 1 /* ignored, as ISO 32000-1 7.4.9 reads (image masks excepted)                   */
+};
+enum {
+    LP_GLYPHS_EXACT = 0, /* every glyph drawn at its exact position (default)                                 */
+    LP_GLYPHS_FAST = 1   /* glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph     */
+                         /* drawn once is reused wherever it appears again, by this and later renders of the  */
+                         /* context: faster on text-heavy pages                                              */
 };
 enum {
     LP_DITHER_ORDERED = 0,   /* a fixed pattern: the same pixels in every tile                               */

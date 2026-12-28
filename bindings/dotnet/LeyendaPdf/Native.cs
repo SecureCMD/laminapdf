@@ -331,6 +331,8 @@ internal unsafe struct RenderParams
     public int scan_bold;
     public IntPtr display;
     public int overprint;
+    public int jpx_decode;
+    public int glyphs;
 }
 
 [StructLayout(LayoutKind.Sequential)]

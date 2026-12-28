@@ -313,6 +313,7 @@ class PageImage(
  *   that light text on the dark page keeps its weight
  * @property display the colours converted for this display ([DisplayProfile]); null: sRGB
  * @property overprint whether inks set to overprint mix with those below them, as they do on press
+ * @property glyphs precision or speed in drawing text
  *
  * Values out of range make rendering throw [LeyendaException] with [Status.ARGUMENT].
  */
@@ -335,11 +336,24 @@ data class RenderOptions(
     val scanBold: Int = 50,
     val display: DisplayProfile? = null,
     val overprint: Overprint = Overprint.AUTO,
+    val glyphs: Glyphs = Glyphs.EXACT,
 ) {
     internal fun lookValues() = intArrayOf(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
-        nightImages.code, scanBold, overprint.code,
+        nightImages.code, scanBold, overprint.code, glyphs.code,
     )
+}
+
+/** Precision or speed in drawing text ([RenderOptions.glyphs]). */
+enum class Glyphs(internal val code: Int) {
+    /** Every glyph drawn at its exact position. */
+    EXACT(0),
+
+    /**
+     * Glyph positions rounded to a quarter pixel (up to 1/8 px off), so that a glyph drawn once is reused wherever
+     * it appears again, by this and later renders of the context: faster on text-heavy pages.
+     */
+    FAST(1),
 }
 
 /** When overprint is simulated ([RenderOptions.overprint]); pages that set no overprint look the same either way. */

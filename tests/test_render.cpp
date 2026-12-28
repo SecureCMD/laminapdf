@@ -85,6 +85,8 @@ struct RenderSetup {
     int bandH = 0;                 // 0: the default
     bool strictJpx = false;
     std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
+    GlyphPhase glyphPhase = GlyphPhase::kExact;
+    GlyphCache* glyphCache = nullptr;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -119,6 +121,8 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.strictJpx = rs.strictJpx;
     ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
+    ro.glyphPhase = rs.glyphPhase;
+    ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
     PageIndex ix;
     buildIndex(r.pd, ix);
@@ -271,6 +275,70 @@ TEST_CASE("render: a shape drawn twice over itself is drawn once") {
         }
     CHECK(worst <= 1);
     CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
+}
+
+TEST_CASE("render: fast glyphs are drawn alike at one quarter-pixel phase and reused from the cache") {
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // 4 px per unit: the two glyphs start at x = 41.2 and 161.28 px (phases 0.2 and 0.28: both a quarter).
+    const std::string pdf = onePage("0 g BT /F1 12 Tf 10.3 50 Td (H) Tj ET BT /F1 12 Tf 40.32 50 Td (H) Tj ET", font);
+    auto alike = [](const Rendered& r) {  // the 40 px from each glyph's whole-pixel origin, row by row
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 39; x < 79; ++x)
+                if (r.at(x, y) != r.at(x + 120, y)) return false;
+        return true;
+    };
+    RenderSetup exact, fast;
+    exact.width = fast.width = 400;
+    fast.glyphPhase = GlyphPhase::kQuarter;
+    const Rendered e = render(pdf, exact), f = render(pdf, fast);
+    CHECK(e.ok);
+    CHECK(f.ok);
+    if (!e.ok || !f.ok) return;
+    CHECK(!alike(e));  // at their own phases
+    CHECK(alike(f));
+    CHECK(e.px != f.px);
+    // Within 1/8 px of where they belong: the ink lies in the same columns, give or take one.
+    int ink = 0, far = 0;
+    for (int y = 0; y < e.h; ++y)
+        for (int x = 0; x < e.w; ++x) {
+            const int d = std::abs(G(e.at(x, y)) - G(f.at(x, y)));
+            ink += G(e.at(x, y)) < 128;
+            far += d > 128;
+        }
+    CHECK(ink > 500);
+    CHECK(far == 0);
+    // The cache gives the same pixels; a second render finds every glyph there.
+    GlyphCache cache;
+    fast.glyphCache = &cache;
+    const Rendered c1 = render(pdf, fast);
+    CHECK(c1.px == f.px);
+    CHECK(c1.st.glyphMisses >= 1);
+    CHECK(c1.st.glyphHits >= 1);  // the second H
+    // The same page drawn again (its font programs kept): every glyph found.
+    std::vector<uint32_t> again(c1.px.size(), 0xffffffffu);
+    RasterOptions ro;
+    ro.glyphPhase = GlyphPhase::kQuarter;
+    ro.glyphCache = &cache;
+    RasterStats st2;
+    rasterize(c1.pd, fitViewport(c1.pd, 0, 400, 0), again.data(), ro, &st2);
+    CHECK(again == f.px);
+    CHECK(st2.glyphMisses == 0);
+    CHECK(st2.glyphHits >= 2);
+    // Another document's font program is another glyph, though its outline is the same.
+    const Rendered c2 = render(pdf, fast);
+    CHECK(c2.px == f.px);
+    CHECK(c2.st.glyphMisses >= 1);
+    CHECK(cache.bytes() > 0);
+    cache.clear();
+    CHECK(cache.bytes() == 0);
+    const Rendered c3 = render(pdf, fast);
+    CHECK(c3.px == f.px);
+    CHECK(c3.st.glyphMisses >= 1);
+    // Every band height and thread count gives the same pixels.
+    RenderSetup thin = fast;
+    thin.bandH = 8;
+    thin.threads = 4;
+    CHECK(render(pdf, thin).px == f.px);
 }
 
 TEST_CASE("render: text drawn twice is combined with itself, text alone draws as it is") {

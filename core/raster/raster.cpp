@@ -263,6 +263,129 @@ struct ShadePlane {
     }
 };
 
+}  // namespace
+
+// A filled glyph's signed areas around its whole-pixel origin (Band::localGlyph), being made.
+struct GlyphMask {
+    int c0 = 0, r0 = 0, w = 0, h = 0;  // the areas of columns c0 .. c0 + w - 1 and rows r0 .. r0 + h - 1
+    std::vector<float> a;              // h rows of w
+    std::vector<int> lohi;             // per row: the first and last columns written, from c0 (lo > hi: none)
+};
+// A mask to add: one made, or one in the glyph cache (header c0 r0 w h, then lohi, then a, packed).
+struct MaskView {
+    int c0, r0, w, h;
+    const int* lohi;
+    const float* a;
+    static MaskView of(const GlyphMask& m) { return {m.c0, m.r0, m.w, m.h, m.lohi.data(), m.a.data()}; }
+    static MaskView of(const int32_t* p) {
+        return {p[0], p[1], p[2], p[3], p + 4, reinterpret_cast<const float*>(p + 4 + 2 * p[3])};
+    }
+    static size_t words(const GlyphMask& m) { return 4 + 2 * size_t(m.h) + size_t(m.w) * size_t(m.h); }
+};
+
+// What gives a glyph's mask: the font program, the glyph, its 2x2 matrix, its origin's phase and the
+// flattening tolerance (bit patterns, so that a hit is exact).
+struct GlyphKey {
+    uint64_t font;
+    uint32_t m[4], px, py, tol, glyph;
+    bool operator==(const GlyphKey& o) const {
+        return font == o.font && glyph == o.glyph && px == o.px && py == o.py && tol == o.tol && m[0] == o.m[0] &&
+               m[1] == o.m[1] && m[2] == o.m[2] && m[3] == o.m[3];
+    }
+};
+struct GlyphKeyHash {
+    size_t operator()(const GlyphKey& k) const {
+        uint64_t h = k.font * 0x9e3779b97f4a7c15ull;
+        for (uint32_t v : {k.m[0], k.m[1], k.m[2], k.m[3], k.px, k.py, k.tol, k.glyph})
+            h = (h ^ v) * 0x100000001b3ull, h ^= h >> 29;
+        return size_t(h);
+    }
+};
+
+// Masks live packed in large blocks per shard, never moved; a shard past its share of the budget forgets its
+// masks, and their blocks are freed once no call that may still read them runs (users).
+struct GlyphCache::Impl {
+    static constexpr size_t kShards = 16, kBlockWords = 64 * 1024;
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<GlyphKey, const int32_t*, GlyphKeyHash> map;
+        std::vector<std::unique_ptr<int32_t[]>> blocks;
+        size_t used = kBlockWords, bytes = 0;  // words used in the last block
+    };
+    Shard shards[kShards];
+    size_t budget;  // per shard
+    std::mutex usersMu;
+    int users = 0;
+    std::vector<std::unique_ptr<int32_t[]>> retired;
+    explicit Impl(size_t b) : budget(std::max<size_t>(b / kShards, kBlockWords * 8)) {}
+    Shard& of(const GlyphKey& k) { return shards[(GlyphKeyHash{}(k) >> 20) % kShards]; }
+    void enter() {
+        std::lock_guard<std::mutex> lk(usersMu);
+        ++users;
+    }
+    void leave() {
+        std::vector<std::unique_ptr<int32_t[]>> drop;
+        {
+            std::lock_guard<std::mutex> lk(usersMu);
+            if (--users == 0) drop.swap(retired);
+        }
+    }
+    const int32_t* find(const GlyphKey& k) {
+        Shard& s = of(k);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.map.find(k);
+        return it == s.map.end() ? nullptr : it->second;
+    }
+    // The packed copy of m (nullptr when too large to keep).
+    const int32_t* add(const GlyphKey& k, const GlyphMask& m) {
+        const size_t n = MaskView::words(m);
+        if (n > kBlockWords) return nullptr;
+        Shard& s = of(k);
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (auto it = s.map.find(k); it != s.map.end()) return it->second;  // another band made it meanwhile
+        if (s.used + n > kBlockWords) {
+            if (s.bytes + kBlockWords * 4 > budget) forget(s);
+            s.blocks.push_back(std::make_unique<int32_t[]>(kBlockWords));
+            s.used = 0;
+            s.bytes += kBlockWords * 4;
+        }
+        int32_t* p = s.blocks.back().get() + s.used;
+        s.used += n;
+        p[0] = m.c0, p[1] = m.r0, p[2] = m.w, p[3] = m.h;
+        memcpy(p + 4, m.lohi.data(), size_t(2 * m.h) * 4);
+        memcpy(p + 4 + 2 * m.h, m.a.data(), m.a.size() * 4);
+        s.map.emplace(k, p);
+        return p;
+    }
+    void forget(Shard& s) {  // s.mu held
+        s.map.clear();
+        std::lock_guard<std::mutex> lk(usersMu);
+        for (auto& b : s.blocks)
+            if (users > 0) retired.push_back(std::move(b));
+        s.blocks.clear();
+        s.used = kBlockWords;
+        s.bytes = 0;
+    }
+};
+GlyphCache::GlyphCache(size_t budgetBytes) : impl_(std::make_unique<Impl>(budgetBytes)) {}
+GlyphCache::~GlyphCache() = default;
+void GlyphCache::clear() {
+    for (auto& s : impl_->shards) {
+        std::lock_guard<std::mutex> lk(s.mu);
+        impl_->forget(s);
+    }
+}
+size_t GlyphCache::bytes() const {
+    size_t n = 0;
+    for (auto& s : impl_->shards) {
+        std::lock_guard<std::mutex> lk(s.mu);
+        n += s.bytes;
+    }
+    return n;
+}
+
+namespace {
+
 struct BandScratch {
     std::vector<std::vector<float>> acc;
     std::vector<std::vector<uint64_t>> bits;
@@ -523,14 +646,15 @@ private:
     }
 
     // ---- path geometry ------------------------------------------------------------------------
-    template <class F>
+    template <bool kBand = true, class F>
     void flatten(Pt p0, Pt p1, Pt p2, Pt p3, float pad, F&& lineTo) {
         float ymin = std::min(std::min(p0.y, p1.y), std::min(p2.y, p3.y)) - pad;
         float ymax = std::max(std::max(p0.y, p1.y), std::max(p2.y, p3.y)) + pad;
         float xmin = std::min(std::min(p0.x, p1.x), std::min(p2.x, p3.x)) - pad;
         float xmax = std::max(std::max(p0.x, p1.x), std::max(p2.x, p3.x)) + pad;
         // Outside the band vertically, or entirely left/right of it: the chord has the same effect.
-        if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) { lineTo(p3); return; }
+        if constexpr (kBand)
+            if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) { lineTo(p3); return; }
         float ax = p0.x - 2 * p1.x + p2.x, ay = p0.y - 2 * p1.y + p2.y;
         float bx = p1.x - 2 * p2.x + p3.x, by = p1.y - 2 * p2.y + p3.y;
         float dd = std::sqrt(std::max(ax * ax + ay * ay, bx * bx + by * by));
@@ -1447,6 +1571,7 @@ private:
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
         if (em < 0.05f) return;
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
+        const bool quarter = opt_.glyphPhase == GlyphPhase::kQuarter;  // glyphs from their masks (localGlyph)
         auto pass = [&](bool isStroke) {
             sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
@@ -1477,8 +1602,11 @@ private:
                 if (!isStroke) {
                     const bool chords = g.chordKnown && 0.75f * g.curveBend * frob < 0.99f * tol_;
                     const DevBox gb = xfBox(G, g.bbox);
-                    if (!glyphCell(g, gb, G, chords))
-                        emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, insideWidth(gb), chords);
+                    const bool inside = insideWidth(gb);
+                    if (!glyphCell(g, gb, G, chords) &&
+                        !(quarter && inside && !sampling_ && capture_ == kNoCapture &&
+                          localGlyph(g, fp, d.glyphs[c.a + i], RM, o, chords)))
+                        emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, inside, chords);
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };
@@ -1499,6 +1627,112 @@ private:
         };
         if (fill) pass(false);
         if (stroke) pass(true);
+    }
+
+    // With GlyphPhase::kQuarter: a filled glyph worked out around its own whole-pixel origin, its phase rounded
+    // to a quarter pixel. Its signed areas depend only on the glyph, its matrix and that phase, so the same
+    // glyph gives the same pixels wherever it lies and whatever band holds it, and the glyph cache can keep
+    // them. Glyphs larger than kLocalGlyphMax px are left to the band.
+    static constexpr float kLocalGlyphMax = 64.f;
+    GlyphMask gm_;
+    bool localGlyph(const GlyphOutline& g, const FontProgram& fp, uint16_t slot, const Mat& RM, Pt o, bool chords) {
+        float ox = std::floor(o.x), oy = std::floor(o.y);
+        float px = std::round((o.x - ox) * 4.f) * 0.25f, py = std::round((o.y - oy) * 4.f) * 0.25f;  // o - ox exact
+        if (px >= 1.f) px = 0.f, ox += 1.f;
+        if (py >= 1.f) py = 0.f, oy += 1.f;
+        const Mat L{RM.a, RM.b, RM.c, RM.d, px, py};
+        const DevBox lb = xfBox(L, g.bbox);
+        if (!(lb.x1 - lb.x0 < kLocalGlyphMax && lb.y1 - lb.y0 < kLocalGlyphMax && lb.x0 > -1e6f && lb.y0 > -1e6f &&
+              lb.x1 < 1e6f && lb.y1 < 1e6f))
+            return false;
+        if (oy + lb.y1 + 1.f <= float(Y0_) || oy + lb.y0 - 1.f >= float(Y1_)) return true;  // no row of the band
+        if (!opt_.glyphCache) {  // only the band's rows: each row's areas are the same however many are made
+            glyphMask(g, L, lb, chords, gm_, float(Y0_) - oy, float(Y1_) - oy);
+            return addMask(MaskView::of(gm_), int(ox), int(oy));
+        }
+        GlyphKey k{fp.serial(), {}, 0, 0, 0, slot};
+        memcpy(k.m, &RM.a, 4), memcpy(k.m + 1, &RM.b, 4), memcpy(k.m + 2, &RM.c, 4), memcpy(k.m + 3, &RM.d, 4);
+        memcpy(&k.px, &px, 4), memcpy(&k.py, &py, 4), memcpy(&k.tol, &tol_, 4);
+        GlyphCache::Impl& C = *opt_.glyphCache->impl_;
+        if (const int32_t* m = C.find(k)) {
+            st.glyphHits++;
+            return addMask(MaskView::of(m), int(ox), int(oy));
+        }
+        st.glyphMisses++;
+        glyphMask(g, L, lb, chords, gm_);
+        const int32_t* m = C.add(k, gm_);
+        return addMask(m ? MaskView::of(m) : MaskView::of(gm_), int(ox), int(oy));
+    }
+    // Rows outside [rowLo, rowHi) are left empty.
+    void glyphMask(const GlyphOutline& g, const Mat& L, const DevBox& lb, bool chords, GlyphMask& m,
+                   float rowLo = -1e30f, float rowHi = 1e30f) {
+        m.c0 = int(std::floor(lb.x0)) - 1, m.r0 = int(std::floor(lb.y0)) - 1;
+        m.w = int(std::ceil(lb.x1)) - m.c0 + 3, m.h = int(std::ceil(lb.y1)) - m.r0 + 2;
+        m.a.assign(size_t(m.w) * size_t(m.h), 0.f);
+        m.lohi.resize(2 * size_t(m.h));
+        for (int r = 0; r < m.h; ++r) m.lohi[2 * size_t(r)] = INT_MAX, m.lohi[2 * size_t(r) + 1] = INT_MIN;
+        const float X0 = float(m.c0), X1 = float(m.c0 + m.w - 2);
+        auto edge = [&](float x0, float y0, float x1, float y1) {
+            if (y0 == y1) return;
+            float dir = 1.f;
+            if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1.f; }
+            const float ys = std::max({y0, float(m.r0), rowLo}), ye = std::min({y1, float(m.r0 + m.h), rowHi});
+            if (ys >= ye) return;
+            eachRow(x0, y0, x1, y1, ys, ye, [&](int iy, float x, float xn, float h) {
+                const size_t r = size_t(iy - m.r0);
+                int a, b;
+                pieceInto(&m.a[r * size_t(m.w)], m.c0, X0, X1, x, xn, h * dir, a, b);
+                m.lohi[2 * r] = std::min(m.lohi[2 * r], a - m.c0);
+                m.lohi[2 * r + 1] = std::max(m.lohi[2 * r + 1], b - m.c0);
+            });
+        };
+        Pt start{0, 0}, cur{0, 0};
+        bool open = false;
+        auto closeSub = [&] {
+            if (open && (cur.x != start.x || cur.y != start.y)) edge(cur.x, cur.y, start.x, start.y);
+            cur = start;
+        };
+        const float* p = g.pts.data();
+        for (const uint8_t v : g.verbs) {
+            switch (Verb(v)) {
+                case Verb::Move: closeSub(); start = cur = xf(L, p[0], p[1]); open = true; p += 2; break;
+                case Verb::Line: { const Pt q = xf(L, p[0], p[1]); edge(cur.x, cur.y, q.x, q.y); cur = q; p += 2; break; }
+                case Verb::Cubic: {
+                    const Pt a = xf(L, p[0], p[1]), b = xf(L, p[2], p[3]), e = xf(L, p[4], p[5]);
+                    if (chords) {
+                        edge(cur.x, cur.y, e.x, e.y);
+                    } else {
+                        Pt q0 = cur;
+                        flatten<false>(cur, a, b, e, 0.f, [&](Pt q) { edge(q0.x, q0.y, q.x, q.y); q0 = q; });
+                    }
+                    cur = e;
+                    p += 6;
+                    break;
+                }
+                case Verb::Close: closeSub(); break;
+            }
+        }
+        closeSub();
+    }
+    // Adds a glyph's areas with its whole-pixel origin at (ox, oy); false (nothing added) if they would reach
+    // past the band's row width.
+    bool addMask(const MaskView& m, int ox, int oy) {
+        const int x0 = ox + m.c0;
+        for (int r = 0; r < m.h; ++r)
+            if (m.lohi[2 * r] <= m.lohi[2 * r + 1] && (x0 + m.lohi[2 * r] < 0 || x0 + m.lohi[2 * r + 1] >= S_))
+                return false;
+        for (int r = 0; r < m.h; ++r) {
+            const int lo = m.lohi[2 * r], hi = m.lohi[2 * r + 1];
+            const int br = oy + m.r0 + r - Y0_;
+            if (lo > hi || br < 0 || br >= H_) continue;
+            float* row = &acc_[size_t(br) * S_ + size_t(x0)];
+            const float* src = &m.a[size_t(r) * size_t(m.w)];
+            for (int c = lo; c <= hi; ++c) row[c] += src[c];
+            mark(br, x0 + lo, x0 + hi);
+            rmin_ = std::min(rmin_, br);
+            rmax_ = std::max(rmax_, br);
+        }
+        return true;
     }
 
     // A glyph inside one pixel whose curves flatten to their chords: the edges would add the integral of x dy
@@ -2456,39 +2690,73 @@ private:
         lineRaw(x0, y0, x1, y1);
     }
 
-    // Signed-area contribution of an edge piece crossing band row r from x to xn, with d = signed height.
-    LEYENDA_ALWAYS_INLINE void rowPiece(int r, float x, float xn, float d) {
-        const float w = float(W_);
-        float xa = std::clamp(std::min(x, xn), 0.f, w), xb = std::clamp(std::max(x, xn), 0.f, w);
-        float* row = &acc_[size_t(r) * S_];
+    // Signed-area contribution of an edge piece crossing one row from x to xn, with d = signed height, into
+    // row (x clamped to [lo, hi]; column x is row[x - off]); a..b: the columns written.
+    static LEYENDA_ALWAYS_INLINE void pieceInto(float* row, int off, float lo, float hi, float x, float xn, float d,
+                                                int& a, int& b) {
+        float xa = std::clamp(std::min(x, xn), lo, hi), xb = std::clamp(std::max(x, xn), lo, hi);
         float xaf = std::floor(xa), xbc = std::ceil(xb);
         int xai = int(xaf), xbi = int(xbc);
+        row -= off;
         if (xbi <= xai + 1) {
             float xmf = std::clamp(0.5f * (x + xn) - xaf, 0.f, 1.f);
             row[xai] += d - d * xmf;
             row[xai + 1] += d * xmf;
-            uint64_t* bw = &bits_[size_t(r) * nw_];  // the one or two 16-px blocks of xai, xai + 1
-            const int b0 = xai >> 4, b1 = (xai + 1) >> 4;
+            a = xai, b = xai + 1;
+            return;
+        }
+        float s = 1.f / (xb - xa);
+        float xf0 = xa - xaf;
+        float a0 = 0.5f * s * (1 - xf0) * (1 - xf0);
+        float xf1 = xb - xbc + 1.f;
+        float am = 0.5f * s * xf1 * xf1;
+        row[xai] += d * a0;
+        if (xbi == xai + 2) {
+            row[xai + 1] += d * (1 - a0 - am);
+        } else {
+            float a1 = s * (1.5f - xf0);
+            row[xai + 1] += d * (a1 - a0);
+            for (int xi = xai + 2; xi < xbi - 1; ++xi) row[xi] += d * s;
+            float a2 = a1 + float(xbi - xai - 3) * s;
+            row[xbi - 1] += d * (1 - a2 - am);
+        }
+        row[xbi] += d * am;
+        a = xai, b = xbi;
+    }
+
+    // Signed-area contribution of an edge piece crossing band row r from x to xn, with d = signed height.
+    LEYENDA_ALWAYS_INLINE void rowPiece(int r, float x, float xn, float d) {
+        int a, b;
+        pieceInto(&acc_[size_t(r) * S_], 0, 0.f, float(W_), x, xn, d, a, b);
+        if (b == a + 1) {
+            uint64_t* bw = &bits_[size_t(r) * nw_];  // the one or two 16-px blocks of a, a + 1
+            const int b0 = a >> 4, b1 = b >> 4;
             bw[b0 >> 6] |= 1ull << (b0 & 63);
             if (b1 != b0) bw[b1 >> 6] |= 1ull << (b1 & 63);
         } else {
-            float s = 1.f / (xb - xa);
-            float xf0 = xa - xaf;
-            float a0 = 0.5f * s * (1 - xf0) * (1 - xf0);
-            float xf1 = xb - xbc + 1.f;
-            float am = 0.5f * s * xf1 * xf1;
-            row[xai] += d * a0;
-            if (xbi == xai + 2) {
-                row[xai + 1] += d * (1 - a0 - am);
-            } else {
-                float a1 = s * (1.5f - xf0);
-                row[xai + 1] += d * (a1 - a0);
-                for (int xi = xai + 2; xi < xbi - 1; ++xi) row[xi] += d * s;
-                float a2 = a1 + float(xbi - xai - 3) * s;
-                row[xbi - 1] += d * (1 - a2 - am);
-            }
-            row[xbi] += d * am;
-            mark(r, xai, xbi);
+            mark(r, a, b);
+        }
+    }
+
+    // The pieces of an edge from y0 < y1 kept between ys and ye, row by row: f(row, x, xn, height).
+    // x at each row boundary comes from the edge's start, not from the row before: the band's top row
+    // gets the value every other band height gives it.
+    template <class F>
+    static LEYENDA_ALWAYS_INLINE void eachRow(float x0, float y0, float x1, float y1, float ys, float ye, F&& f) {
+        const int iy0 = ifloor(ys), iy1 = iceil(ye);
+        if (iy1 - iy0 == 1 && ys == y0 && ye == y1) {  // the whole edge inside one pixel row: no slope needed
+            f(iy0, x0, x1, y1 - y0);
+            return;
+        }
+        const float dxdy = (x1 - x0) / (y1 - y0);
+        const auto xAt = [&](float y) { return y == y0 ? x0 : y == y1 ? x1 : x0 + (y - y0) * dxdy; };
+        float ya = std::max(float(iy0), y0), x = xAt(ya);
+        for (int iy = iy0; iy < iy1; ++iy) {
+            const float yb = std::min(float(iy + 1), y1);
+            const float xn = xAt(yb);
+            f(iy, x, xn, yb - ya);
+            x = xn;
+            ya = yb;
         }
     }
 
@@ -2528,22 +2796,7 @@ private:
         rmax_ = std::max(rmax_, r1);
         if (capture_ == kMeasure) return;
         if (sampling_) sampleEdge(x0, y0, x1, y1, ys, ye, dir);
-        if (iy1 - iy0 == 1 && ys == y0 && ye == y1) {  // the whole edge inside one pixel row: no slope needed
-            rowPiece(r0, x0, x1, (y1 - y0) * dir);
-            return;
-        }
-        // x at each row boundary comes from the edge's start, not from the row before: the band's top row
-        // gets the value every other band height gives it.
-        const float dxdy = (x1 - x0) / (y1 - y0);
-        const auto xAt = [&](float y) { return y == y0 ? x0 : y == y1 ? x1 : x0 + (y - y0) * dxdy; };
-        float ya = std::max(float(iy0), y0), x = xAt(ya);
-        for (int iy = iy0; iy < iy1; ++iy) {
-            const float yb = std::min(float(iy + 1), y1);
-            const float xn = xAt(yb);
-            rowPiece(iy - Y0_, x, xn, (yb - ya) * dir);
-            x = xn;
-            ya = yb;
-        }
+        eachRow(x0, y0, x1, y1, ys, ye, [&](int iy, float x, float xn, float h) { rowPiece(iy - Y0_, x, xn, h * dir); });
     }
 
     static inline float coverage(float s, bool eo) {
@@ -5097,6 +5350,11 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
                const PageIndex* ix);
 void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
                const PageIndex* ix) {
+    struct Use {  // the glyph cache keeps the masks this call may read
+        GlyphCache* c;
+        explicit Use(GlyphCache* g) : c(g) { if (c) c->impl_->enter(); }
+        ~Use() { if (c) c->impl_->leave(); }
+    } use(opt.glyphCache);
     if (opt.bandPixels <= 0 || vp.w <= 0 || opt.bandPixels / vp.w >= opt.bandH) return rasterizeImpl(pd, vp, pixels, opt, st, ix);
     RasterOptions o = opt;  // wide pages: shorter bands, so that the bands drawn at once share the caches better
     o.bandH = std::max(std::min(8, opt.bandH), opt.bandPixels / vp.w);
@@ -5256,7 +5514,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->dropped |= s.dropped;
             st->problems |= s.problems;
-            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

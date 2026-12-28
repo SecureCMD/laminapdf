@@ -1223,6 +1223,17 @@ int main(void) {
         unsigned char* stored;
         int64_t n;
         const char* out = "c99-signed.pdf";
+        lp_certificate* cert = NULL;
+        lp_certificate_info ci;
+        lp_certificate_info_init(&ci);
+        CHECK(ci.size == sizeof ci && ci.key_type == -1);
+        CHECK(lp_certificate_open(kPkiLeaf, sizeof kPkiLeaf, &cert) == LP_OK && cert != NULL);
+        CHECK(lp_certificate_get_info(cert, &ci) == LP_OK);
+        CHECK(strcmp(ci.tax_id, "12345678Z") == 0 && strcmp(ci.given_name, "Ana") == 0);
+        CHECK(ci.key_type == LP_SIGN_ECDSA && ci.key_bits == 256 && ci.qualified && ci.qscd && ci.qc_types == LP_QC_ESIGN);
+        CHECK(ci.key_usage == (LP_KEY_USAGE_DIGITAL_SIGNATURE | LP_KEY_USAGE_NON_REPUDIATION) && !ci.is_ca);
+        lp_certificate_close(cert);
+        CHECK(lp_certificate_open(kPkiLeaf, 10, &cert) == LP_ERR_FORMAT && cert == NULL);
         chain[0] = kPkiRoot;
         sizes[0] = sizeof kPkiRoot;
         memset(rs, 0x31, sizeof rs);

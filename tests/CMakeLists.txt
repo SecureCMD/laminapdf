@@ -22,7 +22,8 @@ add_executable(leyenda_tests
   test_parlex.cpp
   test_scan.cpp
   test_sign.cpp
-  test_signing.cpp)
+  test_signing.cpp
+  test_certinfo.cpp)
 target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf Leyenda::turbojpeg)
 target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR_BUILT="${LEYENDA_SUBSTITUTE_FONT_DIR}"
   LEYENDA_TEST_TMP_DIR_BUILT="${CMAKE_CURRENT_BINARY_DIR}")

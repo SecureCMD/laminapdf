@@ -606,7 +606,8 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
     std::vector<Run> runs;
     int n = darkRuns(grey, w, h, stride, runs);
     std::vector<Comp> comps = compsOf(runs, n, w, h);
-    const float b0 = slopeOf(comps, candidatesOf(comps, w, h), w, h);
+    const std::vector<int> cand0 = candidatesOf(comps, w, h);
+    const float b0 = slopeOf(comps, cand0, w, h);
     if (std::fabs(b0) < 0.026f) {  // within 1.5 degrees the lines are followed as they are
         linesIn(grey, w, h, stride, runs, n, comps, out);
         return;
@@ -625,6 +626,7 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
             if (sy >= 0 && sy < h) row[x] = grey[size_t(sy) * stride + size_t(x)];
         }
     }
+    const std::vector<Comp> comps0 = std::move(comps);
     n = darkRuns(level.data(), w, H, size_t(w), runs);
     comps = compsOf(runs, n, w, H);
     linesIn(level.data(), w, H, size_t(w), runs, n, comps, out);
@@ -642,6 +644,25 @@ void findTextLines(const uint8_t* grey, int w, int h, size_t stride, TextLines& 
     for (Line& L : out.lines) {
         L.a -= C;
         L.b += b0;
+        // The baseline fitted again to the letters of the image itself (the levelled one is a pixel off here and
+        // there): the bottoms of those near it, twice.
+        for (int it = 0; it < 2; ++it) {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0, m = 0, xmin = 1e30, xmax = -1e30;
+            for (int i : cand0) {
+                const Comp& c = comps0[size_t(i)];
+                const float x = c.cx();
+                if (x < L.x0 || x > L.x1 || float(c.h()) > 3 * L.xHeight) continue;
+                if (std::fabs(float(c.y1) - (L.a + L.b * x)) > 0.25f * L.xHeight + 0.5f) continue;
+                sx += x, sy += c.y1, sxx += double(x) * x, sxy += double(x) * c.y1, ++m;
+                xmin = std::min(xmin, double(x)), xmax = std::max(xmax, double(x));
+            }
+            const double den = m * sxx - sx * sx;
+            if (m < 3 || xmax - xmin < 2 * L.xHeight || std::fabs(den) < 1e-9) break;
+            const double bb = (m * sxy - sx * sy) / den;
+            if (std::fabs(bb - L.b) > 0.02) break;
+            L.b = float(bb);
+            L.a = float((sy - bb * sx) / m);
+        }
         back(L.quad, L.b, L.x0, L.y0, L.x1, L.y1);
         for (int k = L.firstWord; k < L.firstWord + L.words; ++k) {
             Word& wd = out.words[size_t(k)];

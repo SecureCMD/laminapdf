@@ -1120,6 +1120,8 @@ public sealed record Signature(SignatureKind Kind, SignatureSource Source, strin
 {
     /// <summary>The certificates the signature embeds, DER, the signer's first (see <see cref="CertificateInfo"/>).</summary>
     public IReadOnlyList<byte[]> Certificates { get; init; } = [];
+    /// <summary>Its CMS holds a signature time-stamp (PAdES B-T).</summary>
+    public bool Timestamped { get; init; }
 }
 
 /// <summary>The digital signatures of a document.</summary>

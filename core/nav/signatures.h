@@ -32,6 +32,8 @@ struct SignatureInfo {
     std::string time;     // /M as written, else the signing time of the CMS as "D:YYYYMMDDHHmmSSZ"
     std::string reason, location, contact, filter, subFilter;
     std::vector<std::string> certificates;  // as embedded, DER; the signer's first when it is known
+    bool timestamped = false;               // a signature time-stamp token in the CMS (PAdES B-T)
+    std::vector<std::string> timestampCertificates;  // as that token embeds them, DER
     int mdp = 0;          // certification: DocMDP permission level 1..3
     struct Widget {
         int page = -1;

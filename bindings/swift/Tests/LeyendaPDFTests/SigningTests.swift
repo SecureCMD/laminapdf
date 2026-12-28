@@ -62,6 +62,23 @@ final class SigningTests: XCTestCase {
         XCTAssertThrowsError(try doc.prepareSignature(SigningOptions(certificate: Data([1, 2]), keyType: .rsa))) {
             XCTAssertEqual(($0 as? LeyendaError)?.status, .format)
         }
+        // long-term: what the signature needs, a time-stamp request, a document time-stamp session
+        let validation = try doc.validationData()
+        XCTAssertEqual(validation.certificates.count, 2)
+        XCTAssertEqual(validation.needs.map(\.kind), [.revocation])
+        XCTAssertEqual(validation.needs.first?.ocspURL, "http://ocsp.example.test")
+        XCTAssertNil(validation.needs.first?.issuerURL)
+        XCTAssertEqual(validation.request(for: 0)?.first, 0x30)
+        XCTAssertNil(validation.request(for: 5))
+        XCTAssertThrowsError(try validation.add(Data([1, 2]))) { XCTAssertEqual(($0 as? LeyendaError)?.status, .format) }
+        try validation.apply(to: doc)  // the certificates, until the status is fetched
+        XCTAssertThrowsError(try validation.apply(to: doc)) { XCTAssertEqual(($0 as? LeyendaError)?.status, .argument) }
+        try doc.save(to: url)
+        let stamp = try doc.prepareTimestamp(field: "Archive", policy: "1.3.6.1.4.1.99999.2.1")
+        XCTAssertEqual(stamp.timestampRequest?.first, 0x30)
+        XCTAssertTrue(stamp.digest.isEmpty)
+        XCTAssertThrowsError(try stamp.setTimestamp(Data([1]))) { XCTAssertEqual(($0 as? LeyendaError)?.status, .format) }
+        XCTAssertFalse(report.signatures.first?.timestamped ?? true)
     }
 
     func testVisibleOnEveryPageAndANewPage() throws {

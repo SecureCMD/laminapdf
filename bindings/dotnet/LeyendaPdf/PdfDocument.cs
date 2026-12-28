@@ -817,7 +817,11 @@ public sealed class PdfDocument : IDisposable
                                              Native.Utf8(s.sub_filter) ?? "", s.mdp_level,
                                              s.revision < 0 ? null : s.revision, s.byte_range_ok != 0,
                                              s.covers_revision != 0, (SignatureChanges)s.changes,
-                                             (SignatureVerdict)s.verdict, widgets) { Certificates = CertificatesOf(sigs, i) });
+                                             (SignatureVerdict)s.verdict, widgets)
+                {
+                    Certificates = CertificatesOf(sigs, i),
+                    Timestamped = s.timestamped != 0,
+                });
             }
             return new SignatureReport(Native.lp_signatures_revision_count(sigs), signatures);
         }
@@ -1572,6 +1576,37 @@ public sealed class PdfDocument : IDisposable
     /// a certificate that cannot be read (<see cref="Status.Format"/>); an encrypted document
     /// (<see cref="Status.Unsupported"/>).</exception>
     public SigningSession PrepareSignature(SigningOptions options) => SigningSession.Prepare(Handle, options);
+
+    /// <summary>
+    /// Prepares a document time-stamp (PAdES B-LTA) in an invisible field: send <see cref="SigningSession.TimestampRequest"/>,
+    /// give the reply to <see cref="SigningSession.SetTimestamp"/>, then <see cref="SigningSession.Write"/>. Same conditions
+    /// as <see cref="PrepareSignature"/>.
+    /// </summary>
+    public unsafe SigningSession PrepareTimestamp(string? field = null, SignatureDigest digest = SignatureDigest.Sha256,
+                                                  long reserve = 0, string? policy = null)
+    {
+        static byte[]? Z(string? s) => s is null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
+        byte[]? f = Z(field), p = Z(policy);
+        TimestampOptionsNative o = default;
+        Native.lp_timestamp_options_init(ref o);
+        o.digest = (int)digest;
+        o.reserve = (nuint)Math.Max(reserve, 0);
+        fixed (byte* pf = f, pp = p)
+        {
+            o.field = pf;
+            o.policy = pp;
+            LeyendaException.Check(Native.lp_document_timestamp_prepare(Handle, ref o, out SignSessionHandle h));
+            return new SigningSession(h);
+        }
+    }
+
+    /// <summary>What the signatures need for a validation without the network (PAdES B-LT); see
+    /// <see cref="LeyendaPdf.ValidationData"/>.</summary>
+    public ValidationData GetValidationData()
+    {
+        LeyendaException.Check(Native.lp_document_validation_begin(Handle, out ValidationHandle h));
+        return new ValidationData(h);
+    }
 
     /// <summary>What to know before signing (see <see cref="SigningCheck"/>).</summary>
     public LeyendaPdf.SigningCheck SigningCheck()

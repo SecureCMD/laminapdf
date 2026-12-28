@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Editing through the C API: annotations, markup, form values, undo and redo, then the incremental save and the
-// copy written anew, each opened again; then signed in two steps. The last byte of the input chooses the edits.
+// copy written anew, each opened again; then signed in two steps, with validation data and a document
+// time-stamp. The last byte of the input chooses the edits.
 #include <leyendapdf/leyendapdf.h>
 
 #include <cstdint>
@@ -309,12 +310,38 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (lp_sign_session_load(stored.data(), stored.size(), &back) == LP_OK) {
             uint8_t rs[64];
             for (int i = 0; i < 64; ++i) rs[i] = uint8_t(i * 7 + ops);
-            if (lp_sign_session_set_signature(back, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK &&
-                lp_sign_session_write(back, doc, path.c_str()) == LP_OK)
-                check(ctx, readAll(path), password);
+            if (lp_sign_session_set_signature(back, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK) {
+                // the input as the authority's reply (refused, nearly always), then the session written
+                if (ops & 32) (void)lp_sign_session_set_timestamp(back, data, size);
+                if (lp_sign_session_write(back, doc, path.c_str()) == LP_OK) check(ctx, readAll(path), password);
+            }
             lp_sign_session_close(back);
         }
         lp_sign_session_close(ses);
+    }
+    // Validation data: what the signatures need, the input offered as an answer, the store added and saved.
+    lp_validation* val = nullptr;
+    if (lp_document_validation_begin(doc, &val) == LP_OK) {
+        lp_validation_need need;
+        lp_validation_need_init(&need);
+        for (int i = 0; i < lp_validation_need_count(val) && i < 8; ++i) {
+            (void)lp_validation_get_need(val, i, &need);
+            (void)lp_validation_request(val, i, nullptr, 0);
+        }
+        (void)lp_validation_add(val, data, size);
+        (void)lp_validation_add(val, kPkiOcspResponse, sizeof kPkiOcspResponse);
+        if (lp_validation_apply(val, doc) == LP_OK && lp_document_save(doc, path.c_str()) == LP_OK)
+            check(ctx, readAll(path), password);
+        lp_validation_close(val);
+    }
+    // A document time-stamp prepared; the input as its token.
+    lp_timestamp_options tso;
+    lp_timestamp_options_init(&tso);
+    lp_sign_session* tss = nullptr;
+    if ((ops & 64) && lp_document_timestamp_prepare(doc, &tso, &tss) == LP_OK) {
+        if (lp_sign_session_set_timestamp(tss, data, size) == LP_OK && lp_sign_session_write(tss, doc, path.c_str()) == LP_OK)
+            check(ctx, readAll(path), password);
+        lp_sign_session_close(tss);
     }
     lp_document_close(doc);
     // The input as a stored session.

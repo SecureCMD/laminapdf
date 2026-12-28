@@ -36,7 +36,7 @@ extension Document {
                 mdpLevel: Int(x.mdp_level), revision: optionalIndex(x.revision), byteRangeOk: flag(x.byte_range_ok),
                 coversRevision: flag(x.covers_revision), changes: SignatureChanges(rawValue: x.changes),
                 verdict: SignatureVerdict(rawValue: Int(x.verdict.rawValue)) ?? .unchanged, widgets: widgets,
-                certificates: certificates(s, i)))
+                certificates: certificates(s, i), timestamped: flag(x.timestamped)))
         }
         return SignatureReport(revisionCount: Int(lp_signatures_revision_count(s)), signatures: out)
     }

@@ -170,7 +170,17 @@ internal object Native {
                                         location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long, policy: Int,
                                         certify: Int, text: ByteArray?, look: FloatArray, font: ByteArray?,
                                         imageRgba: ByteArray?, imageDims: IntArray, imageJpeg: ByteArray?, ints: IntArray,
-                                        pages: IntArray?): Long
+                                        pages: IntArray?, tsaPolicy: ByteArray?): Long
+    @JvmStatic external fun signSessionSetTimestamp(handle: Long, reply: ByteArray)
+    @JvmStatic external fun timestampPrepare(document: Long, field: ByteArray?, digest: Int, reserve: Long, policy: ByteArray?): Long
+    @JvmStatic external fun validationBegin(document: Long): Long
+    @JvmStatic external fun validationClose(handle: Long)
+    @JvmStatic external fun validationCertificates(handle: Long): Array<ByteArray>
+    @JvmStatic external fun validationNeedCount(handle: Long): Int
+    @JvmStatic external fun validationNeed(handle: Long, index: Int): Packed
+    @JvmStatic external fun validationRequest(handle: Long, index: Int): ByteArray?
+    @JvmStatic external fun validationAdd(handle: Long, data: ByteArray)
+    @JvmStatic external fun validationApply(handle: Long, document: Long)
     @JvmStatic external fun signSessionData(handle: Long, what: Int): ByteArray?
     @JvmStatic external fun signSessionLoad(data: ByteArray): Long
     @JvmStatic external fun signSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)

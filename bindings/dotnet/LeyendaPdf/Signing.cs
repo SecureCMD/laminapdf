@@ -40,7 +40,8 @@ public enum Certification
 }
 
 /// <summary>What to know before signing: certification, and whether earlier signatures still hold. Indices are those
-/// of <see cref="PdfDocument.Signatures"/>; null when none. Digests are checked, signature values are not.</summary>
+/// of <see cref="PdfDocument.Signatures"/>; null when none. Digests and signature values are checked against the signer's
+/// certificate; whether that certificate is trusted, in force or revoked is not.</summary>
 /// <param name="Certified">The certification signature's level; null when the document is not certified.</param>
 /// <param name="MaySign">A further signature is allowed (not certified with no changes allowed).</param>
 /// <param name="MayCertify">A certification signature is allowed (nothing signed yet).</param>
@@ -56,7 +57,15 @@ public enum Certification
 /// <param name="FirstUncovered">The first of them.</param>
 public sealed record SigningCheck(Certification? Certified, bool MaySign, bool MayCertify, int SignedCount, int DigestMismatches,
                                   int? FirstDigestMismatch, int Unchecked, int NotAllowed, int? FirstNotAllowed,
-                                  int ContentChanged, int? FirstContentChanged, int Uncovered, int? FirstUncovered);
+                                  int ContentChanged, int? FirstContentChanged, int Uncovered, int? FirstUncovered)
+{
+    /// <summary>Signatures whose value does not verify with the signer's certificate.</summary>
+    public int ValueFailures { get; init; }
+    /// <summary>The first of them.</summary>
+    public int? FirstValueFailure { get; init; }
+    /// <summary>Signatures whose value could not be checked (no certificate, an algorithm not handled).</summary>
+    public int ValuesUnchecked { get; init; }
+}
 
 /// <summary>A signature policy.</summary>
 public enum SignaturePolicy

@@ -8,6 +8,7 @@
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/ocsp.h"
+#include "sign/pubkey.h"
 #include "sign/tsp.h"
 #include "sign/x509.h"
 
@@ -297,6 +298,81 @@ TEST_CASE("cms: RSA-PSS parameters, and BER with the content inside") {
         cms::SignedData bad;
         CHECK(!cms::parseSignedData(kPkiCmsCades, cut, bad));
     }
+}
+
+TEST_CASE("pubkey: RSA PKCS#1 v1.5, RSA-PSS and ECDSA values verify; altered ones do not") {
+    using pubkey::Result;
+    auto check = [](const x509::Certificate& key, const x509::AlgorithmId& alg, crypto::Hash::Algorithm h,
+                    const der::Bytes& digest, const der::Bytes& sig) {
+        return pubkey::verify(key.keyAlgorithm, key.publicKey, alg, h, digest.data(), digest.size(), sig.data(),
+                              sig.size());
+    };
+    // ECDSA P-256 with SHA-256: a CAdES signature's signed attributes
+    cms::SignedData cades;
+    REQUIRE(cms::parseSignedData(kPkiCmsCades, sizeof kPkiCmsCades, cades));
+    const cms::SignerInfo& si = cades.signers[0];
+    auto leaf = cades.signerCertificate(si);
+    REQUIRE(leaf);
+    const der::Bytes attrs = cms::digest(crypto::Hash::Sha256, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha256, attrs, si.signature) == Result::Valid);
+    // the key type alone names the algorithm, as some signers write it
+    CHECK(check(*leaf, {std::string(x509::oid::kEcPublicKey), {}}, crypto::Hash::Sha256, attrs, si.signature) ==
+          Result::Valid);
+    der::Bytes other = attrs;
+    other[3] ^= 1;
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha256, other, si.signature) == Result::Invalid);
+    der::Bytes sig = si.signature;
+    sig[sig.size() - 1] ^= 0x10;
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha256, attrs, sig) == Result::Invalid);
+    sig = si.signature;
+    sig.push_back(0);  // not DER
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha256, attrs, sig) == Result::Invalid);
+    // the algorithm names another digest than the one given; a digest of the wrong size
+    const der::Bytes attrs384 = cms::digest(crypto::Hash::Sha384, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha384, attrs384, si.signature) == Result::Invalid);
+    CHECK(check(*leaf, si.signatureAlgorithm, crypto::Hash::Sha384, attrs, si.signature) == Result::Invalid);
+    // an RSA algorithm for an EC key
+    CHECK(check(*leaf, {std::string(x509::oid::kSha256WithRsa), {}}, crypto::Hash::Sha256, attrs, si.signature) ==
+          Result::Invalid);
+
+    // RSA-PSS with SHA-384
+    cms::SignedData pss;
+    REQUIRE(cms::parseSignedData(kPkiCmsPss, sizeof kPkiCmsPss, pss));
+    const cms::SignerInfo& ps = pss.signers[0];
+    auto rsaSigner = pss.signerCertificate(ps);
+    REQUIRE(rsaSigner);
+    const der::Bytes pd = cms::digest(crypto::Hash::Sha384, ps.signedAttrsDer.data(), ps.signedAttrsDer.size());
+    CHECK(check(*rsaSigner, ps.signatureAlgorithm, crypto::Hash::Sha384, pd, ps.signature) == Result::Valid);
+    sig = ps.signature;
+    sig[100] ^= 1;
+    CHECK(check(*rsaSigner, ps.signatureAlgorithm, crypto::Hash::Sha384, pd, sig) == Result::Invalid);
+    // the same value read as PKCS#1 v1.5 does not verify; PSS parameters naming SHA-256 disagree with SHA-384
+    CHECK(check(*rsaSigner, {std::string(x509::oid::kRsaEncryption), {}}, crypto::Hash::Sha384, pd, ps.signature) ==
+          Result::Invalid);
+    x509::AlgorithmId pss256{std::string(x509::oid::kRsaPss), cms::signatureAlgorithm(cms::KeyType::RsaPss,
+                                                                                      crypto::Hash::Sha256).params};
+    CHECK(check(*rsaSigner, pss256, crypto::Hash::Sha384, pd, ps.signature) == Result::Invalid);
+
+    // RSA PKCS#1 v1.5 with SHA-256: the root's signature on the signer's certificate
+    auto root = x509::parseCertificate(kPkiRoot, sizeof kPkiRoot);
+    REQUIRE(root);
+    const der::Bytes tbs = cms::digest(crypto::Hash::Sha256, leaf->tbs(), leaf->tbsLength);
+    CHECK(leaf->signatureAlgorithm.oid == x509::oid::kSha256WithRsa);
+    CHECK(check(*root, leaf->signatureAlgorithm, crypto::Hash::Sha256, tbs, leaf->signature) == Result::Valid);
+    CHECK(check(*leaf, leaf->signatureAlgorithm, crypto::Hash::Sha256, tbs, leaf->signature) == Result::Invalid);
+    other = tbs;
+    other[0] ^= 0x80;
+    CHECK(check(*root, leaf->signatureAlgorithm, crypto::Hash::Sha256, other, leaf->signature) == Result::Invalid);
+
+    // keys and algorithms not handled
+    x509::Certificate dsa = *root;
+    dsa.keyAlgorithm = {"1.2.840.10040.4.1", {}};
+    CHECK(check(dsa, leaf->signatureAlgorithm, crypto::Hash::Sha256, tbs, leaf->signature) == Result::Unsupported);
+    CHECK(check(*root, {"1.2.840.113549.1.1.14", {}}, crypto::Hash::Sha256, tbs, leaf->signature) ==
+          Result::Unsupported);
+    x509::Certificate empty = *root;
+    empty.publicKey.clear();
+    CHECK(check(empty, leaf->signatureAlgorithm, crypto::Hash::Sha256, tbs, leaf->signature) == Result::Invalid);
 }
 
 TEST_CASE("cms: signed attributes and SignedData for a PAdES signature") {

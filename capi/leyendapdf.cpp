@@ -375,6 +375,7 @@ struct lp_form {
 
 struct lp_signatures {
     SignatureReport r;
+    std::vector<SignatureCheck> checks;  // per signature; empty when the bytes could not be read
 };
 
 struct lp_revisions {
@@ -8649,9 +8650,13 @@ lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
     std::unique_ptr<Document> file = documentAsSaved(d, whole);
     if (file) {
         s->r = readSignatures(*file);
+        s->checks = checkSignatures(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), s->r);
     } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
         s->r = readSignatures(*d->doc);
+        const ByteSource& src = d->doc->source();
+        // an encrypted document's strings are read encrypted: nothing is checked
+        if (!d->doc->encrypted()) s->checks = checkSignatures(src.data(), src.size(), s->r);
     }
     *out = s.release();
     return LP_OK;
@@ -8694,6 +8699,10 @@ lp_status lp_signatures_get(const lp_signatures* s, int i, lp_signature* out) {
     out->changes = x.changes;
     out->verdict = lp_signature_verdict(x.verdict);
     out->timestamped = x.timestamped;
+    const SignatureCheck c = size_t(i) < s->checks.size() ? s->checks[size_t(i)] : SignatureCheck();
+    out->digest = lp_check(c.digest);
+    out->value = lp_check(c.value);
+    out->signing_certificate = lp_check(c.signingCertificate);
     return LP_OK;
 }
 
@@ -8729,7 +8738,8 @@ void lp_sign_check_init(lp_sign_check* c) {
     if (!c) return;
     std::memset(c, 0, sizeof *c);
     c->size = sizeof *c;
-    c->first_digest_mismatch = c->first_not_allowed = c->first_content_changed = c->first_uncovered = -1;
+    c->first_digest_mismatch = c->first_not_allowed = c->first_content_changed = c->first_uncovered =
+        c->first_value_failure = -1;
 }
 
 lp_status lp_document_sign_check(lp_document* d, lp_sign_check* out) {
@@ -8742,16 +8752,16 @@ lp_status lp_document_sign_check(lp_document* d, lp_sign_check* out) {
     std::string whole;
     std::unique_ptr<Document> file = documentAsSaved(d, whole);
     SignatureReport r;
-    std::vector<DigestCheck> digests;
+    std::vector<SignatureCheck> checks;
     if (file) {
         r = readSignatures(*file);
-        digests = checkDigests(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), r);
+        checks = checkSignatures(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), r);
     } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
         r = readSignatures(*d->doc);
         const ByteSource& src = d->doc->source();
         // an encrypted document's strings are read encrypted: digests are left unchecked
-        if (!d->doc->encrypted()) digests = checkDigests(src.data(), src.size(), r);
+        if (!d->doc->encrypted()) checks = checkSignatures(src.data(), src.size(), r);
     }
     auto note = [](int& count, int& first, int i) {
         if (!count++) first = i;
@@ -8762,9 +8772,11 @@ lp_status lp_document_sign_check(lp_document* d, lp_sign_check* out) {
         if (!s.isSigned) continue;
         ++out->signed_count;
         if (s.kind == SignatureInfo::Certification && !out->certified) out->certified = s.mdp;
-        const DigestCheck dc = k < digests.size() ? digests[k] : DigestCheck::Unchecked;
-        if (dc == DigestCheck::Mismatch) note(out->digest_mismatches, out->first_digest_mismatch, i);
-        if (dc == DigestCheck::Unchecked) ++out->unchecked;
+        const SignatureCheck c = k < checks.size() ? checks[k] : SignatureCheck();
+        if (c.digest == Check::Failed) note(out->digest_mismatches, out->first_digest_mismatch, i);
+        if (c.digest == Check::Unchecked) ++out->unchecked;
+        if (c.value == Check::Failed) note(out->value_failures, out->first_value_failure, i);
+        if (c.value == Check::Unchecked) ++out->values_unchecked;
         if (s.verdict == SignatureInfo::NotAllowed) note(out->not_allowed, out->first_not_allowed, i);
         if (s.changes & kSigChangedContent) note(out->content_changed, out->first_content_changed, i);
         if (!s.coversRevision) note(out->uncovered, out->first_uncovered, i);

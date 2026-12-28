@@ -6,7 +6,7 @@ import CLeyendaPDF
 import Foundation
 
 extension Document {
-    /// The document's digital signatures as data, without cryptography (see `SignatureReport`).
+    /// The document's digital signatures and their checks (see `SignatureReport`).
     public func signatures() throws -> SignatureReport {
         var s: OpaquePointer?
         try check(lp_document_signatures(try handle.get(), &s))
@@ -36,7 +36,10 @@ extension Document {
                 mdpLevel: Int(x.mdp_level), revision: optionalIndex(x.revision), byteRangeOk: flag(x.byte_range_ok),
                 coversRevision: flag(x.covers_revision), changes: SignatureChanges(rawValue: x.changes),
                 verdict: SignatureVerdict(rawValue: Int(x.verdict.rawValue)) ?? .unchanged, widgets: widgets,
-                certificates: certificates(s, i), timestamped: flag(x.timestamped)))
+                certificates: certificates(s, i), timestamped: flag(x.timestamped),
+                digest: CheckResult(rawValue: Int(x.digest.rawValue)) ?? .notDone,
+                value: CheckResult(rawValue: Int(x.value.rawValue)) ?? .notDone,
+                signingCertificate: CheckResult(rawValue: Int(x.signing_certificate.rawValue)) ?? .notDone))
         }
         return SignatureReport(revisionCount: Int(lp_signatures_revision_count(s)), signatures: out)
     }

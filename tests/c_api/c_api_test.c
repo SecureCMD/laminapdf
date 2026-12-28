@@ -1288,6 +1288,19 @@ int main(void) {
         lp_document_close(sdoc);
         CHECK(lp_document_open_file(ctx, out, NULL, &again) == LP_OK);
         CHECK(again && lp_document_signatures(again, &sigs) == LP_OK && lp_signatures_count(sigs) == 1);
+        {
+            /* the bytes hold; the value given is not a signature of them */
+            lp_signature sg;
+            lp_sign_check sc;
+            lp_signature_init(&sg);
+            CHECK(sg.digest == LP_CHECK_NOT_DONE && sg.value == LP_CHECK_NOT_DONE);
+            CHECK(lp_signatures_get(sigs, 0, &sg) == LP_OK);
+            CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED && sg.signing_certificate == LP_CHECK_PASSED);
+            lp_sign_check_init(&sc);
+            CHECK(sc.first_value_failure == -1 && sc.value_failures == 0);
+            CHECK(lp_document_sign_check(again, &sc) == LP_OK);
+            CHECK(sc.value_failures == 1 && sc.first_value_failure == 0 && sc.values_unchecked == 0);
+        }
         lp_signatures_close(sigs);
         {
             /* validation data: the signer needs its status, the root does not */

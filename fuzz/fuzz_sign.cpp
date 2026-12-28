@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // The signing layer's readers: the input as a certificate, a CRL, CMS SignedData, a time-stamp reply and an
-// OCSP response; DER re-encoding of what reads as BER, and re-reading what the writers make from it. Also the
+// OCSP response, signature values checked against the keys they name; DER re-encoding of what reads as BER, and re-reading what the writers make from it. Also the
 // input as a TrueType font (subset, re-read) and as a visible signature's text template.
 #include <algorithm>
 #include <cstdint>
@@ -15,6 +15,7 @@
 #include "sign/cms.h"
 #include "sign/der.h"
 #include "sign/ocsp.h"
+#include "sign/pubkey.h"
 #include "sign/tsp.h"
 #include "sign/x509.h"
 
@@ -66,6 +67,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (cert->tbsStart + cert->tbsLength > cert->encoding.size()) __builtin_trap();
         (void)cert->subject.toString();
         (void)x509::summarize(*cert);
+        // its own signature, as if self-signed, with each digest
+        for (auto h : {crypto::Hash::Sha1, crypto::Hash::Sha256, crypto::Hash::Sha384, crypto::Hash::Sha512}) {
+            const der::Bytes d = cms::digest(h, cert->tbs(), cert->tbsLength);
+            (void)pubkey::verify(cert->keyAlgorithm, cert->publicKey, cert->signatureAlgorithm, h, d.data(), d.size(),
+                                 cert->signature.data(), cert->signature.size());
+        }
         cms::SignedAttributesInput in;
         in.messageDigest.assign(32, 1);
         in.signerCertificate = cert->encoding;
@@ -88,7 +95,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         crypto::Hash::Algorithm a;
         der::Bytes h;
         sd.signers[0].signingCertificateHash(a, h);
-        (void)sd.signerCertificate(sd.signers[0]);
+        const cms::SignerInfo& si = sd.signers[0];
+        if (auto signer = sd.signerCertificate(si)) {
+            const auto alg = cms::hashOf(si.digestAlgorithm.oid);
+            const crypto::Hash::Algorithm h = alg ? *alg : crypto::Hash::Sha256;
+            const der::Bytes d = cms::digest(h, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+            (void)pubkey::verify(signer->keyAlgorithm, signer->publicKey, si.signatureAlgorithm, h, d.data(), d.size(),
+                                 si.signature.data(), si.signature.size());
+        }
         cms::Attribute attr{std::string(cms::oid::kSignatureTimeStamp), {der::Bytes{0x05, 0x00}}};
         (void)cms::addUnsignedAttribute(data, size, attr);
     }

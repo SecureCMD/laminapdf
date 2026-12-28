@@ -7,6 +7,7 @@ import com.securecmd.leyendapdf.AnnotationFilter
 import com.securecmd.leyendapdf.BlockKind
 import com.securecmd.leyendapdf.CancelToken
 import com.securecmd.leyendapdf.CertificateInfo
+import com.securecmd.leyendapdf.CheckResult
 import com.securecmd.leyendapdf.ChunkMode
 import com.securecmd.leyendapdf.ChunkOptions
 import com.securecmd.leyendapdf.Context
@@ -1245,6 +1246,10 @@ private fun testSigning(ctx: Context, dir: File) {
         val sc = doc.signingCheck()
         check(sc.signedCount == 1 && sc.certified == null && sc.maySign && !sc.mayCertify && sc.digestMismatches == 0 &&
             sc.firstNotAllowed == null, "signing check $sc")
+        // the bytes hold; the value given is not a signature of them
+        check(sig[0].digest == CheckResult.PASSED && sig[0].value == CheckResult.FAILED &&
+            sig[0].signingCertificate == CheckResult.PASSED, "signature checks ${sig[0]}")
+        check(sc.valueFailures == 1 && sc.firstValueFailure == 0 && sc.valuesUnchecked == 0, "value check $sc")
         check(runCatching { CertificateInfo.of(byteArrayOf(0x30, 0)) }.isFailure, "not a certificate")
         // visible, on a new page, with an image and the tax id masked
         val pagesBefore = doc.pageCount

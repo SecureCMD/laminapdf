@@ -11,6 +11,7 @@
 #include "nav/nav.h"
 #include "sign/cms.h"
 #include "sign/der.h"
+#include "sign/pubkey.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
 
@@ -741,8 +742,8 @@ SignatureReport readSignatures(Document& doc) {
     return rep;
 }
 
-std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const SignatureReport& report) {
-    std::vector<DigestCheck> out(report.signatures.size(), DigestCheck::Unchecked);
+std::vector<SignatureCheck> checkSignatures(const uint8_t* data, size_t size, const SignatureReport& report) {
+    std::vector<SignatureCheck> out(report.signatures.size());
     for (size_t i = 0; i < out.size(); ++i) {
         const SignatureInfo& s = report.signatures[i];
         const int64_t* r = s.byteRange;
@@ -755,6 +756,7 @@ std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const Si
         if (!cms::parseSignedData(reinterpret_cast<const uint8_t*>(der.data()), der.size(), sd) || sd.signers.empty())
             continue;
         const cms::SignerInfo& si = sd.signers[0];
+        SignatureCheck& c = out[i];
         auto hashRanges = [&](crypto::Hash::Algorithm a) {
             crypto::Hash h(a);
             h.update(data, size_t(r[1]));
@@ -763,16 +765,43 @@ std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const Si
             h.finish(d.data());
             return d;
         };
-        if (sd.content) {
-            // adbe.pkcs7.sha1: the signed content is the SHA-1 of the byte range
-            if (sd.content->size() == 20) out[i] = hashRanges(crypto::Hash::Sha1) == *sd.content ? DigestCheck::Match
-                                                                                                   : DigestCheck::Mismatch;
-            continue;
-        }
         const auto alg = cms::hashOf(si.digestAlgorithm.oid);
-        const der::Bytes md = si.hasSignedAttrs ? si.messageDigest() : der::Bytes();
-        if (!alg || md.size() != crypto::Hash::size(*alg)) continue;
-        out[i] = hashRanges(*alg) == md ? DigestCheck::Match : DigestCheck::Mismatch;
+        // What the signature value signs: the signed attributes, else the content itself (the byte range, or the
+        // SHA-1 of it an adbe.pkcs7.sha1 signature holds).
+        der::Bytes signedDigest;
+        if (sd.content) {
+            if (sd.content->size() == 20)
+                c.digest = hashRanges(crypto::Hash::Sha1) == *sd.content ? Check::Passed : Check::Failed;
+            if (alg && si.hasSignedAttrs) {
+                const der::Bytes md = si.messageDigest();
+                if (md != cms::digest(*alg, sd.content->data(), sd.content->size())) c.digest = Check::Failed;
+            } else if (alg) {
+                signedDigest = cms::digest(*alg, sd.content->data(), sd.content->size());
+            }
+        } else if (alg) {
+            const der::Bytes ranges = hashRanges(*alg);
+            if (si.hasSignedAttrs) {
+                const der::Bytes md = si.messageDigest();
+                if (md.size() == ranges.size()) c.digest = ranges == md ? Check::Passed : Check::Failed;
+            } else {
+                signedDigest = ranges;  // the value signs the digest itself: checked with it below
+            }
+        }
+        if (!alg) continue;
+        if (si.hasSignedAttrs) signedDigest = cms::digest(*alg, si.signedAttrsDer.data(), si.signedAttrsDer.size());
+        const auto cert = sd.signerCertificate(si);
+        if (!cert) continue;
+        const pubkey::Result v = pubkey::verify(cert->keyAlgorithm, cert->publicKey, si.signatureAlgorithm, *alg,
+                                                signedDigest.data(), signedDigest.size(), si.signature.data(),
+                                                si.signature.size());
+        if (v != pubkey::Result::Unsupported) c.value = v == pubkey::Result::Valid ? Check::Passed : Check::Failed;
+        // without signed attributes a value that fails does not tell whether the bytes changed
+        if (!si.hasSignedAttrs && !sd.content && c.value == Check::Passed) c.digest = Check::Passed;
+        crypto::Hash::Algorithm ha;
+        der::Bytes h;
+        if (si.signingCertificateHash(ha, h))
+            c.signingCertificate =
+                h == cms::digest(ha, cert->encoding.data(), cert->encoding.size()) ? Check::Passed : Check::Failed;
     }
     return out;
 }

@@ -1029,10 +1029,25 @@ public struct Signature: Sendable, Equatable {
     public var certificates: [Data] = []
     /// Its CMS holds a signature time-stamp (PAdES B-T).
     public var timestamped: Bool = false
+    /// The bytes its byte range covers still have the digest it signed.
+    public var digest: CheckResult = .notDone
+    /// Its value verifies with the public key of the signer's certificate (RSA PKCS#1 v1.5, RSA-PSS, ECDSA
+    /// P-256/P-384/P-521). Whether that certificate is trusted is not checked.
+    public var value: CheckResult = .notDone
+    /// The signing-certificate attribute names that certificate; `.notDone` when the signature has none.
+    public var signingCertificate: CheckResult = .notDone
 }
 
-/// The document's digital signatures as data, without cryptography: nothing here says a signature is valid.
-/// Signatures come from the form's signature fields, from signature widgets on pages that the form does not
+/// The outcome of a check of a signature.
+public enum CheckResult: Int, Sendable {
+    /// What the check needs is missing, or uses an algorithm not handled.
+    case notDone = 0
+    case passed
+    case failed
+}
+
+/// The document's digital signatures: their data, and whether each one's digest and value still hold (not
+/// whether its certificate is trusted, in force or revoked). Signatures come from the form's signature fields, from signature widgets on pages that the form does not
 /// list, and from the catalog's /Perms. They are ordered by the revision they sign; unsigned fields come last.
 public struct SignatureReport: Sendable, Equatable {
     /// Revisions of the document: 1 plus the incremental updates; 0 when they could not be read.

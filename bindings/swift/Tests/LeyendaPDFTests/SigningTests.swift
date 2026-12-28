@@ -48,6 +48,13 @@ final class SigningTests: XCTestCase {
         XCTAssertFalse(check.mayCertify)
         XCTAssertEqual(check.digestMismatchCount, 0)
         XCTAssertNil(check.firstNotAllowed)
+        // the bytes hold; the value given is not a signature of them
+        XCTAssertEqual(report.signatures.first?.digest, .passed)
+        XCTAssertEqual(report.signatures.first?.value, .failed)
+        XCTAssertEqual(report.signatures.first?.signingCertificate, .passed)
+        XCTAssertEqual(check.valueFailureCount, 1)
+        XCTAssertEqual(check.firstValueFailure, 0)
+        XCTAssertEqual(check.valuesUncheckedCount, 0)
         let info = try CertificateInfo(certificate: Self.leaf)
         XCTAssertEqual(info.taxId, "12345678Z")
         XCTAssertEqual(info.givenName, "Ana")

@@ -834,6 +834,10 @@ else
             Check(CertificateInfo.Read(root).IsCa);
             Check(doc.SigningCheck() is { SignedCount: 1, Certified: null, MaySign: true, MayCertify: false, DigestMismatches: 0,
                                           FirstNotAllowed: null });
+            // the bytes hold; the value given is not a signature of them
+            Check(doc.Signatures().Signatures[0] is { Digest: CheckResult.Passed, Value: CheckResult.Failed,
+                                                      SigningCertificate: CheckResult.Passed });
+            Check(doc.SigningCheck() is { ValueFailures: 1, FirstValueFailure: 0, ValuesUnchecked: 0 });
             try { CertificateInfo.Read(new byte[] { 0x30, 0 }); Check(false); }
             catch (LeyendaException certError) { Check(certError.Status == Status.Format); }
             // visible, on a new page, with an image and the tax id masked

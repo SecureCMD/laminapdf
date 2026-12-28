@@ -1329,6 +1329,9 @@ JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
             pack_double(&p, w.y1);
         }
         pack_int(&p, x.timestamped != 0);
+        pack_int(&p, x.digest);
+        pack_int(&p, x.value);
+        pack_int(&p, x.signing_certificate);
     }
     if (s != LP_OK) {
         pack_free(&p);
@@ -2450,7 +2453,7 @@ JNIEXPORT jobjectArray FN(documentSignatureCertificates)(JNIEnv* env, jclass cls
 
 JNIEXPORT jintArray FN(signCheck)(JNIEnv* env, jclass cls, jlong h) {
     lp_sign_check c;
-    jint v[13];
+    jint v[16];
     jintArray a;
     lp_status s;
     (void)cls;
@@ -2473,8 +2476,11 @@ JNIEXPORT jintArray FN(signCheck)(JNIEnv* env, jclass cls, jlong h) {
     v[10] = c.first_content_changed;
     v[11] = c.uncovered;
     v[12] = c.first_uncovered;
-    a = (*env)->NewIntArray(env, 13);
-    if (a) (*env)->SetIntArrayRegion(env, a, 0, 13, v);
+    v[13] = c.value_failures;
+    v[14] = c.first_value_failure;
+    v[15] = c.values_unchecked;
+    a = (*env)->NewIntArray(env, 16);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 16, v);
     return a;
 }
 

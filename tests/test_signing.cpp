@@ -12,6 +12,7 @@
 
 #include "check.h"
 #include "fixtures/sign_pki.inc"
+#include "fixtures/signed_pdfs.inc"
 #include "pdf_builder.h"
 #include "sign/cms.h"
 #include "sign/der.h"
@@ -163,6 +164,9 @@ TEST_CASE("signing: prepared, signed, written in place, and the document stands 
             CHECK(std::string(sg.reason) == "Aprobado" && std::string(sg.location) == "Madrid");
             CHECK(std::string(sg.time) == "D:20270101000000Z");
             CHECK(sg.verdict == LP_SIGNATURE_UNCHANGED);
+            // the value given is not a signature of these attributes
+            CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED &&
+                  sg.signing_certificate == LP_CHECK_PASSED);
             lp_signature_widget w;
             lp_signature_widget_init(&w);
             CHECK(lp_signatures_widget(sigs, 0, 0, &w) == LP_OK && w.page == 0 && w.visible && w.x0 == 10 && w.y1 == 90);
@@ -956,5 +960,52 @@ TEST_CASE("signing: validation data (B-LT): needs, answers, the store added and 
     const std::string file = readFile(path);
     CHECK(file.find("/DSS") != std::string::npos && file.find("/ESIC") != std::string::npos);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("signing: signature values of RSA, RSA-PSS and ECDSA keys are verified; altered documents fail") {
+    lp_context* ctx = nullptr;
+    REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string* cases[] = {&kSignedRsa, &kSignedPss, &kSignedP256, &kSignedP384};
+    auto checksOf = [&](const std::string& file, lp_signature& sg, lp_sign_check& c) {
+        lp_document* doc = nullptr;
+        lp_signature_init(&sg);
+        lp_sign_check_init(&c);
+        if (lp_document_open_memory(ctx, file.data(), file.size(), nullptr, nullptr, nullptr, &doc) != LP_OK) return false;
+        lp_signatures* sigs = nullptr;
+        bool ok = lp_document_signatures(doc, &sigs) == LP_OK && lp_signatures_count(sigs) == 1 &&
+                  lp_signatures_get(sigs, 0, &sg) == LP_OK && lp_document_sign_check(doc, &c) == LP_OK;
+        lp_signatures_close(sigs);
+        lp_document_close(doc);
+        return ok;
+    };
+    for (const std::string* file : cases) {
+        lp_signature sg;
+        lp_sign_check c;
+        REQUIRE(checksOf(*file, sg, c));
+        CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.signing_certificate == LP_CHECK_PASSED);
+        CHECK(c.signed_count == 1 && c.digest_mismatches == 0 && c.value_failures == 0 && c.first_value_failure == -1 &&
+              c.values_unchecked == 0 && c.unchecked == 0);
+
+        // a signed byte changed: the digest fails, the value still signs the attributes
+        std::string changed = *file;
+        const size_t count = changed.find("/Count 2");
+        REQUIRE(count != std::string::npos);
+        changed[count + 7] = '3';
+        REQUIRE(checksOf(changed, sg, c));
+        CHECK(sg.digest == LP_CHECK_FAILED && sg.value == LP_CHECK_PASSED);
+        CHECK(c.digest_mismatches == 1 && c.first_digest_mismatch == 0 && c.value_failures == 0);
+
+        // the signature value changed (the CMS ends with it)
+        std::string forged = *file;
+        const size_t open = forged.find('<', forged.find("/Contents")), close = forged.find('>', open);
+        REQUIRE(open != std::string::npos && close != std::string::npos);
+        const size_t last = forged.find_last_not_of('0', close - 1);
+        char& digit = forged[last - 8];
+        digit = digit == 'f' ? 'e' : char(digit == '9' ? 'a' : digit + 1);
+        REQUIRE(checksOf(forged, sg, c));
+        CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED);
+        CHECK(c.value_failures == 1 && c.first_value_failure == 0 && c.digest_mismatches == 0);
+    }
     lp_context_destroy(ctx);
 }

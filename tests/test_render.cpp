@@ -3782,3 +3782,47 @@ TEST_CASE("render: soft masks replaced under a large clip draw as set over it") 
         CHECK(a.px == b.px);
     }
 }
+
+TEST_CASE("render: soft masks replaced under a large clip in a form share the clip's points") {
+    // In a form's list too, which is compacted only at the end: the clip pushed again at each Q refers to the
+    // points it was written with, so the raw geometry does not grow with the number of changes.
+    auto mask = [](const char* gray) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                         std::string(gray) + " g 0 0 100 100 re f 1 g 0 0 30 100 re f");
+    };
+    const std::string gs = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R >> >> "
+                           "/B << /SMask << /S /Luminosity /G 6 0 R >> >> /C << /SMask << /S /Luminosity /G 7 0 R >> >> >>";
+    const std::string clip = denseClip();
+    auto page = [&](int changes, bool fresh) {
+        std::string body = fresh ? "" : "/A gs " + clip;
+        for (int i = 0; i < changes; ++i) {
+            const char* g = i % 2 ? "/C" : "/B";
+            const std::string fill = std::string(i % 3 ? "1 0 0" : "0 0 1") + " rg " + std::to_string(10 + (12 * i) % 80) +
+                                     " 5 14 90 re f ";
+            body += fresh ? "q " + clip + g + " gs " + fill + "Q " : "q " + std::string(g) + " gs " + fill + "Q ";
+        }
+        std::vector<std::string> objs = {mask("0.8"), mask("0.5"), mask("0.2")};
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << " + gs + " >>", body));
+        return onePage("/F Do", "/XObject << /F 8 0 R >>", "", objs);
+    };
+    auto rawPoints = [](const PageDL& pd) {
+        size_t n = 0;
+        for (const DL& d : pd.dls) n += d.pts.size();
+        return n;
+    };
+    RenderSetup rs;
+    rs.bandH = 16;
+    rs.compact = false;  // raw geometry kept to be counted
+    Rendered few = render(page(4, false), rs), many = render(page(40, false), rs);
+    CHECK((few.ok && many.ok));
+    if (!(few.ok && many.ok)) return;
+    CHECK(many.st.clipsReplayed > 0);
+    // 36 more changes: their rectangles and soft-mask clips, not 36 more copies of the 6,000-point clip
+    CHECK_MSG(rawPoints(many.pd) < rawPoints(few.pd) + 6000, std::to_string(rawPoints(few.pd)) + " " + std::to_string(rawPoints(many.pd)));
+    for (bool compact : {false, true}) {
+        rs.compact = compact;
+        Rendered a = render(page(12, false), rs), b = render(page(12, true), rs);
+        CHECK((a.ok && b.ok));
+        if (a.ok && b.ok) CHECK(a.px == b.px);
+    }
+}

@@ -4292,11 +4292,16 @@ private:
         bool knockout = false;
         const uint32_t* b0 = nullptr;  // initial backdrop (non-isolated knockout), else transparent
         uint8_t* ag = nullptr;         // group alpha alone (non-isolated), same layout as the layer
+        uint8_t* sh = nullptr;         // group shape (a group inside a knockout group), same layout as the layer
         float q = 1.f;                 // opacity of the element being drawn (shape = coverage / q)
     };
     LEYENDA_NOINLINE void groupPut(uint32_t& d, uint32_t c, float a) {
         const GroupCtx& g = *grp_;
         const size_t i = size_t(&d - base_);
+        if (g.sh) {  // union of the elements' shapes
+            const float sv = std::min(1.f, a / (g.q > 1e-4f ? g.q : 1.f));
+            g.sh[i] = uint8_t(g.sh[i] + (255 - g.sh[i]) * sv + 0.5f);
+        }
         if (!g.knockout) {
             if (mode_ == kBlendNormal) blend(d, c, a);
             else blendMode(d, c, a, mode_);
@@ -4426,14 +4431,31 @@ private:
         const bool backdrop = !gi.isolated && (gi.knockout || blendInside(subIndex));
         const int lv = nest_;
         std::vector<uint32_t> parentRows;
+        // Inside a knockout group, this group's backdrop is that group's initial backdrop (11.4.6).
+        const uint32_t* kb0 = backdrop && knocking() ? grp_->b0 : nullptr;
+        // ... and its shape is kept apart from its opacity: the shape says how much of earlier members it replaces.
+        const bool shaped = knocking() && grp_->q > 0.f;
         uint32_t* L = beginLayer(x0, y0, x1, y1);
         GroupCtx g;
-        if (backdrop || gi.knockout) {
-            if (agBufs_.size() <= size_t(lv)) { agBufs_.resize(size_t(lv) + 1); b0Bufs_.resize(size_t(lv) + 1); }
+        if (backdrop || gi.knockout || shaped) {
+            if (agBufs_.size() <= size_t(lv)) {
+                agBufs_.resize(size_t(lv) + 1);
+                b0Bufs_.resize(size_t(lv) + 1);
+                shBufs_.resize(size_t(lv) + 1);
+            }
+            if (shaped) {
+                std::vector<uint8_t>& sh = shBufs_[size_t(lv)];
+                if (sh.size() < size_t(W_) * maxH_) sh.assign(size_t(W_) * maxH_, 0);
+                else
+                    for (int y = y0; y < y1; ++y) memset(sh.data() + size_t(y - Y0_) * W_ + x0, 0, size_t(x1 - x0));
+                g.sh = sh.data();
+            }
             if (backdrop) {
                 const LayerState& ps = layerStack_.back();
                 for (int y = y0; y < y1; ++y)
-                    memcpy(L + size_t(y - Y0_) * W_ + x0, ps.base + size_t(y - ps.baseY) * ps.rowStride + x0, size_t(x1 - x0) * 4);
+                    memcpy(L + size_t(y - Y0_) * W_ + x0,
+                           kb0 ? kb0 + size_t(y - Y0_) * W_ + x0 : ps.base + size_t(y - ps.baseY) * ps.rowStride + x0,
+                           size_t(x1 - x0) * 4);
                 std::vector<uint8_t>& ag = agBufs_[size_t(lv)];
                 if (ag.size() < size_t(W_) * maxH_) ag.assign(size_t(W_) * maxH_, 0);
                 else
@@ -4460,6 +4482,9 @@ private:
         mode_ = gi.blend;
         updateSimple();
         const float galpha = elementAlpha(gi.alpha);
+        // In a knockout group this group is one element: it composites with the knockout group's initial backdrop
+        // (11.4.6) at its opacity, and replaces what earlier members drew in proportion to its shape.
+        const bool knock = shaped && knocking() && grp_->q > 0.f;
         for (int y = y0; y < y1; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;
@@ -4475,7 +4500,7 @@ private:
                     // Remove the backdrop: C = Cn + (Cn - C0) * (a0 / ag - a0), non-premultiplied.
                     uint32_t gA = agr[x];
                     if (gA == 0) continue;
-                    const uint32_t b = dst[x], ba = b >> 24;
+                    const uint32_t b = kb0 ? kb0[size_t(y - Y0_) * W_ + x] : dst[x], ba = b >> 24;
                     const float a0 = ba / 255.f, ag = gA / 255.f, k = a0 / ag - a0;
                     for (int ch = 0; ch < 24; ch += 8) {
                         float cn = float((s >> ch) & 0xff) / float(sa);
@@ -4488,11 +4513,17 @@ private:
                     a = sa / 255.f * galpha;
                     for (int k = 0; k < 3; ++k) c |= std::min(255u, (((s >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
                 }
+                if (knock) {
+                    const float shp = g.sh[size_t(y - Y0_) * W_ + x] / 255.f;
+                    if (shp <= 0.f || a <= kMinCov) continue;
+                    grp_->q = std::min(1.f, a / shp);
+                }
                 if (mrow) a *= mrow[x] / 255.f;
                 if (a <= kMinCov) continue;
                 put(dst[x], c, a);
             }
         }
+        if (knock) grp_->q = galpha;
         mode_ = savedMode;
         updateSimple();
     }
@@ -4618,6 +4649,7 @@ private:
     GroupCtx* grp_ = nullptr;   // innermost knockout / non-isolated group being drawn (null: plain layer)
     std::vector<std::vector<uint8_t>> agBufs_;
     std::vector<std::vector<uint32_t>> b0Bufs_;
+    std::vector<std::vector<uint8_t>> shBufs_;
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
     static constexpr int kMaxTileDepth = 64;

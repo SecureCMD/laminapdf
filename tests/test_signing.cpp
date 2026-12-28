@@ -370,3 +370,98 @@ TEST_CASE("signing: the AGE signature policy, without a reason in the signature 
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+namespace {
+
+// Signs 'path' in place with 'o' (a fake ECDSA value: digests hold, the signature value does not).
+lp_status signFile(lp_document* doc, const std::string& path, const lp_sign_options& o) {
+    lp_sign_session* s = nullptr;
+    if (lp_status st = lp_document_sign_prepare(doc, &o, &s); st != LP_OK) return st;
+    std::vector<uint8_t> rs(64, 0x42);
+    lp_sign_session_set_signature(s, rs.data(), rs.size(), LP_SIGN_ECDSA_RAW);
+    const lp_status st = lp_sign_session_write(s, doc, path.c_str());
+    lp_sign_session_close(s);
+    return st;
+}
+
+lp_sign_check checkOf(lp_document* doc) {
+    lp_sign_check c;
+    lp_sign_check_init(&c);
+    CHECK(lp_document_sign_check(doc, &c) == LP_OK);
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("signing: certification signatures, and what to know before signing") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-certify.pdf";
+    writeFile(path, twoPages(false, false));
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_sign_check c = checkOf(doc);
+    CHECK(c.size == sizeof c && c.certified == 0 && c.may_sign && c.may_certify && c.signed_count == 0);
+    CHECK(c.first_digest_mismatch == -1 && c.first_not_allowed == -1 && c.first_uncovered == -1);
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    o.certify = 4;
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    o.certify = 2;  // form filling and signing
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    const std::string once = readFile(path);
+    CHECK(once.find("/TransformMethod /DocMDP") != std::string::npos || once.find("/TransformMethod/DocMDP") != std::string::npos);
+    CHECK(once.find("/Perms") != std::string::npos);
+    lp_signatures* sigs = nullptr;
+    REQUIRE(lp_document_signatures(doc, &sigs) == LP_OK);
+    lp_signature sg;
+    lp_signature_init(&sg);
+    CHECK(lp_signatures_get(sigs, 0, &sg) == LP_OK && sg.kind == LP_SIGNATURE_CERTIFICATION && sg.mdp_level == 2);
+    lp_signatures_close(sigs);
+    c = checkOf(doc);
+    CHECK(c.certified == 2 && c.may_sign && !c.may_certify && c.signed_count == 1);
+    CHECK(c.digest_mismatches == 0 && c.unchecked == 0 && c.not_allowed == 0 && c.uncovered == 0);
+    // a second certification is refused; an approval signature is allowed by P=2
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    o.certify = 0;
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    c = checkOf(doc);
+    CHECK(c.certified == 2 && c.signed_count == 2 && c.digest_mismatches == 0 && c.not_allowed == 0 && c.uncovered == 0);
+    // a page rotated afterwards: changes neither signature allows
+    const int first = 0;
+    REQUIRE(lp_document_rotate_pages(doc, &first, 1, 90) == LP_OK);
+    REQUIRE(lp_document_save(doc, path.c_str()) == LP_OK);
+    c = checkOf(doc);
+    CHECK(c.not_allowed == 2 && c.first_not_allowed == 0 && c.digest_mismatches == 0);
+    lp_document_close(doc);
+
+    // bytes changed under the signatures: their digests no longer hold
+    std::string bad = readFile(path);
+    const size_t mb = bad.find("/MediaBox [0 0 100 100]");
+    REQUIRE(mb != std::string::npos);
+    bad[mb + 18] = '9';  // 100 -> 900, inside both byte ranges
+    const std::string badPath = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-certify-bad.pdf";
+    writeFile(badPath, bad);
+    REQUIRE(lp_document_open_file(ctx, badPath.c_str(), nullptr, &doc) == LP_OK);
+    c = checkOf(doc);
+    CHECK(c.signed_count == 2 && c.digest_mismatches == 2 && c.first_digest_mismatch == 0);
+    lp_document_close(doc);
+
+    // certified with no changes allowed: no further signature
+    writeFile(path, twoPages(false, false));
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    o.certify = 1;
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    c = checkOf(doc);
+    CHECK(c.certified == 1 && !c.may_sign && !c.may_certify);
+    o.certify = 0;
+    CHECK(signFile(doc, path, o) == LP_ERR_READ_ONLY);
+    lp_sign_check small;
+    lp_sign_check_init(&small);
+    small.size = 4;
+    CHECK(lp_document_sign_check(doc, &small) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

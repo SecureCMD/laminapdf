@@ -6497,6 +6497,20 @@ lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* ta
     if (o->reason && *o->reason && o->policy == LP_SIGN_POLICY_NONE) dictSet(*sig, "Reason", textObj(o->reason, mr));
     if (o->location && *o->location) dictSet(*sig, "Location", textObj(o->location, mr));
     if (o->contact_info && *o->contact_info) dictSet(*sig, "ContactInfo", textObj(o->contact_info, mr));
+    if (o->certify) {
+        // ISO 32000-2 12.8.2.2: the DocMDP transform, referred to from the catalog's /Perms
+        Dict* tp = newDict(mr);
+        dictSet(*tp, "Type", makeName("TransformParams", mr));
+        dictSet(*tp, "P", makeInt(o->certify));
+        dictSet(*tp, "V", makeName("1.2", mr));
+        Dict* ref = newDict(mr);
+        dictSet(*ref, "Type", makeName("SigRef", mr));
+        dictSet(*ref, "TransformMethod", makeName("DocMDP", mr));
+        dictSet(*ref, "TransformParams", makeDict(tp));
+        Array* refs = newArray(mr);
+        refs->v.push_back(makeDict(ref));
+        dictSet(*sig, "Reference", makeArray(refs));
+    }
     sigNum = doc.newObjectNumber();
     doc.setObject(sigNum, makeDict(sig));
     Obj field;
@@ -6562,12 +6576,20 @@ lp_status signEdit(lp_document* d, const lp_sign_options* o, const FormField* ta
         if (v.isNum() && v.num() >= 0 && v.num() < 1e9) flags = int64_t(v.num());
     }
     dictSet(*naf, "SigFlags", makeInt(flags | 3));
-    if (afo && afo->t == ObjType::Ref) {
-        doc.setObject(afo->ref.num, makeDict(naf));
-    } else {
+    const bool formRef = afo && afo->t == ObjType::Ref;
+    if (formRef) doc.setObject(afo->ref.num, makeDict(naf));
+    if (!formRef || o->certify) {
         Dict* c = newDict(mr);
         c->v.assign(cat->v.begin(), cat->v.end());
-        dictSet(*c, "AcroForm", makeDict(naf));
+        if (!formRef) dictSet(*c, "AcroForm", makeDict(naf));
+        if (o->certify) {
+            const Obj* po = cat->get("Perms");
+            const Dict* perms = po ? doc.dictOf(*po) : nullptr;
+            Dict* np = newDict(mr);
+            if (perms) np->v.assign(perms->v.begin(), perms->v.end());
+            dictSet(*np, "DocMDP", makeRef(sigNum, 0));
+            dictSet(*c, "Perms", makeDict(np));
+        }
         doc.setObject(rootRef->ref.num, makeDict(c));
     }
     return LP_OK;
@@ -6598,6 +6620,7 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     if (o->reserve > (size_t(1) << 24)) return fail(LP_ERR_ARGUMENT, "more than 16 MiB reserved");
     if (o->policy != LP_SIGN_POLICY_NONE && o->policy != LP_SIGN_POLICY_AGE_1_9)
         return fail(LP_ERR_ARGUMENT, "unknown signature policy");
+    if (o->certify < 0 || o->certify > 3) return fail(LP_ERR_ARGUMENT, "certification level not 0 to 3");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_sign_session>();
@@ -6622,8 +6645,15 @@ lp_status lp_document_sign_prepare(lp_document* d, const lp_sign_options* o, lp_
     {
         std::shared_lock<std::shared_mutex> lk(d->use);
         form = readForm(doc);
-        for (const SignatureInfo& x : readSignatures(doc).signatures)
+        bool anySigned = false;
+        int certified = 0;
+        for (const SignatureInfo& x : readSignatures(doc).signatures) {
             if (x.source == SignatureInfo::PageWidget) pageSignatures.push_back(x.field);
+            anySigned |= x.isSigned;
+            if (x.isSigned && x.kind == SignatureInfo::Certification && !certified) certified = x.mdp;
+        }
+        if (certified == 1) return fail(LP_ERR_READ_ONLY, "the document is certified with no changes allowed");
+        if (o->certify && anySigned) return fail(LP_ERR_ARGUMENT, "only a document's first signature certifies it");
     }
     const FormField* target = nullptr;
     std::string name;
@@ -8073,13 +8103,9 @@ static_assert(uint32_t(LP_SIGNATURE_CHANGED_FORM) == kSigChangedForm && uint32_t
                   uint32_t(LP_SIGNATURE_CHANGED_CONTENT) == kSigChangedContent && uint32_t(LP_SIGNATURE_CHANGED_OTHER) == kSigChangedOther,
               "signature change bits");
 
-lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
-    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
-    LP_GUARD_BEGIN
-    LP_REQUIRE_WHOLE(d);
-    auto s = std::make_unique<lp_signatures>();
-    // After saves (signing among them) the file is longer than the bytes opened: read as the file it now is.
-    std::string whole;
+// After saves (signing among them) the file is longer than the bytes opened: the file as it now is, read anew
+// from 'whole'; null when nothing was saved (or the document is encrypted).
+static const auto documentAsSaved = [](lp_document* d, std::string& whole) -> std::unique_ptr<Document> {
     {
         std::lock_guard<std::mutex> sk(d->saveMu);
         if (!d->tail.empty() && !d->doc->encrypted()) {
@@ -8090,8 +8116,17 @@ lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
         }
     }
     std::string err;
-    std::unique_ptr<Document> file =
-        whole.empty() ? nullptr : Document::openMemory(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), err);
+    return whole.empty() ? nullptr
+                         : Document::openMemory(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), err);
+};
+
+lp_status lp_document_signatures(lp_document* d, lp_signatures** out) {
+    if (!d || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    auto s = std::make_unique<lp_signatures>();
+    std::string whole;
+    std::unique_ptr<Document> file = documentAsSaved(d, whole);
     if (file) {
         s->r = readSignatures(*file);
     } else {
@@ -8167,6 +8202,56 @@ int64_t lp_signatures_certificate(const lp_signatures* s, int i, int k, void* bu
     const std::string& e = c[size_t(k)];
     if (buf && cap) std::memcpy(buf, e.data(), std::min(cap, e.size()));
     return int64_t(e.size());
+}
+
+void lp_sign_check_init(lp_sign_check* c) {
+    if (!c) return;
+    std::memset(c, 0, sizeof *c);
+    c->size = sizeof *c;
+    c->first_digest_mismatch = c->first_not_allowed = c->first_content_changed = c->first_uncovered = -1;
+}
+
+lp_status lp_document_sign_check(lp_document* d, lp_sign_check* out) {
+    if (!d || !sized(out)) return fail(LP_ERR_ARGUMENT, "null argument or check size too small");
+    LP_GUARD_BEGIN
+    LP_REQUIRE_WHOLE(d);
+    const uint32_t size = out->size;
+    lp_sign_check_init(out);
+    out->size = size;
+    std::string whole;
+    std::unique_ptr<Document> file = documentAsSaved(d, whole);
+    SignatureReport r;
+    std::vector<DigestCheck> digests;
+    if (file) {
+        r = readSignatures(*file);
+        digests = checkDigests(reinterpret_cast<const uint8_t*>(whole.data()), whole.size(), r);
+    } else {
+        std::shared_lock<std::shared_mutex> lk(d->use);
+        r = readSignatures(*d->doc);
+        const ByteSource& src = d->doc->source();
+        // an encrypted document's strings are read encrypted: digests are left unchecked
+        if (!d->doc->encrypted()) digests = checkDigests(src.data(), src.size(), r);
+    }
+    auto note = [](int& count, int& first, int i) {
+        if (!count++) first = i;
+    };
+    for (size_t k = 0; k < r.signatures.size(); ++k) {
+        const SignatureInfo& s = r.signatures[k];
+        const int i = int(k);
+        if (!s.isSigned) continue;
+        ++out->signed_count;
+        if (s.kind == SignatureInfo::Certification && !out->certified) out->certified = s.mdp;
+        const DigestCheck dc = k < digests.size() ? digests[k] : DigestCheck::Unchecked;
+        if (dc == DigestCheck::Mismatch) note(out->digest_mismatches, out->first_digest_mismatch, i);
+        if (dc == DigestCheck::Unchecked) ++out->unchecked;
+        if (s.verdict == SignatureInfo::NotAllowed) note(out->not_allowed, out->first_not_allowed, i);
+        if (s.changes & kSigChangedContent) note(out->content_changed, out->first_content_changed, i);
+        if (!s.coversRevision) note(out->uncovered, out->first_uncovered, i);
+    }
+    out->may_sign = out->certified != 1;
+    out->may_certify = out->signed_count == 0;
+    return LP_OK;
+    LP_GUARD_END
 }
 
 // ---------------------------------------------------------------- certificates

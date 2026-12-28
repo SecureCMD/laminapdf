@@ -5,6 +5,52 @@ package com.securecmd.leyendapdf
 /** The digest a signature is made with. */
 enum class SignatureDigest { SHA256, SHA384, SHA512 }
 
+/** What a certification signature allows afterwards. */
+enum class Certification(internal val level: Int) {
+    NO_CHANGES(1),
+    FORM_FILLING(2),
+
+    /** Form filling, signing and annotations. */
+    ANNOTATIONS(3),
+}
+
+/**
+ * What to know before signing: certification, and whether earlier signatures still hold. Indices are those of
+ * [Document.signatures]; null when none. Digests are checked, signature values are not.
+ *
+ * @property maySign a further signature is allowed (not certified with no changes allowed)
+ * @property mayCertify a certification signature is allowed (nothing signed yet)
+ * @property digestMismatches signatures whose signed bytes no longer have the digest they signed
+ * @property notAllowed signatures followed by changes they do not allow; with page content changed, a possible
+ *   shadow attack
+ * @property uncovered signatures whose byte range does not end where a revision ends
+ */
+data class SigningCheck(
+    val certified: Certification?,
+    val maySign: Boolean,
+    val mayCertify: Boolean,
+    val signedCount: Int,
+    val digestMismatches: Int,
+    val firstDigestMismatch: Int?,
+    val unchecked: Int,
+    val notAllowed: Int,
+    val firstNotAllowed: Int?,
+    val contentChanged: Int,
+    val firstContentChanged: Int?,
+    val uncovered: Int,
+    val firstUncovered: Int?,
+)
+
+/** What to know before signing (see [SigningCheck]). */
+fun Document.signingCheck(): SigningCheck {
+    val v = withHandle { Native.signCheck(it) }
+    val idx = { i: Int -> v[i].takeIf { it >= 0 } }
+    return SigningCheck(
+        Certification.entries.firstOrNull { it.level == v[0] }, v[1] != 0, v[2] != 0, v[3], v[4], idx(5), v[6], v[7],
+        idx(8), v[9], idx(10), v[11], idx(12),
+    )
+}
+
 /** A signature policy. */
 enum class SignaturePolicy {
     NONE,
@@ -46,6 +92,8 @@ class SigningOptions(
     val time: Long = 0,
     val reserve: Long = 0,
     val policy: SignaturePolicy = SignaturePolicy.NONE,
+    /** A certification signature (only as the document's first); null: an approval signature. */
+    val certify: Certification? = null,
 )
 
 /**
@@ -106,7 +154,7 @@ fun Document.prepareSignature(options: SigningOptions): SigningSession {
         Native.signPrepare(
             it, o.certificate, o.chain.toTypedArray(), o.keyType.ordinal, o.digest.ordinal, o.field?.cString(), o.page,
             o.rect, o.reason?.cString(), o.location?.cString(), o.contactInfo?.cString(), o.time, o.reserve,
-            o.policy.ordinal,
+            o.policy.ordinal, o.certify?.level ?: 0,
         )
     }
     return SigningSession(handle)

@@ -41,6 +41,7 @@ struct SignatureInfo {
     std::vector<Widget> widgets;
     int revision = -1;            // the revision whose end the byte range reaches; -1 when none
     bool byteRangeOk = false;     // two ranges around the /Contents string, from the file start
+    int64_t byteRange[4] = {0, 0, 0, 0};  // as written, when byteRangeOk
     bool coversRevision = false;  // byteRangeOk and it reaches the end of a revision
     uint32_t changes = 0;         // SignatureChange bits: what later revisions changed
     Verdict verdict = Unchanged;
@@ -52,5 +53,11 @@ struct SignatureReport {
 };
 
 SignatureReport readSignatures(Document& doc);
+
+// Whether the bytes each signature's byte range covers still have the digest its CMS signed (the signed
+// attributes' message digest, or the content of an adbe.pkcs7.sha1 signature). No public-key check.
+enum class DigestCheck : uint8_t { Unchecked, Match, Mismatch };
+// 'data' is the file the report was read from.
+std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const SignatureReport& report);
 
 }  // namespace leyenda

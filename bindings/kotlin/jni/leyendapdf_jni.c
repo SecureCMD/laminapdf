@@ -2050,7 +2050,7 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
 JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
                                 jint key_type, jint digest, jbyteArray field, jint page, jfloatArray rect,
                                 jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve,
-                                jint policy) {
+                                jint policy, jint certify) {
     lp_sign_options o;
     lp_sign_session* out = NULL;
     lp_status s = LP_ERR_MEMORY;
@@ -2093,6 +2093,7 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     o.time = (int64_t)time;
     o.reserve = reserve > 0 ? (size_t)reserve : 0;
     o.policy = policy;
+    o.certify = certify;
     s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
 done:
     if (certs)
@@ -2221,6 +2222,36 @@ JNIEXPORT jobjectArray FN(documentSignatureCertificates)(JNIEnv* env, jclass cls
     }
     lp_signatures_close(sg);
     return out;
+}
+
+JNIEXPORT jintArray FN(signCheck)(JNIEnv* env, jclass cls, jlong h) {
+    lp_sign_check c;
+    jint v[13];
+    jintArray a;
+    lp_status s;
+    (void)cls;
+    lp_sign_check_init(&c);
+    s = lp_document_sign_check(PTR(lp_document, h), &c);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    v[0] = c.certified;
+    v[1] = c.may_sign;
+    v[2] = c.may_certify;
+    v[3] = c.signed_count;
+    v[4] = c.digest_mismatches;
+    v[5] = c.first_digest_mismatch;
+    v[6] = c.unchecked;
+    v[7] = c.not_allowed;
+    v[8] = c.first_not_allowed;
+    v[9] = c.content_changed;
+    v[10] = c.first_content_changed;
+    v[11] = c.uncovered;
+    v[12] = c.first_uncovered;
+    a = (*env)->NewIntArray(env, 13);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 13, v);
+    return a;
 }
 
 JNIEXPORT jobject FN(certificateInfo)(JNIEnv* env, jclass cls, jbyteArray data) {

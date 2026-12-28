@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "nav/nav.h"
+#include "sign/cms.h"
 #include "sign/der.h"
 #include "syntax/document.h"
 #include "syntax/lexer.h"
@@ -569,6 +570,7 @@ void details(Document& doc, SignatureInfo& s, const Dict* v) {
     const uint8_t* data = doc.source().data();
     s.byteRangeOk = r[0] == 0 && r[1] > 0 && r[2] > r[1] && r[3] >= 0 && uint64_t(r[2]) + uint64_t(r[3]) <= size &&
                     data[r[1]] == '<' && data[r[2] - 1] == '>';
+    if (s.byteRangeOk) std::copy(r, r + 4, s.byteRange);
     if (!s.byteRangeOk) return;
     const uint64_t end = uint64_t(r[2]) + uint64_t(r[3]);
     const auto& revs = doc.revisions();
@@ -724,6 +726,42 @@ SignatureReport readSignatures(Document& doc) {
         return ra < rb;
     });
     return rep;
+}
+
+std::vector<DigestCheck> checkDigests(const uint8_t* data, size_t size, const SignatureReport& report) {
+    std::vector<DigestCheck> out(report.signatures.size(), DigestCheck::Unchecked);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const SignatureInfo& s = report.signatures[i];
+        const int64_t* r = s.byteRange;
+        if (!s.isSigned || !s.byteRangeOk || s.subFilter == "adbe.x509.rsa_sha1" ||
+            uint64_t(r[2]) + uint64_t(r[3]) > size || r[1] >= r[2])
+            continue;
+        std::string der;
+        decodeHex(std::string_view(reinterpret_cast<const char*>(data) + r[1] + 1, size_t(r[2] - r[1] - 2)), der);
+        cms::SignedData sd;
+        if (!cms::parseSignedData(reinterpret_cast<const uint8_t*>(der.data()), der.size(), sd) || sd.signers.empty())
+            continue;
+        const cms::SignerInfo& si = sd.signers[0];
+        auto hashRanges = [&](crypto::Hash::Algorithm a) {
+            crypto::Hash h(a);
+            h.update(data, size_t(r[1]));
+            h.update(data + r[2], size_t(r[3]));
+            der::Bytes d(crypto::Hash::size(a));
+            h.finish(d.data());
+            return d;
+        };
+        if (sd.content) {
+            // adbe.pkcs7.sha1: the signed content is the SHA-1 of the byte range
+            if (sd.content->size() == 20) out[i] = hashRanges(crypto::Hash::Sha1) == *sd.content ? DigestCheck::Match
+                                                                                                   : DigestCheck::Mismatch;
+            continue;
+        }
+        const auto alg = cms::hashOf(si.digestAlgorithm.oid);
+        const der::Bytes md = si.hasSignedAttrs ? si.messageDigest() : der::Bytes();
+        if (!alg || md.size() != crypto::Hash::size(*alg)) continue;
+        out[i] = hashRanges(*alg) == md ? DigestCheck::Match : DigestCheck::Mismatch;
+    }
+    return out;
 }
 
 }  // namespace leyenda

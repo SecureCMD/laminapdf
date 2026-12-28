@@ -857,6 +857,23 @@ else
             var visible = doc.Signatures().Signatures;
             Check(doc.PageCount == pagesBefore + 1 && visible.Count == 2 && visible[1].Widgets.Count == 1 &&
                   visible[1].Widgets[0].Page == pagesBefore);
+            // long-term: what the signatures need, a time-stamp request, a document time-stamp session
+            using (ValidationData val = doc.GetValidationData())
+            {
+                Check(val.Certificates.Count == 2);
+                Check(val.Needs is [{ Kind: ValidationNeedKind.Revocation, OcspUrl: "http://ocsp.example.test", IssuerUrl: null }]);
+                Check(val.Request(0) is [0x30, ..] && val.Request(9) is null);
+                Check(Throws<LeyendaException>(() => val.Add(new byte[] { 1, 2 }))?.Status == Status.Format);
+                val.Apply(doc);
+                Check(Throws<LeyendaException>(() => val.Apply(doc))?.Status == Status.Argument);
+            }
+            doc.Save(path);
+            using (SigningSession ts = doc.PrepareTimestamp("Archive"))
+            {
+                Check(ts.TimestampRequest is [0x30, ..] && ts.Digest.Length == 0);
+                Check(Throws<LeyendaException>(() => ts.SetTimestamp(new byte[] { 1 }))?.Status == Status.Format);
+            }
+            Check(doc.Signatures().Signatures.All(x => !x.Timestamped));
         }
         using var again = PdfDocument.Open(ctx, path);
         Check(again.Signatures().Signatures.Count == 2);

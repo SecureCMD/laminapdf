@@ -109,6 +109,8 @@ public sealed class SigningOptions(byte[] certificate, SignatureKeyType keyType)
     public bool AllPages { get; init; }
     /// <summary>A new field's widget on a blank page like the last, appended.</summary>
     public bool NewPage { get; init; }
+    /// <summary>The time-stamp policy OID to ask for in <see cref="SigningSession.TimestampRequest"/>.</summary>
+    public string? TsaPolicy { get; init; }
 }
 
 /// <summary>What a visible signature shows.</summary>
@@ -176,6 +178,19 @@ public sealed class SigningSession : IDisposable
     public byte[] Stored => Data(3) ?? [];
     /// <summary>The CMS signature, once the signature value is set.</summary>
     public byte[]? Signature => Data(4);
+    /// <summary>An RFC 3161 request (application/timestamp-query) for a time-stamping authority: over the signature
+    /// value once set (PAdES B-T), or for a document time-stamp over the document; null before the signature value.</summary>
+    public byte[]? TimestampRequest => Data(5);
+
+    /// <summary>The authority's reply (or the token alone): the signature's time-stamp, or the document time-stamp.
+    /// The token's own signature is not checked here.</summary>
+    /// <exception cref="LeyendaException">Not a reply (<see cref="Status.Format"/>); refused, not answering the request,
+    /// or not fitting the space kept (<see cref="Status.Argument"/>).</exception>
+    public unsafe void SetTimestamp(ReadOnlySpan<byte> reply)
+    {
+        fixed (byte* p = reply)
+            LeyendaException.Check(Native.lp_sign_session_set_timestamp(Handle, p, (nuint)reply.Length));
+    }
 
     /// <summary>The signature value of the signed attributes.</summary>
     /// <param name="value">The signature value.</param>
@@ -228,7 +243,7 @@ public sealed class SigningSession : IDisposable
         n.policy = (int)o.Policy;
         n.certify = (int)(o.Certify ?? 0);
         SignatureAppearance a = o.Appearance ?? new();
-        byte[]? text = Z(a.Text);
+        byte[]? text = Z(a.Text), tsaPolicy = Z(o.TsaPolicy);
         n.font_size = a.FontSize;
         n.text_color[0] = a.TextColor.R;
         n.text_color[1] = a.TextColor.G;
@@ -272,7 +287,9 @@ public sealed class SigningSession : IDisposable
             fixed (byte* cert = o.Certificate, pf = field, pr = reason, pl = location, pc = contact, pt = text,
                    pfont = a.Font, pimg = image)
             fixed (int* pp = pages)
+            fixed (byte* ptp = tsaPolicy)
             {
+                n.tsa_policy = ptp;
                 n.text = pt;
                 n.font = pfont;
                 n.font_bytes = (nuint)(a.Font?.Length ?? 0);
@@ -307,4 +324,110 @@ public sealed class SigningSession : IDisposable
                 if (h.IsAllocated) h.Free();
         }
     }
+}
+
+/// <summary>What a signature's certificates need before the store is complete.</summary>
+public enum ValidationNeedKind
+{
+    /// <summary>An issuer not in the file.</summary>
+    Issuer = 0,
+    /// <summary>The certificate's revocation status, by OCSP or CRL.</summary>
+    Revocation = 1,
+}
+
+/// <summary>Something a signature's certificates need.</summary>
+/// <param name="Kind">What is needed.</param>
+/// <param name="Certificate">Index into <see cref="ValidationData.Certificates"/>.</param>
+/// <param name="Subject">Its subject's common name.</param>
+/// <param name="OcspUrl">Revocation: its OCSP responder; null when none.</param>
+/// <param name="CrlUrl">Revocation: its first CRL distribution point; null when none.</param>
+/// <param name="IssuerUrl">Issuer: where the issuer's certificate can be fetched; null when unknown.</param>
+public sealed record ValidationNeed(ValidationNeedKind Kind, int Certificate, string Subject, string? OcspUrl, string? CrlUrl,
+                                    string? IssuerUrl);
+
+/// <summary>
+/// Validation data gathered for a document (PAdES B-LT): fetch what <see cref="Needs"/> lists (an issuer from its URL, an
+/// OCSP response by POSTing <see cref="Request"/> to the responder, a CRL from its URL), give each answer to
+/// <see cref="Add"/>, then <see cref="Apply"/> the store to the document and save it (an incremental update: the
+/// signatures stay intact). Responses' own signatures are not checked here. Not to be used from two threads at once.
+/// </summary>
+public sealed class ValidationData : IDisposable
+{
+    private readonly ValidationHandle handle;
+
+    internal ValidationData(ValidationHandle h) => handle = h;
+
+    /// <summary>Certificates known: from the signatures, their time-stamps, the store already in the file and what was
+    /// added.</summary>
+    public unsafe IReadOnlyList<byte[]> Certificates
+    {
+        get
+        {
+            int n = Native.lp_validation_certificate_count(handle);
+            var list = new List<byte[]>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                long len = Native.lp_validation_certificate(handle, i, null, 0);
+                var b = new byte[Math.Max(len, 0)];
+                fixed (byte* p = b) Native.lp_validation_certificate(handle, i, p, (nuint)b.Length);
+                list.Add(b);
+            }
+            return list;
+        }
+    }
+
+    /// <summary>What is still needed.</summary>
+    public unsafe IReadOnlyList<ValidationNeed> Needs
+    {
+        get
+        {
+            int n = Native.lp_validation_need_count(handle);
+            var list = new List<ValidationNeed>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                ValidationNeedNative x = default;
+                Native.lp_validation_need_init(ref x);
+                LeyendaException.Check(Native.lp_validation_get_need(handle, i, ref x));
+                static string? Text(byte* p, bool orNull)
+                {
+                    string s = System.Runtime.InteropServices.Marshal.PtrToStringUTF8((IntPtr)p) ?? "";
+                    return orNull && s.Length == 0 ? null : s;
+                }
+                list.Add(new ValidationNeed((ValidationNeedKind)x.kind, x.certificate, Text(x.subject, false)!,
+                                            Text(x.ocsp_url, true), Text(x.crl_url, true), Text(x.issuer_url, true)));
+            }
+            return list;
+        }
+    }
+
+    /// <summary>The OCSP request (application/ocsp-request) for the revocation need at <paramref name="index"/> in
+    /// <see cref="Needs"/>; null when its issuer is not known.</summary>
+    public unsafe byte[]? Request(int index)
+    {
+        long n = Native.lp_validation_request(handle, index, null, 0);
+        if (n < 0) return null;
+        var b = new byte[n];
+        fixed (byte* p = b) Native.lp_validation_request(handle, index, p, (nuint)b.Length);
+        return b;
+    }
+
+    /// <summary>An answer: a certificate (DER or PEM), an OCSP response or a CRL.</summary>
+    /// <exception cref="LeyendaException">None of them (<see cref="Status.Format"/>); answering nothing needed
+    /// (<see cref="Status.Argument"/>).</exception>
+    public unsafe void Add(ReadOnlySpan<byte> answer)
+    {
+        fixed (byte* p = answer)
+            LeyendaException.Check(Native.lp_validation_add(handle, p, (nuint)answer.Length));
+    }
+
+    /// <summary>Adds the store (/DSS) to <paramref name="document"/> as an edit, to be saved.</summary>
+    /// <exception cref="LeyendaException">Nothing to add (<see cref="Status.Argument"/>).</exception>
+    public void Apply(PdfDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        LeyendaException.Check(Native.lp_validation_apply(handle, document.Handle));
+    }
+
+    /// <summary>Frees the native data.</summary>
+    public void Dispose() => handle.Dispose();
 }

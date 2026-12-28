@@ -1328,6 +1328,7 @@ JNIEXPORT jobject FN(documentSignatures)(JNIEnv* env, jclass cls, jlong h) {
             pack_double(&p, w.x1);
             pack_double(&p, w.y1);
         }
+        pack_int(&p, x.timestamped != 0);
     }
     if (s != LP_OK) {
         pack_free(&p);
@@ -2052,7 +2053,7 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
                                 jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve,
                                 jint policy, jint certify, jbyteArray text, jfloatArray look, jbyteArray font,
                                 jbyteArray image_rgba, jintArray image_dims, jbyteArray image_jpeg, jintArray ints,
-                                jintArray pages) {
+                                jintArray pages, jbyteArray tsa_policy) {
     /* look: font size, red, green, blue; ints: rotation, UTC offset, mask tax ids, new page, page count
        (-1: every page; otherwise the length of pages); image_dims: width, height, stride */
     lp_sign_options o;
@@ -2067,6 +2068,7 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     jsize imgLen = imgData ? (*env)->GetArrayLength(env, imgData) : 0;
     jsize pageLen = pages ? (*env)->GetArrayLength(env, pages) : 0;
     char* t = NULL;
+    char* tp = NULL;
     lp_sign_session* out = NULL;
     lp_status s = LP_ERR_MEMORY;
     int failed = 0;
@@ -2081,6 +2083,7 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     char* c = failed ? NULL : cstring(env, contact, &failed);
     (void)cls;
     if (!failed) t = cstring(env, text, &failed);
+    if (!failed) tp = cstring(env, tsa_policy, &failed);
     if (failed || !cert || !certs || !sizes) goto done;
     if (look && (*env)->GetArrayLength(env, look) == 4) (*env)->GetFloatArrayRegion(env, look, 0, 4, lk);
     if (ints && (*env)->GetArrayLength(env, ints) == 5) (*env)->GetIntArrayRegion(env, ints, 0, 5, in);
@@ -2150,9 +2153,11 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     o.new_page = in[3];
     o.page_count = in[4] < 0 ? -1 : (pg ? (int)pageLen : 0);
     o.pages = (const int*)pg;
+    o.tsa_policy = tp;
     s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
 done:
     free(t);
+    free(tp);
     free(fontBytes);
     free(img);
     free(pg);
@@ -2226,6 +2231,165 @@ JNIEXPORT void FN(signSessionSetSignature)(JNIEnv* env, jclass cls, jlong h, jby
     (*env)->GetByteArrayRegion(env, value, 0, n, (jbyte*)b);
     s = lp_sign_session_set_signature(PTR(lp_sign_session, h), b, (size_t)n, raw ? LP_SIGN_ECDSA_RAW : 0u);
     free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+/* Copies a Java byte array into a new buffer (one byte more); NULL after an exception. */
+static void* copy_bytes(JNIEnv* env, jbyteArray a, jsize* n) {
+    void* b;
+    *n = (*env)->GetArrayLength(env, a);
+    b = malloc((size_t)*n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, a, 0, *n, (jbyte*)b);
+    return b;
+}
+
+JNIEXPORT void FN(signSessionSetTimestamp)(JNIEnv* env, jclass cls, jlong h, jbyteArray reply) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, reply, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_sign_session_set_timestamp(PTR(lp_sign_session, h), b, (size_t)n);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlong FN(timestampPrepare)(JNIEnv* env, jclass cls, jlong doc, jbyteArray field, jint digest, jlong reserve,
+                                     jbyteArray policy) {
+    lp_timestamp_options o;
+    lp_sign_session* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    int failed = 0;
+    char* f = cstring(env, field, &failed);
+    char* p = failed ? NULL : cstring(env, policy, &failed);
+    (void)cls;
+    if (!failed) {
+        lp_timestamp_options_init(&o);
+        o.field = f;
+        o.digest = digest;
+        o.reserve = reserve > 0 ? (size_t)reserve : 0;
+        o.policy = p;
+        s = lp_document_timestamp_prepare(PTR(lp_document, doc), &o, &out);
+    }
+    free(f);
+    free(p);
+    if (failed) return 0;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+/* ---- validation data ---------------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(validationBegin)(JNIEnv* env, jclass cls, jlong doc) {
+    lp_validation* out = NULL;
+    lp_status s = lp_document_validation_begin(PTR(lp_document, doc), &out);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(validationClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_validation_close(PTR(lp_validation, h));
+}
+
+JNIEXPORT jobjectArray FN(validationCertificates)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_validation* v = PTR(lp_validation, h);
+    int i, n = lp_validation_certificate_count(v);
+    jclass bc = (*env)->FindClass(env, "[B");
+    jobjectArray out;
+    (void)cls;
+    if (!bc) return NULL;
+    out = (*env)->NewObjectArray(env, n, bc, NULL);
+    for (i = 0; out && i < n; ++i) {
+        int64_t len = lp_validation_certificate(v, i, NULL, 0);
+        size_t m = (size_t)(len > 0 ? len : 0);
+        char* b = (char*)malloc(m + 1);
+        jbyteArray a;
+        if (!b) {
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return NULL;
+        }
+        lp_validation_certificate(v, i, b, m);
+        a = bytes_of(env, b, m);
+        free(b);
+        if (!a) return NULL;
+        (*env)->SetObjectArrayElement(env, out, i, a);
+        (*env)->DeleteLocalRef(env, a);
+    }
+    return out;
+}
+
+JNIEXPORT jint FN(validationNeedCount)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return lp_validation_need_count(PTR(lp_validation, h));
+}
+
+/* kind, certificate, then subject, OCSP URL, CRL URL and issuer URL. */
+JNIEXPORT jobject FN(validationNeed)(JNIEnv* env, jclass cls, jlong h, jint i) {
+    lp_validation_need n;
+    pack p;
+    lp_status s;
+    (void)cls;
+    lp_validation_need_init(&n);
+    s = lp_validation_get_need(PTR(lp_validation, h), i, &n);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, n.kind);
+    pack_int(&p, n.certificate);
+    pack_string(&p, n.subject);
+    pack_string(&p, n.ocsp_url);
+    pack_string(&p, n.crl_url);
+    pack_string(&p, n.issuer_url);
+    return pack_finish(env, &p);
+}
+
+JNIEXPORT jbyteArray FN(validationRequest)(JNIEnv* env, jclass cls, jlong h, jint i) {
+    int64_t n = lp_validation_request(PTR(lp_validation, h), i, NULL, 0);
+    char* b;
+    jbyteArray a;
+    (void)cls;
+    if (n < 0) return NULL;
+    b = (char*)malloc((size_t)n + 1);
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_validation_request(PTR(lp_validation, h), i, b, (size_t)n);
+    a = bytes_of(env, b, (size_t)n);
+    free(b);
+    return a;
+}
+
+JNIEXPORT void FN(validationAdd)(JNIEnv* env, jclass cls, jlong h, jbyteArray data) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, data, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_validation_add(PTR(lp_validation, h), b, (size_t)n);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(validationApply)(JNIEnv* env, jclass cls, jlong h, jlong doc) {
+    lp_status s = lp_validation_apply(PTR(lp_validation, h), PTR(lp_document, doc));
+    (void)cls;
     if (s != LP_OK) throw_status(env, s);
 }
 

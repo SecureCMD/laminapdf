@@ -244,6 +244,35 @@ internal unsafe struct SignOptionsNative
     public int* pages;
     public int page_count;
     public int new_page;
+    public byte* tsa_policy;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TimestampOptionsNative
+{
+    public nuint size;
+    public byte* field;
+    public int digest;
+    public nuint reserve;
+    public byte* policy;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ValidationNeedNative
+{
+    public uint size;
+    public int kind;
+    public int certificate;
+    public fixed byte subject[256];
+    public fixed byte ocsp_url[512];
+    public fixed byte crl_url[512];
+    public fixed byte issuer_url[512];
+}
+
+internal sealed class ValidationHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_validation_close(handle); return true; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -883,6 +912,7 @@ internal struct SignatureNative
     public int covers_revision;
     public uint changes;
     public int verdict;
+    public int timestamped;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -1315,6 +1345,19 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial Status lp_sign_session_write(SignSessionHandle session, DocumentHandle doc, string path);
     [LibraryImport(Lib)] internal static partial void lp_sign_session_close(IntPtr session);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_sign_session_set_timestamp(SignSessionHandle session, byte* reply, nuint size);
+    [LibraryImport(Lib)] internal static partial void lp_timestamp_options_init(ref TimestampOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_document_timestamp_prepare(DocumentHandle doc, ref TimestampOptionsNative options, out SignSessionHandle session);
+    [LibraryImport(Lib)] internal static partial void lp_validation_need_init(ref ValidationNeedNative need);
+    [LibraryImport(Lib)] internal static partial Status lp_document_validation_begin(DocumentHandle doc, out ValidationHandle v);
+    [LibraryImport(Lib)] internal static partial int lp_validation_certificate_count(ValidationHandle v);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_validation_certificate(ValidationHandle v, int index, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static partial int lp_validation_need_count(ValidationHandle v);
+    [LibraryImport(Lib)] internal static partial Status lp_validation_get_need(ValidationHandle v, int index, ref ValidationNeedNative need);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_validation_request(ValidationHandle v, int index, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_validation_add(ValidationHandle v, byte* data, nuint size);
+    [LibraryImport(Lib)] internal static partial Status lp_validation_apply(ValidationHandle v, DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial void lp_validation_close(IntPtr v);
     [LibraryImport(Lib)] internal static partial void lp_sign_check_init(ref SignCheckNative check);
     [LibraryImport(Lib)] internal static partial Status lp_document_sign_check(DocumentHandle doc, ref SignCheckNative check);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]

@@ -18,6 +18,9 @@ import com.securecmd.leyendapdf.SignaturePages
 import com.securecmd.leyendapdf.SignaturePolicy
 import com.securecmd.leyendapdf.SigningOptions
 import com.securecmd.leyendapdf.SigningSession
+import com.securecmd.leyendapdf.ValidationNeed
+import com.securecmd.leyendapdf.prepareTimestamp
+import com.securecmd.leyendapdf.validationData
 import com.securecmd.leyendapdf.prepareSignature
 import com.securecmd.leyendapdf.signingCheck
 import com.securecmd.leyendapdf.DocumentReader
@@ -1246,6 +1249,23 @@ private fun testSigning(ctx: Context, dir: File) {
         check(doc.pageCount == pagesBefore + 1 && visible.size == 2 && visible[1].widgets.size == 1 &&
             visible[1].widgets[0].page == pagesBefore, "visible signature on a new page $visible")
         check(clearIds() == idsBefore, "tax id masked")
+        // long-term: what the signatures need, a time-stamp request, a document time-stamp session
+        doc.validationData().use { v ->
+            check(v.certificates.size == 2, "validation certificates")
+            val needs = v.needs
+            check(needs.size == 1 && needs[0].kind == ValidationNeed.Kind.REVOCATION &&
+                needs[0].ocspUrl == "http://ocsp.example.test" && needs[0].issuerUrl == null, "needs $needs")
+            check(v.request(0)?.get(0) == 0x30.toByte() && v.request(7) == null, "OCSP request")
+            expectStatus(Status.FORMAT, "not an answer") { v.add(byteArrayOf(1, 2)) }
+            v.apply(doc)
+            expectStatus(Status.ARGUMENT, "nothing more to add") { v.apply(doc) }
+        }
+        doc.save(file.path)
+        doc.prepareTimestamp(field = "Archive").use { t ->
+            check(t.timestampRequest?.get(0) == 0x30.toByte() && t.digest.isEmpty(), "time-stamp request")
+            expectStatus(Status.FORMAT, "not a reply") { t.setTimestamp(byteArrayOf(1)) }
+        }
+        check(doc.signatures().signatures.none { it.timestamped }, "no time-stamps")
     }
     ctx.open(file.path).use { check(it.signatures().signatures.size == 2, "signed file opened again") }
     file.delete()

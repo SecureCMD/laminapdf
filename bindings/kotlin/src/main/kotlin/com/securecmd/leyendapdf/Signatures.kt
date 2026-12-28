@@ -90,6 +90,8 @@ data class Signature(
     val widgets: List<SignatureWidget>,
     /** The certificates the signature embeds, DER, the signer's first (see [CertificateInfo.of]). */
     val certificates: List<ByteArray> = emptyList(),
+    /** Its CMS holds a signature time-stamp (PAdES B-T). */
+    val timestamped: Boolean = false,
 ) {
     companion object {
         /** Field values, fields added or removed. */
@@ -143,9 +145,10 @@ internal fun Packed.signatureReport(): SignatureReport {
             val visible = bool()
             SignatureWidget(page, double(), double(), double(), double(), visible)
         }
+        val timestamped = bool()
         Signature(
             kind, source, fieldName, isSigned, signer, time, reason, location, contact, filter, subFilter, mdpLevel,
-            revision, byteRangeOk, coversRevision, changes, verdict, widgets,
+            revision, byteRangeOk, coversRevision, changes, verdict, widgets, timestamped = timestamped,
         )
     }
     return SignatureReport(revisionCount, signatures)

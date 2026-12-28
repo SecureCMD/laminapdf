@@ -133,6 +133,8 @@ public struct SigningOptions: Sendable {
     public var certify: Certification?
     public var appearance: SignatureAppearance
     public var pages: SignaturePages
+    /// The time-stamp policy OID to ask for in `SigningSession.timestampRequest`.
+    public var tsaPolicy: String?
 
     public init(certificate: Data, keyType: SignatureKeyType, chain: [Data] = [], digest: SignatureDigest = .sha256,
                 field: String? = nil, page: Int = 0, rect: PageRect? = nil, reason: String? = nil,
@@ -198,6 +200,15 @@ public final class SigningSession {
     public var stored: Data { data(Int32(LP_SIGN_DATA_SESSION)) ?? Data() }
     /// The CMS signature, once the signature value is set.
     public var signature: Data? { data(Int32(LP_SIGN_DATA_SIGNATURE)) }
+    /// An RFC 3161 request (application/timestamp-query) for a time-stamping authority: over the signature value
+    /// once set (PAdES B-T), or for a document time-stamp over the document. nil before the signature value.
+    public var timestampRequest: Data? { data(Int32(LP_SIGN_DATA_TIMESTAMP_REQUEST)) }
+
+    /// The authority's reply (or the token alone): the signature's time-stamp, or the document time-stamp.
+    /// `.argument` when it is refused or does not answer the request; the token's signature is not checked.
+    public func setTimestamp(_ reply: Data) throws {
+        try reply.withUnsafeBytes { try check(lp_sign_session_set_timestamp(pointer, $0.baseAddress, $0.count)) }
+    }
 
     /// The signature value of the signed attributes. `rawECDSA`: an ECDSA signature given as r and s, as key
     /// stores return it, not in DER.
@@ -322,7 +333,10 @@ extension Document {
                                     o.reason = reason
                                     o.location = location
                                     o.contact_info = contact
-                                    try check(lp_document_sign_prepare(d, &o, &out))
+                                    try withOptionalCString(options.tsaPolicy) { policy in
+                                        o.tsa_policy = policy
+                                        try check(lp_document_sign_prepare(d, &o, &out))
+                                    }
                                 }
                             }
                         }
@@ -332,5 +346,109 @@ extension Document {
         }
         guard let out else { throw argumentError("no session") }
         return SigningSession(out)
+    }
+}
+
+extension Document {
+    /// Prepares a document time-stamp (PAdES B-LTA) in an invisible field: send `timestampRequest`, give the reply
+    /// to `setTimestamp`, then `write`. Same conditions as `prepareSignature`.
+    public func prepareTimestamp(field: String? = nil, digest: SignatureDigest = .sha256, reserve: Int = 0,
+                                 policy: String? = nil) throws -> SigningSession {
+        let d = try handle.get()
+        var o = lp_timestamp_options()
+        lp_timestamp_options_init(&o)
+        o.digest = digest.rawValue
+        o.reserve = max(reserve, 0)
+        var out: OpaquePointer?
+        try withOptionalCString(field) { f in
+            try withOptionalCString(policy) { p in
+                o.field = f
+                o.policy = p
+                try check(lp_document_timestamp_prepare(d, &o, &out))
+            }
+        }
+        guard let out else { throw argumentError("no session") }
+        return SigningSession(out)
+    }
+
+    /// What the signatures need for a validation without the network (PAdES B-LT); see `ValidationData`.
+    public func validationData() throws -> ValidationData {
+        var out: OpaquePointer?
+        try check(lp_document_validation_begin(try handle.get(), &out))
+        guard let out else { throw argumentError("no validation data") }
+        return ValidationData(out)
+    }
+}
+
+/// Something a signature's certificates need before the store is complete.
+public struct ValidationNeed: Sendable, Equatable {
+    public enum Kind: Int32, Sendable { case issuer = 0, revocation = 1 }
+    public var kind: Kind
+    /// Index into `ValidationData.certificates`.
+    public var certificate: Int
+    /// Its subject's common name.
+    public var subject: String
+    /// `.revocation`: its OCSP responder and first CRL distribution point; nil when none.
+    public var ocspURL: String?
+    public var crlURL: String?
+    /// `.issuer`: where the issuer's certificate can be fetched; nil when unknown.
+    public var issuerURL: String?
+}
+
+/// Validation data gathered for a document (PAdES B-LT): fetch what `needs` lists (an issuer from its URL, an OCSP
+/// response by POSTing `request(for:)` to the responder, a CRL from its URL), give each answer to `add`, then
+/// `apply` the store to the document and save it (an incremental update, the signatures stay intact).
+/// Responses' own signatures are not checked here.
+public final class ValidationData: @unchecked Sendable {
+    let pointer: OpaquePointer
+
+    init(_ p: OpaquePointer) { pointer = p }
+    deinit { lp_validation_close(pointer) }
+
+    /// Certificates known: from the signatures, their time-stamps, the store already in the file, what was added.
+    public var certificates: [Data] {
+        (0..<lp_validation_certificate_count(pointer)).map { i in
+            let n = lp_validation_certificate(pointer, i, nil, 0)
+            var d = Data(count: Int(max(n, 0)))
+            d.withUnsafeMutableBytes { _ = lp_validation_certificate(pointer, i, $0.baseAddress, $0.count) }
+            return d
+        }
+    }
+
+    public var needs: [ValidationNeed] {
+        (0..<lp_validation_need_count(pointer)).compactMap { i in
+            var n = lp_validation_need()
+            lp_validation_need_init(&n)
+            guard lp_validation_get_need(pointer, i, &n) == LP_OK else { return nil }
+            func text<T>(_ t: T) -> String {
+                withUnsafeBytes(of: t) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            }
+            func url<T>(_ t: T) -> String? { let s = text(t); return s.isEmpty ? nil : s }
+            return ValidationNeed(kind: ValidationNeed.Kind(rawValue: n.kind) ?? .revocation, certificate: Int(n.certificate),
+                                  subject: text(n.subject), ocspURL: url(n.ocsp_url), crlURL: url(n.crl_url),
+                                  issuerURL: url(n.issuer_url))
+        }
+    }
+
+    /// The OCSP request (application/ocsp-request) for the revocation need at `index` in `needs`; nil when its
+    /// issuer is not known.
+    public func request(for index: Int) -> Data? {
+        guard let i = Int32(exactly: index) else { return nil }
+        let n = lp_validation_request(pointer, i, nil, 0)
+        guard n >= 0 else { return nil }
+        var d = Data(count: Int(n))
+        d.withUnsafeMutableBytes { _ = lp_validation_request(pointer, i, $0.baseAddress, $0.count) }
+        return d
+    }
+
+    /// An answer: a certificate (DER or PEM), an OCSP response or a CRL. `.format` when it is none of them,
+    /// `.argument` when it answers nothing needed.
+    public func add(_ answer: Data) throws {
+        try answer.withUnsafeBytes { try check(lp_validation_add(pointer, $0.baseAddress, $0.count)) }
+    }
+
+    /// Adds the store (/DSS) to `document` as an edit; `.argument` when there is nothing to add.
+    public func apply(to document: Document) throws {
+        try check(lp_validation_apply(pointer, try document.handle.get()))
     }
 }

@@ -1015,6 +1015,8 @@ public struct Signature: Sendable, Equatable {
     public var widgets: [SignatureWidget]
     /// The certificates the signature embeds, DER, the signer's first (see `CertificateInfo`).
     public var certificates: [Data] = []
+    /// Its CMS holds a signature time-stamp (PAdES B-T).
+    public var timestamped: Bool = false
 }
 
 /// The document's digital signatures as data, without cryptography: nothing here says a signature is valid.

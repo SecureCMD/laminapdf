@@ -130,6 +130,8 @@ class SigningOptions(
     val certify: Certification? = null,
     val appearance: SignatureAppearance = SignatureAppearance(),
     val pages: SignaturePages = SignaturePages.One,
+    /** The time-stamp policy OID to ask for in [SigningSession.timestampRequest]. */
+    val tsaPolicy: String? = null,
 )
 
 /**
@@ -156,6 +158,18 @@ class SigningSession internal constructor(handle: Long) : NativeObject(handle, "
 
     /** The CMS signature, once the signature value is set. */
     val signature: ByteArray? get() = data(4)
+
+    /**
+     * An RFC 3161 request (application/timestamp-query) for a time-stamping authority: over the signature value
+     * once set (PAdES B-T), or for a document time-stamp over the document; null before the signature value.
+     */
+    val timestampRequest: ByteArray? get() = data(5)
+
+    /**
+     * The authority's reply (or the token alone): the signature's time-stamp, or the document time-stamp.
+     * [Status.ARGUMENT] when it is refused or does not answer the request; the token's signature is not checked.
+     */
+    fun setTimestamp(reply: ByteArray) = withHandle { Native.signSessionSetTimestamp(it, reply) }
 
     /**
      * The signature value of the signed attributes. [rawEcdsa]: an ECDSA signature given as r and s, as key stores
@@ -201,8 +215,69 @@ fun Document.prepareSignature(options: SigningOptions): SigningSession {
             o.policy.ordinal, o.certify?.level ?: 0, a.text?.cString(),
             floatArrayOf(a.fontSize, a.textColor.r, a.textColor.g, a.textColor.b), a.font, rgba?.pixels,
             intArrayOf(rgba?.width ?: 0, rgba?.height ?: 0, rgba?.stride ?: 0), jpeg?.bytes, ints,
-            (pages as? SignaturePages.List)?.pages,
+            (pages as? SignaturePages.List)?.pages, o.tsaPolicy?.cString(),
         )
     }
     return SigningSession(handle)
+}
+
+/**
+ * Prepares a document time-stamp (PAdES B-LTA) in an invisible field: send [SigningSession.timestampRequest], give
+ * the reply to [SigningSession.setTimestamp], then [SigningSession.write]. Same conditions as [prepareSignature].
+ */
+fun Document.prepareTimestamp(
+    field: String? = null, digest: SignatureDigest = SignatureDigest.SHA256, reserve: Long = 0, policy: String? = null,
+): SigningSession =
+    SigningSession(withHandle { Native.timestampPrepare(it, field?.cString(), digest.ordinal, reserve, policy?.cString()) })
+
+/** What the signatures need for a validation without the network (PAdES B-LT); see [ValidationData]. */
+fun Document.validationData(): ValidationData = ValidationData(withHandle { Native.validationBegin(it) })
+
+/**
+ * Something a signature's certificates need: [Kind.ISSUER] an issuer not in the file ([issuerUrl] where it can be
+ * fetched), or [Kind.REVOCATION] its status ([ocspUrl], [crlUrl]); [certificate] indexes
+ * [ValidationData.certificates]. URLs are null when unknown.
+ */
+data class ValidationNeed(
+    val kind: Kind, val certificate: Int, val subject: String, val ocspUrl: String?, val crlUrl: String?,
+    val issuerUrl: String?,
+) {
+    enum class Kind { ISSUER, REVOCATION }
+}
+
+/**
+ * Validation data gathered for a document (PAdES B-LT): fetch what [needs] lists (an issuer from its URL, an OCSP
+ * response by POSTing [request] to the responder, a CRL from its URL), give each answer to [add], then [apply] the
+ * store to the document and save it (an incremental update: the signatures stay intact). Responses' own
+ * signatures are not checked here.
+ */
+class ValidationData internal constructor(handle: Long) : NativeObject(handle, "ValidationData") {
+    override fun destroy(handle: Long) = Native.validationClose(handle)
+
+    /** Certificates known: from the signatures, their time-stamps, the store already in the file, what was added. */
+    val certificates: List<ByteArray> get() = withHandle { Native.validationCertificates(it).toList() }
+
+    val needs: List<ValidationNeed>
+        get() = withHandle { h ->
+            (0 until Native.validationNeedCount(h)).map { i ->
+                val p = Native.validationNeed(h, i)
+                val kind = if (p.int() == 0) ValidationNeed.Kind.ISSUER else ValidationNeed.Kind.REVOCATION
+                val cert = p.int()
+                val subject = p.string()
+                ValidationNeed(kind, cert, subject, p.string().ifEmpty { null }, p.string().ifEmpty { null },
+                    p.string().ifEmpty { null })
+            }
+        }
+
+    /** The OCSP request (application/ocsp-request) for the revocation need at [index]; null when its issuer is not known. */
+    fun request(index: Int): ByteArray? = withHandle { Native.validationRequest(it, index) }
+
+    /**
+     * An answer: a certificate (DER or PEM), an OCSP response or a CRL. [Status.FORMAT] when it is none of them,
+     * [Status.ARGUMENT] when it answers nothing needed.
+     */
+    fun add(answer: ByteArray) = withHandle { Native.validationAdd(it, answer) }
+
+    /** Adds the store (/DSS) to [document] as an edit; [Status.ARGUMENT] when there is nothing to add. */
+    fun apply(document: Document) = withHandle { h -> document.withHandle { d -> Native.validationApply(h, d) } }
 }

@@ -3181,10 +3181,16 @@ private:
         // a translation of its own. Both are as exact; an iterated function answers differently an ulp away, and
         // this way a pixel's point follows from /Matrix as written.
         double fa = 1, fb = 0, fc = 0, fd = 1, fe = 0, ff = 0;
+        // LEYENDA_SHADING_MATRIX_AS_WRITTEN=OFF at build time: through the composed matrix inv2 instead.
         void domainAt(double px, double py, double& u, double& v) const {
+#if defined(LEYENDA_SHADING_COMPOSED_MATRIX)
+            u = inv2.a * px + inv2.c * py + inv2.e;
+            v = inv2.b * px + inv2.d * py + inv2.f;
+#else
             const double x = inv.a * px + inv.c * py + inv.e - fe, y = inv.b * px + inv.d * py + inv.f - ff;
             u = fa * x + fc * y;
             v = fb * x + fd * y;
+#endif
         }
         float dx = 0, dy = 0, il2 = 0;            // axial
         float ra = 0;                             // radial: dc.dc - dr^2

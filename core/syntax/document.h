@@ -207,6 +207,7 @@ public:
         uint8_t kind = 0;    // 0: an earlier edit's value; 1: the file's object; 2: no object
         Obj value;           // kinds 0 and 1
         uint32_t saves = 0;  // markSaved() calls before it was taken
+        bool unsaved = false;  // kind 0: that value was still to be saved
     };
     void beginStep();                       // under editLock()
     std::vector<Prior> endStep();           // under editLock()

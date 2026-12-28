@@ -307,6 +307,8 @@ public:
         }
         if (const Dict* cat = doc.catalog()) {
             if (const Obj* af = cat->get("AcroForm"); af && af->t == ObjType::Ref) acro_ = af->ref.num;
+            if (const Dict* form = cat->get("AcroForm") ? doc.dictOf(*cat->get("AcroForm")) : nullptr)
+                if (const Obj* f = form->get("Fields"); f && f->t == ObjType::Ref) fieldsArray_ = f->ref.num;
             if (const Obj* ds = cat->get("DSS"); ds && ds->t == ObjType::Ref) dss_ = ds->ref.num;
         }
         doc.completePages();
@@ -321,6 +323,7 @@ public:
                         if (e.t == ObjType::Ref) content_.insert(e.ref.num);
             }
             const Obj* an = pd->get("Annots");
+            if (an && an->t == ObjType::Ref) annotsArrays_.insert(an->ref.num);
             const Obj arr = an ? doc.resolve(*an) : Obj();
             if (arr.t != ObjType::Arr) continue;
             for (const Obj& e : arr.a->v) {
@@ -385,6 +388,9 @@ private:
             if (typeIs(cd, "XObject") || (st && (st->isName("Form") || st->isName("Image")))) return kSigChangedContent;
             return kSigChangedOther;
         }
+        // a page's /Annots, or the form's /Fields, as an object of its own
+        if (cur.t == ObjType::Arr && annotsArrays_.count(num)) return annots(&old, &cur);
+        if (cur.t == ObjType::Arr && num == fieldsArray_) return fieldList(&old, &cur);
         if (!cd) return kSigChangedOther;
         if (typeIs(cd, "Page")) return keys(od, cd, [&](std::string_view k, const Obj* a, const Obj* b) -> uint32_t {
             if (k == "Annots") return annots(a, b);
@@ -452,29 +458,35 @@ private:
         return keys(a, b, [&](std::string_view k, const Obj* x, const Obj* y) -> uint32_t {
             if (k == "SigFlags") return kSigChangedSignatures;
             if (k != "Fields") return kSigChangedForm;
-            const Obj xa = x ? doc_.resolve(*x) : Obj(), ya = y ? doc_.resolve(*y) : Obj();
-            std::unordered_set<uint32_t> before;
-            if (xa.t == ObjType::Arr)
-                for (const Obj& e : xa.a->v)
-                    if (e.t == ObjType::Ref) before.insert(e.ref.num);
-            uint32_t bits = 0;
-            size_t kept = 0;
-            if (ya.t == ObjType::Arr)
-                for (const Obj& e : ya.a->v) {
-                    if (e.t == ObjType::Ref && before.count(e.ref.num)) {
-                        ++kept;
-                        continue;
-                    }
-                    bits |= fieldType(doc_, doc_.dictOf(e)) == "Sig" ? kSigChangedSignatures : kSigChangedForm;
-                }
-            if (kept < before.size()) bits |= kSigChangedForm;  // fields removed
-            return bits ? bits : kSigChangedForm;
+            return fieldList(x, y);
         });
+    }
+
+    // Two versions of /Fields: the fields added, and whether any was removed.
+    uint32_t fieldList(const Obj* x, const Obj* y) {
+        const Obj xa = x ? doc_.resolve(*x) : Obj(), ya = y ? doc_.resolve(*y) : Obj();
+        std::unordered_set<uint32_t> before;
+        if (xa.t == ObjType::Arr)
+            for (const Obj& e : xa.a->v)
+                if (e.t == ObjType::Ref) before.insert(e.ref.num);
+        uint32_t bits = 0;
+        size_t kept = 0;
+        if (ya.t == ObjType::Arr)
+            for (const Obj& e : ya.a->v) {
+                if (e.t == ObjType::Ref && before.count(e.ref.num)) {
+                    ++kept;
+                    continue;
+                }
+                bits |= fieldType(doc_, doc_.dictOf(e)) == "Sig" ? kSigChangedSignatures : kSigChangedForm;
+            }
+        if (kept < before.size()) bits |= kSigChangedForm;  // fields removed
+        return bits ? bits : kSigChangedForm;
     }
 
     Document& doc_;
     size_t last_;
-    uint32_t root_ = 0, info_ = 0, acro_ = 0, dss_ = 0;
+    uint32_t root_ = 0, info_ = 0, acro_ = 0, dss_ = 0, fieldsArray_ = 0;
+    std::unordered_set<uint32_t> annotsArrays_;
     std::unordered_set<uint32_t> content_;
     std::unordered_map<uint32_t, uint32_t> appearance_;
     std::unordered_map<size_t, uint32_t> memo_;

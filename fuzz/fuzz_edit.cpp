@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Editing through the C API: annotations, markup, form values, undo and redo, then the incremental save and the
-// copy written anew, each opened again. The last byte of the input chooses the edits.
+// copy written anew, each opened again; then signed in two steps. The last byte of the input chooses the edits.
 #include <leyendapdf/leyendapdf.h>
 
 #include <cstdint>
@@ -10,6 +10,8 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+
+#include "../tests/fixtures/sign_pki.inc"
 
 namespace {
 
@@ -60,6 +62,8 @@ void check(lp_context* ctx, const std::vector<uint8_t>& bytes, const char* passw
         for (int i = 0; i < lp_form_count(form) && i < 64; ++i) lp_form_get(form, i, &f);
         lp_form_close(form);
     }
+    lp_signatures* sigs = nullptr;
+    if (lp_document_signatures(d, &sigs) == LP_OK) lp_signatures_close(sigs);
     lp_document_close(d);
 }
 
@@ -285,6 +289,36 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
         if (lp_document_save(doc, path.c_str()) == LP_OK) check(ctx, readAll(path), password);
     }
+
+    // Signed in two steps: prepared, stored and loaded again, completed, written and opened again.
+    lp_sign_options so;
+    lp_sign_options_init(&so);
+    so.certificate = kPkiLeaf;
+    so.certificate_size = sizeof kPkiLeaf;
+    so.key_type = LP_SIGN_ECDSA;
+    so.page = page;
+    so.rect[2] = (ops & 4) ? 100 : 0;
+    so.rect[3] = (ops & 4) ? 40 : 0;
+    so.field = (ops & 8) ? "Signature1" : nullptr;
+    so.reason = (ops & 16) ? "Raz\xC3\xB3n (1)" : nullptr;
+    lp_sign_session* ses = nullptr;
+    if (lp_document_sign_prepare(doc, &so, &ses) == LP_OK) {
+        std::vector<uint8_t> stored(size_t(lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, nullptr, 0)));
+        lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, stored.data(), stored.size());
+        lp_sign_session* back = nullptr;
+        if (lp_sign_session_load(stored.data(), stored.size(), &back) == LP_OK) {
+            uint8_t rs[64];
+            for (int i = 0; i < 64; ++i) rs[i] = uint8_t(i * 7 + ops);
+            if (lp_sign_session_set_signature(back, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK &&
+                lp_sign_session_write(back, doc, path.c_str()) == LP_OK)
+                check(ctx, readAll(path), password);
+            lp_sign_session_close(back);
+        }
+        lp_sign_session_close(ses);
+    }
     lp_document_close(doc);
+    // The input as a stored session.
+    lp_sign_session* junk = nullptr;
+    if (lp_sign_session_load(data, size, &junk) == LP_OK) lp_sign_session_close(junk);
     return 0;
 }

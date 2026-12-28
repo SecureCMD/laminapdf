@@ -795,6 +795,45 @@ else
     Check(doc.Signatures() is { RevisionCount: 1, Signatures.Count: 0 });
 }
 
+// ---- signing in two steps: prepared, stored, resumed and written (a test signer whose key is not here)
+{
+    byte[] leaf = Convert.FromBase64String("MIIESTCCAzGgAwIBAgIJAKGyw9Tl9gcYMA0GCSqGSIb3DQEBCwUAMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MB4XDTI2MTIyODAwNTMyNFoXDTI5MDkyMzAwNTMyNFowdzELMAkGA1UEBhMCRVMxGDAWBgNVBAUTD0lEQ0VTLTEyMzQ1Njc4WjEMMAoGA1UEKgwDQW5hMRcwFQYDVQQEDA5HYXJjw61hIFDDqXJlejEnMCUGA1UEAwweR2FyY8OtYSBQw6lyZXogQW5hIC0gMTIzNDU2NzhaMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETwcWcr2YDiKlBjJTjpHXTHQxi9Fh5b4ygWE+pqFKV9FHMKkjsCYCIjOpk1pbXavxKKOf55pXz1wK9DIi8aW6mqOCAdgwggHUMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgbAMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdDgQWBBRJkG/q19zzOxHRezHBP2UIubsITjAfBgNVHSMEGDAWgBQQfGlpyM89mgozn8A7g7Z/3v0q9zBwBgNVHREEaTBngRBhbmFAZXhhbXBsZS50ZXN0ggxleGFtcGxlLnRlc3SkKzApMRIwEAYDVQQFEwkxMjM0NTY3OFoxEzARBgNVBAMMCkFuYSBHYXJjaWGgGAYJKwYBBAGsZgEEoAsMCTEyMzQ1Njc4WjBhBggrBgEFBQcBAQRVMFMwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmV4YW1wbGUudGVzdDArBggrBgEFBQcwAoYfaHR0cDovL2NhLmV4YW1wbGUudGVzdC9yb290LmNydDAxBgNVHR8EKjAoMCagJKAihiBodHRwOi8vY3JsLmV4YW1wbGUudGVzdC9yb290LmNybDAhBgNVHSAEGjAYMAkGBwQAi+xAAQIwCwYJKwYBBAGGjR8BMDcGCCsGAQUFBwEDBCswKTAIBgYEAI5GAQEwCAYGBACORgEEMBMGBgQAjkYBBjAJBgcEAI5GAQYBMA0GCSqGSIb3DQEBCwUAA4IBAQAMCK+ExNuqoui8BQrLSr3DdYWaiU0DSgg1Q+HoV7E41G1dR578ekeHzzcaEqUjM1cfxfZN4Ir4b5o+Ulkz4V/DNBd+W9MmfcD8miKBM4BDnyUR/eif+WDiwEuJ6W9BZiReKWJAPPZpEd/6gHoSOgv4gB73wi/WVtHflRZDXIa22QCUhRvdN0lzxli+PuDgd78marT8gsNohxdnvEkB+dm9xISs/pwj2FRTWTbhfjxuM17H+J7VmIqQXA7HEWolyAY4ESsRI+Jy3bH4mh04IGidf3P208MF/6QPp14I4a3zSUpsjm3I/5pEfgyHLH1kFk/15aRyF/zGP2JGzYKEf+BH");
+    byte[] root = Convert.FromBase64String("MIIDQDCCAiigAwIBAgIBATANBgkqhkiG9w0BAQsFADBAMQswCQYDVQQGEwJFUzEVMBMGA1UECgwMTGV5ZW5kYSBUZXN0MRowGAYDVQQDDBFMZXllbmRhIFRlc3QgUm9vdDAeFw0yNjEyMjgwMDUzMDVaFw0zNjEyMjUwMDUzMDVaMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuTKOULBMAynw69CexqnLAW3pL/VMDViT3Zx0RlwvnAvK4+lVE1Ameo4u5Z0nWytnC+EHH66sI0hiKW3qI39Ym5tBG33GrLGNU/UspjW4Otl+hDe7h9IpV+NMTFA+WNk/PiEVqVyTNKtOdc41v4Qi2Ffu6XAG82Ra95B3sMxiU2kdZPHM3j+92Pw+pyXlcDmUsNbbA8g4omjLM8fvRJh02B8usuPEhaKWd1cPDqlHM8lKGr0f2kpOVVfmIMW9bclLEtBM/bUV+/OKURvLQzcaMgU0K+axN1rVT3GXBMnrYGTJKfJ4IZaXA88rS89WQlWXTeppuOnpCkexekbN9de/mwIDAQABo0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUEHxpacjPPZoKM5/AO4O2f979KvcwDQYJKoZIhvcNAQELBQADggEBALLGqmXse38CtIC0XzY52BDjJqD8ng6KgDPednMyTKwpkffHaUW6C0/i8l9z0L0zclEyG5gEZExfbDzDjCaCMO37ugJ+50GOnZQhSCxruMRu/S2XZ6Yg9V3gXDtCdbRabTnqsz6KKyaediuuzEddK/KhPx9WFJ7kh1QVLmqS1UtWXCjOhdMJpa2l8JosgTS9NykpygcccYwqYTWPOCuagtuw+FzyrJyyy3p5rFiCkDWONiexidxURxqp6FXYesWhqQ7pE5fwQQuHskddmyMIyfVAV3U68pTgFV6Y7/nEmTovQkrpxUDI+g7dKFyNFNlygWkl+y7ZWrtKBzzt/dl+Xa4=");
+    string path = Path.Combine(Path.GetTempPath(), $"leyenda-sign-{Guid.NewGuid():N}.pdf");
+    File.WriteAllBytes(path, BuildPdf());
+    try
+    {
+        using (var doc = PdfDocument.Open(ctx, path))
+        {
+            Check(Throws<LeyendaException>(() => doc.PrepareSignature(new SigningOptions([1, 2], SignatureKeyType.Rsa)))?.Status == Status.Format);
+            byte[] stored;
+            using (SigningSession s = doc.PrepareSignature(new SigningOptions(leaf, SignatureKeyType.Ecdsa)
+            {
+                Chain = [root], Rect = (10, 10, 90, 40), Reason = "Aprobado", Time = DateTimeOffset.FromUnixTimeSeconds(1798761600),
+            }))
+            {
+                Check(s.SignedAttributes is [0x31, ..] && s.Digest.Length == 32 && s.DigestInfo is null && s.Signature is null);
+                stored = s.Stored;
+            }
+            using (SigningSession s = SigningSession.Load(stored))
+            {
+                Check(Throws<LeyendaException>(() => s.SetSignature(new byte[63], rawEcdsa: true))?.Status == Status.Argument);
+                s.SetSignature(Enumerable.Repeat((byte)0x21, 64).ToArray(), rawEcdsa: true);
+                Check(s.Signature is { Length: > 1000 });
+                s.Write(doc, path);
+            }
+            Check(doc.Signatures().Signatures is [{ FieldName: "Signature1", SubFilter: "ETSI.CAdES.detached", Reason: "Aprobado",
+                                                     Time: "D:20270101000000Z", CoversRevision: true }]);
+        }
+        using var again = PdfDocument.Open(ctx, path);
+        Check(again.Signatures().Signatures.Count == 1);
+    }
+    finally
+    {
+        File.Delete(path);
+    }
+}
+
 // ---- logical structure, marked content and images
 {
     const string helv = "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";

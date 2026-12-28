@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../fixtures/sign_pki.inc"
+
 static int g_failed = 0, g_checks = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
@@ -1205,6 +1207,56 @@ int main(void) {
         lp_annots_close(annots);
         lp_page_close(mpage);
         lp_document_close(mdoc);
+    }
+
+    /* signing in two steps: prepared, stored, resumed and written */
+    {
+        lp_document* sdoc = NULL;
+        lp_document* again = NULL;
+        lp_signatures* sigs = NULL;
+        lp_sign_session* ses = NULL;
+        lp_sign_session* back = NULL;
+        lp_sign_options so;
+        const void* chain[1];
+        size_t sizes[1];
+        unsigned char rs[64];
+        unsigned char* stored;
+        int64_t n;
+        const char* out = "c99-signed.pdf";
+        chain[0] = kPkiRoot;
+        sizes[0] = sizeof kPkiRoot;
+        memset(rs, 0x31, sizeof rs);
+        CHECK(lp_document_open_memory(ctx, g_pdf, g_pdfLen, NULL, NULL, NULL, &sdoc) == LP_OK);
+        lp_sign_options_init(&so);
+        CHECK(so.size == sizeof so && so.digest == LP_SIGN_SHA256 && so.key_type == LP_SIGN_RSA && so.page == 0);
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT && ses == NULL); /* no certificate */
+        so.certificate = kPkiLeaf;
+        so.certificate_size = sizeof kPkiLeaf;
+        so.chain = chain;
+        so.chain_sizes = sizes;
+        so.chain_count = 1;
+        so.key_type = LP_SIGN_ECDSA;
+        so.reason = "c99";
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_OK && ses != NULL);
+        CHECK(lp_sign_session_data(ses, LP_SIGN_DATA_DIGEST, NULL, 0) == 32);
+        n = lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, NULL, 0);
+        CHECK(n > 0);
+        stored = (unsigned char*)malloc((size_t)n);
+        CHECK(stored && lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, stored, (size_t)n) == n);
+        lp_sign_session_close(ses);
+        CHECK(lp_sign_session_load(stored, (size_t)n, &back) == LP_OK && back != NULL);
+        free(stored);
+        CHECK(lp_sign_session_set_signature(back, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK);
+        CHECK(lp_sign_session_data(back, LP_SIGN_DATA_SIGNATURE, NULL, 0) > 0);
+        CHECK(lp_sign_session_write(back, sdoc, out) == LP_OK);
+        lp_sign_session_close(back);
+        lp_sign_session_close(NULL);
+        lp_document_close(sdoc);
+        CHECK(lp_document_open_file(ctx, out, NULL, &again) == LP_OK);
+        CHECK(again && lp_document_signatures(again, &sigs) == LP_OK && lp_signatures_count(sigs) == 1);
+        lp_signatures_close(sigs);
+        lp_document_close(again);
+        remove(out);
     }
 
     /* trimming with nothing cached, and closing NULL handles, are harmless */

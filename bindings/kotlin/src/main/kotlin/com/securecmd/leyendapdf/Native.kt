@@ -165,6 +165,14 @@ internal object Native {
     @JvmStatic external fun documentSave(handle: Long, path: ByteArray)
     @JvmStatic external fun documentSaveFd(handle: Long, fd: Int, append: Boolean)
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
+    @JvmStatic external fun signPrepare(handle: Long, certificate: ByteArray, chain: Array<ByteArray>, keyType: Int, digest: Int,
+                                        field: ByteArray?, page: Int, rect: FloatArray?, reason: ByteArray?,
+                                        location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long): Long
+    @JvmStatic external fun signSessionData(handle: Long, what: Int): ByteArray?
+    @JvmStatic external fun signSessionLoad(data: ByteArray): Long
+    @JvmStatic external fun signSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)
+    @JvmStatic external fun signSessionWrite(handle: Long, document: Long, path: ByteArray)
+    @JvmStatic external fun signSessionClose(handle: Long)
     @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
     @JvmStatic external fun documentOcr(
         handle: Long, first: Int, count: Int, sink: OcrSink, name: ByteArray, version: ByteArray?,

@@ -2136,20 +2136,43 @@ TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of wha
     CHECK(err / n < 6);  // a tile at device resolution, filtered at one point per pixel: about 24
 }
 
-TEST_CASE("render: pattern cells below two pixels inside a turned pattern give their mean tone") {
-    // Cells of 20 px turned 30 degrees, each filled with a pattern of cells of 1.25 px, black on their left half:
-    // too fine to show, so every pixel is the inner cells' mean, half gray, without grain.
+TEST_CASE("render: pattern cells below two pixels inside a turned pattern") {
+    // Cells of 20 px turned 30 degrees, each filled with a pattern of cells of 1.25 px, black on their left half.
     const double c = std::cos(std::numbers::pi / 6), s = std::sin(std::numbers::pi / 6);
     char m[96];
     std::snprintf(m, sizeof m, "%.6f %.6f %.6f %.6f 0 0", c * 2, s * 2, -s * 2, c * 2);
-    Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+    const std::string page = onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
                                            "/XStep 10 /YStep 10 /Matrix [" + std::string(m) + "] /Resources << /Pattern << /Q 6 0 R >> >>",
                                            "/Pattern cs /Q scn 0 0 10 10 re f"),
                                  streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
                                            "/XStep 10 /YStep 10 /Matrix [0.0625 0 0 0.0625 0 0] /Resources << >>",
-                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")}));
+                                           "1 g 0 0 10 10 re f 0 g 0 0 5 10 re f")});
+    Rendered r = render(page);
     CHECK(r.ok);
+#if !defined(LEYENDA_PATTERN_MEAN_TONE)
+    // Each pixel holds the mean of the cells over its own area: the page drawn 4 times finer, box-reduced.
+    RenderSetup fine;
+    fine.width = 4 * r.w;
+    const Rendered f = render(page, fine);
+    CHECK((r.ok && f.ok && f.w == 4 * r.w));
+    if (!r.ok || !f.ok || f.w != 4 * r.w) return;
+    double diff = 0, area = 0;
+    int k = 0;
+    for (int j = 20; j < 80; ++j)
+        for (int i = 20; i < 80; ++i) {
+            double g = 0;
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x) g += G(f.at(4 * i + x, 4 * j + y)) / 16.0;
+            diff += std::fabs(G(r.at(i, j)) - g);
+            area += std::fabs(127.5 - g);
+            ++k;
+        }
+    CHECK(area / k > 20);  // the area means vary: the case this checks
+    CHECK(diff / k < 6);   // 1.25 px is 7.5 tile px: read at that period, not at a whole number of them
+    return;
+#endif
+    // Painted in their mean colour (LEYENDA_PATTERN_AREA_AVERAGE=OFF): every pixel half gray, without grain.
     double sum = 0, sq = 0;
     int n = 0;
     for (int j = 20; j < 80; ++j)

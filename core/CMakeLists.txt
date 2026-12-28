@@ -110,6 +110,12 @@ option(LEYENDA_SHADING_MATRIX_AS_WRITTEN "Map type 1 shading pixels through /Mat
 if(NOT LEYENDA_SHADING_MATRIX_AS_WRITTEN)
   target_compile_definitions(leyenda_core PRIVATE LEYENDA_SHADING_COMPOSED_MATRIX=1)
 endif()
+# Pattern cells under two device pixels inside a turned pattern: drawn and averaged over each pixel's area (ON),
+# or painted in their mean colour (OFF), which shows no moire.
+option(LEYENDA_PATTERN_AREA_AVERAGE "Average fine pattern cells nested in turned patterns over each pixel's area" ON)
+if(NOT LEYENDA_PATTERN_AREA_AVERAGE)
+  target_compile_definitions(leyenda_core PRIVATE LEYENDA_PATTERN_MEAN_TONE=1)
+endif()
 # Installed fonts: DirectWrite on Windows; fontconfig loaded at run time on Linux.
 if(WIN32)
   target_link_libraries(leyenda_core PUBLIC dwrite)

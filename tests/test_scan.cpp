@@ -400,6 +400,100 @@ TEST_CASE("clean scan: tiles match the whole page") {
     CHECK_EQ(diff, size_t(0));
 }
 
+TEST_CASE("clean scan: isolated specks up to two units go; full stops, i-dots and accents stay") {
+    // 10 pt text, two paragraphs, drawn at 2.8 px/unit as a grey scan
+    const std::string text =
+        "BT /F1 10 Tf 40 260 Td (Fin. Ii ij. 3.5 i.e. ok; Jos\\351 \\301nimo.) Tj ET "
+        "BT /F1 10 Tf 40 246 Td (mini. iii. j. Mi\\351rcoles: s\\355, d\\355a.) Tj ET "
+        "BT /F1 10 Tf 40 200 Td (Otra frase. Fin.) Tj ET";
+    const double r = 2.8;
+    int w = 0, h = 0;
+    const std::vector<uint8_t> clean0 = grey(page(text), r, w, h);
+    std::vector<uint8_t> specked = clean0;
+    // specks of 3 x 3 and 5 x 5 px (1.1 and 1.8 units) in the margins and between the paragraphs, at least
+    // 6 units from any ink
+    auto farFromInk = [&](int x0, int y0, int n) {
+        const int d = int(6 * r);
+        for (int y = std::max(0, y0 - d); y < std::min(h, y0 + n + d); ++y)
+            for (int x = std::max(0, x0 - d); x < std::min(w, x0 + n + d); ++x)
+                if (clean0[size_t(y) * size_t(w) + size_t(x)] < 200) return false;
+        return true;
+    };
+    struct Speck { int x, y, n; };
+    std::vector<Speck> specks;
+    uint32_t seed = 4242;
+    auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    for (int k = 0; k < 4000 && specks.size() < 120; ++k) {
+        const int n = rnd() % 2 ? 3 : 5;
+        const int x = 30 + int(rnd() % uint32_t(w - 60)), y = 30 + int(rnd() % uint32_t(h - 60));
+        if (!farFromInk(x, y, n)) continue;
+        bool apart = true;
+        for (const Speck& o : specks) apart = apart && (std::abs(o.x - x) > 20 || std::abs(o.y - y) > 20);
+        if (!apart) continue;
+        specks.push_back({x, y, n});
+        for (int yy = y; yy < y + n; ++yy)
+            for (int xx = x; xx < x + n; ++xx) specked[size_t(yy) * size_t(w) + size_t(xx)] = 0;
+    }
+    CHECK(specks.size() >= 60);
+    // the same pages as image pages (the image spans the page at r px/unit)
+    Doc plain(imagePage(clean0, w, h)), noisy(imagePage(specked, w, h));
+    int a = 0, b = 0;
+    const std::vector<uint32_t> cp = renderLook(plain.pg, r, LP_LOOK_CLEAN_SCAN, a, b);
+    const std::vector<uint32_t> cn = renderLook(noisy.pg, r, LP_LOOK_CLEAN_SCAN, a, b);
+    CHECK(a == w && b == h);
+    if (a != w || b != h) return;
+    size_t left = 0;
+    for (const Speck& s : specks)
+        for (int y = s.y; y < s.y + s.n; ++y)
+            for (int x = s.x; x < s.x + s.n; ++x) left += cn[size_t(y) * size_t(w) + size_t(x)] == 0xff000000u;
+    CHECK_MSG(left == 0, std::to_string(left));
+    size_t differ = 0;
+    for (size_t i = 0; i < cp.size(); ++i) differ += cp[i] != cn[i];
+    CHECK_MSG(differ == 0, std::to_string(differ));
+    // every small mark of the text (full stops, i-dots, accents: components up to 2 units across) is kept
+    std::vector<int> lab(clean0.size(), -1);
+    std::vector<std::vector<size_t>> comps;
+    for (size_t i = 0; i < clean0.size(); ++i) {
+        if (clean0[i] >= 128 || lab[i] >= 0) continue;
+        std::vector<size_t> c{i}, stack{i};
+        lab[i] = int(comps.size());
+        while (!stack.empty()) {
+            const size_t j = stack.back();
+            stack.pop_back();
+            const int x = int(j % size_t(w)), y = int(j / size_t(w));
+            const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+            for (int k = 0; k < 4; ++k) {
+                if (nx[k] < 0 || nx[k] >= w || ny[k] < 0 || ny[k] >= h) continue;
+                const size_t q = size_t(ny[k]) * size_t(w) + size_t(nx[k]);
+                if (clean0[q] < 128 && lab[q] < 0) lab[q] = lab[i], stack.push_back(q), c.push_back(q);
+            }
+        }
+        comps.push_back(std::move(c));
+    }
+    int small = 0, kept = 0;
+    for (const auto& c : comps) {
+        if (c.size() > size_t(4 * r * r)) continue;
+        ++small;
+        bool any = false;
+        for (size_t j : c) any = any || cn[j] == 0xff000000u;
+        kept += any;
+    }
+    CHECK(small >= 20);
+    CHECK_MSG(kept == small, std::to_string(kept) + " of " + std::to_string(small));
+    // tiles give the same pixels as the whole page
+    size_t diff = 0;
+    for (int ty = 0; ty < h; ty += 256)
+        for (int tx = 0; tx < w; tx += 256) {
+            const int tw = std::min(256, w - tx), th = std::min(256, h - ty);
+            int c = 0, e = 0;
+            const std::vector<uint32_t> t = renderLook(noisy.pg, r, LP_LOOK_CLEAN_SCAN, c, e, tx, ty, tw, th);
+            for (int y = 0; y < th; ++y)
+                for (int x = 0; x < tw; ++x)
+                    diff += t[size_t(y) * size_t(tw) + size_t(x)] != cn[size_t(ty + y) * size_t(w) + size_t(tx + x)];
+        }
+    CHECK_EQ(diff, size_t(0));
+}
+
 TEST_CASE("clean scan: other pages and black and white scans") {
     {  // a page of text: unchanged
         Doc d(page(kThree));

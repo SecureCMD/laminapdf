@@ -167,7 +167,7 @@ internal object Native {
     @JvmStatic external fun documentSaveCopy(handle: Long, path: ByteArray, decrypt: Boolean)
     @JvmStatic external fun signPrepare(handle: Long, certificate: ByteArray, chain: Array<ByteArray>, keyType: Int, digest: Int,
                                         field: ByteArray?, page: Int, rect: FloatArray?, reason: ByteArray?,
-                                        location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long): Long
+                                        location: ByteArray?, contact: ByteArray?, time: Long, reserve: Long, policy: Int): Long
     @JvmStatic external fun signSessionData(handle: Long, what: Int): ByteArray?
     @JvmStatic external fun signSessionLoad(data: ByteArray): Long
     @JvmStatic external fun signSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)

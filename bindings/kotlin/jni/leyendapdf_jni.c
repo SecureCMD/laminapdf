@@ -2049,7 +2049,8 @@ JNIEXPORT void FN(documentSaveFd)(JNIEnv* env, jclass cls, jlong h, jint fd, jbo
 /* Signing in two steps. */
 JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
                                 jint key_type, jint digest, jbyteArray field, jint page, jfloatArray rect,
-                                jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve) {
+                                jbyteArray reason, jbyteArray location, jbyteArray contact, jlong time, jlong reserve,
+                                jint policy) {
     lp_sign_options o;
     lp_sign_session* out = NULL;
     lp_status s = LP_ERR_MEMORY;
@@ -2091,6 +2092,7 @@ JNIEXPORT jlong FN(signPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray cer
     o.contact_info = c;
     o.time = (int64_t)time;
     o.reserve = reserve > 0 ? (size_t)reserve : 0;
+    o.policy = policy;
     s = lp_document_sign_prepare(PTR(lp_document, h), &o, &out);
 done:
     if (certs)

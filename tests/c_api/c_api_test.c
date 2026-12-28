@@ -1237,6 +1237,9 @@ int main(void) {
         so.chain_count = 1;
         so.key_type = LP_SIGN_ECDSA;
         so.reason = "c99";
+        so.policy = 9;
+        CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_ERR_ARGUMENT); /* unknown policy */
+        so.policy = LP_SIGN_POLICY_AGE_1_9;
         CHECK(lp_document_sign_prepare(sdoc, &so, &ses) == LP_OK && ses != NULL);
         CHECK(lp_sign_session_data(ses, LP_SIGN_DATA_DIGEST, NULL, 0) == 32);
         n = lp_sign_session_data(ses, LP_SIGN_DATA_SESSION, NULL, 0);

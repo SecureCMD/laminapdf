@@ -19,6 +19,7 @@ final class SigningTests: XCTestCase {
         o.rect = PageRect(x0: 10, y0: 10, x1: 90, y1: 40)
         o.reason = "Aprobado"
         o.time = Date(timeIntervalSince1970: 1798761600)
+        o.policy = .age1_9
         let session = try doc.prepareSignature(o)
         XCTAssertEqual(session.signedAttributes.first, 0x31)
         XCTAssertEqual(session.digest.count, 32)
@@ -36,7 +37,7 @@ final class SigningTests: XCTestCase {
         XCTAssertEqual(report.signatures.count, 1)
         XCTAssertEqual(report.signatures.first?.fieldName, "Signature1")
         XCTAssertEqual(report.signatures.first?.subFilter, "ETSI.CAdES.detached")
-        XCTAssertEqual(report.signatures.first?.reason, "Aprobado")
+        XCTAssertEqual(report.signatures.first?.reason, "")  // left out with a policy
         XCTAssertEqual(report.signatures.first?.time, "D:20270101000000Z")
         XCTAssertTrue(report.signatures.first?.coversRevision ?? false)
         XCTAssertThrowsError(try doc.prepareSignature(SigningOptions(certificate: Data([1, 2]), keyType: .rsa))) {

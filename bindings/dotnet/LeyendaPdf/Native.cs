@@ -230,6 +230,7 @@ internal unsafe struct SignOptionsNative
     public nuint* chain_sizes;
     public int chain_count;
     public nuint reserve;
+    public int policy;
 }
 
 [StructLayout(LayoutKind.Sequential)]

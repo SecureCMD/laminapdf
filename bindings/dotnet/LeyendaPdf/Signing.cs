@@ -28,6 +28,15 @@ public enum SignatureKeyType
     Ecdsa = 2,
 }
 
+/// <summary>A signature policy.</summary>
+public enum SignaturePolicy
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>The Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9).</summary>
+    Age1_9 = 1,
+}
+
 /// <summary>What a signature is made with and where it goes.</summary>
 /// <param name="certificate">The signer's certificate, DER.</param>
 /// <param name="keyType">The signer's key type.</param>
@@ -58,6 +67,8 @@ public sealed class SigningOptions(byte[] certificate, SignatureKeyType keyType)
     public DateTimeOffset? Time { get; init; }
     /// <summary>Bytes kept for the signature; 0: enough for it and a time-stamp.</summary>
     public long Reserve { get; init; }
+    /// <summary>The signature policy; with one, the reason is left out of the signature.</summary>
+    public SignaturePolicy Policy { get; init; }
 }
 
 /// <summary>
@@ -150,6 +161,7 @@ public sealed class SigningSession : IDisposable
         n.digest = (int)o.Digest;
         n.key_type = (int)o.KeyType;
         n.reserve = (nuint)Math.Max(o.Reserve, 0);
+        n.policy = (int)o.Policy;
         int count = o.Chain.Count;
         var handles = new System.Runtime.InteropServices.GCHandle[count];
         void** chain = stackalloc void*[Math.Max(count, 1)];

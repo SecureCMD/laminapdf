@@ -530,7 +530,7 @@ public:
                 // The next clip is pushed first: where it leaves the page fully visible, the fill after it
                 // paints over everything this one paints.
                 pushClip(d, d.cmds[bin[k + 1]], M);
-                ensureMask(int(clips_.size()) - 1, pathCombines(d.cmds[bin[k + 2]]));
+                ensureMask(int(clips_.size()) - 1);
                 const Clip next = clips_.back();
                 clips_.pop_back();
                 if (next.x0 < next.x1 && next.y0 < next.y1)
@@ -1396,7 +1396,7 @@ private:
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
         const Paint& p = (*paints_)[c.paint];
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
-        ensureMask(int(clips_.size()) - 1, pathCombines(c));
+        ensureMask(int(clips_.size()) - 1);
         st.pathsDrawn++;
         if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
             combining_ = wantSamples(p.fillShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
@@ -1559,8 +1559,7 @@ private:
              stroke = (c.flags & kStroke) && ((p.stroke >> 24) || knocking());
         if (!fill && !stroke) return;
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
-        ensureMask(int(clips_.size()) - 1,
-                   mode_ == kBlendNormal && !grp_ && ((fill && !p.fillShade) || (stroke && !p.strokeShade)));
+        ensureMask(int(clips_.size()) - 1);
         uint32_t mi;
         memcpy(&mi, &d.glyphPos[c.c], sizeof mi);
         if (mi >= d.mats.size()) return;
@@ -2429,14 +2428,6 @@ private:
         return i;
     }
 
-    // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
-    // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
-    // Whether path c, drawn now, would combine its shapes with the regions of the pixels it touches.
-    bool pathCombines(const Cmd& c) const {
-        if (c.op != Op::Path || !shared_ || mode_ != kBlendNormal || grp_) return false;
-        const Paint& p = (*paints_)[c.paint];
-        return ((c.flags & kFill) && !p.fillShade) || ((c.flags & kStroke) && !p.strokeShade);
-    }
     // Sweeps of large clip paths, kept to be replayed when the same path is pushed again over another mask.
     struct ClipLog {
         uint64_t hash = 0, used = 0;
@@ -2495,8 +2486,9 @@ private:
         *rec = &L;
     }
 
-    // clipSamples: the operation about to draw would combine its shapes, so clips made now keep their samples.
-    void ensureMask(int top, bool clipSamples = false) {
+    // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
+    // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
+    void ensureMask(int top) {
         for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
             Clip& cl = clips_[size_t(i)];
             int parentMask = clips_[size_t(i - 1)].mask;
@@ -2528,8 +2520,10 @@ private:
                 cl2.mask = slot;
                 continue;
             }
-            // With shared edges the clip keeps, per partial byte, the samples it covers (within its parent's).
-            const bool smp = clipSamples && shared_ && cl.c->b < kDenseMinVerbs;
+            // With shared edges the clip keeps, per partial byte, the samples it covers (within its parent's),
+            // whatever draws first through it in this band: a later shape that combines needs them, and every
+            // band height must give it the same.
+            const bool smp = shared_ && cl.c->b < kDenseMinVerbs;
             mb.samples = smp;
             uint64_t* sm = nullptr;
             const uint64_t* psm = pb && pb->samples ? pb->smp.data() : nullptr;

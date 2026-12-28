@@ -46,7 +46,8 @@ bool readTstInfo(const Bytes& content, TstInfo& info) {
             int64_t micros = 0;
             for (const Tlv& a : der::children(f[i])) {
                 int64_t v;
-                if (a.tag == der::kInteger && der::toInt(a, v)) micros += v * 1000000;
+                // seconds beyond a day are not an accuracy and are left out
+                if (a.tag == der::kInteger && der::toInt(a, v) && v >= 0 && v <= 86400) micros += v * 1000000;
                 else if (a.tag == der::context(0, false) && a.size() <= 2) {
                     v = 0;
                     for (const uint8_t* p = a.v; p < a.ve; ++p) v = v << 8 | *p;

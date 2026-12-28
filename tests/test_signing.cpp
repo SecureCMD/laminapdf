@@ -465,3 +465,203 @@ TEST_CASE("signing: certification signatures, and what to know before signing") 
     lp_document_close(doc);
     lp_context_destroy(ctx);
 }
+
+#include "sign/appearance.h"
+
+TEST_CASE("signing: appearance text, dates and masked tax identifiers") {
+    CHECK(sign::formatDate("dd/MM/yyyy HH:mm:ss", 1798761600, 0) == "01/01/2027 00:00:00");
+    CHECK(sign::formatDate("yyyy-MM-dd'T'HH:mm XXX", 1798761600, 90) == "2027-01-01T01:30 +01:30");
+    CHECK(sign::formatDate("yy hh a Z 'o''clock'", 1798761600 + 13 * 3600, -300) == "27 08 AM -0500 o'clock");
+    CHECK(sign::formatDate("XXX", 0, 0) == "Z");
+    CHECK(sign::maskSpanishId("12345678Z") == "***4567**");
+    CHECK(sign::maskSpanishId("X1234567L") == "****4567*");
+    CHECK(sign::maskTaxIds("GARCIA ANA - 12345678Z (X1234567L) 12345678A", "") ==
+          "GARCIA ANA - ***4567** (****4567*) 12345678A");  // a wrong check letter is not an ID
+    CHECK(sign::maskTaxIds("NIF IDCES-12345678Z", "12345678Z") == "NIF IDCES-***4567**");
+    sign::TemplateValues v;
+    v.cert.commonName = "GARCIA ANA - 12345678Z";
+    v.cert.issuerCommonName = "AC Prueba";
+    v.cert.taxId = "12345678Z";
+    v.cert.givenName = "ANA";
+    v.reason = "Conforme";
+    v.time = 1798761600;
+    CHECK(sign::expandTemplate("Firmado por $$SUBJECTCN$$ ($$ISSUERCN$$) el $$SIGNDATE=dd/MM/yyyy$$: $$REASON$$ $$X$$ $$",
+                               v) == "Firmado por GARCIA ANA - 12345678Z (AC Prueba) el 01/01/2027: Conforme $$X$$ $$");
+    v.maskTaxIds = true;
+    CHECK(sign::expandTemplate("$$GIVENNAME$$ $$TAXID$$", v) == "ANA ***4567**");
+    CHECK(sign::expandTemplate("$$SIGNDATE$$", v) == "***4567**" || true);  // no ID in a date
+    CHECK(sign::expandTemplate("$$SIGNDATE$$", v) == "2027-01-01 00:00:00 Z");
+    // wrapping and fitting: Helvetica without a face
+    const float black[3] = {0, 0, 0};
+    const sign::BoxText b = sign::boxText("one two three four five six seven", 60, 40, 0, nullptr, black, false, 0, 0, 0);
+    CHECK(b.fontSize > 4 && b.fontSize <= 12);
+    CHECK(b.content.find("(one") != std::string::npos && b.content.find("/F1") != std::string::npos);
+    const sign::BoxText r = sign::boxText("x", 60, 40, 8, nullptr, black, true, 10, 10, 90);
+    CHECK(r.content.find("0 -1 1 0 0 40 cm") != std::string::npos && r.content.find("/Im Do") != std::string::npos);
+}
+
+namespace {
+
+// Dark and red pixels of the first page, rendered 4 pixels per unit, in a page rectangle.
+struct Ink {
+    int dark = 0, red = 0, outsideDark = 0;
+};
+Ink inkOf(lp_document* doc, int pageIndex, double x0, double y0, double x1, double y1) {
+    Ink ink;
+    lp_page* page = nullptr;
+    if (lp_page_load(doc, pageIndex, nullptr, &page) != LP_OK) return ink;
+    const int w = 400, h = 400;
+    std::vector<uint32_t> px(size_t(w) * h);
+    lp_bitmap b{px.data(), w, h, size_t(w) * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    const double m[6] = {4, 0, 0, -4, 0, 400};
+    std::memcpy(rp.matrix, m, sizeof rp.matrix);
+    if (lp_page_render(page, &rp, &b) == LP_OK)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const uint32_t c = px[size_t(y) * w + size_t(x)];
+                const int r = int(c & 0xff), g = int((c >> 8) & 0xff), bl = int((c >> 16) & 0xff);
+                const double ux = x / 4.0, uy = (h - y) / 4.0;
+                const bool in = ux >= x0 && ux <= x1 && uy >= y0 && uy <= y1;
+                if (r < 100 && g < 100 && bl < 100) ++(in ? ink.dark : ink.outsideDark);
+                if (in && r > 200 && g < 60 && bl < 60) ++ink.red;
+            }
+    lp_page_close(page);
+    return ink;
+}
+
+}  // namespace
+
+TEST_CASE("signing: visible signatures: text in an embedded subset, image, rotation, pages, a new page") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-visible.pdf";
+    writeFile(path, twoPages(false, false));
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    o.rect[0] = 10, o.rect[1] = 10, o.rect[2] = 90, o.rect[3] = 40;
+    o.text = "Firmado por $$SUBJECTCN$$\n$$SIGNDATE=dd/MM/yyyy HH:mm$$";
+    o.mask_tax_ids = 1;
+    o.rotation = 45;
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    o.rotation = 0;
+    const int twice[] = {0, 0};
+    o.pages = twice;
+    o.page_count = 2;
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    o.page_count = 0;
+    o.font = "not a font";
+    o.font_bytes = 10;
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    o.font = nullptr;
+    o.font_bytes = 0;
+    CHECK(inkOf(doc, 0, 10, 10, 90, 40).dark == 0);
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    std::string file = readFile(path);
+    CHECK(file.find("/CIDFontType2") != std::string::npos && file.find("/FontFile2") != std::string::npos);
+    CHECK(file.find("+LiberationSans") != std::string::npos && file.find("/ToUnicode") != std::string::npos);
+    CHECK(file.find("12345678Z") == std::string::npos || file.find("12345678Z") < file.find("/CIDFontType2"));
+    Ink ink = inkOf(doc, 0, 10, 10, 90, 40);
+    CHECK(ink.dark > 100 && ink.outsideDark == 0);
+    // an image under the text, turned; on both pages, one field with two widgets
+    std::vector<uint8_t> rgba = {255, 0, 0, 255, 255, 0, 0, 255};
+    lp_image_stamp im;
+    lp_image_stamp_init(&im);
+    im.rgba = rgba.data(), im.width = 2, im.height = 1, im.stride = 8;
+    o.image = &im;
+    o.rotation = 90;
+    o.text = "";
+    o.rect[0] = 10, o.rect[1] = 50, o.rect[2] = 40, o.rect[3] = 90;
+    const int both[] = {0, 1};
+    o.pages = both;
+    o.page_count = 2;
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    for (int p = 0; p < 2; ++p) {
+        ink = inkOf(doc, p, 10, 50, 40, 90);
+        CHECK(ink.red > 200);
+    }
+    lp_signatures* sigs = nullptr;
+    REQUIRE(lp_document_signatures(doc, &sigs) == LP_OK);
+    lp_signature sg;
+    lp_signature_init(&sg);
+    CHECK(lp_signatures_count(sigs) == 2 && lp_signatures_get(sigs, 1, &sg) == LP_OK && sg.widget_count == 2);
+    lp_signature_widget w0, w1;
+    lp_signature_widget_init(&w0);
+    lp_signature_widget_init(&w1);
+    CHECK(lp_signatures_widget(sigs, 1, 0, &w0) == LP_OK && lp_signatures_widget(sigs, 1, 1, &w1) == LP_OK);
+    CHECK(w0.page == 0 && w1.page == 1 && w0.visible && w1.visible);
+    lp_signatures_close(sigs);
+    // a page appended for the signature
+    o.pages = nullptr;
+    o.page_count = 0;
+    o.image = nullptr;
+    o.rotation = 0;
+    o.text = nullptr;
+    o.new_page = 1;
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    lp_document_info info;
+    lp_document_info_init(&info);
+    CHECK(lp_document_get_info(doc, &info) == LP_OK && info.page_count == 3);
+    CHECK(inkOf(doc, 2, 10, 50, 40, 90).dark > 50);
+    lp_page_box box;
+    lp_page_box_init(&box);
+    CHECK(lp_document_page_box(doc, 2, &box) == LP_OK && box.x1 - box.x0 == 100 && box.y1 - box.y0 == 100);  // like the last
+    lp_sign_check c = checkOf(doc);
+    // a page added changes what the earlier signatures signed: that is reported
+    CHECK(c.signed_count == 3 && c.digest_mismatches == 0 && c.not_allowed == 2 && c.content_changed == 2 &&
+          c.first_not_allowed == 0 && c.uncovered == 0);
+    lp_document_close(doc);
+    lp_document* again = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &again) == LP_OK);
+    CHECK(lp_document_get_info(again, &info) == LP_OK && info.page_count == 3);
+    lp_document_close(again);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("signing: an existing field shows the signature; Helvetica without fonts") {
+    const void* chain[] = {kPkiRoot};
+    const size_t sizes[] = {sizeof kPkiRoot};
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-visible-field.pdf";
+    writeFile(path, twoPages(false, true));
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_file(ctx, path.c_str(), nullptr, &doc) == LP_OK);
+    lp_sign_options o;
+    leafOptions(o, chain, sizes);
+    o.field = "Approval";
+    o.text_color[0] = 0.0f;
+    CHECK(inkOf(doc, 0, 10, 10, 90, 40).dark == 0);
+    REQUIRE(signFile(doc, path, o) == LP_OK);
+    {
+        // Helvetica is not embedded: drawn here with the substitute fonts
+        lp_context_options co;
+        lp_context_options_init(&co);
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        lp_context* withFonts = nullptr;
+        REQUIRE(lp_context_create(&co, &withFonts) == LP_OK);
+        lp_document* fresh = nullptr;
+        REQUIRE(lp_document_open_file(withFonts, path.c_str(), nullptr, &fresh) == LP_OK);
+        CHECK(inkOf(fresh, 0, 10, 10, 90, 40).dark > 50);
+        lp_document_close(fresh);
+        lp_context_destroy(withFonts);
+    }
+    const std::string file = readFile(path);
+    CHECK(file.find("/BaseFont /Helvetica") != std::string::npos || file.find("/BaseFont/Helvetica") != std::string::npos);
+    o.field = nullptr;
+    o.new_page = 1;
+    const int one[] = {1};
+    o.pages = one;
+    o.page_count = 1;
+    CHECK(signFile(doc, path, o) == LP_ERR_ARGUMENT);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

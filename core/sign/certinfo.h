@@ -37,6 +37,10 @@ struct Summary {
 
 Summary summarize(const Certificate& c);
 
+// Whether a Spanish DNI/NIF (8 digits and a letter) or NIE (X, Y or Z, 7 digits and a letter) with its check
+// letter right starts at s[i].
+bool spanishIdAt(std::string_view s, size_t i);
+
 // A tax identifier as people write them: the "IDCES-", "VATES-" and similar prefixes removed, upper case.
 std::string bareTaxId(std::string_view s);
 

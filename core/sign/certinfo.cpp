@@ -23,21 +23,6 @@ constexpr std::string_view kQcTypeWeb = "0.4.0.1862.1.6.3";
 
 bool startsWith(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
 
-// A Spanish DNI/NIF (8 digits and a letter) or NIE (X, Y or Z, 7 digits and a letter) with its check letter
-// right, at s[i].
-bool spanishId(std::string_view s, size_t i) {
-    if (i + 9 > s.size()) return false;
-    uint32_t n = 0;
-    size_t k = i;
-    if (s[k] == 'X' || s[k] == 'Y' || s[k] == 'Z')
-        n = uint32_t(s[k++] - 'X');
-    for (; k < i + 8; ++k) {
-        if (!std::isdigit(static_cast<unsigned char>(s[k]))) return false;
-        n = n * 10 + uint32_t(s[k] - '0');
-    }
-    return s[i + 8] == "TRWAGMYFPDXBNJZSQVHLCKE"[n % 23];
-}
-
 std::string hex(const der::Bytes& b) {
     static const char d[] = "0123456789ABCDEF";
     std::string s;
@@ -88,6 +73,21 @@ int rsaBits(const der::Bytes& key) {
 }
 
 }  // namespace
+
+// A Spanish DNI/NIF (8 digits and a letter) or NIE (X, Y or Z, 7 digits and a letter) with its check letter
+// right, at s[i].
+bool spanishIdAt(std::string_view s, size_t i) {
+    if (i + 9 > s.size()) return false;
+    uint32_t n = 0;
+    size_t k = i;
+    if (s[k] == 'X' || s[k] == 'Y' || s[k] == 'Z')
+        n = uint32_t(s[k++] - 'X');
+    for (; k < i + 8; ++k) {
+        if (!std::isdigit(static_cast<unsigned char>(s[k]))) return false;
+        n = n * 10 + uint32_t(s[k] - '0');
+    }
+    return s[i + 8] == "TRWAGMYFPDXBNJZSQVHLCKE"[n % 23];
+}
 
 std::string bareTaxId(std::string_view s) {
     // ETSI EN 319 412-1 semantics: three letters for the kind, two for the country, a hyphen
@@ -176,14 +176,14 @@ Summary summarize(const Certificate& c) {
         const bool etsi = sn.size() > 6 && sn[5] == '-' &&
                           (startsWith(sn, "IDC") || startsWith(sn, "PNO") || startsWith(sn, "TIN") ||
                            startsWith(sn, "TAX"));
-        if (etsi || startsWith(sn, "IDCES") || (bare.size() == 9 && spanishId(bare, 0))) s.taxId = bare;
+        if (etsi || startsWith(sn, "IDCES") || (bare.size() == 9 && spanishIdAt(bare, 0))) s.taxId = bare;
     }
     // last, a Spanish ID written in the common name ("SURNAMES NAME - 12345678Z")
     if (s.taxId.empty() && s.profile != Summary::Seal && s.profile != Summary::Website)
         for (size_t i = 0; i + 9 <= s.commonName.size(); ++i)
             if ((i == 0 || !std::isalnum(static_cast<unsigned char>(s.commonName[i - 1]))) &&
                 (i + 9 == s.commonName.size() || !std::isalnum(static_cast<unsigned char>(s.commonName[i + 9]))) &&
-                spanishId(s.commonName, i)) {
+                spanishIdAt(s.commonName, i)) {
                 s.taxId = s.commonName.substr(i, 9);
                 break;
             }

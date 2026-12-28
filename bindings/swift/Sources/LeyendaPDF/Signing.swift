@@ -61,6 +61,51 @@ public struct SigningCheck: Sendable, Equatable {
     public var firstDigestMismatch: Int?
 }
 
+/// What a visible signature shows (a new field with a rectangle, or an existing field's widgets).
+public struct SignatureAppearance: Sendable {
+    /// A template: $$SUBJECTCN$$, $$ISSUERCN$$, $$CERTSERIAL$$, $$GIVENNAME$$, $$SURNAME$$, $$ORGANIZATION$$,
+    /// $$TAXID$$, $$REASON$$, $$LOCATION$$, $$CONTACT$$, $$SIGNDATE=pattern$$ (yyyy MM dd HH hh mm ss a XXX Z,
+    /// 'text'); "\n" breaks lines. nil: the subject's name and the date; "": no text.
+    public var text: String?
+    /// Points; 0: the largest up to 12 that fits.
+    public var fontSize: Float
+    public var textColor: RGBColor
+    /// A TrueType font for the text, embedded as a subset; nil: the context's Liberation Sans, else Helvetica.
+    public var font: Data?
+    /// Drawn under the text, fitted and centred.
+    public var image: StampImage?
+    /// 0, 90, 180 or 270 degrees clockwise.
+    public var rotation: Int
+    /// For dates shown.
+    public var timeZone: TimeZone
+    /// Spanish DNI/NIE numbers in the text shown as ***4567**.
+    public var maskTaxIds: Bool
+
+    public init(text: String? = nil, fontSize: Float = 0, textColor: RGBColor = RGBColor(red: 0, green: 0, blue: 0),
+                font: Data? = nil, image: StampImage? = nil, rotation: Int = 0,
+                timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!, maskTaxIds: Bool = false) {
+        self.text = text
+        self.fontSize = fontSize
+        self.textColor = textColor
+        self.font = font
+        self.image = image
+        self.rotation = rotation
+        self.timeZone = timeZone
+        self.maskTaxIds = maskTaxIds
+    }
+}
+
+/// The pages a new signature field's widgets go on.
+public enum SignaturePages: Sendable, Equatable {
+    /// The page of `SigningOptions.page`.
+    case one
+    /// These pages, one field with a widget on each.
+    case list([Int])
+    case all
+    /// A blank page like the last, appended.
+    case newPage
+}
+
 /// What a signature is made with and where it goes.
 public struct SigningOptions: Sendable {
     /// The signer's certificate, DER.
@@ -86,11 +131,14 @@ public struct SigningOptions: Sendable {
     public var policy: SignaturePolicy?
     /// A certification signature (only as the document's first); nil: an approval signature.
     public var certify: Certification?
+    public var appearance: SignatureAppearance
+    public var pages: SignaturePages
 
     public init(certificate: Data, keyType: SignatureKeyType, chain: [Data] = [], digest: SignatureDigest = .sha256,
                 field: String? = nil, page: Int = 0, rect: PageRect? = nil, reason: String? = nil,
                 location: String? = nil, contactInfo: String? = nil, time: Date? = nil, reserve: Int = 0,
-                policy: SignaturePolicy? = nil, certify: Certification? = nil) {
+                policy: SignaturePolicy? = nil, certify: Certification? = nil,
+                appearance: SignatureAppearance = SignatureAppearance(), pages: SignaturePages = .one) {
         self.certificate = certificate
         self.keyType = keyType
         self.chain = chain
@@ -105,6 +153,8 @@ public struct SigningOptions: Sendable {
         self.reserve = reserve
         self.policy = policy
         self.certify = certify
+        self.appearance = appearance
+        self.pages = pages
     }
 }
 
@@ -167,8 +217,6 @@ public final class SigningSession {
 }
 
 extension Document {
-    /// Prepares a signature: the document must have no unsaved edits, and stays as it is until the session
-    /// writes the signed file. Encrypted documents are not signed (`.unsupported`).
     /// What to know before signing (see `SigningCheck`).
     public func signingCheck() throws -> SigningCheck {
         var c = lp_sign_check()
@@ -183,6 +231,8 @@ extension Document {
             firstUncovered: optionalIndex(c.first_uncovered), firstDigestMismatch: optionalIndex(c.first_digest_mismatch))
     }
 
+    /// Prepares a signature: the document must have no unsaved edits, and stays as it is until the session
+    /// writes the signed file. Encrypted documents are not signed (`.unsupported`).
     public func prepareSignature(_ options: SigningOptions) throws -> SigningSession {
         let d = try handle.get()
         var o = lp_sign_options()
@@ -195,6 +245,58 @@ extension Document {
         o.reserve = max(options.reserve, 0)
         o.policy = options.policy?.rawValue ?? 0
         o.certify = options.certify?.rawValue ?? 0
+        // the appearance, its buffers kept until the call returns
+        let a = options.appearance
+        guard [0, 90, 180, 270].contains(a.rotation) else { throw argumentError("rotation not 0, 90, 180 or 270") }
+        o.rotation = Int32(a.rotation)
+        o.font_size = a.fontSize
+        o.text_color = (a.textColor.red, a.textColor.green, a.textColor.blue)
+        o.utc_offset = Int32(a.timeZone.secondsFromGMT(for: options.time ?? Date()) / 60)
+        o.mask_tax_ids = a.maskTaxIds ? 1 : 0
+        var keep: [UnsafeMutableRawPointer] = []
+        defer { keep.forEach { $0.deallocate() } }
+        func copy(_ data: Data) -> UnsafeMutableRawPointer {
+            let p = UnsafeMutableRawPointer.allocate(byteCount: max(data.count, 1), alignment: 8)
+            data.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: data.count)
+            keep.append(p)
+            return p
+        }
+        if let t = a.text { o.text = UnsafePointer(copy(Data(t.utf8) + [0]).assumingMemoryBound(to: CChar.self)) }
+        if let f = a.font {
+            o.font = UnsafeRawPointer(copy(f))
+            o.font_bytes = f.count
+        }
+        var stamp = lp_image_stamp()
+        lp_image_stamp_init(&stamp)
+        let stampMemory = UnsafeMutablePointer<lp_image_stamp>.allocate(capacity: 1)
+        defer { stampMemory.deallocate() }
+        if let image = a.image {
+            switch image {
+            case let .rgba(data, width, height, stride):
+                guard stride >= 0, data.count >= stride * max(height - 1, 0) + width * 4 else {
+                    throw argumentError("the pixels are fewer than width, height and stride say")
+                }
+                stamp.rgba = UnsafePointer(copy(data).assumingMemoryBound(to: UInt8.self))
+                stamp.width = try cInt(width, "width")
+                stamp.height = try cInt(height, "height")
+                stamp.stride = stride
+            case let .jpeg(data):
+                stamp.jpeg = UnsafeRawPointer(copy(data))
+                stamp.jpeg_size = data.count
+            }
+            stampMemory.initialize(to: stamp)
+            o.image = UnsafePointer(stampMemory)
+        }
+        switch options.pages {
+        case .one: break
+        case .all: o.page_count = -1
+        case .newPage: o.new_page = 1
+        case let .list(list):
+            let ints = list.map { Int32(clamping: $0) }
+            let p = copy(ints.withUnsafeBytes { Data($0) })
+            o.pages = UnsafePointer(p.assumingMemoryBound(to: Int32.self))
+            o.page_count = try cInt(list.count, "pages")
+        }
         let chain = options.chain.map { c -> UnsafeMutableRawPointer in
             let p = UnsafeMutableRawPointer.allocate(byteCount: max(c.count, 1), alignment: 1)
             c.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: c.count)

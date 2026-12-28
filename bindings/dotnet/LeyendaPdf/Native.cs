@@ -232,6 +232,18 @@ internal unsafe struct SignOptionsNative
     public nuint reserve;
     public int policy;
     public int certify;
+    public byte* text;
+    public float font_size;
+    public fixed float text_color[3];
+    public void* font;
+    public nuint font_bytes;
+    public ImageStampNative* image;
+    public int rotation;
+    public int utc_offset;
+    public int mask_tax_ids;
+    public int* pages;
+    public int page_count;
+    public int new_page;
 }
 
 [StructLayout(LayoutKind.Sequential)]

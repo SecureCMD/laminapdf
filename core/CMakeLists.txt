@@ -29,6 +29,7 @@ add_library(leyenda_core STATIC
   color/color.cpp
   font/cjk.cpp
   font/cmap.cpp
+  font/subset.cpp
   font/font.cpp
   font/system_fonts.cpp
   text/bidi.cpp
@@ -57,6 +58,7 @@ add_library(leyenda_core STATIC
   sign/tsp.cpp
   sign/ocsp.cpp
   sign/certinfo.cpp
+  sign/appearance.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp

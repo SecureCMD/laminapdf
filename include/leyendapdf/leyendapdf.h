@@ -1556,6 +1556,23 @@ typedef struct lp_sign_options {
     int certify;                      /* 0: an approval signature; 1, 2, 3: a certification signature that   */
                                       /* allows no changes, form filling and signing, or also annotations    */
                                       /* (only as the document's first signature)                             */
+    /* What a visible signature shows (a new field with a rectangle, or an existing field's widgets):        */
+    const char* text;                 /* a template: $$SUBJECTCN$$, $$ISSUERCN$$, $$CERTSERIAL$$, $$GIVENNAME$$,*/
+                                      /* $$SURNAME$$, $$ORGANIZATION$$, $$TAXID$$, $$REASON$$, $$LOCATION$$,   */
+                                      /* $$CONTACT$$, $$SIGNDATE=pattern$$ (yyyy MM dd HH hh mm ss a XXX Z,    */
+                                      /* 'text'); '\n' breaks lines; NULL: "$$SUBJECTCN$$\n$$SIGNDATE$$";     */
+                                      /* "": no text                                                          */
+    float font_size;                  /* points; 0: the largest up to 12 that fits                            */
+    float text_color[3];              /* RGB 0..1; default black                                              */
+    const void* font;                 /* a TrueType font for the text, embedded as a subset; NULL: the        */
+    size_t font_bytes;                /* context's Liberation Sans (font_dir), else Helvetica                 */
+    const lp_image_stamp* image;      /* drawn under the text, fitted and centred (its pixels or JPEG only)   */
+    int rotation;                     /* 0, 90, 180 or 270 degrees clockwise                                  */
+    int utc_offset;                   /* minutes east of UTC, for dates shown                                 */
+    int mask_tax_ids;                 /* Spanish DNI/NIE numbers in the text shown as ***4567**              */
+    const int* pages;                 /* a new field's widgets on these pages (one field), instead of 'page'; */
+    int page_count;                   /* -1: on every page                                                    */
+    int new_page;                     /* a blank page like the last appended for the new field's widget       */
 } lp_sign_options;
 /* Signature policies: the Spanish government's AGE policy v1.9 (OID 2.16.724.1.3.1.1.2.1.9). */
 enum { LP_SIGN_POLICY_NONE = 0, LP_SIGN_POLICY_AGE_1_9 = 1 };

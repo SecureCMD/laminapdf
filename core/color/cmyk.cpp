@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
+#include <vector>
 
 namespace leyenda {
 namespace {
@@ -64,9 +66,11 @@ void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, siz
 }
 
 std::shared_ptr<CmykGrid> CmykGrid::naive() {
-    return fromFunction([](const float* v, uint8_t* rgb) {
+    // One per process: the grid never changes, and its inverse is solved once for every document.
+    static const std::shared_ptr<CmykGrid> g = fromFunction([](const float* v, uint8_t* rgb) {
         for (int i = 0; i < 3; ++i) rgb[i] = uint8_t((1 - v[i]) * (1 - v[3]) * 255.f + 0.5f);
     });
+    return g;
 }
 
 namespace {
@@ -185,13 +189,25 @@ void CmykGrid::buildInverse(Inverse& to) const {
         f8.assign(kCmykInverse, kCmykInverse + f.size());
         return;
     }
-    float* o = f.data();
-    for (int i = 0; i < kInvN; ++i)
-        for (int j = 0; j < kInvN; ++j)
-            for (int l = 0; l < kInvN; ++l, o += 4) {
-                const float want[3] = {float(i) * 255.f / (kInvN - 1), float(j) * 255.f / (kInvN - 1), float(l) * 255.f / (kInvN - 1)};
-                solveInks(*this, want, o);
-            }
+    // Each node is solved on its own, so the planes of red are split across threads; the result is the same.
+    auto planes = [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            float* o = f.data() + size_t(i) * kInvN * kInvN * 4;
+            for (int j = 0; j < kInvN; ++j)
+                for (int l = 0; l < kInvN; ++l, o += 4) {
+                    const float want[3] = {float(i) * 255.f / (kInvN - 1), float(j) * 255.f / (kInvN - 1),
+                                           float(l) * 255.f / (kInvN - 1)};
+                    solveInks(*this, want, o);
+                }
+        }
+    };
+    const int nt = int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+    std::vector<std::thread> ts;
+    const int per = (kInvN + nt - 1) / nt;
+    for (int t = 1; t < nt; ++t)
+        if (t * per < kInvN) ts.emplace_back(planes, t * per, std::min(kInvN, (t + 1) * per));
+    planes(0, std::min(kInvN, per));
+    for (auto& t : ts) t.join();
     f8.resize(f.size());
     for (size_t i = 0; i < f.size(); ++i) f8[i] = uint8_t(std::lround(std::clamp(f[i], 0.f, 1.f) * 255.f));
 }

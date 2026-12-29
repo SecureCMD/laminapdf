@@ -4358,7 +4358,24 @@ private:
         if (simple_) blendOpaque(d, c, a);
         else if (grp_) groupPut(d, c, a);
         else if (mode_ == kBlendNormal) blend(d, c, a);
-        else blendMode(d, c, a, mode_);
+        else blendModeKept(d, c, a);
+    }
+    // blendMode with the last result kept: a shape of one colour blended over an area of one colour gives the same
+    // pixel again and again.
+    struct ModeMemo {
+        uint32_t d = 0, c = 0, out = 0;
+        float a = -1;
+        int mode = -1;
+    } modeMemo_;
+    void blendModeKept(uint32_t& d, uint32_t c, float a) {
+        ModeMemo& m = modeMemo_;
+        if (d == m.d && c == m.c && a == m.a && mode_ == m.mode) {
+            d = m.out;
+            return;
+        }
+        m.d = d; m.c = c; m.a = a; m.mode = mode_;
+        blendMode(d, c, a, mode_);
+        m.out = d;
     }
 
     // Drawing inside a knockout and/or non-isolated group layer (11.4.8 / 11.6.6).

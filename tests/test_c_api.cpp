@@ -2240,7 +2240,8 @@ TEST_CASE("c api: signature containers written: null arguments, sizes and the en
     const uint8_t value[256] = {1};
     REQUIRE(lp_asic_sign_session_set_signature(s, value, sizeof value, 0) == LP_OK);
     REQUIRE(lp_asic_sign_session_write(s, a, &out) == LP_OK && out);
-    CHECK(lp_asic_sign_session_load(nullptr, 1, &s) == LP_ERR_ARGUMENT);
+    lp_asic_sign_session* none = nullptr;
+    CHECK(lp_asic_sign_session_load(nullptr, 1, &none) == LP_ERR_ARGUMENT && !none);
     lp_asic_sign_session_close(s);
     lp_asic_signature sg;
     lp_asic_signature_init(&sg);

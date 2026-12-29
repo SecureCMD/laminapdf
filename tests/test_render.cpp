@@ -582,6 +582,19 @@ TEST_CASE("render: groups blended point by point past their work budget are draw
     // small one (140 x 112 px), the same forms at the same scale, is blended point by point.
     const int big7[4] = {5, 481, 345, 695}, small7[4] = {425, 175, 555, 275};
     check(700, big7, small7);
+    // Blended point by point, each point of the small group is white or black, so it comes out grey 128: the
+    // strips' edges are looked up in the samples they cover, not in their textures' mean colour.
+    for (bool thinFull : {false, true}) {
+        RenderSetup rs;
+        rs.width = 700;
+        rs.thinFull = thinFull;
+        const Rendered r = render(onePage("0.5 g 0 0 100 100 re f /D gs /G Do q 1 0 0 1 60 60 cm /S Do Q", res, "", objs), rs);
+        double sum = 0;
+        for (int y = small7[1]; y < small7[3]; ++y)
+            for (int x = small7[0]; x < small7[2]; ++x) sum += R(r.at(x, y));
+        const double mean = sum / ((small7[2] - small7[0]) * (small7[3] - small7[1]));
+        CHECK_MSG(std::fabs(mean - 128) < 12, "thinFull " + std::to_string(thinFull) + ": " + std::to_string(mean));
+    }
     // At 5.9 px per unit the large group is within the budget of a group, but with the small one the page's is
     // exceeded: the small one, taken first, is blended point by point, and the large one is drawn as before.
     const int big59[4] = {5, 406, 290, 585}, small59[4] = {359, 147, 467, 231};

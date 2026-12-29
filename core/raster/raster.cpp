@@ -1159,6 +1159,7 @@ private:
         // direction is undefined (ISO 32000 8.5.3.2). A zero-length dash is a dot of dotted lines with round and
         // square caps.
         if (degenerate) {
+            if (hw == 0.5f * vpx_) hw *= dotScale_;  // widened to a pixel: the dot's own area (dotScale_)
             if (ss.cap == 1) disc(v[0], hw);
             else if (ss.cap == 2 && dash) { Pt q[4] = {{v[0].x - hw, v[0].y - hw}, {v[0].x + hw, v[0].y - hw}, {v[0].x + hw, v[0].y + hw}, {v[0].x - hw, v[0].y + hw}}; polyPos(q, 4); }
             return;
@@ -1468,6 +1469,10 @@ private:
             sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs && !loneNow_;  // drawn wider: samples of no use
             if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
+            // A dot widened to a pixel at that opacity would carry wdev times its ink, not wdev squared (an area,
+            // where a line's is a length): its disc shrinks to keep the dot's own area.
+            // (r <= 1 px: a diamond, whose area is 2 r^2 where the disc's is pi r^2)
+            dotScale_ = wdev > 0.f && wdev < 1.f && !thinFull_ ? std::sqrt(wdev * (hw <= 1.f ? 1.5707963f : 1.f)) : 1.f;
             StrokeStyle ss{p.cap, p.join, p.miter};
             if (wdev >= 1.f) setPen(p, M);  // thinner lines keep the round pen: their shape does not show
             const std::vector<float>* dash = nullptr;
@@ -1551,6 +1556,7 @@ private:
                 emitStroke(d, c, M, hw, ss, dash, phase);
             }
             pen_ = false;
+            dotScale_ = 1.f;
             densify(false);
             if (perSub_) {  // composited subpath by subpath
                 perSub_ = false;
@@ -5415,6 +5421,7 @@ private:
         }
         G.last = d;
     }
+    float dotScale_ = 1.f;  // a widened thin stroke's dots: radius factor that keeps their area (see stroke)
     float vpx_ = 1.f;  // band pixels per device pixel, for the policies stated in pixels (tiles for averages)
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use

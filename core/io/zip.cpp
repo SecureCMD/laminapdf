@@ -268,7 +268,8 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
             if (!validUtf8(rawName)) return bad(error, "a ZIP entry name is not valid UTF-8");
             x.name.assign(rawName);
         } else {
-            x.name = fromCp437(rawName);
+            // not flagged: UTF-8 when the bytes are well-formed UTF-8, else code page 437
+            x.name = validUtf8(rawName) ? std::string(rawName) : fromCp437(rawName);
         }
         const bool wantSize = x.size == k32, wantCompressed = x.compressedSize == k32, wantOffset = x.headerOffset == k32;
         if ((wantSize || wantCompressed || wantOffset) &&

@@ -21,7 +21,7 @@ struct Limits {
 };
 
 struct Entry {
-    std::string name;       // UTF-8: as stored when flagged so, else decoded from code page 437
+    std::string name;       // UTF-8: as stored when flagged so or well-formed, else decoded from code page 437
     uint16_t method = 0;    // 0 stored, 8 deflated
     uint16_t flags = 0;     // general purpose bits as in the central directory
     uint16_t dosTime = 0, dosDate = 0;

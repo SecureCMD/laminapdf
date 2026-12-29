@@ -27,6 +27,11 @@ struct ImageLevel {
     mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };
 
+// JPX samples as decoded (before colour conversion), shared by stores that draw the same page in different
+// colours (the separation planes): each image is decoded once and converted by each store. An entry goes when
+// 'sharers' decodes have taken it, or with the last store holding the share.
+struct JpxShare;
+
 class ImageEntry {
 public:
     int w = 0, h = 0;           // the sample grid levels are made on: the image's, or a finer mask's
@@ -84,6 +89,7 @@ private:
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
     std::vector<int> jpegKey_;                  // DCT: /Mask colour-key ranges on the decoded samples (lo, hi per component)
     ColorStore* color_ = nullptr;
+    std::shared_ptr<JpxShare> jpxShare_;        // see JpxShare (null: decoded here)
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling
     bool noMask_ = false;                       // the colour of an image drawn on its mask's grid
     // An image with a mask finer than itself: its colour, scaled up to the mask's grid (w x h).
@@ -96,6 +102,9 @@ private:
 class ImageStore {
 public:
     ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
+    std::shared_ptr<JpxShare> jpxShare;  // set before the first get(): JPX samples shared with other stores
+    // A share for 'sharers' stores.
+    static std::shared_ptr<JpxShare> makeJpxShare(int sharers);
     ImageEntry* get(Document& doc, const Stream* s);
     // The images as soft masks see them (decoded through color->forMasks()): this store when that is 'color'.
     ImageStore* forMasks();

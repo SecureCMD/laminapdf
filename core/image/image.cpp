@@ -16,7 +16,9 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <string>
+#include <tuple>
 
 namespace leyenda {
 
@@ -592,6 +594,25 @@ const ImageLevel* ImageEntry::level(float need, float needU, float needV) {
 // BitsPerComponent does not apply; SMaskInData selects the embedded alpha channel. Decode, which 7.4.9 says
 // does not apply either, is applied when the dictionary gives the colour space, as other readers do
 // (strictJpx() reads it to the letter).
+struct JpxShare {
+    int sharers = 1;
+    struct Item {
+        std::once_flag once;
+        bool ok = false;
+        JpxImage img;
+        int taken = 0;
+    };
+    using Key = std::tuple<const Stream*, int, int, int, int, int, bool>;
+    std::mutex mu;
+    std::map<Key, std::shared_ptr<Item>> items;
+};
+
+std::shared_ptr<JpxShare> ImageStore::makeJpxShare(int sharers) {
+    auto s = std::make_shared<JpxShare>();
+    s->sharers = std::max(1, sharers);
+    return s;
+}
+
 bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
@@ -602,8 +623,34 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     const bool indexed = csGiven && cs->kind == CSKind::Indexed;
     int reduce = 0;
     while ((1 << reduce) < denom) ++reduce;
-    JpxImage ji;
-    if (!jpxDecode(raw.data(), raw.size(), reduce, area, indexed, ji)) return false;
+    JpxImage own;
+    const JpxImage* decoded = &own;
+    std::shared_ptr<JpxShare::Item> item;
+    JpxShare::Key shareKey{};
+    if (jpxShare_) {  // decoded once for all the stores sharing it, each converting the samples itself
+        shareKey = JpxShare::Key{s_, reduce, area ? area[0] : -1, area ? area[1] : -1, area ? area[2] : -1,
+                            area ? area[3] : -1, indexed};
+        {
+            std::lock_guard<std::mutex> lk(jpxShare_->mu);
+            auto& it = jpxShare_->items[shareKey];
+            if (!it) it = std::make_shared<JpxShare::Item>();
+            item = it;
+        }
+        std::call_once(item->once, [&] { item->ok = jpxDecode(raw.data(), raw.size(), reduce, area, indexed, item->img); });
+        decoded = &item->img;
+    }
+    struct Taken {  // the share's entry goes when every sharer has taken it
+        JpxShare* share;
+        const JpxShare::Key& key;
+        ~Taken() {
+            if (!share) return;
+            std::lock_guard<std::mutex> lk(share->mu);
+            auto it = share->items.find(key);
+            if (it != share->items.end() && ++it->second->taken >= share->sharers) share->items.erase(it);
+        }
+    } taken{item ? jpxShare_.get() : nullptr, shareKey};
+    if (item ? !item->ok : !jpxDecode(raw.data(), raw.size(), reduce, area, indexed, own)) return false;
+    const JpxImage& ji = *decoded;
     std::vector<int> chans;
     for (int c = 0; c < ji.comps; ++c)
         if (c != ji.info.alpha) chans.push_back(c);
@@ -1198,7 +1245,7 @@ ImageEntry* ImageEntry::strictJpx() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!strict_) {
         auto e = std::make_unique<ImageEntry>();
-        e->doc_ = doc_; e->s_ = s_; e->color_ = color_;
+        e->doc_ = doc_; e->s_ = s_; e->color_ = color_; e->jpxShare_ = jpxShare_;
         e->w = w; e->h = h; e->nativeW = nativeW; e->nativeH = nativeH;
         e->stencil = stencil; e->unsupported = unsupported;
         e->jpx_ = true; e->noMask_ = noMask_;
@@ -1228,6 +1275,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     e->doc_ = &doc; e->s_ = s;
     if (!color && !ownColor_) ownColor_ = std::make_unique<ColorStore>(doc);
     e->color_ = color ? color : ownColor_.get();
+    e->jpxShare_ = jpxShare;
     const Dict* d = s->dict;
     auto num = [&](const char* k) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(0) : 0.0; };
     auto dim = [&](const char* k) { double v = num(k); return v >= 1 && v <= double(1 << 24) ? int(v) : 0; };
@@ -1288,7 +1336,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
             const double mw = mnum("Width"), mh = mnum("Height");
             if (mw >= e->w && mh >= e->h && (mw > e->w || mh > e->h) && mw <= double(1 << 24) && mh <= double(1 << 24)) {
                 auto c = std::make_unique<ImageEntry>();
-                c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_;
+                c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_; c->jpxShare_ = e->jpxShare_;
                 c->w = c->nativeW = e->w; c->h = c->nativeH = e->h;
                 c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->decodeMap_ = e->decodeMap_;
                 c->noMask_ = true;

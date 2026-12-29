@@ -3,6 +3,7 @@
 #include "raster/separations.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -27,20 +28,45 @@ bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const I
     out.index.resize(size_t(planes));
     // Planes differ in what they knock out only when overprint is simulated.
     out.cmyOnce = !base.overprint;
+    std::vector<int> todo;
+    for (int p = 0; p < planes; ++p)
+        if (!(out.cmyOnce && (p == 1 || p == 2))) todo.push_back(p);
+    // The planes draw the same images: JPX samples are decoded once for all of them.
+    const auto share = ImageStore::makeJpxShare(int(todo.size()));
     for (int p = 0; p < planes; ++p) {
         out.colors.push_back(ColorStore::plane(doc, *plain, out.spots, p));
         auto is = std::make_unique<ImageStore>();
         is->color = out.colors.back().get();
+        is->jpxShare = share;
         out.images.push_back(std::move(is));
+    }
+    // Each plane is interpreted on its own (its own colour and image stores; fonts, the document and the page's
+    // images are shared as between pages), so the planes are interpreted at once.
+    std::vector<char> ok(todo.size(), 0);
+    auto one = [&](size_t i) {
+        const int p = todo[i];
         InterpOptions io = base;
-        io.color = out.colors.back().get();
-        io.images = out.images.back().get();
+        io.color = out.colors[size_t(p)].get();
+        io.images = out.images[size_t(p)].get();
         io.plainImages = base.images;
         io.text = nullptr;
-        if (out.cmyOnce && (p == 1 || p == 2)) continue;
-        if (!interpretPage(doc, page, out.planes[size_t(p)], io)) return false;
+        if (!interpretPage(doc, page, out.planes[size_t(p)], io)) return;
         buildIndex(out.planes[size_t(p)], out.index[size_t(p)]);
+        ok[i] = 1;
+    };
+    {
+        std::atomic<size_t> next{0};
+        auto worker = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < todo.size();) one(i);
+        };
+        const size_t nt = std::min<size_t>(todo.size(), std::max(1u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> ts;
+        for (size_t t = 1; t < nt; ++t) ts.emplace_back(worker);
+        worker();
+        for (auto& t : ts) t.join();
     }
+    for (char k : ok)
+        if (!k) return false;
     if (own) out.colors.push_back(std::move(own));  // kept alive: the planes' soft masks convert through it
     return true;
 }

@@ -4669,3 +4669,27 @@ TEST_CASE("render: soft masks replaced under a large clip in a form share the cl
         if (a.ok && b.ok) CHECK(a.px == b.px);
     }
 }
+
+TEST_CASE("render: an image in a pattern cell larger than the view draws as the image drawn directly") {
+    // An opaque 8 x 6 RGB image enlarged into a cell of 1000 px, so the copies are drawn over the device pixels:
+    // every pixel equals the same image drawn on the page, with and without the CPU's kernels.
+    std::string rgb;
+    for (int i = 0; i < 8 * 6 * 3; ++i) rgb += char(uint8_t((i * 37 + 11) % 256));
+    const std::string dict = "/Type /XObject /Subtype /Image /Width 8 /Height 6 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    const std::string viaPattern =
+        onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 "
+                           "/YStep 100 /Resources << /XObject << /Im0 6 0 R >> >>",
+                           "q 80 0 0 60 10 20 cm /Im0 Do Q"),
+                 streamObj(dict, rgb)});
+    const std::string direct = onePage("q 80 0 0 60 10 20 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "", {streamObj(dict, rgb)});
+    for (bool simd : {true, false}) {
+        RenderSetup s;
+        s.width = 1000;
+        s.simd = simd;
+        const Rendered a = render(viaPattern, s), b = render(direct, s);
+        CHECK((a.ok && b.ok && a.w == b.w && a.h == b.h));
+        CHECK(a.px == b.px);
+        CHECK(!near(a.at(500, 500), 255, 255, 255));  // the image is there
+    }
+}

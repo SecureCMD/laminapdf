@@ -2220,7 +2220,10 @@ private:
         }
         if (xa >= xb) return;
         const int ga = int(galpha * 256.f + .5f);
-        if (simple_) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis, opaque);
+        // On a layer that is not opaque (Normal blend, no group), opaque samples drawn whole replace the pixels
+        // as they do on an opaque page.
+        const bool replaces = opaque && !stencil && ga >= 256 && !mk && !grp_ && mode_ == kBlendNormal;
+        if (simple_ || replaces) axisRows<true>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis, opaque);
         else axisRows<false>(IM, src, lw, lh, x0, y0, y1, xa, xb, swap, stencil, fill, ga, mk, axis, opaque);
     }
 
@@ -3278,6 +3281,25 @@ private:
                             uint32_t col = rowCols_[size_t(x - x0)];
                             if (a > kMinCov && (col >> 24)) put(p[x], col, a * float(col >> 24) * (1.f / 255.f));
                         }
+                        return;
+                    }
+                    if (sh.S->type == Shading::kTiling && sh.tile->direct) {  // the copies drawn in device space
+                        const Tile& t = *sh.tile;
+                        const int iy = Y0_ + r - t.dy0;
+                        if (iy < 0 || iy >= t.th) return;
+                        const uint32_t* tp = t.px.data() + size_t(iy) * size_t(t.tw) - t.dx0;
+                        const int lo = std::max(x0, t.dx0), hi = std::min(x1, t.dx0 + t.tw);
+                        const float ca = cv * alpha;
+                        auto run = [&](auto blendFn) {
+                            for (int x = lo; x < hi; ++x) {
+                                const float a = ca * (m ? m[x] / 255.f : 1.f);
+                                if (a <= kMinCov) continue;
+                                const uint32_t col = tp[x];
+                                if (col >> 24) blendFn(p[x], col, a * float(col >> 24) * (1.f / 255.f));
+                            }
+                        };
+                        if (simple_) run([](uint32_t& d, uint32_t c, float a) { blendOpaque(d, c, a); });
+                        else run([this](uint32_t& d, uint32_t c, float a) { put(d, c, a); });
                         return;
                     }
                     for (int x = x0; x < x1; ++x) {

@@ -4199,6 +4199,27 @@ TEST_CASE("render: a small form drawn twice inside a knockout group composites w
     }
 }
 
+TEST_CASE("render: a small group blends a fine shading with its complement point by point") {
+    // A 40 pt group, drawn twice, paints a shading of stripes finer than a pixel (0 or 1, half a unit wide), then the
+    // complementary stripes with Difference: at every point |s - (1 - s)| = 1, so the group is white. Blending the
+    // stripes' mean grey with itself would give black.
+    const std::string fn = "/FunctionType 4 /Domain [0 100 0 100] /Range [0 1 0 1 0 1]";
+    Rendered r = render(onePage(
+        "0.5 g 0 0 100 100 re f q 0.4 0 0 0.4 5 5 cm /G Do Q q 0.4 0 0 0.4 55 55 cm /G Do Q", "/XObject << /G 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> "
+                   "/Resources << /XObject << /L 6 0 R /M 7 0 R >> /ExtGState << /D << /BM /Difference >> >> >>",
+                   "/L Do /D gs /M Do"),
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Shading << /S 8 0 R >> >>", "/S sh"),
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Shading << /S 9 0 R >> >>", "/S sh"),
+         "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 100 0 100] /Function 10 0 R >>",
+         "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 100 0 100] /Function 11 0 R >>",
+         streamObj(fn, "{ pop 720 mul sin 0 gt { 1 } { 0 } ifelse dup dup }"),
+         streamObj(fn, "{ pop 720 mul sin 0 gt { 0 } { 1 } ifelse dup dup }")}));
+    CHECK(near(r.at(25, 75), 255, 255, 255, 40));
+    CHECK(near(r.at(75, 25), 255, 255, 255, 40));
+    CHECK(near(r.at(50, 50), 128, 128, 128, 2));  // the page between the copies
+}
+
 TEST_CASE("render kernels: an opaque image row gives what the general row gives, on every CPU level") {
     // Random opaque samples, some pixels outside the image, every fraction; the result must match the portable
     // general path byte for byte on each build this CPU runs.

@@ -447,6 +447,39 @@ BoxTaps boxTaps(int n, int m) {
     }
     return t;
 }
+
+// A level reduced in blocks of f samples while decoding, n = ceil(len / f) of them, where the last block holds
+// fewer than f when len is not a multiple of f. The sampler spreads a level evenly over the image, so each of
+// the n samples is redistributed to cover len / n source samples: from the blocks it overlaps, each taken as
+// uniform over its own extent. Along 'stride'-apart runs of n samples, 'count' of them 'step' apart.
+void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step, size_t stride, size_t count) {
+    if (n <= 1 || len % f == 0) return;
+    struct Tap { int j; float w; };
+    std::vector<std::vector<Tap>> taps(static_cast<size_t>(n));
+    const double r = double(len) / n;
+    for (int i = 0; i < n; ++i) {
+        const double a = i * r, b = (i + 1) * r;
+        for (int j = std::max(0, int(a / f) - 1); j < n; ++j) {
+            const double s = double(j) * f, e = std::min(double(j + 1) * f, double(len));
+            if (s >= b) break;
+            const double ov = std::min(b, e) - std::max(a, s);
+            if (ov > 0) taps[size_t(i)].push_back({j, float(ov / r)});
+        }
+    }
+    std::vector<uint32_t> run(static_cast<size_t>(n));
+    for (size_t k = 0; k < count; ++k) {
+        uint32_t* p = px.data() + k * step;
+        for (int i = 0; i < n; ++i) run[size_t(i)] = p[size_t(i) * stride];
+        for (int i = 0; i < n; ++i) {
+            float acc[4] = {0, 0, 0, 0};
+            for (const Tap& t : taps[size_t(i)])
+                for (int ch = 0; ch < 4; ++ch) acc[ch] += float(run[size_t(t.j)] >> (8 * ch) & 0xff) * t.w;
+            uint32_t v = 0;
+            for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
+            p[size_t(i) * stride] = v;
+        }
+    }
+}
 }  // namespace
 
 void ImageEntry::addMips(size_t base) {
@@ -911,6 +944,9 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
                 return false;
             }
             if (y % fv != 0 && y / fv < out.h) emit(y / fv, y % fv);  // last partial row of blocks
+            // the short last column and row of blocks: the level spans exactly the image, as the sampler assumes
+            respanBlocks(px, out.w, w, f, size_t(out.w), 1, size_t(out.h));
+            respanBlocks(px, out.h, h, fv, 1, size_t(out.w), size_t(out.w));
         }
     }
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).

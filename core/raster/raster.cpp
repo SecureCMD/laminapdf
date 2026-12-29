@@ -94,6 +94,13 @@ DevBox xfBox(const Mat& m, const float* b) {
 inline bool validBox(const float* b) { return b[0] <= b[2] && b[1] <= b[3]; }
 
 // Tile range [tx0, tx1] x [ty0, ty1] of image 'ie' at 'denom' covering device rect r, for unit->device IM.
+// Samples per device pixel along an image's columns and its rows, each extent at least a pixel (one sample is all
+// a narrower one takes, whether or not it is widened): what ImageEntry::level reduces each way to.
+void axisNeeds(const Mat& IM, const ImageEntry& ie, float& needU, float& needV) {
+    needU = float(std::max(std::hypot(IM.a, IM.b), 1.0) / std::max(1, ie.w));
+    needV = float(std::max(std::hypot(IM.c, IM.d), 1.0) / std::max(1, ie.h));
+}
+
 bool visibleTiles(const ImageEntry& ie, int denom, const Mat& IM, const float r[4], int out[4]) {
     double det = IM.a * IM.d - IM.b * IM.c;
     if (std::fabs(det) < 1e-12) return false;
@@ -1865,7 +1872,9 @@ private:
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
         int denom = ie.denomFor(need);
         bool tiled = ie.tiledAt(denom);
-        const ImageLevel* L = tiled ? nullptr : ie.level(need);
+        float needU, needV;
+        axisNeeds(IM, ie, needU, needV);
+        const ImageLevel* L = tiled ? nullptr : ie.level(need, needU, needV);
         if (!tiled && (!L || L->w <= 0 || L->h <= 0)) {
             if (!L) st.problems |= kProblemImage;
             return;
@@ -5660,7 +5669,12 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         });
     }
     {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
-        std::vector<std::pair<ImageEntry*, float>> jobs;
+        struct LevelJob {
+            ImageEntry* first;
+            float second, u, v;  // need, and along the columns and the rows
+            bool operator<(const LevelJob& o) const { return std::tie(first, second, u, v) < std::tie(o.first, o.second, o.u, o.v); }
+        };
+        std::vector<LevelJob> jobs;
         struct TileJob { ImageEntry* ie; int denom, tx0, ty0, tx1, ty1; };
         std::vector<TileJob> tjobs;
         for (auto& bin : bins)
@@ -5676,7 +5690,9 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
                     int tr[4];
                     if (visibleTiles(*ie, denom, IM, vr, tr)) tjobs.push_back({ie, denom, tr[0], tr[1], tr[2], tr[3]});
                 } else {
-                    jobs.emplace_back(ie, need);
+                    float needU, needV;
+                    axisNeeds(IM, *ie, needU, needV);
+                    jobs.push_back({ie, need, needU, needV});
                 }
             }
         std::sort(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return std::tie(a.ie, a.denom) < std::tie(b.ie, b.denom); });
@@ -5692,7 +5708,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         auto dec = [&] {
             for (size_t k; (k = nj.fetch_add(1)) < total;) {
                 if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
-                if (k < jobs.size()) jobs[k].first->level(jobs[k].second);
+                if (k < jobs.size()) jobs[k].first->level(jobs[k].second, jobs[k].u, jobs[k].v);
                 else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
             }
         };

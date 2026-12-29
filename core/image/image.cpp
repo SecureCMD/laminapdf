@@ -442,7 +442,7 @@ void ImageEntry::addMips(size_t base) {
     const ImageLevel* src = levels_[base].get();
     while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
-        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true; m->opaque = src->opaque;
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->fromY = src->fromY; m->mip = true; m->opaque = src->opaque;
         const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
         // Columns first, into float rows of the new width; then rows.
         std::vector<float> mid(size_t(m->w) * src->h * 4);
@@ -481,35 +481,53 @@ void ImageEntry::addMips(size_t base) {
     std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
 }
 
-const ImageLevel* ImageEntry::level(float need) {
+const ImageLevel* ImageEntry::level(float need, float needU, float needV) {
     if (unsupported) return nullptr;
     need = std::min(need, 1.f);
     std::lock_guard<std::mutex> lk(mu_);
-    int denom = denomFor(need);
+    int denom = denomFor(need), denomY = 0;
     while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
+    // Drawn at least four times finer one way than the other (images squashed into a line): each way reduced to
+    // what it needs, so that the fine way does not keep the other at full resolution.
+    if (needU >= 0 && needV >= 0 && !jpeg_ && !jpx_ && !colour_) {
+        auto factor = [](float n, int side) {
+            int f = 1;
+            while (f < (1 << 20) && 1.f / float(f * 2) >= std::min(n, 1.f)) f *= 2;
+            while (f > 1 && (side + f / 2 - 1) / (f / 2) <= 64) f /= 2;  // no coarser than the mip chain goes
+            return f;
+        };
+        int fx = factor(needU, w), fy = factor(needV, h);
+        while (int64_t(scaledW(fx)) * ((h + fy - 1) / fy) > kStreamMaxPx) (scaledW(fx) >= (h + fy - 1) / fy ? fx : fy) *= 2;
+        while (int64_t(fx) * fy > (int64_t(1) << 22)) (fx > fy ? fx : fy) /= 2;  // the box sums stay in 32 bits
+        if (fx >= 4 * fy || fy >= 4 * fx) {
+            denom = fx;
+            denomY = fy;
+        }
+    }
     // Only that decode and its halvings: another level of the same size would give other pixels (a scaled
     // DCT decode is not a halved full one), and which is cached depends on what was drawn first.
     auto pick = [&]() -> const ImageLevel* {
         const ImageLevel* best = nullptr;
         for (auto& l : levels_)  // the decode first (levels are sorted by scale), then its halvings
-            if (l->from == denom && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
+            if (l->from == denom && l->fromY == denomY && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
         return best;
     };
     const ImageLevel* l = pick();
     if (!l) {
         auto lv = std::make_unique<ImageLevel>();
-        if (!decodeAt(denom, *lv)) {
+        if (!decodeAt(denom, *lv, denomY)) {
             unsupported = true;
             return nullptr;
         }
         lv->from = denom;
+        lv->fromY = denomY;
         levels_.push_back(std::move(lv));
         std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
         l = pick();
     }
     // The halvings once the image is drawn at half the decode or smaller: drawn at its size or larger (zoomed
     // in), a large scan never needs them.
-    if (l && !l->mip && !l->halved && need * 0.999f <= l->scale * 0.5f)
+    if (l && !l->mip && !l->halved && !denomY && need * 0.999f <= l->scale * 0.5f)
         for (size_t i = 0; i < levels_.size(); ++i)
             if (levels_[i].get() == l) {
                 levels_[i]->halved = true;
@@ -613,7 +631,7 @@ bool ImageEntry::decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLe
 }
 
 
-bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
+bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
     auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
@@ -626,10 +644,12 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
     std::vector<uint8_t> raw;
     // Other images are box-filtered to 1/denom while decoding; large ones row by row (never held whole).
-    const bool reduce = !colour_ && !jpeg_ && !jpx_ && denom > 1;
+    if (colour_ || jpeg_ || jpx_) denomY = 0;
+    const bool reduce = !colour_ && !jpeg_ && !jpx_ && (denom > 1 || denomY > 1);
     const bool streamed = reduce && int64_t(w) * h * cs->comps * bpc / 8 > kStreamBytes;
     if (!colour_ && !streamed && !doc.decode(s_, raw, true)) return false;
     std::vector<uint32_t>& px = out.px;
+    int rowFactor = 0;  // the box filter's factor down the rows where it differs from the one across
     if (colour_) {
         if (!decodeUpscaled(denom, out)) return false;
     } else if (jpeg_) {
@@ -640,8 +660,9 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         if (!decodeJpx(raw, denom, nullptr, out)) return false;
     } else {
         int comps = cs->comps;
-        const int f = reduce ? denom : 1;
-        out.w = (w + f - 1) / f; out.h = (h + f - 1) / f; out.scale = 1.f / float(f);
+        const int f = reduce ? denom : 1, fv = reduce && denomY > 0 ? denomY : f;  // across, and down the rows
+        out.w = (w + f - 1) / f; out.h = (h + fv - 1) / fv; out.scale = 1.f / float(f);
+        if (fv != f) rowFactor = fv;
         size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
         if (w <= 0 || h <= 0 || (!streamed && raw.size() < rowBytes)) {
             return false;
@@ -742,7 +763,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
             for (int y = 0; y < rows; ++y) convert(raw.data() + size_t(y) * rowBytes, &px[size_t(y) * w]);
         } else {
-            // Box filter f x f while the rows arrive: memory is the output plus one row.
+            // Box filter f x fv while the rows arrive: memory is the output plus one row.
             std::vector<uint32_t> line(static_cast<size_t>(w));
             std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
             std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
@@ -852,7 +873,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
                 accumulate(r);
                 ++y;
-                if (y % f == 0) emit(y / f - 1, f);
+                if (y % fv == 0) emit(y / fv - 1, fv);
                 return y < h;
             }, got);
             if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
@@ -862,13 +883,13 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                 for (int r = 0; r < rows; ++r) {
                     accumulate(raw.data() + size_t(r) * rowBytes);
                     ++y;
-                    if (y % f == 0) emit(y / f - 1, f);
+                    if (y % fv == 0) emit(y / fv - 1, fv);
                 }
                 std::vector<uint8_t>().swap(raw);
             } else if (got == 0) {
                 return false;
             }
-            if (y % f != 0 && y / f < out.h) emit(y / f, y % f);  // last partial row of blocks
+            if (y % fv != 0 && y / fv < out.h) emit(y / fv, y % fv);  // last partial row of blocks
         }
     }
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
@@ -886,10 +907,14 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         // JPEG 2000) are decoded whole.
         const bool coded = me.jpeg_ || me.jpx_;
         int mf = 1;
-        if (me.w == w && me.h == h && !coded) mf = std::max(1, int(std::lround(1.f / out.scale)));
+        int mfy = 0;
+        if (me.w == w && me.h == h && !coded) {
+            mf = std::max(1, int(std::lround(1.f / out.scale)));
+            mfy = rowFactor;  // reduced more down the rows
+        }
         else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
-        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
+        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml, mfy)) return;
         // /Matte: the colours were premultiplied by the mask against this colour (ISO 32000-1 11.6.5.3),
         // c' = m + a (c - m); taken back out once the alpha is known.
         bool matte = false;
@@ -923,13 +948,14 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             return explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
         };
         const int f = std::max(1, int(std::lround(1.f / out.scale)));
-        if (f > 1 && (ml.w != out.w || ml.h != out.h)) {
+        const int fv = rowFactor ? rowFactor : f;
+        if ((f > 1 || fv > 1) && (ml.w != out.w || ml.h != out.h)) {
             // A reduced level under a mask of another size: average the mask as sampled at each native sample
             // of the f x f block, as if it had been applied at full resolution and then box-filtered.
             std::vector<int> col(static_cast<size_t>(w));
             for (int sx = 0; sx < w; ++sx) col[size_t(sx)] = std::min(ml.w - 1, int((sx + 0.5f) * ml.w / w));
             for (int y = 0; y < out.h; ++y) {
-                const int sy0 = y * f, sy1 = std::min(h, sy0 + f);
+                const int sy0 = y * fv, sy1 = std::min(h, sy0 + fv);
                 for (int x = 0; x < out.w; ++x) {
                     const int sx0 = x * f, sx1 = std::min(w, sx0 + f);
                     uint32_t sum = 0;

@@ -1588,6 +1588,26 @@ TEST_CASE("render: an image cut into strips of half a pixel keeps its colour whe
     for (int y = 52; y < 69; ++y) CHECK_MSG(near(r.at(50, y), 255, 0, 0, 3), "row " + std::to_string(y));
 }
 
+TEST_CASE("render: images squashed into a line keep their mean, with soft masks of their size or another") {
+    // A black image of 8 x 4096 samples drawn 80 x 2 units: thousands of rows a pixel, reduced down the rows far
+    // more than across. Its soft mask lets every other row through: of the image's size, or half as many rows.
+    auto mask = [](int rows) {
+        std::string m;
+        for (int y = 0; y < rows; ++y) m += std::string(8, char(y % 2 ? 255 : 0));
+        return streamObj("/Type /XObject /Subtype /Image /Width 8 /Height " + std::to_string(rows) +
+                         " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode", zlibCompress(m));
+    };
+    for (int rows : {4096, 2048}) {
+        const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 4096 /ColorSpace /DeviceGray "
+                                          "/BitsPerComponent 8 /SMask 6 0 R /Filter /FlateDecode",
+                                          zlibCompress(std::string(8 * 4096, '\0')));
+        Rendered r = render(onePage("q 80 0 0 2 10 50 cm /I0 Do Q", "/XObject << /I0 5 0 R >>", "", {img, mask(rows)}));
+        CHECK(r.ok);
+        for (int x : {20, 50, 80})
+            for (int y : {48, 49}) CHECK_MSG(near(r.at(x, y), 128, 128, 128, 6), std::to_string(rows) + " rows at " + std::to_string(x) + "," + std::to_string(y));
+    }
+}
+
 TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh stored plain") {
     // 12-bit coordinates and 4-bit colours: vertices (and rows) do not fall on byte boundaries, so the window
     // over the inflated data is moved on in the middle of them. About 5 MB of mesh data, noisy colours so that

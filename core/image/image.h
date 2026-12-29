@@ -19,6 +19,7 @@ struct ImageLevel {
     int w = 0, h = 0;
     float scale = 1;            // relative to the native sample grid
     int from = 1;               // the 1/denom decode this level is, or was halved from
+    int fromY = 0;              // its rows' own factor when reduced more that way than across (0: from)
     bool mip = false;           // halved from that decode
     bool halved = false;        // a decode whose halvings have been made (on first use smaller than it)
     bool opaque = false;        // every sample has alpha 255
@@ -38,7 +39,9 @@ public:
     // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
     // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
     // decoded before. Thread-safe; the returned level stays valid.
-    const ImageLevel* level(float need);
+    // need: the finest the drawing needs (samples per device pixel); needU, needV: that along the columns and the
+    // rows, when known (an image drawn far finer one way than the other is reduced more that way).
+    const ImageLevel* level(float need, float needU = -1, float needV = -1);
     size_t bytes() const;
     // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
     // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
@@ -62,7 +65,7 @@ public:
 private:
     friend class ImageStore;
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
-    bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
+    bool decodeAt(int denom, ImageLevel& out, int denomY = 0);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);

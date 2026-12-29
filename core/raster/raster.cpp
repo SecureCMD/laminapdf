@@ -5530,6 +5530,7 @@ private:
     // (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
     static constexpr double kPtGroupWork = 6e9, kPtPageWork = 6e9;
     static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
+    static constexpr int kPtPlanVisits = 1 << 16;  // forms at their scales looked at by each walk of planBudget
 
     // Would group instance c (in d at M, its form at M2) be drawn point by point, cost aside?
     // With 'limit' >= 0, also within it (pointWork), tested before the costlier search for detail.
@@ -5716,7 +5717,7 @@ private:
                 }
             if (!more || limit < 0) break;
         }
-        if (limit >= 0 && !planBudget(cand, limit)) limit = -1;
+        if (limit >= 0) planBudget(cand, limit);
         return limit < 0 ? 0 : limit;
     }
 
@@ -5727,10 +5728,12 @@ private:
     // asks first, and draw a group partly each way along the bands): a group texture that no longer fits is
     // evaluated at the points themselves, as large copies are, and a leaf texture that does not is made at a
     // lower resolution, down to the least. The bands then follow those decisions. Either way each leaf texture
-    // is drawn for the largest scale it is used at. False when a walk is cut short (too many forms, or
-    // cancelled): then no group is drawn point by point.
+    // is drawn for the largest scale it is used at. When a walk is cut short (more than kPtPlanVisits forms at
+    // their scales, or cancelled), or the textures do not fit even at the least resolution, there is no plan:
+    // the bands take the budget as they ask, the first come first served (so such a page may differ with the
+    // threads and bands, but draws its groups point by point as far as the budget goes).
     template <class Cand>
-    bool planBudget(const std::vector<Cand>& cand, double limit) {
+    void planBudget(const std::vector<Cand>& cand, double limit) {
         PtShare& sh = ptShare();
         sh.over = false;
         sh.leafScale.clear();
@@ -5750,7 +5753,7 @@ private:
         // count some a band never draws, never one it does).
         std::function<void(uint32_t, const Mat&, double, int)> walk = [&](uint32_t dl, const Mat& M, double ptK, int depth) {
             if (cut || !seen.insert({dl, M.scale() * ptK}).second) return;
-            if (++visits > kPtPassVisits || (opt_.cancel && opt_.cancel->load(std::memory_order_relaxed))) {
+            if (++visits > kPtPlanVisits || (opt_.cancel && opt_.cancel->load(std::memory_order_relaxed))) {
                 cut = true;
                 return;
             }
@@ -5826,7 +5829,13 @@ private:
             }
             return true;
         };
-        if (!walkAll()) return false;
+        const auto none = [&] {
+            sh.over = false;
+            sh.leafWant.clear();
+            sh.texDirect.clear();
+            sh.leafScale.clear();
+        };
+        if (!walkAll()) return none();
         if (total > cap) {
             // the least drop of the leaves' resolution that lets every one of them fit as it is
             decide = true;
@@ -5840,17 +5849,13 @@ private:
                 total = 0;
                 visits = 0;
                 squeezed = false;
-                if (!walkAll()) {
-                    sh.leafWant.clear();
-                    sh.texDirect.clear();
-                    return false;
-                }
+                if (!walkAll()) return none();
                 if (!squeezed) break;
             }
+            if (total > cap) return none();  // too much even at the least: the budget refuses some, as it asks
             sh.over = true;
         }
         sh.leafScale = std::move(scale);
-        return true;
     }
 
     // Draws group 'dl' (at M2, content box fb) point-sampled; false (nothing drawn) when it cannot.

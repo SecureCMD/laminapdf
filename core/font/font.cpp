@@ -14,7 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
-#include <fstream>
+#include <cstdio>
 
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
@@ -896,8 +896,17 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
     if (!buf) {
         buf = std::make_shared<std::vector<uint8_t>>();
         for (const char* ext : {".otf", ".ttf"}) {
-            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary);
-            buf->assign(std::istreambuf_iterator<char>(in), {});
+            // read whole: through a stream buffer iterator, a byte at a time, a font of a few MB took ~10 ms
+            if (std::FILE* f = std::fopen((substituteDir_ + "/" + name + ext).c_str(), "rb")) {
+                if (std::fseek(f, 0, SEEK_END) == 0) {
+                    const long n = std::ftell(f);
+                    if (n > 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+                        buf->resize(size_t(n));
+                        buf->resize(std::fread(buf->data(), 1, size_t(n), f));
+                    }
+                }
+                std::fclose(f);
+            }
             if (!buf->empty()) break;
         }
         if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));

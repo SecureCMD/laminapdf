@@ -75,6 +75,7 @@ struct RenderSetup {
     bool thinFull = true;
     bool thinDensity = false;
     bool sharedEdges = true;
+    bool pointGroups = true;
     int threads = 2;
     bool simd = true;
     ColorOptions color;
@@ -123,6 +124,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.thinDensity = rs.thinDensity;
     ro.strictJpx = rs.strictJpx;
     ro.sharedEdges = rs.sharedEdges;
+    ro.pointGroups = rs.pointGroups;
     ro.simd = rs.simd;
     ro.glyphPhase = rs.glyphPhase;
     ro.glyphCache = rs.glyphCache;
@@ -493,6 +495,97 @@ TEST_CASE("render: a thin line drawn by coverage that comes back over its own pi
     Rendered ring = render(onePage("0 g 0.1 w 90 50 m 90 72.09 72.09 90 50 90 c 27.91 90 10 72.09 10 50 c "
                                    "10 27.91 27.91 10 50 10 c 72.09 10 90 27.91 90 50 c S"), cov);
     CHECK(std::fabs(ink(ring) / (2 * 3.14159265 * 40 * 0.1) - 1) < 0.03);
+}
+
+TEST_CASE("render: a group blended with Difference over detail finer than a pixel blends each point") {
+    // Abutting strips a quarter of a pixel wide, white and black, in a group composited with Difference over grey.
+    // At every point of the page the group is white or black, so the result is grey (|0.5 - 1| = |0.5 - 0|);
+    // blending the pixel's mean colour instead (mid grey) would give black.
+    std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w";
+    for (int i = 0; i < 160; ++i) {
+        char seg[64];
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.375 + 0.5 * i, 10.375 + 0.5 * i);
+        white += seg;
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.125 + 0.5 * i, 10.125 + 0.5 * i);
+        black += seg;
+    }
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>",
+                                       white + " S " + black + " S");
+    const std::string page = onePage("0.5 g 0 0 100 100 re f /D gs /F0 Do", "/XObject << /F0 5 0 R >> /ExtGState << /D << /BM /Difference >> >>",
+                                     "", {form});
+    for (bool thinFull : {false, true}) {
+        RenderSetup rs;
+        rs.thinFull = thinFull;
+        Rendered r = render(page, rs);
+        double sum = 0;
+        for (int y = 20; y < 80; ++y)
+            for (int x = 20; x < 80; ++x) sum += R(r.at(x, y));
+        CHECK_MSG(std::fabs(sum / (60 * 60) - 128) < 12, "thinFull " + std::to_string(thinFull) + ": " + std::to_string(sum / 3600));
+    }
+    // Inside such a group a point stands for a pixel: the balanced thin-line mode, which fades hatches of thin
+    // lines on the page, leaves its lines as the default mode draws them.
+    RenderSetup bal;
+    bal.thinDensity = true;
+    Rendered a = render(page), b = render(page, bal);
+    CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {
+    // A form of 100 abutting white and black strips 0.01 wide, each its own command (finer than the pixels of a
+    // small form's tile, too), placed 50 x 32 times by a second form, inside a group composited with Difference:
+    // each point of the group costs the 100 commands of the form it lands in.
+    std::string strips;
+    for (int i = 0; i < 50; ++i) {
+        char seg[96];
+        snprintf(seg, sizeof seg, "1 1 1 RG 0.01 w %.3f 0 m %.3f 1 l S 0 0 0 RG %.3f 0 m %.3f 1 l S ", 0.005 + 0.02 * i,
+                 0.005 + 0.02 * i, 0.015 + 0.02 * i, 0.015 + 0.02 * i);
+        strips += seg;
+    }
+    auto grid = [](int nx, int ny) {
+        std::string g;
+        for (int y = 0; y < ny; ++y)
+            for (int x = 0; x < nx; ++x) g += "q 1 0 0 1 " + std::to_string(x) + " " + std::to_string(y) + " cm /L Do Q ";
+        return g;
+    };
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", strips),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 32] /Resources << /XObject << /L 5 0 R >> >>", grid(50, 32)),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 32] /Group << /S /Transparency /I true >> /Resources << /XObject << /M 6 0 R >> >>", "/M Do"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 16] /Group << /S /Transparency /I true >> /Resources << /XObject << /M 9 0 R >> >>", "/M Do"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 16] /Resources << /XObject << /L 5 0 R >> >>", grid(20, 16)),
+    };
+    const std::string res = "/XObject << /G 7 0 R /S 8 0 R >> /ExtGState << /D << /BM /Difference >> >>";
+    auto same = [](const Rendered& a, const Rendered& b) { return a.w == b.w && a.h == b.h && a.px == b.px; };
+    auto check = [&](int width, const int big[4], const int small[4]) {
+        RenderSetup on, off;
+        on.width = off.width = width;
+        off.pointGroups = false;
+        const std::string page = onePage("0.5 g 0 0 100 100 re f /D gs /G Do q 1 0 0 1 60 60 cm /S Do Q", res, "", objs);
+        const Rendered a = render(page, on), b = render(page, off);
+        bool bigSame = true;
+        for (int y = big[1]; y < big[3]; ++y)
+            for (int x = big[0]; x < big[2]; ++x) bigSame = bigSame && a.at(x, y) == b.at(x, y);
+        CHECK_MSG(bigSame, "width " + std::to_string(width));
+        int differ = 0;
+        for (int y = small[1]; y < small[3]; ++y)
+            for (int x = small[0]; x < small[2]; ++x) differ += a.at(x, y) != b.at(x, y);
+        CHECK_MSG(differ * 2 > (small[2] - small[0]) * (small[3] - small[1]), "width " + std::to_string(width) + ": " + std::to_string(differ));
+        // The choice depends on the page alone, not on the threads or bands that draw it.
+        RenderSetup one = on, many = on;
+        one.threads = 1;
+        many.threads = 4;
+        many.bandH = 16;
+        CHECK(same(render(page, one), a));
+        CHECK(same(render(page, many), a));
+    };
+    // At 7 px per unit the large group (350 x 224 px) exceeds the budget of a group and is drawn as before; the
+    // small one (140 x 112 px), the same forms at the same scale, is blended point by point.
+    const int big7[4] = {5, 481, 345, 695}, small7[4] = {425, 175, 555, 275};
+    check(700, big7, small7);
+    // At 5.9 px per unit the large group is within the budget of a group, but with the small one the page's is
+    // exceeded: the small one, taken first, is blended point by point, and the large one is drawn as before.
+    const int big59[4] = {5, 406, 290, 585}, small59[4] = {359, 147, 467, 231};
+    check(590, big59, small59);
 }
 
 TEST_CASE("render: zero-length subpaths paint only with round caps") {

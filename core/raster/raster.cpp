@@ -42,6 +42,7 @@
 #include <condition_variable>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -229,6 +230,9 @@ struct Clip {
     const DL* d = nullptr;
     const Cmd* c = nullptr;
     Mat M{};
+    // The clip's box in device pixels from the boxes of the clip commands alone, whatever the band (for
+    // Band::pointWork, whose estimate must not depend on the band).
+    float pb[4] = {-1e30f, -1e30f, 1e30f, 1e30f};
 };
 
 
@@ -427,6 +431,49 @@ struct LatShare {
     std::vector<Entry> entries;
 };
 
+// Textures of point-sampled groups (Band::pointGroup), shared by the bands of a page. Each is immutable once
+// made; group textures are evaluated a block at a time on first use, and a block is published once.
+struct PointOp {
+    int mode;
+    std::vector<uint32_t> px;
+};
+struct PointLeaf {  // the textures of each painting command of a form, n x n texels
+    std::once_flag once;
+    int n = 0;
+    bool ok = false;  // made within the budget
+    double k = 0, ox = 0, oy = 0;
+    float box[4]{};
+    std::vector<PointOp> ops;
+};
+struct PointMask {  // a soft mask's values, n x n texels (n -1: nothing drawn, 'outside' everywhere)
+    std::once_flag once;
+    int n = 0;
+    double k = 0, ox = 0, oy = 0;
+    float box[4]{};
+    uint8_t outside = 0;
+    std::vector<uint8_t> v;
+};
+struct PtTex {  // a group evaluated point by point at the centre of each texel, premultiplied
+    static constexpr int kBlock = 64;
+    uint32_t dl = 0;
+    int depth = 0, w = 0, h = 0, bw = 0;
+    double res = 0;
+    float box[4]{};
+    size_t nblk = 0;
+    std::unique_ptr<std::atomic<uint32_t*>[]> blk;  // kBlock x kBlock texels each, null until evaluated
+    ~PtTex() {
+        for (size_t i = 0; i < nblk; ++i) delete[] blk[i].load();
+    }
+};
+struct PtShare {
+    std::mutex mu;  // guards the maps; entries never move
+    std::map<std::pair<uint32_t, int>, PointLeaf> leaf;
+    std::map<uint32_t, PointMask> mask;
+    std::map<std::pair<uint32_t, int>, PtTex> tex;
+    std::atomic<size_t> bytes{0};
+    double limit = -1;  // work at most of a point-sampled group on this page (Band::pointLimit; < 0: not set)
+};
+
 // A clip mask (one byte per pixel of a band) and, per row, what is known of its bytes: outside [z0, z1)
 // every byte is 0, inside [f0, f1) every byte is 255.
 struct MaskRow {
@@ -484,6 +531,7 @@ public:
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
         clips_.push_back(Clip{0, y0, W_, y1});
+        clips_.back().pb[0] = 0, clips_.back().pb[1] = 0, clips_.back().pb[2] = float(W_), clips_.back().pb[3] = float(pageH_);
         pendingFrom_ = 1;
         rmin_ = H_; rmax_ = -1;
     }
@@ -575,7 +623,7 @@ private:
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
-            mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
+            mode_ = c.paint < (*paints_).size() && !normalOnly_ ? (*paints_)[c.paint].blend : 0;
             updateSimple();
         }
         switch (c.op) {
@@ -604,6 +652,11 @@ private:
                 float sc2 = float(M2.scale());
                 const DL& sub = pd_.dls[c.b];
                 const GroupInfo* gi = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
+                if (!grp_ && pointGated(d, c, gi, M, M2, pointLimit())) {
+                    DevBox fb{-1e30f, -1e30f, 1e30f, 1e30f};
+                    if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
+                    if (pointGroup(c.b, M2, *gi, fb)) break;
+                }
                 if (tinyInstance(c.b, M2, gi)) break;
                 // A group inside a knockout group is one element of it: drawn on its own first, so that only the
                 // group as a whole knocks out what is below it (11.4.6).
@@ -1537,7 +1590,7 @@ private:
             // stroke is drawn as one union at its true width, as a dense one is, whatever its number of verbs.
             // Only where the page asks for coverage: tiles drawn by coverage under the 1 px policy keep their lines.
             // A single segment (two verbs) never comes back.
-            if (!opt_.thinFull && wdev > 0.f && wdev < 1.f && c.b > 2 && c.b < kDenseMinVerbs && !(c.flags & kChunked) && !dash &&
+            if ((!opt_.thinFull || pointTex_) && wdev > 0.f && wdev < 1.f && c.b > 2 && c.b < kDenseMinVerbs && !(c.flags & kChunked) && !dash &&
                 comesBack(d, c, M)) {
                 forceDense_ = true;
                 if (perSub_) { perSub_ = false; wideOp_ = false; }
@@ -2561,6 +2614,12 @@ private:
         const Clip& parent = clips_.back();
         Clip nc{parent.x0, parent.y0, parent.x1, parent.y1};
         nc.mask = parent.mask;
+        std::copy(parent.pb, parent.pb + 4, nc.pb);
+        if (validBox(d.box(c))) {
+            const DevBox b = xfBox(M, d.box(c));
+            nc.pb[0] = std::max(nc.pb[0], b.x0), nc.pb[1] = std::max(nc.pb[1], b.y0);
+            nc.pb[2] = std::min(nc.pb[2], b.x1), nc.pb[3] = std::min(nc.pb[3], b.y1);
+        }
         const int at = int(clips_.size());
         nc.chain = (c.flags & kClipJoin) && !(c.flags & kSoftMask) && at > 1 && parent.soft < 0 ? parent.chain : at;
         if ((c.flags & kSoftMask) && c.paint < pd_.softMasks.size()) {
@@ -4046,6 +4105,12 @@ private:
         return true;
     }
 
+    // Blend modes whose result is not linear in the source colour for a given backdrop.
+    static bool nonlinearBlend(int mode) {
+        return mode != kBlendNormal && mode != kBlendMultiply && mode != kBlendScreen && mode != kBlendOverlay &&
+               mode != kBlendExclusion;
+    }
+
     // Whether every sample of pixel (x, y) lands on a tile pixel without alpha (or off the tile). The samples
     // lie within the box of the four corner ones; a small margin covers rounding, and coordinates too large
     // for that margin to hold say no.
@@ -4635,12 +4700,15 @@ private:
         else
             for (int y = std::max(Y0_, y0); y < std::min(Y1_, y1); ++y)
                 memset(buf.data() + size_t(y - Y0_) * W_ + std::max(0, x0), 0, size_t(std::max(0, std::min(W_, x1) - std::max(0, x0))) * 4);
+        float pb[4];
+        std::copy(clips_.back().pb, clips_.back().pb + 4, pb);
         layerStack_.push_back(LayerState{base_, baseY_, rowStride_, mode_, grp_, std::move(clips_), std::move(pool_), pendingFrom_});
         grp_ = nullptr;
         base_ = buf.data(); baseY_ = Y0_; rowStride_ = W_;
         updateSimple();
         clips_.clear();
         clips_.push_back(Clip{std::max(0, x0), std::max(Y0_, y0), std::min(W_, x1), std::min(Y1_, y1)});
+        std::copy(pb, pb + 4, clips_.back().pb);
         pendingFrom_ = 1;
         pool_ = std::move(poolCache_[size_t(lv)]);
         return buf.data();
@@ -4797,6 +4865,788 @@ private:
         updateSimple();
     }
 
+    // ---- point-sampled groups -------------------------------------------------------------------
+    // A group composited with a blend mode that is not linear in the source colour has to be blended sample
+    // by sample: the blend of a pixel's mean colour is not the mean of the blends, and for detail finer than
+    // a pixel the two differ (for Difference the first is always darker). When such a group's content has
+    // detail finer than a pixel and a shape this code knows (forms holding only forms and soft masks, and
+    // forms holding only paint, with rectangle clips), it is evaluated at kPointK x kPointK points per pixel,
+    // every group in it blended point by point, and each pixel is the mean of its points composited one by one.
+    // Paint is looked up in textures of each painting command of a form (drawn by coverage, a point standing for
+    // a pixel); the groups inside in textures of their own content evaluated at each texel's centre, shared by
+    // every copy at that scale and by every band of the page. Nothing is averaged before the pixel's mean.
+    // Over the memory budget, or for content of another shape, the group is drawn as before.
+    static constexpr int kPointK = 8;
+    static constexpr int kPointTile = 8;  // px per side of the blocks a group is evaluated in
+    static constexpr int kPointTexMin = 256, kPointTexMax = 2048, kPointMaskSide = 512;
+    static constexpr size_t kPointTexBytes = size_t(128) << 20;
+    std::unique_ptr<PtShare> ptOwn_;
+    PtShare& ptShare() {
+        Band& o = cacheOwner();
+        if (!o.ptShare_) {
+            o.ptOwn_ = std::make_unique<PtShare>();
+            o.ptShare_ = o.ptOwn_.get();
+        }
+        return *o.ptShare_;
+    }
+    bool ptBudget(size_t bytes) {
+        std::atomic<size_t>& b = ptShare().bytes;
+        if (b.fetch_add(bytes) + bytes <= kPointTexBytes) return true;
+        b.fetch_sub(bytes);
+        return false;
+    }
+    std::vector<int8_t> ptKind_;  // per DL: -1 not known yet, 0 not evaluable, 1 paint only, 2 forms only
+    bool ptFail_ = false;
+    std::vector<std::vector<float>> ptBuf_;  // per level: premultiplied RGBA of each point of a block
+    struct PtMaskUse {
+        const PointMask* m;  // null: a rectangle clip
+        Mat toTex;           // device -> mask texel, or -> the clip's form
+        float box[4];        // the clip rectangle, in its form
+    };
+    std::vector<PtMaskUse> ptMasks_;
+    int ptX0_ = 0, ptY0_ = 0, ptW_ = 0, ptH_ = 0;  // the block, in points
+    int ptK_ = kPointK;                            // points per unit of the space drawn to (device px or texel)
+    // Group textures: looked up at the nearest texel, never averaged. Key: DL and 4 x log2 of the texels per unit.
+    static constexpr int kPtBlock = PtTex::kBlock;
+    static constexpr int kPtTexSide = 16384;
+    static constexpr double kPtDirectSide = 2048;  // texels: larger copies are evaluated at their points
+    // Texels per side of a group texture at least: every copy of a form at one scale reads the same texels, so
+    // their lattice's error is the same in all of them and does not average out; 256 x 256 points keep it below
+    // the rest of the gap however small the copies are.
+    static constexpr double kPtMinSide = 256;
+
+    static Mat invertMat(const Mat& m) {
+        const double det = m.a * m.d - m.b * m.c;
+        if (det == 0 || !std::isfinite(det)) return Mat{0, 0, 0, 0, -1e30, -1e30};
+        const double id = 1 / det;
+        return Mat{m.d * id, -m.b * id, -m.c * id, m.a * id, (m.c * m.f - m.d * m.e) * id, (m.b * m.e - m.a * m.f) * id};
+    }
+
+    // Composites straight colour cs at alpha a onto premultiplied d with blend mode MODE (as blendMode).
+    template <int MODE>
+    static void compositeT(float* d, const float* cs, float a) {
+        if (a <= 0) return;
+        a = std::min(a, 1.f);
+        const float da = d[3];
+        float r[3];
+        if constexpr (MODE == kBlendNormal) {
+            for (int i = 0; i < 3; ++i) r[i] = cs[i];
+        } else {
+            float cb[3];
+            const float ida = da > 0 ? 1.f / da : 0.f;
+            for (int i = 0; i < 3; ++i) cb[i] = std::min(1.f, d[i] * ida);
+            if constexpr (MODE < kBlendHue) {
+                for (int i = 0; i < 3; ++i) r[i] = blendSep(MODE, cb[i], cs[i]);
+            } else if constexpr (MODE == kBlendHue) {
+                std::copy(cs, cs + 3, r); setSat(r, satOf(cb)); setLum(r, lumOf(cb));
+            } else if constexpr (MODE == kBlendSaturation) {
+                std::copy(cb, cb + 3, r); setSat(r, satOf(cs)); setLum(r, lumOf(cb));
+            } else if constexpr (MODE == kBlendColor) {
+                std::copy(cs, cs + 3, r); setLum(r, lumOf(cb));
+            } else {
+                std::copy(cb, cb + 3, r); setLum(r, lumOf(cs));
+            }
+        }
+        const float ia = 1 - a, k0 = (1 - da) * a, k1 = da * a;
+        for (int i = 0; i < 3; ++i) d[i] = d[i] * ia + cs[i] * k0 + r[i] * k1;
+        d[3] = da * ia + a;
+    }
+    using CompF = void (*)(float*, const float*, float);
+    static CompF compositeFn(int mode) {
+        static constexpr CompF t[16] = {
+            &compositeT<0>, &compositeT<1>, &compositeT<2>, &compositeT<3>, &compositeT<4>, &compositeT<5>,
+            &compositeT<6>, &compositeT<7>, &compositeT<8>, &compositeT<9>, &compositeT<10>, &compositeT<11>,
+            &compositeT<12>, &compositeT<13>, &compositeT<14>, &compositeT<15>};
+        return t[mode & 15];
+    }
+    static void compositeF(float* d, const float* cs, float a, int mode) { compositeFn(mode)(d, cs, a); }
+
+    const GroupInfo* groupOf(const Cmd& c) const {
+        return (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
+    }
+
+    int pointKind(uint32_t dl, int depth = 0) {
+        std::vector<int8_t>& memo = cacheOwner().ptKind_;  // one per thread: tiles reuse it
+        if (memo.size() != pd_.dls.size()) memo.assign(pd_.dls.size(), -1);
+        if (dl >= memo.size()) return 0;
+        if (memo[dl] >= 0) return memo[dl];
+        memo[dl] = 0;  // cycles
+        if (depth > 16) return 0;
+        bool paint = false, forms = false, ok = true;
+        for (const Cmd& c : pd_.dls[dl].cmds) {
+            switch (c.op) {
+                case Op::Path: case Op::Shading: case Op::Image: case Op::Glyphs: paint = true; break;
+                case Op::ClipPush:
+                    if (c.flags & kSoftMask) {
+                        forms = true;
+                        ok = c.paint < pd_.softMasks.size() && pointKind(pd_.softMasks[c.paint].dl, depth + 1) == 1;
+                    } else if (!rectPath(pd_.dls[dl], c, nullptr)) paint = true;  // other clips only in forms that paint
+                    break;
+                case Op::ClipPop: break;
+                case Op::Instance: {
+                    forms = true;
+                    const GroupInfo* gi = groupOf(c);
+                    if (gi && (gi->knockout || (!gi->isolated && blendInside(c.b)))) ok = false;
+                    else ok = c.b < pd_.dls.size() && pointKind(c.b, depth + 1) != 0;
+                    break;
+                }
+            }
+            if (!ok) break;
+        }
+        const int k = !ok || (paint && forms) ? 0 : forms ? 2 : 1;
+        memo[dl] = int8_t(k);
+        return k;
+    }
+
+    // Is clip c a rectangle with sides along its form's axes (its corners in 'box')?
+    bool rectPath(const DL& d, const Cmd& c, float* box) {
+        const PathData pd = pathOf(d, c, Mat{}, -1);
+        if (pd.nv < 4 || pd.nv > 6 || Verb(pd.verbs[0]) != Verb::Move) return false;
+        float x0 = pd.pts[0], y0 = pd.pts[1], x1 = x0, y1 = y0;
+        const float* p = pd.pts + 2;
+        int lines = 0;
+        float px = x0, py = y0;
+        for (uint32_t i = 1; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Close) { if (i + 1 != pd.nv) return false; continue; }
+            if (v != Verb::Line) return false;
+            if (p[0] != px && p[1] != py) return false;  // not along an axis
+            px = p[0]; py = p[1]; p += 2; ++lines;
+            x0 = std::min(x0, px); x1 = std::max(x1, px); y0 = std::min(y0, py); y1 = std::max(y1, py);
+        }
+        if (lines < 3 || lines > 4 || !(x1 > x0 && y1 > y0)) return false;
+        if (box) { box[0] = x0; box[1] = y0; box[2] = x1; box[3] = y1; }
+        return true;
+    }
+
+    // Does DL 'dl' drawn at M hold detail finer than a pixel: a form drawn smaller than one, or a line thinner
+    // than one (looked for in at most 'budget' commands)?
+    bool finerThanPixel(uint32_t dl, const Mat& M, int depth, int& budget) {
+        const DL& d = pd_.dls[dl];
+        for (const Cmd& c : d.cmds) {
+            if (--budget < 0) return false;
+            if (c.op == Op::Path && (c.flags & kStroke) && c.paint < (*paints_).size() &&
+                (*paints_)[c.paint].width * M.scale() < 1.0)
+                return true;
+            if (c.op != Op::Instance || c.b >= pd_.dls.size()) continue;
+            if (validBox(d.box(c))) {
+                const DevBox b = xfBox(M, d.box(c));
+                if (std::max(b.x1 - b.x0, b.y1 - b.y0) < 1.f) return true;
+            }
+            if (depth < 16 && finerThanPixel(c.b, d.mats[c.a].mul(M), depth + 1, budget)) return true;
+        }
+        return false;
+    }
+
+    std::unique_ptr<Band> textureBand(int N, uint32_t* px, double texPerPx) {
+        auto tb = std::make_unique<Band>(pd_, N, N, px, opt_);
+        tb->transparent_ = true;
+        tb->tileDepth_ = tileDepth_ + 1;
+        tb->root_ = &cacheOwner();
+        tb->stackTop_ = stackTop_;
+        tb->vpx_ = float(texPerPx);
+        tb->thinFull_ = false;
+        tb->pointTex_ = true;
+        tb->opt_.thinDensity = false;  // and never the balanced mode's fading: a point stands for a pixel
+        tb->thinDen_ = nullptr;
+        tb->avgMode_ = avgMode_;
+        tb->pageH_ = N;
+        tb->updateSimple();
+        return tb;
+    }
+
+    // The textures of a form that paints, at least kPointK texels per device pixel at scale 'devScale'
+    // (null: over the budget).
+    const PointLeaf* pointLeaf(uint32_t dl, double devScale) {
+        float box[4];
+        if (!contentBox(dl, box)) return &emptyLeaf_;
+        const double bw = box[2] - box[0], bh = box[3] - box[1], side = std::max(bw, bh);
+        int want = kPointTexMin;
+        while (want < kPointTexMax && want < side * devScale * kPointK) want *= 2;
+        PtShare& sh = ptShare();
+        PointLeaf* Lp;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            Lp = &sh.leaf.try_emplace(std::make_pair(dl, want)).first->second;
+        }
+        PointLeaf& L = *Lp;
+        std::call_once(L.once, [&] {
+            const DL& d = pd_.dls[dl];
+            size_t nops = 0;
+            for (const Cmd& c : d.cmds)
+                if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) ++nops;
+            const int N = want;
+            if (!ptBudget(size_t(N) * N * 4 * nops)) return;
+            std::copy(box, box + 4, L.box);
+            L.n = N;
+            L.k = N / side;
+            L.ox = (N - bw * L.k) / 2;
+            L.oy = (N - bh * L.k) / 2;
+            for (const Cmd& c : d.cmds)
+                if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden))
+                    L.ops.push_back(PointOp{c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0, std::vector<uint32_t>(size_t(N) * N, 0)});
+            L.ok = true;
+            if (L.ops.empty()) return;
+            const Mat T{L.k, 0, 0, L.k, -L.box[0] * L.k + L.ox, -L.box[1] * L.k + L.oy};
+            // a point stands for a pixel there: lines thinner than the points' spacing keep their true coverage
+            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, devScale * kPointK));
+            tb->normalOnly_ = true;
+            const float sc = float(T.scale());
+            for (int y0 = 0, y1; y0 < N; y0 = y1) {
+                y1 = bandEnd(y0, opt_.bandH, N);
+                tb->begin(y0, y1);
+                size_t oi = 0;
+                for (const Cmd& c : d.cmds) {
+                    if (c.op != Op::ClipPush && c.op != Op::ClipPop) {
+                        if (pd_.hidden(c, opt_.ocgHidden)) continue;
+                        tb->base_ = L.ops[oi++].px.data();
+                        tb->baseY_ = 0;
+                        tb->rowStride_ = N;
+                    }
+                    tb->cmd(d, c, T, sc, 1, true);
+                }
+            }
+        });
+        return L.ok ? &L : nullptr;
+    }
+    PointLeaf emptyLeaf_;  // n 0: nothing to draw
+
+    // A soft mask as a texture of its values, in the coordinates of the form that sets it.
+    const PointMask* pointMask(uint32_t sm) {
+        PtShare& sh = ptShare();
+        PointMask* Pp;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            Pp = &sh.mask.try_emplace(sm).first->second;
+        }
+        PointMask& P = *Pp;
+        std::call_once(P.once, [&] {
+            const SoftMask& S = pd_.softMasks[sm];
+            auto lum = [](uint32_t px) { return ((px & 0xff) * 77u + ((px >> 8) & 0xff) * 151u + ((px >> 16) & 0xff) * 28u + 128u) >> 8; };
+            const uint8_t* tr = S.transfer.size() == 256 ? S.transfer.data() : nullptr;
+            P.outside = uint8_t(S.luminosity ? lum(S.backdrop | 0xff000000u) : 0);
+            if (tr) P.outside = tr[P.outside];
+            if (!contentBox(S.dl, P.box)) { P.n = -1; return; }  // nothing drawn: the backdrop's value everywhere
+            const int N = kPointMaskSide;
+            const double bw = P.box[2] - P.box[0], bh = P.box[3] - P.box[1], side = std::max(bw, bh);
+            P.k = N / side;
+            P.ox = (N - bw * P.k) / 2;
+            P.oy = (N - bh * P.k) / 2;
+            std::vector<uint32_t> px(size_t(N) * N, S.luminosity ? (S.backdrop | 0xff000000u) : 0u);
+            const Mat T{P.k, 0, 0, P.k, -P.box[0] * P.k + P.ox, -P.box[1] * P.k + P.oy};
+            auto tb = textureBand(N, px.data(), 1.0);
+            tb->paints_ = tb->glyphPaints_ = &pd_.paints;
+            tb->shadings_ = &pd_.shadings;
+            tb->groups_ = &pd_.groups;
+            const DL& d = pd_.dls[S.dl];
+            const float sc = float(T.scale());
+            for (int y0 = 0, y1; y0 < N; y0 = y1) {
+                y1 = bandEnd(y0, opt_.bandH, N);
+                tb->begin(y0, y1);
+                for (const Cmd& c : d.cmds) tb->cmd(d, c, T, sc, 1, true);
+            }
+            P.v.resize(px.size());
+            for (size_t i = 0; i < px.size(); ++i) {
+                uint32_t v = S.luminosity ? lum(px[i]) : px[i] >> 24;
+                P.v[i] = tr ? tr[v] : uint8_t(v);
+            }
+            P.n = N;
+        });
+        return &P;
+    }
+
+    float* ptAt(int lv, int x, int y) { return ptBuf_[size_t(lv)].data() + (size_t(y - ptY0_) * ptW_ + (x - ptX0_)) * 4; }
+
+    // The product of the soft masks in force at point (x, y).
+    float ptMask(int x, int y) const {
+        float m = 1;
+        const float px = (x + 0.5f) / ptK_, py = (y + 0.5f) / ptK_;
+        for (const PtMaskUse& u : ptMasks_) {
+            if (!u.m) {
+                const Pt t = xf(u.toTex, px, py);
+                if (!(t.x >= u.box[0] && t.x < u.box[2] && t.y >= u.box[1] && t.y < u.box[3])) return 0;
+                continue;
+            }
+            const PointMask& P = *u.m;
+            uint8_t v = P.outside;
+            if (P.n > 0) {
+                const Pt t = xf(u.toTex, px, py);
+                const int ix = int(std::floor(t.x)), iy = int(std::floor(t.y));
+                if (ix >= 0 && iy >= 0 && ix < P.n && iy < P.n) v = P.v[size_t(iy) * P.n + ix];
+            }
+            m *= v / 255.f;
+        }
+        return m;
+    }
+
+    // Draws DL 'dl' at M onto level lv of the block over points [x0, x1) x [y0, y1).
+    void pointDraw(uint32_t dl, const Mat& M, int lv, int x0, int y0, int x1, int y1, int depth) {
+        const DL& d = pd_.dls[dl];
+        if (pointKind(dl) == 1) {
+            const PointLeaf* L = pointLeaf(dl, M.scale() * ptK_ / kPointK);
+            if (!L) { ptFail_ = true; return; }
+            if (L->n <= 0) return;
+            const Mat Q = invertMat(M).mul(Mat{L->k, 0, 0, L->k, -L->box[0] * L->k + L->ox, -L->box[1] * L->k + L->oy});
+            const float dx = float(Q.a / ptK_), dy = float(Q.b / ptK_);
+            const int N = L->n;
+            for (const PointOp& op : L->ops) {
+                const CompF comp = compositeFn(op.mode);
+                for (int y = y0; y < y1; ++y) {
+                    Pt t = xf(Q, (x0 + 0.5f) / ptK_, (y + 0.5f) / ptK_);
+                    for (int x = x0; x < x1; ++x, t.x += dx, t.y += dy) {
+                        const int ix = int(std::floor(t.x)), iy = int(std::floor(t.y));
+                        if (ix < 0 || iy < 0 || ix >= N || iy >= N) continue;
+                        const uint32_t v = op.px[size_t(iy) * N + ix], a8 = v >> 24;
+                        if (!a8) continue;
+                        const float cs[3] = {std::min(1.f, float(v & 0xff) / a8), std::min(1.f, float((v >> 8) & 0xff) / a8),
+                                             std::min(1.f, float((v >> 16) & 0xff) / a8)};
+                        float a = a8 / 255.f;
+                        if (!ptMasks_.empty()) a *= ptMask(x, y);
+                        comp(ptAt(lv, x, y), cs, a);
+                    }
+                }
+            }
+            return;
+        }
+        const size_t masks0 = ptMasks_.size();
+        for (const Cmd& c : d.cmds) {
+            if (ptFail_) return;
+            if (c.op == Op::ClipPush) {
+                if (!(c.flags & kSoftMask)) {
+                    PtMaskUse u{nullptr, invertMat(M), {}};
+                    if (!rectPath(d, c, u.box)) { ptFail_ = true; return; }
+                    ptMasks_.push_back(u);
+                    continue;
+                }
+                const PointMask* P = pointMask(c.paint);
+                if (!P) { ptFail_ = true; return; }
+                ptMasks_.push_back(PtMaskUse{P, invertMat(M).mul(Mat{P->k, 0, 0, P->k, -P->box[0] * P->k + P->ox, -P->box[1] * P->k + P->oy}), {}});
+                continue;
+            }
+            if (c.op == Op::ClipPop) {
+                if (ptMasks_.size() > masks0) ptMasks_.pop_back();
+                continue;
+            }
+            if (c.op != Op::Instance || pd_.hidden(c, opt_.ocgHidden) || depth > 16) continue;
+            int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
+            if (validBox(d.box(c))) {
+                const DevBox b = xfBox(M, d.box(c));
+                cx0 = std::max(x0, int(std::floor(std::clamp(b.x0 * ptK_, -1e9f, 1e9f))));
+                cy0 = std::max(y0, int(std::floor(std::clamp(b.y0 * ptK_, -1e9f, 1e9f))));
+                cx1 = std::min(x1, int(std::ceil(std::clamp(b.x1 * ptK_, -1e9f, 1e9f))));
+                cy1 = std::min(y1, int(std::ceil(std::clamp(b.y1 * ptK_, -1e9f, 1e9f))));
+            }
+            if (cx0 >= cx1 || cy0 >= cy1) continue;
+            const Mat M2 = d.mats[c.a].mul(M);
+            const GroupInfo* gi = groupOf(c);
+            if (!gi) {
+                pointDraw(c.b, M2, lv, cx0, cy0, cx1, cy1, depth + 1);
+                continue;
+            }
+            if (gi->alpha <= 0) continue;
+            const CompF comp = compositeFn(gi->blend);
+            {
+                // A copy too large for a texture of kPtDirectSide texels is evaluated at the points themselves
+                // (only the few largest copies are: the many small ones share textures).
+                float cbx[4];
+                if (contentBox(c.b, cbx) &&
+                    std::max(cbx[2] - cbx[0], cbx[3] - cbx[1]) * M2.scale() * ptK_ > kPtDirectSide) {
+                    if (ptBuf_.size() <= size_t(lv) + 1) ptBuf_.resize(size_t(lv) + 2);
+                    std::vector<float>& cb = ptBuf_[size_t(lv) + 1];
+                    if (cb.size() < size_t(ptW_) * ptH_ * 4) cb.resize(size_t(ptW_) * ptH_ * 4);
+                    for (int y = cy0; y < cy1; ++y) std::fill(ptAt(lv + 1, cx0, y), ptAt(lv + 1, cx1, y), 0.f);
+                    std::vector<PtMaskUse> outer;
+                    outer.swap(ptMasks_);
+                    pointDraw(c.b, M2, lv + 1, cx0, cy0, cx1, cy1, depth + 1);
+                    ptMasks_.swap(outer);
+                    if (ptFail_) return;
+                    for (int y = cy0; y < cy1; ++y)
+                        for (int x = cx0; x < cx1; ++x) {
+                            const float* sp = ptAt(lv + 1, x, y);
+                            if (sp[3] <= 0) continue;
+                            const float cs[3] = {std::min(1.f, sp[0] / sp[3]), std::min(1.f, sp[1] / sp[3]), std::min(1.f, sp[2] / sp[3])};
+                            float a = sp[3] * gi->alpha;
+                            if (!ptMasks_.empty()) a *= ptMask(x, y);
+                            comp(ptAt(lv, x, y), cs, a);
+                        }
+                    continue;
+                }
+            }
+            const PtTex* T = groupTex(c.b, M2.scale() * ptK_, depth + 1);
+            if (!T) { ptFail_ = true; return; }
+            if (T->w == 0) continue;
+            const Mat Q = invertMat(M2).mul(Mat{T->res, 0, 0, T->res, -T->box[0] * T->res, -T->box[1] * T->res});
+            const float dx = float(Q.a / ptK_), dy = float(Q.b / ptK_);
+            for (int y = cy0; y < cy1; ++y) {
+                Pt t = xf(Q, (cx0 + 0.5f) / ptK_, (y + 0.5f) / ptK_);
+                for (int x = cx0; x < cx1; ++x, t.x += dx, t.y += dy) {
+                    const int ix = int(std::floor(t.x)), iy = int(std::floor(t.y));
+                    if (ix < 0 || iy < 0 || ix >= T->w || iy >= T->h) continue;
+                    const uint32_t* bp = texBlock(*T, ix / kPtBlock, iy / kPtBlock);
+                    if (!bp) { ptFail_ = true; return; }
+                    const uint32_t v = bp[(iy % kPtBlock) * kPtBlock + ix % kPtBlock], a8 = v >> 24;
+                    if (!a8) continue;
+                    const float cs[3] = {std::min(1.f, float(v & 0xff) / a8), std::min(1.f, float((v >> 8) & 0xff) / a8),
+                                         std::min(1.f, float((v >> 16) & 0xff) / a8)};
+                    float a = a8 / 255.f * gi->alpha;
+                    if (!ptMasks_.empty()) a *= ptMask(x, y);
+                    comp(ptAt(lv, x, y), cs, a);
+                }
+            }
+        }
+        ptMasks_.resize(std::min(ptMasks_.size(), masks0));
+    }
+
+    // The texture of group 'dl' with at least 'need' texels per unit of its form (w 0: nothing drawn).
+    const PtTex* groupTex(uint32_t dl, double need, int depth) {
+        float box[4];
+        const bool any = contentBox(dl, box);
+        // Every copy of a form at this scale is looked up in the same texels: too few of them would stand for the
+        // form at the same few points in all its copies.
+        if (any) need = std::max(need, kPtMinSide / std::max(1e-6, double(std::max(box[2] - box[0], box[3] - box[1]))));
+        int e = need > 0 && std::isfinite(need) ? int(std::ceil(4 * std::log2(need) - 1e-9)) : 0;
+        e = std::clamp(e, -120, 120);
+        const double res = std::exp2(e / 4.0);
+        double w = 0, h = 0;
+        if (any) {
+            w = std::ceil((box[2] - box[0]) * res);
+            h = std::ceil((box[3] - box[1]) * res);
+            if (w > kPtTexSide || h > kPtTexSide) return nullptr;
+        }
+        PtShare& sh = ptShare();
+        std::lock_guard<std::mutex> lk(sh.mu);
+        auto [it, fresh] = sh.tex.try_emplace(std::make_pair(dl, e));
+        PtTex& T = it->second;
+        if (fresh) {
+            T.dl = dl;
+            T.depth = depth;
+            T.res = res;
+            if (any) {
+                std::copy(box, box + 4, T.box);
+                T.w = std::max(1, int(w));
+                T.h = std::max(1, int(h));
+                T.bw = (T.w + kPtBlock - 1) / kPtBlock;
+                T.nblk = size_t(T.bw) * ((T.h + kPtBlock - 1) / kPtBlock);
+                T.blk = std::make_unique<std::atomic<uint32_t*>[]>(T.nblk);
+                for (size_t k = 0; k < T.nblk; ++k) T.blk[k].store(nullptr);
+            }
+        }
+        return &T;
+    }
+
+    // Block (bx, by) of texture T, evaluated on first use (null: over the budget).
+    const uint32_t* texBlock(const PtTex& Tc, int bx, int by) {
+        PtTex& T = const_cast<PtTex&>(Tc);
+        std::atomic<uint32_t*>& slot = T.blk[size_t(by) * T.bw + bx];
+        if (uint32_t* p = slot.load(std::memory_order_acquire)) return p;
+        const size_t bytes = size_t(kPtBlock) * kPtBlock * 4;
+        if (!ptBudget(bytes)) return nullptr;
+        // evaluated with the caller's state saved: this runs in the middle of drawing a parent
+        const int sk = ptK_, sx = ptX0_, sy = ptY0_, sw = ptW_, sh = ptH_;
+        std::vector<PtMaskUse> sm;
+        sm.swap(ptMasks_);
+        std::vector<std::vector<float>> bufs(1);  // every level: the caller may be using any of them
+        bufs.swap(ptBuf_);
+        ptK_ = 1; ptW_ = ptH_ = kPtBlock;
+        ptX0_ = bx * kPtBlock; ptY0_ = by * kPtBlock;
+        ptBuf_[0].assign(size_t(kPtBlock) * kPtBlock * 4, 0.f);
+        const int ex = std::min(T.w, ptX0_ + kPtBlock), ey = std::min(T.h, ptY0_ + kPtBlock);
+        const Mat M{T.res, 0, 0, T.res, -T.box[0] * T.res, -T.box[1] * T.res};
+        const bool failed = ptFail_;
+        ptFail_ = false;
+        pointDraw(T.dl, M, 0, ptX0_, ptY0_, ex, ey, T.depth);
+        const bool bad = ptFail_;
+        uint32_t* v = nullptr;
+        if (!bad) {
+            v = new uint32_t[size_t(kPtBlock) * kPtBlock];
+            const float* p = ptBuf_[0].data();
+            for (size_t k = 0; k < size_t(kPtBlock) * kPtBlock; ++k, p += 4) {
+                uint32_t q = 0;
+                for (int i = 0; i < 4; ++i) q |= uint32_t(std::clamp(p[i] * 255.f + 0.5f, 0.f, 255.f)) << (8 * i);
+                v[k] = q;
+            }
+        }
+        bufs.swap(ptBuf_);
+        sm.swap(ptMasks_);
+        ptK_ = sk; ptX0_ = sx; ptY0_ = sy; ptW_ = sw; ptH_ = sh;
+        ptFail_ = failed || bad;
+        if (bad) {
+            ptShare().bytes.fetch_sub(bytes);
+            return nullptr;
+        }
+        uint32_t* expect = nullptr;
+        if (slot.compare_exchange_strong(expect, v, std::memory_order_acq_rel)) return v;
+        delete[] v;  // another band made it first: the same texels
+        ptShare().bytes.fetch_sub(bytes);
+        return expect;
+    }
+
+    // ---- the cost of point-sampled groups ----
+    // Before the bands start, each group that would be drawn point by point gets an estimate of its work
+    // (pointWork, in units of one of its points: its points, the look-ups of the textures of the groups inside
+    // it and the commands of the forms that only paint, evaluated at them). A group whose estimate exceeds
+    // pointLimit() is drawn as before. The limit is kPtGroupWork, lowered for a page whose groups together would
+    // exceed kPtPageWork: they are taken smallest first, and the limit is the largest estimate that fits
+    // (pointThreshold). The estimates are work, not time, and use the boxes of the clip commands, never the
+    // band's: the same page at the same size gives the same pixels on every machine and thread count.
+    // Drawn by four threads of a desktop CPU, a unit takes 1e-10 to 3e-10 s: kPtPageWork adds about 1.5 s to a
+    // page at most, at any size, and keeps on this path a page of 1000 px holding a deep nest of such groups
+    // (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
+    static constexpr double kPtGroupWork = 6e9, kPtPageWork = 6e9;
+    static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
+
+    // Would group instance c (in d at M, its form at M2) be drawn point by point, cost aside?
+    // With 'limit' >= 0, also within it (pointWork), tested before the costlier search for detail.
+    bool pointGated(const DL& d, const Cmd& c, const GroupInfo* gi, const Mat& M, const Mat& M2, double limit = -1) {
+        if (!opt_.pointGroups || !gi || gi->alpha <= 0 || !nonlinearBlend(gi->blend) || gi->knockout) return false;
+        if (!gi->isolated && blendInside(c.b)) return false;
+        if (pointKind(c.b) == 0) return false;
+        if (limit >= 0 && !(pointWork(d, c, M, clips_.back().pb) <= limit)) return false;
+        int budget = 4096;
+        return finerThanPixel(c.b, M2, 0, budget);
+    }
+
+    // What drawing DL 'dl' point by point costs, per point of its area, comes from three operations, measured
+    // on pages of nested groups at several sizes: a point of the group itself (1), a look-up of a group's texture
+    // (kPtWLook) and a painting command of a form that only paints, evaluated at a point (kPtWLeaf).
+    static constexpr double kPtWLook = 26, kPtWLeaf = 16;
+
+    // Painting commands of DL 'dl' (what pointLeaf draws one texture for).
+    int paintOps(uint32_t dl) {
+        int n = 0;
+        for (const Cmd& c : pd_.dls[dl].cmds)
+            if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) ++n;
+        return n;
+    }
+
+    // The work of the points of DL 'dl' drawn at 's' band px per unit, per point and per square unit of 'dl', as
+    // pointDraw does it: each form placed in it costs the points of its box, a look-up of a group's texture, a
+    // command of a form that only paints, or what its own content costs (forms that place forms, and copies of
+    // groups too large for a texture, evaluated at the points themselves).
+    double pointUnits(uint32_t dl, double s, int depth = 0) {
+        if (dl >= pd_.dls.size() || depth > 16 || !(s > 0) || !std::isfinite(s)) return 0;
+        auto& memo = cacheOwner().ptUnits_;
+        const uint64_t key = uint64_t(dl) << 32 | uint32_t(int32_t(std::lround(std::log2(s) * 4)));
+        if (auto it = memo.find(key); it != memo.end()) return it->second;
+        memo[key] = 0;  // cycles
+        const DL& d = pd_.dls[dl];
+        double v = 0;
+        for (const Cmd& c : d.cmds) {
+            if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden) || !validBox(d.box(c))) continue;
+            const Box b = d.box(c);
+            const double area = double(b[2] - b[0]) * (b[3] - b[1]);
+            const Mat& m = d.mats[c.a];
+            const double det = std::fabs(m.a * m.d - m.b * m.c), sc = s * m.scale();
+            const GroupInfo* gi = groupOf(c);
+            if (gi && gi->alpha <= 0) continue;
+            float cb[4];
+            const bool direct = gi && contentBox(c.b, cb) && std::max(cb[2] - cb[0], cb[3] - cb[1]) * sc * kPointK > kPtDirectSide;
+            if (gi && !direct) v += area * kPtWLook;
+            else if (pointKind(c.b) == 1) v += area * kPtWLeaf * paintOps(c.b);
+            else v += (gi ? area * kPtWLook : 0) + det * pointUnits(c.b, sc, depth + 1);
+        }
+        memo[key] = v;
+        return v;
+    }
+    std::unordered_map<uint64_t, double> ptUnits_;
+
+    // Does DL 'dl' hold, at any depth, a group composited with a nonlinear blend mode?
+    bool nonlinearInside(uint32_t dl, int depth = 0) {
+        std::vector<int8_t>& memo = cacheOwner().ptNonlin_;
+        if (memo.size() != pd_.dls.size()) memo.assign(pd_.dls.size(), -1);
+        if (dl >= memo.size()) return false;
+        if (memo[dl] >= 0) return memo[dl] != 0;
+        memo[dl] = 0;
+        bool r = false;
+        if (depth < 16)
+            for (const Cmd& c : pd_.dls[dl].cmds) {
+                if (c.op != Op::Instance || c.b >= pd_.dls.size()) continue;
+                const GroupInfo* gi = groupOf(c);
+                if ((gi && nonlinearBlend(gi->blend)) || nonlinearInside(c.b, depth + 1)) { r = true; break; }
+            }
+        memo[dl] = r ? 1 : 0;
+        return r;
+    }
+    std::vector<int8_t> ptNonlin_;
+
+    // The estimated work of drawing group instance c (in d at M) point by point, in units of one of its points:
+    // its points (its area in pixels of the band drawing it, a tile drawing finer than the page, inside the box
+    // 'clip' of the clips in force) and what its content costs at them (pointUnits).
+    double pointWork(const DL& d, const Cmd& c, const Mat& M, const float* clip) {
+        if (!validBox(d.box(c))) return 0;
+        const DevBox b = xfBox(M, d.box(c));
+        const double bw = std::min<double>(b.x1, clip[2]) - std::max<double>(b.x0, clip[0]);
+        const double bh = std::min<double>(b.y1, clip[3]) - std::max<double>(b.y0, clip[1]);
+        if (!(bw > 0 && bh > 0)) return 0;
+        const double full = std::max(1e-12, double(b.x1 - b.x0) * (b.y1 - b.y0)), pts = bw * bh * kPointK * kPointK;
+        if (pointKind(c.b) == 1) return pts * (1 + kPtWLeaf * paintOps(c.b));
+        const Mat M2 = d.mats[c.a].mul(M);
+        const double det = std::fabs(M2.a * M2.d - M2.b * M2.c);
+        return pts + kPointK * kPointK * det * pointUnits(c.b, M2.scale()) * (bw * bh / full);
+    }
+
+    double pointLimit() {
+        const double l = ptShare().limit;
+        return l >= 0 ? l : kPtGroupWork;
+    }
+
+    // The page's limit: the estimates of the groups the bands will meet, smallest first, until kPtPageWork.
+    // A group over the limit is drawn as before, and the groups inside it are met in turn: they are counted too.
+    double pointThreshold(const Mat& M) {
+        if (!opt_.pointGroups || pd_.dls.empty() || !nonlinearInside(0)) return kPtGroupWork;
+        struct Cand {
+            double work;
+            uint32_t dl;
+            Mat M2;
+            double f;
+            std::array<float, 4> clip;
+            bool open;
+        };
+        std::vector<Cand> cand;
+        std::unordered_set<uint64_t> tiles;  // small forms drawn once per scale through a tile (tinyInstance)
+        int visits = 0;
+        // Mx: to the pixels of the band drawing dl, f of them to a device pixel, w x h of them.
+        // clip: the box of the clips in force, as Clip::pb.
+        using Box4 = std::array<float, 4>;
+        std::function<void(uint32_t, const Mat&, double, Box4, int)> walk = [&](uint32_t dl, const Mat& Mx, double f, Box4 clip, int depth) {
+            const DL& d = pd_.dls[dl];
+            std::vector<Box4> clips{clip};
+            for (const Cmd& c : d.cmds) {
+                if (c.op == Op::ClipPush) {
+                    Box4 nb = clips.back();
+                    if (validBox(d.box(c))) {
+                        const DevBox b = xfBox(Mx, d.box(c));
+                        nb = {std::max(nb[0], b.x0), std::max(nb[1], b.y0), std::min(nb[2], b.x1), std::min(nb[3], b.y1)};
+                    }
+                    clips.push_back(nb);
+                    continue;
+                }
+                if (c.op == Op::ClipPop) {
+                    if (clips.size() > 1) clips.pop_back();
+                    continue;
+                }
+                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden)) continue;
+                if (!nonlinearInside(c.b) && !(groupOf(c) && nonlinearBlend(groupOf(c)->blend))) continue;
+                if (++visits > kPtPassVisits) return;
+                const double work = pointWork(d, c, Mx, clips.back().data());
+                if (work <= 0) continue;
+                const Mat M2 = d.mats[c.a].mul(Mx);
+                if (pointGated(d, c, groupOf(c), Mx, M2)) {
+                    cand.push_back(Cand{work, c.b, M2, f, clips.back(), false});
+                    continue;
+                }
+                if (depth >= 16) continue;
+                float box[4];
+                const double scale = M2.scale() / f;  // device px per form unit
+                if (reused(c.b) && contentBox(c.b, box) && box[2] > box[0] && box[3] > box[1] && scale > 0) {
+                    const double devPx = std::max(box[2] - box[0], box[3] - box[1]) * scale;
+                    if (devPx < kInstanceTileBelow) {  // drawn once per scale into a tile (tinyInstance)
+                        const int bin = int(std::lround(std::log2(scale) * 8));
+                        if (!tiles.insert(uint64_t(c.b) << 32 | uint32_t(bin)).second) continue;
+                        const int N = std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+                        const double k = N / std::max(box[2] - box[0], box[3] - box[1]);
+                        const Mat T{k, 0, 0, k, -box[0] * k + (N - (box[2] - box[0]) * k) / 2, -box[1] * k + (N - (box[3] - box[1]) * k) / 2};
+                        walk(c.b, T, k / scale, Box4{0, 0, float(N), float(N)}, depth + 1);
+                        continue;
+                    }
+                }
+                walk(c.b, M2, f, clips.back(), depth + 1);
+            }
+        };
+        walk(0, M, 1, Box4{0, 0, float(W_), float(pageH_)}, 0);
+        double limit = kPtGroupWork;
+        for (int round = 0; round < 18; ++round) {
+            std::vector<double> e;
+            for (const Cand& k : cand) e.push_back(k.work);
+            std::sort(e.begin(), e.end());
+            double sum = 0, t = 0;
+            size_t i = 0;
+            for (; i < e.size() && e[i] <= kPtGroupWork && sum + e[i] <= kPtPageWork; ++i) sum += e[i], t = e[i];
+            if (i < e.size() && e[i] <= kPtGroupWork) {  // the page is full: groups of e[i] and above are not drawn so
+                while (i > 0 && e[i - 1] >= e[i]) --i;
+                t = i > 0 ? e[i - 1] : -1;
+            } else {
+                t = kPtGroupWork;
+            }
+            limit = visits > kPtPassVisits ? -1 : t;  // too many forms to know: every group as before
+            bool more = false;
+            const size_t n = cand.size();
+            for (size_t k = 0; k < n; ++k)
+                if (!cand[k].open && cand[k].work > limit) {
+                    cand[k].open = true;
+                    const Cand ck = cand[k];
+                    walk(ck.dl, ck.M2, ck.f, ck.clip, 1);
+                    more = true;
+                }
+            if (!more || limit < 0) break;
+        }
+        return limit < 0 ? 0 : limit;
+    }
+
+    // Draws group 'dl' (at M2, content box fb) point-sampled; false (nothing drawn) when it cannot.
+    bool pointGroup(uint32_t dl, const Mat& M2, const GroupInfo& gi, const DevBox& fb) {
+        const Clip& cl0 = clips_.back();
+        if (cl0.x0 >= cl0.x1 || cl0.y0 >= cl0.y1) return true;
+        ensureMask(int(clips_.size()) - 1);
+        const Clip cl = clips_.back();
+        int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        if (std::isfinite(fb.x0) && std::isfinite(fb.x1) && std::isfinite(fb.y0) && std::isfinite(fb.y1)) {
+            x0 = std::max(x0, int(std::clamp(std::floor(fb.x0) - 1.f, -1.f, float(W_))));
+            x1 = std::min(x1, int(std::clamp(std::ceil(fb.x1) + 1.f, -1.f, float(W_))));
+            y0 = std::max(y0, int(std::clamp(std::floor(fb.y0) - 1.f, float(Y0_) - 1.f, float(Y1_))));
+            y1 = std::min(y1, int(std::clamp(std::ceil(fb.y1) + 1.f, float(Y0_) - 1.f, float(Y1_))));
+        }
+        if (x0 >= x1 || y0 >= y1) return true;
+        const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
+        const int w = x1 - x0, h = y1 - y0;
+        std::vector<uint32_t> out(size_t(w) * h);
+        for (int y = y0; y < y1; ++y) memcpy(out.data() + size_t(y - y0) * w, rowAt(y) + x0, size_t(w) * 4);
+        ptFail_ = false;
+        ptMasks_.clear();
+        ptK_ = kPointK;
+        constexpr int B = kPointTile * kPointK;
+        ptW_ = ptH_ = B;
+        if (ptBuf_.empty()) ptBuf_.resize(1);
+        ptBuf_[0].assign(size_t(B) * B * 4, 0.f);
+        constexpr float inv = 1.f / (kPointK * kPointK);
+        const CompF comp = compositeFn(gi.blend);
+        for (int by = y0; by < y1 && !ptFail_; by += kPointTile)
+            for (int bx = x0; bx < x1 && !ptFail_; bx += kPointTile) {
+                const int ex = std::min(x1, bx + kPointTile), ey = std::min(y1, by + kPointTile);
+                ptX0_ = bx * kPointK; ptY0_ = by * kPointK;
+                std::fill(ptBuf_[0].begin(), ptBuf_[0].end(), 0.f);
+                pointDraw(dl, M2, 0, ptX0_, ptY0_, ex * kPointK, ey * kPointK, 1);
+                for (int y = by; y < ey; ++y)
+                    for (int x = bx; x < ex; ++x) {
+                        uint32_t& o = out[size_t(y - y0) * w + (x - x0)];
+                        const float m = (mk ? mk[size_t(y - Y0_) * W_ + x] / 255.f : 1.f) * gi.alpha;
+                        if (m <= 0) continue;
+                        const float b[4] = {float(o & 0xff) / 255, float((o >> 8) & 0xff) / 255, float((o >> 16) & 0xff) / 255,
+                                            float(o >> 24) / 255};
+                        float acc[4] = {0, 0, 0, 0};
+                        bool any = false;
+                        for (int sy = 0; sy < kPointK; ++sy)
+                            for (int sx = 0; sx < kPointK; ++sx) {
+                                const float* s = ptAt(0, x * kPointK + sx, y * kPointK + sy);
+                                float r[4] = {b[0], b[1], b[2], b[3]};
+                                if (s[3] > 0) {
+                                    const float cs[3] = {std::min(1.f, s[0] / s[3]), std::min(1.f, s[1] / s[3]), std::min(1.f, s[2] / s[3])};
+                                    comp(r, cs, s[3] * m);
+                                    any = true;
+                                }
+                                for (int i = 0; i < 4; ++i) acc[i] += r[i];
+                            }
+                        if (!any) continue;
+                        uint32_t v = 0;
+                        for (int i = 0; i < 4; ++i) v |= uint32_t(std::clamp(acc[i] * inv * 255.f + 0.5f, 0.f, 255.f)) << (8 * i);
+                        o = v;
+                    }
+            }
+        if (ptFail_) return false;
+        for (int y = y0; y < y1; ++y) memcpy(rowAt(y) + x0, out.data() + size_t(y - y0) * w, size_t(w) * 4);
+        return true;
+    }
+
     // Soft-mask clip: render the mask group into a layer (over the backdrop colour for luminosity
     // masks), take luminosity or alpha, apply /TR, multiply by the parent's mask.
     void renderSoftMask(Clip& cl, std::vector<uint8_t>& m, const uint8_t* pm, int sr0, int sr1) {
@@ -4915,6 +5765,8 @@ private:
     int mode_ = 0;              // blend mode of the command being drawn
     bool simple_ = true;        // Normal blend onto the opaque page: the fast path
     bool transparent_ = false;  // target starts transparent (pattern tiles): never the opaque path
+    bool normalOnly_ = false;   // every command composited Normal (textures of point-sampled groups)
+    bool pointTex_ = false;     // a texture of a point-sampled group: thin lines by coverage, whatever the page's mode
     GroupCtx* grp_ = nullptr;   // innermost knockout / non-isolated group being drawn (null: plain layer)
     std::vector<std::vector<uint8_t>> agBufs_;
     std::vector<std::vector<uint32_t>> b0Bufs_;
@@ -5604,6 +6456,8 @@ private:
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
+    PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
+    double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
     int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
     // thread may have little stack (512 KB on Apple platforms).
@@ -6044,10 +6898,18 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     LatShare latShare;
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
+    PtShare ptShare;
+    {
+        Band pre(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
+        pre.pageH_ = vp.h;
+        pre.ptShare_ = &ptShare;
+        ptShare.limit = pre.pagePointLimit(vp.m);
+    }
     auto work = [&](int t) {
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.latShare_ = &latShare;
         band.thinDen_ = &thinDen;
+        band.ptShare_ = &ptShare;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;

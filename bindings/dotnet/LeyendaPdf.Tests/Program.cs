@@ -808,7 +808,7 @@ else
                  DigestAlgorithm: "SHA-256", Level: ContainerSignatureLevel.BaselineB, TimestampTime: null,
                  Digest: CheckResult.Passed, Value: CheckResult.Passed, SigningCertificate: CheckResult.Passed,
                  References: CheckResult.NotDone, Problems: "" }, s.ToString());
-    Check(s.Covers.SequenceEqual([0]) && s.Certificates.Count == 2 && s.SigningTime is not null && s.Signer.Length > 0);
+    Check(s.CounterSignatureOf is null && s.Covers.SequenceEqual([0]) && s.Certificates.Count == 2 && s.SigningTime is not null && s.Signer.Length > 0);
     Check(CertificateInfo.Read(s.Certificates[0]).TaxId == "12345678Z");
     Check(Throws<LeyendaException>(() => SignatureContainer.Open(ctx, "PK"u8))?.Status == Status.Format);
 }

@@ -23,6 +23,8 @@ public enum ContainerSignatureFormat
     Timestamp,
     /// <summary>An XML signature, listed but not checked.</summary>
     Xades,
+    /// <summary>An evidence record (RFC 4998 or RFC 6283), listed but not checked.</summary>
+    EvidenceRecord,
 }
 
 /// <summary>What a signature holds; each level needs the ones before it.</summary>
@@ -52,7 +54,8 @@ public sealed record ContainerObject(string Name, string MimeType, byte[] Data, 
 /// <param name="Name">Its file, e.g. "META-INF/signature.p7s".</param>
 /// <param name="Format">CAdES, time-stamp token or XAdES.</param>
 /// <param name="Manifest">The manifest it signs (ASiC-E); null when none.</param>
-/// <param name="Covers">The data objects it covers, by index in <see cref="SignatureContainer.Objects"/>.</param>
+/// <param name="Covers">The data objects it covers, by index in <see cref="SignatureContainer.Objects"/>; none for a
+/// counter-signature.</param>
 /// <param name="Certificates">The certificates it embeds, DER, the signer's first (see <see cref="CertificateInfo"/>).</param>
 /// <param name="Signer">The common name of the signer's certificate (the authority's for a token).</param>
 /// <param name="SigningTime">The signing-time attribute, or a token's time; null when none.</param>
@@ -69,7 +72,12 @@ public sealed record ContainerSignature(string Name, ContainerSignatureFormat Fo
                                         IReadOnlyList<byte[]> Certificates, string Signer, DateTimeOffset? SigningTime,
                                         string DigestAlgorithm, ContainerSignatureLevel Level, DateTimeOffset? TimestampTime,
                                         CheckResult Timestamp, CheckResult Digest, CheckResult Value,
-                                        CheckResult SigningCertificate, CheckResult References, string Problems);
+                                        CheckResult SigningCertificate, CheckResult References, string Problems)
+{
+    /// <summary>A counter-signature: the signature whose value it signs (its <see cref="Digest"/> check is over that
+    /// value); null otherwise.</summary>
+    public int? CounterSignatureOf { get; init; }
+}
 
 /// <summary>A reference of a manifest to a file of the container.</summary>
 /// <param name="Uri">As written.</param>
@@ -83,12 +91,13 @@ public sealed record ContainerReference(string Uri, string MimeType, int? DataOb
 /// <summary>A manifest of an ASiC-E container.</summary>
 /// <param name="Name">For example "META-INF/ASiCManifest.xml".</param>
 /// <param name="IsArchive">An ASiCArchiveManifest.</param>
+/// <param name="IsEvidenceRecord">An ASiCEvidenceRecordManifest: <paramref name="SignatureName"/> is an evidence record.</param>
 /// <param name="SignatureName">The file its SigReference names.</param>
 /// <param name="Signature">That file's signature; null when the container lacks it.</param>
 /// <param name="References">Its references.</param>
 /// <param name="ReferencesCheck">Each reference names a file of the container with the digest given.</param>
 /// <param name="Problems">"" when none.</param>
-public sealed record ContainerManifest(string Name, bool IsArchive, string SignatureName, int? Signature,
+public sealed record ContainerManifest(string Name, bool IsArchive, bool IsEvidenceRecord, string SignatureName, int? Signature,
                                        IReadOnlyList<ContainerReference> References, CheckResult ReferencesCheck, string Problems);
 
 /// <summary>
@@ -176,7 +185,10 @@ public sealed class SignatureContainer
                     Native.Utf8(s.digest_algorithm) ?? "", (ContainerSignatureLevel)s.level,
                     s.timestamped != 0 ? DateTimeOffset.FromUnixTimeSeconds(s.timestamp_time) : null,
                     (CheckResult)s.timestamp, (CheckResult)s.digest, (CheckResult)s.value, (CheckResult)s.signing_certificate,
-                    (CheckResult)s.references, Native.Utf8(s.problems) ?? ""));
+                    (CheckResult)s.references, Native.Utf8(s.problems) ?? "")
+                {
+                    CounterSignatureOf = s.counter_signature_of < 0 ? null : s.counter_signature_of,
+                });
             }
             var manifests = new List<ContainerManifest>(Math.Max(0, info.manifest_count));
             for (int i = 0; i < info.manifest_count; ++i)
@@ -194,7 +206,8 @@ public sealed class SignatureContainer
                                                     r.@object < 0 ? null : r.@object, r.found != 0, r.rootfile != 0,
                                                     (CheckResult)r.digest));
                 }
-                manifests.Add(new ContainerManifest(Native.Utf8(m.name) ?? "", m.is_archive != 0, Native.Utf8(m.signature_name) ?? "",
+                manifests.Add(new ContainerManifest(Native.Utf8(m.name) ?? "", m.is_archive != 0, m.is_evidence_record != 0,
+                                                    Native.Utf8(m.signature_name) ?? "",
                                                     m.signature < 0 ? null : m.signature, refs, (CheckResult)m.references,
                                                     Native.Utf8(m.problems) ?? ""));
             }

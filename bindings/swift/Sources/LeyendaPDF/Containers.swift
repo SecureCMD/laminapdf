@@ -18,6 +18,8 @@ public enum ContainerSignatureFormat: Int, Sendable {
     case timestamp
     /// An XML signature, listed but not checked.
     case xades
+    /// An evidence record (RFC 4998 or RFC 6283), listed but not checked.
+    case evidenceRecord
 }
 
 /// What a signature holds; each level needs the ones before it.
@@ -52,7 +54,9 @@ public struct ContainerSignature: Sendable, Equatable {
     public var format: ContainerSignatureFormat
     /// The manifest it signs (ASiC-E).
     public var manifest: Int?
-    /// The data objects it covers, by index in `SignatureContainer.objects`.
+    /// A counter-signature: the signature whose value it signs (its digest check is over that value).
+    public var counterSignatureOf: Int?
+    /// The data objects it covers, by index in `SignatureContainer.objects`; none for a counter-signature.
     public var covers: [Int]
     /// The certificates it embeds, DER, the signer's first (see `CertificateInfo`).
     public var certificates: [Data]
@@ -96,6 +100,8 @@ public struct ContainerManifest: Sendable, Equatable {
     public var name: String
     /// An ASiCArchiveManifest.
     public var isArchive: Bool
+    /// An ASiCEvidenceRecordManifest: `signatureName` is an evidence record.
+    public var isEvidenceRecord: Bool
     /// The file its SigReference names.
     public var signatureName: String
     /// That file's signature; nil when the container lacks it.
@@ -160,7 +166,8 @@ public struct SignatureContainer: Sendable, Equatable {
             let covers = (0..<max(s.cover_count, 0)).map { Int(lp_asic_signature_covers(a, i, $0)) }
             signatures.append(ContainerSignature(
                 name: string(s.name), format: ContainerSignatureFormat(rawValue: Int(s.format.rawValue)) ?? .cades,
-                manifest: optionalIndex(s.manifest), covers: covers, certificates: certificates,
+                manifest: optionalIndex(s.manifest), counterSignatureOf: optionalIndex(s.counter_signature_of),
+                covers: covers, certificates: certificates,
                 signer: string(s.signer),
                 signingTime: flag(s.has_signing_time) ? Date(timeIntervalSince1970: TimeInterval(s.signing_time)) : nil,
                 digestAlgorithm: string(s.digest_algorithm),
@@ -189,7 +196,8 @@ public struct SignatureContainer: Sendable, Equatable {
                                                digest: CheckResult(rawValue: Int(r.digest.rawValue)) ?? .notDone))
             }
             manifests.append(ContainerManifest(
-                name: string(m.name), isArchive: flag(m.is_archive), signatureName: string(m.signature_name),
+                name: string(m.name), isArchive: flag(m.is_archive), isEvidenceRecord: flag(m.is_evidence_record),
+                signatureName: string(m.signature_name),
                 signature: optionalIndex(m.signature), references: refs,
                 referencesCheck: CheckResult(rawValue: Int(m.references.rawValue)) ?? .notDone,
                 problems: string(m.problems)))

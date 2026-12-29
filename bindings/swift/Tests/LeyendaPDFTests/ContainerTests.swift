@@ -27,6 +27,7 @@ final class ContainerTests: XCTestCase {
         XCTAssertEqual(s.name, "META-INF/signature.p7s")
         XCTAssertEqual(s.format, .cades)
         XCTAssertNil(s.manifest)
+        XCTAssertNil(s.counterSignatureOf)
         XCTAssertEqual(s.covers, [0])
         XCTAssertEqual(s.certificates.first, SigningTests.leaf)
         XCTAssertEqual(s.digestAlgorithm, "SHA-256")

@@ -976,6 +976,7 @@ internal struct AsicSignatureNative
     public int signing_certificate;
     public int references;
     public IntPtr problems;
+    public int counter_signature_of;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -989,6 +990,7 @@ internal struct AsicManifestNative
     public int reference_count;
     public int references;
     public IntPtr problems;
+    public int is_evidence_record;
 }
 
 [StructLayout(LayoutKind.Sequential)]

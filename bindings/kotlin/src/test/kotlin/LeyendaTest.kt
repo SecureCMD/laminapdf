@@ -1202,6 +1202,7 @@ private fun testContainers(ctx: Context) {
     check(c.objects[0].signatureCount == 1 && c.signatures.size == 1, "signature count")
     val s = c.signatures[0]
     check(s.name == "META-INF/signature.p7s" && s.format == ContainerSignatureFormat.CADES && s.manifest == null, "name")
+    check(s.counterSignatureOf == null, "not a counter-signature")
     check(s.covers == listOf(0) && s.certificates[0].contentEquals(signerCertificate), "covers and certificate")
     check(s.digest == CheckResult.PASSED && s.value == CheckResult.PASSED, "checks ${s.problems}")
     check(s.signingCertificate == CheckResult.PASSED && s.references == CheckResult.NOT_DONE, "certificate check")

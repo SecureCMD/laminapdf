@@ -14,6 +14,9 @@ enum class ContainerSignatureFormat {
 
     /** An XML signature, listed but not checked. */
     XADES,
+
+    /** An evidence record (RFC 4998 or RFC 6283), listed but not checked. */
+    EVIDENCE_RECORD,
 }
 
 /** What a signature holds; each level needs the ones before it. */
@@ -46,7 +49,9 @@ class ContainerObject(val name: String, val mimeType: String, val data: ByteArra
  *
  * @property name its file, e.g. "META-INF/signature.p7s"
  * @property manifest the manifest it signs (ASiC-E); null when none
- * @property covers the data objects it covers, by index in [SignatureContainer.objects]
+ * @property counterSignatureOf a counter-signature: the signature whose value it signs (its digest check is over that
+ *   value); null otherwise
+ * @property covers the data objects it covers, by index in [SignatureContainer.objects]; none for a counter-signature
  * @property certificates the certificates it embeds, DER, the signer's first (see [CertificateInfo.of])
  * @property signer the common name of the signer's certificate (the authority's for a token)
  * @property signingTime seconds since 1970 UTC: the signing-time attribute, or a token's time; null when none
@@ -63,6 +68,7 @@ class ContainerSignature(
     val name: String,
     val format: ContainerSignatureFormat,
     val manifest: Int?,
+    val counterSignatureOf: Int?,
     val covers: List<Int>,
     val certificates: List<ByteArray>,
     val signer: String,
@@ -98,6 +104,7 @@ data class ContainerReference(
  * A manifest of an ASiC-E container.
  *
  * @property isArchive an ASiCArchiveManifest
+ * @property isEvidenceRecord an ASiCEvidenceRecordManifest: [signatureName] is an evidence record
  * @property signatureName the file its SigReference names
  * @property signature that file's signature; null when the container lacks it
  * @property referencesCheck each reference names a file of the container with the digest given
@@ -105,6 +112,7 @@ data class ContainerReference(
 data class ContainerManifest(
     val name: String,
     val isArchive: Boolean,
+    val isEvidenceRecord: Boolean,
     val signatureName: String,
     val signature: Int?,
     val references: List<ContainerReference>,
@@ -149,6 +157,7 @@ internal fun readContainer(handle: Long): SignatureContainer {
         val name = string()
         val format = ContainerSignatureFormat.entries.getOrElse(int()) { ContainerSignatureFormat.CADES }
         val manifest = int().takeIf { it >= 0 }
+        val counterSignatureOf = int().takeIf { it >= 0 }
         val signer = string()
         val hasTime = bool()
         val time = long()
@@ -167,13 +176,15 @@ internal fun readContainer(handle: Long): SignatureContainer {
         while (at < blobs.size && blobs[at] != null) certificates.add(blobs[at++]!!)
         ++at
         ContainerSignature(
-            name, format, manifest, covers, certificates, signer, time.takeIf { hasTime }, digestAlgorithm, level,
-            timestampTime.takeIf { timestamped }, timestamp, digest, value, signingCertificate, references, sigProblems,
+            name, format, manifest, counterSignatureOf, covers, certificates, signer, time.takeIf { hasTime },
+            digestAlgorithm, level, timestampTime.takeIf { timestamped }, timestamp, digest, value, signingCertificate,
+            references, sigProblems,
         )
     }
     val manifests = p.list {
         val name = string()
         val isArchive = bool()
+        val isEvidenceRecord = bool()
         val signatureName = string()
         val signature = int().takeIf { it >= 0 }
         val referencesCheck = check()
@@ -186,7 +197,9 @@ internal fun readContainer(handle: Long): SignatureContainer {
             val rootfile = bool()
             ContainerReference(uri, mime, obj, found, rootfile, check())
         }
-        ContainerManifest(name, isArchive, signatureName, signature, refs, referencesCheck, manifestProblems)
+        ContainerManifest(
+            name, isArchive, isEvidenceRecord, signatureName, signature, refs, referencesCheck, manifestProblems,
+        )
     }
     return SignatureContainer(kind, mimeType, objects, signatures, manifests, mainObject, problems)
 }

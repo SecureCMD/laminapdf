@@ -2558,6 +2558,7 @@ JNIEXPORT jobject FN(asicInfo)(JNIEnv* env, jclass cls, jlong h) {
         pack_string(&p, x.name);
         pack_int(&p, x.format);
         pack_int(&p, x.manifest);
+        pack_int(&p, x.counter_signature_of);
         pack_string(&p, x.signer);
         pack_int(&p, x.has_signing_time != 0);
         pack_long(&p, x.signing_time);
@@ -2582,6 +2583,7 @@ JNIEXPORT jobject FN(asicInfo)(JNIEnv* env, jclass cls, jlong h) {
         if (s != LP_OK) break;
         pack_string(&p, m.name);
         pack_int(&p, m.is_archive != 0);
+        pack_int(&p, m.is_evidence_record != 0);
         pack_string(&p, m.signature_name);
         pack_int(&p, m.signature);
         pack_int(&p, m.references);

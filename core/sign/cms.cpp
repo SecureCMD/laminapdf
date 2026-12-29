@@ -668,4 +668,120 @@ Bytes addValidationData(const uint8_t* p, size_t n, const std::vector<Bytes>& ce
     return w.take();
 }
 
+// ---- archive-time-stamp-v3 ----------------------------------------------------------------------------
+
+namespace {
+
+// The parts of a ContentInfo with SignedData that the archive-time-stamp-v3 input names.
+struct RawSignedData {
+    Tlv contentType;  // encapContentInfo.eContentType
+    std::vector<Tlv> certificates, crls, signers;
+};
+
+bool rawSignedData(const uint8_t* p, size_t n, RawSignedData& out) {
+    Tlv ci;
+    if (!der::read(p, p + n, ci) || ci.tag != der::kSequence) return false;
+    const auto top = der::children(ci);
+    std::string type;
+    if (top.size() < 2 || !der::toOid(top[0], type) || type != oid::kSignedData || top[1].tag != der::context(0, true))
+        return false;
+    Tlv sdt;
+    if (!der::read(top[1].v, top[1].ve, sdt) || sdt.tag != der::kSequence) return false;
+    const auto f = der::children(sdt);
+    if (f.size() < 4 || f[2].tag != der::kSequence || f.back().tag != der::kSet) return false;
+    const auto eci = der::children(f[2]);
+    if (eci.empty() || eci[0].tag != der::kOid) return false;
+    out.contentType = eci[0];
+    for (size_t i = 3; i + 1 < f.size(); ++i) {
+        if (f[i].tag == der::context(0, true)) out.certificates = der::children(f[i]);
+        else if (f[i].tag == der::context(1, true)) out.crls = der::children(f[i]);
+    }
+    out.signers = der::children(f.back());
+    return true;
+}
+
+Bytes hashBytes(crypto::Hash::Algorithm a, std::string_view s) {
+    return digest(a, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+}  // namespace
+
+bool atsHashes(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a, AtsHashes& out) {
+    out = AtsHashes();
+    RawSignedData sd;
+    if (!rawSignedData(p, n, sd) || signer >= sd.signers.size()) return false;
+    for (const Tlv& c : sd.certificates) out.certificates.push_back(hashBytes(a, c.encoding()));
+    for (const Tlv& c : sd.crls) out.crls.push_back(hashBytes(a, c.encoding()));
+    for (const Tlv& k : der::children(sd.signers[signer])) {
+        if (k.tag != der::context(1, true)) continue;
+        for (const Tlv& attr : der::children(k)) {
+            const auto af = der::children(attr);
+            if (af.size() != 2 || af[0].tag != der::kOid || af[1].tag != der::kSet) return false;
+            for (const Tlv& v : der::children(af[1])) {
+                std::string both(af[0].encoding());
+                both += v.encoding();
+                out.unsignedAttrValues.push_back(hashBytes(a, both));
+            }
+        }
+    }
+    return true;
+}
+
+Bytes atsHashIndexV3(const AtsHashes& h, crypto::Hash::Algorithm a) {
+    der::Writer w;
+    const size_t m = w.begin(der::kSequence);
+    if (a != crypto::Hash::Sha256) {  // DEFAULT {algorithm id-sha256}
+        const size_t ma = w.begin(der::kSequence);
+        w.oid(hashOid(a));
+        w.end(ma);
+    }
+    for (const auto* list : {&h.certificates, &h.crls, &h.unsignedAttrValues}) {
+        const size_t ml = w.begin(der::kSequence);
+        for (const Bytes& b : *list) w.octets(b.data(), b.size());
+        w.end(ml);
+    }
+    w.end(m);
+    return w.take();
+}
+
+bool parseAtsHashIndexV3(const uint8_t* p, size_t n, crypto::Hash::Algorithm& a, AtsHashes& out) {
+    out = AtsHashes();
+    a = crypto::Hash::Sha256;
+    Tlv t;
+    if (!der::read(p, p + n, t) || t.tag != der::kSequence) return false;
+    auto f = der::children(t);
+    if (f.size() == 4) {
+        const auto alg = der::children(f[0]);
+        std::string o;
+        if (alg.empty() || !der::toOid(alg[0], o)) return false;
+        const auto h = cms::hashOf(o);
+        if (!h) return false;
+        a = *h;
+        f.erase(f.begin());
+    }
+    if (f.size() != 3) return false;
+    std::vector<Bytes>* lists[] = {&out.certificates, &out.crls, &out.unsignedAttrValues};
+    for (size_t i = 0; i < 3; ++i) {
+        if (f[i].tag != der::kSequence) return false;
+        for (const Tlv& o : der::children(f[i])) {
+            std::string_view b;
+            if (!der::toOctets(o, b)) return false;
+            lists[i]->emplace_back(b.begin(), b.end());
+        }
+    }
+    return true;
+}
+
+Bytes atsV3Imprint(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a, const Bytes& contentDigest,
+                   const Bytes& hashIndex) {
+    RawSignedData sd;
+    if (!rawSignedData(p, n, sd) || signer >= sd.signers.size()) return {};
+    std::string input(sd.contentType.encoding());
+    input.append(reinterpret_cast<const char*>(contentDigest.data()), contentDigest.size());
+    for (const Tlv& k : der::children(sd.signers[signer]))
+        if (k.tag != der::context(1, true)) input += k.encoding();
+    input.append(reinterpret_cast<const char*>(hashIndex.data()), hashIndex.size());
+    return hashBytes(a, input);
+}
+
 }  // namespace leyenda::cms

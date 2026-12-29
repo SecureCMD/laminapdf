@@ -2246,7 +2246,7 @@ typedef enum lp_asic_level {     /* what the signature holds; each level needs t
     LP_ASIC_LEVEL_B_T,           /* a signature time-stamp                                               */
     LP_ASIC_LEVEL_B_LT,          /* revocation values                                                    */
     LP_ASIC_LEVEL_B_LTA          /* an archive time-stamp: the attribute, or an archive manifest over it  */
-} lp_asic_level;
+} lp_asic_level;                 /* B-LTA is reported only for a signature that is B-LT as well             */
 
 typedef struct lp_asic_info {
     uint32_t size;
@@ -2374,7 +2374,8 @@ LP_API lp_status lp_asic_create(lp_context* ctx, lp_asic_kind kind, const lp_asi
    (META-INF/signature.p7s) signs the single data object; a container that has a signature takes no other.
    A session can be stored (LP_SIGN_DATA_SESSION) and resumed with lp_asic_sign_session_load, as long as the
    container stays the same. B-T: LP_SIGN_DATA_TIMESTAMP_REQUEST once the value is set, and the reply given to
-   lp_asic_sign_session_set_timestamp. */
+   lp_asic_sign_session_set_timestamp. The entries added are dated with the signing time (now when there is no
+   signing-time attribute). */
 typedef struct lp_asic_sign_session lp_asic_sign_session;
 /* Commitment types (ETSI EN 319 122-1, commitment-type-indication). */
 enum {
@@ -2410,10 +2411,14 @@ LP_API void lp_asic_sign_options_init(lp_asic_sign_options* options);
    container that cannot take the signature. */
 LP_API lp_status lp_asic_sign_prepare(const lp_asic* asic, const lp_asic_sign_options* options,
                                       lp_asic_sign_session** out);
-/* An archive time-stamp (B-LTA, ASiC-E): a new archive manifest (META-INF/ASiCArchiveManifest<N>.xml) lists every
-   file of the container with its digest, and a time-stamp token (META-INF/timestamp<N>.tst) over it is the
-   reply to its LP_SIGN_DATA_TIMESTAMP_REQUEST, given to lp_asic_sign_session_set_timestamp. Adding another later
-   renews it. LP_ERR_UNSUPPORTED for ASiC-S; LP_ERR_ARGUMENT for a container without signatures. */
+/* An archive time-stamp (B-LTA), the reply to its LP_SIGN_DATA_TIMESTAMP_REQUEST given to
+   lp_asic_sign_session_set_timestamp. ASiC-E: a new archive manifest, META-INF/ASiCArchiveManifest.xml, lists every
+   file of the container with its digest, and a time-stamp token (META-INF/timestamp<N>.tst) is over it; an earlier
+   archive manifest of that name moves, unchanged, to META-INF/ASiCArchiveManifest<N>.xml, where the new one lists
+   it. ASiC-S: an archive-time-stamp-v3 attribute (ETSI EN 319 122-1) is added to the signature, its token carrying
+   the ats-hash-index-v3. Adding another later renews it. The signature reaches B-LTA when it is B-LT already
+   (lp_asic_validation_apply first). Entries added are dated now. LP_ERR_ARGUMENT for a container without
+   signatures, or an ASiC-S signature file that is not a CMS signature of one signer. */
 typedef struct lp_asic_timestamp_options {
     size_t size;
     int digest;          /* LP_SIGN_SHA*                                                                    */
@@ -2437,8 +2442,8 @@ LP_API lp_status lp_asic_sign_session_write(const lp_asic_sign_session* session,
 LP_API void lp_asic_sign_session_close(lp_asic_sign_session* session);
 /* Validation data (B-LT) for a container's CAdES signatures, gathered as for a document (lp_validation_*): begin
    lists what the certificates of its signatures and time-stamps need; lp_asic_validation_apply gives a new
-   container where signature 'signature' (lp_asic_signature_get; -1: each CAdES signature that no archive manifest
-   covers) holds every certificate, OCSP response and CRL known in its SignedData. Only that signature file
+   container where signature 'signature' (lp_asic_signature_get; -1: each CAdES signature that is not B-LTA yet)
+   holds every certificate, OCSP response and CRL known in its SignedData. Only that signature file
    changes. LP_ERR_ARGUMENT when it is not such a signature, or when nothing would change. */
 LP_API lp_status lp_asic_validation_begin(const lp_asic* asic, lp_validation** out);
 LP_API lp_status lp_asic_validation_apply(const lp_validation* v, const lp_asic* asic, int signature, lp_asic** out);

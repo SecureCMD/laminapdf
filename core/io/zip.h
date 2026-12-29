@@ -70,9 +70,9 @@ public:
         add(name, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), compress);
     }
     // Adds an entry of an archive read with read(), byte for byte: its local header, stored bytes and data
-    // descriptor as they are, and in the central directory the same name bytes and flags. False when the entry
-    // does not lie within 'data'.
-    bool copy(const uint8_t* data, size_t size, const Entry& e);
+    // descriptor as they are, and in the central directory the same name bytes and flags. With 'rename', only the
+    // name changes (UTF-8, flagged as such when it is not ASCII). False when the entry does not lie within 'data'.
+    bool copy(const uint8_t* data, size_t size, const Entry& e, std::string_view rename = {});
     // The time and date written for entries added from now on (MS-DOS format); 1980-01-01 00:00 by default.
     void setTime(uint16_t dosTime, uint16_t dosDate) {
         time_ = dosTime;

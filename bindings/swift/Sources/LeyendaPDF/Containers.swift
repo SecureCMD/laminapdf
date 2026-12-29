@@ -433,8 +433,8 @@ extension SignatureContainer {
         return ContainerSigningSession(out)
     }
 
-    /// Prepares an archive time-stamp (B-LTA, ASiC-E): a new archive manifest over every file, whose time-stamp
-    /// token is the reply to the session's `timestampRequest`. `.unsupported` for ASiC-S.
+    /// Prepares an archive time-stamp (B-LTA), whose token is the reply to the session's `timestampRequest`:
+    /// ASiC-E, a new archive manifest over every file; ASiC-S, an archive-time-stamp-v3 attribute of the signature.
     public func prepareTimestamp(context: Context, digest: SignatureDigest = .sha256, policy: String? = nil) throws
         -> ContainerSigningSession {
         var o = lp_asic_timestamp_options()

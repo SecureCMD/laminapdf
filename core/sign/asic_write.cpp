@@ -172,12 +172,25 @@ std::string create(Kind kind, const std::vector<NewObject>& objects, int64_t tim
 }
 
 std::string rewrite(const uint8_t* data, size_t size, const std::vector<NewObject>& replaced,
-                    const std::vector<NewObject>& added, std::string& error) {
+                    const std::vector<NewObject>& added, int64_t time, std::string& error,
+                    const std::vector<Rename>& renamed) {
     zip::Archive a;
     if (!zip::read(data, size, a, error)) return {};
     std::vector<bool> used(replaced.size());
     std::set<std::string_view> names;
     for (const zip::Entry& e : a.entries) names.insert(e.name);
+    for (const Rename& r : renamed) {
+        if (!names.erase(r.from) ||
+            std::any_of(replaced.begin(), replaced.end(), [&](const NewObject& o) { return o.name == r.from; })) {
+            error = "the container has no entry " + r.from + " to rename";
+            return {};
+        }
+    }
+    for (const Rename& r : renamed)
+        if (!zip::safeName(r.to) || !names.insert(r.to).second) {
+            error = "the container already has an entry " + r.to;
+            return {};
+        }
     for (const NewObject& o : added)
         if (!zip::safeName(o.name) || !names.insert(o.name).second) {
             error = "the container already has an entry " + o.name;
@@ -188,7 +201,9 @@ std::string rewrite(const uint8_t* data, size_t size, const std::vector<NewObjec
         const auto it =
             std::find_if(replaced.begin(), replaced.end(), [&](const NewObject& o) { return o.name == e.name; });
         if (it == replaced.end()) {
-            if (!w.copy(data, size, e)) {
+            const auto rn =
+                std::find_if(renamed.begin(), renamed.end(), [&](const Rename& r) { return r.from == e.name; });
+            if (!w.copy(data, size, e, rn == renamed.end() ? std::string_view() : std::string_view(rn->to))) {
                 error = "an entry cannot be copied: " + e.name;
                 return {};
             }
@@ -203,7 +218,9 @@ std::string rewrite(const uint8_t* data, size_t size, const std::vector<NewObjec
             error = "the container has no entry " + replaced[i].name;
             return {};
         }
-    w.setTime(0, 0x21);
+    uint16_t dt, dd;
+    dosTimeOf(time, dt, dd);
+    w.setTime(dt, dd);
     for (const NewObject& o : added) w.add(o.name, o.data, true);
     std::string out = w.finish();
     if (out.empty()) error = "the container would be too large";
@@ -292,14 +309,20 @@ bool prepareArchive(const Container& c, crypto::Hash::Algorithm digest, Signatur
         error = "the container has no signature to archive";
         return false;
     }
-    if (!freeNumber(c, "ASiCArchiveManifest", ".xml", "timestamp", ".tst", out.manifestName, out.signatureName)) {
+    std::string unused;
+    out.manifestName = std::string(kMetaInf) + "ASiCArchiveManifest.xml";
+    if (!freeNumber(c, "timestamp", ".tst", "timestamp", ".tst", out.signatureName, unused) ||
+        (c.archive.find(out.manifestName) >= 0 &&
+         !freeNumber(c, "ASiCArchiveManifest", ".xml", "ASiCArchiveManifest", ".xml", out.renamed.to, unused))) {
         error = "the container has no free name for another archive manifest";
         return false;
     }
+    if (!out.renamed.to.empty()) out.renamed.from = out.manifestName;
     std::vector<ManifestRef> refs;
     for (size_t i = 0; i < c.archive.entries.size(); ++i) {
         const zip::Entry& e = c.archive.entries[i];
         if (e.directory() || e.name == "mimetype") continue;
+        const std::string& name = e.name == out.renamed.from ? out.renamed.to : e.name;
         std::string type;
         for (const DataObject& o : c.objects)
             if (o.entry == i) type = o.mimeType;
@@ -308,11 +331,46 @@ bool prepareArchive(const Container& c, crypto::Hash::Algorithm digest, Signatur
             else if (endsWithNoCase(e.name, ".tst")) type = kMimeTimestamp;
             else if (endsWithNoCase(e.name, ".xml")) type = "text/xml";
         }
-        refs.push_back({e.name, type.empty() ? "application/octet-stream" : type, &c.data[i], false});
+        refs.push_back({name, type.empty() ? "application/octet-stream" : type, &c.data[i], false});
     }
     out.manifest = manifestXml(out.signatureName, kMimeTimestamp, refs, digest);
     out.messageDigest =
         cms::digest(digest, reinterpret_cast<const uint8_t*>(out.manifest.data()), out.manifest.size());
+    return true;
+}
+
+bool prepareArchiveV3(const Container& c, crypto::Hash::Algorithm digest, SignatureParts& out, der::Bytes& hashIndex,
+                      std::string& error) {
+    out = SignatureParts();
+    hashIndex.clear();
+    if (c.kind != Kind::Simple) {
+        error = "an archive-time-stamp-v3 is for ASiC-S containers";
+        return false;
+    }
+    const int e = c.archive.find("META-INF/signature.p7s");
+    if (c.objects.size() != 1 || e < 0) {
+        error = "the container has no CAdES signature over a single data object to archive";
+        return false;
+    }
+    const std::string& file = c.data[size_t(e)];
+    const auto* p = reinterpret_cast<const uint8_t*>(file.data());
+    cms::SignedData sd;
+    cms::AtsHashes h;
+    if (!cms::parseSignedData(p, file.size(), sd) || sd.signers.size() != 1 ||
+        !cms::atsHashes(p, file.size(), 0, digest, h)) {
+        error = "the signature is not a CMS signature of one signer";
+        return false;
+    }
+    const std::string& d = c.data[c.objects[0].entry];
+    hashIndex = cms::atsHashIndexV3(h, digest);
+    out.signatureName = c.archive.entries[size_t(e)].name;
+    out.messageDigest = cms::atsV3Imprint(p, file.size(), 0, digest,
+                                          cms::digest(digest, reinterpret_cast<const uint8_t*>(d.data()), d.size()),
+                                          hashIndex);
+    if (out.messageDigest.empty()) {
+        error = "the signature is not a CMS signature of one signer";
+        return false;
+    }
     return true;
 }
 

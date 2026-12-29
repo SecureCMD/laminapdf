@@ -372,10 +372,10 @@ public sealed class SignatureContainer
         });
     }
 
-    /// <summary>Prepares an archive time-stamp (B-LTA, ASiC-E): a new archive manifest over every file, whose token is
-    /// the reply to the session's <see cref="ContainerSigningSession.TimestampRequest"/>.</summary>
-    /// <exception cref="LeyendaException">ASiC-S (<see cref="Status.Unsupported"/>); no signatures
-    /// (<see cref="Status.Argument"/>).</exception>
+    /// <summary>Prepares an archive time-stamp (B-LTA), whose token is the reply to the session's
+    /// <see cref="ContainerSigningSession.TimestampRequest"/>: ASiC-E, a new archive manifest over every file;
+    /// ASiC-S, an archive-time-stamp-v3 attribute of the signature.</summary>
+    /// <exception cref="LeyendaException">No signatures (<see cref="Status.Argument"/>).</exception>
     public unsafe ContainerSigningSession PrepareTimestamp(LeyendaContext context, SignatureDigest digest = SignatureDigest.Sha256,
                                                            string? policy = null)
     {

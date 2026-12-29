@@ -35,6 +35,8 @@ inline constexpr std::string_view kTstInfo = "1.2.840.113549.1.9.16.1.4";
 inline constexpr std::string_view kSpUri = "1.2.840.113549.1.9.16.5.1";
 inline constexpr std::string_view kSignerLocation = "1.2.840.113549.1.9.16.2.17";
 inline constexpr std::string_view kOcspResponseInfo = "1.3.6.1.5.5.7.16.2";  // id-ri-ocsp-response
+inline constexpr std::string_view kArchiveTimestampV3 = "0.4.0.1733.2.4";
+inline constexpr std::string_view kAtsHashIndexV3 = "0.4.0.19122.1.5";
 }  // namespace oid
 
 // A digest algorithm by OID, and the other way round.
@@ -163,5 +165,24 @@ der::Bytes addUnsignedAttribute(const uint8_t* p, size_t n, const Attribute& att
 // and OCSP responses (as id-ri-ocsp-response) to its revocation information. Empty when it cannot be read.
 der::Bytes addValidationData(const uint8_t* p, size_t n, const std::vector<der::Bytes>& certificates,
                              const std::vector<der::Bytes>& crls, const std::vector<der::Bytes>& ocspResponses);
+
+// ---- archive-time-stamp-v3 (ETSI EN 319 122-1 5.5.2, 5.5.3) --------------------------------------------
+
+// The hashes an ats-hash-index-v3 lists: of each certificate and revocation entry of the SignedData, and of each
+// unsigned attribute value of the signer (its type's encoding followed by the value's).
+struct AtsHashes {
+    std::vector<der::Bytes> certificates, crls, unsignedAttrValues;
+};
+// The hashes of signer 'signer' of the ContentInfo 'p' with algorithm 'a'; false when it cannot be read.
+bool atsHashes(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a, AtsHashes& out);
+// The ATSHashIndexV3 value listing 'h', made with algorithm 'a'.
+der::Bytes atsHashIndexV3(const AtsHashes& h, crypto::Hash::Algorithm a);
+// An ATSHashIndexV3 value read; false when it is not one or names an unknown algorithm.
+bool parseAtsHashIndexV3(const uint8_t* p, size_t n, crypto::Hash::Algorithm& a, AtsHashes& out);
+// The message imprint of an archive-time-stamp-v3 of signer 'signer', with algorithm 'a': over the eContentType,
+// 'contentDigest' (the signed content's digest with 'a'), the signer's fields but its unsigned attributes, and
+// 'hashIndex'. Empty when the ContentInfo cannot be read.
+der::Bytes atsV3Imprint(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a,
+                        const der::Bytes& contentDigest, const der::Bytes& hashIndex);
 
 }  // namespace leyenda::cms

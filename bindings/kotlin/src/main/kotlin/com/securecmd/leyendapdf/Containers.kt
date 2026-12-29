@@ -338,8 +338,8 @@ fun Context.prepareContainerSignature(
 }
 
 /**
- * Prepares an archive time-stamp of [container] (B-LTA, ASiC-E): a new archive manifest over every file, whose token
- * is the reply to the session's timestampRequest. [Status.UNSUPPORTED] for ASiC-S.
+ * Prepares an archive time-stamp of [container] (B-LTA), whose token is the reply to the session's timestampRequest:
+ * ASiC-E, a new archive manifest over every file; ASiC-S, an archive-time-stamp-v3 attribute of the signature.
  */
 fun Context.prepareContainerTimestamp(
     container: SignatureContainer,

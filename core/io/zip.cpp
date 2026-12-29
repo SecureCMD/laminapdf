@@ -487,7 +487,7 @@ void Writer::add(std::string_view name, const uint8_t* p, size_t n, bool compres
     put(name, 0, crc, n, n, p, n, time_, date_);
 }
 
-bool Writer::copy(const uint8_t* data, size_t size, const Entry& e) {
+bool Writer::copy(const uint8_t* data, size_t size, const Entry& e, std::string_view rename) {
     if (!data || e.endOffset < e.dataOffset || e.dataOffset < e.headerOffset + kLocalSize ||
         !within(e.headerOffset, e.endOffset - e.headerOffset, size) || !within(e.dataOffset, e.compressedSize, size) ||
         u32(data + e.headerOffset) != kLocalSig)
@@ -496,8 +496,22 @@ bool Writer::copy(const uint8_t* data, size_t size, const Entry& e) {
     const uint16_t nameLen = u16(l + 26);
     if (kLocalSize + uint64_t(nameLen) > e.dataOffset - e.headerOffset) return false;
     const uint64_t n = e.endOffset - e.headerOffset;
-    if (e.compressedSize >= k32 || e.size >= k32 || out_.size() + n >= k32 || written_.size() >= k16) {
+    if (e.compressedSize >= k32 || e.size >= k32 || out_.size() + n + rename.size() >= k32 || written_.size() >= k16 ||
+        rename.size() >= k16) {
         overflow_ = true;
+        return true;
+    }
+    if (!rename.empty()) {
+        // the same entry under another name: the header's fixed part with the new name length, then the rest
+        written_.push_back({std::string(rename), uint16_t(e.flags | nameFlags(rename)), u16(l + 4), e.method,
+                            e.dosTime, e.dosDate, e.crc, e.compressedSize, e.size, out_.size()});
+        out_.append(reinterpret_cast<const char*>(l), 6);
+        put16(out_, uint16_t(u16(l + 6) | nameFlags(rename)));
+        out_.append(reinterpret_cast<const char*>(l + 8), 18);
+        put16(out_, uint16_t(rename.size()));
+        out_.append(reinterpret_cast<const char*>(l + 28), 2);
+        out_.append(rename);
+        out_.append(reinterpret_cast<const char*>(l + kLocalSize + nameLen), size_t(n - kLocalSize - nameLen));
         return true;
     }
     // the local header, data and data descriptor as they are; the central directory with the same name bytes,

@@ -28,7 +28,8 @@ struct lp_asic {
 
 // A signature or archive time-stamp being added to a container.
 struct lp_asic_sign_session {
-    bool archive = false;  // an archive time-stamp: its "signature" is the token
+    enum Mode : uint8_t { Signature, Archive, ArchiveV3 };
+    Mode mode = Signature;  // Archive: a new archive manifest; ArchiveV3: an archive-time-stamp-v3 attribute (ASiC-S)
     crypto::Hash::Algorithm digest = crypto::Hash::Sha256;
     cms::KeyType key = cms::KeyType::Rsa;
     uint64_t containerSize = 0;  // the container prepared: its size and SHA-256
@@ -43,6 +44,10 @@ struct lp_asic_sign_session {
     der::Bytes signature;        // the CMS or the token, once set
     std::string tsaPolicy;
     der::Bytes nonce;
+    int64_t entryTime = 0;       // the date of the entries added
+    asic::Rename renamed;        // an archive manifest moved aside
+    der::Bytes hashIndex;        // ArchiveV3: the ats-hash-index-v3 value
+    bool timestampOnly() const { return mode != Signature; }
 };
 
 namespace {
@@ -229,7 +234,7 @@ lp_status lp_asic_manifest_reference(const lp_asic* a, int i, int k, lp_asic_ref
 
 namespace {
 
-constexpr char kAsicSessionMagic[8] = {'L', 'P', 'A', 'S', 'I', 'C', 1, '\n'};
+constexpr char kAsicSessionMagic[8] = {'L', 'P', 'A', 'S', 'I', 'C', 2, '\n'};
 constexpr size_t kMaxSessionPart = size_t(64) << 20;
 
 der::Bytes sha256Of(const std::string& b) {
@@ -292,7 +297,7 @@ struct Reader {
 
 std::string serialise(const lp_asic_sign_session& s) {
     std::string o(kAsicSessionMagic, sizeof kAsicSessionMagic);
-    o += char(s.archive);
+    o += char(s.mode);
     o += char(s.digest);
     o += char(s.key);
     putU64(o, s.containerSize);
@@ -308,6 +313,10 @@ std::string serialise(const lp_asic_sign_session& s) {
     putBlob(o, s.signature);
     putBlob(o, s.tsaPolicy);
     putBlob(o, s.nonce);
+    putU64(o, uint64_t(s.entryTime));
+    putBlob(o, s.renamed.from);
+    putBlob(o, s.renamed.to);
+    putBlob(o, s.hashIndex);
     return o;
 }
 
@@ -322,10 +331,19 @@ bool consistent(const lp_asic_sign_session& s) {
         return false;
     if (s.manifestName.empty() != s.manifest.empty() || (!s.manifestName.empty() && !metaName(s.manifestName)))
         return false;
+    if (s.entryTime < 0 || s.renamed.from.empty() != s.renamed.to.empty() ||
+        (!s.renamed.from.empty() && (s.mode != lp_asic_sign_session::Archive || !metaName(s.renamed.from) ||
+                                     !metaName(s.renamed.to))))
+        return false;
+    if (s.mode == lp_asic_sign_session::ArchiveV3)
+        return s.manifest.empty() && !s.hashIndex.empty() && s.hashIndex.size() < kMaxSessionPart &&
+               s.signedAttrs.empty() && s.certificate.empty();
+    if (!s.hashIndex.empty()) return false;
     if (!s.manifest.empty() &&
         digestOf(s.digest, der::Bytes(s.manifest.begin(), s.manifest.end())) != s.messageDigest)
         return false;
-    if (s.archive) return !s.manifest.empty() && s.signedAttrs.empty() && s.certificate.empty();
+    if (s.mode == lp_asic_sign_session::Archive)
+        return !s.manifest.empty() && s.signedAttrs.empty() && s.certificate.empty();
     return !s.signedAttrs.empty() && x509::parseCertificate(s.certificate.data(), s.certificate.size());
 }
 
@@ -335,7 +353,7 @@ bool timestampRequest(const lp_asic_sign_session& s, tsp::Request& r) {
     r.policy = s.tsaPolicy;
     r.nonce = s.nonce;
     r.certReq = true;
-    if (s.archive) {
+    if (s.timestampOnly()) {
         r.imprint = s.messageDigest;
         return true;
     }
@@ -460,7 +478,8 @@ lp_status lp_asic_sign_prepare(const lp_asic* a, const lp_asic_sign_options* o, 
         ai.messageDigest = s->messageDigest;
         ai.signerCertificate = s->certificate;
         if (cms::SignaturePolicy pol; capi::signPolicy(o->policy, pol)) ai.policy = pol;
-        if (o->time >= 0) ai.signingTime = o->time ? o->time : int64_t(std::time(nullptr));
+        s->entryTime = o->time > 0 ? o->time : int64_t(std::time(nullptr));
+        if (o->time >= 0) ai.signingTime = s->entryTime;
         ai.commitmentType = std::string(commitmentOid(o->commitment));
         ai.signerCountry = o->country ? o->country : "";
         ai.signerLocality = o->locality ? o->locality : "";
@@ -484,15 +503,21 @@ lp_status lp_asic_timestamp_prepare(const lp_asic* a, const lp_asic_timestamp_op
     if (!capi::signDigestOf(o->digest, alg)) return fail(LP_ERR_ARGUMENT, "unknown digest");
     if (o->policy && (std::strlen(o->policy) > 256 || !capi::validOid(o->policy)))
         return fail(LP_ERR_ARGUMENT, "the time-stamp policy is not an OID");
-    if (a->c.kind != asic::Kind::Extended)
-        return fail(LP_ERR_UNSUPPORTED, "archive manifests are for ASiC-E containers");
     return guarded([&] {
         auto s = std::make_unique<lp_asic_sign_session>();
-        s->archive = true;
         s->digest = alg;
         asic::SignatureParts parts;
         std::string error;
-        if (!asic::prepareArchive(a->c, alg, parts, error)) return fail(LP_ERR_ARGUMENT, error.c_str());
+        if (a->c.kind == asic::Kind::Extended) {
+            s->mode = lp_asic_sign_session::Archive;
+            if (!asic::prepareArchive(a->c, alg, parts, error)) return fail(LP_ERR_ARGUMENT, error.c_str());
+        } else {
+            s->mode = lp_asic_sign_session::ArchiveV3;
+            if (!asic::prepareArchiveV3(a->c, alg, parts, s->hashIndex, error))
+                return fail(LP_ERR_ARGUMENT, error.c_str());
+        }
+        s->renamed = std::move(parts.renamed);
+        s->entryTime = int64_t(std::time(nullptr));
         s->manifestName = std::move(parts.manifestName);
         s->manifest = std::move(parts.manifest);
         s->signatureName = std::move(parts.signatureName);
@@ -512,7 +537,7 @@ int64_t lp_asic_sign_session_data(const lp_asic_sign_session* s, int what, void*
         der::Bytes b;
         std::string text;
         bool isText = false;
-        if (s->archive &&
+        if (s->timestampOnly() &&
             (what == LP_SIGN_DATA_ATTRIBUTES || what == LP_SIGN_DATA_DIGEST || what == LP_SIGN_DATA_DIGEST_INFO))
             return -1;  // nothing to sign
         switch (what) {
@@ -557,11 +582,12 @@ lp_status lp_asic_sign_session_load(const void* data, size_t size, lp_asic_sign_
         return fail(LP_ERR_FORMAT, "not a container signing session");
     return guarded([&] {
         auto s = std::make_unique<lp_asic_sign_session>();
-        const uint8_t archive = p[sizeof kAsicSessionMagic], dg = p[sizeof kAsicSessionMagic + 1],
+        const uint8_t mode = p[sizeof kAsicSessionMagic], dg = p[sizeof kAsicSessionMagic + 1],
                       key = p[sizeof kAsicSessionMagic + 2];
-        if (archive > 1 || dg < crypto::Hash::Sha256 || dg > crypto::Hash::Sha512 || key > uint8_t(cms::KeyType::Ecdsa))
+        if (mode > lp_asic_sign_session::ArchiveV3 || dg < crypto::Hash::Sha256 || dg > crypto::Hash::Sha512 ||
+            key > uint8_t(cms::KeyType::Ecdsa))
             return fail(LP_ERR_FORMAT, "not a container signing session");
-        s->archive = archive != 0;
+        s->mode = lp_asic_sign_session::Mode(mode);
         s->digest = crypto::Hash::Algorithm(dg);
         s->key = cms::KeyType(key);
         Reader r{p + sizeof kAsicSessionMagic + 3, p + size};
@@ -582,6 +608,10 @@ lp_status lp_asic_sign_session_load(const void* data, size_t size, lp_asic_sign_
         r.blob(s->signature);
         r.blob(s->tsaPolicy);
         r.blob(s->nonce);
+        s->entryTime = int64_t(r.u64());
+        r.blob(s->renamed.from);
+        r.blob(s->renamed.to);
+        r.blob(s->hashIndex);
         if (!r.ok || r.p != r.e || !consistent(*s))
             return fail(LP_ERR_FORMAT, "not a container signing session, or a damaged one");
         *out = s.release();
@@ -593,7 +623,7 @@ lp_status lp_asic_sign_session_set_signature(lp_asic_sign_session* s, const void
                                              uint32_t flags) {
     if (!s || !signature || !size || size > 65536 || (flags & ~uint32_t(LP_SIGN_ECDSA_RAW)))
         return fail(LP_ERR_ARGUMENT, "null argument, no signature, or unknown flags");
-    if (s->archive)
+    if (s->timestampOnly())
         return fail(LP_ERR_ARGUMENT, "an archive time-stamp is set with lp_asic_sign_session_set_timestamp");
     return guarded([&] {
         der::Bytes cmsBytes;
@@ -613,8 +643,14 @@ lp_status lp_asic_sign_session_set_timestamp(lp_asic_sign_session* s, const void
         if (!timestampRequest(*s, req)) return fail(LP_ERR_ARGUMENT, "no signature value set yet");
         der::Bytes token;
         if (lp_status st = capi::timestampToken(reply, size, req, token); st != LP_OK) return st;
-        if (s->archive) {
+        if (s->timestampOnly()) {
             if (!s->signature.empty()) return fail(LP_ERR_ARGUMENT, "the archive time-stamp is already set");
+            if (s->mode == lp_asic_sign_session::ArchiveV3) {
+                // the token carries the hash index its imprint covers
+                const cms::Attribute index{std::string(cms::oid::kAtsHashIndexV3), {s->hashIndex}};
+                token = cms::addUnsignedAttribute(token.data(), token.size(), index);
+                if (token.empty()) return fail(LP_ERR_FORMAT, "the time-stamp token cannot be extended");
+            }
             s->signature = std::move(token);
             return LP_OK;
         }
@@ -629,16 +665,30 @@ lp_status lp_asic_sign_session_write(const lp_asic_sign_session* s, const lp_asi
     if (out) *out = nullptr;
     if (!s || !a || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (s->signature.empty())
-        return fail(LP_ERR_ARGUMENT, s->archive ? "no time-stamp set" : "no signature value set");
+        return fail(LP_ERR_ARGUMENT, s->timestampOnly() ? "no time-stamp set" : "no signature value set");
     return guarded([&] {
         if (a->bytes.size() != s->containerSize || sha256Of(a->bytes) != s->containerDigest)
             return fail(LP_ERR_ARGUMENT, "the container is not the one prepared");
-        std::vector<asic::NewObject> added;
-        if (!s->manifest.empty()) added.push_back({s->manifestName, s->manifest});
-        added.push_back({s->signatureName, std::string(s->signature.begin(), s->signature.end())});
-        std::string error;
-        std::string bytes =
-            asic::rewrite(reinterpret_cast<const uint8_t*>(a->bytes.data()), a->bytes.size(), {}, added, error);
+        const auto* data = reinterpret_cast<const uint8_t*>(a->bytes.data());
+        std::string error, bytes;
+        if (s->mode == lp_asic_sign_session::ArchiveV3) {
+            const int e = a->c.archive.find(s->signatureName);
+            if (e < 0) return fail(LP_ERR_ARGUMENT, "the container has no such signature");
+            const std::string& file = a->c.data[size_t(e)];
+            const der::Bytes b =
+                cms::addUnsignedAttribute(reinterpret_cast<const uint8_t*>(file.data()), file.size(),
+                                          cms::Attribute{std::string(cms::oid::kArchiveTimestampV3), {s->signature}});
+            if (b.empty()) return fail(LP_ERR_FORMAT, "the signature cannot be read");
+            bytes = asic::rewrite(data, a->bytes.size(), {{s->signatureName, std::string(b.begin(), b.end())}}, {},
+                                  s->entryTime, error);
+        } else {
+            std::vector<asic::NewObject> added;
+            if (!s->manifest.empty()) added.push_back({s->manifestName, s->manifest});
+            added.push_back({s->signatureName, std::string(s->signature.begin(), s->signature.end())});
+            std::vector<asic::Rename> renamed;
+            if (!s->renamed.from.empty()) renamed.push_back(s->renamed);
+            bytes = asic::rewrite(data, a->bytes.size(), {}, added, s->entryTime, error, renamed);
+        }
         if (bytes.empty()) return fail(LP_ERR_ARGUMENT, error.c_str());
         return opened(std::move(bytes), out);
     });
@@ -681,7 +731,8 @@ void gather(const std::string& file, std::vector<der::Bytes>& certs, std::vector
 // The signatures validation data goes to: CAdES signatures, not counter-signatures, that no archive manifest covers.
 bool augmentable(const asic::Container& c, size_t g) {
     const asic::Signature& s = c.signatures[g];
-    if (s.format != asic::Format::Cades || s.counterSignatureOf >= 0) return false;
+    if (s.format != asic::Format::Cades || s.counterSignatureOf >= 0 || s.level == asic::Level::BaselineLTA)
+        return false;
     for (const asic::Manifest& m : c.manifests)
         if (m.archive)
             for (const asic::Reference& r : m.refs)
@@ -734,7 +785,7 @@ lp_status lp_asic_validation_apply(const lp_validation* v, const lp_asic* a, int
         if (replaced.empty()) return fail(LP_ERR_ARGUMENT, "nothing to add to the signatures");
         std::string error;
         std::string bytes =
-            asic::rewrite(reinterpret_cast<const uint8_t*>(a->bytes.data()), a->bytes.size(), replaced, {}, error);
+            asic::rewrite(reinterpret_cast<const uint8_t*>(a->bytes.data()), a->bytes.size(), replaced, {}, 0, error);
         if (bytes.empty()) return fail(LP_ERR_ARGUMENT, error.c_str());
         return opened(std::move(bytes), out);
     });

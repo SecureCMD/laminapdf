@@ -1070,9 +1070,9 @@ private:
     LEYENDA_NOINLINE void disc(Pt c, float r) {
         if (!pen_ && (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_)) return;
         Pt q[64];
-        int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
+        int n = std::clamp(int(r * 1.5f) + 4, 8, 64);
         // The polygon's vertices pushed out so that it covers the disc's area, pi r^2 (an inscribed n-gon covers
-        // n/2 sin(2 pi / n) r^2: a diamond 36% less): small dots are mostly what they cover.
+        // n/2 sin(2 pi / n) r^2: an octagon 10% less): small dots are mostly what they cover.
         static const auto kAreaFix = [] {
             std::array<float, 65> f{};
             for (int k = 3; k <= 64; ++k) f[size_t(k)] = float(std::sqrt(3.14159265358979 / (k / 2.0 * std::sin(6.28318530717959 / k))));
@@ -1147,7 +1147,7 @@ private:
         if (!pen_ && (e.y + hw <= Y0_ || e.y - hw >= Y1_ || e.x + hw <= 0 || e.x - hw >= W_)) return;
         if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
         Pt f[34];  // round: half disc beyond the end
-        int segs = std::clamp(int(2.5f * std::sqrt(hw)), 2, 32);  // hw 1.5: 3, 4: 5, 16: 10
+        int segs = std::clamp(int(2.5f * std::sqrt(hw)), 4, 32);  // hw 4: 5, 16: 10
         // The vertices between the two ends pushed out to R so that the fan covers the half disc's area,
         // pi/2 hw^2, as disc() does (the ends stay on the stroke's edges): with s = sin(pi / segs), the fan
         // covers s/2 (2 hw R + (segs - 2) R^2).

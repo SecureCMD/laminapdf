@@ -33,6 +33,19 @@ struct AreaTap {
     uint16_t sum;
 };
 
+// An axial (type 2) or radial (type 3) shading as the rasterizer samples it at device points.
+struct Gradient {
+    double ia, ib, ic, id, ie, ifn;  // device -> shading space
+    float bbox[4];
+    float c[6];                      // axial x0 y0 x1 y1 | radial x0 y0 r0 x1 y1 r1
+    float dx, dy, il2;               // axial: the axis and the inverse of its squared length
+    float ra;                        // radial: dc.dc - dr^2
+    const uint32_t* lut;             // 512 colours over t in [0, 1]
+    uint32_t bg;                     // the colour where the shading does not extend
+    int type;
+    bool hasBBox, extend0, extend1;
+};
+
 struct Kernels {
     // Constant alpha a over n pixels of an opaque destination.
     void (*spanOpaque)(uint32_t* p, int n, uint32_t c, float a);
@@ -57,6 +70,9 @@ struct Kernels {
     // (w0 + w1 + w2 <= 256), the four channels.
     void (*areaRow)(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uint16_t* c, uint32_t w0,
                     uint32_t w1, uint32_t w2);
+    // n pixels of a device row at y: o[i] = the colour of g at (x0 + i + 0.5, y), as gradPoint gives it (0 outside
+    // its BBox).
+    void (*gradRow)(uint32_t* o, int x0, int n, float y, const Gradient& g);
 };
 
 // The build of a level (null when this binary has none for it), the portable one, and the one to use: the

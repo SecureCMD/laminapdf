@@ -4540,6 +4540,62 @@ TEST_CASE("render kernels: an opaque image row gives what the general row gives,
     }
 }
 
+TEST_CASE("render kernels: axial and radial rows give what the portable row gives, on every CPU level") {
+    // Random gradients under random device transforms: axial, radial (circles apart, nested, touching, and the
+    // degenerate case where dc.dc = dr^2), with and without a BBox and each extension. Rows of odd lengths at odd
+    // starts cover the tails; every build this CPU runs must match the portable row byte for byte.
+    uint32_t seed = 4242;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    auto uni = [&](float lo, float hi) { return lo + (hi - lo) * float(rnd() % 65536) / 65535.f; };
+    std::vector<uint32_t> lut(512);
+    for (size_t i = 0; i < lut.size(); ++i) lut[i] = uint32_t(i * 0x010203u) & 0xffffffu;
+    int checked = 0, painted = 0, background = 0;
+    for (int trial = 0; trial < 600; ++trial) {
+        rk::Gradient g{};
+        g.type = trial % 3 == 0 ? 2 : 3;
+        const double sc = uni(0.05f, 3.f), rot = uni(0.f, 6.28f);
+        g.ia = sc * std::cos(rot); g.ib = sc * std::sin(rot);
+        g.ic = -sc * std::sin(rot) * uni(0.5f, 1.5f); g.id = sc * std::cos(rot);
+        g.ie = uni(-300.f, 300.f); g.ifn = uni(-300.f, 300.f);
+        for (float& c : g.c) c = uni(-200.f, 200.f);
+        if (g.type == 2) {
+            g.dx = g.c[2] - g.c[0]; g.dy = g.c[3] - g.c[1];
+            g.il2 = 1.f / (g.dx * g.dx + g.dy * g.dy);
+        } else {
+            g.c[2] = uni(0.f, 80.f); g.c[5] = uni(0.f, 200.f);
+            switch (trial % 4) {
+                case 1: g.c[3] = g.c[0] + uni(-5.f, 5.f); g.c[4] = g.c[1] + uni(-5.f, 5.f); break;  // nested
+                case 2: g.c[3] = g.c[0]; g.c[4] = g.c[1]; break;                                   // concentric
+                case 3: g.c[3] = g.c[0] + (g.c[5] - g.c[2]); g.c[4] = g.c[1]; break;               // dc.dc = dr^2
+                default: break;
+            }
+            const float dcx = g.c[3] - g.c[0], dcy = g.c[4] - g.c[1], dr = g.c[5] - g.c[2];
+            g.ra = dcx * dcx + dcy * dcy - dr * dr;
+        }
+        g.hasBBox = trial % 5 == 1;
+        g.bbox[0] = uni(-200.f, 0.f); g.bbox[1] = uni(-200.f, 0.f); g.bbox[2] = uni(0.f, 200.f); g.bbox[3] = uni(0.f, 200.f);
+        g.extend0 = (trial / 2) % 2 == 0; g.extend1 = (trial / 4) % 2 == 0;
+        g.lut = lut.data();
+        g.bg = 0xff00ff00u;
+        const int x0 = int(rnd() % 600) - 300, n = 1 + int(rnd() % 203);
+        const float y = float(int(rnd() % 600) - 300) + 0.5f;
+        std::vector<uint32_t> want(static_cast<size_t>(n));
+        rk::portable().gradRow(want.data(), x0, n, y, g);
+        for (uint32_t c : want) painted += (c >> 24) && c != g.bg, background += c == g.bg;
+        for (int l = cpu::kScalar; l <= cpu::kTop; ++l) {
+            const rk::Kernels* k = l == cpu::kScalar ? &rk::portable() : rk::kernels(cpu::Level(l));
+            if (!k || !cpu::supports(cpu::Level(l))) continue;
+            std::vector<uint32_t> got(size_t(n), 1u);
+            k->gradRow(got.data(), x0, n, y, g);
+            CHECK(got == want);
+            ++checked;
+        }
+    }
+    CHECK(checked >= 600);
+    CHECK(painted > 10000);  // the trials reach the colours, the background and the outside alike
+    CHECK(background > 1000);
+}
+
 TEST_CASE("render: grey images of 1, 2 and 4 bits a sample, rows not ending on a byte") {
     // One row of 5 samples at each depth: codes 0, max, 1, max - 1, 0 (Decode as default). Each sample is drawn
     // 20 px wide; its centre shows its grey.

@@ -6,6 +6,11 @@
 // build must give its bytes.
 #include "raster/rkernels.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <utility>
+
 #include <cstring>
 
 #if defined(LEYENDA_CPU_X86)
@@ -355,7 +360,96 @@ void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uin
     areaRowTail(p, x, n, a, b, c, w0, w1, w2);
 }
 
-const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow};
+// gradPoint eight pixels at a time: the same operations in the same order (no fused multiply-add, as in the
+// portable build), each branch a lane mask. The colours are looked up one by one.
+#define CMPLT(a, b) _mm256_cmp_ps(a, b, _CMP_LT_OQ)
+#define CMPGT(a, b) _mm256_cmp_ps(a, b, _CMP_GT_OQ)
+// m ? a : b, lane by lane.
+inline __m256 gradSel(__m256 m, __m256 a, __m256 b) { return _mm256_blendv_ps(b, a, m); }
+// The lanes where gradPoint's ok(u) holds: not r0 + u * dr < 0, nor u < 0 unextended, nor u > 1 unextended.
+inline __m256 gradOk(__m256 u, __m256 vr0, __m256 vdr, __m256 no0, __m256 no1) {
+    const __m256 zero = _mm256_set1_ps(0.f), one = _mm256_set1_ps(1.f);
+    __m256 bad = CMPLT(_mm256_add_ps(vr0, _mm256_mul_ps(u, vdr)), zero);
+    bad = _mm256_or_ps(bad, _mm256_and_ps(CMPLT(u, zero), no0));
+    bad = _mm256_or_ps(bad, _mm256_and_ps(CMPGT(u, one), no1));
+    return _mm256_xor_ps(bad, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
+}
+
+void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+    const double cy = g.ic * y, dy = g.id * y;  // gradPoint's g.ic * y and g.id * y, the same for the row
+    const __m256d ia = _mm256_set1_pd(g.ia), ib = _mm256_set1_pd(g.ib), ie = _mm256_set1_pd(g.ie), ifn = _mm256_set1_pd(g.ifn);
+    const __m256d vcy = _mm256_set1_pd(cy), vdy = _mm256_set1_pd(dy);
+    const __m256 zero = _mm256_set1_ps(0.f), one = _mm256_set1_ps(1.f), half = _mm256_set1_ps(0.5f);
+    const __m256 no0 = _mm256_castsi256_ps(_mm256_set1_epi32(g.extend0 ? 0 : -1));
+    const __m256 no1 = _mm256_castsi256_ps(_mm256_set1_epi32(g.extend1 ? 0 : -1));
+    const __m256 box = _mm256_castsi256_ps(_mm256_set1_epi32(g.hasBBox ? -1 : 0));
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 bx0 = _mm256_set1_ps(g.bbox[0]), by0 = _mm256_set1_ps(g.bbox[1]), bx1 = _mm256_set1_ps(g.bbox[2]),
+                 by1 = _mm256_set1_ps(g.bbox[3]);
+    const __m256i iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const float rx0 = g.c[0], ry0 = g.c[1], r0 = g.c[2];
+    const float dcx = g.c[3] - rx0, dcy = g.c[4] - ry0, dr = g.c[5] - r0;
+    const bool linear = std::fabs(g.ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f);
+    const __m256 vr0 = _mm256_set1_ps(r0), vdr = _mm256_set1_ps(dr), vra = _mm256_set1_ps(g.ra);
+    alignas(32) float tv[8];
+    alignas(32) uint32_t outside[8], back[8];
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xf = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x0 + i), iota)), half);
+        const __m256d xl = _mm256_cvtps_pd(_mm256_castps256_ps128(xf)), xh = _mm256_cvtps_pd(_mm256_extractf128_ps(xf, 1));
+        const __m256 sx = _mm256_set_m128(_mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ia, xh), vcy), ie)),
+                                          _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ia, xl), vcy), ie)));
+        const __m256 sy = _mm256_set_m128(_mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ib, xh), vdy), ifn)),
+                                          _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ib, xl), vdy), ifn)));
+        __m256 out = _mm256_or_ps(_mm256_or_ps(CMPLT(sx, bx0), CMPGT(sx, bx1)),
+                               _mm256_or_ps(CMPLT(sy, by0), CMPGT(sy, by1)));
+        out = _mm256_and_ps(out, box);
+        __m256 t, bg;
+        if (g.type == 2) {
+            const __m256 ax = _mm256_sub_ps(sx, _mm256_set1_ps(g.c[0])), ay = _mm256_sub_ps(sy, _mm256_set1_ps(g.c[1]));
+            t = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(ax, _mm256_set1_ps(g.dx)), _mm256_mul_ps(ay, _mm256_set1_ps(g.dy))),
+                           _mm256_set1_ps(g.il2));
+            const __m256 lt = CMPLT(t, zero);
+            bg = _mm256_and_ps(lt, no0);
+            t = gradSel(lt, zero, t);
+            const __m256 gt = CMPGT(t, one);
+            bg = _mm256_or_ps(bg, _mm256_and_ps(gt, no1));
+            t = gradSel(gt, one, t);
+        } else {
+            const __m256 px = _mm256_sub_ps(sx, _mm256_set1_ps(rx0)), py = _mm256_sub_ps(sy, _mm256_set1_ps(ry0));
+            const __m256 b = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, _mm256_set1_ps(dcx)), _mm256_mul_ps(py, _mm256_set1_ps(dcy))),
+                                        _mm256_mul_ps(vr0, vdr));
+            const __m256 cc = _mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(px, px), _mm256_mul_ps(py, py)), _mm256_mul_ps(vr0, vr0));
+            if (linear) {
+                bg = CMPLT(_mm256_and_ps(b, absMask), _mm256_set1_ps(1e-12f));
+                t = _mm256_div_ps(cc, _mm256_mul_ps(_mm256_set1_ps(2.f), b));
+                bg = _mm256_or_ps(bg, _mm256_andnot_ps(gradOk(t, vr0, vdr, no0, no1), _mm256_castsi256_ps(_mm256_set1_epi32(-1))));
+            } else {
+                const __m256 disc = _mm256_sub_ps(_mm256_mul_ps(b, b), _mm256_mul_ps(vra, cc));
+                bg = CMPLT(disc, zero);
+                const __m256 sq = _mm256_sqrt_ps(disc);
+                const __m256 t1 = _mm256_div_ps(_mm256_add_ps(b, sq), vra), t2 = _mm256_div_ps(_mm256_sub_ps(b, sq), vra);
+                const __m256 sw = CMPLT(t1, t2);  // larger first
+                const __m256 hi = gradSel(sw, t2, t1), lo = gradSel(sw, t1, t2);
+                const __m256 ok1 = gradOk(hi, vr0, vdr, no0, no1), ok2 = gradOk(lo, vr0, vdr, no0, no1);
+                t = gradSel(ok1, hi, lo);
+                bg = _mm256_or_ps(bg, _mm256_andnot_ps(_mm256_or_ps(ok1, ok2), _mm256_castsi256_ps(_mm256_set1_epi32(-1))));
+            }
+            const __m256 lt = CMPLT(t, zero), gt = CMPLT(one, t);  // std::clamp(t, 0, 1)
+            t = gradSel(lt, zero, gradSel(gt, one, t));
+        }
+        _mm256_store_ps(tv, t);
+        _mm256_store_ps(reinterpret_cast<float*>(outside), out);
+        _mm256_store_ps(reinterpret_cast<float*>(back), bg);
+        for (int k = 0; k < 8; ++k)
+            o[i + k] = outside[k] ? 0 : back[k] ? g.bg : g.lut[lutIndex(tv[k])] | 0xff000000u;
+    }
+    gradRowTail(o, x0, i, n, y, g);
+}
+#undef CMPLT
+#undef CMPGT
+
+const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow};
 
 }  // namespace
 #if defined(__clang__)

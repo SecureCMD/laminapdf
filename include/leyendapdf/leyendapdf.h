@@ -2217,6 +2217,136 @@ LP_API void lp_certificate_close(lp_certificate* cert);
 LP_API void lp_certificate_info_init(lp_certificate_info* info);
 LP_API lp_status lp_certificate_get_info(const lp_certificate* cert, lp_certificate_info* out);
 
+/* ---- signature containers (ASiC) -------------------------------------------------------------------- */
+
+/* Associated signature containers (ETSI EN 319 162-1): a ZIP file with data objects and signatures over them.
+   ASiC-S signs one data object with a CAdES signature (META-INF/signature.p7s), a time-stamp token
+   (META-INF/timestamp.tst) or XAdES (META-INF/signatures.xml); ASiC-E signs manifests (META-INF/ASiCManifest*.xml)
+   that list data objects with their digests, each with a CAdES signature or a time-stamp token. Each CAdES
+   signature, counter-signature and token is checked over what it signs, like lp_signature (not whether its
+   certificate is trusted, in force or revoked); XAdES signatures and evidence records (META-INF/evidencerecord*)
+   are listed, not checked. Legacy BDOC containers read as ASiC-E. A container owns its data: strings are UTF-8
+   and live as long as it does, and it may be read from any number of threads at once. */
+typedef struct lp_asic lp_asic;
+
+typedef enum lp_asic_kind { LP_ASIC_S = 0, LP_ASIC_E } lp_asic_kind;
+
+typedef enum lp_asic_format {
+    LP_ASIC_CADES = 0,           /* a CMS signature file (.p7s)                                          */
+    LP_ASIC_TIMESTAMP,           /* a time-stamp token file (.tst)                                       */
+    LP_ASIC_XADES,               /* an XML signature (not checked)                                       */
+    LP_ASIC_EVIDENCE_RECORD      /* an evidence record, RFC 4998 or RFC 6283 (not checked)               */
+} lp_asic_format;
+
+typedef enum lp_asic_level {     /* what the signature holds; each level needs the ones before it         */
+    LP_ASIC_LEVEL_NONE = 0,      /* no signing-certificate attribute, or not CAdES                       */
+    LP_ASIC_LEVEL_B_B,           /* signed attributes with the signing certificate                       */
+    LP_ASIC_LEVEL_B_T,           /* a signature time-stamp                                               */
+    LP_ASIC_LEVEL_B_LT,          /* revocation values                                                    */
+    LP_ASIC_LEVEL_B_LTA          /* an archive time-stamp: the attribute, or an archive manifest over it  */
+} lp_asic_level;
+
+typedef struct lp_asic_info {
+    uint32_t size;
+    lp_asic_kind kind;
+    const char* mime_type;       /* the mimetype entry; "" without one                                    */
+    int object_count;
+    int signature_count;
+    int manifest_count;
+    int main_object;             /* as lp_asic_main_object                                                */
+    const char* problems;        /* what does not conform in the container itself, "; " between them;     */
+                                 /* "" when nothing                                                       */
+} lp_asic_info;
+
+typedef struct lp_asic_object {
+    uint32_t size;
+    const char* name;            /* its path in the container                                             */
+    uint64_t length;             /* bytes                                                                 */
+    const char* mime_type;       /* as a manifest gives it, else from the name's extension; "" if unknown */
+    int signature_count;         /* signatures that cover it                                              */
+} lp_asic_object;
+
+typedef struct lp_asic_signature {
+    uint32_t size;
+    const char* name;            /* its file, e.g. "META-INF/signature.p7s"                               */
+    lp_asic_format format;
+    int manifest;                /* the manifest it signs (ASiC-E); -1 when none                          */
+    int cover_count;             /* data objects it covers (lp_asic_signature_covers)                     */
+    int certificate_count;       /* lp_asic_signature_certificate                                         */
+    const char* signer;          /* common name of the signer's certificate (the authority's for a token) */
+    int has_signing_time;
+    int64_t signing_time;        /* seconds since 1970 UTC: the signing-time attribute, or a token's time */
+    const char* digest_algorithm;/* "SHA-256", "SHA-384"...; "" when not known                            */
+    lp_asic_level level;
+    int timestamped;             /* a signature time-stamp token                                          */
+    int64_t timestamp_time;      /* its time; 0 without one                                               */
+    lp_check timestamp;          /* that token's imprint is the digest of the signature value, and its    */
+                                 /* own signature verifies                                                */
+    lp_check digest;             /* the digest it signs (a token's imprint) is that of what it signs: the */
+                                 /* data object (ASiC-S) or its manifest (ASiC-E)                         */
+    lp_check value;              /* its value verifies with the public key of the signer's certificate    */
+    lp_check signing_certificate;/* the signing-certificate attribute names that certificate              */
+    lp_check references;         /* ASiC-E: each reference of its manifest has the digest of its file     */
+    const char* problems;        /* why checks failed or were not done, "; " between them; "" when none   */
+    int counter_signature_of;    /* a counter-signature: the signature whose value it signs (its digest   */
+                                 /* check is over that value); -1 otherwise. It covers no data objects.   */
+} lp_asic_signature;
+
+typedef struct lp_asic_manifest {
+    uint32_t size;
+    const char* name;            /* e.g. "META-INF/ASiCManifest.xml"                                      */
+    int is_archive;              /* an ASiCArchiveManifest                                                */
+    const char* signature_name;  /* the file its SigReference names                                       */
+    int signature;               /* that file's signature; -1 when the container lacks it                 */
+    int reference_count;         /* lp_asic_manifest_reference                                            */
+    lp_check references;         /* each reference names a file of the container with the digest given    */
+    const char* problems;        /* "" when none                                                          */
+    int is_evidence_record;      /* an ASiCEvidenceRecordManifest: signature_name is an evidence record   */
+} lp_asic_manifest;
+
+typedef struct lp_asic_reference {
+    uint32_t size;
+    const char* uri;             /* as written                                                            */
+    const char* mime_type;       /* "" when not given                                                     */
+    int object;                  /* the data object it names; -1 for files in META-INF or missing ones    */
+    int found;                   /* the container has the file it names                                   */
+    int rootfile;                /* marked as the root file                                               */
+    lp_check digest;             /* the digest given is that of the file                                  */
+} lp_asic_reference;
+
+/* Reads a container from memory (copied) and checks its signatures. name_hint, its file name (may be NULL),
+   tells ASiC-S from ASiC-E by the extension (.asics, .scs, .asice, .sce) when there is no mimetype entry and the
+   content does not tell. LP_ERR_FORMAT when it is not a ZIP archive, an entry is encrypted, damaged, unsafely
+   named, duplicated or too large (or too compressed), the archive holds bytes outside its entries, or it is not
+   an ASiC container: neither its mimetype, nor the files in META-INF, nor the extension of name_hint say so.
+   A container without signatures, or with another mimetype, opens with the problems noted. */
+LP_API lp_status lp_asic_open_memory(lp_context* ctx, const void* data, size_t size, const char* name_hint,
+                                     lp_asic** out);
+LP_API void lp_asic_close(lp_asic* asic);
+LP_API void lp_asic_info_init(lp_asic_info* info);
+LP_API lp_status lp_asic_get_info(const lp_asic* asic, lp_asic_info* out);
+LP_API int lp_asic_object_count(const lp_asic* asic);
+LP_API int lp_asic_signature_count(const lp_asic* asic);
+LP_API int lp_asic_manifest_count(const lp_asic* asic);
+/* The data object to show: the single object of ASiC-S, else the root file a manifest names, else the first PDF,
+   else the only object; -1 when none. A PDF opens with lp_document_open_memory on lp_asic_object_data. */
+LP_API int lp_asic_main_object(const lp_asic* asic);
+LP_API void lp_asic_object_init(lp_asic_object* object);
+LP_API lp_status lp_asic_object_get(const lp_asic* asic, int index, lp_asic_object* out);
+/* A data object's bytes copied into buf (up to cap bytes); returns its size, or -1 when there is no such object. */
+LP_API int64_t lp_asic_object_data(const lp_asic* asic, int index, void* buf, size_t cap);
+LP_API void lp_asic_signature_init(lp_asic_signature* sig);
+LP_API lp_status lp_asic_signature_get(const lp_asic* asic, int index, lp_asic_signature* out);
+/* The certificates a signature embeds, the signer's first: the k-th one's DER copied into buf (up to cap bytes);
+   returns its size, or -1 when there is no k-th certificate. */
+LP_API int64_t lp_asic_signature_certificate(const lp_asic* asic, int index, int k, void* buf, size_t cap);
+/* The index of the k-th data object a signature covers; -1 when there is none. */
+LP_API int lp_asic_signature_covers(const lp_asic* asic, int index, int k);
+LP_API void lp_asic_manifest_init(lp_asic_manifest* manifest);
+LP_API lp_status lp_asic_manifest_get(const lp_asic* asic, int index, lp_asic_manifest* out);
+LP_API void lp_asic_reference_init(lp_asic_reference* ref);
+LP_API lp_status lp_asic_manifest_reference(const lp_asic* asic, int index, int k, lp_asic_reference* out);
+
 /* ---- revisions -------------------------------------------------------------------------------------- */
 
 /* The document's revisions: the original and one per incremental update, oldest first. A revision is the file

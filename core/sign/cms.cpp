@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "sign/cms.h"
 
+#include "sign/pubkey.h"
+
 namespace leyenda::cms {
 
 using der::Bytes;
@@ -239,6 +241,113 @@ bool parseSignedData(const uint8_t* p, size_t n, SignedData& out) {
 }
 
 // ---- writing ------------------------------------------------------------------------------------------
+
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const uint8_t* content, size_t n) {
+    if (!content && sd.content) {
+        content = sd.content->data();
+        n = sd.content->size();
+    }
+    if (!content) return checkSigner(sd, s, ContentDigest());
+    return checkSigner(sd, s, [content, n](crypto::Hash::Algorithm a) { return digest(a, content, n); });
+}
+
+namespace {
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter);
+}  // namespace
+
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf) {
+    return check(sd, s, digestOf, false);
+}
+
+SignerCheck checkCounterSigner(const SignedData& sd, const SignerInfo& s, const SignerInfo& parent) {
+    const Bytes& value = parent.signature;
+    return check(sd, s, [&value](crypto::Hash::Algorithm a) { return digest(a, value.data(), value.size()); }, true);
+}
+
+bool parseSignerInfo(const uint8_t* p, size_t n, SignerInfo& out) {
+    Tlv t;
+    out = SignerInfo();
+    return der::read(p, p + n, t) && t.tag == der::kSequence && readSignerInfo(t, out);
+}
+
+namespace {
+
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter) {
+    SignerCheck c;
+    auto note = [&c](const char* what) {
+        if (!c.problem.empty()) c.problem += "; ";
+        c.problem += what;
+    };
+    const bool content = bool(digestOf);
+    const auto alg = hashOf(s.digestAlgorithm.oid);
+    if (!alg) {
+        note("digest algorithm not supported");
+        return c;
+    }
+    Bytes signedDigest;
+    if (s.hasSignedAttrs) {
+        const Bytes md = s.messageDigest();
+        if (md.empty()) {
+            c.digest = Verdict::Failed;
+            note("no message-digest attribute");
+        } else if (!content) {
+            note("the signed content is missing");
+        } else if (md != digestOf(*alg)) {
+            c.digest = Verdict::Failed;
+            note("the message digest does not match the signed content");
+        } else {
+            c.digest = Verdict::Passed;
+        }
+        if (counter && s.signedAttr(oid::kContentType)) {
+            c.digest = Verdict::Failed;
+            note("a counter-signature has a content-type attribute");
+        } else if (!counter && c.digest == Verdict::Passed && s.contentType() != sd.contentType) {
+            c.digest = Verdict::Failed;
+            note("the content-type attribute differs from the content type");
+        }
+        signedDigest = digest(*alg, s.signedAttrsDer.data(), s.signedAttrsDer.size());
+    } else if (content) {
+        signedDigest = digestOf(*alg);  // the value signs the content's digest itself
+    } else {
+        note("the signed content is missing");
+    }
+    const auto cert = sd.signerCertificate(s);
+    if (!cert) {
+        note("the signer's certificate is not in the signature");
+        return c;
+    }
+    const auto named = pubkey::namedDigest(s.signatureAlgorithm);
+    if (named && *named != *alg) {
+        c.value = Verdict::Failed;
+        note("the signature algorithm names another digest than the digest algorithm");
+    } else if (!signedDigest.empty()) {
+        const pubkey::Result v = pubkey::verify(cert->keyAlgorithm, cert->publicKey, s.signatureAlgorithm, *alg,
+                                                signedDigest.data(), signedDigest.size(), s.signature.data(),
+                                                s.signature.size());
+        if (v == pubkey::Result::Unsupported) {
+            note("signature algorithm or key not supported");
+        } else if (v == pubkey::Result::Valid) {
+            c.value = Verdict::Passed;
+            if (!s.hasSignedAttrs) c.digest = Verdict::Passed;
+        } else {
+            c.value = Verdict::Failed;
+            note("the signature value does not verify with the signer's certificate");
+        }
+    }
+    crypto::Hash::Algorithm ha;
+    Bytes h;
+    if (s.signingCertificateHash(ha, h)) {
+        if (h == digest(ha, cert->encoding.data(), cert->encoding.size())) {
+            c.signingCertificate = Verdict::Passed;
+        } else {
+            c.signingCertificate = Verdict::Failed;
+            note("the signing-certificate attribute names another certificate");
+        }
+    }
+    return c;
+}
+
+}  // namespace
 
 Bytes signedAttributes(const SignedAttributesInput& in) {
     auto cert = x509::parseCertificate(in.signerCertificate.data(), in.signerCertificate.size());

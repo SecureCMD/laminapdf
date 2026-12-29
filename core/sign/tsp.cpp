@@ -92,6 +92,46 @@ bool parseToken(const uint8_t* p, size_t n, cms::SignedData& sd, TstInfo& info) 
     return readTstInfo(*sd.content, info);
 }
 
+cms::Verdict TokenCheck::overall() const {
+    using cms::Verdict;
+    if (imprint == Verdict::Failed || signer.digest == Verdict::Failed || signer.value == Verdict::Failed ||
+        signer.signingCertificate == Verdict::Failed)
+        return Verdict::Failed;
+    return imprint == Verdict::Passed && signer.digest == Verdict::Passed && signer.value == Verdict::Passed
+               ? Verdict::Passed
+               : Verdict::Unchecked;
+}
+
+TokenCheck checkToken(const uint8_t* token, size_t n, const uint8_t* data, size_t dataSize) {
+    return checkToken(token, n, [data, dataSize](crypto::Hash::Algorithm a) { return cms::digest(a, data, dataSize); });
+}
+
+TokenCheck checkToken(const uint8_t* token, size_t n, const cms::ContentDigest& digestOf) {
+    TokenCheck c;
+    cms::SignedData sd;
+    TstInfo info;
+    if (!parseToken(token, n, sd, info) || sd.signers.empty()) {
+        c.problem = "not a time-stamp token";
+        return c;
+    }
+    c.time = info.genTime;
+    c.authority = sd.signerCertificate(sd.signers[0]);
+    const auto ia = cms::hashOf(info.hashOid);
+    if (!ia || info.imprint.size() != crypto::Hash::size(*ia)) {
+        c.problem = "message imprint algorithm not supported";
+    } else if (!digestOf) {
+        c.problem = "the time-stamped data is missing";
+    } else if (info.imprint != digestOf(*ia)) {
+        c.imprint = cms::Verdict::Failed;
+        c.problem = "the message imprint does not match the time-stamped data";
+    } else {
+        c.imprint = cms::Verdict::Passed;
+    }
+    c.signer = cms::checkSigner(sd, sd.signers[0], nullptr, 0);
+    if (!c.signer.problem.empty()) c.problem += (c.problem.empty() ? "" : "; ") + c.signer.problem;
+    return c;
+}
+
 bool parseResponse(const uint8_t* p, size_t n, Response& out) {
     Tlv t;
     if (!der::read(p, p + n, t) || t.tag != der::kSequence) return false;

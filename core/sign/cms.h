@@ -5,6 +5,7 @@
 // signing-certificate-v2 (RFC 5035) and, optionally, signature-policy-identifier.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,7 @@ inline constexpr std::string_view kSignedData = "1.2.840.113549.1.7.2";
 inline constexpr std::string_view kContentType = "1.2.840.113549.1.9.3";
 inline constexpr std::string_view kMessageDigest = "1.2.840.113549.1.9.4";
 inline constexpr std::string_view kSigningTime = "1.2.840.113549.1.9.5";
+inline constexpr std::string_view kCounterSignature = "1.2.840.113549.1.9.6";
 inline constexpr std::string_view kSigningCertificate = "1.2.840.113549.1.9.16.2.12";
 inline constexpr std::string_view kSigningCertificateV2 = "1.2.840.113549.1.9.16.2.47";
 inline constexpr std::string_view kSignaturePolicyId = "1.2.840.113549.1.9.16.2.15";
@@ -85,6 +87,27 @@ struct SignedData {
 // A ContentInfo holding SignedData; false when it is not one or cannot be read. Trailing bytes after the
 // ContentInfo (the zero padding of a signature's /Contents) are ignored.
 bool parseSignedData(const uint8_t* p, size_t n, SignedData& out);
+// A SignerInfo alone, as a counter-signature attribute holds it; false when it cannot be read.
+bool parseSignerInfo(const uint8_t* p, size_t n, SignerInfo& out);
+
+// ---- checking ----------------------------------------------------------------------------------------
+
+enum class Verdict : uint8_t { Unchecked, Passed, Failed };
+struct SignerCheck {
+    Verdict digest = Verdict::Unchecked;              // the message digest signed is the content's digest
+    Verdict value = Verdict::Unchecked;               // the value verifies with the signer's certificate's key
+    Verdict signingCertificate = Verdict::Unchecked;  // the signing-certificate attribute names that certificate
+    std::string problem;  // why a check failed or was not done; empty when all passed
+};
+// The checks of signer 's' of 'sd' over the content it signs: 'content' for a detached signature, or the
+// eContent when 'content' is null. Unchecked when what a check needs is missing or an algorithm is not handled.
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const uint8_t* content, size_t n);
+// The same with the content's digest given by 'digestOf' (none: the content is missing).
+using ContentDigest = std::function<der::Bytes(crypto::Hash::Algorithm)>;
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf);
+// A counter-signature 's' (RFC 5652 11.4) found in 'sd': it signs the value of 'parent', and has no
+// content-type attribute.
+SignerCheck checkCounterSigner(const SignedData& sd, const SignerInfo& s, const SignerInfo& parent);
 
 // ---- writing ------------------------------------------------------------------------------------------
 

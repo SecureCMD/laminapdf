@@ -932,6 +932,80 @@ internal struct SignatureWidgetNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct AsicInfoNative
+{
+    public uint size;
+    public int kind;
+    public IntPtr mime_type;
+    public int object_count;
+    public int signature_count;
+    public int manifest_count;
+    public int main_object;
+    public IntPtr problems;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AsicObjectNative
+{
+    public uint size;
+    public IntPtr name;
+    public ulong length;
+    public IntPtr mime_type;
+    public int signature_count;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AsicSignatureNative
+{
+    public uint size;
+    public IntPtr name;
+    public int format;
+    public int manifest;
+    public int cover_count;
+    public int certificate_count;
+    public IntPtr signer;
+    public int has_signing_time;
+    public long signing_time;
+    public IntPtr digest_algorithm;
+    public int level;
+    public int timestamped;
+    public long timestamp_time;
+    public int timestamp;
+    public int digest;
+    public int value;
+    public int signing_certificate;
+    public int references;
+    public IntPtr problems;
+    public int counter_signature_of;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AsicManifestNative
+{
+    public uint size;
+    public IntPtr name;
+    public int is_archive;
+    public IntPtr signature_name;
+    public int signature;
+    public int reference_count;
+    public int references;
+    public IntPtr problems;
+    public int is_evidence_record;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AsicReferenceNative
+{
+    public uint size;
+    public IntPtr uri;
+    public IntPtr mime_type;
+    public int @object;
+    public int found;
+    public int rootfile;
+    public int digest;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct CertificateInfoNative
 {
     public uint size;
@@ -1471,6 +1545,24 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_signatures_widget(IntPtr sigs, int index, int k, ref SignatureWidgetNative widget);
     [LibraryImport(Lib)] internal static unsafe partial long lp_signatures_certificate(IntPtr sigs, int index, int k, byte* buf, nuint cap);
 
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial Status lp_asic_open_memory(ContextHandle ctx, byte* data, nuint size, string? nameHint,
+                                                              out IntPtr asic);
+    [LibraryImport(Lib)] internal static partial void lp_asic_close(IntPtr asic);
+    [LibraryImport(Lib)] internal static partial void lp_asic_info_init(ref AsicInfoNative info);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_get_info(IntPtr asic, ref AsicInfoNative info);
+    [LibraryImport(Lib)] internal static partial void lp_asic_object_init(ref AsicObjectNative obj);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_object_get(IntPtr asic, int index, ref AsicObjectNative obj);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_asic_object_data(IntPtr asic, int index, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static partial void lp_asic_signature_init(ref AsicSignatureNative sig);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_signature_get(IntPtr asic, int index, ref AsicSignatureNative sig);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_asic_signature_certificate(IntPtr asic, int index, int k, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static partial int lp_asic_signature_covers(IntPtr asic, int index, int k);
+    [LibraryImport(Lib)] internal static partial void lp_asic_manifest_init(ref AsicManifestNative manifest);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_manifest_get(IntPtr asic, int index, ref AsicManifestNative manifest);
+    [LibraryImport(Lib)] internal static partial void lp_asic_reference_init(ref AsicReferenceNative reference);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_manifest_reference(IntPtr asic, int index, int k, ref AsicReferenceNative reference);
+
     [LibraryImport(Lib)] internal static unsafe partial Status lp_certificate_open(byte* data, nuint size, out IntPtr cert);
     [LibraryImport(Lib)] internal static partial void lp_certificate_close(IntPtr cert);
     [LibraryImport(Lib)] internal static partial void lp_certificate_info_init(ref CertificateInfoNative info);
@@ -1592,6 +1684,11 @@ internal static unsafe partial class Native
         Probe<FieldWidgetNative>(&lp_field_widget_init, nameof(FieldWidgetNative), bad);
         Probe<SignatureNative>(&lp_signature_init, nameof(SignatureNative), bad);
         Probe<SignatureWidgetNative>(&lp_signature_widget_init, nameof(SignatureWidgetNative), bad);
+        Probe<AsicInfoNative>(&lp_asic_info_init, nameof(AsicInfoNative), bad);
+        Probe<AsicObjectNative>(&lp_asic_object_init, nameof(AsicObjectNative), bad);
+        Probe<AsicSignatureNative>(&lp_asic_signature_init, nameof(AsicSignatureNative), bad);
+        Probe<AsicManifestNative>(&lp_asic_manifest_init, nameof(AsicManifestNative), bad);
+        Probe<AsicReferenceNative>(&lp_asic_reference_init, nameof(AsicReferenceNative), bad);
         Probe<RevisionNative>(&lp_revision_init, nameof(RevisionNative), bad);
         Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
         Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);

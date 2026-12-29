@@ -3745,11 +3745,13 @@ private:
     // nested forms shrinking below a pixel (a fractal) then cost one small drawing each. Drawn finer than the
     // page, the shapes inside a tile overlap as their areas do: drawn directly, shapes sharing a pixel would
     // be composited each with its own coverage, as if they did not overlap, and a group of many small shapes
-    // would come out lighter than it is.
-    static constexpr double kInstanceTileBelow = 32;
+    // would come out lighter than it is. The threshold is Shading::kGrid: a function shading under that many
+    // pixels takes its colours from the averaged grid, and blended in that state (Difference, Multiply...) it
+    // gives the blend of the means, not the mean of the blend. Inside a tile it spans kInstanceSuper times more.
+    static constexpr double kInstanceTileBelow = 64;
     static constexpr double kInstanceTextureBelow = 4;  // below this, copies make a texture (drawInstanceTile)
-    static constexpr int kInstanceTileMin = 32, kInstanceTileMax = 128;
-    static constexpr double kInstanceSuper = 4;
+    static constexpr int kInstanceTileMin = 32, kInstanceTileMax = 256;
+    static constexpr double kInstanceSuper = 8;
     struct InstanceTile {
         float box[4] = {0, 0, 0, 0};
         int n = kInstanceTileMin;      // tile side, px

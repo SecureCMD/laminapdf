@@ -1704,6 +1704,27 @@ TEST_CASE("render: images squashed into a line keep their mean, with soft masks 
     }
 }
 
+TEST_CASE("render: dots thinner than a pixel drawn by coverage carry their own area") {
+    // 400 zero-length round-capped strokes 0.8 units wide, 2 units apart, each its own stroke (points as a CAD
+    // plan writes them). By coverage a dot is widened to a pixel at an opacity of its width, as lines are; a dot's
+    // ink goes with its area, though: 0.503 px each, 0.1257 of the 40 x 40 px they cover.
+    std::string ops = "0 G 0.8 w 1 J\n";
+    for (int i = 0; i < 20; ++i)
+        for (int j = 0; j < 20; ++j) {
+            const std::string x = std::to_string(11 + 2 * i), y = std::to_string(11 + 2 * j);
+            ops += x + " " + y + " m " + x + " " + y + " l S\n";
+        }
+    RenderSetup rs;
+    rs.thinFull = false;
+    Rendered r = render(onePage(ops), rs);
+    CHECK(r.ok);
+    double sum = 0;
+    for (int y = 50; y < 90; ++y)
+        for (int x = 10; x < 50; ++x) sum += R(r.at(x, y));
+    const double mean = sum / 1600;
+    CHECK_MSG(std::fabs(mean - 255 * (1 - 0.12566)) <= 2, std::to_string(mean));
+}
+
 TEST_CASE("render: curved patches that share their edges leave no gaps between them") {
     // A grid of Coons patches over the whole page, of uneven widths and heights, the inner edges curved (their
     // control points pushed off the straight line, the same points in the two patches on either side). Each side

@@ -37,6 +37,8 @@ The bindings cover the whole C API:
   B-LT validation data and B-LTA document time-stamps (requests out, replies in), sessions stored
   and resumed, the AGE signature policy, certification signatures, visible signatures (text from a template,
   image, rotation, chosen pages or a page added), checks before signing; certificate summaries (holder, tax identifier, validity, key, uses).
+- Signature containers (ASiC-S, ASiC-E): data objects, manifests, and signatures with their checks, level,
+  certificates and the objects they cover.
 - View: tiles for a scrolling, zooming viewer with page previews, a wake callback, the draw list, evicted
   tiles, the disk cache, statistics and per-tile state.
 - The tools for AI agents.

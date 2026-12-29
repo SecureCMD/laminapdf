@@ -208,6 +208,14 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             return t;
         }();
         const DecodeMap& map = decodeMap_ && decodeMap_->size() >= 4 ? *decodeMap_ : kIdentity;
+        // Colour key (8.9.6.4) on the decoded samples, before /Decode: masked pixels lose their alpha.
+        const std::vector<int>& ckey = jpegKey_;
+        auto keyed = [&](const uint8_t* v, int n) {
+            if (int(ckey.size()) != 2 * n) return false;
+            for (int k = 0; k < n; ++k)
+                if (v[k] < ckey[size_t(2 * k)] || v[k] > ckey[size_t(2 * k + 1)]) return false;
+            return true;
+        };
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
@@ -223,7 +231,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     if (key != lastIn)
                         lastIn = key, lastOut = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]],
                                                          map[3][buf[i * 4 + 3]]);
-                    out.px[i] = lastOut;
+                    out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
                 }
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
                 uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
@@ -236,7 +244,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                         for (int k = 0; k < 4; ++k) v[k] = float(map[size_t(k)][buf[i * 4 + size_t(k)]]) / 255.f;
                         lastIn = key; lastOut = color_->toRGBA(cs, v);
                     }
-                    out.px[i] = lastOut;
+                    out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
                 }
             }
         } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && (cs->kind != CSKind::Gray || color_->grayAsInk())) {
@@ -246,7 +254,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             uint32_t lut[256];
             const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
             for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
-            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
+            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = keyed(&buf[i], 1) ? lut[buf[i]] & 0x00ffffffu : lut[buf[i]];
         } else if (jcs != TJCS_GRAY && cs && cs->comps == 3 && cs->kind == CSKind::N) {
             // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
             std::vector<uint8_t> buf(size_t(ow) * oh * 3);
@@ -260,10 +268,17 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     for (int k = 0; k < 3; ++k) v[k] = float(map[size_t(k)][buf[i * 3 + size_t(k)]]) / 255.f;
                     lastIn = key, lastOut = color_->toRGBA(cs, v);
                 }
-                out.px[i] = lastOut;
+                out.px[i] = keyed(&buf[i * 3], 3) ? lastOut & 0x00ffffffu : lastOut;
             }
         } else {
             ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
+            if (ok && !ckey.empty()) {
+                const int n = jcs == TJCS_GRAY ? 1 : 3;
+                for (uint32_t& q : out.px) {
+                    const uint8_t v[3] = {uint8_t(q), uint8_t(q >> 8), uint8_t(q >> 16)};
+                    if (keyed(v, n)) q &= 0x00ffffffu;
+                }
+            }
             if (ok && decodeMap_) {  // gray: the one component's map on all three
                 const auto& m0 = map[0];
                 const auto& m1 = jcs == TJCS_GRAY ? map[0] : map[1];
@@ -654,6 +669,12 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
         if (!decodeUpscaled(denom, out)) return false;
     } else if (jpeg_) {
         jpegCS_ = d->get("ColorSpace") ? cs : nullptr;
+        jpegKey_.clear();
+        if (const Obj* mk = stencil || d->get("SMask") ? nullptr : d->get("Mask")) {  // colour key, as for other images
+            const Obj ma = doc.resolve(*mk);
+            if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * cs->comps))
+                for (int k = 0; k < 2 * cs->comps; ++k) jpegKey_.push_back(int(doc.resolve(ma.a->v[size_t(k)]).num()));
+        }
         if (!decodeJpeg(raw, denom, 0, 0, 0, 0, out)) return false;
         out.scale = float(out.w) / float(std::max(1, w));
     } else if (jpx_) {
@@ -708,7 +729,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
         // Colour-key masking (8.9.6.4): /Mask [min0 max0 ...] in raw sample values.
         bool keyed = false;
         int lo[32], hi[32];
-        if (const Obj* mk = stencil ? nullptr : d->get("Mask")) {
+        if (const Obj* mk = stencil || d->get("SMask") ? nullptr : d->get("Mask")) {  // a soft mask overrides it
             Obj ma = doc.resolve(*mk);
             if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * comps)) {
                 keyed = true;

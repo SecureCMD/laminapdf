@@ -89,8 +89,8 @@ public:
     void eval(const float* in, float* out) const override {
         float x[16];
         clipIn(in, x);
-        // multilinear interpolation over the 2^nIn corners (nIn <= 4 in practice; corners capped at 16)
-        int idx0[16];
+        // multilinear interpolation over the corners of the cell, in the inputs that fall between two samples
+        int idx0[16], act[16], na = 0;
         float frac[16];
         for (int i = 0; i < nIn; ++i) {
             float d0 = domain[size_t(2 * i)], d1 = domain[size_t(2 * i + 1)];
@@ -100,23 +100,42 @@ public:
             int k = std::min(int(e), int(sz) - 1);
             idx0[i] = k;
             frac[i] = (k + 1 < int(sz)) ? e - float(k) : 0.f;
+            if (frac[i] > 0) act[na++] = i;
         }
-        int corners = nIn <= 4 ? 1 << nIn : 1;
+        size_t base = 0;
+        for (int i = 0, stride = 1; i < nIn; ++i) {
+            base += size_t(idx0[i]) * size_t(stride);
+            stride *= int(size[size_t(i)]);
+        }
+        size_t step[16];
+        for (int j = 0; j < na; ++j) {
+            step[j] = 1;
+            for (int i = 0; i < act[j]; ++i) step[j] *= size_t(size[size_t(i)]);
+        }
         for (int o = 0; o < nOut; ++o) out[o] = 0;
-        for (int cmask = 0; cmask < corners; ++cmask) {
-            float w = 1;
-            size_t off = 0, stride = 1;
-            for (int i = 0; i < nIn; ++i) {
-                int k = idx0[i];
-                if (corners > 1) {
-                    if (cmask >> i & 1) { k += frac[i] > 0 ? 1 : 0; w *= frac[i]; }
-                    else w *= 1 - frac[i];
-                }
-                off += size_t(k) * stride;
-                stride *= size_t(size[size_t(i)]);
+        if (na <= kMaxCornerInputs) {  // multilinear: the 2^na corners of the cell
+            for (uint32_t cmask = 0; cmask < (uint32_t(1) << na); ++cmask) {
+                float w = 1;
+                size_t off = base;
+                for (int j = 0; j < na; ++j)
+                    if (cmask >> j & 1) w *= frac[act[j]], off += step[j];
+                    else w *= 1 - frac[act[j]];
+                if (w == 0) continue;
+                for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
             }
-            if (w == 0) continue;
-            for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+        } else {  // simplex: na + 1 corners, stepping along the inputs by falling fraction
+            int ord[16];
+            for (int k = 0; k < na; ++k) ord[k] = k;
+            std::sort(ord, ord + na, [&](int u, int v) { return frac[act[u]] > frac[act[v]]; });
+            size_t off = base;
+            float prev = 1.f;
+            for (int k = 0; k <= na; ++k) {
+                const float f = k < na ? frac[act[ord[k]]] : 0.f, w = prev - f;
+                if (w > 0)
+                    for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+                if (k < na) off += step[ord[k]];
+                prev = f;
+            }
         }
         for (int o = 0; o < nOut; ++o)
             out[o] = decode[size_t(2 * o)] + out[o] * (decode[size_t(2 * o + 1)] - decode[size_t(2 * o)]);
@@ -126,6 +145,7 @@ public:
 private:
     std::vector<float> size, encode, decode, samples;
     int bps = 8;
+    static constexpr int kMaxCornerInputs = 8;  // past this, 2^n corners an evaluation is too many
 };
 
 // ---- type 2: exponential --------------------------------------------------------------------

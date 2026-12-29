@@ -82,6 +82,7 @@ private:
     std::shared_ptr<const DecodeMap> decodeMap_;
     std::unique_ptr<ImageEntry> strict_;        // strictJpx(), made on first use
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
+    std::vector<int> jpegKey_;                  // DCT: /Mask colour-key ranges on the decoded samples (lo, hi per component)
     ColorStore* color_ = nullptr;
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling
     bool noMask_ = false;                       // the colour of an image drawn on its mask's grid

@@ -952,6 +952,9 @@ private:
 
     void emitPath(Ctx& c, uint8_t flags) {
         DL& dl = out_.dls[c.dl];
+        // Colorant None leaves no trace, not even the knockout an opacity of 0 gives in a knockout group.
+        if (marksNothing(c.gs.fillCS)) flags &= uint8_t(~kFill);
+        if (marksNothing(c.gs.strokeCS)) flags &= uint8_t(~kStroke);
         if (c.verbs.empty() || (!(flags & (kFill | kStroke)) && !c.clipPending)) {  // "n" without clip: discard
             c.clipPending = false;
             c.verbs.clear();
@@ -1113,17 +1116,22 @@ private:
 
     // ------------------------------------------------------------- color
     CSInfo* colorSpace(const Ctx& c, std::string_view name) {
-        if (name == "DeviceGray" || name == "G" || name == "CalGray") return &g_gray;
-        if (name == "DeviceRGB" || name == "RGB" || name == "CalRGB") return &g_rgb;
-        if (name == "DeviceCMYK" || name == "CMYK") return &g_cmyk;
+        if (name == "DeviceGray") return &g_gray;
+        if (name == "DeviceRGB") return &g_rgb;
+        if (name == "DeviceCMYK") return &g_cmyk;
         if (name == "Pattern") return &g_pattern;
         auto key = std::make_pair(c.res, std::string(name));
         auto it = cs_.find(key);
         if (it != cs_.end()) return it->second.get();
-        auto info = std::make_unique<CSInfo>();
         const Dict* csd = nullptr;
         if (c.res)
             if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.dictOf(*o);
+        if (!csd || !csd->get(name)) {  // abbreviations belong to inline images: elsewhere, only a name no resource has
+            if (name == "G" || name == "CalGray") return &g_gray;
+            if (name == "RGB" || name == "CalRGB") return &g_rgb;
+            if (name == "CMYK") return &g_cmyk;
+        }
+        auto info = std::make_unique<CSInfo>();
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
         if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
@@ -1948,9 +1956,13 @@ private:
             lastN_ = nn <= 4 && nn == cs->comps ? nn : 0;
             std::copy(fv, fv + 4, lastV_);
         }
-        return withAlpha(csToRGB(cs, fv), alpha);
+        return withAlpha(csToRGB(cs, fv), marksNothing(cs) ? 0 : alpha);
     }
 
+    // Colorant None (8.6.6.4): its colours never mark the page, whatever its tint transform gives.
+    static bool marksNothing(const CSInfo* cs) {
+        return cs && !cs->names.empty() && std::all_of(cs->names.begin(), cs->names.end(), [](const std::string& n) { return n == "None"; });
+    }
     static uint32_t withAlpha(uint32_t c, double a) { return (c & 0x00ffffff) | (uint32_t(std::clamp(a, 0.0, 1.0) * 255 + 0.5) << 24); }
 
     // ------------------------------------------------------------- text
@@ -3200,8 +3212,7 @@ private:
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
     // ---- parallel interpretation (see Mode) ------------------------------------------------------------------
     static bool deviceSpaceName(std::string_view n) {
-        return n == "DeviceGray" || n == "G" || n == "CalGray" || n == "DeviceRGB" || n == "RGB" || n == "CalRGB" ||
-               n == "DeviceCMYK" || n == "CMYK";
+        return n == "DeviceGray" || n == "DeviceRGB" || n == "DeviceCMYK";  // abbreviations may name resources
     }
     static bool isDeviceCS(const CSInfo* cs) { return cs == &g_gray || cs == &g_rgb || cs == &g_cmyk; }
     bool nameOperand() const {
@@ -4251,7 +4262,7 @@ private:
             case K("CS"):
                 g.strokeCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
                 noteSpots(g.strokeCS);
-                g.paint.stroke = withAlpha(initialColor(g.strokeCS), g.strokeAlpha);
+                g.paint.stroke = withAlpha(initialColor(g.strokeCS), marksNothing(g.strokeCS) ? 0 : g.strokeAlpha);
                 g.strokePattern = g.strokeCS->kind == CSKind::Pattern;
                 g.paint.strokeShade = 0;
                 setInks(g, false);
@@ -4259,7 +4270,7 @@ private:
             case K("cs"):
                 g.fillCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
                 noteSpots(g.fillCS);
-                g.paint.fill = withAlpha(initialColor(g.fillCS), g.fillAlpha);
+                g.paint.fill = withAlpha(initialColor(g.fillCS), marksNothing(g.fillCS) ? 0 : g.fillAlpha);
                 g.fillPattern = g.fillCS->kind == CSKind::Pattern;
                 g.paint.fillShade = 0;
                 setInks(g, true);
@@ -4766,10 +4777,10 @@ private:
             else if (k == "ML") g.paint.miter = std::max(1.f, float(v.num(10)));
             else if (k == "CA") {
                 g.strokeAlpha = v.num(1);
-                g.paint.stroke = withAlpha(g.paint.stroke, g.strokeAlpha);
+                g.paint.stroke = withAlpha(g.paint.stroke, marksNothing(g.strokeCS) ? 0 : g.strokeAlpha);
             } else if (k == "ca") {
                 g.fillAlpha = v.num(1);
-                g.paint.fill = withAlpha(g.paint.fill, g.fillAlpha);
+                g.paint.fill = withAlpha(g.paint.fill, marksNothing(g.fillCS) ? 0 : g.fillAlpha);
             } else if (k == "RI" && v.t == ObjType::Name) {
                 setIntent(g, v.str());
             } else if (k == "BM") {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -607,6 +608,84 @@ TEST_CASE("render: a function shading is evaluated at each pixel centre's page p
     CHECK(r.ok);
     CHECK(R(r.at(2, 0)) == 255);
     CHECK(R(r.at(3, 0)) == 0);
+}
+
+TEST_CASE("render: G, RGB and CMYK name colour-space resources outside inline images") {
+    const std::string blue = "[/Separation /Ink /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 1] /N 1 >>]";
+    for (const char* n : {"RGB", "G", "CMYK"}) {
+        Rendered r = render(onePage(std::string("/") + n + " cs 1 scn 0 0 100 100 re f",
+                                    std::string("/ColorSpace << /") + n + " " + blue + " >>"));
+        CHECK(near(r.at(50, 50), 0, 0, 255));
+    }
+    // With no such resource, the abbreviation still stands for its device space.
+    CHECK(near(render(onePage("/RGB cs 0 1 0 scn 0 0 100 100 re f")).at(50, 50), 0, 255, 0));
+}
+
+TEST_CASE("render: colorant None never marks the page, whatever its tint transform") {
+    const std::string sep = "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0 0] /N 1 >>";
+    const std::string res = "/ColorSpace << /N [/Separation /None /DeviceRGB " + sep + "] /S [/Separation /Spot /DeviceRGB " +
+                            sep + "] >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> >>";
+    Rendered r = render(onePage("/N cs 1 scn 0 0 50 100 re f /S cs 1 scn 50 0 50 100 re f "
+                                "/N CS 1 SCN 10 w 0 20 m 100 20 l S /N cs 1 scn /H gs 0 80 100 10 re f",
+                                res));
+    CHECK(near(r.at(25, 50), 255, 255, 255));
+    CHECK(near(r.at(75, 50), 255, 0, 0));
+    CHECK(near(r.at(25, 80), 255, 255, 255));  // the stroke
+    CHECK(near(r.at(25, 15), 255, 255, 255));  // after a change of opacity
+    // In a knockout group, where opacity 0 still knocks out, None leaves what an earlier member drew.
+    Rendered k = render(onePage("/K Do", "/XObject << /K 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                                           "/Resources << " + res + " >>",
+                                           "0 0 1 rg 0 0 100 100 re f /N cs 1 scn 0 0 50 100 re f")}));
+    CHECK(near(k.at(25, 50), 0, 0, 255));
+}
+
+TEST_CASE("render: a sampled function of thirteen inputs interpolates between its samples") {
+    // DeviceN of 13 inks into DeviceGray; each sample is the share of inks at 1, so 0.5 everywhere gives 0.5.
+    std::string data(size_t(1) << 13, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * std::popcount(unsigned(i)) / 13);
+    std::string names, size, domain, tints;
+    for (int i = 0; i < 13; ++i) {
+        names += " /T" + std::to_string(i);
+        size += " 2";
+        domain += " 0 1";
+        tints += " 0.5";
+    }
+    Rendered r = render(onePage("/C cs" + tints + " scn 0 0 100 100 re f",
+                                "/ColorSpace << /C [/DeviceN [" + names + "] /DeviceGray 5 0 R] >>", "",
+                                {streamObj("/FunctionType 0 /Domain [" + domain + "] /Range [0 1] /Size [" + size +
+                                               "] /BitsPerSample 8",
+                                           data)}));
+    CHECK(near(r.at(50, 50), 128, 128, 128, 4));
+}
+
+TEST_CASE("render: a DeviceN image of sixteen inks interpolates its tint transform at every pixel") {
+    // 16 inputs, 2 samples each: each sample is the share of inks at 1, so a pixel's gray is the mean of its tints.
+    // Every pixel is a different colour, so nothing is memoized.
+    std::string data(size_t(1) << 16, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * std::popcount(unsigned(i)) / 16);
+    std::string names, size, domain;
+    for (int i = 0; i < 16; ++i) names += " /T" + std::to_string(i), size += " 2", domain += " 0 1";
+    const int w = 100;  // one sample a device pixel
+    std::string img(size_t(w * w * 16), '\0');
+    uint32_t seed = 7;
+    for (char& b : img) seed = seed * 1664525u + 1013904223u, b = char(seed >> 24);
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I Do Q", "/XObject << /I 6 0 R >>", "",
+                                {streamObj("/FunctionType 0 /Domain [" + domain + "] /Range [0 1] /Size [" + size +
+                                               "] /BitsPerSample 8",
+                                           data),
+                                 streamObj("/Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 "
+                                           "/ColorSpace [/DeviceN [" + names + "] /DeviceGray 5 0 R]",
+                                           img)}));
+    CHECK(r.ok);
+    for (int y : {3, 30, 60})
+        for (int x : {5, 33, 58}) {
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(img.data()) + size_t((y * w + x) * 16);
+            int sum = 0;
+            for (int i = 0; i < 16; ++i) sum += p[i];
+            const int want = sum / 16;
+            CHECK(std::abs(int(R(r.at(x, y))) - want) <= 4);
+        }
 }
 
 TEST_CASE("render: text with a substituted standard font") {
@@ -2789,6 +2868,29 @@ TEST_CASE("render: JPEG images by their /ColorTransform") {
     const uint32_t asYcc = drawJpeg(rgb, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50);
     CHECK(!near(asYcc, 200, 30, 30, 20));
     CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms [<< /ColorTransform 0 >>]").at(50, 50), 200, 30, 30));
+}
+
+TEST_CASE("render: a colour-key /Mask applies to JPEG samples, and a soft mask overrides it") {
+    const std::string red = jpegOf(16, 16, 3, {200, 30, 30}, JCS_RGB, JCS_RGB);
+    const std::string rgb = "/Width 16 /Height 16 /ColorSpace /DeviceRGB";
+    CHECK(near(drawJpeg(red, rgb + " /Mask [190 210 20 40 20 40]").at(50, 50), 255, 255, 255));  // keyed out
+    CHECK(near(drawJpeg(red, rgb + " /Mask [0 100 0 255 0 255]").at(50, 50), 200, 30, 30));      // red is outside the key
+    const std::string gray = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);
+    CHECK(near(drawJpeg(gray, "/Width 16 /Height 16 /ColorSpace /DeviceGray /Mask [50 70]").at(50, 50), 255, 255, 255));
+    // An opaque /SMask overrides the key, on a JPEG and on samples given as they are.
+    const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+                                        "/BitsPerComponent 8", std::string(1, '\xff'));
+    Rendered j = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Image /BitsPerComponent 8 /Filter /DCTDecode " + rgb +
+                                               " /Mask [190 210 20 40 20 40] /SMask 6 0 R", red),
+                                 smask}));
+    CHECK(near(j.at(50, 50), 200, 30, 30));
+    Rendered raw = render(onePage("q 50 0 0 50 25 25 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                  {streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB "
+                                             "/BitsPerComponent 8 /Mask [200 200 30 30 30 30] /SMask 6 0 R",
+                                             std::string("\xc8\x1e\x1e", 3)),
+                                   smask}));
+    CHECK(near(raw.at(50, 50), 200, 30, 30));
 }
 
 TEST_CASE("render: Indexed and two-colourant JPEG images") {

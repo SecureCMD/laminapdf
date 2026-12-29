@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "sign/cms.h"
 
+#include <algorithm>
+
 #include "sign/pubkey.h"
 
 namespace leyenda::cms {
@@ -395,6 +397,43 @@ Bytes signedAttributes(const SignedAttributesInput& in) {
         w.end(s);
         w.end(a);
     }
+    if (in.signingTime) {  // signing-time
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kSigningTime);
+        const size_t s = w.begin(der::kSet);
+        w.time(*in.signingTime);
+        w.end(s);
+        w.end(a);
+    }
+    if (!in.commitmentType.empty()) {  // commitment-type-indication
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kCommitmentType);
+        const size_t s = w.begin(der::kSet);
+        const size_t cti = w.begin(der::kSequence);
+        w.oid(in.commitmentType);
+        w.end(cti);
+        w.end(s);
+        w.end(a);
+    }
+    if (!in.signerCountry.empty() || !in.signerLocality.empty()) {  // signer-location, explicit tags
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kSignerLocation);
+        const size_t s = w.begin(der::kSet);
+        const size_t sl = w.begin(der::kSequence);
+        if (!in.signerCountry.empty()) {
+            const size_t c = w.begin(der::context(0, true));
+            w.utf8(in.signerCountry);
+            w.end(c);
+        }
+        if (!in.signerLocality.empty()) {
+            const size_t l = w.begin(der::context(1, true));
+            w.utf8(in.signerLocality);
+            w.end(l);
+        }
+        w.end(sl);
+        w.end(s);
+        w.end(a);
+    }
     if (in.policy) {  // signature-policy-identifier
         const size_t a = w.begin(der::kSequence);
         w.oid(oid::kSignaturePolicyId);
@@ -559,6 +598,70 @@ Bytes addUnsignedAttribute(const uint8_t* p, size_t n, const Attribute& attr) {
     w.endSetOf(mua);
     w.end(msi);
     w.end(mset);
+    w.end(msd);
+    w.end(mex);
+    w.end(mci);
+    return w.take();
+}
+
+Bytes addValidationData(const uint8_t* p, size_t n, const std::vector<Bytes>& certificates,
+                        const std::vector<Bytes>& crls, const std::vector<Bytes>& ocspResponses) {
+    Tlv ci;
+    if (!der::read(p, p + n, ci) || ci.tag != der::kSequence) return {};
+    const auto top = der::children(ci);
+    std::string type;
+    if (top.size() < 2 || !der::toOid(top[0], type) || type != oid::kSignedData || top[1].tag != der::context(0, true))
+        return {};
+    Tlv sdt;
+    if (!der::read(top[1].v, top[1].ve, sdt) || sdt.tag != der::kSequence) return {};
+    const auto f = der::children(sdt);
+    if (f.size() < 4 || f.back().tag != der::kSet) return {};
+    std::vector<Bytes> certs, revs;
+    for (const Tlv& k : f) {
+        if (k.tag == der::context(0, true))
+            for (const Tlv& c : der::children(k)) certs.push_back(c.encodingBytes());
+        else if (k.tag == der::context(1, true))
+            for (const Tlv& c : der::children(k)) revs.push_back(c.encodingBytes());
+    }
+    auto addUnique = [](std::vector<Bytes>& to, const Bytes& b) {
+        if (!b.empty() && std::find(to.begin(), to.end(), b) == to.end()) to.push_back(b);
+    };
+    for (const Bytes& c : certificates) addUnique(certs, c);
+    for (const Bytes& c : crls) addUnique(revs, c);
+    bool other = false;
+    for (const Bytes& o : ocspResponses) {
+        der::Writer ow;
+        const size_t m = ow.begin(der::context(1, true));  // OtherRevocationInfoFormat
+        ow.oid(oid::kOcspResponseInfo);
+        ow.raw(o);
+        ow.end(m);
+        addUnique(revs, ow.take());
+        other = true;
+    }
+    for (const Bytes& r : revs) other |= !r.empty() && r[0] == der::context(1, true);
+
+    der::Writer w;
+    const size_t mci = w.begin(der::kSequence);
+    w.raw(top[0].encoding());
+    const size_t mex = w.begin(der::context(0, true));
+    const size_t msd = w.begin(der::kSequence);
+    int64_t version = 1;
+    if (!der::toInt(f[0], version)) return {};
+    if (other && version < 5) w.integer(5);  // RFC 5652 5.1: other revocation information formats
+    else w.raw(f[0].encoding());
+    w.raw(f[1].encoding());
+    w.raw(f[2].encoding());
+    if (!certs.empty()) {
+        const size_t m = w.begin(der::context(0, true));
+        for (const Bytes& c : certs) w.raw(c);  // those it had in their order, then the new ones
+        w.end(m);
+    }
+    if (!revs.empty()) {
+        const size_t m = w.begin(der::context(1, true));
+        for (const Bytes& r : revs) w.raw(r);
+        w.end(m);
+    }
+    w.raw(f.back().encoding());
     w.end(msd);
     w.end(mex);
     w.end(mci);

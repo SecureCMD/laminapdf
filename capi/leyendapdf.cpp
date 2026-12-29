@@ -6403,13 +6403,9 @@ struct lp_sign_session {
 };
 
 extern "C++" {
-namespace {
+namespace leyenda::capi {
 
-constexpr int64_t kRangePlaceholder = 9999999999;  // as wide as any offset written in its place
-constexpr size_t kMaxSignPages = 16384;            // pages with a widget of one signature
-constexpr char kSessionMagic[8] = {'L', 'P', 'S', 'I', 'G', 'N', 2, '\n'};
-
-bool signDigest(int v, crypto::Hash::Algorithm& a) {
+bool signDigestOf(int v, crypto::Hash::Algorithm& a) {
     switch (v) {
         case LP_SIGN_SHA256: a = crypto::Hash::Sha256; return true;
         case LP_SIGN_SHA384: a = crypto::Hash::Sha384; return true;
@@ -6417,6 +6413,136 @@ bool signDigest(int v, crypto::Hash::Algorithm& a) {
         default: return false;
     }
 }
+
+bool signKeyOf(int v, cms::KeyType& k) {
+    switch (v) {
+        case LP_SIGN_RSA: k = cms::KeyType::Rsa; return true;
+        case LP_SIGN_RSA_PSS: k = cms::KeyType::RsaPss; return true;
+        case LP_SIGN_ECDSA: k = cms::KeyType::Ecdsa; return true;
+        default: return false;
+    }
+}
+
+bool validOid(const char* v) {
+    // two arcs or more, the first 0, 1 or 2, digits without leading zeros
+    int arcs = 0;
+    for (const char* q = v; *q; ++arcs) {
+        if (*q < '0' || *q > '9' || (*q == '0' && q[1] >= '0' && q[1] <= '9')) return false;
+        if (arcs == 0 && (*q > '2' || (q[1] >= '0' && q[1] <= '9'))) return false;
+        while (*q >= '0' && *q <= '9') ++q;
+        if (*q == '.' && !*++q) return false;
+        if (*q && (*q < '0' || *q > '9')) return false;
+    }
+    return arcs >= 2;
+}
+
+// A request's nonce: 8 bytes from the system's random source, a positive INTEGER's contents.
+der::Bytes newNonce() {
+    std::random_device rd;
+    der::Bytes n(8);
+    for (size_t i = 0; i < n.size(); i += 4) {
+        const uint32_t v = rd();
+        for (size_t k = 0; k < 4; ++k) n[i + k] = uint8_t(v >> (8 * k));
+    }
+    n[0] = uint8_t((n[0] & 0x7f) | 0x40);  // positive, and no leading zero to strip
+    return n;
+}
+
+lp_status checkedCertificate(const void* p, size_t n, der::Bytes& out) {
+    if (!p || !n || n > (size_t(1) << 20)) return fail(LP_ERR_ARGUMENT, "a certificate is missing or over 1 MiB");
+    out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+    if (!x509::parseCertificate(out.data(), out.size())) return fail(LP_ERR_FORMAT, "a certificate cannot be read");
+    return LP_OK;
+}
+
+bool signPolicy(int policy, cms::SignaturePolicy& pol) {
+    if (policy != LP_SIGN_POLICY_AGE_1_9) return false;
+    // the policy document's SHA-1 as the policy gives it, "G7roucf600+f03r/o0bAOQ6WAs0=" in Base64
+    static const uint8_t kAgeHash[20] = {0x1b, 0xba, 0xe8, 0xb9, 0xc7, 0xfa, 0xd3, 0x4f, 0x9f, 0xd3,
+                                         0x7a, 0xff, 0xa3, 0x46, 0xc0, 0x39, 0x0e, 0x96, 0x02, 0xcd};
+    pol.oid = "2.16.724.1.3.1.1.2.1.9";
+    pol.hashAlgorithm = crypto::Hash::Sha1;
+    pol.hash.assign(kAgeHash, kAgeHash + sizeof kAgeHash);
+    pol.uri = "https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
+    return true;
+}
+
+lp_status signatureFrom(crypto::Hash::Algorithm digest, cms::KeyType key, const der::Bytes& signedAttrs,
+                        const der::Bytes& certificate, const std::vector<der::Bytes>& chain, const void* signature,
+                        size_t size, uint32_t flags, der::Bytes& out) {
+    const uint8_t* p = static_cast<const uint8_t*>(signature);
+    cms::SignedDataInput in;
+    in.digestAlgorithm = digest;
+    in.signedAttrs = signedAttrs;
+    in.signatureAlgorithm = cms::signatureAlgorithm(key, digest);
+    if (flags & LP_SIGN_ECDSA_RAW) {
+        if (key != cms::KeyType::Ecdsa) return fail(LP_ERR_ARGUMENT, "the raw form is for ECDSA signatures");
+        in.signature = cms::ecdsaRawToDer(p, size);
+        if (in.signature.empty()) return fail(LP_ERR_ARGUMENT, "not an ECDSA signature as r and s");
+    } else {
+        in.signature.assign(p, p + size);
+    }
+    in.signerCertificate = certificate;
+    in.chain = chain;
+    out = cms::signedData(in);
+    if (out.empty()) return fail(LP_ERR_FORMAT, "cannot make the signature");
+    return LP_OK;
+}
+
+lp_status timestampToken(const void* reply, size_t size, const tsp::Request& req, der::Bytes& token) {
+    const uint8_t* p = static_cast<const uint8_t*>(reply);
+    tsp::Response resp;
+    if (!tsp::parseResponse(p, size, resp)) {
+        // the token alone
+        resp = tsp::Response();
+        if (!tsp::parseToken(p, size, resp.signedData, resp.info)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
+        resp.status = 0;
+        der::Tlv t;
+        if (!der::read(p, p + size, t)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
+        resp.token.assign(p, t.next);
+    }
+    switch (tsp::check(resp, req)) {
+        case tsp::Check::Ok: break;
+        case tsp::Check::NotGranted:
+            return fail(LP_ERR_ARGUMENT, resp.statusText.empty() ? "the authority refused the request"
+                                                                 : ("the authority refused: " + resp.statusText).c_str());
+        case tsp::Check::NoToken:
+        case tsp::Check::WrongContent: return fail(LP_ERR_FORMAT, "the reply holds no time-stamp token");
+        case tsp::Check::WrongImprint: return fail(LP_ERR_ARGUMENT, "the time-stamp is not for this signature");
+        case tsp::Check::WrongNonce: return fail(LP_ERR_ARGUMENT, "the time-stamp answers another request");
+    }
+    token = std::move(resp.token);
+    return LP_OK;
+}
+
+lp_status withSignatureTimestamp(const der::Bytes& cmsBytes, const der::Bytes& token, der::Bytes& out) {
+    cms::SignedData sd;
+    if (!cms::parseSignedData(cmsBytes.data(), cmsBytes.size(), sd) || sd.signers.empty())
+        return fail(LP_ERR_ARGUMENT, "no signature value set yet");
+    if (sd.signers[0].unsignedAttr(cms::oid::kSignatureTimeStamp))
+        return fail(LP_ERR_ARGUMENT, "the signature already has a time-stamp");
+    out = cms::addUnsignedAttribute(cmsBytes.data(), cmsBytes.size(),
+                                    cms::Attribute{std::string(cms::oid::kSignatureTimeStamp), {token}});
+    if (out.empty()) return fail(LP_ERR_FORMAT, "cannot add the time-stamp");
+    return LP_OK;
+}
+
+}  // namespace leyenda::capi
+}  // extern "C++"
+
+using leyenda::capi::checkedCertificate;
+using leyenda::capi::newNonce;
+using leyenda::capi::signDigestOf;
+using leyenda::capi::signKeyOf;
+using leyenda::capi::validOid;
+
+extern "C++" {
+namespace {
+
+constexpr int64_t kRangePlaceholder = 9999999999;  // as wide as any offset written in its place
+constexpr size_t kMaxSignPages = 16384;            // pages with a widget of one signature
+constexpr char kSessionMagic[8] = {'L', 'P', 'S', 'I', 'G', 'N', 2, '\n'};
+
 
 std::string pdfDateOf(int64_t t) {
     int y, mo, d, h, mi, s;
@@ -6514,17 +6640,6 @@ std::string serialise(const lp_sign_session& s) {
     return o;
 }
 
-// A request's nonce: 8 bytes from the system's random source, a positive INTEGER's contents.
-der::Bytes newNonce() {
-    std::random_device rd;
-    der::Bytes n(8);
-    for (size_t i = 0; i < n.size(); i += 4) {
-        const uint32_t v = rd();
-        for (size_t k = 0; k < 4; ++k) n[i + k] = uint8_t(v >> (8 * k));
-    }
-    n[0] = uint8_t((n[0] & 0x7f) | 0x40);  // positive, and no leading zero to strip
-    return n;
-}
 
 // The time-stamp request a session asks for: over the signature value, or for a document time-stamp over
 // the byte range. False when there is nothing to time-stamp yet.
@@ -6557,12 +6672,6 @@ bool consistent(const lp_sign_session& s) {
            s.signature.size() * 2 <= s.contentsLen && s.nonce.size() <= 32 && s.tsaPolicy.size() <= 256;
 }
 
-lp_status checkedCertificate(const void* p, size_t n, der::Bytes& out) {
-    if (!p || !n || n > (size_t(1) << 20)) return fail(LP_ERR_ARGUMENT, "a certificate is missing or over 1 MiB");
-    out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
-    if (!x509::parseCertificate(out.data(), out.size())) return fail(LP_ERR_FORMAT, "a certificate cannot be read");
-    return LP_OK;
-}
 
 // The signature dictionary, the field (a new widget on 'page', or the existing one given /V) and the form,
 // set in the document. Called with the edit lock held, in an edit step that is rolled back.
@@ -6982,7 +7091,8 @@ extern "C++" {
 namespace {
 lp_status prepareSession(lp_document* d, const lp_sign_options* o, bool docTimestamp, lp_sign_session** out) {
     crypto::Hash::Algorithm alg;
-    if (!signDigest(o->digest, alg) || o->key_type < LP_SIGN_RSA || o->key_type > LP_SIGN_ECDSA)
+    cms::KeyType keyType;
+    if (!signDigestOf(o->digest, alg) || !signKeyOf(o->key_type, keyType))
         return fail(LP_ERR_ARGUMENT, "unknown digest or key type");
     if (o->chain_count < 0 || o->chain_count > 64 || (o->chain_count && (!o->chain || !o->chain_sizes)))
         return fail(LP_ERR_ARGUMENT, "bad certificate chain");
@@ -7001,25 +7111,13 @@ lp_status prepareSession(lp_document* d, const lp_sign_options* o, bool docTimes
         return fail(LP_ERR_ARGUMENT, "bad font size");
     if (o->image && o->image->size < sizeof(lp_image_stamp)) return fail(LP_ERR_ARGUMENT, "uninitialised image");
     if (o->font && (!o->font_bytes || o->font_bytes > (size_t(64) << 20))) return fail(LP_ERR_ARGUMENT, "bad font");
-    auto validOid = [](const char* v) {
-        // two arcs or more, the first 0, 1 or 2, digits without leading zeros
-        int arcs = 0;
-        for (const char* q = v; *q; ++arcs) {
-            if (*q < '0' || *q > '9' || (*q == '0' && q[1] >= '0' && q[1] <= '9')) return false;
-            if (arcs == 0 && (*q > '2' || (q[1] >= '0' && q[1] <= '9'))) return false;
-            while (*q >= '0' && *q <= '9') ++q;
-            if (*q == '.' && !*++q) return false;
-            if (*q && (*q < '0' || *q > '9')) return false;
-        }
-        return arcs >= 2;
-    };
     if (o->tsa_policy && (std::strlen(o->tsa_policy) > 256 || !validOid(o->tsa_policy)))
         return fail(LP_ERR_ARGUMENT, "the time-stamp policy is not an OID");
     LP_GUARD_BEGIN
     LP_REQUIRE_WHOLE(d);
     auto s = std::make_unique<lp_sign_session>();
     s->digest = alg;
-    s->key = o->key_type == LP_SIGN_RSA ? cms::KeyType::Rsa : o->key_type == LP_SIGN_RSA_PSS ? cms::KeyType::RsaPss : cms::KeyType::Ecdsa;
+    s->key = keyType;
     s->docTimestamp = docTimestamp;
     s->tsaPolicy = o->tsa_policy ? o->tsa_policy : "";
     s->nonce = newNonce();
@@ -7189,17 +7287,7 @@ lp_status prepareSession(lp_document* d, const lp_sign_options* o, bool docTimes
     ai.digestAlgorithm = alg;
     ai.messageDigest = s->messageDigest;
     ai.signerCertificate = s->certificate;
-    if (o->policy == LP_SIGN_POLICY_AGE_1_9) {
-        // the policy document's SHA-1 as the policy gives it, "G7roucf600+f03r/o0bAOQ6WAs0=" in Base64
-        static const uint8_t kAgeHash[20] = {0x1b, 0xba, 0xe8, 0xb9, 0xc7, 0xfa, 0xd3, 0x4f, 0x9f, 0xd3,
-                                             0x7a, 0xff, 0xa3, 0x46, 0xc0, 0x39, 0x0e, 0x96, 0x02, 0xcd};
-        cms::SignaturePolicy pol;
-        pol.oid = "2.16.724.1.3.1.1.2.1.9";
-        pol.hashAlgorithm = crypto::Hash::Sha1;
-        pol.hash.assign(kAgeHash, kAgeHash + sizeof kAgeHash);
-        pol.uri = "https://sede.administracion.gob.es/politica_de_firma_anexo_1.pdf";
-        ai.policy = pol;
-    }
+    if (cms::SignaturePolicy pol; leyenda::capi::signPolicy(o->policy, pol)) ai.policy = pol;
     s->signedAttrs = cms::signedAttributes(ai);
     if (s->signedAttrs.empty()) return fail(LP_ERR_FORMAT, "the certificate cannot be read");
     *out = s.release();
@@ -7312,40 +7400,14 @@ lp_status lp_sign_session_set_timestamp(lp_sign_session* s, const void* reply, s
     LP_GUARD_BEGIN
     tsp::Request req;
     if (!timestampRequest(*s, req)) return fail(LP_ERR_ARGUMENT, "no signature value set yet");
-    const uint8_t* p = static_cast<const uint8_t*>(reply);
-    tsp::Response resp;
-    if (!tsp::parseResponse(p, size, resp)) {
-        // the token alone
-        resp = tsp::Response();
-        if (!tsp::parseToken(p, size, resp.signedData, resp.info)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
-        resp.status = 0;
-        der::Tlv t;
-        if (!der::read(p, p + size, t)) return fail(LP_ERR_FORMAT, "not a time-stamp reply");
-        resp.token.assign(p, t.next);
-    }
-    switch (tsp::check(resp, req)) {
-        case tsp::Check::Ok: break;
-        case tsp::Check::NotGranted:
-            return fail(LP_ERR_ARGUMENT, resp.statusText.empty() ? "the authority refused the request"
-                                                                 : ("the authority refused: " + resp.statusText).c_str());
-        case tsp::Check::NoToken:
-        case tsp::Check::WrongContent: return fail(LP_ERR_FORMAT, "the reply holds no time-stamp token");
-        case tsp::Check::WrongImprint: return fail(LP_ERR_ARGUMENT, "the time-stamp is not for this signature");
-        case tsp::Check::WrongNonce: return fail(LP_ERR_ARGUMENT, "the time-stamp answers another request");
-    }
+    der::Bytes token;
+    if (lp_status st = leyenda::capi::timestampToken(reply, size, req, token); st != LP_OK) return st;
     der::Bytes out;
     if (s->docTimestamp) {
         if (!s->signature.empty()) return fail(LP_ERR_ARGUMENT, "the document time-stamp is already set");
-        out = resp.token;
-    } else {
-        cms::SignedData sd;
-        if (!cms::parseSignedData(s->signature.data(), s->signature.size(), sd) || sd.signers.empty())
-            return fail(LP_ERR_ARGUMENT, "no signature value set yet");
-        if (sd.signers[0].unsignedAttr(cms::oid::kSignatureTimeStamp))
-            return fail(LP_ERR_ARGUMENT, "the signature already has a time-stamp");
-        out = cms::addUnsignedAttribute(s->signature.data(), s->signature.size(),
-                                        cms::Attribute{std::string(cms::oid::kSignatureTimeStamp), {resp.token}});
-        if (out.empty()) return fail(LP_ERR_FORMAT, "cannot add the time-stamp");
+        out = std::move(token);
+    } else if (lp_status st = leyenda::capi::withSignatureTimestamp(s->signature, token, out); st != LP_OK) {
+        return st;
     }
     if (out.size() * 2 > s->contentsLen)
         return fail(LP_ERR_ARGUMENT, "the time-stamp does not fit the space kept: prepare with a larger reserve");
@@ -7359,22 +7421,11 @@ lp_status lp_sign_session_set_signature(lp_sign_session* s, const void* signatur
         return fail(LP_ERR_ARGUMENT, "null argument, no signature, or unknown flags");
     if (s->docTimestamp) return fail(LP_ERR_ARGUMENT, "a document time-stamp is set with lp_sign_session_set_timestamp");
     LP_GUARD_BEGIN
-    const uint8_t* p = static_cast<const uint8_t*>(signature);
-    cms::SignedDataInput in;
-    in.digestAlgorithm = s->digest;
-    in.signedAttrs = s->signedAttrs;
-    in.signatureAlgorithm = cms::signatureAlgorithm(s->key, s->digest);
-    if (flags & LP_SIGN_ECDSA_RAW) {
-        if (s->key != cms::KeyType::Ecdsa) return fail(LP_ERR_ARGUMENT, "the raw form is for ECDSA signatures");
-        in.signature = cms::ecdsaRawToDer(p, size);
-        if (in.signature.empty()) return fail(LP_ERR_ARGUMENT, "not an ECDSA signature as r and s");
-    } else {
-        in.signature.assign(p, p + size);
-    }
-    in.signerCertificate = s->certificate;
-    in.chain = s->chain;
-    der::Bytes cmsBytes = cms::signedData(in);
-    if (cmsBytes.empty()) return fail(LP_ERR_FORMAT, "cannot make the signature");
+    der::Bytes cmsBytes;
+    if (lp_status st = leyenda::capi::signatureFrom(s->digest, s->key, s->signedAttrs, s->certificate, s->chain,
+                                                    signature, size, flags, cmsBytes);
+        st != LP_OK)
+        return st;
     if (cmsBytes.size() * 2 > s->contentsLen)
         return fail(LP_ERR_ARGUMENT, "the signature does not fit the space kept: prepare with a larger reserve");
     s->signature = std::move(cmsBytes);
@@ -9038,6 +9089,28 @@ void copyField(char* dst, size_t cap, const std::string& v) {
 }
 
 }  // namespace
+}  // extern "C++"
+
+extern "C++" {
+namespace leyenda::capi {
+
+lp_validation* validationFor(const std::vector<der::Bytes>& certificates, const std::vector<der::Bytes>& held) {
+    auto v = std::make_unique<lp_validation>();
+    for (const der::Bytes& h : held) (void)addValidationItem(*v, h.data(), h.size(), true);
+    for (const der::Bytes& e : certificates)
+        if (auto c = x509::parseCertificate(e.data(), e.size())) addValidationCert(*v, std::move(c), false);
+    computeNeeds(*v);
+    return v.release();
+}
+
+void validationItems(const lp_validation* v, std::vector<der::Bytes>& certificates, std::vector<der::Bytes>& ocsps,
+                     std::vector<der::Bytes>& crls) {
+    for (const auto& c : v->certs) certificates.push_back(c.c->encoding);
+    for (const auto& o : v->ocsps) ocsps.push_back(o.r->encoding);
+    for (const auto& l : v->crls) crls.push_back(l.c->encoding);
+}
+
+}  // namespace leyenda::capi
 }  // extern "C++"
 
 void lp_validation_need_init(lp_validation_need* n) {

@@ -1445,6 +1445,89 @@ int main(void) {
         lp_asic_close(NULL);
     }
 
+    /* a container made and signed in steps, then given an archive time-stamp */
+    {
+        lp_asic_file files[2];
+        lp_asic* made = NULL;
+        lp_asic* signed1 = NULL;
+        lp_asic* stamped = NULL;
+        lp_asic_sign_options so;
+        lp_asic_timestamp_options to;
+        lp_asic_sign_session* ss = NULL;
+        lp_asic_sign_session* resumed = NULL;
+        lp_asic_signature as;
+        lp_validation* v = NULL;
+        unsigned char rs[64];
+        unsigned char* buf;
+        int64_t n;
+        lp_asic_file_init(&files[0]);
+        lp_asic_file_init(&files[1]);
+        CHECK(files[0].size == sizeof files[0] && files[0].name == NULL);
+        files[0].name = "content.txt";
+        files[0].data = kPkiContent;
+        files[0].length = sizeof kPkiContent;
+        files[1].name = "content.txt";
+        files[1].data = "x";
+        files[1].length = 1;
+        CHECK(lp_asic_create(ctx, LP_ASIC_E, files, 2, 0, &made) == LP_ERR_ARGUMENT && made == NULL);
+        CHECK(lp_asic_create(ctx, LP_ASIC_S, files, 2, 0, &made) == LP_ERR_ARGUMENT);
+        CHECK(lp_asic_create(NULL, LP_ASIC_E, files, 1, 0, &made) == LP_ERR_ARGUMENT);
+        files[1].name = "more.txt";
+        CHECK(lp_asic_create(ctx, LP_ASIC_E, files, 2, 1798761600, &made) == LP_OK && made != NULL);
+        CHECK(lp_asic_data(made, NULL, 0) > 100 && lp_asic_data(NULL, NULL, 0) == -1);
+        CHECK(lp_asic_signature_count(made) == 0 && lp_asic_object_count(made) == 2);
+
+        lp_asic_sign_options_init(&so);
+        CHECK(so.size == sizeof so && so.digest == LP_SIGN_SHA256 && so.key_type == LP_SIGN_RSA && so.time == 0);
+        so.key_type = LP_SIGN_ECDSA;
+        CHECK(lp_asic_sign_prepare(made, &so, &ss) == LP_ERR_ARGUMENT && ss == NULL);  /* no certificate */
+        so.certificate = kPkiLeaf;
+        so.certificate_size = sizeof kPkiLeaf;
+        so.commitment = LP_COMMITMENT_CREATION;
+        so.locality = "Sevilla";
+        CHECK(lp_asic_sign_prepare(made, &so, &ss) == LP_OK && ss != NULL);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_ATTRIBUTES, NULL, 0) > 100);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_DIGEST, NULL, 0) == 32);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_DIGEST_INFO, NULL, 0) == -1);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_MANIFEST, NULL, 0) > 100);
+        CHECK(lp_asic_sign_session_data(NULL, LP_SIGN_DATA_MANIFEST, NULL, 0) == -1);
+        n = lp_asic_sign_session_data(ss, LP_SIGN_DATA_SESSION, NULL, 0);
+        buf = (unsigned char*)malloc((size_t)n);
+        CHECK(buf != NULL && lp_asic_sign_session_data(ss, LP_SIGN_DATA_SESSION, buf, (size_t)n) == n);
+        lp_asic_sign_session_close(ss);
+        CHECK(lp_asic_sign_session_load(buf, (size_t)n - 1, &resumed) == LP_ERR_FORMAT && resumed == NULL);
+        CHECK(lp_asic_sign_session_load(buf, (size_t)n, &resumed) == LP_OK && resumed != NULL);
+        free(buf);
+        memset(rs, 0x42, sizeof rs);
+        CHECK(lp_asic_sign_session_write(resumed, made, &signed1) == LP_ERR_ARGUMENT);
+        CHECK(lp_asic_sign_session_set_signature(resumed, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_OK);
+        CHECK(lp_asic_sign_session_data(resumed, LP_SIGN_DATA_TIMESTAMP_REQUEST, NULL, 0) > 0);
+        CHECK(lp_asic_sign_session_set_timestamp(resumed, "x", 1) == LP_ERR_FORMAT);
+        CHECK(lp_asic_sign_session_write(resumed, made, &signed1) == LP_OK && signed1 != NULL);
+        lp_asic_sign_session_close(resumed);
+        lp_asic_sign_session_close(NULL);
+        lp_asic_signature_init(&as);
+        CHECK(lp_asic_signature_get(signed1, 0, &as) == LP_OK && as.level == LP_ASIC_LEVEL_B_B);
+        CHECK(as.digest == LP_CHECK_PASSED && as.references == LP_CHECK_PASSED && as.cover_count == 2);
+        CHECK(strcmp(as.name, "META-INF/signature001.p7s") == 0);
+        CHECK(lp_asic_validation_begin(signed1, &v) == LP_OK && v != NULL);
+        CHECK(lp_validation_need_count(v) == 2);  /* the signer's issuer and revocation status */
+        CHECK(lp_asic_validation_apply(v, signed1, 0, &stamped) == LP_ERR_ARGUMENT && stamped == NULL);
+        lp_validation_close(v);
+
+        lp_asic_timestamp_options_init(&to);
+        CHECK(to.size == sizeof to && to.digest == LP_SIGN_SHA256 && to.policy == NULL);
+        CHECK(lp_asic_timestamp_prepare(made, &to, &ss) == LP_ERR_ARGUMENT);  /* nothing signed */
+        CHECK(lp_asic_timestamp_prepare(signed1, &to, &ss) == LP_OK && ss != NULL);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_DIGEST, NULL, 0) == -1);
+        CHECK(lp_asic_sign_session_data(ss, LP_SIGN_DATA_TIMESTAMP_REQUEST, NULL, 0) > 0);
+        CHECK(lp_asic_sign_session_set_signature(ss, rs, sizeof rs, LP_SIGN_ECDSA_RAW) == LP_ERR_ARGUMENT);
+        CHECK(lp_asic_sign_session_write(ss, signed1, &stamped) == LP_ERR_ARGUMENT);
+        lp_asic_sign_session_close(ss);
+        lp_asic_close(signed1);
+        lp_asic_close(made);
+    }
+
     /* trimming with nothing cached, and closing NULL handles, are harmless */
     lp_context_trim(ctx, 0);
     lp_document_close(NULL);

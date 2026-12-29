@@ -2173,3 +2173,96 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
     lp_asic_close(a);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: signature containers written: null arguments, sizes and the entries kept") {
+    lp_context* ctx = nullptr;
+    REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_asic_file f;
+    lp_asic_file_init(&f);
+    CHECK(f.size == sizeof f && f.name == nullptr && f.data == nullptr && f.length == 0);
+    lp_asic_file_init(nullptr);
+    f.name = "document.pdf";
+    f.data = kAsicPdf;
+    f.length = sizeof kAsicPdf;
+    lp_asic* a = nullptr;
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, nullptr, 1, 0, &a) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, -5, &a) == LP_ERR_ARGUMENT);
+    f.size = 4;
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_ERR_ARGUMENT);
+    f.size = sizeof f;
+    f.name = "META-INF/x.pdf";
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_ERR_ARGUMENT);
+    CHECK(std::strstr(lp_error_message(), "reserved") != nullptr);
+    f.name = "document.pdf";
+    REQUIRE(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_OK && a);
+    // the bytes open as they are, and give the same container
+    const int64_t n = lp_asic_data(a, nullptr, 0);
+    REQUIRE(n > 0);
+    std::vector<char> bytes(static_cast<size_t>(n));
+    CHECK(lp_asic_data(a, bytes.data(), bytes.size()) == n);
+    CHECK(lp_asic_data(a, bytes.data(), 3) == n);
+    lp_asic* back = nullptr;
+    REQUIRE(lp_asic_open_memory(ctx, bytes.data(), bytes.size(), nullptr, &back) == LP_OK);
+    CHECK(lp_asic_data(back, nullptr, 0) == n && lp_asic_object_count(back) == 1);
+    lp_asic_close(back);
+
+    lp_asic_sign_options o;
+    lp_asic_sign_options_init(&o);
+    lp_asic_sign_options_init(nullptr);
+    CHECK(o.size == sizeof o && o.objects == nullptr && o.rootfile == nullptr && o.commitment == LP_COMMITMENT_NONE);
+    o.certificate = kPkiLeaf;
+    o.certificate_size = sizeof kPkiLeaf;
+    lp_asic_sign_session* s = nullptr;
+    CHECK(lp_asic_sign_prepare(nullptr, &o, &s) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_prepare(a, nullptr, &s) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_prepare(a, &o, nullptr) == LP_ERR_ARGUMENT);
+    o.country = "\xff";
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.country = nullptr;
+    o.chain_count = 1;
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.chain_count = 0;
+    o.object_count = 1;
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.object_count = 0;
+    REQUIRE(lp_asic_sign_prepare(a, &o, &s) == LP_OK && s);
+    CHECK(lp_asic_sign_session_data(s, LP_SIGN_DATA_DIGEST_INFO, nullptr, 0) == 51);  // RSA
+    CHECK(lp_asic_sign_session_set_signature(nullptr, "x", 1, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_signature(s, nullptr, 1, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_signature(s, "x", 1, LP_SIGN_ECDSA_RAW) == LP_ERR_ARGUMENT);  // not ECDSA
+    CHECK(lp_asic_sign_session_set_timestamp(nullptr, "x", 1) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_timestamp(s, "x", 1) == LP_ERR_ARGUMENT);  // nothing to time-stamp yet
+    lp_asic* out = nullptr;
+    CHECK(lp_asic_sign_session_write(nullptr, a, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_write(s, nullptr, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_write(s, a, nullptr) == LP_ERR_ARGUMENT);
+    const uint8_t value[256] = {1};
+    REQUIRE(lp_asic_sign_session_set_signature(s, value, sizeof value, 0) == LP_OK);
+    REQUIRE(lp_asic_sign_session_write(s, a, &out) == LP_OK && out);
+    CHECK(lp_asic_sign_session_load(nullptr, 1, &s) == LP_ERR_ARGUMENT);
+    lp_asic_sign_session_close(s);
+    lp_asic_signature sg;
+    lp_asic_signature_init(&sg);
+    REQUIRE(lp_asic_signature_get(out, 0, &sg) == LP_OK);
+    CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED && sg.references == LP_CHECK_PASSED);
+
+    lp_asic_timestamp_options t;
+    lp_asic_timestamp_options_init(&t);
+    lp_asic_timestamp_options_init(nullptr);
+    CHECK(lp_asic_timestamp_prepare(nullptr, &t, &s) == LP_ERR_ARGUMENT);
+    t.digest = 9;
+    CHECK(lp_asic_timestamp_prepare(out, &t, &s) == LP_ERR_ARGUMENT);
+    lp_validation* v = nullptr;
+    CHECK(lp_asic_validation_begin(nullptr, &v) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_begin(out, nullptr) == LP_ERR_ARGUMENT);
+    REQUIRE(lp_asic_validation_begin(out, &v) == LP_OK);
+    lp_asic* aug = nullptr;
+    CHECK(lp_asic_validation_apply(nullptr, out, 0, &aug) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_apply(v, nullptr, 0, &aug) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_apply(v, out, -2, &aug) == LP_ERR_ARGUMENT);
+    lp_validation_close(v);
+    lp_asic_close(out);
+    lp_asic_close(a);
+    lp_context_destroy(ctx);
+}

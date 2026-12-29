@@ -62,6 +62,7 @@ add_library(leyenda_core STATIC
   sign/pubkey.cpp
   sign/appearance.cpp
   sign/asic.cpp
+  sign/asic_write.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp

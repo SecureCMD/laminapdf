@@ -36,25 +36,6 @@ bool bad(std::string& error, const char* what) {
     return false;
 }
 
-// A relative path of non-empty segments, none "." or "..", without backslashes, control characters or a drive.
-bool safeName(std::string_view n) {
-    if (n.empty() || n.front() == '/') return false;
-    if (n.size() >= 2 && n[1] == ':') return false;
-    for (const char ch : n)
-        if (static_cast<unsigned char>(ch) < 0x20 || ch == '\\' || ch == 0x7f) return false;
-    const std::string_view body = n.back() == '/' ? n.substr(0, n.size() - 1) : n;
-    if (body.empty()) return false;
-    size_t start = 0;
-    while (start <= body.size()) {
-        size_t end = body.find('/', start);
-        if (end == std::string_view::npos) end = body.size();
-        const std::string_view seg = body.substr(start, end - start);
-        if (seg.empty() || seg == "." || seg == "..") return false;
-        start = end + 1;
-    }
-    return true;
-}
-
 // The ZIP64 extended information of an extra field: the values whose 32-bit fields were all ones, in order.
 bool zip64Extra(const uint8_t* p, size_t n, bool wantSize, bool wantCompressed, bool wantOffset, uint64_t& size,
                 uint64_t& compressed, uint64_t& offset) {
@@ -165,6 +146,24 @@ uint32_t crcOf(const uint8_t* p, size_t n) {
 }
 
 }  // namespace
+
+bool safeName(std::string_view n) {
+    if (n.empty() || n.front() == '/') return false;
+    if (n.size() >= 2 && n[1] == ':') return false;
+    for (const char ch : n)
+        if (static_cast<unsigned char>(ch) < 0x20 || ch == '\\' || ch == 0x7f) return false;
+    const std::string_view body = n.back() == '/' ? n.substr(0, n.size() - 1) : n;
+    if (body.empty()) return false;
+    size_t start = 0;
+    while (start <= body.size()) {
+        size_t end = body.find('/', start);
+        if (end == std::string_view::npos) end = body.size();
+        const std::string_view seg = body.substr(start, end - start);
+        if (seg.empty() || seg == "." || seg == "..") return false;
+        start = end + 1;
+    }
+    return true;
+}
 
 bool validUtf8(std::string_view s) {
     for (size_t i = 0; i < s.size();) {
@@ -438,7 +437,8 @@ void Writer::put(std::string_view name, uint16_t method, uint32_t crc, uint64_t 
         overflow_ = true;
         return;
     }
-    written_.push_back({std::string(name), method, time, date, crc, compressedSize, size, out_.size()});
+    written_.push_back(
+        {std::string(name), nameFlags(name), 20, method, time, date, crc, compressedSize, size, out_.size()});
     put32(out_, kLocalSig);
     put16(out_, 20);
     put16(out_, nameFlags(name));
@@ -488,9 +488,23 @@ void Writer::add(std::string_view name, const uint8_t* p, size_t n, bool compres
 }
 
 bool Writer::copy(const uint8_t* data, size_t size, const Entry& e) {
-    if (!data || !within(e.dataOffset, e.compressedSize, size)) return false;
-    put(e.name, e.method, e.crc, e.compressedSize, e.size, data + e.dataOffset, size_t(e.compressedSize), e.dosTime,
-        e.dosDate);
+    if (!data || e.endOffset < e.dataOffset || e.dataOffset < e.headerOffset + kLocalSize ||
+        !within(e.headerOffset, e.endOffset - e.headerOffset, size) || !within(e.dataOffset, e.compressedSize, size) ||
+        u32(data + e.headerOffset) != kLocalSig)
+        return false;
+    const uint8_t* l = data + e.headerOffset;
+    const uint16_t nameLen = u16(l + 26);
+    if (kLocalSize + uint64_t(nameLen) > e.dataOffset - e.headerOffset) return false;
+    const uint64_t n = e.endOffset - e.headerOffset;
+    if (e.compressedSize >= k32 || e.size >= k32 || out_.size() + n >= k32 || written_.size() >= k16) {
+        overflow_ = true;
+        return true;
+    }
+    // the local header, data and data descriptor as they are; the central directory with the same name bytes,
+    // flags and version needed
+    written_.push_back({std::string(reinterpret_cast<const char*>(l + kLocalSize), nameLen), e.flags, u16(l + 4),
+                        e.method, e.dosTime, e.dosDate, e.crc, e.compressedSize, e.size, out_.size()});
+    out_.append(reinterpret_cast<const char*>(l), size_t(n));
     return true;
 }
 
@@ -499,8 +513,8 @@ std::string Writer::finish() {
     for (const Written& w : written_) {
         put32(out_, kCentralSig);
         put16(out_, 20);
-        put16(out_, 20);
-        put16(out_, nameFlags(w.name));
+        put16(out_, w.version);
+        put16(out_, w.flags);
         put16(out_, w.method);
         put16(out_, w.time);
         put16(out_, w.date);

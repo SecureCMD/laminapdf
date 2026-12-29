@@ -2257,6 +2257,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (p->overprint < LP_OVERPRINT_AUTO || p->overprint > LP_OVERPRINT_OFF) return fail(LP_ERR_ARGUMENT, "unknown overprint");
     if (p->jpx_decode != LP_JPX_DECODE_AUTO && p->jpx_decode != LP_JPX_DECODE_STRICT) return fail(LP_ERR_ARGUMENT, "unknown jpx_decode");
     if (p->glyphs != LP_GLYPHS_EXACT && p->glyphs != LP_GLYPHS_FAST) return fail(LP_ERR_ARGUMENT, "unknown glyphs");
+    if (p->thin_lines < LP_THIN_LINES_OPAQUE || p->thin_lines > LP_THIN_LINES_BALANCED) return fail(LP_ERR_ARGUMENT, "unknown thin_lines");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
     LP_GUARD_BEGIN
@@ -2354,7 +2355,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     }
     RasterOptions ro;
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
-    ro.thinFull = p->thin_lines == 0;
+    ro.thinFull = p->thin_lines != LP_THIN_LINES_COVERAGE;
+    ro.thinDensity = p->thin_lines == LP_THIN_LINES_BALANCED;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
     ro.glyphCache = &d->ctx->glyphs;
     ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;

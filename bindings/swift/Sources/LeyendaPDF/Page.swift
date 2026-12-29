@@ -39,17 +39,17 @@ public final class Page: @unchecked Sendable {
     ///   - background: 0xAARRGGBB painted first, opaque (alpha 0xFF); white by default.
     ///   - threads: 0 for the context's default; 1 for the calling thread only.
     ///   - layers: which layers are shown; nil for the visibility of the intent the page was loaded for.
-    ///   - thinLinesByCoverage: draw lines thinner than a pixel by their coverage instead of 1 pixel opaque.
+    ///   - thinLines: how lines thinner than a pixel are drawn.
     ///   - look: night mode, paper tint, darker text, contrast and levels of grey; the file's look by default.
     ///   - display: the colours converted for this display; nil for sRGB.
     public func render(width: Int, zoom: Double = 1, background: UInt32 = 0xFFFF_FFFF, threads: Int = 0,
-                       layers: Layers? = nil, thinLinesByCoverage: Bool = false, look: RenderLook = RenderLook(),
+                       layers: Layers? = nil, thinLines: ThinLineMode = .opaque, look: RenderLook = RenderLook(),
                        display: DisplayProfile? = nil, cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
         var params = try renderParams(background: background, threads: try cInt(threads, "threads"),
-                                      thinLinesByCoverage: thinLinesByCoverage, look: look)
+                                      thinLines: thinLines, look: look)
         withUnsafeMutableBytes(of: &params.matrix) { m in
             lp_fit_matrix(&b, w, zoom, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
@@ -59,16 +59,16 @@ public final class Page: @unchecked Sendable {
 
     /// Renders the region x0, y0 – x1, y1 (page units) of the page, with the page's rotation, scaled to
     /// `width` pixels wide; the height follows from the region's proportions. Throws for an empty region.
-    /// `layers`, `thinLinesByCoverage`, `look` and `display` are as for `render(width:)`.
+    /// `layers`, `thinLines`, `look` and `display` are as for `render(width:)`.
     public func renderRegion(x0: Double, y0: Double, x1: Double, y1: Double, width: Int, background: UInt32 = 0xFFFF_FFFF,
-                             threads: Int = 0, layers: Layers? = nil, thinLinesByCoverage: Bool = false,
+                             threads: Int = 0, layers: Layers? = nil, thinLines: ThinLineMode = .opaque,
                              look: RenderLook = RenderLook(), display: DisplayProfile? = nil,
                              cancel: CancelToken? = nil) throws -> Bitmap {
         let w = try cInt(width, "width")
         guard w > 0 else { throw argumentError("width must be positive") }
         var b = cBox
         var params = try renderParams(background: background, threads: try cInt(threads, "threads"),
-                                      thinLinesByCoverage: thinLinesByCoverage, look: look)
+                                      thinLines: thinLines, look: look)
         let h = withUnsafeMutableBytes(of: &params.matrix) { m in
             lp_region_matrix(&b, x0, y0, x1, y1, w, m.baseAddress!.assumingMemoryBound(to: Double.self))
         }
@@ -193,13 +193,13 @@ public final class Page: @unchecked Sendable {
         return []
     }
 
-    private func renderParams(background: UInt32, threads: Int32, thinLinesByCoverage: Bool,
+    private func renderParams(background: UInt32, threads: Int32, thinLines: ThinLineMode,
                               look: RenderLook) throws -> lp_render_params {
         var p = lp_render_params()
         lp_render_params_init(&p)
         p.background = background
         p.threads = threads
-        p.thin_lines = thinLinesByCoverage ? 1 : 0
+        p.thin_lines = Int32(thinLines.rawValue)
         try look.apply(to: &p)
         return p
     }

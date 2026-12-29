@@ -30,6 +30,7 @@ import com.securecmd.leyendapdf.FileAttachmentIcon
 import com.securecmd.leyendapdf.OutlineItemEdit
 import com.securecmd.leyendapdf.FileState
 import com.securecmd.leyendapdf.Glyphs
+import com.securecmd.leyendapdf.ThinLines
 import com.securecmd.leyendapdf.Fit
 import com.securecmd.leyendapdf.FontType
 import com.securecmd.leyendapdf.FormField
@@ -848,6 +849,20 @@ private fun testOverprint(ctx: Context) {
             check((on shr 16) < 100 && (on and 0xFF) > 100, "simulated: cyan and magenta make blue (%06x)".format(on))
         }
     }
+}
+
+// Lines thinner than a pixel: opaque, by coverage, or balanced (opaque when alone).
+private fun testThinLines() {
+    val pdf = pages(listOf("0 g 0.05 w 10 10.5 m 500 10.5 l S"), "")
+    Context().use { ctx -> ctx.open(pdf).use { doc ->
+        doc.loadPage(0).use { page ->
+            val m = doubleArrayOf(1.0, 0.0, 0.0, -1.0, 0.0, 20.0)
+            fun red(t: ThinLines) = (page.render(m, 300, 20, RenderOptions(thinLines = t, format = PixelFormat.RGBA)).argb()[9 * 300 + 200] shr 16) and 0xFF
+            check(red(ThinLines.OPAQUE) < 64, "thin line opaque")
+            check(red(ThinLines.COVERAGE) > 200, "thin line by coverage")
+            check(red(ThinLines.BALANCED) < 64, "lone thin line opaque when balanced")
+        }
+    } }
 }
 
 // Glyphs are drawn from font programs: the build's substitute fonts (next to the test's directory).
@@ -2827,6 +2842,7 @@ fun main(args: Array<String>) {
             testLooks(ctx)
             testOverprint(ctx)
             testGlyphs(dir)
+            testThinLines()
             testProgress(ctx)
             testPages(ctx)
             testForms(ctx)

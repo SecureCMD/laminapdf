@@ -73,6 +73,7 @@ struct RenderSetup {
     int width = 100;
     bool compact = true;
     bool thinFull = true;
+    bool thinDensity = false;
     bool sharedEdges = true;
     int threads = 2;
     bool simd = true;
@@ -119,6 +120,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     RasterOptions ro;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
+    ro.thinDensity = rs.thinDensity;
     ro.strictJpx = rs.strictJpx;
     ro.sharedEdges = rs.sharedEdges;
     ro.simd = rs.simd;
@@ -2212,6 +2214,35 @@ TEST_CASE("render: thin strokes packed denser than a pixel fall back to coverage
     CHECK(R(d.at(50, 50)) > 60);
     Rendered s = render(onePage("0.01 w 0 50.5 m 100 50.5 l S"));
     CHECK(R(s.at(50, 49)) < 40);
+}
+
+TEST_CASE("render: balanced thin lines fade where many separate strokes pack a region") {
+    // A hatch drawn one stroke per line, 0.05 wide every 0.25: each stroke alone is a sparse thin line, so the
+    // default draws them all 1 px opaque and the band turns black. Balanced draws the band near its own ink;
+    // a lone hairline next to it stays opaque in both.
+    std::string hatch = "0.05 w ";
+    for (int i = 0; i < 160; ++i) hatch += "0 " + std::to_string(20 + i * 0.25) + " m 60 " + std::to_string(20 + i * 0.25) + " l S ";
+    hatch += "0 80.5 m 100 80.5 l S";
+    const std::string pdf = onePage(hatch);
+    Rendered full = render(pdf);
+    RenderSetup bal;
+    bal.thinDensity = true;
+    Rendered b = render(pdf, bal);
+    RenderSetup cov;
+    cov.thinFull = false;
+    Rendered c = render(pdf, cov);
+    double fullMean = 0, balMean = 0, covMean = 0;
+    for (int y = 45; y < 55; ++y)
+        for (int x = 20; x < 40; ++x) fullMean += R(full.at(x, y)), balMean += R(b.at(x, y)), covMean += R(c.at(x, y));
+    fullMean /= 200, balMean /= 200, covMean /= 200;
+    CHECK(fullMean < 30);
+    CHECK(balMean > fullMean + 60);
+    CHECK(balMean < covMean);  // still heavier than its own ink
+    CHECK(R(b.at(80, 19)) < 40);
+    CHECK(R(full.at(80, 19)) < 40);
+    // Nothing thin and dense: balanced is the default, pixel for pixel.
+    const std::string sparse = onePage("0.05 w 10 10 m 90 90 l S 0.05 w 10 90 m 90 10 l S 2 w 10 50 m 90 50 l S");
+    CHECK(render(sparse, bal).px == render(sparse).px);
 }
 
 TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {

@@ -107,18 +107,18 @@ public final class View: @unchecked Sendable {
     /// How pages are drawn. A change evicts every tile.
     /// - Parameters:
     ///   - background: 0xAARRGGBB painted first; opaque white by default.
-    ///   - thinLinesByCoverage: draw lines thinner than a pixel by their coverage instead of 1 pixel opaque.
+    ///   - thinLines: how lines thinner than a pixel are drawn.
     ///   - layers: which layers are shown; nil for the visibility of the view's intent. The view keeps the
     ///     layers alive and reads their state as it renders; they must not be closed while it uses them.
     ///   - look: night mode, paper tint, darker text, contrast and levels of grey. `ditherX` and `ditherY` are
     ///     set by the view for each tile.
     ///   - display: the colours converted for this display; nil for sRGB. The view keeps its own reference.
-    public func setRender(background: UInt32 = 0xFFFF_FFFF, thinLinesByCoverage: Bool = false, layers: Layers? = nil,
+    public func setRender(background: UInt32 = 0xFFFF_FFFF, thinLines: ThinLineMode = .opaque, layers: Layers? = nil,
                           look: RenderLook = RenderLook(), display: DisplayProfile? = nil) throws {
         var p = lp_render_params()
         lp_render_params_init(&p)
         p.background = background
-        p.thin_lines = thinLinesByCoverage ? 1 : 0
+        p.thin_lines = Int32(thinLines.rawValue)
         try look.apply(to: &p)
         let layerState = try layers?.handle.get()
         let displayState = try display?.handle.get()

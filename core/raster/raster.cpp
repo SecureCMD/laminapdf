@@ -31,6 +31,7 @@
 #include <climits>
 #include <limits>
 #include <map>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -477,6 +478,15 @@ struct PtShare {
     std::map<std::pair<uint32_t, int>, PtTex> tex;
     std::atomic<size_t> bytes{0};
     double limit = -1;  // work at most of a point-sampled group on this page (Band::pointLimit; < 0: not set)
+    // Decided before the bands (Band::planBudget), so that every thread count and band height draws the same page.
+    // When the textures the groups ask for exceed the budget, how they are drawn instead: the textures made then
+    // take no more than the budget, and none is refused.
+    bool over = false;
+    std::map<std::pair<uint32_t, int>, int> leafWant;  // a leaf texture's side -> the side it is made at
+    std::set<std::pair<uint32_t, int>> texDirect;      // group textures not made: evaluated at the points
+    // The scale each leaf texture is drawn for, when copies at several scales share it (the largest): its thin
+    // lines are widened to that scale's points, whichever copy a band meets first.
+    std::map<std::pair<uint32_t, int>, double> leafScale;
 };
 
 // A clip mask (one byte per pixel of a band) and, per row, what is known of its bytes: outside [z0, z1)
@@ -4929,11 +4939,30 @@ private:
         }
         return *o.ptShare_;
     }
+    size_t ptBytes() const { return opt_.pointBytes ? opt_.pointBytes : kPointTexBytes; }
     bool ptBudget(size_t bytes) {
         std::atomic<size_t>& b = ptShare().bytes;
-        if (b.fetch_add(bytes) + bytes <= kPointTexBytes) return true;
+        if (b.fetch_add(bytes) + bytes <= ptBytes()) return true;
         b.fetch_sub(bytes);
         return false;
+    }
+    // The texture side of leaf form 'dl' drawn at 'devScale' px per unit (with its content box), and what its
+    // textures and the sample masks of its flat commands take; false: it draws nothing.
+    bool leafSize(uint32_t dl, double devScale, int& want, float* box, size_t& texBytes, size_t& maskBytes) {
+        if (!contentBox(dl, box)) return false;
+        const double side = std::max(box[2] - box[0], box[3] - box[1]);
+        want = kPointTexMin;
+        while (want < kPointTexMax && want < side * devScale * kPointK) want *= 2;
+        size_t nops = 0, flat = 0;
+        for (const Cmd& c : pd_.dls[dl].cmds)
+            if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) {
+                ++nops;
+                float a = 0;
+                if (flatPaint(c, a)) ++flat;
+            }
+        texBytes = size_t(want) * want * 4 * nops;
+        maskBytes = size_t(want) * want * 8 * flat;
+        return true;
     }
     std::vector<int8_t> ptKind_;  // per DL: -1 not known yet, 0 not evaluable, 1 paint only, 2 forms only
     bool ptFail_ = false;
@@ -5078,8 +5107,11 @@ private:
         return false;
     }
 
+    // A texture is drawn in bands of kDecideRows rows, whatever the page's: the same texels for every band height.
     std::unique_ptr<Band> textureBand(int N, uint32_t* px, double texPerPx) {
-        auto tb = std::make_unique<Band>(pd_, N, N, px, opt_);
+        RasterOptions o = opt_;
+        o.bandH = kDecideRows;
+        auto tb = std::make_unique<Band>(pd_, N, N, px, o);
         tb->transparent_ = true;
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
@@ -5096,14 +5128,23 @@ private:
     }
 
     // The textures of a form that paints, at least kPointK texels per device pixel at scale 'devScale'
-    // (null: over the budget).
+    // (null: over the budget; past it, the page's plan may make it at a lower resolution).
     const PointLeaf* pointLeaf(uint32_t dl, double devScale) {
         float box[4];
-        if (!contentBox(dl, box)) return &emptyLeaf_;
+        int want = 0;
+        size_t texBytes = 0, maskBytes = 0;
+        if (!leafSize(dl, devScale, want, box, texBytes, maskBytes)) return &emptyLeaf_;
         const double bw = box[2] - box[0], bh = box[3] - box[1], side = std::max(bw, bh);
-        int want = kPointTexMin;
-        while (want < kPointTexMax && want < side * devScale * kPointK) want *= 2;
         PtShare& sh = ptShare();
+        if (sh.over) {
+            const auto it = sh.leafWant.find(std::make_pair(dl, want));
+            if (it != sh.leafWant.end() && it->second != want) {  // made smaller, to fit
+                const size_t n = size_t(it->second), was = size_t(want) * want;
+                texBytes = texBytes / was * n * n;
+                maskBytes = maskBytes / was * n * n;
+                want = it->second;
+            }
+        }
         PointLeaf* Lp;
         {
             std::lock_guard<std::mutex> lk(sh.mu);
@@ -5112,11 +5153,11 @@ private:
         PointLeaf& L = *Lp;
         std::call_once(L.once, [&] {
             const DL& d = pd_.dls[dl];
-            size_t nops = 0;
-            for (const Cmd& c : d.cmds)
-                if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) ++nops;
             const int N = want;
-            if (!ptBudget(size_t(N) * N * 4 * nops)) return;
+            // Over the budget, the page's plan made it fit (its masks counted in).
+            const bool planned = sh.over;
+            if (planned) sh.bytes.fetch_add(texBytes + maskBytes);
+            else if (!ptBudget(texBytes)) return;
             std::copy(box, box + 4, L.box);
             L.n = N;
             L.k = N / side;
@@ -5126,7 +5167,7 @@ private:
                 if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) {
                     L.ops.push_back(PointOp{c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0, std::vector<uint32_t>(size_t(N) * N, 0), {}, 1.f});
                     float a = 0;
-                    if (flatPaint(c, a) && ptBudget(size_t(N) * N * 8)) {
+                    if (flatPaint(c, a) && (planned || ptBudget(size_t(N) * N * 8))) {
                         L.ops.back().mk.assign(size_t(N) * N, 0);
                         L.ops.back().alpha = a;
                     }
@@ -5135,12 +5176,14 @@ private:
             if (L.ops.empty()) return;
             const Mat T{L.k, 0, 0, L.k, -L.box[0] * L.k + L.ox, -L.box[1] * L.k + L.oy};
             // a point stands for a pixel there: lines thinner than the points' spacing keep their true coverage
-            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, devScale * kPointK));
+            const auto scaled = sh.leafScale.find(std::make_pair(dl, want));
+            const double ds = scaled != sh.leafScale.end() ? scaled->second : devScale;
+            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, ds * kPointK));
             tb->normalOnly_ = true;
             tb->maskSink_ = true;
             const float sc = float(T.scale());
             for (int y0 = 0, y1; y0 < N; y0 = y1) {
-                y1 = bandEnd(y0, opt_.bandH, N);
+                y1 = bandEnd(y0, kDecideRows, N);  // the same rows whatever the page's bands
                 tb->begin(y0, y1);
                 size_t oi = 0;
                 for (const Cmd& c : d.cmds) {
@@ -5225,7 +5268,7 @@ private:
             const DL& d = pd_.dls[S.dl];
             const float sc = float(T.scale());
             for (int y0 = 0, y1; y0 < N; y0 = y1) {
-                y1 = bandEnd(y0, opt_.bandH, N);
+                y1 = bandEnd(y0, kDecideRows, N);  // the same rows whatever the page's bands
                 tb->begin(y0, y1);
                 for (const Cmd& c : d.cmds) tb->cmd(d, c, T, sc, 1, true);
             }
@@ -5343,7 +5386,7 @@ private:
                 // (only the few largest copies are: the many small ones share textures).
                 float cbx[4];
                 if (contentBox(c.b, cbx) &&
-                    std::max(cbx[2] - cbx[0], cbx[3] - cbx[1]) * M2.scale() * ptK_ > kPtDirectSide) {
+                    (std::max(cbx[2] - cbx[0], cbx[3] - cbx[1]) * M2.scale() * ptK_ > kPtDirectSide || planDirect(c.b, M2.scale() * ptK_))) {
                     if (ptBuf_.size() <= size_t(lv) + 1) ptBuf_.resize(size_t(lv) + 2);
                     std::vector<float>& cb = ptBuf_[size_t(lv) + 1];
                     if (cb.size() < size_t(ptW_) * ptH_ * 4) cb.resize(size_t(ptW_) * ptH_ * 4);
@@ -5391,21 +5434,42 @@ private:
     }
 
     // The texture of group 'dl' with at least 'need' texels per unit of its form (w 0: nothing drawn).
-    const PtTex* groupTex(uint32_t dl, double need, int depth) {
-        float box[4];
-        const bool any = contentBox(dl, box);
+    // The texture group 'dl' is drawn from at 'need' texels per unit of its form: its scale exponent e (res =
+    // 2^(e/4)), its size and content box (any false: empty); false when it would be too large for one.
+    bool texSize(uint32_t dl, double need, int& e, double& res, double& w, double& h, float* box, bool& any) {
+        any = contentBox(dl, box);
         // Every copy of a form at this scale is looked up in the same texels: too few of them would stand for the
         // form at the same few points in all its copies.
         if (any) need = std::max(need, kPtMinSide / std::max(1e-6, double(std::max(box[2] - box[0], box[3] - box[1]))));
-        int e = need > 0 && std::isfinite(need) ? int(std::ceil(4 * std::log2(need) - 1e-9)) : 0;
+        e = need > 0 && std::isfinite(need) ? int(std::ceil(4 * std::log2(need) - 1e-9)) : 0;
         e = std::clamp(e, -120, 120);
-        const double res = std::exp2(e / 4.0);
-        double w = 0, h = 0;
+        res = std::exp2(e / 4.0);
+        w = h = 0;
         if (any) {
             w = std::ceil((box[2] - box[0]) * res);
             h = std::ceil((box[3] - box[1]) * res);
-            if (w > kPtTexSide || h > kPtTexSide) return nullptr;
+            if (w > kPtTexSide || h > kPtTexSide) return false;
         }
+        return true;
+    }
+
+    // Over the budget, whether the page's plan evaluates group 'dl' at the points instead of a texture.
+    bool planDirect(uint32_t dl, double need) {
+        const PtShare& sh = ptShare();
+        if (!sh.over) return false;
+        float box[4];
+        int e = 0;
+        double res = 1, w = 0, h = 0;
+        bool any = false;
+        return !texSize(dl, need, e, res, w, h, box, any) || sh.texDirect.count(std::make_pair(dl, e));
+    }
+
+    const PtTex* groupTex(uint32_t dl, double need, int depth) {
+        float box[4];
+        int e = 0;
+        double res = 1, w = 0, h = 0;
+        bool any = false;
+        if (!texSize(dl, need, e, res, w, h, box, any)) return nullptr;
         PtShare& sh = ptShare();
         std::lock_guard<std::mutex> lk(sh.mu);
         auto [it, fresh] = sh.tex.try_emplace(std::make_pair(dl, e));
@@ -5433,7 +5497,8 @@ private:
         std::atomic<uint32_t*>& slot = T.blk[size_t(by) * T.bw + bx];
         if (uint32_t* p = slot.load(std::memory_order_acquire)) return p;
         const size_t bytes = size_t(kPtBlock) * kPtBlock * 4;
-        if (!ptBudget(bytes)) return nullptr;
+        if (ptShare().over) ptShare().bytes.fetch_add(bytes);  // counted in the page's plan
+        else if (!ptBudget(bytes)) return nullptr;
         // evaluated with the caller's state saved: this runs in the middle of drawing a parent
         const int sk = ptK_, sx = ptX0_, sy = ptY0_, sw = ptW_, sh = ptH_;
         std::vector<PtMaskUse> sm;
@@ -5487,6 +5552,7 @@ private:
     // (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
     static constexpr double kPtGroupWork = 6e9, kPtPageWork = 6e9;
     static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
+    static constexpr int kPtPlanVisits = 1 << 16;  // forms at their scales looked at by each walk of planBudget
 
     // Would group instance c (in d at M, its form at M2) be drawn point by point, cost aside?
     // With 'limit' >= 0, also within it (pointWork), tested before the costlier search for detail.
@@ -5673,7 +5739,145 @@ private:
                 }
             if (!more || limit < 0) break;
         }
+        if (limit >= 0) planBudget(cand, limit);
         return limit < 0 ? 0 : limit;
+    }
+
+    // What the groups drawn point by point (the candidates within 'limit') ask of the texture budget: the leaf
+    // and group textures pointDraw makes for them, walked as it walks them (the same matrices and keys), each
+    // counted once, a group's texture whole. Within the budget the bands make them as before. Over it, a second
+    // walk decides, in its order, how each is drawn instead of refusing some (which would depend on which band
+    // asks first, and draw a group partly each way along the bands): a group texture that no longer fits is
+    // evaluated at the points themselves, as large copies are, and a leaf texture that does not is made at a
+    // lower resolution, down to the least. The bands then follow those decisions. Either way each leaf texture
+    // is drawn for the largest scale it is used at. When a walk is cut short (more than kPtPlanVisits forms at
+    // their scales, or cancelled), or the textures do not fit even at the least resolution, there is no plan:
+    // the bands take the budget as they ask, the first come first served (so such a page may differ with the
+    // threads and bands, but draws its groups point by point as far as the budget goes).
+    template <class Cand>
+    void planBudget(const std::vector<Cand>& cand, double limit) {
+        PtShare& sh = ptShare();
+        sh.over = false;
+        sh.leafScale.clear();
+        sh.leafWant.clear();
+        sh.texDirect.clear();
+        using Key = std::pair<uint32_t, int>;
+        const size_t cap = ptBytes();
+        std::set<std::pair<uint32_t, double>> seen;  // forms walked, at their scale
+        std::set<Key> leaves, texs;   // made, and counted in 'total'
+        std::map<Key, double> scale;  // each leaf texture's largest scale
+        size_t total = 0;
+        int visits = 0;
+        bool cut = false, decide = false, squeezed = false;
+        int drop = 0;  // over the budget: every leaf texture's side halved this many times (at least the least)
+        // DL 'dl' drawn at M (to points / ptK) at nesting 'depth', as pointDraw draws it. Each form is walked once at
+        // each scale, and whole: what it asks depends on its scale only, whichever copy is met first (this may
+        // count some a band never draws, never one it does).
+        std::function<void(uint32_t, const Mat&, double, int)> walk = [&](uint32_t dl, const Mat& M, double ptK, int depth) {
+            if (cut || !seen.insert({dl, M.scale() * ptK}).second) return;
+            if (++visits > kPtPlanVisits || (opt_.cancel && opt_.cancel->load(std::memory_order_relaxed))) {
+                cut = true;
+                return;
+            }
+            if (pointKind(dl) == 1) {
+                const double ds = M.scale() * ptK / kPointK;
+                float box[4];
+                int want = 0;
+                size_t tb = 0, mb = 0;
+                if (!leafSize(dl, ds, want, box, tb, mb)) return;
+                const size_t perTexel = (tb + mb) / (size_t(want) * want);
+                int n = want;
+                if (decide) {
+                    const auto [it, fresh] = sh.leafWant.try_emplace(Key{dl, want}, want);
+                    if (fresh) {
+                        n = std::max(kPointTexMin, want >> drop);
+                        // then the largest side made already, or that fits
+                        while (n > kPointTexMin && !leaves.count(Key{dl, n}) && total + perTexel * n * n > cap) {
+                            n /= 2;
+                            squeezed = true;
+                        }
+                        it->second = n;
+                    }
+                    n = it->second;
+                }
+                if (leaves.insert(Key{dl, n}).second) total += perTexel * n * n;
+                double& top = scale[Key{dl, n}];
+                top = std::max(top, ds);
+                return;
+            }
+            const DL& d = pd_.dls[dl];
+            for (const Cmd& c : d.cmds) {
+                if (cut) return;
+                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden) || depth > 16) continue;
+                const Mat M2 = d.mats[c.a].mul(M);
+                const GroupInfo* gi = groupOf(c);
+                if (!gi) {
+                    walk(c.b, M2, ptK, depth + 1);
+                    continue;
+                }
+                if (gi->alpha <= 0) continue;
+                float box[4];
+                int e = 0;
+                double res = 1, w = 0, h = 0;
+                bool any = false;
+                const bool fits = texSize(c.b, M2.scale() * ptK, e, res, w, h, box, any);
+                if (!any) continue;  // nothing drawn
+                if (std::max(box[2] - box[0], box[3] - box[1]) * M2.scale() * ptK > kPtDirectSide) {
+                    walk(c.b, M2, ptK, depth + 1);  // evaluated at the points themselves
+                    continue;
+                }
+                if (!fits) {
+                    if (decide) walk(c.b, M2, ptK, depth + 1);  // over the budget: at the points (else refused)
+                    continue;
+                }
+                const Key k{c.b, e};
+                const int tw = std::max(1, int(w)), th = std::max(1, int(h));
+                const size_t bytes = size_t((tw + kPtBlock - 1) / kPtBlock) * ((th + kPtBlock - 1) / kPtBlock) * kPtBlock * kPtBlock * 4;
+                if (decide && (sh.texDirect.count(k) || (!texs.count(k) && total + bytes > cap))) {
+                    sh.texDirect.insert(k);
+                    walk(c.b, M2, ptK, depth + 1);
+                    continue;
+                }
+                if (!texs.insert(k).second) continue;  // its contents counted already
+                total += bytes;
+                walk(c.b, Mat{res, 0, 0, res, -box[0] * res, -box[1] * res}, 1, depth + 1);
+            }
+        };
+        const auto walkAll = [&] {
+            for (const Cand& k : cand) {
+                if (k.open || !(k.work <= limit)) continue;
+                walk(k.dl, k.M2, kPointK, 1);
+                if (cut) return false;
+            }
+            return true;
+        };
+        const auto none = [&] {
+            sh.over = false;
+            sh.leafWant.clear();
+            sh.texDirect.clear();
+            sh.leafScale.clear();
+        };
+        if (!walkAll()) return none();
+        if (total > cap) {
+            // the least drop of the leaves' resolution that lets every one of them fit as it is
+            decide = true;
+            for (drop = 1; drop <= 3; ++drop) {
+                seen.clear();
+                leaves.clear();
+                texs.clear();
+                scale.clear();
+                sh.leafWant.clear();
+                sh.texDirect.clear();
+                total = 0;
+                visits = 0;
+                squeezed = false;
+                if (!walkAll()) return none();
+                if (!squeezed) break;
+            }
+            if (total > cap) return none();  // too much even at the least: the budget refuses some, as it asks
+            sh.over = true;
+        }
+        sh.leafScale = std::move(scale);
     }
 
     // Draws group 'dl' (at M2, content box fb) point-sampled; false (nothing drawn) when it cannot.
@@ -5703,14 +5907,16 @@ private:
         ptBuf_[0].assign(size_t(B) * B * 4, 0.f);
         constexpr float inv = 1.f / (kPointK * kPointK);
         const CompF comp = compositeFn(gi.blend);
+        // Tiles on a grid of the page in x: the points of a row are looked up stepping from a tile's left edge, which
+        // then does not depend on the band's extent of the clip, so every band height draws the same points.
         for (int by = y0; by < y1 && !ptFail_; by += kPointTile)
-            for (int bx = x0; bx < x1 && !ptFail_; bx += kPointTile) {
+            for (int bx = x0 / kPointTile * kPointTile; bx < x1 && !ptFail_; bx += kPointTile) {
                 const int ex = std::min(x1, bx + kPointTile), ey = std::min(y1, by + kPointTile);
                 ptX0_ = bx * kPointK; ptY0_ = by * kPointK;
                 std::fill(ptBuf_[0].begin(), ptBuf_[0].end(), 0.f);
                 pointDraw(dl, M2, 0, ptX0_, ptY0_, ex * kPointK, ey * kPointK, 1);
                 for (int y = by; y < ey; ++y)
-                    for (int x = bx; x < ex; ++x) {
+                    for (int x = std::max(bx, x0); x < ex; ++x) {
                         uint32_t& o = out[size_t(y - y0) * w + (x - x0)];
                         const float m = (mk ? mk[size_t(y - Y0_) * W_ + x] / 255.f : 1.f) * gi.alpha;
                         if (m <= 0) continue;

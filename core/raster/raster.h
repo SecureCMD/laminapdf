@@ -59,6 +59,9 @@ struct RasterOptions {
     // Groups composited with a nonlinear blend mode over detail finer than a pixel are blended point by point
     // (developer override: false draws them from each pixel's mean colour, as before).
     bool pointGroups = true;
+    // Bytes the textures of a page's point-sampled groups may take (0: the default, 128 MB). When they would take
+    // more, the page decides before its bands which of them are made (Band::pointThreshold).
+    size_t pointBytes = 0;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;

@@ -86,6 +86,7 @@ struct RenderSetup {
     bool index = true;             // through a page index
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
+    size_t pointBytes = 0;         // budget of point-sampled group textures (0: the default)
     bool strictJpx = false;
     std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
     GlyphPhase glyphPhase = GlyphPhase::kExact;
@@ -129,6 +130,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.glyphPhase = rs.glyphPhase;
     ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
+    ro.pointBytes = rs.pointBytes;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -528,6 +530,65 @@ TEST_CASE("render: a group blended with Difference over detail finer than a pixe
     bal.thinDensity = true;
     Rendered a = render(page), b = render(page, bal);
     CHECK(a.px == b.px);
+}
+
+TEST_CASE("render: groups blended point by point past their texture budget are drawn the same by any threads and bands") {
+    // The strips of the previous case twice, as two forms, in the upper and lower halves of a group composited with
+    // Difference, turned a little, under a triangular clip, 300 px wide: each form's texture is 2048 texels a side,
+    // 96 MB with its sample masks. Past the budget (the default 128 MB, or 12 MB) the first form met would take it
+    // and the second be refused, in the bands that reach it only. The page decides before its bands to draw both
+    // at 1024 or 512 a side instead: still blended point by point (grey), and the same whatever threads and band
+    // heights draw it. Within the budget (1 GB) too, the bands' heights (and the clip's extent in each) do not move
+    // the points looked up.
+    std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w";
+    for (int i = 0; i < 160; ++i) {
+        char seg[64];
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.375 + 0.5 * i, 10.375 + 0.5 * i);
+        white += seg;
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.125 + 0.5 * i, 10.125 + 0.5 * i);
+        black += seg;
+    }
+    const std::string strips = white + " S " + black + " S";
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /XObject << /A 6 0 R /B 7 0 R >> >>",
+                  "q 1 0 0 0.5 0 50 cm /A Do Q q 1 0 0 0.5 0 0 cm /B Do Q"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", strips),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", strips),
+    };
+    const std::string page = onePage("0.5 g 0 0 100 100 re f 5 5 m 95 5 l 50 95 l h W n /D gs q 0.9 0.3 -0.3 0.9 18 -12 cm /G Do Q",
+                                     "/XObject << /G 5 0 R >> /ExtGState << /D << /BM /Difference >> >>", "", objs);
+    // over both forms, inside the clip
+    auto mean = [](const Rendered& r) {
+        double sum = 0;
+        for (int y = 100; y < 260; ++y)
+            for (int x = 120; x < 180; ++x) sum += R(r.at(x, y));
+        return sum / (160 * 60);
+    };
+    RenderSetup big;
+    big.pointBytes = size_t(1) << 30;
+    for (size_t budget : {size_t(1) << 30, size_t(0), size_t(12) << 20}) {
+        for (bool thinFull : {false, true}) {
+            RenderSetup rs;
+            rs.width = 300;
+            rs.thinFull = thinFull;
+            rs.pointBytes = budget;
+            const Rendered a = render(page, rs);
+            const std::string what = "budget " + std::to_string(budget) + " thinFull " + std::to_string(thinFull);
+            CHECK_MSG(std::fabs(mean(a) - 128) < 12, what + ": " + std::to_string(mean(a)));
+            for (int threads : {1, 2, 8})
+                for (int bandH : {0, 16, 32, 64}) {
+                    RenderSetup o = rs;
+                    o.threads = threads;
+                    o.bandH = bandH;
+                    CHECK_MSG(render(page, o).px == a.px, what + " threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+                }
+            if (budget != big.pointBytes) {
+                RenderSetup full = rs;
+                full.pointBytes = big.pointBytes;
+                CHECK_MSG(render(page, full).px != a.px, what);  // drawn from the smaller textures
+            }
+        }
+    }
 }
 
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {

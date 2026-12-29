@@ -436,6 +436,11 @@ struct LatShare {
 struct PointOp {
     int mode;
     std::vector<uint32_t> px;
+    // Of a path or text painted in one flat colour: the 8 x 8 samples it covers in each partial texel (bit 8 * row
+    // + column, 0 where not known), so that a point takes the sample nearest to it instead of the texel's mean;
+    // its paint's opacity. Empty for other commands, or over the memory budget.
+    std::vector<uint64_t> mk;
+    float alpha = 1;
 };
 struct PointLeaf {  // the textures of each painting command of a form, n x n texels
     std::once_flag once;
@@ -527,7 +532,7 @@ public:
     void begin(int y0, int y1) {
         nestedPx_ = 0;
         shared_ = sharedOpt_ && tileDepth_ == 0;
-        if (shared_) startShared(y1 - y0);
+        if (shared_ || maskSink_) startShared(y1 - y0);
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
         clips_.push_back(Clip{0, y0, W_, y1});
@@ -1522,7 +1527,7 @@ private:
         st.pathsDrawn++;
         if ((c.flags & kFill) && ((p.fill >> 24) || knocking())) {
             combining_ = wantSamples(p.fillShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
-            sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;  // outlines of thousands of pieces: costly, gain little
+            sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
             opposite_ = (c.flags & kOpposite) != 0;
             if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
@@ -1547,9 +1552,13 @@ private:
         if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
+            // In a texture whose samples are kept, a line at least a texel wide is drawn as it is, as a wide one:
+            // a point takes its samples, which widened to a point it would not have.
+            const float wtrue = wdev;
+            if (maskOut_ && wdev < 1.f && p.width * sc >= 1.f) wdev = 1.f;
             combining_ = wantSamples(p.strokeShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
-            sampling_ = combining_ && wdev >= 1.f && c.b < kDenseMinVerbs && !loneNow_;  // drawn wider: samples of no use
-            if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
+            sampling_ = ((combining_ && !loneNow_) || maskOut_) && wdev >= 1.f && c.b < kDenseMinVerbs;  // drawn wider: samples of no use
+            if (wdev >= 1.f) hw = wtrue * 0.5f * vpx_;
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             // A dot widened to a pixel at that opacity would carry wdev times its ink, not wdev squared (an area,
             // where a line's is a length): its disc shrinks to keep the dot's own area.
@@ -1602,7 +1611,7 @@ private:
                                   measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
             if (forceDense_) {  // known before drawing: drawn once, at its true width, and unioned
                 hw = wdev * 0.5f * vpx_;
-                sampling_ = combining_ && !loneNow_;
+                sampling_ = (combining_ && !loneNow_) || maskOut_;
                 alpha /= wdev;
                 startCapture(c.b, kStore);
                 denseKnown_ = 1;
@@ -1611,7 +1620,7 @@ private:
                 discard();
                 startCapture(c.b, kStore);
                 hw = wdev * 0.5f * vpx_;
-                sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
+                sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                 if (!thinFull_) alpha /= wdev;
                 emitStroke(d, c, M, hw, ss, dash, phase);
             } else if (wholeBlock()) {
@@ -1623,7 +1632,7 @@ private:
                     discard();
                     startCapture(c.b, kStore);
                     hw = wdev * 0.5f * vpx_;
-                    sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
+                    sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
                     emitStroke(d, c, M, hw, ss, dash, phase);
                 } else if (captureDense()) {
@@ -1643,7 +1652,7 @@ private:
                 }
                 if (dense && wdev > 0.f && wdev < 1.f) {
                     hw = wdev * 0.5f * vpx_;
-                    sampling_ = combining_ && c.b < kDenseMinVerbs && !loneNow_;
+                    sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;
                     dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
                     startCapture(c.b, kStore);
@@ -1806,6 +1815,7 @@ private:
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
+            if (maskOut_) sampling_ = true;  // a texture's samples (see maskOut_)
             float hw = 0.5f * vpx_, thinAlpha = 1.f;
             if (isStroke) {
                 // Outlines stroked thinner than a pixel: one pixel with alpha in proportion to the width (none
@@ -3246,6 +3256,7 @@ private:
         auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
         const bool plain = mode_ == kBlendNormal && !grp_;
         alpha = elementAlpha(alpha);
+        const bool sink = sinking();
         if (shade_) {  // per-pixel colour from a shading
             const ShadeSampler& sh = *shade_;
             sweepAll(
@@ -3254,6 +3265,8 @@ private:
                     if (r < cy0 || r >= cy1) return;
                     x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
                     if (x0 >= x1 || !ensureTile()) return;
+                    if (sink)
+                        for (int x = x0; x < x1; ++x) sinkMask(r, x, cv, spanMask_);
                     uint32_t* p = rowPtr(r);
                     const uint8_t* m = mk ? mk + size_t(r) * W_ : nullptr;
                     float yc = float(Y0_ + r) + 0.5f;
@@ -3276,6 +3289,7 @@ private:
                 },
                 [&](int r, int x, float cv) {
                     if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
+                    if (sink) sinkMask(r, x, cv, pixMask_);
                     float a = cv * alpha;
                     if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
                     if (a <= kMinCov || !ensureTile()) return;
@@ -3353,6 +3367,8 @@ private:
             }
         };
         auto spanAt = [&](int r, int x0, int x1, float cv) {
+            if (sink)
+                for (int x = x0; x < x1; ++x) sinkMask(r, x, cv, spanMask_);
             if (!sh) return runAt(r, x0, x1, cv);
             if (!mk) return sharedSpan(r, x0, x1, cv);
             // The clip's partial bytes pixel by pixel; runs where it is whole, as without it.
@@ -3400,12 +3416,13 @@ private:
                     else sharedPut(r, x, cv, pixMask_, color, alpha);
                     return;
                 }
+                if (sink) sinkMask(r, x, cv, pixMask_);
                 float a = cv * alpha;
                 if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
                 put(rowPtr(r)[x], color, a);
             },
             [&](int r, int x0, const float* sums) {
-                if (!fast || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
+                if (!fast || sink || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
                 if (sh && mk) return false;
                 if (sh) {  // the kernel for the block, then its partial pixels again from what was there
                     const size_t p0 = size_t(r) * size_t(W_) + size_t(x0);
@@ -4873,7 +4890,8 @@ private:
     // forms holding only paint, with rectangle clips), it is evaluated at kPointK x kPointK points per pixel,
     // every group in it blended point by point, and each pixel is the mean of its points composited one by one.
     // Paint is looked up in textures of each painting command of a form (drawn by coverage, a point standing for
-    // a pixel); the groups inside in textures of their own content evaluated at each texel's centre, shared by
+    // a pixel; where two commands share a partial texel, by the 8 x 8 samples each covers in it, see PointOp::mk);
+    // the groups inside in textures of their own content evaluated at each texel's centre, shared by
     // every copy at that scale and by every band of the page. Nothing is averaged before the pixel's mean.
     // Over the memory budget, or for content of another shape, the group is drawn as before.
     static constexpr int kPointK = 8;
@@ -5083,14 +5101,21 @@ private:
             L.ox = (N - bw * L.k) / 2;
             L.oy = (N - bh * L.k) / 2;
             for (const Cmd& c : d.cmds)
-                if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden))
-                    L.ops.push_back(PointOp{c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0, std::vector<uint32_t>(size_t(N) * N, 0)});
+                if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) {
+                    L.ops.push_back(PointOp{c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0, std::vector<uint32_t>(size_t(N) * N, 0), {}, 1.f});
+                    float a = 0;
+                    if (flatPaint(c, a) && ptBudget(size_t(N) * N * 8)) {
+                        L.ops.back().mk.assign(size_t(N) * N, 0);
+                        L.ops.back().alpha = a;
+                    }
+                }
             L.ok = true;
             if (L.ops.empty()) return;
             const Mat T{L.k, 0, 0, L.k, -L.box[0] * L.k + L.ox, -L.box[1] * L.k + L.oy};
             // a point stands for a pixel there: lines thinner than the points' spacing keep their true coverage
             auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, devScale * kPointK));
             tb->normalOnly_ = true;
+            tb->maskSink_ = true;
             const float sc = float(T.scale());
             for (int y0 = 0, y1; y0 < N; y0 = y1) {
                 y1 = bandEnd(y0, opt_.bandH, N);
@@ -5099,17 +5124,54 @@ private:
                 for (const Cmd& c : d.cmds) {
                     if (c.op != Op::ClipPush && c.op != Op::ClipPop) {
                         if (pd_.hidden(c, opt_.ocgHidden)) continue;
-                        tb->base_ = L.ops[oi++].px.data();
+                        PointOp& op = L.ops[oi++];
+                        tb->base_ = op.px.data();
+                        tb->maskOut_ = op.mk.empty() ? nullptr : op.mk.data();
                         tb->baseY_ = 0;
                         tb->rowStride_ = N;
                     }
                     tb->cmd(d, c, T, sc, 1, true);
                 }
             }
+            // A texel partial in one command alone blends by its coverage exactly as its points would, inside
+            // and outside it; only where two meet (abutting strips) is the mean of their colours not what any
+            // point sees. Elsewhere its samples are dropped: they would only add the noise of 8 x 8 points.
+            std::vector<uint8_t> shared(size_t(N) * N, 0);
+            for (const PointOp& op : L.ops)
+                if (!op.mk.empty())
+                    for (size_t i = 0; i < shared.size(); ++i)
+                        if (op.mk[i] && shared[i] < 2) ++shared[i];
+            for (PointOp& op : L.ops) {
+                if (op.mk.empty()) continue;
+                bool any = false;
+                for (size_t i = 0; i < shared.size(); ++i) {
+                    if (shared[i] < 2) op.mk[i] = 0;
+                    any = any || op.mk[i];
+                }
+                if (!any) {  // none kept: its memory back to the budget
+                    std::vector<uint64_t>().swap(op.mk);
+                    ptShare().bytes.fetch_sub(size_t(N) * N * 8);
+                }
+            }
         });
         return L.ok ? &L : nullptr;
     }
     PointLeaf emptyLeaf_;  // n 0: nothing to draw
+
+    // A path or text painted at one opacity 'a' (what a leaf texture keeps the samples of): no pattern, no
+    // dashes, fill and stroke alike, and a shading only when opaque.
+    bool flatPaint(const Cmd& c, float& a) const {
+        if ((c.op != Op::Path && c.op != Op::Glyphs) || c.paint >= (*paints_).size() || (c.flags & kPatternFill))
+            return false;
+        const Paint& p = (*paints_)[c.paint];
+        const bool f = (c.flags & kFill) != 0, s = (c.flags & kStroke) != 0;
+        if (!f && !s) return false;
+        const uint32_t fa = p.fill >> 24, sa = p.stroke >> 24;
+        if ((f && s && fa != sa) || (s && p.dash) || (f && p.fillShade && fa != 255) || (s && p.strokeShade && sa != 255))
+            return false;
+        a = float(f ? fa : sa) / 255.f;
+        return a > 0;
+    }
 
     // A soft mask as a texture of its values, in the coordinates of the form that sets it.
     const PointMask* pointMask(uint32_t sm) {
@@ -5201,6 +5263,15 @@ private:
                         const float cs[3] = {std::min(1.f, float(v & 0xff) / a8), std::min(1.f, float((v >> 8) & 0xff) / a8),
                                              std::min(1.f, float((v >> 16) & 0xff) / a8)};
                         float a = a8 / 255.f;
+                        if (!op.mk.empty()) {
+                            const uint64_t m = op.mk[size_t(iy) * N + ix];
+                            // the samples, where they match the texel's coverage (the paint's opacity taken out)
+                            if (m && std::fabs(float(std::popcount(m)) / 64.f - a / op.alpha) <= 0.25f) {
+                                const int sx = std::clamp(int((t.x - float(ix)) * 8.f), 0, 7), sy = std::clamp(int((t.y - float(iy)) * 8.f), 0, 7);
+                                if (!((m >> (8 * sy + sx)) & 1)) continue;
+                                a = op.alpha;
+                            }
+                        }
                         if (!ptMasks_.empty()) a *= ptMask(x, y);
                         comp(ptAt(lv, x, y), cs, a);
                     }
@@ -6040,6 +6111,16 @@ private:
     bool wantSamples(bool shaded) const {
         const int mk = clips_.back().mask;
         return shared_ && !shaded && mode_ == kBlendNormal && !grp_ && (mk < 0 || pool_[size_t(mk)].samples);
+    }
+    // In the textures of point-sampled groups: the samples the command being drawn covers in each partial texel,
+    // or-ed in (0: not known), in rows laid out as base_'s. Not for shapes clipped by a mask or drawn wider than
+    // they are, whose samples are not where their coverage is.
+    uint64_t* maskOut_ = nullptr;
+    bool maskSink_ = false;  // a texture band: its edges' samples are kept
+    bool sinking() const { return maskOut_ && sampling_ && clips_.back().mask < 0 && !wideOp_; }
+    void sinkMask(int r, int x, float cv, const uint64_t* m) {
+        if (cv <= kMinCov || cv >= 1.f - kMinCov) return;
+        maskOut_[size_t(Y0_ + r - baseY_) * size_t(rowStride_) + size_t(x)] |= ownSamples(m, cv);
     }
     // The share of a pixel inside both a clip (coverage cv, samples o) and its parent (byte pv, samples p): the
     // product where nothing is known of where they lie; by their samples, the smaller area for a clip repeating

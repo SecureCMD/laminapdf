@@ -1574,6 +1574,68 @@ TEST_CASE("render: a patch drawn over thousands of thin patches is not lost") {
     CHECK(near(r.at(10, 50), 0, 200, 0, 4));
 }
 
+TEST_CASE("render: curved patches that share their edges leave no gaps between them") {
+    // A grid of Coons patches over the whole page, of uneven widths and heights, the inner edges curved (their
+    // control points pushed off the straight line, the same points in the two patches on either side). Each side
+    // of an edge has to draw it as the same polyline: patches of other sizes sampled it at other points, and
+    // background pixels showed through along the seams.
+    const int G = 7;
+    double gx[G + 1], gy[G + 1];
+    for (int i = 0; i <= G; ++i) {
+        gx[i] = 100.0 * (i * i + 3 * i) / (G * G + 3 * G);
+        gy[i] = 100.0 * i / G;
+    }
+    uint32_t seed = 11;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return double(seed >> 8) / double(1u << 24) - 0.5; };
+    // control points of the edges: vertical edge (i, j) from (gx[i], gy[j]) to (gx[i], gy[j + 1]); horizontal edge
+    // (i, j) from (gx[i], gy[j]) to (gx[i + 1], gy[j]); outer edges straight
+    struct Q { double x, y; };
+    std::vector<std::array<Q, 2>> vert(size_t((G + 1) * G)), hori(size_t(G * (G + 1)));
+    for (int i = 0; i <= G; ++i)
+        for (int j = 0; j < G; ++j) {
+            const double x = gx[i], y0 = gy[j], y1 = gy[j + 1], w = (i == 0 || i == G) ? 0 : 6;
+            vert[size_t(i * G + j)] = {Q{x + w * rnd(), y0 + (y1 - y0) / 3}, Q{x + w * rnd(), y0 + 2 * (y1 - y0) / 3}};
+        }
+    for (int i = 0; i < G; ++i)
+        for (int j = 0; j <= G; ++j) {
+            const double y = gy[j], x0 = gx[i], x1 = gx[i + 1], h = (j == 0 || j == G) ? 0 : 6;
+            hori[size_t(i * (G + 1) + j)] = {Q{x0 + (x1 - x0) / 3, y + h * rnd()}, Q{x0 + 2 * (x1 - x0) / 3, y + h * rnd()}};
+        }
+    std::string d;
+    auto pt = [&](const Q& q) {
+        const unsigned px = unsigned(std::lround(std::clamp(q.x, 0.0, 100.0) / 100 * 65535));
+        const unsigned py = unsigned(std::lround(std::clamp(q.y, 0.0, 100.0) / 100 * 65535));
+        d += char(px >> 8); d += char(px & 255); d += char(py >> 8); d += char(py & 255);
+    };
+    for (int j = 0; j < G; ++j)
+        for (int i = 0; i < G; ++i) {
+            const Q p00{gx[i], gy[j]}, p03{gx[i], gy[j + 1]}, p33{gx[i + 1], gy[j + 1]}, p30{gx[i + 1], gy[j]};
+            const auto& L = vert[size_t(i * G + j)];
+            const auto& R = vert[size_t((i + 1) * G + j)];
+            const auto& B = hori[size_t(i * (G + 1) + j)];
+            const auto& T = hori[size_t(i * (G + 1) + j + 1)];
+            d += char(0);
+            // stream order: p00 p01 p02 p03 p13 p23 p33 p32 p31 p30 p20 p10 (u across, v up)
+            pt(p00); pt(L[0]); pt(L[1]); pt(p03); pt(T[0]); pt(T[1]);
+            pt(p33); pt(R[1]); pt(R[0]); pt(p30); pt(B[1]); pt(B[0]);
+            for (int k = 0; k < 4; ++k) {
+                d += char(40 + 25 * i); d += char(200 - 20 * j); d += char(60 + 10 * k);
+            }
+        }
+    const std::string sh = streamObj("/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 "
+                                     "/BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /Filter /FlateDecode",
+                                     zlibCompress(d));
+    for (int width : {300, 700, 1300}) {
+        RenderSetup rs;
+        rs.width = width;
+        Rendered r = render(onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {sh}), rs);
+        int white = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) white += r.at(x, y) == 0xffffffffu;
+        CHECK(white == 0);
+    }
+}
+
 TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh stored plain") {
     // 12-bit coordinates and 4-bit colours: vertices (and rows) do not fall on byte boundaries, so the window
     // over the inflated data is moved on in the middle of them. About 5 MB of mesh data, noisy colours so that

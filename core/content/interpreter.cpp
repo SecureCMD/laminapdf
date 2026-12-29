@@ -1825,32 +1825,28 @@ private:
 
     template <class P, class E>
     void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, E& emit, Shading& S) {
-        // grid density from the control polygon's extent (DL units after the shading matrix), the same for every
-        // patch of a size so that neighbours meet; across a patch too narrow to need more than the fewest steps, it
-        // takes those (a long thin patch tessellated as finely as its length would use up the mesh's vertices)
-        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-        for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
+        // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
+        // the shading matrix): the patch on the other side of an edge works out the same number from the same
+        // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
+        // sampling, the patch's extra points along it laid on its chords (below), so that the two sides of an edge
+        // draw one polyline and leave no gap. A long thin patch takes few steps across.
         const double sc = S.m.scale();
         auto steps = [](double ext) { return std::clamp(int(std::sqrt(std::max(0.0, ext)) * 1.5), 2, 24); };
-        const int N = steps(std::max(x1 - x0, y1 - y0) * sc);
-        double lenU = 0, lenV = 0;
-        for (int k = 0; k < 4; ++k) {
-            float ux0 = 1e30f, uy0 = 1e30f, ux1 = -1e30f, uy1 = -1e30f, vx0 = 1e30f, vy0 = 1e30f, vx1 = -1e30f, vy1 = -1e30f;
-            for (int a = 0; a < 4; ++a) {
-                const P& u = pt[a][k];
-                const P& v = pt[k][a];
-                ux0 = std::min(ux0, u.x); ux1 = std::max(ux1, u.x); uy0 = std::min(uy0, u.y); uy1 = std::max(uy1, u.y);
-                vx0 = std::min(vx0, v.x); vx1 = std::max(vx1, v.x); vy0 = std::min(vy0, v.y); vy1 = std::max(vy1, v.y);
-            }
-            lenU = std::max(lenU, double(std::max(ux1 - ux0, uy1 - uy0)));
-            lenV = std::max(lenV, double(std::max(vx1 - vx0, vy1 - vy0)));
-        }
-        int NU = steps(lenU * sc) == 2 ? 2 : N;
-        int NV = steps(lenV * sc) == 2 ? 2 : N;
+        auto edgeSteps = [&](const P& a, const P& b, const P& c, const P& d) {
+            const float ex = std::max({a.x, b.x, c.x, d.x}) - std::min({a.x, b.x, c.x, d.x});
+            const float ey = std::max({a.y, b.y, c.y, d.y}) - std::min({a.y, b.y, c.y, d.y});
+            return steps(double(std::max(ex, ey)) * sc);
+        };
+        // edges: v = 0 and v = 1 run along u; u = 0 and u = 1 along v
+        const int eV0 = edgeSteps(pt[0][0], pt[1][0], pt[2][0], pt[3][0]), eV1 = edgeSteps(pt[0][3], pt[1][3], pt[2][3], pt[3][3]);
+        const int eU0 = edgeSteps(pt[0][0], pt[0][1], pt[0][2], pt[0][3]), eU1 = edgeSteps(pt[3][0], pt[3][1], pt[3][2], pt[3][3]);
+        int NU = std::max(eV0, eV1), NV = std::max(eU0, eU1);
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
         // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
         // two triangles.
         {
-            const double tol = 1e-5 * std::max({lenU, lenV, 1e-30});
+            const double tol = 1e-5 * std::max(double(std::max(x1 - x0, y1 - y0)), 1e-30);
             bool affine = true;
             for (int a = 0; a < 4 && affine; ++a)
                 for (int b = 0; b < 4 && affine; ++b) {
@@ -1880,6 +1876,46 @@ private:
                 for (int k = 0; k < nc; ++k)  // bilinear in (u, v): c00 at (0,0), c03 (0,1), c33 (1,1), c30 (1,0)
                     o.c[k] = (1 - u) * (1 - v) * col[0][k] + (1 - u) * v * col[1][k] + u * v * col[2][k] + u * (1 - v) * col[3][k];
             }
+        // A point of a boundary curve at k/m along it, worked out from the curve's lesser end (the lower x, then
+        // y) whichever way this patch runs it: the patch beyond the edge gets the very same bits.
+        auto edgePoint = [&](int side, int k, int m, float& x, float& y) {  // side 0: v = 0, 1: v = 1, 2: u = 0, 3: u = 1
+            P q[4];
+            for (int a = 0; a < 4; ++a) q[a] = side == 0 ? pt[a][0] : side == 1 ? pt[a][3] : side == 2 ? pt[0][a] : pt[3][a];
+            if (q[3].x < q[0].x || (q[3].x == q[0].x && q[3].y < q[0].y)) {
+                std::swap(q[0], q[3]);
+                std::swap(q[1], q[2]);
+                k = m - k;
+            }
+            float bt[4];
+            bern(float(k) / m, bt);
+            x = (q[0].x * bt[0] + q[1].x * bt[1]) + (q[2].x * bt[2] + q[3].x * bt[3]);
+            y = (q[0].y * bt[0] + q[1].y * bt[1]) + (q[2].y * bt[2] + q[3].y * bt[3]);
+        };
+        // The patch's points along an edge: the edge's own samples, and between them (the patch sampling it more
+        // finely than the edge alone needs) points on the chords, where the patch beyond draws its side.
+        auto snap = [&](int side, int m, int n) {
+            if (NU == 1) return;
+            m = std::min(m, n);
+            for (int i = 0; i <= n; ++i) {
+                V& o = side == 0 ? g[size_t(i)] : side == 1 ? g[size_t(NV * (NU + 1) + i)]
+                     : side == 2 ? g[size_t(i * (NU + 1))] : g[size_t(i * (NU + 1) + NU)];
+                if (m == n || i * m % n == 0) {
+                    edgePoint(side, i * m / n, m, o.x, o.y);
+                    continue;
+                }
+                const int k = i * m / n;
+                const float f = float(i * m - k * n) / n;
+                float ax, ay, bx, by;
+                edgePoint(side, k, m, ax, ay);
+                edgePoint(side, k + 1, m, bx, by);
+                o.x = ax + (bx - ax) * f;
+                o.y = ay + (by - ay) * f;
+            }
+        };
+        snap(0, eV0, NU);
+        snap(1, eV1, NU);
+        snap(2, eU0, NV);
+        snap(3, eU1, NV);
         for (int j = 0; j < NV; ++j)
             for (int i = 0; i < NU; ++i) {
                 const V& a = g[size_t(j * (NU + 1) + i)];

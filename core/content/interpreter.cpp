@@ -959,6 +959,12 @@ private:
             return;
         }
         notePaint(c.gs, flags & kFill, flags & kStroke);
+        int windsBothWays = -1;  // fillWindsBothWays, worked out once for the fill and the clip
+        auto bothWays = [&] {
+            if (windsBothWays < 0)
+                windsBothWays = c.verbs.size() >= 6 && fillWindsBothWays(c.verbs.data(), uint32_t(c.verbs.size()), c.pts.data());
+            return windsBothWays == 1;
+        };
         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
         const bool knock = (flags & kFill) && (flags & kStroke) &&
                            ((c.gs.paint.stroke >> 24) < 255 || c.gs.paint.blend != kBlendNormal);
@@ -994,6 +1000,7 @@ private:
             if (!(flags & kFill) || !c.gs.fillPattern) p.fillShade = 0;
             if (!(flags & kStroke) || !c.gs.strokePattern) p.strokeShade = 0;
             if (flags & kFill && c.gs.fillPattern) flags |= kPatternFill;
+            if ((flags & kFill) && bothWays()) flags |= kOpposite;
             float hw = 0.f;
             if (flags & kStroke) {
                 const float sharpest =
@@ -1047,7 +1054,8 @@ private:
         }
         if (c.clipPending) {
             DL& cdl = out_.dls[c.dl];  // the list of lists may have grown above
-            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0));
+            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0) |
+                                       (bothWays() ? kClipOpposite : 0));
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             cdl.setBox(cmd, x0, y0, x1, y1);
             cdl.cmds.push_back(cmd);

@@ -1455,6 +1455,41 @@ TEST_CASE("render: the picture does not depend on the band height") {
     }
 }
 
+TEST_CASE("render: pieces of one fill side by side with opposite orientations leave no seam") {
+    // A checkerboard of squares written one by one in one path, every other one the other way round: with either
+    // rule the board is one solid fill, as when every square turns the same way (opposite windings meeting inside
+    // a pixel must not cancel), and one solid clip. Widths put the squares' edges at every fraction of a pixel and
+    // across bands.
+    auto board = [](bool alternate, const char* op) {
+        std::string c = "0 0 1 rg\n";
+        char buf[160];
+        for (int j = 0; j < 24; ++j)
+            for (int i = 0; i < 24; ++i) {
+                double x0 = 10 + i * 3.3, y0 = 10 + j * 3.3, x1 = x0 + 3.3, y1 = y0 + 3.3;
+                if (alternate && (i + j) % 2)
+                    std::snprintf(buf, sizeof buf, "%.3f %.3f m %.3f %.3f l %.3f %.3f l %.3f %.3f l h\n", x0, y0, x0, y1, x1, y1, x1, y0);
+                else
+                    std::snprintf(buf, sizeof buf, "%.3f %.3f m %.3f %.3f l %.3f %.3f l %.3f %.3f l h\n", x0, y0, x1, y0, x1, y1, x0, y1);
+                c += buf;
+            }
+        return onePage(c + op);
+    };
+    for (const char* op : {"f", "f*", "W n 0 0 100 100 re f", "W* n 0 0 100 100 re f"})
+        for (int width : {100, 173, 400}) {
+            RenderSetup rs;
+            rs.width = width;
+            const Rendered a = render(board(true, op), rs), b = render(board(false, op), rs);
+            CHECK((a.ok && b.ok && a.w == b.w && a.h == b.h));
+            if (!a.ok || !b.ok || a.w != b.w || a.h != b.h) continue;
+            // inside the board, away from its outline (there the coverage of a corner pixel may differ slightly)
+            const int lo = int(std::ceil(0.108 * width)) + 2, hi = int(0.892 * width) - 2;  // the board: 10.8 to 89.2
+            int seams = 0;
+            for (int y = lo; y < hi; ++y)
+                for (int x = lo; x < hi; ++x) seams += std::abs(R(a.at(x, y)) - R(b.at(x, y))) > 2;
+            CHECK_MSG(seams == 0, std::string(op) + " at " + std::to_string(width) + " px: " + std::to_string(seams) + " pixels off");
+        }
+}
+
 TEST_CASE("render: shapes inside a curved clip combine alike whatever draws first in the band") {
     // A clip that is not a rectangle; a fill at the top, then a shading, then two shapes meeting along a slanted
     // edge over it. In short bands the shading is the first thing drawn through the clip in the bands of the two

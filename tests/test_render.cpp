@@ -4132,6 +4132,44 @@ TEST_CASE("render: a rotated glyph whose corner reaches beyond an em is drawn wh
     }
 }
 
+TEST_CASE("render: stores sharing JPEG 2000 samples convert them as stores decoding alone") {
+    const std::string pdf = onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 "
+                                               "/Filter /JPXDecode /ColorSpace /DeviceGray", kHalfJ2k)});
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    const Stream* s = nullptr;
+    {
+        const Page pg = doc->page(0);
+        const Dict* res = doc->dictOf(*pg.dict->get("Resources"));
+        const Dict* xo = res ? doc->dictOf(*res->get("XObject")) : nullptr;
+        const Obj im = xo ? doc->resolve(*xo->get("Im1")) : Obj();
+        if (im.t == ObjType::Strm) s = im.s;
+    }
+    CHECK(s);
+    if (!s) return;
+    // Two colour stores (the second is the cyan-magenta-yellow plane, where grey is black ink only: no ink
+    // there), each with a store of its own and with stores sharing one decode; then a third decode after both
+    // took the shared samples.
+    ColorStore plain(*doc);
+    auto ink = ColorStore::plane(*doc, plain, std::make_shared<std::vector<std::string>>(), 0);
+    auto pixels = [&](ImageStore& st) {
+        const ImageLevel* l = st.get(*doc, s)->level(1.f);
+        return l ? l->px : std::vector<uint32_t>();
+    };
+    ImageStore alone0, alone1, shared0, shared1, late;
+    alone0.color = &plain; alone1.color = ink.get();
+    shared0.color = &plain; shared1.color = ink.get(); late.color = ink.get();
+    shared0.jpxShare = shared1.jpxShare = late.jpxShare = ImageStore::makeJpxShare(2);
+    const auto a0 = pixels(alone0), a1 = pixels(alone1);
+    CHECK(!a0.empty() && a0 != a1);
+    CHECK(pixels(shared0) == a0);
+    CHECK(pixels(shared1) == a1);
+    CHECK(pixels(late) == a1);
+}
+
 TEST_CASE("render: a JPEG 2000 image applies its Decode array when it gives its colour space") {
     auto pdfWith = [](const std::string& dict) {
         return onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "",

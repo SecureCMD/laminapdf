@@ -23,6 +23,7 @@ add_executable(leyenda_tests
   test_scan.cpp
   test_sign.cpp
   test_signing.cpp
+  test_asic.cpp
   test_certinfo.cpp
   test_subset.cpp)
 target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf Leyenda::turbojpeg)

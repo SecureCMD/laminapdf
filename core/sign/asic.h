@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Associated Signature Containers (ETSI EN 319 162-1): ASiC-S and ASiC-E read from a ZIP archive, their data
+// objects, manifests and signatures, and the checks of each CAdES signature and time-stamp token over what it
+// signs. XAdES signatures are listed, not checked.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "io/zip.h"
+#include "sign/cms.h"
+
+namespace leyenda::asic {
+
+inline constexpr std::string_view kMimeAsicE = "application/vnd.etsi.asic-e+zip";
+inline constexpr std::string_view kMimeAsicS = "application/vnd.etsi.asic-s+zip";
+inline constexpr std::string_view kManifestNs = "http://uri.etsi.org/02918/v1.2.1#";
+inline constexpr std::string_view kXmlDsigNs = "http://www.w3.org/2000/09/xmldsig#";
+
+enum class Kind : uint8_t { Simple, Extended };  // ASiC-S, ASiC-E
+enum class Format : uint8_t { Cades, Timestamp, Xades };
+enum class Level : uint8_t { None, BaselineB, BaselineT, BaselineLT, BaselineLTA };
+using cms::Verdict;
+
+// A file of the container outside META-INF.
+struct DataObject {
+    std::string name;
+    std::string mimeType;  // as a manifest gives it, else from the name's extension; "" when unknown
+    size_t entry = 0;      // in Container::archive.entries
+    int signatures = 0;    // signatures that cover it
+};
+
+struct Reference {
+    std::string uri;       // as written
+    std::string name;      // the entry it names (the URI unescaped)
+    std::string mimeType;
+    std::string digestMethod;  // the algorithm URI
+    der::Bytes digest;
+    int entry = -1;        // in Container::archive.entries; -1 when the container has no such entry
+    int object = -1;       // in Container::objects; -1 when it names no data object
+    bool rootfile = false;
+    Verdict check = Verdict::Unchecked;  // its digest against the entry's bytes
+};
+
+struct Manifest {
+    std::string name;      // META-INF/ASiCManifest*.xml or META-INF/ASiCArchiveManifest*.xml
+    bool archive = false;
+    std::string sigReference;  // the entry name of the signature or time-stamp that signs it
+    std::string sigMimeType;
+    std::vector<Reference> refs;
+    Verdict references = Verdict::Unchecked;  // every reference names an entry with the digest given
+    int signature = -1;    // in Container::signatures
+    std::string problem;
+};
+
+struct Signature {
+    std::string name;      // its entry
+    Format format = Format::Cades;
+    int manifest = -1;     // the manifest it signs (ASiC-E); -1 when none
+    std::vector<int> covers;  // data objects
+    std::vector<der::Bytes> certificates;  // as embedded, the signer's first when it is known
+    std::string signer;    // the signer's common name, else its subject
+    int64_t signingTime = 0;  // the signing-time attribute, or a time-stamp token's time
+    bool hasSigningTime = false;
+    std::string digestAlgorithm;  // "SHA-256"...; "" when not known
+    bool timestamped = false;     // a signature time-stamp token
+    int64_t timestampTime = 0;
+    Verdict timestamp = Verdict::Unchecked;  // that token: imprint over the signature value, and its own signature
+    Verdict digest = Verdict::Unchecked;     // the message digest (or a token's imprint) over what it signs
+    Verdict value = Verdict::Unchecked;
+    Verdict signingCertificate = Verdict::Unchecked;
+    Verdict references = Verdict::Unchecked;  // ASiC-E: its manifest's references
+    Level level = Level::None;
+    std::string problem;   // why checks failed or were not done; "" when all passed
+};
+
+struct Container {
+    Kind kind = Kind::Extended;
+    std::string mimeType;  // the mimetype entry's contents; "" without one
+    zip::Archive archive;
+    std::vector<std::string> data;  // each entry's bytes
+    std::vector<DataObject> objects;
+    std::vector<Manifest> manifests;
+    std::vector<Signature> signatures;
+    int mainObject = -1;   // the single object of ASiC-S, else the root file or the first PDF; -1 when none
+    std::string problem;   // what does not conform in the container itself; "" when nothing
+};
+
+// Reads a container and checks its signatures. 'nameHint' (a file name, may be empty) tells ASiC-S from ASiC-E
+// by its extension when there is no mimetype entry and the content does not. False, with 'error' set, when
+// the data is not a ZIP archive the limits accept, an entry cannot be read, or it is not an ASiC container.
+bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
+          const zip::Limits& limits = {});
+
+}  // namespace leyenda::asic

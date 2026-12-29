@@ -3,6 +3,7 @@
 add_library(leyenda_core STATIC
   io/byte_source.cpp
   io/partial_source.cpp
+  io/zip.cpp
   io/system_pages.cpp
   syntax/crypto.cpp
   syntax/document.cpp
@@ -60,6 +61,7 @@ add_library(leyenda_core STATIC
   sign/certinfo.cpp
   sign/pubkey.cpp
   sign/appearance.cpp
+  sign/asic.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp

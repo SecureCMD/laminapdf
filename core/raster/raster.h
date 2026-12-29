@@ -56,6 +56,9 @@ struct RasterOptions {
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
     // leave no seam (false: each shape blended on its own by its coverage, a little faster).
     bool sharedEdges = true;
+    // Groups composited with a nonlinear blend mode over detail finer than a pixel are blended point by point
+    // (developer override: false draws them from each pixel's mean colour, as before).
+    bool pointGroups = true;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;

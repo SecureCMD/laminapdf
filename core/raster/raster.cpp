@@ -813,7 +813,7 @@ private:
     Capture capture_ = kNoCapture;
     double capLo_ = 0, capHi_ = 0, capDy_ = 0;
     void startCapture(uint32_t verbs, Capture mode = kCount) {
-        capture_ = (verbs >= kDenseMinVerbs || opposite_) && W_ < (1 << (30 - kDenseShift)) ? mode : kNoCapture;
+        capture_ = (verbs >= kDenseMinVerbs || opposite_ || forceDense_) && W_ < (1 << (30 - kDenseShift)) ? mode : kNoCapture;
         dExtra_ = opposite_ ? 1 : 0;
         dEdges_.clear();
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
@@ -821,7 +821,7 @@ private:
     // Whether the captured edges cross pixel rows often enough for overlaps to matter.
     bool captureDense() const {
         if (!capture_ || capDy_ <= 0 || rmax_ < rmin_ || H_ > kDenseMaxRows) return false;
-        if (opposite_) return true;
+        if (opposite_ || forceDense_) return true;
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
         const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
         return r1 >= r0 && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(r1 - r0 + 1);
@@ -1504,12 +1504,29 @@ private:
                 subAlpha_ = alpha;
                 wideOp_ = true;
             }
+            // Widened to a pixel, a subpath that comes back over its own pixels (a wavy or tiny closed line) would
+            // count those pixels once, and drawn at its true width its overlapping pieces would add up: such a
+            // stroke is drawn as one union at its true width, as a dense one is, whatever its number of verbs.
+            // Only where the page asks for coverage: tiles drawn by coverage under the 1 px policy keep their lines.
+            // A single segment (two verbs) never comes back.
+            if (!opt_.thinFull && wdev > 0.f && wdev < 1.f && c.b > 2 && c.b < kDenseMinVerbs && !(c.flags & kChunked) && !dash &&
+                comesBack(d, c, M)) {
+                forceDense_ = true;
+                if (perSub_) { perSub_ = false; wideOp_ = false; }
+            }
             // A line likely dense is measured first (a pass that accumulates nothing), so that a dense one is not
             // also drawn widened only to be thrown away; the decision is the same either way.
             const bool tryDense = wholeBlock() && wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
                                   W_ < (1 << (30 - kDenseShift)) && likelyDense(d, c, M) &&
                                   measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
-            if (tryDense) {
+            if (forceDense_) {  // known before drawing: drawn once, at its true width, and unioned
+                hw = wdev * 0.5f * vpx_;
+                sampling_ = combining_ && !loneNow_;
+                alpha /= wdev;
+                startCapture(c.b, kStore);
+                denseKnown_ = 1;
+                emitStroke(d, c, M, hw, ss, dash, phase);
+            } else if (tryDense) {
                 discard();
                 startCapture(c.b, kStore);
                 hw = wdev * 0.5f * vpx_;
@@ -1535,7 +1552,7 @@ private:
                     alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
                 }
             } else {  // the same decisions, measured over the block
-                const bool many = c.b >= kDenseMinVerbs && W_ < (1 << (30 - kDenseShift));
+                const bool many = (c.b >= kDenseMinVerbs || forceDense_) && W_ < (1 << (30 - kDenseShift));
                 bool dense = false;
                 float len = 0;
                 if (many || (thin && thinArea(xfBox(M, d.box(c))) >= kThinMinArea)) {
@@ -1558,6 +1575,7 @@ private:
             pen_ = false;
             dotScale_ = 1.f;
             densify(false);
+            forceDense_ = false;
             if (perSub_) {  // composited subpath by subpath
                 perSub_ = false;
                 wideOp_ = false;
@@ -1571,6 +1589,54 @@ private:
             sampling_ = combining_ = false;
             shade_ = nullptr;
         }
+    }
+
+    // Whether some subpath of a stroke thinner than a pixel comes back over its own pixels once widened to a
+    // pixel: its control polygon is more than kComesBack times as long as its device box is wide plus high (a
+    // single pass is at most as long as that: a straight line or a large circle stays as it is), or it turns
+    // back inside a box narrower than two pixels across. Measured on the whole path, so every band decides alike.
+    static constexpr float kComesBack = 4.f, kComesBackNarrow = 2.f;
+    bool comesBack(const DL& d, const Cmd& c, const Mat& M) {
+        const PathData pd = pathOf(d, c, M, -1.f);
+        const float* q = pd.pts;
+        Pt cur{0, 0}, start{0, 0};
+        float len = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        bool seg = false, any = false, open = false;
+        auto add = [&](Pt a) { x0 = std::min(x0, a.x); y0 = std::min(y0, a.y); x1 = std::max(x1, a.x); y1 = std::max(y1, a.y); };
+        auto begin = [&](Pt a) { len = 0; x0 = x1 = a.x; y0 = y1 = a.y; seg = false; open = true; };
+        auto flush = [&] {
+            if (seg) {
+                const float span = (x1 - x0) + (y1 - y0), narrow = std::min(x1 - x0, y1 - y0) / vpx_;
+                const bool back = len > kComesBack * span || (len > 1.05f * span && narrow < kComesBackNarrow);
+                any = any || back;
+            }
+            seg = false;
+        };
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            switch (Verb(pd.verbs[i])) {
+                case Verb::Move: flush(); start = cur = xf(M, q[0], q[1]); begin(cur); q += 2; break;
+                case Verb::Line: {
+                    const Pt e = xf(M, q[0], q[1]);
+                    if (!open) begin(cur);
+                    len += std::hypot(e.x - cur.x, e.y - cur.y); add(e); seg = true; cur = e; q += 2;
+                    break;
+                }
+                case Verb::Cubic: {
+                    const Pt a = xf(M, q[0], q[1]), b = xf(M, q[2], q[3]), e = xf(M, q[4], q[5]);
+                    if (!open) begin(cur);
+                    len += std::hypot(a.x - cur.x, a.y - cur.y) + std::hypot(b.x - a.x, b.y - a.y) + std::hypot(e.x - b.x, e.y - b.y);
+                    add(a); add(b); add(e); seg = true; cur = e; q += 6;
+                    break;
+                }
+                case Verb::Close:
+                    if (open) seg = true;  // closepath is a segment back to the start (a closed point is a dot)
+                    flush();
+                    cur = start; begin(cur);
+                    break;
+            }
+        }
+        flush();
+        return any;
     }
 
     // Strokes thinner than a pixel are drawn one pixel wide and opaque, as other viewers do, so that fine lines
@@ -5080,6 +5146,7 @@ private:
     }
     bool wideOp_ = false;  // the shape being composited is drawn wider than it is: no usable samples
     bool perSub_ = false;  // thin stroke composited subpath by subpath (see the stroke setup)
+    bool forceDense_ = false;  // a thin stroke whose subpaths come back over their pixels: always unioned exactly
     uint32_t subColor_ = 0;
     float subAlpha_ = 1.f;
     std::vector<int16_t> cells_;       // 8 sample rows x 128 columns per touched block, zero while free

@@ -113,14 +113,29 @@ public:
             for (int i = 0; i < act[j]; ++i) step[j] *= size_t(size[size_t(i)]);
         }
         for (int o = 0; o < nOut; ++o) out[o] = 0;
-        for (uint32_t cmask = 0; cmask < (uint32_t(1) << na); ++cmask) {
-            float w = 1;
+        if (na <= kMaxCornerInputs) {  // multilinear: the 2^na corners of the cell
+            for (uint32_t cmask = 0; cmask < (uint32_t(1) << na); ++cmask) {
+                float w = 1;
+                size_t off = base;
+                for (int j = 0; j < na; ++j)
+                    if (cmask >> j & 1) w *= frac[act[j]], off += step[j];
+                    else w *= 1 - frac[act[j]];
+                if (w == 0) continue;
+                for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+            }
+        } else {  // simplex: na + 1 corners, stepping along the inputs by falling fraction
+            int ord[16];
+            for (int k = 0; k < na; ++k) ord[k] = k;
+            std::sort(ord, ord + na, [&](int u, int v) { return frac[act[u]] > frac[act[v]]; });
             size_t off = base;
-            for (int j = 0; j < na; ++j)
-                if (cmask >> j & 1) w *= frac[act[j]], off += step[j];
-                else w *= 1 - frac[act[j]];
-            if (w == 0) continue;
-            for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+            float prev = 1.f;
+            for (int k = 0; k <= na; ++k) {
+                const float f = k < na ? frac[act[ord[k]]] : 0.f, w = prev - f;
+                if (w > 0)
+                    for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+                if (k < na) off += step[ord[k]];
+                prev = f;
+            }
         }
         for (int o = 0; o < nOut; ++o)
             out[o] = decode[size_t(2 * o)] + out[o] * (decode[size_t(2 * o + 1)] - decode[size_t(2 * o)]);
@@ -130,6 +145,7 @@ public:
 private:
     std::vector<float> size, encode, decode, samples;
     int bps = 8;
+    static constexpr int kMaxCornerInputs = 8;  // past this, 2^n corners an evaluation is too many
 };
 
 // ---- type 2: exponential --------------------------------------------------------------------

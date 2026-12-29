@@ -614,6 +614,12 @@ TEST_CASE("render: colorant None never marks the page, whatever its tint transfo
     CHECK(near(r.at(75, 50), 255, 0, 0));
     CHECK(near(r.at(25, 80), 255, 255, 255));  // the stroke
     CHECK(near(r.at(25, 15), 255, 255, 255));  // after a change of opacity
+    // In a knockout group, where opacity 0 still knocks out, None leaves what an earlier member drew.
+    Rendered k = render(onePage("/K Do", "/XObject << /K 5 0 R >>", "",
+                                {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                                           "/Resources << " + res + " >>",
+                                           "0 0 1 rg 0 0 100 100 re f /N cs 1 scn 0 0 50 100 re f")}));
+    CHECK(near(k.at(25, 50), 0, 0, 255));
 }
 
 TEST_CASE("render: a sampled function of thirteen inputs interpolates between its samples") {
@@ -633,6 +639,35 @@ TEST_CASE("render: a sampled function of thirteen inputs interpolates between it
                                                "] /BitsPerSample 8",
                                            data)}));
     CHECK(near(r.at(50, 50), 128, 128, 128, 4));
+}
+
+TEST_CASE("render: a DeviceN image of sixteen inks interpolates its tint transform at every pixel") {
+    // 16 inputs, 2 samples each: each sample is the share of inks at 1, so a pixel's gray is the mean of its tints.
+    // Every pixel is a different colour, so nothing is memoized.
+    std::string data(size_t(1) << 16, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * __builtin_popcount(unsigned(i)) / 16);
+    std::string names, size, domain;
+    for (int i = 0; i < 16; ++i) names += " /T" + std::to_string(i), size += " 2", domain += " 0 1";
+    const int w = 100;  // one sample a device pixel
+    std::string img(size_t(w * w * 16), '\0');
+    uint32_t seed = 7;
+    for (char& b : img) seed = seed * 1664525u + 1013904223u, b = char(seed >> 24);
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I Do Q", "/XObject << /I 6 0 R >>", "",
+                                {streamObj("/FunctionType 0 /Domain [" + domain + "] /Range [0 1] /Size [" + size +
+                                               "] /BitsPerSample 8",
+                                           data),
+                                 streamObj("/Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 "
+                                           "/ColorSpace [/DeviceN [" + names + "] /DeviceGray 5 0 R]",
+                                           img)}));
+    CHECK(r.ok);
+    for (int y : {3, 30, 60})
+        for (int x : {5, 33, 58}) {
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(img.data()) + size_t((y * w + x) * 16);
+            int sum = 0;
+            for (int i = 0; i < 16; ++i) sum += p[i];
+            const int want = sum / 16;
+            CHECK(std::abs(int(R(r.at(x, y))) - want) <= 4);
+        }
 }
 
 TEST_CASE("render: text with a substituted standard font") {

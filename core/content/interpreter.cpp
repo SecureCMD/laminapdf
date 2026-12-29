@@ -952,6 +952,9 @@ private:
 
     void emitPath(Ctx& c, uint8_t flags) {
         DL& dl = out_.dls[c.dl];
+        // Colorant None leaves no trace, not even the knockout an opacity of 0 gives in a knockout group.
+        if (marksNothing(c.gs.fillCS)) flags &= uint8_t(~kFill);
+        if (marksNothing(c.gs.strokeCS)) flags &= uint8_t(~kStroke);
         if (c.verbs.empty() || (!(flags & (kFill | kStroke)) && !c.clipPending)) {  // "n" without clip: discard
             c.clipPending = false;
             c.verbs.clear();

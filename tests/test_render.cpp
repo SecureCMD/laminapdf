@@ -592,6 +592,23 @@ TEST_CASE("render: form XObject drawn twice") {
     CHECK(near(r.at(30, 70), 255, 255, 255));
 }
 
+TEST_CASE("render: a function shading is evaluated at each pixel centre's page point, rounded once") {
+    // A 100 pt page at 1008 px: pixel (2, 0)'s centre is at page (2.5 * 100 / 1008, 100 - 0.5 * 100 / 1008). The
+    // function is white only at exactly that point, as one division gives it; multiplying by an inverted scale
+    // lands an ulp away.
+    RenderSetup rs;
+    rs.width = 1008;
+    Rendered r = render(onePage("/S sh", "/Shading << /S << /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 100 0 100] "
+                                         "/Function 5 0 R >> >>",
+                                "",
+                                {streamObj("/FunctionType 4 /Domain [0 100 0 100] /Range [0 1]",
+                                           "{ exch 0.24801587301587302 eq exch 99.95039682539682 eq and { 1 } { 0 } ifelse }")}),
+                        rs);
+    CHECK(r.ok);
+    CHECK(R(r.at(2, 0)) == 255);
+    CHECK(R(r.at(3, 0)) == 0);
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

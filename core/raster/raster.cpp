@@ -250,6 +250,9 @@ struct ShadePlane {
     static constexpr int kRows = 8;
     uint16_t ref = 0;
     Mat dev;
+    Mat page;            // page -> device, for the bands' ShadeSampler::ratio
+    double box[4] = {0, 0, 1, 1};
+    int W = 1;
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     std::vector<uint32_t> px;
     std::unique_ptr<std::atomic<uint8_t>[]> block;  // state of block y / kRows - y0 / kRows
@@ -3225,13 +3228,25 @@ private:
         // a translation of its own. Both are as exact; an iterated function answers differently an ulp away, and
         // this way a pixel's point follows from /Matrix as written.
         double fa = 1, fb = 0, fc = 0, fd = 1, fe = 0, ff = 0;
+        // type 1 on a page fitted to the device unrotated and unzoomed: a pixel centre's page point is
+        // (x0 + px * pw / W, y1 - py * pw / W), one rounding each instead of a product with an inverted scale, and
+        // then goes to shading space through sinv (the inverse of the shading's own matrix).
+        bool ratio = false;
+        double rx0 = 0, ry1 = 0, rpw = 1, rW = 1;
+        Mat sinv;
         // LEYENDA_SHADING_MATRIX_AS_WRITTEN=OFF at build time: through the composed matrix inv2 instead.
         void domainAt(double px, double py, double& u, double& v) const {
 #if defined(LEYENDA_SHADING_COMPOSED_MATRIX)
             u = inv2.a * px + inv2.c * py + inv2.e;
             v = inv2.b * px + inv2.d * py + inv2.f;
 #else
-            const double x = inv.a * px + inv.c * py + inv.e - fe, y = inv.b * px + inv.d * py + inv.f - ff;
+            double x, y;
+            if (ratio) {
+                const double qx = rx0 + px * rpw / rW, qy = ry1 - py * rpw / rW;
+                x = sinv.a * qx + sinv.c * qy + sinv.e - fe, y = sinv.b * qx + sinv.d * qy + sinv.f - ff;
+            } else {
+                x = inv.a * px + inv.c * py + inv.e - fe, y = inv.b * px + inv.d * py + inv.f - ff;
+            }
             u = fa * x + fc * y;
             v = fb * x + fd * y;
 #endif
@@ -3396,6 +3411,15 @@ private:
     static bool invert(const Mat& m, Mat& o) {
         double det = m.a * m.d - m.b * m.c;
         if (!(std::fabs(det) > 1e-18)) return false;
+        // Scales and quarter turns: each term one reciprocal or quotient, the inverse as exact as it can be.
+        if (m.b == 0 && m.c == 0) {
+            o = {1 / m.a, 0, 0, 1 / m.d, -m.e / m.a, -m.f / m.d};
+            return true;
+        }
+        if (m.a == 0 && m.d == 0) {
+            o = {0, 1 / m.c, 1 / m.b, 0, -m.f / m.b, -m.e / m.c};
+            return true;
+        }
         o = {m.d / det, -m.b / det, -m.c / det, m.a / det, (m.c * m.f - m.d * m.e) / det, (m.b * m.e - m.a * m.f) / det};
         return true;
     }
@@ -4013,13 +4037,23 @@ private:
         }
     }
 
+    // Whether M (page -> device) is fitViewport's unrotated, unzoomed fit of the page to W pixels; then type 1
+    // pixel centres go to the page by the page's size over W (ShadeSampler::ratio).
+    static void pageRatio(const Mat& M, const double* box, int W, const Shading& S, ShadeSampler& o) {
+        const double pw = box[2] - box[0], s = W / pw;
+        if (!(pw > 0) || M.a != s || M.b != 0 || M.c != 0 || M.d != -s || M.e != -box[0] * s || M.f != box[3] * s) return;
+        if (!invert(S.m, o.sinv)) return;
+        o.ratio = true, o.rx0 = box[0], o.ry1 = box[3], o.rpw = pw, o.rW = W;
+    }
     static bool setupType1(const Shading& S, const Mat& dev, ShadeSampler& o) {
         const Mat F = S.fmat.mul(dev);  // domain -> device
         if (!invert(F, o.inv2) || !S.func) return false;
         const Mat& m = S.fmat;
         const double det = m.a * m.d - m.b * m.c;
         if (!(det != 0) || !std::isfinite(det)) return false;
-        o.fa = m.d / det, o.fb = -m.b / det, o.fc = -m.c / det, o.fd = m.a / det;
+        if (m.b == 0 && m.c == 0) o.fa = 1 / m.a, o.fb = 0, o.fc = 0, o.fd = 1 / m.d;
+        else if (m.a == 0 && m.d == 0) o.fa = 0, o.fb = 1 / m.c, o.fc = 1 / m.b, o.fd = 0;
+        else o.fa = m.d / det, o.fb = -m.b / det, o.fc = -m.c / det, o.fd = m.a / det;
         o.fe = m.e, o.ff = m.f;
         const double wpx = (S.domain[1] - S.domain[0]) * std::hypot(F.a, F.b);
         const double hpx = (S.domain[3] - S.domain[2]) * std::hypot(F.c, F.d);
@@ -4073,11 +4107,14 @@ public:
             o.S = &S;
             const Mat dev = S.m.mul(vp.m);
             if (!invert(dev, o.inv) || !setupType1(S, dev, o) || o.useGrid) continue;
+            pageRatio(vp.m, pd.box, vp.w, S, o);
             const size_t pw = size_t(w.x1 - w.x0), ph = size_t(w.y1 - w.y0);
             // Worth the GPU only for long functions over many pixels.
             if (pw * ph > (size_t(1) << 24) || double(pw * ph) * S.func->cost() < 2e8 || !gpu::available()) continue;
             ShadePlane P;
             P.ref = w.ref, P.dev = dev, P.x0 = w.x0, P.y0 = w.y0, P.x1 = w.x1, P.y1 = w.y1;
+            P.page = vp.m, P.W = vp.w;
+            std::copy(pd.box, pd.box + 4, P.box);
             P.px.resize(pw * ph);
             const size_t nb = size_t((w.y1 - 1) / ShadePlane::kRows - w.y0 / ShadePlane::kRows + 1);
             P.block = std::make_unique<std::atomic<uint8_t>[]>(nb);
@@ -4095,6 +4132,7 @@ public:
             o.S = &S;
             o.bg = S.hasBackground ? (S.background | 0xff000000u) : 0;
             if (!invert(P.dev, o.inv) || !setupType1(S, P.dev, o)) continue;
+            pageRatio(P.page, P.box, P.W, S, o);
             const size_t pw = size_t(P.x1 - P.x0);
             std::vector<double> in;
             std::vector<uint32_t> at, got;
@@ -4149,6 +4187,7 @@ private:
             o.tileDev = dev;
         } else if (S.type == 1) {
             if (!setupType1(S, dev, o)) return nullptr;
+            pageRatio(M, pd_.box, W_, S, o);
             if (planes_)
                 for (ShadePlane& P : *planes_)
                     if (P.ref == ref && P.dev.a == dev.a && P.dev.b == dev.b && P.dev.c == dev.c && P.dev.d == dev.d &&

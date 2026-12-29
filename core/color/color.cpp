@@ -87,12 +87,34 @@ struct IccLink {
     int comps = 0;
     bool identity = false;               // sRGB profile: no conversion
     cmsHTRANSFORM t16 = nullptr;         // TYPE_{GRAY,RGB,CMYK}_16 -> TYPE_RGB_8
-    cmsHTRANSFORM t8 = nullptr;          // RGB profiles: TYPE_RGBA_8 -> TYPE_RGBA_8 (decoded JPEG rows, in place)
     std::shared_ptr<CmykGrid> grid;      // CMYK profiles: 17^4 grid built from the profile
     ~IccLink() {
         if (t16) cmsDeleteTransform(t16);
-        if (t8) cmsDeleteTransform(t8);
+        if (t8_) cmsDeleteTransform(t8_);
+        if (prof8_) cmsCloseProfile(prof8_);
     }
+    // RGB profiles: TYPE_RGBA_8 -> TYPE_RGBA_8 (decoded image rows, in place), made on first use: most RGB spaces
+    // only colour paths and text. Null when it cannot be made.
+    cmsHTRANSFORM t8() {
+        std::call_once(once8_, [this] {
+            if (!prof8_) return;
+            cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+            t8_ = cmsCreateTransform(prof8_, TYPE_RGBA_8, srgb, TYPE_RGBA_8, cmsUInt32Number(intent8_), flags8_);
+            cmsCloseProfile(srgb);
+            cmsCloseProfile(prof8_);
+            prof8_ = nullptr;
+        });
+        return t8_;
+    }
+
+private:
+    cmsHTRANSFORM t8_ = nullptr;
+    cmsHPROFILE prof8_ = nullptr;  // kept for t8 until it is made
+    int intent8_ = 0;
+    cmsUInt32Number flags8_ = 0;
+    std::once_flag once8_;
+
+public:
 
     // 'inverse': a CMYK profile's grid also gets its inverse from the profile (sRGB to its inks, by intent).
     static std::shared_ptr<IccLink> create(const uint8_t* data, size_t len, int n, bool inverse = false) {
@@ -234,9 +256,14 @@ struct IccLink {
                 }
             }
             L->t16 = cmsCreateTransform(p, in16, srgb, TYPE_RGB_8, cmsUInt32Number(intent), flags);
-            if (pc == 3) L->t8 = cmsCreateTransform(p, TYPE_RGBA_8, srgb, TYPE_RGBA_8, cmsUInt32Number(intent), flags);
             cmsCloseProfile(srgb);
             if (!L->t16) { cmsCloseProfile(p); return nullptr; }
+            if (pc == 3) {  // t8 made from it on first use
+                L->prof8_ = p;
+                L->intent8_ = intent;
+                L->flags8_ = flags;
+                return L;
+            }
             if (pc == 4) {
                 cmsHTRANSFORM t = L->t16;
                 L->grid = CmykGrid::fromBatch([t](const uint16_t* in, uint8_t* out, size_t n2) {
@@ -368,6 +395,31 @@ const CSInfo* ColorStore::resolve(const Obj& def) {
     return r;
 }
 
+// The link of a CalRGB (rgb) or CalGray space from its white point w, gammas g (CalGray: g[0]) and matrix m
+// (CalRGB), 8.6.5.2-3; null when they make no profile.
+static std::shared_ptr<IccLink> calLink(bool rgb, const cmsCIExyY& w, const double* g, const double* m) {
+    cmsHPROFILE p = nullptr;
+    if (rgb) {
+        cmsCIExyYTRIPLE prim;
+        cmsCIExyY* pr[3] = {&prim.Red, &prim.Green, &prim.Blue};
+        for (int i = 0; i < 3; ++i) {
+            double X = m[3 * i], Y = m[3 * i + 1], Z = m[3 * i + 2], sum = X + Y + Z;
+            if (!(sum > 0)) return nullptr;
+            *pr[i] = cmsCIExyY{X / sum, Y / sum, Y};
+        }
+        cmsToneCurve* tc[3];
+        for (int i = 0; i < 3; ++i) tc[i] = cmsBuildGamma(nullptr, g[i] > 0 ? g[i] : 1.0);
+        p = cmsCreateRGBProfile(&w, &prim, tc);
+        for (auto* t : tc) cmsFreeToneCurve(t);
+    } else {
+        cmsToneCurve* t = cmsBuildGamma(nullptr, g[0] > 0 ? g[0] : 1.0);
+        p = cmsCreateGrayProfile(&w, t);
+        cmsFreeToneCurve(t);
+    }
+    if (!p) return nullptr;
+    return IccLink::fromProfile(p, rgb ? 3 : 1);
+}
+
 void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
     if (base_) return base_->describe(def0, info, depth);
     if (depth > 4) return;
@@ -409,35 +461,26 @@ void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
         double wp[3];
         if (!opt_.iccBased || !cd || !nums(doc_, cd->get("WhitePoint"), wp, 3) || !(wp[1] > 0)) return;
         cmsCIExyY w{wp[0] / (wp[0] + wp[1] + wp[2]), wp[1] / (wp[0] + wp[1] + wp[2]), 1.0};
-        cmsHPROFILE p = nullptr;
+        // The profile depends on these numbers only: a link made once for each set of them (documents repeat
+        // the same direct array in every form's resources, which the cache by object misses).
+        double g[3] = {1, 1, 1}, m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         if (rgb) {
-            double g[3] = {1, 1, 1}, m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
             nums(doc_, cd->get("Gamma"), g, 3);
             nums(doc_, cd->get("Matrix"), m, 9);
-            cmsCIExyYTRIPLE prim;
-            cmsCIExyY* pr[3] = {&prim.Red, &prim.Green, &prim.Blue};
-            for (int i = 0; i < 3; ++i) {
-                double X = m[3 * i], Y = m[3 * i + 1], Z = m[3 * i + 2], sum = X + Y + Z;
-                if (!(sum > 0)) return;
-                *pr[i] = cmsCIExyY{X / sum, Y / sum, Y};
-            }
-            cmsToneCurve* tc[3];
-            for (int i = 0; i < 3; ++i) tc[i] = cmsBuildGamma(nullptr, g[i] > 0 ? g[i] : 1.0);
-            p = cmsCreateRGBProfile(&w, &prim, tc);
-            for (auto* t : tc) cmsFreeToneCurve(t);
-        } else {
-            double g = 1;
-            if (const Obj* go = cd->get("Gamma")) g = doc_.resolve(*go).num(1);
-            cmsToneCurve* t = cmsBuildGamma(nullptr, g > 0 ? g : 1.0);
-            p = cmsCreateGrayProfile(&w, t);
-            cmsFreeToneCurve(t);
+        } else if (const Obj* go = cd->get("Gamma")) {
+            g[0] = doc_.resolve(*go).num(1);
         }
-        if (!p) return;
-        if (auto L = IccLink::fromProfile(p, rgb ? 3 : 1)) {
+        std::string key(1, rgb ? 'r' : 'g');
+        for (const double* q : {wp, g, m}) key.append(reinterpret_cast<const char*>(q), 3 * sizeof(double));
+        key.append(reinterpret_cast<const char*>(m + 3), 6 * sizeof(double));
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        auto [slot, fresh] = calLinks_.try_emplace(std::move(key));
+        if (fresh) slot->second = calLink(rgb, w, g, m);
+        if (slot->second) {
             info = CSInfo{};
             info.kind = CSKind::ICC;
             info.comps = rgb ? 3 : 1;
-            info.icc = std::move(L);
+            info.icc = slot->second;
         }
     } else if (fam == "Lab") {
         info = CSInfo{};
@@ -642,10 +685,12 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
         }
         return;
     }
-    if (!cs || cs->kind != CSKind::ICC || !cs->icc->t8 || cs->icc->identity) return;
+    if (!cs || cs->kind != CSKind::ICC || cs->icc->identity) return;
+    cmsHTRANSFORM t8 = cs->icc->t8();
+    if (!t8) return;
     for (size_t o = 0; o < n; o += 1u << 16) {
         size_t m = std::min<size_t>(1u << 16, n - o);
-        cmsDoTransform(cs->icc->t8, px + o, px + o, cmsUInt32Number(m));
+        cmsDoTransform(t8, px + o, px + o, cmsUInt32Number(m));
     }
 }
 

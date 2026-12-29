@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -625,7 +626,7 @@ TEST_CASE("render: colorant None never marks the page, whatever its tint transfo
 TEST_CASE("render: a sampled function of thirteen inputs interpolates between its samples") {
     // DeviceN of 13 inks into DeviceGray; each sample is the share of inks at 1, so 0.5 everywhere gives 0.5.
     std::string data(size_t(1) << 13, '\0');
-    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * __builtin_popcount(unsigned(i)) / 13);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * std::popcount(unsigned(i)) / 13);
     std::string names, size, domain, tints;
     for (int i = 0; i < 13; ++i) {
         names += " /T" + std::to_string(i);
@@ -645,7 +646,7 @@ TEST_CASE("render: a DeviceN image of sixteen inks interpolates its tint transfo
     // 16 inputs, 2 samples each: each sample is the share of inks at 1, so a pixel's gray is the mean of its tints.
     // Every pixel is a different colour, so nothing is memoized.
     std::string data(size_t(1) << 16, '\0');
-    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * __builtin_popcount(unsigned(i)) / 16);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char(255 * std::popcount(unsigned(i)) / 16);
     std::string names, size, domain;
     for (int i = 0; i < 16; ++i) names += " /T" + std::to_string(i), size += " 2", domain += " 0 1";
     const int w = 100;  // one sample a device pixel

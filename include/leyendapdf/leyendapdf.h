@@ -1637,7 +1637,9 @@ enum {
     /* An RFC 3161 time-stamp request (DER, application/timestamp-query) to send to a time-stamping authority:
        for a signature, over its signature value once set (PAdES B-T); for a document time-stamp, over the
        document. With a nonce of the session's and asking for the authority's certificate. */
-    LP_SIGN_DATA_TIMESTAMP_REQUEST = 5
+    LP_SIGN_DATA_TIMESTAMP_REQUEST = 5,
+    LP_SIGN_DATA_MANIFEST = 6     /* container sessions (lp_asic_sign_session): the manifest the signature or  */
+                                  /* time-stamp signs; none for ASiC-S                                        */
 };
 /* Copies up to cap bytes of the data and returns its full size; -1 when there is none. */
 LP_API int64_t lp_sign_session_data(const lp_sign_session* session, int what, void* buf, size_t cap);
@@ -2244,7 +2246,7 @@ typedef enum lp_asic_level {     /* what the signature holds; each level needs t
     LP_ASIC_LEVEL_B_T,           /* a signature time-stamp                                               */
     LP_ASIC_LEVEL_B_LT,          /* revocation values                                                    */
     LP_ASIC_LEVEL_B_LTA          /* an archive time-stamp: the attribute, or an archive manifest over it  */
-} lp_asic_level;
+} lp_asic_level;                 /* B-LTA is reported only for a signature that is B-LT as well             */
 
 typedef struct lp_asic_info {
     uint32_t size;
@@ -2346,6 +2348,105 @@ LP_API void lp_asic_manifest_init(lp_asic_manifest* manifest);
 LP_API lp_status lp_asic_manifest_get(const lp_asic* asic, int index, lp_asic_manifest* out);
 LP_API void lp_asic_reference_init(lp_asic_reference* ref);
 LP_API lp_status lp_asic_manifest_reference(const lp_asic* asic, int index, int k, lp_asic_reference* out);
+/* The container's bytes (its ZIP file) copied into buf (up to cap bytes); returns their size. */
+LP_API int64_t lp_asic_data(const lp_asic* asic, void* buf, size_t cap);
+
+/* Making containers and signing them. A container is never changed: each step that writes gives a new one, which
+   keeps every entry of the one it was given byte for byte, so signatures already there stay as they were. */
+typedef struct lp_asic_file {
+    size_t size;
+    const char* name;            /* its path in the container, UTF-8; not "mimetype" nor in META-INF        */
+    const void* data;
+    size_t length;
+} lp_asic_file;
+LP_API void lp_asic_file_init(lp_asic_file* file);
+/* A new container of 'count' files, in order: the mimetype entry first (stored), the files deflated. ASiC-S takes
+   exactly one file. 'time' dates the entries (seconds since 1970 UTC; 0: 1980-01-01). LP_ERR_ARGUMENT for a name
+   that is not a relative file path, is reserved or repeats. */
+LP_API lp_status lp_asic_create(lp_context* ctx, int kind, const lp_asic_file* files, int count,
+                                int64_t time, lp_asic** out);
+
+/* Signing a container (CAdES baseline B-B, ETSI EN 319 122-1) in steps, as lp_document_sign_prepare: the session
+   gives what to sign (LP_SIGN_DATA_ATTRIBUTES, _DIGEST, _DIGEST_INFO), the signature value made wherever the key is
+   completes it, and lp_asic_sign_session_write gives the signed container. ASiC-E: a new manifest
+   (META-INF/ASiCManifest<N>.xml) lists the data objects signed with their digests, and the signature
+   (META-INF/signature<N>.p7s) signs it, beside any signatures already there. ASiC-S: the signature
+   (META-INF/signature.p7s) signs the single data object; a container that has a signature takes no other.
+   A session can be stored (LP_SIGN_DATA_SESSION) and resumed with lp_asic_sign_session_load, as long as the
+   container stays the same. B-T: LP_SIGN_DATA_TIMESTAMP_REQUEST once the value is set, and the reply given to
+   lp_asic_sign_session_set_timestamp. The entries added are dated with the signing time (now when there is no
+   signing-time attribute). */
+typedef struct lp_asic_sign_session lp_asic_sign_session;
+/* Commitment types (ETSI EN 319 122-1, commitment-type-indication). */
+enum {
+    LP_COMMITMENT_NONE = 0,
+    LP_COMMITMENT_ORIGIN = 1,    /* proof of origin                                                        */
+    LP_COMMITMENT_RECEIPT = 2,   /* proof of receipt                                                       */
+    LP_COMMITMENT_DELIVERY = 3,  /* proof of delivery                                                      */
+    LP_COMMITMENT_SENDER = 4,    /* proof of sender                                                        */
+    LP_COMMITMENT_APPROVAL = 5,  /* proof of approval                                                      */
+    LP_COMMITMENT_CREATION = 6   /* proof of creation                                                      */
+};
+typedef struct lp_asic_sign_options {
+    size_t size;
+    const char* const* objects;       /* ASiC-E: the names of the data objects to sign; NULL: all of them    */
+    int object_count;
+    const char* rootfile;             /* the object marked as the root file; NULL: the main object if signed */
+    int64_t time;                     /* the signing-time attribute, seconds since 1970 UTC; 0: now; -1: none */
+    int digest;                       /* LP_SIGN_SHA*, for the signature and the manifest's digests          */
+    int key_type;                     /* LP_SIGN_RSA, LP_SIGN_RSA_PSS or LP_SIGN_ECDSA                        */
+    const void* certificate;          /* the signer's certificate, DER                                        */
+    size_t certificate_size;
+    const void* const* chain;         /* further certificates to embed (the issuers), DER                     */
+    const size_t* chain_sizes;
+    int chain_count;
+    int policy;                       /* LP_SIGN_POLICY_*                                                     */
+    int commitment;                   /* LP_COMMITMENT_*                                                      */
+    const char* country;              /* signer-location: a country code (ISO 3166), UTF-8; NULL: none        */
+    const char* locality;             /* and a locality; NULL: none                                           */
+    const char* tsa_policy;           /* the time-stamp policy OID to ask for (LP_SIGN_DATA_TIMESTAMP_REQUEST)  */
+} lp_asic_sign_options;
+LP_API void lp_asic_sign_options_init(lp_asic_sign_options* options);
+/* LP_ERR_ARGUMENT for options out of range, objects the container lacks, a root file not signed, or an ASiC-S
+   container that cannot take the signature. */
+LP_API lp_status lp_asic_sign_prepare(const lp_asic* asic, const lp_asic_sign_options* options,
+                                      lp_asic_sign_session** out);
+/* An archive time-stamp (B-LTA), the reply to its LP_SIGN_DATA_TIMESTAMP_REQUEST given to
+   lp_asic_sign_session_set_timestamp. ASiC-E: a new archive manifest, META-INF/ASiCArchiveManifest.xml, lists every
+   file of the container with its digest, and a time-stamp token (META-INF/timestamp<N>.tst) is over it; an earlier
+   archive manifest of that name moves, unchanged, to META-INF/ASiCArchiveManifest<N>.xml, where the new one lists
+   it. ASiC-S: an archive-time-stamp-v3 attribute (ETSI EN 319 122-1) is added to the signature, its token carrying
+   the ats-hash-index-v3. Adding another later renews it. The signature reaches B-LTA when it is B-LT already
+   (lp_asic_validation_apply first). Entries added are dated now. LP_ERR_ARGUMENT for a container without
+   signatures, or an ASiC-S signature file that is not a CMS signature of one signer. */
+typedef struct lp_asic_timestamp_options {
+    size_t size;
+    int digest;          /* LP_SIGN_SHA*                                                                    */
+    const char* policy;  /* the time-stamp policy OID to ask for; NULL: the authority's                     */
+} lp_asic_timestamp_options;
+LP_API void lp_asic_timestamp_options_init(lp_asic_timestamp_options* options);
+LP_API lp_status lp_asic_timestamp_prepare(const lp_asic* asic, const lp_asic_timestamp_options* options,
+                                           lp_asic_sign_session** out);
+/* As lp_sign_session_data, with LP_SIGN_DATA_MANIFEST; LP_SIGN_DATA_SIGNATURE gives the signature file's bytes
+   (the CMS, or the token of an archive time-stamp). */
+LP_API int64_t lp_asic_sign_session_data(const lp_asic_sign_session* session, int what, void* buf, size_t cap);
+LP_API lp_status lp_asic_sign_session_load(const void* data, size_t size, lp_asic_sign_session** out);
+/* As lp_sign_session_set_signature and lp_sign_session_set_timestamp. */
+LP_API lp_status lp_asic_sign_session_set_signature(lp_asic_sign_session* session, const void* signature,
+                                                    size_t size, uint32_t flags);
+LP_API lp_status lp_asic_sign_session_set_timestamp(lp_asic_sign_session* session, const void* reply, size_t size);
+/* The signed container, from 'asic' the container prepared (LP_ERR_ARGUMENT when its bytes are not those
+   prepared, or nothing is set yet): its entries as they are and the new ones after them. */
+LP_API lp_status lp_asic_sign_session_write(const lp_asic_sign_session* session, const lp_asic* asic,
+                                            lp_asic** out);
+LP_API void lp_asic_sign_session_close(lp_asic_sign_session* session);
+/* Validation data (B-LT) for a container's CAdES signatures, gathered as for a document (lp_validation_*): begin
+   lists what the certificates of its signatures and time-stamps need; lp_asic_validation_apply gives a new
+   container where signature 'signature' (lp_asic_signature_get; -1: each CAdES signature that is not B-LTA yet)
+   holds every certificate, OCSP response and CRL known in its SignedData. Only that signature file
+   changes. LP_ERR_ARGUMENT when it is not such a signature, or when nothing would change. */
+LP_API lp_status lp_asic_validation_begin(const lp_asic* asic, lp_validation** out);
+LP_API lp_status lp_asic_validation_apply(const lp_validation* v, const lp_asic* asic, int signature, lp_asic** out);
 
 /* ---- revisions -------------------------------------------------------------------------------------- */
 

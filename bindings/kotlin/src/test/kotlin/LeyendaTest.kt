@@ -13,6 +13,14 @@ import com.securecmd.leyendapdf.ChunkOptions
 import com.securecmd.leyendapdf.ContainerKind
 import com.securecmd.leyendapdf.ContainerSignatureFormat
 import com.securecmd.leyendapdf.ContainerSignatureLevel
+import com.securecmd.leyendapdf.CommitmentType
+import com.securecmd.leyendapdf.ContainerSigningOptions
+import com.securecmd.leyendapdf.ContainerSigningSession
+import com.securecmd.leyendapdf.applyValidationData
+import com.securecmd.leyendapdf.containerValidationData
+import com.securecmd.leyendapdf.createContainer
+import com.securecmd.leyendapdf.prepareContainerSignature
+import com.securecmd.leyendapdf.prepareContainerTimestamp
 import com.securecmd.leyendapdf.Context
 import com.securecmd.leyendapdf.Dither
 import com.securecmd.leyendapdf.Document
@@ -1210,6 +1218,49 @@ private fun testContainers(ctx: Context) {
         "level")
     check(s.signer.isNotEmpty() && s.signingTime != null && s.problems == "", "signer")
     expectStatus(Status.FORMAT, "not a container") { ctx.openContainer("PK".toByteArray()) }
+}
+
+private fun testContainerSigning(ctx: Context) {
+    val created = ctx.createContainer(
+        ContainerKind.EXTENDED,
+        listOf("document.pdf" to "%PDF-1.7\n".toByteArray(), "notes/read me.txt" to "n".toByteArray()),
+        1798761600,
+    )
+    check(created.kind == ContainerKind.EXTENDED && created.signatures.isEmpty(), "created container")
+    check(created.objects.map { it.name } == listOf("document.pdf", "notes/read me.txt"), "created objects")
+    expectStatus(Status.ARGUMENT, "two files in ASiC-S") {
+        ctx.createContainer(ContainerKind.SIMPLE, listOf("a.txt" to ByteArray(1), "b.txt" to ByteArray(1)))
+    }
+    val options = ContainerSigningOptions(
+        signerCertificate, SignatureKeyType.ECDSA, listOf(rootCertificate), time = 1798765200,
+        commitment = CommitmentType.PROOF_OF_APPROVAL, country = "ES", locality = "Sevilla",
+    )
+    val stored = ctx.prepareContainerSignature(created, options).use { s ->
+        check(s.digest?.size == 32 && s.digestInfo == null && s.signature == null, "session data")
+        check(String(s.manifest!!).contains("URI=\"notes/read%20me.txt\""), "manifest")
+        s.stored
+    }
+    val signed = ContainerSigningSession.load(stored).use { s ->
+        s.setSignature(ByteArray(64) { 0x42 }, rawEcdsa = true)
+        check(s.timestampRequest != null, "time-stamp request")
+        expectStatus(Status.FORMAT, "not a reply") { s.setTimestamp("x".toByteArray()) }
+        s.write(ctx, created)
+    }
+    check(signed.signatures.size == 1, "signed")
+    val g = signed.signatures[0]
+    check(g.name == "META-INF/signature001.p7s" && g.digest == CheckResult.PASSED, "signature ${g.problems}")
+    check(g.references == CheckResult.PASSED && g.level == ContainerSignatureLevel.BASELINE_B, "signature level")
+    check(g.covers == listOf(0, 1) && signed.manifests[0].references[0].rootfile, "covers")
+    ctx.containerValidationData(signed).use { v ->
+        check(v.certificates.size == 2 && v.needs.isNotEmpty(), "validation needs")
+        expectStatus(Status.ARGUMENT, "nothing to add") { ctx.applyValidationData(signed, v, 0) }
+    }
+    ctx.prepareContainerTimestamp(signed).use { s ->
+        check(s.signedAttributes == null && s.timestampRequest != null, "archive session")
+        check(String(s.manifest!!).contains("META-INF/signature001.p7s"), "archive manifest")
+        expectStatus(Status.ARGUMENT, "no token") { s.write(ctx, signed) }
+    }
+    expectStatus(Status.ARGUMENT, "nothing signed") { ctx.prepareContainerTimestamp(created).close() }
 }
 
 private fun testSignatures(ctx: Context) {
@@ -2874,6 +2925,7 @@ fun main(args: Array<String>) {
             testFonts(ctx)
             testSignatures(ctx)
             testContainers(ctx)
+            testContainerSigning(ctx)
             testSigning(ctx, dir)
             testRevisions(ctx)
             testStructure(ctx)

@@ -932,6 +932,51 @@ internal struct SignatureWidgetNative
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AsicFileNative
+{
+    public nuint size;
+    public byte* name;
+    public void* data;
+    public nuint length;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AsicSignOptionsNative
+{
+    public nuint size;
+    public byte** objects;
+    public int object_count;
+    public byte* rootfile;
+    public long time;
+    public int digest;
+    public int key_type;
+    public void* certificate;
+    public nuint certificate_size;
+    public void** chain;
+    public nuint* chain_sizes;
+    public int chain_count;
+    public int policy;
+    public int commitment;
+    public byte* country;
+    public byte* locality;
+    public byte* tsa_policy;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AsicTimestampOptionsNative
+{
+    public nuint size;
+    public int digest;
+    public byte* policy;
+}
+
+internal sealed class AsicSignSessionHandle() : SafeHandle(IntPtr.Zero, true)
+{
+    public override bool IsInvalid => handle == IntPtr.Zero;
+    protected override bool ReleaseHandle() { Native.lp_asic_sign_session_close(handle); return true; }
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct AsicInfoNative
 {
     public uint size;
@@ -1562,6 +1607,21 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial Status lp_asic_manifest_get(IntPtr asic, int index, ref AsicManifestNative manifest);
     [LibraryImport(Lib)] internal static partial void lp_asic_reference_init(ref AsicReferenceNative reference);
     [LibraryImport(Lib)] internal static partial Status lp_asic_manifest_reference(IntPtr asic, int index, int k, ref AsicReferenceNative reference);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_asic_data(IntPtr asic, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static partial void lp_asic_file_init(ref AsicFileNative file);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_asic_create(ContextHandle ctx, int kind, AsicFileNative* files, int count, long time, out IntPtr asic);
+    [LibraryImport(Lib)] internal static partial void lp_asic_sign_options_init(ref AsicSignOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_sign_prepare(IntPtr asic, ref AsicSignOptionsNative options, out AsicSignSessionHandle session);
+    [LibraryImport(Lib)] internal static partial void lp_asic_timestamp_options_init(ref AsicTimestampOptionsNative options);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_timestamp_prepare(IntPtr asic, ref AsicTimestampOptionsNative options, out AsicSignSessionHandle session);
+    [LibraryImport(Lib)] internal static unsafe partial long lp_asic_sign_session_data(AsicSignSessionHandle session, int what, byte* buf, nuint cap);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_asic_sign_session_load(byte* data, nuint size, out AsicSignSessionHandle session);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_asic_sign_session_set_signature(AsicSignSessionHandle session, byte* signature, nuint size, uint flags);
+    [LibraryImport(Lib)] internal static unsafe partial Status lp_asic_sign_session_set_timestamp(AsicSignSessionHandle session, byte* reply, nuint size);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_sign_session_write(AsicSignSessionHandle session, IntPtr asic, out IntPtr result);
+    [LibraryImport(Lib)] internal static partial void lp_asic_sign_session_close(IntPtr session);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_validation_begin(IntPtr asic, out ValidationHandle v);
+    [LibraryImport(Lib)] internal static partial Status lp_asic_validation_apply(ValidationHandle v, IntPtr asic, int signature, out IntPtr result);
 
     [LibraryImport(Lib)] internal static unsafe partial Status lp_certificate_open(byte* data, nuint size, out IntPtr cert);
     [LibraryImport(Lib)] internal static partial void lp_certificate_close(IntPtr cert);
@@ -1689,6 +1749,9 @@ internal static unsafe partial class Native
         Probe<AsicSignatureNative>(&lp_asic_signature_init, nameof(AsicSignatureNative), bad);
         Probe<AsicManifestNative>(&lp_asic_manifest_init, nameof(AsicManifestNative), bad);
         Probe<AsicReferenceNative>(&lp_asic_reference_init, nameof(AsicReferenceNative), bad);
+        Probe<AsicFileNative>(&lp_asic_file_init, nameof(AsicFileNative), bad);
+        Probe<AsicSignOptionsNative>(&lp_asic_sign_options_init, nameof(AsicSignOptionsNative), bad);
+        Probe<AsicTimestampOptionsNative>(&lp_asic_timestamp_options_init, nameof(AsicTimestampOptionsNative), bad);
         Probe<RevisionNative>(&lp_revision_init, nameof(RevisionNative), bad);
         Probe<StructElementNative>(&lp_struct_element_init, nameof(StructElementNative), bad);
         Probe<StructItemNative>(&lp_struct_item_init, nameof(StructItemNative), bad);

@@ -50,6 +50,9 @@ struct Archive {
 // and the archive comment must hold no ZIP record signature. False, with 'error' set, when any check fails.
 bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, const Limits& limits = {});
 
+// Whether 'n' is a relative path of non-empty segments, none "." or "..", without backslashes, control characters
+// or a drive letter.
+bool safeName(std::string_view n);
 // Whether 's' is well-formed UTF-8 (no overlong forms, surrogates or code points past U+10FFFF).
 bool validUtf8(std::string_view s);
 // 's' with each byte that does not belong to a well-formed UTF-8 sequence replaced by U+FFFD.
@@ -66,9 +69,10 @@ public:
     void add(std::string_view name, std::string_view bytes, bool compress) {
         add(name, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), compress);
     }
-    // Adds an entry of an archive read with read(), its stored bytes copied as they are. False when the entry
-    // does not lie within 'data'.
-    bool copy(const uint8_t* data, size_t size, const Entry& e);
+    // Adds an entry of an archive read with read(), byte for byte: its local header, stored bytes and data
+    // descriptor as they are, and in the central directory the same name bytes and flags. With 'rename', only the
+    // name changes (UTF-8, flagged as such when it is not ASCII). False when the entry does not lie within 'data'.
+    bool copy(const uint8_t* data, size_t size, const Entry& e, std::string_view rename = {});
     // The time and date written for entries added from now on (MS-DOS format); 1980-01-01 00:00 by default.
     void setTime(uint16_t dosTime, uint16_t dosDate) {
         time_ = dosTime;
@@ -80,8 +84,8 @@ public:
 
 private:
     struct Written {
-        std::string name;
-        uint16_t method, time, date;
+        std::string name;  // as stored
+        uint16_t flags, version, method, time, date;
         uint32_t crc;
         uint64_t compressedSize, size, offset;
     };

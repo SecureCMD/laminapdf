@@ -100,4 +100,60 @@ struct Container {
 bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
           const zip::Limits& limits = {});
 
+// ---- writing ---------------------------------------------------------------------------------------------
+
+inline constexpr std::string_view kMimeCades = "application/x-pkcs7-signature";
+inline constexpr std::string_view kMimeTimestamp = "application/vnd.etsi.timestamp-token";
+
+struct NewObject {
+    std::string name;  // a relative path, UTF-8, outside META-INF
+    std::string data;
+};
+
+// A new container: the mimetype entry first, stored and without an extra field, then the objects deflated, in
+// order. ASiC-S takes exactly one object. 'time' (seconds since 1970 UTC, 0 for 1980-01-01) dates the entries.
+// Empty, with 'error' set, when a name is not a safe relative path, is reserved, repeats, or the archive would
+// need ZIP64.
+std::string create(Kind kind, const std::vector<NewObject>& objects, int64_t time, std::string& error);
+
+// An entry kept under another name.
+struct Rename {
+    std::string from, to;
+};
+
+// The archive 'data' rewritten: every entry copied byte for byte except those of 'replaced' (written anew, deflated,
+// in their place with their dates) and those of 'renamed' (copied byte for byte but for the name), then 'added' at
+// the end (deflated), dated 'time' (seconds since 1970 UTC; 0 for 1980-01-01). Empty, with 'error' set, when 'data'
+// is not a ZIP archive, a name of 'added' or 'renamed' is taken, or the result would need ZIP64.
+std::string rewrite(const uint8_t* data, size_t size, const std::vector<NewObject>& replaced,
+                    const std::vector<NewObject>& added, int64_t time, std::string& error,
+                    const std::vector<Rename>& renamed = {});
+
+// What a new signature adds to a container.
+struct SignatureParts {
+    std::string manifestName;  // ASiC-E: META-INF/ASiCManifest<N>.xml; "" for ASiC-S
+    std::string manifest;
+    std::string signatureName;  // META-INF/signature<N>.p7s, or META-INF/signature.p7s for ASiC-S
+    der::Bytes messageDigest;   // of what the signature signs: the manifest, or the ASiC-S object
+    Rename renamed;             // an archive manifest that moves to make room for the new one; empty names if none
+};
+
+// The parts of a new CAdES signature over the data objects named ('objects', empty for all; ASiC-E) with the
+// digest algorithm given, 'rootfile' marked as the root file ("" for the main object, if any). ASiC-S: the
+// container's single object, when it has no signature file yet. False, with 'error' set, otherwise.
+bool prepareSignature(const Container& c, const std::vector<std::string>& objects, std::string_view rootfile,
+                      crypto::Hash::Algorithm digest, SignatureParts& out, std::string& error);
+
+// The parts of an archive time-stamp (ASiC-E): META-INF/ASiCArchiveManifest.xml over every entry but the mimetype,
+// and the name of its time-stamp token, META-INF/timestamp<N>.tst; 'messageDigest' is the manifest's. An archive
+// manifest already named so moves to the first free META-INF/ASiCArchiveManifest<N>.xml ('renamed'), and the new
+// one names it there. False, with 'error' set, for ASiC-S or a container without signatures.
+bool prepareArchive(const Container& c, crypto::Hash::Algorithm digest, SignatureParts& out, std::string& error);
+
+// The parts of an archive-time-stamp-v3 (ASiC-S): 'messageDigest' is the token's imprint over the signature
+// META-INF/signature.p7s ('signatureName') and the data object, and 'hashIndex' the ats-hash-index-v3 value the
+// token then carries. False, with 'error' set, for ASiC-E, or without a CAdES signature of one signer.
+bool prepareArchiveV3(const Container& c, crypto::Hash::Algorithm digest, SignatureParts& out, der::Bytes& hashIndex,
+                      std::string& error);
+
 }  // namespace leyenda::asic

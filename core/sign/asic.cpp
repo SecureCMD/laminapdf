@@ -338,6 +338,55 @@ void timestampOf(const cms::SignerInfo& si, Signature& g) {
     }
 }
 
+// The archive-time-stamp-v3 tokens of signer 'k' of 'file' (ETSI EN 319 122-1 5.5.3): each imprint over its input,
+// its hash index naming only items still there, and its own signature, what fails noted in 'problem'. False when a
+// token does not cover the signature as it is (its index or imprint does not match).
+bool archiveTimestampsV3(const std::string& file, size_t k, const cms::SignerInfo& si,
+                            const cms::ContentDigest& digestOf, std::string& problem) {
+    std::vector<const der::Bytes*> tokens;  // every instance of the attribute, each value
+    for (const cms::Attribute& a : si.unsignedAttrs)
+        if (a.oid == cms::oid::kArchiveTimestampV3)
+            for (const der::Bytes& v : a.values) tokens.push_back(&v);
+    const auto* p = reinterpret_cast<const uint8_t*>(file.data());
+    bool covers = true;
+    for (const der::Bytes* each : tokens) {
+        const der::Bytes& token = *each;
+        cms::SignedData tsd;
+        const cms::Attribute* index = nullptr;
+        if (cms::parseSignedData(token.data(), token.size(), tsd) && !tsd.signers.empty())
+            index = tsd.signers[0].unsignedAttr(cms::oid::kAtsHashIndexV3);
+        crypto::Hash::Algorithm indexAlg;
+        cms::AtsHashes listed, present;
+        if (!index || index->values.size() != 1 ||
+            !cms::parseAtsHashIndexV3(index->values[0].data(), index->values[0].size(), indexAlg, listed) ||
+            !cms::atsHashes(p, file.size(), k, indexAlg, present)) {
+            note(problem, "archive time-stamp: no hash index that can be read");
+            covers = false;
+            continue;
+        }
+        auto within = [](const std::vector<der::Bytes>& part, const std::vector<der::Bytes>& whole) {
+            for (const der::Bytes& h : part)
+                if (std::find(whole.begin(), whole.end(), h) == whole.end()) return false;
+            return true;
+        };
+        if (!within(listed.certificates, present.certificates) || !within(listed.crls, present.crls) ||
+            !within(listed.unsignedAttrValues, present.unsignedAttrValues)) {
+            note(problem, "archive time-stamp: an item it indexes is missing or changed");
+            covers = false;
+            continue;
+        }
+        const der::Bytes& indexValue = index->values[0];
+        const tsp::TokenCheck t = tsp::checkToken(token.data(), token.size(), [&](crypto::Hash::Algorithm alg) {
+            const der::Bytes d = digestOf(alg);
+            return d.empty() ? d : cms::atsV3Imprint(p, file.size(), k, alg, d, indexValue);
+        });
+        if (t.overall() != Verdict::Passed)
+            note(problem, "archive time-stamp: " + (t.problem.empty() ? std::string("not checked") : t.problem));
+        if (t.imprint == Verdict::Failed) covers = false;
+    }
+    return covers;
+}
+
 void signerOf(const cms::SignedData& sd, const cms::SignerInfo& si, Signature& g) {
     const auto cert = sd.signerCertificate(si);
     if (cert) {
@@ -418,6 +467,11 @@ void readCades(Work& w, size_t entry, const Signed& s, bool archived) {
         timestampOf(si, g);
         if (g.references == Verdict::Failed) note(g.problem, "the manifest's references do not all match");
         g.level = levelOf(sd, si, archived);
+        // an archive-time-stamp-v3 that does not cover the signature as it is does not make it B-LTA
+        if (si.unsignedAttr(cms::oid::kArchiveTimestampV3) && s.content >= 0 &&
+            !archiveTimestampsV3(file, k, si, w.digestFunction(size_t(s.content)), g.problem) && !archived &&
+            g.level == Level::BaselineLTA)
+            g.level = Level::BaselineLT;
         const int index = int(c.signatures.size());
         c.signatures.push_back(std::move(g));
         readCounterSignatures(c, sd, si, index, base.name, signers, 1);

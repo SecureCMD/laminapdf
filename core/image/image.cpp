@@ -468,6 +468,26 @@ void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step,
             if (ov > 0) taps[size_t(i)].push_back({j, float(ov / r)});
         }
     }
+    if (step == 1 && count == stride) {
+        // Runs down the columns: a row at a time, in place from the last row up. Row i takes rows j <= i only
+        // (a block is at least as long as a sample's span), so the rows it reads are still the original ones.
+        // The same sums per sample, in the same order.
+        for (int i = n - 1; i >= 0; --i) {
+            const std::vector<Tap>& ti = taps[size_t(i)];
+            uint32_t* p = px.data() + size_t(i) * stride;
+            for (size_t x = 0; x < stride; ++x) {
+                float acc[4] = {0, 0, 0, 0};
+                for (const Tap& t : ti) {
+                    const uint32_t q = px[size_t(t.j) * stride + x];
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += float(q >> (8 * ch) & 0xff) * t.w;
+                }
+                uint32_t v = 0;
+                for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
+                p[x] = v;
+            }
+        }
+        return;
+    }
     std::vector<uint32_t> run(static_cast<size_t>(n));
     for (size_t k = 0; k < count; ++k) {
         uint32_t* p = px.data() + k * step;

@@ -1847,8 +1847,13 @@ private:
         auto widen = [&](double& s, double& o) {
             if (s == 0 || std::fabs(s) >= 1) return;
             if (!thinFull_) {
-                const double lo = std::min(o, o + s), hi = std::max(o, o + s);
-                if (std::ceil(lo - 0.5) < hi - 0.5) return;  // a centre k + 0.5 with lo <= it < hi
+                // a centre k + 0.5 the sampling takes: (k + 0.5 - o) / s in [0, 1), as it is worked out there
+                // (which end is open depends on the sign of s)
+                const double lo = std::min(o, o + s);
+                for (double k = std::floor(lo - 0.5) - 1, k1 = k + 3; k <= k1; ++k) {
+                    const double t = (k + 0.5 - o) / s;
+                    if (t >= 0 && t < 1) return;
+                }
                 thinAlpha *= float(std::fabs(s));
             }
             const double mid = o + s / 2;

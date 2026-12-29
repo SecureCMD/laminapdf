@@ -1574,6 +1574,20 @@ TEST_CASE("render: a patch drawn over thousands of thin patches is not lost") {
     CHECK(near(r.at(10, 50), 0, 200, 0, 4));
 }
 
+TEST_CASE("render: an image cut into strips of half a pixel keeps its colour when drawn by coverage") {
+    // 40 strips of a red image, each half a pixel high, one on another: every pixel centre lies on the edge
+    // between two strips. The strip the sampling takes there is drawn; the other, with no centre, by its coverage.
+    std::string content;
+    for (int i = 0; i < 40; ++i) content += "q 80 0 0 0.5 10 " + std::to_string(30 + 0.5 * i) + " cm /I0 Do Q ";
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", std::string("\xff\0\0", 3));
+    RenderSetup rs;
+    rs.thinFull = false;
+    Rendered r = render(onePage(content, "/XObject << /I0 5 0 R >>", "", {img}), rs);
+    CHECK(r.ok);
+    for (int y = 52; y < 69; ++y) CHECK_MSG(near(r.at(50, y), 255, 0, 0, 3), "row " + std::to_string(y));
+}
+
 TEST_CASE("render: a Flate mesh read as it is inflated matches the same mesh stored plain") {
     // 12-bit coordinates and 4-bit colours: vertices (and rows) do not fall on byte boundaries, so the window
     // over the inflated data is moved on in the middle of them. About 5 MB of mesh data, noisy colours so that

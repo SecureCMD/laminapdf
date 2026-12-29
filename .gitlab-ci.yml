@@ -12,10 +12,17 @@ default:
 workflow:
   auto_cancel:
     on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"
+      when: never
+    - when: always
 
 linux:
   stage: test
   tags: [docker]
+  rules:
+    - when: on_success
   script:
     - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     - cmake --build build --parallel
@@ -24,6 +31,8 @@ linux:
 arm-neon:
   stage: test
   tags: [docker]
+  rules:
+    - when: on_success
   before_script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++-arm-linux-gnueabihf g++-aarch64-linux-gnu >/dev/null
   script:

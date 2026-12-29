@@ -105,6 +105,16 @@ std::mutex& lock() {
 
 }  // namespace
 
+std::optional<crypto::Hash::Algorithm> namedDigest(const x509::AlgorithmId& algorithm) {
+    const std::string_view a = algorithm.oid;
+    if (a == o::kRsaPss) return pssDigest(algorithm.params);
+    if (a == o::kSha1WithRsa || a == kEcdsaSha1) return crypto::Hash::Sha1;
+    if (a == o::kSha256WithRsa || a == o::kEcdsaSha256) return crypto::Hash::Sha256;
+    if (a == o::kSha384WithRsa || a == o::kEcdsaSha384) return crypto::Hash::Sha384;
+    if (a == o::kSha512WithRsa || a == o::kEcdsaSha512) return crypto::Hash::Sha512;
+    return std::nullopt;
+}
+
 Result verify(const x509::AlgorithmId& keyAlgorithm, const der::Bytes& publicKey, const x509::AlgorithmId& algorithm,
               crypto::Hash::Algorithm hash, const uint8_t* digest, size_t digestSize, const uint8_t* signature,
               size_t signatureSize) {

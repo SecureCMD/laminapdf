@@ -316,7 +316,11 @@ SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest
         note("the signer's certificate is not in the signature");
         return c;
     }
-    if (!signedDigest.empty()) {
+    const auto named = pubkey::namedDigest(s.signatureAlgorithm);
+    if (named && *named != *alg) {
+        c.value = Verdict::Failed;
+        note("the signature algorithm names another digest than the digest algorithm");
+    } else if (!signedDigest.empty()) {
         const pubkey::Result v = pubkey::verify(cert->keyAlgorithm, cert->publicKey, s.signatureAlgorithm, *alg,
                                                 signedDigest.data(), signedDigest.size(), s.signature.data(),
                                                 s.signature.size());

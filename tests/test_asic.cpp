@@ -319,7 +319,7 @@ std::string insertBytes(std::string z, size_t at, const std::string& bytes) {
 TEST_CASE("zip: names in code page 437 or UTF-8, and every byte belongs to an entry both views agree on") {
     std::string error;
     zip::Archive a;
-    // a name without the UTF-8 flag is code page 437: 0x82 is e acute, 0xe1 sharp s
+    // a name without the UTF-8 flag that is not UTF-8 is code page 437: 0x82 is e acute, 0xe1 sharp s
     std::string z = container("", {{"xAx-B.txt", "abc", false}});
     for (const char* sig : {"PK\3\4", "PK\1\2"}) {
         const size_t r = record(z, sig);
@@ -329,6 +329,21 @@ TEST_CASE("zip: names in code page 437 or UTF-8, and every byte belongs to an en
     }
     REQUIRE(zip::read(u8(z), z.size(), a, error));
     CHECK(a.entries[0].name == "x\xc3\xa9x-\xc3\x9f.txt" && zip::validUtf8(a.entries[0].name));
+    // a name without the UTF-8 flag that is well-formed UTF-8 is taken as UTF-8
+    {
+        std::string u = container("", {{"cAfE.txt", "abc", false}});
+        for (const char* sig : {"PK\3\4", "PK\1\2"}) {
+            const size_t name = record(u, sig) + (sig[2] == 3 ? 30 : 46);
+            u.replace(name, 8, "caf\xc3\xa9.txt", 9);
+            put16(u, record(u, sig) + (sig[2] == 3 ? 26 : 28), 9);
+            CHECK(!(u[record(u, sig) + (sig[2] == 3 ? 7 : 9)] & 0x08));
+        }
+        // the central directory moved by one byte
+        put32(u, u.size() - 6, uint32_t(record(u, "PK\1\2")));
+        put32(u, u.size() - 10, uint32_t(u.size() - 22 - record(u, "PK\1\2")));
+        REQUIRE(zip::read(u8(u), u.size(), a, error));
+        CHECK(a.entries[0].name == "caf\xc3\xa9.txt");
+    }
     // flagged UTF-8 but not UTF-8; the flag in one header only
     std::string flagged = z;
     flagged[record(flagged, "PK\3\4") + 7] |= 0x08;
@@ -514,6 +529,22 @@ TEST_CASE("asic: counter-signatures, evidence records, legacy BDOC and container
     REQUIRE(other);
     CHECK(c.signatures[size_t(other->counterSignatureOf)].name == "META-INF/signature002.p7s");
     CHECK(other->digest == asic::Verdict::Failed && has(other->problem, "message digest"));
+    // the signature algorithm names SHA-384 while the digest algorithm is SHA-256: the value fails
+    {
+        std::vector<File> mixed = asicEFiles();
+        std::string& sig = mixed[3].bytes;
+        sig = str(kAsicSignature1);
+        const std::string ecdsaSha256("\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02", 10);
+        const size_t at = sig.rfind(ecdsaSha256);  // the signer's, after the certificate's
+        REQUIRE(at != std::string::npos && at > sig.size() / 2);
+        sig[at + 9] = 0x03;
+        z = container(std::string(asic::kMimeAsicE), mixed);
+        REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+        const asic::Signature* g = signatureNamed(c, "META-INF/signature001.p7s");
+        REQUIRE(g);
+        CHECK(g->digest == asic::Verdict::Passed && g->value == asic::Verdict::Failed);
+        CHECK(has(g->problem, "names another digest than the digest algorithm"));
+    }
     // not a SignerInfo
     z = withCounter(der::Bytes{0x30, 0x03, 0x02, 0x01, 0x01}, 3);
     REQUIRE(asic::read(u8(z), z.size(), "", c, error));

@@ -818,6 +818,56 @@ else
     byte[] leaf = Convert.FromBase64String("MIIESTCCAzGgAwIBAgIJAKGyw9Tl9gcYMA0GCSqGSIb3DQEBCwUAMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MB4XDTI2MTIyODAwNTMyNFoXDTI5MDkyMzAwNTMyNFowdzELMAkGA1UEBhMCRVMxGDAWBgNVBAUTD0lEQ0VTLTEyMzQ1Njc4WjEMMAoGA1UEKgwDQW5hMRcwFQYDVQQEDA5HYXJjw61hIFDDqXJlejEnMCUGA1UEAwweR2FyY8OtYSBQw6lyZXogQW5hIC0gMTIzNDU2NzhaMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETwcWcr2YDiKlBjJTjpHXTHQxi9Fh5b4ygWE+pqFKV9FHMKkjsCYCIjOpk1pbXavxKKOf55pXz1wK9DIi8aW6mqOCAdgwggHUMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgbAMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdDgQWBBRJkG/q19zzOxHRezHBP2UIubsITjAfBgNVHSMEGDAWgBQQfGlpyM89mgozn8A7g7Z/3v0q9zBwBgNVHREEaTBngRBhbmFAZXhhbXBsZS50ZXN0ggxleGFtcGxlLnRlc3SkKzApMRIwEAYDVQQFEwkxMjM0NTY3OFoxEzARBgNVBAMMCkFuYSBHYXJjaWGgGAYJKwYBBAGsZgEEoAsMCTEyMzQ1Njc4WjBhBggrBgEFBQcBAQRVMFMwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmV4YW1wbGUudGVzdDArBggrBgEFBQcwAoYfaHR0cDovL2NhLmV4YW1wbGUudGVzdC9yb290LmNydDAxBgNVHR8EKjAoMCagJKAihiBodHRwOi8vY3JsLmV4YW1wbGUudGVzdC9yb290LmNybDAhBgNVHSAEGjAYMAkGBwQAi+xAAQIwCwYJKwYBBAGGjR8BMDcGCCsGAQUFBwEDBCswKTAIBgYEAI5GAQEwCAYGBACORgEEMBMGBgQAjkYBBjAJBgcEAI5GAQYBMA0GCSqGSIb3DQEBCwUAA4IBAQAMCK+ExNuqoui8BQrLSr3DdYWaiU0DSgg1Q+HoV7E41G1dR578ekeHzzcaEqUjM1cfxfZN4Ir4b5o+Ulkz4V/DNBd+W9MmfcD8miKBM4BDnyUR/eif+WDiwEuJ6W9BZiReKWJAPPZpEd/6gHoSOgv4gB73wi/WVtHflRZDXIa22QCUhRvdN0lzxli+PuDgd78marT8gsNohxdnvEkB+dm9xISs/pwj2FRTWTbhfjxuM17H+J7VmIqQXA7HEWolyAY4ESsRI+Jy3bH4mh04IGidf3P208MF/6QPp14I4a3zSUpsjm3I/5pEfgyHLH1kFk/15aRyF/zGP2JGzYKEf+BH");
     byte[] root = Convert.FromBase64String("MIIDQDCCAiigAwIBAgIBATANBgkqhkiG9w0BAQsFADBAMQswCQYDVQQGEwJFUzEVMBMGA1UECgwMTGV5ZW5kYSBUZXN0MRowGAYDVQQDDBFMZXllbmRhIFRlc3QgUm9vdDAeFw0yNjEyMjgwMDUzMDVaFw0zNjEyMjUwMDUzMDVaMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuTKOULBMAynw69CexqnLAW3pL/VMDViT3Zx0RlwvnAvK4+lVE1Ameo4u5Z0nWytnC+EHH66sI0hiKW3qI39Ym5tBG33GrLGNU/UspjW4Otl+hDe7h9IpV+NMTFA+WNk/PiEVqVyTNKtOdc41v4Qi2Ffu6XAG82Ra95B3sMxiU2kdZPHM3j+92Pw+pyXlcDmUsNbbA8g4omjLM8fvRJh02B8usuPEhaKWd1cPDqlHM8lKGr0f2kpOVVfmIMW9bclLEtBM/bUV+/OKURvLQzcaMgU0K+axN1rVT3GXBMnrYGTJKfJ4IZaXA88rS89WQlWXTeppuOnpCkexekbN9de/mwIDAQABo0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUEHxpacjPPZoKM5/AO4O2f979KvcwDQYJKoZIhvcNAQELBQADggEBALLGqmXse38CtIC0XzY52BDjJqD8ng6KgDPednMyTKwpkffHaUW6C0/i8l9z0L0zclEyG5gEZExfbDzDjCaCMO37ugJ+50GOnZQhSCxruMRu/S2XZ6Yg9V3gXDtCdbRabTnqsz6KKyaediuuzEddK/KhPx9WFJ7kh1QVLmqS1UtWXCjOhdMJpa2l8JosgTS9NykpygcccYwqYTWPOCuagtuw+FzyrJyyy3p5rFiCkDWONiexidxURxqp6FXYesWhqQ7pE5fwQQuHskddmyMIyfVAV3U68pTgFV6Y7/nEmTovQkrpxUDI+g7dKFyNFNlygWkl+y7ZWrtKBzzt/dl+Xa4=");
     string path = Path.Combine(Path.GetTempPath(), $"leyenda-sign-{Guid.NewGuid():N}.pdf");
+    // a signature container made, signed in steps and time-stamped
+    {
+        SignatureContainer created = SignatureContainer.Create(ctx, ContainerKind.Extended,
+            [("document.pdf", "%PDF-1.7\n"u8.ToArray()), ("notes/read me.txt", "n"u8.ToArray())],
+            DateTimeOffset.FromUnixTimeSeconds(1798761600));
+        Check(created is { Kind: ContainerKind.Extended, Signatures.Count: 0, Objects.Count: 2 });
+        Check(created.Data.Length > 0 && created.Objects[1].Name == "notes/read me.txt");
+        Check(Throws<LeyendaException>(() => SignatureContainer.Create(ctx, ContainerKind.Simple,
+            [("a.txt", new byte[1]), ("b.txt", new byte[1])]))?.Status == Status.Argument);
+        Check(Throws<LeyendaException>(() => SignatureContainer.Create(ctx, ContainerKind.Extended,
+            [("META-INF/x.xml", new byte[1])]))?.Status == Status.Argument);
+        var options = new ContainerSigningOptions(leaf, SignatureKeyType.Ecdsa)
+        {
+            Chain = [root], Time = DateTimeOffset.FromUnixTimeSeconds(1798765200),
+            Commitment = CommitmentType.ProofOfApproval, Country = "ES", Locality = "Sevilla",
+        };
+        byte[] stored;
+        using (ContainerSigningSession s = created.PrepareSignature(ctx, options))
+        {
+            Check(s.Digest?.Length == 32 && s.DigestInfo is null && s.Signature is null && s.SignedAttributes is not null);
+            Check(Encoding.UTF8.GetString(s.Manifest!).Contains("URI=\"notes/read%20me.txt\""));
+            stored = s.Stored;
+        }
+        SignatureContainer signed;
+        using (ContainerSigningSession s = ContainerSigningSession.Load(stored))
+        {
+            s.SetSignature(Enumerable.Repeat((byte)0x42, 64).ToArray(), rawEcdsa: true);
+            Check(s.TimestampRequest is not null && s.Signature is not null);
+            Check(Throws<LeyendaException>(() => s.SetTimestamp("x"u8))?.Status == Status.Format);
+            signed = s.Write(ctx, created);
+        }
+        Check(signed.Signatures.Count == 1 && signed.Manifests.Count == 1);
+        ContainerSignature g = signed.Signatures[0];
+        Check(g is { Name: "META-INF/signature001.p7s", Digest: CheckResult.Passed, References: CheckResult.Passed,
+                     Level: ContainerSignatureLevel.BaselineB }, g.ToString());
+        Check(g.Covers.SequenceEqual([0, 1]) && signed.Manifests[0].References[0].Rootfile);
+        Check(SignatureContainer.Open(ctx, signed.Data).Signatures.Count == 1);
+        using (ValidationData v = signed.GetValidationData(ctx))
+        {
+            Check(v.Certificates.Count == 2 && v.Needs.Count > 0);
+            Check(Throws<LeyendaException>(() => signed.ApplyValidationData(ctx, v, 0))?.Status == Status.Argument);
+        }
+        using (ContainerSigningSession a = signed.PrepareTimestamp(ctx))
+        {
+            Check(a.SignedAttributes is null && a.TimestampRequest is not null);
+            Check(Encoding.UTF8.GetString(a.Manifest!).Contains("META-INF/signature001.p7s"));
+            Check(Throws<LeyendaException>(() => a.Write(ctx, signed))?.Status == Status.Argument);
+        }
+        Check(Throws<LeyendaException>(() => created.PrepareTimestamp(ctx))?.Status == Status.Argument);
+    }
     File.WriteAllBytes(path, BuildPdf());
     try
     {

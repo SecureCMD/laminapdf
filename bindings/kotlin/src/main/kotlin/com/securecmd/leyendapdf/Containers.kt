@@ -137,9 +137,11 @@ class SignatureContainer internal constructor(
     val manifests: List<ContainerManifest>,
     val mainObject: Int?,
     val problems: String,
+    /** The container's bytes (its ZIP file). */
+    val data: ByteArray,
 )
 
-internal fun readContainer(handle: Long): SignatureContainer {
+internal fun readContainer(handle: Long, data: ByteArray = Native.asicData(handle)): SignatureContainer {
     val blobs = Native.asicBlobs(handle)
     var at = 0
     val p = Native.asicInfo(handle)
@@ -201,5 +203,164 @@ internal fun readContainer(handle: Long): SignatureContainer {
             name, isArchive, isEvidenceRecord, signatureName, signature, refs, referencesCheck, manifestProblems,
         )
     }
-    return SignatureContainer(kind, mimeType, objects, signatures, manifests, mainObject, problems)
+    return SignatureContainer(kind, mimeType, objects, signatures, manifests, mainObject, problems, data)
+}
+
+// ---- writing ---------------------------------------------------------------------------------------------
+
+/** Commitment types (ETSI EN 319 122-1). */
+enum class CommitmentType(internal val code: Int) {
+    PROOF_OF_ORIGIN(1),
+    PROOF_OF_RECEIPT(2),
+    PROOF_OF_DELIVERY(3),
+    PROOF_OF_SENDER(4),
+    PROOF_OF_APPROVAL(5),
+    PROOF_OF_CREATION(6),
+}
+
+/**
+ * What a container signature is made with (CAdES baseline B-B). [objects]: ASiC-E, the data objects to sign (null:
+ * all); [rootfile]: the object marked as the root file (null: the main object when signed); [time]: the
+ * signing-time attribute in seconds since 1970 (0: now; -1: left out); [country] and [locality]: the signer's
+ * location.
+ */
+data class ContainerSigningOptions(
+    val certificate: ByteArray,
+    val keyType: SignatureKeyType,
+    val chain: List<ByteArray> = emptyList(),
+    val digest: SignatureDigest = SignatureDigest.SHA256,
+    val objects: List<String>? = null,
+    val rootfile: String? = null,
+    val time: Long = 0,
+    val policy: SignaturePolicy? = null,
+    val commitment: CommitmentType? = null,
+    val country: String? = null,
+    val locality: String? = null,
+    val tsaPolicy: String? = null,
+)
+
+/**
+ * A signature or archive time-stamp being added to a container: the bytes to be signed, then the signature value
+ * (and a time-stamp) and the signed container. It can be stored ([stored]) and resumed ([load]) as long as the
+ * container stays the same.
+ */
+class ContainerSigningSession internal constructor(handle: Long) : NativeObject(handle, "ContainerSigningSession") {
+    override fun destroy(handle: Long) = Native.asicSessionClose(handle)
+
+    private fun data(what: Int): ByteArray? = withHandle { Native.asicSessionData(it, what) }
+
+    /** The DER signed attributes: the message to sign as it is; null for an archive time-stamp. */
+    val signedAttributes: ByteArray? get() = data(0)
+
+    /** Their digest, for keys that sign a digest. */
+    val digest: ByteArray? get() = data(1)
+
+    /** The digest in a DigestInfo, for raw RSA PKCS#1 v1.5 keys; null for other keys. */
+    val digestInfo: ByteArray? get() = data(2)
+
+    /** The session, to store and resume. */
+    val stored: ByteArray get() = data(3) ?: ByteArray(0)
+
+    /** The signature file: the CMS once the value is set, or the archive time-stamp's token. */
+    val signature: ByteArray? get() = data(4)
+
+    /** An RFC 3161 request: over the signature value once set (B-T), or over the archive manifest. */
+    val timestampRequest: ByteArray? get() = data(5)
+
+    /** The manifest signed or time-stamped; null for ASiC-S. */
+    val manifest: ByteArray? get() = data(6)
+
+    /** The signature value of the signed attributes. [rawEcdsa]: an ECDSA signature given as r and s. */
+    fun setSignature(value: ByteArray, rawEcdsa: Boolean = false) =
+        withHandle { Native.asicSessionSetSignature(it, value, rawEcdsa) }
+
+    /** The authority's reply (or the token alone) to [timestampRequest]; its signature is not checked here. */
+    fun setTimestamp(reply: ByteArray) = withHandle { Native.asicSessionSetTimestamp(it, reply) }
+
+    /** The signed container, from [container] the one prepared: its entries as they are and the new ones after. */
+    fun write(context: Context, container: SignatureContainer): SignatureContainer =
+        withHandle { h -> context.withContainer(container) { a -> openedContainer(Native.asicSessionWrite(h, a)) } }
+
+    companion object {
+        /** A session stored before. */
+        fun load(stored: ByteArray): ContainerSigningSession = ContainerSigningSession(Native.asicSessionLoad(stored))
+    }
+}
+
+private fun openedContainer(handle: Long): SignatureContainer = try {
+    readContainer(handle)
+} finally {
+    Native.asicClose(handle)
+}
+
+internal inline fun <R> Context.withContainer(container: SignatureContainer, block: (Long) -> R): R = withHandle { h ->
+    val a = Native.asicOpen(h, container.data, null)
+    try {
+        block(a)
+    } finally {
+        Native.asicClose(a)
+    }
+}
+
+/**
+ * A new container of [files] (name and bytes), in order: ASiC-S takes exactly one. [time] dates the entries (seconds
+ * since 1970; 0: 1980-01-01). [Status.ARGUMENT] for a name that is not a relative file path, is reserved or repeats.
+ */
+fun Context.createContainer(
+    kind: ContainerKind,
+    files: List<Pair<String, ByteArray>>,
+    time: Long = 0,
+): SignatureContainer =
+    withHandle { h ->
+        val names = files.map { it.first.cString() }.toTypedArray()
+        val data = files.map { it.second }.toTypedArray()
+        openedContainer(Native.asicCreate(h, kind.ordinal, names, data, time))
+    }
+
+/**
+ * Prepares a signature of [container]: ASiC-E, a new manifest of the objects signed and a signature over it beside
+ * any already there; ASiC-S, the one signature over its data object.
+ */
+fun Context.prepareContainerSignature(
+    container: SignatureContainer,
+    options: ContainerSigningOptions,
+): ContainerSigningSession {
+    val o = options
+    return withContainer(container) { a ->
+        ContainerSigningSession(
+            Native.asicSignPrepare(
+                a, o.certificate, o.chain.toTypedArray(), o.keyType.ordinal, o.digest.ordinal,
+                o.objects?.map { it.cString() }?.toTypedArray(), o.rootfile?.cString(), o.time, o.policy?.ordinal ?: 0,
+                o.commitment?.code ?: 0, o.country?.cString(), o.locality?.cString(), o.tsaPolicy?.cString(),
+            ),
+        )
+    }
+}
+
+/**
+ * Prepares an archive time-stamp of [container] (B-LTA, ASiC-E): a new archive manifest over every file, whose token
+ * is the reply to the session's timestampRequest. [Status.UNSUPPORTED] for ASiC-S.
+ */
+fun Context.prepareContainerTimestamp(
+    container: SignatureContainer,
+    digest: SignatureDigest = SignatureDigest.SHA256,
+    policy: String? = null,
+): ContainerSigningSession = withContainer(container) { a ->
+    ContainerSigningSession(Native.asicTimestampPrepare(a, digest.ordinal, policy?.cString()))
+}
+
+/** What the CAdES signatures' certificates of [container] need (B-LT); then [applyValidationData]. */
+fun Context.containerValidationData(container: SignatureContainer): ValidationData =
+    withContainer(container) { a -> ValidationData(Native.asicValidationBegin(a)) }
+
+/**
+ * A new container where signature [signature] of [container] (null: each CAdES signature no archive manifest covers)
+ * holds every certificate, OCSP response and CRL [validation] knows. [Status.ARGUMENT] when nothing would change.
+ */
+fun Context.applyValidationData(
+    container: SignatureContainer,
+    validation: ValidationData,
+    signature: Int? = null,
+): SignatureContainer = withContainer(container) { a ->
+    validation.withHandle { v -> openedContainer(Native.asicValidationApply(v, a, signature ?: -1)) }
 }

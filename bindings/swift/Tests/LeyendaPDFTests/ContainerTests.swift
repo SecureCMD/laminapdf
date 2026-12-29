@@ -43,4 +43,60 @@ final class ContainerTests: XCTestCase {
             XCTAssertEqual(($0 as? LeyendaError)?.status, .format)
         }
     }
+
+    func testSigningContainers() throws {
+        let ctx = try Context()
+        let pdf = Data("%PDF-1.7\n".utf8)
+        let files: [(name: String, data: Data)] = [("document.pdf", pdf), ("notes/read me.txt", Data("n".utf8))]
+        let created = try SignatureContainer.create(context: ctx, kind: .extended, files: files,
+                                                    date: Date(timeIntervalSince1970: 1_798_761_600))
+        XCTAssertEqual(created.kind, .extended)
+        XCTAssertEqual(created.objects.map { $0.name }, ["document.pdf", "notes/read me.txt"])
+        XCTAssertTrue(created.signatures.isEmpty)
+        XCTAssertThrowsError(try SignatureContainer.create(context: ctx, kind: .simple,
+                                                           files: [("a.txt", pdf), ("b.txt", pdf)])) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        var options = ContainerSigningOptions(certificate: SigningTests.leaf, keyType: .ecdsa,
+                                              chain: [SigningTests.root], commitment: .proofOfApproval,
+                                              country: "ES", locality: "Sevilla")
+        options.time = Date(timeIntervalSince1970: 1_798_765_200)
+        let session = try created.prepareSignature(context: ctx, options)
+        XCTAssertEqual(session.digest?.count, 32)
+        XCTAssertNil(session.digestInfo)
+        XCTAssertNil(session.signature)
+        XCTAssertNil(session.timestampRequest)
+        let manifest = String(decoding: try XCTUnwrap(session.manifest), as: UTF8.self)
+        XCTAssertTrue(manifest.contains("URI=\"notes/read%20me.txt\""))
+        let resumed = try ContainerSigningSession(stored: session.stored)
+        XCTAssertEqual(resumed.signedAttributes, session.signedAttributes)
+        try resumed.setSignature(Data(repeating: 0x42, count: 64), rawECDSA: true)
+        XCTAssertNotNil(resumed.timestampRequest)
+        XCTAssertThrowsError(try resumed.setTimestamp(Data("x".utf8)))
+        let signed = try resumed.write(container: created, context: ctx)
+        XCTAssertEqual(signed.signatures.count, 1)
+        let s = try XCTUnwrap(signed.signatures.first)
+        XCTAssertEqual(s.name, "META-INF/signature001.p7s")
+        XCTAssertEqual(s.digest, .passed)
+        XCTAssertEqual(s.references, .passed)
+        XCTAssertEqual(s.level, .baselineB)
+        XCTAssertEqual(s.covers, [0, 1])
+        XCTAssertEqual(signed.manifests.first?.references.first?.rootfile, true)
+        XCTAssertEqual(signed.objects.map { $0.data }, created.objects.map { $0.data })
+        XCTAssertThrowsError(try resumed.write(container: signed, context: ctx))  // not the container prepared
+
+        let validation = try signed.validationData(context: ctx)
+        XCTAssertEqual(validation.certificates.count, 2)
+        XCTAssertFalse(validation.needs.isEmpty)
+        XCTAssertThrowsError(try signed.apply(validation, signature: 0, context: ctx)) {
+            XCTAssertEqual(($0 as? LeyendaError)?.status, .argument)
+        }
+        let archive = try signed.prepareTimestamp(context: ctx)
+        XCTAssertNil(archive.signedAttributes)
+        XCTAssertNotNil(archive.timestampRequest)
+        XCTAssertTrue(String(decoding: try XCTUnwrap(archive.manifest), as: UTF8.self)
+            .contains("META-INF/signature001.p7s"))
+        XCTAssertThrowsError(try archive.write(container: signed, context: ctx))
+        XCTAssertThrowsError(try created.prepareTimestamp(context: ctx))
+    }
 }

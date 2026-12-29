@@ -2650,6 +2650,270 @@ JNIEXPORT jobjectArray FN(asicBlobs)(JNIEnv* env, jclass cls, jlong h) {
     return out;
 }
 
+/* Writing containers. */
+
+/* The bytes of a container; NULL after an exception. */
+static jbyteArray asic_bytes(JNIEnv* env, const lp_asic* a) {
+    int64_t n = lp_asic_data(a, NULL, 0);
+    char* b;
+    jbyteArray r;
+    if (n < 0 || (uint64_t)n > (uint64_t)INT_MAX || !(b = (char*)malloc((size_t)n + 1))) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_asic_data(a, b, (size_t)n);
+    r = bytes_of(env, b, (size_t)n);
+    free(b);
+    return r;
+}
+
+/* An array of byte arrays copied into buffers; 0 after an exception. Free with free_byte_arrays. */
+static int byte_arrays(JNIEnv* env, jobjectArray list, void*** out, size_t** sizes, jsize* count) {
+    jsize i, n = list ? (*env)->GetArrayLength(env, list) : 0;
+    *count = n;
+    *out = (void**)calloc((size_t)n + 1, sizeof(void*));
+    *sizes = (size_t*)calloc((size_t)n + 1, sizeof(size_t));
+    if (!*out || !*sizes) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    for (i = 0; i < n; ++i) {
+        jbyteArray a = (jbyteArray)(*env)->GetObjectArrayElement(env, list, i);
+        jsize an = a ? (*env)->GetArrayLength(env, a) : 0;
+        (*out)[i] = malloc((size_t)an + 1);
+        if (!(*out)[i]) {
+            if (a) (*env)->DeleteLocalRef(env, a);
+            throw_message(env, LP_ERR_MEMORY, "out of memory");
+            return 0;
+        }
+        if (a) {
+            (*env)->GetByteArrayRegion(env, a, 0, an, (jbyte*)(*out)[i]);
+            ((char*)(*out)[i])[an] = 0;
+            (*env)->DeleteLocalRef(env, a);
+        }
+        (*sizes)[i] = (size_t)an;
+    }
+    return 1;
+}
+
+static void free_byte_arrays(void** list, size_t* sizes, jsize n) {
+    jsize i;
+    if (list)
+        for (i = 0; i < n; ++i) free(list[i]);
+    free(list);
+    free(sizes);
+}
+
+JNIEXPORT jlong FN(asicCreate)(JNIEnv* env, jclass cls, jlong ctx, jint kind, jobjectArray names, jobjectArray data,
+                               jlong time) {
+    void **nm = NULL, **dt = NULL;
+    size_t *nms = NULL, *dts = NULL;
+    jsize n = 0, dn = 0, i;
+    lp_asic_file* files = NULL;
+    lp_asic* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    (void)cls;
+    if (!byte_arrays(env, names, &nm, &nms, &n) || !byte_arrays(env, data, &dt, &dts, &dn)) goto done;
+    if (n != dn) {
+        s = LP_ERR_ARGUMENT;
+        goto done;
+    }
+    files = (lp_asic_file*)calloc((size_t)n + 1, sizeof(lp_asic_file));
+    if (!files) goto done;
+    for (i = 0; i < n; ++i) {
+        lp_asic_file_init(&files[i]);
+        files[i].name = (const char*)nm[i];
+        files[i].data = dt[i];
+        files[i].length = dts[i];
+    }
+    s = lp_asic_create(PTR(lp_context, ctx), (lp_asic_kind)kind, files, (int)n, (int64_t)time, &out);
+done:
+    free(files);
+    free_byte_arrays(nm, nms, n);
+    free_byte_arrays(dt, dts, dn);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    if (s != LP_OK) {
+        if (s == LP_ERR_MEMORY && !out) throw_message(env, s, "out of memory");
+        else throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jbyteArray FN(asicData)(JNIEnv* env, jclass cls, jlong h) {
+    (void)cls;
+    return asic_bytes(env, PTR(lp_asic, h));
+}
+
+JNIEXPORT jlong FN(asicSignPrepare)(JNIEnv* env, jclass cls, jlong h, jbyteArray certificate, jobjectArray chain,
+                                    jint key_type, jint digest, jobjectArray objects, jbyteArray rootfile, jlong time,
+                                    jint policy, jint commitment, jbyteArray country, jbyteArray locality,
+                                    jbyteArray tsa_policy) {
+    lp_asic_sign_options o;
+    void **certs = NULL, **objs = NULL;
+    size_t *sizes = NULL, *objSizes = NULL;
+    jsize n = 0, on = 0, cn = 0;
+    void* cert = NULL;
+    char *root = NULL, *co = NULL, *lo = NULL, *tp = NULL;
+    int failed = 0;
+    lp_asic_sign_session* out = NULL;
+    lp_status s = LP_ERR_MEMORY;
+    (void)cls;
+    if (!(cert = copy_bytes(env, certificate, &cn))) goto done;
+    if (!byte_arrays(env, chain, &certs, &sizes, &n) || !byte_arrays(env, objects, &objs, &objSizes, &on)) goto done;
+    root = cstring(env, rootfile, &failed);
+    if (!failed) co = cstring(env, country, &failed);
+    if (!failed) lo = cstring(env, locality, &failed);
+    if (!failed) tp = cstring(env, tsa_policy, &failed);
+    if (failed) goto done;
+    lp_asic_sign_options_init(&o);
+    o.certificate = cert;
+    o.certificate_size = (size_t)cn;
+    o.chain = (const void* const*)certs;
+    o.chain_sizes = sizes;
+    o.chain_count = (int)n;
+    o.key_type = key_type;
+    o.digest = digest;
+    o.objects = objects ? (const char* const*)objs : NULL;
+    o.object_count = objects ? (int)on : 0;
+    o.rootfile = root;
+    o.time = (int64_t)time;
+    o.policy = policy;
+    o.commitment = commitment;
+    o.country = co;
+    o.locality = lo;
+    o.tsa_policy = tp;
+    s = lp_asic_sign_prepare(PTR(lp_asic, h), &o, &out);
+done:
+    free(cert);
+    free_byte_arrays(certs, sizes, n);
+    free_byte_arrays(objs, objSizes, on);
+    free(root);
+    free(co);
+    free(lo);
+    free(tp);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    if (s != LP_OK) {
+        if (s == LP_ERR_MEMORY && !out) throw_message(env, s, "out of memory");
+        else throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jlong FN(asicTimestampPrepare)(JNIEnv* env, jclass cls, jlong h, jint digest, jbyteArray policy) {
+    lp_asic_timestamp_options o;
+    lp_asic_sign_session* out = NULL;
+    lp_status s;
+    int failed = 0;
+    char* p = cstring(env, policy, &failed);
+    (void)cls;
+    if (failed) return 0;
+    lp_asic_timestamp_options_init(&o);
+    o.digest = digest;
+    o.policy = p;
+    s = lp_asic_timestamp_prepare(PTR(lp_asic, h), &o, &out);
+    free(p);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jbyteArray FN(asicSessionData)(JNIEnv* env, jclass cls, jlong h, jint what) {
+    int64_t n = lp_asic_sign_session_data(PTR(lp_asic_sign_session, h), what, NULL, 0);
+    char* b;
+    jbyteArray a;
+    (void)cls;
+    if (n < 0) return NULL;
+    if ((uint64_t)n > (uint64_t)INT_MAX || !(b = (char*)malloc((size_t)n + 1))) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return NULL;
+    }
+    lp_asic_sign_session_data(PTR(lp_asic_sign_session, h), what, b, (size_t)n);
+    a = bytes_of(env, b, (size_t)n);
+    free(b);
+    return a;
+}
+
+JNIEXPORT jlong FN(asicSessionLoad)(JNIEnv* env, jclass cls, jbyteArray data) {
+    jsize n;
+    lp_asic_sign_session* out = NULL;
+    lp_status s;
+    void* b = copy_bytes(env, data, &n);
+    (void)cls;
+    if (!b) return 0;
+    s = lp_asic_sign_session_load(b, (size_t)n, &out);
+    free(b);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(asicSessionSetSignature)(JNIEnv* env, jclass cls, jlong h, jbyteArray value, jboolean raw) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, value, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_asic_sign_session_set_signature(PTR(lp_asic_sign_session, h), b, (size_t)n, raw ? LP_SIGN_ECDSA_RAW : 0u);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT void FN(asicSessionSetTimestamp)(JNIEnv* env, jclass cls, jlong h, jbyteArray reply) {
+    jsize n;
+    lp_status s;
+    void* b = copy_bytes(env, reply, &n);
+    (void)cls;
+    if (!b) return;
+    s = lp_asic_sign_session_set_timestamp(PTR(lp_asic_sign_session, h), b, (size_t)n);
+    free(b);
+    if (s != LP_OK) throw_status(env, s);
+}
+
+JNIEXPORT jlong FN(asicSessionWrite)(JNIEnv* env, jclass cls, jlong h, jlong asic) {
+    lp_asic* out = NULL;
+    lp_status s = lp_asic_sign_session_write(PTR(lp_asic_sign_session, h), PTR(lp_asic, asic), &out);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT void FN(asicSessionClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_asic_sign_session_close(PTR(lp_asic_sign_session, h));
+}
+
+JNIEXPORT jlong FN(asicValidationBegin)(JNIEnv* env, jclass cls, jlong asic) {
+    lp_validation* out = NULL;
+    lp_status s = lp_asic_validation_begin(PTR(lp_asic, asic), &out);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
+JNIEXPORT jlong FN(asicValidationApply)(JNIEnv* env, jclass cls, jlong v, jlong asic, jint signature) {
+    lp_asic* out = NULL;
+    lp_status s = lp_asic_validation_apply(PTR(lp_validation, v), PTR(lp_asic, asic), signature, &out);
+    (void)cls;
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)out;
+}
+
 JNIEXPORT jobject FN(certificateInfo)(JNIEnv* env, jclass cls, jbyteArray data) {
     jsize n = (*env)->GetArrayLength(env, data);
     lp_certificate* c = NULL;

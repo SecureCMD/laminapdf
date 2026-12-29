@@ -4754,3 +4754,25 @@ TEST_CASE("render: an image in a pattern cell larger than the view draws as the 
         CHECK(!near(a.at(500, 500), 255, 255, 255));  // the image is there
     }
 }
+
+TEST_CASE("render: CalRGB spaces written again in each form convert alike, images too") {
+    // Two forms, each with its own direct CalRGB array of the same numbers (gamma 1.8, not sRGB's curve), and an
+    // image in the same space: the fills match, the image matches them, and none is the uncorrected 128.
+    const std::string cal = "[/CalRGB << /Gamma [1.8 1.8 1.8] /Matrix [0.412399 0.212601 0.0193024 "
+                            "0.357605 0.715195 0.119202 0.180496 0.0722046 0.9505] /WhitePoint [0.9505 1 1.089] >>]";
+    auto form = [&](const char* rect) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ColorSpace << /C " + cal + " >> >>",
+                         std::string("/C cs 0.50196 0.50196 0.50196 sc ") + rect + " re f");
+    };
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace " + cal,
+                                      std::string(12, '\x80'));
+    Rendered r = render(onePage("q /F0 Do Q q /F1 Do Q q 100 0 0 50 0 50 cm /Im0 Do Q",
+                                "/XObject << /F0 5 0 R /F1 6 0 R /Im0 7 0 R >>", "",
+                                {form("0 0 50 50"), form("50 0 50 50"), img}));
+    CHECK(r.ok);
+    const uint32_t a = r.at(25, 75), b = r.at(75, 75), c = r.at(50, 25);
+    CHECK(a == b);
+    CHECK(std::abs(int(R(a)) - 128) > 2);
+    CHECK(std::abs(int(R(c)) - int(R(a))) <= 2);
+    CHECK(std::abs(int(G(c)) - int(G(a))) <= 2);
+}

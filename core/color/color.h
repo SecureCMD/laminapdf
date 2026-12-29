@@ -136,4 +136,10 @@ private:
     std::unique_ptr<ColorStore> maskView_;  // gray as gray, for soft masks (when grayAsInk_)
 };
 
+namespace color_detail {
+// The CMYK grid nodes (CmykGrid::kBytes) of a CMYK output profile, as an output intent gets them: on several
+// threads (parallel), or through lcms's own optimised transform. False if 'icc' is not a usable CMYK profile.
+bool cmykProfileNodes(const uint8_t* icc, size_t len, uint8_t* nodes, bool parallel);
+}  // namespace color_detail
+
 }  // namespace leyenda

@@ -31,6 +31,8 @@ public:
     static std::shared_ptr<CmykGrid> deferred(std::function<bool(uint8_t*)> build);
     // The batch of nodes fromBatch converts (16-bit C, M, Y, K per node, K fastest): fn converts it into 'nodes'.
     static void fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes);
+    // That batch: 4 x 16-bit per node (kBytes / 3 nodes) into 'in'.
+    static void nodeInputs(uint16_t* in);
 
     // Inputs 0..255 (0 = no ink); returns 0xAABBGGRR, opaque.
     uint32_t toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const;

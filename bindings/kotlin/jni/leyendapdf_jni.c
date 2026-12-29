@@ -2484,6 +2484,170 @@ JNIEXPORT jintArray FN(signCheck)(JNIEnv* env, jclass cls, jlong h) {
     return a;
 }
 
+/* ---- signature containers ----------------------------------------------------------------------------- */
+
+JNIEXPORT jlong FN(asicOpen)(JNIEnv* env, jclass cls, jlong ctx, jbyteArray data, jbyteArray nameHint) {
+    lp_asic* a = NULL;
+    lp_status s;
+    int failed = 0;
+    const jsize n = (*env)->GetArrayLength(env, data);
+    void* b = malloc(n > 0 ? (size_t)n : 1);
+    char* hint;
+    (void)cls;
+    if (!b) {
+        throw_message(env, LP_ERR_MEMORY, "out of memory");
+        return 0;
+    }
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte*)b);
+    hint = cstring(env, nameHint, &failed);
+    if (failed) {
+        free(b);
+        return 0;
+    }
+    s = lp_asic_open_memory(PTR(lp_context, ctx), b, (size_t)n, hint, &a);
+    free(hint);
+    free(b);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return 0;
+    }
+    return (jlong)(intptr_t)a;
+}
+
+JNIEXPORT void FN(asicClose)(JNIEnv* env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    lp_asic_close(PTR(lp_asic, h));
+}
+
+/* The container, its data objects, signatures, manifests and their references, without bytes. */
+JNIEXPORT jobject FN(asicInfo)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_asic* a = PTR(lp_asic, h);
+    lp_asic_info info;
+    lp_status s;
+    pack p;
+    int i, k;
+    (void)cls;
+    lp_asic_info_init(&info);
+    s = lp_asic_get_info(a, &info);
+    if (s != LP_OK) {
+        throw_status(env, s);
+        return NULL;
+    }
+    memset(&p, 0, sizeof p);
+    pack_int(&p, info.kind);
+    pack_string(&p, info.mime_type);
+    pack_int(&p, info.main_object);
+    pack_string(&p, info.problems);
+    pack_int(&p, info.object_count);
+    for (i = 0; s == LP_OK && i < info.object_count; ++i) {
+        lp_asic_object o;
+        lp_asic_object_init(&o);
+        s = lp_asic_object_get(a, i, &o);
+        if (s != LP_OK) break;
+        pack_string(&p, o.name);
+        pack_string(&p, o.mime_type);
+        pack_int(&p, o.signature_count);
+    }
+    pack_int(&p, info.signature_count);
+    for (i = 0; s == LP_OK && i < info.signature_count; ++i) {
+        lp_asic_signature x;
+        lp_asic_signature_init(&x);
+        s = lp_asic_signature_get(a, i, &x);
+        if (s != LP_OK) break;
+        pack_string(&p, x.name);
+        pack_int(&p, x.format);
+        pack_int(&p, x.manifest);
+        pack_string(&p, x.signer);
+        pack_int(&p, x.has_signing_time != 0);
+        pack_long(&p, x.signing_time);
+        pack_string(&p, x.digest_algorithm);
+        pack_int(&p, x.level);
+        pack_int(&p, x.timestamped != 0);
+        pack_long(&p, x.timestamp_time);
+        pack_int(&p, x.timestamp);
+        pack_int(&p, x.digest);
+        pack_int(&p, x.value);
+        pack_int(&p, x.signing_certificate);
+        pack_int(&p, x.references);
+        pack_string(&p, x.problems);
+        pack_int(&p, x.cover_count);
+        for (k = 0; k < x.cover_count; ++k) pack_int(&p, lp_asic_signature_covers(a, i, k));
+    }
+    pack_int(&p, info.manifest_count);
+    for (i = 0; s == LP_OK && i < info.manifest_count; ++i) {
+        lp_asic_manifest m;
+        lp_asic_manifest_init(&m);
+        s = lp_asic_manifest_get(a, i, &m);
+        if (s != LP_OK) break;
+        pack_string(&p, m.name);
+        pack_int(&p, m.is_archive != 0);
+        pack_string(&p, m.signature_name);
+        pack_int(&p, m.signature);
+        pack_int(&p, m.references);
+        pack_string(&p, m.problems);
+        pack_int(&p, m.reference_count);
+        for (k = 0; s == LP_OK && k < m.reference_count; ++k) {
+            lp_asic_reference r;
+            lp_asic_reference_init(&r);
+            s = lp_asic_manifest_reference(a, i, k, &r);
+            if (s != LP_OK) break;
+            pack_string(&p, r.uri);
+            pack_string(&p, r.mime_type);
+            pack_int(&p, r.object);
+            pack_int(&p, r.found != 0);
+            pack_int(&p, r.rootfile != 0);
+            pack_int(&p, r.digest);
+        }
+    }
+    if (s != LP_OK) {
+        pack_free(&p);
+        throw_status(env, s);
+        return NULL;
+    }
+    return pack_finish(env, &p);
+}
+
+/* The bytes of each data object, then the certificates of each signature, each signature's list ended by a
+   null. */
+JNIEXPORT jobjectArray FN(asicBlobs)(JNIEnv* env, jclass cls, jlong h) {
+    const lp_asic* a = PTR(lp_asic, h);
+    const int objects = lp_asic_object_count(a), sigs = lp_asic_signature_count(a);
+    jclass bytes;
+    jobjectArray out;
+    int i, k, total = objects + sigs, at = 0;
+    (void)cls;
+    for (i = 0; i < sigs; ++i)
+        for (k = 0; lp_asic_signature_certificate(a, i, k, NULL, 0) >= 0; ++k) ++total;
+    bytes = (*env)->FindClass(env, "[B");
+    out = bytes ? (*env)->NewObjectArray(env, total, bytes, NULL) : NULL;
+    for (i = 0; out && i < objects + sigs; ++i) {
+        int64_t len;
+        for (k = 0; (len = i < objects ? (k ? -1 : lp_asic_object_data(a, i, NULL, 0))
+                                       : lp_asic_signature_certificate(a, i - objects, k, NULL, 0)) >= 0;
+             ++k) {
+            char* b = (char*)malloc((size_t)len + 1);
+            jbyteArray arr;
+            if (!b || (uint64_t)len > (uint64_t)INT_MAX) {
+                free(b);
+                throw_message(env, LP_ERR_MEMORY, "out of memory");
+                return NULL;
+            }
+            if (i < objects)
+                lp_asic_object_data(a, i, b, (size_t)len);
+            else
+                lp_asic_signature_certificate(a, i - objects, k, b, (size_t)len);
+            arr = bytes_of(env, b, (size_t)len);
+            free(b);
+            if (!arr) return NULL;
+            (*env)->SetObjectArrayElement(env, out, at++, arr);
+            (*env)->DeleteLocalRef(env, arr);
+        }
+        if (i >= objects) ++at; /* the null after a signature's certificates */
+    }
+    return out;
+}
+
 JNIEXPORT jobject FN(certificateInfo)(JNIEnv* env, jclass cls, jbyteArray data) {
     jsize n = (*env)->GetArrayLength(env, data);
     lp_certificate* c = NULL;

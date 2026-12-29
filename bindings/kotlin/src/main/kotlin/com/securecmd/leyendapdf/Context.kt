@@ -91,6 +91,20 @@ class Context(
     }
 
     /**
+     * Reads an associated signature container (ASiC-S, ASiC-E) from bytes and checks its signatures. [nameHint], its
+     * file name, tells ASiC-S from ASiC-E by the extension when there is no mimetype entry. Throws
+     * [LeyendaException] with [Status.FORMAT] when it is not a ZIP archive the limits accept or not a container.
+     */
+    fun openContainer(data: ByteArray, nameHint: String? = null): SignatureContainer = withHandle { h ->
+        val a = Native.asicOpen(h, data, nameHint?.cString())
+        try {
+            readContainer(a)
+        } finally {
+            Native.asicClose(a)
+        }
+    }
+
+    /**
      * Opens a file from a POSIX file descriptor. The descriptor stays the caller's and may be closed after the call;
      * on Android, pass ParcelFileDescriptor.getFd() and close the ParcelFileDescriptor afterwards. Throws
      * [LeyendaException] with [Status.UNSUPPORTED] on Windows.

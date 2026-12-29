@@ -155,6 +155,73 @@ static lp_status never_called(void* user, const lp_bitmap* image, const char* la
     return LP_ERR_UNSUPPORTED;
 }
 
+/* ---- a ZIP archive of stored entries ---- */
+
+static unsigned char g_zip[8192];
+static size_t g_zipLen = 0, g_cdLen = 0;
+static unsigned char g_cd[1024];
+static int g_zipEntries = 0;
+
+static void le(unsigned char* p, unsigned long v, int n) {
+    int i;
+    for (i = 0; i < n; ++i) p[i] = (unsigned char)(v >> (8 * i));
+}
+
+static unsigned long crc32of(const unsigned char* p, size_t n) {
+    unsigned long c = 0xffffffffUL;
+    size_t i;
+    int k;
+    for (i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320UL & (0UL - (c & 1UL)));
+    }
+    return c ^ 0xffffffffUL;
+}
+
+static void zipAdd(const char* name, const void* data, size_t n) {
+    const size_t nl = strlen(name);
+    const unsigned long crc = crc32of((const unsigned char*)data, n);
+    unsigned char* h = g_zip + g_zipLen;
+    unsigned char* c = g_cd + g_cdLen;
+    memset(h, 0, 30);
+    le(h, 0x04034b50UL, 4);
+    le(h + 4, 20, 2);
+    le(h + 12, 0x21, 2);
+    le(h + 14, crc, 4);
+    le(h + 18, (unsigned long)n, 4);
+    le(h + 22, (unsigned long)n, 4);
+    le(h + 26, (unsigned long)nl, 2);
+    memset(c, 0, 46);
+    le(c, 0x02014b50UL, 4);
+    le(c + 4, 20, 2);
+    le(c + 6, 20, 2);
+    le(c + 14, 0x21, 2);
+    le(c + 16, crc, 4);
+    le(c + 20, (unsigned long)n, 4);
+    le(c + 24, (unsigned long)n, 4);
+    le(c + 28, (unsigned long)nl, 2);
+    le(c + 42, (unsigned long)g_zipLen, 4);
+    memcpy(c + 46, name, nl);
+    g_cdLen += 46 + nl;
+    memcpy(h + 30, name, nl);
+    memcpy(h + 30 + nl, data, n);
+    g_zipLen += 30 + nl + n;
+    ++g_zipEntries;
+}
+
+static size_t zipFinish(void) {
+    unsigned char* e;
+    memcpy(g_zip + g_zipLen, g_cd, g_cdLen);
+    e = g_zip + g_zipLen + g_cdLen;
+    memset(e, 0, 22);
+    le(e, 0x06054b50UL, 4);
+    le(e + 8, (unsigned long)g_zipEntries, 2);
+    le(e + 10, (unsigned long)g_zipEntries, 2);
+    le(e + 12, (unsigned long)g_cdLen, 4);
+    le(e + 16, (unsigned long)g_zipLen, 4);
+    return g_zipLen + g_cdLen + 22;
+}
+
 int main(void) {
     lp_context* ctx = NULL;
     lp_document* doc = NULL;
@@ -1336,6 +1403,46 @@ int main(void) {
         }
         lp_document_close(again);
         remove(out);
+    }
+
+    /* a signature container: ASiC-S with a CAdES signature over its one data object */
+    {
+        static const char mt[] = "application/vnd.etsi.asic-s+zip";
+        lp_asic* asic = NULL;
+        lp_asic_info ai;
+        lp_asic_object ao;
+        lp_asic_signature as;
+        unsigned char back[64];
+        size_t zn;
+        zipAdd("mimetype", mt, sizeof mt - 1);
+        zipAdd("content.txt", kPkiContent, sizeof kPkiContent);
+        zipAdd("META-INF/signature.p7s", kPkiCmsCades, sizeof kPkiCmsCades);
+        zn = zipFinish();
+        CHECK(lp_asic_open_memory(ctx, g_zip, 10, NULL, &asic) == LP_ERR_FORMAT && asic == NULL);
+        CHECK(lp_asic_open_memory(ctx, NULL, 0, NULL, &asic) == LP_ERR_FORMAT);
+        CHECK(lp_asic_open_memory(ctx, g_zip, zn, "content.asics", &asic) == LP_OK && asic != NULL);
+        lp_asic_info_init(&ai);
+        CHECK(ai.size == sizeof ai && ai.main_object == -1);
+        CHECK(lp_asic_get_info(asic, &ai) == LP_OK && ai.kind == LP_ASIC_S && strcmp(ai.mime_type, mt) == 0);
+        CHECK(ai.object_count == 1 && ai.signature_count == 1 && ai.manifest_count == 0 && ai.main_object == 0);
+        CHECK(strcmp(ai.problems, "") == 0);
+        lp_asic_object_init(&ao);
+        CHECK(lp_asic_object_get(asic, 0, &ao) == LP_OK && strcmp(ao.name, "content.txt") == 0);
+        CHECK(ao.length == sizeof kPkiContent && strcmp(ao.mime_type, "text/plain") == 0 && ao.signature_count == 1);
+        CHECK(lp_asic_object_data(asic, 0, back, sizeof back) == (int64_t)sizeof kPkiContent);
+        CHECK(memcmp(back, kPkiContent, sizeof kPkiContent) == 0);
+        lp_asic_signature_init(&as);
+        CHECK(as.size == sizeof as && as.manifest == -1);
+        CHECK(lp_asic_signature_get(asic, 0, &as) == LP_OK && as.format == LP_ASIC_CADES);
+        CHECK(as.digest == LP_CHECK_PASSED && as.value == LP_CHECK_PASSED && as.signing_certificate == LP_CHECK_PASSED);
+        CHECK(as.references == LP_CHECK_NOT_DONE && as.level == LP_ASIC_LEVEL_B_B && as.cover_count == 1);
+        CHECK(strcmp(as.name, "META-INF/signature.p7s") == 0 && strcmp(as.digest_algorithm, "SHA-256") == 0);
+        CHECK(lp_asic_signature_covers(asic, 0, 0) == 0 && lp_asic_signature_covers(asic, 0, 1) == -1);
+        CHECK(lp_asic_signature_certificate(asic, 0, 0, NULL, 0) == (int64_t)sizeof kPkiLeaf);
+        CHECK(lp_asic_signature_get(asic, 1, &as) == LP_ERR_ARGUMENT);
+        CHECK(lp_asic_manifest_count(asic) == 0);
+        lp_asic_close(asic);
+        lp_asic_close(NULL);
     }
 
     /* trimming with nothing cached, and closing NULL handles, are harmless */

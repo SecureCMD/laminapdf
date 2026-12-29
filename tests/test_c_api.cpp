@@ -22,11 +22,22 @@
 #endif
 
 #include "check.h"
+#include "fixtures/asic_container.inc"
 #include "fixtures/generated.inc"
+#include "fixtures/sign_pki.inc"
 #include "pdf_builder.h"
 #include "open_options.h"
+#include "io/zip.h"
+#include "sign/cms.h"
 
 using namespace leyenda::test;
+
+#define REQUIRE(cond)                       \
+    do {                                    \
+        const bool required_ = bool(cond);  \
+        CHECK(required_);                   \
+        if (!required_) return;             \
+    } while (0)
 
 namespace {
 
@@ -2014,5 +2025,119 @@ TEST_CASE("c api: progress and cancellation while a document opens") {
     o.size = 0;
     CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), &o, nullptr, nullptr, &doc) == LP_ERR_ARGUMENT);
     lp_cancel_destroy(cancel);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: signature containers: objects, signatures, manifests, references and the PDF inside") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    auto text = [](const unsigned char* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n); };
+    const std::string s1 = text(kAsicSignature1, sizeof kAsicSignature1);
+    const leyenda::cms::Attribute ts{std::string(leyenda::cms::oid::kSignatureTimeStamp),
+                                     {leyenda::der::Bytes(std::begin(kAsicSignature1Timestamp), std::end(kAsicSignature1Timestamp))}};
+    const leyenda::der::Bytes s1ts =
+        leyenda::cms::addUnsignedAttribute(reinterpret_cast<const uint8_t*>(s1.data()), s1.size(), ts);
+    leyenda::zip::Writer w;
+    w.add("mimetype", "application/vnd.etsi.asic-e+zip", false);
+    w.add("notes.txt", text(kAsicNotes, sizeof kAsicNotes), true);
+    w.add("document.pdf", text(kAsicPdf, sizeof kAsicPdf), true);
+    w.add("META-INF/ASiCManifest001.xml", text(kAsicManifest1, sizeof kAsicManifest1), true);
+    w.add("META-INF/signature001.p7s", std::string(s1ts.begin(), s1ts.end()), true);
+    w.add("META-INF/ASiCManifest002.xml", text(kAsicManifest2, sizeof kAsicManifest2), true);
+    w.add("META-INF/signature002.p7s", text(kAsicSignature2, sizeof kAsicSignature2), true);
+    const std::string z = w.finish();
+
+    lp_asic* a = nullptr;
+    CHECK(lp_asic_open_memory(nullptr, z.data(), z.size(), nullptr, &a) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_open_memory(ctx, z.data(), z.size(), nullptr, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_open_memory(ctx, "PK", 2, nullptr, &a) == LP_ERR_FORMAT && a == nullptr);
+    CHECK(std::strstr(lp_error_message(), "ZIP") != nullptr);
+    REQUIRE(lp_asic_open_memory(ctx, z.data(), z.size(), "signed.asice", &a) == LP_OK && a);
+
+    lp_asic_info info;
+    lp_asic_info_init(&info);
+    CHECK(info.main_object == -1);
+    REQUIRE(lp_asic_get_info(a, &info) == LP_OK);
+    CHECK(info.kind == LP_ASIC_E && std::string(info.mime_type) == "application/vnd.etsi.asic-e+zip");
+    CHECK(info.object_count == 2 && info.signature_count == 2 && info.manifest_count == 2);
+    CHECK(info.main_object == 1 && std::string(info.problems).empty());
+    CHECK(lp_asic_object_count(a) == 2 && lp_asic_signature_count(a) == 2 && lp_asic_manifest_count(a) == 2);
+    CHECK(lp_asic_main_object(a) == 1 && lp_asic_main_object(nullptr) == -1 && lp_asic_object_count(nullptr) == 0);
+
+    lp_asic_object o;
+    lp_asic_object_init(&o);
+    REQUIRE(lp_asic_object_get(a, 1, &o) == LP_OK);
+    CHECK(std::string(o.name) == "document.pdf" && o.length == sizeof kAsicPdf && o.signature_count == 2);
+    CHECK(std::string(o.mime_type) == "application/pdf");
+    CHECK(lp_asic_object_get(a, 2, &o) == LP_ERR_ARGUMENT && lp_asic_object_get(a, -1, &o) == LP_ERR_ARGUMENT);
+    o.size = 4;
+    CHECK(lp_asic_object_get(a, 0, &o) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_object_data(a, 2, nullptr, 0) == -1);
+    const int64_t n = lp_asic_object_data(a, lp_asic_main_object(a), nullptr, 0);
+    REQUIRE(n == int64_t(sizeof kAsicPdf));
+    std::vector<char> pdf(size_t(n), '\0');
+    CHECK(lp_asic_object_data(a, 1, pdf.data(), pdf.size()) == n);
+    CHECK(std::memcmp(pdf.data(), kAsicPdf, pdf.size()) == 0);
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_document_info di;
+    lp_document_info_init(&di);
+    CHECK(lp_document_get_info(doc, &di) == LP_OK && di.page_count == 1 && !di.repaired);
+    lp_document_close(doc);
+
+    for (int i = 0; i < 2; ++i) {
+        lp_asic_signature sg;
+        lp_asic_signature_init(&sg);
+        CHECK(sg.manifest == -1);
+        REQUIRE(lp_asic_signature_get(a, i, &sg) == LP_OK);
+        CHECK(sg.format == LP_ASIC_CADES && sg.manifest == i && sg.cover_count == 2 && sg.certificate_count == 1);
+        CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.signing_certificate == LP_CHECK_PASSED);
+        CHECK(sg.references == LP_CHECK_PASSED && std::string(sg.problems).empty());
+        CHECK(sg.has_signing_time && sg.signing_time > 1700000000 && std::string(sg.digest_algorithm) == "SHA-256");
+        CHECK(sg.timestamped == (i == 0) && sg.level == (i == 0 ? LP_ASIC_LEVEL_B_T : LP_ASIC_LEVEL_B_B));
+        CHECK(sg.timestamp == (i == 0 ? LP_CHECK_PASSED : LP_CHECK_NOT_DONE));
+        CHECK(std::string(sg.signer) == (i == 0 ? "LeyendaPDF Container Signer One" : "LeyendaPDF Container Signer Two"));
+        CHECK(lp_asic_signature_covers(a, i, 0) == 1 && lp_asic_signature_covers(a, i, 1) == 0);
+        CHECK(lp_asic_signature_covers(a, i, 2) == -1 && lp_asic_signature_covers(a, i, -1) == -1);
+        const int64_t cn = lp_asic_signature_certificate(a, i, 0, nullptr, 0);
+        CHECK(cn > 100);
+        std::vector<uint8_t> certDer(static_cast<size_t>(cn));
+        CHECK(lp_asic_signature_certificate(a, i, 0, certDer.data(), certDer.size()) == cn && certDer[0] == 0x30);
+        lp_certificate* cert = nullptr;
+        CHECK(lp_certificate_open(certDer.data(), certDer.size(), &cert) == LP_OK);
+        lp_certificate_close(cert);
+        CHECK(lp_asic_signature_certificate(a, i, 1, nullptr, 0) == -1);
+    }
+    lp_asic_signature sg;
+    lp_asic_signature_init(&sg);
+    CHECK(lp_asic_signature_get(a, 2, &sg) == LP_ERR_ARGUMENT && lp_asic_signature_get(nullptr, 0, &sg) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_signature_covers(nullptr, 0, 0) == -1 && lp_asic_signature_certificate(a, 5, 0, nullptr, 0) == -1);
+
+    lp_asic_manifest m;
+    lp_asic_manifest_init(&m);
+    CHECK(m.signature == -1);
+    REQUIRE(lp_asic_manifest_get(a, 1, &m) == LP_OK);
+    CHECK(std::string(m.name) == "META-INF/ASiCManifest002.xml" && !m.is_archive && m.signature == 1);
+    CHECK(std::string(m.signature_name) == "META-INF/signature002.p7s" && m.reference_count == 2);
+    CHECK(m.references == LP_CHECK_PASSED && std::string(m.problems).empty());
+    CHECK(lp_asic_manifest_get(a, 2, &m) == LP_ERR_ARGUMENT);
+    lp_asic_reference r;
+    lp_asic_reference_init(&r);
+    CHECK(r.object == -1);
+    REQUIRE(lp_asic_manifest_reference(a, 1, 0, &r) == LP_OK);
+    CHECK(std::string(r.uri) == "document.pdf" && std::string(r.mime_type) == "application/pdf");
+    CHECK(r.object == 1 && r.found && !r.rootfile && r.digest == LP_CHECK_PASSED);
+    CHECK(lp_asic_manifest_reference(a, 1, 2, &r) == LP_ERR_ARGUMENT && lp_asic_manifest_reference(a, 2, 0, &r) == LP_ERR_ARGUMENT);
+    lp_asic_close(a);
+    lp_asic_close(nullptr);
+
+    // another mimetype is not a container
+    leyenda::zip::Writer w2;
+    w2.add("mimetype", "application/epub+zip", false);
+    w2.add("a.txt", "a", false);
+    const std::string epub = w2.finish();
+    a = nullptr;
+    CHECK(lp_asic_open_memory(ctx, epub.data(), epub.size(), nullptr, &a) == LP_ERR_FORMAT && a == nullptr);
+    CHECK(std::strstr(lp_error_message(), "mimetype") != nullptr);
     lp_context_destroy(ctx);
 }

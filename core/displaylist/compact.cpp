@@ -604,6 +604,34 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
             if (c.op == Op::Instance && c.b < pd.dls.size() && c.b > i)
                 scale[c.b] = std::max(scale[c.b], scale[i] * std::max(1e-6, pd.dls[i].mats[c.a].scale()));
     }
+    // The cell of a tiling pattern is drawn at its pattern matrix's scale in each DL painting with it, which can
+    // be thousands (a cell a hundredth of a unit wide filling a page): raised to it, with the forms inside, until
+    // nothing changes (a few rounds: cells and forms may come in any order).
+    for (int round = 0; round < 4; ++round) {
+        bool raised = false;
+        auto raise = [&](uint32_t to, double s) {
+            s = std::min(s, 1e9);
+            if (to >= scale.size() || !(s > scale[to])) return;
+            scale[to] = s;
+            raised = true;
+        };
+        for (size_t i = 0; i < pd.dls.size(); ++i)
+            for (const Cmd& c : pd.dls[i].cmds) {
+                if (c.op == Op::Instance) {
+                    if (c.b < pd.dls.size() && c.b > i) raise(c.b, scale[i] * std::max(1e-6, pd.dls[i].mats[c.a].scale()));
+                    continue;
+                }
+                const bool painted = c.op == Op::Path || c.op == Op::Glyphs || (c.op == Op::Image && (c.flags & kStencil));
+                if (!painted || c.paint >= pd.paints.size()) continue;
+                const Paint& p = pd.paints[c.paint];
+                for (uint16_t ref : {p.fillShade, p.strokeShade}) {
+                    if (ref == 0 || ref > pd.shadings.size()) continue;
+                    const Shading& S = pd.shadings[ref - 1];
+                    if (S.type == Shading::kTiling) raise(S.cell, scale[i] * std::max(1e-6, S.m.scale()));
+                }
+            }
+        if (!raised) break;
+    }
     for (size_t i = 0; i < pd.dls.size(); ++i) {
         DL& d = pd.dls[i];
         if (d.gq != 0) continue;

@@ -1071,9 +1071,17 @@ private:
         if (!pen_ && (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_)) return;
         Pt q[64];
         int n = std::clamp(int(r * 1.5f) + 4, r <= 1.f ? 4 : 8, 64);  // a 1-px dot needs no more than a diamond
+        // The polygon's vertices pushed out so that it covers the disc's area, pi r^2 (an inscribed n-gon covers
+        // n/2 sin(2 pi / n) r^2: a diamond 36% less): small dots are mostly what they cover.
+        static const auto kAreaFix = [] {
+            std::array<float, 65> f{};
+            for (int k = 3; k <= 64; ++k) f[size_t(k)] = float(std::sqrt(3.14159265358979 / (k / 2.0 * std::sin(6.28318530717959 / k))));
+            return f;
+        }();
+        const float rv = r * kAreaFix[size_t(n)];
         for (int i = 0; i < n; ++i) {
             float t = 6.2831853f * i / n;
-            q[i] = {c.x + r * std::cos(t), c.y + r * std::sin(t)};
+            q[i] = {c.x + rv * std::cos(t), c.y + rv * std::sin(t)};
         }
         polyPos(q, n);
     }
@@ -1140,10 +1148,23 @@ private:
         if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
         Pt f[34];  // round: half disc beyond the end
         int segs = std::clamp(int(2.5f * std::sqrt(hw)), 2, 32);  // hw 1.5: 3, 4: 5, 16: 10
+        // The vertices between the two ends pushed out to R so that the fan covers the half disc's area,
+        // pi/2 hw^2, as disc() does (the ends stay on the stroke's edges): with s = sin(pi / segs), the fan
+        // covers s/2 (2 hw R + (segs - 2) R^2).
+        static const auto kCapFix = [] {
+            std::array<float, 33> f{};
+            for (int k = 2; k <= 32; ++k) {
+                const double sn = std::sin(3.14159265358979 / k), a = (k - 2) * sn / 2, b = sn, c = -3.14159265358979 / 2;
+                f[size_t(k)] = float(a == 0 ? -c / b : (-b + std::sqrt(b * b - 4 * a * c)) / (2 * a));
+            }
+            return f;
+        }();
+        const float R = hw * kCapFix[size_t(segs)];
         float a0 = std::atan2(-dx, dy);  // from one normal through the direction (dx, dy) to the other
         for (int k = 0; k <= segs; ++k) {
             float t = a0 + 3.14159265f * k / segs;
-            f[k] = {e.x + hw * std::cos(t), e.y + hw * std::sin(t)};
+            const float rk = k == 0 || k == segs ? hw : R;
+            f[k] = {e.x + rk * std::cos(t), e.y + rk * std::sin(t)};
         }
         polyPos(f, segs + 1);
     }
@@ -1471,8 +1492,7 @@ private:
             else if (wdev > 0.f && !thinFull_) alpha = wdev;
             // A dot widened to a pixel at that opacity would carry wdev times its ink, not wdev squared (an area,
             // where a line's is a length): its disc shrinks to keep the dot's own area.
-            // (r <= 1 px: a diamond, whose area is 2 r^2 where the disc's is pi r^2)
-            dotScale_ = wdev > 0.f && wdev < 1.f && !thinFull_ ? std::sqrt(wdev * (hw <= 1.f ? 1.5707963f : 1.f)) : 1.f;
+            dotScale_ = wdev > 0.f && wdev < 1.f && !thinFull_ ? std::sqrt(wdev) : 1.f;
             StrokeStyle ss{p.cap, p.join, p.miter};
             if (wdev >= 1.f) setPen(p, M);  // thinner lines keep the round pen: their shape does not show
             const std::vector<float>* dash = nullptr;

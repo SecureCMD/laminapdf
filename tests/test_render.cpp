@@ -2621,6 +2621,24 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
 }
 
+TEST_CASE("render: a tiny pattern cell enlarged by its matrix keeps its shapes' size") {
+    // A cell a hundredth of a unit wide, enlarged 3000 times by the pattern matrix: a black square 0.002 to 0.008
+    // in each 0.01 cell is 18 px wide from px 6, every 30 px, as the same cell drawn 30 units wide gives.
+    auto page = [](const char* bbox, const char* step, const char* matrix, const char* cell) {
+        return onePage("1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                       {streamObj(std::string("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [") + bbox +
+                                      "] /XStep " + step + " /YStep " + step + " /Matrix [" + matrix + "] /Resources << >>",
+                                  cell)});
+    };
+    const Rendered tiny = render(page("0 0 0.01 0.01", "0.01", "3000 0 0 3000 0 0", "0 0 0 rg 0.002 0.002 0.006 0.006 re f"));
+    const Rendered unit = render(page("0 0 30 30", "30", "1 0 0 1 0 0", "0 0 0 rg 6 6 18 18 re f"));
+    CHECK(tiny.ok);
+    CHECK(unit.ok);
+    for (int x : {5, 24, 35, 54}) CHECK_MSG(R(tiny.at(x, 85)) == 255, std::to_string(x));
+    for (int x : {6, 23, 36, 53}) CHECK_MSG(R(tiny.at(x, 85)) == 0, std::to_string(x));
+    CHECK(tiny.px == unit.px);
+}
+
 TEST_CASE("render: a rotated tiling pattern gives each pixel the coverage of what it covers") {
     // Cells of 3 px, black on their left half and white on the right, turned 30 degrees: each pixel is compared
     // with the share of it the black halves cover, from 16 x 16 samples of the exact stripes.

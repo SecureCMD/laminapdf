@@ -3868,6 +3868,30 @@ TEST_CASE("render: an inline image in ASCII base-85 ends at its end-of-data mark
     CHECK(near(r.at(87, 25), 0xd5, 0xd5, 0xd5, 8));
 }
 
+TEST_CASE("render: small round dots cover the area of their discs") {
+    // 400 zero-length round-capped strokes 1.6 units wide (1.6 px), 2 units apart: each a disc of 2.01 px, half
+    // of the 40 x 40 px they sit in. A disc this small is drawn as a polygon of few vertices (a diamond covers
+    // 36% less); its vertices are pushed out so that it covers the disc's area. Both thin-line modes alike, as
+    // the dots are wider than a pixel.
+    std::string ops = "0 G 1.6 w 1 J\n";
+    for (int i = 0; i < 20; ++i)
+        for (int j = 0; j < 20; ++j) {
+            const std::string x = std::to_string(11 + 2 * i), y = std::to_string(11 + 2 * j);
+            ops += x + " " + y + " m " + x + " " + y + " l S\n";
+        }
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(onePage(ops), rs);
+        CHECK(r.ok);
+        double sum = 0;
+        for (int y = 50; y < 90; ++y)
+            for (int x = 10; x < 50; ++x) sum += R(r.at(x, y));
+        const double mean = sum / 1600;
+        CHECK_MSG(std::fabs(mean - 255 * (1 - 0.50265)) <= 3, std::to_string(mean));
+    }
+}
+
 TEST_CASE("render: dotted lines of tiny round-capped dashes on thin strokes") {
     // 0.5 wide (half a pixel at 100 px), round caps, dashes of 0 / 0.001 / 0.1 every 1.77: the caps are the dots,
     // so the dots are there whatever the dashes' length.

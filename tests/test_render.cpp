@@ -469,6 +469,30 @@ TEST_CASE("render: strokes and hairlines") {
     CHECK(R(t.at(50, 49)) > 150);
 }
 
+TEST_CASE("render: a thin line drawn by coverage that comes back over its own pixels keeps the ink of its area") {
+    // One subpath of four 0.1 unit strips 80 units long, 0.2 apart, all inside one pixel row: its area is 32 px.
+    // Widened to a pixel, the strips would share that row and count once (8 px). Composited subpath by subpath
+    // (Normal) and as a whole path (Multiply, which over white gives the same black), each must keep its area.
+    // A straight line and a large circle, drawn as before, keep theirs too.
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (uint32_t v : r.px) s += 1 - (R(v) + G(v) + B(v)) / (3 * 255.0);
+        return s;
+    };
+    RenderSetup cov;
+    cov.thinFull = false;
+    const std::string zig = "0 g 0.1 w 1 j 10 50.2 m 90 50.2 l 90 50.4 l 10 50.4 l 10 50.6 l 90 50.6 l 90 50.8 l 10 50.8 l S";
+    for (const std::string pre : {"", "/M gs "}) {
+        Rendered r = render(onePage(pre + zig, "/ExtGState << /M << /BM /Multiply >> >>"), cov);
+        CHECK(std::fabs(ink(r) / 32.06 - 1) < 0.04);
+    }
+    Rendered line = render(onePage("0 g 0.1 w 10 50.5 m 90 50.5 l S"), cov);
+    CHECK(std::fabs(ink(line) / 8.0 - 1) < 0.03);
+    Rendered ring = render(onePage("0 g 0.1 w 90 50 m 90 72.09 72.09 90 50 90 c 27.91 90 10 72.09 10 50 c "
+                                   "10 27.91 27.91 10 50 10 c 72.09 10 90 27.91 90 50 c S"), cov);
+    CHECK(std::fabs(ink(ring) / (2 * 3.14159265 * 40 * 0.1) - 1) < 0.03);
+}
+
 TEST_CASE("render: zero-length subpaths paint only with round caps") {
     // ISO 32000 8.5.3.2: a degenerate subpath paints a disc with round caps and nothing with butt or square caps.
     for (const char* path : {"50 50 m h", "50 50 m 50 50 l", "50 50 m h 52 50 m h"}) {

@@ -4124,12 +4124,12 @@ JNIEXPORT jint FN(regionMatrix)(JNIEnv* env, jclass cls, jdoubleArray box, jdoub
 
 /* Render parameters from RenderOptions: look holds look, paper, text_darken, contrast, levels, dither, dither_x,
    dither_y, night_images, scan_bold, overprint and glyphs. */
-static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolean thin_lines, jintArray look,
+static void params_in(JNIEnv* env, lp_render_params* p, jint background, jint thin_lines, jintArray look,
                       jlong layers, jlong display) {
     jint v[12];
     lp_render_params_init(p);
     p->background = (uint32_t)background;
-    p->thin_lines = thin_lines ? 1 : 0;
+    p->thin_lines = thin_lines;
     (*env)->GetIntArrayRegion(env, look, 0, 12, v);
     p->look = (uint32_t)v[0];
     p->paper = (uint32_t)v[1];
@@ -4148,7 +4148,7 @@ static void params_in(JNIEnv* env, lp_render_params* p, jint background, jboolea
 }
 
 static lp_status render(JNIEnv* env, jlong h, void* pixels, jint width, jint height, jint stride, jint format,
-                        jdoubleArray matrix, jint background, jint threads, jboolean thin_lines, jintArray look,
+                        jdoubleArray matrix, jint background, jint threads, jint thin_lines, jintArray look,
                         jlong cancel, jlong layers, jlong display) {
     lp_render_params p;
     lp_bitmap b;
@@ -4312,7 +4312,7 @@ JNIEXPORT jint FN(displayColor)(JNIEnv* env, jclass cls, jlong h, jint rgb) {
 
 JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixels, jint width, jint height,
                               jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                              jboolean thin_lines, jintArray look, jlong cancel, jlong layers, jlong display) {
+                              jint thin_lines, jintArray look, jlong cancel, jlong layers, jlong display) {
     jbyte* px;
     lp_status s;
     (void)cls;
@@ -4330,7 +4330,7 @@ JNIEXPORT void FN(pageRender)(JNIEnv* env, jclass cls, jlong h, jbyteArray pixel
 
 JNIEXPORT void FN(pageRenderBuffer)(JNIEnv* env, jclass cls, jlong h, jobject buffer, jint width, jint height,
                                     jint stride, jint format, jdoubleArray matrix, jint background, jint threads,
-                                    jboolean thin_lines, jintArray look, jlong cancel, jlong layers,
+                                    jint thin_lines, jintArray look, jlong cancel, jlong layers,
                                     jlong display) {
     void* px = (*env)->GetDirectBufferAddress(env, buffer);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
@@ -4844,7 +4844,7 @@ JNIEXPORT void FN(viewSetCrops)(JNIEnv* env, jclass cls, jlong h, jdoubleArray b
     if (s != LP_OK) throw_status(env, s);
 }
 
-JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jboolean thin_lines,
+JNIEXPORT void FN(viewSetRender)(JNIEnv* env, jclass cls, jlong h, jint background, jint thin_lines,
                                  jintArray look, jlong layers, jlong display) {
     lp_render_params p;
     lp_status s;

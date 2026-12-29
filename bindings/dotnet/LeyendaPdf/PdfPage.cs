@@ -446,7 +446,7 @@ public sealed class PdfPage : IDisposable
         if (options is not null)
         {
             p.threads = options.Threads;
-            p.thin_lines = options.ThinLines ? 1 : 0;
+            p.thin_lines = (int)options.ThinLines;
             p.look = (uint)options.Look;
             p.paper = options.Paper;
             p.text_darken = options.TextDarken;

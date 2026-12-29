@@ -429,7 +429,7 @@ else
     Check(Throws<LeyendaException>(() => layers.SetVisible(2, true))?.Status == Status.Argument);
     using (PdfText text = page.Text())
         Check(text.ToString() == "Shown", text.ToString());  // hidden content has no text
-    RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = true });
+    RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = ThinLines.Coverage });
     Check(img.Height == 80);
 }
 // ---- looks

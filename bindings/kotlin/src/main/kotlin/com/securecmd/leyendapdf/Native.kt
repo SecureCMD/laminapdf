@@ -276,11 +276,11 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
+        background: Int, threads: Int, thinLines: Int, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
+        background: Int, threads: Int, thinLines: Int, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageDiff(a: Long, b: Long, doubles: DoubleArray, ints: IntArray, cancel: Long): Long
     @JvmStatic external fun diffData(handle: Long): DoubleArray
@@ -306,7 +306,7 @@ internal object Native {
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
     @JvmStatic external fun viewSetCrops(handle: Long, boxes: DoubleArray)
     @JvmStatic external fun viewSetRender(
-        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
+        handle: Long, background: Int, thinLines: Int, look: IntArray, layers: Long, display: Long,
     )
     @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
     @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed

@@ -2756,7 +2756,7 @@ static void draw(void) {
             char load[48] = "";
             if (V.shown.load_ms > 0) SDL_snprintf(load, sizeof load, "load %.0f ms  ", V.shown.load_ms);
             SDL_snprintf(l1, sizeof l1, "%srender %.0f ms  %dx%d%s%s", load, V.shown.ms, V.shown.w,
-                         V.shown.h, V.thin_lines ? "  thin lines" : "", busy ? "  ..." : "");
+                         V.shown.h, V.thin_lines == 1 ? "  thin lines: coverage" : V.thin_lines == 2 ? "  thin lines: balanced" : "", busy ? "  ..." : "");
             if (V.look) SDL_strlcat(l1, V.look == LOOK_NIGHT ? "  night" : V.look == LOOK_SEPIA ? "  sepia" : V.look == LOOK_CLEAN ? "  clean scans" : "  e-paper",
                                     sizeof l1);
         }
@@ -2936,7 +2936,7 @@ static void press(int button) {
     case B_COPY: copy_selection(); break;
     case B_FIT: V.fit = FIT_PAGE; apply_fit(); break;
     case B_WIDTH: V.fit = FIT_WIDTH; apply_fit(); break;
-    case B_THIN: V.thin_lines = !V.thin_lines; break;
+    case B_THIN: V.thin_lines = (V.thin_lines + 1) % 3; break;
     case B_INFO: V.info = !V.info; break;
     case B_SHOT: next_screenshot(); break;
     default: break;
@@ -3042,7 +3042,7 @@ static bool key_down(const SDL_KeyboardEvent* k) {
     case SDLK_MINUS: case SDLK_KP_MINUS: zoom_center(0.8); break;
     case SDLK_0: case SDLK_KP_0: V.fit = FIT_PAGE; apply_fit(); break;
     case SDLK_W: V.fit = FIT_WIDTH; apply_fit(); break;
-    case SDLK_T: V.thin_lines = !V.thin_lines; break;
+    case SDLK_T: V.thin_lines = (V.thin_lines + 1) % 3; break;
     case SDLK_V: V.look = (V.look + 1) % LOOK_COUNT; break;
     case SDLK_K: {
         V.night_images = (V.night_images + 1) % 3;

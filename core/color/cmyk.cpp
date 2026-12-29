@@ -51,9 +51,7 @@ std::shared_ptr<CmykGrid> CmykGrid::deferred(std::function<bool(uint8_t*)> build
     return g;
 }
 
-void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes) {
-    const size_t n = kBytes / 3;
-    std::vector<uint16_t> in(n * 4);
+void CmykGrid::nodeInputs(uint16_t* in) {
     size_t o = 0;
     auto b = [](int i) { return uint16_t((i * 65535 + 8) / 16); };
     for (int c = 0; c < kN; ++c)
@@ -62,6 +60,12 @@ void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, siz
                 for (int k = 0; k < kN; ++k, o += 4) {
                     in[o] = b(c); in[o + 1] = b(m); in[o + 2] = b(y); in[o + 3] = b(k);
                 }
+}
+
+void CmykGrid::fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes) {
+    const size_t n = kBytes / 3;
+    std::vector<uint16_t> in(n * 4);
+    nodeInputs(in.data());
     fn(in.data(), nodes, n);
 }
 

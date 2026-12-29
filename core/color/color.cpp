@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "syntax/lexer.h"
 
@@ -113,14 +114,8 @@ struct IccLink {
         if (!cmyk) return nullptr;
         auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
         auto g = CmykGrid::deferred([bytes](uint8_t* nodes) {
-            cmsHPROFILE q = cmsOpenProfileFromMem(bytes->data(), cmsUInt32Number(bytes->size()));
-            cmsHTRANSFORM t = q ? cmykTransform(q) : nullptr;
-            if (q) cmsCloseProfile(q);
-            if (!t) return false;
-            CmykGrid::fillBatch([t](const uint16_t* in, uint8_t* out, size_t n2) { cmsDoTransform(t, in, out, cmsUInt32Number(n2)); },
-                                nodes);
-            cmsDeleteTransform(t);
-            return true;
+            return color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, true) ||
+                   color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, false);
         });
         g->setInverse(inverseFrom(bytes));
         return g;
@@ -142,6 +137,59 @@ struct IccLink {
             if (s) cmsCloseProfile(s);
             if (q) cmsCloseProfile(q);
         };
+    }
+
+    // The grid nodes of cmykTransform(p), the same bytes, computed on several threads. lcms makes that transform
+    // by sampling the profile's whole pipeline at the 17^4 nodes of a CLUT on one thread (tens of milliseconds).
+    // Here the samples come from the same pipeline without that step (cmsFLAGS_NOOPTIMIZE keeps the rest of
+    // the optimisation), in parallel; the white node is fixed as lcms fixes it; and each grid node is
+    // interpolated in that CLUT and rounded to 8 bits as the optimised transform does. False if any step fails.
+    static bool cmykNodes(cmsHPROFILE p, uint8_t* nodes) {
+        static_assert(CmykGrid::kN == 17, "the grid's nodes are those of lcms's CMYK CLUT (17 per channel)");
+        const int intent = iccIntent() == 1 ? INTENT_RELATIVE_COLORIMETRIC : INTENT_PERCEPTUAL;
+        const cmsUInt32Number flags = cmsFLAGS_NOCACHE | cmsFLAGS_NOOPTIMIZE |
+                                      (iccIntent() == 1 ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
+        cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+        cmsHTRANSFORM t = srgb ? cmsCreateTransform(p, TYPE_CMYK_16, srgb, TYPE_RGB_16, cmsUInt32Number(intent), flags) : nullptr;
+        if (srgb) cmsCloseProfile(srgb);
+        if (!t) return false;
+        const size_t n = CmykGrid::kBytes / 3;
+        std::vector<uint16_t> in(n * 4), table(n * 3);
+        CmykGrid::nodeInputs(in.data());
+        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        auto inParallel = [&](auto&& fn) {
+            std::vector<std::thread> ts;
+            const size_t step = (n + threads - 1) / threads;
+            for (unsigned i = 1; i < threads; ++i)
+                if (i * step < n) ts.emplace_back([&, i] { fn(i * step, std::min(n, (i + 1) * step)); });
+            fn(0, std::min(n, step));
+            for (auto& th : ts) th.join();
+        };
+        inParallel([&](size_t a, size_t b) { cmsDoTransform(t, &in[a * 4], &table[a * 3], cmsUInt32Number(b - a)); });
+        cmsDeleteTransform(t);
+        // lcms's white fix: no ink must give white, unless the profile is far from it (any channel 0xf000 off).
+        bool equal = true, far = false;
+        for (int i = 0; i < 3 && equal && !far; ++i) {
+            if (std::abs(int(table[i]) - 0xffff) > 0xf000) far = true;
+            else if (table[i] != 0xffff) equal = false;
+        }
+        if (!equal) std::fill(table.begin(), table.begin() + 3, uint16_t(0xffff));
+        cmsStage* clut = cmsStageAllocCLut16bit(nullptr, 17, 4, 3, table.data());
+        cmsPipeline* lut = clut ? cmsPipelineAlloc(nullptr, 4, 3) : nullptr;
+        if (!lut || !cmsPipelineInsertStage(lut, cmsAT_END, clut)) {
+            if (lut) cmsPipelineFree(lut);
+            else if (clut) cmsStageFree(clut);
+            return false;
+        }
+        inParallel([&](size_t a, size_t b) {
+            uint16_t o[3];
+            for (size_t i = a; i < b; ++i) {
+                cmsPipelineEval16(&in[i * 4], o, lut);
+                for (int c = 0; c < 3; ++c) nodes[i * 3 + c] = uint8_t(((uint32_t(o[c]) * 65281u + 8388608u) >> 24) & 0xffu);
+            }
+        });
+        cmsPipelineFree(lut);
+        return true;
     }
 
     // CMYK (16-bit) -> sRGB (8-bit), as fromProfile makes it for a CMYK profile.
@@ -176,6 +224,15 @@ struct IccLink {
             const int intent = iccIntent() == 1 ? INTENT_RELATIVE_COLORIMETRIC : INTENT_PERCEPTUAL;
             cmsUInt32Number flags = cmsFLAGS_NOCACHE | (iccIntent() == 1 ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
             cmsUInt32Number in16 = pc == 1 ? TYPE_GRAY_16 : pc == 3 ? TYPE_RGB_16 : TYPE_CMYK_16;
+            if (pc == 4) {  // only its grid is used: the same nodes as from the transform, on several threads
+                std::vector<uint8_t> nodes(CmykGrid::kBytes);
+                if (cmykNodes(p, nodes.data())) {
+                    L->grid = std::make_shared<CmykGrid>(std::move(nodes));
+                    cmsCloseProfile(srgb);
+                    cmsCloseProfile(p);
+                    return L;
+                }
+            }
             L->t16 = cmsCreateTransform(p, in16, srgb, TYPE_RGB_8, cmsUInt32Number(intent), flags);
             if (pc == 3) L->t8 = cmsCreateTransform(p, TYPE_RGBA_8, srgb, TYPE_RGBA_8, cmsUInt32Number(intent), flags);
             cmsCloseProfile(srgb);
@@ -191,6 +248,24 @@ struct IccLink {
         return L;
     }
 };
+
+bool color_detail::cmykProfileNodes(const uint8_t* icc, size_t len, uint8_t* nodes, bool parallel) {
+    cmsHPROFILE q = cmsOpenProfileFromMem(icc, cmsUInt32Number(len));
+    if (!q) return false;
+    bool ok = cmsGetColorSpace(q) == cmsSigCmykData;
+    if (ok && parallel) {
+        ok = IccLink::cmykNodes(q, nodes);
+    } else if (ok) {
+        cmsHTRANSFORM t = IccLink::cmykTransform(q);
+        ok = t != nullptr;
+        if (t) {
+            CmykGrid::fillBatch([t](const uint16_t* in, uint8_t* out, size_t n2) { cmsDoTransform(t, in, out, cmsUInt32Number(n2)); }, nodes);
+            cmsDeleteTransform(t);
+        }
+    }
+    cmsCloseProfile(q);
+    return ok;
+}
 
 ColorStore::ColorStore(Document& doc, const ColorOptions& opt) : doc_(doc), opt_(opt) {
     cmyk_ = &CmykGrid::reference();

@@ -2223,9 +2223,10 @@ LP_API lp_status lp_certificate_get_info(const lp_certificate* cert, lp_certific
    ASiC-S signs one data object with a CAdES signature (META-INF/signature.p7s), a time-stamp token
    (META-INF/timestamp.tst) or XAdES (META-INF/signatures.xml); ASiC-E signs manifests (META-INF/ASiCManifest*.xml)
    that list data objects with their digests, each with a CAdES signature or a time-stamp token. Each CAdES
-   signature and token is checked over what it signs, like lp_signature (not whether its certificate is trusted,
-   in force or revoked); XAdES signatures are listed, not checked. A container owns its data: strings live as long
-   as it does, and it may be read from any number of threads at once. */
+   signature, counter-signature and token is checked over what it signs, like lp_signature (not whether its
+   certificate is trusted, in force or revoked); XAdES signatures and evidence records (META-INF/evidencerecord*)
+   are listed, not checked. Legacy BDOC containers read as ASiC-E. A container owns its data: strings are UTF-8
+   and live as long as it does, and it may be read from any number of threads at once. */
 typedef struct lp_asic lp_asic;
 
 typedef enum lp_asic_kind { LP_ASIC_S = 0, LP_ASIC_E } lp_asic_kind;
@@ -2233,7 +2234,8 @@ typedef enum lp_asic_kind { LP_ASIC_S = 0, LP_ASIC_E } lp_asic_kind;
 typedef enum lp_asic_format {
     LP_ASIC_CADES = 0,           /* a CMS signature file (.p7s)                                          */
     LP_ASIC_TIMESTAMP,           /* a time-stamp token file (.tst)                                       */
-    LP_ASIC_XADES                /* an XML signature (not checked)                                       */
+    LP_ASIC_XADES,               /* an XML signature (not checked)                                       */
+    LP_ASIC_EVIDENCE_RECORD      /* an evidence record, RFC 4998 or RFC 6283 (not checked)               */
 } lp_asic_format;
 
 typedef enum lp_asic_level {     /* what the signature holds; each level needs the ones before it         */
@@ -2286,6 +2288,8 @@ typedef struct lp_asic_signature {
     lp_check signing_certificate;/* the signing-certificate attribute names that certificate              */
     lp_check references;         /* ASiC-E: each reference of its manifest has the digest of its file     */
     const char* problems;        /* why checks failed or were not done, "; " between them; "" when none   */
+    int counter_signature_of;    /* a counter-signature: the signature whose value it signs (its digest   */
+                                 /* check is over that value); -1 otherwise. It covers no data objects.   */
 } lp_asic_signature;
 
 typedef struct lp_asic_manifest {
@@ -2297,6 +2301,7 @@ typedef struct lp_asic_manifest {
     int reference_count;         /* lp_asic_manifest_reference                                            */
     lp_check references;         /* each reference names a file of the container with the digest given    */
     const char* problems;        /* "" when none                                                          */
+    int is_evidence_record;      /* an ASiCEvidenceRecordManifest: signature_name is an evidence record   */
 } lp_asic_manifest;
 
 typedef struct lp_asic_reference {
@@ -2312,8 +2317,9 @@ typedef struct lp_asic_reference {
 /* Reads a container from memory (copied) and checks its signatures. name_hint, its file name (may be NULL),
    tells ASiC-S from ASiC-E by the extension (.asics, .scs, .asice, .sce) when there is no mimetype entry and the
    content does not tell. LP_ERR_FORMAT when it is not a ZIP archive, an entry is encrypted, damaged, unsafely
-   named, duplicated or too large (or too compressed), or it is not an ASiC container (another mimetype, or
-   neither a mimetype nor signatures). */
+   named, duplicated or too large (or too compressed), the archive holds bytes outside its entries, or it is not
+   an ASiC container: neither its mimetype, nor the files in META-INF, nor the extension of name_hint say so.
+   A container without signatures, or with another mimetype, opens with the problems noted. */
 LP_API lp_status lp_asic_open_memory(lp_context* ctx, const void* data, size_t size, const char* name_hint,
                                      lp_asic** out);
 LP_API void lp_asic_close(lp_asic* asic);

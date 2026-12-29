@@ -111,6 +111,7 @@ void lp_asic_signature_init(lp_asic_signature* s) {
     if (!s) return;
     clear(s);
     s->manifest = -1;
+    s->counter_signature_of = -1;
 }
 
 lp_status lp_asic_signature_get(const lp_asic* a, int i, lp_asic_signature* out) {
@@ -120,7 +121,8 @@ lp_status lp_asic_signature_get(const lp_asic* a, int i, lp_asic_signature* out)
     out->name = s.name.c_str();
     out->format = s.format == asic::Format::Cades       ? LP_ASIC_CADES
                   : s.format == asic::Format::Timestamp ? LP_ASIC_TIMESTAMP
-                                                        : LP_ASIC_XADES;
+                  : s.format == asic::Format::Xades     ? LP_ASIC_XADES
+                                                        : LP_ASIC_EVIDENCE_RECORD;
     out->manifest = s.manifest;
     out->cover_count = int(s.covers.size());
     out->certificate_count = int(s.certificates.size());
@@ -137,6 +139,7 @@ lp_status lp_asic_signature_get(const lp_asic* a, int i, lp_asic_signature* out)
     out->signing_certificate = checkOf(s.signingCertificate);
     out->references = checkOf(s.references);
     out->problems = s.problem.c_str();
+    out->counter_signature_of = s.counterSignatureOf;
     return LP_OK;
 }
 
@@ -172,6 +175,7 @@ lp_status lp_asic_manifest_get(const lp_asic* a, int i, lp_asic_manifest* out) {
     out->reference_count = int(m.refs.size());
     out->references = checkOf(m.references);
     out->problems = m.problem.c_str();
+    out->is_evidence_record = m.evidenceRecord;
     return LP_OK;
 }
 

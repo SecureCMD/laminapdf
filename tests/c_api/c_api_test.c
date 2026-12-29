@@ -1432,8 +1432,8 @@ int main(void) {
         CHECK(lp_asic_object_data(asic, 0, back, sizeof back) == (int64_t)sizeof kPkiContent);
         CHECK(memcmp(back, kPkiContent, sizeof kPkiContent) == 0);
         lp_asic_signature_init(&as);
-        CHECK(as.size == sizeof as && as.manifest == -1);
-        CHECK(lp_asic_signature_get(asic, 0, &as) == LP_OK && as.format == LP_ASIC_CADES);
+        CHECK(as.size == sizeof as && as.manifest == -1 && as.counter_signature_of == -1);
+        CHECK(lp_asic_signature_get(asic, 0, &as) == LP_OK && as.format == LP_ASIC_CADES && as.counter_signature_of == -1);
         CHECK(as.digest == LP_CHECK_PASSED && as.value == LP_CHECK_PASSED && as.signing_certificate == LP_CHECK_PASSED);
         CHECK(as.references == LP_CHECK_NOT_DONE && as.level == LP_ASIC_LEVEL_B_B && as.cover_count == 1);
         CHECK(strcmp(as.name, "META-INF/signature.p7s") == 0 && strcmp(as.digest_algorithm, "SHA-256") == 0);

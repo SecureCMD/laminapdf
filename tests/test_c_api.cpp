@@ -2037,12 +2037,15 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
                                      {leyenda::der::Bytes(std::begin(kAsicSignature1Timestamp), std::end(kAsicSignature1Timestamp))}};
     const leyenda::der::Bytes s1ts =
         leyenda::cms::addUnsignedAttribute(reinterpret_cast<const uint8_t*>(s1.data()), s1.size(), ts);
+    const leyenda::cms::Attribute cs{std::string(leyenda::cms::oid::kCounterSignature),
+                                     {leyenda::der::Bytes(std::begin(kAsicCounterSignature1), std::end(kAsicCounterSignature1))}};
+    const leyenda::der::Bytes s1cs = leyenda::cms::addUnsignedAttribute(s1ts.data(), s1ts.size(), cs);
     leyenda::zip::Writer w;
     w.add("mimetype", "application/vnd.etsi.asic-e+zip", false);
     w.add("notes.txt", text(kAsicNotes, sizeof kAsicNotes), true);
     w.add("document.pdf", text(kAsicPdf, sizeof kAsicPdf), true);
     w.add("META-INF/ASiCManifest001.xml", text(kAsicManifest1, sizeof kAsicManifest1), true);
-    w.add("META-INF/signature001.p7s", std::string(s1ts.begin(), s1ts.end()), true);
+    w.add("META-INF/signature001.p7s", std::string(s1cs.begin(), s1cs.end()), true);
     w.add("META-INF/ASiCManifest002.xml", text(kAsicManifest2, sizeof kAsicManifest2), true);
     w.add("META-INF/signature002.p7s", text(kAsicSignature2, sizeof kAsicSignature2), true);
     const std::string z = w.finish();
@@ -2059,9 +2062,9 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
     CHECK(info.main_object == -1);
     REQUIRE(lp_asic_get_info(a, &info) == LP_OK);
     CHECK(info.kind == LP_ASIC_E && std::string(info.mime_type) == "application/vnd.etsi.asic-e+zip");
-    CHECK(info.object_count == 2 && info.signature_count == 2 && info.manifest_count == 2);
+    CHECK(info.object_count == 2 && info.signature_count == 3 && info.manifest_count == 2);
     CHECK(info.main_object == 1 && std::string(info.problems).empty());
-    CHECK(lp_asic_object_count(a) == 2 && lp_asic_signature_count(a) == 2 && lp_asic_manifest_count(a) == 2);
+    CHECK(lp_asic_object_count(a) == 2 && lp_asic_signature_count(a) == 3 && lp_asic_manifest_count(a) == 2);
     CHECK(lp_asic_main_object(a) == 1 && lp_asic_main_object(nullptr) == -1 && lp_asic_object_count(nullptr) == 0);
 
     lp_asic_object o;
@@ -2086,10 +2089,12 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
     lp_document_close(doc);
 
     for (int i = 0; i < 2; ++i) {
+        const int at = i == 0 ? 0 : 2;  // the counter-signature of the first is between them
         lp_asic_signature sg;
         lp_asic_signature_init(&sg);
-        CHECK(sg.manifest == -1);
-        REQUIRE(lp_asic_signature_get(a, i, &sg) == LP_OK);
+        CHECK(sg.manifest == -1 && sg.counter_signature_of == -1);
+        REQUIRE(lp_asic_signature_get(a, at, &sg) == LP_OK);
+        CHECK(sg.counter_signature_of == -1);
         CHECK(sg.format == LP_ASIC_CADES && sg.manifest == i && sg.cover_count == 2 && sg.certificate_count == 1);
         CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.signing_certificate == LP_CHECK_PASSED);
         CHECK(sg.references == LP_CHECK_PASSED && std::string(sg.problems).empty());
@@ -2097,27 +2102,31 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
         CHECK(sg.timestamped == (i == 0) && sg.level == (i == 0 ? LP_ASIC_LEVEL_B_T : LP_ASIC_LEVEL_B_B));
         CHECK(sg.timestamp == (i == 0 ? LP_CHECK_PASSED : LP_CHECK_NOT_DONE));
         CHECK(std::string(sg.signer) == (i == 0 ? "LeyendaPDF Container Signer One" : "LeyendaPDF Container Signer Two"));
-        CHECK(lp_asic_signature_covers(a, i, 0) == 1 && lp_asic_signature_covers(a, i, 1) == 0);
-        CHECK(lp_asic_signature_covers(a, i, 2) == -1 && lp_asic_signature_covers(a, i, -1) == -1);
-        const int64_t cn = lp_asic_signature_certificate(a, i, 0, nullptr, 0);
+        CHECK(lp_asic_signature_covers(a, at, 0) == 1 && lp_asic_signature_covers(a, at, 1) == 0);
+        CHECK(lp_asic_signature_covers(a, at, 2) == -1 && lp_asic_signature_covers(a, at, -1) == -1);
+        const int64_t cn = lp_asic_signature_certificate(a, at, 0, nullptr, 0);
         CHECK(cn > 100);
         std::vector<uint8_t> certDer(static_cast<size_t>(cn));
-        CHECK(lp_asic_signature_certificate(a, i, 0, certDer.data(), certDer.size()) == cn && certDer[0] == 0x30);
+        CHECK(lp_asic_signature_certificate(a, at, 0, certDer.data(), certDer.size()) == cn && certDer[0] == 0x30);
         lp_certificate* cert = nullptr;
         CHECK(lp_certificate_open(certDer.data(), certDer.size(), &cert) == LP_OK);
         lp_certificate_close(cert);
-        CHECK(lp_asic_signature_certificate(a, i, 1, nullptr, 0) == -1);
+        CHECK(lp_asic_signature_certificate(a, at, 1, nullptr, 0) == -1);
     }
     lp_asic_signature sg;
     lp_asic_signature_init(&sg);
-    CHECK(lp_asic_signature_get(a, 2, &sg) == LP_ERR_ARGUMENT && lp_asic_signature_get(nullptr, 0, &sg) == LP_ERR_ARGUMENT);
+    REQUIRE(lp_asic_signature_get(a, 1, &sg) == LP_OK);
+    CHECK(sg.counter_signature_of == 0 && sg.cover_count == 0 && sg.format == LP_ASIC_CADES && sg.manifest == -1);
+    CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.level == LP_ASIC_LEVEL_B_B);
+    CHECK(lp_asic_signature_get(a, 3, &sg) == LP_ERR_ARGUMENT && lp_asic_signature_get(nullptr, 0, &sg) == LP_ERR_ARGUMENT);
     CHECK(lp_asic_signature_covers(nullptr, 0, 0) == -1 && lp_asic_signature_certificate(a, 5, 0, nullptr, 0) == -1);
 
     lp_asic_manifest m;
     lp_asic_manifest_init(&m);
     CHECK(m.signature == -1);
     REQUIRE(lp_asic_manifest_get(a, 1, &m) == LP_OK);
-    CHECK(std::string(m.name) == "META-INF/ASiCManifest002.xml" && !m.is_archive && m.signature == 1);
+    CHECK(std::string(m.name) == "META-INF/ASiCManifest002.xml" && !m.is_archive && !m.is_evidence_record);
+    CHECK(m.signature == 2);
     CHECK(std::string(m.signature_name) == "META-INF/signature002.p7s" && m.reference_count == 2);
     CHECK(m.references == LP_CHECK_PASSED && std::string(m.problems).empty());
     CHECK(lp_asic_manifest_get(a, 2, &m) == LP_ERR_ARGUMENT);
@@ -2139,5 +2148,28 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
     a = nullptr;
     CHECK(lp_asic_open_memory(ctx, epub.data(), epub.size(), nullptr, &a) == LP_ERR_FORMAT && a == nullptr);
     CHECK(std::strstr(lp_error_message(), "mimetype") != nullptr);
+
+    // an evidence record with its manifest, and a name in code page 437
+    leyenda::zip::Writer w3;
+    w3.add("notes.txt", text(kAsicNotes, sizeof kAsicNotes), false);
+    w3.add("META-INF/ASiCEvidenceRecordManifest001.xml",
+           "<ASiCManifest xmlns=\"http://uri.etsi.org/02918/v1.2.1#\"><SigReference URI=\"META-INF/evidencerecord001.ers\"/>"
+           "<DataObjectReference URI=\"notes.txt\"/></ASiCManifest>",
+           false);
+    w3.add("META-INF/evidencerecord001.ers", std::string("\x30\x00", 2), false);
+    w3.add("plain-X.txt", "x", false);
+    std::string er = w3.finish();
+    for (size_t at = er.find("plain-X"); at != std::string::npos; at = er.find("plain-X", at + 1)) er[at + 6] = char(0x84);
+    a = nullptr;
+    REQUIRE(lp_asic_open_memory(ctx, er.data(), er.size(), "records.asice", &a) == LP_OK);
+    REQUIRE(lp_asic_signature_count(a) == 1 && lp_asic_manifest_count(a) == 1 && lp_asic_object_count(a) == 2);
+    REQUIRE(lp_asic_signature_get(a, 0, &sg) == LP_OK);
+    CHECK(sg.format == LP_ASIC_EVIDENCE_RECORD && sg.manifest == 0 && sg.cover_count == 1 && sg.digest == LP_CHECK_NOT_DONE);
+    REQUIRE(lp_asic_manifest_get(a, 0, &m) == LP_OK);
+    CHECK(m.is_evidence_record && !m.is_archive && m.signature == 0);
+    lp_asic_object_init(&o);
+    REQUIRE(lp_asic_object_get(a, 1, &o) == LP_OK);
+    CHECK(std::string(o.name) == "plain-\xc3\xa4.txt");
+    lp_asic_close(a);
     lp_context_destroy(ctx);
 }

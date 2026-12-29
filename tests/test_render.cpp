@@ -4225,6 +4225,26 @@ TEST_CASE("render: a group inside a knockout group composites with that group's 
     CHECK(near(z.at(50, 75), 244, 165, 132, 3));
 }
 
+TEST_CASE("render: a small form drawn twice inside a knockout group composites with the group's initial backdrop") {
+    // Yellow page; a knockout group paints cyan, then two 20 pt copies of a form that paints purple at 45 % in two
+    // halves. Copies this small are drawn from one cached drawing; inside the knockout group each copy must still
+    // composite with the yellow (11.4.6), as a single large copy does.
+    for (const std::string inner : {"/Group << /S /Transparency /I true >> ", "/Group << /S /Transparency >> "}) {
+        Rendered r = render(onePage(
+            "1 0.85 0.2 rg 0 0 100 100 re f /Outer Do", "/XObject << /Outer 5 0 R >>", "",
+            {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                       "/Resources << /XObject << /Inner 6 0 R >> >>",
+                       "0.15 0.7 0.82 rg 0 0 100 100 re f q 0.2 0 0 0.2 10 10 cm /Inner Do Q "
+                       "q 0.2 0 0 0.2 60 60 cm /Inner Do Q"),
+             streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + inner +
+                           "/Resources << /ExtGState << /H << /ca 0.45 >> >> >>",
+                       "/H gs 0.9 0.4 0.9 rg 0 0 100 50 re f 0 50 100 50 re f")}));
+        CHECK(near(r.at(20, 80), 244, 165, 132, 3));
+        CHECK(near(r.at(70, 30), 244, 165, 132, 3));
+        CHECK(near(r.at(50, 50), 38, 179, 209, 3));  // the cyan member between them
+    }
+}
+
 TEST_CASE("render kernels: an opaque image row gives what the general row gives, on every CPU level") {
     // Random opaque samples, some pixels outside the image, every fraction; the result must match the portable
     // general path byte for byte on each build this CPU runs.

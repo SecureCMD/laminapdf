@@ -4434,7 +4434,7 @@ private:
         // Inside a knockout group, this group's backdrop is that group's initial backdrop (11.4.6).
         const uint32_t* kb0 = backdrop && knocking() ? grp_->b0 : nullptr;
         // ... and its shape is kept apart from its opacity: the shape says how much of earlier members it replaces.
-        const bool shaped = knocking() && grp_->q > 0.f;
+        const bool shaped = knocking() && gi.alpha > 0.f;
         uint32_t* L = beginLayer(x0, y0, x1, y1);
         GroupCtx g;
         if (backdrop || gi.knockout || shaped) {
@@ -4484,7 +4484,7 @@ private:
         const float galpha = elementAlpha(gi.alpha);
         // In a knockout group this group is one element: it composites with the knockout group's initial backdrop
         // (11.4.6) at its opacity, and replaces what earlier members drew in proportion to its shape.
-        const bool knock = shaped && knocking() && grp_->q > 0.f;
+        const bool knock = shaped && grp_->q > 0.f;
         for (int y = y0; y < y1; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;

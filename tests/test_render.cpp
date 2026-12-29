@@ -3829,6 +3829,17 @@ TEST_CASE("render: a group inside a knockout group composites with that group's 
     CHECK(near(draw("", "/ca 0.45").at(50, 50), 244, 165, 132, 3));
     CHECK(near(draw("/I true", "/ca 0.45").at(50, 50), 244, 165, 132, 3));
     CHECK(near(draw("", "/BM /Multiply").at(50, 50), 230, 87, 46, 3));  // yellow times purple
+    // The same after a member at opacity 0, which knocks out the cyan: the inner group still composites with yellow.
+    Rendered z = render(onePage(
+        "1 0.85 0.2 rg 0 0 100 100 re f /Outer Do", "/XObject << /Outer 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> "
+                   "/Resources << /XObject << /Inner 6 0 R >> /ExtGState << /Z << /ca 0 >> >> >>",
+                   "0.15 0.7 0.82 rg 0 0 100 100 re f q /Z gs 0 0 0 rg 0 0 100 50 re f Q /Inner Do"),
+         streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> "
+                   "/Resources << /ExtGState << /H << /ca 0.45 >> >> >>",
+                   "/H gs 0.9 0.4 0.9 rg 0 0 100 100 re f")}));
+    CHECK(near(z.at(50, 25), 244, 165, 132, 3));
+    CHECK(near(z.at(50, 75), 244, 165, 132, 3));
 }
 
 TEST_CASE("render kernels: an opaque image row gives what the general row gives, on every CPU level") {

@@ -2159,7 +2159,7 @@ TEST_CASE("c api: signature containers: objects, signatures, manifests, referenc
     w3.add("META-INF/evidencerecord001.ers", std::string("\x30\x00", 2), false);
     w3.add("plain-X.txt", "x", false);
     std::string er = w3.finish();
-    for (size_t at = er.find("plain-X"); at != std::string::npos; at = er.find("plain-X", at + 1)) er[at + 6] = char(0x84);
+    for (size_t at = er.find("plain-X"); at != std::string::npos; at = er.find("plain-X", at + 1)) er[at + 6] = '\x84';
     a = nullptr;
     REQUIRE(lp_asic_open_memory(ctx, er.data(), er.size(), "records.asice", &a) == LP_OK);
     REQUIRE(lp_asic_signature_count(a) == 1 && lp_asic_manifest_count(a) == 1 && lp_asic_object_count(a) == 2);

@@ -324,8 +324,8 @@ TEST_CASE("zip: names in code page 437 or UTF-8, and every byte belongs to an en
     for (const char* sig : {"PK\3\4", "PK\1\2"}) {
         const size_t r = record(z, sig);
         const size_t name = r + (sig[2] == 3 ? 30 : 46);
-        z[name + 1] = char(0x82);
-        z[name + 4] = char(0xe1);
+        z[name + 1] = '\x82';
+        z[name + 4] = '\xe1';
     }
     REQUIRE(zip::read(u8(z), z.size(), a, error));
     CHECK(a.entries[0].name == "x\xc3\xa9x-\xc3\x9f.txt" && zip::validUtf8(a.entries[0].name));

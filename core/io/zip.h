@@ -21,7 +21,7 @@ struct Limits {
 };
 
 struct Entry {
-    std::string name;
+    std::string name;       // UTF-8: as stored when flagged so, else decoded from code page 437
     uint16_t method = 0;    // 0 stored, 8 deflated
     uint16_t flags = 0;     // general purpose bits as in the central directory
     uint16_t dosTime = 0, dosDate = 0;
@@ -29,6 +29,7 @@ struct Entry {
     uint64_t compressedSize = 0, size = 0;
     uint64_t headerOffset = 0;  // the local header
     uint64_t dataOffset = 0;    // the entry's stored bytes
+    uint64_t endOffset = 0;     // past its stored bytes and data descriptor
     uint16_t localExtraLength = 0;
     bool directory() const { return !name.empty() && name.back() == '/'; }
 };
@@ -44,8 +45,15 @@ struct Archive {
 
 // Reads the central directory of 'data' and checks every entry against its local header: names that are
 // relative paths without "." or ".." segments, backslashes or drive letters; no duplicates; sizes within the
-// limits and the data; entries that do not overlap. False, with 'error' set, when any check fails.
+// limits and the data. The entries, in the order of their local headers, must fill the archive from its first
+// byte to the central directory without gaps or overlaps, the central directory must run to its end record,
+// and the archive comment must hold no ZIP record signature. False, with 'error' set, when any check fails.
 bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, const Limits& limits = {});
+
+// Whether 's' is well-formed UTF-8 (no overlong forms, surrogates or code points past U+10FFFF).
+bool validUtf8(std::string_view s);
+// 's' with each byte that does not belong to a well-formed UTF-8 sequence replaced by U+FFFD.
+std::string repairUtf8(std::string_view s);
 
 // An entry's bytes, inflated and checked against its size and CRC-32. False, with 'error' set, otherwise.
 bool extract(const uint8_t* data, size_t size, const Entry& e, std::string& out, std::string& error);

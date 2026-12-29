@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Associated Signature Containers (ETSI EN 319 162-1): ASiC-S and ASiC-E read from a ZIP archive, their data
-// objects, manifests and signatures, and the checks of each CAdES signature and time-stamp token over what it
-// signs. XAdES signatures are listed, not checked.
+// objects, manifests and signatures, and the checks of each CAdES signature, counter-signature and time-stamp
+// token over what it signs. XAdES signatures and evidence records are listed, not checked.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -17,11 +17,12 @@ namespace leyenda::asic {
 
 inline constexpr std::string_view kMimeAsicE = "application/vnd.etsi.asic-e+zip";
 inline constexpr std::string_view kMimeAsicS = "application/vnd.etsi.asic-s+zip";
+inline constexpr std::string_view kMimeBdocPrefix = "application/vnd.bdoc-";  // legacy BDOC: ASiC-E with XAdES
 inline constexpr std::string_view kManifestNs = "http://uri.etsi.org/02918/v1.2.1#";
 inline constexpr std::string_view kXmlDsigNs = "http://www.w3.org/2000/09/xmldsig#";
 
 enum class Kind : uint8_t { Simple, Extended };  // ASiC-S, ASiC-E
-enum class Format : uint8_t { Cades, Timestamp, Xades };
+enum class Format : uint8_t { Cades, Timestamp, Xades, EvidenceRecord };
 enum class Level : uint8_t { None, BaselineB, BaselineT, BaselineLT, BaselineLTA };
 using cms::Verdict;
 
@@ -46,9 +47,10 @@ struct Reference {
 };
 
 struct Manifest {
-    std::string name;      // META-INF/ASiCManifest*.xml or META-INF/ASiCArchiveManifest*.xml
+    std::string name;      // META-INF/ASiCManifest*.xml, ASiCArchiveManifest*.xml or ASiCEvidenceRecordManifest*.xml
     bool archive = false;
-    std::string sigReference;  // the entry name of the signature or time-stamp that signs it
+    bool evidenceRecord = false;
+    std::string sigReference;  // the entry name of the signature, time-stamp or evidence record over it
     std::string sigMimeType;
     std::vector<Reference> refs;
     Verdict references = Verdict::Unchecked;  // every reference names an entry with the digest given
@@ -60,7 +62,8 @@ struct Signature {
     std::string name;      // its entry
     Format format = Format::Cades;
     int manifest = -1;     // the manifest it signs (ASiC-E); -1 when none
-    std::vector<int> covers;  // data objects
+    int counterSignatureOf = -1;  // a counter-signature: the signature whose value it signs; -1 otherwise
+    std::vector<int> covers;  // data objects; none for a counter-signature
     std::vector<der::Bytes> certificates;  // as embedded, the signer's first when it is known
     std::string signer;    // the signer's common name, else its subject
     int64_t signingTime = 0;  // the signing-time attribute, or a time-stamp token's time
@@ -79,7 +82,7 @@ struct Signature {
 
 struct Container {
     Kind kind = Kind::Extended;
-    std::string mimeType;  // the mimetype entry's contents; "" without one
+    std::string mimeType;  // the mimetype entry's contents, without trailing white space; "" without one
     zip::Archive archive;
     std::vector<std::string> data;  // each entry's bytes
     std::vector<DataObject> objects;
@@ -91,7 +94,9 @@ struct Container {
 
 // Reads a container and checks its signatures. 'nameHint' (a file name, may be empty) tells ASiC-S from ASiC-E
 // by its extension when there is no mimetype entry and the content does not. False, with 'error' set, when
-// the data is not a ZIP archive the limits accept, an entry cannot be read, or it is not an ASiC container.
+// the data is not a ZIP archive the limits accept, an entry cannot be read, or it is not an ASiC container:
+// neither its mimetype, nor the files in META-INF, nor the extension of 'nameHint' say it is. Every string
+// of the result is valid UTF-8.
 bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
           const zip::Limits& limits = {});
 

@@ -251,7 +251,28 @@ SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const uint8_t
     return checkSigner(sd, s, [content, n](crypto::Hash::Algorithm a) { return digest(a, content, n); });
 }
 
+namespace {
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter);
+}  // namespace
+
 SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf) {
+    return check(sd, s, digestOf, false);
+}
+
+SignerCheck checkCounterSigner(const SignedData& sd, const SignerInfo& s, const SignerInfo& parent) {
+    const Bytes& value = parent.signature;
+    return check(sd, s, [&value](crypto::Hash::Algorithm a) { return digest(a, value.data(), value.size()); }, true);
+}
+
+bool parseSignerInfo(const uint8_t* p, size_t n, SignerInfo& out) {
+    Tlv t;
+    out = SignerInfo();
+    return der::read(p, p + n, t) && t.tag == der::kSequence && readSignerInfo(t, out);
+}
+
+namespace {
+
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter) {
     SignerCheck c;
     auto note = [&c](const char* what) {
         if (!c.problem.empty()) c.problem += "; ";
@@ -277,7 +298,10 @@ SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const Content
         } else {
             c.digest = Verdict::Passed;
         }
-        if (c.digest == Verdict::Passed && s.contentType() != sd.contentType) {
+        if (counter && s.signedAttr(oid::kContentType)) {
+            c.digest = Verdict::Failed;
+            note("a counter-signature has a content-type attribute");
+        } else if (!counter && c.digest == Verdict::Passed && s.contentType() != sd.contentType) {
             c.digest = Verdict::Failed;
             note("the content-type attribute differs from the content type");
         }
@@ -318,6 +342,8 @@ SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const Content
     }
     return c;
 }
+
+}  // namespace
 
 Bytes signedAttributes(const SignedAttributesInput& in) {
     auto cert = x509::parseCertificate(in.signerCertificate.data(), in.signerCertificate.size());

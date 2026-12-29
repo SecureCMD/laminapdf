@@ -166,6 +166,9 @@ const asic::Signature* signatureNamed(const asic::Container& c, const std::strin
 
 bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
 
+// The SHA-256 of kAsicNotes, base64.
+constexpr const char* kAsicNotesSha256 = "cOW+nmks8/ahU91HiZ/id3M+z44Cyo6e4KHx0pykz6k=";
+
 }  // namespace
 
 TEST_CASE("zip: written and read back; stored mimetype first, other entries deflated, entries copied") {
@@ -296,6 +299,88 @@ TEST_CASE("zip: unsafe names, duplicates, encryption, bombs, damage and limits a
     }
 }
 
+// 'z' with 'n' bytes put before 'at' (an offset before the central directory), and the offsets of the central
+// directory and of the local headers from 'at' on moved to match.
+std::string insertBytes(std::string z, size_t at, const std::string& bytes) {
+    const size_t end = z.rfind("PK\5\6");
+    const uint32_t cd = uint32_t(uint8_t(z[end + 16])) | uint32_t(uint8_t(z[end + 17])) << 8 |
+                        uint32_t(uint8_t(z[end + 18])) << 16 | uint32_t(uint8_t(z[end + 19])) << 24;
+    const auto u32at = [&](size_t k) {
+        return uint32_t(uint8_t(z[k])) | uint32_t(uint8_t(z[k + 1])) << 8 | uint32_t(uint8_t(z[k + 2])) << 16 |
+               uint32_t(uint8_t(z[k + 3])) << 24;
+    };
+    for (size_t c = z.find("PK\1\2", cd); c != std::string::npos && c < end; c = z.find("PK\1\2", c + 4))
+        if (u32at(c + 42) >= at) put32(z, c + 42, uint32_t(u32at(c + 42) + bytes.size()));
+    put32(z, end + 16, uint32_t(cd + bytes.size()));
+    z.insert(at, bytes);
+    return z;
+}
+
+TEST_CASE("zip: names in code page 437 or UTF-8, and every byte belongs to an entry both views agree on") {
+    std::string error;
+    zip::Archive a;
+    // a name without the UTF-8 flag is code page 437: 0x82 is e acute, 0xe1 sharp s
+    std::string z = container("", {{"xAx-B.txt", "abc", false}});
+    for (const char* sig : {"PK\3\4", "PK\1\2"}) {
+        const size_t r = record(z, sig);
+        const size_t name = r + (sig[2] == 3 ? 30 : 46);
+        z[name + 1] = char(0x82);
+        z[name + 4] = char(0xe1);
+    }
+    REQUIRE(zip::read(u8(z), z.size(), a, error));
+    CHECK(a.entries[0].name == "x\xc3\xa9x-\xc3\x9f.txt" && zip::validUtf8(a.entries[0].name));
+    // flagged UTF-8 but not UTF-8; the flag in one header only
+    std::string flagged = z;
+    flagged[record(flagged, "PK\3\4") + 7] |= 0x08;
+    flagged[record(flagged, "PK\1\2") + 9] |= 0x08;
+    CHECK(!readsAs(flagged, error) && has(error, "not valid UTF-8"));
+    std::string one = container("", {{"\xc3\xa9t\xc3\xa9.txt", "abc", false}});
+    REQUIRE(readsAs(one, error));
+    one[record(one, "PK\3\4") + 7] &= ~0x08;
+    CHECK(!readsAs(one, error) && has(error, "disagrees"));
+    CHECK(zip::repairUtf8("a\xff" "b\xc3") == "a\xef\xbf\xbd" "b\xef\xbf\xbd" && zip::validUtf8("\xf0\x9f\x98\x80"));
+    CHECK(!zip::validUtf8("\xc0\xaf") && !zip::validUtf8("\xed\xa0\x80") && !zip::validUtf8("\xf4\x90\x80\x80"));
+
+    const std::string good = container("", {{"a.txt", "first", false}, {"b.txt", "second", false}});
+    REQUIRE(readsAs(good, error));
+    const size_t second = record(good, "PK\3\4", 1), cd = record(good, "PK\1\2");
+    // bytes before the first entry, between two entries, before the central directory
+    CHECK(!readsAs(insertBytes(good, 0, "JUNK"), error) && has(error, "outside its entries"));
+    CHECK(!readsAs(insertBytes(good, second, "JUNK"), error) && has(error, "outside its entries"));
+    CHECK(!readsAs(insertBytes(good, cd, "JUNK"), error) && has(error, "outside its entries"));
+    // a local entry the central directory does not list, between two entries
+    const std::string hidden = container("", {{"evil.txt", "hidden", false}});
+    CHECK(!readsAs(insertBytes(good, second, hidden.substr(0, record(hidden, "PK\1\2"))), error) &&
+          has(error, "outside its entries"));
+    // the same with a name the archive already has
+    const std::string twin = container("", {{"b.txt", "forged", false}});
+    CHECK(!readsAs(insertBytes(good, second, twin.substr(0, record(twin, "PK\1\2"))), error));
+    // a whole archive before another, with or without the offsets moved
+    CHECK(!readsAs(hidden + good, error));
+    CHECK(!readsAs(insertBytes(good, 0, hidden), error) && has(error, "outside its entries"));
+    // an end of central directory record in the archive comment
+    std::string commented = good;
+    const std::string comment = "note PK\5\6 inside";
+    put16(commented, commented.size() - 2, uint16_t(comment.size()));
+    CHECK(!readsAs(commented + comment, error) && has(error, "comment"));
+    put16(commented, commented.size() - 2, 4);
+    CHECK(readsAs(commented + "note", error));
+    // bytes in the central directory after its entries
+    std::string longer = good;
+    const size_t end = longer.rfind("PK\5\6");
+    longer.insert(end, 4, '\0');
+    put32(longer, end + 4 + 12, uint32_t(end + 4 - cd));
+    CHECK(!readsAs(longer, error) && has(error, "past its entries"));
+    // a data descriptor with sizes other than the central directory's; a ZIP64 record of another length
+    std::string h = handZip("x.txt", "hand written", true, false);
+    h[30 + 5 + 12 + 8] ^= 1;
+    CHECK(!readsAs(h, error) && has(error, "descriptor"));
+    h = handZip("x.txt", "hand written", false, true);
+    const size_t rec = h.rfind("PK\6\6");
+    put32(h, rec + 4, 52);
+    CHECK(!readsAs(h, error) && has(error, "ZIP64"));
+}
+
 TEST_CASE("asic: an ASiC-S container with a CAdES signature, its data object changed, and a time-stamp token") {
     const std::string content = str(kPkiContent);
     const std::string z = container(std::string(asic::kMimeAsicS),
@@ -389,6 +474,110 @@ TEST_CASE("asic: an ASiC-E container with parallel signatures over two manifests
     CHECK(c.kind == asic::Kind::Extended && c.mimeType.empty() && c.signatures.size() == 4);
 }
 
+TEST_CASE("asic: counter-signatures, evidence records, legacy BDOC and containers without signatures") {
+    asic::Container c;
+    std::string error;
+    const der::Bytes counter(std::begin(kAsicCounterSignature1), std::end(kAsicCounterSignature1));
+    auto withCounter = [&](const der::Bytes& value, size_t file) {
+        std::vector<File> files = asicEFiles();
+        const cms::Attribute a{std::string(cms::oid::kCounterSignature), {value}};
+        const der::Bytes d = cms::addUnsignedAttribute(u8(files[file].bytes), files[file].bytes.size(), a);
+        files[file].bytes.assign(d.begin(), d.end());
+        return container(std::string(asic::kMimeAsicE), files);
+    };
+
+    // a counter-signature over the first signature's value: checked over that value, covering no data object
+    std::string z = withCounter(counter, 3);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    REQUIRE(c.signatures.size() == 5);
+    CHECK(c.signatures[0].name == "META-INF/signature001.p7s" && c.signatures[0].counterSignatureOf == -1);
+    const asic::Signature& cs = c.signatures[1];
+    CHECK(cs.name == "META-INF/signature001.p7s" && cs.counterSignatureOf == 0 && cs.covers.empty());
+    CHECK_MSG(cs.digest == asic::Verdict::Passed && cs.value == asic::Verdict::Passed &&
+                  cs.signingCertificate == asic::Verdict::Passed && cs.problem.empty(),
+              cs.problem);
+    CHECK(cs.level == asic::Level::BaselineB && cs.signer == "LeyendaPDF Container Signer One" && cs.hasSigningTime);
+    CHECK(c.signatures[0].digest == asic::Verdict::Passed && c.signatures[0].value == asic::Verdict::Passed);
+    CHECK(c.objects[0].signatures == 4 && c.problem.empty());
+    // its value changed; the same counter-signature on the second signature, whose value it did not sign
+    der::Bytes broken = counter;
+    broken[broken.size() - 5] ^= 1;
+    z = withCounter(broken, 3);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.signatures[1].counterSignatureOf == 0 && c.signatures[1].value == asic::Verdict::Failed);
+    CHECK(c.signatures[0].value == asic::Verdict::Passed);
+    z = withCounter(counter, 5);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    const asic::Signature* other = nullptr;
+    for (const asic::Signature& g : c.signatures)
+        if (g.counterSignatureOf >= 0) other = &g;
+    REQUIRE(other);
+    CHECK(c.signatures[size_t(other->counterSignatureOf)].name == "META-INF/signature002.p7s");
+    CHECK(other->digest == asic::Verdict::Failed && has(other->problem, "message digest"));
+    // not a SignerInfo
+    z = withCounter(der::Bytes{0x30, 0x03, 0x02, 0x01, 0x01}, 3);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.signatures.size() == 5 && has(c.signatures[1].problem, "cannot be read"));
+
+    // evidence records: listed with what their manifest covers, not checked; without a manifest in ASiC-S
+    const std::string content = str(kPkiContent);
+    const std::string erManifest =
+        "<?xml version=\"1.0\"?><ASiCManifest xmlns=\"http://uri.etsi.org/02918/v1.2.1#\">"
+        "<SigReference URI=\"META-INF/evidencerecord.ers\"/><DataObjectReference URI=\"notes.txt\">"
+        "<DigestMethod xmlns=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"
+        "<DigestValue xmlns=\"http://www.w3.org/2000/09/xmldsig#\">" +
+        std::string(kAsicNotesSha256) + "</DigestValue></DataObjectReference></ASiCManifest>";
+    std::vector<File> files = {{"document.pdf", str(kAsicPdf)}, {"notes.txt", str(kAsicNotes)},
+                               {"META-INF/ASiCEvidenceRecordManifest.xml", erManifest},
+                               {"META-INF/evidencerecord.ers", std::string("\x30\x03\x02\x01\x01", 5)}};
+    z = container("", files);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.kind == asic::Kind::Extended && c.manifests.size() == 1 && c.manifests[0].evidenceRecord);
+    CHECK_MSG(c.manifests[0].references == asic::Verdict::Passed && c.manifests[0].signature == 0, c.manifests[0].problem);
+    REQUIRE(c.signatures.size() == 1);
+    CHECK(c.signatures[0].format == asic::Format::EvidenceRecord && c.signatures[0].covers == std::vector<int>{1});
+    CHECK(c.signatures[0].references == asic::Verdict::Passed && has(c.signatures[0].problem, "not validated"));
+    CHECK(c.signatures[0].digest == asic::Verdict::Unchecked && has(c.problem, "document.pdf: not covered"));
+    z = container("", {{"content.txt", content}, {"META-INF/evidencerecord.xml", "<EvidenceRecord/>"}});
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.kind == asic::Kind::Simple && c.signatures.size() == 1 && c.signatures[0].covers == std::vector<int>{0});
+    CHECK(c.signatures[0].format == asic::Format::EvidenceRecord && c.problem.empty());
+
+    // legacy BDOC: ASiC-E with XAdES and an OpenDocument manifest
+    z = container("application/vnd.bdoc-1.0", {{"hello.pdf", str(kAsicPdf)},
+                                               {"META-INF/manifest.xml", "<manifest:manifest/>"},
+                                               {"META-INF/signatures0.xml", "<a/>"}});
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.kind == asic::Kind::Extended && has(c.problem, "legacy BDOC") && c.mainObject == 0);
+    CHECK(c.signatures.size() == 1 && c.signatures[0].format == asic::Format::Xades && c.objects.size() == 1);
+
+    // a manifest under another name with its references misplaced: opened, references noted as missing
+    const std::string misplaced =
+        "<?xml version=\"1.0\"?><asic:ASiCManifest xmlns:asic=\"http://uri.etsi.org/02918/v1.2.1#\">"
+        "<asic:SigReference URI=\"META-INF/signature.p7s\"><asic:DataObjectReference URI=\"content.txt\"/>"
+        "</asic:SigReference></asic:ASiCManifest>";
+    z = container("text/plain", {{"content.txt", content}, {"META-INF/signature.p7s", str(kPkiCmsCades)},
+                                 {"META-INF/ASiCManifestsignature.xml", misplaced}});
+    REQUIRE(asic::read(u8(z), z.size(), "x.asice", c, error));
+    CHECK(c.kind == asic::Kind::Extended && has(c.problem, "text/plain, not an ASiC type"));
+    CHECK(c.manifests.size() == 1 && c.manifests[0].refs.empty() && has(c.manifests[0].problem, "no DataObjectReference"));
+    CHECK(c.signatures.size() == 1 && c.signatures[0].covers.empty() && has(c.problem, "content.txt: not covered"));
+
+    // bytes that are not UTF-8: a manifest that is not well-formed, a mimetype repaired
+    std::string latin = erManifest;
+    latin.replace(latin.find("notes.txt"), 9, "n\xf6tes.txt");
+    files[2].bytes = latin;
+    z = container("", files);
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    REQUIRE(c.manifests.size() == 1);
+    CHECK(has(c.manifests[0].problem, "not well-formed") && zip::validUtf8(c.manifests[0].problem));
+    z = container("text/\xff", {{"content.txt", content}, {"META-INF/signature.p7s", str(kPkiCmsCades)}});
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.mimeType == "text/\xef\xbf\xbd" && has(c.problem, "text/\xef\xbf\xbd, not an ASiC type"));
+    z = container("text/\xff", {{"content.txt", content}});
+    CHECK(!asic::read(u8(z), z.size(), "", c, error) && zip::validUtf8(error) && has(error, "mimetype"));
+}
+
 TEST_CASE("asic: changed data objects fail the manifests' references; a changed manifest fails its digest") {
     asic::Container c;
     std::string error;
@@ -447,13 +636,21 @@ TEST_CASE("asic: mimetypes, containers without one, XAdES listed, and archives r
     const std::string content = str(kPkiContent);
     const File sig{"META-INF/signature.p7s", str(kPkiCmsCades)};
 
+    // another mimetype: a container when META-INF or the extension says so, with the mimetype noted
     std::string z = container("application/zip", {{"content.txt", content}, sig});
-    CHECK(!asic::read(u8(z), z.size(), "", c, error) && has(error, "mimetype"));
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));
+    CHECK(c.kind == asic::Kind::Simple && has(c.problem, "application/zip, not an ASiC type"));
+    CHECK(c.signatures.size() == 1 && c.signatures[0].digest == asic::Verdict::Passed);
+    z = container("application/zip", {{"content.txt", content}});
+    CHECK(!asic::read(u8(z), z.size(), "", c, error) && has(error, "mimetype is application/zip"));
     z = container("application/vnd.oasis.opendocument.text", {{"content.txt", content}, sig});
-    CHECK(!asic::read(u8(z), z.size(), "", c, error));
-    // no mimetype and no signatures: not a container
+    CHECK(!asic::read(u8(z), z.size(), "x.asics", c, error) && has(error, "mimetype"));
+    // no mimetype and no signatures: a container only by its extension
     z = container("", {{"content.txt", content}});
-    CHECK(!asic::read(u8(z), z.size(), "x.asics", c, error) && has(error, "not an ASiC"));
+    CHECK(!asic::read(u8(z), z.size(), "x.zip", c, error) && has(error, "not an ASiC"));
+    REQUIRE(asic::read(u8(z), z.size(), "x.sce", c, error));
+    CHECK(c.kind == asic::Kind::Extended && c.signatures.empty() && has(c.problem, "no signatures"));
+    CHECK(has(c.problem, "content.txt: not covered by any signature") && c.mainObject == 0);
     // no mimetype: ASiC-S by its signature file and single object
     z = container("", {{"content.txt", content}, sig});
     REQUIRE(asic::read(u8(z), z.size(), "", c, error));
@@ -473,7 +670,8 @@ TEST_CASE("asic: mimetypes, containers without one, XAdES listed, and archives r
         w.add(sig.name, sig.bytes, false);
         z = w.finish();
     }
-    CHECK(!asic::read(u8(z), z.size(), "", c, error));  // leading spaces: another mimetype
+    REQUIRE(asic::read(u8(z), z.size(), "", c, error));  // leading spaces: another mimetype
+    CHECK(has(c.problem, "not an ASiC type") && c.kind == asic::Kind::Simple);
     {
         zip::Writer w;
         w.add("content.txt", content, false);

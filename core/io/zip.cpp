@@ -80,6 +80,79 @@ bool zip64Extra(const uint8_t* p, size_t n, bool wantSize, bool wantCompressed, 
     return !wantSize && !wantCompressed && !wantOffset;
 }
 
+// Code page 437, bytes 0x80 to 0xff.
+constexpr char16_t kCp437[128] = {
+    0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7, 0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec,
+    0x00c4, 0x00c5, 0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9, 0x00ff, 0x00d6, 0x00dc, 0x00a2,
+    0x00a3, 0x00a5, 0x20a7, 0x0192, 0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba, 0x00bf, 0x2310,
+    0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb, 0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+    0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510, 0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c,
+    0x255e, 0x255f, 0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559,
+    0x2558, 0x2552, 0x2553, 0x256b, 0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580, 0x03b1, 0x00df,
+    0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4, 0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229,
+    0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248, 0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2,
+    0x25a0, 0x00a0,
+};
+
+void putUtf8(std::string& o, uint32_t c) {
+    if (c < 0x80) {
+        o += char(c);
+    } else if (c < 0x800) {
+        o += char(0xc0 | (c >> 6));
+        o += char(0x80 | (c & 0x3f));
+    } else if (c < 0x10000) {
+        o += char(0xe0 | (c >> 12));
+        o += char(0x80 | ((c >> 6) & 0x3f));
+        o += char(0x80 | (c & 0x3f));
+    } else {
+        o += char(0xf0 | (c >> 18));
+        o += char(0x80 | ((c >> 12) & 0x3f));
+        o += char(0x80 | ((c >> 6) & 0x3f));
+        o += char(0x80 | (c & 0x3f));
+    }
+}
+
+std::string fromCp437(std::string_view s) {
+    std::string o;
+    o.reserve(s.size() * 2);
+    for (const char ch : s) {
+        const auto b = static_cast<unsigned char>(ch);
+        putUtf8(o, b < 0x80 ? b : kCp437[b - 0x80]);
+    }
+    return o;
+}
+
+// The length of the well-formed UTF-8 sequence at s[i]; 0 when there is none.
+size_t utf8Length(std::string_view s, size_t i) {
+    const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const unsigned b = at(i);
+    if (b < 0x80) return 1;
+    size_t n;
+    unsigned lo = 0x80, hi = 0xbf;  // the allowed range of the second byte
+    if (b >= 0xc2 && b <= 0xdf) n = 2;
+    else if (b >= 0xe0 && b <= 0xef) {
+        n = 3;
+        if (b == 0xe0) lo = 0xa0;
+        if (b == 0xed) hi = 0x9f;
+    } else if (b >= 0xf0 && b <= 0xf4) {
+        n = 4;
+        if (b == 0xf0) lo = 0x90;
+        if (b == 0xf4) hi = 0x8f;
+    } else return 0;
+    if (s.size() - i < n || at(i + 1) < lo || at(i + 1) > hi) return 0;
+    for (size_t k = 2; k < n; ++k)
+        if (at(i + k) < 0x80 || at(i + k) > 0xbf) return 0;
+    return n;
+}
+
+// Whether a ZIP record signature ("PK" and a record type) occurs in 's'.
+bool holdsRecordSignature(std::string_view s) {
+    for (size_t i = 0; i + 4 <= s.size(); ++i)
+        if (s[i] == 'P' && s[i + 1] == 'K' && s[i + 2] >= 1 && s[i + 2] <= 8 && s[i + 3] >= 1 && s[i + 3] <= 8)
+            return true;
+    return false;
+}
+
 uint32_t crcOf(const uint8_t* p, size_t n) {
     uLong c = crc32(0L, Z_NULL, 0);
     while (n) {
@@ -92,6 +165,32 @@ uint32_t crcOf(const uint8_t* p, size_t n) {
 }
 
 }  // namespace
+
+bool validUtf8(std::string_view s) {
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = utf8Length(s, i);
+        if (!n) return false;
+        i += n;
+    }
+    return true;
+}
+
+std::string repairUtf8(std::string_view s) {
+    if (validUtf8(s)) return std::string(s);
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = utf8Length(s, i);
+        if (n) {
+            o.append(s.substr(i, n));
+            i += n;
+        } else {
+            putUtf8(o, 0xfffd);
+            ++i;
+        }
+    }
+    return o;
+}
 
 int Archive::find(std::string_view name) const {
     for (size_t i = 0; i < entries.size(); ++i)
@@ -116,6 +215,7 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
     if (u16(e + 4) != 0 || u16(e + 6) != 0 || u16(e + 8) != u16(e + 10))
         return bad(error, "ZIP archives over several disks are not supported");
     out.comment.assign(reinterpret_cast<const char*>(e + 22), u16(e + 20));
+    if (holdsRecordSignature(out.comment)) return bad(error, "the ZIP archive comment holds a ZIP record");
     uint64_t cdLimit = end;  // the central directory ends before this
     if (count == k16 || cdSize == k32 || cdOffset == k32) {
         if (end < kLocator64Size || u32(e - kLocator64Size) != kLocator64Sig)
@@ -126,6 +226,8 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
         if (!within(rec, kEnd64Size, end - kLocator64Size) || u32(data + rec) != kEnd64Sig)
             return bad(error, "damaged ZIP64 end of central directory");
         const uint8_t* r = data + rec;
+        if (u64(r + 4) > end || rec + 12 + u64(r + 4) != end - kLocator64Size)
+            return bad(error, "damaged ZIP64 end of central directory");
         if (u32(r + 16) != 0 || u32(r + 20) != 0 || u64(r + 24) != u64(r + 32))
             return bad(error, "ZIP archives over several disks are not supported");
         count = u64(r + 32);
@@ -161,7 +263,13 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
         x.headerOffset = u32(c + 42);
         if (u16(c + 34) != 0 && u16(c + 34) != k16) return bad(error, "ZIP archives over several disks are not supported");
         if (nameLen > limits.maxNameLength) return bad(error, "a ZIP entry name is too long");
-        x.name.assign(reinterpret_cast<const char*>(c + kCentralSize), nameLen);
+        const std::string_view rawName(reinterpret_cast<const char*>(c + kCentralSize), nameLen);
+        if (x.flags & kFlagUtf8) {
+            if (!validUtf8(rawName)) return bad(error, "a ZIP entry name is not valid UTF-8");
+            x.name.assign(rawName);
+        } else {
+            x.name = fromCp437(rawName);
+        }
         const bool wantSize = x.size == k32, wantCompressed = x.compressedSize == k32, wantOffset = x.headerOffset == k32;
         if ((wantSize || wantCompressed || wantOffset) &&
             !zip64Extra(c + kCentralSize + nameLen, extraLen, wantSize, wantCompressed, wantOffset, x.size,
@@ -170,7 +278,6 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
         if (x.flags & (kFlagEncrypted | kFlagStrongEncryption)) return bad(error, "encrypted ZIP entries are not supported");
         if (x.method != 0 && x.method != 8) return bad(error, "a ZIP entry uses a compression method not supported");
         if (!safeName(x.name)) return bad(error, "a ZIP entry name is not a safe relative path");
-        if (!names.insert(x.name).second) return bad(error, "two ZIP entries have the same name");
         if (x.directory() && x.size != 0) return bad(error, "a ZIP directory entry has data");
         if (x.method == 0 && x.size != x.compressedSize) return bad(error, "a stored ZIP entry's sizes disagree");
         if (x.size > limits.maxEntrySize) return bad(error, "a ZIP entry is too large");
@@ -185,10 +292,10 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
         const uint16_t lflags = u16(l + 6), lmethod = u16(l + 8), lnameLen = u16(l + 26), lextraLen = u16(l + 28);
         if (!within(x.headerOffset + kLocalSize, uint64_t(lnameLen) + lextraLen, cdOffset))
             return bad(error, "a ZIP entry's local header is damaged");
-        if (lnameLen != nameLen || std::memcmp(l + kLocalSize, x.name.data(), nameLen) != 0)
+        if (lnameLen != nameLen || std::memcmp(l + kLocalSize, rawName.data(), nameLen) != 0)
             return bad(error, "a ZIP entry's local header names another entry");
-        if (lmethod != x.method || (lflags & (kFlagEncrypted | kFlagDescriptor | kFlagStrongEncryption)) !=
-                                       (x.flags & (kFlagEncrypted | kFlagDescriptor | kFlagStrongEncryption)))
+        constexpr uint16_t kSame = kFlagEncrypted | kFlagDescriptor | kFlagStrongEncryption | kFlagUtf8;
+        if (lmethod != x.method || (lflags & kSame) != (x.flags & kSame))
             return bad(error, "a ZIP entry's local header disagrees with the central directory");
         if (!(x.flags & kFlagDescriptor)) {
             uint64_t lsize = u32(l + 22), lcomp = u32(l + 18), unused = 0;
@@ -201,25 +308,42 @@ bool read(const uint8_t* data, size_t size, Archive& out, std::string& error, co
         x.localExtraLength = lextraLen;
         x.dataOffset = x.headerOffset + kLocalSize + lnameLen + lextraLen;
         if (!within(x.dataOffset, x.compressedSize, cdOffset)) return bad(error, "a ZIP entry's data runs past the archive");
+        x.endOffset = x.dataOffset + x.compressedSize;
         if (x.flags & kFlagDescriptor) {
-            // the data descriptor, with or without its signature: its CRC must be the central directory's
-            uint64_t d = x.dataOffset + x.compressedSize;
-            if (within(d, 4, cdOffset) && u32(data + d) == kDescriptorSig) d += 4;
-            if (!within(d, 4, cdOffset) || u32(data + d) != x.crc)
-                return bad(error, "a ZIP entry's data descriptor disagrees with the central directory");
+            // the data descriptor, with or without its signature, with 4- or 8-byte sizes: its CRC and sizes
+            // must be the central directory's
+            const uint64_t d = x.endOffset;
+            uint64_t found = 0;
+            for (const bool sig : {true, false})
+                for (const bool wide : {false, true}) {
+                    const uint64_t q = d + (sig ? 4 : 0), len = wide ? 20 : 12;
+                    if (found || !within(q, len, cdOffset) || (sig && u32(data + d) != kDescriptorSig)) continue;
+                    const uint8_t* dd = data + q;
+                    const uint64_t comp = wide ? u64(dd + 4) : u32(dd + 4), full = wide ? u64(dd + 12) : u32(dd + 8);
+                    if (u32(dd) == x.crc && comp == x.compressedSize && full == x.size) found = q + len;
+                }
+            if (!found) return bad(error, "a ZIP entry's data descriptor disagrees with the central directory");
+            x.endOffset = found;
         }
+        if (!names.insert(x.name).second) return bad(error, "two ZIP entries have the same name");
         out.entries.push_back(std::move(x));
         at = next;
     }
-    // entries must not share bytes: each one's data ends before the next local header
+    if (at != cdOffset + cdSize) return bad(error, "the ZIP central directory holds bytes past its entries");
+    // the entries in the order of their local headers fill the archive up to the central directory: no bytes
+    // before the first, between two or after the last
     std::vector<const Entry*> byOffset;
     byOffset.reserve(out.entries.size());
     for (const Entry& x : out.entries) byOffset.push_back(&x);
     std::sort(byOffset.begin(), byOffset.end(),
               [](const Entry* a, const Entry* b) { return a->headerOffset < b->headerOffset; });
-    for (size_t i = 1; i < byOffset.size(); ++i)
-        if (byOffset[i - 1]->dataOffset + byOffset[i - 1]->compressedSize > byOffset[i]->headerOffset)
-            return bad(error, "ZIP entries overlap");
+    uint64_t expected = 0;
+    for (const Entry* x : byOffset) {
+        if (x->headerOffset < expected) return bad(error, "ZIP entries overlap");
+        if (x->headerOffset > expected) return bad(error, "the ZIP archive holds bytes outside its entries");
+        expected = x->endOffset;
+    }
+    if (expected != cdOffset) return bad(error, "the ZIP archive holds bytes outside its entries");
     return true;
 }
 

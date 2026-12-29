@@ -16,7 +16,8 @@ namespace leyenda::asic {
 namespace {
 
 constexpr std::string_view kMetaInf = "META-INF/";
-constexpr size_t kMaxSigners = 16;        // per CMS signature file
+constexpr size_t kMaxSigners = 16;        // per CMS signature file, counter-signatures included
+constexpr int kMaxCounterDepth = 4;       // counter-signatures of counter-signatures
 constexpr size_t kMaxCertificates = 64;   // per signature
 constexpr size_t kMaxXmlSignatures = 64;  // per XAdES file
 constexpr size_t kMaxReferences = 4096;   // per manifest
@@ -208,11 +209,14 @@ struct Work {
 
 // ---- manifests -------------------------------------------------------------------------------------------
 
-void readManifest(Work& w, size_t entry, bool archive) {
+enum class ManifestKind { Plain, Archive, EvidenceRecord };
+
+void readManifest(Work& w, size_t entry, ManifestKind kind) {
     Container& c = w.c;
     Manifest m;
     m.name = c.archive.entries[entry].name;
-    m.archive = archive;
+    m.archive = kind == ManifestKind::Archive;
+    m.evidenceRecord = kind == ManifestKind::EvidenceRecord;
     XmlNode root;
     std::string err;
     const std::string& text = c.data[entry];
@@ -322,6 +326,63 @@ Level levelOf(const cms::SignedData& sd, const cms::SignerInfo& si, bool archive
     return Level::BaselineLTA;
 }
 
+void timestampOf(const cms::SignerInfo& si, Signature& g) {
+    if (const cms::Attribute* ts = si.unsignedAttr(cms::oid::kSignatureTimeStamp); ts && !ts->values.empty()) {
+        g.timestamped = true;
+        const tsp::TokenCheck t =
+            tsp::checkToken(ts->values[0].data(), ts->values[0].size(), si.signature.data(), si.signature.size());
+        g.timestamp = t.overall();
+        g.timestampTime = t.time;
+        if (g.timestamp != Verdict::Passed)
+            note(g.problem, "signature time-stamp: " + (t.problem.empty() ? std::string("not checked") : t.problem));
+    }
+}
+
+void signerOf(const cms::SignedData& sd, const cms::SignerInfo& si, Signature& g) {
+    const auto cert = sd.signerCertificate(si);
+    if (cert) {
+        g.certificates.push_back(cert->encoding);
+        g.signer = subjectName(*cert);
+    }
+    for (const auto& x : sd.certificates)
+        if (x != cert && g.certificates.size() < kMaxCertificates) g.certificates.push_back(x->encoding);
+    g.hasSigningTime = si.signingTime(g.signingTime);
+    g.digestAlgorithm = hashName(si.digestAlgorithm.oid);
+}
+
+// The counter-signatures of signer 'parent' (signature 'parentIndex'), each checked over the parent's value.
+void readCounterSignatures(Container& c, const cms::SignedData& sd, const cms::SignerInfo& parent, int parentIndex,
+                           const std::string& name, size_t& signers, int depth) {
+    const cms::Attribute* a = parent.unsignedAttr(cms::oid::kCounterSignature);
+    if (!a) return;
+    for (const der::Bytes& v : a->values) {
+        if (signers >= kMaxSigners) return;
+        ++signers;
+        Signature g;
+        g.name = name;
+        g.format = Format::Cades;
+        g.counterSignatureOf = parentIndex;
+        cms::SignerInfo si;
+        if (!cms::parseSignerInfo(v.data(), v.size(), si)) {
+            g.digest = g.value = Verdict::Failed;
+            g.problem = "a counter-signature cannot be read";
+            c.signatures.push_back(std::move(g));
+            continue;
+        }
+        signerOf(sd, si, g);
+        const cms::SignerCheck r = cms::checkCounterSigner(sd, si, parent);
+        g.digest = r.digest;
+        g.value = r.value;
+        g.signingCertificate = r.signingCertificate;
+        if (!r.problem.empty()) note(g.problem, r.problem);
+        timestampOf(si, g);
+        g.level = levelOf(sd, si, false);
+        const int index = int(c.signatures.size());
+        c.signatures.push_back(std::move(g));
+        if (depth < kMaxCounterDepth) readCounterSignatures(c, sd, si, index, name, signers, depth + 1);
+    }
+}
+
 void readCades(Work& w, size_t entry, const Signed& s, bool archived) {
     Container& c = w.c;
     const std::string& file = c.data[entry];
@@ -339,18 +400,12 @@ void readCades(Work& w, size_t entry, const Signed& s, bool archived) {
         c.signatures.push_back(std::move(base));
         return;
     }
-    for (size_t k = 0; k < sd.signers.size() && k < kMaxSigners; ++k) {
+    size_t signers = 0;
+    for (size_t k = 0; k < sd.signers.size() && signers < kMaxSigners; ++k) {
+        ++signers;
         const cms::SignerInfo& si = sd.signers[k];
         Signature g = base;
-        const auto cert = sd.signerCertificate(si);
-        if (cert) {
-            g.certificates.push_back(cert->encoding);
-            g.signer = subjectName(*cert);
-        }
-        for (const auto& x : sd.certificates)
-            if (x != cert && g.certificates.size() < kMaxCertificates) g.certificates.push_back(x->encoding);
-        g.hasSigningTime = si.signingTime(g.signingTime);
-        g.digestAlgorithm = hashName(si.digestAlgorithm.oid);
+        signerOf(sd, si, g);
         if (s.content >= 0) {
             const cms::SignerCheck r = cms::checkSigner(sd, si, w.digestFunction(size_t(s.content)));
             g.digest = r.digest;
@@ -360,18 +415,12 @@ void readCades(Work& w, size_t entry, const Signed& s, bool archived) {
         } else {
             note(g.problem, c.kind == Kind::Extended ? "not referenced by any manifest" : "no data object to check against");
         }
-        if (const cms::Attribute* ts = si.unsignedAttr(cms::oid::kSignatureTimeStamp); ts && !ts->values.empty()) {
-            g.timestamped = true;
-            const tsp::TokenCheck t =
-                tsp::checkToken(ts->values[0].data(), ts->values[0].size(), si.signature.data(), si.signature.size());
-            g.timestamp = t.overall();
-            g.timestampTime = t.time;
-            if (g.timestamp != Verdict::Passed)
-                note(g.problem, "signature time-stamp: " + (t.problem.empty() ? std::string("not checked") : t.problem));
-        }
+        timestampOf(si, g);
         if (g.references == Verdict::Failed) note(g.problem, "the manifest's references do not all match");
         g.level = levelOf(sd, si, archived);
+        const int index = int(c.signatures.size());
         c.signatures.push_back(std::move(g));
+        readCounterSignatures(c, sd, si, index, base.name, signers, 1);
     }
 }
 
@@ -484,10 +533,47 @@ void readXades(Work& w, size_t entry) {
     }
 }
 
-}  // namespace
+void readEvidenceRecord(Work& w, size_t entry, const Signed& s) {
+    Container& c = w.c;
+    Signature g;
+    g.name = c.archive.entries[entry].name;
+    g.format = Format::EvidenceRecord;
+    g.manifest = s.manifest;
+    g.covers = s.covers;
+    if (s.manifest >= 0) g.references = c.manifests[size_t(s.manifest)].references;
+    g.problem = "evidence records are not validated";
+    if (g.references == Verdict::Failed) note(g.problem, "the manifest's references do not all match");
+    c.signatures.push_back(std::move(g));
+}
 
-bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
-          const zip::Limits& limits) {
+void repair(std::string& s) {
+    if (!zip::validUtf8(s)) s = zip::repairUtf8(s);
+}
+
+// Every string of the container made valid UTF-8 (entry names already are).
+void repairStrings(Container& c) {
+    repair(c.mimeType);
+    repair(c.problem);
+    for (DataObject& o : c.objects) repair(o.mimeType);
+    for (Manifest& m : c.manifests) {
+        repair(m.sigReference);
+        repair(m.sigMimeType);
+        repair(m.problem);
+        for (Reference& r : m.refs) {
+            repair(r.uri);
+            repair(r.name);
+            repair(r.mimeType);
+            repair(r.digestMethod);
+        }
+    }
+    for (Signature& g : c.signatures) {
+        repair(g.signer);
+        repair(g.problem);
+    }
+}
+
+bool readContainer(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
+                   const zip::Limits& limits) {
     out = Container();
     Container& c = out;
     if (!zip::read(data, size, c.archive, error, limits)) return false;
@@ -504,11 +590,7 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
     if (mt >= 0) {
         std::string_view t = c.data[size_t(mt)];
         while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.remove_suffix(1);
-        c.mimeType = std::string(t);
-        if (t != kMimeAsicE && t != kMimeAsicS) {
-            error = "not an ASiC container: mimetype is " + std::string(t.substr(0, 80));
-            return false;
-        }
+        c.mimeType = std::string(t.substr(0, 256));
         if (t.size() != c.data[size_t(mt)].size()) note(c.problem, "the mimetype entry ends with white space");
         bool first = true;
         for (const zip::Entry& e : entries)
@@ -522,13 +604,16 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
     Work w(c);
     w.objectOf.assign(entries.size(), -1);
     for (size_t i = 0; i < entries.size(); ++i) w.byName.emplace(entries[i].name, int(i));
-    std::vector<size_t> manifests, archiveManifests, cades, tokens, xades;
+    std::vector<size_t> manifests, archiveManifests, evidenceManifests, cades, tokens, xades, records;
     for (size_t i = 0; i < entries.size(); ++i) {
         const std::string& n = entries[i].name;
         if (entries[i].directory() || int(i) == mt) continue;
         if (startsWith(n, kMetaInf)) {
             if (metaFile(n, "ASiCArchiveManifest", ".xml")) archiveManifests.push_back(i);
+            else if (metaFile(n, "ASiCEvidenceRecordManifest", ".xml")) evidenceManifests.push_back(i);
             else if (metaFile(n, "ASiCManifest", ".xml")) manifests.push_back(i);
+            else if (metaFileWith(n, "evidencerecord", ".ers") || metaFileWith(n, "evidencerecord", ".xml"))
+                records.push_back(i);
             else if (metaFileWith(n, "signatures", ".xml")) xades.push_back(i);
             else if (metaFileWith(n, "signature", ".p7s")) cades.push_back(i);
             else if (metaFileWith(n, "timestamp", ".tst")) tokens.push_back(i);
@@ -543,20 +628,35 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
     }
 
     // ASiC-S or ASiC-E: the mimetype, else what META-INF holds, else the file name's extension
-    const bool anySignature = !cades.empty() || !tokens.empty() || !xades.empty();
+    const bool anySignature = !cades.empty() || !tokens.empty() || !xades.empty() || !records.empty();
+    const bool anyAsic = anySignature || !manifests.empty() || !archiveManifests.empty() || !evidenceManifests.empty();
     const std::string ext = lower(nameHint.substr(std::min(nameHint.size(), nameHint.rfind('.'))));
+    const bool simpleName = ext == ".asics" || ext == ".scs", extendedName = ext == ".asice" || ext == ".sce";
+    const bool bdoc = startsWith(c.mimeType, kMimeBdocPrefix) || (mt < 0 && ext == ".bdoc");
+    if (mt >= 0 && c.mimeType != kMimeAsicS && c.mimeType != kMimeAsicE) {
+        // documents of other formats that are ZIP files with a mimetype entry
+        const bool otherFormat = startsWith(c.mimeType, "application/vnd.oasis.opendocument.") ||
+                                 startsWith(c.mimeType, "application/epub+zip");
+        if (bdoc) {
+            note(c.problem, "a legacy BDOC container");
+        } else if (!otherFormat && (anyAsic || simpleName || extendedName)) {
+            note(c.problem, "the mimetype entry is " + c.mimeType.substr(0, 80) + ", not an ASiC type");
+        } else {
+            error = "not an ASiC container: mimetype is " + c.mimeType.substr(0, 80);
+            return false;
+        }
+    }
     if (c.mimeType == kMimeAsicS) {
         c.kind = Kind::Simple;
-    } else if (c.mimeType == kMimeAsicE) {
-        c.kind = Kind::Extended;
-    } else if (!manifests.empty()) {
+    } else if (c.mimeType == kMimeAsicE || bdoc || !manifests.empty()) {
         c.kind = Kind::Extended;
     } else if (w.find("META-INF/signature.p7s") >= 0 || w.find("META-INF/timestamp.tst") >= 0 ||
-               w.find("META-INF/signatures.xml") >= 0) {
-        c.kind = c.objects.size() == 1 || ext == ".asics" || ext == ".scs" ? Kind::Simple : Kind::Extended;
-    } else if (anySignature && (ext == ".asics" || ext == ".scs")) {
+               w.find("META-INF/signatures.xml") >= 0 || w.find("META-INF/evidencerecord.ers") >= 0 ||
+               w.find("META-INF/evidencerecord.xml") >= 0) {
+        c.kind = (c.objects.size() == 1 && !extendedName) || simpleName ? Kind::Simple : Kind::Extended;
+    } else if (simpleName) {
         c.kind = Kind::Simple;
-    } else if (anySignature && (ext == ".asice" || ext == ".sce")) {
+    } else if (extendedName || anyAsic) {
         c.kind = Kind::Extended;
     } else {
         error = "not an ASiC container: no mimetype entry and no signatures";
@@ -567,8 +667,9 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
     if (c.kind == Kind::Simple && !manifests.empty()) note(c.problem, "an ASiC-S container holds an ASiCManifest");
 
     // manifests, archive manifests after the others
-    for (size_t m : manifests) readManifest(w, m, false);
-    for (size_t m : archiveManifests) readManifest(w, m, true);
+    for (size_t m : manifests) readManifest(w, m, ManifestKind::Plain);
+    for (size_t m : evidenceManifests) readManifest(w, m, ManifestKind::EvidenceRecord);
+    for (size_t m : archiveManifests) readManifest(w, m, ManifestKind::Archive);
     for (const Manifest& m : c.manifests)
         for (const Reference& r : m.refs)
             if (r.object >= 0 && !r.mimeType.empty()) c.objects[size_t(r.object)].mimeType = r.mimeType;
@@ -578,11 +679,13 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
         if (e < 0 || !startsWith(m.sigReference, kMetaInf)) continue;
         const size_t i = size_t(e);
         if (std::find(cades.begin(), cades.end(), i) != cades.end() ||
-            std::find(tokens.begin(), tokens.end(), i) != tokens.end())
+            std::find(tokens.begin(), tokens.end(), i) != tokens.end() ||
+            std::find(records.begin(), records.end(), i) != records.end())
             continue;
         const std::string n = lower(m.sigReference);
         if (endsWith(n, ".p7s") || endsWith(n, ".p7m")) cades.push_back(i);
         else if (endsWith(n, ".tst") || endsWith(n, ".tsr")) tokens.push_back(i);
+        else if (endsWith(n, ".ers") || (m.evidenceRecord && endsWith(n, ".xml"))) records.push_back(i);
     }
 
     // what each signature file signs
@@ -612,7 +715,7 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
                     if (r.entry == int(entry)) return true;
         return false;
     };
-    if (cades.size() + tokens.size() + xades.size() > kMaxSignatureFiles)
+    if (cades.size() + tokens.size() + xades.size() + records.size() > kMaxSignatureFiles)
         note(c.problem, "too many signature files: the rest are not read");
     size_t files = 0;
     for (size_t e : cades)
@@ -621,6 +724,8 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
         if (files++ < kMaxSignatureFiles) readTimestamp(w, e, signedBy(e));
     for (size_t e : xades)
         if (files++ < kMaxSignatureFiles) readXades(w, e);
+    for (size_t e : records)
+        if (files++ < kMaxSignatureFiles) readEvidenceRecord(w, e, signedBy(e));
 
     for (size_t g = 0; g < c.signatures.size(); ++g) {
         const int m = c.signatures[g].manifest;
@@ -644,6 +749,16 @@ bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container
             if (c.objects[i].mimeType == "application/pdf") c.mainObject = int(i);
     }
     return true;
+}
+
+}  // namespace
+
+bool read(const uint8_t* data, size_t size, std::string_view nameHint, Container& out, std::string& error,
+          const zip::Limits& limits) {
+    const bool ok = readContainer(data, size, nameHint, out, error, limits);
+    if (ok) repairStrings(out);
+    else repair(error);
+    return ok;
 }
 
 }  // namespace leyenda::asic

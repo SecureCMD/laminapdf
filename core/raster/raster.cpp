@@ -3832,6 +3832,9 @@ private:
         const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
         const float extent = std::max(qx1 - qx0, qy1 - qy0);
         if (!(extent < kInstanceTileBelow * vpx_)) return false;
+        // Inside a knockout group each element replaces what earlier ones drew, and a group in it composites
+        // with the knockout group's initial backdrop (groupLayer); a tile composited here would do neither.
+        if (knocking()) return false;
         if (!(extent < kInstanceTextureBelow * vpx_)) {
             // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
             if (!paintsSeveral(dl)) return false;

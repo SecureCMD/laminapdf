@@ -3,7 +3,7 @@
 // leyenda-render: renders one page of a PDF to PNG and reports timings.
 //
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
-//                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
+//                          [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]
 //                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]
 #include <zlib.h>
@@ -85,7 +85,7 @@ bool writePng(const char* path, const uint32_t* px, int w, int h) {
 int usage() {
     fprintf(stderr,
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
-            "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
+            "                     [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]\n"
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
             "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n");
     return 2;
@@ -158,7 +158,7 @@ static int run(int argc, char** argv) {
         else if (a == "--out") out = v;
         else if (a == "--password") password = v;
         else if (a == "--fonts") fontDir = v;
-        else if (a == "--thin") ropt.thinFull = std::string(v) != "coverage";
+        else if (a == "--thin") ropt.thinFull = std::string(v) != "coverage", ropt.thinDensity = std::string(v) == "balanced";
         else if (a == "--cmyk") {
             const std::string c = v;
             if (c == "naive") copt.cmyk = ColorOptions::Cmyk::Naive;

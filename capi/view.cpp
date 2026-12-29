@@ -450,7 +450,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         params = v->params;
         // A preview is shown enlarged: lines thinner than one of its pixels get their share of it, as on the
         // screen, instead of a whole pixel that the enlargement turns into a bar.
-        if (preview) params.thin_lines = 1;
+        if (preview) params.thin_lines = LP_THIN_LINES_COVERAGE;
         display = v->display;  // alive while this tile is drawn
         active = v->active;
         box = boxOf(v, key.page);

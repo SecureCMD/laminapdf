@@ -452,7 +452,7 @@ typedef struct lp_render_params {
     uint32_t background;  /* 0xAARRGGBB painted first (default opaque white). With alpha 0 the bitmap's  */
                           /* current pixels are the backdrop; they must then be opaque.                   */
     int threads;          /* 0 = the context's default; 1 = the calling thread only                       */
-    int thin_lines;       /* 0 = lines thinner than a pixel drawn 1 px opaque (default), 1 = by coverage   */
+    int thin_lines;       /* LP_THIN_LINES_*: how lines thinner than a pixel are drawn                     */
     lp_cancel* cancel;    /* optional                                                                     */
     const lp_layers* layers; /* which layers are shown; NULL: the document's default configuration         */
     /* How the page looks. Images keep their colours under look and paper, except on a page mostly covered */
@@ -501,6 +501,12 @@ enum {
 enum {
     LP_JPX_DECODE_AUTO = 0,  /* applied when the image gives its colour space, as most readers do (default)  */
     LP_JPX_DECODE_STRICT = 1 /* ignored, as ISO 32000-1 7.4.9 reads (image masks excepted)                   */
+};
+enum {
+    LP_THIN_LINES_OPAQUE = 0,   /* 1 px opaque, as mainstream viewers draw them (default)                      */
+    LP_THIN_LINES_COVERAGE = 1, /* 1 px with an opacity in proportion to their width: their own ink            */
+    LP_THIN_LINES_BALANCED = 2  /* 1 px opaque, but where many of them pack a region (hatching drawn line by   */
+                                /* line) they fade towards their own ink instead of merging into a solid area */
 };
 enum {
     LP_GLYPHS_EXACT = 0, /* every glyph drawn at its exact position (default)                                 */

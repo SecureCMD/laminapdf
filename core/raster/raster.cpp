@@ -405,6 +405,13 @@ struct BandScratch {
     static constexpr size_t kKeep = 2, kMaxBytes = size_t(16) << 20;
 };
 
+// The density of a page's thin strokes per cell (Band::markThinDensity), worked out once for all its bands.
+struct ThinDenShare {
+    static constexpr int kCell = 16;
+    std::vector<float> den;
+    int cols = 0, rows = 0;
+};
+
 struct LatData {
     std::vector<float> dev, rowY;
 };
@@ -530,6 +537,7 @@ public:
         const DL& d = pd_.dls[0];
         float sc = float(M.scale());
         markLone(d, bin, M, sc);
+        markThinDensity();
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
             loneNow_ = lone_[k] != 0;
@@ -1569,7 +1577,8 @@ private:
                     startCapture(c.b, kStoreOnly);
                     emitStroke(d, c, M, hw, ss, dash, phase);
                 } else if (thin) {
-                    alpha *= thinBoost(strokeLen_, xfBox(M, d.box(c)), wdev);
+                    const DevBox bb = xfBox(M, d.box(c));
+                    alpha *= std::min(thinBoost(strokeLen_, bb, wdev), denBoost(bb, wdev));
                 }
             } else {  // the same decisions, measured over the block
                 const bool many = (c.b >= kDenseMinVerbs || forceDense_) && W_ < (1 << (30 - kDenseShift));
@@ -1587,7 +1596,10 @@ private:
                     startCapture(c.b, kStore);
                 } else {
                     startCapture(c.b, dense ? kStore : kNoCapture);
-                    if (!dense && thin) alpha *= thinBoost(len, xfBox(M, d.box(c)), wdev);
+                    if (!dense && thin) {
+                        const DevBox bb = xfBox(M, d.box(c));
+                        alpha *= std::min(thinBoost(len, bb, wdev), denBoost(bb, wdev));
+                    }
                 }
                 denseKnown_ = dense;
                 emitStroke(d, c, M, hw, ss, dash, phase);
@@ -1680,6 +1692,36 @@ private:
         if (density >= kThinDense) return floor;
         const float t = (density - kThinSparse) / (kThinDense - kThinSparse);
         return 1.f + (floor - 1.f) * t;
+    }
+
+    // thinBoost sees one path at a time; thin strokes that are each their own command (hatches drawn line by
+    // line) and pack a region merge into a solid area just as well. The length of the page's thin strokes is
+    // summed per kDenCell-px cell, once for the page (buildThinDensity), and smoothed over 3 x 3 cells: the
+    // density, the share of a cell its 1-px lines would cover. Past kDenCap a thin stroke under it is drawn at
+    // kDenCap / density, never below its own width: such a pack of lines stays about that dark, and what lies
+    // under or over it shows. Lines whose own widths cover the cells that much (a solid area drawn as lines)
+    // are left as they are, and so are zero-width lines, one pixel wide by definition.
+    static constexpr int kDenCell = ThinDenShare::kCell;
+    static constexpr float kDenCap = 0.6f;
+    const float* den_ = nullptr;
+    int denCols_ = 0, denRows_ = 0;
+    void markThinDensity() {
+        denRows_ = 0;
+        if (!thinFull_ || tileDepth_ != 0 || vpx_ != 1.f || !thinDen_ || thinDen_->den.empty()) return;
+        den_ = thinDen_->den.data(), denCols_ = thinDen_->cols, denRows_ = thinDen_->rows;
+    }
+    float denBoost(const DevBox& b, float wdev) const {
+        if (!denRows_) return 1.f;
+        const int cx0 = std::clamp(int(std::floor(b.x0)) / kDenCell, 0, denCols_ - 1);
+        const int cx1 = std::clamp(int(std::floor(b.x1)) / kDenCell, 0, denCols_ - 1);
+        const int cy0 = std::clamp(int(std::floor(std::max(b.y0, 0.f))) / kDenCell, 0, denRows_ - 1);
+        const int cy1 = std::clamp(int(std::floor(std::max(b.y1, 0.f))) / kDenCell, 0, denRows_ - 1);
+        double sum = 0;
+        for (int y = cy0; y <= cy1; ++y)
+            for (int x = cx0; x <= cx1; ++x) sum += den_[size_t(y) * size_t(denCols_) + size_t(x)];
+        const float density = float(sum / ((cx1 - cx0 + 1) * (cy1 - cy0 + 1)));
+        if (density <= kDenCap || wdev <= 0.f || wdev * density >= kDenCap) return 1.f;
+        return std::max(kDenCap / density, wdev);
     }
 
     // ---- text ---------------------------------------------------------------------------------
@@ -5561,6 +5603,7 @@ private:
 
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+    ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
     // thread may have little stack (512 KB on Apple platforms).
@@ -5768,6 +5811,87 @@ private:
     bool stop_ = false;
 };
 
+// The density of the page's thin strokes (Band::markThinDensity): their length per ThinDenShare::kCell-px cell,
+// smoothed over 3 x 3 cells, as a share of the cell. Only strokes thinner than a pixel and wider than zero,
+// in one piece and not of thousands of segments (those are judged on their own); curves by their control
+// polygons. Summed on T threads, each over a share of the commands.
+void buildThinDensity(const PageDL& pd, const DL::Vec<Paint>& paints, const Mat& M, int W, int H,
+                      const RasterOptions& opt, int T, ThinDenShare& out) {
+    constexpr int kCell = ThinDenShare::kCell;
+    constexpr uint32_t kMaxVerbs = 4096;
+    if (pd.dls.empty() || W <= 0 || H <= 0 || H > (1 << 20)) return;
+    const DL& d = pd.dls[0];
+    const float sc = float(M.scale());
+    const int cols = (W + kCell - 1) / kCell, rows = (H + kCell - 1) / kCell;
+    const float yhi = float(rows * kCell);
+    const size_t n = d.cmds.size();
+    const int parts = int(std::clamp<size_t>(n / 4096, 1, size_t(std::max(1, T))));
+    std::vector<std::vector<float>> acc(static_cast<size_t>(parts));
+    auto run = [&](int t) {
+        PathScratch ps;
+        std::vector<float>& a = acc[size_t(t)];
+        for (size_t k = n * size_t(t) / size_t(parts), k1 = n * size_t(t + 1) / size_t(parts); k < k1; ++k) {
+            const Cmd& c = d.cmds[k];
+            if (c.op != Op::Path || !(c.flags & kStroke) || (c.flags & kChunked) || c.b >= kMaxVerbs ||
+                c.paint >= paints.size() || !validBox(d.box(c)))
+                continue;
+            const Paint& p = paints[c.paint];
+            if (!(p.stroke >> 24) || !(p.width * sc < 1.f) || p.width <= 0.f) continue;
+            const DevBox b = xfBox(M, d.box(c));
+            if (!(b.y1 >= 0 && b.y0 < yhi && b.x1 >= 0 && b.x0 < float(W)) || (b.x0 == b.x1 && b.y0 == b.y1) ||
+                pd.hidden(c, opt.ocgHidden))
+                continue;  // (a dot adds no length)
+            if (a.empty()) a.assign(size_t(cols) * size_t(rows), 0.f);
+            auto seg = [&](Pt u, Pt e) {  // in pieces of half a cell, each to the cell of its middle
+                const float l = std::hypot(e.x - u.x, e.y - u.y);
+                const int m = std::min(4096, int(l / (0.5f * kCell)) + 1);
+                for (int i = 0; i < m; ++i) {
+                    const float f = (i + 0.5f) / m, x = u.x + (e.x - u.x) * f, y = u.y + (e.y - u.y) * f;
+                    if (!(x >= 0 && x < float(W) && y >= 0 && y < yhi)) continue;
+                    a[size_t(int(y) / kCell) * size_t(cols) + size_t(int(x) / kCell)] += l / m;
+                }
+            };
+            const PathData pdt = pathData(d, c, ps);
+            const float* q = pdt.pts;
+            Pt cur{0, 0}, start{0, 0};
+            for (uint32_t i = 0; i < pdt.nv; ++i) {
+                switch (Verb(pdt.verbs[i])) {
+                    case Verb::Move: start = cur = xf(M, q[0], q[1]); q += 2; break;
+                    case Verb::Line: { const Pt e = xf(M, q[0], q[1]); seg(cur, e); cur = e; q += 2; break; }
+                    case Verb::Cubic: {
+                        const Pt u = xf(M, q[0], q[1]), v = xf(M, q[2], q[3]), e = xf(M, q[4], q[5]);
+                        seg(cur, u), seg(u, v), seg(v, e);
+                        cur = e;
+                        q += 6;
+                        break;
+                    }
+                    case Verb::Close: seg(cur, start); cur = start; break;
+                }
+            }
+        }
+    };
+    if (parts > 1) WorkerPool::get().run(parts, run);
+    else run(0);
+    std::vector<float>* sum = nullptr;
+    for (auto& a : acc) {
+        if (a.empty()) continue;
+        if (!sum) { sum = &a; continue; }
+        for (size_t i = 0; i < a.size(); ++i) (*sum)[i] += a[i];
+    }
+    if (!sum) return;
+    out.den.assign(sum->size(), 0.f);
+    const float norm = 1.f / (9.f * kCell * kCell);
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < cols; ++x) {
+            float v = 0;
+            for (int yy = std::max(0, y - 1); yy <= std::min(rows - 1, y + 1); ++yy)
+                for (int xx = std::max(0, x - 1); xx <= std::min(cols - 1, x + 1); ++xx)
+                    v += (*sum)[size_t(yy) * size_t(cols) + size_t(xx)];
+            out.den[size_t(y) * size_t(cols) + size_t(x)] = v * norm;
+        }
+    out.cols = cols, out.rows = rows;
+}
+
 }  // namespace
 
 static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const RasterOptions& opt, RasterStats* st,
@@ -5918,9 +6042,12 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
+    ThinDenShare thinDen;
+    if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     auto work = [&](int t) {
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.latShare_ = &latShare;
+        band.thinDen_ = &thinDen;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;

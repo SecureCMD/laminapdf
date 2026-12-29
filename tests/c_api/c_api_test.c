@@ -1134,6 +1134,12 @@ int main(void) {
         orp.glyphs = 2;
         CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
         orp.glyphs = LP_GLYPHS_EXACT;
+        CHECK(orp.thin_lines == LP_THIN_LINES_OPAQUE);
+        orp.thin_lines = LP_THIN_LINES_BALANCED;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_OK);
+        orp.thin_lines = 3;
+        CHECK(lp_page_render(op, &orp, &ob) == LP_ERR_ARGUMENT);
+        orp.thin_lines = LP_THIN_LINES_OPAQUE;
         lp_page_close(op);
         lp_document_close(doc);
         CHECK(lp_document_open_memory(ctx, xopdf, xolen, NULL, NULL, NULL, &doc) == LP_OK);

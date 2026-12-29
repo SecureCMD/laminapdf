@@ -2363,7 +2363,7 @@ LP_API void lp_asic_file_init(lp_asic_file* file);
 /* A new container of 'count' files, in order: the mimetype entry first (stored), the files deflated. ASiC-S takes
    exactly one file. 'time' dates the entries (seconds since 1970 UTC; 0: 1980-01-01). LP_ERR_ARGUMENT for a name
    that is not a relative file path, is reserved or repeats. */
-LP_API lp_status lp_asic_create(lp_context* ctx, lp_asic_kind kind, const lp_asic_file* files, int count,
+LP_API lp_status lp_asic_create(lp_context* ctx, int kind, const lp_asic_file* files, int count,
                                 int64_t time, lp_asic** out);
 
 /* Signing a container (CAdES baseline B-B, ETSI EN 319 122-1) in steps, as lp_document_sign_prepare: the session

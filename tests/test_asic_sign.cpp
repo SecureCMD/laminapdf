@@ -569,7 +569,7 @@ TEST_CASE("asic signing: ASiC-S takes one signature over its data object") {
     f.length = sizeof kAsicPdf;
     lp_asic* s0 = nullptr;
     CHECK(lp_asic_create(ctx, LP_ASIC_S, &f, 0, kCreated, &s0) == LP_ERR_ARGUMENT);
-    CHECK(lp_asic_create(ctx, lp_asic_kind(5), &f, 1, kCreated, &s0) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_create(ctx, 5, &f, 1, kCreated, &s0) == LP_ERR_ARGUMENT);
     REQUIRE(lp_asic_create(ctx, LP_ASIC_S, &f, 1, kCreated, &s0) == LP_OK);
     lp_asic_sign_options o;
     signerTwo(o, 1798772400);

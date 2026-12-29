@@ -398,7 +398,7 @@ void lp_asic_file_init(lp_asic_file* f) {
     if (f) clear(f);
 }
 
-lp_status lp_asic_create(lp_context* ctx, lp_asic_kind kind, const lp_asic_file* files, int count, int64_t time,
+lp_status lp_asic_create(lp_context* ctx, int kind, const lp_asic_file* files, int count, int64_t time,
                          lp_asic** out) {
     if (out) *out = nullptr;
     if (!ctx || !out || !files || count <= 0 || count > 4096) return fail(LP_ERR_ARGUMENT, "null argument or no files");

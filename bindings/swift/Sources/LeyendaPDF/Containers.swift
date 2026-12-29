@@ -366,8 +366,7 @@ extension SignatureContainer {
                 list.append(file)
             }
             var out: OpaquePointer?
-            let k = lp_asic_kind(rawValue: UInt32(kind.rawValue))
-            try check(lp_asic_create(ctx, k, list, try cInt(list.count, "files"), time, &out))
+            try check(lp_asic_create(ctx, Int32(kind.rawValue), list, try cInt(list.count, "files"), time, &out))
             defer { lp_asic_close(out) }
             return readData { lp_asic_data(out, $0, $1) } ?? Data()
         }

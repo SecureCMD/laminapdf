@@ -2726,7 +2726,7 @@ JNIEXPORT jlong FN(asicCreate)(JNIEnv* env, jclass cls, jlong ctx, jint kind, jo
         files[i].data = dt[i];
         files[i].length = dts[i];
     }
-    s = lp_asic_create(PTR(lp_context, ctx), (lp_asic_kind)kind, files, (int)n, (int64_t)time, &out);
+    s = lp_asic_create(PTR(lp_context, ctx), (int)kind, files, (int)n, (int64_t)time, &out);
 done:
     free(files);
     free_byte_arrays(nm, nms, n);

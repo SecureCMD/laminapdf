@@ -375,7 +375,7 @@ inline __m256 gradOk(__m256 u, __m256 vr0, __m256 vdr, __m256 no0, __m256 no1) {
     return _mm256_xor_ps(bad, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
 }
 
-void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+void gradRowLanes(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     const double cy = g.ic * y, dy = g.id * y;  // gradPoint's g.ic * y and g.id * y, the same for the row
     const __m256d ia = _mm256_set1_pd(g.ia), ib = _mm256_set1_pd(g.ib), ie = _mm256_set1_pd(g.ie), ifn = _mm256_set1_pd(g.ifn);
     const __m256d vcy = _mm256_set1_pd(cy), vdy = _mm256_set1_pd(dy);
@@ -445,6 +445,14 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
             o[i + k] = outside[k] ? 0 : back[k] ? g.bg : g.lut[lutIndex(tv[k])] | 0xff000000u;
     }
     gradRowTail(o, x0, i, n, y, g);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic (FMA enabled for the whole build) gets the
+// portable row.
+void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+    static const bool fused = fusesMulAdd();
+    if (fused) gradRowTail(o, x0, 0, n, y, g);
+    else gradRowLanes(o, x0, n, y, g);
 }
 #undef CMPLT
 #undef CMPGT

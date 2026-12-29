@@ -108,6 +108,16 @@ inline void areaRowTail(uint32_t* p, int x, int n, const uint16_t* a, const uint
     }
 }
 
+// Whether this build fuses a * b + c written in one expression into one rounding: clang contracts so by
+// default (-ffp-contract=on) where the CPU has a fused multiply-add; GCC in ISO mode and MSVC do not, nor does
+// any compiler for x86-64 without FMA. A vector build reproduces gradPoint only as the build compiled it, so
+// it asks. 1 + 2^-12 squared is 1 + 2^-11 + 2^-24, whose 2^-24 survives only a fused sum.
+inline bool fusesMulAdd() {
+    volatile float va = 1.f + 0x1p-12f, vc = -(1.f + 0x1p-11f);
+    const float a = va, c = vc;
+    return a * a + c != 0.f;
+}
+
 // Index into a 512-entry shading LUT for t in [0,1]; any other value, NaN included, clamps.
 inline size_t lutIndex(float t) {
     const float v = t * 511.f + 0.5f;

@@ -378,7 +378,7 @@ inline __m128 gradOk(__m128 u, __m128 vr0, __m128 vdr, __m128 no0, __m128 no1) {
 
 // gradPoint four pixels at a time: the same operations in the same order (no fused multiply-add, as in the
 // portable build), each branch a lane mask. The colours are looked up one by one.
-void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+void gradRowLanes(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     const double cy = g.ic * y, dy = g.id * y;  // gradPoint's g.ic * y and g.id * y, the same for the row
     const __m128d ia = _mm_set1_pd(g.ia), ib = _mm_set1_pd(g.ib), ie = _mm_set1_pd(g.ie), ifn = _mm_set1_pd(g.ifn);
     const __m128d vcy = _mm_set1_pd(cy), vdy = _mm_set1_pd(dy);
@@ -448,6 +448,14 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
             o[i + k] = outside[k] ? 0 : back[k] ? g.bg : g.lut[lutIndex(tv[k])] | 0xff000000u;
     }
     gradRowTail(o, x0, i, n, y, g);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic (FMA enabled for the whole build) gets the
+// portable row.
+void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+    static const bool fused = fusesMulAdd();
+    if (fused) gradRowTail(o, x0, 0, n, y, g);
+    else gradRowLanes(o, x0, n, y, g);
 }
 
 const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow};

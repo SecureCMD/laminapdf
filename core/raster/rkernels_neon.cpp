@@ -391,13 +391,29 @@ void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uin
 }
 
 #if defined(LEYENDA_CPU_ARM64)
-// gradPoint four pixels at a time: the same operations in the same order, each branch a lane mask. Clang
-// contracts a * b + c inside one expression into a fused multiply-add (the left product when both terms are
-// products), so the steps gradPoint's arithmetic fuses are fused here and no others. The colours are looked up
-// one by one.
+// gradPoint four pixels at a time: the same operations in the same order, each branch a lane mask. kFused: the
+// build contracts as clang does by default, a * b + c inside one expression into a fused multiply-add (the left
+// product when both terms are products), so exactly those steps are fused here; otherwise none is. The colours
+// are looked up one by one.
 inline uint32x4_t notMask(uint32x4_t m) { return vmvnq_u32(m); }
+template <bool kFused>
+inline float32x4_t madd(float32x4_t acc, float32x4_t b, float32x4_t c) {  // acc + b * c
+    if constexpr (kFused) return vfmaq_f32(acc, b, c);
+    else return vaddq_f32(acc, vmulq_f32(b, c));
+}
+template <bool kFused>
+inline float32x4_t msub(float32x4_t acc, float32x4_t b, float32x4_t c) {  // acc - b * c
+    if constexpr (kFused) return vfmsq_f32(acc, b, c);
+    else return vsubq_f32(acc, vmulq_f32(b, c));
+}
+template <bool kFused>
+inline float64x2_t madd(float64x2_t acc, float64x2_t b, float64x2_t c) {
+    if constexpr (kFused) return vfmaq_f64(acc, b, c);
+    else return vaddq_f64(acc, vmulq_f64(b, c));
+}
 
-void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+template <bool kFused>
+void gradRowLanes(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     const double cy = g.ic * y, dy = g.id * y;  // gradPoint's g.ic * y and g.id * y, the same for the row
     const float64x2_t ia = vdupq_n_f64(g.ia), ib = vdupq_n_f64(g.ib), ie = vdupq_n_f64(g.ie), ifn = vdupq_n_f64(g.ifn);
     const float64x2_t vcy = vdupq_n_f64(cy), vdy = vdupq_n_f64(dy);
@@ -413,7 +429,7 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     const bool linear = std::fabs(g.ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f);
     const float32x4_t vr0 = vdupq_n_f32(r0), vdr = vdupq_n_f32(dr), vra = vdupq_n_f32(g.ra);
     auto ok = [&](float32x4_t u) {  // r0 + u * dr < 0, u < 0 unextended, u > 1 unextended: not ok
-        uint32x4_t bad = vcltq_f32(vfmaq_f32(vr0, u, vdr), zero);
+        uint32x4_t bad = vcltq_f32(madd<kFused>(vr0, u, vdr), zero);
         bad = vorrq_u32(bad, vandq_u32(vcltq_f32(u, zero), no0));
         bad = vorrq_u32(bad, vandq_u32(vcgtq_f32(u, one), no1));
         return notMask(bad);
@@ -424,10 +440,10 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     for (; i + 4 <= n; i += 4) {
         const float32x4_t xf = vaddq_f32(vcvtq_f32_s32(vaddq_s32(vdupq_n_s32(x0 + i), iota)), half);
         const float64x2_t xl = vcvt_f64_f32(vget_low_f32(xf)), xh = vcvt_high_f64_f32(xf);
-        const float32x4_t sx = vcvt_high_f32_f64(vcvt_f32_f64(vaddq_f64(vfmaq_f64(vcy, ia, xl), ie)),
-                                                 vaddq_f64(vfmaq_f64(vcy, ia, xh), ie));
-        const float32x4_t sy = vcvt_high_f32_f64(vcvt_f32_f64(vaddq_f64(vfmaq_f64(vdy, ib, xl), ifn)),
-                                                 vaddq_f64(vfmaq_f64(vdy, ib, xh), ifn));
+        const float32x4_t sx = vcvt_high_f32_f64(vcvt_f32_f64(vaddq_f64(madd<kFused>(vcy, ia, xl), ie)),
+                                                 vaddq_f64(madd<kFused>(vcy, ia, xh), ie));
+        const float32x4_t sy = vcvt_high_f32_f64(vcvt_f32_f64(vaddq_f64(madd<kFused>(vdy, ib, xl), ifn)),
+                                                 vaddq_f64(madd<kFused>(vdy, ib, xh), ifn));
         uint32x4_t out = vorrq_u32(vorrq_u32(vcltq_f32(sx, bx0), vcgtq_f32(sx, bx1)),
                                    vorrq_u32(vcltq_f32(sy, by0), vcgtq_f32(sy, by1)));
         out = vandq_u32(out, box);
@@ -435,7 +451,7 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
         uint32x4_t bg;
         if (g.type == 2) {
             const float32x4_t ax = vsubq_f32(sx, vdupq_n_f32(g.c[0])), ay = vsubq_f32(sy, vdupq_n_f32(g.c[1]));
-            t = vmulq_f32(vfmaq_f32(vmulq_f32(ay, vdupq_n_f32(g.dy)), ax, vdupq_n_f32(g.dx)), vdupq_n_f32(g.il2));
+            t = vmulq_f32(madd<kFused>(vmulq_f32(ay, vdupq_n_f32(g.dy)), ax, vdupq_n_f32(g.dx)), vdupq_n_f32(g.il2));
             const uint32x4_t lt = vcltq_f32(t, zero);
             bg = vandq_u32(lt, no0);
             t = vbslq_f32(lt, zero, t);
@@ -444,14 +460,14 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
             t = vbslq_f32(gt, one, t);
         } else {
             const float32x4_t px = vsubq_f32(sx, vdupq_n_f32(rx0)), py = vsubq_f32(sy, vdupq_n_f32(ry0));
-            const float32x4_t b = vfmaq_f32(vfmaq_f32(vmulq_f32(py, vdupq_n_f32(dcy)), px, vdupq_n_f32(dcx)), vr0, vdr);
-            const float32x4_t cc = vfmsq_f32(vfmaq_f32(vmulq_f32(py, py), px, px), vr0, vr0);
+            const float32x4_t b = madd<kFused>(madd<kFused>(vmulq_f32(py, vdupq_n_f32(dcy)), px, vdupq_n_f32(dcx)), vr0, vdr);
+            const float32x4_t cc = msub<kFused>(madd<kFused>(vmulq_f32(py, py), px, px), vr0, vr0);
             if (linear) {
                 bg = vcltq_f32(vabsq_f32(b), vdupq_n_f32(1e-12f));
                 t = vdivq_f32(cc, vmulq_f32(vdupq_n_f32(2.f), b));
                 bg = vorrq_u32(bg, notMask(ok(t)));
             } else {
-                const float32x4_t disc = vfmaq_f32(vnegq_f32(vmulq_f32(vra, cc)), b, b);
+                const float32x4_t disc = madd<kFused>(vnegq_f32(vmulq_f32(vra, cc)), b, b);
                 bg = vcltq_f32(disc, zero);
                 const float32x4_t sq = vsqrtq_f32(disc);
                 float32x4_t t1 = vdivq_f32(vaddq_f32(b, sq), vra), t2 = vdivq_f32(vsubq_f32(b, sq), vra);
@@ -472,6 +488,20 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
             o[i + k] = outside[k] ? 0 : back[k] ? g.bg : g.lut[lutIndex(tv[k])] | 0xff000000u;
     }
     gradRowTail(o, x0, i, n, y, g);
+}
+
+// Fused steps are where clang puts them; another compiler that fuses (GCC in GNU mode contracts across
+// statements) gets the portable row.
+void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+#if defined(__clang__)
+    constexpr bool kKnownFusion = true;
+#else
+    constexpr bool kKnownFusion = false;
+#endif
+    static const int mode = !fusesMulAdd() ? 0 : kKnownFusion ? 1 : -1;
+    if (mode == 0) gradRowLanes<false>(o, x0, n, y, g);
+    else if (mode == 1) gradRowLanes<true>(o, x0, n, y, g);
+    else gradRowTail(o, x0, 0, n, y, g);
 }
 #else
 void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) { gradRowTail(o, x0, 0, n, y, g); }

@@ -1074,9 +1074,9 @@ private:
         // The polygon's vertices pushed out so that it covers the disc's area, pi r^2 (an inscribed n-gon covers
         // n/2 sin(2 pi / n) r^2: an octagon 10% less): small dots are mostly what they cover.
         static const auto kAreaFix = [] {
-            std::array<float, 65> f{};
-            for (int k = 3; k <= 64; ++k) f[size_t(k)] = float(std::sqrt(3.14159265358979 / (k / 2.0 * std::sin(6.28318530717959 / k))));
-            return f;
+            std::array<float, 65> tab{};
+            for (int k = 3; k <= 64; ++k) tab[size_t(k)] = float(std::sqrt(3.14159265358979 / (k / 2.0 * std::sin(6.28318530717959 / k))));
+            return tab;
         }();
         const float rv = r * kAreaFix[size_t(n)];
         for (int i = 0; i < n; ++i) {
@@ -1152,12 +1152,12 @@ private:
         // pi/2 hw^2, as disc() does (the ends stay on the stroke's edges): with s = sin(pi / segs), the fan
         // covers s/2 (2 hw R + (segs - 2) R^2).
         static const auto kCapFix = [] {
-            std::array<float, 33> f{};
+            std::array<float, 33> tab{};
             for (int k = 2; k <= 32; ++k) {
                 const double sn = std::sin(3.14159265358979 / k), a = (k - 2) * sn / 2, b = sn, c = -3.14159265358979 / 2;
-                f[size_t(k)] = float(a == 0 ? -c / b : (-b + std::sqrt(b * b - 4 * a * c)) / (2 * a));
+                tab[size_t(k)] = float(a == 0 ? -c / b : (-b + std::sqrt(b * b - 4 * a * c)) / (2 * a));
             }
-            return f;
+            return tab;
         }();
         const float R = hw * kCapFix[size_t(segs)];
         float a0 = std::atan2(-dx, dy);  // from one normal through the direction (dx, dy) to the other

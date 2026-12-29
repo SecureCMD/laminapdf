@@ -1704,6 +1704,31 @@ TEST_CASE("render: images squashed into a line keep their mean, with soft masks 
     }
 }
 
+TEST_CASE("render: an image reduced while decoding keeps its edges in place when its width is not a multiple") {
+    // 4100 x 4100 samples, black up to column 3900, drawn 100 px wide: decoded in blocks of 32 samples, 129 of
+    // them, the last only 4 samples wide. Spread evenly over the image, each block stood for 31.8 samples, and
+    // the edge drifted half a pixel to the left by the time it got to column 3900 (device x 95.1).
+    const int n = 4100;
+    std::string row(size_t(n), '\xff');
+    std::fill(row.begin(), row.begin() + 3900, '\0');
+    std::string data;
+    data.reserve(size_t(n) * n);
+    for (int y = 0; y < n; ++y) data += row;
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4100 /Height 4100 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8 /Filter /FlateDecode",
+                                      zlibCompress(data));
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I0 Do Q", "/XObject << /I0 5 0 R >>", "", {img}));
+    CHECK(r.ok);
+    for (int y : {10, 50, 90}) {
+        CHECK(R(r.at(93, y)) < 8);
+        // the edge inside pixel 95; the level's samples are 0.8 px wide, so some of its ink reaches into 94
+        const int a = R(r.at(94, y)), b = R(r.at(95, y));
+        CHECK_MSG(a < 48 && b >= 170 && b <= 240, std::to_string(a) + " " + std::to_string(b));
+        CHECK(std::abs((510 - a - b) - 286) <= 16);  // the ink of samples 3854-3936 (82 of them, 46 black)
+        CHECK(R(r.at(96, y)) > 240);
+    }
+}
+
 TEST_CASE("render: curved patches that share their edges leave no gaps between them") {
     // A grid of Coons patches over the whole page, of uneven widths and heights, the inner edges curved (their
     // control points pushed off the straight line, the same points in the two patches on either side). Each side

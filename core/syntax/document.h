@@ -357,7 +357,15 @@ private:
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
     std::unordered_map<uint32_t, bool> ocAuto_[3];  // per intent: group -> on, from the default configuration
-    std::unordered_map<uint64_t, const Stream*> inline_;
+    // Inline and synthetic streams by a hash of what makes them; a hit counts only when those bytes match.
+    struct Interned {
+        const Stream* s;
+        const uint8_t* dict;  // the dictionary's bytes (a document-lifetime copy)
+        size_t dictLen;
+        const Dict* res;      // the resources a named colour space was looked up in (inline images)
+        bool synthetic;
+    };
+    std::unordered_multimap<uint64_t, Interned> inline_;
     std::recursive_mutex mu_;
     std::atomic<uint32_t> repairs_[kRepairKinds]{};
     std::mutex repairMu_;  // guards repairSeen_ only

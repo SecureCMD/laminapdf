@@ -25,6 +25,9 @@ struct PredictorParams {
 // checksum after complete data does not count).
 bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged = nullptr,
                  size_t limit = kMaxDecoded);
+// The length of the complete zlib stream at the start of 'in' (header, deflate data and checksum), found by
+// inflating it (the output is not kept); 0 when it is damaged, ends after n bytes or inflates past 'limit'.
+size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit = kMaxDecoded);
 void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int earlyChange = 1, size_t limit = kMaxDecoded);
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
 void ascii85Decode(const uint8_t* in, size_t n, std::vector<uint8_t>& out);

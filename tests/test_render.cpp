@@ -4776,3 +4776,50 @@ TEST_CASE("render: CalRGB spaces written again in each form convert alike, image
     CHECK(std::abs(int(R(c)) - int(R(a))) <= 2);
     CHECK(std::abs(int(G(c)) - int(G(a))) <= 2);
 }
+
+namespace {
+// A zlib stream of stored (uncompressed) blocks: the data's bytes appear in it as they are.
+std::string zlibStored(const std::string& data) {
+    std::string z = "\x78\x01";
+    size_t k = 0;
+    do {
+        const size_t n = std::min<size_t>(65535, data.size() - k);
+        const bool last = k + n == data.size();
+        z += char(last ? 1 : 0);
+        z += char(n & 0xff); z += char(n >> 8);
+        z += char(~n & 0xff); z += char((~n >> 8) & 0xff);
+        z.append(data, k, n);
+        k += n;
+    } while (k < data.size());
+    uint32_t a = 1, b = 0;
+    for (unsigned char ch : data) { a = (a + ch) % 65521; b = (b + a) % 65521; }
+    const uint32_t ad = b << 16 | a;
+    for (int s = 24; s >= 0; s -= 8) z += char((ad >> s) & 0xff);
+    return z;
+}
+}  // namespace
+
+TEST_CASE("render: inline Flate image data holding EI and content-like text ends where its zlib stream does") {
+    // 8 x 8 black RGB samples whose stored block starts with " EI Q q 1 0 0 rg 0 0 100 100 re f ": cut there, the
+    // rest would paint the page red. The zlib stream ends before the real EI. With /L (PDF 2.0) as well.
+    std::string px = " EI Q q 1 0 0 rg 0 0 100 100 re f ";
+    px.resize(8 * 8 * 3, '\0');
+    const std::string z = zlibStored(px);
+    for (bool withL : {false, true}) {
+        const std::string dict =
+            "/W 8 /H 8 /BPC 8 /CS /RGB /F /Fl" + (withL ? " /L " + std::to_string(z.size()) : std::string());
+        Rendered r = render(onePage("q 100 0 0 100 0 0 cm BI " + dict + " ID " + z + " EI Q"));
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 0, 0, 0));
+        CHECK(near(r.at(5, 95), 0, 0, 0));
+    }
+    // Many " EI" in the data: the same, and quickly.
+    std::string many;
+    for (int i = 0; i < 20000; ++i) many += " EI";
+    many.resize(200 * 300 * 3, '\0');
+    Rendered r = render(onePage("q 100 0 0 100 0 0 cm BI /W 200 /H 300 /BPC 8 /CS /RGB /F /Fl ID " + zlibStored(many) +
+                                " EI Q 1 0 0 rg 0 0 10 10 re f"));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0));
+    CHECK(near(r.at(5, 95), 255, 0, 0));  // the content after the image still runs
+}

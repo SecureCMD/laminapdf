@@ -2683,6 +2683,32 @@ private:
     Hide hide_;
 
     // The device box of a path that is one axis-aligned rectangle.
+    // A stroke of straight pieces (each a move and a line) along device axes with butt or square caps, solid,
+    // at least two pixels wide: each piece fills a rectangle, as rectBox gives one. Up to kStrokeRects pieces.
+    static constexpr int kStrokeRects = 16;
+    int strokeRects(const DL& d, const Cmd& c, const Mat& M, float sc, const Paint& p, float r[][4]) {
+        if (c.b < 2 || c.b % 2 || c.b > 2 * kStrokeRects || p.dash || p.pen || p.cap == 1 || !(p.width * sc >= 2.f)) return 0;
+        PathData pd = pathOf(d, c, M, -1.f);
+        const float hw = p.width * sc * 0.5f, ext = p.cap == 2 ? hw : 0.f;
+        int n = 0;
+        for (uint32_t i = 0; i < c.b; i += 2, ++n) {
+            if (Verb(pd.verbs[i]) != Verb::Move || Verb(pd.verbs[i + 1]) != Verb::Line) return 0;
+            const Pt a = xf(M, pd.pts[2 * i], pd.pts[2 * i + 1]), b = xf(M, pd.pts[2 * i + 2], pd.pts[2 * i + 3]);
+            float* q = r[n];
+            if (std::fabs(a.x - b.x) <= 1e-3f && std::fabs(a.y - b.y) > 1e-3f) {
+                q[0] = a.x - hw; q[2] = a.x + hw;
+                q[1] = std::min(a.y, b.y) - ext; q[3] = std::max(a.y, b.y) + ext;
+            } else if (std::fabs(a.y - b.y) <= 1e-3f && std::fabs(a.x - b.x) > 1e-3f) {
+                q[1] = a.y - hw; q[3] = a.y + hw;
+                q[0] = std::min(a.x, b.x) - ext; q[2] = std::max(a.x, b.x) + ext;
+            } else {
+                return 0;
+            }
+            if (!std::isfinite(q[0] + q[1] + q[2] + q[3])) return 0;
+        }
+        return n;
+    }
+
     bool rectBox(const DL& d, const Cmd& c, const Mat& M, float r[4]) {
         if (c.b < 4 || c.b > 6) return false;
         PathData pd = pathOf(d, c, M, -1.f);
@@ -6412,18 +6438,27 @@ private:
                 }
                 boxes.resize(before);
             }
-            float r[4];
-            if (c.op == Op::Path && plainPaint && fill && (p->fill >> 24) == 255 && nonRect == 0 && rectBox(d, c, M, r)) {
+            float r[kStrokeRects][4];
+            int nr = 0;
+            if (c.op == Op::Path && plainPaint && nonRect == 0) {
+                if (fill && (p->fill >> 24) == 255) nr = rectBox(d, c, M, r[0]) ? 1 : 0;
+                else if (stroke && (p->stroke >> 24) == 255) nr = strokeRects(d, c, M, sc, *p, r);
+            }
+            if (nr > 0) {
                 cand[k] = 1;  // inside, opaque and whole: what was there is gone, regions and all
-                add({ki, r[0], r[1], r[0], r[3], false});
-                add({ki, r[2], r[1], r[2], r[3], false});
-                add({ki, r[0], r[1], r[2], r[1], false});
-                add({ki, r[0], r[3], r[2], r[3], false});
+                for (int i = 0; i < nr; ++i) {
+                    const float* q = r[i];
+                    add({ki, q[0], q[1], q[0], q[3], false});
+                    add({ki, q[2], q[1], q[2], q[3], false});
+                    add({ki, q[0], q[1], q[2], q[1], false});
+                    add({ki, q[0], q[3], q[2], q[3], false});
+                }
                 return true;
             }
             if (!validBox(d.box(c))) return false;  // anywhere: nothing is known alone
             float pad = 0;
-            if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * std::max(1.f, strokeReach(*p));
+            // The box holds the stroke and its joins already; a stroke thinner than a pixel is drawn a pixel wide.
+            if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * (p->cap == 2 ? 1.4143f : 1.f);
             if (!(pad < 1e6f)) return false;
             DevBox bx = xfBox(M, d.box(c));
             if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return false;

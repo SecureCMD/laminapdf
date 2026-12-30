@@ -6285,3 +6285,30 @@ TEST_CASE("mixed: content painted over by a clipped fill beside ordinary content
         }
     }
 }
+
+TEST_CASE("render: a stroke's caps are drawn whole in every band") {
+    // A cap reaches past its end more than half the width: a round one's fan pushes its middle vertices out
+    // (to keep the half disc's area), a square one's corners go hw sqrt 2 out at 45 degrees. A band that only the
+    // tip of a cap reaches must still draw it: the page must not depend on where bands end.
+    std::string c = "q 1 0.667 0.333 RG 3.278 w 1 J 41.401 2.364 m 31.057 11.946 l S Q ";  // its tip just over a row
+    for (int i = 0; i < 12; ++i) {
+        char b[160];
+        const double t = i * 0.5236 + 0.1, x = 15 + (i % 4) * 22, y = 15 + (i / 4) * 30;
+        snprintf(b, sizeof b, "q 0.2 0.3 0.8 RG %.3f w %d J %.3f %.3f m %.3f %.3f l S Q ", 1.5 + i * 0.7, 1 + i % 2, x, y,
+                 x + 9 * std::cos(t), y + 9 * std::sin(t));
+        c += b;
+    }
+    const std::string pdf = onePage(c, "");
+    RenderSetup base;
+    base.width = 331;
+    base.threads = 1;
+    const Rendered ref = render(pdf, base);
+    for (int bandH = 1; bandH <= 40; ++bandH) {
+        RenderSetup rs = base;
+        rs.bandH = bandH;
+        const Rendered got = render(pdf, rs);
+        size_t n = 0;
+        for (size_t i = 0; i < got.px.size(); ++i) n += got.px[i] != ref.px[i];
+        CHECK_MSG(n == 0, "bandH " + std::to_string(bandH) + ": " + std::to_string(n) + " px");
+    }
+}

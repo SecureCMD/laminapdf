@@ -1266,10 +1266,7 @@ private:
         float dx = e.x - from.x, dy = e.y - from.y, l = std::sqrt(dx * dx + dy * dy);
         if (l < 1e-6f || cap == 0) return;
         dx /= l; dy /= l;
-        if (!pen_ && (e.y + hw <= Y0_ || e.y - hw >= Y1_ || e.x + hw <= 0 || e.x - hw >= W_)) return;
-        if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
-        Pt f[34];  // round: half disc beyond the end
-        int segs = std::clamp(int(2.5f * std::sqrt(hw)), 4, 32);  // hw 4: 5, 16: 10
+        const int segs = std::clamp(int(2.5f * std::sqrt(hw)), 4, 32);  // round: hw 4: 5, 16: 10
         // The vertices between the two ends pushed out to R so that the fan covers the half disc's area,
         // pi/2 hw^2, as disc() does (the ends stay on the stroke's edges): with s = sin(pi / segs), the fan
         // covers s/2 (2 hw R + (segs - 2) R^2).
@@ -1282,6 +1279,11 @@ private:
             return tab;
         }();
         const float R = hw * kCapFix[size_t(segs)];
+        // How far the cap reaches from its end: a square's corners hw sqrt 2, a round fan's middle vertices R.
+        const float reach = cap == 2 ? hw * 1.4143f : R;
+        if (!pen_ && (e.y + reach <= Y0_ || e.y - reach >= Y1_ || e.x + reach <= 0 || e.x - reach >= W_)) return;
+        if (cap == 2) { quadSeg(e, {e.x + dx * hw, e.y + dy * hw}, hw); return; }
+        Pt f[34];  // round: half disc beyond the end
         float a0 = std::atan2(-dx, dy);  // from one normal through the direction (dx, dy) to the other
         for (int k = 0; k <= segs; ++k) {
             float t = a0 + 3.14159265f * k / segs;

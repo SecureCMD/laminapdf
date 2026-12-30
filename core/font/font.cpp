@@ -33,16 +33,20 @@ bool decodeFontProgram(Document& doc, const Stream* s, std::vector<uint8_t>& out
     const uint8_t* data;
     size_t len;
     if (doc.flateSource(s, decrypted, data, len)) {
-        constexpr size_t kHead = 65536;
-        flateDecode(data, len, out, nullptr, kHead);
+        // A first look at the program's start tells its kind: any other program is decoded whole, once.
+        constexpr size_t kPeek = 4096, kHead = 65536;
+        flateDecode(data, len, out, nullptr, kPeek);
         auto u16 = [&](size_t o) { return size_t(out[o]) << 8 | out[o + 1]; };
         auto u32 = [&](size_t o) { return uint64_t(u16(o)) << 16 | u16(o + 2); };
         const bool sfnt = out.size() >= 12 && (u32(0) == 0x00010000 || u32(0) == 0x74727565 || u32(0) == 0x4F54544F);
-        if (out.size() < kHead || !sfnt) {
-            if (out.size() < kHead) return !out.empty();
+        if (out.size() < kPeek) return !out.empty();
+        if (!sfnt) {
             out.clear();
             return doc.decode(s, out) && !out.empty();
         }
+        out.clear();
+        flateDecode(data, len, out, nullptr, kHead);
+        if (out.size() < kHead) return !out.empty();
         const size_t tables = u16(4), dir = 12 + 16 * tables;
         if (dir > out.size()) {
             out.clear();

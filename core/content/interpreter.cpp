@@ -479,6 +479,7 @@ public:
         Mat ctm;  // DL space = PDF user space of the page (y up)
         if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
         runContents(pg, ctm);
+        out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
         if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);

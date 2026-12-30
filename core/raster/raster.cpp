@@ -4293,11 +4293,10 @@ private:
         return true;
     }
 
-    // Blend modes whose result is not linear in the source colour for a given backdrop.
-    static bool nonlinearBlend(int mode) {
-        return mode != kBlendNormal && mode != kBlendMultiply && mode != kBlendScreen && mode != kBlendOverlay &&
-               mode != kBlendExclusion;
-    }
+    // Blend modes whose result, over a pixel, is not the blend of the pixel's mean colours. Every mode but Normal:
+    // Multiply, Screen, Overlay and Exclusion are linear in the source for a given backdrop, but the backdrop varies
+    // within the pixel as well, and the mean of a product is not the product of the means.
+    static bool nonlinearBlend(int mode) { return mode != kBlendNormal; }
 
     // Whether every sample of pixel (x, y) lands on a tile pixel without alpha (or off the tile). The samples
     // lie within the box of the four corner ones; a small margin covers rounding, and coordinates too large

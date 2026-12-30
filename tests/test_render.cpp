@@ -563,6 +563,39 @@ TEST_CASE("render: a group blended with Difference over detail finer than a pixe
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: a Multiply group over detail finer than a pixel blends the groups inside it point by point") {
+    // A group composited with Multiply over white places a form of abutting strips a quarter of a pixel wide, white
+    // and black, and over them a group composited with Difference whose white strips lie on the black ones. At every point the
+    // Multiply group is white (1 over white, |0 - 1| over black), so the page stays white. Blending the Difference
+    // group with the mean of the strips below it (mid grey) would give mid grey.
+    std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w", over = white;
+    for (int i = 0; i < 160; ++i) {
+        char seg[64];
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.375 + 0.5 * i, 10.375 + 0.5 * i);
+        white += seg;
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.125 + 0.5 * i, 10.125 + 0.5 * i);
+        black += seg;
+        over += seg;  // white strips on the black ones
+    }
+    const std::string grp = "/Group << /S /Transparency /I true >>";
+    const std::string inner = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + grp, over + " S");
+    const std::string strips = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + grp, white + " S " + black + " S");
+    const std::string outer = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + grp +
+                                            " /Resources << /XObject << /F1 6 0 R /F2 7 0 R >> /ExtGState << /D << /BM /Difference >> >> >>",
+                                        "/F2 Do /D gs /F1 Do");
+    const std::string page = onePage("1 g 0 0 100 100 re f /M gs /F0 Do", "/XObject << /F0 5 0 R >> /ExtGState << /M << /BM /Multiply >> >>",
+                                     "", {outer, inner, strips});
+    for (bool thinFull : {false, true}) {
+        RenderSetup rs;
+        rs.thinFull = thinFull;
+        Rendered r = render(page, rs);
+        double sum = 0;
+        for (int y = 20; y < 80; ++y)
+            for (int x = 20; x < 80; ++x) sum += R(r.at(x, y));
+        CHECK_MSG(sum / (60 * 60) > 230, "thinFull " + std::to_string(thinFull) + ": " + std::to_string(sum / 3600));
+    }
+}
+
 TEST_CASE("render: groups blended point by point past their texture budget are drawn the same by any threads and bands") {
     // The strips of the previous case twice, as two forms, in the upper and lower halves of a group composited with
     // Difference, turned a little, under a triangular clip, 300 px wide: each form's texture is 2048 texels a side,

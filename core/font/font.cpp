@@ -671,6 +671,12 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             FT_Set_Charmap(f, c31);
             if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
         }
+        // Every look-up above gives 0 for "none" as for glyph 0 itself. A subset may put a real glyph there (a
+        // space with no .notdef before it): when glyph 0 bears the code's name, it is the glyph, not the code.
+        if (!nm.empty() && nm != ".notdef" && FT_HAS_GLYPH_NAMES(f)) {
+            char g0[64] = {};
+            if (FT_Get_Glyph_Name(f, 0, g0, sizeof g0) == 0 && nm == g0) return 0;
+        }
         return code < uint32_t(f->num_glyphs) ? code : 0;
     }
     // Type 1 / CFF: by glyph name, else the font's built-in encoding.

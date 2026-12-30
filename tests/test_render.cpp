@@ -3053,6 +3053,72 @@ TEST_CASE("render: thin fills along a pixel axis") {
     CHECK(R(c.at(30, 29)) > 100);
 }
 
+// A TrueType program of two glyphs: glyph 0 named "space" (empty) and glyph 1 named "percent" (a square over the
+// em), with a (3,1) cmap U+0020 -> 0 and U+0025 -> 1: a subset with no .notdef, its space first.
+static std::string spaceFirstTrueType() {
+    auto u16 = [](std::string& o, uint32_t v) { o += char(v >> 8); o += char(v & 0xff); };
+    auto u32 = [&](std::string& o, uint32_t v) { u16(o, v >> 16); u16(o, v & 0xffff); };
+    std::string head, hhea, maxp, hmtx, loca, glyf, cmap, post;
+    u32(head, 0x10000); u32(head, 0x10000); u32(head, 0); u32(head, 0x5F0F3CF5); u16(head, 0); u16(head, 1000);
+    for (int i = 0; i < 4; ++i) u32(head, 0);   // created, modified
+    u16(head, 0); u16(head, 0); u16(head, 1000); u16(head, 1000); u16(head, 0); u16(head, 8); u16(head, 2);
+    u16(head, 1); u16(head, 0);                 // long loca, glyph data format
+    u32(hhea, 0x10000); u16(hhea, 900); u16(hhea, 0xFF38); u16(hhea, 0); u16(hhea, 1000); u16(hhea, 0); u16(hhea, 0);
+    u16(hhea, 1000); u16(hhea, 1); u16(hhea, 0); u16(hhea, 0);
+    for (int i = 0; i < 5; ++i) u16(hhea, 0);
+    u16(hhea, 2);                               // advances for both glyphs
+    u32(maxp, 0x10000); u16(maxp, 2); u16(maxp, 4); u16(maxp, 1); u16(maxp, 0); u16(maxp, 0); u16(maxp, 1);
+    for (int i = 0; i < 8; ++i) u16(maxp, 0);
+    u16(hmtx, 500); u16(hmtx, 0); u16(hmtx, 1000); u16(hmtx, 0);
+    // glyph 1: one contour, the square 0,0 - 1000,900
+    u16(glyf, 1); u16(glyf, 0); u16(glyf, 0); u16(glyf, 1000); u16(glyf, 900); u16(glyf, 3); u16(glyf, 0);
+    for (int i = 0; i < 4; ++i) glyf += char(1);  // on curve, 16-bit coordinates
+    for (int dx : {0, 1000, 0, -1000}) u16(glyf, uint16_t(dx));
+    for (int dy : {0, 0, 900, 0}) u16(glyf, uint16_t(dy));
+    u32(loca, 0); u32(loca, 0); u32(loca, uint32_t(glyf.size()));
+    u16(cmap, 0); u16(cmap, 1); u16(cmap, 3); u16(cmap, 1); u32(cmap, 12);
+    // format 4: segments 0x20, 0x25 and the final 0xFFFF; glyph = code + delta
+    u16(cmap, 4); u16(cmap, 32); u16(cmap, 0); u16(cmap, 6); u16(cmap, 4); u16(cmap, 1); u16(cmap, 2);
+    u16(cmap, 0x20); u16(cmap, 0x25); u16(cmap, 0xFFFF); u16(cmap, 0);
+    u16(cmap, 0x20); u16(cmap, 0x25); u16(cmap, 0xFFFF);
+    u16(cmap, uint16_t(-0x20)); u16(cmap, uint16_t(1 - 0x25)); u16(cmap, 1);
+    u16(cmap, 0); u16(cmap, 0); u16(cmap, 0);
+    u32(post, 0x20000); u32(post, 0); u16(post, 0); u16(post, 0); u32(post, 0);
+    for (int i = 0; i < 4; ++i) u32(post, 0);
+    u16(post, 2); u16(post, 3); u16(post, 8);   // Macintosh names: space, percent
+    std::vector<std::pair<std::string, std::string>> t = {{"cmap", cmap}, {"glyf", glyf}, {"head", head}, {"hhea", hhea},
+                                                          {"hmtx", hmtx}, {"loca", loca}, {"maxp", maxp}, {"post", post}};
+    std::string out;
+    u32(out, 0x10000); u16(out, uint16_t(t.size())); u16(out, 128); u16(out, 3); u16(out, 0);
+    uint32_t off = 12 + 16 * uint32_t(t.size());
+    std::string body;
+    for (auto& [tag, data] : t) {
+        out += tag; u32(out, 0); u32(out, off + uint32_t(body.size())); u32(out, uint32_t(data.size()));
+        body += data;
+        while (body.size() % 4) body += char(0);
+    }
+    return out + body;
+}
+
+TEST_CASE("fonts: a TrueType subset whose glyph 0 is its space draws the space there, not the next glyph") {
+    // Codes 1 and 2 named space and percent. The cmap gives glyph 0 for the space, as "none" would read; taking
+    // the code for a glyph index instead would draw glyph 1, the square, for every space.
+    const std::string ttf = spaceFirstTrueType();
+    const std::string font = "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Sans /FirstChar 1 /LastChar 2 /Widths [500 1000] "
+                             "/Encoding << /Type /Encoding /Differences [1 /space /percent] >> /FontDescriptor 6 0 R >>";
+    const std::string desc = "<< /Type /FontDescriptor /FontName /AAAAAA+Sans /Flags 32 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                             "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>";
+    const std::string fontFile = streamObj("/Length1 " + std::to_string(ttf.size()), ttf);
+    auto inkOf = [&](const std::string& text) {
+        Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td " + text + " Tj ET", "/Font << /F1 5 0 R >>", "", {font, desc, fontFile}));
+        int n = 0;
+        for (uint32_t v : r.px) n += R(v) < 128;
+        return n;
+    };
+    CHECK(inkOf("<0202>") > 2000);  // the squares are drawn
+    CHECK_EQ(inkOf("<0101>"), 0);   // the spaces are not
+}
+
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {
     std::string ttf;
     {

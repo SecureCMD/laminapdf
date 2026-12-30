@@ -40,6 +40,9 @@
 
 namespace leyenda {
 
+// Compressed size from which a mesh shading stream is inflated as it is read rather than whole.
+constexpr size_t kMeshPipeMin = size_t(8) << 20;
+
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
 size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
@@ -1472,6 +1475,7 @@ private:
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
 
     struct MeshV { float x, y; float c[8]; };
+    struct MeshE { float x, y; uint32_t c; float t; };  // a mesh vertex as stored
     // Bit reader over mesh data: the whole decoded stream, or a window over a Flate stream inflated as read.
     struct MeshBits {
         const uint8_t* p;
@@ -1675,10 +1679,11 @@ private:
         if (S.type != 5 && bpf != 2 && bpf != 4 && bpf != 8) return false;
         double dec[20];
         if (!numArray(d->get("Decode"), dec, 4 + 2 * nc)) return false;
-        // A Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
+        // A large Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
+        // Smaller ones are decoded whole, about twice as fast: their vertices take more memory than the data.
         std::vector<uint8_t> data;
         std::unique_ptr<InflatePipe> reader;
-        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st, true);
+        if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         // A single tint (Separation, or DeviceN of one colorant) is interpolated as a tint and only then taken
@@ -1696,11 +1701,19 @@ private:
         };
         const size_t maxV = 3u << 21;          // triangle vertices (types 4, 6, 7): 75 MB
         const size_t maxLattice = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
-        auto emit = [&](const V& a) {
-            S.tri.push_back(a.x); S.tri.push_back(a.y);
-            if (byT) S.triT.push_back(t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
-            else S.triC.push_back(colorOf(a.c));
+        // A vertex as stored: its colour (or parametric value) worked out once, however many triangles share it.
+        auto prep = [&](const V& a) {
+            MeshE e{a.x, a.y, 0, 0.f};
+            if (byT) e.t = t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f;
+            else e.c = colorOf(a.c);
+            return e;
         };
+        auto put = [&](const MeshE& e) {
+            S.tri.push_back(e.x); S.tri.push_back(e.y);
+            if (byT) S.triT.push_back(e.t);
+            else S.triC.push_back(e.c);
+        };
+        auto emit = [&](const V& a) { put(prep(a)); };
         auto triangle = [&](const V& a, const V& b, const V& cc) {
             if (S.tri.size() / 2 >= maxV) {
                 out_.dropped |= kDropMeshSize;
@@ -1819,7 +1832,7 @@ private:
                     pt[2][1] = I(3, 0, 3, 1, 2, 0, 3, 3, 0, 0, 0, 1, 2, 3, 0, 3, 0, 0);
                     pt[2][2] = I(3, 3, 3, 2, 2, 3, 3, 0, 0, 3, 0, 2, 2, 0, 0, 0, 0, 0);
                 }
-                tessellate(pt, col, nc, emit, S);
+                tessellate(pt, col, nc, prep, put, S);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
                 std::copy(&col[0][0], &col[0][0] + 32, &prevC[0][0]);
                 havePrev = true;
@@ -1857,8 +1870,8 @@ private:
         }
     }
 
-    template <class P, class E>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, E& emit, Shading& S) {
+    template <class P, class Prep, class Put>
+    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, Prep& prep, Put& put, Shading& S) {
         // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
         // the shading matrix): the patch on the other side of an edge works out the same number from the same
         // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
@@ -1950,14 +1963,16 @@ private:
         snap(1, eV1, NU);
         snap(2, eU0, NV);
         snap(3, eU1, NV);
+        std::vector<MeshE> e(g.size());
+        for (size_t k = 0; k < g.size(); ++k) e[k] = prep(g[k]);
         for (int j = 0; j < NV; ++j)
             for (int i = 0; i < NU; ++i) {
-                const V& a = g[size_t(j * (NU + 1) + i)];
-                const V& b = g[size_t(j * (NU + 1) + i + 1)];
-                const V& c2 = g[size_t((j + 1) * (NU + 1) + i)];
-                const V& d2 = g[size_t((j + 1) * (NU + 1) + i + 1)];
-                emit(a); emit(b); emit(c2);
-                emit(b); emit(d2); emit(c2);
+                const MeshE& a = e[size_t(j * (NU + 1) + i)];
+                const MeshE& b = e[size_t(j * (NU + 1) + i + 1)];
+                const MeshE& c2 = e[size_t((j + 1) * (NU + 1) + i)];
+                const MeshE& d2 = e[size_t((j + 1) * (NU + 1) + i + 1)];
+                put(a); put(b); put(c2);
+                put(b); put(d2); put(c2);
             }
     }
 

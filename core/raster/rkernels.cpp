@@ -3,6 +3,11 @@
 // The portable build of the rasterizer kernels and the choice among the builds.
 #include "raster/rkernels.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <utility>
+
 namespace leyenda::rk {
 namespace {
 #include "raster/rkernels_scalar.inc"
@@ -23,9 +28,11 @@ void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uin
 }
 
 const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar, imageRow,
-                        areaLine, areaRow};
+                        areaLine, areaRow, gradRowPortable};
 
 }  // namespace
+
+void gradRowPortable(uint32_t* o, int x0, int n, float y, const Gradient& g) { gradRowTail(o, x0, 0, n, y, g); }
 
 const Kernels& portable() { return kPortable; }
 

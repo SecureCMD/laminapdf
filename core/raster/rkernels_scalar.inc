@@ -107,3 +107,61 @@ inline void areaRowTail(uint32_t* p, int x, int n, const uint16_t* a, const uint
         p[x] = v;
     }
 }
+
+// Whether this build fuses a * b + c written in one expression into one rounding: clang contracts so by
+// default (-ffp-contract=on) where the CPU has a fused multiply-add; GCC in ISO mode and MSVC do not, nor does
+// any compiler for x86-64 without FMA. A vector build reproduces gradPoint only as the build compiled it, so
+// it asks. 1 + 2^-12 squared is 1 + 2^-11 + 2^-24, whose 2^-24 survives only a fused sum.
+inline bool fusesMulAdd() {
+    volatile float va = 1.f + 0x1p-12f, vc = -(1.f + 0x1p-11f);
+    const float a = va, c = vc;
+    return a * a + c != 0.f;
+}
+
+// Index into a 512-entry shading LUT for t in [0,1]; any other value, NaN included, clamps.
+inline size_t lutIndex(float t) {
+    const float v = t * 511.f + 0.5f;
+    return v > 0 ? size_t(std::min(v, 511.f)) : 0;
+}
+
+// The colour of an axial or radial shading at device point (x, y).
+inline uint32_t gradPoint(const rk::Gradient& g, float x, float y) {
+    float sx = float(g.ia * x + g.ic * y + g.ie), sy = float(g.ib * x + g.id * y + g.ifn);
+    if (g.hasBBox && (sx < g.bbox[0] || sx > g.bbox[2] || sy < g.bbox[1] || sy > g.bbox[3])) return 0;
+    if (g.type == 2) {
+        float t = ((sx - g.c[0]) * g.dx + (sy - g.c[1]) * g.dy) * g.il2;
+        if (t < 0) { if (!g.extend0) return g.bg; t = 0; }
+        if (t > 1) { if (!g.extend1) return g.bg; t = 1; }
+        return g.lut[lutIndex(t)] | 0xff000000u;
+    }
+    float x0 = g.c[0], y0 = g.c[1], r0 = g.c[2];
+    float dcx = g.c[3] - x0, dcy = g.c[4] - y0, dr = g.c[5] - r0;
+    float px = sx - x0, py = sy - y0;
+    float b = px * dcx + py * dcy + r0 * dr, cc = px * px + py * py - r0 * r0;
+    float t;
+    auto ok = [&](float u) {
+        if (r0 + u * dr < 0) return false;
+        if (u < 0 && !g.extend0) return false;
+        if (u > 1 && !g.extend1) return false;
+        return true;
+    };
+    if (std::fabs(g.ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f)) {
+        if (std::fabs(b) < 1e-12f) return g.bg;
+        t = cc / (2 * b);
+        if (!ok(t)) return g.bg;
+    } else {
+        float disc = b * b - g.ra * cc;
+        if (disc < 0) return g.bg;
+        float sq = std::sqrt(disc);
+        float t1 = (b + sq) / g.ra, t2 = (b - sq) / g.ra;
+        if (t1 < t2) std::swap(t1, t2);  // larger first
+        if (ok(t1)) t = t1;
+        else if (ok(t2)) t = t2;
+        else return g.bg;
+    }
+    return g.lut[lutIndex(std::clamp(t, 0.f, 1.f))] | 0xff000000u;
+}
+
+inline void gradRowTail(uint32_t* o, int x0, int i, int n, float y, const rk::Gradient& g) {
+    for (; i < n; ++i) o[i] = gradPoint(g, float(x0 + i) + 0.5f, y);
+}

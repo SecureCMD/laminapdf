@@ -3405,6 +3405,9 @@ private:
         const bool sink = sinking();
         if (shade_) {  // per-pixel colour from a shading
             const ShadeSampler& sh = *shade_;
+            // a pattern in a knockout group: the element's opacity per pixel, from the cell's shape (knockShape)
+            const float q0 = grp_ ? grp_->q : 1.f;
+            auto knock = [&] { return sh.shape && grp_ && grp_->knockout && q0 > 0.f; };
             sweepAll(
                 eo,
                 [&](int r, int x0, int x1, float cv) {
@@ -3442,7 +3445,14 @@ private:
                             }
                         };
                         if (simple_) run([](uint32_t& d, uint32_t c, float a) { blendOpaque(d, c, a); });
-                        else run([this](uint32_t& d, uint32_t c, float a) { put(d, c, a); });
+                        else if (knock()) {
+                            const float yc0 = float(Y0_ + r) + 0.5f;
+                            run([&](uint32_t& d, uint32_t c, float a) {
+                                const int x = int(&d - p);
+                                knockShape(sh, q0, c, float(x) + 0.5f, yc0, x);
+                                put(d, c, a);
+                            });
+                        } else run([this](uint32_t& d, uint32_t c, float a) { put(d, c, a); });
                         return;
                     }
                     if (sh.S->type == 2 || sh.S->type == 3) {  // the span at once, by the CPU's kernel
@@ -3460,7 +3470,9 @@ private:
                         float a = cv * alpha * (m ? m[x] / 255.f : 1.f);
                         if (a <= kMinCov) continue;
                         uint32_t col = sh.at(float(x) + 0.5f, yc, x, r);
-                        if (col >> 24) put(p[x], col, a * float(col >> 24) * (1.f / 255.f));
+                        if (!(col >> 24)) continue;
+                        if (knock()) knockShape(sh, q0, col, float(x) + 0.5f, yc, x);
+                        put(p[x], col, a * float(col >> 24) * (1.f / 255.f));
                     }
                 },
                 [&](int r, int x, float cv) {
@@ -3470,7 +3482,9 @@ private:
                     if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
                     if (a <= kMinCov || !ensureTile()) return;
                     uint32_t col = sh.at(float(x) + 0.5f, float(Y0_ + r) + 0.5f, x, r);
-                    if (col >> 24) put(rowPtr(r)[x], col, a * float(col >> 24) * (1.f / 255.f));
+                    if (!(col >> 24)) return;
+                    if (knock()) knockShape(sh, q0, col, float(x) + 0.5f, float(Y0_ + r) + 0.5f, x);
+                    put(rowPtr(r)[x], col, a * float(col >> 24) * (1.f / 255.f));
                 });
             return;
         }
@@ -3677,19 +3691,30 @@ private:
         uint16_t tileRef = 0;
         Mat tileDev;                              // pattern space -> device
         bool tileTried = false;
-        uint32_t tileDirect(int ix, int iy) const {
-            ix -= tile->dx0; iy -= tile->dy0;
-            if (ix < 0 || iy < 0 || ix >= tile->tw || iy >= tile->th) return 0;
-            return tile->px[size_t(iy) * tile->tw + ix];
+        // The same pattern drawn for its shape alone (every colour opaque), read where the tile is read: inside a
+        // knockout group a cell's opacity is opacity, not shape (Band::knockShape).
+        const Tile* shape = nullptr;
+        uint32_t tileDirect(int ix, int iy) const { return tileDirect(tile, ix, iy); }
+        static uint32_t tileDirect(const Tile* t, int ix, int iy) {
+            ix -= t->dx0; iy -= t->dy0;
+            if (ix < 0 || iy < 0 || ix >= t->tw || iy >= t->th) return 0;
+            return t->px[size_t(iy) * t->tw + ix];
         }
-        uint32_t tileAt(float sx, float sy) const {
-            float u = (sx - tile->ox) / tile->spanX, v = (sy - tile->oy) / tile->spanY;
+        uint32_t tileAt(float sx, float sy) const { return tileAt(tile, sx, sy); }
+        static uint32_t tileAt(const Tile* t, float sx, float sy) {
+            float u = (sx - t->ox) / t->spanX, v = (sy - t->oy) / t->spanY;
             u -= std::floor(u); v -= std::floor(v);
-            if (tile->smooth) return tileSmooth(u, v);
-            int ix = std::min(int(u * tile->tw), tile->tw - 1), iy = std::min(int(v * tile->th), tile->th - 1);
-            return tile->px[size_t(std::max(iy, 0)) * tile->tw + std::max(ix, 0)];
+            if (t->smooth) return tileSmooth(t, u, v);
+            int ix = std::min(int(u * t->tw), t->tw - 1), iy = std::min(int(v * t->th), t->th - 1);
+            return t->px[size_t(std::max(iy, 0)) * t->tw + std::max(ix, 0)];
         }
-        uint32_t tileSmooth(float u, float v) const {
+        // The shape's alpha at device pixel (x, y) (its centre), 0..255.
+        uint32_t shapeAt(float x, float y, int ix) const {
+            if (shape->direct) return tileDirect(shape, ix, ifloor(y)) >> 24;
+            const float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
+            return tileAt(shape, sx, sy) >> 24;
+        }
+        static uint32_t tileSmooth(const Tile* tile, float u, float v) {
             const int tw = tile->tw, th = tile->th;
             float fx = u * tw - 0.5f, fy = v * th - 0.5f;
             int x0 = ifloor(fx), y0 = ifloor(fy);
@@ -3843,7 +3868,23 @@ private:
         if (o.tileTried) return false;
         o.tileTried = true;
         o.tile = tileFor(*o.S, o.tileRef, o.tileDev);
+        if (o.tile && knocking() && !shapeOnly_) {  // its shape as well (see knockShape)
+            shapeOnly_ = true;
+            o.shape = tileFor(*o.S, o.tileRef, o.tileDev);
+            shapeOnly_ = false;
+        }
         return o.tile != nullptr;
+    }
+
+    // Inside a knockout group, an element replaces what earlier members painted in proportion to its shape
+    // (11.4.6.2, 11.6.6). A pattern cell's opacity (a /ca inside the cell, a translucent group in it) is
+    // opacity: the cell's shape is where it paints at all, the same tile drawn with every colour opaque. The
+    // tile's alpha a over that shape s is then the element's opacity at the pixel, alpha times a / s, and
+    // put() gets coverage times alpha times a as always, so that the group takes coverage times s as shape.
+    // 'q' is the element's own opacity (elementAlpha); false: nothing to change.
+    LEYENDA_ALWAYS_INLINE void knockShape(const ShadeSampler& sh, float q, uint32_t col, float x, float y, int ix) {
+        const uint32_t sa = sh.shapeAt(x, y, ix);
+        grp_->q = sa ? std::min(1.f, q * float(col >> 24) / float(sa)) : q;
     }
 
     const Tile* tileFor(const Shading& S, uint16_t ref, const Mat& dev) {
@@ -3857,7 +3898,7 @@ private:
         }
         if (std::max(ax * kx, ay * ky) > kDirectAbove) return directTile(S, ref, dev);
         Band& owner = cacheOwner();
-        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d);
+        auto key = std::make_tuple(cacheRef(ref), dev.a, dev.b, dev.c, dev.d);
         if (auto it = owner.tiles_.find(key); it != owner.tiles_.end()) return it->second.tw ? &it->second : nullptr;
         Tile& t = owner.tiles_[key];
         t.ox = S.bbox[0]; t.oy = S.bbox[1];
@@ -4014,7 +4055,7 @@ private:
         const int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
         if (x0 >= x1 || y0 >= y1) return nullptr;
         Band& owner = cacheOwner();
-        auto key = std::make_tuple(ref, dev.a, dev.b, dev.c, dev.d, dev.e, dev.f, x0, y0, x1, y1);
+        auto key = std::make_tuple(cacheRef(ref), dev.a, dev.b, dev.c, dev.d, dev.e, dev.f, x0, y0, x1, y1);
         if (auto it = owner.direct_.find(key); it != owner.direct_.end()) return it->second.tw ? &it->second : nullptr;
         Tile& t = owner.direct_[key];
         t.direct = true;
@@ -4039,6 +4080,7 @@ private:
         t.tw = tw; t.th = th;
         t.px.assign(size_t(tw) * th, 0);
         auto tb = std::make_unique<Band>(pd_, tw, tw, t.px.data(), opt_);
+        if (shapeOnly_) drawShapes(*tb);
         tb->transparent_ = true;
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &owner;
@@ -4091,30 +4133,30 @@ private:
     // cost one small drawing each.
     uint32_t averageOf(const Shading& S, uint16_t ref) {
         Band& owner = cacheOwner();
-        if (auto it = owner.avg_.find(ref); it != owner.avg_.end()) return it->second;
+        if (auto it = owner.avg_.find(cacheRef(ref)); it != owner.avg_.end()) return it->second;
         struct Item { uint16_t ref; bool expanded; };
         std::vector<Item> todo{{ref, false}};
         std::vector<uint16_t> kids;
         while (!todo.empty()) {
             Item& it = todo.back();
             const uint16_t r = it.ref;
-            if (owner.avg_.count(r) || r == 0 || r > (*shadings_).size()) { todo.pop_back(); continue; }
+            if (owner.avg_.count(cacheRef(r)) || r == 0 || r > (*shadings_).size()) { todo.pop_back(); continue; }
             if (!it.expanded) {
                 it.expanded = true;
                 tilingKids((*shadings_)[r - 1], kids);
                 for (uint16_t k : kids) {
                     bool pending = false;  // already waiting below: a cycle
                     for (const Item& t : todo) pending |= t.ref == k;
-                    if (!pending && !owner.avg_.count(k)) todo.push_back({k, false});
+                    if (!pending && !owner.avg_.count(cacheRef(k))) todo.push_back({k, false});
                 }
                 continue;
             }
             todo.pop_back();
-            owner.avg_[r] = 0;  // transparent to a cell that reaches itself while it is drawn
-            owner.avg_[r] = drawAverage((*shadings_)[r - 1]);
+            owner.avg_[cacheRef(r)] = 0;  // transparent to a cell that reaches itself while it is drawn
+            owner.avg_[cacheRef(r)] = drawAverage((*shadings_)[r - 1]);
         }
         (void)S;
-        return owner.avg_[ref];
+        return owner.avg_[cacheRef(ref)];
     }
 
     // The tiling patterns that the cell of S paints with (through its forms too).
@@ -4456,6 +4498,7 @@ private:
         Mat T{sx, 0, 0, sy, -t.ox * sx, -t.oy * sy};  // pattern space -> tile pixels
         t.px.assign(size_t(t.tw) * t.th, 0);
         auto tb = std::make_unique<Band>(pd_, t.tw, t.tw, t.px.data(), opt_);  // on the heap: tiles nest deep
+        if (shapeOnly_) drawShapes(*tb);
         tb->transparent_ = true;
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
@@ -6276,7 +6319,7 @@ private:
     static constexpr int kAverageSide = 32;     // px per side when drawing a cell to average it
     static constexpr double kTextureBelow = 16;  // px: thin lines in smaller cells keep their true coverage
     static constexpr double kDirectAbove = 512;  // px: larger cells are drawn over the view, not per period
-    std::map<std::tuple<uint16_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
+    std::map<std::tuple<uint32_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;
     Band* root_ = nullptr;                      // band whose tile caches this one uses (tile bands)
     double tileSS_ = 1;  // tile px per device px from finer tiles (see kTileSS)
     int filterSS_ = 1;   // samples per device px of the outermost filtered tile this band draws into
@@ -6917,7 +6960,7 @@ private:
     bool stackSpent() const {
         return stackTop_ && stackTop_ - stackHere() > kStackBudget;  // the stack grows down on every target
     }
-    std::map<uint16_t, uint32_t> avg_;          // average colour per tiling pattern
+    std::map<uint32_t, uint32_t> avg_;          // average colour per tiling pattern (cacheRef)
     // device-space vertices of the lattice level last used by meshBuffer
     uint16_t latKey_ = 0;
     size_t latLevel_ = 0;
@@ -6968,7 +7011,29 @@ public:
 
 private:
     RasterOptions opt_;
-    std::map<std::tuple<uint16_t, double, double, double, double>, Tile> tiles_;
+    std::map<std::tuple<uint32_t, double, double, double, double>, Tile> tiles_;
+    // Shape tiles (see knockShape): a band that draws a pattern cell for its shape alone paints every colour
+    // opaque, from these copies of the paint and group tables, made once per owner.
+    bool shapeOnly_ = false;
+    DL::Vec<Paint> shapePaints_, shapeGlyphPaints_;
+    std::vector<GroupInfo> shapeGroups_;
+    uint32_t cacheRef(uint16_t ref) const { return ref | (shapeOnly_ ? 0x10000u : 0u); }
+    // Turns a tile band into one that draws shapes: colours and groups at opacity 1.
+    void drawShapes(Band& tb) {
+        Band& o = cacheOwner();
+        if (o.shapePaints_.empty() && !paints_->empty()) {
+            o.shapePaints_.assign(paints_->begin(), paints_->end());
+            for (Paint& q : o.shapePaints_) q.fill |= 0xff000000u, q.stroke |= 0xff000000u;
+            o.shapeGlyphPaints_.assign(glyphPaints_->begin(), glyphPaints_->end());
+            for (Paint& q : o.shapeGlyphPaints_) q.fill |= 0xff000000u, q.stroke |= 0xff000000u;
+            o.shapeGroups_ = *groups_;
+            for (GroupInfo& g : o.shapeGroups_) g.alpha = 1.f;
+        }
+        tb.shapeOnly_ = true;
+        tb.paints_ = &o.shapePaints_;
+        tb.glyphPaints_ = &o.shapeGlyphPaints_;
+        tb.groups_ = &o.shapeGroups_;
+    }
     std::vector<uint32_t> rowCols_;  // type 1 shading colours of one run
     const ShadeSampler* shade_ = nullptr;  // per-pixel colour for composite (shading patterns)
     ShadeSampler sampler_;

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <iterator>
 #include <fstream>
+#include <functional>
 
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
@@ -997,15 +998,26 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (const Obj* enc = fd->get("Encoding")) {
             Obj e = doc.resolve(*enc);
             if (e.t == ObjType::Strm) {
-                std::vector<uint8_t> b;
-                auto m = std::make_shared<CMap>();
-                if (doc.decode(e.s, b) && m->parse(b.data(), b.size())) {
-                    if (!m->useCMap().empty()) {
-                        m->setParent(predefinedCMap(m->useCMap()));
-                        P.coll_ = uint8_t(collectionOfCMap(m->useCMap()));
+                // An embedded CMap, and the one it uses: named in its program or in its dictionary's /UseCMap (a
+                // predefined CMap's name, or another embedded CMap).
+                std::function<std::shared_ptr<CMap>(const Stream*, int)> embedded = [&](const Stream* s, int depth) {
+                    std::vector<uint8_t> b;
+                    auto m = std::make_shared<CMap>();
+                    if (!doc.decode(s, b) || !m->parse(b.data(), b.size())) return std::shared_ptr<CMap>();
+                    const Obj* u = s->dict->get("UseCMap");
+                    const Obj uo = u ? doc.resolve(*u) : Obj();
+                    if (uo.t == ObjType::Strm && depth < 4 && uo.s != s) {
+                        if (auto parent = embedded(uo.s, depth + 1)) m->setParent(std::move(parent));
+                    } else {
+                        const std::string name = uo.t == ObjType::Name ? std::string(uo.str()) : m->useCMap();
+                        if (!name.empty()) {
+                            m->setParent(predefinedCMap(name));
+                            if (!P.coll_) P.coll_ = uint8_t(collectionOfCMap(name));
+                        }
                     }
-                    P.enc_ = std::move(m);
-                }
+                    return m;
+                };
+                if (auto m = embedded(e.s, 0)) P.enc_ = std::move(m);
             } else if (e.isName("Identity-V")) {
                 auto m = std::make_shared<CMap>(CMap::identity(true));
                 P.enc_ = std::move(m);

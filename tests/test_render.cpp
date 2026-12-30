@@ -2835,6 +2835,21 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
 }
 
+TEST_CASE("render: an annotation's blend mode works on the page as it lies on its paper") {
+    // Yellow with Difference: over the white paper, blue. The page's own content is a group that starts
+    // transparent, so the same yellow in it stays yellow (as an annotation over it would see white there).
+    const std::string ap = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Resources << /ExtGState << /G 7 0 R >> >>",
+                                     "/G gs 1 1 0 rg 0 0 40 40 re f");
+    const std::string annot = "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /AP << /N 5 0 R >> >>";
+    const std::string gs = "<< /Type /ExtGState /BM /Difference >>";
+    for (const char* content : {"", "q 1 0 0 1 55 55 cm /X Do Q"}) {
+        Rendered r = render(onePage(content, "/XObject << /X 5 0 R >>", "/Annots [6 0 R]", {ap, annot, gs}));
+        CHECK(r.ok);
+        CHECK(near(r.at(30, 70), 0, 0, 255, 2));  // the annotation (y down)
+        if (*content) CHECK(near(r.at(75, 25), 255, 255, 0, 2));  // the page's own Difference: on transparency
+    }
+}
+
 TEST_CASE("render: a device colour set after a pattern paints stencil masks in that colour") {
     // A red tiling pattern becomes the fill, then rg, g and k each set a device colour (and colour space): the
     // stencil mask drawn next is that colour, not the pattern's. The two strokes check G, RG and K the same way.

@@ -446,6 +446,9 @@ struct Stats {
 
 struct PageDL {
     std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
+    // Commands of dls[0] from this one on draw annotation appearances: they go over the page once it is on
+    // its paper, as mature readers draw them.
+    uint32_t annotFrom = UINT32_MAX;
     DL::Vec<Paint> paints;  // one per distinct paint: may number millions
     std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
     // Indexed by Paint::pen - 1: the linear part of the transform a line was stroked under, divided by its

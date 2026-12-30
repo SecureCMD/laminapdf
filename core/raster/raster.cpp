@@ -587,12 +587,16 @@ public:
     void runTop(const std::vector<uint32_t>& bin, const Mat& M) {
         // The page is an isolated group that starts transparent; the paper goes under it at the end (ISO 32000
         // 11.4.7). Only blend modes painted onto the page itself can tell: then the page is drawn in a layer.
+        // Annotations are not part of that group: they go over the page on its paper (a Difference over a
+        // blank page shows), as mature readers draw them.
         if (!pageBlends() || nest_ >= kMaxNest) {
             runTopIn(bin, M);
             return;
         }
+        std::vector<uint32_t> page, annots;
+        for (uint32_t k : bin) (k < pd_.annotFrom ? page : annots).push_back(k);
         uint32_t* L = beginLayer(0, Y0_, W_, Y1_);
-        runTopIn(bin, M);
+        runTopIn(page, M);
         endLayer();
         for (int y = Y0_; y < Y1_; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
@@ -605,13 +609,16 @@ public:
                 put(dst[x], c, sa / 255.f);
             }
         }
+        if (!annots.empty()) runTopIn(annots, M);
     }
 
     // Does the page's own content blend with what is under it (a blend mode outside isolated groups)?
     bool pageBlends() {
         if (pageBlends_ < 0) {
             pageBlends_ = 0;
-            for (const Cmd& c : pd_.dls[0].cmds) {
+            const auto& cmds = pd_.dls[0].cmds;
+            for (size_t i = 0, n = std::min<size_t>(cmds.size(), pd_.annotFrom); i < n; ++i) {
+                const Cmd& c = cmds[i];
                 if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) &&
                     c.paint < (*paints_).size() && (*paints_)[c.paint].blend != kBlendNormal) {
                     pageBlends_ = 1;

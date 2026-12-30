@@ -1150,7 +1150,7 @@ private:
         if (it != cs_.end()) return it->second.get();
         const Dict* csd = nullptr;
         if (c.res)
-            if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.dictOf(*o);
+            if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.resourceDictOf(*o);
         if (!csd || !csd->get(name)) {  // abbreviations belong to inline images: elsewhere, only a name no resource has
             if (name == "G" || name == "CalGray") return &g_gray;
             if (name == "RGB" || name == "CalRGB") return &g_rgb;
@@ -1364,9 +1364,9 @@ private:
             if (ops_[i].k == 1) name = ops_[i].s;
         if (name.empty()) return 0;
         const Obj* po = c.res ? c.res->get("Pattern") : nullptr;
-        const Dict* pd = po ? doc_.dictOf(*po) : nullptr;
+        const Dict* pd = po ? doc_.resourceDictOf(*po) : nullptr;
         const Obj* e = pd ? pd->get(name) : nullptr;
-        const Dict* d = e ? doc_.dictOf(*e) : nullptr;
+        const Dict* d = e ? doc_.resourceDictOf(*e) : nullptr;
         if (!d) {
             problem(kProblemResource);
             return 0;
@@ -2025,8 +2025,8 @@ private:
         const Dict* fd = nullptr;
         if (c.res)
             if (const Obj* f = c.res->get("Font"))
-                if (const Dict* fonts = doc_.dictOf(*f))
-                    if (const Obj* e = fonts->get(name)) fd = doc_.dictOf(*e);
+                if (const Dict* fonts = doc_.resourceDictOf(*f))
+                    if (const Obj* e = fonts->get(name)) fd = doc_.resourceDictOf(*e);
         if (!fd) {
             problem(kProblemResource);
             return nullptr;
@@ -2441,9 +2441,9 @@ private:
 
     void doXObject(Ctx& c, std::string_view name) {
         const Obj* xo = c.res ? c.res->get("XObject") : nullptr;
-        const Dict* xd = xo ? doc_.dictOf(*xo) : nullptr;
+        const Dict* xd = xo ? doc_.resourceDictOf(*xo) : nullptr;
         const Obj* e = xd ? xd->get(name) : nullptr;
-        Obj so = e ? doc_.resolve(*e) : Obj();
+        Obj so = e && doc_.resourceDictOf(*e) ? doc_.resolve(*e) : Obj();
         if (so.t != ObjType::Strm) {
             problem(kProblemResource);
             return;
@@ -2896,8 +2896,8 @@ private:
         Obj o;
         if (props.k == 1 && c.res) {
             if (const Obj* pr = c.res->get("Properties"))
-                if (const Dict* pd = doc_.dictOf(*pr))
-                    if (const Obj* e = pd->get(props.s)) d = doc_.dictOf(*e);
+                if (const Dict* pd = doc_.resourceDictOf(*pr))
+                    if (const Obj* e = pd->get(props.s)) d = doc_.resourceDictOf(*e);
         } else if (props.k == 5) {
             d = doc_.dictOf(props.obj);
         }
@@ -3331,8 +3331,8 @@ private:
     // An ExtGState with a soft mask: it draws the mask's group and pushes a clip.
     bool gsMasks(const Ctx& c, std::string_view name) {
         const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
-        const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
-        const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
+        const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+        const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         return d && d->get("SMask");
     }
 
@@ -4559,7 +4559,7 @@ private:
             case K("sh"): {
                 if (nops_ < 1 || ops_[0].k != 1) break;
                 const Obj* so = c.res ? c.res->get("Shading") : nullptr;
-                const Dict* sd = so ? doc_.dictOf(*so) : nullptr;
+                const Dict* sd = so ? doc_.resourceDictOf(*so) : nullptr;
                 const Obj* e = sd ? sd->get(ops_[0].s) : nullptr;
                 if (!e) {
                     problem(kProblemResource);
@@ -4865,8 +4865,8 @@ private:
 
     void extGState(Ctx& c, std::string_view name) {
         const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
-        const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
-        const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
+        const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+        const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         if (!d) {
             problem(kProblemResource);
             return;

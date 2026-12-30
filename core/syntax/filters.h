@@ -12,6 +12,9 @@ namespace leyenda {
 
 // The most bytes one filter produces from one stream; output beyond it is dropped and counted as damage.
 constexpr size_t kMaxDecoded = size_t(1) << 30;
+// The most bytes of an object stream, from one object's start, inflated to read that object (other than a
+// stream); an object longer than that is kept as far as it was read, and counted as damage.
+constexpr size_t kMaxStreamObject = size_t(1) << 24;
 
 struct PredictorParams {
     int predictor = 1;

@@ -1390,7 +1390,7 @@ struct Separated {
     uint32_t at(int x, int y) const { return px[size_t(y) * 100 + size_t(x)]; }
 };
 
-Separated separate(const std::string& pdf) {
+Separated separate(const std::string& pdf, bool overprint = true) {
     Separated r;
     std::string err;
     auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
@@ -1404,6 +1404,7 @@ Separated separate(const std::string& pdf) {
     io.images = &images;
     io.color = &color;
     io.compact = true;
+    io.overprint = overprint;
     const Page pg = doc->page(0);
     PageDL pd;
     if (!interpretPage(*doc, pg, pd, io)) return r;
@@ -1514,6 +1515,26 @@ TEST_CASE("render: overprint simulated for images") {
     CHECK(near(r.at(50, 15), g.toRGBA(0, 255, 0, 0)));     // B: magenta replaces the cyan
     CHECK(near(r.at(85, 15), g.toRGBA(255, 77, 255, 0)));  // C: the inline image, as A
     CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
+}
+
+TEST_CASE("render: separations without overprint draw cyan, magenta and yellow in one pass, spots on their own") {
+    // No overprinted paint: the planes drawn together (overprint not simulated) give the page the planes drawn one
+    // by one give, process inks and a spot alike.
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << "
+          "/ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 5 0 R] >> >> >>");
+    b.add(streamObj("", "0.2 0.4 0.6 0.1 k 0 0 60 60 re f 0 0 0 0.8 k 40 40 60 60 re f "
+                        "/Gold cs 0.7 scn 20 20 60 30 re f 1 0.5 0 0 k 50 0 50 20 re f"));
+    b.add("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.3 1 0] /N 1 >>");
+    const std::string pdf = b.build();
+    const Separated one = separate(pdf, false), each = separate(pdf, true);
+    CHECK(one.planes == 5);
+    CHECK(each.planes == 5);
+    CHECK(one.px == each.px);
+    CHECK(one.at(10, 90) != 0xffffffffu);  // ink was drawn
+    CHECK(one.at(50, 65) != one.at(10, 90));  // the spot changes the page
 }
 
 TEST_CASE("color: a CMYK grid made on first use") {

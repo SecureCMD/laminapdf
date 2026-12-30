@@ -3288,6 +3288,29 @@ TEST_CASE("fonts: Cyrillic and Greek glyph names of the Adobe Glyph List find th
     }
 }
 
+TEST_CASE("fonts: the ligature glyph names ff, ffi and ffl find their glyphs in a TrueType font") {
+    // The (3,1) cmap maps U+FB00, U+FB03 and U+FB04 to the square; the encoding names code 0xCF ff, ffi or ffl,
+    // which the standard glyph list gives those code points. Without the name, nothing is drawn.
+    std::string cmap, post;
+    be16(cmap, 0); be16(cmap, 1); be16(cmap, 3); be16(cmap, 1); be32(cmap, 12);
+    cmap += cmapFormat4({{0xFB00, 1}, {0xFB03, 1}, {0xFB04, 1}});
+    be32(post, 0x30000); be32(post, 0); be16(post, 0); be16(post, 0); be32(post, 0);
+    for (int i = 0; i < 4; ++i) be32(post, 0);
+    const std::string ttf = squareTrueType(2, 1, cmap, post);
+    for (const char* name : {"/ff", "/ffi", "/ffl"}) {
+        const std::string font = std::string("<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Lig /FirstChar 207 /LastChar 207 "
+                                             "/Widths [1000] /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [207 ") +
+                                 name + "] >> /FontDescriptor 6 0 R >>";
+        const std::string desc = "<< /Type /FontDescriptor /FontName /AAAAAA+Lig /Flags 32 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                                 "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>";
+        Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td <CFCF> Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {font, desc, streamObj("/Length1 " + std::to_string(ttf.size()), ttf)}));
+        int n = 0;
+        for (uint32_t v : r.px) n += R(v) < 128;
+        CHECK_MSG(n > 2000, name);
+    }
+}
+
 TEST_CASE("fonts: a TrueType font flagged symbolic that names an encoding takes its glyphs by name") {
     // Code 0xFC is udieresis in WinAnsi. The (3,1) cmap holds U+00FC (glyph 1, the square); the Mac Roman (1,0)
     // table, read by code, gives 0xFC (its caron) as glyph 2, empty. Flagged symbolic (4) with /WinAnsiEncoding,

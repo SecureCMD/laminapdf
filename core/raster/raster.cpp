@@ -789,10 +789,16 @@ private:
         float dd = std::sqrt(std::max(ax * ax + ay * ay, bx * bx + by * by));
         int n = std::clamp(iceil(std::sqrt(0.75f * dd / tol_)), 1, 512);
         float dt = 1.f / n;
+        // Chords through points of the curve all lie on its inner side: every convex outline would lose about
+        // two thirds of the chords' sagitta along its length (1 % of a 25 px disc at 0.25 px). Each inner vertex
+        // goes out by B''(t) dt^2 / 12, two thirds of the sagitta there: the polygon keeps the curve's area to
+        // fourth order, and strays from it less (2/3 of the sagitta instead of all of it).
+        const float k = 0.5f * dt * dt;
         for (int i = 1; i < n; ++i) {
             float t = i * dt, u = 1 - t;
             float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
-            lineTo(Pt{w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x, w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y});
+            lineTo(Pt{w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x - k * (u * ax + t * bx),
+                      w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y - k * (u * ay + t * by)});
         }
         lineTo(p3);
     }

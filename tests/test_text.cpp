@@ -1526,3 +1526,60 @@ TEST_CASE("text: a non-embedded TrueType font drawn by glyph id reads through th
     CHECK_EQ(all(t), std::string("A\xc3\x93"));
     lp_text_close(t);
 }
+
+TEST_CASE("text: ActualText replaces the glyphs of its span") {
+    auto text = [](const std::string& content, const std::string& res = "", const std::vector<std::string>& extra = {},
+                   const std::string& fonts = kHelv) {
+        Doc d(pages({content}, "/Font << " + fonts + " >> " + res, extra));
+        lp_text* t = d.text(0);
+        std::string s = t ? all(t) : std::string("(no text)");
+        if (t) lp_text_close(t);
+        return s;
+    };
+    // Inline, as UTF-16BE with a byte order mark, and in PDFDocEncoding (0xA0 is the euro sign).
+    CHECK(text("BT /F1 20 Tf 72 700 Td (A) Tj /Span << /ActualText (xyz) >> BDC (QQ) Tj EMC (B) Tj ET") == "AxyzB");
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText <FEFF0915094D0937> >> BDC (QQ) Tj EMC ET") ==
+          "\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7");
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText (\\240) >> BDC (E) Tj EMC ET") == "\xE2\x82\xAC");
+    // Named in /Properties, with an MCID.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span /P1 BDC (QQ) Tj EMC ET",
+               "/Properties << /P1 << /MCID 0 /ActualText (named) >> >>") == "named");
+    // Nested: the outermost span's text wins; spans of other kinds inside it change nothing.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText (out) >> BDC (Q) Tj /Span << /ActualText (in) >> BDC (R) Tj "
+               "EMC /P << /MCID 3 >> BDC (S) Tj EMC EMC (B) Tj ET") == "outB");
+    // A byte order mark written twice is not text.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText <FEFFFEFF0041> >> BDC (Q) Tj EMC ET") == "A");
+    // A span without glyphs adds its text, unless the glyphs after it read as its text (right-to-left typesetting
+    // may leave a span beside the glyphs it was meant to hold); an empty one hides its glyphs.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText (ab) >> BDC EMC (ba) Tj /Span << /ActualText (cd) >> BDC EMC "
+               "(dc) Tj ET") == "badc");
+    CHECK(text("BT /F1 20 Tf 72 700 Td (ba) Tj /Span << /ActualText (ab) >> BDC EMC (x) Tj ET") == "bax");
+    CHECK(text("BT /F1 20 Tf 72 700 Td (A) Tj /Span << /ActualText (-) >> BDC EMC (B) Tj ET") == "A-B");
+    CHECK(text("BT /F1 20 Tf 72 700 Td (A) Tj /Span << /ActualText () >> BDC (zz) Tj EMC (B) Tj ET") == "A B");
+    // Spanning text objects and TJ adjustments: no space is made inside it.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText (word) >> BDC [(Q) -900 (R)] TJ ET BT /F1 20 Tf 140 700 Td "
+               "(S) Tj EMC ET") == "word");
+    // Longer than a glyph holds.
+    std::string many;
+    for (int i = 0; i < 30; ++i) many += "abcdefghij";
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText (" + many + ") >> BDC (QQQQQQQQ) Tj EMC ET") == many);
+    // Right to left: kept in logical order.
+    CHECK(text("BT /F1 20 Tf 72 700 Td /Span << /ActualText <FEFF05D005D105D2> >> BDC (QRS) Tj EMC ET") ==
+          "\xD7\x90\xD7\x91\xD7\x92");
+
+    // In a form: a span inside the form, and a form drawn inside a span (twice, so it may be drawn as an instance).
+    const std::string fdict = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /Font << " + kHelv + " >> >>";
+    const std::string form = streamObj(fdict, "BT /F1 20 Tf 72 600 Td /Span << /ActualText (fx) >> BDC (QQ) Tj EMC ET");
+    CHECK(text("/Fm1 Do", "/XObject << /Fm1 5 0 R >>", {form}) == "fx");
+    const std::string plain = streamObj(fdict, "BT /F1 20 Tf 72 600 Td (QQ) Tj ET");
+    CHECK(text("/Span << /ActualText (one) >> BDC /Fm1 Do EMC 1 0 0 1 0 -100 cm /Span << /ActualText (two) >> BDC /Fm1 Do EMC",
+               "/XObject << /Fm1 5 0 R >>", {plain}) == "one\n\ntwo");
+    CHECK(text("/Fm1 Do", "/XObject << /Fm1 5 0 R >>", {plain}) == "QQ");
+
+    // Type 3 glyphs.
+    const std::string t3 = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                           "/CharProcs << /a 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /a] >> /FirstChar 65 "
+                           "/LastChar 65 /Widths [1000] >>";
+    CHECK(text("BT /T3 20 Tf 72 700 Td /Span << /ActualText (t3) >> BDC (AA) Tj EMC ET", "",
+               {t3, streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f")}, "/T3 5 0 R") == "t3");
+}

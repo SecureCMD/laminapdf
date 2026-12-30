@@ -24,6 +24,7 @@
 #include "color/color.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "nav/nav.h"
 #include "nav/synth.h"
 #include "syntax/filters.h"
 #include "syntax/inflate_pipe.h"
@@ -808,6 +809,7 @@ private:
     int needAp_ = -1;  // the form's /NeedAppearances: -1 not read yet
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
+    bool coverRun_ = false;  // the next run is a form drawn inline inside an ActualText span
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
     std::unordered_map<const Dict*, uint16_t> ocmdIdx_;  // membership dictionaries written directly
     std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
@@ -864,6 +866,10 @@ private:
         std::vector<uint16_t> mcOcg, mcBase;
         std::vector<int32_t> mcEff;
         int32_t mcid = -1;           // innermost MCID
+        // ActualText: the marked-content depth of the span whose text replaces the glyphs drawn in it (-1: none),
+        // and whether this run is a form drawn inline inside such a span.
+        int atDepth = -1;
+        bool covered = false;
         bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
         bool contPath = false;     // Worker: the path being built began in earlier segments (see takeCarry)
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
@@ -2234,7 +2240,7 @@ private:
                 }
                 if (g.font && g.font->textFont < 0)
                     g.font->textFont = text->font(g.font, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg,
+                text->glyph(c.dl, q, runSize, u, nu, uint8_t((tr3 == 3 ? kTextInvisible : 0) | coveredFlag(c)), c.ocg,
                             g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
             }
             dl.glyphPos.push_back(px);
@@ -2332,7 +2338,8 @@ private:
                     q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
                 }
                 if (f.textFont < 0) f.textFont = text->font(&f, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, draw ? 0 : kTextInvisible, c.ocg, uint16_t(f.textFont),
+                text->glyph(c.dl, q, runSize, u, nu, uint8_t((draw ? 0 : kTextInvisible) | coveredFlag(c)), c.ocg,
+                            uint16_t(f.textFont),
                             c.depth == 0 && c.dl == 0 ? c.mcid : -1);
             }
             if (draw && prog) {
@@ -2619,7 +2626,8 @@ private:
                 out_.groups.push_back(gi);
                 gidx = uint32_t(out_.groups.size());
             }
-            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+            if (opt_.text)
+                opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1, coveredFlag(c));
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
             if (!repeatsLast(c, dl, cmd)) {
@@ -2633,7 +2641,9 @@ private:
             g0.clipLevel = c.gs.clipDepth;
             g0.ocgBase = xocg;
             int before = c.gs.clipDepth;
+            coverRun_ = coveredFlag(c) != 0;
             runForm(so.s, fres, c.dl, g0, c.depth + 1, hasBB ? bb : nullptr, g0.ctm);
+            coverRun_ = false;
             (void)before;
         }
         activeForms_.pop_back();
@@ -2905,6 +2915,28 @@ private:
         if (!m) return -1;
         o = doc_.resolve(*m);
         return o.isNum() && o.num() >= 0 && o.num() < 2147483647.0 ? int32_t(o.num()) : -1;
+    }
+
+    static uint8_t coveredFlag(const Ctx& c) { return c.atDepth >= 0 || c.covered ? kTextCovered : 0; }
+
+    // Whether a BDC property list (inline or named in /Properties) holds /ActualText; its text in 'out'.
+    bool actualTextFor(const Ctx& c, const Operand& props, std::u32string& out) {
+        const Dict* d = nullptr;
+        if (props.k == 1 && c.res) {
+            if (const Obj* pr = c.res->get("Properties"))
+                if (const Dict* pd = doc_.resourceDictOf(*pr))
+                    if (const Obj* e = pd->get(props.s)) d = doc_.resourceDictOf(*e);
+        } else if (props.k == 5) {
+            d = doc_.dictOf(props.obj);
+        }
+        const Obj* a = d ? d->get("ActualText") : nullptr;
+        if (!a) return false;
+        const Obj o = doc_.resolve(*a);
+        if (o.t != ObjType::Str && o.t != ObjType::HexStr) return false;
+        const std::string u8 = textString(o);
+        out = utf8ToUtf32(u8.data(), u8.size());
+        out.erase(std::remove(out.begin(), out.end(), char32_t(0xFEFF)), out.end());  // a byte order mark written twice
+        return true;
     }
 
     void setMcid(Ctx& c, int32_t id) {
@@ -4130,6 +4162,8 @@ private:
         c.uncolored = uncolored;
         c.glyph = glyphRun_;
         glyphRun_ = false;
+        c.covered = coverRun_;
+        coverRun_ = false;
         c.dl = dl;
         c.res = res;
         c.gs = g0;
@@ -4596,11 +4630,26 @@ private:
                 uint16_t o = 0;
                 if (nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC") o = ocgFor(c, ops_[1]);
                 const int32_t id = nops_ >= 2 ? mcidFor(c, ops_[1]) : -1;
+                std::u32string at;
+                const bool span = opt_.text && nops_ >= 2 && c.atDepth < 0 && !c.covered && actualTextFor(c, ops_[1], at);
                 pushMarked(c, o, id);
                 if (id >= 0) setMcid(c, id);
+                if (span) {  // the outermost span's text wins
+                    c.atDepth = int(c.mc.size()) - 1;
+                    if (mode_ != Mode::Scan) {
+                        Quad q{};
+                        const int32_t m = c.depth == 0 && c.dl == 0 ? c.mcid : -1;
+                        for (size_t i = 0; i == 0 || i < at.size(); i += 255) {
+                            const int n = int(std::min<size_t>(255, at.size() - i));
+                            opt_.text->glyph(c.dl, q, 0, at.data() + i, n, uint8_t(i ? kTextActual | kTextCovered : kTextActual),
+                                             c.ocg, 0, m);
+                        }
+                    }
+                }
                 break;
             }
             case K("EMC"): {
+                if (c.atDepth >= 0 && int(c.mc.size()) - 1 == c.atDepth) c.atDepth = -1;
                 if (!c.mc.empty()) {
                     c.mc.pop_back();
                     c.mcOcg.pop_back();

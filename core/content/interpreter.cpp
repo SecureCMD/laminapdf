@@ -2617,7 +2617,10 @@ private:
     void runForm(const Stream* s, const Dict* res, uint32_t dl, const GState& g0, int depth, const double* bb,
                  const Mat& bbm, bool uncolored = false) {
         if (stackSpent()) {
-            out_.dropped |= kDropFormDepth;
+            // A segment's worker leaves it to the page's thread, which cuts it from the same origin as an
+            // interpretation without workers: the page does not depend on the number of threads.
+            if (mode_ == Mode::Worker) abort_ = true;
+            else out_.dropped |= kDropFormDepth;
             return;
         }
         std::vector<uint8_t> buf;
@@ -3656,6 +3659,7 @@ private:
         s.frag.dls.emplace_back();
         s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
         Interp w(doc_, s.frag, o);
+        w.stackTop_ = interpStackHere();  // this thread's own stack
         w.mode_ = Mode::Worker;
         w.parent_ = this;
         w.curSeg_ = &s;

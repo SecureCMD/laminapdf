@@ -81,6 +81,7 @@ struct RenderSetup {
     bool pointGroups = true;
     int threads = 2;
     bool simd = true;
+    bool exactOverlaps = false;
     ColorOptions color;
     ImageStore* images = nullptr;  // shared across renders (default: a fresh one); one store per document,
     Document* doc = nullptr;       // so a shared store comes with the document (and colours) it was made for
@@ -136,6 +137,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.sharedEdges = rs.sharedEdges;
     ro.pointGroups = rs.pointGroups;
     ro.simd = rs.simd;
+    ro.exactOverlaps = rs.exactOverlaps;
     ro.glyphPhase = rs.glyphPhase;
     ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
@@ -6403,5 +6405,52 @@ TEST_CASE("render: a blend mode between abutting shapes keeps their shared edges
         for (size_t i = 0; i < with.px.size(); ++i) far += !near(with.px[i], without.px[i], 16), off += !near(with.px[i], without.px[i], 1);
         CHECK_MSG(far == 0, "seed " + std::to_string(seed) + ": " + std::to_string(far) + " px off by more than 16");
         CHECK_MSG(off * 1000 < with.px.size(), "seed " + std::to_string(seed) + ": " + std::to_string(off) + " px off by more than 1");
+    }
+}
+
+TEST_CASE("render: exact overlaps give crossing strokes the area of their union") {
+    // Two 6 px strokes of one path cross at sin 0.96: each covers 100 x 6, together 1200 less their overlap,
+    // a parallelogram of 36 / 0.96. Area accumulation adds the two where their outlines cross inside a pixel.
+    const char* x = "0 G 6 w 0 J 10 20 m 90 80 l 10 80 m 90 20 l S";
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int xx = 0; xx < r.w; ++xx) s += (255 - R(r.at(xx, y))) / 255.0;
+        return s;
+    };
+    const double expect = 1200 - 36 / 0.96;
+    for (bool thinFull : {true, false}) {
+        RenderSetup off, on;
+        off.thinFull = on.thinFull = thinFull;
+        on.exactOverlaps = true;
+        const Rendered a = render(onePage(x), off), b = render(onePage(x), on);
+        const double ia = ink(a), ib = ink(b);
+        CHECK_MSG(std::fabs(ib - expect) < 0.25, "exact: " + std::to_string(ib) + " vs " + std::to_string(expect));
+        CHECK_MSG(std::fabs(ib - expect) < std::fabs(ia - expect), "off " + std::to_string(ia) + ", exact " + std::to_string(ib));
+        // The correction is written as a difference at the pixel and its negation at the next: every pixel away
+        // from the overlap (its centre at 50, 50, a few pixels across) is as accumulated.
+        int changed = 0, outside = 0;
+        for (int y = 0; y < a.h; ++y)
+            for (int xx = 0; xx < a.w; ++xx)
+                if (a.at(xx, y) != b.at(xx, y)) {
+                    ++changed;
+                    if (std::abs(xx - 50) > 6 || std::abs(y - 50) > 6) ++outside;
+                }
+        CHECK(changed > 0);
+        CHECK_MSG(outside == 0, std::to_string(outside) + " pixels changed away from the overlap");
+        // and it does not depend on the band height
+        on.bandH = 8;
+        const Rendered c = render(onePage(x), on);
+        CHECK(c.px == b.px);
+    }
+}
+
+TEST_CASE("render: exact overlaps leave strokes without overlapping pieces as they are") {
+    // collinear segments share only the edges between them; separate strokes are separate paths
+    for (const char* x : {"0 G 6 w 10 50.3 m 30 50.3 l 50 50.3 l 70 50.3 l 90 50.3 l S",
+                          "0 G 6 w 10 20 m 90 80 l S 10 80 m 90 20 l S"}) {
+        RenderSetup on;
+        on.exactOverlaps = true;
+        CHECK_MSG(render(onePage(x), on).px == render(onePage(x)).px, x);
     }
 }

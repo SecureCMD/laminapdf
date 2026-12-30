@@ -129,6 +129,7 @@ static int run(int argc, char** argv) {
         if (a == "--system-fonts") { systemFonts = true; continue; }
         if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
+        if (a == "--exact-overlaps") { ropt.exactOverlaps = true; continue; }
         if (a == "--no-glyph-cache") { ropt.glyphCache = nullptr; continue; }
         if (a == "--cold-glyph-cache") { coldGlyphs = true; continue; }
         if (a == "--glyphs" && i + 1 < argc) {
@@ -241,6 +242,10 @@ static int run(int argc, char** argv) {
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
     printf("glyph cache: %llu found, %llu added\n", (unsigned long long)st.glyphHits,
            (unsigned long long)st.glyphMisses);
+    if (ropt.exactOverlaps)
+        printf("exact overlap cells: %llu with one pair; several pairs: %llu with 3 pieces, %llu with 4, %llu with 5, %llu with more\n",
+               (unsigned long long)st.exactCells[0], (unsigned long long)st.exactCells[1], (unsigned long long)st.exactCells[2],
+               (unsigned long long)st.exactCells[3], (unsigned long long)st.exactCells[4]);
     if (const uint32_t dropped = pd.dropped | st.dropped)
         fprintf(stderr, "warning: content left out at engine limits: %s\n", droppedNames(dropped).c_str());
     if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }

@@ -3870,21 +3870,36 @@ private:
             }
         std::vector<uint32_t> out(t.px.size());
         const uint32_t m = uint32_t(n * n);
-        for (int y = 0; y < th; ++y)
-            for (int x = 0; x < tw; ++x) {
-                uint32_t ch[4] = {0, 0, 0, 0};
-                for (size_t k = 0; k < ox.size(); ++k) {
-                    // the tile px under the sample (centre of px (x, y) is at x + 0.5)
-                    int sx = (((x << 8) + 128 + ox[k]) >> 8) % tw, sy = (((y << 8) + 128 + oy[k]) >> 8) % th;
-                    if (sx < 0) sx += tw;
-                    if (sy < 0) sy += th;
-                    const uint32_t q = t.px[size_t(sy) * tw + sx];
-                    for (int c = 0; c < 4; ++c) ch[c] += (q >> (8 * c)) & 0xff;
-                }
-                uint32_t o = 0;
-                for (int c = 0; c < 4; ++c) o |= ((ch[c] + m / 2) / m) << (8 * c);
-                out[size_t(y) * tw + x] = o;
+        // The tile px under sample k of px (x, y) (centre at x + 0.5) is ((x << 8) + 128 + ox[k]) >> 8, that is
+        // x + ((128 + ox[k]) >> 8): each sample is the tile shifted by whole px, so a row of the result sums
+        // shifted rows of the tile (in two runs where the shift wraps), channel by channel. At most 144 samples
+        // of 255: the sums fit 16 bits.
+        std::vector<int> sx(ox.size()), sy(ox.size());
+        for (size_t k = 0; k < ox.size(); ++k) {
+            sx[k] = (((128 + ox[k]) >> 8) % tw + tw) % tw;
+            sy[k] = (((128 + oy[k]) >> 8) % th + th) % th;
+        }
+        static_assert(std::endian::native == std::endian::little, "channel c is byte c of a pixel");
+        std::vector<uint16_t> acc(size_t(tw) * 4);
+        auto add = [](uint16_t* __restrict a, const uint32_t* src, int count) {
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+            for (size_t i = 0; i < size_t(count) * 4; ++i) a[i] = uint16_t(a[i] + b[i]);
+        };
+        for (int y = 0; y < th; ++y) {
+            std::fill(acc.begin(), acc.end(), uint16_t(0));
+            for (size_t k = 0; k < ox.size(); ++k) {
+                const uint32_t* row = t.px.data() + size_t((y + sy[k]) % th) * tw;
+                const int s = sx[k];
+                add(acc.data(), row + s, tw - s);
+                add(acc.data() + size_t(tw - s) * 4, row, s);
             }
+            uint32_t* o = out.data() + size_t(y) * tw;
+            for (int x = 0; x < tw; ++x) {
+                uint32_t v = 0;
+                for (int c = 0; c < 4; ++c) v |= ((uint32_t(acc[size_t(x) * 4 + c]) + m / 2) / m) << (8 * c);
+                o[x] = v;
+            }
+        }
         t.px.swap(out);
     }
 

@@ -32,6 +32,7 @@ add_library(leyenda_core STATIC
   font/cmap.cpp
   font/subset.cpp
   font/font.cpp
+  font/cff_budget.cpp
   font/system_fonts.cpp
   text/bidi.cpp
   text/text.cpp

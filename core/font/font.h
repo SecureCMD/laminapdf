@@ -14,6 +14,10 @@
 #include "font/system_fonts.h"
 #include "syntax/document.h"
 
+namespace leyenda::cff {
+class Budget;
+}
+
 namespace leyenda {
 
 // Outline in text space, 1 unit = 1 em (glyph space already divided by unitsPerEm), y up.
@@ -80,6 +84,12 @@ private:
     static constexpr uint32_t kFallbackGid = 0x10000;
     void* faceOf(uint32_t& gid) const;  // the face of a glyph id; clears the fallback bit
     std::shared_ptr<const std::vector<uint8_t>> data_;  // font program bytes (must outlive the face)
+    std::shared_ptr<const cff::Budget> cff_;  // an embedded CFF program: the work of each glyph, told before loading
+    // The numbers and operators a glyph of an embedded CFF program may run; past them it is not drawn (and has no
+    // advance of its own). Real glyphs, subroutines followed, run a few thousand at most; a glyph a hundred
+    // thousand empty operations long would take a hundredth of a second to load, for each of thousands.
+    static constexpr uint32_t kGlyphRunLimit = 65536;
+    bool overRun(const void* face, uint32_t gid) const;
     std::string name_;
     bool cid_ = false, truetype_ = false, symbolic_ = false, substituted_ = false;
     bool standardName_ = false;  // a standard 14 font's name or a common alias: its substitute is not stretched

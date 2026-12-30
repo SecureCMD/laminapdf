@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Font programs through FreeType (parsing only; outlines go into our own pipeline).
 #include "font/font.h"
+#include "font/cff_budget.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -783,8 +784,13 @@ void measureChords(GlyphOutline& g) {
 
 }  // namespace
 
+bool FontProgram::overRun(const void* face, uint32_t gid) const {
+    return cff_ && face == face_ && cff_->over(gid, kGlyphRunLimit);
+}
+
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY) {
     FT_Face f = FT_Face(faceOf(gid));
+    if (overRun(f, gid)) return;  // drawn as nothing rather than run
     float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
     if (FT_IS_TRICKY(f) && f->units_per_EM) {
         // Glyphs that their instructions assemble (parts placed by hinting): loaded unscaled they come apart.
@@ -836,7 +842,7 @@ float FontProgram::advance(uint32_t code) {
     }
     if (!face_) return 0;
     FT_Face f = FT_Face(faceOf(gid));  // gid 0, a code with no glyph: .notdef's advance, as other readers give
-    if (FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
+    if (overRun(f, gid) || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
     return float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
 }
 
@@ -1178,6 +1184,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (decodeFontProgram(doc, prog, *bytes)) {
             P.data_ = std::move(bytes);
             FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
+            if (face) P.cff_ = cff::Budget::open(P.data_->data(), P.data_->size());
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;

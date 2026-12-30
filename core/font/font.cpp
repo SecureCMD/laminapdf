@@ -896,8 +896,14 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
     if (!buf) {
         buf = std::make_shared<std::vector<uint8_t>>();
         for (const char* ext : {".otf", ".ttf"}) {
-            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary);
-            buf->assign(std::istreambuf_iterator<char>(in), {});
+            // read whole: through a stream buffer iterator, a byte at a time, a font of a few MB took ~10 ms
+            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary | std::ios::ate);
+            const std::streamoff n = in ? std::streamoff(in.tellg()) : -1;
+            if (n > 0 && in.seekg(0)) {
+                buf->resize(size_t(n));
+                in.read(reinterpret_cast<char*>(buf->data()), n);
+                buf->resize(size_t(in.gcount()));
+            }
             if (!buf->empty()) break;
         }
         if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));

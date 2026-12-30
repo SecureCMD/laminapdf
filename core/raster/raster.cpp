@@ -558,6 +558,8 @@ public:
         if (!sc.acc.empty()) { acc_ = std::move(sc.acc.back()); sc.acc.pop_back(); }
         if (!sc.bits.empty()) { bits_ = std::move(sc.bits.back()); sc.bits.pop_back(); }
         acc_.assign(size_t(S_) * maxH_, 0.f);   // kept zero by the sweep: never cleared per band
+        rowPieces_.assign(size_t(maxH_), 0);    // likewise
+        deep_.resize(size_t(maxH_));
         bits_.assign(size_t(nw_) * maxH_, 0);
     }
     ~Band() {
@@ -1057,6 +1059,7 @@ private:
         // meet in a pixel whose row saw one sign and the row above or below the other in that column: the
         // boundary between them can fall between two rows' sample lines.
         const float unit = 1.f / float(kDenseLines << kDenseShift);
+        settleDeep();
         for (int r = r0; r <= r1; ++r) {
             const size_t base = size_t(r - ra) * rowLen;
             const uint8_t* F = &dFlag_[base];
@@ -3137,8 +3140,10 @@ private:
     }
 
     // Signed-area contribution of an edge piece crossing one row from x to xn, with d = signed height, into
-    // row (x clamped to [lo, hi]; column x is row[x - off]); a..b: the columns written.
-    static LEYENDA_ALWAYS_INLINE void pieceInto(float* row, int off, float lo, float hi, float x, float xn, float d,
+    // row (x clamped to [lo, hi]; column x is row[x - off]); a..b: the columns written. The increments are
+    // floats whatever the row holds (a double row: see rowPiece).
+    template <class T>
+    static LEYENDA_ALWAYS_INLINE void pieceInto(T* row, int off, float lo, float hi, float x, float xn, float d,
                                                 int& a, int& b) {
         float xa = std::clamp(std::min(x, xn), lo, hi), xb = std::clamp(std::max(x, xn), lo, hi);
         float xaf = std::floor(xa), xbc = std::ceil(xb);
@@ -3171,9 +3176,15 @@ private:
     }
 
     // Signed-area contribution of an edge piece crossing band row r from x to xn, with d = signed height.
+    // A row that takes kDeepRow pieces from one path (a path that goes over itself thousands of times) goes on
+    // in doubles: in floats the windings in its cells, thousands deep, leave a residue that the running sum
+    // carries to the end of the row. settleDeep() puts it back in floats before the row is read.
     LEYENDA_ALWAYS_INLINE void rowPiece(int r, float x, float xn, float d) {
         int a, b;
-        pieceInto(&acc_[size_t(r) * S_], 0, 0.f, float(W_), x, xn, d, a, b);
+        if (++rowPieces_[size_t(r)] < kDeepRow) [[likely]]
+            pieceInto(&acc_[size_t(r) * S_], 0, 0.f, float(W_), x, xn, d, a, b);
+        else
+            pieceInto(deepRow(r), 0, 0.f, float(W_), x, xn, d, a, b);
         if (b == a + 1) {
             uint64_t* bw = &bits_[size_t(r) * nw_];  // the one or two 16-px blocks of a, a + 1
             const int b0 = a >> 4, b1 = b >> 4;
@@ -3182,6 +3193,36 @@ private:
         } else {
             mark(r, a, b);
         }
+    }
+
+    double* deepRow(int r) {
+        std::vector<double>& v = deep_[size_t(r)];
+        if (v.empty()) {  // what the row holds so far, moved over
+            float* f = &acc_[size_t(r) * S_];
+            v.assign(f, f + S_);
+            std::fill(f, f + S_, 0.f);
+            deepRows_.push_back(r);
+        }
+        return v.data();
+    }
+
+    // The rows kept in doubles, back in floats: each cell the step of the running sum, taken so that a float
+    // running sum lands on the double one, rounded, at every cell (none of the residue left at the row's end).
+    void settleDeep() {
+        for (int r : deepRows_) {
+            std::vector<double>& v = deep_[size_t(r)];
+            float* f = &acc_[size_t(r) * S_];
+            double S = 0;
+            float s = 0;
+            for (int x = 0; x < S_; ++x) {
+                S += v[size_t(x)];
+                const float step = float(S) - s;
+                f[x] += step;
+                s += step;
+            }
+            v.clear();
+        }
+        deepRows_.clear();
     }
 
     // The pieces of an edge from y0 < y1 kept between ys and ye, row by row: f(row, x, xn, height).
@@ -3265,10 +3306,12 @@ private:
     template <class SpanF, class PixF, class BlockF>
     void sweepAll(bool eo, SpanF&& span, PixF&& pix, BlockF&& block, int lo = 0, int hi = INT_MAX) {
         hi = std::min(hi, W_);
+        settleDeep();
         float sums[16];
         for (int r = std::max(rmin_, 0); r <= std::min(rmax_, H_ - 1); ++r) {
             float* row = &acc_[size_t(r) * S_];
             uint64_t* b = &bits_[size_t(r) * nw_];
+            rowPieces_[size_t(r)] = 0;
             float s = 0;
             int cur = 0;
             int run[8] = {};  // winding along each sample row of the pixel row, left of the block
@@ -6107,6 +6150,11 @@ private:
     const rk::Kernels* k_;  // the per-pixel kernels: the CPU's best build, or the portable one
     int Y0_ = 0, Y1_ = 0, H_ = 0, rmin_ = 0, rmax_ = -1;
     std::vector<float> acc_;
+    // Pieces each row has taken since its last sweep, and the rows kept in doubles past kDeepRow (see rowPiece).
+    static constexpr uint32_t kDeepRow = 2048;
+    std::vector<uint32_t> rowPieces_;
+    std::vector<std::vector<double>> deep_;
+    std::vector<int> deepRows_;
     PathScratch ps_;  // decoded compact path (one at a time)
     // Compact paths that span several bands are decoded once per thread and frame into a bounded arena.
     struct CacheRef { uint32_t v, p, nv, np; int lastY; };

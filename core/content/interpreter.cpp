@@ -4399,6 +4399,7 @@ private:
             }
             case K("G"):
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_gray;
                 g.paint.stroke = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.strokeAlpha)
                                                                      : deviceColor(&g_gray, g.strokeAlpha);
@@ -4411,6 +4412,7 @@ private:
             case K("g"):
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.fillAlpha)
                                                                  : deviceColor(&g_gray, g.fillAlpha);
                 if (plane_ < 0) {
@@ -4421,6 +4423,7 @@ private:
                 break;
             case K("RG"):
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_rgb;
                 g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.strokeAlpha) : deviceColor(&g_rgb, g.strokeAlpha);
                 if (plane_ < 0) {
@@ -4432,6 +4435,7 @@ private:
             case K("rg"):
                 g.fillCS = &g_rgb;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.fillAlpha) : deviceColor(&g_rgb, g.fillAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
@@ -4442,6 +4446,7 @@ private:
             case K("K"): {
                 bool pat;
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_cmyk;
                 g.paint.stroke = colorFromOperands(&g_cmyk, g.strokeAlpha, pat);
                 setInks(g, false);
@@ -4451,6 +4456,7 @@ private:
                 bool pat;
                 g.fillCS = &g_cmyk;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = colorFromOperands(&g_cmyk, g.fillAlpha, pat);
                 setInks(g, true);
                 break;

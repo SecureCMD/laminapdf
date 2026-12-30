@@ -1516,6 +1516,42 @@ TEST_CASE("render: overprint simulated for images") {
     CHECK(near(r.at(15, 50), g.toRGBA(255, 77, 255, 0)));  // D: the indexed image, as A
 }
 
+namespace pixelmath {
+#include "raster/rkernels_scalar.inc"
+}  // namespace pixelmath
+
+TEST_CASE("render: a page layer is unpremultiplied by table, and its opaque pixels are copied") {
+    const uint8_t* un = pixelmath::unpremultiplyTable();
+    int bad = 0;
+    for (uint32_t a = 1; a < 256; ++a)
+        for (uint32_t v = 0; v < 256; ++v)
+            if (un[a * 256 + v] != std::min(255u, (v * 255u + a / 2) / a)) ++bad;
+    CHECK_EQ(bad, 0);
+    // At alpha 255 a channel unpremultiplies to itself, and source-over at alpha 1 stores the colour: the layer
+    // pixel is the result, whatever was under it. The same holds down to alpha 254 (0.996), not at 253.
+    const uint32_t colours[] = {0xff000000u, 0xffffffffu, 0xff123456u, 0xff80ff01u, 0xfffe0102u};
+    const uint32_t unders[] = {0xffffffffu, 0xff000000u, 0xff7f7f7fu, 0xff20c040u};
+    for (uint32_t sv : colours) {
+        const uint8_t* u = un + 255 * 256;
+        const uint32_t c = uint32_t(u[sv & 0xff]) | uint32_t(u[(sv >> 8) & 0xff]) << 8 | uint32_t(u[(sv >> 16) & 0xff]) << 16;
+        CHECK_EQ(c, sv & 0xffffffu);
+        for (uint32_t under : unders) {
+            uint32_t d1 = under, d2 = under, d3 = under, d4 = under;
+            pixelmath::blend(d1, c, 255 / 255.f);
+            pixelmath::blendOpaque(d2, c, 255 / 255.f);
+            pixelmath::blend(d3, c, 254 / 255.f);
+            pixelmath::blendOpaque(d4, c, 254 / 255.f);
+            CHECK_EQ(d1, sv);
+            CHECK_EQ(d2, sv);
+            CHECK_EQ(d3, sv);
+            CHECK_EQ(d4, sv);
+        }
+    }
+    uint32_t d = 0xffffffffu;
+    pixelmath::blendOpaque(d, 0x000000u, 253 / 255.f);
+    CHECK(d != 0xff000000u);  // under 0.996 the paper still shows
+}
+
 TEST_CASE("color: a CMYK grid made on first use") {
     auto fn = [](const uint16_t* in, uint8_t* out, size_t n) {
         for (size_t i = 0; i < n; ++i)

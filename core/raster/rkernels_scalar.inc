@@ -26,6 +26,30 @@ inline void blendOpaque(uint32_t& d, uint32_t c, float a) {
     d = out;
 }
 
+// min(255, round(v * 255 / a)) for a premultiplied channel v at alpha a, as table[a * 256 + v] (row 0 unused).
+inline const uint8_t* unpremultiplyTable() {
+    static const uint8_t* const t = [] {
+        static uint8_t r[65536];
+        for (uint32_t a = 1; a < 256; ++a)
+            for (uint32_t v = 0; v < 256; ++v) r[a * 256 + v] = uint8_t(std::min(255u, (v * 255u + a / 2) / a));
+        return r;
+    }();
+    return t;
+}
+
+// Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
+inline void blend(uint32_t& d, uint32_t c, float a) {
+    if (a >= 0.996f) {
+        d = c | 0xff000000u;
+        return;
+    }
+    // rounded as blendOpaque rounds, each premultiplied channel toward its value at alpha 1
+    const uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
+    uint32_t out = blendChannel(d >> 24, 255u, ai, ia) << 24;
+    for (int k = 0; k < 24; k += 8) out |= blendChannel((d >> k) & 0xff, (c >> k) & 0xff, ai, ia) << k;
+    d = out;
+}
+
 // The association is fixed (per group of 4: a, a+b, (b+c)+a, (c+d)+(a+b), each then added to the carry) so
 // every build gives identical sums while the carry chain is one add per 4 px.
 inline float prefix16Scalar(float* row, float s, float* sums) {

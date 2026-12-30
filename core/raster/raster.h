@@ -56,6 +56,9 @@ struct RasterOptions {
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
     // leave no seam (false: each shape blended on its own by its coverage, a little faster).
     bool sharedEdges = true;
+    // Where pieces of one wide stroke (segments, joins, caps) overlap inside a pixel that none of them covers,
+    // the pixel gets the exact area of their union instead of the sum of their areas (off: the sum, clamped).
+    bool exactOverlaps = false;
     // Groups composited with a nonlinear blend mode over detail finer than a pixel are blended point by point
     // (developer override: false draws them from each pixel's mean colour, as before).
     bool pointGroups = true;
@@ -83,6 +86,10 @@ struct RasterStats {
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, clipsReplayed = 0, glyphsDrawn = 0, imagesDrawn = 0;
     uint64_t glyphHits = 0, glyphMisses = 0;  // glyphs found in / added to the glyph cache
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
+    // RasterOptions::exactOverlaps: pixels given the union of the stroke pieces in them. [0]: one overlapping pair
+    // of pieces; then several pairs, by the number of pieces partly covering the pixel: 3, 4, 5, more (the last
+    // measured on sample lines, the others exact)
+    uint64_t exactCells[5] = {};
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)
     bool cancelled = false;

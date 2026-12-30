@@ -2267,3 +2267,40 @@ TEST_CASE("c api: signature containers written: null arguments, sizes and the en
     lp_asic_close(a);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: forms nested past the depth limit are reported as dropped, those within it are drawn") {
+    // A chain of n forms, each drawing the next (distinct objects: not a cycle); the last fills a square.
+    auto dropped = [](int n) -> uint32_t {
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+               "/Resources << /XObject << /F 5 0 R >> >> >>");
+        pb.add(streamObj("", "/F Do"));
+        for (int k = 0; k < n; ++k)
+            pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " +
+                                 std::to_string(6 + k) + " 0 R >> >>",
+                             k == n - 1 ? "0 0 100 100 re f" : "/F Do"));
+        const std::string pdf = pb.build();
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        uint32_t d = ~0u;
+        if (page) {
+            const double m[6] = {0.5, 0, 0, -0.5, 0, 50};
+            const std::vector<uint32_t> px = render(page, 50, 50, m, 1);
+            d = lp_page_dropped(page);
+            if (d == 0) CHECK((px[25 * 50 + 25] & 0xffffff) == 0);  // the innermost square is drawn, black
+            lp_page_close(page);
+        }
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return d;
+    };
+    // Near the limit the interpreter's stack guard may cut sooner, by how much stack each level takes here.
+    CHECK(dropped(40) == 0);
+    CHECK(dropped(70) == LP_DROP_FORM_DEPTH);
+}

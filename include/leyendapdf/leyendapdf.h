@@ -477,6 +477,9 @@ typedef struct lp_render_params {
                           /* do on press (pages that set no overprint are drawn as usual either way)        */
     int jpx_decode;       /* LP_JPX_DECODE_*: whether JPEG 2000 images apply their Decode array            */
     int glyphs;           /* LP_GLYPHS_*: precision or speed in drawing text                               */
+    uint64_t max_pixels;  /* 0: no limit. A bitmap of more pixels (width x height) is refused with           */
+                          /* LP_ERR_MEMORY before anything is drawn: a caller sizing bitmaps from page boxes */
+                          /* it does not control sets it. Read only when 'size' reaches it.                  */
 } lp_render_params;
 
 enum {

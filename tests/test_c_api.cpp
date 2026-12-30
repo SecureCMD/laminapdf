@@ -2267,3 +2267,41 @@ TEST_CASE("c api: signature containers written: null arguments, sizes and the en
     lp_asic_close(a);
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: a bitmap of more pixels than max_pixels is refused before anything is drawn") {
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R >>");
+    pb.add(streamObj("", "1 0 0 rg 0 0 40 30 re f"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    REQUIRE(page);
+    std::vector<uint32_t> px(40 * 30, 0x12345678u);
+    lp_bitmap b{px.data(), 40, 30, 40 * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    CHECK(rp.max_pixels == 0);  // no limit by default
+    rp.max_pixels = 40 * 30 - 1;
+    CHECK(lp_page_render(page, &rp, &b) == LP_ERR_MEMORY);
+    CHECK(px[0] == 0x12345678u);  // nothing drawn, not even the background
+    rp.max_pixels = 40 * 30;
+    CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+    CHECK(px[0] != 0x12345678u);
+    // Parameters from before max_pixels (a smaller size) draw without a limit; one byte short of them is refused.
+    std::fill(px.begin(), px.end(), 0x12345678u);
+    rp.max_pixels = 1;
+    rp.size = uint32_t(offsetof(lp_render_params, max_pixels));
+    CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+    CHECK(px[0] != 0x12345678u);
+    rp.size -= 1;
+    CHECK(lp_page_render(page, &rp, &b) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}

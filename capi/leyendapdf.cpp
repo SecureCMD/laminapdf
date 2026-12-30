@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2241,7 +2242,10 @@ int lp_fit_height(const lp_page_box* b, int width) {
 }
 
 lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitmap* dst) {
-    if (!page || !sized(p) || !dst || !dst->pixels) return fail(LP_ERR_ARGUMENT, "null argument or params size too small");
+    // Parameters from before max_pixels are taken, without a limit.
+    if (!page || !p || p->size < offsetof(lp_render_params, max_pixels) || !dst || !dst->pixels)
+        return fail(LP_ERR_ARGUMENT, "null argument or params size too small");
+    const uint64_t maxPixels = p->size >= offsetof(lp_render_params, max_pixels) + sizeof p->max_pixels ? p->max_pixels : 0;
     if (dst->width <= 0 || dst->height <= 0 || dst->stride % 4 != 0 || dst->stride / 4 < size_t(dst->width))
         return fail(LP_ERR_ARGUMENT, "bad bitmap size or stride");
     if (dst->format < LP_PIXEL_NATIVE || dst->format > LP_BGRA8) return fail(LP_ERR_ARGUMENT, "bad pixel format");
@@ -2260,6 +2264,8 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     if (p->thin_lines < LP_THIN_LINES_OPAQUE || p->thin_lines > LP_THIN_LINES_BALANCED) return fail(LP_ERR_ARGUMENT, "unknown thin_lines");
     for (double v : p->matrix)
         if (!std::isfinite(v)) return fail(LP_ERR_ARGUMENT, "matrix is not finite");
+    if (maxPixels && uint64_t(dst->width) * uint64_t(dst->height) > maxPixels)
+        return fail(LP_ERR_MEMORY, "bitmap larger than max_pixels");
     LP_GUARD_BEGIN
     lp_document* d = page->doc;
     const bool bgra = isBgra(dst->format);

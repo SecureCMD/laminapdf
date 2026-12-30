@@ -5601,3 +5601,36 @@ TEST_CASE("render: a band's pixels do not depend on the bands drawn before it") 
         for (int x = 0; x < 1000; ++x) diff += both.at(x, y) != alone.at(x, y);
     CHECK(diff == 0);
 }
+
+TEST_CASE("render: a pattern in a knockout group knocks out by its cell's shape, not its opacity") {
+    // A knockout group fills a square in green, then the whole page with a pattern whose cell is covered in
+    // blue at /ca .5. The pattern replaces the square: blue at half over the white page, everywhere (11.4.6.2:
+    // the cell's opacity is opacity, its shape is where it paints). Upright cells, and cells turned (a filtered
+    // tile). Outside a knockout group the same fill stays a half blue over the square.
+    auto page = [](bool knockout, const std::string& matrix) {
+        const std::vector<std::string> objs = {
+            streamObj(std::string("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Pattern << /P 6 0 R >> >> "
+                                  "/Group << /S /Transparency /K ") + (knockout ? "true" : "false") + " >>",
+                      "0 1 0 rg 10 10 80 80 re f /Pattern cs /P scn 0 0 100 100 re f"),
+            streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 " + matrix +
+                          " /Resources << /ExtGState << /A << /ca .5 >> >> >>",
+                      "/A gs 0 0 1 rg 0 0 2 2 re f")};
+        return onePage("/K Do", "/XObject << /K 5 0 R >>", "", objs);
+    };
+    for (const char* m : {"", "/Matrix [0.8 0.6 -0.6 0.8 0 0]"})
+        for (bool thin : {true, false}) {
+            RenderSetup rs;
+            rs.thinFull = thin;
+            const Rendered ko = render(page(true, m), rs), plain = render(page(false, m), rs);
+            CHECK((ko.ok && plain.ok));
+            const uint32_t in = ko.at(50, 50), out = ko.at(5, 5), over = plain.at(50, 50);
+            // blue at half over white: (127, 127, 255)
+            CHECK(std::abs(int(R(in)) - 128) <= 2);
+            CHECK(std::abs(int(G(in)) - 128) <= 2);
+            CHECK(B(in) >= 253);
+            CHECK(in == out);
+            // over the green square, not knocked out: (0, 127, 128)
+            CHECK(R(over) <= 2);
+            CHECK(std::abs(int(G(over)) - 128) <= 2);
+        }
+}

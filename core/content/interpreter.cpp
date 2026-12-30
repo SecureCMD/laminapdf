@@ -2706,8 +2706,8 @@ private:
         Parser ps{p, end, &tmp_};
         const uint8_t* dictBeg = p;
         const uint8_t* dictEnd = p;
-        int64_t w = 0, h = 0, bpc = 8, comps = 1;
-        bool filtered = false, mask = false;
+        int64_t w = 0, h = 0, bpc = 8, comps = 1, len = -1;
+        bool filtered = false, mask = false, flate = false;
         for (;;) {
             ps.skipWs();
             if (ps.p >= end) break;
@@ -2727,7 +2727,11 @@ private:
             if (kn == "W" || kn == "Width") w = whole(v.num());
             else if (kn == "H" || kn == "Height") h = whole(v.num());
             else if (kn == "BPC" || kn == "BitsPerComponent") bpc = whole(v.num(8));
-            else if (kn == "F" || kn == "Filter") filtered = !v.isNull();
+            else if (kn == "F" || kn == "Filter") {
+                filtered = !v.isNull();
+                const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
+                flate = first.t == ObjType::Name && (first.str() == "Fl" || first.str() == "FlateDecode");
+            } else if (kn == "L" || kn == "Length") len = v.isNum() ? whole(v.num()) : -1;
             else if (kn == "IM" || kn == "ImageMask") mask = v.t == ObjType::Bool && v.b;
             else if (kn == "CS" || kn == "ColorSpace") {
                 std::string_view cn = v.str();
@@ -2749,6 +2753,19 @@ private:
             }
         }
         const uint8_t* dataEnd = stop ? stop - 2 : nullptr;
+        // Where the data says it ends, when EI follows there: the length given (/L, PDF 2.0), or the end of the
+        // zlib stream of Flate data (whose bytes may hold " EI " anywhere, in stored blocks as they are).
+        auto endsAt = [&](const uint8_t* at) {
+            if (stop || at < q || at > end) return;
+            Parser chk{at, end, &tmp_};
+            if (chk.keyword("EI")) {
+                stop = chk.p;
+                dataEnd = at;
+            }
+        };
+        if (len >= 0 && uint64_t(len) <= uint64_t(end - q)) endsAt(q + size_t(len));
+        if (flate && !stop && q < end)
+            if (const size_t n = zlibStreamLength(q, size_t(end - q))) endsAt(q + n);
         if (!stop && eod) {  // ASCII data: EI only after its end-of-data marker
             Parser chk{eod, end, &tmp_};
             if (chk.keyword("EI")) {

@@ -1345,7 +1345,12 @@ const Stream* Document::internSynthetic(std::string_view dictText, std::string_v
     mix(dictText);
     mix(data);
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    for (auto [it, e] = inline_.equal_range(h); it != e; ++it) {
+        const Interned& m = it->second;
+        if (m.synthetic && m.dictLen == dictText.size() && m.s->len == data.size() &&
+            std::equal(dictText.begin(), dictText.end(), m.dict) && std::equal(data.begin(), data.end(), m.s->data))
+            return m.s;
+    }
     auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dictText.size() + 1, 1));
     memcpy(dcopy, dictText.data(), dictText.size());
     Parser ps{dcopy, dcopy + dictText.size(), &arena_};
@@ -1354,7 +1359,7 @@ const Stream* Document::internSynthetic(std::string_view dictText, std::string_v
     auto* bytes = static_cast<uint8_t*>(arena_.allocate(data.size() ? data.size() : 1, 1));
     if (!data.empty()) memcpy(bytes, data.data(), data.size());
     auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, bytes, data.size()};
-    inline_.emplace(h, st);
+    inline_.emplace(h, Interned{st, dcopy, dictText.size(), nullptr, true});
     return st;
 }
 
@@ -1371,15 +1376,20 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
     mix(data, len);
     uintptr_t rp = reinterpret_cast<uintptr_t>(res);
     mix(reinterpret_cast<const uint8_t*>(&rp), sizeof rp);
+    const size_t dn = size_t(dictEnd - dictBeg);
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    for (auto [it, e] = inline_.equal_range(h); it != e; ++it) {
+        const Interned& m = it->second;
+        if (!m.synthetic && m.res == res && m.dictLen == dn && m.s->len == len &&
+            (!dn || memcmp(m.dict, dictBeg, dn) == 0) && (!len || memcmp(m.s->data, data, len) == 0))
+            return m.s;
+    }
     static const std::pair<std::string_view, std::string_view> kKeys[] = {
         {"W", "Width"},   {"H", "Height"},      {"BPC", "BitsPerComponent"}, {"CS", "ColorSpace"},
         {"F", "Filter"},  {"DP", "DecodeParms"}, {"IM", "ImageMask"},        {"D", "Decode"},
         {"I", "Interpolate"}, {"L", "Length"}};
     auto* d = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
     // Parsed names and strings point into their input: parse a document-lifetime copy.
-    const size_t dn = size_t(dictEnd - dictBeg);
     auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dn ? dn : 1, 1));
     if (dn) memcpy(dcopy, dictBeg, dn);
     Parser ps{dcopy, dcopy + dn, &arena_};
@@ -1411,7 +1421,7 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
     auto* bytes = static_cast<uint8_t*>(arena_.allocate(len ? len : 1, 1));
     if (len) memcpy(bytes, data, len);
     auto* s = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{d, bytes, len};
-    inline_.emplace(h, s);
+    inline_.emplace(h, Interned{s, dcopy, dn, res, false});
     return s;
 }
 

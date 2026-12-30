@@ -128,6 +128,29 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
 
 }  // namespace
 
+size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit) {
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return 0;
+    uint8_t sink[1 << 15];
+    size_t made = 0;
+    int ret = Z_OK;
+    while (ret == Z_OK && made <= limit) {
+        if (zs.avail_in == 0) {
+            const size_t used = size_t(zs.next_in ? zs.next_in - in : 0);
+            if (used >= n) break;
+            zs.next_in = const_cast<Bytef*>(in + used);
+            zs.avail_in = uInt(std::min<size_t>(n - used, UINT_MAX));
+        }
+        zs.next_out = sink;
+        zs.avail_out = sizeof sink;
+        ret = inflate(&zs, Z_NO_FLUSH);
+        made += sizeof sink - zs.avail_out;
+    }
+    const size_t len = ret == Z_STREAM_END ? size_t(zs.next_in - in) : 0;
+    inflateEnd(&zs);
+    return len;
+}
+
 bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
     if (inflateWhole(in, n, out, limit)) return true;
     return inflateStreaming(in, n, out, damaged, limit);

@@ -3511,6 +3511,53 @@ TEST_CASE("render: a soft mask set after a clip replaces the one before it, whic
     }
 }
 
+TEST_CASE("render: /SMask /None ends a soft mask that clips were pushed under") {
+    // Mask A shows the left half. A clip to the top half is set while A is active, then /SMask /None: the red
+    // fill covers the whole top half. Without the /None, only its left quarter.
+    const std::string mask = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "1 g 0 0 50 100 re f");
+    const std::string res = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R >> >> /N << /SMask /None >> >>";
+    for (const char* clip : {"0 50 100 50 re W n", "0 50 m 100 50 l 100 100 l 0 100 l h W n"})
+        for (bool none : {true, false}) {
+            Rendered r = render(onePage("q /A gs " + std::string(clip) + (none ? " /N gs" : "") +
+                                            " 1 0 0 rg 0 0 100 100 re f Q",
+                                        res, "", {mask}));
+            CHECK(r.ok);
+            CHECK((R(r.at(25, 25)) > 200 && G(r.at(25, 25)) < 60));  // top left: red either way
+            if (none) CHECK((R(r.at(75, 25)) > 200 && G(r.at(75, 25)) < 60));  // top right: red, the mask is gone
+            else CHECK(G(r.at(75, 25)) == 255);                                  // or masked out
+            CHECK(G(r.at(25, 75)) == 255);                                       // bottom: clipped either way
+        }
+}
+
+TEST_CASE("render: a soft mask ended inside q comes back at Q, and clips pushed again are the ones set") {
+    // Mask A shows the left half. Ended in a q with no clip of its own, it is back after the Q: the blue fill
+    // after it shows only on the left.
+    const std::string mask = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "1 g 0 0 50 100 re f");
+    const std::string res = "/ExtGState << /A << /SMask << /S /Luminosity /G 5 0 R >> >> /N << /SMask /None >> >>";
+    {
+        Rendered r = render(onePage("/A gs q /N gs Q 0 0 1 rg 0 0 100 100 re f", res, "", {mask}));
+        CHECK(r.ok);
+        CHECK((B(r.at(25, 50)) > 200 && R(r.at(25, 50)) < 60));
+        CHECK(R(r.at(75, 50)) == 255);
+    }
+    // Ended under a clip to the top half, in a q inside the one that set the clip (both Qs push the clip
+    // again), then in a block clipped to the bottom half: the blue fill covers the bottom half, not the clip
+    // pushed again before it.
+    for (const char* clips : {"0 50 100 50 re W n|0 0 100 50 re W n",
+                              "0 50 m 100 50 l 100 100 l 0 100 l h W n|0 0 m 100 0 l 100 50 l 0 50 l h W n"}) {
+        const std::string c(clips), top = c.substr(0, c.find('|')), bottom = c.substr(c.find('|') + 1);
+        Rendered r = render(onePage("/A gs q " + top + " q /N gs Q Q q " + bottom + " /N gs 0 0 1 rg 0 0 100 100 re f Q", res,
+                                    "", {mask}));
+        CHECK(r.ok);
+        CHECK((B(r.at(25, 75)) > 200 && R(r.at(25, 75)) < 60));  // bottom: blue across, the mask is gone
+        CHECK((B(r.at(75, 75)) > 200 && R(r.at(75, 75)) < 60));
+        CHECK(R(r.at(25, 25)) == 255);  // top: clipped
+        CHECK(R(r.at(75, 25)) == 255);
+    }
+}
+
 TEST_CASE("render: an image's own soft mask overrides the graphics state's") {
     // The graphics state's mask is an empty luminosity group: black backdrop, nothing would show through it.
     // The image carries its own (opaque) soft mask, which takes the place of that one while it is drawn; the

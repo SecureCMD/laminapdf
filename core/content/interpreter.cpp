@@ -1093,6 +1093,7 @@ private:
                 path->verbs.assign(c.verbs.begin(), c.verbs.end());
                 path->pts.assign(c.pts.begin(), c.pts.end());
                 k.path = std::move(path);
+                k.raw = 0;  // not written anywhere yet: a slot used before kept where the clip it held was
             }
             c.gs.clipDepth++;
             out_.st.clips++;
@@ -4645,28 +4646,33 @@ private:
         out_.st.clips++;
     }
 
-    // A soft mask set while the one it replaces has clips pushed after it (q, W n, then gs): the old mask is
-    // taken out of the clip stack, those clips pushed again, so that the two masks are not combined. States
-    // saved since keep what they had, pushed again at their Q. Left as it is where that cannot be done.
+    // A soft mask set or ended (/None) while another is active: the old mask is taken out of the clip stack and
+    // the clips pushed after it (q, W n, then gs) pushed again, so that the two masks are not combined and /None
+    // ends it under clips too. States saved since it was set keep it, pushed again at their Q: without that, a
+    // Q would come back to a state that counts a mask no longer on the stack. Left as it is where that cannot be
+    // done.
     void replaceBuriedMask(Ctx& c) {
         GState& g = c.gs;
         const int S = g.smaskDepth, D = g.clipDepth;
-        if (mode_ != Mode::Normal || S <= 0 || S >= D || S <= c.baseClip || c.clipCopies.size() < size_t(D)) return;
+        if (mode_ != Mode::Normal || S <= 0 || S > D || S <= c.baseClip || (D > S && c.clipCopies.size() < size_t(D)))
+            return;
         for (int k = S; k < D; ++k)
             if (c.clipCopies[size_t(k)].gen <= g.smaskGen) return;  // pushed in a way not kept
         // (a state rebuilt from the same depth already stays right: what is below it does not change)
         for (const GState& e : c.stack)
-            if (e.clipDepth >= S && ((e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S || e.smaskGen != g.smaskGen))
+            if (e.clipDepth >= S && (e.clipDepth > D || (e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S ||
+                                     e.smaskGen != g.smaskGen))
                 return;
         for (GState& e : c.stack) {
             if (e.clipDepth < S || e.rebuild) continue;
             auto rb = std::make_shared<ClipRebuild>();
             rb->from = S - 1;
             rb->smask = e.smaskCmd;
-            rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
+            if (e.clipDepth > S) rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
             e.rebuild = std::move(rb);
         }
-        std::vector<ClipCopy> above(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
+        std::vector<ClipCopy> above;
+        if (D > S) above.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
         popClips(c, S - 1);
         for (const ClipCopy& k : above) pushCopy(c, k);
         g.smaskDepth = 0;
@@ -4678,7 +4684,11 @@ private:
             if (g.smaskDepth > 0 && g.smaskDepth == g.clipDepth) popClips(c, g.clipDepth - 1);
             g.smaskDepth = 0;
         };
-        if (v.t == ObjType::Name) { endActive(); return; }
+        if (v.t == ObjType::Name) {  // /None, also under clips pushed while the mask was active
+            replaceBuriedMask(c);
+            endActive();
+            return;
+        }
         if (v.t != ObjType::Dct) return;
         const Dict* md = v.d;
         const Obj* go = md->get("G");

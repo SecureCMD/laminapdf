@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <jpeglib.h>
+#include <turbojpeg.h>
 #include <lcms2.h>
 
 #include "check.h"
@@ -3454,6 +3455,66 @@ Rendered drawJpeg(const std::string& jpeg, const std::string& dict) {
 }
 
 }  // namespace
+
+TEST_CASE("render: a large JPEG with restart markers draws as its whole decode") {
+    // Large enough to be decoded in pieces; textured, so that every piece and seam matters. Each case is drawn at
+    // one image pixel per device pixel, against the same samples decoded at once and given uncompressed.
+    struct Case { int nc, h, samp, restartRows; };
+    for (const Case& c : {Case{3, 1536, 2, 1}, Case{3, 1531, 1, 1}, Case{1, 1536, 1, 2}, Case{3, 1530, 2, 3}}) {
+        const int w = 1536, h = c.h;
+        jpeg_compress_struct ci;
+        jpeg_error_mgr je;
+        ci.err = jpeg_std_error(&je);
+        jpeg_create_compress(&ci);
+        unsigned char* mem = nullptr;
+        unsigned long size = 0;
+        jpeg_mem_dest(&ci, &mem, &size);
+        ci.image_width = JDIMENSION(w);
+        ci.image_height = JDIMENSION(h);
+        ci.input_components = c.nc;
+        ci.in_color_space = c.nc == 3 ? JCS_RGB : JCS_GRAYSCALE;
+        jpeg_set_defaults(&ci);
+        jpeg_set_quality(&ci, 85, TRUE);
+        if (c.nc == 3) ci.comp_info[0].h_samp_factor = ci.comp_info[0].v_samp_factor = c.samp;
+        ci.restart_in_rows = c.restartRows;
+        jpeg_start_compress(&ci, TRUE);
+        std::vector<uint8_t> row(size_t(w) * size_t(c.nc));
+        while (ci.next_scanline < ci.image_height) {
+            const int y = int(ci.next_scanline);
+            for (int x = 0; x < w; ++x)
+                for (int k = 0; k < c.nc; ++k)
+                    row[size_t(x * c.nc + k)] = uint8_t((x * (k + 3) + y * (5 - k) + ((x * y) >> (6 + k))) & 0xff);
+            JSAMPROW r = row.data();
+            jpeg_write_scanlines(&ci, &r, 1);
+        }
+        jpeg_finish_compress(&ci);
+        const std::string jpeg(reinterpret_cast<const char*>(mem), size);
+        jpeg_destroy_compress(&ci);
+        free(mem);
+        CHECK(jpeg.find("\xff\xdd") != std::string::npos);  // a restart interval
+        tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+        std::string samples(size_t(w) * size_t(h) * size_t(c.nc), '\0');
+        const bool decoded = tj && tj3Decompress8(tj, reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.size(),
+                                                  reinterpret_cast<uint8_t*>(samples.data()), 0,
+                                                  c.nc == 3 ? TJPF_RGB : TJPF_GRAY) == 0;
+        if (tj) tj3Destroy(tj);
+        CHECK(decoded);
+        if (!decoded) continue;
+        const std::string dict = "/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " +
+                                 std::to_string(h) + " /ColorSpace " + (c.nc == 3 ? "/DeviceRGB" : "/DeviceGray") +
+                                 " /BitsPerComponent 8";
+        auto draw = [&](const std::string& image) {
+            RenderSetup rs;
+            rs.width = w;
+            rs.threads = 4;
+            return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "", {image}), rs);
+        };
+        Rendered a = draw(streamObj(dict + " /Filter /DCTDecode", jpeg)), b = draw(streamObj(dict, samples));
+        CHECK(a.ok && b.ok);
+        CHECK(a.w == w);
+        CHECK(a.px == b.px);
+    }
+}
 
 TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {
     std::string j = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);

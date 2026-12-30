@@ -302,6 +302,13 @@ uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
 
 namespace {
 
+// The current position in the machine stack (not a local's address, which a sanitizer may keep elsewhere).
+#if defined(_MSC_VER) && !defined(__clang__)
+inline const char* interpStackHere() { return static_cast<const char*>(_AddressOfReturnAddress()); }
+#else
+inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
+#endif
+
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -767,6 +774,16 @@ private:
     float lastV_[4] = {0, 0, 0, 0};
     const std::vector<std::string>* spots_ = nullptr;
     int maskDepth_ = 0;
+public:
+    // Where the page's interpretation started in the machine stack. Forms, Type3 glyphs, soft masks and pattern
+    // cells nest by recursion; a nested run that would take more than kStackBudget below this point is cut, as a
+    // form nested too deep, whatever mix of frames led there. The thread that interprets a page must leave the
+    // budget plus a margin for its own frames and the libraries (the C API's render threads, Android JNI threads,
+    // .NET threads): 1 MB is ample, 512 KB enough.
+    const char* stackTop_ = nullptr;
+    static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > kStackBudget; }  // grows down
+private:
     ImageStore* images_ = nullptr;
     std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
     uint64_t lastInks_[2] = {~uint64_t(0), ~uint64_t(0)};  // of the last colour converted by colorFromOperands
@@ -2596,6 +2613,10 @@ private:
 
     void runForm(const Stream* s, const Dict* res, uint32_t dl, const GState& g0, int depth, const double* bb,
                  const Mat& bbm, bool uncolored = false) {
+        if (stackSpent()) {
+            out_.dropped |= kDropFormDepth;
+            return;
+        }
         std::vector<uint8_t> buf;
         auto t0 = std::chrono::steady_clock::now();
         bool damaged = false;
@@ -4830,6 +4851,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     bool cancelled;
     {
         Interp in(doc, out, opt);
+        in.stackTop_ = interpStackHere();
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }

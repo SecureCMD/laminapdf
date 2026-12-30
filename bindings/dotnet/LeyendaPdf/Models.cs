@@ -503,6 +503,9 @@ public sealed record RenderOptions
     public Overprint Overprint { get; init; }
     /// <summary>Precision or speed in drawing text.</summary>
     public Glyphs Glyphs { get; init; }
+    /// <summary>0: no limit. A bitmap of more pixels (width x height) is refused with <see cref="Status.Memory"/>
+    /// before anything is drawn: set it when bitmaps are sized from page boxes the caller does not control.</summary>
+    public ulong MaxPixels { get; init; }
 }
 
 /// <summary>How lines thinner than a pixel are drawn (<see cref="RenderOptions.ThinLines"/>).</summary>

@@ -115,6 +115,12 @@ using (var doc = PdfDocument.Open(ctx, pdf))
         Check(buf[(25 * 100 + 40) * 4 + 2] == 255 && buf[(25 * 100 + 40) * 4] == 0);
         Throws<ArgumentException>(() => page.Render(new byte[10], 100, 50, 400, [1, 0, 0, -1, 0, 0]));
         Throws<ArgumentException>(() => page.Render(buf, 100, 50, 400, [1, 0]));
+        // a bitmap of more pixels than MaxPixels is refused; at the limit it is drawn
+        Check(Throws<LeyendaException>(() => page.Render(300, options: new RenderOptions { MaxPixels = 300 * 200 - 1 }))?.Status == Status.Memory);
+        Check(page.Render(300, options: new RenderOptions { MaxPixels = 300 * 200 }).Width == 300);
+        // into caller memory, the library itself refuses it
+        Check(Throws<LeyendaException>(() => page.Render(buf, 100, 50, 400, [1, 0, 0, -1, -200, 60],
+                                                         options: new RenderOptions { MaxPixels = 100 * 50 - 1 }))?.Status == Status.Memory);
 
         // text
         using PdfText text = page.Text();

@@ -334,6 +334,7 @@ internal unsafe struct RenderParams
     public int overprint;
     public int jpx_decode;
     public int glyphs;
+    public ulong max_pixels;
 }
 
 [StructLayout(LayoutKind.Sequential)]

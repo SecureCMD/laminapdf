@@ -79,7 +79,9 @@ struct RenderSetup {
     int threads = 2;
     bool simd = true;
     ColorOptions color;
-    ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
+    ImageStore* images = nullptr;  // shared across renders (default: a fresh one); one store per document,
+    Document* doc = nullptr;       // so a shared store comes with the document (and colours) it was made for
+    ColorStore* colorStore = nullptr;
     bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
     size_t compactBatch = 64;
     double zoom = 1;               // device = fitted page scaled by this about the top-left corner
@@ -96,11 +98,14 @@ struct RenderSetup {
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     Rendered r;
     std::string err;
-    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    std::unique_ptr<Document> ownDoc;
+    if (!rs.doc) ownDoc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    Document* doc = rs.doc ? rs.doc : ownDoc.get();
     if (!doc || doc->pageCount() == 0) return r;
     FontStore fonts(LEYENDA_TEST_FONT_DIR);
     fonts.setSystemFonts(rs.systemFonts);
-    ColorStore color(*doc, rs.color);
+    ColorStore ownColor(*doc, rs.color);
+    ColorStore& color = rs.colorStore ? *rs.colorStore : ownColor;
     ImageStore ownImages;
     ImageStore& images = rs.images ? *rs.images : ownImages;
     images.color = &color;
@@ -2464,9 +2469,17 @@ TEST_CASE("render: images are cached at the needed level, evicted by budget and 
     const std::string pdf = onePage("q 100 0 0 100 0 0 cm /Im0 Do Q", "/XObject << /Im0 5 0 R >>", "",
                                     {streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace "
                                                "/DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", zlibCompress(raw))});
+    // The store is the document's: every render below draws the same open document.
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    ColorStore colours(*doc, ColorOptions{});
     ImageStore store;
     RenderSetup small;
     small.images = &store;
+    small.doc = doc.get();
+    small.colorStore = &colours;
     Rendered a = render(pdf, small);
     CHECK(store.bytes() > 0);
     CHECK(store.bytes() < size_t(400 * 400 * 4) / 4);  // the 100 x 100 level and its mips, not the native samples
@@ -2481,6 +2494,8 @@ TEST_CASE("render: images are cached at the needed level, evicted by budget and 
     RenderSetup big;
     big.width = 800;
     big.images = &store;
+    big.doc = doc.get();
+    big.colorStore = &colours;
     Rendered z = render(pdf, big);
     RenderSetup fresh;
     fresh.width = 800;

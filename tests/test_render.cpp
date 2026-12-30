@@ -6335,3 +6335,30 @@ TEST_CASE("render: a stroke's caps are drawn whole in every band") {
         CHECK_MSG(n == 0, "bandH " + std::to_string(bandH) + ": " + std::to_string(n) + " px");
     }
 }
+
+TEST_CASE("render: a closed stroke of two points covers its line once") {
+    // m l h S goes out and back along the same line: the closing segment covers the line a second time, but the
+    // stroke is the union of its pieces. Its ink is that of the open line with the same ends (miter or bevel
+    // joins turning back: butt ends; round joins: round ends), and its edge rows are not darkened twice.
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) s += (255 - R(r.at(x, y))) / 255.0;
+        return s;
+    };
+    const double pi = 3.14159265358979;
+    for (bool thinFull : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = thinFull;
+        for (double w : {1.5, 2.8, 6.0}) {
+            char buf[160];
+            for (int join : {0, 1, 2}) {
+                snprintf(buf, sizeof buf, "0 G %.1f w %d j 20.3 50.4 m 80.3 50.4 l h S", w, join);
+                const double closed = ink(render(onePage(buf), rs));
+                const double expect = w * 60 + (join == 1 ? pi * w * w / 4 : 0);
+                CHECK_MSG(std::fabs(closed - expect) < 0.01 * expect + 0.5,
+                          std::string(buf) + " thinFull " + std::to_string(thinFull) + ": " + std::to_string(closed) + " vs " + std::to_string(expect));
+            }
+        }
+    }
+}

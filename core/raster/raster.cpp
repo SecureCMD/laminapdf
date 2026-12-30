@@ -1334,7 +1334,12 @@ private:
             if (joins && i + 2 < n) join(v[i + 1], v[i], v[i + 2], hw, ss);
         }
         if (closed) {
-            quadSeg(v[n - 1], v[0], hw);
+            // A closing segment that goes back along the last one (a subpath of two points, m l h) would cover
+            // the line a second time: area accumulation adds the two, and every edge pixel would count twice.
+            size_t l = n - 2;
+            while (l > 0 && v[l].x == v[n - 1].x && v[l].y == v[n - 1].y) --l;
+            const bool retrace = v[l].x == v[0].x && v[l].y == v[0].y;
+            if (!retrace) quadSeg(v[n - 1], v[0], hw);
             if (joins && n > 2) {
                 join(v[n - 1], v[n - 2], v[0], hw, ss);
                 join(v[0], v[n - 1], v[1], hw, ss);

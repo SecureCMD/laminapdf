@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
 #pragma warning(disable : 4996)
 #endif
     const char* shard = std::getenv("LEYENDA_TEST_SHARD");
+    const bool verbose = std::getenv("LEYENDA_TEST_VERBOSE") != nullptr;  // each case named before it runs
     unsigned si = 0, sn = 1;
     if (shard && std::sscanf(shard, "%u/%u", &si, &sn) != 2) si = 0, sn = 1;
 #if defined(_MSC_VER)
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
     for (auto& c : registry()) {
         if (index++ % sn != si) continue;
         if (filter && !std::strstr(c.name, filter)) continue;
+        if (verbose) std::fprintf(stderr, "RUN %s\n", c.name);
         int before = g_failures;
         c.fn();
         ++run;

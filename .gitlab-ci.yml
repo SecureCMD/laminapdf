@@ -1,11 +1,13 @@
 stages: [test]
 
+# lp-ci:24.04: ubuntu:24.04 with the build tools below and the ARM cross compilers, built on each runner host
+# (the runners use local images). Without it, the tools are installed in the job.
 default:
-  image: ubuntu:24.04
+  image: lp-ci:24.04
   interruptible: true
   before_script:
     - |
-      if command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
+      if ! command -v ccache >/dev/null && command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
         apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake ninja-build git python3 ccache >/dev/null
       fi
 
@@ -18,6 +20,7 @@ default:
     CCACHE_NOHASHDIR: "true"
     CMAKE_C_COMPILER_LAUNCHER: ccache
     CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    LEYENDA_TEST_VERBOSE: "1"
   cache:
     key: ccache-$CI_JOB_NAME
     paths: [.ccache/]
@@ -50,7 +53,10 @@ arm-neon:
   rules:
     - when: on_success
   before_script:
-    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++-arm-linux-gnueabihf g++-aarch64-linux-gnu >/dev/null
+    - |
+      if ! command -v arm-linux-gnueabihf-g++ >/dev/null; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++-arm-linux-gnueabihf g++-aarch64-linux-gnu >/dev/null
+      fi
   script:
     # The NEON kernels for 32-bit ARM (ARMv7 with NEON) and for arm64, compiled alone.
     - for f in core/raster/rkernels_neon.cpp core/syntax/inflate_copy_neon.cpp core/function/intloop.cpp core/syntax/crypto.cpp; do

@@ -122,18 +122,6 @@ constexpr auto kRecip255 = [] {
     return r;
 }();
 
-// Source-over of straight colour c with alpha a onto premultiplied d (layers are not opaque).
-inline void blend(uint32_t& d, uint32_t c, float a) {
-    if (a >= 0.996f) {
-        d = c | 0xff000000u;
-        return;
-    }
-    // rounded as blendOpaque rounds, each premultiplied channel toward its value at alpha 1
-    const uint32_t ai = uint32_t(a * 256.f + 0.5f), ia = 256 - ai;
-    uint32_t out = blendChannel(d >> 24, 255u, ai, ia) << 24;
-    for (int k = 0; k < 24; k += 8) out |= blendChannel((d >> k) & 0xff, (c >> k) & 0xff, ai, ia) << k;
-    d = out;
-}
 
 
 // ---- blend modes (PDF 11.3.5) ------------------------------------------------------------------
@@ -598,14 +586,21 @@ public:
         uint32_t* L = beginLayer(0, Y0_, W_, Y1_);
         runTopIn(page, M);
         endLayer();
+        // Source-over at alpha 1 stores the colour itself: an opaque layer pixel is the page pixel as it is.
+        const bool over = simple_ || (!grp_ && mode_ == kBlendNormal);
+        const uint8_t* const un = unpremultiplyTable();
         for (int y = Y0_; y < Y1_; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             uint32_t* dst = rowAt(y);
             for (int x = 0; x < W_; ++x) {
                 const uint32_t sv = src[x], sa = sv >> 24;
                 if (sa == 0) continue;
-                uint32_t c = 0;
-                for (int k = 0; k < 3; ++k) c |= std::min(255u, (((sv >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
+                if (sa == 255 && over) {
+                    dst[x] = sv;
+                    continue;
+                }
+                const uint8_t* const u = un + size_t(sa) * 256;
+                const uint32_t c = uint32_t(u[sv & 0xff]) | uint32_t(u[(sv >> 8) & 0xff]) << 8 | uint32_t(u[(sv >> 16) & 0xff]) << 16;
                 put(dst[x], c, sa / 255.f);
             }
         }

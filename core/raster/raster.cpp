@@ -3559,16 +3559,22 @@ private:
             }
             if (full || m < 2) continue;
             float u;
-            if (m <= 5) {  // inclusion-exclusion over the intersections of the clipped pieces
-                u = 0;
-                for (int set = 1; set < (1 << m); ++set) {
-                    int first = std::countr_zero(unsigned(set)), n = cn[first];
-                    std::copy(C[first], C[first] + n, X);
-                    for (int k = first + 1; k < m && n >= 3; ++k)
-                        if (set >> k & 1) { n = clipConvex(X, n, C[k], cn[k], Y, T); std::copy(Y, Y + n, X); }
-                    const float a = n >= 3 ? polyArea(X, n) : 0.f;
-                    u += (std::popcount(unsigned(set)) & 1) ? a : -a;
-                }
+            if (m <= 5) {
+                // inclusion-exclusion over the intersections of the clipped pieces, depth first: each intersection
+                // is its parent's clipped by one more piece, and an empty one has only empty ones below it
+                u = sum;
+                Pt D[5][kMaxPieceVerts];
+                auto dfs = [&](auto&& self, const Pt* poly, int n, int from, int depth, float sgn) -> void {
+                    for (int k = from; k < m; ++k) {
+                        const int nk = clipConvex(poly, n, C[k], cn[k], D[depth], T);
+                        if (nk < 3) continue;
+                        const float a = polyArea(D[depth], nk);
+                        if (!(a > 1e-7f)) continue;
+                        u += sgn * a;
+                        if (k + 1 < m) self(self, D[depth], nk, k + 1, depth + 1, -sgn);
+                    }
+                };
+                for (int k = 0; k + 1 < m; ++k) dfs(dfs, C[k], cn[k], k + 1, 0, -1.f);
             } else {  // sample lines: on each, the union of the pieces' spans
                 constexpr int kLines = 64;
                 double len = 0;

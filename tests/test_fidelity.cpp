@@ -482,10 +482,14 @@ Score compare(const std::vector<double>& ours, const std::vector<double>& exact)
 }
 
 const char* seedsVariable() {
-#ifdef _MSC_VER
-#pragma warning(suppress : 4996)  // getenv: read in the test's own thread
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv: read in the test's own thread
 #endif
     return std::getenv("LEYENDA_FIDELITY_SEEDS");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 }
 
 int seedsPerKind() {

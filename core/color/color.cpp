@@ -10,6 +10,7 @@
 #include <cstring>
 #include <thread>
 
+#include "cpu/fork_join.h"
 #include "syntax/lexer.h"
 
 namespace leyenda {
@@ -180,12 +181,10 @@ public:
         CmykGrid::nodeInputs(in.data());
         const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
         auto inParallel = [&](auto&& fn) {
-            std::vector<std::thread> ts;
             const size_t step = (n + threads - 1) / threads;
-            for (unsigned i = 1; i < threads; ++i)
-                if (i * step < n) ts.emplace_back([&, i] { fn(i * step, std::min(n, (i + 1) * step)); });
-            fn(0, std::min(n, step));
-            for (auto& th : ts) th.join();
+            forkJoin(int(threads), [&](int i) {
+                if (size_t(i) * step < n) fn(size_t(i) * step, std::min(n, size_t(i + 1) * step));
+            });
         };
         inParallel([&](size_t a, size_t b) { cmsDoTransform(t, &in[a * 4], &table[a * 3], cmsUInt32Number(b - a)); });
         cmsDeleteTransform(t);

@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include "cpu/fork_join.h"
+
 namespace leyenda {
 
 namespace {
@@ -265,14 +267,11 @@ void DisplayTransform::apply(uint32_t* px, int w, int h, int stride, int threads
     if (identity_ || !lut_ || w <= 0 || h <= 0) return;
     const int n = std::clamp(std::min(threads, int(size_t(w) * size_t(h) / 200000)), 1, 64);
     if (n <= 1) return rows(px, w, h, stride);
-    std::vector<std::thread> ts;
     const int band = (h + n - 1) / n;
-    for (int i = 1; i < n; ++i) {
+    forkJoin(n, [&](int i) {
         const int y0 = i * band, y1 = std::min(h, y0 + band);
-        if (y0 < y1) ts.emplace_back([=, this] { rows(px + size_t(y0) * size_t(stride), w, y1 - y0, stride); });
-    }
-    rows(px, w, std::min(h, band), stride);
-    for (auto& t : ts) t.join();
+        if (y0 < y1) rows(px + size_t(y0) * size_t(stride), w, y1 - y0, stride);
+    });
 }
 
 void DisplayTransform::applyAny(uint32_t* px, int w, int h, int stride, bool premultiplied) const {

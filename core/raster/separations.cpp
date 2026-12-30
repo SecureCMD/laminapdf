@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include "cpu/fork_join.h"
+
 namespace leyenda {
 
 bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const InterpOptions& base, Separations& out) {
@@ -80,14 +82,11 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     // Splits [0, count) across threads, in pieces of at least 'grain'.
     auto parallel = [&](size_t count, size_t grain, auto&& fn) {
         const int nt = int(std::clamp<size_t>(std::min<size_t>(size_t(std::max(1, opt.threads)), count / grain), 1, 64));
-        std::vector<std::thread> ts;
         const size_t piece = (count + size_t(nt) - 1) / size_t(nt);
-        for (int t = 1; t < nt; ++t) {
+        forkJoin(nt, [&](int t) {
             const size_t a = size_t(t) * piece, b = std::min(count, a + piece);
-            if (a < b) ts.emplace_back([=, &fn] { fn(a, b); });
-        }
-        fn(0, std::min(count, piece));
-        for (auto& t : ts) t.join();
+            if (a < b) fn(a, b);
+        });
     };
     // Every byte is written before it is read: no initial fill. When cyan, magenta and yellow are drawn together,
     // the four process inks are read from the rasters themselves (that pass and black's); only spots are copied

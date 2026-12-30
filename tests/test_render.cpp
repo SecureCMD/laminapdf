@@ -3846,8 +3846,9 @@ namespace {
 // A bare CFF font of two glyphs, .notdef and a square named Asmall, with the predefined Expert encoding (code
 // 0x61 is Asmall there).
 // A CFF font with the predefined Expert encoding, its glyph 1 (Asmall, code 'a') being 'glyph' (charstring; default an
-// 800-unit square).
-std::string expertCff(std::string glyph = std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13)) {
+// 800-unit square), with the global subroutines 'gsubrs' (an INDEX; default none).
+std::string expertCff(std::string glyph = std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13),
+                      const std::string& gsubrs = std::string(2, '\0')) {
     auto index = [](const std::vector<std::string>& items) {
         std::string s{'\0', char(items.size()), '\x01', '\x01'};
         size_t off = 1;
@@ -3857,7 +3858,7 @@ std::string expertCff(std::string glyph = std::string("\xef\x8b\x15\xf9\xb4\x06\
     };
     auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
     const std::string& box = glyph;
-    const std::string head("\x01\x00\x04\x01", 4), name = index({"Exp"}), strings(2, '\0'), gsubrs(2, '\0');
+    const std::string head("\x01\x00\x04\x01", 4), name = index({"Exp"}), strings(2, '\0');
     const std::string charset("\x00\x01\x12", 3);  // format 0: glyph 1 is SID 274, Asmall
     const std::string charstrings = index({"\x0e", box});
     const size_t topLen = 5 + 25, charsetAt = head.size() + name.size() + topLen + strings.size() + gsubrs.size();
@@ -3882,6 +3883,43 @@ TEST_CASE("render: an embedded CFF font's built-in Expert encoding") {
     Rendered r = render(pdf);
     CHECK(r.ok);
     CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
+TEST_CASE("render: a CFF glyph that runs hundreds of thousands of operations is not drawn") {
+    // Global subroutines 4 to 1 each call the one below ten times; subroutine 0 pushes and drops a number ten
+    // times. The square that calls subroutine 4 runs some two hundred thousand numbers and operators that draw
+    // nothing: past the limit it is left out. The same square without the call is drawn.
+    auto index = [](const std::vector<std::string>& items) {
+        std::string s{'\0', char(items.size()), '\x01', '\x01'};
+        size_t off = 1;
+        for (const std::string& i : items) s += char(off += i.size());
+        for (const std::string& i : items) s += i;
+        return s;
+    };
+    std::vector<std::string> subrs;
+    std::string noop;
+    for (int k = 0; k < 10; ++k) noop += "\x8c\x0c\x12";  // 1 drop
+    subrs.push_back(noop + "\x0b");
+    for (int i = 1; i <= 4; ++i) {
+        std::string calls;
+        for (int k = 0; k < 10; ++k) calls += std::string{char(i - 1 - 107 + 139), '\x1d'};  // (i - 1) callgsubr
+        subrs.push_back(calls + "\x0b");
+    }
+    const std::string square("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06", 12);
+    auto page = [&](const std::string& glyph) {
+        return onePage("BT /F1 50 Tf 20 30 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+                       {"<< /Type /Font /Subtype /Type1 /BaseFont /Exp /FirstChar 97 /LastChar 97 /Widths [1000] "
+                        "/Encoding << /Type /Encoding /Differences [] >> /FontDescriptor 6 0 R >>",
+                        "<< /Type /FontDescriptor /FontName /Exp /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
+                        "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+                        streamObj("/Subtype /Type1C", expertCff(glyph, index(subrs)))});
+    };
+    Rendered plain = render(page(square + "\x0e"));
+    Rendered heavy = render(page(square + "\x24\x1d\x0e"));  // 4 callgsubr, then endchar
+    CHECK(plain.ok);
+    CHECK(heavy.ok);
+    CHECK(near(plain.at(45, 50), 0, 0, 0, 3));
+    CHECK(near(heavy.at(45, 50), 255, 255, 255, 3));
 }
 
 TEST_CASE("render: a non-embedded Type 1 font without an encoding uses StandardEncoding") {

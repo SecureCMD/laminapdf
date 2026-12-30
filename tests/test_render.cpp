@@ -6049,7 +6049,7 @@ TEST_CASE("mixed: a huge image reduced while inflated beside ordinary content") 
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             const size_t i = (size_t(y) * W + x) * 3;
-            raw[i] = char(x * 255 / W), raw[i + 1] = char(y * 255 / H), raw[i + 2] = char(128);
+            raw[i] = char(x * 255 / W), raw[i + 1] = char(y * 255 / H), raw[i + 2] = '\x80';
         }
     const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 3000 /Height 2000 /ColorSpace /DeviceRGB "
                                       "/BitsPerComponent 8 /Filter /FlateDecode",

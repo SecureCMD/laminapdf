@@ -481,8 +481,15 @@ Score compare(const std::vector<double>& ours, const std::vector<double>& exact)
     return s;
 }
 
+const char* seedsVariable() {
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)  // getenv: read in the test's own thread
+#endif
+    return std::getenv("LEYENDA_FIDELITY_SEEDS");
+}
+
 int seedsPerKind() {
-    const char* e = std::getenv("LEYENDA_FIDELITY_SEEDS");
+    const char* e = seedsVariable();
     return e && std::atoi(e) > 0 ? std::atoi(e) : 8;
 }
 
@@ -550,7 +557,7 @@ TEST_CASE("fidelity: seeded random shapes match their exact coverage") {
         {"strokes", strokePolyline, 0.1, 255, 2.5, true},
     };
     const int seeds = seedsPerKind();
-    const bool verbose = std::getenv("LEYENDA_FIDELITY_SEEDS") != nullptr;
+    const bool verbose = seedsVariable() != nullptr;
     for (const Kind& k : kinds) {
         double biasSum = 0, absSum = 0, worstInk = 0, worstPx = 0;
         int edges = 0;

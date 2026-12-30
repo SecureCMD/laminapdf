@@ -868,7 +868,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
     const Dict* d = s_->dict;
     auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
     auto boolean = [&](const char* k) { const Obj* o = d->get(k); if (!o) return false; Obj r = doc.resolve(*o); return r.t == ObjType::Bool && r.b; };
-    int bpc = int(num("BitsPerComponent", 8));
+    int bpc = toInt(num("BitsPerComponent", 8));
     const CSInfo* cs = &g_gray;
     if (stencil) bpc = 1;
     else if (const Obj* c = d->get("ColorSpace")) cs = color_->resolve(*c);

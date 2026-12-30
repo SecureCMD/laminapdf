@@ -67,6 +67,9 @@ uint32_t bias(uint32_t count) { return count < 1240 ? 107 : count < 33900 ? 1131
 
 }  // namespace
 
+// A DICT operand used as an offset or count: negative, NaN or beyond 32 bits reads as out of range.
+static uint32_t offsetOf(double v) { return v >= 0 && v < 4294967295.0 ? uint32_t(v) : UINT32_MAX; }
+
 bool Budget::readIndex(uint32_t at, Index& ix, uint32_t* end) const {
     if (size_t(at) + 2 > n_) return false;
     ix.count = be(p_ + at, 2);
@@ -104,10 +107,10 @@ bool Budget::privateSubrs(uint32_t privSize, uint32_t privAt, Index& out) const 
     if (size_t(privAt) + privSize > n_) return false;
     uint32_t subrs = 0;
     if (!readDict(p_ + privAt, privSize, [&](int op, const double* v, int k) {
-            if (op == 19 && k >= 1) subrs = uint32_t(v[0]);
+            if (op == 19 && k >= 1) subrs = offsetOf(v[0]);
         }))
         return false;
-    return subrs == 0 || readIndex(privAt + subrs, out, nullptr);
+    return subrs == 0 || (size_t(privAt) + subrs < n_ && readIndex(privAt + subrs, out, nullptr));
 }
 
 std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
@@ -142,13 +145,13 @@ std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
     uint32_t charStrings = 0, privSize = 0, privAt = 0, fdArray = 0, fdSelect = 0, charset = 0, type = 2;
     bool cid = false;
     if (!readDict(p + top.at, top.len, [&](int op, const double* v, int k) {
-            if (op == 17 && k >= 1) charStrings = uint32_t(v[0]);
-            else if (op == 18 && k >= 2) privSize = uint32_t(v[0]), privAt = uint32_t(v[1]);
-            else if (op == 15 && k >= 1) charset = uint32_t(v[0]);
+            if (op == 17 && k >= 1) charStrings = offsetOf(v[0]);
+            else if (op == 18 && k >= 2) privSize = offsetOf(v[0]), privAt = offsetOf(v[1]);
+            else if (op == 15 && k >= 1) charset = offsetOf(v[0]);
             else if (op == 1230) cid = true;
-            else if (op == 1236 && k >= 1) fdArray = uint32_t(v[0]);
-            else if (op == 1237 && k >= 1) fdSelect = uint32_t(v[0]);
-            else if (op == 1206 && k >= 1) type = uint32_t(v[0]);
+            else if (op == 1236 && k >= 1) fdArray = offsetOf(v[0]);
+            else if (op == 1237 && k >= 1) fdSelect = offsetOf(v[0]);
+            else if (op == 1206 && k >= 1) type = offsetOf(v[0]);
         }))
         return nullptr;
     if (type != 2 || charStrings == 0 || !b->readIndex(charStrings, b->charStrings_, nullptr)) return nullptr;
@@ -169,7 +172,7 @@ std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
         if (!b->item(fds, i, fd)) return nullptr;
         uint32_t ps = 0, pa = 0;
         if (!readDict(p + fd.at, fd.len, [&](int op, const double* v, int k) {
-                if (op == 18 && k >= 2) ps = uint32_t(v[0]), pa = uint32_t(v[1]);
+                if (op == 18 && k >= 2) ps = offsetOf(v[0]), pa = offsetOf(v[1]);
             }) ||
             !b->privateSubrs(ps, pa, b->lsubrs_[i]))
             return nullptr;

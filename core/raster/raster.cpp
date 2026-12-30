@@ -1196,7 +1196,7 @@ private:
     LEYENDA_NOINLINE void disc(Pt c, float r) {
         if (!pen_ && (c.y + r <= Y0_ || c.y - r >= Y1_ || c.x + r <= 0 || c.x - r >= W_)) return;
         Pt q[64];
-        int n = std::clamp(int(r * 1.5f) + 4, 8, 64);
+        int n = r < 40.f ? std::clamp(int(std::max(r, 0.f) * 1.5f) + 4, 8, 64) : 64;
         // The polygon's vertices pushed out so that it covers the disc's area, pi r^2 (an inscribed n-gon covers
         // n/2 sin(2 pi / n) r^2: an octagon 10% less): small dots are mostly what they cover.
         static const auto kAreaFix = [] {

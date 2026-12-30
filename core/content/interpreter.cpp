@@ -320,7 +320,7 @@ constexpr uint32_t K(const char* s) {
 }
 
 inline uint32_t packRGBA(double r, double g, double b, double a) {
-    auto c = [](double v) { return uint32_t(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    auto c = [](double v) { return uint32_t(std::clamp(v == v ? v : 0.0, 0.0, 1.0) * 255.0 + 0.5); };
     return c(r) | c(g) << 8 | c(b) << 16 | c(a) << 24;
 }
 
@@ -4528,7 +4528,7 @@ private:
             case K("Tz"): g.th = float(num(0) / 100.0); break;
             case K("TL"): g.tl = float(num(0)); break;
             case K("Ts"): g.ts = float(num(0)); break;
-            case K("Tr"): g.tr = int(num(0)); break;
+            case K("Tr"): g.tr = toInt(num(0)); break;
             case K("Tf"):
                 if (nops_ >= 2) {
                     g.font = font(c, ops_[0].s);

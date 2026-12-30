@@ -4776,3 +4776,31 @@ TEST_CASE("render: CalRGB spaces written again in each form convert alike, image
     CHECK(std::abs(int(R(c)) - int(R(a))) <= 2);
     CHECK(std::abs(int(G(c)) - int(G(a))) <= 2);
 }
+
+TEST_CASE("render: a pattern cell small one way only keeps its marks the other way") {
+    // A cell 50 units wide and 0.2 high (a fifth of a pixel) painted blue on its left half, over yellow: the
+    // columns stay blue and yellow, averaged over the cell's height only, not into one colour. The same cell turned
+    // a quarter (narrow and tall) gives the same rows.
+    auto page = [](bool narrow) {
+        const std::string pat = streamObj(
+            std::string("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /Resources << >> ") +
+                (narrow ? "/BBox [0 0 .2 50] /XStep .2 /YStep 50" : "/BBox [0 0 50 .2] /XStep 50 /YStep .2"),
+            narrow ? "0 0 1 rg 0 0 .2 25 re f" : "0 0 1 rg 0 0 25 .2 re f");
+        return onePage("1 1 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "", {pat});
+    };
+    auto near = [](uint32_t p, int r, int g, int b) {
+        return std::abs(int(p & 0xff) - r) <= 3 && std::abs(int((p >> 8) & 0xff) - g) <= 3 && std::abs(int((p >> 16) & 0xff) - b) <= 3;
+    };
+    for (bool full : {true, false})
+        for (bool narrow : {false, true}) {
+            RenderSetup rs;
+            rs.thinFull = full;
+            Rendered r = render(page(narrow), rs);
+            CHECK(r.ok);
+            if (!r.ok) continue;
+            for (int i : {5, 20, 55, 70}) {  // device px along the long side: inside a blue mark
+                CHECK(near(narrow ? r.at(40, 99 - i) : r.at(i, 40), 0, 0, 255));
+                CHECK(near(narrow ? r.at(40, 99 - (i + 25)) : r.at(i + 25, 40), 255, 255, 0));
+            }
+        }
+}

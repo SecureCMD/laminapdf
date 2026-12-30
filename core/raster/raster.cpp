@@ -40,6 +40,7 @@
 #include <mutex>
 #include <functional>
 #include <deque>
+#include <exception>
 #include <condition_variable>
 #include <tuple>
 #include <unordered_map>
@@ -7705,27 +7706,43 @@ public:
         static WorkerPool p;
         return p;
     }
-    // Runs f(0) on the caller and f(1) .. f(n - 1) on workers; returns when all have finished.
+    // Runs f(0) on the caller and f(1) .. f(n - 1) on workers; returns when all have finished. The first
+    // exception any of them throws (out of memory) is thrown again on the caller once all have finished: the
+    // workers use what is on the caller's stack, and a worker's exception would otherwise end the process.
     template <class F>
     void run(int n, F&& f) {
         if (n <= 1) { f(0); return; }
         std::mutex dm;
         std::condition_variable dcv;
         int left = n - 1;
+        std::exception_ptr err;
         {
             std::lock_guard<std::mutex> lk(mu_);
             while (int(threads_.size()) < n - 1) threads_.emplace_back([this] { loop(); });
             for (int i = 1; i < n; ++i)
                 q_.push_back([&, i] {
-                    f(i);
+                    std::exception_ptr e;
+                    try {
+                        f(i);
+                    } catch (...) {
+                        e = std::current_exception();
+                    }
                     std::lock_guard<std::mutex> l2(dm);
+                    if (e && !err) err = e;
                     if (--left == 0) dcv.notify_one();
                 });
         }
         cv_.notify_all();
-        f(0);
+        std::exception_ptr own;
+        try {
+            f(0);
+        } catch (...) {
+            own = std::current_exception();
+        }
         std::unique_lock<std::mutex> lk(dm);
         dcv.wait(lk, [&] { return left == 0; });
+        if (own) std::rethrow_exception(own);
+        if (err) std::rethrow_exception(err);
     }
     ~WorkerPool() {
         {

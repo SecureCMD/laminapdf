@@ -4934,4 +4934,38 @@ TEST_CASE("render: a transparency group under a soft mask is masked as a whole")
         CHECK(near(grouped.at(50, 50), 128, 0, 128));
         CHECK(near(plain.at(50, 50), 64, 64, 128));
     }
+
+TEST_CASE("render: an embedded CMap uses another embedded CMap named by /UseCMap in its dictionary") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto cmap = [](const std::string& name, const std::string& use, const std::string& body) {
+        return "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " + use + "/CMapName /" + name +
+               " def 1 begincodespacerange <0000> <FFFF> endcodespacerange " + body +
+               " endcmap CMapName currentdict /CMap defineresource pop end end";
+    };
+    const std::string info = "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>";
+    // Code 0x0041 is mapped only by the parent (to glyph 43, 'H'); code 0x0042 by the child.
+    auto page = [&](const std::string& encoding, const std::string& text) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding " + encoding + " /DescendantFonts [6 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans " + info +
+                " /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap /Identity >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf),
+            streamObj("/Type /CMap /CMapName /Child " + info + " /UseCMap 10 0 R",
+                      cmap("Child", "/Parent usecmap ", "1 begincidrange <0042> <0042> 44 endcidrange")),
+            streamObj("/Type /CMap /CMapName /Parent " + info,
+                      cmap("Parent", "", "1 begincidrange <0041> <0041> 43 endcidrange"))};
+        return render(onePage("BT /F1 60 Tf 20 30 Td " + text + " Tj ET", "/Font << /F1 5 0 R >>", "", objs));
+    };
+    const Rendered refH = page("/Identity-H", "<002B>"), refI = page("/Identity-H", "<002C>");
+    size_t ink = 0;
+    for (uint32_t p : refH.px) ink += R(p) < 128;
+    CHECK(ink > 50);
+    const Rendered h = page("9 0 R", "<0041>"), i = page("9 0 R", "<0042>");
+    CHECK((h.ok && i.ok));
+    CHECK(h.px == refH.px);
+    CHECK(i.px == refI.px);
 }

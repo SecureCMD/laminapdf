@@ -3,12 +3,17 @@
 // Page contents split into tokens on several threads give the same page as read on one.
 #include <leyendapdf/leyendapdf.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
+#include "cpu/fork_join.h"
 #include "pdf_builder.h"
 
 namespace leyenda {
@@ -293,4 +298,27 @@ TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as o
     leyenda::g_parLexChunk = 0;
     lp_context_destroy(ctx);
     std::remove(path.c_str());
+}
+
+TEST_CASE("fork-join: a piece's exception reaches the caller once every piece has run") {
+    for (int thrower : {0, 3}) {  // the caller's own piece, then a thread's
+        std::atomic<int> ran{0};
+        bool caught = false;
+        try {
+            leyenda::forkJoin(6, [&](int i) {
+                if (i == thrower) throw std::runtime_error("piece");
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));  // still running when the other throws
+                ++ran;
+            });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK(ran.load() == 5);  // every other piece finished before the call returned
+    }
+    std::atomic<int> sum{0};
+    leyenda::forkJoin(4, [&](int i) { sum += i + 1; });
+    CHECK(sum.load() == 10);
+    leyenda::forkJoin(0, [&](int) { sum = -1; });
+    CHECK(sum.load() == 10);
 }

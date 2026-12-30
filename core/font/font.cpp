@@ -333,6 +333,40 @@ uint32_t nameToUnicode(const std::string& n) {
             {"Rcedilla", 0x156},  {"rcedilla", 0x157},  {"Tcedilla", 0x162},  {"tcedilla", 0x163},
             {"Udblacute", 0x170}, {"udblacute", 0x171}, {"Zdot", 0x17B},      {"zdot", 0x17C}};
         for (auto& e : older) t.emplace(e.first, e.second);
+        // Cyrillic as the Adobe Glyph List names it (afii100xx; the names Windows code page 1251 fonts carry).
+        static const uint16_t kAfiiUpper[33] = {0x410, 0x411, 0x412, 0x413, 0x414, 0x415, 0x401, 0x416, 0x417,
+                                                0x418, 0x419, 0x41A, 0x41B, 0x41C, 0x41D, 0x41E, 0x41F, 0x420,
+                                                0x421, 0x422, 0x423, 0x424, 0x425, 0x426, 0x427, 0x428, 0x429,
+                                                0x42A, 0x42B, 0x42C, 0x42D, 0x42E, 0x42F};
+        static const uint16_t kAfiiOther[13] = {0x490, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407,
+                                                0x408, 0x409, 0x40A, 0x40B, 0x40C, 0x40E};
+        for (int i = 0; i < 33; ++i) {
+            t.emplace("afii" + std::to_string(10017 + i), kAfiiUpper[i]);  // afii10017..10049
+            t.emplace("afii" + std::to_string(10065 + i), kAfiiUpper[i] + (i == 6 ? 0x50 : 0x20));  // ..10097
+        }
+        for (int i = 0; i < 13; ++i) {
+            t.emplace("afii" + std::to_string(10050 + i), kAfiiOther[i]);  // afii10050..10062
+            t.emplace("afii" + std::to_string(10098 + i), kAfiiOther[i] + (i == 0 ? 1 : 0x50));  // ..10110
+        }
+        const std::pair<const char*, uint32_t> afii[] = {{"afii10145", 0x40F}, {"afii10193", 0x45F},
+                                                         {"afii10146", 0x462}, {"afii10194", 0x463},
+                                                         {"afii10147", 0x472}, {"afii10195", 0x473},
+                                                         {"afii10148", 0x474}, {"afii10196", 0x475},
+                                                         {"afii61352", 0x2116}};
+        for (auto& e : afii) t.emplace(e.first, e.second);
+        // Greek letters (code page 1253 fonts).
+        static const char* const kGreek[25] = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta",
+                                               "Theta", "Iota", "Kappa", "Lambda", "Mu", "Nu", "Xi", "Omicron",
+                                               "Pi", "Rho", nullptr, "Sigma", "Tau", "Upsilon", "Phi", "Chi",
+                                               "Psi", "Omega"};
+        for (int i = 0; i < 25; ++i)
+            if (kGreek[i]) {
+                std::string lower = kGreek[i];
+                lower[0] = char(tolower(uint8_t(lower[0])));
+                t.emplace(kGreek[i], 0x391 + i);
+                t.emplace(lower, 0x3B1 + i);
+            }
+        t.emplace("sigma1", 0x3C2);
         return t;
     }();
     auto it = table.find(n);

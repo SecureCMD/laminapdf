@@ -4754,3 +4754,30 @@ TEST_CASE("render: an image in a pattern cell larger than the view draws as the 
         CHECK(!near(a.at(500, 500), 255, 255, 255));  // the image is there
     }
 }
+
+TEST_CASE("render: a transparency group under a soft mask is masked as a whole") {
+    // Green, then blue over it, in one group under a mask of luminosity 0.5 over red: the group's result is
+    // blue, and half of it shows (11.6.4.3). Masked object by object, green would show through the blue. A form
+    // that is not a group paints its objects one by one, each masked on its own.
+    const std::string mask = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                                       ".5 g 0 0 100 100 re f");
+    auto form = [](const char* group) {
+        return streamObj(std::string("/Type /XObject /Subtype /Form /BBox [0 0 100 100] ") + group,
+                         "0 1 0 rg 0 0 100 100 re f 0 0 1 rg 0 0 100 100 re f");
+    };
+    const std::string res = "/ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> /XObject << /F 6 0 R >>";
+    const std::string content = "1 0 0 rg 0 0 100 100 re f /M gs /F Do";
+    auto near = [](uint32_t p, int r, int g, int b) {
+        return std::abs(int(p & 0xff) - r) <= 3 && std::abs(int((p >> 8) & 0xff) - g) <= 3 && std::abs(int((p >> 16) & 0xff) - b) <= 3;
+    };
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered grouped = render(onePage(content, res, "", {mask, form("/Group << /S /Transparency >>")}), rs);
+        Rendered plain = render(onePage(content, res, "", {mask, form("")}), rs);
+        CHECK((grouped.ok && plain.ok));
+        if (!(grouped.ok && plain.ok)) continue;
+        CHECK(near(grouped.at(50, 50), 128, 0, 128));
+        CHECK(near(plain.at(50, 50), 64, 64, 128));
+    }
+}

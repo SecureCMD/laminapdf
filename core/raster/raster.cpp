@@ -674,10 +674,12 @@ private:
                 }
                 if (tinyInstance(c.b, M2, gi)) break;
                 // A group inside a knockout group is one element of it: drawn on its own first, so that only the
-                // group as a whole knocks out what is below it (11.4.6).
+                // group as a whole knocks out what is below it (11.4.6). Under a soft mask, the group's result is
+                // what is masked, not each object in it (11.6.4.3): objects drawn over each other would show
+                // through by the mask's value.
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)) ||
-                           (grp_ && grp_->knockout));
+                           (grp_ && grp_->knockout) || (softMasked() && paintsSeveral(c.b)));
                 if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
                 if (needsLayer && nest_ < kMaxNest) {
                     if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out
@@ -4005,6 +4007,13 @@ private:
     static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
 
     // Whether a form paints more than one thing (or holds forms): only then can its shapes share pixels.
+    // A soft mask is among the clips in effect, in this layer.
+    bool softMasked() const {
+        for (const Clip& k : clips_)
+            if (k.soft >= 0) return true;
+        return false;
+    }
+
     bool paintsSeveral(uint32_t dl) {
         Band& owner = cacheOwner();
         if (auto it = owner.instSeveral_.find(dl); it != owner.instSeveral_.end()) return it->second;

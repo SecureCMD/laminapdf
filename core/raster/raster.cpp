@@ -3182,7 +3182,9 @@ private:
     // sums beyond the pixel, and every other pixel, stay as accumulated.
     struct Piece { uint32_t off; uint32_t n; float x0, y0, x1, y1; };
     static constexpr size_t kMaxPieces = 1 << 16;  // per stroke and band; beyond, the stroke keeps the sum
-    static constexpr int kPieceBin = 16;           // pixels per side of the bins pairing pieces
+    static constexpr int kPieceBin = 16;              // pixels per side of the bins pairing pieces
+    static constexpr size_t kMaxOverlapsPerPiece = 2;  // beyond, the stroke keeps the sum (see exactCells)
+    static constexpr size_t kMaxBoxPairsPerPiece = 3;  // pairs of pieces whose boxes meet: the same, found sooner
     static constexpr int kMaxPieceVerts = 160;     // a clipped piece: at most its own vertices plus four
     std::vector<Piece> pieces_;
     std::vector<Pt> piecePts_;
@@ -3191,7 +3193,50 @@ private:
     std::vector<uint32_t> binStart_;
     struct OverlapAt { uint64_t key; uint32_t pair; float area; };  // key: row << 32 | x
     std::vector<OverlapAt> ovAt_;
-    std::vector<uint64_t> pairPx_;
+    std::vector<float> pairAcc_;
+    std::vector<std::pair<uint32_t, uint32_t>> pairPieces_;
+    std::vector<uint32_t> cellPieces_;
+    std::vector<std::pair<uint32_t, uint32_t>> pairPoly_;  // offset and size in pairPts_ of each pair's intersection
+    std::vector<Pt> pairPts_;  // the area of one intersection, accumulated over its box
+
+    // Accumulates the edge a-b of a polygon into pairAcc_ (rows py0..py1, columns from px0, lw per row): summed
+    // along each row, the values give the polygon's area in each pixel (with x beyond the right edge clamped).
+    void areaLine(Pt a, Pt b, int px0, int py0, int py1, int lw) {
+        if (a.y == b.y) return;
+        float dir = 1.f;
+        if (a.y > b.y) { std::swap(a, b); dir = -1.f; }
+        const float dxdy = (b.x - a.x) / (b.y - a.y);
+        const float ys = std::max(a.y, float(py0)), ye = std::min(b.y, float(py1));
+        if (ys >= ye) return;
+        float x = a.x + (ys - a.y) * dxdy;
+        const float xmax = float(lw - 2);
+        for (int y = int(std::floor(ys)); float(y) < ye; ++y) {
+            const float y0 = std::max(float(y), ys), y1 = std::min(float(y + 1), ye), dy = y1 - y0;
+            const float xn = x + dxdy * dy, d = dy * dir;
+            float* row = &pairAcc_[size_t(y - py0) * size_t(lw)];
+            float l = std::clamp(std::min(x, xn) - float(px0), 0.f, xmax), r = std::clamp(std::max(x, xn) - float(px0), 0.f, xmax);
+            const int li = int(l), ri = int(std::ceil(r));
+            if (ri <= li + 1) {  // within one pixel
+                const float m = 0.5f * (l + r) - float(li);
+                row[li] += d * (1.f - m);
+                row[li + 1] += d * m;
+            } else {
+                const float sinv = 1.f / (r - l), lf = l - float(li), rf = r - float(ri) + 1.f;
+                const float a0 = 0.5f * sinv * (1.f - lf) * (1.f - lf), am = 0.5f * sinv * rf * rf;
+                row[li] += d * a0;
+                if (ri == li + 2) row[li + 1] += d * (1.f - a0 - am);
+                else {
+                    const float a1 = sinv * (1.5f - lf);
+                    row[li + 1] += d * (a1 - a0);
+                    for (int xi = li + 2; xi < ri - 1; ++xi) row[xi] += d * sinv;
+                    const float a2 = a1 + float(ri - li - 3) * sinv;
+                    row[ri - 1] += d * (1.f - a2 - am);
+                }
+                row[ri] += d * am;
+            }
+            x = xn;
+        }
+    }
 
     void recordPiece(const Pt* q, int n) {
         if (capture_ == kMeasure || capture_ == kStoreOnly || piecesBad_) return;
@@ -3265,8 +3310,30 @@ private:
         // overlap, the area of their intersection in each pixel its outline passes through. Inside it, a pixel is
         // covered by both pieces, so the clamp already gives it the union.
         ovAt_.clear();
+        pairPieces_.clear();
+        pairPoly_.clear();
+        pairPts_.clear();
         uint32_t pairs = 0;
-        Pt Q[kMaxPieceVerts];
+        {  // first the pairs whose boxes meet, which costs little: too many, and the stroke keeps the sum (below)
+            size_t boxPairs = 0;
+            const size_t most = kMaxBoxPairsPerPiece * pieces_.size() + 64;
+            for (int bin = 0; bin < gw * gh && boxPairs <= most; ++bin) {
+                const uint32_t s0 = binStart_[size_t(bin)], s1 = binStart_[size_t(bin) + 1];
+                for (uint32_t i = s0; i < s1 && boxPairs <= most; ++i) {
+                    const Piece& A = pieces_[uint32_t(pieceBins_[i])];
+                    for (uint32_t j = i + 1; j < s1; ++j) {
+                        const Piece& B = pieces_[uint32_t(pieceBins_[j])];
+                        const float ix0 = std::max(A.x0, B.x0), iy0 = std::max(A.y0, B.y0);
+                        boxPairs += ix0 < std::min(A.x1, B.x1) && iy0 < std::min(A.y1, B.y1) && binY(iy0) * gw + binX(ix0) == bin;
+                    }
+                }
+            }
+            if (boxPairs > most) {
+                st.exactSkipped++;
+                pieces_.clear(); piecePts_.clear();
+                return;
+            }
+        }
         for (int bin = 0; bin < gw * gh; ++bin) {
             const uint32_t s0 = binStart_[size_t(bin)], s1 = binStart_[size_t(bin) + 1];
             for (uint32_t i = s0; i < s1; ++i)
@@ -3279,26 +3346,33 @@ private:
                     // an overlap smaller than this in all can put no pixel half a level off
                     if (ni < 3 || !(polyArea(I, ni) > 1.f / 512)) continue;
                     const uint32_t pair = pairs++;
-                    pairPx_.clear();
-                    for (int k = 0; k < ni; ++k) {
-                        const Pt a = I[k], b = I[(k + 1) % ni];
-                        const int steps = 1 + int(4.f * std::max(std::fabs(b.x - a.x), std::fabs(b.y - a.y)));
-                        for (int t = 0; t <= steps; ++t) {
-                            const float f = float(t) / float(steps);
-                            const int x = int(std::floor(a.x + (b.x - a.x) * f)), y = int(std::floor(a.y + (b.y - a.y) * f));
-                            if (x < 0 || x >= W_ || y < Y0_ || y >= Y1_) continue;
-                            const uint64_t key = uint64_t(y - Y0_) << 32 | uint32_t(x);
-                            if (pairPx_.empty() || pairPx_.back() != key) pairPx_.push_back(key);
-                        }
+                    pairPieces_.push_back({uint32_t(pieceBins_[i]), uint32_t(pieceBins_[j])});
+                    pairPoly_.push_back({uint32_t(pairPts_.size()), uint32_t(ni)});
+                    pairPts_.insert(pairPts_.end(), I, I + ni);
+                    // A stroke that comes back over itself again and again (scribbles, strokes used as fills) has
+                    // overlaps everywhere, nearly all inside what it covers anyway: it keeps the sum.
+                    if (pairs > kMaxOverlapsPerPiece * pieces_.size() + 16) {
+                        st.exactSkipped++;
+                        pieces_.clear(); piecePts_.clear(); ovAt_.clear();
+                        return;
                     }
-                    std::sort(pairPx_.begin(), pairPx_.end());
-                    pairPx_.erase(std::unique(pairPx_.begin(), pairPx_.end()), pairPx_.end());
-                    for (const uint64_t key : pairPx_) {
-                        const float x = float(uint32_t(key)), y = float(int(key >> 32) + Y0_);
-                        const Pt sq[4] = {{x, y}, {x + 1, y}, {x + 1, y + 1}, {x, y + 1}};
-                        const int nq = clipConvex(I, ni, sq, 4, Q, T);
-                        const float ar = nq >= 3 ? polyArea(Q, nq) : 0.f;
-                        if (ar > 1e-7f) ovAt_.push_back({key, pair, ar});
+                    // its area in each pixel, from one pass of area accumulation over its box
+                    float bx0 = I[0].x, bx1 = I[0].x, by0 = I[0].y, by1 = I[0].y;
+                    for (int k = 1; k < ni; ++k) bx0 = std::min(bx0, I[k].x), bx1 = std::max(bx1, I[k].x), by0 = std::min(by0, I[k].y), by1 = std::max(by1, I[k].y);
+                    const int px0 = std::max(0, int(std::floor(bx0))), px1 = std::min(W_, int(std::ceil(bx1)));
+                    const int py0 = std::max(Y0_, int(std::floor(by0))), py1 = std::min(Y1_, int(std::ceil(by1)));
+                    if (px0 >= px1 || py0 >= py1) continue;
+                    const int lw = px1 - px0 + 2;
+                    pairAcc_.assign(size_t(lw) * size_t(py1 - py0), 0.f);
+                    for (int k = 0; k < ni; ++k) areaLine(I[k], I[(k + 1) % ni], px0, py0, py1, lw);
+                    for (int y = py0; y < py1; ++y) {
+                        float acc = 0;
+                        const float* a = &pairAcc_[size_t(y - py0) * size_t(lw)];
+                        for (int x = px0; x < px1; ++x) {
+                            acc += a[x - px0];
+                            const float ar = std::fabs(acc);
+                            if (ar > 1e-7f && ar < 1.f - 1e-6f) ovAt_.push_back({uint64_t(y - Y0_) << 32 | uint32_t(x), pair, ar});
+                        }
                     }
                 }
         }
@@ -3309,9 +3383,15 @@ private:
         Pt X[kMaxPieceVerts], Y[kMaxPieceVerts];
         int cn[6];
         std::vector<std::pair<float, float>> spans;
+        // Left of the stroke's leftmost piece the stroke accumulated nothing (what lies left of the band is
+        // accumulated at its column 0): the value at a pixel is the sum from there.
+        float minX = float(W_);
+        for (const Piece& pc : pieces_) minX = std::min(minX, pc.x0);
+        const int xStart = std::clamp(int(std::floor(minX)), 0, W_);
         int rowNow = -1, xNow = 0;
         float vNow = 0;
         for (size_t at = 0; at < ovAt_.size();) {
+            const size_t at0 = at;
             const uint64_t cell = ovAt_[at].key;
             const uint32_t pair0 = ovAt_[at].pair;
             const float area0 = ovAt_[at].area;
@@ -3319,7 +3399,7 @@ private:
             for (; at < ovAt_.size() && ovAt_[at].key == cell; ++at) several = several || ovAt_[at].pair != pair0;
             const int r = int(cell >> 32), x = int(uint32_t(cell));
             float* row = &acc_[size_t(r) * S_];
-            if (r != rowNow) { rowNow = r; xNow = 0; vNow = 0; }
+            if (r != rowNow) { rowNow = r; xNow = xStart; vNow = 0; }
             for (; xNow <= x; ++xNow) vNow += row[xNow];  // the accumulated value at x (later changes keep it)
             const float v = vNow;
             if (!several) {  // one overlapping pair: the union is the sum less their intersection
@@ -3332,7 +3412,38 @@ private:
             }
             const int y = r + Y0_;
             const Pt sq[4] = {{float(x), float(y)}, {float(x + 1), float(y)}, {float(x + 1), float(y + 1)}, {float(x), float(y + 1)}};
-            const int bin = binY(float(y)) * gw + binX(float(x));
+            // The pieces of the pairs overlapping here. Any other piece in the pixel overlaps none of them (by
+            // more than the least overlap kept), so it adds its area to both the sum and the union.
+            cellPieces_.clear();
+            for (size_t k = at0; k < at; ++k) {
+                const auto [pa, pb] = pairPieces_[ovAt_[k].pair];
+                cellPieces_.push_back(pa); cellPieces_.push_back(pb);
+            }
+            std::sort(cellPieces_.begin(), cellPieces_.end());
+            cellPieces_.erase(std::unique(cellPieces_.begin(), cellPieces_.end()), cellPieces_.end());
+            if (cellPieces_.size() == 3) {
+                // Three pieces: the union is their sum, less the pairs' intersections (each pair's area in the pixel is
+                // known), plus the intersection of all three, the intersection of one pair clipped by the third piece.
+                float pairSum = 0;
+                for (size_t k = at0; k < at; ++k) pairSum += ovAt_[k].area;
+                float triple = 0;
+                if (at - at0 == 3) {
+                    const auto [o, n] = pairPoly_[ovAt_[at0].pair];
+                    const auto [pa, pb] = pairPieces_[ovAt_[at0].pair];
+                    const uint32_t third = cellPieces_[0] != pa && cellPieces_[0] != pb ? cellPieces_[0] : cellPieces_[1] != pa && cellPieces_[1] != pb ? cellPieces_[1] : cellPieces_[2];
+                    const Piece& pc = pieces_[third];
+                    int k = clipConvex(pairPts_.data() + o, int(n), sq, 4, X, T);
+                    if (k >= 3) k = clipConvex(X, k, P + pc.off, int(pc.n), Y, T);
+                    triple = k >= 3 ? polyArea(Y, k) : 0.f;
+                }
+                st.exactCells[1]++;
+                const float delta = (v < 0 ? 1.f : -1.f) * (pairSum - triple);
+                if (std::fabs(delta) < 1e-6f) continue;
+                row[x] += delta;
+                row[x + 1] -= delta;
+                mark(r, x, x + 1);
+                continue;
+            }
             float sum = 0;
             int m = 0;
             bool full = false;
@@ -3340,8 +3451,8 @@ private:
             static thread_local std::vector<std::array<Pt, kMaxPieceVerts>> more;
             static thread_local std::vector<int> moreN;
             more.clear(); moreN.clear();
-            for (uint32_t i = binStart_[size_t(bin)]; i < binStart_[size_t(bin) + 1] && !full; ++i) {
-                const Piece& pc = pieces_[uint32_t(pieceBins_[i])];
+            for (size_t i = 0; i < cellPieces_.size() && !full; ++i) {
+                const Piece& pc = pieces_[cellPieces_[i]];
                 if (pc.x1 <= float(x) || pc.x0 >= float(x + 1) || pc.y1 <= float(y) || pc.y0 >= float(y + 1)) continue;
                 if (pc.x0 <= float(x) && pc.x1 >= float(x + 1) && pc.y0 <= float(y) && pc.y1 >= float(y + 1)) {
                     // the pixel's corners all inside the (convex) piece: covered
@@ -7833,6 +7944,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills;
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
+            st->exactSkipped += s.exactSkipped;
             st->problems |= s.problems;
             st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }

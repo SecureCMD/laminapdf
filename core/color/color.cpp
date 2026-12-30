@@ -61,7 +61,7 @@ CSInfo g_gray = deviceSpace(CSKind::Gray, 1), g_rgb = deviceSpace(CSKind::RGB, 3
 namespace {
 
 inline uint32_t pack(double r, double g, double b) {
-    auto c = [](double v) { return uint32_t(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    auto c = [](double v) { return uint32_t(std::clamp(v == v ? v : 0.0, 0.0, 1.0) * 255.0 + 0.5); };
     return c(r) | c(g) << 8 | c(b) << 16 | 0xff000000u;
 }
 
@@ -227,8 +227,9 @@ public:
     // Takes ownership of 'p' (null: none).
     static std::shared_ptr<IccLink> fromProfile(cmsHPROFILE p, int n) {
         if (!p) return nullptr;
-        cmsColorSpaceSignature sig = cmsGetColorSpace(p);
-        int pc = sig == cmsSigGrayData ? 1 : sig == cmsSigRgbData ? 3 : sig == cmsSigCmykData ? 4 : 0;
+        // Read as an integer: a hostile profile's signature can lie outside the enumeration.
+        const uint32_t sig = uint32_t(cmsGetColorSpace(p));
+        int pc = sig == uint32_t(cmsSigGrayData) ? 1 : sig == uint32_t(cmsSigRgbData) ? 3 : sig == uint32_t(cmsSigCmykData) ? 4 : 0;
         if (pc == 0 || (n > 0 && pc != n)) { cmsCloseProfile(p); return nullptr; }
         auto L = std::make_shared<IccLink>();
         L->comps = pc;
@@ -504,7 +505,8 @@ void ColorStore::describe(const Obj& def0, CSInfo& info, int depth) {
         info.kind = CSKind::N;
         info.comps = names.t == ObjType::Arr ? std::clamp(int(names.a->v.size()), 1, 32) : 1;
         if (names.t == ObjType::Arr)
-            for (int i = 0; i < info.comps; ++i) info.names.emplace_back(doc_.resolve(names.a->v[size_t(i)]).str());
+            for (size_t i = 0; i < size_t(info.comps) && i < names.a->v.size(); ++i)
+                info.names.emplace_back(doc_.resolve(names.a->v[i]).str());
         tintOf(v, 2, info, depth);
     } else if ((fam == "Indexed" || fam == "I") && v.size() > 3) {
         auto base = std::make_shared<CSInfo>();

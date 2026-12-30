@@ -6454,3 +6454,20 @@ TEST_CASE("render: exact overlaps leave strokes without overlapping pieces as th
         CHECK_MSG(render(onePage(x), on).px == render(onePage(x)).px, x);
     }
 }
+
+TEST_CASE("render: hostile numbers and an empty DeviceN name list leave the rest of the page drawn") {
+    // A DeviceN space with no names, a text render mode, image depth and field flags far beyond any integer: none
+    // of them may stop the page, and the plain fills around them draw as usual.
+    Rendered r = render(onePage("/N cs 0.5 scn 0 0 50 100 re f 1e61 Tr -1e61 Tr /I Do 1 0 0 rg 50 0 50 100 re f",
+                                "/ColorSpace << /N [/DeviceN [] /DeviceGray 5 0 R] >> /XObject << /I 6 0 R >>",
+                                "/Annots [7 0 R 8 0 R]",
+                                {"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>",
+                                 streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray "
+                                           "/BitsPerComponent 1e20",
+                                           std::string(4, '\x55')),
+                                 "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 1e30 /T (a) /Rect [0 0 10 10] >>",
+                                 "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff -1e30 /T (b) /Rect [0 0 10 10] >>"}));
+    CHECK(r.w > 0);
+    CHECK(near(r.at(25, 50), 128, 128, 128, 2));
+    CHECK(near(r.at(75, 50), 255, 0, 0));
+}

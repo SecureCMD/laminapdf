@@ -328,7 +328,7 @@ bool synthesizeWidget(Document& doc, const Dict* w, bool needAppearances, Widget
     if (const Dict* cat = doc.catalog())
         if (const Obj* af = cat->get("AcroForm")) acro = doc.dictOf(*af);
     FormField f;
-    f.flags = ff ? uint32_t(std::max(0.0, doc.resolve(*ff).num())) : 0;
+    f.flags = ff ? uint32_t(std::clamp<int64_t>(toInt64(doc.resolve(*ff).num()), 0, INT64_C(0xffffffff))) : 0;
     if (da) f.da = textString(doc.resolve(*da));
     else if (acro && acro->get("DA")) f.da = textString(doc.resolve(*acro->get("DA")));
     if (q) f.quadding = int(std::clamp(doc.resolve(*q).num(), 0.0, 2.0));

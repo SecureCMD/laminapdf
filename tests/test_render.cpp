@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <algorithm>
+#include <functional>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +96,7 @@ struct RenderSetup {
     std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
     GlyphPhase glyphPhase = GlyphPhase::kExact;
     GlyphCache* glyphCache = nullptr;
+    size_t page = 0;               // the page drawn
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -102,7 +105,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     std::unique_ptr<Document> ownDoc;
     if (!rs.doc) ownDoc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
     Document* doc = rs.doc ? rs.doc : ownDoc.get();
-    if (!doc || doc->pageCount() == 0) return r;
+    if (!doc || doc->pageCount() <= rs.page) return r;
     FontStore fonts(LEYENDA_TEST_FONT_DIR);
     fonts.setSystemFonts(rs.systemFonts);
     ColorStore ownColor(*doc, rs.color);
@@ -117,7 +120,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.compactBatchPts = rs.compactBatch;
     io.color = &color;
     io.instanceForms = rs.instanceForms;
-    const Page pg = doc->page(0);
+    const Page pg = doc->page(rs.page);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
     Viewport vp = fitViewport(r.pd, pg.rotate, rs.width, 0);
@@ -5850,5 +5853,435 @@ TEST_CASE("render: a Normal group blends the nonlinear groups inside it point by
         for (int y = 330; y < 400; ++y)
             for (int x = 300; x < 400; ++x) sum += R(r.at(x, y)), ++n;
         CHECK_MSG(sum / n < 8, "thinFull " + std::to_string(thinFull) + ": " + std::to_string(sum / n));
+    }
+}
+
+// ---- fast paths beside ordinary content -----------------------------------------------------------------------
+// Every shortcut for extreme input must still draw the ordinary content that shares its page: text, boxes, lines
+// and translucent boxes at seeded positions, under, over and between the extreme content. Where the shortcut can
+// be turned off, both ways must agree; where it cannot, the page must equal the ordinary content alone outside
+// the extreme content's footprint, and the solid inside of opaque content drawn over it must keep its colour.
+namespace {
+struct MixRng {
+    uint64_t s;
+    uint32_t next() { s = s * 6364136223846793005ull + 1442695040888963407ull; return uint32_t(s >> 33); }
+    float uni(float a, float b) { return a + (b - a) * float(next() % 100000u) / 100000.f; }
+    int pick(int n) { return int(next() % uint32_t(n)); }
+};
+const char* const kMixFont = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> ";
+const char* const kMixHalf = "/Half << /ca 0.5 /CA 0.5 >> ";
+// Resources: the font, /Half and the graphics states in gs, and the rest.
+std::string mixRes(const std::string& gs = "", const std::string& rest = "") {
+    return std::string(kMixFont) + "/ExtGState << " + kMixHalf + gs + " >> " + rest;
+}
+// n ordinary items on a 100 x 100 page; opaque only when asked (for the solid-colour check).
+std::string ordinary(MixRng& r, int n, bool translucent = true) {
+    static const char* const kWords[] = {"Ledger", "quiet ink", "Mg 42", "fox & dog", "Wy", "edge"};
+    std::string s;
+    char b[256];
+    for (int i = 0; i < n; ++i) {
+        const float x = r.uni(2, 90), y = r.uni(2, 95);
+        float cr = float(r.pick(4)) / 3, cg = float(r.pick(4)) / 3, cb = float(r.pick(4)) / 3;
+        if (cr == 1 && cg == 1 && cb == 1) cb = 0;  // never white: what is drawn must be seen
+        switch (r.pick(translucent ? 4 : 3)) {
+            case 0:
+                snprintf(b, sizeof b, "q %.3f %.3f %.3f rg BT /F1 %.2f Tf %.3f %.3f Td (%s) Tj ET Q ", cr, cg, cb,
+                         r.uni(4, 12), x, y, kWords[r.pick(6)]);
+                break;
+            case 1:
+                snprintf(b, sizeof b, "q %.3f %.3f %.3f rg %.3f %.3f %.3f %.3f re f Q ", cr, cg, cb, x, y, r.uni(2, 25),
+                         r.uni(2, 25));
+                break;
+            case 2:
+                snprintf(b, sizeof b, "q %.3f %.3f %.3f RG %.3f w %d J %.3f %.3f m %.3f %.3f l S Q ", cr, cg, cb,
+                         r.uni(0.2f, 4), r.pick(3), x, y, x + r.uni(-30, 30), y + r.uni(-30, 30));
+                break;
+            default:
+                snprintf(b, sizeof b, "q /Half gs %.3f %.3f %.3f rg %.3f %.3f %.3f %.3f re f Q ", cr, cg, cb, x, y,
+                         r.uni(5, 30), r.uni(5, 30));
+        }
+        s += b;
+    }
+    return s;
+}
+// Pixels of r not white, grown by d pixels: where content drawn there may reach.
+std::vector<uint8_t> footprint(const Rendered& r, int d) {
+    std::vector<uint8_t> m(r.px.size(), 0);
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x) {
+            if ((r.at(x, y) & 0xffffff) == 0xffffff) continue;
+            for (int j = std::max(0, y - d); j <= std::min(r.h - 1, y + d); ++j)
+                for (int i = std::max(0, x - d); i <= std::min(r.w - 1, x + d); ++i) m[size_t(j) * r.w + i] = 1;
+        }
+    return m;
+}
+// Pixels outside mask (null: everywhere) where a and b differ by more than tol in a channel.
+size_t differing(const Rendered& a, const Rendered& b, const std::vector<uint8_t>* mask, int tol = 0) {
+    if (a.px.size() != b.px.size()) return SIZE_MAX;
+    size_t n = 0;
+    for (size_t i = 0; i < a.px.size(); ++i)
+        if ((!mask || !(*mask)[i]) && !near(a.px[i], b.px[i], tol)) ++n;
+    return n;
+}
+// The solid inside of 'over' (opaque content drawn last), drawn alone: pixels whose 3 x 3 neighbourhood is one
+// colour, not white. 'page' must show that colour there.
+size_t solidLost(const Rendered& over, const Rendered& page) {
+    if (over.px.size() != page.px.size()) return SIZE_MAX;
+    size_t n = 0;
+    for (int y = 1; y + 1 < over.h; ++y)
+        for (int x = 1; x + 1 < over.w; ++x) {
+            const uint32_t v = over.at(x, y);
+            if ((v & 0xffffff) == 0xffffff) continue;
+            bool solid = true;
+            for (int j = -1; j <= 1 && solid; ++j)
+                for (int i = -1; i <= 1; ++i) solid = solid && over.at(x + i, y + j) == v;
+            if (solid && !near(page.at(x, y), v, 1)) ++n;
+        }
+    return n;
+}
+std::string mixPage(const std::string& content, const std::string& rest = "", const std::vector<std::string>& extra = {},
+                    const std::string& gs = "") {
+    return onePage(content, mixRes(gs, rest), "", extra);
+}
+}  // namespace
+
+TEST_CASE("mixed: ordinary content draws the same in any band height and number of threads") {
+    // Band height decides which commands share a band, and so which are alone for shared edges, and whether a
+    // band holds more commands than the lone test looks at; none of it may show. A row of 5000 tiny marks puts
+    // more than that in the bands it crosses.
+    for (uint64_t seed = 1; seed <= 6; ++seed) {
+        MixRng r{seed};
+        std::string marks;
+        if (seed % 2 == 0) {
+            char b[96];
+            marks = "q 0.1 0.4 0.2 rg ";
+            for (int i = 0; i < 5000; ++i) {
+                snprintf(b, sizeof b, "%.3f %.3f 0.07 0.07 re f ", 5 + (i % 500) * 0.18f, 40 + (i / 500) * 0.31f);
+                marks += b;
+            }
+            marks += "Q ";
+        }
+        const std::string text2 = "0 g BT /F1 9 Tf 10.3 60.7 Td (twice here) Tj ET BT /F1 9 Tf 10.3 60.7 Td (twice here) Tj ET ";
+        const std::string pdf = mixPage(ordinary(r, 25) + marks + ordinary(r, 25) + text2 + ordinary(r, 10));
+        RenderSetup base;
+        base.width = 331;
+        base.threads = 1;
+        const Rendered ref = render(pdf, base);
+        CHECK(ref.ok);
+        for (int bandH : {5, 17, 64, 300})
+            for (int threads : {1, 3}) {
+                RenderSetup rs = base;
+                rs.bandH = bandH;
+                rs.threads = threads;
+                const Rendered got = render(pdf, rs);
+                CHECK_MSG(differing(ref, got, nullptr) == 0, "seed " + std::to_string(seed) + " bandH " +
+                                                                std::to_string(bandH) + " threads " + std::to_string(threads) +
+                                                                ": " + std::to_string(differing(ref, got, nullptr)) + " px");
+            }
+    }
+}
+
+TEST_CASE("mixed: forms reused at a few pixels beside ordinary content") {
+    // A small form (a star and a word) drawn 150 times at 2 to 20 px, between ordinary content: drawn from a tile
+    // or inlined, the ordinary content is the same outside the forms and its solid inside on top of them.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << " + mixRes() + " >>",
+                                       "0.8 0.1 0.1 rg 5 10 m 6.2 6.5 l 10 6.5 l 7 4 l 8 0 l 5 2.5 l 2 0 l 3 4 l 0 6.5 l "
+                                       "3.8 6.5 l f 0 0 1 rg BT /F1 3 Tf 1 1 Td (ok) Tj ET");
+    for (uint64_t seed = 11; seed <= 14; ++seed) {
+        MixRng r{seed};
+        std::string forms, under = ordinary(r, 20), between = ordinary(r, 10, false), over = ordinary(r, 15, false);
+        char b[160];
+        for (int i = 0; i < 150; ++i) {
+            const float s = r.uni(0.05f, 0.6f);
+            snprintf(b, sizeof b, "q %.4f 0 0 %.4f %.3f %.3f cm /Fm0 Do Q ", s, s, r.uni(0, 95), r.uni(0, 95));
+            forms += b;
+        }
+        const size_t half = forms.size() / 2, cut = forms.find(" Q ", half) + 3;
+        const std::string page = mixPage(under + forms.substr(0, cut) + between + forms.substr(cut) + over, "/XObject << /Fm0 5 0 R >>", {form});
+        const std::string res = "/XObject << /Fm0 5 0 R >>";
+        RenderSetup tiled, inlined;
+        tiled.width = inlined.width = 300;
+        inlined.instanceForms = false;
+        const Rendered a = render(page, tiled), b2 = render(page, inlined);
+        const Rendered fa = render(mixPage(forms, res, {form}), tiled), fb = render(mixPage(forms, res, {form}), inlined);
+        const Rendered alone = render(mixPage(under + between + over, res, {form}), tiled);
+        const Rendered overAlone = render(mixPage(over, res, {form}), tiled);
+        std::vector<uint8_t> fp = footprint(fa, 2), fp2 = footprint(fb, 2);
+        for (size_t i = 0; i < fp.size(); ++i) fp[i] |= fp2[i];
+        const std::string tag = "seed " + std::to_string(seed);
+        CHECK_MSG(differing(a, alone, &fp) == 0, tag + " tiled, outside the forms: " + std::to_string(differing(a, alone, &fp)));
+        CHECK_MSG(differing(b2, alone, &fp) == 0, tag + " inlined, outside: " + std::to_string(differing(b2, alone, &fp)));
+        CHECK_MSG(solidLost(overAlone, a) == 0, tag + " tiled, over the forms: " + std::to_string(solidLost(overAlone, a)));
+        CHECK_MSG(solidLost(overAlone, b2) == 0, tag + " inlined, over: " + std::to_string(solidLost(overAlone, b2)));
+    }
+}
+
+TEST_CASE("mixed: a huge image reduced while inflated beside ordinary content") {
+    // 3000 x 2000 samples (a smooth ramp, small once compressed) drawn 60 x 40 pt: box-filtered and streamed while
+    // inflated. Content under it shows only outside it; content over it keeps its solid inside.
+    const int W = 3000, H = 2000;
+    std::string raw(size_t(W) * H * 3, '\0');
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (size_t(y) * W + x) * 3;
+            raw[i] = char(x * 255 / W), raw[i + 1] = char(y * 255 / H), raw[i + 2] = char(128);
+        }
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 3000 /Height 2000 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /Filter /FlateDecode",
+                                      zlibCompress(raw));
+    const std::string res = "/XObject << /Im0 5 0 R >>";
+    for (uint64_t seed = 21; seed <= 23; ++seed) {
+        MixRng r{seed};
+        const std::string under = ordinary(r, 25), mid = ordinary(r, 8, false), over = ordinary(r, 15, false);
+        const std::string draw = "q 60 0 0 40 20.3 30.6 cm /Im0 Do Q ";
+        RenderSetup rs;
+        rs.width = 250;
+        const Rendered page = render(mixPage(under + draw + mid + over, res, {img}), rs);
+        const Rendered imgAlone = render(mixPage(draw, res, {img}), rs);
+        const Rendered alone = render(mixPage(under + mid + over, res, {img}), rs);
+        const Rendered midOver = render(mixPage(mid + over, res, {img}), rs);
+        const std::vector<uint8_t> fp = footprint(imgAlone, 2);
+        const std::string tag = "seed " + std::to_string(seed);
+        CHECK(page.ok);
+        CHECK_MSG(differing(page, alone, &fp) == 0, tag + " outside the image: " + std::to_string(differing(page, alone, &fp)));
+        CHECK_MSG(solidLost(midOver, page) == 0, tag + " over the image: " + std::to_string(solidLost(midOver, page)));
+    }
+}
+
+TEST_CASE("mixed: far pages of a large tree, found by counts, hold their own content") {
+    // 60 000 pages in a tree of 40 kids per node, each with its own content (ordinary items seeded by its number):
+    // a far page found by the nodes' counts draws what the same page draws once every page is walked.
+    const int n = 60000, fan = 40;
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("");
+    b.add("<< " + mixRes() + " >>");  // 3: shared resources
+    std::vector<int> level;
+    const int probes[] = {59999, 48001, 23456, 15000};
+    for (int i = 0; i < n; ++i) {
+        std::string content;
+        if (std::find(std::begin(probes), std::end(probes), i) != std::end(probes)) {
+            MixRng r{uint64_t(i) * 7919};
+            content = ordinary(r, 20);
+        } else {
+            content = "0 g " + std::to_string(i % 90) + " 10 5 5 re f";
+        }
+        const int c = b.add(streamObj("", content));
+        level.push_back(b.add("<< /Type /Page /MediaBox [0 0 100 100] /Resources 3 0 R /Contents " + std::to_string(c) +
+                              " 0 R >>"));
+    }
+    while (level.size() > size_t(fan)) {
+        std::vector<int> up;
+        for (size_t i = 0; i < level.size(); i += size_t(fan)) {
+            std::string kids;
+            for (size_t k = i; k < std::min(level.size(), i + size_t(fan)); ++k) kids += std::to_string(level[k]) + " 0 R ";
+            up.push_back(b.add("<< /Type /Pages /Kids [" + kids + "] /Count 0 >>"));
+        }
+        level = up;
+    }
+    // counts, written now that the tree is known
+    std::function<int(int)> count = [&](int obj) -> int {
+        std::string& o = b.objects[size_t(obj - 1)];
+        if (o.find("/Type /Page ") != std::string::npos) return 1;
+        int c = 0;
+        size_t at = o.find("/Kids [") + 7;
+        while (true) {
+            size_t sp = o.find(" 0 R", at);
+            if (sp == std::string::npos || sp > o.find(']', at)) break;
+            c += count(std::stoi(o.substr(at, sp - at)));
+            at = sp + 5;
+        }
+        const size_t z = o.find("/Count 0");
+        if (z != std::string::npos) o.replace(z, 8, "/Count " + std::to_string(c));
+        return c;
+    };
+    std::string kids;
+    for (int k : level) kids += std::to_string(k) + " 0 R ";
+    b.objects[1] = "<< /Type /Pages /Kids [" + kids + "] /Count 0 >>";
+    CHECK_EQ(count(2), n);
+    const std::string pdf = b.build();
+    std::string err;
+    for (int p : probes) {
+        auto jumped = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+        auto walked = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+        CHECK(jumped && walked);
+        if (!jumped || !walked) return;
+        walked->completePages();
+        RenderSetup a, w;
+        a.page = w.page = size_t(p);
+        a.doc = jumped.get();
+        w.doc = walked.get();
+        a.width = w.width = 200;
+        const Rendered ra = render("", a), rw = render("", w);
+        CHECK(ra.ok && rw.ok);
+        CHECK_MSG(differing(ra, rw, nullptr) == 0, "page " + std::to_string(p) + ": " + std::to_string(differing(ra, rw, nullptr)));
+        size_t ink = 0;
+        for (uint32_t v : ra.px) ink += (v & 0xffffff) != 0xffffff;
+        CHECK(ink > 500);  // its own content, not the filler of another page
+    }
+}
+
+TEST_CASE("mixed: point-sampled groups and their budgets beside ordinary content") {
+    // A Difference group over stripes finer than a pixel: point-sampled, under a budget too small for its
+    // textures, or from each pixel's mean; the ordinary content around and over it is the same every way.
+    std::string stripes = "0 0 0 rg ";
+    for (int i = 0; i < 120; ++i) stripes += std::to_string(30 + i * 0.25) + " 30 0.12 40 re ";
+    stripes += "f";
+    // isolated, so that the page itself does not blend (a page layer is the subject of another test)
+    const std::string grp = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> "
+                                      "/Resources << /ExtGState << /GS0 << /BM /Difference >> >> >>",
+                                      "0.9 0.85 0.2 rg 25 25 50 50 re f /GS0 gs " + stripes);
+    for (uint64_t seed = 31; seed <= 33; ++seed) {
+        MixRng r{seed};
+        const std::string under = ordinary(r, 20), over = ordinary(r, 15, false);
+        auto page = [&](const std::string& c) { return mixPage(c, "/XObject << /Fm0 5 0 R >>", {grp}); };
+        const std::string full = page(under + "/Fm0 Do " + over);
+        const std::string tag = "seed " + std::to_string(seed);
+        RenderSetup on, tight, off;
+        on.width = tight.width = off.width = 200;
+        tight.pointBytes = 1;
+        off.pointGroups = false;
+        const Rendered alone = render(page(under + over), on), overAlone = render(page(over), on);
+        for (const RenderSetup* rs : {&on, &tight, &off}) {
+            const Rendered got = render(full, *rs), g = render(page("/Fm0 Do"), *rs);
+            const std::vector<uint8_t> fp = footprint(g, 2);
+            CHECK_MSG(differing(got, alone, &fp) == 0, tag + " outside: " + std::to_string(differing(got, alone, &fp)));
+            CHECK_MSG(solidLost(overAlone, got) == 0, tag + " over: " + std::to_string(solidLost(overAlone, got)));
+        }
+    }
+}
+
+TEST_CASE("mixed: patterns of cells too small to draw beside ordinary content") {
+    // Cells of 0.4 pt drawn as their average colour, and cells of 6 pt drawn as tiles, filling a box between
+    // ordinary content.
+    for (const char* cell : {"0.4", "6"}) {
+        const std::string pat = streamObj(std::string("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 ") + cell + " " +
+                                              cell + "] /XStep " + cell + " /YStep " + cell + " /Resources << >>",
+                                          std::string("0 0 1 rg 0 0 ") + cell + " " + cell + " re f 1 1 0 rg 0 0 " +
+                                              std::to_string(std::atof(cell) / 2) + " " + std::to_string(std::atof(cell) / 2) +
+                                              " re f");
+        for (uint64_t seed = 41; seed <= 42; ++seed) {
+            MixRng r{seed};
+            const std::string under = ordinary(r, 20), over = ordinary(r, 15, false);
+            const std::string fill = "q /Pattern cs /P0 scn 15.3 20.7 55 50 re f Q ";
+            const std::string res = "/Pattern << /P0 5 0 R >>";
+            RenderSetup rs;
+            rs.width = 220;
+            const Rendered got = render(mixPage(under + fill + over, res, {pat}), rs);
+            const Rendered p = render(mixPage(fill, res, {pat}), rs), alone = render(mixPage(under + over, res, {pat}), rs);
+            const Rendered overAlone = render(mixPage(over, res, {pat}), rs);
+            const std::vector<uint8_t> fp = footprint(p, 2);
+            const std::string tag = std::string("cell ") + cell + " seed " + std::to_string(seed);
+            CHECK_MSG(differing(got, alone, &fp) == 0, tag + " outside: " + std::to_string(differing(got, alone, &fp)));
+            CHECK_MSG(solidLost(overAlone, got) == 0, tag + " over: " + std::to_string(solidLost(overAlone, got)));
+        }
+    }
+}
+
+TEST_CASE("mixed: separations beside ordinary content") {
+    // A Multiply group in a CMYK blending space sends the page to separations; the ordinary content must be where
+    // it is drawn plainly, and simulating overprint (with nothing overprinted) must change nothing.
+    const std::string grp = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >> "
+                                      "/Resources << /ExtGState << /GS0 << /BM /Multiply >> >> >>",
+                                      "/GS0 gs 0 0.5 0.5 0 k 30 30 30 30 re f");
+    const std::string res = mixRes("", "/XObject << /Fm0 5 0 R >>");
+    for (uint64_t seed = 51; seed <= 54; ++seed) {
+        MixRng r{seed};
+        const std::string under = ordinary(r, 20), over = ordinary(r, 15);
+        const std::string pdf = onePage(under + "/Fm0 Do " + over, res, "", {grp});
+        const Separated op = separate(pdf, true), plain = separate(pdf, false);
+        const std::string tag = "seed " + std::to_string(seed);
+        CHECK_MSG(op.px == plain.px, tag + ": overprint simulation changed the page");
+        // Where the content alone is ink and the group is not, the separated page has ink; where neither has,
+        // it is white.
+        RenderSetup rs;
+        const Rendered content = render(onePage(under + over, res, "", {grp}), rs), g = render(onePage("/Fm0 Do", res, "", {grp}), rs);
+        CHECK(content.w == 100 && content.h == 100);
+        if (content.w != 100 || content.h != 100) continue;
+        const std::vector<uint8_t> fp = footprint(g, 2), ink = footprint(content, 0), near1 = footprint(content, 1);
+        size_t lost = 0, stray = 0;
+        for (size_t i = 0; i < fp.size(); ++i) {
+            if (fp[i]) continue;
+            const bool has = (plain.px[i] & 0xffffff) != 0xffffff;
+            lost += ink[i] && !has && !near(content.px[i], 0xffffffffu, 8);
+            stray += !near1[i] && has;
+        }
+        CHECK_MSG(lost == 0, tag + ": content missing in " + std::to_string(lost) + " px");
+        CHECK_MSG(stray == 0, tag + ": ink where nothing is drawn in " + std::to_string(stray) + " px");
+    }
+}
+
+TEST_CASE("mixed: page layer and opaque groups beside ordinary content") {
+    // A blend mode on the page draws the page in a layer and copies its opaque pixels onto the paper; Normal
+    // groups at full opacity copy theirs onto what is under them. A Multiply of white changes no colour, so the
+    // page must match the same page without it; groups drawn as groups or as their content alike.
+    const std::string grp = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << " +
+                                          mixRes() + " >>",
+                                      "0.2 0.6 0.3 rg 40.4 35.2 30 20 re f 0 g BT /F1 7 Tf 42 40 Td (grouped) Tj ET");
+    const std::string flat = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << " + mixRes() + " >>",
+                                       "0.2 0.6 0.3 rg 40.4 35.2 30 20 re f 0 g BT /F1 7 Tf 42 40 Td (grouped) Tj ET");
+    const std::string res = "/XObject << /Fm0 5 0 R >>", mulGs = "/Mul << /BM /Multiply >>";
+    for (uint64_t seed = 61; seed <= 64; ++seed) {
+        MixRng r{seed};
+        const std::string under = ordinary(r, 20), mid = ordinary(r, 10), over = ordinary(r, 15);
+        const std::string mul = "q /Mul gs 1 1 1 rg 0 0 100 100 re f Q ";
+        RenderSetup rs;
+        rs.width = 240;
+        const std::string tag = "seed " + std::to_string(seed);
+        const Rendered layered = render(mixPage(under + mul + "/Fm0 Do " + mid + over, res, {grp}, mulGs), rs);
+        const Rendered plainG = render(mixPage(under + "/Fm0 Do " + mid + over, res, {grp}, mulGs), rs);
+        const Rendered plainF = render(mixPage(under + "/Fm0 Do " + mid + over, res, {flat}, mulGs), rs);
+        // A layer combines shared edges only within itself and rounds translucent colour once more: edges may
+        // differ a little, nothing may be missing or moved.
+        CHECK_MSG(differing(layered, plainG, nullptr, 96) == 0, tag + " page layer, far off: " + std::to_string(differing(layered, plainG, nullptr, 96)) + " px");
+        CHECK_MSG(differing(layered, plainG, nullptr, 16) * 200 < layered.px.size(),
+                  tag + " page layer, off by more than 16: " + std::to_string(differing(layered, plainG, nullptr, 16)) + " px");
+        CHECK_MSG(differing(plainG, plainF, nullptr, 1) == 0, tag + " group vs content: " + std::to_string(differing(plainG, plainF, nullptr, 1)) + " px");
+    }
+}
+
+TEST_CASE("mixed: content painted over by a clipped fill beside ordinary content") {
+    // A path followed by a clip and an opaque fill of the whole page through it is not painted where the clip
+    // shows all of the fill: ordinary content right before such fills, across nested clips and shapes, must look
+    // the same as when everything is painted.
+    for (uint64_t seed = 71; seed <= 78; ++seed) {
+        MixRng r{seed};
+        std::string c = ordinary(r, 15);
+        char b[320];
+        for (int i = 0; i < 8; ++i) {
+            // a path right before: a stroke or a box
+            const float x = r.uni(5, 80), y = r.uni(5, 80);
+            if (r.pick(2))
+                snprintf(b, sizeof b, "0.1 0.2 0.7 RG %.3f w %.3f %.3f m %.3f %.3f l S ", r.uni(0.3f, 5), x, y, x + r.uni(-20, 20), y + r.uni(-20, 20));
+            else
+                snprintf(b, sizeof b, "0.7 0.2 0.1 rg %.3f %.3f %.3f %.3f re f ", x, y, r.uni(1, 20), r.uni(1, 20));
+            c += b;
+            const float cx = r.uni(0, 85), cy = r.uni(0, 85), w = r.uni(0.4f, 20), h = r.uni(0.4f, 20);
+            std::string clip;
+            switch (r.pick(3)) {
+                case 0: snprintf(b, sizeof b, "%.3f %.3f %.3f %.3f re W n ", cx, cy, w, h); break;
+                case 1: snprintf(b, sizeof b, "%.3f %.3f m %.3f %.3f l %.3f %.3f l h W n ", cx, cy, cx + w, cy, cx, cy + h); break;
+                default:
+                    snprintf(b, sizeof b, "%.3f %.3f %.3f %.3f re W n %.3f %.3f %.3f %.3f re W n ", cx - 3, cy - 3, w + 6, h + 6,
+                             cx + 0.5f, cy + 0.5f, w, h);
+            }
+            clip = b;
+            const bool outer = r.pick(3) == 0;  // inside an outer clip, filled to that clip's box only
+            snprintf(b, sizeof b, "q %s%s%.3f %.3f %.3f rg %s Q ", outer ? "2 2 96 96 re W n " : "", clip.c_str(),
+                     float(r.pick(4)) / 3, float(r.pick(4)) / 3, 0.5f, outer ? "2 2 96 96 re f" : "-5 -5 110 110 re f");
+            c += b;
+            if (r.pick(2)) c += ordinary(r, 2);
+        }
+        c += ordinary(r, 10);
+        const std::string pdf = mixPage(c);
+        for (int width : {173, 400}) {
+            RenderSetup on, off;
+            on.width = off.width = width;
+            off.simd = false;
+            const Rendered a = render(pdf, on), z = render(pdf, off);
+            CHECK(a.ok && z.ok);
+            CHECK_MSG(differing(a, z, nullptr) == 0, "seed " + std::to_string(seed) + " width " + std::to_string(width) + ": " +
+                                                         std::to_string(differing(a, z, nullptr)) + " px");
+        }
     }
 }

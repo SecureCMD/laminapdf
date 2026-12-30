@@ -4049,17 +4049,22 @@ private:
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
+        // A few operands are kept in place (a Do has one); more go to the heap: a nested run is a level of
+        // recursion, and every byte of this frame is taken again at each level.
         struct OperandScope {
             Interp& in;
             int n;
-            Operand saved[64];
+            Operand few[4];
+            std::vector<Operand> many;
             std::vector<Operand> arr;
             explicit OperandScope(Interp& i) : in(i), n(i.nops_) {
-                std::copy(i.ops_, i.ops_ + n, saved);
+                if (n <= 4) std::copy(i.ops_, i.ops_ + n, few);
+                else many.assign(i.ops_, i.ops_ + n);
                 arr.swap(i.arr_);
             }
             ~OperandScope() {
-                std::copy(saved, saved + n, in.ops_);
+                if (n <= 4) std::copy(few, few + n, in.ops_);
+                else std::copy(many.begin(), many.end(), in.ops_);
                 in.nops_ = n;
                 in.arr_.swap(arr);
             }

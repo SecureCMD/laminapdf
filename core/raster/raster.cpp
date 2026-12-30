@@ -3193,7 +3193,19 @@ private:
     std::vector<uint32_t> pieceBins_;   // the pieces of each bin, from binStart_
     std::vector<uint32_t> binStart_;
     struct OverlapAt { uint64_t key; uint32_t pair; float area; };  // key: row << 32 | x
-    std::vector<OverlapAt> ovAt_;
+    std::vector<OverlapAt> ovAt_;  // the overlaps at pixels where several pairs overlap
+    // Per pixel of the band: the pair overlapping there plus one (0 none, kSeveral several) and its area; and the
+    // pixels set, to clear them
+    static constexpr uint32_t kSeveral = ~0u;
+    std::vector<uint32_t> ovFirst_;
+    std::vector<float> ovArea_;
+    std::vector<uint32_t> ovTouched_;
+    void clearOverlaps() {
+        for (uint32_t i : ovTouched_) ovFirst_[i] = 0;
+        ovTouched_.clear();
+        ovAt_.clear();
+        pieces_.clear(); piecePts_.clear();
+    }
     std::vector<float> pairAcc_;
     std::vector<std::pair<uint32_t, uint32_t>> pairPieces_;
     std::vector<uint32_t> cellPieces_;
@@ -3351,6 +3363,8 @@ private:
         // overlap, the area of their intersection in each pixel its outline passes through. Inside it, a pixel is
         // covered by both pieces, so the clamp already gives it the union.
         ovAt_.clear();
+        ovTouched_.clear();
+        if (ovFirst_.size() < size_t(S_) * size_t(H_)) { ovFirst_.assign(size_t(S_) * size_t(H_), 0); ovArea_.resize(ovFirst_.size()); }
         pairPieces_.clear();
         pairPoly_.clear();
         pairPts_.clear();
@@ -3377,7 +3391,7 @@ private:
                 return;
             }
         }
-        for (const auto [pi, pj] : boxPairs_) {
+        for (const auto& [pi, pj] : boxPairs_) {
             const Piece &A = pieces_[pi], &B = pieces_[pj];
             if (separated(P + A.off, int(A.n), P + B.off, int(B.n)) || separated(P + B.off, int(B.n), P + A.off, int(A.n))) continue;
             const int ni = clipConvex(P + A.off, int(A.n), P + B.off, int(B.n), I, T);
@@ -3391,7 +3405,7 @@ private:
             // overlaps everywhere, nearly all inside what it covers anyway: it keeps the sum.
             if (pairs > kMaxOverlapsPerPiece * pieces_.size() + 16) {
                 st.exactSkipped++;
-                pieces_.clear(); piecePts_.clear(); ovAt_.clear();
+                clearOverlaps();
                 return;
             }
             // its area in each pixel, from one pass of area accumulation over its box
@@ -3409,22 +3423,52 @@ private:
                 for (int x = px0; x < px1; ++x) {
                     acc += a[x - px0];
                     const float ar = std::fabs(acc);
-                    if (ar > 1e-7f && ar < 1.f - 1e-6f) ovAt_.push_back({uint64_t(y - Y0_) << 32 | uint32_t(x), pair, ar});
+                    if (!(ar > 1e-7f && ar < 1.f - 1e-6f)) continue;
+                    const size_t idx = size_t(y - Y0_) * size_t(S_) + size_t(x);
+                    const uint32_t f = ovFirst_[idx];
+                    if (f == 0) { ovFirst_[idx] = pair + 1; ovArea_[idx] = ar; ovTouched_.push_back(uint32_t(idx)); continue; }
+                    const uint64_t key = uint64_t(y - Y0_) << 32 | uint32_t(x);
+                    if (f != kSeveral) { ovAt_.push_back({key, f - 1, ovArea_[idx]}); ovFirst_[idx] = kSeveral; }
+                    ovAt_.push_back({key, pair, ar});
                 }
             }
         }
-        if (ovAt_.empty()) { pieces_.clear(); piecePts_.clear(); return; }
-        std::sort(ovAt_.begin(), ovAt_.end(), [](const OverlapAt& a, const OverlapAt& b) { return a.key != b.key ? a.key < b.key : a.pair < b.pair; });
+        if (ovTouched_.empty()) { clearOverlaps(); return; }
         settleDeep();
-        Pt C[6][kMaxPieceVerts];
-        Pt X[kMaxPieceVerts], Y[kMaxPieceVerts];
-        int cn[6];
-        std::vector<std::pair<float, float>> spans;
         // Left of the stroke's leftmost piece the stroke accumulated nothing (what lies left of the band is
         // accumulated at its column 0): the value at a pixel is the sum from there.
         float minX = float(W_);
         for (const Piece& pc : pieces_) minX = std::min(minX, pc.x0);
         const int xStart = std::clamp(int(std::floor(minX)), 0, W_);
+        // A pixel where one pair overlaps: the union is the sum less their intersection, against the sign the
+        // stroke accumulates with (its pieces all turn the same way), which one pixel tells
+        float sign = 0;
+        for (uint32_t idx : ovTouched_) {
+            if (ovFirst_[idx] == kSeveral) continue;
+            const float* row = &acc_[size_t(idx / uint32_t(S_)) * S_];
+            float v = 0;
+            for (int x = xStart; x <= int(idx % uint32_t(S_)); ++x) v += row[x];
+            sign = v < 0 ? -1.f : 1.f;
+            break;
+        }
+        for (uint32_t idx : ovTouched_) {
+            if (ovFirst_[idx] == kSeveral) continue;
+            const int r = int(idx / uint32_t(S_)), x = int(idx % uint32_t(S_));
+            float* row = &acc_[size_t(r) * S_];
+            st.exactCells[0]++;
+            const float delta = -sign * ovArea_[idx];
+            row[x] += delta;
+            row[x + 1] -= delta;
+            mark(r, x, x + 1);
+        }
+        for (uint32_t idx : ovTouched_) ovFirst_[idx] = 0;
+        ovTouched_.clear();
+        if (ovAt_.empty()) { clearOverlaps(); return; }
+        std::sort(ovAt_.begin(), ovAt_.end(), [](const OverlapAt& a, const OverlapAt& b) { return a.key != b.key ? a.key < b.key : a.pair < b.pair; });
+        Pt C[6][kMaxPieceVerts];
+        Pt X[kMaxPieceVerts], Y[kMaxPieceVerts];
+        int cn[6];
+        std::vector<std::pair<float, float>> spans;
         int rowNow = -1, xNow = 0;
         float vNow = 0;
         for (size_t at = 0; at < ovAt_.size();) {
@@ -3560,8 +3604,7 @@ private:
             row[x + 1] -= delta;
             mark(r, x, x + 1);
         }
-        pieces_.clear();
-        piecePts_.clear();
+        clearOverlaps();
     }
 
     // ---- accumulation -------------------------------------------------------------------------

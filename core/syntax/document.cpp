@@ -1204,6 +1204,9 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
     return so;
 }
 
+// How far past the last object's offset an object stream is inflated at first (objects are rarely longer).
+constexpr size_t kObjStmTail = size_t(1) << 20;
+
 Document::ObjStm* Document::objStm(uint32_t num) {
     if (objstmIndex_.size() <= num) objstmIndex_.resize(size_t(num) + 1, -1);
     if (objstmIndex_[num] >= 0 && objstms_[size_t(objstmIndex_[num])]) return objstms_[size_t(objstmIndex_[num])].get();
@@ -1213,18 +1216,32 @@ Document::ObjStm* Document::objStm(uint32_t num) {
         if (misses_ == m0) noteRepair(Repair::ObjectStream, num);
         return nullptr;
     }
-    std::vector<uint8_t> raw;
-    bool damaged = false;
-    decode(o.s, raw, true, &damaged);
-    if (damaged) noteRepair(Repair::ObjectStream, num);
     const bool pool = walking_ && walkPool_;
     auto os = std::make_unique<ObjStm>(pool ? walkPool_.get() : std::pmr::get_default_resource());
     os->walkPool = pool;
-    os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
     int64_t n = 0, first = 0;
     if (const Obj* v = o.s->dict->get("N")) n = toInt64(v->num());
     if (const Obj* v = o.s->dict->get("First")) first = toInt64(v->num());
     os->first = first > 0 ? size_t(first) : 0;
+    bool damaged = false;
+    // Flate: first the offsets (they come before /First), then the objects as far as the last offset reaches.
+    const size_t head = std::min<size_t>(os->first, kMaxDecoded - kObjStmTail) + kObjStmTail;
+    if (objStmPrefix(*os, o.s, head, &damaged)) {
+        Parser ps{os->data.data(), os->data.data() + std::min(os->data.size(), os->first), &arena_};
+        uint64_t top = 0;
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t on, of;
+            if (!ps.readInt(on) || !ps.readInt(of) || on < 0 || of < 0) break;
+            top = std::max<uint64_t>(top, uint64_t(of));
+        }
+        const uint64_t want = std::min<uint64_t>(uint64_t(os->first) + top + kObjStmTail, kMaxDecoded);
+        if (os->stream && want > os->data.size()) objStmPrefix(*os, o.s, size_t(want), &damaged);
+    } else {
+        std::vector<uint8_t> raw;
+        decode(o.s, raw, true, &damaged);
+        os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
+    }
+    if (damaged) noteRepair(Repair::ObjectStream, num);
     Parser ps{os->data.data(), os->data.data() + os->data.size(), &arena_};
     for (int64_t k = 0; k < n; ++k) {
         int64_t on, of;
@@ -1241,6 +1258,22 @@ Document::ObjStm* Document::objStm(uint32_t num) {
     objstmIndex_[num] = int32_t(objstms_.size());
     objstms_.push_back(std::move(os));
     return objstms_.back().get();
+}
+
+bool Document::objStmPrefix(ObjStm& os, const Stream* src, size_t limit, bool* damaged) {
+    std::vector<uint8_t> decrypted, raw;
+    const uint8_t* data;
+    size_t len;
+    if (!flateSource(src, decrypted, data, len)) return false;
+    bool cut = false;
+    flateDecode(data, len, raw, &cut, limit);
+    // At the limit: more may follow (inflating stopped there, which counts as damage only if the rest is).
+    const bool more = raw.size() >= limit;
+    if (cut && !more && damaged) *damaged = true;
+    if (!os.data.empty()) os.retired.push_back(std::move(os.data));
+    os.data = std::pmr::vector<uint8_t>(raw.begin(), raw.end(), os.data.get_allocator());
+    os.stream = more ? src : nullptr;
+    return true;
 }
 
 Obj Document::loadObject(uint32_t num) {
@@ -1274,13 +1307,27 @@ Obj Document::loadObject(uint32_t num) {
                     break;
                 }
         }
+        // Inflated at least a margin past the object's start, and further while the object runs to the end of
+        // what was inflated (twice as far each time).
+        auto further = [&](size_t want) {
+            want = std::min(want, kMaxDecoded);
+            if (!os->stream || want <= os->data.size()) return false;
+            bool damaged = false;
+            objStmPrefix(*os, os->stream, want, &damaged);
+            if (damaged) noteRepair(Repair::ObjectStream, e.off);
+            return true;
+        };
+        if (found && os->first + off < kMaxDecoded - kObjStmTail) further(os->first + off + kObjStmTail);
         if (!found || os->first + off >= os->data.size()) {
             noteRepair(Repair::ObjectStream, e.off);
             return Obj();
         }
         if (parse_ == &arena_) os->pinned = true;
-        Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
-        return ps.parse();  // objects in object streams are never encrypted individually
+        for (;;) {
+            Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
+            Obj r = ps.parse();  // objects in object streams are never encrypted individually
+            if (ps.p < ps.end || !further(os->data.size() * 2)) return r;
+        }
     }
     noteRepair(Repair::ObjectMissing, num);
     return Obj();

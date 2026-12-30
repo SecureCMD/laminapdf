@@ -18,8 +18,50 @@
 
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
+#include "syntax/filters.h"
 
 namespace leyenda {
+
+namespace {
+
+// An embedded font program. A TrueType or OpenType program whose only filter is Flate is inflated only as far as
+// its tables reach, with a margin (bytes after them are never read; a program can inflate to far more).
+bool decodeFontProgram(Document& doc, const Stream* s, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> decrypted;
+    const uint8_t* data;
+    size_t len;
+    if (doc.flateSource(s, decrypted, data, len)) {
+        constexpr size_t kHead = 65536;
+        flateDecode(data, len, out, nullptr, kHead);
+        auto u16 = [&](size_t o) { return size_t(out[o]) << 8 | out[o + 1]; };
+        auto u32 = [&](size_t o) { return uint64_t(u16(o)) << 16 | u16(o + 2); };
+        const bool sfnt = out.size() >= 12 && (u32(0) == 0x00010000 || u32(0) == 0x74727565 || u32(0) == 0x4F54544F);
+        if (out.size() < kHead || !sfnt) {
+            if (out.size() < kHead) return !out.empty();
+            out.clear();
+            return doc.decode(s, out) && !out.empty();
+        }
+        const size_t tables = u16(4), dir = 12 + 16 * tables;
+        if (dir > out.size()) {
+            out.clear();
+            flateDecode(data, len, out, nullptr, dir);
+            if (out.size() < dir) return !out.empty();
+        }
+        uint64_t end = dir;
+        for (size_t t = 0; t < tables; ++t) end = std::max(end, u32(12 + 16 * t + 8) + u32(12 + 16 * t + 12));
+        // With a margin (tables whose lengths are written short still read what follows them): only a program
+        // far longer than its tables is cut.
+        const uint64_t limit = std::min<uint64_t>(std::min<uint64_t>(end, kMaxDecoded) * 2 + (1u << 20), kMaxDecoded);
+        if (limit > out.size()) {
+            out.clear();
+            flateDecode(data, len, out, nullptr, size_t(limit));
+        }
+        return !out.empty();
+    }
+    return doc.decode(s, out) && !out.empty();
+}
+
+}  // namespace
 
 namespace {
 
@@ -1121,7 +1163,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     FT_Face face = nullptr;
     if (prog) {
         auto bytes = std::make_shared<std::vector<uint8_t>>();
-        if (doc.decode(prog, *bytes) && !bytes->empty()) {
+        if (decodeFontProgram(doc, prog, *bytes)) {
             P.data_ = std::move(bytes);
             FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
         }

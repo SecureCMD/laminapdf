@@ -4878,4 +4878,34 @@ TEST_CASE("render: inline Flate image data holding EI and content-like text ends
     CHECK(r.ok);
     CHECK(near(r.at(50, 50), 0, 0, 0));
     CHECK(near(r.at(5, 95), 255, 0, 0));  // the content after the image still runs
+
+TEST_CASE("fonts: a TrueType program followed by megabytes of padding draws as the program alone") {
+    std::string ttf;
+    {
+        std::ifstream f(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf", std::ios::binary);
+        CHECK(f.good());
+        if (!f) return;
+        ttf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    auto page = [&](const std::string& program) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R "
+              ">> >> >>");
+        b.add(streamObj("", "BT /F1 40 Tf 10 30 Td (Hg) Tj ET"));
+        b.add("<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 32 /LastChar 126 "
+              "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>");
+        b.add("<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+              "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>");
+        b.add(streamObj("/Filter /FlateDecode", zlibCompress(program)));
+        return render(b.build());
+    };
+    const Rendered a = page(ttf), b = page(ttf + std::string(size_t(24) << 20, '\0'));
+    CHECK(a.ok);
+    CHECK(b.ok);
+    CHECK(a.px == b.px);
+    size_t ink = 0;
+    for (uint32_t p : a.px) ink += (p & 0xff) < 128;
+    CHECK(ink > 50);
 }

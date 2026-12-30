@@ -1307,8 +1307,8 @@ Obj Document::loadObject(uint32_t num) {
                     break;
                 }
         }
-        // Inflated at least a margin past the object's start, and further while the object runs to the end of
-        // what was inflated (twice as far each time).
+        // Inflated at least a margin past the object's start; an object that runs to the end of that is read
+        // again once, from the whole stream: a long object is parsed twice at most, the first time from a margin.
         auto further = [&](size_t want) {
             want = std::min(want, kMaxDecoded);
             if (!os->stream || want <= os->data.size()) return false;
@@ -1326,7 +1326,7 @@ Obj Document::loadObject(uint32_t num) {
         for (;;) {
             Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
             Obj r = ps.parse();  // objects in object streams are never encrypted individually
-            if (ps.p < ps.end || !further(os->data.size() * 2)) return r;
+            if (ps.p < ps.end || !further(kMaxDecoded)) return r;
         }
     }
     noteRepair(Repair::ObjectMissing, num);

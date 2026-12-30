@@ -1295,20 +1295,10 @@ Obj Document::loadObject(uint32_t num) {
         ObjStm* os = objStm(uint32_t(e.off));
         if (!os) return Obj();
         uint32_t off = 0;
-        bool found = false;
-        if (e.idx < os->offs.size() && os->offs[e.idx].first == num) {
-            off = os->offs[e.idx].second;
-            found = true;
-        } else {
-            for (auto& pr : os->offs)
-                if (pr.first == num) {
-                    off = pr.second;
-                    found = true;
-                    break;
-                }
-        }
+        const bool found = objStmOffset(*os, num, e.idx, off);
         // Inflated at least a margin past the object's start; an object that runs to the end of that is read
-        // again once, from the whole stream: a long object is parsed twice at most, the first time from a margin.
+        // again once, from kMaxStreamObject past its start: a long object is parsed twice at most, the first time
+        // from a margin, and one still longer is kept as far as it was read.
         auto further = [&](size_t want) {
             want = std::min(want, kMaxDecoded);
             if (!os->stream || want <= os->data.size()) return false;
@@ -1323,10 +1313,17 @@ Obj Document::loadObject(uint32_t num) {
             return Obj();
         }
         if (parse_ == &arena_) os->pinned = true;
-        for (;;) {
-            Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
+        // Parsed only up to 'cap', whatever other objects had inflated before: the result depends on the stream alone.
+        const size_t at = os->first + off;
+        const size_t cap = at + std::min(kMaxStreamObject, kMaxDecoded - std::min(at, kMaxDecoded));
+        for (bool again = true;; again = false) {
+            const size_t stop = std::min(os->data.size(), cap);
+            Parser ps{os->data.data() + at, os->data.data() + stop, parse_};
             Obj r = ps.parse();  // objects in object streams are never encrypted individually
-            if (ps.p < ps.end || !further(kMaxDecoded)) return r;
+            if (ps.p < ps.end) return r;
+            if (again && further(cap)) continue;
+            if (os->stream || os->data.size() > cap) noteRepair(Repair::ObjectStream, e.off);  // longer than the cap
+            return r;
         }
     }
     noteRepair(Repair::ObjectMissing, num);
@@ -1369,6 +1366,47 @@ Obj Document::resolve(const Obj& o) {
     Obj cur = o;
     for (int i = 0; i < 16 && cur.t == ObjType::Ref; ++i) cur = resolveRef(cur.ref);
     return cur.t == ObjType::Ref ? Obj() : cur;
+}
+
+bool Document::objStmOffset(const ObjStm& os, uint32_t num, uint32_t idx, uint32_t& off) {
+    if (idx < os.offs.size() && os.offs[idx].first == num) {
+        off = os.offs[idx].second;
+        return true;
+    }
+    for (auto& pr : os.offs)
+        if (pr.first == num) {
+            off = pr.second;
+            return true;
+        }
+    return false;
+}
+
+bool Document::opensArray(uint32_t num) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (num < cached_.size() && cached_[num] == 1) return cacheSlot(num).t == ObjType::Arr;
+    if (num >= xref_.size()) return false;
+    const XEntry& e = xref_[num];
+    if (e.type == 1) {
+        if (incomplete() || e.off >= size_) return false;
+        Parser ps{data_ + e.off, data_ + size_, parse_};
+        int64_t n, g;
+        if (!ps.readInt(n) || !ps.readInt(g) || !ps.keyword("obj") || n != int64_t(num)) return false;
+        ps.skipWs();
+        return ps.p < ps.end && *ps.p == '[';
+    }
+    if (e.type != 2 || e.off > kMaxObjects) return false;
+    const uint64_t m0 = misses_;
+    ObjStm* os = objStm(uint32_t(e.off));
+    uint32_t off = 0;
+    if (misses_ != m0 || !os || !objStmOffset(*os, num, e.idx, off)) return false;
+    Parser ps{os->data.data() + std::min(os->data.size(), os->first + off), os->data.data() + os->data.size(), parse_};
+    ps.skipWs();
+    return ps.p < ps.end && *ps.p == '[';
+}
+
+const Dict* Document::resourceDictOf(const Obj& o) {
+    if (o.t == ObjType::Ref && opensArray(o.ref.num)) return nullptr;
+    return dictOf(o);
 }
 
 const Dict* Document::dictOf(const Obj& o) {

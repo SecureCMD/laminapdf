@@ -7,6 +7,7 @@
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
 #include "syntax/document.h"
+#include "syntax/filters.h"
 #include "syntax/lexer.h"
 
 using namespace leyenda;
@@ -120,6 +121,63 @@ TEST_CASE("document: object streams with long objects and long white space read 
     CHECK(sa.size() == big && sa.front() == 'a' && sa.back() == 'a');
     CHECK_EQ(d->repairCount(Repair::ObjectStream), 0u);
     CHECK_EQ(d->pageCount(), 2u);
+}
+
+TEST_CASE("document: a long object in an object stream is read up to a fixed length") {
+    PdfBuilder b = twoPageDoc();
+    const size_t n = size_t(3) << 20;  // 6 MB: under the limit, read whole
+    std::string arr = "[";
+    for (size_t k = 0; k < n; ++k) arr += "1 ";
+    arr += "]";
+    const size_t over = kMaxStreamObject + (size_t(4) << 20);
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back(arr);
+    b.objects.push_back("(" + std::string(over, 'c') + ")");
+    b.objects.push_back("<< /B 2 >>");
+    const std::string pdf = b.buildCompressed();
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const Obj oa = d->resolveRef({a, 0});
+    CHECK(oa.t == ObjType::Arr);
+    CHECK_EQ(oa.a->v.size(), n);
+    CHECK_EQ(d->repairCount(Repair::ObjectStream), 0u);
+    const Obj oc = d->resolveRef({a + 1, 0});  // over the limit: kept as far as read, and counted
+    CHECK(oc.t == ObjType::Str);
+    CHECK(oc.str().size() < kMaxStreamObject);
+    CHECK(oc.str().size() > kMaxStreamObject - 64);
+    CHECK(d->repairCount(Repair::ObjectStream) > 0u);
+    // The same, whatever was inflated first: here the object after it is read before it.
+    auto e = openStr(pdf, err);
+    CHECK(e != nullptr);
+    if (!e) return;
+    const Obj eb = e->resolveRef({a + 2, 0});
+    CHECK(eb.t == ObjType::Dct && eb.d->get("B") && eb.d->get("B")->num() == 2);
+    const Obj ec = e->resolveRef({a + 1, 0});
+    CHECK(ec.t == ObjType::Str);
+    CHECK_EQ(ec.str().size(), oc.str().size());
+}
+
+TEST_CASE("document: a resource that opens an array is no dictionary") {
+    PdfBuilder b = twoPageDoc();
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back("[ << /CA 0.5 >> << /CA 0.5 >> ]");
+    b.objects.push_back("<< /CA 0.5 >>");
+    for (const std::string& pdf : {b.build(), b.buildCompressed()}) {
+        std::string err;
+        auto d = openStr(pdf, err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        Obj ra, rd;
+        ra.t = rd.t = ObjType::Ref;
+        ra.ref = {a, 0};
+        rd.ref = {a + 1, 0};
+        CHECK(d->resourceDictOf(ra) == nullptr);
+        CHECK(d->resourceDictOf(rd) != nullptr);
+        CHECK(d->resolveRef({a, 0}).t == ObjType::Arr);  // still parsed when reached another way
+        CHECK(d->resourceDictOf(ra) == nullptr);
+    }
 }
 
 TEST_CASE("document: incremental update overrides older objects") {

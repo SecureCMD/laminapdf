@@ -73,6 +73,9 @@ public:
     Obj resolve(const Obj& o);
     Obj resolveRef(RefId r);
     const Dict* dictOf(const Obj& o);  // dictionary, or the dictionary of a stream; null otherwise
+    // dictOf for a named resource (or a resource category), which must be a dictionary or a stream: an indirect
+    // object that opens an array is not parsed, and is null.
+    const Dict* resourceDictOf(const Obj& o);
 
     // Decrypts and runs the stream's filter chain. With 'stopAtImageFilters', decoding stops before the first
     // image codec that is not handled here (DCT, JPX) and returns the data still encoded with it; otherwise
@@ -303,6 +306,10 @@ private:
     // 'expect': the object number the cross-reference gives for 'off' (checked when not negative).
     Obj parseIndirectAt(uint64_t off, int64_t expect = -1);
     ObjStm* objStm(uint32_t num);
+    // Offset from /First of object 'num' (at index 'idx' by the cross-reference) in 'os'; false when absent.
+    static bool objStmOffset(const ObjStm& os, uint32_t num, uint32_t idx, uint32_t& off);
+    // Whether object 'num' plainly opens an array, read from its first bytes without parsing it.
+    bool opensArray(uint32_t num);
     bool setupEncryption(const std::string& password, std::string& err);
     void decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth = 0);
     void resetCaches();

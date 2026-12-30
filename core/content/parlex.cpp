@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory_resource>
+#include <new>
 
 #include "syntax/document.h"
 #include "syntax/inflate_pipe.h"
@@ -39,7 +40,18 @@ ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, 
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
     ahead_ = size_t(n) + 2;  // what the workers need to keep ahead of the interpreter: each chunk holds its tokens
     for (int i = 0; i < n; ++i) workers_.emplace_back([this] { work(); });
-    producer_ = std::thread([this] { produce(); });
+    producer_ = std::thread([this] {
+        // Out of memory (contents that inflate to more than the machine holds): the contents end where they got
+        // to, as if cut short, rather than the process.
+        try {
+            produce();
+        } catch (const std::bad_alloc&) {
+            std::lock_guard<std::mutex> lk(mu_);
+            damaged = true;
+            done_ = true;
+        }
+        cv_.notify_all();
+    });
 }
 
 ParallelLexer::~ParallelLexer() { finish(); }

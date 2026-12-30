@@ -6454,3 +6454,56 @@ TEST_CASE("render: exact overlaps leave strokes without overlapping pieces as th
         CHECK_MSG(render(onePage(x), on).px == render(onePage(x)).px, x);
     }
 }
+
+TEST_CASE("render: contents through ASCII filters before Flate are inflated in pieces, as plain Flate ones") {
+    // 9 MB of Flate data (incompressible comments around a drawing), as hex and as base 85: past the size from
+    // which contents are piped on every platform. Each reads as the plain Flate stream does.
+    std::string content = "0 0.5 1 rg 10 10 50 30 re f\n";
+    uint32_t x = 12345;
+    for (int line = 0; line < 9 * 1024; ++line) {
+        content += '%';
+        for (int i = 0; i < 1024; ++i) {
+            x = x * 1664525u + 1013904223u;
+            const char c = char(x >> 24);
+            content += c == '\n' || c == '\r' ? 'x' : c;
+        }
+        content += '\n';
+    }
+    content += "1 0 0 RG 4 w 20 80 m 90 20 l S\n";
+    const std::string z = zlibCompress(content);
+    std::string hex;
+    static const char* d = "0123456789abcdef";
+    for (unsigned char c : z) hex += d[c >> 4], hex += d[c & 15];
+    hex += '>';
+    std::string a85;
+    for (size_t i = 0; i < z.size(); i += 4) {
+        uint32_t v = 0;
+        const size_t n = std::min<size_t>(4, z.size() - i);
+        for (size_t k = 0; k < 4; ++k) v = v << 8 | (k < n ? uint8_t(z[i + k]) : 0);
+        if (n == 4 && v == 0) {
+            a85 += 'z';
+            continue;
+        }
+        char g[5];
+        for (int k = 4; k >= 0; --k) g[k] = char('!' + v % 85), v /= 85;
+        a85.append(g, n + 1);
+    }
+    a85 += "~>";
+    auto page = [&](const std::string& filter, const std::string& data) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+        b.add(streamObj("/Filter " + filter, data));
+        return b.build();
+    };
+    Rendered flate = render(page("/FlateDecode", z));
+    CHECK(flate.ok);
+    CHECK((flate.at(30, 75) & 0xffffff) == 0xff8000);  // the fill, blue (ABGR)
+    for (const auto& [filter, data] : {std::pair<std::string, std::string>{"[/ASCIIHexDecode /FlateDecode]", hex},
+                                       {"[/AHx /Fl]", hex},
+                                       {"[/ASCII85Decode /FlateDecode]", a85}}) {
+        Rendered r = render(page(filter, data));
+        CHECK_MSG(r.ok && r.px == flate.px, filter);
+    }
+}

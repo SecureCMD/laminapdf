@@ -13,11 +13,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <tuple>
 
 namespace leyenda {
@@ -93,6 +95,115 @@ size_t sofHeightAt(const uint8_t* d, size_t n) {
         i += 2 + len;
     }
     return 0;
+}
+
+// A baseline JPEG whose restart interval spans whole MCU rows is decoded in horizontal pieces on several threads:
+// every restart resets the decoder's state, so each piece, written as a JPEG of its own (the same headers, its
+// height, its segments with their markers renumbered), decodes to the same samples as the whole image (also at a
+// scale of 1/2, 1/4 or 1/8: a piece starts on a multiple of 8 rows). Pieces of
+// an image with subsampled components also decode a row of MCUs above and below that is then dropped: the
+// upsampling of a row reads the chroma rows next to it. False when the image does not qualify or any piece
+// decodes with a warning; the caller then decodes the image whole.
+constexpr int64_t kJpegParallelMin = int64_t(1) << 21;  // pixels from which an image is decoded in pieces
+bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* dst, int w, int h) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw < 2 || int64_t(w) * h < kJpegParallelMin || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+    size_t sofH = 0, sos = 0;
+    int ri = 0, nf = 0, hmax = 1, vmax = 1;
+    bool sub = false;
+    size_t i = 2;
+    while (i + 4 <= n) {
+        if (d[i] != 0xFF) return false;
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }
+        if (m == 0xD8 || m == 0xD9 || (m >= 0xD0 && m <= 0xD7) || m == 0x01) return false;
+        const size_t len = size_t(d[i + 2]) << 8 | d[i + 3];
+        if (len < 2 || i + 2 + len > n) return false;
+        const uint8_t* q = d + i + 4;
+        if (m == 0xC0 || m == 0xC1) {
+            if (sofH || len < 8) return false;
+            sofH = i + 5;
+            nf = q[5];
+            if (nf < 1 || nf > 4 || len < size_t(8 + 3 * nf)) return false;
+            int h0 = 0, v0 = 0;
+            for (int k = 0; k < nf; ++k) {
+                const int hs = q[7 + 3 * k] >> 4, vs = q[7 + 3 * k] & 15;
+                if (hs < 1 || hs > 4 || vs < 1 || vs > 4) return false;
+                hmax = std::max(hmax, hs), vmax = std::max(vmax, vs);
+                if (k == 0) h0 = hs, v0 = vs;
+                else if (hs != h0 || vs != v0) sub = true;
+            }
+        } else if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+            return false;  // progressive, lossless, hierarchical or arithmetic
+        } else if (m == 0xDD) {
+            if (len != 4) return false;
+            ri = int(q[0]) << 8 | q[1];
+        } else if (m == 0xDA) {
+            if (!sofH || len < 6 || q[0] != nf) return false;  // one scan of every component
+            sos = i + 2 + len;
+            break;
+        }
+        i += 2 + len;
+    }
+    if (!sos || ri <= 0) return false;
+    if ((int(d[sofH]) << 8 | d[sofH + 1]) != h || (int(d[sofH + 2]) << 8 | d[sofH + 3]) != w) return false;
+    if (nf == 1) hmax = vmax = 1, sub = false;  // a single component: one block per MCU
+    const int mcuW = 8 * hmax, mcuH = 8 * vmax;
+    const int perRow = (w + mcuW - 1) / mcuW, rows = (h + mcuH - 1) / mcuH;
+    if (ri % perRow) return false;
+    const int k = ri / perRow;  // MCU rows per segment
+    const int nseg = (rows + k - 1) / k;
+    if (nseg < 2) return false;
+    // Segment j: entropy bytes [start[j], end[j]); after the last, the end of image.
+    std::vector<size_t> start{sos}, end;
+    for (size_t j = sos; j + 1 < n; ++j) {
+        if (d[j] != 0xFF) continue;
+        const uint8_t m = d[j + 1];
+        if (m == 0x00 || m == 0xFF) { if (m == 0x00) ++j; continue; }
+        if (m >= 0xD0 && m <= 0xD7) {
+            end.push_back(j);
+            start.push_back(j + 2);
+            ++j;
+            continue;
+        }
+        if (m == 0xD9) { end.push_back(j); break; }
+        return false;  // another scan, DNL or anything else
+    }
+    if (int(end.size()) != nseg || int(start.size()) != nseg) return false;
+    const int threads = int(std::min<unsigned>({hw, 8u, unsigned(nseg)}));
+    if (denom != 1 && denom != 2 && denom != 4 && denom != 8) return false;
+    const tjscalingfactor sf{1, denom};
+    const int ps = tjPixelSize[pf];
+    const size_t rowBytes = size_t(TJSCALED(w, sf)) * size_t(ps);
+    std::atomic<bool> good{true};
+    auto piece = [&](int t) {
+        const int s0 = int(int64_t(nseg) * t / threads), s1 = int(int64_t(nseg) * (t + 1) / threads);
+        if (s0 >= s1) return;
+        const int a = sub && s0 > 0 ? s0 - 1 : s0, b = sub && s1 < nseg ? s1 + 1 : s1;  // segments decoded
+        const int y0 = a * k * mcuH, y1 = std::min(h, b * k * mcuH);  // their rows
+        const int keep0 = s0 * k * mcuH, keep1 = std::min(h, s1 * k * mcuH);
+        std::vector<uint8_t> j(d, d + sos);
+        j[sofH] = uint8_t((y1 - y0) >> 8), j[sofH + 1] = uint8_t(y1 - y0);
+        for (int s = a; s < b; ++s) {
+            if (s > a) j.push_back(0xFF), j.push_back(uint8_t(0xD0 + ((s - a - 1) & 7)));
+            j.insert(j.end(), d + start[size_t(s)], d + end[size_t(s)]);
+        }
+        j.push_back(0xFF), j.push_back(0xD9);
+        tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+        const int sy0 = y0 / denom, sk0 = keep0 / denom, sk1 = TJSCALED(keep1, sf);  // scaled rows (y0, keep0: x 8)
+        std::vector<uint8_t> buf(rowBytes * size_t(TJSCALED(y1 - y0, sf)));
+        const bool ok = tj && tj3DecompressHeader(tj, j.data(), j.size()) == 0 &&
+                        tj3Get(tj, TJPARAM_JPEGWIDTH) == w && tj3Get(tj, TJPARAM_JPEGHEIGHT) == y1 - y0 &&
+                        tj3SetScalingFactor(tj, sf) == 0 && tj3Decompress8(tj, j.data(), j.size(), buf.data(), 0, pf) == 0;
+        if (tj) tj3Destroy(tj);
+        if (!ok) { good = false; return; }
+        memcpy(dst + rowBytes * size_t(sk0), buf.data() + rowBytes * size_t(sk0 - sy0), rowBytes * size_t(sk1 - sk0));
+    };
+    std::vector<std::thread> ts;
+    for (int t = 1; t < threads; ++t) ts.emplace_back(piece, t);
+    piece(0);
+    for (auto& t : ts) t.join();
+    return good;
 }
 
 // libjpeg's own interface, for what turbojpeg's cannot do: a colour transform the PDF sets against the
@@ -210,6 +321,12 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             return t;
         }();
         const DecodeMap& map = decodeMap_ && decodeMap_->size() >= 4 ? *decodeMap_ : kIdentity;
+        // The image in pieces on several threads when it qualifies (no crop), else at once.
+        const bool full = cw <= 0;
+        auto samples = [&](uint8_t* to, int pf) {
+            return (full && decodeJpegPieces(raw.data(), raw.size(), pf, denom, to, jw, jh)) ||
+                   tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), to, 0, pf));
+        };
         // Colour key (8.9.6.4) on the decoded samples, before /Decode: masked pixels lose their alpha.
         const std::vector<int>& ckey = jpegKey_;
         auto keyed = [&](const uint8_t* v, int n) {
@@ -220,7 +337,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
         };
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
+            ok = samples(buf.data(), TJPF_CMYK);
             // In PDF the samples are ink amounts as decoded, whatever the Adobe marker says; Photoshop-style
             // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
@@ -252,7 +369,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
         } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && (cs->kind != CSKind::Gray || color_->grayAsInk())) {
             // Separation, ICC gray, ...: one table over the 256 codes.
             std::vector<uint8_t> buf(size_t(ow) * oh);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
+            ok = samples(buf.data(), TJPF_GRAY);
             uint32_t lut[256];
             const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
             for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
@@ -260,7 +377,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
         } else if (jcs != TJCS_GRAY && cs && cs->comps == 3 && cs->kind == CSKind::N) {
             // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
             std::vector<uint8_t> buf(size_t(ow) * oh * 3);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_RGB));
+            ok = samples(buf.data(), TJPF_RGB);
             uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
             uint32_t lastOut = 0;
             for (size_t i = 0; ok && i < out.px.size(); ++i) {
@@ -273,7 +390,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                 out.px[i] = keyed(&buf[i * 3], 3) ? lastOut & 0x00ffffffu : lastOut;
             }
         } else {
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
+            ok = samples(reinterpret_cast<uint8_t*>(out.px.data()), TJPF_RGBA);
             if (ok && !ckey.empty()) {
                 const int n = jcs == TJCS_GRAY ? 1 : 3;
                 for (uint32_t& q : out.px) {

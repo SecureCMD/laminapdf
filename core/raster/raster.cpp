@@ -5794,7 +5794,8 @@ private:
     // Would group instance c (in d at M, its form at M2) be drawn point by point, cost aside?
     // With 'limit' >= 0, also within it (pointWork), tested before the costlier search for detail.
     bool pointGated(const DL& d, const Cmd& c, const GroupInfo* gi, const Mat& M, const Mat& M2, double limit = -1) {
-        if (!opt_.pointGroups || !gi || gi->alpha <= 0 || !nonlinearBlend(gi->blend) || gi->knockout) return false;
+        if (!opt_.pointGroups || !gi || gi->alpha <= 0 || gi->knockout) return false;
+        if (!nonlinearBlend(gi->blend) && !nonlinearInside(c.b)) return false;
         if (!gi->isolated && blendInside(c.b)) return false;
         if (pointKind(c.b) == 0) return false;
         if (limit >= 0 && !(pointWork(d, c, M, clips_.back().pb) <= limit)) return false;

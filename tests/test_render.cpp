@@ -5814,3 +5814,41 @@ TEST_CASE("render: a disc made of many short arcs covers its area") {
         CHECK(std::fabs(ink(img) / (pi * r * r) - 1) < 0.0005);
     }
 }
+
+TEST_CASE("render: a Normal group blends the nonlinear groups inside it point by point") {
+    // An isolated group drawn with the Normal blend holds a group of strips finer than a pixel (white and black,
+    // 0.01 units wide each), then the same group with Difference. At every point a strip meets itself: white less
+    // white and black less black are both black. Blended over the first group's pixel means (grey) instead, the
+    // strips would come out grey 128.
+    std::string strips;
+    for (int i = 0; i < 50; ++i) {
+        char seg[96];
+        snprintf(seg, sizeof seg, "1 1 1 RG 0.01 w %.3f 0 m %.3f 1 l S 0 0 0 RG %.3f 0 m %.3f 1 l S ", 0.005 + 0.02 * i,
+                 0.005 + 0.02 * i, 0.015 + 0.02 * i, 0.015 + 0.02 * i);
+        strips += seg;
+    }
+    std::string grid;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 20; ++x) grid += "q 1 0 0 1 " + std::to_string(x) + " " + std::to_string(y) + " cm /L Do Q ";
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", strips),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 16] /Resources << /XObject << /L 5 0 R >> >>", grid),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 16] /Group << /S /Transparency /I true >> /Resources << /XObject << /M 6 0 R >> >>", "/M Do"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 20 16] /Group << /S /Transparency /I true >> "
+                  "/Resources << /XObject << /G 7 0 R >> /ExtGState << /D << /BM /Difference >> >> >>",
+                  "/G Do /D gs /G Do"),
+    };
+    const std::string page = onePage("0.5 g 0 0 100 100 re f q 1 0 0 1 40 40 cm /P Do Q", "/XObject << /P 8 0 R >>", "", objs);
+    for (bool thinFull : {false, true}) {
+        RenderSetup rs;
+        rs.width = 700;
+        rs.thinFull = thinFull;
+        const Rendered r = render(page, rs);
+        CHECK(r.ok);
+        double sum = 0;
+        int n = 0;
+        for (int y = 330; y < 400; ++y)
+            for (int x = 300; x < 400; ++x) sum += R(r.at(x, y)), ++n;
+        CHECK_MSG(sum / n < 8, "thinFull " + std::to_string(thinFull) + ": " + std::to_string(sum / n));
+    }
+}

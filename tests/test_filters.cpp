@@ -146,6 +146,11 @@ TEST_CASE("filters: ASCII85, ASCIIHex, RunLength") {
     asciiHexDecode(hex.data(), hex.size(), out);
     CHECK(out == bytes("Hellop"));
     out.clear();
+    // A character that is neither a hex digit nor white space ends the data: what follows is not read.
+    auto bad = bytes("48\r\n65\t6c\x1a" "6c6f>");
+    asciiHexDecode(bad.data(), bad.size(), out);
+    CHECK(out == bytes("Hel"));
+    out.clear();
     const uint8_t rl[] = {2, 'a', 'b', 'c', 254, 'x', 128, 'z'};
     runLengthDecode(rl, sizeof rl, out);
     CHECK(out == bytes("abcxxx"));

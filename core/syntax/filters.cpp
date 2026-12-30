@@ -251,11 +251,15 @@ void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early
 }
 
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    // White space is skipped; any other character that is not a hex digit ends the data, as '>' does (7.4.2).
     int hi = -1;
     for (size_t i = 0; i < n; ++i) {
         if (in[i] == '>') break;
         int v = hexValue(char(in[i]));
-        if (v < 0) continue;
+        if (v < 0) {
+            if (isWs(in[i])) continue;
+            break;
+        }
         if (hi < 0) {
             hi = v;
         } else {

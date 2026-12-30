@@ -289,6 +289,32 @@ TEST_CASE("render: a shape drawn twice over itself is drawn once") {
     CHECK(plainWorst > 40);  // blended twice, the edge pixels darken
 }
 
+TEST_CASE("render: a stroke that goes over itself thousands of times marks nothing beside it") {
+    // A zigzag stroked 5 wide with round caps and joins, there and back 2760 times in one path: windings
+    // thousands deep in the cells along its edges. Every pixel farther than 2 px from where one pass marks
+    // stays white, within a level (a residue of the area sums would run on to the end of the row).
+    const char* zig = "10 60 m 30 20 l 50 70 l 70 25 l";
+    std::string path = zig;
+    for (int k = 0; k < 2760; ++k) path += k % 2 ? " 30 20 l 50 70 l 70 25 l" : " 50 70 l 30 20 l 10 60 l";
+    Rendered one = render(onePage(std::string("0 0 0.6 RG 5 w 1 J 1 j ") + zig + " S"));
+    Rendered many = render(onePage("0 0 0.6 RG 5 w 1 J 1 j " + path + " S"));
+    CHECK(one.ok);
+    CHECK(many.ok);
+    if (!one.ok || !many.ok) return;
+    int stray = 0;
+    for (int y = 0; y < one.h; ++y)
+        for (int x = 0; x < one.w; ++x) {
+            bool near = false;
+            for (int dy = -2; dy <= 2 && !near; ++dy)
+                for (int dx = -2; dx <= 2 && !near; ++dx) near = (one.at(x + dx, y + dy) & 0xffffffu) != 0xffffffu;
+            const uint32_t m = many.at(x, y);
+            if (!near && std::min({R(m), G(m), B(m)}) < 254) ++stray;
+        }
+    CHECK(stray == 0);
+    CHECK(B(many.at(40, 45)) > 100);  // on the stroke (the arm from (30, 20) to (50, 70)), still drawn
+    CHECK(R(many.at(40, 45)) < 60);
+}
+
 TEST_CASE("render: fast glyphs are drawn alike at one quarter-pixel phase and reused from the cache") {
     const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     // 4 px per unit: the two glyphs start at x = 41.2 and 161.28 px (phases 0.2 and 0.28: both a quarter).

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -52,9 +53,25 @@ void fail(const char* file, int line, const std::string& what) {
 int main(int argc, char** argv) {
     using namespace leyenda::test;
     const char* filter = argc > 1 ? argv[1] : nullptr;
+    // LEYENDA_TEST_SHARD=i/n: only the cases whose index is i modulo n (n processes run the suite in parallel).
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* shard = std::getenv("LEYENDA_TEST_SHARD");
+    const bool verbose = std::getenv("LEYENDA_TEST_VERBOSE") != nullptr;  // each case named before it runs
+    unsigned si = 0, sn = 1;
+    if (shard && std::sscanf(shard, "%u/%u", &si, &sn) != 2) si = 0, sn = 1;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (sn == 0 || si >= sn) si = 0, sn = 1;
     int run = 0, failedCases = 0;
+    unsigned index = 0;
     for (auto& c : registry()) {
+        if (index++ % sn != si) continue;
         if (filter && !std::strstr(c.name, filter)) continue;
+        if (verbose) std::fprintf(stderr, "RUN %s\n", c.name);
         int before = g_failures;
         c.fn();
         ++run;

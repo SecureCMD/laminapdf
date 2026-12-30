@@ -1527,8 +1527,9 @@ TEST_CASE("render: a page layer is unpremultiplied by table, and its opaque pixe
         for (uint32_t v = 0; v < 256; ++v)
             if (un[a * 256 + v] != std::min(255u, (v * 255u + a / 2) / a)) ++bad;
     CHECK_EQ(bad, 0);
-    // At alpha 255 a channel unpremultiplies to itself, and source-over at alpha 1 stores the colour: the layer
-    // pixel is the result, whatever was under it. The same holds down to alpha 254 (0.996), not at 253.
+    // At alpha 255 a channel unpremultiplies to itself, and source-over at alpha 1 stores the colour: the pixel of a
+    // page layer, or of a Normal group drawn at full opacity, is the result whatever was under it. The same holds
+    // down to alpha 254 (0.996), not at 253.
     const uint32_t colours[] = {0xff000000u, 0xffffffffu, 0xff123456u, 0xff80ff01u, 0xfffe0102u};
     const uint32_t unders[] = {0xffffffffu, 0xff000000u, 0xff7f7f7fu, 0xff20c040u};
     for (uint32_t sv : colours) {

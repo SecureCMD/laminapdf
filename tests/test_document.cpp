@@ -608,3 +608,31 @@ TEST_CASE("document: standard security handler, all revisions") {
     CHECK(d != nullptr);
     if (d) CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == content);
 }
+
+TEST_CASE("document: a cross-reference stream claiming billions of entries inflates no further than they can be") {
+    // /Size 2684354560, rows of four bytes, and 64 MB of zeros inflated past the real rows. Only what the file
+    // could number is inflated (a few MB), and the excess counts as damaged data.
+    std::string pdf = "%PDF-1.5\n";
+    std::vector<size_t> off(5);
+    off[1] = pdf.size();
+    pdf += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    off[2] = pdf.size();
+    pdf += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    off[3] = pdf.size();
+    pdf += "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n";
+    off[4] = pdf.size();
+    std::string rows;
+    auto row = [&](int t, uint32_t f2) { rows += char(t), rows += char(f2 >> 8), rows += char(f2 & 255), rows += char(0); };
+    row(0, 0), row(1, uint32_t(off[1])), row(1, uint32_t(off[2])), row(1, uint32_t(off[3])), row(1, uint32_t(off[4]));
+    rows += std::string(size_t(64) << 20, '\0');
+    pdf += "4 0 obj\n" +
+           streamObj("/Type /XRef /Size 2684354560 /W [1 2 1] /Root 1 0 R /Filter /FlateDecode", zlibCompress(rows)) +
+           "\nendobj\n";
+    pdf += "startxref\n" + std::to_string(off[4]) + "\n%%EOF\n";
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->pageCount() == 1);
+    CHECK(d->repairCount(Repair::StreamData) >= 1);
+}

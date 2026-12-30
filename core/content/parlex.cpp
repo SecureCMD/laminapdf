@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory_resource>
+#include <new>
 
 #include "syntax/document.h"
 #include "syntax/inflate_pipe.h"
@@ -39,7 +40,18 @@ ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, 
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
     ahead_ = size_t(n) + 2;  // what the workers need to keep ahead of the interpreter: each chunk holds its tokens
     for (int i = 0; i < n; ++i) workers_.emplace_back([this] { work(); });
-    producer_ = std::thread([this] { produce(); });
+    producer_ = std::thread([this] {
+        // Out of memory (contents that inflate to more than the machine holds): the contents end where they got
+        // to, as if cut short, rather than the process.
+        try {
+            produce();
+        } catch (const std::bad_alloc&) {
+            std::lock_guard<std::mutex> lk(mu_);
+            damaged = true;
+            done_ = true;
+        }
+        cv_.notify_all();
+    });
 }
 
 ParallelLexer::~ParallelLexer() { finish(); }
@@ -113,18 +125,24 @@ void ParallelLexer::produce() {
         if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin);
         if (progress_) progress_->add(bytes, stored);
         if (pipe) {
+            size_t piped = 0;  // of this stream: no more than a stream decoded whole gives (kMaxDecoded)
             for (;;) {
-                const size_t at = pend.size();
-                pend.resize(at + InflatePipe::kPiece);
-                const size_t got = pipe->read(pend.data() + at, InflatePipe::kPiece);
+                const size_t at = pend.size(), room = std::min(InflatePipe::kPiece, kMaxDecoded - piped);
+                pend.resize(at + room);
+                const size_t got = pipe->read(pend.data() + at, room);
                 pend.resize(at + got);
                 bytes += got;
+                piped += got;
                 if (progress_) progress_->add(bytes, stored + std::min<uint64_t>(s->len, pipe->inputAt()));
                 took();
                 while (pend.size() - off >= sealAt)
                     if (!seal(false)) return;
                 t0 = std::chrono::steady_clock::now();
-                if (got < InflatePipe::kPiece) break;
+                if (piped >= kMaxDecoded) {  // decoded size limit, as for whole streams
+                    damaged = true;
+                    break;
+                }
+                if (got < room) break;
             }
         } else {
             bool dmg = false;

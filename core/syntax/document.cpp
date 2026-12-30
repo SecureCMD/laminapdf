@@ -859,7 +859,6 @@ Obj Document::objectAt(uint32_t num, size_t rev, bool streamObj) {
 
 bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) {
     std::vector<uint8_t> data;
-    if (!decode(s, data)) return false;
     const Obj* w = s->dict->get("W");
     if (!w || w->t != ObjType::Arr || w->a->v.size() < 3) return false;
     int ws[3];
@@ -878,6 +877,15 @@ bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) 
     } else {
         index = {0, size};
     }
+    // No more is read than the entries kept can use (a row with a predictor's type byte each): a stream claiming
+    // billions of entries inflates no further than the file could number its objects.
+    uint64_t entries = 0;
+    for (size_t g = 0; g + 1 < index.size(); g += 2)
+        if (index[g + 1] > 0) entries += uint64_t(index[g + 1]);
+    entries = std::min<uint64_t>(entries, objectLimit(size_));
+    if (!decodeWith(s, data, true, nullptr, security_.get(), security_ ? int(security_->streamMethod()) : 0,
+                    size_t(entries * (recLen + 1) + 4096)))
+        return false;
     size_t pos = 0;
     auto field = [&](int width, uint64_t def) {
         if (width == 0) return def;
@@ -1808,10 +1816,21 @@ void Document::decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth) {
 bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len) {
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
+    // ASCII filters before the Flate one: undone here (they make less than they read).
+    std::vector<bool> hex;
     if (filt.t == ObjType::Arr) {
-        if (filt.a->v.size() != 1) return false;
-        filt = resolve(filt.a->v[0]);
-        parms = parms.t == ObjType::Arr && !parms.a->v.empty() ? resolve(parms.a->v[0]) : Obj();
+        const size_t n = filt.a->v.size();
+        if (n == 0 || n > 4) return false;
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const Obj f = resolve(filt.a->v[i]);
+            if (f.isName("ASCIIHexDecode") || f.isName("AHx")) hex.push_back(true);
+            else if (f.isName("ASCII85Decode") || f.isName("A85")) hex.push_back(false);
+            else return false;
+        }
+        parms = parms.t == ObjType::Arr && parms.a->v.size() >= n ? resolve(parms.a->v[n - 1])
+                : parms.t == ObjType::Arr                         ? Obj()
+                                                                  : (n == 1 ? parms : Obj());
+        filt = resolve(filt.a->v[n - 1]);
     }
     if (!filt.isName("FlateDecode") && !filt.isName("Fl")) return false;
     if (parms.t == ObjType::Dct)
@@ -1821,6 +1840,14 @@ bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, con
     len = s->len;
     if (security_ && s->num != 0) {
         security_->decrypt(security_->streamMethod(), s->num, s->gen, s->data, s->len, decrypted);
+        data = decrypted.data();
+        len = decrypted.size();
+    }
+    for (bool h : hex) {
+        std::vector<uint8_t> next;
+        if (h) asciiHexDecode(data, len, next);
+        else ascii85Decode(data, len, next);
+        decrypted.swap(next);
         data = decrypted.data();
         len = decrypted.size();
     }
@@ -2006,7 +2033,7 @@ bool Document::decodeEmbedded(const Stream* s, std::vector<uint8_t>& out) {
 }
 
 bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
-                          const StandardSecurity* sec, int method) {
+                          const StandardSecurity* sec, int method, size_t limit) {
     out.clear();
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
@@ -2053,7 +2080,7 @@ bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopA
         next.clear();
         if (name == "FlateDecode" || name == "Fl") {
             bool bad = false;
-            flateDecode(cur.data(), cur.size(), next, &bad);
+            flateDecode(cur.data(), cur.size(), next, &bad, limit);
             if (bad) {
                 noteRepair(Repair::StreamData, uint64_t(reinterpret_cast<uintptr_t>(s->data)));
                 if (damaged) *damaged = true;
@@ -2061,21 +2088,21 @@ bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopA
             applyPredictor(next, predictor(pd));
         } else if (name == "BrotliDecode" || name == "Br") {
             bool bad = false;
-            brotliDecode(cur.data(), cur.size(), next, &bad);
+            brotliDecode(cur.data(), cur.size(), next, &bad, limit);
             if (bad) {
                 noteRepair(Repair::StreamData, uint64_t(reinterpret_cast<uintptr_t>(s->data)));
                 if (damaged) *damaged = true;
             }
             applyPredictor(next, predictor(pd));
         } else if (name == "LZWDecode" || name == "LZW") {
-            lzwDecode(cur.data(), cur.size(), next, toInt(num(pd, "EarlyChange", 1)));
+            lzwDecode(cur.data(), cur.size(), next, toInt(num(pd, "EarlyChange", 1)), limit);
             applyPredictor(next, predictor(pd));
         } else if (name == "ASCIIHexDecode" || name == "AHx") {
             asciiHexDecode(cur.data(), cur.size(), next);
         } else if (name == "ASCII85Decode" || name == "A85") {
             ascii85Decode(cur.data(), cur.size(), next);
         } else if (name == "RunLengthDecode" || name == "RL") {
-            runLengthDecode(cur.data(), cur.size(), next);
+            runLengthDecode(cur.data(), cur.size(), next, limit);
         } else if (name == "CCITTFaxDecode" || name == "CCF") {
             CcittParams cp;
             if (pd) {

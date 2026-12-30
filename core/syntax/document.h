@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "io/byte_source.h"
+#include "syntax/filters.h"
 #include "syntax/object.h"
 
 namespace leyenda {
@@ -90,9 +91,10 @@ public:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
     bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
                     size_t& rows);
-    // For a stream whose only filter is FlateDecode without a predictor: its compressed bytes, decrypted when
-    // the file is encrypted (into 'decrypted', which then holds them). They can be inflated (flateChunks) on
-    // any thread, without the document. Returns false for any other stream.
+    // For a stream whose last filter is FlateDecode without a predictor, after none or ASCII ones: its compressed
+    // bytes, decrypted when the file is encrypted and the ASCII filters undone (into 'decrypted', which then
+    // holds them). They can be inflated (flateChunks) on any thread, without the document. Returns false for any
+    // other stream.
     bool flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len);
 
     // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
@@ -360,7 +362,7 @@ private:
     std::unordered_set<uint32_t> embeddedNums_;  // object numbers of attached file streams (noteFileSpec)
     bool isEmbeddedFile(const Stream* s) const;
     bool decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
-                    const StandardSecurity* sec, int method);
+                    const StandardSecurity* sec, int method, size_t limit = kMaxDecoded);
     uint32_t encryptNum_ = 0;
     Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;

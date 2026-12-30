@@ -128,6 +128,35 @@ TEST_CASE("cmap: codespace, CIDs and Unicode") {
     CHECK_EQ(m.unicode(0x90, u, 4), 0);
 }
 
+TEST_CASE("cmap: codes no CID mapping covers take the CID of their notdef mapping") {
+    auto parse = [](const std::string& body) {
+        auto m = std::make_shared<CMap>();
+        const std::string src = "begincmap\n" + body + "endcmap\n";
+        CHECK(m->parse(reinterpret_cast<const uint8_t*>(src.data()), src.size()));
+        return m;
+    };
+    auto m = parse("1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                   "1 begincidrange <2121> <217E> 100 endcidrange\n"
+                   "1 beginnotdefrange <8000> <8FFF> 7 endnotdefrange\n"
+                   "1 beginnotdefchar <9000> 9 endnotdefchar\n");
+    bool found = true;
+    CHECK_EQ(m->cid(0x2122, &found), 101u);
+    CHECK(found);
+    CHECK_EQ(m->cid(0x8000, &found), 7u);  // every code of the range maps to its one CID
+    CHECK(!found);
+    CHECK_EQ(m->cid(0x8ABC), 7u);
+    CHECK_EQ(m->cid(0x9000), 9u);
+    CHECK_EQ(m->cid(0x9001, &found), 0u);  // no mapping at all: CID 0
+    CHECK(!found);
+    // A CID mapping of the CMap used comes before a notdef mapping of the one using it
+    auto child = parse("1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                       "1 beginnotdefrange <2100> <21FF> 5 endnotdefrange\n");
+    child->setParent(m);
+    CHECK_EQ(child->cid(0x2121), 100u);
+    CHECK_EQ(child->cid(0x2100), 5u);
+    CHECK_EQ(child->cid(0x8001), 7u);  // the used CMap's notdef mapping
+}
+
 TEST_CASE("text: folding") {
     CHECK_EQ(uint32_t(foldCase(U'Á')), uint32_t(U'á'));
     CHECK_EQ(uint32_t(foldDiacritic(U'á')), uint32_t('a'));

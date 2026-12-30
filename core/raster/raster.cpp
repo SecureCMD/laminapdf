@@ -3256,12 +3256,9 @@ private:
 
     void recordPiece(const Pt* q, int n) {
         if (capture_ == kMeasure || capture_ == kStoreOnly || piecesBad_) return;
-        float area = 0, x0 = q[0].x, x1 = q[0].x, y0 = q[0].y, y1 = q[0].y;
-        for (int i = 0; i < n; ++i) {
-            const Pt &a = q[i], &b = q[(i + 1) % n];
-            area += a.x * b.y - b.x * a.y;
-            x0 = std::min(x0, a.x); x1 = std::max(x1, a.x); y0 = std::min(y0, a.y); y1 = std::max(y1, a.y);
-        }
+        const float area = polyArea(q, n);
+        float x0 = q[0].x, x1 = q[0].x, y0 = q[0].y, y1 = q[0].y;
+        for (int i = 1; i < n; ++i) { x0 = std::min(x0, q[i].x); x1 = std::max(x1, q[i].x); y0 = std::min(y0, q[i].y); y1 = std::max(y1, q[i].y); }
         if (!std::isfinite(area + x0 + x1 + y0 + y1) || n + 4 > kMaxPieceVerts) { piecesBad_ = true; return; }
         if (!(std::fabs(area) > 1e-9f) || y1 <= float(Y0_) || y0 >= float(Y1_) || x1 <= 0 || x0 >= float(W_)) return;
         if (pieces_.size() >= kMaxPieces) { piecesBad_ = true; return; }
@@ -3308,9 +3305,12 @@ private:
         }
         return false;
     }
+    // Signed area, from the first vertex: from the origin, the products of page coordinates would lose to rounding
+    // what a piece of a pixel measures
     static float polyArea(const Pt* q, int n) {
         float a = 0;
-        for (int i = 0; i < n; ++i) a += q[i].x * q[(i + 1) % n].y - q[(i + 1) % n].x * q[i].y;
+        for (int i = 1; i + 1 < n; ++i)
+            a += (q[i].x - q[0].x) * (q[i + 1].y - q[0].y) - (q[i + 1].x - q[0].x) * (q[i].y - q[0].y);
         return 0.5f * a;
     }
 

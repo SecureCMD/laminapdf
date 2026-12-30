@@ -4006,7 +4006,6 @@ private:
     size_t instTileBytes_ = 0;
     static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
 
-    // Whether a form paints more than one thing (or holds forms): only then can its shapes share pixels.
     // A soft mask is among the clips in effect, in this layer.
     bool softMasked() const {
         for (const Clip& k : clips_)
@@ -4014,6 +4013,7 @@ private:
         return false;
     }
 
+    // Whether a form paints more than one thing (or holds forms): only then can its shapes share pixels.
     bool paintsSeveral(uint32_t dl) {
         Band& owner = cacheOwner();
         if (auto it = owner.instSeveral_.find(dl); it != owner.instSeveral_.end()) return it->second;

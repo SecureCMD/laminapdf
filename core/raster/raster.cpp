@@ -3451,19 +3451,21 @@ private:
             sign = v < 0 ? -1.f : 1.f;
             break;
         }
-        for (uint32_t idx : ovTouched_) {
-            if (ovFirst_[idx] == kSeveral) continue;
-            const int r = int(idx / uint32_t(S_)), x = int(idx % uint32_t(S_));
-            float* row = &acc_[size_t(r) * S_];
-            st.exactCells[0]++;
-            const float delta = -sign * ovArea_[idx];
-            row[x] += delta;
-            row[x + 1] -= delta;
-            mark(r, x, x + 1);
-        }
-        for (uint32_t idx : ovTouched_) ovFirst_[idx] = 0;
-        ovTouched_.clear();
-        if (ovAt_.empty()) { clearOverlaps(); return; }
+        // written after the pixels where several pairs overlap, which read the accumulated value: a correction
+        // is a step at its pixel and its negation at the next, which a sum along the row would take in
+        auto singles = [&] {
+            for (uint32_t idx : ovTouched_) {
+                if (ovFirst_[idx] == kSeveral) continue;
+                const int r = int(idx / uint32_t(S_)), x = int(idx % uint32_t(S_));
+                float* row = &acc_[size_t(r) * S_];
+                st.exactCells[0]++;
+                const float delta = -sign * ovArea_[idx];
+                row[x] += delta;
+                row[x + 1] -= delta;
+                mark(r, x, x + 1);
+            }
+        };
+        if (ovAt_.empty()) { singles(); clearOverlaps(); return; }
         std::sort(ovAt_.begin(), ovAt_.end(), [](const OverlapAt& a, const OverlapAt& b) { return a.key != b.key ? a.key < b.key : a.pair < b.pair; });
         Pt C[6][kMaxPieceVerts];
         Pt X[kMaxPieceVerts], Y[kMaxPieceVerts];
@@ -3474,23 +3476,12 @@ private:
         for (size_t at = 0; at < ovAt_.size();) {
             const size_t at0 = at;
             const uint64_t cell = ovAt_[at].key;
-            const uint32_t pair0 = ovAt_[at].pair;
-            const float area0 = ovAt_[at].area;
-            bool several = false;
-            for (; at < ovAt_.size() && ovAt_[at].key == cell; ++at) several = several || ovAt_[at].pair != pair0;
+            while (at < ovAt_.size() && ovAt_[at].key == cell) ++at;
             const int r = int(cell >> 32), x = int(uint32_t(cell));
             float* row = &acc_[size_t(r) * S_];
             if (r != rowNow) { rowNow = r; xNow = xStart; vNow = 0; }
             for (; xNow <= x; ++xNow) vNow += row[xNow];  // the accumulated value at x (later changes keep it)
             const float v = vNow;
-            if (!several) {  // one overlapping pair: the union is the sum less their intersection
-                st.exactCells[0]++;
-                const float delta = v < 0 ? area0 : -area0;
-                row[x] += delta;
-                row[x + 1] -= delta;
-                mark(r, x, x + 1);
-                continue;
-            }
             const int y = r + Y0_;
             const Pt sq[4] = {{float(x), float(y)}, {float(x + 1), float(y)}, {float(x + 1), float(y + 1)}, {float(x), float(y + 1)}};
             // The pieces of the pairs overlapping here. Any other piece in the pixel overlaps none of them (by
@@ -3522,6 +3513,7 @@ private:
                 if (std::fabs(delta) < 1e-6f) continue;
                 row[x] += delta;
                 row[x + 1] -= delta;
+                vNow += delta;  // what the sum takes in at the next pixel
                 mark(r, x, x + 1);
                 continue;
             }
@@ -3608,8 +3600,10 @@ private:
             if (std::fabs(delta) < 1e-6f) continue;
             row[x] += delta;
             row[x + 1] -= delta;
+            vNow += delta;  // what the sum takes in at the next pixel
             mark(r, x, x + 1);
         }
+        singles();
         clearOverlaps();
     }
 

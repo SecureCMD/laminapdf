@@ -3185,17 +3185,21 @@ private:
     static constexpr int kPieceBin = 16;              // pixels per side of the bins pairing pieces
     static constexpr size_t kMaxOverlapsPerPiece = 2;  // beyond, the stroke keeps the sum (see exactCells)
     static constexpr size_t kMaxBoxPairsPerPiece = 3;  // pairs of pieces whose boxes meet: the same, found sooner
+    static constexpr double kMaxPieceDensity = 4;      // pieces' box area over the stroke's: the same, sooner still
     static constexpr int kMaxPieceVerts = 160;     // a clipped piece: at most its own vertices plus four
     std::vector<Piece> pieces_;
     std::vector<Pt> piecePts_;
     bool recPieces_ = false, piecesBad_ = false;
-    std::vector<uint64_t> pieceBins_;   // bin << 32 | piece
+    std::vector<uint32_t> pieceBins_;   // the pieces of each bin, from binStart_
     std::vector<uint32_t> binStart_;
     struct OverlapAt { uint64_t key; uint32_t pair; float area; };  // key: row << 32 | x
     std::vector<OverlapAt> ovAt_;
     std::vector<float> pairAcc_;
     std::vector<std::pair<uint32_t, uint32_t>> pairPieces_;
     std::vector<uint32_t> cellPieces_;
+    std::vector<uint32_t> binFill_;
+    std::vector<std::pair<float, uint32_t>> byLeft_;
+    std::vector<std::pair<uint32_t, uint32_t>> boxPairs_;  // pairs of pieces whose boxes meet, each once
     std::vector<std::pair<uint32_t, uint32_t>> pairPoly_;  // offset and size in pairPts_ of each pair's intersection
     std::vector<Pt> pairPts_;  // the area of one intersection, accumulated over its box
 
@@ -3280,6 +3284,18 @@ private:
         if (src != out) std::copy(src, src + n, out);
         return n;
     }
+    // Whether an edge of the convex polygon a (positive orientation) has all of b on its outside, or on it within
+    // a hair: then the two share no area. Pieces next to each other along a line touch along one such edge.
+    static bool separated(const Pt* a, int na, const Pt* b, int nb) {
+        for (int e = 0; e < na; ++e) {
+            const Pt e0 = a[e], e1 = a[(e + 1) % na];
+            const float ex = e1.x - e0.x, ey = e1.y - e0.y, tol = 1e-4f * (std::fabs(ex) + std::fabs(ey));
+            bool out = true;
+            for (int i = 0; i < nb && out; ++i) out = ex * (b[i].y - e0.y) - ey * (b[i].x - e0.x) <= tol;
+            if (out) return true;
+        }
+        return false;
+    }
     static float polyArea(const Pt* q, int n) {
         float a = 0;
         for (int i = 0; i < n; ++i) a += q[i].x * q[(i + 1) % n].y - q[(i + 1) % n].x * q[i].y;
@@ -3291,19 +3307,44 @@ private:
         const bool bad = piecesBad_;
         piecesBad_ = false;
         if (bad || pieces_.size() < 2) { pieces_.clear(); piecePts_.clear(); return; }
-        const int gw = W_ / kPieceBin + 1, gh = H_ / kPieceBin + 1;
-        auto binX = [&](float x) { return std::clamp(int(std::floor(x / kPieceBin)), 0, gw - 1); };
-        auto binY = [&](float y) { return std::clamp(int(std::floor((y - float(Y0_)) / kPieceBin)), 0, gh - 1); };
-        pieceBins_.clear();
-        for (uint32_t k = 0; k < pieces_.size(); ++k) {
+        // bins over the box of the stroke's pieces only
+        float sx0 = pieces_[0].x0, sy0 = pieces_[0].y0, sx1 = pieces_[0].x1, sy1 = pieces_[0].y1;
+        double pieceArea = 0;
+        for (const Piece& pc : pieces_) {
+            sx0 = std::min(sx0, pc.x0); sy0 = std::min(sy0, pc.y0); sx1 = std::max(sx1, pc.x1); sy1 = std::max(sy1, pc.y1);
+            pieceArea += double(pc.x1 - pc.x0) * double(pc.y1 - pc.y0);
+        }
+        // Pieces whose boxes cover the stroke's box several times over: a stroke that overlaps itself everywhere,
+        // which keeps the sum (see below), found before any pairing
+        if (pieceArea > kMaxPieceDensity * std::max(1.0, double(sx1 - sx0) * double(sy1 - sy0))) {
+            st.exactSkipped++;
+            pieces_.clear(); piecePts_.clear();
+            return;
+        }
+        const float binSide = float(kPieceBin);
+        const float ox = std::floor(std::max(sx0, 0.f)), oy = std::floor(std::max(sy0, float(Y0_)));
+        const int gw = std::max(1, int((std::min(sx1, float(W_)) - ox) / binSide) + 1);
+        const int gh = std::max(1, int((std::min(sy1, float(Y0_ + H_)) - oy) / binSide) + 1);
+        auto binX = [&](float x) { return std::clamp(int(std::floor((x - ox) / binSide)), 0, gw - 1); };
+        auto binY = [&](float y) { return std::clamp(int(std::floor((y - oy) / binSide)), 0, gh - 1); };
+        // the pieces of each bin, in order (a counting sort)
+        binStart_.assign(size_t(gw) * gh + 1, 0);
+        for (const Piece& pc : pieces_)
+            for (int by = binY(pc.y0), by1 = binY(pc.y1); by <= by1; ++by)
+                for (int bx = binX(pc.x0), bx1 = binX(pc.x1); bx <= bx1; ++bx) binStart_[size_t(by * gw + bx) + 1]++;
+        for (size_t i = 1; i < binStart_.size(); ++i) binStart_[i] += binStart_[i - 1];
+        pieceBins_.resize(binStart_.back());
+        binFill_.assign(binStart_.begin(), binStart_.end() - 1);
+        // placed by their left edges, so each bin's pieces are in that order: a piece meets only those that follow
+        // it in its bin until one starts past it
+        byLeft_.resize(pieces_.size());
+        for (uint32_t k = 0; k < pieces_.size(); ++k) byLeft_[k] = {pieces_[k].x0, k};
+        std::sort(byLeft_.begin(), byLeft_.end(), [](const auto& u, const auto& v) { return u.first < v.first; });
+        for (const auto& [left, k] : byLeft_) {
             const Piece& pc = pieces_[k];
             for (int by = binY(pc.y0), by1 = binY(pc.y1); by <= by1; ++by)
-                for (int bx = binX(pc.x0), bx1 = binX(pc.x1); bx <= bx1; ++bx) pieceBins_.push_back(uint64_t(by * gw + bx) << 32 | k);
+                for (int bx = binX(pc.x0), bx1 = binX(pc.x1); bx <= bx1; ++bx) pieceBins_[binFill_[size_t(by * gw + bx)]++] = k;
         }
-        std::sort(pieceBins_.begin(), pieceBins_.end());
-        binStart_.assign(size_t(gw) * gh + 1, 0);
-        for (uint64_t e : pieceBins_) binStart_[size_t(e >> 32) + 1]++;
-        for (size_t i = 1; i < binStart_.size(); ++i) binStart_[i] += binStart_[i - 1];
         const Pt* P = piecePts_.data();
         Pt I[kMaxPieceVerts], T[kMaxPieceVerts];
         // Each pair of pieces once (in the bin of the top left corner of their boxes' intersection): where they
@@ -3315,66 +3356,62 @@ private:
         pairPts_.clear();
         uint32_t pairs = 0;
         {  // first the pairs whose boxes meet, which costs little: too many, and the stroke keeps the sum (below)
-            size_t boxPairs = 0;
+            boxPairs_.clear();
             const size_t most = kMaxBoxPairsPerPiece * pieces_.size() + 64;
-            for (int bin = 0; bin < gw * gh && boxPairs <= most; ++bin) {
+            for (int bin = 0; bin < gw * gh && boxPairs_.size() <= most; ++bin) {
                 const uint32_t s0 = binStart_[size_t(bin)], s1 = binStart_[size_t(bin) + 1];
-                for (uint32_t i = s0; i < s1 && boxPairs <= most; ++i) {
-                    const Piece& A = pieces_[uint32_t(pieceBins_[i])];
+                for (uint32_t i = s0; i < s1 && boxPairs_.size() <= most; ++i) {
+                    const Piece& A = pieces_[pieceBins_[i]];
                     for (uint32_t j = i + 1; j < s1; ++j) {
-                        const Piece& B = pieces_[uint32_t(pieceBins_[j])];
+                        const Piece& B = pieces_[pieceBins_[j]];
+                        if (B.x0 >= A.x1) break;
                         const float ix0 = std::max(A.x0, B.x0), iy0 = std::max(A.y0, B.y0);
-                        boxPairs += ix0 < std::min(A.x1, B.x1) && iy0 < std::min(A.y1, B.y1) && binY(iy0) * gw + binX(ix0) == bin;
+                        if (ix0 < std::min(A.x1, B.x1) && iy0 < std::min(A.y1, B.y1) && binY(iy0) * gw + binX(ix0) == bin)
+                            boxPairs_.push_back(std::minmax(pieceBins_[i], pieceBins_[j]));
                     }
                 }
             }
-            if (boxPairs > most) {
+            if (boxPairs_.size() > most) {
                 st.exactSkipped++;
                 pieces_.clear(); piecePts_.clear();
                 return;
             }
         }
-        for (int bin = 0; bin < gw * gh; ++bin) {
-            const uint32_t s0 = binStart_[size_t(bin)], s1 = binStart_[size_t(bin) + 1];
-            for (uint32_t i = s0; i < s1; ++i)
-                for (uint32_t j = i + 1; j < s1; ++j) {
-                    const Piece &A = pieces_[uint32_t(pieceBins_[i])], &B = pieces_[uint32_t(pieceBins_[j])];
-                    const float ix0 = std::max(A.x0, B.x0), iy0 = std::max(A.y0, B.y0), ix1 = std::min(A.x1, B.x1), iy1 = std::min(A.y1, B.y1);
-                    if (ix0 >= ix1 || iy0 >= iy1) continue;
-                    if (binY(iy0) * gw + binX(ix0) != bin) continue;
-                    const int ni = clipConvex(P + A.off, int(A.n), P + B.off, int(B.n), I, T);
-                    // an overlap smaller than this in all can put no pixel half a level off
-                    if (ni < 3 || !(polyArea(I, ni) > 1.f / 512)) continue;
-                    const uint32_t pair = pairs++;
-                    pairPieces_.push_back({uint32_t(pieceBins_[i]), uint32_t(pieceBins_[j])});
-                    pairPoly_.push_back({uint32_t(pairPts_.size()), uint32_t(ni)});
-                    pairPts_.insert(pairPts_.end(), I, I + ni);
-                    // A stroke that comes back over itself again and again (scribbles, strokes used as fills) has
-                    // overlaps everywhere, nearly all inside what it covers anyway: it keeps the sum.
-                    if (pairs > kMaxOverlapsPerPiece * pieces_.size() + 16) {
-                        st.exactSkipped++;
-                        pieces_.clear(); piecePts_.clear(); ovAt_.clear();
-                        return;
-                    }
-                    // its area in each pixel, from one pass of area accumulation over its box
-                    float bx0 = I[0].x, bx1 = I[0].x, by0 = I[0].y, by1 = I[0].y;
-                    for (int k = 1; k < ni; ++k) bx0 = std::min(bx0, I[k].x), bx1 = std::max(bx1, I[k].x), by0 = std::min(by0, I[k].y), by1 = std::max(by1, I[k].y);
-                    const int px0 = std::max(0, int(std::floor(bx0))), px1 = std::min(W_, int(std::ceil(bx1)));
-                    const int py0 = std::max(Y0_, int(std::floor(by0))), py1 = std::min(Y1_, int(std::ceil(by1)));
-                    if (px0 >= px1 || py0 >= py1) continue;
-                    const int lw = px1 - px0 + 2;
-                    pairAcc_.assign(size_t(lw) * size_t(py1 - py0), 0.f);
-                    for (int k = 0; k < ni; ++k) areaLine(I[k], I[(k + 1) % ni], px0, py0, py1, lw);
-                    for (int y = py0; y < py1; ++y) {
-                        float acc = 0;
-                        const float* a = &pairAcc_[size_t(y - py0) * size_t(lw)];
-                        for (int x = px0; x < px1; ++x) {
-                            acc += a[x - px0];
-                            const float ar = std::fabs(acc);
-                            if (ar > 1e-7f && ar < 1.f - 1e-6f) ovAt_.push_back({uint64_t(y - Y0_) << 32 | uint32_t(x), pair, ar});
-                        }
-                    }
+        for (const auto [pi, pj] : boxPairs_) {
+            const Piece &A = pieces_[pi], &B = pieces_[pj];
+            if (separated(P + A.off, int(A.n), P + B.off, int(B.n)) || separated(P + B.off, int(B.n), P + A.off, int(A.n))) continue;
+            const int ni = clipConvex(P + A.off, int(A.n), P + B.off, int(B.n), I, T);
+            // an overlap smaller than this in all can put no pixel half a level off
+            if (ni < 3 || !(polyArea(I, ni) > 1.f / 512)) continue;
+            const uint32_t pair = pairs++;
+            pairPieces_.push_back({pi, pj});
+            pairPoly_.push_back({uint32_t(pairPts_.size()), uint32_t(ni)});
+            pairPts_.insert(pairPts_.end(), I, I + ni);
+            // A stroke that comes back over itself again and again (scribbles, strokes used as fills) has
+            // overlaps everywhere, nearly all inside what it covers anyway: it keeps the sum.
+            if (pairs > kMaxOverlapsPerPiece * pieces_.size() + 16) {
+                st.exactSkipped++;
+                pieces_.clear(); piecePts_.clear(); ovAt_.clear();
+                return;
+            }
+            // its area in each pixel, from one pass of area accumulation over its box
+            float bx0 = I[0].x, bx1 = I[0].x, by0 = I[0].y, by1 = I[0].y;
+            for (int k = 1; k < ni; ++k) bx0 = std::min(bx0, I[k].x), bx1 = std::max(bx1, I[k].x), by0 = std::min(by0, I[k].y), by1 = std::max(by1, I[k].y);
+            const int px0 = std::max(0, int(std::floor(bx0))), px1 = std::min(W_, int(std::ceil(bx1)));
+            const int py0 = std::max(Y0_, int(std::floor(by0))), py1 = std::min(Y1_, int(std::ceil(by1)));
+            if (px0 >= px1 || py0 >= py1) continue;
+            const int lw = px1 - px0 + 2;
+            pairAcc_.assign(size_t(lw) * size_t(py1 - py0), 0.f);
+            for (int k = 0; k < ni; ++k) areaLine(I[k], I[(k + 1) % ni], px0, py0, py1, lw);
+            for (int y = py0; y < py1; ++y) {
+                float acc = 0;
+                const float* a = &pairAcc_[size_t(y - py0) * size_t(lw)];
+                for (int x = px0; x < px1; ++x) {
+                    acc += a[x - px0];
+                    const float ar = std::fabs(acc);
+                    if (ar > 1e-7f && ar < 1.f - 1e-6f) ovAt_.push_back({uint64_t(y - Y0_) << 32 | uint32_t(x), pair, ar});
                 }
+            }
         }
         if (ovAt_.empty()) { pieces_.clear(); piecePts_.clear(); return; }
         std::sort(ovAt_.begin(), ovAt_.end(), [](const OverlapAt& a, const OverlapAt& b) { return a.key != b.key ? a.key < b.key : a.pair < b.pair; });

@@ -1597,9 +1597,9 @@ else
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>",
         Strm("", "/F Do"),
     };
-    for (int k = 0; k < 30; ++k)
+    for (int k = 0; k < 70; ++k)  // past the form depth limit of 64
         objects.Add(Strm($"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {6 + k} 0 R >> >>",
-                         k == 29 ? "0 0 1 1 re f" : "/F Do"));
+                         k == 69 ? "0 0 1 1 re f" : "/F Do"));
     Check(Inspect(Build(objects)).Dropped.HasFlag(DroppedContent.FormDepth));
 }
 

@@ -1528,6 +1528,10 @@ private:
             [&] {
                 Pt s = poly_.empty() ? Pt{0, 0} : poly_.front();
                 seg = seg || !poly_.empty();  // closepath is a segment back to the start (a closed point is a dot)
+                // A subpath that already came back to its start (glyph outlines do) closes with no segment: the
+                // join there is between its last real segment and its first, not with a zero-length one.
+                if (poly_.size() > 2 && std::fabs(poly_.back().x - s.x) + std::fabs(poly_.back().y - s.y) < 1.f / 64)
+                    poly_.pop_back();
                 flush(true);
                 poly_.push_back(s);
             });
@@ -1864,6 +1868,8 @@ private:
             if (maskOut_) sampling_ = true;  // a texture's samples (see maskOut_)
             float hw = 0.5f * vpx_, thinAlpha = 1.f, phase = 0;
             bool dashed = false;
+            // The text's own caps, joins and miter limit, as for paths (bevels by default would cut every corner).
+            const StrokeStyle ss{p.cap, p.join, p.miter};
             if (isStroke) {
                 // Outlines stroked thinner than a pixel: one pixel with alpha in proportion to the width (none
                 // for width 0), as glyphs are small enough that an opaque pixel would eat their shapes.
@@ -1898,7 +1904,7 @@ private:
                 if (g.verbs.empty()) continue;
                 // within 1.5 em of the origin, or as far as the outline's box reaches
                 const float reach = std::max({std::fabs(g.bbox[0]), std::fabs(g.bbox[1]), std::fabs(g.bbox[2]), std::fabs(g.bbox[3])});
-                float r = std::max(em * 1.5f, frob * reach * 1.4143f) + hw;
+                float r = std::max(em * 1.5f, frob * reach * 1.4143f) + (isStroke ? ss.reach(hw) : hw);
                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
                 if (!isStroke) {
@@ -1912,15 +1918,26 @@ private:
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) {
-                        if (dashed) dashPoly(poly_, closed, hw, StrokeStyle{}, dashDev_, phase);
-                        else strokePoly(poly_, closed, hw);
+                        if (dashed) dashPoly(poly_, closed, hw, ss, dashDev_, phase);
+                        else strokePoly(poly_, closed, hw, ss);
                         poly_.clear();
                     };
+                    // As for paths (emitStroke): micro-segments carry no direction, and an outline that comes
+                    // back to its start closes there with no zero-length segment for the join to turn on.
                     walkRaw(
-                        g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, hw,
+                        g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, ss.reach(hw),
                         [&](Pt q) { flush(false); poly_.push_back(q); },
-                        [&](Pt q) { poly_.push_back(q); },
-                        [&] { Pt s0 = poly_.empty() ? Pt{0, 0} : poly_.front(); flush(true); poly_.push_back(s0); });
+                        [&](Pt q) {
+                            if (poly_.empty() || std::fabs(q.x - poly_.back().x) + std::fabs(q.y - poly_.back().y) >= 1.f / 64)
+                                poly_.push_back(q);
+                        },
+                        [&] {
+                            Pt s0 = poly_.empty() ? Pt{0, 0} : poly_.front();
+                            if (poly_.size() > 2 && std::fabs(poly_.back().x - s0.x) + std::fabs(poly_.back().y - s0.y) < 1.f / 64)
+                                poly_.pop_back();
+                            flush(true);
+                            poly_.push_back(s0);
+                        });
                     flush(false);
                 }
                 st.glyphsDrawn++;

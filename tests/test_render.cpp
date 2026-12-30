@@ -5329,6 +5329,42 @@ TEST_CASE("render: an embedded CMap uses another embedded CMap named by /UseCMap
     CHECK(i.px == refI.px);
 }
 
+TEST_CASE("render: a closed subpath that comes back to its start joins there as at its other corners") {
+    // A square whose last lineto returns to the start before closepath, as glyph outlines do: the corner at the
+    // start is a miter like the others, not a join with the zero-length closing segment.
+    auto page = [](const std::string& path) { return render(onePage("8 w 0 j 0 0 1 RG " + path + " S")); };
+    const Rendered plain = page("20 20 m 20 80 l 80 80 l 80 20 l h"), back = page("20 20 m 20 80 l 80 80 l 80 20 l 20 20 l h");
+    CHECK((plain.ok && back.ok));
+    CHECK(back.px == plain.px);
+}
+
+TEST_CASE("render: stroked text takes the line join and cap of the graphics state") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto page = [&](const std::string& join) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 32 /LastChar 126 "
+            "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
+        return render(onePage("0 0 1 RG 1 Tr 6 w " + join + " j BT /F1 90 Tf 10 20 Td (H) Tj ET", "/Font << /F1 5 0 R >>",
+                              "", objs));
+    };
+    auto ink = [](const Rendered& r) {
+        size_t n = 0;
+        for (uint32_t p : r.px) n += R(p) < 128;
+        return n;
+    };
+    // The square corners of an H: mitered they reach past the bevels, rounded they lie between.
+    const Rendered miter = page("0"), round = page("1"), bevel = page("2");
+    CHECK((miter.ok && round.ok && bevel.ok));
+    const size_t m = ink(miter), r = ink(round), b = ink(bevel);
+    CHECK(m > r);
+    CHECK(r > b);
+}
+
 TEST_CASE("render: stroked text follows the dash pattern") {
     const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
     CHECK(ttf.size() > 1000);

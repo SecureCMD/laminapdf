@@ -2835,6 +2835,27 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
 }
 
+TEST_CASE("render: a device colour set after a pattern paints stencil masks in that colour") {
+    // A red tiling pattern becomes the fill, then rg, g and k each set a device colour (and colour space): the
+    // stencil mask drawn next is that colour, not the pattern's. The two strokes check G, RG and K the same way.
+    const std::string pat = streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                      "/XStep 10 /YStep 10 /Resources << >>", "1 0 0 rg 0 0 10 10 re f");
+    const std::string mask = streamObj("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true "
+                                       "/BitsPerComponent 1", std::string("\x00", 1));
+    const std::string res = "/Pattern << /P 5 0 R >> /XObject << /Im0 6 0 R >>";
+    for (const char* op : {"0 0 1 rg", "0 g", "1 0 0 0 k"}) {
+        Rendered r = render(onePage(std::string("/Pattern cs /P scn ") + op + " q 100 0 0 100 0 0 cm /Im0 Do Q", res, "",
+                                    {pat, mask}));
+        CHECK(r.ok);
+        CHECK(R(r.at(50, 50)) < 40);  // blue, black or cyan: no red
+    }
+    for (const char* op : {"0 0 1 RG", "0 G", "1 0 0 0 K"}) {
+        Rendered r = render(onePage(std::string("/Pattern CS /P SCN ") + op + " 20 w 0 50 m 100 50 l S", res, "", {pat, mask}));
+        CHECK(r.ok);
+        CHECK(R(r.at(50, 50)) < 40);
+    }
+}
+
 TEST_CASE("render: a tiny pattern cell enlarged by its matrix keeps its shapes' size") {
     // A cell a hundredth of a unit wide, enlarged 3000 times by the pattern matrix: a black square 0.002 to 0.008
     // in each 0.01 cell is 18 px wide from px 6, every 30 px, as the same cell drawn 30 units wide gives.

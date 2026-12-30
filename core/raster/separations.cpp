@@ -89,14 +89,23 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
         fn(0, std::min(count, piece));
         for (auto& t : ts) t.join();
     };
-    // Every byte is written before it is read: no initial fill.
-    std::unique_ptr<uint8_t[]> ink(new uint8_t[planes * n]);
+    // Every byte is written before it is read: no initial fill. When cyan, magenta and yellow are drawn together,
+    // the four process inks are read from the rasters themselves (that pass and black's); only spots are copied
+    // out, and they are drawn first, while the shared buffer is free.
+    const bool fused = s.cmyOnce && planes >= 4;
+    const size_t copied = fused ? planes - 4 : planes;
+    std::unique_ptr<uint8_t[]> ink(copied ? new uint8_t[copied * n] : nullptr);
     std::unique_ptr<uint32_t[]> buf(new uint32_t[n]);
+    std::unique_ptr<uint32_t[]> black(fused ? new uint32_t[n] : nullptr);
     RasterOptions ro = opt;
     ro.stride = w;
     ro.recolor = nullptr;
-    for (size_t p = 0; p < planes; ++p) {
-        uint32_t* const b = buf.get();
+    std::vector<size_t> order;
+    for (size_t p = fused ? 4 : 0; p < planes; ++p) order.push_back(p);
+    if (fused)
+        for (size_t p = 0; p < 4; ++p) order.push_back(p);
+    for (size_t p : order) {
+        uint32_t* const b = fused && p == 3 ? black.get() : buf.get();
         RasterStats ps;
         if (!(s.cmyOnce && (p == 1 || p == 2))) {  // else: the inks drawn with plane 0, still in buf
             parallel(n, 1 << 18, [b](size_t i0, size_t i1) { std::fill(b + i0, b + i1, 0xffffffffu); });  // no ink
@@ -113,12 +122,16 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
             if (st) st->cancelled = true;
             return;
         }
-        uint8_t* const to = ink.get() + p * n;
+        if (fused && p < 4) continue;  // read in place below
+        uint8_t* const to = ink.get() + (fused ? p - 4 : p) * n;
         const int shift = p < 3 ? int(8 * p) : 0;  // cyan, magenta and yellow are drawn together, as RGB
         parallel(n, 1 << 18, [to, b, shift](size_t i0, size_t i1) {
             for (size_t i = i0; i < i1; ++i) to[i] = uint8_t(255 - (b[i] >> shift & 0xff));
         });
     }
+    const uint32_t* const cmy = buf.get();
+    const uint32_t* const kb = black.get();
+    const size_t spot0 = fused ? 0 : 4;  // first spot's copy
     const int stride = opt.stride > 0 ? opt.stride : w;
     // Inks to the page colour, rows split across threads; runs of one ink combination (most of a page) convert
     // once.
@@ -129,9 +142,15 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
             for (int x = 0; x < w; ++x) {
                 const size_t i = size_t(y) * size_t(w) + size_t(x);
                 uint32_t c[4];
-                for (int k = 0; k < 4; ++k) c[k] = ink[size_t(k) * n + i];
+                if (fused) {
+                    const uint32_t v = cmy[i];
+                    for (int k = 0; k < 3; ++k) c[k] = 255 - (v >> (8 * k) & 0xff);
+                    c[3] = 255 - (kb[i] & 0xff);
+                } else {
+                    for (int k = 0; k < 4; ++k) c[k] = ink[size_t(k) * n + i];
+                }
                 for (size_t sp = 4; sp < planes; ++sp) {
-                    const uint32_t t = ink[sp * n + i];
+                    const uint32_t t = ink[(sp - 4 + spot0) * n + i];
                     if (!t) continue;
                     const uint8_t* e = s.spotCmyk[sp - 4].data() + size_t(t) * 4;
                     for (int k = 0; k < 4; ++k) c[k] = 255 - ((255 - c[k]) * (255 - e[k]) + 127) / 255;  // inks add up

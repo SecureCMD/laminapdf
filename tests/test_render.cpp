@@ -5715,6 +5715,37 @@ TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without
     CHECK((job.r.pd.dropped & kDropFormDepth) != 0);
     CHECK(job.r.at(5, 5) == 0xff0000ffu);  // the page is still drawn
 }
+
+TEST_CASE("render: sixty-four nested forms are drawn whole on a 512 KB thread") {
+    // The depth limit, not the stack guard, decides: a level of nesting takes little enough stack for the guard's
+    // budget to hold all of them.
+    for (const char* group : {"", "/Group << /S /Transparency /I true >>"}) {
+        struct Job {
+            std::string pdf;
+            Rendered r;
+        } job{nestedForms(64, group), {}};
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        CHECK(pthread_attr_setstacksize(&at, 512 * 1024) == 0);
+        pthread_t th;
+        auto body = [](void* p) -> void* {
+            Job& j = *static_cast<Job*>(p);
+            RenderSetup rs;
+            rs.threads = 1;
+            j.r = render(j.pdf, rs);
+            return nullptr;
+        };
+        const bool started = pthread_create(&th, &at, body, &job) == 0;
+        CHECK(started);
+        if (started) pthread_join(th, nullptr);
+        pthread_attr_destroy(&at);
+        if (!started) return;
+        CHECK(job.r.ok);
+        CHECK(job.r.pd.dropped == 0);
+        CHECK(job.r.at(50, 50) == 0xffff0000u);  // the innermost form's blue
+        CHECK(job.r.at(5, 5) == 0xff0000ffu);
+    }
+}
 #endif
 
 TEST_CASE("render: a band's pixels do not depend on the bands drawn before it") {

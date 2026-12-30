@@ -4902,16 +4902,17 @@ TEST_CASE("render: an embedded encoding CMap written with bfchar or bfrange maps
     CHECK(far.px == none.px);
 }
 
-TEST_CASE("render: a pattern drawn in itself through a matrix that enlarges it ends") {
-    // Each level's copies are larger than the last, so they are drawn copy by copy and never shrink to an average
-    // colour: the copies are bounded, the rest dropped and reported. The red squares of the outer level are drawn.
+TEST_CASE("render: a pattern drawn in itself through a matrix that enlarges it is cut at its first re-entry") {
+    // Its cell fills with the pattern itself, each level larger than the last: the use within the cell is cut, as
+    // if the cell had no such pattern, so nothing is nested and nothing dropped. The red squares of the outer level
+    // are drawn.
     const std::string pat = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 20 "
                             "/YStep 20 /Resources 6 0 R /Matrix [1.4 1 -5 0.7 0 0]";
     Rendered r = render(onePage("/Pattern cs /P1 scn 0 0 100 100 re f", "/Pattern << /P1 5 0 R >>", "",
                                 {streamObj(pat, "1 0 0 rg 0 0 10 10 re f /Pattern cs /P1 scn 0 0 100 100 re f"),
                                  "<< /Pattern << /P1 5 0 R >> >>"}));
     CHECK(r.ok);
-    CHECK((r.st.dropped & kDropPatternDepth) != 0);
+    CHECK((r.st.dropped & kDropPatternDepth) == 0);
     size_t red = 0;
     for (uint32_t p : r.px) red += R(p) > 200 && G(p) < 60;
     CHECK(red > 0);
@@ -6570,5 +6571,46 @@ TEST_CASE("render: contents through ASCII filters before Flate are inflated in p
                                        {"[/ASCII85Decode /FlateDecode]", a85}}) {
         Rendered r = render(page(filter, data));
         CHECK_MSG(r.ok && r.px == flate.px, filter);
+    }
+}
+
+TEST_CASE("render: a tiling pattern drawn within its own cell is cut there, under any matrix") {
+    // The cell fills with the pattern itself: through its own resources, or the page's when it has none. Each
+    // copy is cut at the first re-entry, as if the cell had no such pattern, under a matrix that enlarges the
+    // cell (a cycle not cut would draw it ever larger) and under the identity.
+    const std::string cell = "1 0 0 RG 1 4.75 m 1 6.8 2.7 8.5 4.75 8.5 c 6.8 8.5 8.5 6.8 8.5 4.75 c S "
+                             "/Pattern cs /P1 scn 10 10 m 90 10 l 50 90 l b";
+    for (const char* matrix : {"[7.4 1 0.5 0.7 0 0]", "[1 0 0 1 0 0]"}) {
+        auto pageWith = [&](const std::string& resources) {
+            return onePage("1 1 0 rg 25 25 175 150 re f /Pattern cs /P1 scn 20 20 m 200 20 l 110 200 l b",
+                           "/Pattern << /P1 5 0 R >>", "",
+                           {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] "
+                                      "/XStep 20 /YStep 20 /Matrix " + std::string(matrix) + " " + resources,
+                                      cell)});
+        };
+        RenderSetup rs;
+        rs.width = 225;
+        Rendered none = render(pageWith("/Resources << >>"), rs);
+        Rendered own = render(pageWith("/Resources << /Pattern << /P1 5 0 R >> >>"), rs);
+        Rendered inherited = render(pageWith(""), rs);
+        CHECK(none.ok);
+        CHECK_MSG(own.ok && own.px == none.px, matrix);
+        CHECK_MSG(inherited.ok && inherited.px == none.px, matrix);
+        // Through another pattern: P1's cell fills with P2, whose cell fills with P1. P1 is cut within P2's cell,
+        // which then draws as P2 with no P1 in its resources.
+        auto pair = [&](const std::string& p2res) {
+            return onePage("1 1 0 rg 25 25 175 150 re f /Pattern cs /P1 scn 20 20 m 200 20 l 110 200 l b",
+                           "/Pattern << /P1 5 0 R >>", "",
+                           {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] "
+                                      "/XStep 20 /YStep 20 /Matrix " + std::string(matrix) +
+                                      " /Resources << /Pattern << /P1 6 0 R >> >>", cell),
+                            streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] "
+                                      "/XStep 20 /YStep 20 /Matrix " + std::string(matrix) + " " + p2res, cell)});
+        };
+        Rendered cycle = render(pair("/Resources << /Pattern << /P1 5 0 R >> >>"), rs);
+        Rendered ends = render(pair("/Resources << >>"), rs);
+        CHECK(ends.ok);
+        CHECK_MSG(cycle.ok && cycle.px == ends.px, matrix);
+        CHECK((cycle.st.dropped & kDropPatternDepth) == 0);
     }
 }

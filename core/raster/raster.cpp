@@ -3238,10 +3238,16 @@ private:
             float* f = &acc_[size_t(r) * S_];
             double S = 0;
             float s = 0;
+            // A cell given a step is marked: the sweep reads only marked blocks and clears what it reads, so a
+            // step in a block nothing else marked (what is left of cancelled windings) would stay in the
+            // accumulator for whichever band next draws on this row, which depends on how threads take bands.
             for (int x = 0; x < S_; ++x) {
                 S += v[size_t(x)];
                 const float step = float(S) - s;
-                f[x] += step;
+                if (step != 0.f) {
+                    f[x] += step;
+                    mark(r, x, x);
+                }
                 s += step;
             }
             v.clear();

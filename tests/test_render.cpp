@@ -5569,3 +5569,35 @@ TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without
     CHECK(job.r.at(5, 5) == 0xff0000ffu);  // the page is still drawn
 }
 #endif
+
+TEST_CASE("render: a band's pixels do not depend on the bands drawn before it") {
+    // At 10 px per unit, in bands of 16 rows. The bands above hold rows of more than two thousand edges that
+    // cancel out (summed in doubles, then put back in floats) just left of a 16-px block; the last band, drawn
+    // after them by the same thread, has thousands of pixels partly covered on the same rows. They must be
+    // what they are without the others.
+    std::string deep;
+    for (int i = 0; i < 1500; ++i) {
+        char b[160];
+        const double l = 10.37 + i * 0.01313, r = 46.205 + (i % 11) * 0.0077;  // right edges in px 462
+        snprintf(b, sizeof b, "%.5f 10 m %.5f 10 l %.5f 100 l %.5f 100 l h ", l, r, r, l + 0.291);
+        deep += b;
+    }
+    std::string ramps = "0 g ";  // in each row of the last band, a ramp of coverage from 5 % to 95 %
+    for (int r = 992; r < 1000; ++r) {
+        const double y = 100 - r * 0.1;  // the row's top
+        char b[160];
+        snprintf(b, sizeof b, "46.4 %.3f m 99 %.3f l 99 %.3f l 46.4 %.3f l h ", y - 0.1, y - 0.1, y - 0.005, y - 0.095);
+        ramps += b;
+    }
+    ramps += "f";
+    RenderSetup rs;
+    rs.width = 1000;
+    rs.threads = 1;
+    rs.bandH = 16;
+    const Rendered both = render(onePage("0 g " + deep + "f " + ramps), rs), alone = render(onePage(ramps), rs);
+    CHECK((both.ok && alone.ok));
+    int diff = 0;
+    for (int y = 992; y < 1000; ++y)
+        for (int x = 0; x < 1000; ++x) diff += both.at(x, y) != alone.at(x, y);
+    CHECK(diff == 0);
+}

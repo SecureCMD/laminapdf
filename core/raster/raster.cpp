@@ -3793,6 +3793,40 @@ private:
 #else
         const double cellSamples = cellPx * filterSS_;
 #endif
+        // A cell small one way only (very low and wide, or narrow and tall) still shows its period the other way:
+        // averaged across its small side alone, a tile one pixel deep, whose marks stay where they are.
+        const bool upright = std::fabs(dev.b) <= 1e-6 * kx && std::fabs(dev.c) <= 1e-6 * ky;
+        if (!avgMode_ && cellSamples < kAverageBelow && upright && tileSS_ == 1 &&
+            std::max(ax * kx, ay * ky) * filterSS_ >= kAverageBelow) {
+            const bool lowCell = ay * ky < ax * kx;  // averaged over its height (else over its width)
+            const double c = std::round(lowCell ? ax * kx : ay * ky);
+            const int n = int(std::clamp(std::ceil(64.0 / c), 1.0, 256.0)), len = int(n * c);
+            if (lowCell) t.spanX = float(ax * n), t.spanY = float(ay), t.tw = len, t.th = kAverageSide;
+            else t.spanX = float(ax), t.spanY = float(ay * n), t.tw = kAverageSide, t.th = len;
+            if (!nestedRoom(int64_t(t.tw) * t.th)) {
+                t.tw = t.th = 0;
+                return nullptr;
+            }
+            paintCells(S, t, /*average=*/true);
+            std::vector<uint32_t> line(static_cast<size_t>(len));
+            for (int i = 0; i < len; ++i) {  // premultiplied mean across the small side, then straight
+                uint32_t ch[4] = {0, 0, 0, 0};
+                for (int j = 0; j < kAverageSide; ++j) {
+                    const uint32_t q = lowCell ? t.px[size_t(j) * t.tw + i] : t.px[size_t(i) * t.tw + j];
+                    for (int k = 0; k < 4; ++k) ch[k] += (q >> (8 * k)) & 0xff;
+                }
+                uint32_t a = (ch[3] + kAverageSide / 2) / kAverageSide, o = a << 24;
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t v = (ch[k] + kAverageSide / 2) / kAverageSide;
+                    o |= (a ? std::min(255u, (v * 255u + a / 2) / a) : 0u) << (8 * k);
+                }
+                line[size_t(i)] = o;
+            }
+            t.px = std::move(line);
+            if (lowCell) t.th = 1;
+            else t.tw = 1;
+            return &t;
+        }
         if (avgMode_ || cellSamples < kAverageBelow) {
             t.tw = t.th = 1;
             t.spanX = float(ax); t.spanY = float(ay);

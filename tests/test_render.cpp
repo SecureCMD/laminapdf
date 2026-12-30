@@ -273,6 +273,44 @@ TEST_CASE("render: shapes meeting edge to edge leave no seam") {
     CHECK(near(t.at(10, 50), R(t.at(40, 50)), R(t.at(40, 50)), R(t.at(40, 50)), 2));
 }
 
+TEST_CASE("render: a form drawn again just as before is drawn once, not under a soft mask") {
+    auto instances = [](const Rendered& r) {
+        int k = 0;
+        for (const DL& d : r.pd.dls)
+            for (const Cmd& c : d.cmds) k += c.op == Op::Instance;
+        return k;
+    };
+    // Six levels of forms, each drawing the next ten times, down to a triangle: one instance per level, and the
+    // page's own.
+    std::vector<std::string> objs;
+    for (int i = 0; i < 6; ++i) {
+        const std::string next = std::to_string(6 + i);
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /A " + next +
+                                     " 0 R >> >>",
+                                 "/A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do"));
+    }
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 0.6 rg 10.3 20.7 m 90.2 30.1 l 50.5 90.9 l h f"));
+    Rendered nested = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", objs));
+    CHECK(nested.ok);
+    CHECK(instances(nested) == 7);
+    CHECK((B(nested.at(50, 50)) > 100 && R(nested.at(50, 50)) < 60));
+    // One form drawn twice comes out as drawn once; under a soft mask that lets half through, twice is darker
+    // and both are kept.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+                                       "0 0 0.6 rg 10.3 20.7 m 90.2 30.1 l 50.5 90.9 l h f");
+    const std::string mask = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 100 100 re f");
+    const std::string res = "/XObject << /F 5 0 R >> /ExtGState << /M << /SMask << /S /Luminosity /G 6 0 R >> >> >>";
+    Rendered once = render(onePage("/F Do", res, "", {form, mask})), twice = render(onePage("/F Do /F Do", res, "", {form, mask}));
+    CHECK(once.ok);
+    CHECK(twice.ok);
+    CHECK(once.px == twice.px);
+    Rendered mOnce = render(onePage("/M gs /F Do", res, "", {form, mask}));
+    Rendered mTwice = render(onePage("/M gs /F Do /F Do", res, "", {form, mask}));
+    CHECK(instances(mTwice) == 2);
+    CHECK(R(mTwice.at(50, 50)) + 20 < R(mOnce.at(50, 50)));
+}
+
 TEST_CASE("render: a shape drawn twice over itself is drawn once") {
     RenderSetup plain;
     plain.sharedEdges = false;

@@ -2591,7 +2591,9 @@ private:
                 g0.clipLevel = 0;
                 g0.smaskDepth = 0;
                 g0.ocgBase = 0;  // the Instance command carries the enclosing group
+                knockoutDepth_ += group && gi.knockout;
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
+                knockoutDepth_ -= group && gi.knockout;
                 formCache_.emplace(ck, sub);
             }
             DL& dl = out_.dls[c.dl];
@@ -2604,8 +2606,10 @@ private:
             if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
-            dl.cmds.push_back(cmd);
-            out_.st.instances++;
+            if (!repeatsLast(c, dl, cmd)) {
+                dl.cmds.push_back(cmd);
+                out_.st.instances++;
+            }
         } else {
             GState g0 = c.gs;
             g0.ctm = fm.mul(c.gs.ctm);
@@ -2617,6 +2621,44 @@ private:
             (void)before;
         }
         activeForms_.pop_back();
+    }
+
+    // A form drawn again just as the instance before it, with nothing in between (same list, matrix, optional
+    // content, clip and frame): what it draws is opaque and in Normal blend, so a second pass changes nothing but
+    // the edges it darkens, and it is drawn once, as a shape over itself is. Not under a soft mask or in a
+    // knockout group, where drawing again does change the result, nor for a transparency group. Repeats nested
+    // this way (forms that each draw the next ten times) then cost one pass per level, not ten to the power.
+    int knockoutDepth_ = 0;
+    std::vector<int8_t> opaqueDL_;  // per DL: 0 not known, 1 opaque, -1 not, 2 being looked at
+    bool opaqueDL(uint32_t i) {
+        if (opaqueDL_.size() < out_.dls.size()) opaqueDL_.resize(out_.dls.size(), 0);
+        if (opaqueDL_[i]) return opaqueDL_[i] == 1;
+        opaqueDL_[i] = 2;
+        bool ok = true;
+        for (const Cmd& k : out_.dls[i].cmds) {
+            if (k.op == Op::Path || k.op == Op::Glyphs) {
+                const Paint& p = out_.paints[k.paint];
+                const bool fill = k.op == Op::Glyphs || (k.flags & kFill), stroke = k.op == Op::Path && (k.flags & kStroke);
+                ok = p.blend == kBlendNormal && !(k.flags & kPatternFill) && p.fillShade == 0 &&
+                     p.strokeShade == 0 && (!fill || (p.fill >> 24) == 255) && (!stroke || (p.stroke >> 24) == 255);
+            } else if (k.op == Op::ClipPush) {
+                ok = !(k.flags & kSoftMask);
+            } else if (k.op == Op::Instance) {
+                ok = !(k.flags & kGroup) && k.b < out_.dls.size() && opaqueDL_.size() > k.b && opaqueDL_[k.b] != 2 &&
+                     opaqueDL(k.b);
+            } else {
+                ok = k.op == Op::ClipPop;  // images and shadings: not looked into
+            }
+            if (!ok) break;
+        }
+        opaqueDL_[i] = ok ? 1 : -1;
+        return ok;
+    }
+    bool repeatsLast(const Ctx& c, const DL& dl, const Cmd& cmd) {
+        if (dl.cmds.empty() || cmd.flags != 0 || c.gs.smaskDepth > 0 || knockoutDepth_ > 0) return false;
+        const Cmd& l = dl.cmds.back();
+        return l.op == Op::Instance && l.flags == 0 && l.ocg == cmd.ocg && l.paint == cmd.paint && l.a == cmd.a &&
+               l.b == cmd.b && std::equal(l.bb, l.bb + 4, cmd.bb) && opaqueDL(cmd.b);
     }
 
     void runForm(const Stream* s, const Dict* res, uint32_t dl, const GState& g0, int depth, const double* bb,

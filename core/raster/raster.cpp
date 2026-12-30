@@ -1859,13 +1859,30 @@ private:
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
             if (maskOut_) sampling_ = true;  // a texture's samples (see maskOut_)
-            float hw = 0.5f * vpx_, thinAlpha = 1.f;
+            float hw = 0.5f * vpx_, thinAlpha = 1.f, phase = 0;
+            bool dashed = false;
             if (isStroke) {
                 // Outlines stroked thinner than a pixel: one pixel with alpha in proportion to the width (none
                 // for width 0), as glyphs are small enough that an opaque pixel would eat their shapes.
                 float wdev = p.width * float(M.scale());
                 if (wdev >= vpx_) hw = wdev * 0.5f;
                 else thinAlpha = std::max(wdev, 0.f) / vpx_;
+                // Dashed outlines: dashes generated in device space as for paths; a period under 2 px is drawn
+                // solid at the dashes' coverage.
+                if (p.dash && p.dash <= pd_.dashes.size()) {
+                    const DashPattern& dp = pd_.dashes[p.dash - 1];
+                    const float sc = float(M.scale());
+                    float period = 0;
+                    for (float l : dp.len) period += l;
+                    if (period * sc >= 2.f * vpx_ * (1.f - 1e-4f)) {
+                        dashDev_.resize(dp.len.size());
+                        for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
+                        dashed = true;
+                        phase = dp.phase * sc;
+                    } else if (period > 0) {
+                        thinAlpha *= dashCoverage(dp.len, period, p.width, p.cap);
+                    }
+                }
                 if (thinAlpha <= 0.f) {
                     sampling_ = combining_ = false;
                     return;
@@ -1891,7 +1908,11 @@ private:
                         emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, inside, chords);
                 } else {
                     poly_.clear();
-                    auto flush = [&](bool closed) { strokePoly(poly_, closed, hw); poly_.clear(); };
+                    auto flush = [&](bool closed) {
+                        if (dashed) dashPoly(poly_, closed, hw, StrokeStyle{}, dashDev_, phase);
+                        else strokePoly(poly_, closed, hw);
+                        poly_.clear();
+                    };
                     walkRaw(
                         g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, hw,
                         [&](Pt q) { flush(false); poly_.push_back(q); },

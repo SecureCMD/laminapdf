@@ -5782,3 +5782,35 @@ TEST_CASE("render: a pattern in a knockout group knocks out by its cell's shape,
             CHECK(std::abs(int(G(over)) - 128) <= 2);
         }
 }
+
+TEST_CASE("render: a disc made of many short arcs covers its area") {
+    // Outlines made of many short curves, as glyphs are: each curve flattens to a few chords, and the two at its
+    // ends count as much as the inner ones. A disc of 16 arcs (each within 1e-6 of the circle) must leave the
+    // circle's area, as one of four arcs does.
+    auto disc = [](double cx, double cy, double r, int arcs) {
+        const double pi = 3.14159265358979, th = 2 * pi / arcs, k = 4.0 / 3.0 * std::tan(th / 4) * r;
+        std::string s;
+        char b[256];
+        snprintf(b, sizeof b, "%.5f %.5f m ", cx + r, cy);
+        s += b;
+        for (int i = 0; i < arcs; ++i) {
+            const double a0 = i * th, a1 = a0 + th;
+            snprintf(b, sizeof b, "%.5f %.5f %.5f %.5f %.5f %.5f c ", cx + r * std::cos(a0) - k * std::sin(a0),
+                     cy + r * std::sin(a0) + k * std::cos(a0), cx + r * std::cos(a1) + k * std::sin(a1),
+                     cy + r * std::sin(a1) - k * std::cos(a1), cx + r * std::cos(a1), cy + r * std::sin(a1));
+            s += b;
+        }
+        return s + "h ";
+    };
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (uint32_t p : r.px) s += (255 - R(p)) / 255.0;
+        return s;
+    };
+    const double pi = 3.14159265358979;
+    for (double r : {40.0, 12.0}) {
+        const Rendered img = render(onePage("0 g " + disc(50.3, 49.6, r, 16) + "f"));
+        CHECK(img.ok);
+        CHECK(std::fabs(ink(img) / (pi * r * r) - 1) < 0.0005);
+    }
+}

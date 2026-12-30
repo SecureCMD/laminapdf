@@ -785,10 +785,12 @@ private:
         int n = std::clamp(iceil(std::sqrt(0.75f * dd / tol_)), 1, 512);
         float dt = 1.f / n;
         // Chords through points of the curve all lie on its inner side: every convex outline would lose about
-        // two thirds of the chords' sagitta along its length (1 % of a 25 px disc at 0.25 px). Each inner vertex
-        // goes out by B''(t) dt^2 / 12, two thirds of the sagitta there: the polygon keeps the curve's area to
-        // fourth order, and strays from it less (2/3 of the sagitta instead of all of it).
-        const float k = 0.5f * dt * dt;
+        // two thirds of the chords' sagitta along its length (1 % of a 25 px disc at 0.25 px). Each of the n chords
+        // leaves out B''(t) dt^3 / 12 of area, and an inner vertex moved out by h adds h dt: the n - 1 inner vertices
+        // go out by n / (n - 1) times B''(t) dt^2 / 12, and the polygon keeps the curve's area, its ends included
+        // (the end points stay on the curve). Outlines made of many short curves of a few chords each, as glyphs
+        // are, would otherwise keep the loss of the two end chords of every curve.
+        const float k = n > 1 ? 0.5f * dt * dt * float(n) / float(n - 1) : 0.f;
         for (int i = 1; i < n; ++i) {
             float t = i * dt, u = 1 - t;
             float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;

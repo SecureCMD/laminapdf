@@ -5032,3 +5032,33 @@ TEST_CASE("render: a pattern cell small one way only keeps its marks the other w
             }
         }
 }
+
+TEST_CASE("render: a mesh in a single tint interpolates the tint, then converts it") {
+    // Two triangles over the page, tint 0 on the left and 1 on the right, in a Separation whose tint transform
+    // is red under .2, blue over .8 and green between: the middle of the page is green. Converting each vertex
+    // first and then interpolating would give a mix of red and blue there.
+    std::string v;
+    auto put16 = [&](int x) { v += char(x >> 8), v += char(x & 0xff); };
+    for (auto [x, y] : {std::pair{0, 0}, {65535, 0}, {0, 65535}, {65535, 0}, {0, 65535}, {65535, 65535}}) {
+        v += char(0);
+        put16(x), put16(y);
+        v += char(x ? 255 : 0);
+    }
+    const std::string fn = "{ dup .2 lt { pop 1 0 0 } { .8 gt { 0 0 1 } { 0 1 0 } ifelse } ifelse }";
+    const std::string pdf = onePage(
+        "/M sh", "/Shading << /M 5 0 R >>", "",
+        {streamObj("/ShadingType 4 /ColorSpace [/Separation /T /DeviceRGB 6 0 R] /BitsPerCoordinate 16 /BitsPerComponent 8 "
+                   "/BitsPerFlag 8 /Decode [0 100 0 100 0 1]", v),
+         streamObj("/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]", fn)});
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        if (!r.ok) continue;
+        const uint32_t p = r.at(50, 50);
+        CHECK((p & 0xff) < 8);
+        CHECK(((p >> 8) & 0xff) > 247);
+        CHECK(((p >> 16) & 0xff) < 8);
+    }
+}

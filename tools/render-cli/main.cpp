@@ -246,6 +246,7 @@ static int run(int argc, char** argv) {
         printf("exact overlap cells: %llu with one pair; several pairs: %llu with 3 pieces, %llu with 4, %llu with 5, %llu with more\n",
                (unsigned long long)st.exactCells[0], (unsigned long long)st.exactCells[1], (unsigned long long)st.exactCells[2],
                (unsigned long long)st.exactCells[3], (unsigned long long)st.exactCells[4]);
+    if (ropt.exactOverlaps) printf("exact overlaps: %llu strokes kept the sum\n", (unsigned long long)st.exactSkipped);
     if (const uint32_t dropped = pd.dropped | st.dropped)
         fprintf(stderr, "warning: content left out at engine limits: %s\n", droppedNames(dropped).c_str());
     if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }

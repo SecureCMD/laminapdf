@@ -6445,6 +6445,25 @@ TEST_CASE("render: exact overlaps give crossing strokes the area of their union"
     }
 }
 
+TEST_CASE("render: exact overlaps do not depend on where on the page a stroke lies") {
+    // Thin curves crossing each other and themselves: pixels where several pairs of their pieces overlap, three,
+    // four, five pieces or more. Drawn near the top left corner and 800 px further right and down, where page
+    // coordinates are near a thousand.
+    const std::string curves = "0 G 0.3 w 1 5 m 1 9.5 9 0.5 9 5 c 9 9.5 1 0.5 1 5 c 1 2 m 9 9 9 1 1 8 c S";
+    for (bool thinFull : {true, false}) {
+        RenderSetup on;
+        on.width = 1000;
+        on.thinFull = thinFull;
+        on.exactOverlaps = true;
+        const Rendered a = render(onePage("q 1 0 0 1 0 80 cm " + curves + " Q"), on);
+        const Rendered b = render(onePage("q 1 0 0 1 80 0 cm " + curves + " Q"), on);
+        int worst = 0;
+        for (int y = 100; y < 200; ++y)
+            for (int x = 0; x < 100; ++x) worst = std::max(worst, std::abs(int(R(a.at(x, y))) - int(R(b.at(x + 800, y + 800)))));
+        CHECK_MSG(worst <= 2, "largest difference " + std::to_string(worst) + " levels");
+    }
+}
+
 TEST_CASE("render: exact overlaps leave strokes without overlapping pieces as they are") {
     // collinear segments share only the edges between them; separate strokes are separate paths
     for (const char* x : {"0 G 6 w 10 50.3 m 30 50.3 l 50 50.3 l 70 50.3 l 90 50.3 l S",

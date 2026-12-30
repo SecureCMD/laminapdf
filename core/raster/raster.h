@@ -90,6 +90,7 @@ struct RasterStats {
     // of pieces; then several pairs, by the number of pieces partly covering the pixel: 3, 4, 5, more (the last
     // measured on sample lines, the others exact)
     uint64_t exactCells[5] = {};
+    uint64_t exactSkipped = 0;  // strokes (per band) with too many overlaps to resolve: they keep the sum
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)
     bool cancelled = false;

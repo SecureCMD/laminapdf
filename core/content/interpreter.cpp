@@ -282,7 +282,7 @@ std::string droppedNames(uint32_t dropped) {
 }
 
 uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
-    if (depth > 32 || dl >= dls.size()) return 0;
+    if (depth > 64 || dl >= dls.size()) return 0;  // as deep as forms nest
     uint64_t n = 0;
     const DL& d = dls[dl];
     for (const Cmd& c : d.cmds) {
@@ -782,6 +782,9 @@ public:
     // .NET threads): 1 MB is ample, 512 KB enough.
     const char* stackTop_ = nullptr;
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64, as PDFium). The stack guard
+    // above cuts sooner when the frames on the way are larger.
+    static constexpr int kMaxDepth = 64;
     bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > kStackBudget; }  // grows down
 private:
     ImageStore* images_ = nullptr;
@@ -2324,7 +2327,7 @@ private:
     void type3Glyph(Ctx& c, const Obj& proc, const FontInfo::Type3& t, const Mat& trm) {
         Obj so = doc_.resolve(proc);
         if (so.t != ObjType::Strm) return;
-        if (c.depth > 24) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2505,7 +2508,7 @@ private:
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
-        if (c.depth > 24) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -4675,7 +4678,7 @@ private:
         uint64_t key = go->t == ObjType::Ref ? go->ref.num : 0;
         Obj gs = doc_.resolve(*go);
         if (gs.t != ObjType::Strm) return;
-        if (c.depth > 20) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropMaskDepth;
             return;
         }

@@ -689,7 +689,7 @@ private:
                 pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             case Op::Instance: {
-                if (depth > 16 || c.b >= pd_.dls.size()) return;
+                if (depth > kListDepth || c.b >= pd_.dls.size()) return;
                 if (test && validBox(d.box(c))) {
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;
@@ -4848,6 +4848,8 @@ private:
         int pendingFrom;
     };
     static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
+    // Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
+    static constexpr int kListDepth = 64;
 
     // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
@@ -5149,7 +5151,7 @@ private:
         if (dl >= memo.size()) return 0;
         if (memo[dl] >= 0) return memo[dl];
         memo[dl] = 0;  // cycles
-        if (depth > 16) return 0;
+        if (depth > kListDepth) return 0;
         bool paint = false, forms = false, ok = true;
         for (const Cmd& c : pd_.dls[dl].cmds) {
             switch (c.op) {
@@ -5472,7 +5474,7 @@ private:
                 if (ptMasks_.size() > masks0) ptMasks_.pop_back();
                 continue;
             }
-            if (c.op != Op::Instance || pd_.hidden(c, opt_.ocgHidden) || depth > 16) continue;
+            if (c.op != Op::Instance || pd_.hidden(c, opt_.ocgHidden) || depth > kListDepth) continue;
             int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
             if (validBox(d.box(c))) {
                 const DevBox b = xfBox(M, d.box(c));
@@ -5692,7 +5694,7 @@ private:
     // command of a form that only paints, or what its own content costs (forms that place forms, and copies of
     // groups too large for a texture, evaluated at the points themselves).
     double pointUnits(uint32_t dl, double s, int depth = 0) {
-        if (dl >= pd_.dls.size() || depth > 16 || !(s > 0) || !std::isfinite(s)) return 0;
+        if (dl >= pd_.dls.size() || depth > kListDepth || !(s > 0) || !std::isfinite(s)) return 0;
         auto& memo = cacheOwner().ptUnits_;
         const uint64_t key = uint64_t(dl) << 32 | uint32_t(int32_t(std::lround(std::log2(s) * 4)));
         if (auto it = memo.find(key); it != memo.end()) return it->second;
@@ -5803,7 +5805,7 @@ private:
                     cand.push_back(Cand{work, c.b, M2, f, clips.back(), false});
                     continue;
                 }
-                if (depth >= 16) continue;
+                if (depth >= kListDepth) continue;
                 float box[4];
                 const double scale = M2.scale() / f;  // device px per form unit
                 if (reused(c.b) && contentBox(c.b, box) && box[2] > box[0] && box[3] > box[1] && scale > 0) {
@@ -5917,7 +5919,7 @@ private:
             const DL& d = pd_.dls[dl];
             for (const Cmd& c : d.cmds) {
                 if (cut) return;
-                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden) || depth > 16) continue;
+                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden) || depth > kListDepth) continue;
                 const Mat M2 = d.mats[c.a].mul(M);
                 const GroupInfo* gi = groupOf(c);
                 if (!gi) {
@@ -6363,7 +6365,7 @@ private:
     // x0 > x1; everywhere when one of them has none). Kept per list.
     const std::array<float, 4>& inkOf(uint32_t dl, int depth) {
         static constexpr std::array<float, 4> kAll{-1e30f, -1e30f, 1e30f, 1e30f};
-        if (dl >= pd_.dls.size() || depth > 16) return kAll;
+        if (dl >= pd_.dls.size() || depth > kListDepth) return kAll;
         if (inkMemo_.size() < pd_.dls.size()) inkMemo_.resize(pd_.dls.size());
         auto& m = inkMemo_[dl];
         if (m.first) return m.second;

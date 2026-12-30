@@ -2095,11 +2095,11 @@ TEST_CASE("render: shadings use the blend mode of the graphics state") {
 }
 
 TEST_CASE("render: content left out at a limit is reported") {
-    // A form that draws itself 30 levels deep (through distinct objects, so not a cycle) passes the form depth.
+    // A form that draws itself 70 levels deep (through distinct objects, so not a cycle) passes the form depth.
     std::vector<std::string> forms;
-    for (int k = 0; k < 30; ++k)
+    for (int k = 0; k < 70; ++k)
         forms.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F "
-                                  + std::to_string(6 + k) + " 0 R >> >>", k == 29 ? "0 0 1 1 re f" : "/F Do"));
+                                  + std::to_string(6 + k) + " 0 R >> >>", k == 69 ? "0 0 1 1 re f" : "/F Do"));
     Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms));
     CHECK((r.pd.dropped & kDropFormDepth) != 0);
     CHECK(droppedNames(r.pd.dropped) == "form-depth");
@@ -5032,3 +5032,59 @@ TEST_CASE("render: a pattern cell small one way only keeps its marks the other w
             }
         }
 }
+
+namespace {
+// n forms, each drawing the next (distinct objects, so not a cycle), the last a blue square over red.
+std::string nestedForms(int n, const char* group) {
+    std::vector<std::string> forms;
+    for (int k = 0; k < n; ++k)
+        forms.push_back(streamObj(std::string("/Type /XObject /Subtype /Form /BBox [0 0 100 100] ") + group +
+                                      " /Resources << /XObject << /F " + std::to_string(6 + k) + " 0 R >> >>",
+                                  k == n - 1 ? "0 0 1 rg 20 20 60 60 re f" : "/F Do"));
+    return onePage("1 0 0 rg 0 0 100 100 re f /F Do", "/XObject << /F 5 0 R >>", "", forms);
+}
+}  // namespace
+
+TEST_CASE("render: forty forms with groups nested in each other draw the innermost one") {
+    for (const char* group : {"", "/Group << /S /Transparency /I true >>"})
+        for (bool full : {true, false}) {
+            RenderSetup rs;
+            rs.thinFull = full;
+            Rendered r = render(nestedForms(40, group), rs);
+            CHECK(r.ok);
+            if (!r.ok) continue;
+            CHECK(r.at(50, 50) == 0xffff0000u);  // blue
+            CHECK(r.at(5, 5) == 0xff0000ffu);    // red
+            CHECK(r.pd.dropped == 0);
+        }
+}
+
+#if __has_include(<pthread.h>)
+#include <pthread.h>
+TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without running out of stack") {
+    // The interpreter's stack guard, not the depth count, has to stop this before a small thread's stack ends.
+    struct Job {
+        std::string pdf;
+        Rendered r;
+    } job{nestedForms(300, ""), {}};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    CHECK(pthread_attr_setstacksize(&at, 512 * 1024) == 0);
+    pthread_t th;
+    auto body = [](void* p) -> void* {
+        Job& j = *static_cast<Job*>(p);
+        RenderSetup rs;
+        rs.threads = 1;
+        j.r = render(j.pdf, rs);
+        return nullptr;
+    };
+    const bool started = pthread_create(&th, &at, body, &job) == 0;
+    CHECK(started);
+    if (started) pthread_join(th, nullptr);
+    pthread_attr_destroy(&at);
+    if (!started) return;
+    CHECK(job.r.ok);
+    CHECK((job.r.pd.dropped & kDropFormDepth) != 0);
+    CHECK(job.r.at(5, 5) == 0xff0000ffu);  // the page is still drawn
+}
+#endif

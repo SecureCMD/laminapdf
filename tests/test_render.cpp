@@ -5211,6 +5211,15 @@ TEST_CASE("render: an embedded CMap uses another embedded CMap named by /UseCMap
     CHECK(i.px == refI.px);
 }
 
+TEST_CASE("render: a closed subpath that comes back to its start joins there as at its other corners") {
+    // A square whose last lineto returns to the start before closepath, as glyph outlines do: the corner at the
+    // start is a miter like the others, not a join with the zero-length closing segment.
+    auto page = [](const std::string& path) { return render(onePage("8 w 0 j 0 0 1 RG " + path + " S")); };
+    const Rendered plain = page("20 20 m 20 80 l 80 80 l 80 20 l h"), back = page("20 20 m 20 80 l 80 80 l 80 20 l 20 20 l h");
+    CHECK((plain.ok && back.ok));
+    CHECK(back.px == plain.px);
+}
+
 TEST_CASE("render: stroked text follows the dash pattern") {
     const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
     CHECK(ttf.size() > 1000);

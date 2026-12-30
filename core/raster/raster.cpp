@@ -1528,6 +1528,10 @@ private:
             [&] {
                 Pt s = poly_.empty() ? Pt{0, 0} : poly_.front();
                 seg = seg || !poly_.empty();  // closepath is a segment back to the start (a closed point is a dot)
+                // A subpath that already came back to its start (glyph outlines do) closes with no segment: the
+                // join there is between its last real segment and its first, not with a zero-length one.
+                if (poly_.size() > 2 && std::fabs(poly_.back().x - s.x) + std::fabs(poly_.back().y - s.y) < 1.f / 64)
+                    poly_.pop_back();
                 flush(true);
                 poly_.push_back(s);
             });

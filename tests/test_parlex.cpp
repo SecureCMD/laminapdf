@@ -248,3 +248,49 @@ TEST_CASE("parallel interpretation: the same page as interpreted on one thread, 
     lp_context_destroy(ctx);
     std::remove(path.c_str());
 }
+
+TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as on one thread") {
+    // 8 MB between the parentheses, shown on the page and past it: the interpreter's window over the workers'
+    // chunks grows (doubling) until the whole string is in it.
+    std::string s(size_t(8) << 20, 'A');
+    for (size_t i = 0; i < s.size(); i += 997) s[i] = char('a' + i % 26);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << "
+          "/Font << /F1 5 0 R >> >> >>");
+    b.add(streamObj("/Filter /FlateDecode",
+                    zlibCompress("0 0 1 rg 10 10 50 50 re f BT /F1 12 Tf 20 200 Td (" + s + ") Tj ET 1 0 0 rg 100 100 "
+                                 "40 40 re f")));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>");
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parlex-long-string.pdf";
+    {
+        const std::string bytes = b.build();
+        std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+    }
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    leyenda::g_parLexMode = 2;
+    uint32_t p0 = 0;
+    std::string t0;
+    const std::vector<uint8_t> one = render(ctx, path, p0, &t0);
+    CHECK(!one.empty());
+    CHECK(t0.rfind("97/Courier/", 0) == 0);  // the string's first glyph, "a"
+    for (size_t chunk : {size_t(4096), size_t(0)}) {
+        leyenda::g_parLexMode = 1;
+        leyenda::g_parLexChunk = chunk;
+        uint32_t p1 = 0;
+        std::string t1;
+        const std::vector<uint8_t> par = render(ctx, path, p1, &t1);
+        CHECK(par == one);
+        CHECK(t1 == t0);
+        CHECK_EQ(p1, p0);
+    }
+    leyenda::g_parLexMode = 0;
+    leyenda::g_parLexChunk = 0;
+    lp_context_destroy(ctx);
+    std::remove(path.c_str());
+}

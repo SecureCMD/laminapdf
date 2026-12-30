@@ -3122,7 +3122,9 @@ private:
                 p = tok;
                 nops_ = tokN;
                 arr_.resize(tokA);
-                const auto w = chain->refill(tok, p, end, size_t(end - p) + ContentChain::kPiece,
+                // The window at least doubles: a token longer than it (a string of many MB) is read again
+                // from its start only as many times as its size doubles.
+                const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece,
                                              nops_ > 0 || !arr_.empty());
                 asciiScan_ = {};
                 tok = w.from, p = w.p, end = w.end;

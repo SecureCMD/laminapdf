@@ -125,18 +125,24 @@ void ParallelLexer::produce() {
         if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin);
         if (progress_) progress_->add(bytes, stored);
         if (pipe) {
+            size_t piped = 0;  // of this stream: no more than a stream decoded whole gives (kMaxDecoded)
             for (;;) {
-                const size_t at = pend.size();
-                pend.resize(at + InflatePipe::kPiece);
-                const size_t got = pipe->read(pend.data() + at, InflatePipe::kPiece);
+                const size_t at = pend.size(), room = std::min(InflatePipe::kPiece, kMaxDecoded - piped);
+                pend.resize(at + room);
+                const size_t got = pipe->read(pend.data() + at, room);
                 pend.resize(at + got);
                 bytes += got;
+                piped += got;
                 if (progress_) progress_->add(bytes, stored + std::min<uint64_t>(s->len, pipe->inputAt()));
                 took();
                 while (pend.size() - off >= sealAt)
                     if (!seal(false)) return;
                 t0 = std::chrono::steady_clock::now();
-                if (got < InflatePipe::kPiece) break;
+                if (piped >= kMaxDecoded) {  // decoded size limit, as for whole streams
+                    damaged = true;
+                    break;
+                }
+                if (got < room) break;
             }
         } else {
             bool dmg = false;

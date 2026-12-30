@@ -302,7 +302,8 @@ uint32_t nameToUnicode(const std::string& n) {
         for (uint32_t c = 0x20; c <= 0xFF; ++c)
             if (*kWinAnsi[c - 0x20] && c != 0xA0 && c != 0xAD) t.emplace(kWinAnsi[c - 0x20], winAnsiUnicode(c));
         const std::pair<const char*, uint32_t> extra[] = {
-            {"fraction", 0x2044}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"Lslash", 0x141}, {"lslash", 0x142},
+            {"fraction", 0x2044}, {"ff", 0xFB00}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"ffi", 0xFB03}, {"ffl", 0xFB04},
+            {"Lslash", 0x141}, {"lslash", 0x142},
             {"dotlessi", 0x131}, {"breve", 0x2D8}, {"dotaccent", 0x2D9}, {"ring", 0x2DA}, {"hungarumlaut", 0x2DD},
             {"ogonek", 0x2DB}, {"caron", 0x2C7}, {"minus", 0x2212}, {"nbspace", 0xA0}, {"sfthyphen", 0xAD},
             {"Delta", 0x394}, {"Omega", 0x3A9}, {"mu1", 0xB5}, {"micro", 0xB5}, {"pi", 0x3C0}, {"approxequal", 0x2248},

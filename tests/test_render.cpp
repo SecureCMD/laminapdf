@@ -5601,3 +5601,32 @@ TEST_CASE("render: a band's pixels do not depend on the bands drawn before it") 
         for (int x = 0; x < 1000; ++x) diff += both.at(x, y) != alone.at(x, y);
     CHECK(diff == 0);
 }
+
+TEST_CASE("render: a filled circle covers its area") {
+    // Discs drawn with four Bezier quarters, which stay within 0.03 % of the true circle: the ink they leave must
+    // be the circle's area, large or a few pixels wide. Chords through points of the curve all fall inside it.
+    auto disc = [](double cx, double cy, double r) {
+        const double k = 0.5523 * r;
+        char b[512];
+        snprintf(b, sizeof b,
+                 "%.4f %.4f m %.4f %.4f %.4f %.4f %.4f %.4f c %.4f %.4f %.4f %.4f %.4f %.4f c "
+                 "%.4f %.4f %.4f %.4f %.4f %.4f c %.4f %.4f %.4f %.4f %.4f %.4f c h ",
+                 cx + r, cy, cx + r, cy + k, cx + k, cy + r, cx, cy + r, cx - k, cy + r, cx - r, cy + k, cx - r, cy,
+                 cx - r, cy - k, cx - k, cy - r, cx, cy - r, cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+        return std::string(b);
+    };
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (uint32_t p : r.px) s += (255 - R(p)) / 255.0;
+        return s;
+    };
+    const double pi = 3.14159265358979;
+    const Rendered big = render(onePage("0 g " + disc(50.3, 49.6, 40) + "f"));
+    CHECK(big.ok);
+    CHECK(std::fabs(ink(big) / (pi * 40 * 40) - 1) < 0.002);
+    std::string small;
+    for (int i = 0; i < 25; ++i) small += disc(10.17 + (i % 5) * 20, 10.41 + (i / 5) * 20, 2.5);
+    const Rendered few = render(onePage("0 g " + small + "f"));
+    CHECK(few.ok);
+    CHECK(std::fabs(ink(few) / (25 * pi * 2.5 * 2.5) - 1) < 0.02);
+}

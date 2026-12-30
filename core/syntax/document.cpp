@@ -1942,16 +1942,27 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
     }
     const size_t unit = rowBytes + (png ? 1 : 0);
-    std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
     InflatePipe pipe(data, len, std::move(dec), true, source_.get());
-    while (pipe.read(cur.data(), unit) == unit) {
-        uint8_t* row = cur.data();
-        if (png) {
-            unpredictPngRow(row, prev.data(), rowBytes, bpp);
-            ++row;
+    if (!png) {
+        std::vector<uint8_t> cur(unit);
+        while (pipe.read(cur.data(), unit) == unit) {
+            ++rows;
+            if (!onRow(cur.data())) break;
         }
-        ++rows;
-        if (!onRow(row)) break;
+        return true;
+    }
+    // Predicted rows are undone in batches of a few MB, on several threads where the rows allow it.
+    const size_t batch = std::max<size_t>(16, (size_t(4) << 20) / unit);
+    std::vector<uint8_t> buf(batch * unit), prev(rowBytes, 0);
+    PngRows undo(rowBytes, bpp);
+    for (bool more = true; more;) {
+        const size_t got = pipe.read(buf.data(), buf.size()) / unit;  // a partial last row is dropped, as before
+        more = got == batch;
+        undo.run(buf.data(), got, prev.data());
+        for (size_t r = 0; r < got; ++r) {
+            ++rows;
+            if (!onRow(buf.data() + r * unit + 1)) return true;
+        }
     }
     return true;
 }

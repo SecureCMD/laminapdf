@@ -32,6 +32,10 @@ namespace {
 
 using namespace infl;
 constexpr size_t kAutoMin = size_t(32) << 20;  // compressed size from which flateParallel works on its own
+// How far into its chunk a thread looks for a block to start from. Past it the chunk is left to zlib at once:
+// inside one long block (or a run of fixed-code blocks, which have no header to find) there is nothing to find,
+// and the joining thread would otherwise wait for the whole chunk to be searched before decoding it itself.
+constexpr size_t kSearchMax = size_t(256) << 10;
 
 // ---- chunk decoder ---------------------------------------------------------------------------------------------
 struct Decoder {
@@ -203,7 +207,8 @@ struct Decoder {
     }
 
     // Decodes blocks from 'start' until the first block boundary at or past 'stop', or the final block.
-    // 'firstDynamic': the first block must be a dynamic one (a guessed start). Sets 'end' and 'final'.
+    // 'firstDynamic': the first block must be a dynamic one (a guessed start; a guessed stored block passes false).
+    // Sets 'end' and 'final'.
     bool run(const uint8_t* in, size_t n, uint64_t start, uint64_t stop, bool firstDynamic, uint64_t& end,
              bool& final) {
         Bits b(in, n, start);
@@ -264,12 +269,40 @@ inline uint64_t dynamicCandidates(const uint8_t* in, size_t p) {
     return btype & ~hlit & ~hdist;
 }
 
+// The bits, of the 64 starting at byte p, where a stored block's header can begin: the four bytes after its byte
+// hold LEN and its complement NLEN (byte aligned), and the header (BFINAL, BTYPE 00) lies in its last six bits
+// with nothing but padding after it. Of the places in a byte the last one is taken; the joining thread treats the
+// others as the same block (storedSame). Needs 12 bytes at p.
+inline uint64_t storedCandidates(const uint8_t* in, size_t p) {
+    uint64_t m = 0;
+    for (size_t q = p + 1; q <= p + 8; ++q) {
+        if ((uint32_t(in[q]) | uint32_t(in[q + 1]) << 8) != (~(uint32_t(in[q + 2]) | uint32_t(in[q + 3]) << 8) & 0xffff))
+            continue;
+        const uint8_t h = in[q - 1];
+        for (int k = 5; k >= 0; --k)
+            if (((h >> (k + 1)) & 3) == 0) {
+                m |= uint64_t(1) << ((q - 1 - p) * 8 + size_t(k));
+                break;
+            }
+    }
+    return m;
+}
+
+// Whether a stored block found at 'found' is the one whose header the stream has at 'at': the same byte, BTYPE 00
+// at 'at' and the same BFINAL. Both then lead to the same LEN and the same data.
+inline bool storedSame(const uint8_t* in, uint64_t at, uint64_t found) {
+    if ((at >> 3) != (found >> 3) || (at & 7) > 5) return false;
+    const uint8_t h = in[at >> 3];
+    const int a = int(at & 7), f = int(found & 7);
+    return ((h >> (a + 1)) & 3) == 0 && ((h >> a) & 1) == ((h >> f) & 1);
+}
+
 // Symbol buffers: allocated without being written, so only the part a chunk uses takes memory.
 constexpr size_t kSlack = 258 + 16;  // a copy may write past the chunk's cap (see Decoder::huffBlock)
 using Syms = std::unique_ptr<uint16_t[]>;
 
 struct Chunk {
-    bool ok = false, final = false, resolved = false;
+    bool ok = false, final = false, resolved = false, stored = false;
     uint64_t start = 0, end = 0;
     Syms sym;                    // the decoded symbols
     size_t len = 0;
@@ -314,6 +347,8 @@ void resolve(const uint16_t* sym, size_t len, const uint8_t* prev, uint8_t* out)
 
 }  // namespace
 
+std::atomic<uint64_t> g_flateZlibRuns{0};
+
 bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
                    size_t chunk, int threads, const std::function<void(size_t)>& consumed) {
     if (n < 2 || !((in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20)))
@@ -339,9 +374,46 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::vector<Syms> spare;       // symbol buffers to reuse
     size_t base = 0, nextJob = 0;
     std::atomic<bool> stop{false};
+    // What each chunk's decoding found, and the chunks decoded again from where the one before them ends.
+    // A guessed start can be a header found by chance that still decodes to the end of the chunk (the data falls
+    // back into step at a real block boundary): the chunk before ends at a real boundary all the same, which is
+    // where this one starts. A chunk that starts elsewhere, or found no start (a fixed-code block, a header too
+    // far in), is decoded again from there, by another thread, before the joining one gets to it.
+    std::vector<uint8_t> state(chunks, 0);  // 0 not decoded yet, 1 decoded, 2 no start found
+    std::vector<uint8_t> fixing(chunks, 0);
+    std::vector<uint8_t> storedAt(chunks, 0);
+    std::vector<uint64_t> startOf(chunks, 0), endOf(chunks, 0);
+    std::deque<std::pair<size_t, uint64_t>> fixups;  // chunk, start
+    auto stopOf = [&](size_t i) { return std::min<uint64_t>(uint64_t(i + 1) * chunk, n) * 8; };
 
     auto release = [&](Syms s) {  // under the lock
         if (s) spare.push_back(std::move(s));
+    };
+    auto check = [&](size_t j) {  // under the lock: chunk j + 1 against where chunk j ends
+        const size_t k = j + 1;
+        if (k >= chunks || k < base || k - base >= ready.size()) return;
+        if (state[j] != 1 || state[k] == 0 || fixing[k]) return;
+        const uint64_t e = endOf[j];
+        if (e >= stopOf(k)) return;  // not needed: the stream is past it at that point
+        if (startOf[k] == e) return;  // started there (and, if it failed from there, zlib takes it)
+        if (state[k] == 1 && storedAt[k] && storedSame(in, e, startOf[k])) return;
+        fixing[k] = 1;
+        fixups.emplace_back(k, e);
+    };
+    auto publish = [&](size_t i, ChunkP c, bool fix) {  // under the lock
+        if (fix) fixing[i] = 0;
+        if (i < base || i - base >= ready.size()) {  // the joining thread is past it
+            if (c->sym) release(std::move(c->sym));
+            return;
+        }
+        if (ChunkP& old = ready[i - base]; old && old->sym) release(std::move(old->sym));
+        state[i] = c->ok ? 1 : 2;
+        startOf[i] = c->start;
+        storedAt[i] = c->stored;
+        endOf[i] = c->end;
+        ready[i - base] = std::move(c);
+        if (i > 0) check(i - 1);
+        check(i);
     };
 
     auto worker = [&] {
@@ -351,7 +423,9 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         Syms buf;
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            cv.wait(lk, [&] { return stop || !toResolve.empty() || (nextJob < chunks && nextJob < base + ahead); });
+            cv.wait(lk, [&] {
+                return stop || !toResolve.empty() || !fixups.empty() || (nextJob < chunks && nextJob < base + ahead);
+            });
             if (stop) return;
             if (!toResolve.empty()) {  // first: the reader waits for these
                 ChunkP c = std::move(toResolve.front());
@@ -366,11 +440,29 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 cv.notify_all();
                 continue;
             }
-            const size_t i = nextJob++;
             if (!buf) {
                 if (!spare.empty()) buf = std::move(spare.back()), spare.pop_back();
                 else buf.reset(new uint16_t[cap + kSlack]);
             }
+            if (!fixups.empty()) {  // a chunk to decode again from a known start: no search
+                const auto [i, at] = fixups.front();
+                fixups.pop_front();
+                lk.unlock();
+                auto c = std::make_shared<Chunk>();
+                dec.out = buf.get();
+                dec.known = false;
+                c->start = at;
+                c->ok = dec.run(in, n, at, stopOf(i), false, c->end, c->final);
+                if (c->ok) {
+                    c->sym = std::move(buf);
+                    c->len = dec.o;
+                }
+                lk.lock();
+                publish(i, std::move(c), true);
+                cv.notify_all();
+                continue;
+            }
+            const size_t i = nextJob++;
             lk.unlock();
             auto c = std::make_shared<Chunk>();
             dec.out = buf.get();
@@ -380,32 +472,39 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             if (i == 0) {
                 c->ok = dec.run(in, n, 0, stopBit, false, c->end, c->final);
             } else {
-                auto tryAt = [&](uint64_t b) {  // false: stop asked
-                    if (!maybeDynamic(in, n, b)) return true;
+                auto tryAt = [&](uint64_t b, bool stored) {  // false: stop asked
+                    if (!stored && !maybeDynamic(in, n, b)) return true;
                     if (stop.load(std::memory_order_relaxed)) return false;
-                    if (dec.run(in, n, b, stopBit, true, c->end, c->final)) {
+                    if (dec.run(in, n, b, stopBit, !stored, c->end, c->final)) {
                         c->ok = true;
                         c->start = b;
+                        c->stored = stored;
                     }
                     return true;
                 };
+                const uint64_t until = std::min<uint64_t>(stopBit, lo + uint64_t(kSearchMax) * 8);  // starts looked at
                 uint64_t b = lo;  // lo is a byte boundary
-                for (; b < stopBit && !c->ok && size_t(b >> 3) + 24 <= n; b += 64) {  // every p of the 64: p + 16 <= n
+                for (; b < until && !c->ok && size_t(b >> 3) + 24 <= n; b += 64) {  // every p of the 64: p + 16 <= n
                     uint64_t m = dynamicCandidates(in, size_t(b >> 3));
-                    if (stopBit - b < 64) m &= (uint64_t(1) << (stopBit - b)) - 1;
-                    for (; m && !c->ok; m &= m - 1)
-                        if (!tryAt(b + uint64_t(std::countr_zero(m)))) return;
+                    uint64_t sm = storedCandidates(in, size_t(b >> 3));
+                    if (until - b < 64) {
+                        m &= (uint64_t(1) << (until - b)) - 1;
+                        sm &= (uint64_t(1) << (until - b)) - 1;
+                    }
+                    for (uint64_t all = m | sm; all && !c->ok; all &= all - 1) {
+                        const int k = std::countr_zero(all);
+                        if (!tryAt(b + uint64_t(k), ((sm >> k) & 1) != 0)) return;
+                    }
                 }
-                for (; b < stopBit && !c->ok; ++b)
-                    if (!tryAt(b)) return;
+                for (; b < until && !c->ok; ++b)
+                    if (!tryAt(b, false)) return;
             }
             if (c->ok) {
                 c->sym = std::move(buf);
                 c->len = dec.o;
             }
             lk.lock();
-            if (i >= base) ready[i - base] = std::move(c);
-            else if (c->sym) release(std::move(c->sym));
+            publish(i, std::move(c), false);
             cv.notify_all();
         }
     };
@@ -426,7 +525,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
 
     auto takeChunk = [&](bool wait) -> ChunkP {  // the next chunk in order (null when not waiting for it)
         std::unique_lock<std::mutex> lk(mu);
-        if (wait) cv.wait(lk, [&] { return ready.front() != nullptr; });
+        if (wait) cv.wait(lk, [&] { return ready.front() != nullptr && !fixing[base]; });
         ChunkP c = std::move(ready.front());
         ready.pop_front();
         ready.emplace_back();  // room for the chunk 'ahead' further on
@@ -518,7 +617,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         const uint64_t stopBit = std::min<uint64_t>(uint64_t(i + 1) * chunk, n) * 8;
         if (consumed && pos >= 8) consumed(2 + size_t(pos >> 3) - 1);  // nothing reads before the stream's place
         ChunkP c = takeChunk(pos < stopBit);  // past it already (zlib ran on): its decoding is not needed
-        bool use = pos < stopBit && c->ok && c->start == pos;
+        bool use = pos < stopBit && c->ok && (c->start == pos || (c->stored && storedSame(in, pos, c->start)));
         if (use && win.have < kWin) {  // near the start: markers may point before the data, which is an error
             const size_t gap = kWin - win.have;
             for (size_t k = 0; k < c->len && use; ++k)
@@ -531,6 +630,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             }
             if (pos >= stopBit) continue;
             flush(true, 0);
+            g_flateZlibRuns.fetch_add(1, std::memory_order_relaxed);
             if (more) more = viaZlib(stopBit);
             continue;
         }

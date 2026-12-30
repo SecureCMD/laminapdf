@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -373,6 +374,87 @@ TEST_CASE("filters: parallel inflate gives the serial output") {
             }
     }
     CHECK(cases == 36);
+    CHECK(bad == 0);
+}
+
+// One zlib stream written as several compressors would write it: each segment with its own level and strategy
+// (stored, fixed codes, Huffman only, runs, ordinary), switched with deflateParams in the middle of the stream.
+static std::vector<uint8_t> deflateSegments(const std::vector<uint8_t>& in, const std::vector<std::pair<int, int>>& ways,
+                                     size_t segment) {
+    z_stream zs{};
+    deflateInit2(&zs, ways[0].first, Z_DEFLATED, 15, 8, ways[0].second);
+    std::vector<uint8_t> out(deflateBound(&zs, uLong(in.size())) * 2 + (1 << 20));
+    zs.next_out = out.data();
+    zs.avail_out = uInt(out.size());
+    size_t at = 0, w = 0;
+    while (at < in.size()) {
+        if (at) {
+            const auto& way = ways[++w % ways.size()];
+            deflateParams(&zs, way.first, way.second);
+        }
+        const size_t k = std::min(segment + (w * 7919) % segment, in.size() - at);
+        zs.next_in = const_cast<Bytef*>(in.data() + at);
+        zs.avail_in = uInt(k);
+        at += k;
+        deflate(&zs, at == in.size() ? Z_FINISH : Z_NO_FLUSH);
+    }
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+TEST_CASE("filters: parallel inflate of a stream mixing every kind of block gives the serial output") {
+    const auto src = mixed(6 << 20, 11);
+    const std::vector<std::pair<int, int>> ways = {
+        {0, Z_DEFAULT_STRATEGY}, {1, Z_DEFAULT_STRATEGY}, {6, Z_FIXED}, {6, Z_HUFFMAN_ONLY},
+        {9, Z_RLE},              {0, Z_DEFAULT_STRATEGY}, {4, Z_FILTERED}, {1, Z_FIXED},
+    };
+    int bad = 0;
+    for (size_t segment : {size_t(70000), size_t(300000)}) {
+        const auto z = deflateSegments(src, ways, segment);
+        for (size_t chunk : {size_t(4096), size_t(65536), size_t(400000)})
+            for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads);
+    }
+    CHECK(bad == 0);
+
+    // Stored blocks are places to start from: a stream of nothing else is decoded mostly by the threads (before
+    // they were known, zlib decoded every chunk but the first). Some chunks still go to zlib: in noise a guessed
+    // dynamic header before the stored one can decode to the chunk's end, and the join then refuses it.
+    std::vector<uint8_t> noise(3 << 20);
+    uint32_t r = 5;
+    for (auto& b : noise) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    const auto stored = deflateWith(noise, 0, Z_DEFAULT_STRATEGY, 0, 0);
+    const uint64_t before = g_flateZlibRuns.load();
+    CHECK(parallelMatches(stored, 200000, 4));  // several 64 KB stored blocks in each chunk
+    const size_t chunks = (stored.size() + 199999) / 200000;
+    CHECK_MSG(g_flateZlibRuns.load() - before <= chunks / 4, std::to_string(g_flateZlibRuns.load() - before));
+}
+
+TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {
+    uint32_t r = 3;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
+    int bad = 0;
+    for (size_t bpp : {size_t(1), size_t(3), size_t(4), size_t(5), size_t(8)})
+        for (int mix = 0; mix < 3; ++mix) {  // types: all five, only those that need the row above, mostly Paeth
+            const size_t rowBytes = 9000 + bpp * 7, unit = rowBytes + 1, count = 400;
+            std::vector<uint8_t> rows(unit * count);
+            for (size_t k = 0; k < count; ++k) {
+                uint8_t* row = rows.data() + k * unit;
+                row[0] = uint8_t(mix == 0 ? rnd() % 6 : mix == 1 ? 2 + rnd() % 3 : (rnd() % 10 ? 4 : rnd() % 2));
+                for (size_t x = 1; x < unit; ++x) row[x] = uint8_t(rnd());
+            }
+            std::vector<uint8_t> want = rows, prevA(rowBytes), prevB(rowBytes);
+            for (size_t k = 0; k < count; ++k) unpredictPngRow(want.data() + k * unit, prevA.data(), rowBytes, bpp);
+            PngRows undo(rowBytes, bpp, 4);
+            for (size_t at = 0; at < count;) {  // batches of different sizes, the row above carried between them
+                const size_t n = std::min(count - at, size_t(120 + at % 97));
+                undo.run(rows.data() + at * unit, n, prevB.data());
+                at += n;
+            }
+            for (size_t k = 0; k < count; ++k)
+                bad += memcmp(rows.data() + k * unit + 1, want.data() + k * unit + 1, rowBytes) != 0;
+            bad += prevA != prevB;
+        }
     CHECK(bad == 0);
 }
 

@@ -636,7 +636,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     }
     if (truetype_) {
         // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code. A Unicode
-        // platform table (0,x) stands for (3,1) when there is none: subsets may keep only that one right.
+        // platform table (0,x) stands for (3,1) when there is none: subsets may keep only that one right. A font
+        // flagged symbolic that still names an encoding is read through its names too, as the mature readers do:
+        // by code, a Mac Roman table gives other glyphs for every code past 127.
         FT_CharMap c31 = nullptr, c30 = nullptr, c10 = nullptr, c0 = nullptr;
         for (int i = 0; i < f->num_charmaps; ++i) {
             FT_CharMap cm = f->charmaps[i];
@@ -646,7 +648,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             else if (cm->platform_id == 0 && cm->encoding_id != 5 && cm->encoding_id != 14 && !c0) c0 = cm;
         }
         if (!c31) c31 = c0;
-        if (c31 && (!symbolic_ || hasDiff_)) {
+        if (c31 && (!symbolic_ || hasDiff_ || baseEnc_)) {
             uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
             FT_Set_Charmap(f, c31);
             if (u)

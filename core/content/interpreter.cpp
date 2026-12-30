@@ -1440,8 +1440,10 @@ private:
         Mat full = pm.mul(c.baseCtm);
         uint64_t key = ref.t == ObjType::Ref ? ref.ref.num : uint64_t(reinterpret_cast<uintptr_t>(d));
         auto ck = std::make_tuple(key, full.a, full.b, full.c, full.d, full.e, full.f, colour);
-        if (auto it = tileIdx_.find(ck); it != tileIdx_.end()) return it->second;
+        // A pattern drawn within its own cell is cut there, before the cells already made are looked up: the
+        // cell would otherwise be found among them and the pattern would contain itself.
         if (std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return 0;
+        if (auto it = tileIdx_.find(ck); it != tileIdx_.end()) return it->second;
         Shading S;
         S.type = Shading::kTiling;
         S.m = full;

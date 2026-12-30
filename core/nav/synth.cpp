@@ -339,8 +339,22 @@ bool synthesizeWidget(Document& doc, const Dict* w, bool needAppearances, Widget
         f.type = (f.flags & (1u << 16)) ? FormField::Push : (f.flags & (1u << 15)) ? FormField::Radio : FormField::Checkbox;
     else return false;  // signatures and unknown kinds
     if (f.type == FormField::Push) return false;
-    // Buttons keep their own appearances: their states are drawn there, /NeedAppearances or not.
-    if ((f.type == FormField::Checkbox || f.type == FormField::Radio) && hasAp) return false;
+    // Buttons keep their own appearances: their states are drawn there. Under /NeedAppearances, a state whose
+    // entry is there but cannot be drawn (not a form, or a form without a BBox) is drawn from the field instead.
+    if ((f.type == FormField::Checkbox || f.type == FormField::Radio) && hasAp) {
+        const Obj n = doc.resolve(*ap->get("N"));
+        if (n.t != ObjType::Dct) return false;
+        const Obj* as = w->get("AS");
+        const Obj asn = as ? doc.resolve(*as) : Obj();
+        const Obj* e = asn.t == ObjType::Name ? n.d->get(asn.str()) : nullptr;
+        if (!e) return false;
+        const Obj s = doc.resolve(*e);
+        if (s.t == ObjType::Strm) {
+            const Obj* bb = s.s->dict ? s.s->dict->get("BBox") : nullptr;
+            const Obj b = bb ? doc.resolve(*bb) : Obj();
+            if (b.t == ObjType::Arr && b.a->v.size() == 4) return false;
+        }
+    }
 
     int rotation = 0;
     FieldLook l = widgetLook(doc, w, f, rotation);

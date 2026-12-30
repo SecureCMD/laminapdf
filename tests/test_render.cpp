@@ -1188,6 +1188,47 @@ TEST_CASE("render: form fields drawn from their values") {
     }
 }
 
+TEST_CASE("render: check boxes whose appearances cannot be drawn are drawn from the field when the form asks for it") {
+    // 5 checked, its appearance a stream without a BBox; 6 unchecked, its /Off entry a name; 7 checked with a
+    // proper appearance (a red box), kept. Each box has a blue border and a light grey background (/MK).
+    auto pdf = [](bool need) {
+        PdfBuilder b;
+        b.add(std::string("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R]") +
+              (need ? " /NeedAppearances true" : "") + " >> >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R] >>");
+        b.add(streamObj("", ""));
+        const std::string mk = " /MK << /BC [0 0 1] /BG [0.9 0.9 0.9] >> /BS << /W 2 >> ";
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (a) /V /Yes /AS /Yes /Rect [10 60 40 90]" + mk +
+              "/AP << /N << /Yes 8 0 R /Off /Off >> >> >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /AS /Off /Rect [60 60 90 90]" + mk +
+              "/AP << /N << /Yes 8 0 R /Off /Off >> >> >>");
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T (c) /V /Yes /AS /Yes /Rect [10 10 40 40]" + mk +
+              "/AP << /N << /Yes 9 0 R >> >> >>");
+        b.add(streamObj("", "0 0 0.4 rg 0 0 30 30 re f"));
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 30 30]", "1 0 0 rg 0 0 30 30 re f"));
+        return b.build();
+    };
+    const Rendered keep = render(pdf(false)), redraw = render(pdf(true));
+    CHECK(keep.ok);
+    CHECK(redraw.ok);
+    auto blue = [](uint32_t c) { return B(c) > 200 && R(c) < 60 && G(c) < 60; };
+    auto grey = [](uint32_t c) { return R(c) > 215 && R(c) < 240 && G(c) > 215 && B(c) > 215; };
+    // Without /NeedAppearances the broken ones draw nothing; the proper one is drawn either way.
+    CHECK(keep.at(25, 11) == 0xffffffffu);
+    CHECK(keep.at(75, 11) == 0xffffffffu);
+    for (const Rendered* r : {&keep, &redraw}) CHECK((R(r->at(25, 75)) > 200 && G(r->at(25, 75)) < 60));
+    // With it, both broken ones get their frame, and only the checked one a mark.
+    CHECK(blue(redraw.at(25, 10)));
+    CHECK(blue(redraw.at(75, 10)));
+    CHECK(grey(redraw.at(65, 25)));
+    CHECK(grey(redraw.at(77, 25)));
+    int mark = 0;
+    for (int y = 14; y < 36; ++y)
+        for (int x = 14; x < 36; ++x) mark += R(redraw.at(x, y)) < 100 && G(redraw.at(x, y)) < 100;
+    CHECK(mark > 10);
+}
+
 TEST_CASE("render: XFA documents show their static fallback") {
     // The page's own content (a black bar) and an AcroForm field drawn from its value; the XFA packet is not laid
     // out. 'only': a dynamic form that asks for XFA rendering (/NeedsRendering) and keeps the page as it is.

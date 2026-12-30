@@ -443,6 +443,29 @@ TEST_CASE("render: text drawn twice is combined with itself, text alone draws as
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: a solid straight stroke is the rectangle it fills, for text alone and text combined") {
+    // Bars drawn as short thick strokes (two pieces, butt caps), text inside them, text drawn twice across their
+    // edges and a translucent box: as a solid stroke the bars are known as rectangles; dashed longer than they
+    // are, the same bars are known only by their boxes. Both draw the same pixels.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string run = "BT /F1 9 Tf 6.3 31.7 Td (Weighed ink) Tj ET ";
+    auto page = [&](const std::string& dash) {
+        return onePage("0.2 0.3 0.4 RG 30.3 w 0 J " + dash + " 50.2 40 m 50.2 41.5 l 50.2 70 m 50.2 71.5 l S 0 g " +
+                           "BT /F1 8 Tf 20.4 37.2 Td (inside) Tj ET " + run + run +
+                           "/GS1 gs 1 0 0 rg 60.6 30.3 20 50 re f",
+                       font + " /ExtGState << /GS1 << /ca 0.5 >> >>");
+    };
+    RenderSetup rs;
+    rs.width = 400;
+    Rendered solid = render(page(""), rs), dashed = render(page("[1000] 0 d"), rs);
+    CHECK(solid.ok);
+    CHECK(solid.px.size() == dashed.px.size());
+    CHECK(solid.px == dashed.px);
+    size_t ink = 0;  // the bars, the text and the box are there
+    for (uint32_t v : solid.px) ink += (v & 0xffffff) != 0xffffff;
+    CHECK(ink > 10000);
+}
+
 TEST_CASE("render: clips meeting or repeated inside a pixel") {
     RenderSetup plain;
     plain.sharedEdges = false;

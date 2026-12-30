@@ -282,7 +282,7 @@ std::string droppedNames(uint32_t dropped) {
 }
 
 uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
-    if (depth > 32 || dl >= dls.size()) return 0;
+    if (depth > 64 || dl >= dls.size()) return 0;  // as deep as forms nest
     uint64_t n = 0;
     const DL& d = dls[dl];
     for (const Cmd& c : d.cmds) {
@@ -301,6 +301,13 @@ uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
 }
 
 namespace {
+
+// The current position in the machine stack (not a local's address, which a sanitizer may keep elsewhere).
+#if defined(_MSC_VER) && !defined(__clang__)
+inline const char* interpStackHere() { return static_cast<const char*>(_AddressOfReturnAddress()); }
+#else
+inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
+#endif
 
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
@@ -767,6 +774,19 @@ private:
     float lastV_[4] = {0, 0, 0, 0};
     const std::vector<std::string>* spots_ = nullptr;
     int maskDepth_ = 0;
+public:
+    // Where the page's interpretation started in the machine stack. Forms, Type3 glyphs, soft masks and pattern
+    // cells nest by recursion; a nested run that would take more than kStackBudget below this point is cut, as a
+    // form nested too deep, whatever mix of frames led there. The thread that interprets a page must leave the
+    // budget plus a margin for its own frames and the libraries (the C API's render threads, Android JNI threads,
+    // .NET threads): 1 MB is ample, 512 KB enough.
+    const char* stackTop_ = nullptr;
+    static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64, as PDFium). The stack guard
+    // above cuts sooner when the frames on the way are larger.
+    static constexpr int kMaxDepth = 64;
+    bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > kStackBudget; }  // grows down
+private:
     ImageStore* images_ = nullptr;
     std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
     uint64_t lastInks_[2] = {~uint64_t(0), ~uint64_t(0)};  // of the last colour converted by colorFromOperands
@@ -2311,7 +2331,7 @@ private:
     void type3Glyph(Ctx& c, const Obj& proc, const FontInfo::Type3& t, const Mat& trm) {
         Obj so = doc_.resolve(proc);
         if (so.t != ObjType::Strm) return;
-        if (c.depth > 24) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2492,7 +2512,7 @@ private:
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
-        if (c.depth > 24) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2600,6 +2620,13 @@ private:
 
     void runForm(const Stream* s, const Dict* res, uint32_t dl, const GState& g0, int depth, const double* bb,
                  const Mat& bbm, bool uncolored = false) {
+        if (stackSpent()) {
+            // A segment's worker leaves it to the page's thread, which cuts it from the same origin as an
+            // interpretation without workers: the page does not depend on the number of threads.
+            if (mode_ == Mode::Worker) abort_ = true;
+            else out_.dropped |= kDropFormDepth;
+            return;
+        }
         std::vector<uint8_t> buf;
         auto t0 = std::chrono::steady_clock::now();
         bool damaged = false;
@@ -3636,6 +3663,7 @@ private:
         s.frag.dls.emplace_back();
         s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
         Interp w(doc_, s.frag, o);
+        w.stackTop_ = interpStackHere();  // this thread's own stack
         w.mode_ = Mode::Worker;
         w.parent_ = this;
         w.curSeg_ = &s;
@@ -4053,17 +4081,22 @@ private:
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
+        // A few operands are kept in place (a Do has one); more go to the heap: a nested run is a level of
+        // recursion, and every byte of this frame is taken again at each level.
         struct OperandScope {
             Interp& in;
             int n;
-            Operand saved[64];
+            Operand few[4];
+            std::vector<Operand> many;
             std::vector<Operand> arr;
             explicit OperandScope(Interp& i) : in(i), n(i.nops_) {
-                std::copy(i.ops_, i.ops_ + n, saved);
+                if (n <= 4) std::copy(i.ops_, i.ops_ + n, few);
+                else many.assign(i.ops_, i.ops_ + n);
                 arr.swap(i.arr_);
             }
             ~OperandScope() {
-                std::copy(saved, saved + n, in.ops_);
+                if (n <= 4) std::copy(few, few + n, in.ops_);
+                else std::copy(many.begin(), many.end(), in.ops_);
                 in.nops_ = n;
                 in.arr_.swap(arr);
             }
@@ -4653,7 +4686,7 @@ private:
         uint64_t key = go->t == ObjType::Ref ? go->ref.num : 0;
         Obj gs = doc_.resolve(*go);
         if (gs.t != ObjType::Strm) return;
-        if (c.depth > 20) {
+        if (c.depth > kMaxDepth) {
             out_.dropped |= kDropMaskDepth;
             return;
         }
@@ -4829,6 +4862,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     bool cancelled;
     {
         Interp in(doc, out, opt);
+        in.stackTop_ = interpStackHere();
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }

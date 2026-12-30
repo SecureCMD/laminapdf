@@ -55,7 +55,7 @@ void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, s
                            std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden,
                            const std::vector<uint16_t>* fontMap) const {
     auto isHidden = [hidden](uint16_t ocg) { return hidden && ocg && ocg <= hidden->size() && (*hidden)[ocg - 1]; };
-    if (dl >= lists_.size() || depth > 32) return;
+    if (dl >= lists_.size() || depth > 64) return;  // as deep as forms nest
     const bool ident = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0;
     const float sc = float(m.scale());
     for (const Entry& e : lists_[dl]) {

@@ -1313,10 +1313,13 @@ private:
             else if (ss.cap == 2 && dash) { Pt q[4] = {{v[0].x - hw, v[0].y - hw}, {v[0].x + hw, v[0].y - hw}, {v[0].x + hw, v[0].y + hw}, {v[0].x - hw, v[0].y + hw}}; polyPos(q, 4); }
             return;
         }
-        bool joins = hw > 1.f;
-        // Caps of thin lines are left out (a half-pixel cap is invisible beside a long body), but not on a dash
-        // shorter than the line is wide, where they are most of what it paints (dots of dotted lines).
-        bool caps = hw > 1.f;
+        // Joins and caps at every width drawn as it is (ISO 32000 8.5.3.2); a line thinner than a pixel, drawn a
+        // pixel wide, has none: what it paints is set by the thin-line policy. Even a 2 px line's caps are a
+        // sixth of its ink on a 10 px tick, and a polyline of short segments loses its joins' area at every vertex.
+        const bool wide = hw > 0.5f * vpx_;
+        bool joins = wide;
+        // a dash shorter than the line is wide is mostly its caps (dots of dotted lines), whatever its width
+        bool caps = wide;
         if (!caps && dash && !closed) {
             float len = 0;
             for (size_t i = 0; i + 1 < n && len <= hw; ++i) len += std::hypot(v[i + 1].x - v[i].x, v[i + 1].y - v[i].y);

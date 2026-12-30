@@ -6408,6 +6408,35 @@ TEST_CASE("render: a blend mode between abutting shapes keeps their shared edges
     }
 }
 
+TEST_CASE("render: lines between one and two pixels wide have their caps and joins") {
+    // A 10 px line 1.9 px wide: square caps add 0.95 at each end, round caps a disc of radius 0.95 in all.
+    auto ink = [](const Rendered& r) {
+        double s = 0;
+        for (int y = 0; y < r.h; ++y)
+            for (int x = 0; x < r.w; ++x) s += (255 - R(r.at(x, y))) / 255.0;
+        return s;
+    };
+    const double kPi = 3.14159265358979;
+    const struct { const char* content; double area; } cases[] = {
+        {"0 G 1.9 w 2 J 20.3 50.4 m 30.3 50.4 l S", 10 * 1.9 + 2 * 0.95 * 1.9},
+        {"0 G 1.9 w 1 J 20.3 50.4 m 30.3 50.4 l S", 10 * 1.9 + kPi * 0.95 * 0.95},
+        {"0 G 1.7 w 1 J 20 80 m 20 20 l S", 60 * 1.7 + kPi * 0.85 * 0.85},
+    };
+    for (bool thinFull : {true, false})
+        for (const auto& c : cases) {
+            RenderSetup rs;
+            rs.thinFull = thinFull;
+            const double got = ink(render(onePage(c.content), rs));
+            CHECK_MSG(std::fabs(got - c.area) < 0.02 * c.area, std::string(c.content) + ": " + std::to_string(got) + " vs " + std::to_string(c.area));
+        }
+    // A polyline turning at right angles with round joins: each join adds a quarter disc beyond the corner
+    RenderSetup rs;
+    const std::string u = "0 G 1.7 w 1 j 1 J 20 80 m 20 20 l 30 20 l 30 80 l S";
+    const double area = (60 + 10 + 60) * 1.7 + kPi * 0.85 * 0.85 + 2 * kPi * 0.85 * 0.85 / 4;
+    const double got = ink(render(onePage(u), rs));
+    CHECK_MSG(std::fabs(got - area) < 0.01 * area, std::to_string(got) + " vs " + std::to_string(area));
+}
+
 TEST_CASE("render: exact overlaps give crossing strokes the area of their union") {
     // Two 6 px strokes of one path cross at sin 0.96: each covers 100 x 6, together 1200 less their overlap,
     // a parallelogram of 36 / 0.96. Area accumulation adds the two where their outlines cross inside a pixel.

@@ -79,6 +79,9 @@ struct Kernels {
 // highest level the CPU supports and the limit (cpu::setLimit) allows.
 const Kernels* kernels(cpu::Level l);
 const Kernels& portable();
+// The portable axial/radial row itself, one compiled function: a build that has no faster row of its own (32-bit
+// ARM, whose NEON unit is compiled with other floating-point options) points at it, so that the two agree bit for bit.
+void gradRowPortable(uint32_t* o, int x0, int n, float y, const Gradient& g);
 const Kernels& best();
 
 // Per-level builds (each defined only where its instruction set exists).

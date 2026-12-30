@@ -27,12 +27,12 @@ void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uin
     areaRowTail(p, 0, n, a, b, c, w0, w1, w2);
 }
 
-void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) { gradRowTail(o, x0, 0, n, y, g); }
-
 const Kernels kPortable{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16Scalar, imageRow,
-                        areaLine, areaRow, gradRow};
+                        areaLine, areaRow, gradRowPortable};
 
 }  // namespace
+
+void gradRowPortable(uint32_t* o, int x0, int n, float y, const Gradient& g) { gradRowTail(o, x0, 0, n, y, g); }
 
 const Kernels& portable() { return kPortable; }
 

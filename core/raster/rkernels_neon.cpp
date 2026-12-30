@@ -503,11 +503,14 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     else if (mode == 1) gradRowLanes<true>(o, x0, n, y, g);
     else gradRowTail(o, x0, 0, n, y, g);
 }
+constexpr auto kGradRow = &gradRow;
 #else
-void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) { gradRowTail(o, x0, 0, n, y, g); }
+// 32-bit ARM: this unit is compiled with -mfpu=neon, the portable one with the target's own floating-point options;
+// the portable row's own compiled code is used, not a copy built here.
+constexpr auto kGradRow = &gradRowPortable;
 #endif
 
-const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow};
+const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, kGradRow};
 
 }  // namespace
 

@@ -114,7 +114,8 @@ bool Budget::privateSubrs(uint32_t privSize, uint32_t privAt, Index& out) const 
 }
 
 std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
-    if (n >= 12 && std::memcmp(p, "OTTO", 4) == 0) {  // OpenType: its 'CFF ' table
+    const bool wrapped = n >= 12 && std::memcmp(p, "OTTO", 4) == 0;
+    if (wrapped) {  // OpenType: its 'CFF ' table
         const uint32_t tables = be(p + 4, 2);
         if (12 + size_t(tables) * 16 > n) return nullptr;
         const uint8_t* cff = nullptr;
@@ -135,6 +136,7 @@ std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
     auto b = std::unique_ptr<Budget>(new Budget);
     b->p_ = p;
     b->n_ = n;
+    b->wrapped_ = wrapped;
     Index names, tops, strings;
     uint32_t at = 0;
     if (!b->readIndex(p[2], names, &at) || !b->readIndex(at, tops, &at) || !b->readIndex(at, strings, &at) ||
@@ -225,9 +227,14 @@ std::unique_ptr<Budget> Budget::open(const uint8_t* p, size_t n) {
 
 bool Budget::over(uint32_t glyph, uint32_t limit) const { return count(glyph, limit) > limit; }
 
+const std::vector<uint16_t>& Budget::wrappedCidGlyphs() const {
+    static const std::vector<uint16_t> none;
+    return wrapped_ && !fdOf_.empty() ? cidGid_ : none;
+}
+
 uint32_t Budget::count(uint32_t glyph, uint32_t limit) const {
     uint32_t gid = glyph;
-    if (!fdOf_.empty() && glyph != 0) {  // keyed by CID: FreeType takes a CID
+    if (!fdOf_.empty() && !wrapped_ && glyph != 0) {  // a bare CFF keyed by CID: FreeType takes a CID
         if (glyph >= cidGid_.size() || cidGid_[glyph] == 0) return 0;
         gid = cidGid_[glyph];
     }

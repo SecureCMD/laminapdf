@@ -1319,7 +1319,11 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     // A CID font's map applies to TrueType programs, and to CFF ones whose glyphs are not keyed by CID (a
-    // CID-keyed CFF maps CIDs to glyphs itself).
+    // CID-keyed CFF maps CIDs to glyphs itself). FreeType does that only for a bare CFF: one keyed by CID in an
+    // OpenType file takes glyph indices, and its CIDs go through the charset of the program (ISO 32000-2 9.7.4.2).
+    const bool charsetMap = P.cid_ && !P.truetype_ && face && P.cidToGid_.empty() && P.cff_ && !FT_IS_CID_KEYED(face) &&
+                            !P.cff_->wrappedCidGlyphs().empty();
+    if (charsetMap) P.cidToGid_ = P.cff_->wrappedCidGlyphs();
     P.mapCids_ = !P.cidToGid_.empty() && face && (P.truetype_ || !FT_IS_CID_KEYED(face));
     P.lib_ = lib_;
     // ---- text: Unicode and vertical metrics
@@ -1404,7 +1408,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     // Nothing else gives the characters: some writers key the CIDToGIDMap by the characters themselves. Their
     // map then sends the space and printable code points, not a run from 0, to other glyph ids.
-    if (P.cid_ && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
+    if (P.cid_ && !charsetMap && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
         P.cidToGid_.size() > 0x20 && P.cidToGid_[0x20] != 0) {
         size_t used = 0, printable = 0, moved = 0;
         for (size_t cid = 1; cid < P.cidToGid_.size(); ++cid) {

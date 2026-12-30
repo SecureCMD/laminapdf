@@ -6,8 +6,22 @@ default:
   before_script:
     - |
       if command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
-        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake ninja-build git python3 >/dev/null
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake ninja-build git python3 ccache >/dev/null
       fi
+
+# Compiler cache kept between pipelines on each runner (job-local cache); the suite split for ctest -j.
+.ccache:
+  variables:
+    CCACHE_DIR: $CI_PROJECT_DIR/.ccache
+    CCACHE_BASEDIR: $CI_PROJECT_DIR
+    CCACHE_MAXSIZE: 3G
+    CCACHE_NOHASHDIR: "true"
+    CMAKE_C_COMPILER_LAUNCHER: ccache
+    CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  cache:
+    key: ccache-$CI_JOB_NAME
+    paths: [.ccache/]
+    when: always
 
 workflow:
   auto_cancel:
@@ -21,12 +35,14 @@ workflow:
 linux:
   stage: test
   tags: [docker]
+  extends: .ccache
   rules:
     - when: on_success
   script:
-    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLEYENDA_TEST_SHARDS=8
     - cmake --build build --parallel
-    - ctest --test-dir build --output-on-failure
+    - ctest --test-dir build --output-on-failure -j8
+    - ccache -s | head -5
 
 arm-neon:
   stage: test
@@ -42,21 +58,24 @@ arm-neon:
         aarch64-linux-gnu-g++ -std=c++20 -Icore -Wall -Wextra -Werror -fsyntax-only "$f" || exit 1;
       done
 
+# Merge requests run linux and arm-neon only; the rest runs once a batch reaches develop (or on demand).
 sanitizers:
   stage: test
-  tags: [ebro]
+  tags: [docker]
+  extends: .ccache
   rules:
-    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web"
   script:
-    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLEYENDA_SANITIZE=address,undefined
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLEYENDA_SANITIZE=address,undefined -DLEYENDA_TEST_SHARDS=12
     - cmake --build build --parallel
-    - ctest --test-dir build --output-on-failure
+    - ctest --test-dir build --output-on-failure -j12
+    - ccache -s | head -5
 
 windows-msvc:
   stage: test
   tags: [windows]
   rules:
-    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
   before_script:
     - $ErrorActionPreference = "Stop"
   script:

@@ -1659,9 +1659,13 @@ private:
         if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
+        // A single tint (Separation, or DeviceN of one colorant) is interpolated as a tint and only then taken
+        // to colour, like a parametric value through a function (8.7.4.5.5: colours are interpolated in the
+        // shading's colour space); the tint transform need not be linear.
+        const bool byT = fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N));
         float t0 = 0, t1 = 1;
-        if (fn) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric range of the vertex data
-        if (fn) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
+        if (byT) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric (or tint) range of the vertex data
+        if (byT) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
         using V = MeshV;
         auto readV = [&](V& o) {
             o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
@@ -1672,7 +1676,7 @@ private:
         const size_t maxLattice = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
         auto emit = [&](const V& a) {
             S.tri.push_back(a.x); S.tri.push_back(a.y);
-            if (fn) S.triT.push_back(t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
+            if (byT) S.triT.push_back(t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
             else S.triC.push_back(colorOf(a.c));
         };
         auto triangle = [&](const V& a, const V& b, const V& cc) {
@@ -1714,7 +1718,7 @@ private:
             if (!reader) {  // the row count is known from the data size: no regrowth
                 const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));
                 L.xy.reserve(rows * size_t(vpr) * 2);
-                if (fn) L.t.reserve(rows * size_t(vpr));
+                if (byT) L.t.reserve(rows * size_t(vpr));
                 else L.c.reserve(rows * size_t(vpr));
             }
             while (B.has(int(std::min<size_t>(rowBits, size_t(1) << 30)))) {
@@ -1729,7 +1733,7 @@ private:
                     L.xy.push_back(nv.y);
                     bx0 = std::min(bx0, nv.x); bx1 = std::max(bx1, nv.x);
                     by0 = std::min(by0, nv.y); by1 = std::max(by1, nv.y);
-                    if (fn) L.t.push_back(t1 != t0 ? std::clamp((nv.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
+                    if (byT) L.t.push_back(t1 != t0 ? std::clamp((nv.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
                     else L.c.push_back(colorOf(nv.c));
                 }
                 ++L.h;

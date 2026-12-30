@@ -4776,3 +4776,35 @@ TEST_CASE("render: CalRGB spaces written again in each form convert alike, image
     CHECK(std::abs(int(R(c)) - int(R(a))) <= 2);
     CHECK(std::abs(int(G(c)) - int(G(a))) <= 2);
 }
+
+TEST_CASE("render: stroked text follows the dash pattern") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    auto page = [&](const std::string& dash) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Sans /FirstChar 32 /LastChar 126 "
+            "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
+        return render(onePage("0 0 1 RG 1 Tr 2 w " + dash + " BT /F1 90 Tf 10 20 Td (H) Tj ET", "/Font << /F1 5 0 R >>",
+                              "", objs));
+    };
+    auto ink = [](const Rendered& r) {
+        size_t n = 0;
+        for (uint32_t p : r.px) n += R(p) < 128;
+        return n;
+    };
+    const Rendered solid = page(""), dashed = page("[4 4] 0 d"), fine = page("[.01 .01] 0 d");
+    CHECK((solid.ok && dashed.ok && fine.ok));
+    const size_t s = ink(solid), d = ink(dashed);
+    CHECK(s > 200);
+    CHECK(d > s * 3 / 10);
+    CHECK(d < s * 7 / 10);
+    // Dashes far finer than a pixel: the outline at about half its ink, not solid.
+    double sumS = 0, sumF = 0;
+    for (size_t k = 0; k < solid.px.size(); ++k) sumS += 255 - R(solid.px[k]), sumF += 255 - R(fine.px[k]);
+    CHECK(sumF > sumS * 0.35);
+    CHECK(sumF < sumS * 0.65);
+}

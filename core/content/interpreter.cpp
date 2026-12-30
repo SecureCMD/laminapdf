@@ -2248,6 +2248,7 @@ private:
         if (tr == 0 || tr == 2 || tr == 4 || tr == 6) fl |= kFill;
         if (tr == 1 || tr == 2 || tr == 5 || tr == 6) fl |= kStroke;
         p.width = (fl & kStroke) ? g.lineWidthUser * float(g.ctm.scale()) : 0;
+        if ((fl & kStroke) && !g.dashUser.empty()) p.dash = dashIndex(g.dashUser, g.dashPhaseUser, float(g.ctm.scale()));
         if (!(fl & kFill)) p.fill = 0;
         if (!(fl & kStroke)) p.stroke = 0;
         if (!(fl & kFill) || !g.fillPattern) p.fillShade = 0;

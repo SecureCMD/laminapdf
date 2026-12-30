@@ -3053,12 +3053,12 @@ TEST_CASE("render: thin fills along a pixel axis") {
     CHECK(R(c.at(30, 29)) > 100);
 }
 
-// A TrueType program of two glyphs: glyph 0 named "space" (empty) and glyph 1 named "percent" (a square over the
-// em), with a (3,1) cmap U+0020 -> 0 and U+0025 -> 1: a subset with no .notdef, its space first.
-static std::string spaceFirstTrueType() {
+// A TrueType program of 'n' glyphs, glyph 'square' a square over the em and the others empty, with the given
+// 'cmap' and 'post' tables.
+static std::string squareTrueType(int n, int square, const std::string& cmap, const std::string& post) {
     auto u16 = [](std::string& o, uint32_t v) { o += char(v >> 8); o += char(v & 0xff); };
     auto u32 = [&](std::string& o, uint32_t v) { u16(o, v >> 16); u16(o, v & 0xffff); };
-    std::string head, hhea, maxp, hmtx, loca, glyf, cmap, post;
+    std::string head, hhea, maxp, hmtx, loca, glyf;
     u32(head, 0x10000); u32(head, 0x10000); u32(head, 0); u32(head, 0x5F0F3CF5); u16(head, 0); u16(head, 1000);
     for (int i = 0; i < 4; ++i) u32(head, 0);   // created, modified
     u16(head, 0); u16(head, 0); u16(head, 1000); u16(head, 1000); u16(head, 0); u16(head, 8); u16(head, 2);
@@ -3066,31 +3066,24 @@ static std::string spaceFirstTrueType() {
     u32(hhea, 0x10000); u16(hhea, 900); u16(hhea, 0xFF38); u16(hhea, 0); u16(hhea, 1000); u16(hhea, 0); u16(hhea, 0);
     u16(hhea, 1000); u16(hhea, 1); u16(hhea, 0); u16(hhea, 0);
     for (int i = 0; i < 5; ++i) u16(hhea, 0);
-    u16(hhea, 2);                               // advances for both glyphs
-    u32(maxp, 0x10000); u16(maxp, 2); u16(maxp, 4); u16(maxp, 1); u16(maxp, 0); u16(maxp, 0); u16(maxp, 1);
+    u16(hhea, uint32_t(n));
+    u32(maxp, 0x10000); u16(maxp, uint32_t(n)); u16(maxp, 4); u16(maxp, 1); u16(maxp, 0); u16(maxp, 0); u16(maxp, 1);
     for (int i = 0; i < 8; ++i) u16(maxp, 0);
-    u16(hmtx, 500); u16(hmtx, 0); u16(hmtx, 1000); u16(hmtx, 0);
-    // glyph 1: one contour, the square 0,0 - 1000,900
-    u16(glyf, 1); u16(glyf, 0); u16(glyf, 0); u16(glyf, 1000); u16(glyf, 900); u16(glyf, 3); u16(glyf, 0);
-    for (int i = 0; i < 4; ++i) glyf += char(1);  // on curve, 16-bit coordinates
-    for (int dx : {0, 1000, 0, -1000}) u16(glyf, uint16_t(dx));
-    for (int dy : {0, 0, 900, 0}) u16(glyf, uint16_t(dy));
-    u32(loca, 0); u32(loca, 0); u32(loca, uint32_t(glyf.size()));
-    u16(cmap, 0); u16(cmap, 1); u16(cmap, 3); u16(cmap, 1); u32(cmap, 12);
-    // format 4: segments 0x20, 0x25 and the final 0xFFFF; glyph = code + delta
-    u16(cmap, 4); u16(cmap, 32); u16(cmap, 0); u16(cmap, 6); u16(cmap, 4); u16(cmap, 1); u16(cmap, 2);
-    u16(cmap, 0x20); u16(cmap, 0x25); u16(cmap, 0xFFFF); u16(cmap, 0);
-    u16(cmap, 0x20); u16(cmap, 0x25); u16(cmap, 0xFFFF);
-    u16(cmap, uint16_t(-0x20)); u16(cmap, uint16_t(1 - 0x25)); u16(cmap, 1);
-    u16(cmap, 0); u16(cmap, 0); u16(cmap, 0);
-    u32(post, 0x20000); u32(post, 0); u16(post, 0); u16(post, 0); u32(post, 0);
-    for (int i = 0; i < 4; ++i) u32(post, 0);
-    u16(post, 2); u16(post, 3); u16(post, 8);   // Macintosh names: space, percent
+    for (int g = 0; g < n; ++g) { u16(hmtx, 1000); u16(hmtx, 0); }
+    std::string sq;  // one contour, the square 0,0 - 1000,900
+    u16(sq, 1); u16(sq, 0); u16(sq, 0); u16(sq, 1000); u16(sq, 900); u16(sq, 3); u16(sq, 0);
+    for (int i = 0; i < 4; ++i) sq += char(1);  // on curve, 16-bit coordinates
+    for (int dx : {0, 1000, 0, -1000}) u16(sq, uint16_t(dx));
+    for (int dy : {0, 0, 900, 0}) u16(sq, uint16_t(dy));
+    for (int g = 0; g <= n; ++g) {
+        u32(loca, uint32_t(glyf.size()));
+        if (g == square) glyf += sq;
+    }
     std::vector<std::pair<std::string, std::string>> t = {{"cmap", cmap}, {"glyf", glyf}, {"head", head}, {"hhea", hhea},
                                                           {"hmtx", hmtx}, {"loca", loca}, {"maxp", maxp}, {"post", post}};
     std::string out;
     u32(out, 0x10000); u16(out, uint16_t(t.size())); u16(out, 128); u16(out, 3); u16(out, 0);
-    uint32_t off = 12 + 16 * uint32_t(t.size());
+    const uint32_t off = 12 + 16 * uint32_t(t.size());
     std::string body;
     for (auto& [tag, data] : t) {
         out += tag; u32(out, 0); u32(out, off + uint32_t(body.size())); u32(out, uint32_t(data.size()));
@@ -3098,6 +3091,36 @@ static std::string spaceFirstTrueType() {
         while (body.size() % 4) body += char(0);
     }
     return out + body;
+}
+
+static void be16(std::string& o, uint32_t v) { o += char(v >> 8); o += char(v & 0xff); }
+static void be32(std::string& o, uint32_t v) { be16(o, v >> 16); be16(o, v & 0xffff); }
+
+// A format 4 (3,1) cmap subtable body of single-code segments code -> glyph, with the final 0xFFFF segment.
+static std::string cmapFormat4(const std::vector<std::pair<uint16_t, uint16_t>>& m) {
+    std::string s;
+    const uint32_t seg = uint32_t(m.size()) + 1;
+    be16(s, 4); be16(s, 16 + 8 * seg); be16(s, 0); be16(s, 2 * seg); be16(s, 2); be16(s, 0); be16(s, 0);
+    for (auto& [c, g] : m) be16(s, c);
+    be16(s, 0xFFFF); be16(s, 0);
+    for (auto& [c, g] : m) be16(s, c);
+    be16(s, 0xFFFF);
+    for (auto& [c, g] : m) be16(s, uint16_t(g - c));
+    be16(s, 1);
+    for (uint32_t i = 0; i < seg; ++i) be16(s, 0);
+    return s;
+}
+
+// A glyph 0 named "space" (empty) and glyph 1 named "percent" (the square), with a (3,1) cmap U+0020 -> 0 and
+// U+0025 -> 1: a subset with no .notdef, its space first.
+static std::string spaceFirstTrueType() {
+    std::string cmap, post;
+    be16(cmap, 0); be16(cmap, 1); be16(cmap, 3); be16(cmap, 1); be32(cmap, 12);
+    cmap += cmapFormat4({{0x20, 0}, {0x25, 1}});
+    be32(post, 0x20000); be32(post, 0); be16(post, 0); be16(post, 0); be32(post, 0);
+    for (int i = 0; i < 4; ++i) be32(post, 0);
+    be16(post, 2); be16(post, 3); be16(post, 8);  // Macintosh names: space, percent
+    return squareTrueType(2, 1, cmap, post);
 }
 
 TEST_CASE("fonts: a TrueType subset whose glyph 0 is its space draws the space there, not the next glyph") {
@@ -3117,6 +3140,35 @@ TEST_CASE("fonts: a TrueType subset whose glyph 0 is its space draws the space t
     };
     CHECK(inkOf("<0202>") > 2000);  // the squares are drawn
     CHECK_EQ(inkOf("<0101>"), 0);   // the spaces are not
+}
+
+TEST_CASE("fonts: a TrueType font flagged symbolic that names an encoding takes its glyphs by name") {
+    // Code 0xFC is udieresis in WinAnsi. The (3,1) cmap holds U+00FC (glyph 1, the square); the Mac Roman (1,0)
+    // table, read by code, gives 0xFC (its caron) as glyph 2, empty. Flagged symbolic (4) with /WinAnsiEncoding,
+    // the font is read by name, as by the mature readers; with no encoding, by code.
+    std::string cmap, post;
+    be16(cmap, 0); be16(cmap, 2);
+    be16(cmap, 1); be16(cmap, 0); be32(cmap, 20);
+    std::string mac;  // format 6: codes 0xFC.. -> glyph 2
+    be16(mac, 6); be16(mac, 12); be16(mac, 0); be16(mac, 0xFC); be16(mac, 1); be16(mac, 2);
+    be16(cmap, 3); be16(cmap, 1); be32(cmap, 20 + uint32_t(mac.size()));
+    cmap += mac + cmapFormat4({{0xFC, 1}});
+    be32(post, 0x30000); be32(post, 0); be16(post, 0); be16(post, 0); be32(post, 0);
+    for (int i = 0; i < 4; ++i) be32(post, 0);
+    const std::string ttf = squareTrueType(3, 1, cmap, post);
+    auto inkWith = [&](const std::string& enc) {
+        const std::string font = "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Sym /FirstChar 252 /LastChar 252 /Widths [1000] " +
+                                 enc + " /FontDescriptor 6 0 R >>";
+        const std::string desc = "<< /Type /FontDescriptor /FontName /AAAAAA+Sym /Flags 4 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                                 "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>";
+        Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td <FCFC> Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {font, desc, streamObj("/Length1 " + std::to_string(ttf.size()), ttf)}));
+        int n = 0;
+        for (uint32_t v : r.px) n += R(v) < 128;
+        return n;
+    };
+    CHECK(inkWith("/Encoding /WinAnsiEncoding") > 2000);
+    CHECK_EQ(inkWith(""), 0);
 }
 
 TEST_CASE("fonts: those no page holds are dropped, those held are kept") {

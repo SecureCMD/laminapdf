@@ -173,7 +173,8 @@ void cleanBW(const uint32_t* src, int W, int H, int srcStride, int margin, doubl
     }
     // Specks: components smaller than kSpeck across, with no larger ink within kNear, become paper.
     const double sc = std::min(scale, kMaxScale);
-    const int speck = std::max(2, int(kSpeck * sc * kSpeck * sc));
+    // The scale comes out of the page matrix a hair below whole values: 2 px/unit must give 4 px, not 3.
+    const int speck = std::max(2, int(kSpeck * sc * kSpeck * sc + 1e-6));
     std::vector<int> label(N, -1), parent, area;
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {

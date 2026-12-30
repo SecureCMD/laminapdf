@@ -188,8 +188,45 @@ inline void setSat(float* c, float s) {
     c[mn] = 0;
 }
 
+// A separable blend mode (kMode below kBlendHue) as blendMode does it, the mode a constant: the same arithmetic,
+// without choosing the mode for each channel.
+template <int kMode>
+inline void blendModeSep(uint32_t& d, uint32_t c, float a) {
+    if (a <= 0) return;
+    float da = (d >> 24) / 255.f;
+    float cb[3], cs[3], r[3];
+    for (int i = 0; i < 3; ++i) {
+        cb[i] = da > 0 ? std::min(1.f, ((d >> (8 * i)) & 0xff) / (255.f * da)) : 0.f;
+        cs[i] = ((c >> (8 * i)) & 0xff) / 255.f;
+    }
+    for (int i = 0; i < 3; ++i) r[i] = blendSep(kMode, cb[i], cs[i]);
+    a = std::min(a, 1.f);
+    uint32_t out = 0;
+    for (int i = 0; i < 3; ++i) {
+        float cr = (1 - da) * cs[i] + da * r[i];
+        float v = ((d >> (8 * i)) & 0xff) * (1 - a) + 255.f * cr * a;
+        out |= uint32_t(std::clamp(v + 0.5f, 0.f, 255.f)) << (8 * i);
+    }
+    float al = (d >> 24) * (1 - a) + 255.f * a;
+    d = out | uint32_t(std::clamp(al + 0.5f, 0.f, 255.f)) << 24;
+}
+
 // Composites straight colour c with alpha a onto premultiplied d using blend mode 'mode'.
 inline void blendMode(uint32_t& d, uint32_t c, float a, int mode) {
+    switch (mode) {
+        case kBlendMultiply: return blendModeSep<kBlendMultiply>(d, c, a);
+        case kBlendScreen: return blendModeSep<kBlendScreen>(d, c, a);
+        case kBlendOverlay: return blendModeSep<kBlendOverlay>(d, c, a);
+        case kBlendDarken: return blendModeSep<kBlendDarken>(d, c, a);
+        case kBlendLighten: return blendModeSep<kBlendLighten>(d, c, a);
+        case kBlendColorDodge: return blendModeSep<kBlendColorDodge>(d, c, a);
+        case kBlendColorBurn: return blendModeSep<kBlendColorBurn>(d, c, a);
+        case kBlendHardLight: return blendModeSep<kBlendHardLight>(d, c, a);
+        case kBlendSoftLight: return blendModeSep<kBlendSoftLight>(d, c, a);
+        case kBlendDifference: return blendModeSep<kBlendDifference>(d, c, a);
+        case kBlendExclusion: return blendModeSep<kBlendExclusion>(d, c, a);
+        default: break;
+    }
     if (a <= 0) return;
     float da = (d >> 24) / 255.f;
     float cb[3], cs[3], r[3];
@@ -3627,6 +3664,50 @@ private:
         int W = 0;
         uint32_t bg = 0;
         uint32_t lutAt(float t) const { return S->lut[lutIndex(t)]; }
+        // Types 2 and 3 at device point (x, y), as at() gives them: shadeFill's rows call these directly.
+        template <int kType>
+        LEYENDA_ALWAYS_INLINE uint32_t gradAt(float x, float y) const {
+            float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
+            const Shading& s = *S;
+            if (s.hasBBox && (sx < s.bbox[0] || sx > s.bbox[2] || sy < s.bbox[1] || sy > s.bbox[3])) return 0;
+            return kType == 2 ? axial(sx, sy) : radial(sx, sy);
+        }
+        LEYENDA_ALWAYS_INLINE uint32_t axial(float sx, float sy) const {
+            const Shading& s = *S;
+            float t = ((sx - s.coords[0]) * dx + (sy - s.coords[1]) * dy) * il2;
+            if (t < 0) { if (!s.extend0) return bg; t = 0; }
+            if (t > 1) { if (!s.extend1) return bg; t = 1; }
+            return lutAt(t) | 0xff000000u;
+        }
+        LEYENDA_ALWAYS_INLINE uint32_t radial(float sx, float sy) const {
+            const Shading& s = *S;
+            float x0 = s.coords[0], y0 = s.coords[1], r0 = s.coords[2];
+            float dcx = s.coords[3] - x0, dcy = s.coords[4] - y0, dr = s.coords[5] - r0;
+            float px = sx - x0, py = sy - y0;
+            float b = px * dcx + py * dcy + r0 * dr, cc = px * px + py * py - r0 * r0;
+            float t;
+            auto ok = [&](float u) {
+                if (r0 + u * dr < 0) return false;
+                if (u < 0 && !s.extend0) return false;
+                if (u > 1 && !s.extend1) return false;
+                return true;
+            };
+            if (std::fabs(ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f)) {
+                if (std::fabs(b) < 1e-12f) return bg;
+                t = cc / (2 * b);
+                if (!ok(t)) return bg;
+            } else {
+                float disc = b * b - ra * cc;
+                if (disc < 0) return bg;
+                float sq = std::sqrt(disc);
+                float t1 = (b + sq) / ra, t2 = (b - sq) / ra;
+                if (t1 < t2) std::swap(t1, t2);  // larger first
+                if (ok(t1)) t = t1;
+                else if (ok(t2)) t = t2;
+                else return bg;
+            }
+            return lutAt(std::clamp(t, 0.f, 1.f)) | 0xff000000u;
+        }
         uint32_t at(float x, float y, int ix, int r) const {
             float sx = float(inv.a * x + inv.c * y + inv.e), sy = float(inv.b * x + inv.d * y + inv.f);
             const Shading& s = *S;
@@ -3641,40 +3722,8 @@ private:
                     const double in[2] = {u, v};
                     return s.func->color(in) | 0xff000000u;
                 }
-                case 2: {
-                    float t = ((sx - s.coords[0]) * dx + (sy - s.coords[1]) * dy) * il2;
-                    if (t < 0) { if (!s.extend0) return bg; t = 0; }
-                    if (t > 1) { if (!s.extend1) return bg; t = 1; }
-                    return lutAt(t) | 0xff000000u;
-                }
-                case 3: {
-                    float x0 = s.coords[0], y0 = s.coords[1], r0 = s.coords[2];
-                    float dcx = s.coords[3] - x0, dcy = s.coords[4] - y0, dr = s.coords[5] - r0;
-                    float px = sx - x0, py = sy - y0;
-                    float b = px * dcx + py * dcy + r0 * dr, cc = px * px + py * py - r0 * r0;
-                    float t;
-                    auto ok = [&](float u) {
-                        if (r0 + u * dr < 0) return false;
-                        if (u < 0 && !s.extend0) return false;
-                        if (u > 1 && !s.extend1) return false;
-                        return true;
-                    };
-                    if (std::fabs(ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f)) {
-                        if (std::fabs(b) < 1e-12f) return bg;
-                        t = cc / (2 * b);
-                        if (!ok(t)) return bg;
-                    } else {
-                        float disc = b * b - ra * cc;
-                        if (disc < 0) return bg;
-                        float sq = std::sqrt(disc);
-                        float t1 = (b + sq) / ra, t2 = (b - sq) / ra;
-                        if (t1 < t2) std::swap(t1, t2);  // larger first
-                        if (ok(t1)) t = t1;
-                        else if (ok(t2)) t = t2;
-                        else return bg;
-                    }
-                    return lutAt(std::clamp(t, 0.f, 1.f)) | 0xff000000u;
-                }
+                case 2: return axial(sx, sy);
+                case 3: return radial(sx, sy);
                 default: {
                     uint32_t c = mesh[size_t(r) * W + ix];
                     return c >> 24 ? c : bg;
@@ -4633,6 +4682,18 @@ private:
                 }
                 continue;
             }
+            // Axial and radial shadings: the type chosen once a row, the sampler inlined.
+            const auto gradRow = [&](auto kind) {
+                constexpr int kType = decltype(kind)::value;
+                for (int x = x0; x < x1; ++x) {
+                    float a = alpha * (m ? m[x] / 255.f : 1.f);
+                    if (a <= kMinCov) continue;
+                    uint32_t col = sh->gradAt<kType>(x + 0.5f, y + 0.5f);
+                    if (col >> 24) put(row[x], col, a * float(col >> 24) * (1.f / 255.f));
+                }
+            };
+            if (sh->S->type == 2) { gradRow(std::integral_constant<int, 2>{}); continue; }
+            if (sh->S->type == 3) { gradRow(std::integral_constant<int, 3>{}); continue; }
             for (int x = x0; x < x1; ++x) {
                 float a = alpha * (m ? m[x] / 255.f : 1.f);
                 if (a <= kMinCov) continue;

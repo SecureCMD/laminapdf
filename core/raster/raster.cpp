@@ -3586,9 +3586,40 @@ private:
                 x = e;
             }
         };
+        // A shape not combined that covers pixels with regions whole: the same colour at every point of them, so
+        // its composite over each region, mixed by their areas, is the pixel exactly (for any blend mode); the
+        // regions stay for the shapes after it. Where it covers a pixel in part they are dropped, as before.
+        const bool keep = shared_ && !grp_ && !sink && !sh;
+        auto keptSpan = [&](int r, int x0, int x1) {
+            const int32_t* br = &blockRegions_[size_t(r) * size_t(cellBlocks_)];
+            const uint8_t* m = mk ? mk + size_t(r) * W_ : nullptr;
+            uint32_t* p = rowPtr(r);
+            for (int x = x0; x < x1;) {
+                int e = std::min(x1, (x | 15) + 1);
+                if (br[x >> 4] == 0) {
+                    while (e < x1 && br[e >> 4] == 0) e = std::min(x1, e + 16);
+                    runAt(r, x, e, 1.f);
+                    x = e;
+                    continue;
+                }
+                for (; x < e; ++x) {
+                    const int32_t gi = regionOf_[size_t(r) * size_t(W_) + size_t(x)];
+                    if (m && m[x] != 255) {
+                        if (m[x]) put(p[x], color, alpha * m[x] / 255.f);
+                    } else if (gi >= 0 && p[x] == regions_[size_t(gi)].last) {
+                        Regions& G = regions_[size_t(gi)];
+                        for (int i = 0; i < G.n; ++i) put(G.g[i].c, color, alpha);
+                        p[x] = G.last = mixRegions(G.g, G.n);
+                    } else {
+                        put(p[x], color, alpha);
+                    }
+                }
+            }
+        };
         auto spanAt = [&](int r, int x0, int x1, float cv) {
             if (sink)
                 for (int x = x0; x < x1; ++x) sinkMask(r, x, cv, spanMask_);
+            if (keep && cv >= 1.f && rowRegions_[size_t(r)] != 0) return keptSpan(r, x0, x1);
             if (!sh) return runAt(r, x0, x1, cv);
             if (!mk) return sharedSpan(r, x0, x1, cv);
             // The clip's partial bytes pixel by pixel; runs where it is whole, as without it.

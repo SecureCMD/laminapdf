@@ -6362,3 +6362,46 @@ TEST_CASE("render: a closed stroke of two points covers its line once") {
         }
     }
 }
+
+TEST_CASE("render: a blend mode between abutting shapes keeps their shared edges") {
+    // A Multiply of opaque white over the whole page changes no colour: drawn between two shapes that share an
+    // edge, it must leave the edge as it is without it, instead of compositing the second shape's edge by
+    // coverage over the first (a seam).
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> "
+                            "/ExtGState << /Mul << /BM /Multiply >> /Half << /ca 0.5 >> >>";
+    const std::string mul = "q /Mul gs 1 1 1 rg 0 0 100 100 re f Q ";
+    const std::string red = "1 0 0 rg 10.3 10.3 40.2 40.2 re f ", green = "0 0.6 0 rg 50.5 10.3 40.2 40.2 re f ";
+    RenderSetup rs;
+    rs.width = 240;
+    const Rendered plain = render(onePage(red + green, res), rs);
+    for (const std::string& page : {mul + red + green, red + mul + green, red + green + mul}) {
+        const Rendered got = render(onePage(page, res), rs);
+        CHECK(got.ok);
+        size_t off = 0;
+        for (size_t i = 0; i < got.px.size(); ++i) off += !near(got.px[i], plain.px[i], 1);
+        CHECK_MSG(off == 0, std::to_string(off) + " px off");
+    }
+    // Pages of boxes, strokes, text and translucent boxes with the Multiply after the first half: the layer
+    // rounds translucent colour once more (a level), nothing more.
+    for (uint32_t seed = 1; seed <= 4; ++seed) {
+        uint32_t s = seed * 2654435761u;
+        auto rnd = [&](float a, float b) { s = s * 1664525u + 1013904223u; return a + (b - a) * float(s >> 8) / 16777216.f; };
+        std::string first, second;
+        char b[200];
+        for (int i = 0; i < 40; ++i) {
+            const float x = rnd(2, 85), y = rnd(2, 90), cr = rnd(0, 1), cg = rnd(0, 1), cb = rnd(0, 1);
+            switch (i % 4) {
+                case 0: snprintf(b, sizeof b, "%.2f %.2f %.2f rg %.3f %.3f %.3f %.3f re f ", cr, cg, cb, x, y, rnd(2, 20), rnd(2, 20)); break;
+                case 1: snprintf(b, sizeof b, "%.2f %.2f %.2f RG %.2f w %.3f %.3f m %.3f %.3f l S ", cr, cg, cb, rnd(0.3f, 3), x, y, x + rnd(-20, 20), y + rnd(-20, 20)); break;
+                case 2: snprintf(b, sizeof b, "%.2f %.2f %.2f rg BT /F1 %.1f Tf %.3f %.3f Td (Mg edge) Tj ET ", cr, cg, cb, rnd(5, 12), x, y); break;
+                default: snprintf(b, sizeof b, "q /Half gs %.2f %.2f %.2f rg %.3f %.3f %.3f %.3f re f Q ", cr, cg, cb, x, y, rnd(5, 25), rnd(5, 25));
+            }
+            (i < 20 ? first : second) += b;
+        }
+        const Rendered without = render(onePage(first + second, res), rs), with = render(onePage(first + mul + second, res), rs);
+        size_t far = 0, off = 0;
+        for (size_t i = 0; i < with.px.size(); ++i) far += !near(with.px[i], without.px[i], 16), off += !near(with.px[i], without.px[i], 1);
+        CHECK_MSG(far == 0, "seed " + std::to_string(seed) + ": " + std::to_string(far) + " px off by more than 16");
+        CHECK_MSG(off * 1000 < with.px.size(), "seed " + std::to_string(seed) + ": " + std::to_string(off) + " px off by more than 1");
+    }
+}

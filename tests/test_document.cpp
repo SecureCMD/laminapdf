@@ -95,6 +95,33 @@ TEST_CASE("document: object streams and cross-reference streams") {
     CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == "0 0 m 10 10 l S");
 }
 
+TEST_CASE("document: object streams with long objects and long white space read as they are") {
+    // Inflated as far as needed: a long object before others, white space after an object, and a last object
+    // longer than the first stretch inflated.
+    PdfBuilder b = twoPageDoc();
+    const size_t big = size_t(3) << 20;
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back("<< /A (" + std::string(big, 'a') + ") >>");
+    b.objects.push_back("<< /B 2 >>" + std::string(big, ' '));
+    b.objects.push_back("(" + std::string(big, 'c') + ")");
+    std::string err;
+    auto d = openStr(b.buildCompressed(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const Obj oa = d->resolveRef({a, 0});  // its string points into what was inflated first
+    CHECK(oa.t == ObjType::Dct && oa.d->get("A") && oa.d->get("A")->str().size() == big);
+    const Obj oc = d->resolveRef({a + 2, 0});
+    CHECK(oc.t == ObjType::Str);
+    CHECK_EQ(oc.str().size(), big);
+    CHECK_EQ(oc.str()[big - 1], 'c');
+    const Obj ob = d->resolveRef({a + 1, 0});
+    CHECK(ob.t == ObjType::Dct && ob.d->get("B") && ob.d->get("B")->num() == 2);
+    const std::string_view sa = oa.d->get("A")->str();  // still readable after the stream was inflated further
+    CHECK(sa.size() == big && sa.front() == 'a' && sa.back() == 'a');
+    CHECK_EQ(d->repairCount(Repair::ObjectStream), 0u);
+    CHECK_EQ(d->pageCount(), 2u);
+}
+
 TEST_CASE("document: incremental update overrides older objects") {
     PdfBuilder b = twoPageDoc();
     std::string base = b.build();

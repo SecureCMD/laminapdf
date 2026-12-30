@@ -243,7 +243,15 @@ private:
         std::pmr::vector<uint8_t> data;
         std::vector<std::pair<uint32_t, uint32_t>> offs;  // (object number, offset from /First)
         size_t first = 0;
+        // Flate data is inflated only as far as its objects reach (with a margin): 'stream' set while more of it
+        // remains; an object that runs to the end of 'data' has it inflated further. Earlier buffers are kept
+        // while objects parsed from them may point into them.
+        const Stream* stream = nullptr;
+        std::vector<std::pmr::vector<uint8_t>> retired;
     };
+    // Inflates object stream 'os' (whose Flate source is 'src') up to 'limit' bytes into its data; false when the
+    // stream is not Flate alone. Sets os->stream when it holds more.
+    bool objStmPrefix(ObjStm& os, const Stream* src, size_t limit, bool* damaged);
 
     bool loadXref(std::string& err);
     bool loadXrefChain(uint64_t first);

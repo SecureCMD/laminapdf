@@ -5098,6 +5098,9 @@ private:
         // In a knockout group this group is one element: it composites with the knockout group's initial backdrop
         // (11.4.6) at its opacity, and replaces what earlier members drew in proportion to its shape.
         const bool knock = shaped && grp_->q > 0.f;
+        // Source-over at alpha 1 stores the colour itself: an opaque group pixel drawn at full opacity is copied.
+        const bool over = simple_ || (!grp_ && mode_ == kBlendNormal);
+        const uint8_t* const un = unpremultiplyTable();
         for (int y = y0; y < y1; ++y) {
             const uint32_t* src = L + size_t(y - Y0_) * W_;
             const uint8_t* agr = backdrop ? g.ag + size_t(y - Y0_) * W_ : nullptr;
@@ -5124,7 +5127,8 @@ private:
                     a = ag * galpha;
                 } else {
                     a = sa / 255.f * galpha;
-                    for (int k = 0; k < 3; ++k) c |= std::min(255u, (((s >> (8 * k)) & 0xff) * 255u + sa / 2) / sa) << (8 * k);
+                    const uint8_t* const u = un + size_t(sa) * 256;
+                    c = uint32_t(u[s & 0xff]) | uint32_t(u[(s >> 8) & 0xff]) << 8 | uint32_t(u[(s >> 16) & 0xff]) << 16;
                 }
                 if (knock) {
                     const float shp = g.sh[size_t(y - Y0_) * W_ + x] / 255.f;
@@ -5133,6 +5137,10 @@ private:
                 }
                 if (mrow) a *= mrow[x] / 255.f;
                 if (a <= kMinCov) continue;
+                if (over && sa == 255 && !agr && a >= 0.996f) {
+                    dst[x] = s;
+                    continue;
+                }
                 put(dst[x], c, a);
             }
         }

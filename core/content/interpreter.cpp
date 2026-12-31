@@ -1846,6 +1846,7 @@ private:
                 LatticeRows in;
                 in.vpr = vpr; in.bpc = bpc; in.bpcomp = bpcomp; in.nc = nc; in.dec = dec;
                 in.byT = byT; in.t0 = t0; in.t1 = t1;
+                in.prepare([&](const float* comp) { return colorOf(comp); });
                 const size_t cap = maxLattice / size_t(vpr);  // rows kept at most
                 const size_t piece = std::max<size_t>(size_t(4) << 20, (rowBits + 7) / 8 * 64);
                 size_t rows = 0;

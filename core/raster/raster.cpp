@@ -6172,6 +6172,11 @@ private:
             const int N = L->n;
             for (const PointOp& op : L->ops) {
                 const CompF comp = compositeFn(op.mode);
+                // Fast path kFastPointTexel: the colour of a texel, worked out once for the points that fall in it
+                // in turn (the same numbers as working it out at each).
+                const bool memo = (opt_.fastPaths & kFastPointTexel) != 0;
+                uint32_t lastV = 0;
+                float lastCs[3] = {0, 0, 0};
                 for (int y = y0; y < y1; ++y) {
                     Pt t = xf(Q, (x0 + 0.5f) / ptK_, (y + 0.5f) / ptK_);
                     for (int x = x0; x < x1; ++x, t.x += dx, t.y += dy) {
@@ -6179,8 +6184,15 @@ private:
                         if (ix < 0 || iy < 0 || ix >= N || iy >= N) continue;
                         const uint32_t v = op.px[size_t(iy) * N + ix], a8 = v >> 24;
                         if (!a8) continue;
-                        const float cs[3] = {std::min(1.f, float(v & 0xff) / a8), std::min(1.f, float((v >> 8) & 0xff) / a8),
-                                             std::min(1.f, float((v >> 16) & 0xff) / a8)};
+                        float cs[3];
+                        if (memo && v == lastV) {
+                            cs[0] = lastCs[0]; cs[1] = lastCs[1]; cs[2] = lastCs[2];
+                        } else {
+                            cs[0] = std::min(1.f, float(v & 0xff) / a8);
+                            cs[1] = std::min(1.f, float((v >> 8) & 0xff) / a8);
+                            cs[2] = std::min(1.f, float((v >> 16) & 0xff) / a8);
+                            lastV = v; lastCs[0] = cs[0]; lastCs[1] = cs[1]; lastCs[2] = cs[2];
+                        }
                         float a = a8 / 255.f;
                         if (!op.mk.empty()) {
                             const uint64_t m = op.mk[size_t(iy) * N + ix];

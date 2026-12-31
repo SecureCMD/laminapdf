@@ -442,6 +442,50 @@ TEST_CASE("render: a stroke that goes over itself thousands of times marks nothi
     CHECK(R(many.at(40, 45)) < 60);
 }
 
+TEST_CASE("render: exact glyphs are drawn alike whatever bands hold them") {
+    // Text of many sizes (some under a pixel, some taller than the bands), turned, sheared, outlined and with
+    // shapes over it, so that some glyphs share their pixels with others: bands of a few rows hold pieces of
+    // most glyphs, and miss the rest by fractions of a pixel. Every band height draws what one band draws.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> "
+                             "/F2 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >> >> "
+                             "/ExtGState << /H << /ca 0.6 >> >>";
+    std::string content = "0 g";
+    for (int i = 0; i < 9; ++i) {
+        const double size = 0.4 + 2.7 * i, y = 4 + 10.7 * i;
+        content += " BT /F" + std::to_string(1 + i % 2) + " " + std::to_string(size) + " Tf " + std::to_string(i % 3) +
+                   " Tr 0.3 w 1 0 " + std::to_string(0.13 * (i % 4)) + " 1 " + std::to_string(2 + 3.1 * i) + " " +
+                   std::to_string(y) + " Tm (Bands hold glyphs QgjW) Tj ET";
+    }
+    content += " BT /F2 23 Tf 0.8 0.6 -0.6 0.8 30 10 Tm (Turned text) Tj ET";
+    content += " q /H gs 1 0 0 rg 20 30 40 25 re f 0 0 1 RG 0.4 w 5 5 m 95 90 l S Q";
+    const std::string pdf = onePage(content, font);
+    for (bool shared : {true, false})
+        for (int width : {97, 301}) {
+            RenderSetup one;
+            one.width = width;
+            one.sharedEdges = shared;
+            one.threads = 1;
+            one.bandH = 4096;
+            const Rendered whole = render(pdf, one);
+            CHECK(whole.ok);
+            if (!whole.ok) return;
+            for (int bandH : {1, 2, 3, 5, 16, 64})
+                for (int threads : {1, 3}) {
+                    RenderSetup rs = one;
+                    rs.bandH = bandH;
+                    rs.threads = threads;
+                    const Rendered r = render(pdf, rs);
+                    CHECK(r.ok);
+                    if (!r.ok) return;
+                    size_t diff = 0;
+                    for (size_t i = 0; i < r.px.size(); ++i) diff += r.px[i] != whole.px[i];
+                    CHECK_MSG(diff == 0, "shared " + std::to_string(shared) + " width " + std::to_string(width) +
+                                             " band " + std::to_string(bandH) + " threads " + std::to_string(threads) +
+                                             ": " + std::to_string(diff) + " px");
+                }
+        }
+}
+
 TEST_CASE("render: fast glyphs are drawn alike at one quarter-pixel phase and reused from the cache") {
     const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     // 4 px per unit: the two glyphs start at x = 41.2 and 161.28 px (phases 0.2 and 0.28: both a quarter).

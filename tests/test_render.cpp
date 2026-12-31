@@ -5781,7 +5781,19 @@ TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without
 
 TEST_CASE("render: sixty-four nested forms are drawn whole on a 512 KB thread") {
     // The depth limit, not the stack guard, decides: a level of nesting takes little enough stack for the guard's
-    // budget to hold all of them.
+    // budget to hold all of them. Instrumented or unoptimised builds take far more stack per level: there the
+    // guard may cut sooner, and the cut must then be reported.
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(__OPTIMIZE__)
+    constexpr bool heavyFrames = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+    constexpr bool heavyFrames = true;
+#else
+    constexpr bool heavyFrames = false;
+#endif
+#else
+    constexpr bool heavyFrames = false;
+#endif
     for (const char* group : {"", "/Group << /S /Transparency /I true >>"}) {
         struct Job {
             std::string pdf;
@@ -5804,9 +5816,13 @@ TEST_CASE("render: sixty-four nested forms are drawn whole on a 512 KB thread") 
         pthread_attr_destroy(&at);
         if (!started) return;
         CHECK(job.r.ok);
+        CHECK(job.r.at(5, 5) == 0xff0000ffu);
+        if (heavyFrames && job.r.pd.dropped != 0) {
+            CHECK(job.r.pd.dropped == kDropFormDepth);
+            continue;
+        }
         CHECK(job.r.pd.dropped == 0);
         CHECK(job.r.at(50, 50) == 0xffff0000u);  // the innermost form's blue
-        CHECK(job.r.at(5, 5) == 0xff0000ffu);
     }
 }
 #endif

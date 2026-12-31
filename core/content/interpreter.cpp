@@ -18,6 +18,7 @@
 
 #include "content/interpreter.h"
 #include "fastpath/fast_lattice.h"
+#include "fastpath/fast_mask_clips.h"
 #include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
 #include "content/parlex.h"
@@ -412,6 +413,7 @@ struct ClipCopy {
     uint64_t raw = 0;
     uint32_t v0 = 0, p0 = 0;
 };
+using MaskClipCopies = MaskClips<ClipCopy, ClipPath>;
 struct ClipRebuild {
     int from = 0;              // the clip depth to pop to
     Cmd smask{};               // then this soft mask (at from + 1)
@@ -1116,6 +1118,13 @@ private:
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             cdl.setBox(cmd, x0, y0, x1, y1);
             cdl.cmds.push_back(cmd);
+            if (c.gs.smaskDepth > 0 && mode_ == Mode::Worker) {  // the same, for the page's thread (kFastMaskClips)
+                ClipCopy k;
+                k.flags = cf;
+                k.ocg = c.ocg;
+                k.box[0] = x0, k.box[1] = y0, k.box[2] = x1, k.box[3] = y1;
+                curSeg_->maskClips.note(c.gs.clipDepth, k, v0, uint32_t(c.verbs.size()), p0, uint32_t(c.pts.size()));
+            }
             if (c.gs.smaskDepth > 0 && mode_ == Mode::Normal) {  // above a soft mask: kept to be pushed again
                 if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
                 ClipCopy& k = c.clipCopies[size_t(c.gs.clipDepth)];
@@ -3695,8 +3704,8 @@ private:
                 return true;
             case K("W"): case K("W*"):
                 // Above a soft mask the page's thread keeps a copy of each clip, to push it again when the mask is
-                // replaced: it draws them itself.
-                if (c.gs.smaskDepth > 0) return false;
+                // replaced: it draws them itself, unless the segments hand them over.
+                if (c.gs.smaskDepth > 0 && !(opt_.fastPaths & kFastMaskClips)) return false;
                 c.clipPending = true;
                 c.clipEO = g.op == K("W*");
                 return true;
@@ -3761,6 +3770,7 @@ private:
         bool contIn = false, contOut = false, tailExtends = false;
         SysVec<uint8_t> tailVerbs;
         SysVec<float> tailPts;
+        MaskClipCopies maskClips;  // the clips above a soft mask it leaves on the stack
         void add(const ParallelLexer::Chunk* ch, uint32_t gi) {
             if (pieces.empty()) keep = ch->start;
             if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + 1;
@@ -3818,6 +3828,7 @@ private:
     bool parInterp_ = false;  // segments may be cut
     uint32_t segOps_ = 32768;  // operators per segment
     uint32_t serialRun_ = 0;   // operators run here since the last segment
+    MaskClipCopies maskClips_;  // left by the segments in place, until the page's thread takes them
     int aborts_ = 0;           // segments in a row that had to be run here
     size_t maxSegs_ = 4;
 
@@ -3965,6 +3976,7 @@ private:
             try {
                 place(s);
                 carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
+                maskClips_.append(s.maskClips);
             } catch (...) {  // out of memory, mostly: the page's thread throws it, and the placer stops
                 lk.lock();
                 pool.error = std::current_exception();
@@ -4051,6 +4063,7 @@ private:
             s.tailVerbs = std::move(c.verbs);
             s.tailPts = std::move(c.pts);
         }
+        if (!s.aborted && c.gs.smaskDepth > 0) s.maskClips.keep(s.frag.dls[0], c.gs.smaskDepth, c.gs.clipDepth);
         if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece,
                                                                (opt_.fastPaths & kFastShortPaths) != 0);
     }
@@ -4208,6 +4221,8 @@ private:
         compat_ = s.compat;
         inContents_ = false;  // progress is reported by the scan
         Ctx c = s.start;
+        const uint32_t gen0 = clipGen_;
+        if (into) out_.st.maskClips += maskClips_.take(c.clipCopies, clipGen_);
         if (s.contIn) {  // every segment before is in place: the carry is the path so far
             c.verbs.assign(carryVerbs_.begin(), carryVerbs_.end());
             c.pts.assign(carryPts_.begin(), carryPts_.end());
@@ -4215,7 +4230,12 @@ private:
         }
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !cancelled_; ++i) replay(c, *pc.ch, pc.ch->groups[i]);
-        if (!into) carryOn(!c.verbs.empty(), false, c.verbs, c.pts);
+        if (!into) {
+            carryOn(!c.verbs.empty(), false, c.verbs, c.pts);
+            if (c.gs.smaskDepth > 0)  // the clips it leaves, for the state the scan follows
+                for (int d = c.gs.smaskDepth; d < c.gs.clipDepth && size_t(d) < c.clipCopies.size(); ++d)
+                    if (c.clipCopies[size_t(d)].gen > gen0) maskClips_.add(d, c.clipCopies[size_t(d)]);
+        }
         mode_ = m;
         if (!into) compat_ = compat;
         inContents_ = in;
@@ -4232,6 +4252,7 @@ private:
             closeSegment();
         }
         joinAll();
+        out_.st.maskClips += maskClips_.take(c.clipCopies, clipGen_);
         carryVerbs_ = {};
         carryPts_ = {};
         serialRun_ = 0;

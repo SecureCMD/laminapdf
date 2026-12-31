@@ -102,8 +102,9 @@ In a client's configuration:
 
 ## Building
 
-CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at
-configure time from pinned releases verified by SHA-256 (see [third_party](third_party/README.md)).
+CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors; for x86 and x86-64 targets also
+[NASM](https://www.nasm.us) (or Yasm), on `PATH` or given as `CMAKE_ASM_NASM_COMPILER`. Third-party components are
+fetched at configure time from pinned releases verified by SHA-256 (see [third_party](third_party/README.md)).
 
 ```sh
 cmake --preset release && cmake --build --preset release
@@ -124,6 +125,7 @@ build/release/tools/render-cli/leyenda-render file.pdf --page 1 --width 2000 --t
 | `LEYENDA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
 | `LEYENDA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
 | `BUILD_SHARED_LIBS` | `OFF` | `libleyendapdf` as a shared library |
+| `LEYENDA_REQUIRE_JPEG_SIMD` | `ON` | On x86 and x86-64, fail to configure without NASM; `OFF` builds the JPEG decoder without SIMD |
 
 `cmake --install build/release --prefix /opt/leyendapdf` installs the header, the library (a static build gives
 one archive with everything it uses), a CMake package and a pkg-config file:

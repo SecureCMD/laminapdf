@@ -1,14 +1,16 @@
 stages: [test]
 
 # lp-ci:24.04: ubuntu:24.04 with the build tools below and the ARM cross compilers, built on each runner host
-# (the runners use local images). Without it, the tools are installed in the job.
+# (the runners use local images). Without it, the tools are installed in the job; NASM is installed when missing.
 default:
   image: lp-ci:24.04
   interruptible: true
   before_script:
     - |
       if ! command -v ccache >/dev/null && command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
-        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake ninja-build git python3 ccache >/dev/null
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake ninja-build git python3 ccache nasm >/dev/null
+      elif ! command -v nasm >/dev/null && command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nasm >/dev/null
       fi
 
 # Compiler cache kept between pipelines on each runner (job-local cache); the suite split for ctest -j.
@@ -84,6 +86,14 @@ windows-msvc:
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
   before_script:
     - $ErrorActionPreference = "Stop"
+    # NASM: on PATH, in its default folder, or installed with Chocolatey.
+    - |
+      if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+        if (-not (Test-Path "$env:ProgramFiles\NASM\nasm.exe") -and (Get-Command choco -ErrorAction SilentlyContinue)) {
+          choco install nasm -y --no-progress
+        }
+        $env:PATH = "$env:PATH;$env:ProgramFiles\NASM"
+      }
   script:
     - cmake --version
     - cmake -S . -B build

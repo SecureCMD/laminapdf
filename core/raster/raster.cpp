@@ -7891,14 +7891,18 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     bool useIx = ix && queryIndex(pd, *ix, vp, visible);
     size_t ncand = useIx ? visible.size() : d.cmds.size();
     int T = std::max(1, opt.threads);
-    // Clip pushes and pops are not binned: binning collects where they are, and each band then gets only the
-    // clips around what it draws (below).
+    // A few clip pushes and pops go to every band, as they come. Past that, binning only collects where they
+    // are, and each band then gets only the clips around what it draws (below): rebuilding every band's list
+    // costs more than a few clips do on pages of millions of commands.
+    static constexpr size_t kFewClips = 16;
     auto binRange = [&](size_t from, size_t to, std::vector<std::vector<uint32_t>>& out, std::vector<uint32_t>& clipOps) {
         for (size_t k = from; k < to; ++k) {
             uint32_t i = useIx ? visible[k] : uint32_t(k);
             const Cmd& c = d.cmds[i];
             if (c.op == Op::ClipPush || c.op == Op::ClipPop) {
                 clipOps.push_back(i);
+                if (clipOps.size() <= kFewClips)
+                    for (auto& b : out) b.push_back(i);
                 continue;
             }
             if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
@@ -7947,7 +7951,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             }
         });
     }
-    if (!clipOps.empty()) {
+    if (clipOps.size() > kFewClips) {
         // The clips as a tree: node 0 is the page, a push opens a child of the node it is in and its pop goes
         // back to the parent. A clip around nothing a band draws changes none of its pixels, and pages that clip
         // every line of text to a column as tall as the page would otherwise push and pop all of them in every
@@ -7978,7 +7982,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             int32_t cur = 0;
             auto at = clipOps.begin();
             for (uint32_t i : bin) {
-                at = std::upper_bound(at, clipOps.end(), i);
+                if (at != clipOps.end() && *at <= i) at = std::upper_bound(at, clipOps.end(), i);  // a clip in between
+                if (at != clipOps.begin() && at[-1] == i) continue;  // one binning put in every band: placed below
                 const int32_t n = at == clipOps.begin() ? 0 : nodeAfter[size_t(at - clipOps.begin() - 1)];
                 if (n != cur) {
                     int32_t a = cur, b = n;

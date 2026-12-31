@@ -21,6 +21,8 @@ enum FastPath : uint32_t {
     kFastShortPaths = 1u << 9,     // short paths encoded by the threads that interpret large contents
     kFastPointQuadrature = 1u << 14, // point-sampled groups evaluated a row of points at a time
     kFastCalcLanes16 = 1u << 15,   // calculator round chains modulo a power of two on 16-bit lanes
+    kFastFlateBytes = 1u << 16,    // large Flate streams on several threads: a chunk's rest as plain bytes once
+                                   // the 32 KB behind it are known
     kFastAll = 0xffffffffu,
 };
 

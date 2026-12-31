@@ -15,6 +15,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <atomic>
 #include <condition_variable>
@@ -22,6 +23,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 #include "syntax/filters.h"
 #include "syntax/inflate_copy.h"
@@ -36,12 +38,40 @@ constexpr size_t kAutoMin = size_t(32) << 20;  // compressed size from which fla
 // inside one long block (or a run of fixed-code blocks, which have no header to find) there is nothing to find,
 // and the joining thread would otherwise wait for the whole chunk to be searched before decoding it itself.
 constexpr size_t kSearchMax = size_t(256) << 10;
+// Bytes that may follow the final block of a stream: its checksum, and some to spare.
+constexpr size_t kFinalTail = 64;
 
 // ---- chunk decoder ---------------------------------------------------------------------------------------------
+// Copies len bytes from d back to q (overlapping forward: each byte may be one written by this copy). Writes up to
+// 15 bytes past q + len.
+inline void copyBytes(uint8_t* q, size_t d, size_t len) {
+    const uint8_t* s = q - d;
+    if (d >= 16) {
+        for (size_t k = 0; k < len; k += 16) memcpy(q + k, s + k, 16);
+    } else if (d == 1) {
+        memset(q, *s, len);
+    } else if (d >= 8) {
+        for (size_t k = 0; k < len; k += 8) memcpy(q + k, s + k, 8);
+    } else {
+        for (size_t k = 0; k < len; ++k) q[k] = s[k];
+    }
+}
+
 struct Decoder {
     Table lit, dist, codes;
     uint16_t* out = nullptr;  // symbols: bytes, or 256 + a place in the unknown window; cap + kSlack of them
+    // Bytes from 'split' on, once the 32 KB before a block boundary hold no marker: no later match can copy one,
+    // so the rest of the chunk is decoded as plain bytes. They go in the same buffer, right after the symbols
+    // (bout, at out + split), starting with the 32 KB before split; o and cap then count from there (base
+    // places before it).
+    uint8_t* bout = nullptr;
     size_t o = 0, cap = 0;
+    size_t total = 0;  // places out holds (cap + kSlack symbols)
+    size_t base = 0;
+    size_t split = 0;  // where bytes start (the length when there are none)
+    size_t dirty = 0;  // symbols from here on hold no marker, as far as this decoder can tell
+    bool bytes = false, mayBytes = true;
+    size_t length() const { return bytes ? base + o : o; }
     bool known = false;  // decoding from the start of the stream: nothing before it to copy from
 
     bool dynamicHeader(Bits& b) { return infl::dynamicHeader(b, codes, lit, dist); }
@@ -49,12 +79,42 @@ struct Decoder {
     // Copies len symbols from d back (the CPU's build, chosen when the decoder is made).
     flatecopy::CopyFn copy = flatecopy::bestCopy();
 
-    // Decodes the symbols of one Huffman block, up to its end-of-block code. The bit reader and the output
-    // position are worked on in locals (kept in registers) and stored back on the way out.
+    // A match of len from d back at 'at', as symbols (markers for what lies before the chunk) or as bytes. False
+    // when it reaches too far back.
+    template <bool kBytes>
+    bool place(std::conditional_t<kBytes, uint8_t, uint16_t>* w, size_t at, size_t d, size_t len) {
+        if constexpr (kBytes) {
+            if (d > at) return false;
+            copyBytes(w + at, d, len);
+            return true;
+        } else {
+            uint16_t* q = w + at;
+            if (d <= at) {
+                if (at - d < dirty) dirty = at + len;  // it may copy markers
+                copy(q, d, len);
+                return true;
+            }
+            if (known) return false;
+            for (size_t j = 0; j < len; ++j) {
+                const ptrdiff_t from = ptrdiff_t(at + j) - ptrdiff_t(d);
+                q[j] = from < 0 ? uint16_t(256 + ptrdiff_t(kWin) + from) : w[from];
+            }
+            dirty = at + len;
+            return true;
+        }
+    }
+
+    // Decodes one Huffman block, up to its end-of-block code, as symbols or (kBytes) as bytes. The bit reader and
+    // the output position are worked on in locals (kept in registers) and stored back on the way out.
+    template <bool kBytes>
     bool huffBlock(Bits& bits, const Table& L, const Table& D) {
+        using Out = std::conditional_t<kBytes, uint8_t, uint16_t>;
         Bits b = bits;
         size_t at = o;
-        uint16_t* const w = out;
+        Out* const w = [this] {
+            if constexpr (kBytes) return bout;
+            else return out;
+        }();
         const uint32_t* const lt = L.t.data();
         const uint32_t* const dt = D.t.data();
         const int lb = L.bits, db = D.bits;
@@ -84,15 +144,15 @@ struct Decoder {
                 refill();
                 if (eKind(e) == kLit) {
                     b.drop(int(eLen(e)));
-                    w[at++] = uint16_t(eVal(e));
+                    w[at++] = Out(eVal(e));
                     e = lt[b.peek(lb)];
                     if (eKind(e) != kLit) continue;
                     b.drop(int(eLen(e)));
-                    w[at++] = uint16_t(eVal(e));
+                    w[at++] = Out(eVal(e));
                     e = lt[b.peek(lb)];
                     if (eKind(e) != kLit) continue;
                     b.drop(int(eLen(e)));
-                    w[at++] = uint16_t(eVal(e));
+                    w[at++] = Out(eVal(e));
                     e = lt[b.peek(lb)];
                     continue;
                 }
@@ -122,24 +182,15 @@ struct Decoder {
                     b.drop(cl + x);
                     const size_t d = eVal(de) + size_t((saved >> cl) & ((uint64_t(1) << x) - 1));
                     e = lt[b.peek(lb)];
-                    uint16_t* q = w + at;
-                    if (d <= at) {
-                        copy(q, d, len);
-                    } else {
-                        if (known) {  // too far back
-                            bits = b;
-                            o = at;
-                            return false;
-                        }
-                        for (size_t j = 0; j < len; ++j) {
-                            const ptrdiff_t from = ptrdiff_t(at + j) - ptrdiff_t(d);
-                            q[j] = from < 0 ? uint16_t(256 + ptrdiff_t(kWin) + from) : w[from];
-                        }
+                    if (!place<kBytes>(w, at, d, len)) {  // too far back
+                        bits = b;
+                        o = at;
+                        return false;
                     }
                     at += len;
                 } else if (k == kLit) {
                     b.drop(int(eLen(e)));
-                    w[at++] = uint16_t(eVal(e));
+                    w[at++] = Out(eVal(e));
                     e = lt[b.peek(lb)];
                 } else {
                     b.drop(int(eLen(e)));
@@ -155,12 +206,12 @@ struct Decoder {
             uint32_t e = look(lt, lb);
             const Kind k = eKind(e);
             if (k == kLit) {
-                w[at++] = uint16_t(eVal(e));
+                w[at++] = Out(eVal(e));
                 if (eLen(e) <= 9) {  // short codes: a second literal while the buffer still has enough bits
                     e = lt[b.peek(lb)];
                     if (eKind(e) == kLit) {
                         b.drop(int(eLen(e)));
-                        w[at++] = uint16_t(eVal(e));
+                        w[at++] = Out(eVal(e));
                     }
                 }
             } else if (k == kLen) {
@@ -169,16 +220,7 @@ struct Decoder {
                 if (eKind(de) != kDist) break;
                 b.refill();
                 const size_t d = eVal(de) + b.take(int(eExtra(de)));
-                uint16_t* q = w + at;
-                if (d <= at) {
-                    copy(q, d, len);
-                } else {
-                    if (known) break;  // too far back
-                    for (size_t j = 0; j < len; ++j) {
-                        const ptrdiff_t from = ptrdiff_t(at + j) - ptrdiff_t(d);
-                        q[j] = from < 0 ? uint16_t(256 + ptrdiff_t(kWin) + from) : w[from];
-                    }
-                }
+                if (!place<kBytes>(w, at, d, len)) break;  // too far back
                 at += len;
             } else if (k == kEob) {
                 ok = !b.over();
@@ -193,17 +235,29 @@ struct Decoder {
         return ok;
     }
 
+    template <bool kBytes>
     bool storedBlock(Bits& b) {
         b.align();
         b.refill();
         const uint32_t len = b.take(16), nlen = b.take(16);
         if (len != (~nlen & 0xffff)) return false;
         if (o + len > cap) return false;
-        for (uint32_t k = 0; k < len; ++k) {
-            if (b.cnt < 8) b.refill();
-            out[o++] = uint16_t(b.take(8));
+        if (b.over() || b.pos() / 8 + len > b.n) return false;
+        uint32_t k = 0;
+        if constexpr (kBytes) {
+            for (; b.cnt >= 8 && k < len; ++k) bout[o++] = uint8_t(b.take(8));  // bytes already in the bit buffer
+        } else {
+            for (; b.cnt >= 8 && k < len; ++k) out[o++] = uint16_t(b.take(8));
         }
-        return !b.over();
+        const uint8_t* p = b.base + b.pos() / 8;
+        if constexpr (kBytes) {
+            memcpy(bout + o, p, len - k);
+            o += len - k;
+        } else {
+            for (uint32_t r = k; r < len; ++r) out[o++] = p[r - k];
+        }
+        b = Bits(b.base, b.n, (uint64_t(p - b.base) + (len - k)) * 8);
+        return true;
     }
 
     // Decodes blocks from 'start' until the first block boundary at or past 'stop', or the final block.
@@ -213,21 +267,44 @@ struct Decoder {
              bool& final) {
         Bits b(in, n, start);
         o = 0;
+        cap = total;
+        base = 0;
+        dirty = 0;
+        bytes = false;
         for (bool first = true;; first = false) {
             b.refill();
             const bool last = b.take(1);
             const uint32_t type = b.take(2);
             bool ok;
             if (first && firstDynamic && type != 2) return false;
-            if (type == 0) ok = storedBlock(b);
-            else if (type == 1) ok = huffBlock(b, fixedLens(), fixedDists());
-            else if (type == 2) ok = dynamicHeader(b) && huffBlock(b, lit, dist);
-            else ok = false;
+            if (bytes) {
+                if (type == 0) ok = storedBlock<true>(b);
+                else if (type == 1) ok = huffBlock<true>(b, fixedLens(), fixedDists());
+                else if (type == 2) ok = dynamicHeader(b) && huffBlock<true>(b, lit, dist);
+                else ok = false;
+            } else {
+                if (type == 0) ok = storedBlock<false>(b);
+                else if (type == 1) ok = huffBlock<false>(b, fixedLens(), fixedDists());
+                else if (type == 2) ok = dynamicHeader(b) && huffBlock<false>(b, lit, dist);
+                else ok = false;
+            }
             if (!ok) return false;
             if (last || b.pos() >= stop) {
                 end = b.pos();
                 final = last;
+                if (!bytes) split = o;
                 return true;
+            }
+            // The window is clean: bytes. The byte part (cap - base + kSlack bytes from out + split) fits in the
+            // buffer as long as split + kWin <= total.
+            if (!bytes && mayBytes && o >= kWin && o + kWin <= total && o - std::min(o, dirty) >= kWin) {
+                bout = reinterpret_cast<uint8_t*>(out + o);
+                for (size_t k = 0; k < kWin; ++k) bout[k] = uint8_t(out[o - kWin + k]);
+                split = o;
+                base = o - kWin;
+                cap = total - base;
+                o = kWin;
+                bytes = true;
             }
         }
     }
@@ -246,13 +323,17 @@ inline bool maybeDynamic(const uint8_t* in, size_t n, uint64_t bit) {
     if (((v >> 1) & 3) != 2) return false;                            // BTYPE
     if (((v >> 3) & 31) > 29 || ((v >> 8) & 31) > 29) return false;  // HLIT, HDIST
     const int ncode = int((v >> 13) & 15) + 4;
-    int kraft = 0;
-    for (int i = 0; i < ncode; ++i) {
-        const int off = 17 + 3 * i;
-        const uint64_t w = off + 3 <= 64 ? v >> off : off >= 64 ? v2 >> (off - 64) : (v >> off) | (v2 << (64 - off));
-        const int l = int(w & 7);
-        if (l) kraft += 128 >> l;
-    }
+    // The code lengths' lengths, 3 bits each from bit 17 (57 bits at most), four at a time.
+    static const auto kraft4 = [] {
+        std::array<uint16_t, 4096> t{};
+        for (int x = 0; x < 4096; ++x)
+            for (int k = 0; k < 4; ++k)
+                if (const int l = (x >> (3 * k)) & 7) t[size_t(x)] = uint16_t(t[size_t(x)] + (128 >> l));
+        return t;
+    }();
+    const uint64_t w = ((v >> 17) | (v2 << 47)) & ((uint64_t(1) << (3 * ncode)) - 1);
+    const int kraft = kraft4[w & 4095] + kraft4[(w >> 12) & 4095] + kraft4[(w >> 24) & 4095] +
+                      kraft4[(w >> 36) & 4095] + kraft4[(w >> 48) & 4095];
     return kraft == 128;
 }
 
@@ -288,6 +369,26 @@ inline uint64_t storedCandidates(const uint8_t* in, size_t p) {
     return m;
 }
 
+// For a stored block guessed at 'bit' (its LEN and NLEN agree): whether what follows its data can be a block
+// header (unless it is the final block): not the reserved type, and a stored one with its own LEN and NLEN.
+// Checked before its data is read, which costs up to 64 KB for each such guess; most of them are bytes of data
+// that happen to agree.
+inline bool storedFollowed(const uint8_t* in, size_t n, uint64_t bit) {
+    if ((in[bit >> 3] >> (bit & 7)) & 1) return true;  // final: nothing follows but the checksum
+    const size_t q = size_t(bit >> 3) + 1;  // LEN, NLEN: the four bytes after the header's byte
+    if (q + 4 > n) return true;
+    const size_t len = size_t(in[q]) | size_t(in[q + 1]) << 8;
+    const size_t next = q + 4 + len;  // the next header, byte aligned
+    if (next + 5 > n) return true;    // near the end: left to the decoder
+    const uint8_t h = in[next];
+    const unsigned type = (h >> 1) & 3;
+    if (type == 3) return false;
+    if (type == 0)
+        return (uint32_t(in[next + 1]) | uint32_t(in[next + 2]) << 8) ==
+               (~(uint32_t(in[next + 3]) | uint32_t(in[next + 4]) << 8) & 0xffff);
+    return true;
+}
+
 // Whether a stored block found at 'found' is the one whose header the stream has at 'at': the same byte, BTYPE 00
 // at 'at' and the same BFINAL. Both then lead to the same LEN and the same data.
 inline bool storedSame(const uint8_t* in, uint64_t at, uint64_t found) {
@@ -304,10 +405,16 @@ using Syms = std::unique_ptr<uint16_t[]>;
 struct Chunk {
     bool ok = false, final = false, resolved = false, stored = false;
     uint64_t start = 0, end = 0;
-    Syms sym;                    // the decoded symbols
-    size_t len = 0;
+    Syms sym;                    // the decoded symbols up to split; then (hasBytes) the bytes from 32 KB before it
+    size_t len = 0, split = 0;
+    bool hasBytes = false;
+    // Once resolved, the chunk's len bytes lie at this byte offset in sym: after the symbols (hasBytes: where
+    // the bytes already are, split - kWin of them before).
+    size_t outAt() const { return hasBytes ? split + kWin : len; }
+    const uint8_t* byteAt(size_t p) const {  // (hasBytes) the byte at place p >= split - kWin
+        return reinterpret_cast<const uint8_t*>(sym.get() + split) + (p - (split - kWin));
+    }
     std::vector<uint8_t> prev;   // the 32 KB before the chunk, once known
-    std::vector<uint8_t> bytes;  // the data, once resolved
 };
 
 // The last 32 KB of output, for markers and for zlib to continue from.
@@ -327,6 +434,31 @@ struct Window {
 
 // Bytes of symbols, markers taken from the window before them (full: every place has data). One table holds
 // both: a symbol indexes it as it is.
+// As resolve, in place: the bytes of the len symbols at 'buf' go to (uint8_t*)buf + at (at >= len, so that each
+// byte is written where the symbols still to read are not), last first.
+void resolveInPlace(uint16_t* buf, size_t len, size_t at, const uint8_t* prev) {
+    std::unique_ptr<uint8_t[]> t(new uint8_t[256 + kWin]);
+    for (int i = 0; i < 256; ++i) t[size_t(i)] = uint8_t(i);
+    memcpy(t.get() + 256, prev, kWin);
+    const uint8_t* T = t.get();
+    uint8_t* out = reinterpret_cast<uint8_t*>(buf) + at;
+    size_t k = len;
+    for (; k % 16; --k) out[k - 1] = T[buf[k - 1]];
+    for (; k; k -= 16) {
+        uint16_t s[16];
+        memcpy(s, buf + k - 16, sizeof s);  // all read before any is written: the bytes may land on them
+        uint16_t any = 0;
+        for (size_t j = 0; j < 16; ++j) any |= s[j];
+        uint8_t b[16];
+        if (any < 256) {
+            for (size_t j = 0; j < 16; ++j) b[j] = uint8_t(s[j]);
+        } else {
+            for (size_t j = 0; j < 16; ++j) b[j] = T[s[j]];
+        }
+        memcpy(out + k - 16, b, 16);
+    }
+}
+
 void resolve(const uint16_t* sym, size_t len, const uint8_t* prev, uint8_t* out) {
     std::unique_ptr<uint8_t[]> t(new uint8_t[256 + kWin]);
     for (int i = 0; i < 256; ++i) t[size_t(i)] = uint8_t(i);
@@ -348,15 +480,17 @@ void resolve(const uint16_t* sym, size_t len, const uint8_t* prev, uint8_t* out)
 }  // namespace
 
 std::atomic<uint64_t> g_flateZlibRuns{0};
+std::atomic<uint64_t> g_flateRedone{0};
+std::atomic<uint64_t> g_flateByteChunks{0};
 
-bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
-                   size_t chunk, int threads, const std::function<void(size_t)>& consumed) {
+bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBuf&&)>& onBuffer,
+                   size_t chunk, int threads, const std::function<void(size_t)>& consumed, bool bytes) {
     if (n < 2 || !((in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20)))
         return false;
     if (threads <= 0) threads = int(std::min(std::thread::hardware_concurrency(), 16u));
     if (chunk == 0) {
         if (n < kAutoMin || threads < 2) return false;
-        chunk = size_t(1) << 20;
+        chunk = size_t(2) << 20;
     }
     in += 2;
     n -= 2;
@@ -371,7 +505,13 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::condition_variable cv;
     std::deque<ChunkP> ready;      // decoded chunks base .. base + ready.size() - 1 (null: not yet)
     std::deque<ChunkP> toResolve;  // joined chunks whose bytes are still to make
-    std::vector<Syms> spare;       // symbol buffers to reuse
+    // Buffers to reuse. A chunk's buffer goes to the reader with its bytes in it, and comes back here when the
+    // reader drops it (also after this function returns: the store lives as long as a buffer out).
+    struct Store {
+        std::mutex mu;
+        std::vector<Syms> spare;
+    };
+    auto store = std::make_shared<Store>();
     size_t base = 0, nextJob = 0;
     std::atomic<bool> stop{false};
     // What each chunk's decoding found, and the chunks decoded again from where the one before them ends.
@@ -386,8 +526,13 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::deque<std::pair<size_t, uint64_t>> fixups;  // chunk, start
     auto stopOf = [&](size_t i) { return std::min<uint64_t>(uint64_t(i + 1) * chunk, n) * 8; };
 
-    auto release = [&](Syms s) {  // under the lock
-        if (s) spare.push_back(std::move(s));
+    auto release = [&](Syms s) {
+        if (!s) return;
+        std::lock_guard<std::mutex> lk(store->mu);
+        store->spare.push_back(std::move(s));
+    };
+    auto drop = [&](Chunk& c) {  // under the lock: its buffer back
+        release(std::move(c.sym));
     };
     auto check = [&](size_t j) {  // under the lock: chunk j + 1 against where chunk j ends
         const size_t k = j + 1;
@@ -398,15 +543,16 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         if (startOf[k] == e) return;  // started there (and, if it failed from there, zlib takes it)
         if (state[k] == 1 && storedAt[k] && storedSame(in, e, startOf[k])) return;
         fixing[k] = 1;
+        g_flateRedone.fetch_add(1, std::memory_order_relaxed);
         fixups.emplace_back(k, e);
     };
     auto publish = [&](size_t i, ChunkP c, bool fix) {  // under the lock
         if (fix) fixing[i] = 0;
         if (i < base || i - base >= ready.size()) {  // the joining thread is past it
-            if (c->sym) release(std::move(c->sym));
+            drop(*c);
             return;
         }
-        if (ChunkP& old = ready[i - base]; old && old->sym) release(std::move(old->sym));
+        if (ChunkP& old = ready[i - base]; old) drop(*old);
         state[i] = c->ok ? 1 : 2;
         startOf[i] = c->start;
         storedAt[i] = c->stored;
@@ -419,8 +565,17 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     auto worker = [&] {
         auto dp = std::make_unique<Decoder>();
         Decoder& dec = *dp;
-        dec.cap = cap;
+        dec.total = cap;
+        dec.mayBytes = bytes;
         Syms buf;
+        // The buffers of a chunk decoded well go with it; the next chunk takes others.
+        auto keep = [&](Chunk& c) {
+            c.sym = std::move(buf);
+            c.len = dec.length();
+            c.split = dec.split;
+            c.hasBytes = dec.bytes;
+            if (dec.bytes) g_flateByteChunks.fetch_add(1, std::memory_order_relaxed);
+        };
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] {
@@ -431,18 +586,20 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 ChunkP c = std::move(toResolve.front());
                 toResolve.pop_front();
                 lk.unlock();
-                c->bytes.resize(c->len);
-                resolve(c->sym.get(), c->len, c->prev.data(), c->bytes.data());
+                // The bytes after the symbols: those from split - kWin on are there already (no marker in them).
+                resolveInPlace(c->sym.get(), c->hasBytes ? c->split - kWin : c->len, c->outAt(), c->prev.data());
                 c->prev = {};
                 lk.lock();
-                release(std::move(c->sym));
                 c->resolved = true;
                 cv.notify_all();
                 continue;
             }
             if (!buf) {
-                if (!spare.empty()) buf = std::move(spare.back()), spare.pop_back();
-                else buf.reset(new uint16_t[cap + kSlack]);
+                {
+                    std::lock_guard<std::mutex> sl(store->mu);
+                    if (!store->spare.empty()) buf = std::move(store->spare.back()), store->spare.pop_back();
+                }
+                if (!buf) buf.reset(new uint16_t[cap + kSlack]);
             }
             if (!fixups.empty()) {  // a chunk to decode again from a known start: no search
                 const auto [i, at] = fixups.front();
@@ -453,10 +610,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 dec.known = false;
                 c->start = at;
                 c->ok = dec.run(in, n, at, stopOf(i), false, c->end, c->final);
-                if (c->ok) {
-                    c->sym = std::move(buf);
-                    c->len = dec.o;
-                }
+                if (c->ok) keep(*c);
                 lk.lock();
                 publish(i, std::move(c), true);
                 cv.notify_all();
@@ -473,9 +627,12 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 c->ok = dec.run(in, n, 0, stopBit, false, c->end, c->final);
             } else {
                 auto tryAt = [&](uint64_t b, bool stored) {  // false: stop asked
-                    if (!stored && !maybeDynamic(in, n, b)) return true;
+                    if (stored ? !storedFollowed(in, n, b) : !maybeDynamic(in, n, b)) return true;
                     if (stop.load(std::memory_order_relaxed)) return false;
-                    if (dec.run(in, n, b, stopBit, !stored, c->end, c->final)) {
+                    // A final block far before the end of the data is no place the stream has reached from a
+                    // real start: such guesses (a stored header in the data, marked final) ended the search early.
+                    if (dec.run(in, n, b, stopBit, !stored, c->end, c->final) &&
+                        (!c->final || uint64_t(n) * 8 - c->end <= kFinalTail * 8)) {
                         c->ok = true;
                         c->start = b;
                         c->stored = stored;
@@ -499,10 +656,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 for (; b < until && !c->ok; ++b)
                     if (!tryAt(b, false)) return;
             }
-            if (c->ok) {
-                c->sym = std::move(buf);
-                c->len = dec.o;
-            }
+            if (c->ok) keep(*c);
             lk.lock();
             publish(i, std::move(c), false);
             cv.notify_all();
@@ -543,7 +697,19 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             }
             ChunkP c = std::move(pending.front());
             pending.pop_front();
-            if (!c->bytes.empty()) more = onBuffer(std::move(c->bytes));
+            if (!c->len) {
+                std::lock_guard<std::mutex> lk(mu);
+                drop(*c);
+                continue;
+            }
+            FlateBuf out;
+            out.n = c->len;
+            uint16_t* raw = c->sym.release();
+            out.p = std::shared_ptr<uint8_t>(reinterpret_cast<uint8_t*>(raw) + c->outAt(), [store, raw](uint8_t*) {
+                std::lock_guard<std::mutex> sl(store->mu);
+                store->spare.emplace_back(raw);
+            });
+            more = onBuffer(std::move(out));
         }
     };
 
@@ -568,7 +734,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             if (!have) return true;
             win.add(zbuf.data(), have);
             zbuf.resize(have);
-            const bool r = onBuffer(std::move(zbuf));
+            const bool r = onBuffer(FlateBuf::of(std::move(zbuf)));
             zbuf.assign(size_t(1) << 20, 0);
             have = 0;
             return r;
@@ -620,13 +786,13 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         bool use = pos < stopBit && c->ok && (c->start == pos || (c->stored && storedSame(in, pos, c->start)));
         if (use && win.have < kWin) {  // near the start: markers may point before the data, which is an error
             const size_t gap = kWin - win.have;
-            for (size_t k = 0; k < c->len && use; ++k)
+            for (size_t k = 0; k < c->split && use; ++k)  // (bytes from split on hold none)
                 if (c->sym[k] >= 256 && size_t(c->sym[k] - 256) < gap) use = false;
         }
         if (!use) {
-            if (c && c->sym) {
+            if (c) {
                 std::lock_guard<std::mutex> lk(mu);
-                release(std::move(c->sym));
+                drop(*c);
             }
             if (pos >= stopBit) continue;
             flush(true, 0);
@@ -638,7 +804,8 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         c->prev.assign(win.w, win.w + kWin);
         const size_t tail = std::min(c->len, kWin);
         uint8_t last[kWin];
-        resolve(c->sym.get() + (c->len - tail), tail, c->prev.data(), last);
+        if (c->hasBytes) memcpy(last, c->byteAt(c->len - tail), tail);  // bytes: the 32 KB before split are too
+        else resolve(c->sym.get() + (c->len - tail), tail, c->prev.data(), last);
         win.add(last, tail);
         pos = c->end;
         {

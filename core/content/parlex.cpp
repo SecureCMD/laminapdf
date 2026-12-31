@@ -34,8 +34,8 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
 }
 
 ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
-                             ContentProgress* progress, bool fastNumbers)
-    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress), fastNumbers_(fastNumbers),
+                             ContentProgress* progress, bool fastNumbers, bool bytes)
+    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress), fastNumbers_(fastNumbers), bytes_(bytes),
       overlap_(std::min(kOverlap, chunkSize_)) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
@@ -123,7 +123,7 @@ void ParallelLexer::produce() {
         std::unique_ptr<InflatePipe> pipe;
         // Very large streams are also inflated on several threads: one inflating thread would hold back the
         // workers that split the text into tokens.
-        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin);
+        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin, bytes_);
         if (progress_) progress_->add(bytes, stored);
         if (pipe) {
             size_t piped = 0;  // of this stream: no more than a stream decoded whole gives (kMaxDecoded)

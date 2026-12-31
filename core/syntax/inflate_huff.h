@@ -58,11 +58,12 @@ struct Table {
             left = (left << 1) - count[l];
             if (left < 0) return false;  // over-subscribed
         }
+        // Incomplete: refused before anything is written (guessed block headers are refused here often).
+        if (maxLen > 0 && left > 0 && (type == Code::Codes || maxLen != 1)) return false;
         // A complete code writes every entry; others leave places that decode as invalid.
         const bool complete = maxLen > 0 && left == 0;
         if (!complete) std::fill(t.begin(), t.begin() + (ptrdiff_t(1) << bits), entry(uint32_t(bits), kBad, 0, 0));
         if (maxLen == 0) return type != Code::Codes;
-        if (left > 0 && (type == Code::Codes || maxLen != 1)) return false;  // incomplete
         int next[16];
         next[1] = 0;
         for (int l = 1; l < 15; ++l) next[l + 1] = (next[l] + count[l]) << 1;

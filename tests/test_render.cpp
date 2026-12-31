@@ -99,6 +99,7 @@ struct RenderSetup {
     GlyphCache* glyphCache = nullptr;
     size_t page = 0;               // the page drawn
     uint32_t fastPaths = kFastAll; // FastPath bits for interpreter and raster
+    uint32_t strict = 0;           // InterpOptions::strict
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -123,6 +124,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.color = &color;
     io.instanceForms = rs.instanceForms;
     io.fastPaths = rs.fastPaths;
+    io.strict = rs.strict;
     const Page pg = doc->page(rs.page);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
@@ -6776,4 +6778,202 @@ TEST_CASE("render: a tiling pattern drawn within its own cell is cut there, unde
         CHECK_MSG(cycle.ok && cycle.px == ends.px, matrix);
         CHECK((cycle.st.dropped & kDropPatternDepth) == 0);
     }
+}
+
+namespace {
+RenderSetup strictSetup(uint32_t bits) {
+    RenderSetup rs;
+    rs.strict = bits;
+    return rs;
+}
+int darkest(const Rendered& r) {  // the lowest red of any pixel
+    int m = 255;
+    for (uint32_t p : r.px) m = std::min(m, R(p));
+    return m;
+}
+}  // namespace
+
+TEST_CASE("render: strict text knockout keeps overlapping glyphs of one text object from adding up") {
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string gs = " /ExtGState << /GS0 << /ca 0.5 >> /GS1 << /ca 0.5 /TK false >> >>";
+    // The same glyph twice in one place (the kern takes back its advance), black at half opacity.
+    const std::string twice = "/GS0 gs 0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET";
+    const std::string pdf = onePage(twice, font + gs);
+    const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictTextKnockout));
+    CHECK(plain.ok);
+    CHECK(strict.ok);
+    CHECK(darkest(plain) < 80);                               // 75 % where they overlap
+    CHECK(darkest(strict) > 115);                             // 50 %: one glyph's worth
+    CHECK(darkest(strict) < 140);
+    CHECK(strict.pd.groups.size() == 1);
+    // The whole page with every other strict behaviour is drawn as without strict: only knockout changes it.
+    CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictTextKnockout)).px == plain.px);
+    // Two text objects are two elements: they add up, as does a text object under TK false.
+    const std::string two = "/GS0 gs 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET BT /F1 60 Tf 10 20 Td (H) Tj ET";
+    CHECK(darkest(render(onePage(two, font + gs), strictSetup(kStrictTextKnockout))) < 80);
+    const std::string off = "/GS1 gs 0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET";
+    CHECK(darkest(render(onePage(off, font + gs), strictSetup(kStrictTextKnockout))) < 80);
+    // Opaque text makes no group and the same pixels.
+    const std::string opaque = onePage("0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET", font);
+    const Rendered o0 = render(opaque), o1 = render(opaque, strictSetup(kStrictTextKnockout));
+    CHECK(o1.pd.groups.empty());
+    CHECK(o0.px == o1.px);
+}
+
+TEST_CASE("render: strict text knockout with Type 3 glyphs and a blend mode") {
+    // Two square glyphs 40 wide overlapping by 20 (character spacing -20), in one text object.
+    const std::string glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    auto page = [&](const std::string& gs) {
+        return onePage("/G gs 0 g BT /F1 40 Tf -20 Tc 10 10 Td (aa) Tj ET",
+                       "/Font << /F1 5 0 R >> /ExtGState << /G << " + gs + " >> >>", "",
+                       {"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                        "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 "
+                        "/Widths [1000] >>",
+                        streamObj("", glyph)});
+    };
+    for (const char* gs : {"/ca 0.5", "/ca 0.5 /BM /Multiply"}) {
+        const std::string pdf = page(gs);
+        const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictTextKnockout));
+        CHECK(plain.ok);
+        CHECK(near(plain.at(20, 70), 128, 128, 128, 4));   // one glyph
+        CHECK(near(plain.at(40, 70), 64, 64, 64, 4));      // both: they add up
+        CHECK(near(strict.at(20, 70), 128, 128, 128, 4));
+        CHECK(near(strict.at(40, 70), 128, 128, 128, 4));  // the second knocks the first out
+        CHECK(near(strict.at(60, 70), 128, 128, 128, 4));
+        CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictTextKnockout)).px == plain.px);
+    }
+}
+
+namespace {
+// Default colour spaces for the tests: gray 0 as red and 1 as blue (DefaultGray), RGB components turned
+// (r, g, b) -> (b, r, g) (DefaultRGB), any CMYK as green (DefaultCMYK).
+const std::string kDefaults =
+    "/DefaultGray [/Separation /X /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>] "
+    "/DefaultRGB [/DeviceN [/R /G /B] /DeviceRGB 9 0 R] "
+    "/DefaultCMYK [/DeviceN [/C /M /Y /K] /DeviceRGB 10 0 R]";
+const std::string kTurn = streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ 3 1 roll }");
+const std::string kGreen =
+    streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ pop pop pop pop 0 1 0 }");
+}  // namespace
+
+TEST_CASE("render: strict default colour spaces replace the device spaces") {
+    // Objects 5-8: a form and a pattern with their own defaults, a form without resources, a shading. 9, 10: the
+    // functions of the defaults.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ColorSpace << " +
+                                           kDefaults + " >> >>",
+                                       "1 0 0 rg 0 60 20 20 re f");
+    const std::string pattern = streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 "
+                                          "/Resources << /ColorSpace << " + kDefaults + " >> >>",
+                                          "1 0 0 rg 0 0 10 10 re f");
+    const std::string bare = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "1 0 0 rg 40 60 20 20 re f");
+    const std::string shading = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 "
+                                "/Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> /Extend [true true] >>";
+    // The page: gray, RGB and CMYK by operator and by cs, an inline image, a shading; then the forms and the
+    // pattern. The page's own defaults are in a form of their own (object 6 holds none), so that the rest
+    // shows the defaults of forms and patterns alone.
+    const std::string page =
+        "q /D Do Q "
+        "/F Do /Pattern cs /P scn 60 60 20 20 re f "
+        "1 0 0 rg 80 60 20 20 re f";
+    const std::string inner =
+        "0 g 0 0 20 20 re f 1 0 0 rg 20 0 20 20 re f 0 0 0 1 k 40 0 20 20 re f "
+        "/DeviceRGB cs 1 0 0 sc 60 0 20 20 re f "
+        "q 20 0 0 20 0 20 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID ff0000> EI Q "
+        "q 20 20 20 20 re W n /S sh Q "
+        "/B Do";
+    const std::string d = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ColorSpace << " +
+                                        kDefaults + " >> /Shading << /S 8 0 R >> /XObject << /B 7 0 R >> >>",
+                                    inner);
+    // Objects: 5 form F, 6 pattern P, 7 bare form B, 8 shading, 9 turn, 10 green, 11 form D.
+    const std::string pdf = onePage(page, "/XObject << /F 5 0 R /D 11 0 R >> /Pattern << /P 6 0 R >>", "",
+                                    {form, pattern, bare, shading, kTurn, kGreen, d});
+    const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDefaultColorSpaces));
+    CHECK(plain.ok);
+    CHECK(strict.ok);
+    // Rows: page y 10 -> device row 90, 30 -> 70, 70 -> 30.
+    CHECK(near(plain.at(10, 90), 0, 0, 0));       // 0 g
+    CHECK(near(plain.at(30, 90), 255, 0, 0));     // 1 0 0 rg
+    CHECK(near(plain.at(70, 90), 255, 0, 0));     // DeviceRGB cs
+    CHECK(near(plain.at(10, 70), 255, 0, 0));     // inline image
+    CHECK(near(plain.at(30, 70), 255, 0, 0));     // shading
+    CHECK(near(plain.at(50, 30), 255, 0, 0));     // form without resources, inside D
+    CHECK(near(plain.at(10, 30), 255, 0, 0));     // form F
+    CHECK(near(plain.at(70, 30), 255, 0, 0));     // pattern P
+    CHECK(near(plain.at(90, 30), 255, 0, 0));     // page
+    CHECK(near(strict.at(10, 90), 255, 0, 0));    // DefaultGray: 0 is red
+    CHECK(near(strict.at(30, 90), 0, 255, 0));    // DefaultRGB: red turned to green
+    CHECK(near(strict.at(50, 90), 0, 255, 0));    // DefaultCMYK: green
+    CHECK(near(strict.at(70, 90), 0, 255, 0));
+    CHECK(near(strict.at(10, 70), 0, 255, 0));
+    CHECK(near(strict.at(30, 70), 0, 255, 0));
+    CHECK(near(strict.at(50, 30), 0, 255, 0));    // inherits D's resources
+    CHECK(near(strict.at(10, 30), 0, 255, 0));    // F's own defaults
+    CHECK(near(strict.at(70, 30), 0, 255, 0));    // P's own defaults
+    CHECK(near(strict.at(90, 30), 255, 0, 0));    // the page has none
+    // The other strict behaviours change nothing here.
+    CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictDefaultColorSpaces)).px == plain.px);
+    // A default with the wrong number of components is not used.
+    const std::string wrong = onePage("1 0 0 rg 0 0 100 100 re f", "/ColorSpace << /DefaultRGB /DeviceGray >>");
+    CHECK(near(render(wrong, strictSetup(kStrictDefaultColorSpaces)).at(50, 50), 255, 0, 0));
+}
+
+TEST_CASE("render: strict Type 3 render modes paint Type 3 glyphs in every mode") {
+    const std::string glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    for (const char* mode : {"3 Tr", "7 Tr"}) {
+        const std::string pdf = type3Page(std::string(mode) + " 0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", glyph);
+        const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictType3RenderModes));
+        CHECK(near(plain.at(30, 70), 255, 255, 255));  // invisible
+        CHECK(near(strict.at(30, 70), 0, 0, 255));      // painted
+        CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictType3RenderModes)).px == plain.px);
+    }
+    // Other fonts keep mode 3 invisible; mode 0 is drawn alike either way.
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    const std::string hidden = onePage("3 Tr 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET", font);
+    CHECK(darkest(render(hidden, strictSetup(kStrictType3RenderModes))) == 255);
+    const std::string shown = type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", glyph);
+    CHECK(render(shown).px == render(shown, strictSetup(kStrictType3RenderModes)).px);
+}
+
+TEST_CASE("render: strict deep nesting draws three hundred nested forms whole") {
+    for (int n : {300, 1000}) {
+        const std::string pdf = nestedForms(n, "");
+        const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDeepNesting));
+        CHECK(plain.ok);
+        CHECK(strict.ok);
+        CHECK((plain.pd.dropped & kDropFormDepth) != 0);
+        CHECK(plain.at(50, 50) == 0xff0000ffu);   // cut: the red page shows
+        CHECK(strict.pd.dropped == 0);
+        CHECK(strict.at(50, 50) == 0xffff0000u);  // the innermost form's blue
+        CHECK(strict.at(5, 5) == 0xff0000ffu);
+        CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictDeepNesting)).px == plain.px);
+    }
+    // Groups drawn whole at opacity 1 nest as deep.
+    const std::string groups = nestedForms(300, "/Group << /S /Transparency /I true >>");
+    const Rendered g0 = render(groups), g1 = render(groups, strictSetup(kStrictDeepNesting));
+    CHECK(g0.at(50, 50) == 0xff0000ffu);
+    CHECK(g1.pd.dropped == 0);
+    CHECK(g1.at(50, 50) == 0xffff0000u);
+    // Within the limit, the same pixels either way.
+    const std::string pdf = nestedForms(40, "/Group << /S /Transparency /I true >>");
+    CHECK(render(pdf).px == render(pdf, strictSetup(kStrictDeepNesting)).px);
+}
+
+TEST_CASE("render: strict deep nesting draws Type 3 glyphs nested in forms past the limit") {
+    // 100 forms, the last showing a Type 3 glyph: past the limit without strict.
+    std::vector<std::string> objs;
+    const int n = 100;
+    for (int k = 0; k < n; ++k)
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " +
+                                     std::to_string(6 + k) + " 0 R >> /Font << /T " + std::to_string(5 + n) + " 0 R >> >>",
+                                 k == n - 1 ? "0 0 1 rg BT /T 40 Tf 30 30 Td (a) Tj ET" : "/F Do"));
+    objs.push_back("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                   "/CharProcs << /a " + std::to_string(6 + n) + " 0 R >> /Encoding << /Differences [97 /a] >> "
+                   "/FirstChar 97 /LastChar 97 /Widths [1000] >>");
+    objs.push_back(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    const std::string pdf = onePage("1 0 0 rg 0 0 100 100 re f /F Do", "/XObject << /F 5 0 R >>", "", objs);
+    // Objects: the forms 5 .. 4 + n, each naming the next; the font 5 + n; its glyph 6 + n.
+    const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDeepNesting));
+    CHECK(plain.at(50, 50) == 0xff0000ffu);
+    CHECK(strict.pd.dropped == 0);
+    CHECK(strict.at(50, 50) == 0xffff0000u);
 }

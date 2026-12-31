@@ -5,9 +5,11 @@
 #include <array>
 #include <cfloat>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <string>
@@ -16,6 +18,7 @@
 
 #include "content/interpreter.h"
 #include "fastpath/fast_lattice.h"
+#include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
 #include "content/parlex.h"
 #include "text/text.h"
@@ -426,6 +429,7 @@ struct GState {
     // for overprint mode 0 and 1.
     bool opFill = false, opStroke = false;
     uint8_t opm = 0;
+    bool tk = true;  // text knockout (TK)
     uint64_t fillInks[2] = {0xf, 0xf}, strokeInks[2] = {0xf, 0xf};  // the initial colour, DeviceGray black
     // Overprint test (any page): the inks the colours mark (nonzero), and those they leave as they are when
     // overprinted, for overprint mode 0 and 1.
@@ -517,7 +521,7 @@ private:
             contentTotal_ = compressed;
             if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
             inContents_ = true;
-            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
+            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode) && !serialOnly(pg.resources)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
@@ -544,6 +548,16 @@ private:
         out_.st.contentBytes += chain.bytes;
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
+    }
+
+    // Strict behaviours the parallel interpretation does not follow: text knockout, and default colour spaces in
+    // the page's resources.
+    bool serialOnly(const Dict* res) {
+        if (opt_.strict & kStrictTextKnockout) return true;
+        if (!(opt_.strict & kStrictDefaultColorSpaces) || !res) return false;
+        const Obj* o = res->get("ColorSpace");
+        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
+        return csd && (csd->get("DefaultGray") || csd->get("DefaultRGB") || csd->get("DefaultCMYK"));
     }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
@@ -792,7 +806,12 @@ public:
     // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64, as PDFium). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
-    bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > kStackBudget; }  // grows down
+    // Deep nesting (kStrictDeepNesting, on a thread with a large stack): the budget of that stack, no depth
+    // limit, and forms and Type 3 glyphs past kMaxDepth drawn into the list of the level that places them.
+    ptrdiff_t stackBudget_ = kStackBudget;
+    int maxDepth_ = kMaxDepth;
+    bool deep_ = false;
+    bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > stackBudget_; }  // grows down
 private:
     ImageStore* images_ = nullptr;
     std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
@@ -1171,6 +1190,60 @@ private:
         CSInfo* r = info.get();
         cs_.emplace(key, std::move(info));
         return r;
+    }
+
+    // Default colour spaces (kStrictDefaultColorSpaces): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
+    // current resources' colour spaces that replaces device space 'dev' (null: none, or one that cannot).
+    const Obj* defaultEntry(const Ctx& c, const CSInfo* dev, CSInfo** space = nullptr) {
+        if (!(opt_.strict & kStrictDefaultColorSpaces) || !c.res) return nullptr;
+        const char* name = dev == &g_gray ? "DefaultGray" : dev == &g_rgb ? "DefaultRGB" : dev == &g_cmyk ? "DefaultCMYK" : nullptr;
+        if (!name) return nullptr;
+        const Obj* o = c.res->get("ColorSpace");
+        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
+        const Obj* e = csd ? csd->get(name) : nullptr;
+        if (!e) return nullptr;
+        CSInfo* d = colorSpace(c, name);
+        if (d->comps != dev->comps || d->kind == CSKind::Pattern || d->kind == CSKind::Indexed) return nullptr;
+        if (space) *space = d;
+        return e;
+    }
+    CSInfo* deviceDefault(const Ctx& c, CSInfo* dev) {
+        CSInfo* d = dev;
+        defaultEntry(c, dev, &d);
+        return d;
+    }
+    // g, G, rg, RG, k, K under a default colour space: as cs and sc in that space.
+    void setDefaultColor(Ctx& c, CSInfo* cs, bool fill) {
+        GState& g = c.gs;
+        bool pat;
+        noteSpots(cs);
+        if (fill) {
+            g.fillCS = cs;
+            g.fillPattern = false;
+            g.paint.fillShade = 0;
+            g.paint.fill = colorFromOperands(cs, g.fillAlpha, pat);
+        } else {
+            g.strokeCS = cs;
+            g.strokePattern = false;
+            g.paint.strokeShade = 0;
+            g.paint.stroke = colorFromOperands(cs, g.strokeAlpha, pat);
+        }
+        setInks(g, fill);
+    }
+    // An image in a device space replaced by a default one: the image with that space.
+    const Stream* defaultImage(const Ctx& c, const Stream* is) {
+        if (!(opt_.strict & kStrictDefaultColorSpaces)) return is;
+        const Obj* o = is->dict->get("ColorSpace");
+        if (!o) return is;
+        if (const Obj* im = is->dict->get("ImageMask"); im && doc_.resolve(*im).t == ObjType::Bool && doc_.resolve(*im).b)
+            return is;
+        const Obj v = doc_.resolve(*o);
+        if (v.t != ObjType::Name) return is;
+        const std::string_view n = v.str();
+        const CSInfo* dev = n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
+                          : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+        const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
+        return e ? doc_.withEntry(is, "ColorSpace", e) : is;
     }
 
     void describe(const Obj& def, CSInfo& info, int depth) { color_->describe(def, info, depth); }
@@ -1570,6 +1643,11 @@ private:
                 cs = *colorSpace(c, cv.str());  // non-standard: a resource name
             else
                 describe(cv, cs, 0);
+            if (cv.t == ObjType::Name) {
+                const std::string_view cn = cv.str();
+                CSInfo* dev = cn == "DeviceGray" ? &g_gray : cn == "DeviceRGB" ? &g_rgb : cn == "DeviceCMYK" ? &g_cmyk : nullptr;
+                if (CSInfo* def = dev ? deviceDefault(c, dev) : nullptr; def && def != dev) cs = *def;
+            }
         }
         if (cs.kind == CSKind::Pattern) return 0;
         noteSpots(&cs);
@@ -2214,6 +2292,7 @@ private:
             return;
         }
         notePaint(c.gs, c.gs.tr % 4 == 0 || c.gs.tr % 4 == 2, c.gs.tr % 4 == 1 || c.gs.tr % 4 == 2);
+        if ((c.gs.tr & 3) != 3) knockText(c);
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
@@ -2280,8 +2359,8 @@ private:
                 }
                 if (g.font && g.font->textFont < 0)
                     g.font->textFont = text->font(g.font, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, uint8_t((tr3 == 3 ? kTextInvisible : 0) | coveredFlag(c)), c.ocg,
-                            g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+                text->glyph(textDl(c), q, runSize, u, nu, uint8_t((tr3 == 3 ? kTextInvisible : 0) | coveredFlag(c)), c.ocg,
+                            g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && textDl(c) == 0 ? c.mcid : -1);
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
@@ -2362,7 +2441,8 @@ private:
         TextSink* text = opt_.text;
         const Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         const float runSize = text ? float(std::hypot(base.mul(c.tm).mul(g.ctm).c, base.mul(c.tm).mul(g.ctm).d)) : 0.f;
-        const bool draw = (g.tr & 3) != 3;
+        const bool draw = (g.tr & 3) != 3 || (opt_.strict & kStrictType3RenderModes);
+        if (draw) knockText(c);
         for (size_t i = 0; i < s.size(); ++i) {
             const uint32_t code = uint8_t(s[i]);
             const double w0 = f.width(code) / 1000.0;
@@ -2378,9 +2458,9 @@ private:
                     q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
                 }
                 if (f.textFont < 0) f.textFont = text->font(&f, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, uint8_t((draw ? 0 : kTextInvisible) | coveredFlag(c)), c.ocg,
+                text->glyph(textDl(c), q, runSize, u, nu, uint8_t((draw ? 0 : kTextInvisible) | coveredFlag(c)), c.ocg,
                             uint16_t(f.textFont),
-                            c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+                            c.depth == 0 && textDl(c) == 0 ? c.mcid : -1);
             }
             if (draw && prog) {
                 const std::string& name = prog->glyphName(code);
@@ -2395,7 +2475,7 @@ private:
     void type3Glyph(Ctx& c, const Obj& proc, const FontInfo::Type3& t, const Mat& trm) {
         Obj so = doc_.resolve(proc);
         if (so.t != ObjType::Strm) return;
-        if (c.depth > kMaxDepth) {
+        if (c.depth > maxDepth_ || deepSpent(c)) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2405,7 +2485,7 @@ private:
         double bb[4] = {-1e9, -1e9, 1e9, 1e9};
         if (t.hasBox) std::copy(t.box, t.box + 4, bb);
         activeForms_.push_back(key);
-        if (opt_.instanceForms) {
+        if (opt_.instanceForms && !inlineDeep(c)) {
             const Paint& gp = c.gs.paint;
             auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
@@ -2521,6 +2601,7 @@ private:
     }
 
     void emitImage(Ctx& c, const Stream* is, uint32_t key, uint16_t ocg) {
+        is = defaultImage(c, is);
         {
             DL& dl = out_.dls[c.dl];
             uint32_t mi = matIndex(c.dl, c.gs.ctm);
@@ -2576,7 +2657,7 @@ private:
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
-        if (c.depth > kMaxDepth) {
+        if (c.depth > maxDepth_ || deepSpent(c)) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2631,8 +2712,12 @@ private:
             inner.paint.blend = kBlendNormal;
         }
 
+        // Deep nesting: a group drawn whole at opacity 1, in Normal blend, without knockout or a soft mask, is drawn in
+        // place as other forms are.
+        const bool inPlace = inlineDeep(c) && (!group || (gi.alpha >= 1 && gi.blend == kBlendNormal && !gi.knockout &&
+                                                          c.gs.smaskDepth == 0));
         activeForms_.push_back(key);
-        if (opt_.instanceForms) {
+        if (opt_.instanceForms && !inPlace) {
             const Paint& gp = inner.paint;
             auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
@@ -2695,6 +2780,72 @@ private:
     // knockout group, where drawing again does change the result, nor for a transparency group. Repeats nested
     // this way (forms that each draw the next ten times) then cost one pass per level, not ten to the power.
     int knockoutDepth_ = 0;
+    // Deep nesting: a form or Type 3 glyph placed at kMaxDepth or deeper is drawn into the placing list, so that
+    // lists nest no deeper than without it. Those levels stop once the page has run kDeepOps operators.
+    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;
+    bool inlineDeep(const Ctx& c) const { return deep_ && c.depth >= kMaxDepth; }
+    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > kDeepOps; }
+
+    // Text knockout (kStrictTextKnockout): from the first glyph of a text object painted with transparency (an
+    // opacity below 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own,
+    // drawn as a non-isolated knockout group. An operator other than text, colour or graphics state ends it.
+    const Ctx* knockCtx_ = nullptr;  // the run whose text object is in a group
+    uint32_t knockOuter_ = 0;        // the list the group is drawn in
+    uint32_t textDl(const Ctx& c) const { return knockCtx_ == &c ? knockOuter_ : c.dl; }
+    void knockText(Ctx& c) {
+        if (!(opt_.strict & kStrictTextKnockout) || knockCtx_ || !c.inText || mode_ != Mode::Normal ||
+            c.depth >= kMaxDepth || !c.gs.tk)
+            return;
+        const GState& g = c.gs;
+        const int tr = g.tr & 3;
+        const bool fill = tr == 0 || tr == 2, stroke = tr == 1 || tr == 2;
+        if (!((fill && g.fillAlpha < 1) || (stroke && g.strokeAlpha < 1) || g.paint.blend != kBlendNormal ||
+              g.smaskDepth > 0))
+            return;
+        const uint32_t sub = uint32_t(out_.dls.size());
+        out_.dls.emplace_back();
+        const DL& outer = out_.dls[c.dl];
+        DL& d = out_.dls[sub];
+        d.fcx = outer.fcx;
+        d.fcy = outer.fcy;
+        d.fs = outer.fs;
+        knockCtx_ = &c;
+        knockOuter_ = c.dl;
+        c.dl = sub;
+    }
+    void endTextGroup(Ctx& c) {
+        const uint32_t sub = c.dl;
+        c.dl = knockOuter_;
+        knockCtx_ = nullptr;
+        const DL& g = out_.dls[sub];
+        if (g.cmds.empty() || !(g.ext[0] <= g.ext[2] && g.ext[1] <= g.ext[3])) return;
+        GroupInfo gi;
+        gi.knockout = 1;
+        out_.groups.push_back(gi);
+        const uint32_t gidx = uint32_t(out_.groups.size());
+        const uint32_t mi = matIndex(c.dl, Mat());
+        Cmd cmd{Op::Instance, kGroup, 0, gidx, mi, sub, 0, {}};
+        const float e[4] = {g.ext[0], g.ext[1], g.ext[2], g.ext[3]};
+        DL& dl = out_.dls[c.dl];
+        dl.setBox(cmd, e);
+        dl.cmds.push_back(cmd);
+        out_.st.instances++;
+    }
+    // Operators that leave a text object's group open.
+    bool keepsTextGroup(const Ctx& c, uint32_t k) {
+        switch (k) {
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): case K("Tc"): case K("Tw"): case K("Tz"):
+            case K("TL"): case K("Ts"): case K("Tr"): case K("Tf"): case K("Td"): case K("TD"): case K("Tm"):
+            case K("T*"): case K("ET"):
+            case K("G"): case K("g"): case K("RG"): case K("rg"): case K("K"): case K("k"):
+            case K("CS"): case K("cs"): case K("SC"): case K("SCN"): case K("sc"): case K("scn"):
+            case K("w"): case K("J"): case K("j"): case K("M"): case K("d"): case K("ri"): case K("i"):
+            case K("BMC"): case K("BDC"): case K("EMC"): case K("MP"): case K("DP"): case K("BX"): case K("EX"):
+                return true;
+            case K("gs"): return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
+            default: return false;
+        }
+    }
     std::vector<int8_t> opaqueDL_;  // per DL: 0 not known, 1 opaque, -1 not, 2 being looked at
     bool opaqueDL(uint32_t i) {
         if (opaqueDL_.size() < out_.dls.size()) opaqueDL_.resize(out_.dls.size(), 0);
@@ -4252,6 +4403,7 @@ private:
             }
         }
         if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
+        if (knockCtx_ == &c) endTextGroup(c);
         // unwind
         while (!c.stack.empty()) {
             int d = c.stack.back().clipDepth;
@@ -4303,6 +4455,7 @@ private:
             nops_ = 0;
             return;
         }
+        if (knockCtx_ == &c && !keepsTextGroup(c, k)) endTextGroup(c);
         GState& g = c.gs;
         if (plane_ >= 0 && g.intent != inkIntent_) syncIntent(g);
         if (c.uncolored)
@@ -4451,7 +4604,7 @@ private:
             case K("gs"): extGState(c, nops_ > 0 ? ops_[0].s : std::string_view()); break;
             // ---- color
             case K("CS"):
-                g.strokeCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                g.strokeCS = deviceDefault(c, colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray"));
                 noteSpots(g.strokeCS);
                 g.paint.stroke = withAlpha(initialColor(g.strokeCS), marksNothing(g.strokeCS) ? 0 : g.strokeAlpha);
                 g.strokePattern = g.strokeCS->kind == CSKind::Pattern;
@@ -4459,7 +4612,7 @@ private:
                 setInks(g, false);
                 break;
             case K("cs"):
-                g.fillCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                g.fillCS = deviceDefault(c, colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray"));
                 noteSpots(g.fillCS);
                 g.paint.fill = withAlpha(initialColor(g.fillCS), marksNothing(g.fillCS) ? 0 : g.fillAlpha);
                 g.fillPattern = g.fillCS->kind == CSKind::Pattern;
@@ -4491,6 +4644,10 @@ private:
                 break;
             }
             case K("G"):
+                if (CSInfo* d = deviceDefault(c, &g_gray); d != &g_gray) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 g.strokePattern = false;
                 g.paint.strokeShade = 0;
                 g.strokeCS = &g_gray;
@@ -4503,6 +4660,10 @@ private:
                 setInks(g, false);
                 break;
             case K("g"):
+                if (CSInfo* d = deviceDefault(c, &g_gray); d != &g_gray) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
                 g.paint.fillShade = 0;
@@ -4515,6 +4676,10 @@ private:
                 setInks(g, true);
                 break;
             case K("RG"):
+                if (CSInfo* d = deviceDefault(c, &g_rgb); d != &g_rgb) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 g.strokePattern = false;
                 g.paint.strokeShade = 0;
                 g.strokeCS = &g_rgb;
@@ -4526,6 +4691,10 @@ private:
                 setInks(g, false);
                 break;
             case K("rg"):
+                if (CSInfo* d = deviceDefault(c, &g_rgb); d != &g_rgb) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 g.fillCS = &g_rgb;
                 g.fillPattern = false;
                 g.paint.fillShade = 0;
@@ -4537,6 +4706,10 @@ private:
                 setInks(g, true);
                 break;
             case K("K"): {
+                if (CSInfo* d = deviceDefault(c, &g_cmyk); d != &g_cmyk) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 bool pat;
                 g.strokePattern = false;
                 g.paint.strokeShade = 0;
@@ -4546,6 +4719,10 @@ private:
                 break;
             }
             case K("k"): {
+                if (CSInfo* d = deviceDefault(c, &g_cmyk); d != &g_cmyk) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 bool pat;
                 g.fillCS = &g_cmyk;
                 g.fillPattern = false;
@@ -4564,6 +4741,7 @@ private:
                 break;
             case K("ET"):
                 c.inText = false;
+                if (knockCtx_ == &c) endTextGroup(c);
                 if (c.clipText) clipToText(c);
                 break;
             case K("Tc"): g.tc = float(num(0)); break;
@@ -4681,10 +4859,10 @@ private:
                     c.atDepth = int(c.mc.size()) - 1;
                     if (mode_ != Mode::Scan) {
                         Quad q{};
-                        const int32_t m = c.depth == 0 && c.dl == 0 ? c.mcid : -1;
+                        const int32_t m = c.depth == 0 && textDl(c) == 0 ? c.mcid : -1;
                         for (size_t i = 0; i == 0 || i < at.size(); i += 255) {
                             const int n = int(std::min<size_t>(255, at.size() - i));
-                            opt_.text->glyph(c.dl, q, 0, at.data() + i, n, uint8_t(i ? kTextActual | kTextCovered : kTextActual),
+                            opt_.text->glyph(textDl(c), q, 0, at.data() + i, n, uint8_t(i ? kTextActual | kTextCovered : kTextActual),
                                              c.ocg, 0, m);
                         }
                     }
@@ -4852,7 +5030,7 @@ private:
         uint64_t key = go->t == ObjType::Ref ? go->ref.num : 0;
         Obj gs = doc_.resolve(*go);
         if (gs.t != ObjType::Strm) return;
-        if (c.depth > kMaxDepth) {
+        if (c.depth > maxDepth_) {
             out_.dropped |= kDropMaskDepth;
             return;
         }
@@ -4982,6 +5160,10 @@ private:
                 g.opm = v.num(0) != 0 ? 1 : 0;
                 continue;
             }
+            if (k == "TK") {
+                g.tk = !(v.t == ObjType::Bool && !v.b);
+                continue;
+            }
             if (k == "Font") {  // [font size], as Tf sets them (ISO 32000-1 table 58), by reference
                 if (v.t == ObjType::Arr && v.a->v.size() >= 2)
                     if (const Dict* fd = doc_.dictOf(v.a->v[0])) {
@@ -5023,10 +5205,46 @@ private:
 
 }  // namespace
 
+namespace {
+
+// Deep nesting: the stack of the thread that interprets the page, and what is kept free of the budget.
+constexpr size_t kDeepStack = sizeof(void*) >= 8 ? size_t(256) << 20 : size_t(32) << 20;
+constexpr size_t kDeepMargin = size_t(1) << 20;
+
+struct DeepRun {
+    Document& doc;
+    const Page& page;
+    PageDL& out;
+    const InterpOptions& opt;
+    bool cancelled = false;
+    std::exception_ptr err;
+};
+
+void deepRun(void* p) {
+    DeepRun& r = *static_cast<DeepRun*>(p);
+    try {
+        Interp in(r.doc, r.out, r.opt);
+        in.stackTop_ = interpStackHere();
+        in.stackBudget_ = ptrdiff_t(kDeepStack - kDeepMargin);
+        in.maxDepth_ = INT_MAX;
+        in.deep_ = true;
+        in.runPage(r.page);
+        r.cancelled = in.cancelled();
+    } catch (...) {
+        r.err = std::current_exception();
+    }
+}
+
+}  // namespace
+
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
     bool cancelled;
-    {
+    DeepRun deep{doc, page, out, opt, false, nullptr};
+    if ((opt.strict & kStrictDeepNesting) && runOnLargeStack(kDeepStack, deepRun, &deep)) {
+        if (deep.err) std::rethrow_exception(deep.err);
+        cancelled = deep.cancelled || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
+    } else {
         Interp in(doc, out, opt);
         in.stackTop_ = interpStackHere();
         in.runPage(page);

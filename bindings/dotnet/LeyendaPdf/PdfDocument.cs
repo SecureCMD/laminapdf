@@ -29,11 +29,12 @@ public sealed class PdfDocument : IDisposable
     /// rebuilt.</summary>
     /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
     /// or <paramref name="cancel"/> fired.</exception>
-    public static PdfDocument Open(LeyendaContext context, string path, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static PdfDocument Open(LeyendaContext context, string path, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                   StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(path);
-        using var scope = new OpenScope(password, cancel, progress);
+        using var scope = new OpenScope(password, cancel, progress, strict);
         OpenOptions o = scope.Options;
         return scope.Finish(Native.lp_document_open_file(context.Handle, path, ref o, out DocumentHandle h), h);
     }
@@ -41,10 +42,11 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Opens a document held in memory; the bytes are copied. <paramref name="cancel"/> and
     /// <paramref name="progress"/> as for a file.</summary>
     /// <exception cref="LeyendaException">Not a PDF, or it needs a password (<see cref="Status.Password"/>).</exception>
-    public static unsafe PdfDocument Open(LeyendaContext context, ReadOnlySpan<byte> data, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static unsafe PdfDocument Open(LeyendaContext context, ReadOnlySpan<byte> data, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                          StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
-        using var scope = new OpenScope(password, cancel, progress);
+        using var scope = new OpenScope(password, cancel, progress, strict);
         OpenOptions o = scope.Options;
         ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
         void* copy = NativeMemory.Alloc((nuint)Math.Max(1, data.Length));
@@ -62,7 +64,8 @@ public sealed class PdfDocument : IDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The stream cannot be read or cannot seek.</exception>
     /// <exception cref="LeyendaException">The stream cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, Stream stream, string? password = null, bool leaveOpen = false, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static PdfDocument Open(LeyendaContext context, Stream stream, string? password = null, bool leaveOpen = false, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                   StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(stream);
@@ -83,23 +86,25 @@ public sealed class PdfDocument : IDisposable
                 return total;
             }
         }
-        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password, cancel, progress);
+        return Open(context, new ReaderSource(ReadStream, leaveOpen ? null : stream), length, password, cancel, progress, strict);
     }
 
     /// <summary>Opens a document of <paramref name="length"/> bytes read through <paramref name="read"/>, which is called
     /// while the document is opened, when it is read whole. <paramref name="progress"/> as for a stream.</summary>
     /// <exception cref="LeyendaException">The data cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, long length, ReadAt read, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static PdfDocument Open(LeyendaContext context, long length, ReadAt read, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                   StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(read);
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return Open(context, new ReaderSource(read, null), length, password, cancel, progress);
+        return Open(context, new ReaderSource(read, null), length, password, cancel, progress, strict);
     }
 
     /// <summary>Opens an open file. The handle stays the caller's and may be closed after the call.</summary>
     /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, or needs a password (<see cref="Status.Password"/>).</exception>
-    public static PdfDocument Open(LeyendaContext context, SafeFileHandle file, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static PdfDocument Open(LeyendaContext context, SafeFileHandle file, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                   StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(file);
@@ -118,13 +123,13 @@ public sealed class PdfDocument : IDisposable
                     total += n;
                 }
                 return total;
-            }, null), length, password, cancel, progress);
+            }, null), length, password, cancel, progress, strict);
         }
         bool added = false;
         file.DangerousAddRef(ref added);
         try
         {
-            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password, cancel, progress);
+            return OpenFileDescriptor(context, checked((int)file.DangerousGetHandle()), password, cancel, progress, strict);
         }
         finally
         {
@@ -135,10 +140,11 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Opens a file by its POSIX descriptor, which stays the caller's and may be closed after the call.</summary>
     /// <exception cref="LeyendaException">The file cannot be read, is not a PDF, needs a password (<see cref="Status.Password"/>),
     /// or the platform has no descriptors (<see cref="Status.Unsupported"/>, Windows).</exception>
-    public static PdfDocument OpenFileDescriptor(LeyendaContext context, int fd, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null)
+    public static PdfDocument OpenFileDescriptor(LeyendaContext context, int fd, string? password = null, CancelToken? cancel = null, ProgressHandler? progress = null,
+                                                 StrictSpec strict = StrictSpec.None)
     {
         ArgumentNullException.ThrowIfNull(context);
-        using var scope = new OpenScope(password, cancel, progress);
+        using var scope = new OpenScope(password, cancel, progress, strict);
         OpenOptions o = scope.Options;
         return scope.Finish(Native.lp_document_open_fd(context.Handle, fd, ref o, out DocumentHandle h), h);
     }
@@ -150,10 +156,10 @@ public sealed class PdfDocument : IDisposable
     }
 
     private static unsafe PdfDocument Open(LeyendaContext context, ReaderSource source, long length, string? password,
-                                           CancelToken? cancel, ProgressHandler? progress)
+                                           CancelToken? cancel, ProgressHandler? progress, StrictSpec strict)
     {
         ObjectDisposedException.ThrowIf(context.Handle.IsClosed, context);
-        using var scope = new OpenScope(password, cancel, progress);
+        using var scope = new OpenScope(password, cancel, progress, strict);
         OpenOptions o = scope.Options;
         ReaderNative r = default;
         Native.lp_reader_init(ref r);
@@ -238,6 +244,15 @@ public sealed class PdfDocument : IDisposable
 
     /// <summary>The document has edits not saved yet.</summary>
     public bool IsDirty => Native.lp_document_is_dirty(Handle) != 0;
+
+    /// <summary>The behaviours of the strict specification profile pages are loaded with (the value given on open). Pages
+    /// loaded after it is set use the new value; pages already loaded keep theirs.</summary>
+    /// <exception cref="LeyendaException">A value outside <see cref="StrictSpec.All"/> (<see cref="Status.Argument"/>).</exception>
+    public StrictSpec Strict
+    {
+        get => (StrictSpec)Native.lp_document_strict(Handle);
+        set => LeyendaException.Check(Native.lp_document_set_strict(Handle, (uint)value));
+    }
 
     /// <summary>Takes back the newest edit (annotations, form field values, pages) and returns the page it changed, or null
     /// when it changed none.</summary>
@@ -876,7 +891,7 @@ public sealed class PdfDocument : IDisposable
     /// <summary>Opens the document as it was at a revision of <see cref="Revisions"/>. The result is a document of its
     /// own: this one may be disposed first.</summary>
     /// <param name="index">The revision, from 0.</param>
-    /// <param name="password">As for <see cref="Open(LeyendaContext, string, string?, CancelToken?, ProgressHandler?)"/>.</param>
+    /// <param name="password">As for <see cref="Open(LeyendaContext, string, string?, CancelToken?, ProgressHandler?, StrictSpec)"/>.</param>
     /// <exception cref="LeyendaException">An index out of range (<see cref="Status.Argument"/>), a wrong password.</exception>
     public PdfDocument OpenRevision(int index, string? password = null)
     {

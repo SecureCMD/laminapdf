@@ -542,6 +542,25 @@ public enum Overprint
     Off = 2,
 }
 
+/// <summary>Behaviours of ISO 32000 that are off by default: the strict specification profile, given when a document is
+/// opened or set with <see cref="PdfDocument.Strict"/>.</summary>
+[Flags]
+public enum StrictSpec : uint
+{
+    /// <summary>None (default).</summary>
+    None = 0,
+    /// <summary>Text knockout: glyphs of one text object painted with transparency do not add up where they overlap.</summary>
+    TextKnockout = 1,
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name.</summary>
+    DefaultColorSpaces = 2,
+    /// <summary>Type 3 glyphs are painted whatever the text rendering mode, the invisible modes 3 and 7 included.</summary>
+    Type3RenderModes = 4,
+    /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
+    DeepNesting = 8,
+    /// <summary>All of them.</summary>
+    All = 15,
+}
+
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>
 [Flags]
 public enum Look

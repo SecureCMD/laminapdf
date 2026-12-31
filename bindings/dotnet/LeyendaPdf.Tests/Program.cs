@@ -97,6 +97,16 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(outline[0].Action is { Kind: ActionKind.GoTo, Page: 1, Fit: FitKind.Page });
     Check(doc.PageFromLabel("ii") == 1 && doc.PageFromLabel("vii") is null);
 
+    // the strict specification profile: none by default, given on open, set on the document
+    Check(doc.Strict == StrictSpec.None);
+    doc.Strict = StrictSpec.TextKnockout | StrictSpec.DeepNesting;
+    Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
+    Throws<LeyendaException>(() => doc.Strict = (StrictSpec)16);
+    Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
+    doc.Strict = StrictSpec.None;
+    using (var strict = PdfDocument.Open(ctx, pdf, strict: StrictSpec.All))
+        Check(strict.Strict == StrictSpec.All);
+
     // pages and rendering
     using (PdfPage page = doc.LoadPage(0))
     {

@@ -1456,6 +1456,30 @@ const Stream* Document::internSynthetic(std::string_view dictText, std::string_v
     return st;
 }
 
+const Stream* Document::withEntry(const Stream* s, std::string_view key, const Obj* value) {
+    if (!s || !s->dict || !value) return s;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    auto k = std::make_tuple(s, std::string(key), value);
+    if (auto it = withEntry_.find(k); it != withEntry_.end()) return it->second;
+    auto* kcopy = static_cast<char*>(arena_.allocate(key.size() ? key.size() : 1, 1));
+    if (!key.empty()) memcpy(kcopy, key.data(), key.size());
+    const std::string_view kv(kcopy, key.size());
+    auto* d = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+    bool set = false;
+    for (const auto& e : s->dict->v) {
+        if (e.first == key) {
+            if (!set) d->v.emplace_back(kv, *value);
+            set = true;
+        } else {
+            d->v.push_back(e);
+        }
+    }
+    if (!set) d->v.emplace_back(kv, *value);
+    auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{d, s->data, s->len, s->num, s->gen};
+    withEntry_.emplace(std::move(k), st);
+    return st;
+}
+
 const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dictEnd, const uint8_t* data, size_t len,
                                      const Dict* res) {
     uint64_t h = 1469598103934665603ull;  // FNV-1a over dictionary, data and resources

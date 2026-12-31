@@ -25,6 +25,7 @@ add_library(leyenda_core STATIC
   function/intloop_avx2.cpp
   function/intloop_avx512.cpp
   cpu/cpu.cpp
+  cpu/big_stack.cpp
   color/cmyk.cpp
   color/display.cpp
   color/color.cpp

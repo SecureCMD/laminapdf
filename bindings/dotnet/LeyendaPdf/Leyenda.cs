@@ -222,7 +222,7 @@ internal unsafe ref struct OpenScope
     private byte* password;
     public OpenOptions Options;
 
-    public OpenScope(string? password, CancelToken? cancel, ProgressHandler? progress)
+    public OpenScope(string? password, CancelToken? cancel, ProgressHandler? progress, StrictSpec strict = StrictSpec.None)
     {
         this.cancel = new CancelRef(cancel);
         this.progress = new ProgressRef(progress);
@@ -233,6 +233,7 @@ internal unsafe ref struct OpenScope
         Options.cancel = this.cancel.Pointer;
         Options.progress = this.progress.Function;
         Options.progress_user = this.progress.User;
+        Options.strict = (uint)strict;
     }
 
     // The opened document, or what the progress handler threw, or the status as an exception.

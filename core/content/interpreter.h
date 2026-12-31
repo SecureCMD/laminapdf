@@ -14,6 +14,15 @@ namespace leyenda {
 class Progress;
 class TextSink;
 
+// InterpOptions::strict: behaviours of ISO 32000 that are off by default (the same values as LP_STRICT_*).
+enum : uint32_t {
+    kStrictTextKnockout = 1,        // TK (9.3.8): the glyphs of one text object do not composite with each other
+    kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6)
+    kStrictType3RenderModes = 4,    // Type 3 glyphs are painted in every text rendering mode
+    kStrictDeepNesting = 8,         // forms, Type 3 glyphs and soft masks nest without the depth limit
+    kStrictAll = 15
+};
+
 struct InterpOptions {
     bool instanceForms = true;
     bool annotations = true;     // draw annotation normal appearances (PDF 12.5.5)
@@ -43,6 +52,7 @@ struct InterpOptions {
     Progress* progress = nullptr;
     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
     uint32_t fastPaths = kFastAll;  // FastPath bits: which fast paths may read what fits them (0: general path only)
+    uint32_t strict = 0;       // kStrict* bits
 };
 
 // Returns false when opt.cancel stopped it (the display list is then incomplete).

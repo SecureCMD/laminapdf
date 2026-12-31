@@ -50,6 +50,9 @@ struct FastReduce {
     static constexpr int64_t kRespanMin = int64_t(1) << 18;    // level pixels from which respanBlocks is split too
     static constexpr size_t kBatchBytes = size_t(4) << 20;     // source rows gathered before they are split
 
+    static constexpr size_t kCodedBytes = size_t(4) << 20;     // the same, for rows handed over still filtered
+
+    static int cut(int blocks, int n, int i) { return int(int64_t(blocks) * i / n); }  // where split's part i starts
     static int threads(int64_t pixels) {
         return pixels < kParallelMin ? 1 : int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
     }
@@ -57,7 +60,7 @@ struct FastReduce {
     template <class F>
     static void split(int blocks, int n, F&& piece) {
         n = std::min(n, blocks);
-        forkJoin(n, [&](int i) { piece(i, int(int64_t(blocks) * i / n), int(int64_t(blocks) * (i + 1) / n)); });
+        forkJoin(n, [&](int i) { piece(i, cut(blocks, n, i), cut(blocks, n, i + 1)); });
     }
 };
 

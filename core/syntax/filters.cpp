@@ -397,9 +397,9 @@ void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp) {
     memcpy(prev, row + 1, rowBytes);
 }
 
-namespace {
-inline bool needsNoRowAbove(uint8_t type) { return type == 0 || type == 1 || type > 4; }
-}  // namespace
+void unpredictPngRowFrom(uint8_t* row, const uint8_t* above, size_t rowBytes, size_t bpp) {
+    unpredictRow(row[0], row + 1, above, rowBytes, bpp);
+}
 
 struct PngRows::Pool {
     std::mutex mu;
@@ -434,7 +434,7 @@ void PngRows::rowsOf(uint8_t* rows, size_t a, size_t b, const uint8_t* prev) {
     const size_t unit = rowBytes_ + 1;
     for (size_t r = a; r < b; ++r) {
         uint8_t* row = rows + r * unit;
-        const uint8_t* above = r == 0 ? prev : needsNoRowAbove(row[0]) ? zero_.data() : row - unit + 1;
+        const uint8_t* above = r == 0 ? prev : pngRowStandsAlone(row[0]) ? zero_.data() : row - unit + 1;
         unpredictRow(row[0], row + 1, above, rowBytes_, bpp_);
     }
 }
@@ -448,7 +448,7 @@ void PngRows::run(uint8_t* rows, size_t count, uint8_t* prev) {
         const size_t want = std::max<size_t>(1, count / (size_t(threads_) * 4));
         size_t a = 0;
         for (size_t r = 1; r < count; ++r)
-            if (r - a >= want && needsNoRowAbove(rows[r * unit])) {
+            if (r - a >= want && pngRowStandsAlone(rows[r * unit])) {
                 jobs.emplace_back(a, r);
                 a = r;
             }

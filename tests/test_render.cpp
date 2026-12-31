@@ -2739,6 +2739,50 @@ TEST_CASE("render: images reduced on several threads without divisions give what
         }
 }
 
+TEST_CASE("render: images with PNG predictors reduced on several threads give what the general code gives") {
+    // Every filter type, alone and mixed (also one that does not exist), so that threads can and cannot start where
+    // they are split; streams under and over the size inflated on helper threads; whole, cut short (the rows, the
+    // coded data) and with more rows than the image has.
+    struct Kind { const char* cs; int comps, bpc; };
+    const Kind kinds[] = {{"/DeviceRGB", 3, 8}, {"/DeviceGray", 1, 8}, {"[/Indexed /DeviceRGB 1 <2050A0E0C011>]", 1, 1}};
+    const int wd = 1613, ht = 1401;
+    for (const Kind& k : kinds)
+        for (const char* types : {"1", "4", "1111111111111111111111111112", "0123456"})
+            for (int form = 0; form < 5; ++form) {  // dense; sparse, then: rows cut, more rows, coded data cut
+                const size_t rowBytes = (size_t(wd) * size_t(k.comps * k.bpc) + 7) / 8, nt = std::char_traits<char>::length(types);
+                const size_t rows = form == 2 ? size_t(ht) * 2 / 3 : form == 3 ? size_t(ht) + 40 : size_t(ht);
+                std::string data;
+                data.reserve(rows * (rowBytes + 1));
+                uint32_t seed = uint32_t(k.comps * 7 + form);
+                for (size_t y = 0; y < rows; ++y) {
+                    data += char(types[(y * 7 + y / 50) % nt] - '0');
+                    for (size_t x = 0; x < rowBytes; ++x) {
+                        seed = seed * 1103515245u + 12345u;
+                        data += char(form == 0 || (seed >> 24) < 6 ? (seed >> 16) & 0xff : 0);
+                    }
+                }
+                if (form == 2) data.resize(data.size() - rowBytes / 3);
+                std::string body = zlibCompress(data);
+                if (form == 4) body.resize(body.size() * 3 / 5);
+                const std::string img = streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(wd) + " /Height " +
+                                                      std::to_string(ht) + " /ColorSpace " + k.cs + " /BitsPerComponent " +
+                                                      std::to_string(k.bpc) + " /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors " +
+                                                      std::to_string(k.comps) + " /BitsPerComponent " + std::to_string(k.bpc) +
+                                                      " /Columns " + std::to_string(wd) + " >>",
+                                                  body);
+                for (const char* draw : {"q 100 0 0 100 0 0 cm /I0 Do Q", "q 100 0 0 9 0 40 cm /I0 Do Q"}) {
+                    if (form != 1 && draw[10] != '1') continue;  // squashed: once
+                    const std::string pdf = onePage(draw, "/XObject << /I0 5 0 R >>", "", {img});
+                    RenderSetup on, off;
+                    on.width = off.width = wd * 2 / 5;
+                    off.fastPaths = kFastAll & ~uint32_t(kFastReduce);
+                    const Rendered a = render(pdf, on), b = render(pdf, off);
+                    CHECK(a.ok && b.ok);
+                    CHECK_MSG(a.px == b.px, std::string(k.cs) + " types " + types + " form " + std::to_string(form));
+                }
+            }
+}
+
 TEST_CASE("render: block means without a division are the quotients, for every size and sum") {
     std::vector<uint32_t> s(4 * 64), o(64);
     int bad = 0;

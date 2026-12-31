@@ -143,10 +143,24 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     // once.
     auto rows = [&](int y0, int y1) {
         uint32_t lastKey = 0, lastRgb = toRGB.toRGBA(0, 0, 0, 0);
+        // On a painted backdrop the pixel depends on the inks alone: worked out once for each run of them.
+        uint32_t lastOut = 0;
+        bool outKnown = false;
+        // With only the process inks, read in place, the same two words make the same pixel.
+        const bool raw = painted && fused && planes == 4;
+        uint32_t lastV = 0, lastK = 0;
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = pixels + size_t(y) * size_t(stride);
             for (int x = 0; x < w; ++x) {
                 const size_t i = size_t(y) * size_t(w) + size_t(x);
+                if (raw) {
+                    const uint32_t v = cmy[i], kv = kb[i];
+                    if (outKnown && v == lastV && kv == lastK) {
+                        row[x] = lastOut;
+                        continue;
+                    }
+                    lastV = v, lastK = kv;
+                }
                 uint32_t c[4];
                 if (fused) {
                     const uint32_t v = cmy[i];
@@ -165,16 +179,22 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
                 if (key != lastKey) {
                     lastKey = key;
                     lastRgb = toRGB.toRGBA(c[0], c[1], c[2], c[3]);
+                    outKnown = false;
                 }
-                const uint32_t rgb = lastRgb, bg = painted ? opt.background : row[x];
-                if ((rgb & 0xffffffu) == 0xffffffu) {  // no ink: the page as it is
-                    row[x] = bg | 0xff000000u;
+                if (painted && outKnown) {
+                    row[x] = lastOut;
                     continue;
                 }
-                uint32_t o = 0xff000000u;
-                for (int k = 0; k < 24; k += 8)
-                    o |= (((rgb >> k & 0xff) * (bg >> k & 0xff) + 127) / 255) << k;
+                const uint32_t rgb = lastRgb, bg = painted ? opt.background : row[x];
+                uint32_t o = bg | 0xff000000u;  // no ink: the page as it is
+                if ((rgb & 0xffffffu) != 0xffffffu) {
+                    o = 0xff000000u;
+                    for (int k = 0; k < 24; k += 8)
+                        o |= (((rgb >> k & 0xff) * (bg >> k & 0xff) + 127) / 255) << k;
+                }
                 row[x] = o;
+                lastOut = o;
+                outKnown = true;
             }
         }
     };

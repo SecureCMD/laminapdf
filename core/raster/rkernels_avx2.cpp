@@ -457,7 +457,117 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
 #undef CMPLT
 #undef CMPGT
 
-const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow};
+// Channel 'sh' of eight samples, as floats.
+inline __m256 channel8(__m256i q, int sh) {
+    return _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srl_epi32(q, _mm_cvtsi32_si128(sh)), _mm256_set1_epi32(0xff)));
+}
+
+// x * (1 - f) + y * f, as the portable code writes it.
+inline __m256 mix8(__m256 x, __m256 y, __m256 f, __m256 omf) {
+    return _mm256_add_ps(_mm256_mul_ps(x, omf), _mm256_mul_ps(y, f));
+}
+
+// sharpenFraction over four fractions as doubles: std::clamp((f - 0.5) * mag + 0.5, 0, 1).
+inline __m256d sharpen4d(__m256d f, __m256d mag) {
+    const __m256d h = _mm256_set1_pd(0.5), z = _mm256_setzero_pd(), one = _mm256_set1_pd(1);
+    __m256d r = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(f, h), mag), h);
+    r = _mm256_blendv_pd(r, z, _mm256_cmp_pd(r, z, _CMP_LT_OQ));
+    return _mm256_blendv_pd(r, one, _mm256_cmp_pd(r, one, _CMP_GT_OQ));
+}
+
+inline __m256 halves(__m128 lo, __m128 hi) { return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1); }
+
+inline __m256 sharpen8(__m256 f, double mag) {
+    const __m256d m = _mm256_set1_pd(mag);
+    const __m256d lo = sharpen4d(_mm256_cvtps_pd(_mm256_castps256_ps128(f)), m);
+    const __m256d hi = sharpen4d(_mm256_cvtps_pd(_mm256_extractf128_ps(f, 1)), m);
+    return halves(_mm256_cvtpd_ps(lo), _mm256_cvtpd_ps(hi));
+}
+
+// u < 0 || u >= 1 || v < 0 || v >= 1, four pixels, as four 32-bit lanes.
+inline __m128 outside4(__m256d u, __m256d v) {
+    const __m256d z = _mm256_setzero_pd(), one = _mm256_set1_pd(1);
+    const __m256d o = _mm256_or_pd(_mm256_or_pd(_mm256_cmp_pd(u, z, _CMP_LT_OQ), _mm256_cmp_pd(u, one, _CMP_GE_OQ)),
+                                   _mm256_or_pd(_mm256_cmp_pd(v, z, _CMP_LT_OQ), _mm256_cmp_pd(v, one, _CMP_GE_OQ)));
+    return _mm256_castps256_ps128(_mm256_permutevar8x32_ps(_mm256_castpd_ps(o), _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
+}
+
+inline __m128 sx4(__m256d u, __m256d lw) { return _mm256_cvtpd_ps(_mm256_sub_pd(_mm256_mul_pd(u, lw), _mm256_set1_pd(0.5))); }
+inline __m128 sy4(__m256d v, __m256d lh) {
+    return _mm256_cvtpd_ps(_mm256_sub_pd(_mm256_mul_pd(_mm256_sub_pd(_mm256_set1_pd(1), v), lh), _mm256_set1_pd(0.5)));
+}
+
+// imagePixel eight pixels a step, the portable arithmetic lane by lane; u and v summed one pixel at a time.
+void sampleRowLanes(uint32_t* col, float* a, int n, const ImageSample& s) {
+    double u = s.u, v = s.v;
+    const __m256d dlw = _mm256_set1_pd(double(s.lw)), dlh = _mm256_set1_pd(double(s.lh));
+    const __m256i wmax = _mm256_set1_epi32(s.lw - 1), hmax = _mm256_set1_epi32(s.lh - 1), z32 = _mm256_setzero_si256();
+    const __m256i one32 = _mm256_set1_epi32(1);
+    const __m256 onef = _mm256_set1_ps(1), k255 = _mm256_set1_ps(255), ga = _mm256_set1_ps(s.alpha);
+    const __m256 minCov = _mm256_set1_ps(kMinCov), halff = _mm256_set1_ps(.5f), all = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+    const bool shU = s.crisp && s.magU > 1, shV = s.crisp && s.magV > 1;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        alignas(32) double us[8], vs[8];
+        for (int k = 0; k < 8; ++k, u += s.du, v += s.dv) us[k] = u, vs[k] = v;
+        const __m256d u0 = _mm256_load_pd(us), u1 = _mm256_load_pd(us + 4), v0 = _mm256_load_pd(vs), v1 = _mm256_load_pd(vs + 4);
+        const __m256 outside = halves(outside4(u0, v0), outside4(u1, v1));
+        if (_mm256_movemask_ps(outside) == 0xff) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(col + i), z32);
+            _mm256_storeu_ps(a + i, _mm256_setzero_ps());
+            continue;
+        }
+        const __m256 sx = halves(sx4(u0, dlw), sx4(u1, dlw)), sy = halves(sy4(v0, dlh), sy4(v1, dlh));
+        const __m256i ix = _mm256_cvttps_epi32(_mm256_floor_ps(sx)), iy = _mm256_cvttps_epi32(_mm256_floor_ps(sy));
+        __m256 fx = _mm256_sub_ps(sx, _mm256_cvtepi32_ps(ix)), fy = _mm256_sub_ps(sy, _mm256_cvtepi32_ps(iy));
+        if (shU) fx = sharpen8(fx, s.magU);
+        if (shV) fy = sharpen8(fy, s.magV);
+        alignas(32) int32_t x0[8], x1[8], y0[8], y1[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(x0), _mm256_max_epi32(_mm256_min_epi32(ix, wmax), z32));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(x1), _mm256_max_epi32(_mm256_min_epi32(_mm256_add_epi32(ix, one32), wmax), z32));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(y0), _mm256_max_epi32(_mm256_min_epi32(iy, hmax), z32));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(y1), _mm256_max_epi32(_mm256_min_epi32(_mm256_add_epi32(iy, one32), hmax), z32));
+        alignas(32) uint32_t t00[8], t10[8], t01[8], t11[8];
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t* r0 = s.src + size_t(y0[k]) * size_t(s.lw);
+            const uint32_t* r1 = s.src + size_t(y1[k]) * size_t(s.lw);
+            t00[k] = r0[x0[k]], t10[k] = r0[x1[k]], t01[k] = r1[x0[k]], t11[k] = r1[x1[k]];
+        }
+        const __m256i q00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t00)), q10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t10));
+        const __m256i q01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t01)), q11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t11));
+        const __m256 omfx = _mm256_sub_ps(onef, fx), omfy = _mm256_sub_ps(onef, fy);
+        __m256 c[4];
+        for (int k = s.stencil ? 3 : 0; k < 4; ++k) {
+            const __m256 ta = mix8(channel8(q00, 8 * k), channel8(q10, 8 * k), fx, omfx);
+            const __m256 tb = mix8(channel8(q01, 8 * k), channel8(q11, 8 * k), fx, omfx);
+            c[k] = mix8(ta, tb, fy, omfy);
+        }
+        __m256 al = _mm256_mul_ps(_mm256_div_ps(c[3], k255), ga);
+        if (s.m) {
+            long long mb;
+            std::memcpy(&mb, s.m + i, 8);
+            al = _mm256_mul_ps(al, _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mb))), k255));
+        }
+        const __m256i keep = _mm256_castps_si256(_mm256_andnot_ps(_mm256_or_ps(outside, _mm256_cmp_ps(al, minCov, _CMP_LE_OQ)), all));
+        __m256i cv = _mm256_set1_epi32(int32_t(s.fill));
+        if (!s.stencil)
+            cv = _mm256_or_si256(_mm256_or_si256(_mm256_cvttps_epi32(_mm256_add_ps(c[0], halff)),
+                                                 _mm256_slli_epi32(_mm256_cvttps_epi32(_mm256_add_ps(c[1], halff)), 8)),
+                                 _mm256_slli_epi32(_mm256_cvttps_epi32(_mm256_add_ps(c[2], halff)), 16));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(col + i), _mm256_and_si256(cv, keep));
+        _mm256_storeu_ps(a + i, _mm256_and_ps(al, _mm256_castsi256_ps(keep)));
+    }
+    sampleRowTail(col, a, i, n, u, v, s);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic gets the portable row.
+void sampleRow(uint32_t* col, float* a, int n, const ImageSample& s) {
+    static const bool fused = fusesMulAdd();
+    if (fused) sampleRowPortable(col, a, n, s);
+    else sampleRowLanes(col, a, n, s);
+}
+
+const Kernels kAvx2{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow, sampleRow};
 
 }  // namespace
 #if defined(__clang__)

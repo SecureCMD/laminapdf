@@ -99,6 +99,53 @@ inline void imageRowTail(uint32_t* p, int x, int n, const rk::ImageRow& s) {
     }
 }
 
+// The fraction between two samples, for a crisp image enlarged 'mag' times: the samples' common edge lies at
+// fraction 0.5, and only the pixel it crosses blends them (by how much of it lies on each side).
+inline double sharpenFraction(double f, double mag) {
+    return mag > 1 ? std::clamp((f - 0.5) * mag + 0.5, 0.0, 1.0) : f;
+}
+
+// The four channels (byte order: c[0] from the low byte, c[3] alpha) of an image at (u, v) of its unit square,
+// blended between the four samples about it of a level lw x lh; fetch(x, y) gives a sample. False outside.
+template <class Fetch>
+inline bool imageChannels(double u, double v, int lw, int lh, bool crisp, double magU, double magV, const Fetch& fetch,
+                          float* c) {
+    if (u < 0 || u >= 1 || v < 0 || v >= 1) return false;
+    float sx = float(u * lw - 0.5), sy = float((1 - v) * lh - 0.5);
+    const int ix = int(std::floor(sx)), iy = int(std::floor(sy));
+    float fx = sx - float(ix), fy = sy - float(iy);
+    if (crisp) fx = float(sharpenFraction(fx, magU)), fy = float(sharpenFraction(fy, magV));
+    const int ix0 = std::clamp(ix, 0, lw - 1), ix1 = std::clamp(ix + 1, 0, lw - 1);
+    const int iy0 = std::clamp(iy, 0, lh - 1), iy1 = std::clamp(iy + 1, 0, lh - 1);
+    const uint32_t q00 = fetch(ix0, iy0), q10 = fetch(ix1, iy0), q01 = fetch(ix0, iy1), q11 = fetch(ix1, iy1);
+    for (int k = 0; k < 4; ++k) {
+        const int sh = 8 * k;
+        const float a = float((q00 >> sh) & 0xff) * (1 - fx) + float((q10 >> sh) & 0xff) * fx;
+        const float b = float((q01 >> sh) & 0xff) * (1 - fx) + float((q11 >> sh) & 0xff) * fx;
+        c[k] = a * (1 - fy) + b * fy;
+    }
+    return true;
+}
+
+// One pixel of an image row: its colour (no alpha byte) and alpha, both 0 where it takes nothing. m: the clip
+// mask's value there (nullptr: none).
+inline void imagePixel(double u, double v, const rk::ImageSample& s, const uint8_t* m, uint32_t& col, float& a) {
+    col = 0;
+    a = 0;
+    float c[4];
+    auto fetch = [&](int x, int y) { return s.src[size_t(y) * size_t(s.lw) + size_t(x)]; };
+    if (!imageChannels(u, v, s.lw, s.lh, s.crisp, s.magU, s.magV, fetch, c)) return;
+    float al = c[3] / 255.f * s.alpha;
+    if (m) al *= *m / 255.f;
+    if (al <= kMinCov) return;
+    a = al;
+    col = s.stencil ? s.fill : uint32_t(c[0] + .5f) | uint32_t(c[1] + .5f) << 8 | uint32_t(c[2] + .5f) << 16;
+}
+
+inline void sampleRowTail(uint32_t* col, float* a, int i, int n, double u, double v, const rk::ImageSample& s) {
+    for (; i < n; ++i, u += s.du, v += s.dv) imagePixel(u, v, s, s.m ? s.m + i : nullptr, col[i], a[i]);
+}
+
 inline uint32_t div255(uint32_t x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
 
 inline void areaLineTail(uint16_t* o, int x, int n, const rk::AreaTap* t, const uint32_t* line, bool premul) {

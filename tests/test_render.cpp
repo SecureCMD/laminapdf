@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -6059,6 +6060,60 @@ TEST_CASE("render kernels: an opaque image row gives what the general row gives,
     }
 }
 
+TEST_CASE("render: images turned or sheared give the portable result at every CPU level") {
+    // Noise images under transforms that are not axis-aligned: enlarged (crisp, and interpolated), reduced, with a
+    // soft mask, at constant alpha, under a clip mask, as a stencil, and a large one turned by a few degrees as a
+    // scan is. Every kernel build must draw what the portable code draws.
+    uint32_t seed = 4321;
+    auto noise = [&](size_t n) {
+        std::string s(n, '\0');
+        for (char& c : s) {
+            seed = seed * 1664525u + 1013904223u;
+            c = char(seed >> 24);
+        }
+        return s;
+    };
+    const std::string rgb = noise(37 * 23 * 3), alpha = noise(37 * 23), big = noise(301 * 203 * 3), bits = noise(5 * 40);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceGray "
+                                        "/BitsPerComponent 8", alpha);
+    const std::string soft = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                       "/BitsPerComponent 8 /SMask 6 0 R", rgb);
+    const std::string large = streamObj("/Type /XObject /Subtype /Image /Width 301 /Height 203 /ColorSpace /DeviceRGB "
+                                        "/BitsPerComponent 8", big);
+    const std::string stencil = streamObj("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ImageMask true "
+                                          "/BitsPerComponent 1", bits);
+    const std::string smooth = streamObj("/Type /XObject /Subtype /Image /Width 37 /Height 23 /ColorSpace /DeviceRGB "
+                                         "/BitsPerComponent 8 /Interpolate true", rgb);
+    const std::string res =
+        "/XObject << /A 5 0 R /B 7 0 R /M 8 0 R /S 9 0 R /I 10 0 R >> /ExtGState << /H << /ca 0.6 >> >>";
+    const std::string content =
+        "0.2 0.5 0.8 rg 0 0 100 100 re f 1 1 0 rg 20 20 60 30 re f "
+        "q 52.1 13.3 -9.7 38.2 12.5 4.1 cm /A Do Q "                      // turned, enlarged, crisp
+        "q 40.2 -11.1 12.3 31.7 50.5 55.25 cm /B Do Q "                   // soft mask: partial alpha
+        "q /H gs 44 9 -7 35 30 30 cm /A Do Q "                            // constant alpha
+        "q 48 7 0 33 3 52 cm /I Do Q "                                    // sheared, interpolated
+        "q 99.6 6.9 -6.9 99.6 1.3 -2.2 cm /M Do Q "                       // a large one turned by a few degrees
+        "q 9.7 1.2 -0.8 6.3 70 10 cm /M Do Q "                            // reduced
+        "q 50 50 m 90 60 l 60 95 l 20 70 l h W n 70 21 -15 66 15 12 cm /B Do Q "  // under a clip mask
+        "q 0.8 0.1 0.1 rg 30 11 -9 31 8 61 cm /S Do Q "                   // stencil
+        "q 0.1 0.6 0.3 rg 20.5 5.5 -4 21.5 62.2 32.7 cm /S Do Q";        // stencil, reduced (at 100 px wide)
+    for (cpu::Level l : rasterLevels())
+        for (int width : {100, 333, 1000}) {
+            RenderSetup vec, ref;
+            vec.width = ref.width = width;
+            ref.simd = false;
+            cpu::setLimit(l);
+            Rendered a = render(onePage(content, res, "", {img, smask, soft, large, stencil, smooth}), vec);
+            cpu::setLimit(cpu::kTop);
+            Rendered b = render(onePage(content, res, "", {img, smask, soft, large, stencil, smooth}), ref);
+            CHECK(a.ok);
+            CHECK(a.st.imagesDrawn >= 9);
+            CHECK_MSG(a.px == b.px, "level " + std::to_string(int(l)) + " width " + std::to_string(width));
+        }
+}
+
 TEST_CASE("render kernels: axial and radial rows give what the portable row gives, on every CPU level") {
     // Random gradients under random device transforms: axial, radial (circles apart, nested, touching, and the
     // degenerate case where dc.dc = dr^2), with and without a BBox and each extension. Rows of odd lengths at odd
@@ -6113,6 +6168,103 @@ TEST_CASE("render kernels: axial and radial rows give what the portable row give
     CHECK(checked >= 600);
     CHECK(painted > 10000);  // the trials reach the colours, the background and the outside alike
     CHECK(background > 1000);
+}
+
+TEST_CASE("render kernels: image rows under any transform give what the portable row gives, on every CPU level") {
+    // Random levels (alpha varied, some fully opaque) sampled along rows that start and end inside, outside and
+    // across them at random steps, crisp (enlarged, reduced) or not, under a mask or not, as a stencil or not,
+    // at full or partial alpha. Rows of odd lengths cover the tails; every build this CPU runs must give the
+    // portable row's colours and alphas bit for bit.
+    uint32_t seed = 777;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    auto uni = [&](double lo, double hi) { return lo + (hi - lo) * double(rnd() % 1000003) / 1000003.0; };
+    int checked = 0, painted = 0, partial = 0, skipped = 0;
+    for (int trial = 0; trial < 800; ++trial) {
+        const int lw = 1 + int(rnd() % 61), lh = 1 + int(rnd() % 47);
+        std::vector<uint32_t> level(size_t(lw) * size_t(lh));
+        const bool opaque = trial % 3 == 0;
+        for (uint32_t& q : level) q = rnd() | (opaque ? 0xff000000u : (rnd() % 4 == 0 ? 0u : rnd() << 24));
+        const int n = 1 + int(rnd() % 203);
+        std::vector<uint8_t> mask(static_cast<size_t>(n));
+        for (uint8_t& b : mask) b = uint8_t(rnd() % 3 == 0 ? 255 : rnd());
+        rk::ImageSample sm{};
+        sm.src = level.data();
+        sm.lw = lw;
+        sm.lh = lh;
+        sm.u = uni(-0.1, 1.05);
+        sm.v = uni(-0.1, 1.05);
+        const double scale = trial % 4 == 0 ? uni(0.02, 0.2) : uni(0.0005, 0.008);
+        const double turn = uni(0, 6.2832);
+        sm.du = scale * std::cos(turn);
+        sm.dv = scale * std::sin(turn);
+        sm.crisp = trial % 5 != 0;
+        sm.magU = trial % 7 == 0 ? 1.0 : uni(0.3, 9.0);
+        sm.magV = trial % 11 == 0 ? 0.5 : uni(0.3, 9.0);
+        sm.alpha = trial % 2 ? 1.f : float(uni(0.01, 1.0));
+        sm.m = trial % 3 == 1 ? mask.data() : nullptr;
+        sm.stencil = trial % 6 == 5;
+        sm.fill = 0x123456u;
+        std::vector<uint32_t> want(static_cast<size_t>(n));
+        std::vector<float> wantA(static_cast<size_t>(n));
+        rk::portable().sampleRow(want.data(), wantA.data(), n, sm);
+        for (float a : wantA) painted += a > 0, partial += a > 0 && a < 1, skipped += a == 0;
+        for (int l = cpu::kScalar; l <= cpu::kTop; ++l) {
+            const rk::Kernels* k = l == cpu::kScalar ? &rk::portable() : rk::kernels(cpu::Level(l));
+            if (!k || !cpu::supports(cpu::Level(l))) continue;
+            std::vector<uint32_t> got(size_t(n), 1u);
+            std::vector<float> gotA(size_t(n), -1.f);
+            k->sampleRow(got.data(), gotA.data(), n, sm);
+            CHECK(got == want);
+            CHECK(std::memcmp(gotA.data(), wantA.data(), sizeof(float) * size_t(n)) == 0);
+            ++checked;
+        }
+    }
+    CHECK(checked >= 800);
+    CHECK(painted > 10000);  // the trials reach opaque and partial pixels and the outside alike
+    CHECK(partial > 5000);
+    CHECK(skipped > 5000);
+    // Sharpening fused or not differs by a double step, which shows in its float only next to a float's half
+    // step: random trials hardly meet one. Fractions and magnifications where the two round to different floats,
+    // found here, drawn at exact fractions both ways (a 2 x 2 level, 9 pixels at one point): a build that fuses
+    // where the portable code does not, or the other way, gives other alphas.
+    int apart = 0;
+    for (int i = 1; i < 32; ++i)
+        for (int j = 1; j < 32; ++j) {
+            const float f = 0.5f + float(j) / 64.f;
+            const double t = double(f) - 0.5, target = i / 32.0 + 0x1p-25;
+            if (target <= t) continue;
+            double mag = target / t;
+            for (int step = 0; step < 8; ++step) mag = std::nextafter(mag, 0.0);
+            for (int step = 0; step < 16; ++step, mag = std::nextafter(mag, 10.0)) {
+                volatile double product = t * mag;
+                const double fused = std::clamp(std::fma(t, mag, 0.5), 0.0, 1.0);
+                const double apartSum = std::clamp(product + 0.5, 0.0, 1.0);
+                if (float(fused) == float(apartSum)) continue;
+                ++apart;
+                const uint32_t level[4] = {0x00000000u, 0xffffffffu, 0xff808080u, 0x00ffffffu};
+                rk::ImageSample sm{};
+                sm.src = level;
+                sm.lw = sm.lh = 2;
+                sm.u = (double(f) + 0.5) / 2;  // u * 2 - 0.5 = f
+                sm.v = (1.5 - double(f)) / 2;  // (1 - v) * 2 - 0.5 = f
+                sm.crisp = true;
+                sm.magU = sm.magV = mag;
+                sm.alpha = 1;
+                uint32_t want[9];
+                float wantA[9];
+                rk::portable().sampleRow(want, wantA, 9, sm);
+                for (int l = cpu::kScalar; l <= cpu::kTop; ++l) {
+                    const rk::Kernels* k = l == cpu::kScalar ? &rk::portable() : rk::kernels(cpu::Level(l));
+                    if (!k || !cpu::supports(cpu::Level(l))) continue;
+                    uint32_t got[9];
+                    float gotA[9];
+                    k->sampleRow(got, gotA, 9, sm);
+                    CHECK(std::memcmp(got, want, sizeof want) == 0);
+                    CHECK(std::memcmp(gotA, wantA, sizeof wantA) == 0);
+                }
+            }
+        }
+    CHECK(apart >= 20);
 }
 
 TEST_CASE("render: grey images of 1, 2 and 4 bits a sample, rows not ending on a byte") {

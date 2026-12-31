@@ -19,6 +19,7 @@ add_library(leyenda_core STATIC
   syntax/rewrite.cpp
   codec/ccitt.cpp
   codec/jbig2.cpp
+  function/fast_calculator.cpp
   function/function.cpp
   function/intloop.cpp
   function/intloop_x86.cpp

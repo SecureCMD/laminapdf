@@ -23,6 +23,7 @@
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
+#include "function/fast_calculator.h"
 #include "function/function.h"
 #include "color/cmyk.h"
 #include "color/color.h"
@@ -1658,6 +1659,7 @@ private:
         if (const Obj* fo = d->get("Function")) {
             fn = PdfFunction::parse(doc_, *fo);
             if (!fn) return 0;
+            if (S.type == 1 && (opt_.fastPaths & kFastCalculator)) fn = fastCalculator(doc_, *fo, std::move(fn));
         }
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);

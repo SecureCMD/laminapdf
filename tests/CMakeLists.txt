@@ -8,6 +8,7 @@ add_executable(leyenda_tests
   test_document.cpp
   test_codecs.cpp
   test_function.cpp
+  test_fast_calculator.cpp
   test_render.cpp
   test_fidelity.cpp
   test_c_api.cpp test_view.cpp

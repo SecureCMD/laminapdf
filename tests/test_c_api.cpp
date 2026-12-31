@@ -2271,52 +2271,60 @@ TEST_CASE("c api: signature containers written: null arguments, sizes and the en
 }
 
 TEST_CASE("c api: the background painted as the page is drawn is the one painted beforehand") {
-    // Overprinting CMYK (drawn through separations when simulated), translucent RGB and text. Drawn over junk with
-    // the background painted by the renderer, and with background 0 over a bitmap painted that colour first.
-    PdfBuilder pb;
-    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
-    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 90] /Contents 4 0 R /Resources << /ExtGState << "
-           "/O << /OP true /op true /OPM 1 >> /H << /ca 0.5 >> >> /Font << /F1 << /Type /Font /Subtype /Type1 "
-           "/BaseFont /Helvetica >> >> >> >>");
-    pb.add(streamObj("", "0.8 0 0 0 k 5 5 70 50 re f q /O gs 0 0.7 0 0 k 30 20 70 50 re f 0 0 0.9 0 k 50 10 30 70 re f Q "
-                         "q /H gs 0 0.3 1 rg 10 40 90 30 re f Q BT /F1 14 Tf 12 70 Td (Backdrop) Tj ET"));
-    const std::string pdf = pb.build();
-    lp_context* ctx = nullptr;
-    REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
-    lp_document* doc = nullptr;
-    REQUIRE(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
-    lp_page* page = nullptr;
-    REQUIRE(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
-    const int w = 241, h = 181;
-    for (int overprint : {LP_OVERPRINT_OFF, LP_OVERPRINT_ON})
-        for (uint32_t argb : {0xffffffffu, 0xff336699u})
-            for (int threads : {1, 3}) {
-                lp_render_params rp;
-                lp_render_params_init(&rp);
-                rp.overprint = overprint;
-                rp.threads = threads;
-                rp.background = argb;
-                lp_page_box box;
-                lp_page_box_init(&box);
-                lp_page_get_box(page, &box);
-                lp_fit_matrix_size(&box, w, h, rp.matrix);
-                std::vector<uint32_t> a(size_t(w) * h, 0x5a3c1e77u);
-                lp_bitmap ba{a.data(), w, h, size_t(w) * 4, LP_RGBA8};
-                REQUIRE(lp_page_render(page, &rp, &ba) == LP_OK);
-                const uint32_t rgba = 0xff000000u | (argb >> 16 & 0xff) | (argb & 0xff00) | (argb & 0xff) << 16;
-                std::vector<uint32_t> b(size_t(w) * h, rgba);
-                lp_bitmap bb{b.data(), w, h, size_t(w) * 4, LP_RGBA8};
-                rp.background = 0;
-                REQUIRE(lp_page_render(page, &rp, &bb) == LP_OK);
-                size_t diff = 0;
-                for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
-                CHECK_MSG(diff == 0, "overprint " + std::to_string(overprint) + " background " + std::to_string(argb) +
-                                         " threads " + std::to_string(threads) + ": " + std::to_string(diff) + " px");
-            }
-    lp_page_close(page);
-    lp_document_close(doc);
-    lp_context_destroy(ctx);
+    // Overprinting CMYK (drawn through separations when simulated), translucent RGB and text; and a page that
+    // blends in CMYK (drawn through separations always). Drawn over junk with the background painted by the
+    // renderer, and with background 0 over a bitmap painted that colour first.
+    for (bool cmykGroup : {false, true}) {
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 90] /Contents 4 0 R ") +
+               (cmykGroup ? "/Group << /S /Transparency /CS /DeviceCMYK >> " : "") +
+               "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> /H << /ca 0.5 >> "
+               "/M << /BM /Multiply /ca 0.8 >> >> /Font << /F1 << /Type /Font /Subtype /Type1 "
+               "/BaseFont /Helvetica >> >> >> >>");
+        pb.add(streamObj("", "0.8 0 0 0 k 5 5 70 50 re f q /O gs 0 0.7 0 0 k 30 20 70 50 re f 0 0 0.9 0 k 50 10 30 70 "
+                             "re f Q q /H gs 0 0.3 1 rg 10 40 90 30 re f Q q /M gs 0 0.5 0.2 0.1 k 20 15 60 60 re f "
+                             "0 0 0 0.6 k 60 30 50 20 re f Q BT /F1 14 Tf 12 70 Td (Backdrop) Tj ET"));
+        const std::string pdf = pb.build();
+        lp_context* ctx = nullptr;
+        REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        REQUIRE(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        REQUIRE(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        const int w = 241, h = 181;
+        for (int overprint : {LP_OVERPRINT_OFF, LP_OVERPRINT_ON})
+            for (uint32_t argb : {0xffffffffu, 0xff336699u})
+                for (int threads : {1, 3}) {
+                    lp_render_params rp;
+                    lp_render_params_init(&rp);
+                    rp.overprint = overprint;
+                    rp.threads = threads;
+                    rp.background = argb;
+                    lp_page_box box;
+                    lp_page_box_init(&box);
+                    lp_page_get_box(page, &box);
+                    lp_fit_matrix_size(&box, w, h, rp.matrix);
+                    std::vector<uint32_t> a(size_t(w) * h, 0x5a3c1e77u);
+                    lp_bitmap ba{a.data(), w, h, size_t(w) * 4, LP_RGBA8};
+                    REQUIRE(lp_page_render(page, &rp, &ba) == LP_OK);
+                    const uint32_t rgba = 0xff000000u | (argb >> 16 & 0xff) | (argb & 0xff00) | (argb & 0xff) << 16;
+                    std::vector<uint32_t> b(size_t(w) * h, rgba);
+                    lp_bitmap bb{b.data(), w, h, size_t(w) * 4, LP_RGBA8};
+                    rp.background = 0;
+                    REQUIRE(lp_page_render(page, &rp, &bb) == LP_OK);
+                    size_t diff = 0;
+                    for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+                    CHECK_MSG(diff == 0, std::string(cmykGroup ? "CMYK group" : "no group") + ", overprint " +
+                                             std::to_string(overprint) + ", background " + std::to_string(argb) +
+                                             ", threads " + std::to_string(threads) + ": " + std::to_string(diff) +
+                                             " px");
+                }
+        lp_page_close(page);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+    }
 }
 
 TEST_CASE("c api: a bitmap of more pixels than max_pixels is refused before anything is drawn") {

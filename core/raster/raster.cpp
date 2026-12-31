@@ -329,8 +329,8 @@ struct MaskView {
 // What gives a glyph's mask: the font program, the glyph, its 2x2 matrix, its origin's phase and the
 // flattening tolerance (bit patterns, so that a hit is exact).
 struct GlyphKey {
-    uint64_t font;
-    uint32_t m[4], px, py, tol, glyph;
+    uint64_t font, m[4];  // m: the matrix's doubles, every bit
+    uint32_t px, py, tol, glyph;
     bool operator==(const GlyphKey& o) const {
         return font == o.font && glyph == o.glyph && px == o.px && py == o.py && tol == o.tol && m[0] == o.m[0] &&
                m[1] == o.m[1] && m[2] == o.m[2] && m[3] == o.m[3];
@@ -339,7 +339,7 @@ struct GlyphKey {
 struct GlyphKeyHash {
     size_t operator()(const GlyphKey& k) const {
         uint64_t h = k.font * 0x9e3779b97f4a7c15ull;
-        for (uint32_t v : {k.m[0], k.m[1], k.m[2], k.m[3], k.px, k.py, k.tol, k.glyph})
+        for (uint64_t v : {k.m[0], k.m[1], k.m[2], k.m[3], uint64_t(k.px), uint64_t(k.py), uint64_t(k.tol), uint64_t(k.glyph)})
             h = (h ^ v) * 0x100000001b3ull, h ^= h >> 29;
         return size_t(h);
     }
@@ -2214,7 +2214,8 @@ private:
             return addMask(MaskView::of(gm_), int(ox), int(oy));
         }
         GlyphKey k{fp.serial(), {}, 0, 0, 0, slot};
-        memcpy(k.m, &RM.a, 4), memcpy(k.m + 1, &RM.b, 4), memcpy(k.m + 2, &RM.c, 4), memcpy(k.m + 3, &RM.d, 4);
+        static_assert(sizeof RM.a == sizeof k.m[0]);
+        memcpy(k.m, &RM.a, 8), memcpy(k.m + 1, &RM.b, 8), memcpy(k.m + 2, &RM.c, 8), memcpy(k.m + 3, &RM.d, 8);
         memcpy(&k.px, &px, 4), memcpy(&k.py, &py, 4), memcpy(&k.tol, &tol_, 4);
         GlyphCache::Impl& C = *opt_.glyphCache->impl_;
         if (const int32_t* m = C.find(k)) {

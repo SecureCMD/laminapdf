@@ -14,6 +14,8 @@ enum FastPath : uint32_t {
     kFastCalculator = 1u << 2,     // calculator functions compiled for many points at once
     kFastLatticeMesh = 1u << 3,    // large lattice-form meshes
     kFastCrossingPath = 1u << 4,   // single paths with very many self-crossing edges
+    // 1u << 5: repeated identical instances (reserved)
+    kFastPointTexel = 1u << 6,     // point-sampled groups: work shared by the points of one texel
     kFastAll = 0xffffffffu,
 };
 
